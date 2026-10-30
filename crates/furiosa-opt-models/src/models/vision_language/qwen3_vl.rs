@@ -8,10 +8,10 @@ use std::io;
 
 use serde::Deserialize;
 
-use crate::models::Family;
-use crate::models::decoder::attention::{Geometry, Head, KvHeads, PaddedVocabulary};
+use crate::models::decoder::attention::{Chunks, Geometry, Head, KvHeads, PaddedVocabulary};
+use crate::models::{Family, decoder};
 use crate::modules::{attention, language, multimodal, transformer};
-use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
+use crate::ops::attention::geometry::{self, QueryGroups};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::swiglu;
 use crate::tensor::form::Weight;
@@ -30,19 +30,28 @@ const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 impl Geometry for Size<"32B"> {
     const SIZE: &'static str = "32B";
     const FAMILY: &'static str = "qwen3_vl";
-    type Queries = QueryWidth<8192>;
     type Hidden = geometry::Hidden<5120>;
     type Intermediate = swiglu::Intermediate<25600>;
     type Vocabulary = PaddedVocabulary;
-    type KvHeads = KvHeads;
-    type Groups = QueryGroups<8>;
-    type Head = Head;
     type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = Norm<W, X>;
 
     const LAYERS: usize = 64;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
+}
+
+/// Query heads each key and value head serves.
+type Groups = QueryGroups<8>;
+
+impl decoder::Attention for Size<"32B"> {
+    type Heads = KvHeads;
+    type Head = Head;
+    type Groups = Groups;
+    type QueryWidth = geometry::QueryWidth<8192>;
+    type KvWidth = geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;
+    type Rotated = Head;
+    type Windows = Chunks;
 }
 
 /// What a Qwen3-VL checkpoint's config declares that its size fixes, and the features its text
@@ -92,7 +101,7 @@ where
         let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
         let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
         let text = config.text_config;
-        let heads = <Self as Geometry>::KvHeads::SIZE;
+        let heads = KvHeads::SIZE;
         let fixed = [
             (
                 "hidden_size",
@@ -109,9 +118,9 @@ where
             (
                 "num_attention_heads",
                 text.num_attention_heads,
-                heads * <Self as Geometry>::Groups::SIZE,
+                heads * Groups::SIZE,
             ),
-            ("head_dim", text.head_dim, <Self as Geometry>::Head::SIZE),
+            ("head_dim", text.head_dim, Head::SIZE),
         ];
         if let Some((key, declared, held)) = fixed
             .into_iter()

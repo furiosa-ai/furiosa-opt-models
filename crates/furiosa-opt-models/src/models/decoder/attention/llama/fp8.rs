@@ -25,26 +25,31 @@ type Original = super::Size<"8B">;
 pub type Hidden = <Original as Geometry>::Hidden;
 pub type Intermediate = <Original as Geometry>::Intermediate;
 pub type Vocabulary = <Original as Geometry>::Vocabulary;
-pub type Groups = <Original as Geometry>::Groups;
-pub type QWidth = <Original as Geometry>::Queries;
+pub type Groups = <Original as crate::models::decoder::Attention>::Groups;
+pub type QWidth = <Original as crate::models::decoder::Attention>::QueryWidth;
 pub const DEPTH: usize = 32;
 pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
 impl Geometry for Size {
     const SIZE: &'static str = "8B";
     const FAMILY: &'static str = "llama";
-    type Queries = QWidth;
     type Hidden = Hidden;
     type Intermediate = Intermediate;
     type Vocabulary = Vocabulary;
-    type KvHeads = KvHeads;
-    type Groups = Groups;
-    type Head = Head;
     type Layers<L> = [L; DEPTH];
     type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
     const LAYERS: usize = DEPTH;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
+}
+impl crate::models::decoder::Attention for Size {
+    type QueryWidth = QWidth;
+    type Heads = KvHeads;
+    type Groups = Groups;
+    type Head = Head;
+    type KvWidth = <Original as crate::models::decoder::Attention>::KvWidth;
+    type Rotated = <Original as crate::models::decoder::Attention>::Rotated;
+    type Windows = <Original as crate::models::decoder::Attention>::Windows;
 }
 impl Decode for Size {
     type Rows = <Original as Decode>::Rows;
