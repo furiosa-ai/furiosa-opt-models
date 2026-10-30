@@ -71,7 +71,7 @@ impl TryFrom<decoder::Config<Spectrum>> for Size {
                 "expected channel-scaled FP8 quantization_config",
             )
         })?;
-        if quantization.scheme != Scheme::ChannelToken
+        if quantization.schemes != [Scheme::ChannelToken]
             || quantization.kv_cache
             || quantization.excluded != Exclusions(vec![Exclusion::Module("lm_head".into())])
         {
