@@ -88,7 +88,7 @@ type Panels<P> = m![{ Symbol<<P as Panel>::Span> }];
 type PanelOf<P> = m![{ Symbol<<P as Panel>::Span> } = 1 # ({ Symbol<<P as Panel>::Span> })];
 type PanelSlot<P> = m![{ Symbol<<P as Panel>::Span> } = 1 #{!} ({ Symbol<<P as Panel>::Span> })];
 type KeyTile<Head, P> = m![{ PanelOf<P> }, Cache % 2, Head];
-type ValueTile<Head, P> = m![{ PanelOf<P> }, Cache % 16, Head % 16];
+type ValueTile<Head, P> = m![{ PanelOf<P> }, { Parts<Head> }, Cache % 16, Head % 16];
 type Keys<P> = m![{ Symbol<<P as Panel>::Keys> }];
 type PanelCount<P, W> = m![{ Symbol<<P as Panel>::Count<W>> }];
 type Tiles<T> = m![{ Symbol<T> }];
@@ -107,7 +107,8 @@ pub(crate) type InDm<KvHeads, Head, P> = DmTensor<
     m![KvHeads % 4, { Keys<P> } % 128 / Block # 64],
     m![{ Keys<P> } / 128, Block, KeyValue, Head],
 >;
-type Staged<KvHeads, Head, P> = DmTensor<
+/// A block's keys staged in data memory for their fills.
+type KeyBlock<KvHeads, Head, P> = DmTensor<
     bf16,
     Chip,
     Cluster<KvHeads>,
@@ -225,61 +226,13 @@ pub(crate) type Partials<KvHeads, Groups, Head, P, T> = DmTensor<
     m![{ Tiles<T> }, { Panels<P> }, Rows % 8, Head],
 >;
 
-/// The score windows of a `P`-wide block: its 512-key windows, or the block when it is narrower.
-struct ScoreWindows<P>(PhantomData<fn() -> P>);
-
-impl<P> Clone for ScoreWindows<P> {
-    fn clone(&self) -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<P> std::fmt::Debug for ScoreWindows<P> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ScoreWindows")
-    }
-}
-
-impl<P: Panel> AxisName for ScoreWindows<P> {
-    // Each count its own name, as `Whole` names each width's block count.
-    const NAME: Ident = match Self::SIZE {
-        1 => Ident::new("ScoreWindow"),
-        2 => Ident::new("ScoreWindows2"),
-        _ => Ident::new("ScoreWindows4"),
-    };
-    const SIZE: usize = {
-        let keys = <P::Keys as AxisName>::SIZE;
-        let window = <<P::Window as Panel>::Keys as AxisName>::SIZE;
-        assert!(window > 0, "score windows must not be empty");
-        assert!(
-            window <= Keys512::SIZE,
-            "score windows are at most 512 keys"
-        );
-        assert!(
-            keys % window == 0,
-            "score windows must partition their block"
-        );
-        let count = keys / window;
-        assert!(
-            count == 1 || count == 2 || count == 4,
-            "score window count must be 1, 2, or 4"
-        );
-        count
-    };
-}
-
-type Windowed<P> = m![{ Symbol<ScoreWindows<P>> }];
-type WindowSlot<P> = m![{ Symbol<ScoreWindows<P>> } = 1 #{!} ({ Symbol<ScoreWindows<P>> })];
-
-/// Each of `T` tiles' probabilities over a `P`-wide block of staged keys, exponentiated against
-/// the tile's running lse. Each score window's scores stay F32 from their contraction to their
-/// exponents, so a block's scores take at most 512 F32 keys a row however wide the block.
+/// Each tile's scores exponentiated against its running lse, one FP32 window at a time.
 struct Probabilities<P>(PhantomData<P>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
     Op<(
         &Attention<KvHeads, Groups, Head>,
-        &Staged<KvHeads, Head, P>,
+        &KeyBlock<KvHeads, Head, P>,
         &Group<KvHeads, Groups, Head, T>,
         &state::Running<KvHeads, Groups, T>,
     )> for Probabilities<P>
@@ -291,43 +244,30 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
         context: &mut Device,
         (attention, keys, query, running): (
             &Attention<KvHeads, Groups, Head>,
-            &Staged<KvHeads, Head, P>,
+            &KeyBlock<KvHeads, Head, P>,
             &Group<KvHeads, Groups, Head, T>,
             &state::Running<KvHeads, Groups, T>,
         ),
     ) -> Self::Output {
-        let fill = |context: &mut Device, s| {
-            Op::forward(
-                &fresh::FillKeys::<Groups, Head>(PhantomData),
-                context,
-                keys.view().tile::<Panels<P>, 1, KeyTile<Head, P>>(s),
-            )
-        };
+        let mut source = StagedKeys::<KvHeads, Head, P>(keys);
         let mut probabilities = Keyed::<KvHeads, Groups, P, T>::new();
-        // One fill closure serves every window: a closure made inside an unrolled loop does not
-        // lower.
         #[unroll]
         for w in 0..ScoreWindows::<P>::SIZE {
             let first = w * <P::Window as Panel>::Span::SIZE;
             let mut scores = PanelScores::<KvHeads, Groups, P::Window, T>::new();
-            // Each panel's fill is issued before the previous panel's contractions, so the two
-            // overlap.
-            let key = fill(context, first);
+            let key = source.key(context, first);
             Op::forward(
                 &ScoreBlock::<P::Window>(PhantomData),
                 &mut *context,
-                (attention, (key, &fill, first), query, &mut scores),
+                (attention, (key, &mut source, first), query, &mut scores),
             );
-            // SAFETY: the panel axis is outer to Cache, so each row keeps every key in its window's
-            // order.
+            // SAFETY: the panel axis is outer to Cache, preserving each window's key order.
             let rows = unsafe {
                 scores.view().reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
-                    m![{ Tiles<T> }, Rows % 8, { Keys<P::Window> }]>()
+                m![{ Tiles<T> }, Rows % 8, { Keys<P::Window> }]>()
             };
             #[unroll]
             for t in 0..T::SIZE {
-                // The running lse replaces the block maximum as the shift: only a score 88 above
-                // overflows.
                 let top = Op::forward(
                     &state::Operand,
                     &mut *context,
@@ -335,7 +275,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
                         .view()
                         .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
                 );
-                // SAFETY: a window's keys are consecutive in each row, the windows in key order.
+                // SAFETY: window keys are consecutive in each row and windows stay in key order.
                 let slot = unsafe {
                     probabilities.view_mut()
                     .reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
@@ -353,6 +293,70 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
             }
         }
         probabilities
+    }
+}
+
+/// A block's staged keys, filled a channel part of a panel at a time.
+struct StagedKeys<'a, KvHeads: AxisName, Head: AxisName, P: Panel>(&'a KeyBlock<KvHeads, Head, P>);
+
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> KeySource<KvHeads, Groups, Head>
+    for StagedKeys<'_, KvHeads, Head, P>
+{
+    fn key(&mut self, context: &mut Device, s: usize) -> fresh::Keys<KvHeads, Groups, Head> {
+        self.key_part(context, s, 0)
+    }
+    fn key_part(
+        &mut self,
+        context: &mut Device,
+        s: usize,
+        j: usize,
+    ) -> fresh::Keys<KvHeads, Groups, Head> {
+        Op::forward(
+            &fresh::FillKeys::<Groups, Head>(PhantomData),
+            context,
+            self.0
+                .view()
+                .tile::<Panels<P>, 1, KeyTile<Head, P>>(s)
+                .tile::<Parts<Head>, 1,
+                    m![{ PanelOf<P> }, Cache % 2, { PartOf<Head> }, { Channels<Head> }]>(j),
+        )
+    }
+}
+
+/// A block's values staged in data memory, one 16 x 16 tile of each part per slice.
+type ValueBlock<KvHeads, Head, P> = DmTensor<
+    bf16,
+    Chip,
+    Cluster<KvHeads>,
+    fresh::ValueSlice<KvHeads, Head>,
+    m![{ Panels<P> }, { Parts<Head> }, Cache % 16, Head % 16],
+>;
+/// A block's staged values, filled a channel part of a panel at a time.
+struct StagedValues<'a, KvHeads: AxisName, Head: AxisName, P: Panel>(
+    &'a ValueBlock<KvHeads, Head, P>,
+);
+
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel>
+    ValueSource<KvHeads, Groups, Head> for StagedValues<'_, KvHeads, Head, P>
+{
+    fn value(&mut self, context: &mut Device, s: usize) -> fresh::Values<KvHeads, Groups, Head> {
+        self.value_part(context, s, 0)
+    }
+    fn value_part(
+        &mut self,
+        context: &mut Device,
+        s: usize,
+        j: usize,
+    ) -> fresh::Values<KvHeads, Groups, Head> {
+        Op::forward(
+            &fresh::FillValues::<Groups>(PhantomData),
+            context,
+            self.0
+                .view()
+                .tile::<Panels<P>, 1, ValueTile<Head, P>>(s)
+                .tile::<Parts<Head>, 1,
+                    m![{ PanelOf<P> }, { PartOf<Head> }, Cache % 16, Head % 16]>(j),
+        )
     }
 }
 
@@ -454,14 +458,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName,
                     m![{ Panels<P> }, Cache % Block, KeyValue, Head],
                 >()
         };
-        let mut keys = Staged::<KvHeads, Head, P>::new();
-        let mut values = DmTensor::<
-            bf16,
-            Chip,
-            Cluster<KvHeads>,
-            fresh::ValueSlice<KvHeads, Head>,
-            m![{ Panels<P> }, Cache % 16, Head % 16],
-        >::new();
+        let mut keys = KeyBlock::<KvHeads, Head, P>::new();
+        let mut values = ValueBlock::<KvHeads, Head, P>::new();
         rows.clone()
             .tile::<m![KeyValue], 1, m![{ Panels<P> }, Cache % Block, KeyValue = 1 # 2, Head]>(0)
             .to_dm_view(&mut context.tdma, keys.view_mut());
@@ -473,16 +471,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName,
             (attention, &keys, query, &*running),
         );
         let partials = Op::forward(
-            &WeighBlock::<P>(PhantomData),
+            &WeighBlock::<P, Head>(PhantomData),
             &mut *context,
             (
-                |context: &mut Device, s| {
-                    Op::forward(
-                        &fresh::FillValues::<Groups>(PhantomData),
-                        context,
-                        values.view().tile::<Panels<P>, 1, ValueTile<Head, P>>(s),
-                    )
-                },
+                &mut StagedValues::<KvHeads, Head, P>(&values),
                 &probabilities,
             ),
         );
@@ -506,7 +498,7 @@ type Dims<KvHeads, Groups, Head> = TrfTensor<
     m![Head % 8],
     m![Head % 16 / 8, Span1024, Cache],
 >;
-type DimsTile<Head> = m![Head / 16 = 1 # 8, Head % 16, Cache % 16];
+type DimsTile<Head> = m![Head / 16 = 1 # (Head / 16), Head % 16, Cache % 16];
 type Weighted<KvHeads, Groups, Head, T> = DmTensor<
     f32,
     Chip,
@@ -557,7 +549,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
                     m![{ Panels<Wide> }, Cache % Block, KeyValue, Head],
                 >()
         };
-        let mut keys = Staged::<KvHeads, Head, Wide>::new();
+        let mut keys = KeyBlock::<KvHeads, Head, Wide>::new();
         let mut values =
             DmTensor::<bf16, Chip, Cluster<KvHeads>, Runs<KvHeads>, m![Cache % 16, Head]>::new();
         rows.clone()
@@ -675,7 +667,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
                 >()
                 .commit_trim::<m![Head % 2]>()
                 .commit_view(weighted.view_mut().tile::<m![Head / 16], 1,
-                    m![{ Tiles<T> }, Span128, Rows % 8, Head / 16 = 1 #{!} 8, Head % 16]>(d));
+                    m![{ Tiles<T> }, Span128, Rows % 8, Head / 16 = 1 #{!} (Head / 16), Head % 16]>(d));
         };
         #[unroll]
         for d in 1..Head::SIZE / 16 {
@@ -761,13 +753,35 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, Q: M, E: 
             DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
         ),
     ) {
-        context.main.begin(query)
-        .fetch::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16],
+        Self::scaled(&mut context.main, attention, query, key).commit_view(scores);
+    }
+}
+
+impl<T: AxisName> ScoreTiles<T> {
+    /// One panel's scaled FP32 dot products of the `T` tiles `query` reads with one fill of keys,
+    /// ready to commit.
+    pub(crate) fn scaled<'a, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Q: M>(
+        main: &'a mut TuContext<{ Tu::Main }>,
+        attention: &Attention<KvHeads, Groups, Head>,
+        query: DmTensorView<'a, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
+        key: &'a fresh::Keys<KvHeads, Groups, Head>,
+    ) -> CommitTrimTensor<
+        'a,
+        { Tu::Main },
+        f32,
+        Chip,
+        Cluster<KvHeads>,
+        Slice<KvHeads, Groups>,
+        m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2],
+        m![Cache % 8],
+    > {
+        main.begin(query)
+        .fetch::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, { Channels<Head> } / 16],
             m![Rows % 2, Head % 16]>()
-        .collect::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Rows % 2],
-            m![Head % 16]>()
-        .contract_outer::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Cache / 64],
-            m![Rows % 2, Head % 16], _, _, _>(key)
+        .collect::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, { Channels<Head> } / 16,
+            Rows % 2], m![Head % 16]>()
+        .contract_outer::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, { Channels<Head> } / 16,
+            Cache / 64], m![Rows % 2, Head % 16], _, _, _>(key)
         .contract_packet::<m![Rows % 2]>()
         .contract_time::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64]>()
         .contract_lane::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2],
@@ -781,11 +795,127 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, Q: M, E: 
             m![Cache % 8]>()
         .vector_final()
         .commit_trim::<m![Cache % 8]>()
-        .commit_view(scores);
     }
 }
 
-/// Panel `s`'s probabilities times its values for every tile of the group, one contraction.
+/// Each of `R` tiles' FP32 scaled dot products over one panel.
+pub(crate) type Dot<KvHeads, Groups, R> = DmTensor<
+    f32,
+    Chip,
+    Cluster<KvHeads>,
+    Slice<KvHeads, Groups>,
+    m![{ Tiles<R> }, Rows % 8, Cache],
+>;
+
+/// `R` tiles' scaled dot products over one panel of a head wider than one fill: a fill and a
+/// contraction per channel part, the first fill already made. Returns the sum of every part's but
+/// the last, and the last part's, for one rounding; `next` makes the following fill before the
+/// last contraction, so the register file holds two fills throughout.
+pub(crate) struct Dots<R>(pub(crate) PhantomData<R>);
+
+impl<
+    'q,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    R: AxisName,
+    E: M,
+    V: Fn(usize) -> DmTensorView<'q, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
+    S: KeySource<KvHeads, Groups, Head>,
+    N,
+    F: FnOnce(&mut S, &mut Device) -> N,
+>
+    Op<(
+        &Attention<KvHeads, Groups, Head>,
+        V,
+        (fresh::Keys<KvHeads, Groups, Head>, &mut S, usize),
+        F,
+    )> for Dots<R>
+{
+    type Output = (Dot<KvHeads, Groups, R>, Dot<KvHeads, Groups, R>, N);
+
+    fn forward(
+        &self,
+        context: &mut Device,
+        (attention, parts, (first, source, s), next): (
+            &Attention<KvHeads, Groups, Head>,
+            V,
+            (fresh::Keys<KvHeads, Groups, Head>, &mut S, usize),
+            F,
+        ),
+    ) -> Self::Output {
+        let mut sum = Dot::<KvHeads, Groups, R>::new();
+        let mut last = Dot::<KvHeads, Groups, R>::new();
+        let later = source.key_part(context, s, 1);
+        ScoreTiles::<R>::scaled(&mut context.main, attention, parts(0), &first)
+            .commit_view(sum.view_mut());
+        let mut key = later;
+        #[unroll]
+        for j in 1..Part::<Head>::COUNT - 1 {
+            let later = source.key_part(context, s, j + 1);
+            ScoreTiles::<R>::scaled(&mut context.main, attention, parts(j), &key)
+                .commit_view(last.view_mut());
+            #[unroll]
+            for t in 0..R::SIZE {
+                Op::forward(&panel::Accumulate, &mut *context, (&mut sum, &last, t));
+            }
+            key = later;
+        }
+        let next = next(source, context);
+        ScoreTiles::<R>::scaled(
+            &mut context.main,
+            attention,
+            parts(Part::<Head>::COUNT - 1),
+            &key,
+        )
+        .commit_view(last.view_mut());
+        (sum, last, next)
+    }
+}
+
+/// Rounds each of `T` tiles' two FP32 sums of dot products into panel `s` of `scores`.
+pub(crate) struct RoundPanel<P>(pub(crate) PhantomData<P>);
+
+impl<KvHeads: AxisName, Groups: AxisName, P: Panel, T: AxisName>
+    Op<(
+        (&Dot<KvHeads, Groups, T>, &Dot<KvHeads, Groups, T>),
+        &mut PanelScores<KvHeads, Groups, P, T>,
+        usize,
+    )> for RoundPanel<P>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        context: &mut Device,
+        ((sum, last), scores, s): (
+            (&Dot<KvHeads, Groups, T>, &Dot<KvHeads, Groups, T>),
+            &mut PanelScores<KvHeads, Groups, P, T>,
+            usize,
+        ),
+    ) {
+        type Row<T> = m![{ TileOf<T> }, Rows % 8, Cache];
+        #[unroll]
+        for t in 0..T::SIZE {
+            Op::forward(
+                &panel::Round,
+                &mut *context,
+                (
+                    sum.view().tile::<m![{ Symbol<T> }], 1, Row<T>>(t),
+                    last.view().tile::<m![{ Symbol<T> }], 1, Row<T>>(t),
+                    scores
+                        .view_mut()
+                        .tile::<Panels<P>, 1, m![{ Tiles<T> }, Rows % 8, { PanelSlot<P> }, Cache]>(s)
+                        .tile::<m![{ Symbol<T> }], 1,
+                            m![{ TileSlot<T> }, Rows % 8, { PanelSlot<P> }, Cache]>(t),
+                ),
+            );
+        }
+    }
+}
+
+/// Panel `s`'s probabilities times its values' part `j` for every tile of the group, one
+/// contraction, into the part's channels.
 pub(crate) struct Weigh<P>(pub(crate) PhantomData<P>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
@@ -806,7 +936,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
             Slice<KvHeads, Groups>,
             m![{ Tiles<T> }, { Panels<P> }, Rows % 8, Head],
         >,
-        usize,
+        (usize, usize),
     )> for Weigh<P>
 {
     type Output = ();
@@ -814,7 +944,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
     fn forward(
         &self,
         context: &mut Device,
-        (probabilities, value, partials, s): (
+        (probabilities, value, partials, (s, j)): (
             &DmTensorView<
                 '_,
                 bf16,
@@ -831,7 +961,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
                 Slice<KvHeads, Groups>,
                 m![{ Tiles<T> }, { Panels<P> }, Rows % 8, Head],
             >,
-            usize,
+            (usize, usize),
         ),
     ) {
         Op::forward(
@@ -844,7 +974,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
                 value,
                 partials
                     .view_mut()
-                    .tile::<Panels<P>, 1, m![{ Tiles<T> }, { PanelSlot<P> }, Rows % 8, Head]>(s),
+                    .tile::<Panels<P>, 1, m![{ Tiles<T> }, { PanelSlot<P> }, Rows % 8, Head]>(s)
+                    .tile::<Parts<Head>, 1, m![{ Tiles<T> }, { PanelSlot<P> }, Rows % 8,
+                        { PartSlot<Head> }, { Channels<Head> }]>(j),
             ),
         );
     }
@@ -875,19 +1007,20 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, Q: M, E: 
         context.main
             .begin(probabilities)
             .fetch::<
-                m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8],
+                m![{ Tiles<T> }, Rows % 2, { Channels<Head> } / 32, Cache / 8],
                 m![Rows % 8 / 2, Cache % 8],
             >()
-            .collect::<m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8, Rows % 8 / 4],
-                m![Rows % 4 / 2, Cache % 8]>()
-            .contract_outer::<m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8, Head % 32 / 8],
-                m![Rows % 8 / 2, Cache % 8], _, _, _>(value)
+            .collect::<m![{ Tiles<T> }, Rows % 2, { Channels<Head> } / 32, Cache / 8,
+                Rows % 8 / 4], m![Rows % 4 / 2, Cache % 8]>()
+            .contract_outer::<m![{ Tiles<T> }, Rows % 2, { Channels<Head> } / 32, Cache / 8,
+                Head % 32 / 8], m![Rows % 8 / 2, Cache % 8], _, _, _>(value)
             .contract_packet::<m![Rows % 8 / 2]>()
-            .contract_time::<m![{ Tiles<T> }, Rows % 2, Head / 32, Head % 32 / 8]>()
-            .contract_lane::<m![{ Tiles<T> }, Rows % 2, Head / 32, Head % 32 / 8, Head % 8],
-                m![Rows % 8 / 2 # 8]>(LaneMode::Sequential)
+            .contract_time::<m![{ Tiles<T> }, Rows % 2, { Channels<Head> } / 32, Head % 32 / 8]>()
+            .contract_lane::<m![{ Tiles<T> }, Rows % 2, { Channels<Head> } / 32, Head % 32 / 8,
+                Head % 8], m![Rows % 8 / 2 # 8]>(LaneMode::Sequential)
             .vector_init().vector_intra_slice_tag(TagMode::Zero).vector_final()
-            .transpose::<m![{ Tiles<T> }, Rows % 2, Head / 2, Rows % 8 / 2], m![Head % 2 # 8]>()
+            .transpose::<m![{ Tiles<T> }, Rows % 2, { Channels<Head> } / 2, Rows % 8 / 2],
+                m![Head % 2 # 8]>()
             .commit_trim::<m![Head % 2]>()
             .commit_view(partials);
     }
