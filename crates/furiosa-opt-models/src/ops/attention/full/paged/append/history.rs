@@ -227,6 +227,34 @@ pub(crate) type Partials<KvHeads, Groups, Head, P, T> = DmTensor<
 >;
 
 /// Each tile's scores exponentiated against its running lse, one FP32 window at a time.
+struct ScoreWindows<P>(PhantomData<fn() -> P>);
+impl<P> Clone for ScoreWindows<P> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+impl<P> std::fmt::Debug for ScoreWindows<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScoreWindows")
+    }
+}
+impl<P: Panel> AxisName for ScoreWindows<P> {
+    const NAME: Ident = match Self::SIZE {
+        1 => Ident::new("ScoreWindow"),
+        2 => Ident::new("ScoreWindows2"),
+        _ => Ident::new("ScoreWindows4"),
+    };
+    const SIZE: usize = {
+        let keys = <P::Keys as AxisName>::SIZE;
+        let window = <<P::Window as Panel>::Keys as AxisName>::SIZE;
+        assert!(window > 0 && window <= Keys512::SIZE && keys % window == 0);
+        let count = keys / window;
+        assert!(count == 1 || count == 2 || count == 4);
+        count
+    };
+}
+type Windowed<P> = m![{ Symbol<ScoreWindows<P>> }];
+type WindowSlot<P> = m![{ Symbol<ScoreWindows<P>> } = 1 #{!} ({ Symbol<ScoreWindows<P>> })];
 struct Probabilities<P>(PhantomData<P>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
@@ -1127,6 +1155,45 @@ impl<KvHeads: AxisName, Groups: AxisName> Op<(&Scores<KvHeads, Groups>, &TailMas
                 );
         }
         output
+    }
+}
+
+/// A band's mask of a tile over a panel: tagged where a row's window holds the key.
+pub(crate) type BandMask<KvHeads, Groups> =
+    VrfTensor<i4, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, Cache]>;
+
+/// A tile's scores of a panel, a key a row's window does not hold masked as `MaskScores` masks
+/// a key past the history.
+pub(crate) struct MaskBand;
+
+impl<KvHeads: AxisName, Groups: AxisName> Op<(&Scores<KvHeads, Groups>, &BandMask<KvHeads, Groups>)>
+    for MaskBand
+{
+    type Output = Scores<KvHeads, Groups>;
+
+    fn forward(
+        &self,
+        context: &mut Device,
+        (scores, seen): (&Scores<KvHeads, Groups>, &BandMask<KvHeads, Groups>),
+    ) -> Self::Output {
+        context
+            .main
+            .begin(scores.view())
+            .fetch::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
+            .collect::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
+            .vector_init()
+            .vector_tagged(seen)
+            .vector_logic(
+                LogicBinaryOpF32::BitAnd,
+                Branched::imm(state::PRESENT, 0.0f32),
+            )
+            .vector_clip(
+                ClipBinaryOpF32::Add,
+                Branched::imm(state::PRESENT, f32::NEG_INFINITY),
+            )
+            .vector_final()
+            .commit_trim::<m![Cache % 8]>()
+            .commit()
     }
 }
 
