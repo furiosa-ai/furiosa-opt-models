@@ -246,7 +246,7 @@ type Word<D> = Symbol<mapping::Packet<D>>;
 
 /// The elements of `D` one contraction step takes: two DMA packets.
 #[derive(Clone, Debug)]
-struct Step<D>(PhantomData<D>);
+pub(crate) struct Step<D>(PhantomData<D>);
 
 impl<D: Scalar> AxisName for Step<D> {
     const NAME: Ident = Ident::new("Step");
