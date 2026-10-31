@@ -1,6 +1,6 @@
 //! A greedy head over a body's normalized rows: it reads the tokens of the rows a launch selects.
 
-use super::{InDm, Tree};
+use super::{Cap, InDm, Tree};
 use crate::Module;
 use crate::ops::index::scatter::Store;
 use crate::ops::normalization::span::{Selection, Span, Tile};
@@ -58,11 +58,12 @@ impl<Capacity: AxisName> Selected<Capacity> {
     }
 }
 
-impl<Width: AxisName, V: AxisName, W, B, I> Tree<Width, V, W, B, I>
+impl<Width: AxisName, V: AxisName, W, B, I, C> Tree<Width, V, W, B, I, C>
 where
     W: Borrow<HbmTensor<bf16, Chip, m![V, Width]>>,
     B: Borrow<HbmTensor<f32, Chip, m![V]>>,
     I: Borrow<HbmTensor<i32, Chip, m![V]>>,
+    C: Cap<Width, V>,
 {
     /// The tokens of the rows `selected` names among a launch's normalized rows `hidden`, a span
     /// a trip, into `tokens`; called once the rows' last effect is issued.
@@ -139,16 +140,18 @@ impl<Width: AxisName, const EPSILON: usize> Prepare<Width> for &RmsNorm<Width, E
 
 /// One span's tiles: each read by the head, and its tokens stored where its rows sit among the
 /// launch's.
-struct Tiles<'a, Width: AxisName, V: AxisName, Capacity: AxisName, P> {
+struct Tiles<'a, Width: AxisName, V: AxisName, C, Capacity: AxisName, P> {
     rows: &'a Spread<Width, Span>,
     prepare: &'a P,
-    head: &'a InDm<'a, Width, V>,
+    head: &'a InDm<'a, Width, V, C>,
     tokens: &'a mut HbmTensor<i32, Chip, m![Capacity]>,
     tile: Live<(), Capacity>,
 }
 
-impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<Width>>
-    OnTile<Device, R> for Tiles<'_, Width, V, Capacity, P>
+impl<R: AxisName, Width: AxisName, V: AxisName, C, Capacity: AxisName, P: Prepare<Width>>
+    OnTile<Device, R> for Tiles<'_, Width, V, C, Capacity, P>
+where
+    C: Cap<Width, V>,
 {
     fn run(&mut self, device: &mut Device, index: usize) {
         let mut rows: Spread<Width, R> = DmTensor::new();
@@ -318,7 +321,7 @@ mod tests {
                     .unwrap(),
             };
             let argmax = Load::load(&mut Context::new(None), &ranks).unwrap();
-            let head: Head<'_> = Greedy::new(Affine::new(&weight, &mask), argmax);
+            let head: Head<'_> = Greedy::new(Affine::new(&weight, &mask), argmax, ());
             let tokens = launch(read_out, (&mut device, &head, &selected, &input_rows))
                 .await
                 .unwrap();
@@ -386,7 +389,7 @@ mod tests {
         let ranks =
             Argmax::<Padded>::load(&mut Context::new(&mut device), &Checkpoint::default()).unwrap();
         let argmax = Load::load(&mut Context::new(None), &ranks).unwrap();
-        let head: Head<'_> = Greedy::new(Affine::new(&weights, &bias), argmax);
+        let head: Head<'_> = Greedy::new(Affine::new(&weights, &bias), argmax, ());
         let mut gain = vec![bf16::from_f32(1.0); Hidden::SIZE];
         gain[0] = bf16::from_f32(gains[0]);
         let norm = RmsNorm::new(Weight::new(
