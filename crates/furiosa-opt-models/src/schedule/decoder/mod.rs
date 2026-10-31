@@ -10,14 +10,15 @@
 //!   embedding; the next part a layer up to its attention's store, or the head.
 //! - The cut of a layer at its attention is private to the impls here, written once for each layer
 //!   shape: the pre-norm layer of Qwen3, Llama and Mistral at every size and in every projection
-//!   form. It is generic in the layer's leaves, each of which takes the cut's steps its own way:
-//!   the block-scaled output projection projects a tile over three steps, the dense one in the
-//!   last of them; Llama's and Mistral's head norms, `()`, leave the heads as projected. One
-//!   routine runs every cut's attention: the rows it reads from the pool stored before it, the
-//!   rows it defers after it.
+//!   form, and the sandwich-norm layer of Gemma 4 (`sandwich`). It is generic in the layer's
+//!   leaves, each of which takes the cut's steps its own way: the block-scaled output projection
+//!   projects a tile over three steps, the dense one in the last of them; Llama's and Mistral's
+//!   head norms, `()`, leave the heads as projected. One routine runs every cut's attention: the
+//!   rows it reads from the pool stored before it, the rows it defers after it.
 //! - [`Decoder`] runs the loops: the first layer's stores over the embedded tiles, then for each
-//!   layer its attention and, tile by tile, the work up to the next store or the head. Two layers
-//!   of an edge may attend in different groups.
+//!   layer its attention and, tile by tile, the work up to the next store or the head; over
+//!   interleaved collections in the order's periods (`interleave`). Two layers of an edge may
+//!   attend in different groups.
 //! - The DMA engine serves transfers in issue order, so weights issue one part ahead of their use
 //!   and behind the small transfers of the work they overlap: the first down panel behind the
 //!   output projection's rows, the first gate/up pair behind the exchange of its partial sums,
@@ -65,6 +66,10 @@ use crate::tensor::parallel::Chip;
 use crate::{Sequential, Then};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+mod interleave;
+pub(crate) mod nvfp4;
+mod sandwich;
 
 /// The work between two attentions on one row tile: the end of `A`, then the start of `B`.
 pub struct Tokenwise<A, B>(pub A, pub B);
@@ -237,6 +242,14 @@ trait Cut<A: decoder::Attention, C, T> {
         tile: Live<(), Self::Envelope>,
     ) -> Self::Rows;
 
+    /// A tile's `rows` into `home`.
+    fn spill(
+        &self,
+        device: &mut Device,
+        home: &mut Self::Home,
+        rows: Live<&Self::Rows, Self::Envelope>,
+    );
+
     /// Its front landed for the rows of `tile`.
     fn front(&self, device: &mut Device, tile: Live<(), Self::Envelope>) -> Self::Begun;
     fn land(
@@ -257,6 +270,7 @@ trait Cut<A: decoder::Attention, C, T> {
         front: Self::Front,
         rows: Live<Self::Rows, Self::Envelope>,
         state: (&mut Stored<A, Self::Reach>, &mut T),
+        home: &mut Self::Home,
     ) -> Live<Self::Rows, Self::Envelope>;
 
     /// Its attention over the `live` rows its `places` stored, into what they attend, over its
@@ -394,7 +408,8 @@ impl<
 > Cut<Z, Launched<'c, 'a, Z>, T> for Layer<Z, Q, K, V, QN, KN, A, O, G, D>
 where
     T: States,
-    Rows<Z>: Fill<Device, Live<(), Capacity<Z>>, Rows = Owned<Width<Z>, Span>>,
+    Rows<Z>: Fill<Device, Live<(), Capacity<Z>>, Rows = Owned<Width<Z>, Span>>
+        + for<'r> Spill<Device, &'r Owned<Width<Z>, Span>, Live<(), Capacity<Z>>>,
     Z: Geometry<Hidden = H, Norm<H, Hbm> = RmsNorm<H, E, Chip>>
         + decoder::Attention<Heads = KvHeads, Head = Head>
         + Decode
@@ -515,6 +530,15 @@ where
         home.fill(device, tile)
     }
 
+    fn spill(
+        &self,
+        device: &mut Device,
+        home: &mut Rows<Z>,
+        rows: Live<&Owned<Width<Z>, Span>, Capacity<Z>>,
+    ) {
+        home.spill(device, rows.value(), rows.with(()));
+    }
+
     fn attend(
         &self,
         device: &mut Device,
@@ -629,6 +653,7 @@ where
         front: Self::Front,
         rows: RowTile<Z>,
         (stored, adapters): (&mut Stored<Z, Reach<Z>>, &mut T),
+        output: &mut Rows<Z>,
     ) -> RowTile<Z> {
         let Sequential(Residual(_, attention, _), _) = self;
         let Attention {
@@ -675,7 +700,11 @@ where
                 (stored, adapters),
             );
         }
-        for _ in 0..tile.count::<Tile>() % 2 {
+        let single = tile.count::<Tile>() % 2;
+        for _ in 0..1 - single {
+            output.spill(&mut *device, rows.value(), tile);
+        }
+        for _ in 0..single {
             let start = tile.tile::<Tile>(2 * pairs).start();
             let landing = ToDm::<Tiles<1>, QueryHeads<Z>>(PhantomData);
             let next = launch.period::<Tiles<1>>(&home, pairs);
@@ -683,6 +712,7 @@ where
                 (landing, (rotation, start / Tile::SIZE)),
                 value.forward(&mut *device, tile, &mut (), next),
             );
+            output.spill(&mut *device, rows.value(), tile);
             period(
                 device,
                 positions,
@@ -803,8 +833,9 @@ fn period<Z, G, P, V, K, Q, QN, KN, QH, KH, T: States>(
 
 /// A tile of the rows `home` holds through the first layer up to its attention's store, its
 /// projections running with `adapters`; the tile's rows, the first layer's input.
-impl<'l, 's, A, C, X, T, H, Y, E, Reach>
-    Module<Live<(), E>, C, (&'s mut Stored<A, Reach>, &'s mut T)> for Tokenwise<&'l H, &'l Y>
+impl<'l, 's, 'h, A, C, X, T, H, Y, E, Reach>
+    Module<(Live<(), E>, &'h mut H), C, (&'s mut Stored<A, Reach>, &'s mut T)>
+    for Tokenwise<(), &'l Y>
 where
     A: decoder::Attention,
     Reach: AxisName,
@@ -818,13 +849,13 @@ where
         device: &mut Device,
         call: C,
         (stored, adapters): (&'s mut Stored<A, Reach>, &'s mut T),
-        tile: Live<(), E>,
+        (tile, output): (Live<(), E>, &'h mut H),
     ) -> Self::Output {
-        let Self(home, layer) = *self;
+        let Self((), layer) = *self;
         let begun = layer.front(device, tile);
         let front = layer.land(device, tile, begun);
-        let rows = tile.with(layer.fill(&mut *device, home, tile));
-        layer.start(device, call, front, rows, (stored, adapters))
+        let rows = tile.with(layer.fill(&mut *device, output, tile));
+        layer.start(device, call, front, rows, (stored, adapters), output)
     }
 }
 
@@ -832,9 +863,9 @@ where
 /// layer's leaves running with its own slots and reading its own call; the next layer's input
 /// rows. The layers may attend in different groups; the next layer's front lands while this one's
 /// MLP projects.
-impl<'l, 'p, 's, A, B, C, D, X, T, U, P, Q, E, RA, RB, L>
+impl<'l, 'p, 's, 'h, A, B, C, D, X, T, U, P, Q, E, RA, RB, L, H>
     Module<
-        (Output<'p, A, RA, E, L>, Live<X, E>),
+        ((Output<'p, A, RA, E, L>, Live<X, E>), &'h mut H),
         (C, D),
         (&'s mut Stored<B, RB>, (&'s mut T, &'s mut U)),
     > for Tokenwise<&'l P, &'l Q>
@@ -845,7 +876,7 @@ where
     RA: AxisName,
     RB: AxisName,
     P: Cut<A, C, T, Rows = X, Envelope = E, Reach = RA, Landed = L>,
-    Q: Cut<B, D, U, Rows = X, Envelope = E, Reach = RB>,
+    Q: Cut<B, D, U, Rows = X, Envelope = E, Reach = RB, Home = H>,
 {
     type Output = Live<X, E>;
 
@@ -854,7 +885,7 @@ where
         device: &mut Device,
         (_, call): (C, D),
         (stored, (adapters, following)): (&'s mut Stored<B, RB>, (&'s mut T, &'s mut U)),
-        (output, input): (Output<'p, A, RA, E, L>, Live<X, E>),
+        ((output, input), home): ((Output<'p, A, RA, E, L>, Live<X, E>), &'h mut H),
     ) -> Self::Output {
         let Self(layer, next) = *self;
         let tile = input.with(());
@@ -863,7 +894,7 @@ where
         let exchanging = layer.exchange(device, staged);
         let front = next.land(device, tile, begun);
         let rows = layer.update(device, exchanging, adapters);
-        next.start(device, call, front, rows, (stored, following))
+        next.start(device, call, front, rows, (stored, following), home)
     }
 }
 
@@ -976,10 +1007,11 @@ where
         let mut adapters = slots[0].1;
         for span in 0..spans {
             let tile = live.tile::<Span>(span);
-            let tokenwise = Tokenwise(&*embedded, &first);
             let state = (&mut places.stored, &mut adapters);
-            let rows = tokenwise.forward(&mut *device, call, state, tile);
-            home.spill(&mut *device, rows.value(), tile);
+            let begun = first.front(&mut *device, tile);
+            let front = first.land(&mut *device, tile, begun);
+            let rows = tile.with(embedded.fill(&mut *device, tile));
+            first.start(&mut *device, call, front, rows, state, &mut home);
         }
         for index in 0..DEPTH - 1 {
             let (layer, next) = (layers.layer(index), layers.layer(index + 1));
@@ -994,8 +1026,12 @@ where
                 let tokenwise = Tokenwise(&layer, &next);
                 let output = (tile.with(&places.attended), &mut projecting);
                 let state = (&mut places.stored, (&mut adapters, &mut following));
-                let rows = tokenwise.forward(&mut *device, (call, call), state, (output, input));
-                home.spill(&mut *device, rows.value(), tile);
+                tokenwise.forward(
+                    &mut *device,
+                    (call, call),
+                    state,
+                    ((output, input), &mut home),
+                );
             }
         }
         let last = layers.layer(DEPTH - 1);
