@@ -71,7 +71,7 @@ impl TryFrom<decoder::Config<Spectrum>> for Size {
                 "expected channel-scaled FP8 quantization_config",
             )
         })?;
-        if quantization.schemes != [Scheme::ChannelToken]
+        if quantization.schemes("model.layers.0.self_attn.q_proj") != [Scheme::ChannelToken]
             || quantization.kv_cache
             || quantization.excluded != Exclusions(vec![Exclusion::Module("lm_head".into())])
         {
@@ -123,7 +123,10 @@ impl Implements for ForCausalLM {
             }
         })?;
         use crate::models::decoder::Form;
-        <TokenScaled as Form>::REQUIREMENT.admits(source)?;
+        let layers = (0..DEPTH)
+            .map(|i| format!("model.layers.{i}"))
+            .collect::<Vec<_>>();
+        <TokenScaled as Form>::REQUIREMENT.admits(source, &layers)?;
         Ok("")
     }
 }
