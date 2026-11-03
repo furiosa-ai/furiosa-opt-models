@@ -21,7 +21,7 @@ use crate::tensor::{parallel::Chip, scalar};
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
-mod rows;
+pub(crate) mod rows;
 
 #[derive(Clone, Debug)]
 struct Parts<I>(std::marker::PhantomData<I>);

@@ -17,7 +17,7 @@ use crate::tensor::memory::Memory;
 use core::borrow::Borrow;
 
 mod rows;
-mod summed;
+pub(crate) mod summed;
 pub mod tiled;
 
 /// One contiguous feature vector.
