@@ -3,6 +3,7 @@
 use super::{Cap, InDm, Tree};
 use crate::Module;
 use crate::ops::index::scatter::Store;
+use crate::ops::linear;
 use crate::ops::normalization::span::{Selection, Span, Tile};
 use crate::ops::normalization::{Blocked, RmsNorm, Spread};
 use crate::ops::reduction;
@@ -60,7 +61,7 @@ impl<Capacity: AxisName> Selected<Capacity> {
 
 impl<Width: AxisName, V: AxisName, W, B, I, C> Tree<Width, V, W, B, I, C>
 where
-    W: Borrow<HbmTensor<bf16, Chip, m![V, Width]>>,
+    W: linear::Table<Chip, Hidden = Width, Vocabulary = V>,
     B: Borrow<HbmTensor<f32, Chip, m![V]>>,
     I: Borrow<HbmTensor<i32, Chip, m![V]>>,
     C: Cap<Width, V>,
@@ -140,17 +141,18 @@ impl<Width: AxisName, const EPSILON: usize> Prepare<Width> for &RmsNorm<Width, E
 
 /// One span's tiles: each read by the head, and its tokens stored where its rows sit among the
 /// launch's.
-struct Tiles<'a, Width: AxisName, V: AxisName, C, Capacity: AxisName, P> {
+struct Tiles<'a, Width: AxisName, V: AxisName, W, C, Capacity: AxisName, P> {
     rows: &'a Spread<Width, Span>,
     prepare: &'a P,
-    head: &'a InDm<'a, Width, V, C>,
+    head: &'a InDm<'a, Width, V, W, C>,
     tokens: &'a mut HbmTensor<i32, Chip, m![Capacity]>,
     tile: Live<(), Capacity>,
 }
 
-impl<R: AxisName, Width: AxisName, V: AxisName, C, Capacity: AxisName, P: Prepare<Width>>
-    OnTile<Device, R> for Tiles<'_, Width, V, C, Capacity, P>
+impl<R: AxisName, Width: AxisName, V: AxisName, W, C, Capacity: AxisName, P: Prepare<Width>>
+    OnTile<Device, R> for Tiles<'_, Width, V, W, C, Capacity, P>
 where
+    W: linear::Table<Chip, Hidden = Width, Vocabulary = V>,
     C: Cap<Width, V>,
 {
     fn run(&mut self, device: &mut Device, index: usize) {
