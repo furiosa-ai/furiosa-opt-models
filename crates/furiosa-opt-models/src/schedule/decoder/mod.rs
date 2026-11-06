@@ -241,11 +241,13 @@ trait Cut<A: decoder::Attention, C, T> {
     /// What its attention hands its end beside the attended place: its output projection as its
     /// form lands it at the attention's boundary, and the attended rows if the end reads them there.
     type Landed;
-    /// What its start lands for its end, held across its attention: a place the decoder makes once
-    /// for every layer, as a layer's start runs after the end of the layer before it.
+    /// What it lands ahead for its end, held across its attention: a place the decoder makes once
+    /// for every layer, as a layer lands it after the end of the layer before it.
     type Ahead: Default = ();
     /// A tile between its MLP's two steps.
     type Staged;
+    /// A tile between its MLP's second step and the MLP residual.
+    type Updated;
 
     /// The rows of `tile` from `home`.
     fn fill(
@@ -272,6 +274,7 @@ trait Cut<A: decoder::Attention, C, T> {
         front: Self::Begun,
     ) -> Self::Front;
     fn exchange(&self, device: &mut Device, staged: Self::Staged) -> Self::Exchanging;
+    fn ahead(&self, _: &mut Device, _: &mut Self::Ahead) {}
 
     /// A tile's input `rows` through it up to its attention's store, its `front` landed: the input
     /// norm, then the tile's queries, keys and values, head-normed, rotated and stored in
@@ -316,7 +319,8 @@ trait Cut<A: decoder::Attention, C, T> {
         device: &mut Device,
         staged: Self::Exchanging,
         adapters: &mut T,
-    ) -> Live<Self::Rows, Self::Envelope>;
+    ) -> Self::Updated;
+    fn finish(&self, device: &mut Device, updated: Self::Updated, adapters: &mut T) -> Live<Self::Rows, Self::Envelope>;
 }
 
 /// A layer's attention once every tile of a launch `stored` its rows' keys and values: its
@@ -366,8 +370,9 @@ struct Front<G, V, K, Q, QN, KN> {
     key_norm: KN,
 }
 
-/// A tile between its MLP's two steps: the down projection's inputs `R` landed, and the rows of the
-/// attention residual, which the MLP residual adds to.
+/// A tile between two of its MLP's steps: what the next step reads, `R` (the down projection's
+/// inputs landed, or the MLP's output), and the rows of the attention residual, which the MLP
+/// residual adds to.
 struct Staged<R, X> {
     ready: R,
     attended: X,
@@ -536,6 +541,7 @@ where
     type Landed = OL;
     type Staged = Staged<DR, RowTile<Z>>;
     type Exchanging = Staged<DX, RowTile<Z>>;
+    type Updated = Staged<RowTile<Z>, RowTile<Z>>;
 
     fn fill(
         &self,
@@ -800,13 +806,18 @@ where
         device: &mut Device,
         exchanging: Self::Exchanging,
         adapters: &mut T,
-    ) -> RowTile<Z> {
-        let Sequential(_, Residual(_, mlp, sum)) = self;
+    ) -> Self::Updated {
+        let Sequential(_, Residual(_, mlp, _)) = self;
         let (_, down) = mlp.0.parts();
         let Staged { ready, attended } = exchanging;
         let tile = attended.with(());
         let fed = tile.with(down.forward(&mut *device, (), adapters.down(), tile.with(ready)));
-        sum.forward(device, (), &mut (), (&attended, &fed))
+        Staged { ready: fed, attended }
+    }
+    fn finish(&self, device: &mut Device, updated: Self::Updated, _: &mut T) -> RowTile<Z> {
+        let Sequential(_, Residual(_, _, sum)) = self;
+        let Staged { ready, attended } = updated;
+        sum.forward(device, (), &mut (), (&attended, &ready))
     }
 }
 
@@ -875,6 +886,7 @@ where
         let begun = layer.front(device, tile);
         let front = layer.land(device, tile, begun);
         let rows = tile.with(layer.fill(&mut *device, output, tile));
+        layer.ahead(&mut *device, &mut *ahead);
         layer.start(device, call, front, rows, (stored, ahead, adapters), output)
     }
 }
@@ -913,7 +925,9 @@ where
         let begun = next.front(device, tile);
         let exchanging = layer.exchange(device, staged);
         let front = next.land(device, tile, begun);
-        let rows = layer.update(device, exchanging, adapters);
+        let updated = layer.update(device, exchanging, adapters);
+        next.ahead(&mut *device, &mut *ahead);
+        let rows = layer.finish(device, updated, adapters);
         next.start(device, call, front, rows, (stored, ahead, following), home)
     }
 }
@@ -942,7 +956,8 @@ where
         let Self(layer, norm) = *self;
         let staged = layer.end(device, (output, ahead), input, adapters);
         let exchanging = layer.exchange(device, staged);
-        let rows = layer.update(device, exchanging, adapters);
+        let updated = layer.update(device, exchanging, adapters);
+        let rows = layer.finish(device, updated, adapters);
         norm.forward(device, (), &mut (), &rows)
     }
 }
