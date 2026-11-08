@@ -241,8 +241,8 @@ trait Cut<A: decoder::Attention, C, T> {
     /// What its attention hands its end beside the attended place: its output projection as its
     /// form lands it at the attention's boundary, and the attended rows if the end reads them there.
     type Landed;
-    /// What it lands ahead for its end, held across its attention: a place the decoder makes once
-    /// for every layer, as a layer lands it after the end of the layer before it.
+    /// What it lands ahead for its end, held across its attention: a place the decoder carries
+    /// through every layer, as a layer lands it after the end of the layer before it.
     type Ahead: Default = ();
     /// A tile between its MLP's two steps.
     type Staged;
@@ -274,7 +274,7 @@ trait Cut<A: decoder::Attention, C, T> {
         front: Self::Begun,
     ) -> Self::Front;
     fn exchange(&self, device: &mut Device, staged: Self::Staged) -> Self::Exchanging;
-    fn ahead(&self, _: &mut Device, _: &mut Self::Ahead) {}
+    fn ahead(&self, _: &mut Device, ahead: Self::Ahead) -> Self::Ahead { ahead }
 
     /// A tile's input `rows` through it up to its attention's store, its `front` landed: the input
     /// norm, then the tile's queries, keys and values, head-normed, rotated and stored in
@@ -285,7 +285,7 @@ trait Cut<A: decoder::Attention, C, T> {
         call: C,
         front: Self::Front,
         rows: Live<Self::Rows, Self::Envelope>,
-        state: (&mut Stored<A, Self::Reach>, &mut Self::Ahead, &mut T),
+        state: (&mut Stored<A, Self::Reach>, &mut T),
         home: &mut Self::Home,
     ) -> Live<Self::Rows, Self::Envelope>;
 
@@ -676,7 +676,7 @@ where
         call: Launched<'_, '_, Z>,
         front: Self::Front,
         rows: RowTile<Z>,
-        (stored, _, adapters): (&mut Stored<Z, Reach<Z>>, &mut (), &mut T),
+        (stored, adapters): (&mut Stored<Z, Reach<Z>>, &mut T),
         output: &mut Rows<Z>,
     ) -> RowTile<Z> {
         let Sequential(Residual(_, attention, _), _) = self;
@@ -865,7 +865,7 @@ fn period<Z, G, P, V, K, Q, QN, KN, QH, KH, T: States>(
 /// A tile of the rows `home` holds through the first layer up to its attention's store, its
 /// projections running with `adapters`; the tile's rows, the first layer's input.
 impl<'l, 's, 'h, A, C, X, T, H, Y, E, Reach, K>
-    Module<(Live<(), E>, &'h mut H), C, (&'s mut Stored<A, Reach>, &'s mut K, &'s mut T)>
+    Module<(Live<(), E>, &'h mut H), C, (&'s mut Stored<A, Reach>, K, &'s mut T)>
     for Tokenwise<(), &'l Y>
 where
     A: decoder::Attention,
@@ -873,21 +873,21 @@ where
     Y: Cut<A, C, T, Rows = X, Envelope = E, Reach = Reach, Home = H, Ahead = K>,
     E: AxisName,
 {
-    type Output = Live<X, E>;
+    type Output = (Live<X, E>, K);
 
     fn forward(
         &self,
         device: &mut Device,
         call: C,
-        (stored, ahead, adapters): (&'s mut Stored<A, Reach>, &'s mut K, &'s mut T),
+        (stored, ahead, adapters): (&'s mut Stored<A, Reach>, K, &'s mut T),
         (tile, output): (Live<(), E>, &'h mut H),
     ) -> Self::Output {
         let Self((), layer) = *self;
         let begun = layer.front(device, tile);
         let front = layer.land(device, tile, begun);
         let rows = tile.with(layer.fill(&mut *device, output, tile));
-        layer.ahead(&mut *device, &mut *ahead);
-        layer.start(device, call, front, rows, (stored, ahead, adapters), output)
+        let ahead = layer.ahead(&mut *device, ahead);
+        (layer.start(device, call, front, rows, (stored, adapters), output), ahead)
     }
 }
 
@@ -899,7 +899,7 @@ impl<'l, 'p, 's, 'h, A, B, C, D, X, T, U, P, Q, E, RA, RB, L, H, K>
     Module<
         ((Output<'p, A, RA, E, L>, Live<X, E>), &'h mut H),
         (C, D),
-        (&'s mut Stored<B, RB>, &'s mut K, (&'s mut T, &'s mut U)),
+        (&'s mut Stored<B, RB>, K, (&'s mut T, &'s mut U)),
     > for Tokenwise<&'l P, &'l Q>
 where
     A: decoder::Attention,
@@ -910,25 +910,25 @@ where
     P: Cut<A, C, T, Rows = X, Envelope = E, Reach = RA, Landed = L, Ahead = K>,
     Q: Cut<B, D, U, Rows = X, Envelope = E, Reach = RB, Home = H, Ahead = K>,
 {
-    type Output = Live<X, E>;
+    type Output = (Live<X, E>, K);
 
     fn forward(
         &self,
         device: &mut Device,
         (_, call): (C, D),
-        (stored, ahead, (adapters, following)): (&'s mut Stored<B, RB>, &'s mut K, (&'s mut T, &'s mut U)),
+        (stored, ahead, (adapters, following)): (&'s mut Stored<B, RB>, K, (&'s mut T, &'s mut U)),
         ((output, input), home): ((Output<'p, A, RA, E, L>, Live<X, E>), &'h mut H),
     ) -> Self::Output {
         let Self(layer, next) = *self;
         let tile = input.with(());
-        let staged = layer.end(device, (output, &*ahead), input, adapters);
+        let staged = layer.end(device, (output, &ahead), input, adapters);
         let begun = next.front(device, tile);
         let exchanging = layer.exchange(device, staged);
         let front = next.land(device, tile, begun);
         let updated = layer.update(device, exchanging, adapters);
-        next.ahead(&mut *device, &mut *ahead);
+        let ahead = next.ahead(&mut *device, ahead);
         let rows = layer.finish(device, updated, adapters);
-        next.start(device, call, front, rows, (stored, ahead, following), home)
+        (next.start(device, call, front, rows, (stored, following), home), ahead)
     }
 }
 
@@ -1041,10 +1041,9 @@ where
         let mut home: Rows<Z> = HbmTensor::new();
         let first = layers.layer(0);
         let mut adapters = slots[0].1;
-        let mut ahead = ();
         for span in 0..spans {
             let tile = live.tile::<Span>(span);
-            let state = (&mut places.stored, &mut ahead, &mut adapters);
+            let state = (&mut places.stored, &mut adapters);
             let begun = first.front(&mut *device, tile);
             let front = first.land(&mut *device, tile, begun);
             let rows = tile.with(embedded.fill(&mut *device, tile));
@@ -1062,7 +1061,7 @@ where
                 let input = tile.with(home.fill(&mut *device, tile));
                 let tokenwise = Tokenwise(&layer, &next);
                 let output = (tile.with(&places.attended), &mut projecting);
-                let state = (&mut places.stored, &mut ahead, (&mut adapters, &mut following));
+                let state = (&mut places.stored, (), (&mut adapters, &mut following));
                 tokenwise.forward(
                     &mut *device,
                     (call, call),
@@ -1081,7 +1080,7 @@ where
             let input = tile.with(home.fill(&mut *device, tile));
             let output = (tile.with(&places.attended), &mut projecting);
             let tokenwise = Tokenwise(&last, norm);
-            let state = (&ahead, &mut adapters);
+            let state = (&(), &mut adapters);
             let rows = tokenwise.forward(&mut *device, call, state, (output, input));
             head.spill(&mut *device, rows.value(), tile);
         }
