@@ -274,7 +274,7 @@ trait Cut<A: decoder::Attention, C, T> {
         front: Self::Begun,
     ) -> Self::Front;
     fn exchange(&self, device: &mut Device, staged: Self::Staged) -> Self::Exchanging;
-    fn ahead(&self, _: &mut Device, ahead: Self::Ahead) -> Self::Ahead { ahead }
+    fn ahead(&self, _: &mut Device, _: Live<(), Self::Envelope>, ahead: Self::Ahead) -> Self::Ahead { ahead }
 
     /// A tile's input `rows` through it up to its attention's store, its `front` landed: the input
     /// norm, then the tile's queries, keys and values, head-normed, rotated and stored in
@@ -297,6 +297,7 @@ trait Cut<A: decoder::Attention, C, T> {
         call: C,
         pool: (&mut &mut Pool<A>, Live<(), Self::Envelope>),
         places: &mut Places<A, Self::Reach>,
+        ahead: &Self::Ahead,
     ) -> Self::Landed;
 
     /// A tile through it from its attention to its MLP's second step, given a tile `output` of its
@@ -567,6 +568,7 @@ where
         call: Launched<'c, 'a, Z>,
         (pool, live): (&mut &mut Pool<Z>, Live<(), Capacity<Z>>),
         places: &mut Places<Z, Reach<Z>>,
+        _: &(),
     ) -> OL {
         let Sequential(Residual(_, attention, _), _) = self;
         let Attention {
@@ -886,7 +888,7 @@ where
         let begun = layer.front(device, tile);
         let front = layer.land(device, tile, begun);
         let rows = tile.with(layer.fill(&mut *device, output, tile));
-        let ahead = layer.ahead(&mut *device, ahead);
+        let ahead = layer.ahead(&mut *device, tile, ahead);
         (layer.start(device, call, front, rows, (stored, adapters), output), ahead)
     }
 }
@@ -926,7 +928,7 @@ where
         let exchanging = layer.exchange(device, staged);
         let front = next.land(device, tile, begun);
         let updated = layer.update(device, exchanging, adapters);
-        let ahead = next.ahead(&mut *device, ahead);
+        let ahead = next.ahead(&mut *device, tile, ahead);
         let rows = layer.finish(device, updated, adapters);
         (next.start(device, call, front, rows, (stored, following), home), ahead)
     }
@@ -1052,7 +1054,7 @@ where
         for index in 0..DEPTH - 1 {
             let (layer, next) = (layers.layer(index), layers.layer(index + 1));
             let pool = (&mut slots[index].0.1, live);
-            let mut projecting = layer.attend(&mut *device, call, pool, &mut places);
+            let mut projecting = layer.attend(&mut *device, call, pool, &mut places, &());
             let (mut adapters, mut following) = (slots[index].1, slots[index + 1].1);
             // In place, so the loop carries one state: a tile overwrites only its own rows, read
             // just before, and the attention has read every store.
@@ -1072,7 +1074,7 @@ where
         }
         let last = layers.layer(DEPTH - 1);
         let pool = (&mut slots[DEPTH - 1].0.1, live);
-        let mut projecting = last.attend(&mut *device, call, pool, &mut places);
+        let mut projecting = last.attend(&mut *device, call, pool, &mut places, &());
         let mut adapters = slots[DEPTH - 1].1;
         let mut head: Rows<Z> = HbmTensor::new();
         for span in 0..spans {
