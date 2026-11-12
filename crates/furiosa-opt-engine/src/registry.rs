@@ -613,9 +613,12 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Qwen2_5_VLForConditionalGeneration", &[]),
     (
         "Qwen3ASRForConditionalGeneration",
-        &[Implementation::of::<
-            qwen3_asr::ForConditionalGeneration<qwen3::Size<"1.7B">, form::Affine>,
-        >()],
+        &[
+            Implementation::of::<
+                qwen3_asr::ForConditionalGeneration<qwen3::Size<"1.7B">, form::Affine>,
+            >(),
+            Implementation::of::<qwen3_asr::audio::Tower>(),
+        ],
     ),
     ("Qwen3ASRForcedAlignerForTokenClassification", &[]),
     ("Qwen3ASRRealtimeGeneration", &[]),
