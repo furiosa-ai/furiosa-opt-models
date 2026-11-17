@@ -1,45 +1,97 @@
 //! The Qwen3-TTS code predictor gathers a frame's previous codes before its decoder launch.
 
-use super::{Batch, Decoder, Instance, Limits, Output, Rows};
+use super::{Batch, Cache, Decoder, Instance, Keep, Limits, Output, Request, Rows};
 use crate::AsyncModule;
 use crate::function::{Function, forward};
 use crate::registry::{Listed, Model};
 use furiosa_opt_models::Then;
-use furiosa_opt_models::load::{LoadError, Named};
+use furiosa_opt_models::load::{LoadError, Named, Part};
 use furiosa_opt_models::models::decoder::attention::{self, Geometry, qwen3_tts};
 use furiosa_opt_models::models::decoder::{form, launch};
 use furiosa_opt_models::modules::language::Backbone;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
+use furiosa_opt_models::ops::index::copy as ops_copy;
 use furiosa_opt_models::ops::index::{
     copy,
     gather::{self, Gather},
     table::ByteOffset,
 };
+use furiosa_opt_models::ops::linear::Unrounded;
 use furiosa_opt_models::ops::linear::affine::Affine;
 use furiosa_opt_models::specialize::attention::Decode;
-use furiosa_opt_models::tensor::axis;
-use furiosa_opt_models::tensor::cache::Blocks;
+use furiosa_opt_models::tensor::axis::{self, Sixteen};
+use furiosa_opt_models::tensor::cache::{Block, Blocks};
 use furiosa_opt_models::tensor::mapping::Packets;
-use furiosa_opt_models::tensor::memory::alias;
+use furiosa_opt_models::tensor::memory::{Hbm, alias};
 use furiosa_opt_models::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::{AxisName, *};
 use std::io;
+use std::marker::PhantomData;
+use std::sync::Mutex;
 
 type Predictor = qwen3_tts::Predictor<"1.7B">;
 type Base = launch::Base<Predictor, form::Affine>;
 type ModelTree = qwen3_tts::CodePredictor<Predictor, form::Affine>;
 type Hidden = <Predictor as Geometry>::Hidden;
+type PredictorVocabulary = <Predictor as Geometry>::Vocabulary;
 type Text = qwen3_tts::Text;
 type ProjectionRows = axis::Rows<128>;
+type Talker = qwen3_tts::Talker<"1.7B">;
+type TalkerBase = launch::Base<Talker, form::Affine>;
+type TalkerModel = qwen3_tts::ForConditionalGeneration<Talker, form::Affine>;
+type PredictorModel = qwen3_tts::CodePredictor<Predictor, form::Affine>;
+pub(crate) type SpeakerModel = qwen3_tts::Speaker<TalkerModel, PredictorModel>;
+type TalkerHidden = <Talker as Geometry>::Hidden;
+type TalkerVocabulary = <Talker as Geometry>::Vocabulary;
+type Picks = axis::Rows<{ Block::SIZE * qwen3_tts::GROUPS + Block::SIZE }>;
+type Spoken = qwen3_tts::Text;
+type TtsStacked = qwen3_tts::Stacked;
+type TtsTextWidth = qwen3_tts::TextWidth;
+type TtsTextInner = qwen3_tts::TextInner;
+type TtsTextVocabulary = qwen3_tts::TextVocabulary;
+type TtsCodecRows = qwen3_tts::CodecRows;
 
 /// The code predictor and an alias of its otherwise unused token table.
 struct CodePredictor {
     model: ModelTree,
     table: HbmBuffer,
+    last: Mutex<Option<Rows<bf16, Symbol<Hidden>>>>,
 }
 
 /// Retain another owner of the table buffer so a call can write projected rows into it.
 fn shared_table(model: Base) -> (Base, HbmBuffer) {
+    let attention::Model {
+        size,
+        form,
+        body:
+            Then(
+                Backbone {
+                    embedding: Named(table),
+                    body,
+                },
+                norm,
+            ),
+        rotary_emb,
+    } = model;
+    let (table, storage) = table
+        .shared()
+        .unwrap_or_else(|_| unreachable!("a buffer aliases itself"));
+    let model = attention::Model {
+        size,
+        form,
+        body: Then(
+            Backbone {
+                embedding: Named(table),
+                body,
+            },
+            norm,
+        ),
+        rotary_emb,
+    };
+    (model, storage)
+}
+
+fn shared_talker_table(model: TalkerBase) -> (TalkerBase, HbmBuffer) {
     let attention::Model {
         size,
         form,
@@ -86,7 +138,11 @@ impl Listed for ModelTree {
         let (base, table) = shared_table(self.model);
         self.model = base;
         Model::Decoder(Box::new(Instance::new(
-            CodePredictor { model: self, table },
+            CodePredictor {
+                model: self,
+                table,
+                last: Mutex::new(None),
+            },
             tiling,
         )))
     }
@@ -246,6 +302,12 @@ impl Decoder for CodePredictor {
             let batch = batch.named(device, first).await?;
             let hidden =
                 <Base as Decoder>::call(&this.model.model, device, layers, batch, tiling).await?;
+            let retained = hidden.buffer().alias(..).map_err(other)?;
+            let saved = Rows::new(&retained, 0..hidden.len())?;
+            *this
+                .last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saved);
             if hidden.len() == 0 {
                 return Rows::new(hidden.buffer(), 0..0);
             }
@@ -262,4 +324,626 @@ impl Decoder for CodePredictor {
             Rows::new(&tokens.into_buffer(), 0..hidden.len())
         }
     }
+}
+
+/// The code predictor's FP32 scores, computed from the hidden rows of its last call.
+struct Scoring {
+    predictor: CodePredictor,
+}
+
+impl Scoring {
+    fn span(position: usize) -> (usize, usize) {
+        match position {
+            1 => (0, qwen3_tts::Talked::SIZE),
+            _ => (
+                qwen3_tts::Talked::SIZE + (position - 2) * qwen3_tts::Codebook::SIZE,
+                qwen3_tts::Codebook::SIZE,
+            ),
+        }
+    }
+
+    fn row(position: usize, entry: usize) -> usize {
+        Self::span(position).0 + entry
+    }
+
+    const fn given(call: usize) -> usize {
+        qwen3_tts::PROJECTED + call
+    }
+}
+
+impl Decoder for Scoring {
+    const OUTPUT: Output = Output::Scores;
+    type Output = Rows<f32, m![PredictorVocabulary]>;
+    type Layers = <CodePredictor as Decoder>::Layers;
+    type Adapter = <CodePredictor as Decoder>::Adapter;
+
+    fn limits(&self, tiling: Tiling) -> Limits {
+        self.predictor.limits(tiling)
+    }
+
+    fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers> {
+        CodePredictor::layers(storage)
+    }
+
+    fn call(
+        &self,
+        device: &mut Device,
+        layers: &mut Self::Layers,
+        batch: Batch<'_, Self::Adapter>,
+        tiling: Tiling,
+    ) -> impl Future<Output = io::Result<Self::Output>> + Send {
+        let predictor = &self.predictor;
+        async move {
+            let positions = batch.positions();
+            let mut steps = batch.kept().iter().map(|&row| positions[row]);
+            let step = steps.next().unwrap_or(1);
+            if steps.any(|other| other != step) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the kept rows of a predictor call share one position",
+                ));
+            }
+            let _ = predictor.call(device, layers, batch, tiling).await?;
+            let hidden = predictor
+                .last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| io::Error::other("the predictor call retained its hidden rows"))?;
+            let count = hidden.len();
+            let row = Rows::<bf16, Symbol<Hidden>>::bytes();
+            let storage = HbmBuffer::alloc(device, Block::SIZE * row).map_err(io::Error::other)?;
+            let source = hidden
+                .buffer()
+                .alias(..count * row)
+                .map_err(io::Error::other)?;
+            let mut target = storage.alias(..count * row).map_err(io::Error::other)?;
+            copy(device, [(&source, &mut target)])?;
+            let hidden: HbmTensor<bf16, Chip, m![Block, Hidden]> = alias(&storage, ..)?;
+            let head = &predictor.model.lm_head[step - 1].head;
+            let projection = Unrounded::<Hidden, PredictorVocabulary, Chip, _, _>(
+                Affine::new(&head.weight, &head.bias),
+                PhantomData,
+            );
+            let scores: HbmTensor<f32, Chip, m![Block, PredictorVocabulary]> =
+                Function::new(&projection, forward)
+                    .forward(device, (), &mut (), &hidden)
+                    .await?;
+            Rows::new(&scores.into_buffer(), 0..count)
+        }
+    }
+}
+
+/// Qwen3-TTS's composed talker and predictor as a serving decoder.
+pub struct Speaking {
+    talker: TalkerBase,
+    table: HbmBuffer,
+    head: furiosa_opt_models::models::decoder::attention::qwen3::LmHead<Talker, Hbm>,
+    predictor: Instance<Scoring>,
+    embeddings: qwen3_tts::Embeddings,
+    tiling: Tiling,
+    last: Mutex<Option<Rows<bf16, Symbol<TalkerHidden>>>>,
+}
+
+impl Listed for SpeakerModel {
+    fn reads(part: Part) -> Result<(), LoadError> {
+        match part {
+            Part::Whole => Ok(()),
+            Part::Encoder => Err(LoadError::Unsupported {
+                name: "encoder".into(),
+                reason: "a decoder holds no media encoder that loads alone".into(),
+            }),
+        }
+    }
+
+    fn served(self, tiling: Tiling) -> Model {
+        let qwen3_tts::Speaker {
+            talker,
+            mut predictor,
+            embeddings,
+        } = self;
+        let qwen3_tts::Conditional {
+            model: talker_model,
+            codec_head,
+            ..
+        } = talker;
+        let (talker_model, talker_table) = shared_talker_table(talker_model);
+        let (predictor_model, predictor_table) = shared_table(predictor.model);
+        predictor.model = predictor_model;
+        let predictor = CodePredictor {
+            model: predictor,
+            table: predictor_table,
+            last: Mutex::new(None),
+        };
+        let speaking = Speaking {
+            talker: talker_model,
+            table: talker_table,
+            head: codec_head,
+            predictor: Instance::new(Scoring { predictor }, tiling),
+            embeddings,
+            tiling,
+            last: Mutex::new(None),
+        };
+        Model::Decoder(Box::new(Instance::new(speaking, tiling)))
+    }
+}
+
+impl Decoder for Speaking {
+    const OUTPUT: Output = Output::Scores;
+    type Output = Rows<f32, m![TalkerVocabulary]>;
+    type Layers = <TalkerBase as Decoder>::Layers;
+    type Adapter = <TalkerBase as Decoder>::Adapter;
+
+    fn limits(&self, tiling: Tiling) -> Limits {
+        let mut limits = self.talker.limits(tiling);
+        limits.overrides = TalkerHidden::SIZE;
+        limits
+    }
+
+    fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers> {
+        TalkerBase::layers(storage)
+    }
+
+    fn call(
+        &self,
+        device: &mut Device,
+        layers: &mut Self::Layers,
+        batch: Batch<'_, Self::Adapter>,
+        tiling: Tiling,
+    ) -> impl Future<Output = io::Result<Self::Output>> + Send {
+        let talker = &self.talker;
+        let table = &self.table;
+        let head = &self.head.head;
+        let last = &self.last;
+        async move {
+            let first = TalkerVocabulary::SIZE - <Talker as Decode>::Rows::SIZE;
+            let row = Rows::<bf16, Symbol<TalkerHidden>>::bytes();
+            let batch = batch.place(device, table, (first, row)).await?;
+            let hidden = TalkerBase::call(talker, device, layers, batch, tiling).await?;
+            let saved_buffer = hidden.buffer().alias(..).map_err(io::Error::other)?;
+            let saved = Rows::new(&saved_buffer, 0..hidden.len())?;
+            *last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saved);
+
+            let count = hidden.len();
+            let row = Rows::<bf16, Symbol<TalkerHidden>>::bytes();
+            let storage = HbmBuffer::alloc(device, Block::SIZE * row).map_err(io::Error::other)?;
+            let source = hidden
+                .buffer()
+                .alias(..count * row)
+                .map_err(io::Error::other)?;
+            let mut target = storage.alias(..count * row).map_err(io::Error::other)?;
+            copy(device, [(&source, &mut target)])?;
+            let hidden: HbmTensor<bf16, Chip, m![Block, TalkerHidden]> = alias(&storage, ..)?;
+            let projection = Unrounded::<TalkerHidden, TalkerVocabulary, Chip, _, _>(
+                Affine::new(&head.weight, &head.bias),
+                PhantomData,
+            );
+            let scores: HbmTensor<f32, Chip, m![Block, TalkerVocabulary]> =
+                Function::new(&projection, forward)
+                    .forward(device, (), &mut (), &hidden)
+                    .await?;
+            Rows::new(&scores.into_buffer(), 0..count)
+        }
+    }
+}
+
+impl Speaking {
+    /// The frames of the last call's kept rows whose first entries are `firsts`, in kept order:
+    /// each row's sixteen entries, the other fifteen picked as `sampling` says from the code
+    /// predictor's FP32 scores, the predictor fed the row's hidden values and the entries before,
+    /// each row's draws from its seed of `seeds`. A call's frames are given once.
+    pub async fn frames(
+        &self,
+        device: &mut Device,
+        firsts: &[i32],
+        sampling: Sampling,
+        seeds: &[u64],
+    ) -> io::Result<Vec<[i32; Sixteen::SIZE]>> {
+        let other = io::Error::other;
+        let invalid =
+            |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_string());
+        let hidden = (self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .take()
+        .ok_or_else(|| invalid("frames follow a call of the talker"))?;
+        let count = hidden.len();
+        if firsts.len() != count || seeds.len() != count {
+            return Err(invalid("a first entry and a seed a kept row of the call"));
+        }
+        let mut frames: Vec<[i32; Sixteen::SIZE]> = (firsts.iter())
+            .map(|&first| std::array::from_fn(|group| if group == 0 { first } else { 0 }))
+            .collect();
+        if count == 0 {
+            return Ok(frames);
+        }
+        let mut draws: Vec<Draws> = seeds.iter().map(|&seed| Draws(seed)).collect();
+        let row = Rows::<bf16, Symbol<TalkerHidden>>::bytes();
+        let predictor = &self.predictor;
+        let limits = predictor.decoder().limits(self.tiling);
+        // A call's token IDs one after another, then token 0 to the call's compiled rows, which the
+        // call reads in place.
+        let upload = async |device: &mut Device, words: &[i32]| -> io::Result<HbmBuffer> {
+            let mut bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            bytes.resize(bytes.len().max(limits.rows * size_of::<i32>()), 0);
+            HostBufferSlice::from(&bytes[..])
+                .to_hbm(&mut device.pdma)
+                .await
+                .map_err(other)
+        };
+        let cache = Cache::new(device, &limits.cache, count)?;
+        let entries = PredictorVocabulary::SIZE;
+        let mut host = vec![0u8; count * entries * 4];
+        for position in 1..=qwen3_tts::GROUPS {
+            // A row's first call reads its hidden row, then its first entry; each later one reads
+            // its entry before: each by its token-table row.
+            let named = |position: usize, entry: i32| -> io::Result<i32> {
+                let entry = usize::try_from(entry)
+                    .ok()
+                    .filter(|&entry| entry < Scoring::span(position).1)
+                    .ok_or_else(|| invalid("an entry lies outside its table"))?;
+                Ok(Scoring::row(position, entry) as i32)
+            };
+            let words: Vec<i32> = match position {
+                1 => (firsts.iter().enumerate())
+                    .map(|(at, &first)| Ok([Scoring::given(2 * at) as i32, named(1, first)?]))
+                    .collect::<io::Result<Vec<_>>>()?
+                    .concat(),
+                _ => (frames.iter())
+                    .map(|frame| named(position, frame[position - 1]))
+                    .collect::<io::Result<_>>()?,
+            };
+            let tokens = upload(device, &words).await?;
+            let requests = (0..count)
+                .map(|at| {
+                    let (cached, tokens, overrides) = match position {
+                        1 => (
+                            0,
+                            Rows::new(&tokens, 2 * at..2 * at + 2)?,
+                            vec![(
+                                0,
+                                hidden
+                                    .buffer()
+                                    .alias(at * row..(at + 1) * row)
+                                    .map_err(other)?,
+                            )],
+                        ),
+                        _ => (position, Rows::new(&tokens, at..at + 1)?, Vec::new()),
+                    };
+                    Ok(Request {
+                        rows: vec![vec![at as u32]],
+                        cached,
+                        tokens,
+                        keep: Keep::Last,
+                        adapter: None,
+                        positions: None,
+                        mask: None,
+                        overrides,
+                    })
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let scores: Rows<f32, m![PredictorVocabulary]> =
+                AsyncModule::forward(predictor, device, (), &cache, &requests[..]).await?;
+            (scores
+                .buffer()
+                .to_host(&mut device.pdma)
+                .output(&mut host[..])
+                .await)
+                .map_err(other)?;
+            for (at, frame) in frames.iter_mut().enumerate() {
+                let scores: Vec<f32> = (host[at * entries * 4..(at + 1) * entries * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter())
+                .take(qwen3_tts::Codebook::SIZE)
+                .map(|&bytes| f32::from_le_bytes(bytes))
+                .collect();
+                frame[position] = sampling.pick(&scores, draws[at].uniform()) as i32;
+            }
+        }
+        Ok(frames)
+    }
+
+    /// The rows the talker reads after `frames`: each frame's sixteen table rows summed in FP32 and
+    /// rounded once, then its text row of `texts` added, as Transformers sums them.
+    pub async fn rows(
+        &self,
+        device: &mut Device,
+        frames: &[[i32; Sixteen::SIZE]],
+        texts: &[HbmBuffer],
+    ) -> io::Result<Rows<bf16, m![Spoken]>> {
+        let other = io::Error::other;
+        let invalid =
+            |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_string());
+        let count = frames.len();
+        if count > Block::SIZE || texts.len() != count {
+            return Err(invalid(
+                "rows of at most a block of frames, a text row each",
+            ));
+        }
+        let row = Rows::<bf16, m![Spoken]>::bytes();
+        let mut offsets = vec![0i32; Picks::SIZE];
+        for (at, frame) in frames.iter().enumerate() {
+            for (group, &code) in frame.iter().enumerate() {
+                let limit = if group == 0 { 3072 } else { 2048 };
+                let code = usize::try_from(code)
+                    .ok()
+                    .filter(|&code| code < limit)
+                    .ok_or_else(|| invalid("an entry lies outside its codebook"))?;
+                offsets[at * Sixteen::SIZE + group] =
+                    ((qwen3_tts::codec_row(group) + code) * row) as i32;
+            }
+        }
+        let bytes: Vec<u8> = offsets
+            .iter()
+            .flat_map(|offset| offset.to_le_bytes())
+            .collect();
+        let offsets: HbmTensor<i32, Chip, m![Picks]> = alias(
+            &HostBufferSlice::from(&bytes[..])
+                .to_hbm(&mut device.pdma)
+                .await
+                .map_err(other)?,
+            ..,
+        )?;
+        let picked: HbmTensor<bf16, Chip, m![Picks, Spoken]> = Function::new(&Gather, forward)
+            .forward(device, (), &mut (), (&self.embeddings.codecs, &offsets))
+            .await?;
+        let stacked: HbmTensor<bf16, Chip, m![Block, TtsStacked]> =
+            alias(&picked.into_buffer(), ..)?;
+        let summed: HbmTensor<bf16, Chip, m![Block, Spoken]> =
+            Function::new(&self.embeddings.sum, forward)
+                .forward(device, (), &mut (), &stacked)
+                .await?;
+        let text = HbmBuffer::alloc(device, Block::SIZE * row).map_err(other)?;
+        let mut pairs = (texts.iter().enumerate())
+            .map(|(at, source)| Ok((source, text.alias(at * row..(at + 1) * row).map_err(other)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        ops_copy(device, pairs.iter_mut().map(|(from, to)| (*from, to)))?;
+        let text: HbmTensor<bf16, Chip, m![Block, Spoken]> = alias(&text, ..)?;
+        let rows = Function::new(&furiosa_opt_models::ops::pointwise::add::Add, forward)
+            .forward(device, (), &mut (), (&summed, &text))
+            .await?;
+        Rows::new(&rows.into_buffer(), 0..count)
+    }
+
+    /// The rows of `pairs`, each the BF16 sum of its two rows, a missing one zero, as Transformers
+    /// adds a prompt's text rows and codec rows: a text row and a codec row, the speaker's
+    /// embedding, or a text row alone.
+    pub async fn add(
+        &self,
+        device: &mut Device,
+        pairs: &[(Option<HbmBuffer>, Option<HbmBuffer>)],
+    ) -> io::Result<Rows<bf16, m![Spoken]>> {
+        let other = io::Error::other;
+        let row = Rows::<bf16, m![Spoken]>::bytes();
+        let output = HbmBuffer::alloc(device, pairs.len().max(1) * row).map_err(other)?;
+        let zeros = vec![0u8; Block::SIZE * row];
+        for (at, block) in pairs.chunks(Block::SIZE).enumerate() {
+            let mut sides = Vec::with_capacity(2);
+            for side in 0..2 {
+                let buffer = (HostBufferSlice::from(&zeros[..])
+                    .to_hbm(&mut device.pdma)
+                    .await)
+                    .map_err(other)?;
+                let mut copies = (block.iter().enumerate())
+                    .filter_map(|(at, pair)| {
+                        let source = if side == 0 {
+                            pair.0.as_ref()
+                        } else {
+                            pair.1.as_ref()
+                        }?;
+                        Some(
+                            buffer
+                                .alias(at * row..(at + 1) * row)
+                                .map(|target| (source, target)),
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(other)?;
+                ops_copy(device, copies.iter_mut().map(|(from, to)| (*from, to)))?;
+                sides.push(alias::<bf16, Chip, m![Block, Spoken]>(&buffer, ..)?);
+            }
+            let sum = Function::new(&furiosa_opt_models::ops::pointwise::add::Add, forward)
+                .forward(device, (), &mut (), (&sides[0], &sides[1]))
+                .await?
+                .into_buffer();
+            let start = at * Block::SIZE;
+            let source = sum.alias(..block.len() * row).map_err(other)?;
+            let mut target =
+                (output.alias(start * row..(start + block.len()) * row)).map_err(other)?;
+            ops_copy(device, [(&source, &mut target)])?;
+        }
+        Rows::new(&output, 0..pairs.len())
+    }
+
+    /// The talker's text rows of `ids`: `text_embedding`, then `text_projection`, a block at a time.
+    pub async fn text(
+        &self,
+        device: &mut Device,
+        ids: &[i32],
+    ) -> io::Result<Rows<bf16, m![Spoken]>> {
+        let embeddings = &self.embeddings;
+        let row = Rows::<bf16, m![Spoken]>::bytes();
+        let entry = Rows::<bf16, m![TtsTextWidth]>::bytes();
+        let output = HbmBuffer::alloc(device, ids.len().max(1) * row).map_err(io::Error::other)?;
+        for (at, block) in ids.chunks(Block::SIZE).enumerate() {
+            let gathered = gather_rows::<TtsTextVocabulary, TtsTextWidth>(
+                device,
+                &embeddings.text,
+                block,
+                entry,
+            )
+            .await?;
+            let inner: HbmTensor<bf16, Chip, m![Block, TtsTextInner]> =
+                Function::new(&embeddings.fc1, forward)
+                    .forward(device, (), &mut (), &gathered)
+                    .await?;
+            let inner = Function::new(
+                &furiosa_opt_models::ops::pointwise::activation::Silu,
+                forward,
+            )
+            .forward(device, (), &mut (), &inner)
+            .await?;
+            let projected: HbmTensor<bf16, Chip, m![Block, Spoken]> =
+                Function::new(&embeddings.fc2, forward)
+                    .forward(device, (), &mut (), &inner)
+                    .await?;
+            let projected = projected.into_buffer();
+            let source = projected
+                .alias(..block.len() * row)
+                .map_err(io::Error::other)?;
+            let start = at * Block::SIZE;
+            let mut target = (output.alias(start * row..(start + block.len()) * row))
+                .map_err(io::Error::other)?;
+            ops_copy(device, [(&source, &mut target)])?;
+        }
+        Rows::new(&output, 0..ids.len())
+    }
+
+    /// The talker's codec table rows of `ids`, which a prompt's control rows read.
+    pub async fn codec(
+        &self,
+        device: &mut Device,
+        ids: &[i32],
+    ) -> io::Result<Rows<bf16, m![Spoken]>> {
+        let row = Rows::<bf16, m![Spoken]>::bytes();
+        let output = HbmBuffer::alloc(device, ids.len().max(1) * row).map_err(io::Error::other)?;
+        for (at, block) in ids.chunks(Block::SIZE).enumerate() {
+            if block.iter().any(|&id| !(0..3072).contains(&id)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a codec row outside the table",
+                ));
+            }
+            let gathered =
+                gather_rows::<TtsCodecRows, Spoken>(device, &self.embeddings.codecs, block, row)
+                    .await?
+                    .into_buffer();
+            let source = gathered
+                .alias(..block.len() * row)
+                .map_err(io::Error::other)?;
+            let start = at * Block::SIZE;
+            let mut target = (output.alias(start * row..(start + block.len()) * row))
+                .map_err(io::Error::other)?;
+            ops_copy(device, [(&source, &mut target)])?;
+        }
+        Rows::new(&output, 0..ids.len())
+    }
+}
+
+/// How a host picks an entry from its FP32 scores: the first highest at temperature 0, else a
+/// draw from the softmax of the scores over `temperature`, of the `top_k` highest (all at 0) and
+/// of those the fewest whose mass reaches `top_p`, as Transformers samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sampling {
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+}
+
+impl Sampling {
+    /// The first highest score's.
+    pub const GREEDY: Self = Self {
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+    };
+
+    /// The entry of `scores` this sampling picks with the uniform draw `uniform` in [0, 1).
+    pub fn pick(&self, scores: &[f32], uniform: f64) -> usize {
+        let first = (0..scores.len()).fold(
+            0,
+            |best, at| if scores[at] > scores[best] { at } else { best },
+        );
+        if self.temperature <= 0.0 || scores.len() < 2 {
+            return first;
+        }
+        let temperature = f64::from(self.temperature);
+        // Highest first, ties by index: a total order, so the `top_k` it selects and then sorts
+        // are the first `top_k` of the whole sorted order.
+        let descending = |a: &usize, b: &usize| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b));
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        if self.top_k > 0 && self.top_k < order.len() {
+            order.select_nth_unstable_by(self.top_k - 1, descending);
+            order.truncate(self.top_k);
+        }
+        order.sort_by(descending);
+        let highest = f64::from(scores[order[0]]) / temperature;
+        let mut weights: Vec<f64> = (order.iter())
+            .map(|&at| (f64::from(scores[at]) / temperature - highest).exp())
+            .collect();
+        if self.top_p < 1.0 {
+            let total: f64 = weights.iter().sum();
+            let (mut mass, mut kept) = (0.0, 0);
+            while kept < weights.len() && (kept == 0 || mass < f64::from(self.top_p)) {
+                mass += weights[kept] / total;
+                kept += 1;
+            }
+            weights.truncate(kept);
+        }
+        let total: f64 = weights.iter().sum();
+        if !(total.is_finite() && total > 0.0) {
+            return first;
+        }
+        let mut target = uniform * total;
+        for (at, weight) in weights.iter().enumerate() {
+            if target < *weight {
+                return order[at];
+            }
+            target -= weight;
+        }
+        order[weights.len() - 1]
+    }
+}
+
+/// A row's uniform draws, SplitMix64 from its seed.
+struct Draws(u64);
+
+impl Draws {
+    /// The next draw in [0, 1).
+    fn uniform(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^= mixed >> 31;
+        (mixed >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// The rows `ids` of `table`, `bytes` a row, in a block of rows; the block's rows past them read
+/// the table's first.
+async fn gather_rows<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
+    device: &mut Device,
+    table: &HbmTensor<bf16, Chip, m![R, W]>,
+    ids: &[i32],
+    bytes: usize,
+) -> io::Result<HbmTensor<bf16, Chip, m![Block, W]>> {
+    let mut offsets = vec![0i32; Block::SIZE];
+    for (at, &id) in ids.iter().enumerate() {
+        let id = usize::try_from(id)
+            .ok()
+            .filter(|&id| id < R::SIZE)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "an ID outside the table")
+            })?;
+        offsets[at] = i32::try_from(id * bytes).map_err(io::Error::other)?;
+    }
+    let bytes: Vec<u8> = offsets
+        .iter()
+        .flat_map(|offset| offset.to_le_bytes())
+        .collect();
+    let offsets: HbmTensor<i32, Chip, m![Block]> = alias(
+        &HostBufferSlice::from(&bytes[..])
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?,
+        ..,
+    )?;
+    Function::new(&Gather, forward)
+        .forward(device, (), &mut (), (table, &offsets))
+        .await
 }

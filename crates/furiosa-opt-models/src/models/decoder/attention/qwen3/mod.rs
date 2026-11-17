@@ -66,6 +66,7 @@ pub type LmHead<S, X> = Greedy<
 
 type Hidden<S> = <S as Geometry>::Hidden;
 type Vocabulary<S> = <S as Geometry>::Vocabulary;
+type Tokens<S> = <S as Front>::Tokens<Vocabulary<S>>;
 type Groups<S> = <S as Geometry>::Groups;
 type Norm<S, W, X> = <S as Geometry>::Norm<W, X>;
 
@@ -77,11 +78,15 @@ pub trait Front {
     /// The token table `Table` under the name its checkpoints store it at, `embed_tokens` for the
     /// text families.
     type Table<Table>;
+    /// The rows of the token table of a size whose vocabulary is `Vocabulary`: the vocabulary's,
+    /// or those of a model whose calls read rows it holds past the checkpoint's tokens.
+    type Tokens<Vocabulary: AxisName>: AxisName;
 }
 
 impl<const N: &'static str> Front for Size<N> {
     type HeadNorm<Norm> = Norm;
     type Table<Table> = Named<"embed_tokens", Table>;
+    type Tokens<Vocabulary: AxisName> = Vocabulary;
 }
 
 type Intermediate<S> = <S as Geometry>::Intermediate;

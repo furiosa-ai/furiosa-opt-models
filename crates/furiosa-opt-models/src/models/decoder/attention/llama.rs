@@ -99,6 +99,7 @@ impl Decode for Size<"Mistral-7B"> {
 impl<const N: &'static str> Front for Size<N> {
     type HeadNorm<Norm> = ();
     type Table<Table> = Named<"embed_tokens", Table>;
+    type Tokens<Vocabulary: AxisName> = Vocabulary;
 }
 
 /// What a Llama checkpoint's config declares that its size fixes, and the features the sizes do

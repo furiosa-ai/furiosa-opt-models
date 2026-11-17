@@ -67,10 +67,32 @@ impl<M, F> Function<M, F> {
         Ok((output, work))
     }
 
-    /// Submit into the caller's retained output, returning only its accepted-work completion.
-    /// The caller retains inputs and output until completion, including on failure/cancellation.
-    /// Explicit local allocations support ordered workspace/ring reuse for entries whose output
-    /// writes stay on each chip; the ordinary return path keeps its shared allocation policy.
+    /// Submit into caller-held storage and return once the runtime accepts the launch.
+    pub fn forward_into<I, E, S, O>(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: S,
+        input: I,
+        output: &mut O,
+    ) -> io::Result<()>
+    where
+        M: DeviceSend + Module<I, E, S, Output = O> + Sync,
+        I: DeviceSend + Send,
+        E: DeviceSend + Send,
+        S: DeviceSend + Send,
+        O: DeviceOutput,
+        F: Copy + Sync + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
+    {
+        launch(self.entry, (device, &self.module, env, state, input))
+            .output(output)
+            .submit()
+            .accepted()
+            .map(drop)
+            .map_err(io::Error::other)
+    }
+
+    /// Submit into the caller's retained output, returning its accepted-work completion.
     pub fn forward_into_tracked<I, E, S, O>(
         &self,
         device: &mut Device,
@@ -111,12 +133,7 @@ where
         // The output takes new memory before the launch, as a launch into returned storage does,
         // so the call returns it at acceptance instead of at completion.
         let mut output = O::alloc(device).map_err(io::Error::other)?;
-        launch(self.entry, (device, &self.module, env, state, input))
-            .output(&mut output)
-            .submit()
-            .accepted()
-            .map(drop)
-            .map_err(io::Error::other)?;
+        self.forward_into(device, env, state, input, &mut output)?;
         Ok(output)
     }
 }
