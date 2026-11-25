@@ -33,17 +33,15 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     from transformers import AutoConfig
 
     import furiosa_opt_engine as engine
-    from furiosa_opt_engine.placement import open_placed_device
     from furiosa_opt_sglang.cache import Cache, Pages
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 
     download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
     directory = download(checkpoint, revision=revision)
     config = AutoConfig.from_pretrained(directory)
-    placement = engine.Placement.visible([0], PES)
-    selected = open_placed_device(placement)
+    device = engine.Device(engine.Placement.visible([0], PES))
     decoder = Decoder.load(
-        Location(directory, None), engine.LoadOptions(), selected, config.vocab_size
+        Location(directory, None), engine.LoadOptions(), device, config.vocab_size
     )
     assert decoder.model is not None
     heads, head = config.num_key_value_heads, config.head_dim
@@ -73,7 +71,6 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
     import furiosa_opt_engine as engine
-    from furiosa_opt_engine.placement import open_placed_device
     from furiosa_opt_sglang.cache import Cache, Pages
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 
@@ -81,11 +78,9 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     directory = download(checkpoint, revision=revision)
     config = AutoConfig.from_pretrained(directory)
     tokenizer = AutoTokenizer.from_pretrained(directory)
-    placement = engine.Placement.visible([0], PES)
-    selected = open_placed_device(placement)
-    device = selected.device
+    device = engine.Device(engine.Placement.visible([0], PES))
     options = engine.LoadOptions().architecture("Qwen3Model")
-    decoder = Decoder.load(Location(directory, None), options, selected, config.vocab_size)
+    decoder = Decoder.load(Location(directory, None), options, device, config.vocab_size)
     block, model = decoder.pool.block, decoder.model
     assert model is not None
     pages = Pages.parse(decoder, config.num_key_value_heads, config.head_dim)
