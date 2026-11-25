@@ -30,6 +30,20 @@ if TYPE_CHECKING:
 
 
 DEFAULT = INVENTORY.row("Qwen/Qwen3-0.6B")
+SERVER_START_TIMEOUT_SECONDS = 180
+# Encoder-only startup also loads its media checkpoint, so allow a longer warm start.
+ENCODER_START_TIMEOUT_SECONDS = 600
+ENCODERS = [
+    pytest.param(
+        {
+            "id": "unsloth/gemma-4-12b-it-NVFP4",
+            "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4",
+            "task": "encoder",
+            "flags": ["--encoder-only"],
+        },
+        id="gemma4",
+    )
+]
 TEXT_ALL = INVENTORY.task("text")
 EMBEDDING_ALL = INVENTORY.task("embedding")
 EMBEDDING_WITNESS = INVENTORY.row("Qwen/Qwen3-Embedding-0.6B")
@@ -204,7 +218,12 @@ class Chips:
 
         self._live = Live(process, send, stack)
         try:
-            deadline = time.monotonic() + 180
+            timeout = (
+                ENCODER_START_TIMEOUT_SECONDS
+                if row.get("task") == "encoder"
+                else SERVER_START_TIMEOUT_SECONDS
+            )
+            deadline = time.monotonic() + timeout
             while True:
                 if (code := process.poll()) is not None or time.monotonic() >= deadline:
                     reason = f"exited with status {code}" if code is not None else "did not start"
@@ -250,6 +269,7 @@ class Chips:
             device = stack.enter_context(Device.open(chips_for_flags(flags)))
             embedding = row["task"] == "embedding"
             pooling = embedding or row["task"] == "classification"
+            encoder = row["task"] == "encoder"
             port = get_free_port()
             with ExitStack() as io:
                 output = io.enter_context(log.open("w")) if log is not None else None
@@ -267,7 +287,11 @@ class Chips:
                         # checkpoint serves its text model through the config.
                         "--json-model-override-args",
                         json.dumps(
-                            {"is_matryoshka": True} if embedding else {"language_model_only": True}
+                            {}
+                            if encoder
+                            else {"is_matryoshka": True}
+                            if embedding
+                            else {"language_model_only": True}
                         ),
                         *shared(row.get("serve", [])),
                         *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
@@ -321,6 +345,16 @@ def chips() -> Generator[Chips, None, None]:
     held = Chips()
     yield held
     held.stop()
+
+
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.parametrize("row", ENCODERS)
+def test_encoder_only_server_passes_media_health_check(
+    tmp_path_factory: pytest.TempPathFactory, chips: Chips, row: dict[str, object]
+) -> None:
+    """SGLang loads each registered engine media producer through its encoder-only service."""
+    with chips.serve(tmp_path_factory, row):
+        pass
 
 
 @final

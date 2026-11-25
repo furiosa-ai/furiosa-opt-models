@@ -537,8 +537,8 @@ class Draft:
 
 
 def options(config: VllmConfig) -> engine.LoadOptions:
-    """The engine's options of the load of `config`'s checkpoint: its media encoder alone on an
-    encoder-only instance, else the model on vLLM's tensor degree of chips with vLLM's cache dtype
+    """The engine's options of the decoder load of `config`'s checkpoint: the model on vLLM's
+    tensor degree of chips with vLLM's cache dtype
     and batch invariance, as its base model when vLLM pools the hidden rows of a causal model, and
     for calls that run LoRA adapters when vLLM enables LoRA; under the quantization vLLM asks of a
     BF16 checkpoint. Refuses a base model the engine lacks."""
@@ -588,8 +588,20 @@ def options(config: VllmConfig) -> engine.LoadOptions:
     return loads if quantized is None else loads.quantization(quantized)
 
 
+def encoder_options(config: VllmConfig) -> engine.EncoderLoadOptions:
+    """The engine's media-encoder options for vLLM's encoder-only cache producer."""
+    import furiosa_opt_engine as engine
+
+    loads = engine.LoadOptions().encoder()
+    quantized = quantization(config.model_config)
+    return loads if quantized is None else loads.quantization(quantized)
+
+
 def verify_checkpoint(
-    model: ModelConfig, load: LoadConfig, option: str, options: engine.LoadOptions
+    model: ModelConfig,
+    load: LoadConfig,
+    option: str,
+    options: engine.LoadOptions | engine.EncoderLoadOptions,
 ) -> None:
     """Refuse under `option` the checkpoint of `model`, where `load` finds it, if the engine cannot
     load it with `options`: an architecture the engine does not serve, a configuration that no
