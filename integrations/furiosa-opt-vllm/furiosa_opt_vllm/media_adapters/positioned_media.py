@@ -10,7 +10,7 @@ import torch
 import furiosa_opt_engine as engine
 
 if TYPE_CHECKING:
-    from vllm.multimodal.inputs import MultiModalFeatureSpec
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
 
 
 class PositionedMediaAdapter:
@@ -23,6 +23,9 @@ class PositionedMediaAdapter:
         feature: MultiModalFeatureSpec,
         device: engine.Device,
     ) -> engine.encoder.Image:
+        # vLLM passes the selected processor's tensors through in MultiModalFeatureSpec. Its
+        # contract aligns patch rows with position rows, including video frame axes, so this
+        # adapter relies on that contract instead of repeating shape checks.
         data = _data(feature)
         match feature.modality:
             case "image":
@@ -45,6 +48,8 @@ class PositionedMediaAdapter:
         feature: MultiModalFeatureSpec,
         device: engine.Device,
     ) -> engine.encoder.Audio:
+        # The processor pairs padded audio frames with their mask; vLLM preserves both fields, so
+        # this adapter relies on that contract instead of repeating shape checks.
         data = _data(feature)
         frames = cast(torch.Tensor, data["input_features_padded"])
         mask = cast(torch.Tensor, data["input_features_mask"])
@@ -64,6 +69,4 @@ def _image(
 
 
 def _data(feature: MultiModalFeatureSpec) -> Mapping[str, object]:
-    if feature.data is None:
-        raise ValueError(f"item {feature.identifier} has no inputs to embed")
-    return feature.data.get_data()
+    return cast("MultiModalKwargsItem", feature.data).get_data()
