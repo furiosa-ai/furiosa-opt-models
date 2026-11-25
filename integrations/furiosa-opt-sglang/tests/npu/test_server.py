@@ -402,6 +402,7 @@ def test_replicas_answer_alike(server: Callable[..., HTTPResponse]) -> None:
 
 NGRAM = ("--speculative-algorithm", "NGRAM", "--speculative-ngram-max-bfs-breadth", "1")
 STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-model-path")
+PARALLEL = (*STANDALONE, "amd/PARD-Qwen3-0.6B")
 
 
 @pytest.mark.parametrize(
@@ -414,8 +415,9 @@ STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-mode
             "--speculative-draft-model-revision",
             INVENTORY.revisions["Qwen/Qwen3-0.6B"],
         ),
+        PARALLEL,
     ],
-    ids=["ngram", "standalone"],
+    ids=["ngram", "standalone", "parallel-mask"],
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_speculative_parity(
