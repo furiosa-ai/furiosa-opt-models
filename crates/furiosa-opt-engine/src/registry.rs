@@ -14,7 +14,7 @@
 use crate::decoder::{Decoder, Instance, Served};
 use crate::diffusion::minimax_h3;
 use crate::load::Quantization;
-use crate::vision_language::Encoder;
+use crate::encoder::{Builder, Encoder};
 use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError, Part};
 use furiosa_opt_models::models::decoder::attention::{llama, qwen3};
 use furiosa_opt_models::models::decoder::form;
@@ -927,7 +927,7 @@ impl Listed for gemma4_unified::Encoder<Hbm> {
     }
 
     fn served(self, _: Tiling) -> Model {
-        Model::Encoder(Box::new(self))
+        Model::Encoder(Builder::new(self).vision().audio().build())
     }
 }
 
