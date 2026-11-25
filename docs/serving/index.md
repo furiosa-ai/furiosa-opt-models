@@ -12,6 +12,13 @@ For video with stereo audio through vLLM-Omni, see [MiniMax H3](minimax-h3.md).
 This table describes decoder and pooling servers.
 For text-to-video with stereo audio, see the separately validated [MiniMax H3 vLLM-Omni profile](minimax-h3.md).
 
+Speculative algorithm names and selection follow each framework's API; adapters translate common
+draft-model execution to the engine. We do not add algorithms just to equalize feature lists: vLLM
+0.31.0 has an optional Arctic-backed suffix proposer, while SGLang 0.5.22 has no built-in
+`SUFFIX` algorithm, though it lets plugins register custom algorithms. This adapter does not add a
+suffix proposer. Neither framework exposes physical chip selection for its draft worker, so
+chip-level placement is a plugin extension for both; target placement remains the default.
+
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
 | Text generation | <span class="support support-yes">Supported</span> (greedy decoding) | <span class="support support-yes">Supported</span> (greedy decoding) | [Quickstart](../getting-started/quickstart.md#serve-over-http) |
