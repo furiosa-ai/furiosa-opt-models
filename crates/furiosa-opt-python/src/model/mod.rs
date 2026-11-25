@@ -9,12 +9,12 @@
 
 use super::decoder::{self, Adapter, AdapterSpec, Cache, CacheSpec, Output, Request};
 use super::tensor::{Device, Element, HbmTensor};
-use super::vision_language::{Audio, Image};
+use super::encoder::{Audio, Image};
 use super::{Context, Error, Shared};
 use furiosa_opt_engine as engine;
 use furiosa_opt_engine::decoder::Served;
 use furiosa_opt_engine::registry::Model;
-use furiosa_opt_engine::vision_language;
+use furiosa_opt_engine::encoder;
 use furiosa_opt_models::load::{LoadError, Part};
 use furiosa_opt_models::models::Class;
 use pyo3::exceptions::PyValueError;
@@ -385,7 +385,7 @@ impl Decoder {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 pub(super) struct Encoder {
-    encoder: Box<dyn vision_language::Encoder>,
+    encoder: Box<dyn encoder::Encoder>,
     context: Shared,
 }
 
