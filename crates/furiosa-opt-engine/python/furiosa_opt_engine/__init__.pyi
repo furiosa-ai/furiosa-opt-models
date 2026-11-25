@@ -173,7 +173,7 @@ class Encoder:
     audio into rows of its language model's width.
     """
     def vision(
-        self, images: collections.abc.Sequence[vision_language.Image]
+        self, images: collections.abc.Sequence[encoder.Image]
     ) -> builtins.list[HbmTensor]:
         r"""
         The rows of each of `images`, `[patches, width]` BF16 in order, returned once the device
@@ -186,7 +186,7 @@ class Encoder:
             RuntimeError: The device refuses the call.
         """
     def audio(
-        self, clips: collections.abc.Sequence[vision_language.Audio]
+        self, clips: collections.abc.Sequence[encoder.Audio]
     ) -> builtins.list[HbmTensor]:
         r"""
         The rows of each of `clips`, `[frames, width]` BF16 in order, returned once the device
@@ -196,6 +196,52 @@ class Encoder:
             ValueError: A frame is not of the model's samples, or a tensor lies on another device.
             NotImplementedError: A clip holds more frames than a call takes.
             RuntimeError: The device refuses the call.
+        """
+
+@typing.final
+class EncoderLoadOptions:
+    r"""
+    Options to load a model's media encoder alone.
+    """
+    def chips(self, chips: builtins.int) -> EncoderLoadOptions:
+        r"""
+        Load onto `chips` chips instead of the one count the model allows.
+
+        Raises:
+            ValueError: `chips` is zero.
+        """
+    def architecture(self, name: builtins.str) -> EncoderLoadOptions:
+        r"""
+        Select the architecture `name` instead of the one the checkpoint's config names.
+
+        Raises:
+            ValueError: The model list holds no architecture `name`.
+            NotImplementedError: The list refuses `name`.
+        """
+    def quantization(self, name: builtins.str) -> EncoderLoadOptions:
+        r"""
+        Quantize a BF16 checkpoint's projections at load as `name` says.
+
+        Raises:
+            ValueError: `name` names no quantization.
+        """
+    def parse(self, checkpoint: Checkpoint) -> None:
+        r"""
+        Check the choices against `checkpoint`'s config and names, reading no weight and opening no
+        device.
+
+        Raises:
+            ValueError: The config names no listed architecture or no listed encoder serves it.
+            NotImplementedError: The list refuses the architecture or a choice.
+        """
+    def load(self, checkpoint: Checkpoint, device: Device) -> Encoder:
+        r"""
+        Load the media encoder `checkpoint` selects strictly into HBM of `device`.
+
+        Raises:
+            ValueError: As `parse` does, or a tensor is missing, unexpected or malformed.
+            NotImplementedError: As `parse` does.
+            RuntimeError: The device fails.
         """
 
 @typing.final
