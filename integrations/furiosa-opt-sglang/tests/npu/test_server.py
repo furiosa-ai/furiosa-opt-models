@@ -402,6 +402,7 @@ def test_replicas_answer_alike(server: Callable[..., HTTPResponse]) -> None:
 
 NGRAM = ("--speculative-algorithm", "NGRAM", "--speculative-ngram-max-bfs-breadth", "1")
 STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-model-path")
+PARALLEL: Final = "amd/PARD-Qwen3-0.6B"
 
 
 SPEC_REPEATED: Final = "Repeat: red blue red blue red blue"
@@ -429,7 +430,7 @@ def speculative_baseline(
     return requests, expected
 
 
-@pytest.mark.parametrize("algorithm", ["ngram", "standalone"])
+@pytest.mark.parametrize("algorithm", ["ngram", "standalone", "parallel-mask"])
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_speculative_parity(
     tmp_path_factory: pytest.TempPathFactory,
@@ -444,7 +445,10 @@ def test_speculative_parity(
     flags = (
         [*NGRAM, "--speculative-num-draft-tokens", "4"]
         if algorithm == "ngram"
-        else [*STANDALONE, INVENTORY.snapshot("Qwen/Qwen3-0.6B")]
+        else [
+            *STANDALONE,
+            INVENTORY.snapshot(PARALLEL if algorithm == "parallel-mask" else "Qwen/Qwen3-0.6B"),
+        ]
     )
     with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as send:
         answers = []
