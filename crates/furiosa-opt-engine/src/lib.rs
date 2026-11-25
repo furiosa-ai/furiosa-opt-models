@@ -12,7 +12,7 @@
 //! - A load refuses with a `LoadError` and a call with an `io::Error`, the error the runtime's
 //!   calls fail with: each tells invalid data or input (`InvalidData`, `InvalidInput`) apart from
 //!   what no implementation serves (`Unsupported`).
-//! - A `vision_language` encoder turns images, video frames and audio into rows of its language
+//! - An `encoder` turns images, video frames and audio into rows of its language
 //!   model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the
 //!   `furiosa_opt_engine` wheel.
@@ -24,11 +24,11 @@
 mod function;
 
 pub mod decoder;
+pub mod encoder;
 pub mod diffusion;
 pub mod load;
 pub mod registry;
 pub mod residency;
-pub mod vision_language;
 
 pub use function::{AsyncModule, Function, forward, forward_four};
 pub use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
