@@ -43,7 +43,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = pyo3_log::try_init();
     // Load
     module.add_class::<model::Checkpoint>()?;
-    module.add_class::<model::LoadOptions>()?;
+    module.add_class::<model::DecoderLoadOptions>()?;
     module.add_class::<model::EncoderLoadOptions>()?;
     module.add_class::<model::Decoder>()?;
     module.add_class::<model::Encoder>()?;
@@ -58,6 +58,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // Calls
     submodule(module, "decoder", decoder::register)?;
     submodule(module, "encoder", encoder::register)?;
+    submodule(module, "minimax_h3", model::minimax_h3::register)?;
     for (name, register, _) in model::FAMILIES {
         submodule(module, name, register)?;
     }
