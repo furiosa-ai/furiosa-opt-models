@@ -65,7 +65,7 @@ class Drafter:
             raise Refused(
                 "speculative_config.pipeline_parallel_size", "requires pipeline_parallel_size=1"
             )
-        options = engine.LoadOptions().chips(draft.parallel.tensor_parallel_size)
+        options = engine.DecoderLoadOptions().chips(draft.parallel.tensor_parallel_size)
         if draft.cache_dtype is not None:
             options = options.kv_cache(draft.cache_dtype)
         located = checkpoint.located(draft.model, draft.download_dir)

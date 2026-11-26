@@ -3,9 +3,9 @@
 //! - `Checkpoint` maps a checkpoint directory; a weight tree loads from it into HBM tensor by
 //!   tensor.
 //! - The `registry` lists every upstream architecture name with the decoders and media encoders
-//!   that implement it. `LoadOptions` chooses the one a checkpoint loads as and loads it as a
-//!   `registry::Model`, a `decoder::Served` or a `vision_language::Encoder`; a choice the registry
-//!   refuses is reported before any weight is read.
+//!   that implement it. `DecoderLoadOptions` loads a decoder or prepares a pipeline;
+//!   `EncoderLoadOptions` loads a media encoder. A choice the registry refuses is reported before
+//!   any weight is read.
 //! - A `Function` runs a module of a loaded tree through a compiled entry, as an `AsyncModule`.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and plans them, then
 //!   launches on the views the decoder keeps of the cache.
@@ -34,4 +34,4 @@ pub use function::{AsyncModule, Function, forward, forward_four};
 pub use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
 pub use furiosa_opt_models::ops::attention::full::paged::Tiling;
 pub use furiosa_opt_models::tensor::memory::Hbm;
-pub use load::{Config, LoadOptions, Quantization};
+pub use load::{Config, DecoderLoadOptions, EncoderLoadOptions, Quantization};

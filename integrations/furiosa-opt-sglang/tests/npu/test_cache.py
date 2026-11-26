@@ -41,7 +41,7 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     config = AutoConfig.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))
     decoder = Decoder.load(
-        Location(directory, None), engine.LoadOptions(), device, config.vocab_size
+        Location(directory, None), engine.DecoderLoadOptions(), device, config.vocab_size
     )
     assert decoder.model is not None
     heads, head = config.num_key_value_heads, config.head_dim
@@ -79,7 +79,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     config = AutoConfig.from_pretrained(directory)
     tokenizer = AutoTokenizer.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))
-    options = engine.LoadOptions().architecture("Qwen3Model")
+    options = engine.DecoderLoadOptions().architecture("Qwen3Model")
     decoder = Decoder.load(Location(directory, None), options, device, config.vocab_size)
     block, model = decoder.pool.block, decoder.model
     assert model is not None

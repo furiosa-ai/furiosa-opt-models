@@ -35,7 +35,7 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     remote = not Path(od_config.model).is_dir()
     if remote and od_config.model_class_name == "MiniMaxH3Pipeline":
         validate(od_config)
-    options = engine.LoadOptions()
+    options = engine.DecoderLoadOptions()
     # Metadata suffices for registry selection and H3's component-document checks.
     # Preserve the registry's refusal for other architectures before fetching weights.
     context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
