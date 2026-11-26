@@ -112,25 +112,22 @@ def test_encoder_embeds_each_item_as_transformers_does(
     ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """The rows of each of `images`, patches and their positions, from one call, and of each
         of `clips` from another, read before the device objects drop."""
-
-<<<<<<<< HEAD:integrations/furiosa-opt-vllm/tests/npu/test_multimodal.py
         def run() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
             device = engine.Device(engine.Placement.visible([0], range(8)))
-            encoder = engine.LoadOptions().encoder().load(engine.Checkpoint(directory), device)
+            encoder = engine.EncoderLoadOptions().load(engine.Checkpoint(directory), device)
             assert isinstance(encoder, engine.Encoder)
-
-            def upload(rows: torch.Tensor) -> engine.HbmTensor:
-                rows = rows.to(torch.bfloat16).contiguous()
-                return engine.HostTensor.from_dlpack(rows).to_hbm(device)
 
             def host(call: list[engine.HbmTensor]) -> list[torch.Tensor]:
                 return [torch.from_numpy(rows.to_host().numpy()) for rows in call]
 
             vision = encoder.vision(
-                [engine.vision_language.Image(upload(p), xy.tolist()) for p, xy in images]
+                [
+                    engine.encoder.image_from_dlpack(p.to(torch.bfloat16), xy.tolist(), device)
+                    for p, xy in images
+                ]
             )
             audio = encoder.audio(
-                [engine.vision_language.Audio(upload(frames)) for frames in clips]
+                [engine.encoder.audio_from_dlpack(frames.to(torch.bfloat16), device) for frames in clips]
             )
             return host(vision), host(audio)
 
@@ -139,24 +136,6 @@ def test_encoder_embeds_each_item_as_transformers_does(
                 return run()
             finally:
                 _ = gc.collect()
-========
-        def host(call: list[engine.HbmTensor]) -> list[torch.Tensor]:
-            return [torch.from_numpy(rows.to_host().numpy()) for rows in call]
-
-        vision = encoder.vision(
-            [
-                engine.encoder.image_from_dlpack(p.to(torch.bfloat16), xy.tolist(), device)
-                for p, xy in images
-            ]
-        )
-        audio = encoder.audio(
-            [
-                engine.encoder.audio_from_dlpack(frames.to(torch.bfloat16), device)
-                for frames in clips
-            ]
-        )
-        return host(vision), host(audio)
->>>>>>>> 9ab69547 (Add generic opt-engine encoder path for vLLM and SGLang):integrations/furiosa-opt-vllm/tests/test_encoder.py
 
     def patches(pixels: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The patches of every frame that have a position, the processor's padding left out."""
