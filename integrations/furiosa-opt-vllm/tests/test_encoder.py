@@ -108,7 +108,7 @@ def test_encoder_embeds_each_item_as_transformers_does(
         """The rows of each of `images`, patches and their positions, from one call, and of each
         of `clips` from another, read before the device objects drop."""
         device = engine.Device(engine.Placement.visible([0], range(8)))
-        encoder = engine.LoadOptions().encoder().load(engine.Checkpoint(directory), device)
+        encoder = engine.EncoderLoadOptions().load(engine.Checkpoint(directory), device)
         assert isinstance(encoder, engine.Encoder)
 
         def host(call: list[engine.HbmTensor]) -> list[torch.Tensor]:
