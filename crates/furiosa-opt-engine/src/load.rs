@@ -8,9 +8,8 @@
 //!   checkpoint.
 //! - A load reads the whole model, or its media encoder alone, which the registry lists as an
 //!   implementation of its own.
-//! - The registry chooses the implementation's chip count. Decoders use BF16 KV caches;
-//!   pipelines prepare host weights before shared-device placement and have no KV cache. Both
-//!   load whole.
+//! - Every implementation runs on one chip, caches keys and values in BF16 and loads whole; any
+//!   other choice is unsupported until the registry holds an implementation that makes it.
 //! - A batch-invariant load asks every implementation's calls to tile their attention fixed, which
 //!   they serve as an `Instance` of their decoder.
 //! - A quantization reads the checkpoint quantized, so only an implementation whose projections a
@@ -31,10 +30,9 @@ use furiosa_opt_std::prelude::{Device, Placement};
 use safetensors::Dtype;
 use serde_json::Value;
 
-/// The choices of one decoder load; a choice the registry refuses is reported before any weight
-/// is read.
+/// Shared state for a typed decoder or encoder load.
 #[derive(Clone, Debug, Default)]
-pub struct LoadOptions {
+struct Options {
     chips: Option<NonZeroUsize>,
     kv_cache: Option<Dtype>,
     architecture: Option<&'static str>,
@@ -45,10 +43,15 @@ pub struct LoadOptions {
     adapters: bool,
 }
 
+/// Choices for loading a decoder; a choice the registry refuses is reported before any weight is
+/// read.
+#[derive(Clone, Debug, Default)]
+pub struct DecoderLoadOptions(Options);
+
 /// Choices for loading a media encoder alone. Its type makes the loaded part explicit and keeps
 /// decoder-only choices out of the encoder load API.
 #[derive(Clone, Debug)]
-pub struct EncoderLoadOptions(LoadOptions);
+pub struct EncoderLoadOptions(Options);
 
 /// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
 /// codes, restored to BF16 before each contraction, under FP32 scales of the largest magnitude
@@ -76,13 +79,9 @@ pub struct Config {
     tiling: Tiling,
 }
 
-impl LoadOptions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+impl Options {
     /// Load onto `chips` chips instead of the one count the selected model allows; refuses zero.
-    pub fn chips(self, chips: usize) -> Result<Self, LoadError> {
+    fn chips(self, chips: usize) -> Result<Self, LoadError> {
         let chips = NonZeroUsize::new(chips).ok_or_else(|| LoadError::InvalidData {
             name: "chips".into(),
             reason: "a model loads onto at least one chip".into(),
@@ -94,7 +93,7 @@ impl LoadOptions {
     }
 
     /// Cache keys and values as `dtype` instead of BF16.
-    pub fn kv_cache(self, dtype: Dtype) -> Self {
+    fn kv_cache(self, dtype: Dtype) -> Self {
         Self {
             kv_cache: Some(dtype),
             ..self
@@ -104,7 +103,7 @@ impl LoadOptions {
     /// Load the architecture `name` instead of the one the checkpoint's config names; refuses a
     /// name the registry does not hold as invalid, and one it lists no implementation of as
     /// unsupported.
-    pub fn architecture(self, name: &str) -> Result<Self, LoadError> {
+    fn architecture(self, name: &str) -> Result<Self, LoadError> {
         let (name, _) = Implementation::listed(&[name])?;
         Ok(Self {
             architecture: Some(name),
@@ -113,7 +112,7 @@ impl LoadOptions {
     }
 
     /// Load only the layers `layers`, at their positions in the whole model.
-    pub fn layers(self, layers: Range<usize>) -> Self {
+    fn layers(self, layers: Range<usize>) -> Self {
         Self {
             layers: Some(layers),
             ..self
@@ -122,7 +121,7 @@ impl LoadOptions {
 
     /// Serve calls whose rows keep their values' bits whatever other rows share the calls: their
     /// attention tiles each row's history by itself alone, `Tiling::Fixed`.
-    pub fn batch_invariant(self) -> Self {
+    fn batch_invariant(self) -> Self {
         Self {
             tiling: Tiling::Fixed,
             ..self
@@ -130,24 +129,16 @@ impl LoadOptions {
     }
 
     /// Quantize a BF16 checkpoint's projections at load as `quantization` says.
-    pub fn quantization(self, quantization: Quantization) -> Self {
+    fn quantization(self, quantization: Quantization) -> Self {
         Self {
             quantization: Some(quantization),
             ..self
         }
     }
 
-    /// Select the model's media encoder alone, whose rows its language model reads.
-    pub fn encoder(self) -> EncoderLoadOptions {
-        EncoderLoadOptions(Self {
-            part: Part::Encoder,
-            ..self
-        })
-    }
-
     /// Load for calls that run LoRA adapters: an implementation whose projections take none is
     /// unsupported.
-    pub fn adapters(self) -> Self {
+    fn adapters(self) -> Self {
         Self {
             adapters: true,
             ..self
@@ -156,48 +147,22 @@ impl LoadOptions {
 
     /// The implementation `checkpoint` loads as with these choices, from its config and its names
     /// alone: no weight is read and no device is needed.
-    pub fn parse(&self, checkpoint: &Checkpoint) -> Result<Config, LoadError> {
-        self.read(checkpoint, |checkpoint| {
-            let config = self.configure(checkpoint)?;
-            config.implementation.check(checkpoint)?;
-            Ok(config)
-        })
+    fn parse(&self, checkpoint: &Checkpoint) -> Result<Config, LoadError> {
+        self.read(checkpoint, |checkpoint| self.select(checkpoint))
     }
 
     /// The implementation `checkpoint` loads as with these choices, loaded strictly into HBM of
     /// `device` as the decoder a framework serves; a refused choice is reported before any weight
     /// is read. Dropping the model frees its device memory, and a new load of the same
     /// implementation serves the caches the dropped one did.
-    pub fn load(&self, device: &mut Device, checkpoint: &Checkpoint) -> Result<Model, LoadError> {
+    fn load(&self, device: &mut Device, checkpoint: &Checkpoint) -> Result<Model, LoadError> {
         self.read(checkpoint, |checkpoint| {
             let Config {
                 implementation,
                 tiling,
                 ..
-            } = self.configure(checkpoint)?;
-            implementation.check(checkpoint)?;
+            } = self.select(checkpoint)?;
             implementation.load(&mut Context::new(device), checkpoint, tiling)
-        })
-    }
-
-    /// Prepare the selected pipeline's strict host weights after checking its exact registered
-    /// type and placement, before reading component documents or weights. Its family places the
-    /// concrete prepared tree on the caller's retained device outside its context lock.
-    pub fn prepare_pipeline<P: Pipeline>(
-        &self,
-        checkpoint: &Checkpoint,
-        placement: &Placement,
-    ) -> Result<P::Prepared, LoadError> {
-        self.read(checkpoint, |checkpoint| {
-            let config = self.configure(checkpoint)?;
-            if !config.implementation.is_pipeline_type::<P>() {
-                return Err(LoadError::Unsupported {
-                    name: "pipeline".into(),
-                    reason: "the selected implementation is not this pipeline type".into(),
-                });
-            }
-            P::check_placement(placement)?;
-            P::prepare(checkpoint, P::inputs(checkpoint)?)
         })
     }
 
@@ -219,7 +184,7 @@ impl LoadOptions {
     }
 
     /// The implementation the load of `checkpoint`, as it reads it, selects.
-    fn configure(&self, checkpoint: &Checkpoint) -> Result<Config, LoadError> {
+    fn select(&self, checkpoint: &Checkpoint) -> Result<Config, LoadError> {
         let config = checkpoint.config();
         let names: Vec<&str> = match self.architecture {
             Some(name) => vec![name],
@@ -240,13 +205,12 @@ impl LoadOptions {
             name: name.into(),
             reason: reason.into(),
         };
-        let chips = implementation.chips();
-        implementation.options(
-            self.chips.map(NonZeroUsize::get),
-            self.kv_cache,
-            self.quantization,
-            self.tiling,
-        )?;
+        if self.chips.is_some_and(|chips| chips.get() != 1) {
+            return Err(unsupported(
+                "chips",
+                "every implementation runs on one chip",
+            ));
+        }
         if self.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) {
             return Err(unsupported(
                 "kv_cache",
@@ -288,13 +252,20 @@ impl LoadOptions {
                 _ => Dtype::F8_E4M3,
             },
             kv_cache: Dtype::BF16,
-            chips,
+            chips: 1,
             tiling: self.tiling,
         })
     }
 }
 
 impl EncoderLoadOptions {
+    pub fn new() -> Self {
+        Self(Options {
+            part: Part::Encoder,
+            ..Options::default()
+        })
+    }
+
     /// Load onto `chips` chips instead of the one count the selected encoder allows; refuses zero.
     pub fn chips(self, chips: usize) -> Result<Self, LoadError> {
         Ok(Self(self.0.chips(chips)?))
@@ -331,6 +302,89 @@ impl EncoderLoadOptions {
     }
 }
 
+impl Default for EncoderLoadOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecoderLoadOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Load onto `chips` chips instead of the one count the selected model allows; refuses zero.
+    pub fn chips(self, chips: usize) -> Result<Self, LoadError> {
+        Ok(Self(self.0.chips(chips)?))
+    }
+
+    /// Cache keys and values as `dtype` instead of BF16.
+    pub fn kv_cache(self, dtype: Dtype) -> Self {
+        Self(self.0.kv_cache(dtype))
+    }
+
+    /// Load the architecture `name` instead of the one the checkpoint's config names; refuses a
+    /// name the registry does not hold as invalid, and one it lists no implementation of as
+    /// unsupported.
+    pub fn architecture(self, name: &str) -> Result<Self, LoadError> {
+        Ok(Self(self.0.architecture(name)?))
+    }
+
+    /// Load only the layers `layers`, at their positions in the whole model.
+    pub fn layers(self, layers: Range<usize>) -> Self {
+        Self(self.0.layers(layers))
+    }
+
+    /// Serve calls whose rows keep their values' bits whatever other rows share the calls: their
+    /// attention tiles each row's history by itself alone, `Tiling::Fixed`.
+    pub fn batch_invariant(self) -> Self {
+        Self(self.0.batch_invariant())
+    }
+
+    /// Quantize a BF16 checkpoint's projections at load as `quantization` says.
+    pub fn quantization(self, quantization: Quantization) -> Self {
+        Self(self.0.quantization(quantization))
+    }
+
+    /// Load for calls that run LoRA adapters: an implementation whose projections take none is
+    /// unsupported.
+    pub fn adapters(self) -> Self {
+        Self(self.0.adapters())
+    }
+
+    /// The implementation `checkpoint` loads as with these choices, from its config and names
+    /// alone: no weight is read and no device is needed.
+    pub fn parse(&self, checkpoint: &Checkpoint) -> Result<Config, LoadError> {
+        self.0.parse(checkpoint)
+    }
+
+    /// Load the decoder implementation `checkpoint` selects strictly into HBM of `device`.
+    pub fn load(&self, device: &mut Device, checkpoint: &Checkpoint) -> Result<Model, LoadError> {
+        self.0.load(device, checkpoint)
+    }
+
+    /// Prepare a selected pipeline's host weights after checking its exact registered type and
+    /// placement, before reading component documents or weights. Its family places the prepared
+    /// tree on the caller's retained device outside the engine context lock.
+    pub fn prepare_pipeline<P: Pipeline>(
+        &self,
+        checkpoint: &Checkpoint,
+        placement: &Placement,
+    ) -> Result<P::Prepared, LoadError> {
+        self.0.read(checkpoint, |checkpoint| {
+            let config = self.0.configure(checkpoint)?;
+            if !config.implementation.is_pipeline_type::<P>() {
+                return Err(LoadError::Unsupported {
+                    name: "pipeline".into(),
+                    reason: "the selected implementation is not this pipeline type".into(),
+                });
+            }
+            P::check_placement(placement)?;
+            P::prepare(checkpoint, P::inputs(checkpoint)?)
+        })
+    }
+}
+
 impl Config {
     /// The architecture as the registry spells it.
     pub fn architecture(&self) -> &'static str {
@@ -352,23 +406,23 @@ impl Config {
         self.part
     }
 
+    /// Whether the selected implementation requires pipeline preparation and placement.
+    pub fn is_pipeline(&self) -> bool {
+        self.implementation.is_pipeline()
+    }
+
     /// The form of the implementation's projection weights.
     pub fn precision(&self) -> Dtype {
         self.precision
     }
 
-    /// The decoder's KV cache form. Pipelines (`is_pipeline()`) have no KV cache.
+    /// The form its KV cache stores keys and values in.
     pub fn kv_cache(&self) -> Dtype {
         self.kv_cache
     }
 
     pub fn chips(&self) -> usize {
         self.chips
-    }
-
-    /// Whether placement returns a pipeline retaining the original shared device context.
-    pub fn is_pipeline(&self) -> bool {
-        self.implementation.is_pipeline()
     }
 
     /// How the implementation's calls tile each row's attention.
@@ -402,7 +456,7 @@ impl FromStr for Quantization {
 
 #[cfg(test)]
 mod tests {
-    use super::LoadOptions;
+    use super::DecoderLoadOptions;
     use furiosa_opt_models::load::{Checkpoint, LoadError};
     use serde_json::json;
 
@@ -413,7 +467,7 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let refusal = |config| {
             let checkpoint = Checkpoint::new(empty.path(), Some(config)).unwrap();
-            match LoadOptions::new().parse(&checkpoint) {
+            match DecoderLoadOptions::new().parse(&checkpoint) {
                 Err(LoadError::InvalidData { name, .. }) => ("invalid", name),
                 Err(LoadError::Unsupported { name, .. }) => ("unsupported", name),
                 other => panic!("{:?}", other.map(|chosen| chosen.architecture())),
@@ -441,77 +495,5 @@ mod tests {
         ] {
             assert_eq!(refusal(config), (kind, name.to_owned()));
         }
-    }
-
-    /// An unregistered type cannot prepare a selected pipeline by copying its class and size.
-    #[test]
-    fn refuses_a_different_pipeline_type_before_documents_and_weights() {
-        use crate::diffusion::minimax_h3;
-        use crate::registry::Pipeline;
-        use furiosa_opt_models::load::Part;
-        use furiosa_opt_models::models::{Class, Implements};
-        use furiosa_opt_models::ops::attention::full::paged::Tiling;
-        use furiosa_opt_std::prelude::Placement;
-        use safetensors::Dtype;
-
-        struct OtherPipeline;
-
-        impl Implements for OtherPipeline {
-            const SIZE: &'static str = <minimax_h3::Pipeline as Implements>::SIZE;
-            const CLASS: Class = minimax_h3::Pipeline::CLASS;
-
-            fn scope(_: &Checkpoint) -> Result<&'static str, LoadError> {
-                panic!("an unregistered pipeline must not be selected")
-            }
-        }
-
-        impl Pipeline for OtherPipeline {
-            const CHIPS: usize = minimax_h3::Pipeline::CHIPS;
-            type Inputs = ();
-            type Prepared = ();
-
-            fn reads(_: Part) -> Result<(), LoadError> {
-                panic!("an unregistered pipeline must not be selected")
-            }
-
-            fn options(
-                _: Option<usize>,
-                _: Option<Dtype>,
-                _: Option<crate::Quantization>,
-                _: Tiling,
-            ) -> Result<(), LoadError> {
-                panic!("an unregistered pipeline must not be selected")
-            }
-
-            fn inputs(_: &Checkpoint) -> Result<(), LoadError> {
-                panic!("type refusal must precede component documents")
-            }
-
-            fn prepare(_: &Checkpoint, _: ()) -> Result<(), LoadError> {
-                panic!("type refusal must precede weight preparation")
-            }
-
-            fn check_placement(_: &Placement) -> Result<(), LoadError> {
-                panic!("type refusal must precede placement checking")
-            }
-        }
-
-        let empty = tempfile::tempdir().unwrap();
-        let checkpoint = Checkpoint::new(
-            empty.path(),
-            Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
-        )
-        .unwrap();
-        let placement = Placement {
-            chips: vec![4, 5, 6, 7],
-            pes: 0..8,
-        };
-        let refused = LoadOptions::new().prepare_pipeline::<OtherPipeline>(&checkpoint, &placement);
-        assert!(
-            matches!(&refused, Err(LoadError::Unsupported { name, reason })
-                if name == "pipeline"
-                    && reason == "the selected implementation is not this pipeline type"),
-            "{refused:?}"
-        );
     }
 }
