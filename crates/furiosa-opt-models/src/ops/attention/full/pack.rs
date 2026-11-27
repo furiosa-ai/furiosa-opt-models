@@ -171,34 +171,36 @@ struct RunInput<C: M> {
 /// Retain it until all launches borrowing it finish. Decode once at entry and share the local
 /// plan between K and V; reading counts between transfers can wait for previous DMA work.
 #[derive(DeviceSend)]
-pub struct PackInputs<R, S, C: M, const N: usize> {
+pub struct PackInputs<R, S, C: M, const N: usize, const MIN_KEYS: usize = 0> {
     start: Value<C>,
     rows: Value<C>,
     count: Value<C>,
-    keys: Value<C>,
+    keys: flash::KeyCount<S, C, MIN_KEYS>,
     runs: [RunInput<C>; N],
     shape: PhantomData<(R, S)>,
 }
 
-impl<R: AxisName, S: AxisName, C: M, const N: usize> PackInputs<R, S, C, N> {
+impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize>
+    PackInputs<R, S, C, N, MIN_KEYS>
+{
     pub async fn upload(device: &mut Device, plan: &PackPlan<R, S, N>) -> io::Result<Self> {
         let (header, _) = plan.row_counts();
-        let mut upload = async |value| {
+        let upload = async |device: &mut Device, value| {
             HostTensor::<i32, m![1]>::from_vec([value])
                 .to_hbm::<C, m![1]>(&mut device.pdma)
                 .await
                 .map_err(io::Error::other)
         };
-        let start = upload(header[0]).await?;
-        let rows = upload(header[1]).await?;
-        let count = upload(header[2]).await?;
-        let keys = upload(header[3]).await?;
+        let start = upload(device, header[0]).await?;
+        let rows = upload(device, header[1]).await?;
+        let count = upload(device, header[2]).await?;
+        let keys = flash::KeyCount::upload(device, plan.key_count()).await?;
         let mut runs = Vec::with_capacity(N);
         for run in plan.runs {
             runs.push(RunInput {
-                source: upload(run.source as i32).await?,
-                destination: upload(run.destination as i32).await?,
-                rows: upload(run.rows as i32).await?,
+                source: upload(device, run.source as i32).await?,
+                destination: upload(device, run.destination as i32).await?,
+                rows: upload(device, run.rows as i32).await?,
             });
         }
         Ok(Self {
@@ -215,7 +217,7 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize> PackInputs<R, S, C, N> {
 
     /// The same immutable row-count tensor may supply attention's visible-key limit.
     pub fn key_count(&self) -> &Value<C> {
-        &self.keys
+        self.keys.as_value()
     }
 
     /// Decode before numerical work. The opaque payload comes only from host validation;
@@ -230,7 +232,7 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize> PackInputs<R, S, C, N> {
         let start = self.start.extent::<m![R]>();
         let rows = self.rows.extent::<m![R]>();
         let count = self.count.extent::<m![{ Symbol<Slots<N>> }]>();
-        let keys = self.keys.extent::<m![{ Symbol<KeyRows<S>> }]>();
+        let keys = self.key_count().extent::<m![{ Symbol<KeyRows<S>> }]>();
         let mut index = 0;
         let runs = [(); N].map(|_| {
             let source = self.runs[index].source.extent::<m![R]>();
@@ -253,6 +255,13 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize> PackInputs<R, S, C, N> {
             runs,
             shape: PhantomData,
         }
+    }
+}
+
+impl<R, S, C: M, const N: usize> PackInputs<R, S, C, N, { flash::SINGLE_PASS_MIN_KEYS }> {
+    /// The same uploaded extent, checked for the SinglePass sweep.
+    pub(crate) fn flash_key_count(&self) -> &flash::KeyCount<S, C> {
+        &self.keys
     }
 }
 

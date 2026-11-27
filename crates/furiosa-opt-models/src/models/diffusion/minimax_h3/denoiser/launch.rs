@@ -15,7 +15,7 @@ use crate::ops::{
         packed::{Join, Split, Timestep, Trim},
     },
 };
-use crate::tensor::{axis::Rows, memory::Hbm, scalar::Value};
+use crate::tensor::{axis::Rows, memory::Hbm};
 use furiosa_opt_std::prelude::*;
 
 /// Joined text/audio/video hidden rows on the pipeline's four chips.
@@ -70,7 +70,7 @@ type RefinerLayerState = ((RefinerQkvState, ()), ((), ((), ())));
 impl<'e, const N: usize, K: AxisName>
     Module<
         Hidden<crate::ops::index::packed::Span<N, N>>,
-        (&'e flash::Visible<K, Chips>, &'e Value<Chips>),
+        (&'e flash::Visible<K, Chips>, &'e flash::KeyCount<K, Chips>),
         &mut (),
     > for RefinerLayer<'_, '_>
 {
@@ -78,7 +78,7 @@ impl<'e, const N: usize, K: AxisName>
     fn forward(
         &self,
         device: &mut Device,
-        (mask, bound): (&'e flash::Visible<K, Chips>, &'e Value<Chips>),
+        (mask, bound): (&'e flash::Visible<K, Chips>, &'e flash::KeyCount<K, Chips>),
         _: &mut (),
         input: Hidden<crate::ops::index::packed::Span<N, N>>,
     ) -> Self::Output {

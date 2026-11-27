@@ -4,7 +4,6 @@ use super::{Copy, Rows, Text};
 use crate::Op;
 use crate::ops::attention::flash::{self, HeadPairs, Rows as TileRows};
 use crate::ops::index::packed::Span;
-use crate::tensor::scalar;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -12,7 +11,7 @@ type Inputs<'a, const LIVE: usize, const ROWS: usize, W, K, Chips> = (
     &'a Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
     &'a Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
     &'a Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-    (&'a flash::Visible<K, Chips>, &'a scalar::Value<Chips>),
+    (&'a flash::Visible<K, Chips>, &'a flash::KeyCount<K, Chips>),
 );
 
 /// Repeat finite envelope rows into the query tile and head-major key spans, attend with
@@ -38,7 +37,10 @@ where
                 &'a flash::Queries<TileRows, HeadPairs<W>, Chips>,
                 &'a flash::Tokens<K, HeadPairs<W>, Chips>,
                 &'a flash::Tokens<K, HeadPairs<W>, Chips>,
-                (&'a flash::Scattered<'a, K, Chips>, &'a scalar::Value<Chips>),
+                (
+                    &'a flash::Scattered<'a, K, Chips>,
+                    &'a flash::KeyCount<K, Chips>,
+                ),
             ),
             Output = flash::Queries<TileRows, HeadPairs<W>, Chips>,
         >,

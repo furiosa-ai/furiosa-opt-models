@@ -788,7 +788,7 @@ impl<
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        (&flash::Visible<K, Chips>, &scalar::Value<Chips>),
+        (&flash::Visible<K, Chips>, &flash::KeyCount<K, Chips>),
     )> for Attention<PhantomData<Heads>, F32<BITS>, { Strategy::Items }, { Flash::SinglePass }>
 {
     type Output = Rows<bf16, Text<LIVE, ROWS>, W, Chips>;
@@ -800,7 +800,7 @@ impl<
             &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
             &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
             &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            (&flash::Visible<K, Chips>, &scalar::Value<Chips>),
+            (&flash::Visible<K, Chips>, &flash::KeyCount<K, Chips>),
         ),
     ) -> Self::Output {
         text::attend::<LIVE, ROWS, W, Heads, K, Chips, _>(
@@ -2903,11 +2903,11 @@ mod envelope_tests {
 
     use crate::Op;
     use crate::ops::attention::Attention;
-    use crate::ops::attention::flash::{Head, Span, Visible};
+    use crate::ops::attention::flash::{Head, KeyCount, Span, Visible};
     use crate::ops::index::packed;
     use crate::specialize::attention::{Flash, Strategy};
     use crate::tensor::parallel::Shard;
-    use crate::tensor::scalar::{F32, Value};
+    use crate::tensor::scalar::F32;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::marker::PhantomData;
@@ -2918,7 +2918,7 @@ mod envelope_tests {
     type Chips = m![{ Symbol<Shard<4>> }];
     type Rows = packed::Rows<Envelope, Width, Chips>;
     type Mask = Visible<Spans, Chips>;
-    type Operands<'a> = (&'a Rows, &'a Rows, &'a Rows, &'a Mask, &'a Value<Chips>);
+    type Operands<'a, B> = (&'a Rows, &'a Rows, &'a Rows, &'a Mask, &'a B);
     type Ordinary = Attention<PhantomData<Heads>, F32<SCALE>>;
 
     const SCALE: usize = (std::f32::consts::FRAC_1_SQRT_2 / 8.).to_bits() as usize;
@@ -2935,10 +2935,15 @@ mod envelope_tests {
     }
 
     #[device(chip = 4)]
-    fn attend<A>(device: &mut Device, attention: &A, (q, k, v, mask, bound): Operands<'_>) -> Rows
+    fn attend<A, B>(
+        device: &mut Device,
+        attention: &A,
+        (q, k, v, mask, bound): Operands<'_, B>,
+    ) -> Rows
     where
         A: DeviceSend,
-        A: for<'a> Op<(&'a Rows, &'a Rows, &'a Rows, (&'a Mask, &'a Value<Chips>)), Output = Rows>,
+        A: for<'a> Op<(&'a Rows, &'a Rows, &'a Rows, (&'a Mask, &'a B)), Output = Rows>,
+        B: DeviceSend,
     {
         attention.forward(device, (q, k, v, (mask, bound)))
     }
@@ -3078,8 +3083,7 @@ mod envelope_tests {
         let mut k = Rows::alloc(&device).unwrap();
         let mut v = Rows::alloc(&device).unwrap();
         let mut mask = Mask::alloc(&device).unwrap();
-        let bound: Value<Chips> = HostTensor::<i32, m![1]>::from_vec([KEY_BOUND as i32])
-            .to_hbm(&mut device.pdma)
+        let bound = KeyCount::<Spans, Chips>::upload(&mut device, KEY_BOUND)
             .await
             .unwrap();
         let single_pass = Attention::<
@@ -3136,7 +3140,11 @@ mod envelope_tests {
                 } else {
                     launch(
                         attend,
-                        (&mut device, &ordinary, (&q, &k, &v, &mask, &bound)),
+                        (
+                            &mut device,
+                            &ordinary,
+                            (&q, &k, &v, &mask, bound.as_value()),
+                        ),
                     )
                     .await
                     .unwrap()

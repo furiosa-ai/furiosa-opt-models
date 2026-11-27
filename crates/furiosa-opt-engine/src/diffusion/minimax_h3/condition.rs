@@ -13,7 +13,7 @@ use furiosa_opt_models::ops::{
     attention::flash,
     index::{gather::RowStorage, packed::Span},
 };
-use furiosa_opt_models::tensor::{axis::Rows, memory::alias, scalar::Value};
+use furiosa_opt_models::tensor::{axis::Rows, memory::alias};
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};
 
@@ -84,7 +84,10 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             Loadable::<(
                 &mut Device,
                 &kernel::RefinerLayer<'_, '_>,
-                (&flash::Visible<RefinerKeys, Chips>, &Value<Chips>),
+                (
+                    &flash::Visible<RefinerKeys, Chips>,
+                    &flash::KeyCount<RefinerKeys, Chips>,
+                ),
                 &mut (),
                 Hidden<N>,
             )>::load(kernel::refine, device)
@@ -320,12 +323,9 @@ impl<const N: usize> Prepared<N> {
             .to_hbm(&mut device.pdma)
             .await
             .map_err(io::Error::other)?;
-        let bound = HostTensor::<i32, m![1]>::from_vec([
-            i32::try_from(keys).expect("refiner bound fits I32")
-        ])
-        .to_hbm(&mut device.pdma)
-        .await
-        .map_err(io::Error::other)?;
+        // The refiner repeats its initialized text envelope across three spans. A short prompt
+        // changes visibility inside that envelope while the key work extent stays full.
+        let bound = flash::KeyCount::upload(device, keys).await?;
         Ok(Metadata {
             rows: self.rows,
             offsets,
@@ -339,7 +339,7 @@ struct Metadata<const N: usize> {
     rows: RowStorage<Encoded, bf16, Chips>,
     offsets: HbmTensor<i32, Chips, m![{Symbol<Span<N,N>>}]>,
     visible: flash::Visible<RefinerKeys, Chips>,
-    bound: Value<Chips>,
+    bound: flash::KeyCount<RefinerKeys, Chips>,
 }
 
 fn invalid(message: &str) -> io::Error {

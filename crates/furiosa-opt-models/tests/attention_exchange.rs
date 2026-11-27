@@ -4,13 +4,15 @@
 #![register_tool(furiosa_opt)]
 
 use furiosa_opt_models::ops::attention::Attention;
-use furiosa_opt_models::ops::attention::flash::{Duo, Head, Queries, Span, Tokens, Visible};
+use furiosa_opt_models::ops::attention::flash::{
+    Duo, Head, KeyCount, Queries, Span, Tokens, Visible,
+};
 use furiosa_opt_models::ops::collective::{Exchange, Pieces};
 use furiosa_opt_models::specialize::attention::{Flash, Strategy};
 use furiosa_opt_models::tensor::axis::Rows;
 use furiosa_opt_models::tensor::live::{BlockPrefix, ExtentRange, Live, PrefixInputs, PrefixPlan};
 use furiosa_opt_models::tensor::parallel::{Parallel, Part, Shard};
-use furiosa_opt_models::tensor::scalar::{F32, Value};
+use furiosa_opt_models::tensor::scalar::F32;
 use furiosa_opt_models::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
@@ -33,7 +35,7 @@ type Operands<'a> = (
     &'a Kv,
     &'a Kv,
     &'a Visibility,
-    &'a Value<Chips>,
+    &'a KeyCount<Spans, Chips>,
     &'a Work,
 );
 
@@ -122,13 +124,6 @@ fn shifts(keys: usize) -> [f64; 17] {
 fn expected(row: usize, chip: usize, head: usize, channel: usize, shifts: &[f64; 17]) -> f64 {
     let class = (row * 7 + chip * 5 + head * 3) % shifts.len();
     f64::from(base(chip, head, channel)) + shifts[class]
-}
-
-async fn scalar(device: &mut Device, value: usize) -> Value<Chips> {
-    HostTensor::<i32, m![{ Chips }, 1]>::from_vec([i32::try_from(value).unwrap(); CHIPS])
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap()
 }
 
 async fn inputs(device: &mut Device, work: usize, keys: usize) -> (Query, Kv, Kv, Visibility) {
@@ -274,7 +269,7 @@ async fn compact_live_attention_feeds_whole_exchange_in_one_module_launch() {
     for (work, keys) in [(9472, 37787), (9984, 39758), (9728, 37839)] {
         let mut output: Output = buffer.try_into().unwrap();
         let (query, key, value, visible) = inputs(&mut device, work, keys).await;
-        let key_count = scalar(&mut device, keys).await;
+        let key_count = KeyCount::upload(&mut device, keys).await.unwrap();
         let plan = PrefixPlan::<(), Capacity, Transfers, Rows<1>>::new(
             BlockPrefix::try_over(work).unwrap(),
         )

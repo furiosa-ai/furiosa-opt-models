@@ -23,6 +23,8 @@ use crate::tensor::scalar;
 use crate::tensor::scalar::Value;
 use core::marker::PhantomData;
 
+pub use single_pass::{KeyCount, SINGLE_PASS_MIN_KEYS};
+
 mod single_pass;
 
 axes![
@@ -2304,7 +2306,7 @@ mod tests {
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 
-    use super::{Duo, Head, Queries, Rows, Span, Tokens, Visible};
+    use super::{Duo, Head, KeyCount, Queries, Rows, Span, Tokens, Visible};
     use crate::ops::attention::Attention;
     use crate::ops::normalization::tests::random;
     use crate::specialize::attention::{Flash, Strategy};
@@ -2337,7 +2339,7 @@ mod tests {
         key: &Tokens<Spans, Pairs>,
         value: &Tokens<Spans, Pairs>,
         visible: &Visible<Spans>,
-        keys: &Value,
+        keys: &KeyCount<Spans>,
         output: &mut Queries<Rows, Pairs>,
         single_pass: &Value,
     ) {
@@ -2355,7 +2357,7 @@ mod tests {
             >::default()
             .forward(device, (query, key, value, (visible, keys)))
         } else {
-            attention.forward(device, (query, key, value, (visible, keys)))
+            attention.forward(device, (query, key, value, (visible, keys.as_value())))
         };
         result
             .view()
@@ -2369,7 +2371,7 @@ mod tests {
         key: &Tokens<Three, Seven>,
         value: &Tokens<Three, Seven>,
         visible: &Visible<Three>,
-        keys: &Value,
+        keys: &KeyCount<Three>,
         queries: &Value,
         start: &Value,
         scattered: &Value,
@@ -2460,11 +2462,7 @@ mod tests {
                 (0, 0),
                 (0, 128),
             ] {
-                // Empty work must not inspect even a zero key count.
-                let keys = count(if rows == 0 { 0 } else { live_keys })
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
+                let keys = KeyCount::upload(&mut device, live_keys).await.unwrap();
                 let queries = count(rows).to_hbm(&mut device.pdma).await.unwrap();
                 let origin = count(start).to_hbm(&mut device.pdma).await.unwrap();
                 let output = launch(
@@ -2515,7 +2513,7 @@ mod tests {
         key: &Tokens<Twenty, Seven>,
         value: &Tokens<Twenty, Seven>,
         visible: &Visible<Twenty>,
-        keys: &Value,
+        keys: &KeyCount<Twenty>,
         queries: &Value,
         start: &Value,
     ) -> Queries<R, Seven> {
@@ -2626,10 +2624,7 @@ mod tests {
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap();
-                let keys = count(if rows == 0 { 0 } else { live_keys })
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
+                let keys = KeyCount::upload(&mut device, live_keys).await.unwrap();
                 let queries = count(rows).to_hbm(&mut device.pdma).await.unwrap();
                 let origin = count(start).to_hbm(&mut device.pdma).await.unwrap();
                 let output = launch(
@@ -2739,7 +2734,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let count = count(live).to_hbm(&mut device.pdma).await.unwrap();
+        let count = KeyCount::upload(&mut device, live).await.unwrap();
         let mut output: Queries<Rows, Pairs> =
             HostTensor::<bf16, m![Rows, Pairs, Duo, Head]>::zero()
                 .to_hbm(&mut device.pdma)

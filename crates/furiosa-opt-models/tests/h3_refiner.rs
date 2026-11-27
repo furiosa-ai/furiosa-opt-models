@@ -12,9 +12,9 @@ use furiosa_opt_models::Module;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, Named};
 use furiosa_opt_models::models::diffusion::minimax_h3::{embeddings::Chips, transformer};
 use furiosa_opt_models::modules::attention;
-use furiosa_opt_models::ops::attention::flash::{Span as KeySpan, Visible};
+use furiosa_opt_models::ops::attention::flash::{KeyCount, Span as KeySpan, Visible};
 use furiosa_opt_models::ops::index::packed::Span;
-use furiosa_opt_models::tensor::{memory::Hbm, scalar::Value};
+use furiosa_opt_models::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
 use safetensors::Dtype;
@@ -36,7 +36,7 @@ fn refine(
     model: &Model<&Hbm>,
     input: Hidden,
     mask: &Mask,
-    bound: &Value<Chips>,
+    bound: &KeyCount<Spans, Chips>,
 ) -> Hidden {
     let mut state: State = Default::default();
     model.forward(
@@ -228,8 +228,7 @@ async fn loaded_two_layer_refiner_matches_analytic_values() {
     let model: Model = checkpoint().load(&mut device).unwrap();
     let view = Model::<&Hbm>::load(&mut Context::new(None), &model).unwrap();
     let mut mask = Mask::alloc(&device).unwrap();
-    let bound: Value<Chips> = HostTensor::<i32, m![1]>::from_vec([6144])
-        .to_hbm(&mut device.pdma)
+    let bound = KeyCount::upload(&mut device, Spans::SIZE * KeySpan::SIZE)
         .await
         .unwrap();
     for valid in [128, 2048, 129, 1, 128] {

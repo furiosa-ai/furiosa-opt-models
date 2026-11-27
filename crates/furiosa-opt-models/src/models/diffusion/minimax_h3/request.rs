@@ -14,7 +14,6 @@ use crate::ops::rotary::Rotation;
 use crate::tensor::{
     axis::Rows,
     live::{BlockPrefix, ExtentRange, PrefixInputs, PrefixPlan},
-    scalar::Value,
 };
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -169,7 +168,7 @@ pub struct Inputs<R: AxisName, K: AxisName, T, A, V> {
 pub struct BlockInputs<R, K> {
     spans: SpanInputs<R, Chips, TEXT_STRIP>,
     blocks: PrefixInputs<R, Transfers, Rows<ROW_BLOCK>, Chips>,
-    keys: PackInputs<Pieces<R, PARTS>, K, Chips, KEY_RUNS>,
+    keys: PackInputs<Pieces<R, PARTS>, K, Chips, KEY_RUNS, { flash::SINGLE_PASS_MIN_KEYS }>,
 }
 
 impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
@@ -180,7 +179,7 @@ impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
             spans: self.spans.read(),
             prefix: self.blocks.read(),
             keys: self.keys.read(),
-            key_count: self.keys.key_count(),
+            key_count: self.keys.flash_key_count(),
         }
     }
 }
@@ -191,7 +190,7 @@ pub struct BlockCall<'a, R, K> {
     spans: SpanPlan<R, TEXT_STRIP>,
     prefix: WorkPlan<R>,
     keys: Keys<R, K>,
-    key_count: &'a Value<Chips>,
+    key_count: &'a flash::KeyCount<K, Chips>,
 }
 
 impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
@@ -211,7 +210,7 @@ impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
         &self.keys
     }
 
-    pub fn key_count(&self) -> &Value<Chips> {
+    pub fn key_count(&self) -> &flash::KeyCount<K, Chips> {
         self.key_count
     }
 }
