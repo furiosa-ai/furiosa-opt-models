@@ -90,8 +90,8 @@ impl Decoder {
             Loadable::<(
                 &mut Device,
                 &&video::Layer<Chips, &Hbm>,
-                &video::Context,
-                &mut (),
+                &video::LayerContext<'_>,
+                &mut video::LayerState,
                 video::Residual,
             )>::load(kernel::layer, device)
             .map_err(io::Error::other)?;
@@ -274,8 +274,8 @@ impl Decoder {
                 let accepted = launches.forward_into_tracked(
                     model,
                     kernel::layer,
-                    work.context.as_ref(),
-                    &mut (),
+                    &work.context.layer(),
+                    &mut video::LayerState::default(),
                     input,
                     &mut output,
                 )?;

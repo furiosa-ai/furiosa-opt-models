@@ -11,19 +11,21 @@
 
 use super::embeddings::Chips;
 use crate::load::{Load, Named};
-use crate::modules::{attention, residual};
-use crate::ops::attention::single;
+use crate::modules::{attention, feedforward, residual::Residual as ResidualBlock};
+use crate::ops::attention::{Attention as Attend, single};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
 use crate::tensor::form::Weight;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::memory::{Hbm, Memory};
-use crate::{Layers, Module, Rolled, Sequential, Then};
+use crate::tensor::scalar::F32;
+use crate::{First, Layers, Module, Rolled, Sequential, Then};
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub use input::{Hidden, Parts};
-pub use rotation::Context;
+pub use rotation::{Context, LayerContext};
 
 pub mod input;
 pub mod parameters;
@@ -59,7 +61,12 @@ impl<I, A, B, N, H> !crate::Op<I> for Model<A, B, N, H> {}
 impl<'x, 'e, C: M, E, B, N, H> Module<&'x Latent<C>, &'e Context<C>, &mut ()> for Model<E, B, N, H>
 where
     E: for<'s> Module<&'x Latent<C>, &'e Context<C>, &'s mut ((), ()), Output = Residual<C>>,
-    B: for<'s> Module<Residual<C>, &'e Context<C>, &'s mut [(); DEPTH], Output = Residual<C>>,
+    B: for<'s, 'c> Module<
+            Residual<C>,
+            &'c LayerContext<'e, C>,
+            &'s mut [LayerState; DEPTH],
+            Output = Residual<C>,
+        >,
     N: for<'s, 'r> Module<&'r Residual<C>, &'e Context<C>, &'s mut (), Output = Normalized<C>>,
     H: for<'s, 'r> Module<&'r Normalized<C>, &'e Context<C>, &'s mut (), Output = Pixels<C>>,
 {
@@ -75,11 +82,13 @@ where
         let hidden = self
             .embedding
             .forward(&mut *device, context, &mut ((), ()), input);
-        let hidden = self
-            .body
-            .forward(&mut *device, context, &mut [(); DEPTH], hidden);
-        let hidden = self.norm.forward(&mut *device, context, &mut (), &hidden);
-        self.head.forward(device, context, &mut (), &hidden)
+        let hidden = self.body.forward(
+            &mut *device,
+            &context.layer(),
+            &mut [LayerState::default(); DEPTH],
+            hidden,
+        );
+        Then(&self.norm, &self.head).forward(device, context, &mut ((), ()), &hidden)
     }
 }
 
@@ -93,131 +102,38 @@ pub type Embedding<C = Chips, X = Hbm> = Sequential<
 >;
 
 /// One FP32 pre-norm transformer layer, with independent attention and MLP scales.
-pub type Layer<C = Chips, X = Hbm> = Block<Norm<C, X>, Attention<C, X>, Mlp<C, X>, Add<C, X>>;
-
-/// Checkpoint names of one layer; the two shared residual compositions define its execution.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Norm, Attention, FeedForward, Add))]
-pub struct Block<Norm, Attention, FeedForward, Add> {
-    pub norm1: Norm,
-    pub attn: Attention,
-    pub scale1: Add,
-    pub norm2: Norm,
-    pub ff: FeedForward,
-    pub scale2: Add,
-}
-
-impl<I, N, A, F, S> !crate::Op<I> for Block<N, A, F, S> {}
-
-impl<X, Y, Z, N, A, F, S, E: Copy> Module<X, E, &mut ()> for Block<N, A, F, S>
-where
-    N: for<'s, 'x> Module<&'x X, E, &'s mut (), Output = Y>,
-    A: for<'s, 'x> Module<&'x Y, E, &'s mut (), Output = Z>,
-    F: for<'s, 'x> Module<&'x Y, E, &'s mut (), Output = Z>,
-    S: for<'s, 'x, 'z> Module<(&'x X, &'z Z), E, &'s mut (), Output = X>,
-{
-    type Output = X;
-
-    fn forward(&self, device: &mut Device, env: E, _: &mut (), input: X) -> X {
-        let hidden = residual::Residual(&self.norm1, &self.attn, &self.scale1).forward(
-            &mut *device,
-            env,
-            &mut (),
-            input,
-        );
-        residual::Residual(&self.norm2, &self.ff, &self.scale2).forward(
-            device,
-            env,
-            &mut (),
-            hidden,
-        )
-    }
-}
-
-/// Per-head projections, unit-gain Q/K normalization, one-span attention and output projection.
-pub type Attention<C = Chips, X = Hbm> = Attend<
-    attention::NormalizedQkv<
-        qkv::Projection<C, X>,
-        parameters::HeadNorm<C, X>,
-        parameters::HeadNorm<C, X>,
+pub type Layer<C = Chips, X = Hbm> = Sequential<
+    ResidualBlock<
+        Named<"norm1", Norm<C, X>>,
+        Named<"attn", Attention<C, X>>,
+        Named<"scale1", Add<C, X>>,
     >,
-    Linear<AttentionWidth, Hidden, C, X>,
+    ResidualBlock<Named<"norm2", Norm<C, X>>, Named<"ff", Mlp<C, X>>, Named<"scale2", Add<C, X>>>,
 >;
 
-/// The normalized projection reads `to_qkv.*`; the output reads `to_out.*`.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Qkv, Output))]
-pub struct Attend<Qkv, Output> {
-    #[load(rename = "to_qkv")]
-    pub qkv: Qkv,
-    #[load(rename = "to_out")]
-    pub output: Output,
-}
+/// Empty child states for attention and the feed-forward network, in layer order.
+pub type LayerState = ((((), ((), (), ())), ()), ((), ((), ())));
 
-impl<I, Q, O> !crate::Op<I> for Attend<Q, O> {}
-
-impl<'x, 'e, C: M, Q, O> Module<&'x Normalized<C>, &'e Context<C>, &mut ()> for Attend<Q, O>
-where
-    Q: for<'s> Module<
-            &'x Normalized<C>,
-            &'e Context<C>,
-            &'s mut ((), (), ()),
-            Output = (Major<C>, Major<C>, Major<C>),
+/// Per-head projections, unit-gain Q/K normalization, one-span attention and output projection.
+pub type Attention<C = Chips, X = Hbm> = attention::Full<
+    Sequential<
+        First,
+        attention::NormalizedQkv<
+            Named<"to_qkv", qkv::Projection<C, X>>,
+            parameters::HeadNorm<C, X>,
+            parameters::HeadNorm<C, X>,
         >,
-    O: for<'s, 'y> Module<&'y Major<C>, &'e Context<C>, &'s mut (), Output = Normalized<C>>,
-{
-    type Output = Normalized<C>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: &'e Context<C>,
-        _: &mut (),
-        input: &'x Normalized<C>,
-    ) -> Self::Output {
-        let (q, k, v) = self
-            .qkv
-            .forward(&mut *device, env, &mut ((), (), ()), input);
-        let attend: crate::ops::attention::Attention<
-            core::marker::PhantomData<Heads>,
-            crate::tensor::scalar::F32<SCALE>,
-        > = Default::default();
-        let attended = attend.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (&q, &k, &v, (&env.rotation, &env.visible)),
-        );
-        self.output.forward(device, env, &mut (), &attended)
-    }
-}
+    >,
+    Attend<PhantomData<Heads>, F32<SCALE>>,
+    Named<"to_out", Linear<AttentionWidth, Hidden, C, X>>,
+>;
 
 /// Packed gate/up projection, BF16 SiLU then product, and the BF16 down projection.
-pub type Mlp<C = Chips, X = Hbm> =
-    FeedForward<Linear<Hidden, GateUp<Intermediate>, C, X>, Linear<Intermediate, Hidden, C, X>>;
-
-/// The checkpoint's `ff.w1` and `ff.w2` weights, composed through the public SwiGLU leaf.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Up, Down))]
-pub struct FeedForward<Up, Down> {
-    pub w1: Up,
-    pub w2: Down,
-}
-
-impl<I, U, D> !crate::Op<I> for FeedForward<U, D> {}
-
-impl<X, Y, Z, O, U, D, E: Copy> Module<&X, E, &mut ()> for FeedForward<U, D>
-where
-    U: for<'s, 'x> Module<&'x X, E, &'s mut (), Output = Y>,
-    SwiGlu: for<'s, 'x> Module<&'x Y, E, &'s mut (), Output = Z>,
-    D: for<'s, 'x> Module<&'x Z, E, &'s mut (), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, env: E, _: &mut (), input: &X) -> O {
-        Then(&self.w1, Then(SwiGlu, &self.w2)).forward(device, env, &mut ((), ((), ())), input)
-    }
-}
+pub type Mlp<C = Chips, X = Hbm> = feedforward::Mlp<
+    Named<"w1", Linear<Hidden, GateUp<Intermediate>, C, X>>,
+    SwiGlu,
+    Named<"w2", Linear<Intermediate, Hidden, C, X>>,
+>;
 
 /// Ordinary BF16 coefficients and a BF16-rounded FP32 bias, retaining generic storage.
 pub type Linear<In, Out, C = Chips, X = Hbm> = parameters::Dense<

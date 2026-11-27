@@ -2,6 +2,7 @@
 
 use super::{Chips, HeadWidth, LIVE, Rows, TOKENS};
 use crate::load::{self, Load, LoadError};
+use crate::modules::attention;
 use crate::ops::attention::{flash::Span, single};
 use furiosa_opt_std::prelude::*;
 use half::f16;
@@ -13,6 +14,21 @@ use half::f16;
 pub struct Context<C: M = Chips> {
     pub rotation: single::Rotation<C>,
     pub visible: single::Visible<C>,
+}
+
+/// Each layer borrows the tile's rotation and visibility for full attention.
+pub type LayerContext<'a, C = Chips> =
+    attention::Context<(), (), (&'a single::Rotation<C>, &'a single::Visible<C>)>;
+
+impl<C: M> Context<C> {
+    /// Borrow the existing tile tables without transferring or duplicating them.
+    pub fn layer(&self) -> LayerContext<'_, C> {
+        LayerContext {
+            positions: (),
+            write: (),
+            read: (&self.rotation, &self.visible),
+        }
+    }
 }
 
 impl<C: M + 'static> Context<C> {
