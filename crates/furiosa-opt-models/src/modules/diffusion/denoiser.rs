@@ -5,6 +5,7 @@ use crate::load::Load;
 use crate::tensor::image::Vector;
 use crate::tensor::memory::residency::Residency;
 use crate::{First, Layers, Module, Unrolled};
+use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -633,8 +634,8 @@ where
     }
 }
 
-/// The heads on a packed sequence's media: its media spans split out, then each in rows of its
-/// own, then the heads with the condition.
+/// The heads on a packed sequence's media, with an optional materializer after the split.
+/// Use `()` when the split already returns the media rows consumed by the heads.
 #[derive(DeviceSend, Load)]
 pub struct PackedHead<Split, Materialize, Head> {
     #[load(rename = "")]
@@ -646,18 +647,56 @@ pub struct PackedHead<Split, Materialize, Head> {
 }
 
 /// The state is the heads' slot.
-impl<X, C, P, Y, O, S, Split, Materialize, Head, Env: Copy> Module<(X, C), Env, S>
+impl<X, C, P, O, S, Split, Materialize, Head, Env: Copy> Module<(X, C), Env, S>
     for PackedHead<Split, Materialize, Head>
 where
     Split: for<'d> Module<X, Env, &'d mut (), Output = P>,
-    Materialize: for<'d, 'p> Module<&'p P, Env, &'d mut (), Output = Y>,
-    Head: for<'y> Module<(&'y Y, C), Env, S, Output = O>,
+    Materialize: MediaRows<P, Env>,
+    Head: for<'y> Module<(&'y Materialize::Rows, C), Env, S, Output = O>,
 {
     type Output = O;
 
     fn forward(&self, device: &mut Device, env: Env, state: S, (hidden, condition): (X, C)) -> O {
         let spans = self.split.forward(&mut *device, env, &mut (), hidden);
-        let media = self.materialize.forward(&mut *device, env, &mut (), &spans);
-        self.head.forward(device, env, state, (&media, condition))
+        let media = self.materialize.rows(&mut *device, env, &spans);
+        self.head
+            .forward(device, env, state, (media.borrow(), condition))
+    }
+}
+
+/// A materializer owns its output. With no materializer, the head borrows the split's output.
+trait MediaRows<P, Env> {
+    type Rows;
+    type Prepared<'p>: Borrow<Self::Rows>
+    where
+        P: 'p;
+
+    fn rows<'p>(&self, device: &mut Device, env: Env, spans: &'p P) -> Self::Prepared<'p>;
+}
+
+impl<P, Env, Y, M> MediaRows<P, Env> for M
+where
+    M: for<'d, 'p> Module<&'p P, Env, &'d mut (), Output = Y>,
+{
+    type Rows = Y;
+    type Prepared<'p>
+        = Y
+    where
+        P: 'p;
+
+    fn rows(&self, device: &mut Device, env: Env, spans: &P) -> Y {
+        self.forward(device, env, &mut (), spans)
+    }
+}
+
+impl<P, Env> MediaRows<P, Env> for () {
+    type Rows = P;
+    type Prepared<'p>
+        = &'p P
+    where
+        P: 'p;
+
+    fn rows<'p>(&self, _: &mut Device, _: Env, media: &'p P) -> &'p P {
+        media
     }
 }

@@ -7,7 +7,7 @@ use crate::models::diffusion::minimax_h3::{
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},
     joint, transformer,
 };
-use crate::modules::attention;
+use crate::modules::{attention, diffusion::PackedHead};
 use crate::ops::{
     attention::flash,
     index::{
@@ -120,6 +120,8 @@ pub type EmbeddedTime = HbmTensor<f32, Chips, m![Timestep, { Symbol<embeddings::
 pub type StepInput<'a, T, A, V> = (&'a Times, (&'a Video<V>, &'a Audio<A>), &'a Hidden<T>);
 
 /// Project media and timesteps, then join media with the request's conditioned text.
+/// `PackedEmbedding` trims time before the media projections. This launch trims it afterward
+/// and passes the projected media directly to the live join.
 #[derive(DeviceSend)]
 pub struct Embed<'a, 'w: 'a> {
     /// Borrowed media and timestep projections.
@@ -200,8 +202,11 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
         (hidden, time): (&'i Hidden<R>, &'i EmbeddedTime),
     ) -> Self::Output {
         let rows = inputs.rows.read();
-        let media = crate::Op::forward(&Split, &mut *device, (hidden, &rows));
-        self.model
-            .forward(device, (), &mut ((), ()), (&media, time))
+        PackedHead {
+            split: Split,
+            materialize: (),
+            head: self.model,
+        }
+        .forward(device, (), &mut ((), ()), ((hidden, &rows), time))
     }
 }
