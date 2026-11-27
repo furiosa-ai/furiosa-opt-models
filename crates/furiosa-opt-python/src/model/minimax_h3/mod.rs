@@ -10,7 +10,11 @@ use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyVal
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, PoisonError},
+    thread::{self, ThreadId},
+};
 
 mod input;
 
@@ -51,7 +55,17 @@ fn object(
     pipeline: Arc<engine::Pipeline>,
     context: Shared,
 ) -> PyResult<Py<Pipeline>> {
-    Py::new(py, (Pipeline, Component { pipeline, context }))
+    Py::new(
+        py,
+        (
+            Pipeline,
+            Component {
+                pipeline,
+                context,
+                callers: Arc::default(),
+            },
+        ),
+    )
 }
 
 /// Shared ownership and placement of a pipeline or any of its component views.
@@ -61,6 +75,74 @@ fn object(
 pub(super) struct Component {
     pipeline: Arc<engine::Pipeline>,
     context: Shared,
+    callers: Arc<Mutex<HashSet<ThreadId>>>,
+}
+
+impl Component {
+    fn admit(&self) -> PyResult<Admission> {
+        let thread = thread::current().id();
+        let mut callers = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
+        if !callers.insert(thread) {
+            return Err(reentry());
+        }
+        Ok(Admission {
+            callers: Arc::clone(&self.callers),
+            thread,
+        })
+    }
+}
+
+// A synchronous Python call cannot wait for a handle that the same caller still owns.
+// Each thread enters independently. The engine continues to serialize the actual device work.
+struct Admission {
+    callers: Arc<Mutex<HashSet<ThreadId>>>,
+    thread: ThreadId,
+}
+
+impl Admission {
+    fn transfer(&mut self) -> PyResult<()> {
+        let thread = thread::current().id();
+        if thread != self.thread {
+            let mut callers = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
+            if !callers.insert(thread) {
+                return Err(reentry());
+            }
+            callers.remove(&self.thread);
+            self.thread = thread;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.callers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.thread);
+    }
+}
+
+// Drop the device work before releasing the Python thread's admission.
+struct Admitted<T> {
+    work: T,
+    admission: Admission,
+}
+
+type AdmittedStep<T> = Admitted<(T, Arc<engine::Pipeline>)>;
+
+impl<T> Admitted<T> {
+    fn submit<U>(
+        mut self,
+        forward: impl FnOnce(T) -> Result<U, Error>,
+    ) -> Result<Admitted<U>, Error> {
+        self.admission.transfer()?;
+        let Self { work, admission } = self;
+        Ok(Admitted {
+            work: forward(work)?,
+            admission,
+        })
+    }
 }
 
 #[gen_stub_pymethods]
@@ -175,17 +257,24 @@ impl Transformer {
         })?;
         let values = input::parse(kwargs)?;
         let py = slf.py();
-        let pipeline = slf.into_super().pipeline.clone();
+        let component = slf.into_super();
+        let admission = component.admit()?;
+        let pipeline = Arc::clone(&component.pipeline);
         let call = py.detach(|| block_on(pipeline.prepare(values)))?;
         Ok(PreparedStep {
-            call: Mutex::new(Some((call, pipeline))),
+            call: Mutex::new(Some(Admitted {
+                work: (call, pipeline),
+                admission,
+            })),
         })
     }
 
     /// Start a new generation after the preceding call/result has retired.
     fn reset_cache(slf: PyRef<'_, Self>) -> Result<(), Error> {
         let py = slf.py();
-        let pipeline = slf.into_super().pipeline.clone();
+        let component = slf.into_super();
+        let _admission = component.admit()?;
+        let pipeline = Arc::clone(&component.pipeline);
         py.detach(|| block_on(pipeline.reset_cache()))?;
         Ok(())
     }
@@ -195,17 +284,17 @@ impl Transformer {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.minimax_h3")]
 pub(super) struct PreparedStep {
-    call: Mutex<Option<(engine::PreparedStep, Arc<engine::Pipeline>)>>,
+    call: Mutex<Option<AdmittedStep<engine::PreparedStep>>>,
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PreparedStep {
     fn forward(&self, py: Python<'_>) -> Result<Output, Error> {
-        let (call, pipeline) = take(&self.call)?;
-        let result = py.detach(|| block_on(call.forward()))?;
+        let result = take(&self.call)?
+            .submit(|(call, pipeline)| Ok((py.detach(|| block_on(call.forward()))?, pipeline)))?;
         Ok(Output {
-            result: Mutex::new(Some((result, pipeline))),
+            result: Mutex::new(Some(result)),
         })
     }
 
@@ -220,23 +309,25 @@ impl PreparedStep {
         if !decide.bind(py).is_callable() {
             return Err(PyTypeError::new_err("TeaCache decision must be callable").into());
         }
-        let (call, pipeline) = take(&self.call)?;
-        let mut callback_error = None;
-        let result = py.detach(|| {
-            block_on(call.forward_cached(|means| {
-                Python::attach(|py| decide.call1(py, (means,))?.extract::<bool>(py)).map_err(
-                    |error| {
-                        callback_error = Some(error);
-                        std::io::Error::other("TeaCache decision callback failed")
-                    },
-                )
-            }))
-        });
-        if let Some(error) = callback_error {
-            return Err(error.into());
-        }
+        let result = take(&self.call)?.submit(|(call, pipeline)| {
+            let mut callback_error = None;
+            let result = py.detach(|| {
+                block_on(call.forward_cached(|means| {
+                    Python::attach(|py| decide.call1(py, (means,))?.extract::<bool>(py)).map_err(
+                        |error| {
+                            callback_error = Some(error);
+                            std::io::Error::other("TeaCache decision callback failed")
+                        },
+                    )
+                }))
+            });
+            if let Some(error) = callback_error {
+                return Err(error.into());
+            }
+            Ok((result?, pipeline))
+        })?;
         Ok(Output {
-            result: Mutex::new(Some((result?, pipeline))),
+            result: Mutex::new(Some(result)),
         })
     }
 }
@@ -245,7 +336,7 @@ impl PreparedStep {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.minimax_h3")]
 pub(super) struct Output {
-    result: Mutex<Option<(engine::Output, Arc<engine::Pipeline>)>>,
+    result: Mutex<Option<AdmittedStep<engine::Output>>>,
 }
 
 #[gen_stub_pymethods]
@@ -254,14 +345,17 @@ impl Output {
     fn wait(&self, py: Python<'_>) -> Result<(), Error> {
         py.detach(|| {
             let result = self.result.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on(result.as_ref().ok_or_else(consumed)?.0.wait()).map_err(Error::from)
+            block_on(result.as_ref().ok_or_else(consumed)?.work.0.wait()).map_err(Error::from)
         })
     }
 
     /// Consume device results into host FP32 NumPy tensors using the Rust gather contract.
     #[gen_stub(override_return_type(type_repr = "tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.float32]]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<(Py<PyAny>, Py<PyAny>), Error> {
-        let (output, pipeline) = take(&self.result)?;
+        let Admitted {
+            work: (output, pipeline),
+            admission: _admission,
+        } = take(&self.result)?;
         let output = py.detach(|| block_on(output.to_host()))?;
         let result = (|| {
             Ok((
@@ -327,10 +421,15 @@ fn prepare_text(
         })
         .collect::<PyResult<Vec<_>>>()?;
     let py = slf.py();
-    let pipeline = slf.into_super().pipeline.clone();
+    let component = slf.into_super();
+    let admission = component.admit()?;
+    let pipeline = Arc::clone(&component.pipeline);
     let call = py.detach(|| block_on(pipeline.prepare_text(&tokens)))?;
     Ok(PreparedText {
-        call: Mutex::new(Some(call)),
+        call: Mutex::new(Some(Admitted {
+            work: call,
+            admission,
+        })),
         tokens: tokens.len(),
     })
 }
@@ -338,7 +437,7 @@ fn prepare_text(
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.minimax_h3")]
 pub(super) struct PreparedText {
-    call: Mutex<Option<engine::PreparedText>>,
+    call: Mutex<Option<Admitted<engine::PreparedText>>>,
     tokens: usize,
 }
 
@@ -346,8 +445,8 @@ pub(super) struct PreparedText {
 #[pymethods]
 impl PreparedText {
     fn forward(&self, py: Python<'_>) -> Result<Encoded, Error> {
-        let call = take(&self.call)?;
-        let rows = py.detach(|| block_on(call.forward()))?;
+        let rows = take(&self.call)?
+            .submit(|call| py.detach(|| block_on(call.forward())).map_err(Error::from))?;
         Ok(Encoded {
             rows: Mutex::new(Some(rows)),
             tokens: self.tokens,
@@ -359,7 +458,7 @@ impl PreparedText {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.minimax_h3")]
 pub(super) struct Encoded {
-    rows: Mutex<Option<engine::Encoded>>,
+    rows: Mutex<Option<Admitted<engine::Encoded>>>,
     tokens: usize,
 }
 
@@ -369,14 +468,17 @@ impl Encoded {
     fn wait(&self, py: Python<'_>) -> Result<(), Error> {
         py.detach(|| {
             let rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on(rows.as_ref().ok_or_else(consumed)?.wait()).map_err(Error::from)
+            block_on(rows.as_ref().ok_or_else(consumed)?.work.wait()).map_err(Error::from)
         })
     }
 
     /// Consume into a uint16 NumPy tensor of BF16 bits, preserving every bit for the framework.
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.uint16]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        let rows = take(&self.rows)?;
+        let Admitted {
+            work: rows,
+            admission: _admission,
+        } = take(&self.rows)?;
         let rows = py.detach(|| block_on(rows.to_host()))?;
         let bits: Vec<u16> = rows.into_iter().map(|value| value.to_bits()).collect();
         Ok(bits
@@ -404,12 +506,17 @@ impl VideoDecoder {
         let host = host(z)?;
         let values = floats(&host)?;
         let py = slf.py();
-        let pipeline = slf.into_super().pipeline.clone();
+        let component = slf.into_super();
+        let admission = component.admit()?;
+        let pipeline = Arc::clone(&component.pipeline);
         let call = py.detach(|| {
             block_on(pipeline.prepare_video(&host.shape, values, frame_num, process_image))
         })?;
         Ok(PreparedVideo {
-            call: Mutex::new(Some(call)),
+            call: Mutex::new(Some(Admitted {
+                work: call,
+                admission,
+            })),
         })
     }
 }
@@ -426,10 +533,15 @@ impl AudioDecoder {
         let host = host(z)?;
         let values = floats(&host)?;
         let py = slf.py();
-        let pipeline = slf.into_super().pipeline.clone();
+        let component = slf.into_super();
+        let admission = component.admit()?;
+        let pipeline = Arc::clone(&component.pipeline);
         let call = py.detach(|| block_on(pipeline.prepare_audio(&host.shape, &values)))?;
         Ok(PreparedAudio {
-            call: Mutex::new(Some(call)),
+            call: Mutex::new(Some(Admitted {
+                work: call,
+                admission,
+            })),
         })
     }
 }
@@ -437,15 +549,15 @@ impl AudioDecoder {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.minimax_h3")]
 pub(super) struct PreparedAudio {
-    call: Mutex<Option<engine::PreparedAudio>>,
+    call: Mutex<Option<Admitted<engine::PreparedAudio>>>,
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PreparedAudio {
     fn forward(&self, py: Python<'_>) -> Result<AudioOutput, Error> {
-        let call = take(&self.call)?;
-        let waveform = py.detach(|| block_on(call.forward()))?;
+        let waveform = take(&self.call)?
+            .submit(|call| py.detach(|| block_on(call.forward())).map_err(Error::from))?;
         Ok(AudioOutput {
             waveform: Mutex::new(Some(waveform)),
         })
@@ -456,7 +568,7 @@ impl PreparedAudio {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.minimax_h3")]
 pub(super) struct AudioOutput {
-    waveform: Mutex<Option<engine::AudioOutput>>,
+    waveform: Mutex<Option<Admitted<engine::AudioOutput>>>,
 }
 
 #[gen_stub_pymethods]
@@ -465,13 +577,16 @@ impl AudioOutput {
     fn wait(&self, py: Python<'_>) -> Result<(), Error> {
         py.detach(|| {
             let waveform = self.waveform.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on(waveform.as_ref().ok_or_else(consumed)?.wait()).map_err(Error::from)
+            block_on(waveform.as_ref().ok_or_else(consumed)?.work.wait()).map_err(Error::from)
         })
     }
 
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.float32]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        let waveform = take(&self.waveform)?;
+        let Admitted {
+            work: waveform,
+            admission: _admission,
+        } = take(&self.waveform)?;
         let decoded = py.detach(|| block_on(waveform.to_host()))?;
         fp32(py, decoded.values, &decoded.shape).map_err(Into::into)
     }
@@ -480,15 +595,15 @@ impl AudioOutput {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.minimax_h3")]
 pub(super) struct PreparedVideo {
-    call: Mutex<Option<engine::PreparedVideo>>,
+    call: Mutex<Option<Admitted<engine::PreparedVideo>>>,
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PreparedVideo {
     fn forward(&self, py: Python<'_>) -> Result<VideoDecoding, Error> {
-        let call = take(&self.call)?;
-        let stream = py.detach(|| block_on(call.forward()))?;
+        let stream = take(&self.call)?
+            .submit(|call| py.detach(|| block_on(call.forward())).map_err(Error::from))?;
         Ok(VideoDecoding {
             stream: Mutex::new(Some(stream)),
         })
@@ -499,7 +614,7 @@ impl PreparedVideo {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.minimax_h3")]
 pub(super) struct VideoDecoding {
-    stream: Mutex<Option<engine::VideoDecoding>>,
+    stream: Mutex<Option<Admitted<engine::VideoDecoding>>>,
 }
 
 #[gen_stub_pymethods]
@@ -509,13 +624,16 @@ impl VideoDecoding {
     fn wait(&self, py: Python<'_>) -> Result<(), Error> {
         py.detach(|| {
             let stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on(stream.as_ref().ok_or_else(consumed)?.wait()).map_err(Error::from)
+            block_on(stream.as_ref().ok_or_else(consumed)?.work.wait()).map_err(Error::from)
         })
     }
 
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.float32]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        let stream = take(&self.stream)?;
+        let Admitted {
+            work: stream,
+            admission: _admission,
+        } = take(&self.stream)?;
         let decoded = py.detach(|| block_on(stream.to_host()))?;
         fp32(py, decoded.values, &decoded.shape).map_err(Into::into)
     }
@@ -523,6 +641,12 @@ impl VideoDecoding {
 
 fn consumed() -> PyErr {
     PyRuntimeError::new_err("H3 prepared call or device result has already been consumed")
+}
+
+fn reentry() -> PyErr {
+    PyRuntimeError::new_err(
+        "cannot reenter an H3 pipeline while this thread holds a prepared call or device result",
+    )
 }
 
 fn take<T>(slot: &Mutex<Option<T>>) -> PyResult<T> {

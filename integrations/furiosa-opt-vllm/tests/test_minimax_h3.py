@@ -400,6 +400,27 @@ def callback_deadline(h3_forward: Forward) -> Iterator[None]:
 
 
 @pytest.mark.usefixtures("callback_deadline")
+def test_refuses_same_thread_calls_while_handle_is_live(
+    h3_pipeline: Loaded, h3_forward: Forward
+) -> None:
+    native, kwargs = h3_pipeline.transformer, h3_forward.kwargs
+    reason = "cannot reenter an H3 pipeline while this thread holds"
+    prepared = native.prepare(**kwargs)
+    with pytest.raises(RuntimeError, match=reason):
+        native.reset_cache()
+    with pytest.raises(RuntimeError, match=reason):
+        _ = h3_pipeline.text.prepare(torch.tensor([1], dtype=torch.int64))
+    output = prepared.forward()
+    output.wait()
+    with pytest.raises(RuntimeError, match=reason):
+        _ = native.prepare(**kwargs)
+    finite_output(output.to_host())
+    unused = native.prepare(**kwargs)
+    del unused
+    native.reset_cache()
+
+
+@pytest.mark.usefixtures("callback_deadline")
 def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward: Forward) -> None:
     native, kwargs = h3_pipeline.transformer, h3_forward.kwargs
     ids = torch.tensor([1], dtype=torch.int64)

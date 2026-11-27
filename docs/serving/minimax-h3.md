@@ -117,6 +117,8 @@ They do not download weights or references, or save generated media.
 Keep reference files and test logs in private storage when running this command in CI; H3 has no public reference-release download in the inventory workflow.
 
 TeaCache's synchronous decision callback cannot call a component of its own pipeline on that thread; such calls raise `RuntimeError`.
+The thread that creates a prepared call or receives its device result must consume or drop that handle before starting another call on the same pipeline.
+An attempt to start a call while the handle still holds admission raises `RuntimeError`. Calling `wait()` leaves the result and its admission in place.
 Calls from other threads remain serialized through the same pipeline owner.
 The callback must not wait for another thread's call to the same pipeline to finish.
 That call waits for the callback's active call to release the pipeline, so waiting would deadlock.
