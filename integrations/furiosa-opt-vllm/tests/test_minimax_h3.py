@@ -1,7 +1,7 @@
 """Opt-in H3 external-reference and native callback contracts.
 
 Run this module with --h3, FURIOSA_H3_CHECKPOINT (local FL2VA directory or repository root),
-FURIOSA_H3_GOLDEN (the private opt request's manifest/inputs/outputs), and four explicitly selected
+FURIOSA_H3_GOLDEN (the private reference manifest and tensors), and four explicitly selected
 FURIOSA_VISIBLE_CHIPS. No checkpoint or reference is downloaded;
 no media or trace files are written.
 """
@@ -40,8 +40,24 @@ pytestmark = [
 
 REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
 CHECKPOINT = f"MiniMaxAI/MiniMax-H3@{REVISION} (FL2VA/)"
+REFERENCE_HASHES = {
+    "inputs.safetensors": "ddefe6201e29e3e6a23bbaa214d125573f68efd21eadb6a65a4f355e86cc8ca3",
+    "outputs.safetensors": "a8d488c1b5874eb69e9565281805b86b69f804224a156647f6d49acf68c04fae",
+}
+REFERENCE_WORKLOAD = {
+    "task": "t2va",
+    "seed": 424242424251,
+    "steps": 50,
+    "width": 1344,
+    "height": 768,
+    "frames": 124,
+    "fps": 24,
+    "flow_shift": 12,
+    "audio_flow_shift": 3,
+    "sampler": "euler",
+}
 CAPTURED = [0, 31, 62, 93, 123]
-# Original opt raw-output bounds, before media encoding; no tolerance fitted to port outputs.
+# Raw-output bounds account for the reference run's sensitivity to BF16 rounding of initial noise.
 FRAMES, WAVEFORM = (0.975045, 0.2231), (0.970748, 0.2419)
 Statistics: TypeAlias = tuple[float, float] | None
 
@@ -87,57 +103,67 @@ def h3_golden(pytestconfig: pytest.Config) -> Golden:
             pytest.fail(f"--h3 requires {name} to name an existing local directory", pytrace=False)
         paths[name] = Path(value).resolve()
     checkpoint, reference = paths["FURIOSA_H3_CHECKPOINT"], paths["FURIOSA_H3_GOLDEN"]
-    from safetensors import SafetensorError
-    from safetensors.torch import load_file
-
     # Check an available Hub snapshot identity; copied local directories still undergo the
     # engine's full component-schema and strict weight validation when loaded below.
     for parent in (checkpoint, *checkpoint.parents):
         if parent.parent.name == "snapshots" and parent.name != REVISION:
-            pytest.fail("local H3 snapshot revision differs from the opt reference", pytrace=False)
+            pytest.fail("local H3 snapshot revision differs from the reference", pytrace=False)
+    inputs, outputs = read_reference(reference)
+    return Golden(checkpoint, inputs, outputs)
+
+
+def read_reference(reference: Path) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    from safetensors import SafetensorError
+    from safetensors.torch import load_file
+
     try:
         manifest = json.loads((reference / "manifest.json").read_text())
         if not isinstance(manifest, dict) or not isinstance(manifest.get("workload"), dict):
-            raise ValueError("expected an opt reference manifest")
+            raise ValueError("expected an H3 reference manifest")
         if manifest["checkpoint"] != CHECKPOINT:
             pytest.fail(
-                "H3 golden checkpoint identity differs from the selected FL2VA revision",
+                "H3 reference checkpoint identity differs from the selected FL2VA revision",
                 pytrace=False,
             )
         workload = manifest["workload"]
-        expected = {
-            "task": "t2va",
-            "seed": 424242424251,
-            "steps": 50,
-            "width": 1344,
-            "height": 768,
-            "frames": 124,
-            "fps": 24,
-            "flow_shift": 12,
-            "audio_flow_shift": 3,
-            "sampler": "euler",
-        }
-        if any(workload.get(key) != value for key, value in expected.items()):
-            pytest.fail("H3 golden workload differs from the original opt request", pytrace=False)
-        for name in ("inputs.safetensors", "outputs.safetensors"):
+        if any(workload.get(key) != value for key, value in REFERENCE_WORKLOAD.items()):
+            pytest.fail("H3 reference workload differs from the recorded request", pytrace=False)
+        for name, expected in REFERENCE_HASHES.items():
             with (reference / name).open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            if digest != manifest["sha256"][name]:
-                pytest.fail(f"H3 golden hash mismatch: {name}", pytrace=False)
+            if digest != expected or manifest["sha256"][name] != expected:
+                pytest.fail(f"H3 reference differs from the pinned capture: {name}", pytrace=False)
         inputs = load_file(reference / "inputs.safetensors")
         outputs = load_file(reference / "outputs.safetensors")
     except (OSError, ValueError, KeyError, TypeError, SafetensorError):
         pytest.fail(
-            "H3 golden requires a valid opt manifest and its two hashed tensor files",
+            "H3 reference requires a valid manifest and its two hashed tensor files",
             pytrace=False,
         )
     if set(inputs) != {"text_embeddings", "text_tags"} or set(outputs) != {"frames", "waveform"}:
-        pytest.fail("H3 golden has unexpected input/output tensor names", pytrace=False)
+        pytest.fail("H3 reference has unexpected input/output tensor names", pytrace=False)
     _ = tensor(inputs["text_embeddings"], (77, 5120), torch.bfloat16, "text embeddings")
     _ = tensor(inputs["text_tags"], (77,), torch.int64, "text tags")
     _ = tensor(outputs["frames"], (5, 768, 1344, 3), torch.uint8, "reference frames")
     _ = tensor(outputs["waveform"], (1, 2, 165600), torch.float32, "reference waveform")
-    return Golden(checkpoint, inputs, outputs)
+    return inputs, outputs
+
+
+def test_rejects_replaced_reference_with_matching_manifest(tmp_path: Path) -> None:
+    name = "inputs.safetensors"
+    untrusted = b"replacement input"
+    _ = (tmp_path / name).write_bytes(untrusted)
+    _ = (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "checkpoint": CHECKPOINT,
+                "workload": REFERENCE_WORKLOAD,
+                "sha256": {name: hashlib.sha256(untrusted).hexdigest()},
+            }
+        )
+    )
+    with pytest.raises(pytest.fail.Exception, match=f"differs from the pinned capture: {name}"):
+        _ = read_reference(tmp_path)
 
 
 @pytest.fixture(scope="module")
