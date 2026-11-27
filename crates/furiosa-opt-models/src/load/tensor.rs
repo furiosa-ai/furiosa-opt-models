@@ -163,7 +163,7 @@ impl Checkpoint {
     /// The host value of a leaf of `D` and element mapping `S` holding the checkpoint tensor
     /// `view`, laid out as `E` (`S` for one copy, `m![{ C }, { S }]` for each chip's share), once
     /// `admit` admits it: float values converted to `D`, zero in the padding.
-    pub(super) fn value<D: MaterializableScalar, S: M, E: M>(
+    pub(crate) fn value<D: MaterializableScalar, S: M, E: M>(
         view: &TensorView<'_>,
         name: &str,
     ) -> Result<HostTensor<D, E>, LoadError> {

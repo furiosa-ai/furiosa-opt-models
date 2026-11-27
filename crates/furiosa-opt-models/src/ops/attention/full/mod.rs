@@ -870,6 +870,10 @@ pub struct HeadNorm<
 #[derive(DeviceSend)]
 pub struct Division<Norm>(pub Norm);
 
+/// Head-major RMS normalization with a fixed epsilon and no stored gain.
+#[derive(DeviceSend, Load, Residency)]
+pub struct UnitDivision<Head: AxisName, const EPSILON: usize>(PhantomData<fn() -> Head>);
+
 /// The rotation-ordered gain of a head norm, on every chip of `C`.
 type Gain<Head, C> = HostTensor<f32, m![{ C }, { m![Head] }]>;
 
@@ -1541,7 +1545,7 @@ pub(crate) mod heads {
         use furiosa_opt_std::prelude::*;
         use std::marker::PhantomData;
 
-        use super::super::{Division, HeadNorm};
+        use super::super::{Division, HeadNorm, UnitDivision};
         use super::H;
         use crate::tensor::live::Live;
 
@@ -2135,13 +2139,30 @@ pub(crate) mod heads {
         }
 
         /// Gain-then-divide normalization for head-major rows.
-        struct Divide<Width: AxisName, Head: AxisName, Chips: M> {
-            weight: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]>,
-            epsilon: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]>,
+        struct Divide<Gain, Epsilon> {
+            weight: Gain,
+            epsilon: Epsilon,
         }
 
-        impl<Width: AxisName, Head: AxisName, Chips: M, Q: M> Pass<Width, Head, Chips, Q>
-            for Divide<Width, Head, Chips>
+        impl<Width: AxisName, Head: AxisName, Chips: M, Q: M, Gain, Epsilon>
+            Pass<Width, Head, Chips, Q> for Divide<Gain, Epsilon>
+        where
+            Gain: Copy
+                + IntoBranchedOperand<
+                    f32,
+                    VeTensorShape<
+                        Chips,
+                        Half<Width, Head>,
+                        Slices<Width, Head>,
+                        m![{ Q }, Head / 8, Head % 8 / 4 % 2],
+                        m![Head % 4],
+                    >,
+                > + StashTransition<Fresh, f32, { stage::Way::Way4 }, Next = Fresh>,
+            Epsilon: Copy
+                + IntoBranchedOperand<
+                    f32,
+                    VeTensorShape<Chips, Half<Width, Head>, Slices<Width, Head>, Q, m![1 # 4]>,
+                > + StashTransition<Fresh, f32, { stage::Way::Way4 }, Next = Fresh>,
         {
             fn apply(
                 &self,
@@ -2166,7 +2187,7 @@ pub(crate) mod heads {
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Zero)
                     .vector_narrow_trim::<m![1 # 4]>()
-                    .vector_fp_binary(FpBinaryOp::AddF, &self.epsilon)
+                    .vector_fp_binary(FpBinaryOp::AddF, self.epsilon)
                     .vector_fp_unary(FpUnaryOp::Sqrt)
                     .vector_widen_pad::<m![1 # 8]>()
                     .vector_final()
@@ -2180,7 +2201,7 @@ pub(crate) mod heads {
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Zero)
                     .vector_narrow_split::<m![{ Q }, Head / 8, Head % 8 / 4 % 2], m![Head % 4]>()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &self.weight)
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), self.weight)
                     .vector_fp_div(&rms)
                     .vector_widen_concat::<m![{ Q }, Head / 8], m![Head % 8]>()
                     .vector_final()
@@ -2224,7 +2245,7 @@ pub(crate) mod heads {
                     .begin(weight.view())
                     .fetch::<m![Head / 8], m![Head % 8]>()
                     .collect::<m![Head / 8], m![Head % 8]>()
-                    .to_vrf();
+                    .to_vrf::<m![Head]>();
                 let epsilon: DmTensor<
                     f32,
                     Chips,
@@ -2237,11 +2258,37 @@ pub(crate) mod heads {
                     .begin(epsilon.view())
                     .fetch::<m![1], m![1 # 8]>()
                     .collect::<m![1], m![1 # 8]>()
-                    .to_vrf();
+                    .to_vrf::<m![1 # 8]>();
                 let mut output = HbmTensor::new();
                 Strips::<Count, Width, Head, _, Chips, Columns<Width, Head>>(
                     PhantomData,
-                    Divide::<Width, Head, Chips> { weight, epsilon },
+                    Divide {
+                        weight: &weight,
+                        epsilon: &epsilon,
+                    },
+                )
+                .forward(device, (Live::<(), Count>::all().with(input), &mut output));
+                output
+            }
+        }
+
+        impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: usize>
+            crate::Op<&Major<Count, Width, Head, Chips>> for UnitDivision<Head, EPSILON>
+        {
+            type Output = Major<Count, Width, Head, Chips>;
+
+            fn forward(
+                &self,
+                device: &mut Device,
+                input: &Major<Count, Width, Head, Chips>,
+            ) -> Self::Output {
+                let mut output = HbmTensor::new();
+                Strips::<Count, Width, Head, _, Chips, Columns<Width, Head>>(
+                    PhantomData,
+                    Divide {
+                        weight: 1.0_f32,
+                        epsilon: f32::from(crate::tensor::scalar::F32::<EPSILON>),
+                    },
                 )
                 .forward(device, (Live::<(), Count>::all().with(input), &mut output));
                 output

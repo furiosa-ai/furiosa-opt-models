@@ -1,10 +1,9 @@
 //! Strict four-register checkpoint conversion around the public register-scatter leaf.
 
-use core::borrow::Borrow;
-
 use super::{Hidden, TOKENS};
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::index::scatter::{self, Run};
+use crate::tensor::form::rounded::Bf16Rounded;
 use crate::tensor::memory::residency::Residency;
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
@@ -14,13 +13,15 @@ use furiosa_opt_std::prelude::*;
 #[derive(DeviceSend, Load, Residency)]
 #[load(tree)]
 #[residency(children(T))]
-pub struct Registers<C: M, T>(pub scatter::Registers<Hidden, TOKENS, 5, C, Rounded<T>>);
+pub struct Registers<C: M, T>(
+    pub scatter::Registers<Hidden, TOKENS, 5, C, Bf16Rounded<C, Layout, T>>,
+);
 
 impl<I, C: M, T> !Op<I> for Registers<C, T> {}
 
 impl<I, O, C: M, T, E> Module<I, E, &mut ()> for Registers<C, T>
 where
-    scatter::Registers<Hidden, TOKENS, 5, C, Rounded<T>>: Op<I, Output = O>,
+    scatter::Registers<Hidden, TOKENS, 5, C, Bf16Rounded<C, Layout, T>>: Op<I, Output = O>,
 {
     type Output = O;
 
@@ -56,50 +57,12 @@ where
                 Ok(()) | Err(LoadError::Missing(_)) => {}
                 Err(error) => return Err(error),
             }
-            <&mut scatter::Registers<Hidden, TOKENS, 5, C, Rounded<T>> as Load<_>>::load(
+            <&mut scatter::Registers<Hidden, TOKENS, 5, C, Bf16Rounded<C, Layout, T>> as Load<_>>::load(
                 cx,
                 (&mut into.0, source),
             )
             .map(drop)
         })?;
-        Ok(into)
-    }
-}
-
-/// A storage adapter that applies `Entry::rounded` to the shared loader's prepared FP32 rows.
-/// It retains no second copy and borrows the underlying HBM tensor for the scatter operation.
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(T))]
-pub struct Rounded<T>(pub T);
-
-impl<C: M, S: M, T> Borrow<HbmTensor<f32, C, S>> for Rounded<T>
-where
-    T: Borrow<HbmTensor<f32, C, S>>,
-{
-    fn borrow(&self) -> &HbmTensor<f32, C, S> {
-        self.0.borrow()
-    }
-}
-
-impl<E: M, T> Load<HostTensor<f32, E>> for Rounded<T>
-where
-    T: Load<HostTensor<f32, E>>,
-{
-    fn load(context: &mut Context<'_>, host: HostTensor<f32, E>) -> Result<Self, LoadError> {
-        T::load(context, round(host)).map(Self)
-    }
-}
-
-impl<'t, E: M, T> Load<(&'t mut Rounded<T>, HostTensor<f32, E>)> for &'t mut Rounded<T>
-where
-    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<f32, E>)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, host): (&'t mut Rounded<T>, HostTensor<f32, E>),
-    ) -> Result<Self, LoadError> {
-        <&mut T as Load<_>>::load(context, (&mut into.0, round(host)))?;
         Ok(into)
     }
 }
@@ -117,8 +80,4 @@ fn shape(source: &Checkpoint, context: &mut Context<'_>) -> Result<(), LoadError
         });
     }
     Ok(())
-}
-
-fn round<E: M>(host: HostTensor<f32, E>) -> HostTensor<f32, E> {
-    HostTensor::from_vec(host.into_vec().into_iter().map(super::parameters::round))
 }

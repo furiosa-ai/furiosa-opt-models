@@ -3,15 +3,14 @@
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
-use super::{Chips, EPSILON, HeadWidth, Hidden, Rotated};
+use super::{EPSILON, Hidden};
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
-use crate::ops::attention::full;
 use crate::ops::linear::{self, Unrounded};
 use crate::ops::normalization::LayerNorm;
 use crate::ops::pointwise::gated;
 use crate::tensor::axis::Single;
+use crate::tensor::form::rounded::{Bf16Rounded, round_f32};
 use crate::tensor::memory::residency::Residency;
-use crate::tensor::memory::{Hbm, Memory};
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
@@ -21,7 +20,7 @@ use furiosa_opt_std::prelude::*;
 #[residency(children(T, B))]
 pub struct Dense<In: AxisName, Out: AxisName, C: M, T, B> {
     pub weight: T,
-    pub bias: B,
+    pub bias: Bf16Rounded<C, m![Out], B>,
     shape: PhantomData<fn() -> (In, Out, C)>,
 }
 
@@ -63,9 +62,13 @@ where
 {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
-            let (weight, bias) = Self::images(from, cx)?;
-            let weight = cx.field("weight", "weight", |cx| T::load(cx, weight))?;
-            let bias = cx.field("bias", "bias", |cx| B::load(cx, bias))?;
+            let mut children = Children::default();
+            let weight = children.ask(cx.field("weight", "weight", |cx| {
+                let image = Self::weight_image(from, cx)?;
+                T::load(cx, image)
+            }))?;
+            let bias = children.ask(cx.field("bias", "bias", |cx| Bf16Rounded::load(cx, from)))?;
+            let (weight, bias) = children.node(weight.zip(bias))?;
             Ok(Self {
                 weight,
                 bias,
@@ -93,10 +96,7 @@ where
                 )
             })?;
             cx.field("bias", "bias", |cx| {
-                cx.rule(
-                    |cx| Dense::<In, Out, C, T, B>::bias_image(from, cx),
-                    |cx, host| <&mut B as Load<_>>::load(cx, (&mut into.bias, host)).map(drop),
-                )
+                <&mut Bf16Rounded<C, m![Out], B> as Load<_>>::load(cx, (&mut into.bias, from))
             })
             .map(drop)
         })?;
@@ -105,39 +105,11 @@ where
 }
 
 impl<In: AxisName, Out: AxisName, C: M + 'static, T, B> Dense<In, Out, C, T, B> {
-    fn images(
-        source: &Checkpoint,
-        context: &mut Context<'_>,
-    ) -> Result<
-        (
-            HostTensor<bf16, m![{ C }, { m![Out, In] }]>,
-            HostTensor<f32, m![{ C }, { m![Out] }]>,
-        ),
-        LoadError,
-    > {
-        let mut children = Children::default();
-        let weight =
-            children.ask(context.field("weight", "weight", |cx| Self::weight_image(source, cx)))?;
-        let bias =
-            children.ask(context.field("bias", "bias", |cx| Self::bias_image(source, cx)))?;
-        children.node(weight.zip(bias))
-    }
-
     fn weight_image(
         source: &Checkpoint,
         context: &mut Context<'_>,
     ) -> Result<HostTensor<bf16, m![{ C }, { m![Out, In] }]>, LoadError> {
-        let weight = rounded(source, context, &[Out::SIZE, In::SIZE])?;
-        let weight: Vec<bf16> = weight.into_iter().map(bf16::from_f32).collect();
-        Ok(HostTensor::from_vec(weight.repeat(C::SIZE)))
-    }
-
-    fn bias_image(
-        source: &Checkpoint,
-        context: &mut Context<'_>,
-    ) -> Result<HostTensor<f32, m![{ C }, { m![Out] }]>, LoadError> {
-        rounded(source, context, &[Out::SIZE])
-            .map(|bias| HostTensor::from_vec(bias.repeat(C::SIZE)))
+        bf16_image(source, context, &[Out::SIZE, In::SIZE])
     }
 }
 
@@ -170,11 +142,10 @@ where
 
 /// Learned per-feature scale, stored as the shared FP32 residual add's single-row gate.
 #[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
 #[residency(children(T))]
 pub struct Scale<C: M, T> {
-    pub weight: T,
-    shape: PhantomData<fn() -> C>,
+    #[load(rename = "")]
+    pub weight: Bf16Rounded<C, m![Hidden], T, Gate>,
 }
 
 impl<I, C: M, T> !Op<I> for Scale<C, T> {}
@@ -193,113 +164,6 @@ where
         (input, branch): (&super::Residual<C>, &super::Normalized<C>),
     ) -> Self::Output {
         Op::forward(&gated::Add, device, (input, branch, self.weight.borrow()))
-    }
-}
-
-impl<'a, C: M + 'static, T> Load<&'a Checkpoint> for Scale<C, T>
-where
-    T: Load<HostTensor<f32, m![{ C }, { Gate }]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let host = gate::<C>(from, cx)?;
-            cx.field("weight", "", |cx| T::load(cx, host))
-                .map(|weight| Self {
-                    weight,
-                    shape: PhantomData,
-                })
-        })
-    }
-}
-
-impl<'t, 's, C: M + 'static, T> Load<(&'t mut Scale<C, T>, &'s Checkpoint)> for &'t mut Scale<C, T>
-where
-    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<f32, m![{ C }, { Gate }]>)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut Scale<C, T>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.rule(
-                |cx| gate::<C>(from, cx),
-                |cx, host| {
-                    cx.field("weight", "", |cx| {
-                        <&mut T as Load<_>>::load(cx, (&mut into.weight, host)).map(drop)
-                    })
-                },
-            )
-            .map(drop)
-        })?;
-        Ok(into)
-    }
-}
-
-/// Generated unit head gain and `1e-5` epsilon, kept in the same storage as learned parameters.
-pub type HeadNorm<C = Chips, X = Hbm> = UnitHeadNorm<
-    C,
-    <X as Memory>::Tensor<f32, C, m![HeadWidth]>,
-    <X as Memory>::Tensor<f32, C, m![1]>,
->;
-
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(T, E))]
-pub struct UnitHeadNorm<C: M, T, E> {
-    pub norm: full::HeadNorm<HeadWidth, C, T, E, EPSILON, Rotated>,
-}
-
-impl<I, C: M, T, E> !Op<I> for UnitHeadNorm<C, T, E> {}
-
-impl<I, O, C: M, T, E, Env> Module<I, Env, &mut ()> for UnitHeadNorm<C, T, E>
-where
-    for<'n> full::Division<&'n full::HeadNorm<HeadWidth, C, T, E, EPSILON, Rotated>>:
-        Op<I, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, _: Env, _: &mut (), input: I) -> O {
-        Op::forward(&full::Division(&self.norm), device, input)
-    }
-}
-
-impl<'a, C: M + 'static, T, E> Load<&'a Checkpoint> for UnitHeadNorm<C, T, E>
-where
-    T: Load<HostTensor<f32, m![{ C }, { m![HeadWidth] }]>>,
-    E: Load<HostTensor<f32, m![{ C }, { m![1] }]>>,
-{
-    fn load(context: &mut Context<'_>, _: &'a Checkpoint) -> Result<Self, LoadError> {
-        let weight = context.field("norm.weight", "", |cx| {
-            T::load(
-                cx,
-                HostTensor::from_vec(vec![1.0; C::SIZE * HeadWidth::SIZE]),
-            )
-        })?;
-        let epsilon = context.field("norm.epsilon", "", |cx| {
-            E::load(
-                cx,
-                HostTensor::from_vec(vec![f32::from_bits(EPSILON as u32); C::SIZE]),
-            )
-        })?;
-        Ok(Self {
-            norm: full::HeadNorm {
-                weight,
-                epsilon,
-                head: PhantomData,
-            },
-        })
-    }
-}
-
-/// Neither the unit gain nor epsilon has a checkpoint tensor or an update target.
-impl<'t, 's, C: M, T, E> Load<(&'t mut UnitHeadNorm<C, T, E>, &'s Checkpoint)>
-    for &'t mut UnitHeadNorm<C, T, E>
-{
-    fn load(
-        _: &mut Context<'_>,
-        (into, _): (&'t mut UnitHeadNorm<C, T, E>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        Ok(into)
     }
 }
 
@@ -393,14 +257,6 @@ where
 /// A feature scale represented as one row for the public gated residual add.
 pub type Gate = m![Single, Hidden];
 
-fn gate<C: M>(
-    source: &Checkpoint,
-    context: &mut Context<'_>,
-) -> Result<HostTensor<f32, m![{ C }, { Gate }]>, LoadError> {
-    rounded(source, context, &[Hidden::SIZE])
-        .map(|values| HostTensor::from_vec(values.repeat(C::SIZE)))
-}
-
 fn norm_images<C: M>(
     source: &Checkpoint,
     context: &mut Context<'_>,
@@ -422,8 +278,19 @@ fn norm_parameter<C: M>(
     source: &Checkpoint,
     context: &mut Context<'_>,
 ) -> Result<HostTensor<bf16, m![{ C }, { m![Hidden] }]>, LoadError> {
-    let values = rounded(source, context, &[Hidden::SIZE])?;
-    let values: Vec<bf16> = values.into_iter().map(bf16::from_f32).collect();
+    bf16_image(source, context, &[Hidden::SIZE])
+}
+
+fn bf16_image<C: M, E: M>(
+    source: &Checkpoint,
+    context: &mut Context<'_>,
+    shape: &[usize],
+) -> Result<HostTensor<bf16, m![{ C }, { E }]>, LoadError> {
+    let values: Vec<bf16> = context
+        .floats(source, shape)?
+        .into_iter()
+        .map(bf16::from_f32)
+        .collect();
     Ok(HostTensor::from_vec(values.repeat(C::SIZE)))
 }
 
@@ -435,11 +302,7 @@ pub(super) fn rounded(
 ) -> Result<Vec<f32>, LoadError> {
     context
         .floats(source, shape)
-        .map(|values| values.into_iter().map(round).collect())
-}
-
-pub(super) fn round(value: f32) -> f32 {
-    bf16::from_f32(value).to_f32()
+        .map(|values| values.into_iter().map(round_f32).collect())
 }
 
 /// Split FP32 into a BF16 high part and a rounded BF16 residual.

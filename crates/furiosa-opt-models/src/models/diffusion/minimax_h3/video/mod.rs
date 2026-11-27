@@ -11,7 +11,7 @@
 use super::embeddings::Chips;
 use crate::load::Named;
 use crate::modules::{attention, feedforward, residual::Residual as ResidualBlock};
-use crate::ops::attention::{Attention as Attend, single};
+use crate::ops::attention::{Attention as Attend, full::UnitDivision, single};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
@@ -72,8 +72,8 @@ pub type Attention<C = Chips, X = Hbm> = attention::Full<
         First,
         attention::NormalizedQkv<
             Named<"to_qkv", qkv::Projection<C, X>>,
-            parameters::HeadNorm<C, X>,
-            parameters::HeadNorm<C, X>,
+            UnitDivision<HeadWidth, EPSILON>,
+            UnitDivision<HeadWidth, EPSILON>,
         >,
     >,
     Attend<PhantomData<Heads>, F32<SCALE>>,
