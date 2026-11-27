@@ -598,7 +598,8 @@ where
 }
 
 /// Applies independent video and audio heads using the same condition.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Video, Audio))]
 pub struct PairedHead<Video, Audio> {
     #[load(rename = "")]
     pub video: Video,

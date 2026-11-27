@@ -65,44 +65,6 @@ where
     }
 }
 
-/// Both final heads load from the same `final_layer` checkpoint namespace. Each head owns its
-/// modulation and norm child, and strict loading rejects unclaimed checkpoint tensors.
-///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Video, Audio))]
-pub struct FinalLayer<Video = VideoHead, Audio = AudioHead> {
-    #[load(rename = "final_layer")]
-    pub video: Video,
-    #[load(rename = "final_layer")]
-    pub audio: Audio,
-}
-
-impl<'s, V, A, E, Y, Z, VideoState, AudioState, Video, Audio, Env: Copy>
-    Module<(&(V, A), &E), Env, &'s mut (VideoState, AudioState)> for FinalLayer<Video, Audio>
-where
-    Video: for<'a, 'b> Module<(&'a V, &'b E), Env, &'s mut VideoState, Output = Y>,
-    Audio: for<'a, 'b> Module<(&'a A, &'b E), Env, &'s mut AudioState, Output = Z>,
-{
-    type Output = (Y, Z);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (video_state, audio_state): &'s mut (VideoState, AudioState),
-        ((video, audio), condition): (&(V, A), &E),
-    ) -> Self::Output {
-        let video = self
-            .video
-            .forward(&mut *device, env, video_state, (video, condition));
-        let audio = self
-            .audio
-            .forward(device, env, audio_state, (audio, condition));
-        (video, audio)
-    }
-}
-
 /// BF16 prompt rows times a BF16 matrix, with the FP32 bias added before the BF16 rounding.
 pub type Text<In = Condition, Out = Width, C = Chips, X = Hbm> = split::Biased<
     In,
@@ -321,9 +283,12 @@ pub(super) mod tests {
         Input<SmallAudio, SmallWidth, Chips, X>,
         Timesteps<SmallWidth, SmallTime, Chips, X>,
     >;
-    type Heads<X> = FinalLayer<
-        VideoHead<SmallWidth, SmallTime, SmallVideo, Chips, X>,
-        AudioHead<SmallWidth, SmallTime, SmallAudio, Chips, X>,
+    type Heads<X> = Named<
+        "final_layer",
+        diffusion::PairedHead<
+            VideoHead<SmallWidth, SmallTime, SmallVideo, Chips, X>,
+            AudioHead<SmallWidth, SmallTime, SmallAudio, Chips, X>,
+        >,
     >;
     type Canonical = Named<"transformer", Group<Inputs<Hbm>, Heads<Hbm>>>;
     type Tree = <Canonical as Residency>::In<Host>;
@@ -630,14 +595,8 @@ pub(super) mod tests {
         let _tree = load(&tensors).unwrap();
         let loaded = images();
         for (path, name) in [
-            (
-                "heads.video.projection.video_out.weight",
-                "final_layer.video_out.weight",
-            ),
-            (
-                "heads.audio.projection.audio_out.weight",
-                "final_layer.audio_out.weight",
-            ),
+            ("video_out.weight", "final_layer.video_out.weight"),
+            ("audio_out.weight", "final_layer.audio_out.weight"),
         ] {
             let source = tensors
                 .iter()
@@ -763,7 +722,7 @@ pub(super) mod tests {
         {
         }
         canonical::<Embeddings>();
-        canonical::<FinalLayer>();
+        canonical::<super::super::denoiser::Heads>();
 
         let stored = load(&fixture()).unwrap();
         let expected = snapshot::<Host>(&stored);

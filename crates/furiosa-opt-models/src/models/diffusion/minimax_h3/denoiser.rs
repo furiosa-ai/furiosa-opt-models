@@ -6,8 +6,8 @@
 //! the transformer's physical checkpoint prefix; this owner consumes its whole weight subtree.
 
 use super::{embeddings, transformer};
-use crate::load::Load;
-use crate::modules::diffusion::WithSpans;
+use crate::load::{Load, Named};
+use crate::modules::diffusion::{PairedHead, WithSpans};
 use crate::tensor::memory::{Hbm, residency::Residency};
 use crate::{Layers, Rolled};
 use furiosa_opt_std::prelude::DeviceSend;
@@ -47,20 +47,23 @@ pub type Block<X = Hbm> = WithSpans<
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// The same final projections, also lent to a separately launched readout stage.
-pub type Heads<X = Hbm> = embeddings::FinalLayer<
-    embeddings::VideoHead<
-        embeddings::Width,
-        embeddings::Time,
-        embeddings::Patch,
-        embeddings::Chips,
-        X,
-    >,
-    embeddings::AudioHead<
-        embeddings::Width,
-        embeddings::Time,
-        embeddings::Latent,
-        embeddings::Chips,
-        X,
+pub type Heads<X = Hbm> = Named<
+    "final_layer",
+    PairedHead<
+        embeddings::VideoHead<
+            embeddings::Width,
+            embeddings::Time,
+            embeddings::Patch,
+            embeddings::Chips,
+            X,
+        >,
+        embeddings::AudioHead<
+            embeddings::Width,
+            embeddings::Time,
+            embeddings::Latent,
+            embeddings::Chips,
+            X,
+        >,
     >,
 >;
 

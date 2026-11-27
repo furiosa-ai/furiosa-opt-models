@@ -9,8 +9,9 @@
 
 use furiosa_opt_models::Module;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, Named};
-use furiosa_opt_models::models::diffusion::minimax_h3::embeddings::{
-    self as h3, Chips, Condition, Latent, Patch, Time, Width,
+use furiosa_opt_models::models::diffusion::minimax_h3::{
+    denoiser,
+    embeddings::{self as h3, Chips, Condition, Latent, Patch, Time, Width},
 };
 use furiosa_opt_models::ops::index::packed::Timestep;
 use furiosa_opt_models::tensor::memory::Hbm;
@@ -26,7 +27,7 @@ static DEVICE: Mutex<()> = Mutex::const_new(());
 
 type Inputs = Named<"transformer", h3::Embeddings>;
 type InputView<'a> = <Inputs as Residency>::In<&'a Hbm>;
-type Heads = Named<"transformer", h3::FinalLayer>;
+type Heads = Named<"transformer", denoiser::Heads>;
 type HeadView<'a> = <Heads as Residency>::In<&'a Hbm>;
 type Hidden = HbmTensor<bf16, Chips, m![Rows, Width]>;
 
