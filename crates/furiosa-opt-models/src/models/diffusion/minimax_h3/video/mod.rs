@@ -1,26 +1,24 @@
 //! MiniMax H3's 36-layer video decoder over one 7 × 16 × 16 latent tile per chip.
 //!
 //! Weights load relative to the physical video component supplied by the parent. This family
-//! consumes `post_quant_conv.*` and `decoder.*`. The unused `decoder.mask_token` is accounted
-//! for only at the model owner; every latent is visible during decoding. Unused encoders and
-//! `quant_conv` belong to the parent pipeline.
+//! consumes `post_quant_conv.*` and `decoder.*`. Every latent is visible during decoding.
+//! The parent pipeline accounts for unused `decoder.mask_token`, encoder, and `quant_conv` keys.
 //! Rotation and key visibility belong to the call's [`Context`], separately from the weight tree.
 //! The residual stream stays FP32; normalization and branch outputs round to BF16 before each
 //! learned FP32 scaled add. Output rows retain the registers and padding: only the first
 //! [`TOKENS`] rows are pixel patches. Tile extraction, stitching and blending are caller work.
 
 use super::embeddings::Chips;
-use crate::load::{Load, Named};
+use crate::load::Named;
 use crate::modules::{attention, feedforward, residual::Residual as ResidualBlock};
 use crate::ops::attention::{Attention as Attend, single};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
 use crate::tensor::form::Weight;
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::scalar::F32;
-use crate::{First, Layers, Module, Rolled, Sequential, Then};
+use crate::{First, Layers, Rolled, Sequential, Then};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -38,59 +36,13 @@ pub mod tiling;
 /// The upstream video-decoder component contract, bound to one latent tile per chip.
 /// Input embedding, rolled transformer layers, final normalization and FP32 patch readout.
 /// `X` chooses retained storage; `&X` borrows those same leaves for execution.
-pub type Decoder<C = Chips, X = Hbm> =
-    Model<Embedding<C, X>, Layers<[Layer<C, X>; DEPTH], Rolled>, FinalNorm<C, X>, Head<C, X>>;
-
-/// The video weight owner. Request rotation and visibility are supplied as the environment.
-#[derive(DeviceSend, Load, Residency)]
-#[load(ignore = "decoder.mask_token")]
-#[residency(children(Embedding, Body, Norm, Head))]
-pub struct Model<Embedding, Body, Norm, Head> {
-    #[load(rename = "")]
-    pub embedding: Embedding,
-    #[load(rename = "decoder.transformer_blocks")]
-    pub body: Body,
-    #[load(rename = "decoder.norm_out")]
-    pub norm: Norm,
-    #[load(rename = "decoder.proj_out")]
-    pub head: Head,
-}
-
-impl<I, A, B, N, H> !crate::Op<I> for Model<A, B, N, H> {}
-
-impl<'x, 'e, C: M, E, B, N, H> Module<&'x Latent<C>, &'e Context<C>, &mut ()> for Model<E, B, N, H>
-where
-    E: for<'s> Module<&'x Latent<C>, &'e Context<C>, &'s mut ((), ()), Output = Residual<C>>,
-    B: for<'s, 'c> Module<
-            Residual<C>,
-            &'c LayerContext<'e, C>,
-            &'s mut [LayerState; DEPTH],
-            Output = Residual<C>,
-        >,
-    N: for<'s, 'r> Module<&'r Residual<C>, &'e Context<C>, &'s mut (), Output = Normalized<C>>,
-    H: for<'s, 'r> Module<&'r Normalized<C>, &'e Context<C>, &'s mut (), Output = Pixels<C>>,
-{
-    type Output = Pixels<C>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        context: &'e Context<C>,
-        _: &mut (),
-        input: &'x Latent<C>,
-    ) -> Self::Output {
-        let hidden = self
-            .embedding
-            .forward(&mut *device, context, &mut ((), ()), input);
-        let hidden = self.body.forward(
-            &mut *device,
-            &context.layer(),
-            &mut [LayerState::default(); DEPTH],
-            hidden,
-        );
-        Then(&self.norm, &self.head).forward(device, context, &mut ((), ()), &hidden)
-    }
-}
+pub type Decoder<C = Chips, X = Hbm> = Then<
+    Sequential<
+        Embedding<C, X>,
+        Named<"decoder.transformer_blocks", Layers<[Layer<C, X>; DEPTH], Rolled>>,
+    >,
+    Then<Named<"decoder.norm_out", FinalNorm<C, X>>, Named<"decoder.proj_out", Head<C, X>>>,
+>;
 
 /// Fold the input projection, then overwrite four learned registers and the zero class row.
 pub type Embedding<C = Chips, X = Hbm> = Sequential<

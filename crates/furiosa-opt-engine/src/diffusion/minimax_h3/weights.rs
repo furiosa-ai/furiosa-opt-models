@@ -71,10 +71,10 @@ impl Weights {
                 context.field("video", layout.video_vae().tensor_prefix(), |cx| {
                     cx.checkpoint(source, |cx| {
                         // This pipeline decodes only. Keep the public physical prefix,
-                        // including source_path, and account for just the unused encoder weights.
+                        // including source_path, and account for the unused video weights.
                         cx.ignore("encoder");
                         cx.ignore("quant_conv");
-                        // The video owner accounts for its own unused decoder.mask_token.
+                        cx.ignore("decoder.mask_token");
                         video::Decoder::<Chips, Cells>::load(cx, source)
                     })
                 }),

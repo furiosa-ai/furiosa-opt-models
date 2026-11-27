@@ -59,6 +59,8 @@ impl Input {
     }
 }
 
+type DecoderState = ((((), ()), [video::LayerState; video::DEPTH]), ((), ()));
+
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
     owner: Component<video::Decoder>,
@@ -79,8 +81,8 @@ impl Decoder {
             Loadable::<(
                 &mut Device,
                 &&video::Decoder<Chips, &Hbm>,
-                &video::Context,
-                &mut (),
+                &video::LayerContext<'_>,
+                &mut DecoderState,
                 &video::Latent,
             )>::load(forward_four, device)
             .map_err(io::Error::other)?;
@@ -213,11 +215,15 @@ impl Decoder {
         self.device.launch(ready, |launches, model| {
             let work = flight.held_mut();
             let mut output: video::Pixels = alias(&work.pixels[slot], ..)?;
+            let mut state: DecoderState = (
+                (((), ()), [video::LayerState::default(); video::DEPTH]),
+                ((), ()),
+            );
             let accepted = launches.forward_into_tracked(
                 model,
                 forward_four,
-                work.context.as_ref(),
-                &mut (),
+                &work.context.layer(),
+                &mut state,
                 &input,
                 &mut output,
             )?;
