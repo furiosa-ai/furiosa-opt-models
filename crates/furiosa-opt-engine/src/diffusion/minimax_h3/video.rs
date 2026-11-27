@@ -1,11 +1,11 @@
 //! Video decoding on the pipeline's shared four-chip device context.
 //!
-//! Embedding, each of 36 transformer layers, normalization and readout launch separately
-//! through the shared Module entry. Ordered launches reuse local workspace rows. Across the
-//! 49 groups, submit the next group's launches before downloading and stitching its predecessor.
+//! One four-chip launch decodes each tile group. Across the 49 groups, submit the next
+//! group before downloading and stitching its predecessor.
 
 use super::{flight::Flight, weights::Component};
-use crate::residency::{Resident, SharedDevice, block_on};
+use crate::forward_four;
+use crate::residency::{SharedDevice, block_on};
 use furiosa_opt_models::models::diffusion::minimax_h3::video::{
     Patch as PixelChannels, Rows as TileRows,
 };
@@ -61,17 +61,14 @@ impl Input {
 
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
-    _owner: Component<video::Decoder>,
-    embedding: Resident<video::Embedding>,
-    layers: [Resident<video::Layer>; video::DEPTH],
-    norm: Resident<video::FinalNorm>,
-    head: Resident<video::Head>,
+    owner: Component<video::Decoder>,
     context: Arc<video::Context>,
     device: SharedDevice,
 }
 
 impl Decoder {
-    /// Prime the stages and constant tile metadata before sizing the encoder's memory grant.
+    /// Load the decoder entry, including its persistent scratch, and the tile metadata
+    /// before sizing the encoder's memory grant.
     /// The pipeline has already placed these weights on the shared device context.
     pub(super) async fn from_resident(
         owner: Component<video::Decoder>,
@@ -81,60 +78,24 @@ impl Decoder {
         let context = device.with_device(|device| {
             Loadable::<(
                 &mut Device,
-                &&video::Embedding<Chips, &Hbm>,
+                &&video::Decoder<Chips, &Hbm>,
                 &video::Context,
-                &mut ((), ()),
+                &mut (),
                 &video::Latent,
-            )>::load(kernel::embedding, device)
-            .map_err(io::Error::other)?;
-            Loadable::<(
-                &mut Device,
-                &&video::Layer<Chips, &Hbm>,
-                &video::LayerContext<'_>,
-                &mut video::LayerState,
-                video::Residual,
-            )>::load(kernel::layer, device)
-            .map_err(io::Error::other)?;
-            Loadable::<(
-                &mut Device,
-                &&video::FinalNorm<Chips, &Hbm>,
-                &video::Context,
-                &mut (),
-                &video::Residual,
-            )>::load(kernel::norm, device)
-            .map_err(io::Error::other)?;
-            Loadable::<(
-                &mut Device,
-                &&video::Head<Chips, &Hbm>,
-                &video::Context,
-                &mut (),
-                &video::Normalized,
-            )>::load(kernel::head, device)
+            )>::load(forward_four, device)
             .map_err(io::Error::other)?;
             video::Context::load(&mut furiosa_opt_models::load::Context::new(Some(device)))
                 .map(Arc::new)
                 .map_err(io::Error::other)
         })?;
-        let resident = owner.resident();
-        let embedding = resident.part::<video::Embedding>("embedding", |tree| &tree.embedding);
-        let layers = std::array::from_fn(|at| {
-            resident
-                .part::<video::Layer>(&format!("body.layers.{at}"), |tree| &tree.body.layers[at])
-        });
-        let norm = resident.part::<video::FinalNorm>("norm", |tree| &tree.norm);
-        let head = resident.part::<video::Head>("head", |tree| &tree.head);
         Ok(Self {
-            _owner: owner,
-            embedding,
-            layers,
-            norm,
-            head,
+            owner,
             context,
             device,
         })
     }
 
-    /// Allocate the original two-slot workspace and upload the checked first group. Later
+    /// Allocate the two-slot workspace and upload the checked first group. Later
     /// groups are packed and uploaded as the decoding stream consumes their predecessors.
     pub(super) async fn prepare(&self, input: Input) -> io::Result<Prepared> {
         self.context
@@ -206,11 +167,10 @@ impl Decoder {
         host: &mut HostBuffer,
         stitch: &mut video::tiling::Stitch,
     ) -> io::Result<()> {
-        let [pixels]: [HbmBuffer; 1] = flight
-            .finish()
-            .await?
-            .try_into()
-            .map_err(|_| io::Error::other("H3 video head returned an invalid output count"))?;
+        let [pixels]: [HbmBuffer; 1] =
+            flight.finish().await?.try_into().map_err(|_| {
+                io::Error::other("H3 video decoder returned an invalid output count")
+            })?;
         let source = video::Pixels::<Chips>::try_from(pixels)
             .map_err(io::Error::other)?
             .into_buffer();
@@ -248,65 +208,14 @@ impl Decoder {
     ) -> io::Result<Flight<Arc<Workspace>>> {
         let input: video::Latent = alias(&workspace.inputs[slot], ..)?;
         input.ready().await.map_err(io::Error::other)?;
-        let mut flight = Flight::new(workspace, video::DEPTH + 3);
-        let ready = self.device.admit(&self.embedding)?.landed().await?;
+        let ready = self.device.admit(self.owner.resident())?.landed().await?;
+        let mut flight = Flight::new(workspace, 1);
         self.device.launch(ready, |launches, model| {
             let work = flight.held_mut();
-            let input: video::Latent = alias(&work.inputs[slot], ..)?;
-            let mut output: video::Residual = alias(&work.rows[0], ..)?;
-            let accepted = launches.forward_into_tracked(
-                model,
-                kernel::embedding,
-                work.context.as_ref(),
-                &mut ((), ()),
-                &input,
-                &mut output,
-            )?;
-            flight.submitted(accepted);
-            Ok(())
-        })?;
-        for (at, layer) in self.layers.iter().enumerate() {
-            let ready = self.device.admit(layer)?.landed().await?;
-            self.device.launch(ready, |launches, model| {
-                let work = flight.held_mut();
-                let input: video::Residual = alias(&work.rows[at % 2], ..)?;
-                let mut output: video::Residual = alias(&work.rows[(at + 1) % 2], ..)?;
-                let accepted = launches.forward_into_tracked(
-                    model,
-                    kernel::layer,
-                    &work.context.layer(),
-                    &mut video::LayerState::default(),
-                    input,
-                    &mut output,
-                )?;
-                flight.submitted(accepted);
-                Ok(())
-            })?;
-        }
-        let ready = self.device.admit(&self.norm)?.landed().await?;
-        self.device.launch(ready, |launches, model| {
-            let work = flight.held_mut();
-            let input: video::Residual = alias(&work.rows[video::DEPTH % 2], ..)?;
-            let mut output: video::Normalized = alias(&work.normalized, ..)?;
-            let accepted = launches.forward_into_tracked(
-                model,
-                kernel::norm,
-                work.context.as_ref(),
-                &mut (),
-                &input,
-                &mut output,
-            )?;
-            flight.submitted(accepted);
-            Ok(())
-        })?;
-        let ready = self.device.admit(&self.head)?.landed().await?;
-        self.device.launch(ready, |launches, model| {
-            let work = flight.held_mut();
-            let input: video::Normalized = alias(&work.normalized, ..)?;
             let mut output: video::Pixels = alias(&work.pixels[slot], ..)?;
             let accepted = launches.forward_into_tracked(
                 model,
-                kernel::head,
+                forward_four,
                 work.context.as_ref(),
                 &mut (),
                 &input,
@@ -376,18 +285,11 @@ impl Decoding {
 struct Workspace {
     inputs: [HbmBuffer; 2],
     context: Arc<video::Context>,
-    rows: [HbmBuffer; 2],
-    normalized: HbmBuffer,
     pixels: [HbmBuffer; 2],
 }
 
 impl Workspace {
     fn allocate(device: &mut Device, context: Arc<video::Context>) -> io::Result<Self> {
-        let rows = || {
-            video::Residual::<Chips>::alloc(device)
-                .map(HbmTensor::into_buffer)
-                .map_err(io::Error::other)
-        };
         let input = || {
             video::Latent::<Chips>::alloc(device)
                 .map(HbmTensor::into_buffer)
@@ -401,21 +303,9 @@ impl Workspace {
         Ok(Self {
             inputs: [input()?, input()?],
             context,
-            rows: [rows()?, rows()?],
-            normalized: video::Normalized::<Chips>::alloc(device)
-                .map_err(io::Error::other)?
-                .into_buffer(),
             pixels: [pixels()?, pixels()?],
         })
     }
-}
-
-/// Four-chip stage bindings for the shared Module entry.
-mod kernel {
-    pub(super) use crate::forward_four as embedding;
-    pub(super) use crate::forward_four as head;
-    pub(super) use crate::forward_four as layer;
-    pub(super) use crate::forward_four as norm;
 }
 
 #[cfg(test)]

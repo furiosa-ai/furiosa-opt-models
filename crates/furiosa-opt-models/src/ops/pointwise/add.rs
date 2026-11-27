@@ -360,14 +360,15 @@ impl<W: AxisName, R: AxisName, Chips: M>
             .fetch::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
             .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
             .to_vrf::<TilePart<W, VECTORS>>();
-        let input_to_dm = |device: &mut Device,
-                           at: usize,
-                           tile: &mut Tile<f32, R, W, VECTORS, Chips>| {
+        let input_tile = |at| {
             input
                 .view()
                 .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 # (R / ({ T<W> })), R % ({ T<W> }), W]>(at)
-                .to_dm_view(&mut device.tdma, tile.view_mut());
         };
+        let input_to_dm =
+            |device: &mut Device, at: usize, tile: &mut Tile<f32, R, W, VECTORS, Chips>| {
+                input_tile(at).to_dm_view(&mut device.tdma, tile.view_mut());
+            };
         let branch_to_dm =
             |device: &mut Device, at: usize, tile: &mut Tile<bf16, R, W, VECTORS, Chips>| {
                 branch
@@ -412,10 +413,7 @@ impl<W: AxisName, R: AxisName, Chips: M>
                 .commit_trim::<m![W % 8]>()
                 .commit_view(sum.view_mut());
         };
-        let (mut first, mut second): (
-            Tile<f32, R, W, VECTORS, Chips>,
-            Tile<f32, R, W, VECTORS, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        let mut first: Tile<f32, R, W, VECTORS, Chips> = DmTensor::new();
         let (mut update, mut next): (
             Tile<bf16, R, W, VECTORS, Chips>,
             Tile<bf16, R, W, VECTORS, Chips>,
@@ -426,10 +424,15 @@ impl<W: AxisName, R: AxisName, Chips: M>
         ) = (DmTensor::new(), DmTensor::new());
         input_to_dm(&mut *device, 0, &mut first);
         branch_to_dm(&mut *device, 0, &mut update);
-        if const { R::SIZE / TileRows::<W, VECTORS>::SIZE > 1 } {
-            input_to_dm(&mut *device, 1, &mut second);
-            branch_to_dm(&mut *device, 1, &mut next);
-        }
+        // The first DMA owns this slot so rolled layers can reuse its address on refill.
+        let mut second: Tile<f32, R, W, VECTORS, Chips> =
+            if const { R::SIZE / TileRows::<W, VECTORS>::SIZE > 1 } {
+                let loaded = input_tile(1).to_dm(&mut device.tdma);
+                branch_to_dm(&mut *device, 1, &mut next);
+                loaded
+            } else {
+                DmTensor::new()
+            };
         for pair in 0..tiles / 2 {
             let at = 2 * pair;
             add(&mut *device, (&first, &update), &mut kept);
