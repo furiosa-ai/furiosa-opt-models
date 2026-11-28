@@ -1,6 +1,6 @@
 //! Fused query/key/value projection with grouped weights and tiled gather input.
 
-use super::{Joint, Projection};
+use super::{Joint, Projection, QkvSource};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::collective::{GatherTile as Tile, Pieces, Tiled};
@@ -37,6 +37,7 @@ impl<
     const T: usize,
     const K: usize,
     const HEAD: usize,
+    const SOURCE: QkvSource,
 > Op<&'x BlockPrefix<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, U>>
     for Joined<
         Projection<
@@ -48,6 +49,7 @@ impl<
             >,
             Head,
             Rotated,
+            SOURCE,
         >,
     >
 where
@@ -100,6 +102,7 @@ impl<
     const T: usize,
     const K: usize,
     const HEAD: usize,
+    const SOURCE: QkvSource,
 > Op<&'x Partitioned<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, N>>
     for Projection<
         Linear<
@@ -110,6 +113,7 @@ impl<
         >,
         Head,
         Rotated,
+        SOURCE,
     >
 where
     Storage: Borrow<HbmTensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>>,
@@ -146,9 +150,23 @@ where
     }
 }
 
-impl<'x, In: AxisName, W: AxisName, R: AxisName, Chips: M, T, Head, Rotated>
-    Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
-    for Projection<Linear<In, Joint<W>, Chips, Grouped<In, Joint<W>, Chips, T>>, Head, Rotated>
+impl<
+    'x,
+    In: AxisName,
+    W: AxisName,
+    R: AxisName,
+    Chips: M,
+    T,
+    Head,
+    Rotated,
+    const SOURCE: QkvSource,
+> Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
+    for Projection<
+        Linear<In, Joint<W>, Chips, Grouped<In, Joint<W>, Chips, T>>,
+        Head,
+        Rotated,
+        SOURCE,
+    >
 where
     T: Borrow<HbmTensor<bf16, Chips, Layout<In, Joint<W>>>>,
 {
@@ -189,6 +207,7 @@ impl<
     const T: usize,
     const K: usize,
     const HEAD: usize,
+    const SOURCE: QkvSource,
 > Op<&'x Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>>
     for Projection<
         Linear<
@@ -199,6 +218,7 @@ impl<
         >,
         Head,
         Rotated,
+        SOURCE,
     >
 where
     Storage: Borrow<HbmTensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>>,

@@ -9,7 +9,7 @@
 use super::Placement;
 use super::embeddings::{Chips, EPSILON, Time, Width};
 use super::packing::{DEFAULT_GATHER_TILES, GATHER_BODY, GATHER_HEAD};
-use crate::load::{Checkpoint, Context, Load, LoadError, Named};
+use crate::load::Named;
 use crate::modules::generic::Prefix;
 use crate::modules::parallel::{Exchanged, Gathered};
 use crate::modules::residual::Residual;
@@ -23,11 +23,10 @@ use crate::ops::pointwise::{SwiGlu, add::Add, gated};
 use crate::ops::swiglu::GateUp;
 use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::form::{Weight, grouped};
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Parallelism;
 use crate::tensor::scalar::F32;
-use crate::{First, Layers, Module, Sequential, Then, UnrolledRange};
+use crate::{First, Layers, Sequential, Then, UnrolledRange};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -57,20 +56,17 @@ pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> =
         attention::NormalizedQkv<
             Named<
                 "qkv_proj",
-                FusedQkv<
-                    W,
-                    A,
-                    Gathered<
-                        full::Joined<
-                            full::Projection<
-                                GroupedLinear<W, full::Joint<Local<A>>, X>,
-                                flash::Head,
-                                Rotated,
-                            >,
+                Gathered<
+                    full::Joined<
+                        full::Projection<
+                            GroupedLinear<W, full::Joint<Local<A>>, X>,
+                            flash::Head,
+                            Rotated,
+                            { full::QkvSource::Sharded },
                         >,
-                        Placement,
-                        Tiles,
                     >,
+                    Placement,
+                    Tiles,
                 >,
             >,
             Named<"q_norm", HeadNorm<Rotated, X>>,
@@ -131,10 +127,11 @@ pub type RefinerAttention<W = Width, A = Attended, X = Hbm, P = Placement> = att
         attention::NormalizedQkv<
             Named<
                 "qkv_proj",
-                FusedQkv<
-                    W,
-                    A,
-                    full::Projection<Dense<W, full::Joint<A>, X, P>, flash::Head, Unrotated>,
+                full::Projection<
+                    Dense<W, full::Joint<A>, X, P>,
+                    flash::Head,
+                    Unrotated,
+                    { full::QkvSource::Replicated },
                 >,
             >,
             Named<"q_norm", HeadNorm<Unrotated, X, P>>,
@@ -163,55 +160,6 @@ pub type HeadNorm<R = Rotated, X = Hbm, P = Placement> = full::HeadNorm<
     EPSILON,
     R,
 >;
-
-/// H3 stores every head once in one head-major matrix. Admit that exact source shape before
-/// invoking the shared conversion, whose local/replicated alternatives serve other models.
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(P))]
-pub struct FusedQkv<In, Attended, P> {
-    #[load(rename = "")]
-    #[residency(transparent)]
-    pub projection: P,
-    shape: PhantomData<(In, Attended)>,
-}
-
-impl<I, In, Attended, P> !crate::Op<I> for FusedQkv<In, Attended, P> {}
-
-impl<I, E, S, In, Attended, P: Module<I, E, S>> Module<I, E, S> for FusedQkv<In, Attended, P> {
-    type Output = P::Output;
-
-    fn forward(&self, device: &mut Device, env: E, state: S, input: I) -> Self::Output {
-        self.projection.forward(device, env, state, input)
-    }
-}
-
-impl<'a, In: AxisName, Attended: AxisName, P: Load<&'a Checkpoint>> Load<&'a Checkpoint>
-    for FusedQkv<In, Attended, P>
-{
-    fn load(cx: &mut Context<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
-        cx.checkpoint(source, |cx| {
-            cx.field("", "weight", |cx| {
-                let expected = const {
-                    assert!(In::SIZE > 0 && Attended::SIZE > 0 && Attended::SIZE <= usize::MAX / 3);
-                    [3 * Attended::SIZE, In::SIZE]
-                };
-                let (name, (_, shape)) = cx.header(source)?;
-                if shape != expected {
-                    return Err(LoadError::InvalidData {
-                        name,
-                        reason: format!("H3 head-major QKV shape {shape:?}, expected {expected:?}"),
-                    });
-                }
-                Ok(())
-            })?;
-            P::load(cx, source).map(|projection| Self {
-                projection,
-                shape: PhantomData,
-            })
-        })
-    }
-}
 
 pub type Norm<W = Width, X = Hbm, P = Placement> = RmsNorm<
     W,
@@ -548,7 +496,10 @@ mod tests {
         let error = Joint::<Host>::load(&mut Context::new(None), &cp)
             .err()
             .expect("H3 requires all heads in the stored QKV matrix");
-        assert!(matches!(error, LoadError::InvalidData { name: failed, .. } if failed == name));
+        assert!(
+            matches!(error, LoadError::InvalidData { name: failed, reason }
+            if failed == name && reason.contains("expected sharded QKV shape [1536, 256]"))
+        );
     }
 
     #[test]
@@ -560,6 +511,9 @@ mod tests {
         let error = Text::<Host>::load(&mut Context::new(None), &cp)
             .err()
             .expect("H3 refiner stores one matrix to replicate across chips");
-        assert!(matches!(error, LoadError::InvalidData { name: failed, .. } if failed == name));
+        assert!(
+            matches!(error, LoadError::InvalidData { name: failed, reason }
+            if failed == name && reason.contains("expected replicated QKV shape [1536, 256]"))
+        );
     }
 }

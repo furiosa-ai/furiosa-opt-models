@@ -12,10 +12,11 @@ use super::embeddings::Chips;
 use crate::load::Named;
 use crate::modules::{attention, feedforward, residual::Residual as ResidualBlock};
 use crate::ops::attention::{Attention as Attend, full::UnitDivision, single};
+use crate::ops::index::scatter::{RegisterShape, Registers, Run};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
-use crate::tensor::form::Weight;
+use crate::tensor::form::{Weight, rounded::Bf16Rounded};
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::scalar::F32;
 use crate::{First, Layers, Rolled, Sequential, Then};
@@ -28,7 +29,6 @@ pub use rotation::{Context, LayerContext};
 pub mod input;
 pub mod parameters;
 pub mod qkv;
-pub mod registers;
 pub mod rotation;
 pub mod tiling;
 
@@ -49,9 +49,18 @@ pub type Embedding<C = Chips, X = Hbm> = Sequential<
     input::Input<C, X>,
     Named<
         "decoder.register_tokens",
-        registers::Registers<C, <X as Memory>::Tensor<f32, C, registers::Layout>>,
+        Registers<
+            Hidden,
+            TOKENS,
+            REGISTER_ROWS,
+            C,
+            Bf16Rounded<C, RegisterRows, <X as Memory>::Tensor<f32, C, RegisterRows>>,
+            { RegisterShape::Batched(LEARNED_REGISTERS) },
+        >,
     >,
 >;
+
+type RegisterRows = m![{ Symbol<Run<REGISTER_ROWS>> }, Hidden];
 
 /// One FP32 pre-norm transformer layer, with independent attention and MLP scales.
 pub type Layer<C = Chips, X = Hbm> = Sequential<
@@ -144,6 +153,8 @@ axes![
 
 pub const DEPTH: usize = 36;
 pub const TOKENS: usize = 7 * 16 * 16;
-pub const LIVE: usize = TOKENS + 5;
+const LEARNED_REGISTERS: usize = 4;
+const REGISTER_ROWS: usize = LEARNED_REGISTERS + 1;
+pub const LIVE: usize = TOKENS + REGISTER_ROWS;
 pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 pub const SCALE: usize = 0.125_f32.to_bits() as usize;

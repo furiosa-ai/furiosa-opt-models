@@ -20,7 +20,7 @@ use crate::tensor::parallel::Chip;
 use crate::tensor::scalar;
 use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
-use core::marker::PhantomData;
+use core::marker::{ConstParamTy, PhantomData};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 
@@ -44,22 +44,39 @@ impl<W: AxisName> AxisName for Joint<W> {
     const SIZE: usize = 3 * W::SIZE;
 }
 
+/// How the checkpoint stores Q/K/V heads for the projection's chips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ConstParamTy)]
+pub enum QkvSource {
+    /// Accept either of the two stored layouts.
+    Either,
+    /// One chip's complete set of heads, replicated to each chip.
+    Replicated,
+    /// All chips' heads, split into consecutive shares.
+    Sharded,
+}
+
 /// Rows projected once into query, key and value columns, each returned as rows; a load orders the
 /// head-major `weight` by part, pairing query and key features by `Rotated`, each chip its heads.
 #[derive(DeviceSend, Residency)]
 #[residency(children(L))]
-pub struct Projection<L, Head, Rotated = Head>(pub L, PhantomData<fn() -> (Head, Rotated)>);
+pub struct Projection<L, Head, Rotated = Head, const SOURCE: QkvSource = { QkvSource::Either }>(
+    pub L,
+    PhantomData<fn() -> (Head, Rotated)>,
+);
 
-impl<L, Head, Rotated> Projection<L, Head, Rotated> {
+impl<L, Head, Rotated, const SOURCE: QkvSource> Projection<L, Head, Rotated, SOURCE> {
     pub const fn new(projection: L) -> Self {
         Self(projection, PhantomData)
     }
 }
 
-impl<L, Head: AxisName, Rotated: AxisName> Projection<L, Head, Rotated> {
+impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
+    Projection<L, Head, Rotated, SOURCE>
+{
     /// The weight at the context's position in the leaf's order on every chip of `Chips`: the
     /// chip's heads' query rows, then their key and value rows. A stored tensor of the leaf's heads
     /// is every chip's; one of `Chips` times as many gives chip `c` its `c`-th part of them.
+    /// `SOURCE` can require one of those two shapes.
     // TODO: read the rows only for a leaf that holds bytes, as a converted leaf's build does.
     fn joint<In: AxisName, W: AxisName, Chips: M>(
         source: &Checkpoint,
@@ -72,15 +89,24 @@ impl<L, Head: AxisName, Rotated: AxisName> Projection<L, Head, Rotated> {
             reason,
         };
         let rows = Joint::<W>::SIZE;
-        let shared = match view.shape() {
-            [stored, columns] if *columns == In::SIZE && *stored == rows => true,
-            [stored, columns] if *columns == In::SIZE && *stored == Chips::SIZE * rows => false,
-            stored => {
-                return Err(invalid(format!(
-                    "shape {stored:?}, the leaf holds {rows} rows of {} on each of {} chips",
-                    In::SIZE,
-                    Chips::SIZE
-                )));
+        let replicated = [rows, In::SIZE];
+        let sharded = [Chips::SIZE * rows, In::SIZE];
+        let shared = match (SOURCE, view.shape()) {
+            (QkvSource::Either | QkvSource::Replicated, stored) if stored == replicated => true,
+            (QkvSource::Either | QkvSource::Sharded, stored) if stored == sharded => false,
+            (_, stored) => {
+                let expected = match SOURCE {
+                    QkvSource::Either => format!(
+                        "the leaf holds {rows} rows of {} on each of {} chips",
+                        In::SIZE,
+                        Chips::SIZE
+                    ),
+                    QkvSource::Replicated => {
+                        format!("expected replicated QKV shape {replicated:?}")
+                    }
+                    QkvSource::Sharded => format!("expected sharded QKV shape {sharded:?}"),
+                };
+                return Err(invalid(format!("shape {stored:?}, {expected}")));
             }
         };
         let data = Checkpoint::bf16(&view, &name)?;
@@ -108,8 +134,16 @@ impl<L, Head: AxisName, Rotated: AxisName> Projection<L, Head, Rotated> {
 }
 
 /// The weight under `weight`, in the leaf's order.
-impl<'a, In: AxisName, W: AxisName, Chips, T, Head: AxisName, Rotated: AxisName>
-    Load<&'a Checkpoint> for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>
+impl<
+    'a,
+    In: AxisName,
+    W: AxisName,
+    Chips,
+    T,
+    Head: AxisName,
+    Rotated: AxisName,
+    const SOURCE: QkvSource,
+> Load<&'a Checkpoint> for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
 where
     Chips: M + 'static,
     Linear<In, Joint<W>, Chips, T>:
@@ -126,11 +160,21 @@ where
 }
 
 /// The weight written in place, one rule of an update.
-impl<'t, 's, In: AxisName, W: AxisName, Chips, T, Head: AxisName, Rotated: AxisName>
+impl<
+    't,
+    's,
+    In: AxisName,
+    W: AxisName,
+    Chips,
+    T,
+    Head: AxisName,
+    Rotated: AxisName,
+    const SOURCE: QkvSource,
+>
     Load<(
-        &'t mut Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>,
+        &'t mut Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>,
         &'s Checkpoint,
-    )> for &'t mut Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>
+    )> for &'t mut Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
 where
     Chips: M + 'static,
     for<'u> &'u mut Linear<In, Joint<W>, Chips, T>: Load<(
@@ -141,7 +185,7 @@ where
     fn load(
         context: &mut load::Context<'_>,
         (into, from): (
-            &'t mut Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>,
+            &'t mut Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>,
             &'s Checkpoint,
         ),
     ) -> Result<Self, LoadError> {
@@ -149,7 +193,9 @@ where
             cx.field("0", "weight", |cx| {
                 cx.rule(
                     |cx| {
-                        Projection::<Linear<In, Joint<W>, Chips, T>, Head, Rotated>::joint(from, cx)
+                        Projection::<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>::joint(
+                            from, cx,
+                        )
                     },
                     |cx, joint| {
                         <&mut Linear<In, Joint<W>, Chips, T> as Load<_>>::load(
@@ -166,14 +212,14 @@ where
     }
 }
 
-impl<'a, L, K, Head, Rotated> Load<&'a Projection<K, Head, Rotated>>
-    for Projection<L, Head, Rotated>
+impl<'a, L, K, Head, Rotated, const SOURCE: QkvSource>
+    Load<&'a Projection<K, Head, Rotated, SOURCE>> for Projection<L, Head, Rotated, SOURCE>
 where
     L: Load<&'a K>,
 {
     fn load(
         context: &mut load::Context<'_>,
-        from: &'a Projection<K, Head, Rotated>,
+        from: &'a Projection<K, Head, Rotated, SOURCE>,
     ) -> Result<Self, LoadError> {
         context
             .field("0", "", |cx| L::load(cx, &from.0))
@@ -181,19 +227,19 @@ where
     }
 }
 
-impl<'t, L, Head, Rotated>
+impl<'t, L, Head, Rotated, const SOURCE: QkvSource>
     Load<(
-        &'t mut Projection<L, Head, Rotated>,
-        Projection<L, Head, Rotated>,
-    )> for &'t mut Projection<L, Head, Rotated>
+        &'t mut Projection<L, Head, Rotated, SOURCE>,
+        Projection<L, Head, Rotated, SOURCE>,
+    )> for &'t mut Projection<L, Head, Rotated, SOURCE>
 where
     for<'u> &'u mut L: Load<(&'u mut L, L)>,
 {
     fn load(
         context: &mut load::Context<'_>,
         (into, from): (
-            &'t mut Projection<L, Head, Rotated>,
-            Projection<L, Head, Rotated>,
+            &'t mut Projection<L, Head, Rotated, SOURCE>,
+            Projection<L, Head, Rotated, SOURCE>,
         ),
     ) -> Result<Self, LoadError> {
         context.field("0", "", |cx| {
@@ -203,9 +249,18 @@ where
     }
 }
 
-impl<'x, In: AxisName, W: AxisName, R: AxisName, Chips: M, T, Head, Rotated>
-    Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
-    for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>
+impl<
+    'x,
+    In: AxisName,
+    W: AxisName,
+    R: AxisName,
+    Chips: M,
+    T,
+    Head,
+    Rotated,
+    const SOURCE: QkvSource,
+> Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
+    for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![{ Symbol<Joint<W>> }, In]>>,
 {
