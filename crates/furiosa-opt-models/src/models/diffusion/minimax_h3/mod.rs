@@ -6,6 +6,8 @@
 //! statistics are retained without changing the normalization boundary or folding them into
 //! decoder parameters.
 
+use crate::tensor::parallel::Parallel;
+
 pub use config::{Config, Shifts, Statistics};
 pub use inputs::{Component, Inputs, Layout};
 
@@ -22,3 +24,6 @@ pub mod request;
 pub mod text;
 pub mod transformer;
 pub mod video;
+
+/// Placement of the served H3 pipeline.
+pub type Placement = Parallel<4>;

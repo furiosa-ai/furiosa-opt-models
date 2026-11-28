@@ -6,6 +6,7 @@
 //! The refiner uses a finite text envelope; joint Live execution uses [`super::joint::Context`].
 //! Request state supplies visibility and runtime lengths separately from these weights.
 
+use super::Placement;
 use super::embeddings::{Chips, EPSILON, Time, Width};
 use super::packing::{DEFAULT_GATHER_TILES, GATHER_BODY, GATHER_HEAD};
 use crate::load::{Checkpoint, Context, Load, LoadError, Named};
@@ -24,11 +25,14 @@ use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::form::{Weight, grouped};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::memory::{Hbm, Memory};
-use crate::tensor::parallel::{Parallel, Part};
+use crate::tensor::parallel::Parallelism;
 use crate::tensor::scalar::F32;
 use crate::{First, Layers, Module, Sequential, Then, UnrolledRange};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
+
+type ChipsOf<P> = <P as Parallelism>::Chip;
+type Local<W> = <Placement as Parallelism>::Local<W>;
 
 /// Joint attention and feed-forward residuals, with exact checkpoint names for all children.
 ///
@@ -59,12 +63,12 @@ pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> =
                     Gathered<
                         full::Joined<
                             full::Projection<
-                                GroupedLinear<W, full::Joint<Part<A, 4>>, X>,
+                                GroupedLinear<W, full::Joint<Local<A>>, X>,
                                 flash::Head,
                                 Rotated,
                             >,
                         >,
-                        Parallel<4>,
+                        Placement,
                         Tiles,
                     >,
                 >,
@@ -73,13 +77,8 @@ pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> =
             Named<"k_norm", HeadNorm<Rotated, X>>,
         >,
     >,
-    Attention<
-        PhantomData<Heads<Part<A, 4>>>,
-        F32<SCALE>,
-        { Strategy::Items },
-        { Flash::SinglePass },
-    >,
-    Named<"out_proj", Exchanged<GroupedLinear<A, W, X>, Parallel<4>>>,
+    Attention<PhantomData<Heads<Local<A>>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
+    Named<"out_proj", Exchanged<GroupedLinear<A, W, X>, Placement>>,
 >;
 
 /// Replicated K-grouped gate/up and down matrices, with `bf16(bf16(silu(gate)) * up)` products.
@@ -98,9 +97,9 @@ pub type Modulation<T = Time, W = Width, X = Hbm> = modulation::Projection<
     T,
     W,
     Chips,
-    Part<W, 4>,
-    <X as Memory>::Tensor<bf16, Chips, m![{ Symbol<modulation::Modulations<Part<W, 4>>> }, T]>,
-    <X as Memory>::Tensor<f32, Chips, m![{ Symbol<modulation::Modulations<Part<W, 4>>> }, 1 # 8]>,
+    Local<W>,
+    <X as Memory>::Tensor<bf16, Chips, m![{ Symbol<modulation::Modulations<Local<W>>> }, T]>,
+    <X as Memory>::Tensor<f32, Chips, m![{ Symbol<modulation::Modulations<Local<W>>> }, 1 # 8]>,
 >;
 
 /// Packed adaptive RMS normalization with the family's epsilon.
@@ -110,23 +109,23 @@ pub type AdaptiveNorm<W = Width, X = Hbm> =
 /// Two checkpoint-named pre-norm text layers, followed by the final RMS norm.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Refiner<W = Width, A = Attended, F = Expanded, X = Hbm> = Then<
-    Named<"blocks", Layers<[RefinerLayer<W, A, F, X>; REFINER_DEPTH], UnrolledRange>>,
-    Named<"final_norm", Norm<W, X>>,
+pub type Refiner<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> = Then<
+    Named<"blocks", Layers<[RefinerLayer<W, A, F, X, P>; REFINER_DEPTH], UnrolledRange>>,
+    Named<"final_norm", Norm<W, X, P>>,
 >;
 
 /// Refiner layers use H3's `norm1`/`attn`/`norm2`/`mlp` names and no modulation or rotary.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Hbm> = Sequential<
-    Residual<Named<"norm1", Norm<W, X>>, Named<"attn", RefinerAttention<W, A, X>>, Add>,
-    Residual<Named<"norm2", Norm<W, X>>, Named<"mlp", RefinerFeedForward<W, F, X>>, Add>,
+pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> = Sequential<
+    Residual<Named<"norm1", Norm<W, X, P>>, Named<"attn", RefinerAttention<W, A, X, P>>, Add>,
+    Residual<Named<"norm2", Norm<W, X, P>>, Named<"mlp", RefinerFeedForward<W, F, X, P>>, Add>,
 >;
 
 /// Every chip refines the same text with all heads; no inter-chip gather or exchange is needed.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type RefinerAttention<W = Width, A = Attended, X = Hbm> = attention::Full<
+pub type RefinerAttention<W = Width, A = Attended, X = Hbm, P = Placement> = attention::Full<
     Sequential<
         First,
         attention::NormalizedQkv<
@@ -135,29 +134,32 @@ pub type RefinerAttention<W = Width, A = Attended, X = Hbm> = attention::Full<
                 FusedQkv<
                     W,
                     A,
-                    full::Projection<Dense<W, full::Joint<A>, X>, flash::Head, Unrotated>,
+                    full::Projection<Dense<W, full::Joint<A>, X, P>, flash::Head, Unrotated>,
                 >,
             >,
-            Named<"q_norm", HeadNorm<Unrotated, X>>,
-            Named<"k_norm", HeadNorm<Unrotated, X>>,
+            Named<"q_norm", HeadNorm<Unrotated, X, P>>,
+            Named<"k_norm", HeadNorm<Unrotated, X, P>>,
         >,
     >,
     Attention<PhantomData<Heads<A>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
-    Named<"out_proj", Dense<A, W, X>>,
+    Named<"out_proj", Dense<A, W, X, P>>,
 >;
 
 /// Replicated ordinary dense matrices for the text-only refiner.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type RefinerFeedForward<W = Width, F = Expanded, X = Hbm> =
-    feedforward::Mlp<Named<"fc1", Dense<W, GateUp<F>, X>>, SwiGlu, Named<"fc2", Dense<F, W, X>>>;
+pub type RefinerFeedForward<W = Width, F = Expanded, X = Hbm, P = Placement> = feedforward::Mlp<
+    Named<"fc1", Dense<W, GateUp<F>, X, P>>,
+    SwiGlu,
+    Named<"fc2", Dense<F, W, X, P>>,
+>;
 
 /// The gain is FP32, reordered with Q/K, and epsilon is generated on every chip during loading.
-pub type HeadNorm<R = Rotated, X = Hbm> = full::HeadNorm<
+pub type HeadNorm<R = Rotated, X = Hbm, P = Placement> = full::HeadNorm<
     flash::Head,
-    Chips,
-    <X as Memory>::Tensor<f32, Chips, m![{ Symbol<flash::Head> }]>,
-    <X as Memory>::Tensor<f32, Chips, m![1]>,
+    ChipsOf<P>,
+    <X as Memory>::Tensor<f32, ChipsOf<P>, m![{ Symbol<flash::Head> }]>,
+    <X as Memory>::Tensor<f32, ChipsOf<P>, m![1]>,
     EPSILON,
     R,
 >;
@@ -211,8 +213,12 @@ impl<'a, In: AxisName, Attended: AxisName, P: Load<&'a Checkpoint>> Load<&'a Che
     }
 }
 
-pub type Norm<W = Width, X = Hbm> =
-    RmsNorm<W, EPSILON, Chips, Weight<m![W], Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>>;
+pub type Norm<W = Width, X = Hbm, P = Placement> = RmsNorm<
+    W,
+    EPSILON,
+    ChipsOf<P>,
+    Weight<m![W], ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![W]>>,
+>;
 
 /// Linear projection with K-grouped weights.
 pub type GroupedLinear<I, O, X = Hbm> = Linear<
@@ -222,7 +228,8 @@ pub type GroupedLinear<I, O, X = Hbm> = Linear<
     grouped::Grouped<I, O, Chips, <X as Memory>::Tensor<bf16, Chips, grouped::Layout<I, O>>>,
 >;
 
-pub type Dense<I, O, X = Hbm> = Linear<I, O, Chips, <X as Memory>::Tensor<bf16, Chips, m![O, I]>>;
+pub type Dense<I, O, X = Hbm, P = Placement> =
+    Linear<I, O, ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![O, I]>>;
 
 /// Maximum-2048 gather allocation: one 256-row first tile and ten 1024-row bodies.
 pub type GatherTiles = InTiles<GATHER_BODY, DEFAULT_GATHER_TILES, GATHER_HEAD>;
@@ -255,6 +262,7 @@ mod tests {
     use super::super::embeddings::tests::{Host, IMAGES, Image};
     use super::*;
     use crate::load::{Checkpoint, Context, Load, LoadError};
+    use crate::tensor::parallel::Part;
     use safetensors::Dtype;
 
     axes![W = 256, A = 512, F = 512, T = 64];

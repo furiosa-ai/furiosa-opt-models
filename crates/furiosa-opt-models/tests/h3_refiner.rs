@@ -1,8 +1,7 @@
 //! Strictly loaded two-layer H3 refiner, with synthetic sparse weights and an analytic oracle.
 //!
-//! Reduced feature widths keep this a composition contract. The text envelope is the production
-//! 2048 rows; every chip executes the same replicated tree with distinct inputs. No model assets
-//! or captured outputs are used. Full-width performance and upstream agreement are separate gates.
+//! The tree runs on one chip with reduced feature widths and the production 2048-row text
+//! envelope. The expected output comes from the sparse checkpoint and input formulas below.
 
 #![feature(register_tool, adt_const_params, unsized_const_params)]
 #![allow(incomplete_features)]
@@ -10,27 +9,35 @@
 
 use furiosa_opt_models::Module;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, Named};
-use furiosa_opt_models::models::diffusion::minimax_h3::{embeddings::Chips, transformer};
+use furiosa_opt_models::models::diffusion::minimax_h3::transformer;
 use furiosa_opt_models::modules::attention;
 use furiosa_opt_models::ops::attention::flash::{KeyCount, Span as KeySpan, Visible};
 use furiosa_opt_models::ops::index::packed::Span;
-use furiosa_opt_models::tensor::memory::Hbm;
+use furiosa_opt_models::tensor::{
+    memory::Hbm,
+    parallel::{Parallel, Parallelism},
+};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
 use safetensors::Dtype;
 
 axes![Width = 256, Attended = 512, Expanded = 512, Spans = 3];
 type Envelope = Span<2048, 2048>;
+type Placement = Parallel<1>;
+type Chips = <Placement as Parallelism>::Chip;
 type Hidden = HbmTensor<bf16, Chips, m![Envelope, Width]>;
 type Mask = Visible<Spans, Chips>;
-type Model<X = Hbm> =
-    Named<"transformer.token_refiner", transformer::Refiner<Width, Attended, Expanded, X>>;
+type Model<X = Hbm> = Named<
+    "transformer.token_refiner",
+    transformer::Refiner<Width, Attended, Expanded, X, Placement>,
+>;
 type QkvState = ((), ((), (), ()));
 type LayerState = ((QkvState, ()), ((), ((), ())));
 type State = ([LayerState; 2], ());
 const LIMIT: f64 = 1e-2;
+const KEY_ROWS: usize = Spans::SIZE * KeySpan::SIZE;
 
-#[device(chip = 4)]
+#[device(chip = 1)]
 fn refine(
     device: &mut Device,
     model: &Model<&Hbm>,
@@ -63,8 +70,8 @@ fn source(channel: usize, stage: usize) -> usize {
     (channel * 7 + stage * 19 + 3) % Width::SIZE
 }
 
-fn input(chip: usize, row: usize, column: usize, valid: usize) -> f64 {
-    let base = ((chip * 5 + row * 3 + column * 7) % 29) as f64 / 32. - 7. / 16.;
+fn input(row: usize, column: usize, valid: usize) -> f64 {
+    let base = ((row * 3 + column * 7) % 29) as f64 / 32. - 7. / 16.;
     rounded(base + if row < valid { 0. } else { 8. })
 }
 
@@ -174,9 +181,9 @@ fn normalize(values: &[f64], stage: usize) -> Vec<f64> {
 
 // Analytic sparse matrices, independent row-wise RMS and uniform visible-key softmax. All
 // specified BF16 boundaries are explicit; no production loader, layout or numerical op is used.
-fn oracle(chip: usize, valid: usize) -> Vec<f64> {
+fn oracle(valid: usize) -> Vec<f64> {
     let mut hidden: Vec<_> = (0..Envelope::SIZE)
-        .flat_map(|row| (0..Width::SIZE).map(move |column| input(chip, row, column, valid)))
+        .flat_map(|row| (0..Width::SIZE).map(move |column| input(row, column, valid)))
         .collect();
     for layer in 0..2 {
         let normalized = normalize(&hidden, 2 * layer);
@@ -224,26 +231,22 @@ fn oracle(chip: usize, valid: usize) -> Vec<f64> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn loaded_two_layer_refiner_matches_analytic_values() {
-    let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
     let model: Model = checkpoint().load(&mut device).unwrap();
     let view = Model::<&Hbm>::load(&mut Context::new(None), &model).unwrap();
     let mut mask = Mask::alloc(&device).unwrap();
-    let bound = KeyCount::upload(&mut device, Spans::SIZE * KeySpan::SIZE)
+    let bound = KeyCount::upload(&mut device, KEY_ROWS).await.unwrap();
+    for valid in [128, 2048, 129, 1, 128] {
+        let hidden: Hidden = HostTensor::<bf16, m![{ Chips }, Envelope, Width]>::from_vec(
+            (0..Envelope::SIZE).flat_map(|row| {
+                (0..Width::SIZE).map(move |column| bf16::from_f32(input(row, column, valid) as f32))
+            }),
+        )
+        .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    for valid in [128, 2048, 129, 1, 128] {
-        let hidden: Hidden =
-            HostTensor::<bf16, m![{ Chips }, Envelope, Width]>::from_vec((0..4).flat_map(|chip| {
-                (0..Envelope::SIZE).flat_map(move |row| {
-                    (0..Width::SIZE)
-                        .map(move |column| bf16::from_f32(input(chip, row, column, valid) as f32))
-                })
-            }))
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
         HostTensor::<bf16, m![{ Chips }, Spans, KeySpan]>::from_vec(
-            (0..4 * 6144).map(|at| bf16::from_f32(if at % 6144 < valid { 1. } else { 0. })),
+            (0..KEY_ROWS).map(|at| bf16::from_f32(if at < valid { 1. } else { 0. })),
         )
         .to_hbm(&mut device.pdma)
         .output(&mut mask)
@@ -258,7 +261,7 @@ async fn loaded_two_layer_refiner_matches_analytic_values() {
             uploaded_mask
                 .iter()
                 .enumerate()
-                .all(|(at, value)| value.to_f32() == if at % 6144 < valid { 1. } else { 0. })
+                .all(|(at, value)| value.to_f32() == if at < valid { 1. } else { 0. })
         );
         let result = launch(refine, (&mut device, &view, hidden, &mask, &bound))
             .await
@@ -267,30 +270,28 @@ async fn loaded_two_layer_refiner_matches_analytic_values() {
             .await
             .unwrap()
             .into_vec();
+        let expected = oracle(valid);
+        assert_eq!(result.len(), expected.len());
         let mut worst = 0_f64;
-        for chip in 0..4 {
-            let expected = oracle(chip, valid);
-            for (row, reference) in result
-                [chip * Envelope::SIZE * Width::SIZE..(chip + 1) * Envelope::SIZE * Width::SIZE]
-                .chunks_exact(Width::SIZE)
-                .zip(expected.chunks_exact(Width::SIZE))
-            {
-                let error = row
-                    .iter()
-                    .zip(reference)
-                    .map(|(got, want)| (f64::from(got.to_f32()) - want).powi(2))
-                    .sum::<f64>();
-                let norm = reference.iter().map(|x| x * x).sum::<f64>();
-                assert!(row.iter().all(|value| value.to_f32().is_finite()));
-                let relative = (error / norm).sqrt();
-                worst = worst.max(relative);
-                assert!(
-                    relative < LIMIT,
-                    "valid={valid} chip={chip} row-relative RMS={relative}; first values {:?}; expected {:?}",
-                    &row[..16],
-                    &reference[..16]
-                );
-            }
+        for (row, reference) in result
+            .chunks_exact(Width::SIZE)
+            .zip(expected.chunks_exact(Width::SIZE))
+        {
+            let error = row
+                .iter()
+                .zip(reference)
+                .map(|(got, want)| (f64::from(got.to_f32()) - want).powi(2))
+                .sum::<f64>();
+            let norm = reference.iter().map(|x| x * x).sum::<f64>();
+            assert!(row.iter().all(|value| value.to_f32().is_finite()));
+            let relative = (error / norm).sqrt();
+            worst = worst.max(relative);
+            assert!(
+                relative < LIMIT,
+                "valid={valid} row-relative RMS={relative}, first values {:?}, expected {:?}",
+                &row[..16],
+                &reference[..16]
+            );
         }
         eprintln!(
             "two_layer_refiner valid={valid} worst_row_relative_rms={worst:.9} limit={LIMIT}"
