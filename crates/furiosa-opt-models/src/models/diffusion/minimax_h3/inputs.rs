@@ -1,6 +1,6 @@
 //! H3's host-side document resolution. Numerical leaves receive no filesystem paths or JSON.
 
-use super::config::{self, Audio, AudioMetadata, TextEncoder, Transformer, Video, VideoSource};
+use super::config::{self, Audio, TextEncoder, Transformer, Video};
 use crate::load::{Checkpoint, LoadError};
 use crate::models::Family;
 use crate::models::config::{self as schema, Literal};
@@ -93,15 +93,14 @@ struct DeclaredIndex {
 
 /// Checked inputs for one full four-chip pipeline, retaining no checkpoint tensors or JSON borrows.
 /// Text is required; separate stages receiving precomputed text are not full pipeline inputs.
+/// Construction checks the video source config and audio decoder metadata as well as the wrappers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inputs {
     config: config::Config,
     transformer: Transformer,
     text_encoder: TextEncoder,
     video: Video,
-    video_source: VideoSource,
     audio: Audio,
-    audio_metadata: AudioMetadata,
     layout: Layout,
 }
 
@@ -165,7 +164,6 @@ struct Prepared {
     transformer: Transformer,
     text_encoder: TextEncoder,
     video: Video,
-    video_source: VideoSource,
     audio: Audio,
     layout: Layout,
 }
@@ -173,15 +171,14 @@ struct Prepared {
 impl Prepared {
     fn finish(self, metadata: &Value) -> Result<Inputs, LoadError> {
         let document = self.layout.audio_vae.weights.join("metadata.json");
-        let audio_metadata = family(metadata, &document.to_string_lossy())?;
+        config::check_audio_metadata(metadata)
+            .map_err(|error| located(&document.to_string_lossy(), error))?;
         Ok(Inputs {
             config: self.config,
             transformer: self.transformer,
             text_encoder: self.text_encoder,
             video: self.video,
-            video_source: self.video_source,
             audio: self.audio,
-            audio_metadata,
             layout: self.layout,
         })
     }
@@ -206,7 +203,8 @@ fn prepare(merged: &Value, index: &Value) -> Result<Prepared, LoadError> {
         Some(source) => format!("{}.{}", layout.video_vae.config_name(), source),
         None => layout.video_vae.config_name(),
     };
-    let video_source = family(layout.video_vae.source_config(merged)?, &source_name)?;
+    config::check_video_source(layout.video_vae.source_config(merged)?)
+        .map_err(|error| located(&source_name, error))?;
     let audio = family(
         layout.audio_vae.wrapper(merged),
         &layout.audio_vae.config_name(),
@@ -216,7 +214,6 @@ fn prepare(merged: &Value, index: &Value) -> Result<Prepared, LoadError> {
         transformer,
         text_encoder,
         video,
-        video_source,
         audio,
         layout,
     })
@@ -412,6 +409,25 @@ mod tests {
         let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
         assert!(matches!(error, LoadError::Unsupported { .. }));
         assert_eq!(error_name(error), "config.json:transformer");
+        let mut document = merged.clone();
+        document["text_encoder"]["text_config"]["num_hidden_layers"] = json!(49);
+        let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
+        assert!(matches!(&error, LoadError::Unsupported { reason, .. }
+            if reason.contains("num_hidden_layers") && reason.contains("found 49")));
+        assert_eq!(error_name(error), "config.json:text_encoder");
+        let mut document = merged.clone();
+        document["video_vae"]["source"]["vit_decoder_kwargs"]["heads"] = json!(1);
+        let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
+        assert!(
+            matches!(&error, LoadError::Unsupported { reason, .. } if reason.contains("heads"))
+        );
+        assert_eq!(error_name(error), "config.json:video_vae.source");
+        let mut document = metadata.clone();
+        document["metadata"]["kwargs"]["decoder_dim"] = json!(1);
+        let error = Inputs::from_documents(&merged, &index, &document).unwrap_err();
+        assert!(matches!(&error, LoadError::Unsupported { reason, .. }
+            if reason.contains("decoder_dim")));
+        assert_eq!(error_name(error), "audio_vae/metadata.json");
         let mut document = merged;
         document["video_vae"]
             .as_object_mut()

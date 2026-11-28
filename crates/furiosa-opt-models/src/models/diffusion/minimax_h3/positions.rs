@@ -12,7 +12,7 @@ use half::bf16;
 use std::{io, mem::size_of};
 
 const AXES: usize = 3;
-const FREQUENCIES: usize = 16;
+pub(super) const FREQUENCIES: usize = 16;
 const HEAD: usize = 128;
 const HALF: usize = HEAD / 2;
 

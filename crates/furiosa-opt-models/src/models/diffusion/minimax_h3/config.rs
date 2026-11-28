@@ -1,9 +1,13 @@
 //! Owned checkpoint schemas checked against the supported H3 execution geometry.
 
+use super::{audio, denoiser, embeddings, positions, text, transformer, video};
 use crate::models::Family;
 use crate::models::config::{self as schema, Constant, Literal, Size};
-
-use super::text;
+use crate::ops::{
+    attention::flash,
+    convolution::frames::Stereo,
+    linear::{modulation, split},
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{io, num::NonZeroUsize};
@@ -155,25 +159,25 @@ impl Transformer {
     }
 }
 
-/// The transformer's checkpoint configuration. Constants are validated during deserialization.
+/// The transformer's checkpoint configuration, checked against the compiled composition.
 #[derive(Deserialize)]
 pub struct TransformerHf {
-    hidden_size: Constant<5376>,
-    num_layers: Constant<50>,
-    token_refiner_num_layers: Constant<2>,
-    num_attention_heads: Constant<56>,
-    attention_head_dim: Constant<128>,
-    ffn_hidden_size: Constant<14336>,
-    latents_dim: Constant<24>,
-    audio_latents_dim: Constant<32>,
+    hidden_size: Size<embeddings::Width>,
+    num_layers: Constant<{ denoiser::DEPTH }>,
+    token_refiner_num_layers: Constant<{ transformer::REFINER_DEPTH }>,
+    num_attention_heads: Size<transformer::Heads<transformer::Attended>>,
+    attention_head_dim: Size<flash::Head>,
+    ffn_hidden_size: Size<transformer::Expanded>,
+    latents_dim: Constant<{ video::tiling::LATENT_SHAPE[1] }>,
+    audio_latents_dim: Size<embeddings::Latent>,
     patch_size: [usize; 3],
-    text_dim: Constant<5120>,
-    timestep_input_dim: Constant<256>,
-    time_embed_hidden_size: Constant<5376>,
-    time_embed_dim: Constant<2688>,
-    adaln_out_features: Constant<96768>,
-    final_adaln_out_features: Constant<10752>,
-    rope_inv_freq_len: Constant<16>,
+    text_dim: Size<embeddings::Condition>,
+    timestep_input_dim: Size<split::Sinusoid>,
+    time_embed_hidden_size: Size<embeddings::Width>,
+    time_embed_dim: Size<embeddings::Time>,
+    adaln_out_features: Size<modulation::Modulations<embeddings::Width>>,
+    final_adaln_out_features: Size<modulation::ShiftScale<embeddings::Width>>,
+    rope_inv_freq_len: Constant<{ positions::FREQUENCIES }>,
     norm_eps: f64,
     qk_norm_eps: f64,
     final_norm_eps: f64,
@@ -187,21 +191,21 @@ impl TryFrom<TransformerHf> for Transformer {
 
     fn try_from(raw: TransformerHf) -> io::Result<Self> {
         let TransformerHf {
-            hidden_size: Constant,
+            hidden_size: Size { .. },
             num_layers: Constant,
             token_refiner_num_layers: Constant,
-            num_attention_heads: Constant,
-            attention_head_dim: Constant,
-            ffn_hidden_size: Constant,
+            num_attention_heads: Size { .. },
+            attention_head_dim: Size { .. },
+            ffn_hidden_size: Size { .. },
             latents_dim: Constant,
-            audio_latents_dim: Constant,
+            audio_latents_dim: Size { .. },
             patch_size,
-            text_dim: Constant,
-            timestep_input_dim: Constant,
-            time_embed_hidden_size: Constant,
-            time_embed_dim: Constant,
-            adaln_out_features: Constant,
-            final_adaln_out_features: Constant,
+            text_dim: Size { .. },
+            timestep_input_dim: Size { .. },
+            time_embed_hidden_size: Size { .. },
+            time_embed_dim: Size { .. },
+            adaln_out_features: Size { .. },
+            final_adaln_out_features: Size { .. },
             rope_inv_freq_len: Constant,
             norm_eps,
             qk_norm_eps,
@@ -265,7 +269,7 @@ struct LanguageHf {
     _head_dim: Size<text::Head>,
     #[serde(rename = "intermediate_size")]
     _intermediate_size: Size<text::Intermediate>,
-    num_hidden_layers: usize,
+    num_hidden_layers: NonZeroUsize,
     rope_theta: f64,
     rms_norm_eps: f64,
     hidden_act: Option<String>,
@@ -299,8 +303,12 @@ impl TryFrom<TextHf> for TextEncoder {
             quantization_config,
             ..
         } = raw.language;
-        if num_hidden_layers < Self::READ_LAYERS {
-            return Err(invalid("num_hidden_layers: H3 reads the first 50 layers"));
+        let layers = num_hidden_layers.get();
+        if layers < Self::READ_LAYERS {
+            return Err(unsupported(format!(
+                "num_hidden_layers: H3 reads the first {} layers, found {layers}",
+                Self::READ_LAYERS,
+            )));
         }
         schema::compiled("rope_theta", rope_theta, f64::from(Self::ROPE_THETA))?;
         schema::compiled("rms_norm_eps", rms_norm_eps, 1e-6)?;
@@ -319,7 +327,7 @@ impl TryFrom<TextHf> for TextEncoder {
         }
         unquantized(quantization_config)?;
         Ok(Self {
-            layers: num_hidden_layers,
+            layers,
             positions: max_position_embeddings,
         })
     }
@@ -372,17 +380,11 @@ impl Family for Video {
     type Hf = VideoHf;
 }
 
-/// Proof that a video's source configuration describes the compiled ViT decoder.
-#[derive(Clone, Debug, PartialEq)]
-pub struct VideoSource {
-    _geometry: (),
-}
-
 /// Configuration beside the video decoder's weights.
 #[derive(Deserialize)]
-pub struct VideoSourceHf {
+struct VideoSourceHf {
     use_vit_decoder: bool,
-    embed_dim: Constant<24>,
+    embed_dim: Constant<{ video::tiling::LATENT_SHAPE[1] }>,
     vae_ratio: Constant<16>,
     vae_ratio_t: Constant<4>,
     pixel_norm_type: Literal<"imagenet">,
@@ -392,9 +394,9 @@ pub struct VideoSourceHf {
 
 #[derive(Deserialize)]
 struct VitHf {
-    dim_head: Constant<64>,
-    heads: Constant<32>,
-    num_layers: Constant<36>,
+    dim_head: Size<video::HeadWidth>,
+    heads: Size<video::Heads>,
+    num_layers: Constant<{ video::DEPTH }>,
     rope_theta: f64,
     rope_dim_ratio: f64,
     norm_type: Literal<"rms_norm">,
@@ -403,46 +405,6 @@ struct VitHf {
     norm_affine: bool,
     ffn_use_gated: bool,
     ffn_activation_fn: Literal<"silu">,
-}
-
-impl TryFrom<VideoSourceHf> for VideoSource {
-    type Error = io::Error;
-    fn try_from(raw: VideoSourceHf) -> io::Result<Self> {
-        let VideoSourceHf {
-            use_vit_decoder,
-            embed_dim: Constant,
-            vae_ratio: Constant,
-            vae_ratio_t: Constant,
-            pixel_norm_type: Literal,
-            vit_decoder_kwargs: vit,
-            quantization_config,
-        } = raw;
-        let VitHf {
-            dim_head: Constant,
-            heads: Constant,
-            num_layers: Constant,
-            rope_theta,
-            rope_dim_ratio,
-            norm_type: Literal,
-            qk_norm_type: Literal,
-            qk_norm_affine,
-            norm_affine,
-            ffn_use_gated,
-            ffn_activation_fn: Literal,
-        } = vit;
-        schema::compiled("use_vit_decoder", use_vit_decoder, true)?;
-        schema::compiled("vit_decoder_kwargs.rope_theta", rope_theta, 100.)?;
-        schema::compiled("vit_decoder_kwargs.rope_dim_ratio", rope_dim_ratio, 0.75)?;
-        schema::compiled("vit_decoder_kwargs.qk_norm_affine", qk_norm_affine, false)?;
-        schema::compiled("vit_decoder_kwargs.norm_affine", norm_affine, true)?;
-        schema::compiled("vit_decoder_kwargs.ffn_use_gated", ffn_use_gated, true)?;
-        unquantized(quantization_config)?;
-        Ok(Self { _geometry: () })
-    }
-}
-
-impl Family for VideoSource {
-    type Hf = VideoSourceHf;
 }
 
 /// Stereo 32 kHz audio wrapper settings and latent statistics.
@@ -460,9 +422,9 @@ impl Audio {
 /// Configuration of the audio wrapper, separate from its decoder metadata.
 #[derive(Deserialize)]
 pub struct AudioHf {
-    latent_channels: Constant<32>,
+    latent_channels: Size<embeddings::Latent>,
     sample_rate: Constant<32000>,
-    output_channel: Constant<2>,
+    output_channel: Size<Stereo>,
     #[serde(flatten, deserialize_with = "schema::flattened")]
     statistics: StatisticsHf,
 }
@@ -471,9 +433,9 @@ impl TryFrom<AudioHf> for Audio {
     type Error = io::Error;
     fn try_from(raw: AudioHf) -> io::Result<Self> {
         let AudioHf {
-            latent_channels: Constant,
+            latent_channels: Size { .. },
             sample_rate: Constant,
-            output_channel: Constant,
+            output_channel: Size { .. },
             statistics,
         } = raw;
         Ok(Self {
@@ -486,15 +448,9 @@ impl Family for Audio {
     type Hf = AudioHf;
 }
 
-/// Proof that the separate audio metadata describes the compiled BigVGAN decoder.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AudioMetadata {
-    _geometry: (),
-}
-
 /// The actual audio `metadata.json` document; it is not merged into wrapper configuration.
 #[derive(Deserialize)]
-pub struct AudioMetadataHf {
+struct AudioMetadataHf {
     metadata: MetadataHf,
 }
 
@@ -506,33 +462,63 @@ struct MetadataHf {
 #[derive(Deserialize)]
 struct DecoderHf {
     decoder_type: Literal<"bigvgan">,
-    decoder_dim: Constant<1024>,
+    decoder_dim: Size<audio::C1024>,
     decoder_rates: Vec<usize>,
-    vae_latent_channels: Constant<32>,
+    vae_latent_channels: Size<embeddings::Latent>,
     latent_dim: Constant<2048>,
 }
 
-impl TryFrom<AudioMetadataHf> for AudioMetadata {
-    type Error = io::Error;
-    fn try_from(raw: AudioMetadataHf) -> io::Result<Self> {
-        let DecoderHf {
-            decoder_type: Literal,
-            decoder_dim: Constant,
-            decoder_rates,
-            vae_latent_channels: Constant,
-            latent_dim: Constant,
-        } = raw.metadata.kwargs;
-        schema::compiled(
-            "metadata.kwargs.decoder_rates",
-            decoder_rates,
-            vec![5, 5, 2, 2, 2, 2, 2],
-        )?;
-        Ok(Self { _geometry: () })
-    }
+/// Check the source architecture when constructing the checked pipeline inputs.
+pub(super) fn check_video_source(document: &Value) -> io::Result<()> {
+    let VideoSourceHf {
+        use_vit_decoder,
+        embed_dim: Constant,
+        vae_ratio: Constant,
+        vae_ratio_t: Constant,
+        pixel_norm_type: Literal,
+        vit_decoder_kwargs: vit,
+        quantization_config,
+    } = schema::parse(document)?;
+    let VitHf {
+        dim_head: Size { .. },
+        heads: Size { .. },
+        num_layers: Constant,
+        rope_theta,
+        rope_dim_ratio,
+        norm_type: Literal,
+        qk_norm_type: Literal,
+        qk_norm_affine,
+        norm_affine,
+        ffn_use_gated,
+        ffn_activation_fn: Literal,
+    } = vit;
+    schema::compiled("use_vit_decoder", use_vit_decoder, true)?;
+    schema::compiled("vit_decoder_kwargs.rope_theta", rope_theta, 100.)?;
+    schema::compiled("vit_decoder_kwargs.rope_dim_ratio", rope_dim_ratio, 0.75)?;
+    schema::compiled("vit_decoder_kwargs.qk_norm_affine", qk_norm_affine, false)?;
+    schema::compiled("vit_decoder_kwargs.norm_affine", norm_affine, true)?;
+    schema::compiled("vit_decoder_kwargs.ffn_use_gated", ffn_use_gated, true)?;
+    unquantized(quantization_config)
 }
 
-impl Family for AudioMetadata {
-    type Hf = AudioMetadataHf;
+/// Check the separate decoder metadata when constructing the checked pipeline inputs.
+pub(super) fn check_audio_metadata(document: &Value) -> io::Result<()> {
+    let AudioMetadataHf {
+        metadata: MetadataHf { kwargs },
+    } = schema::parse(document)?;
+    let DecoderHf {
+        decoder_type: Literal,
+        decoder_dim: Size { .. },
+        decoder_rates,
+        vae_latent_channels: Size { .. },
+        latent_dim: Constant,
+    } = kwargs;
+    schema::compiled(
+        "metadata.kwargs.decoder_rates",
+        decoder_rates,
+        vec![5, 5, 2, 2, 2, 2, 2],
+    )?;
+    Ok(())
 }
 
 fn default_theta() -> f64 {
@@ -614,9 +600,11 @@ pub(crate) mod tests {
     }
 
     fn refuses<T: Family>(document: &Value, kind: io::ErrorKind, field: &str) {
-        let error = T::parse(document)
-            .err()
-            .expect("configuration must be refused");
+        assert_refusal(T::parse(document), kind, field);
+    }
+
+    fn assert_refusal<T>(result: io::Result<T>, kind: io::ErrorKind, field: &str) {
+        let error = result.err().expect("configuration must be refused");
         assert_eq!(error.kind(), kind, "{error}");
         assert!(error.to_string().contains(field), "{error}");
     }
@@ -756,6 +744,12 @@ pub(crate) mod tests {
             (
                 "/num_hidden_layers",
                 json!(49),
+                io::ErrorKind::Unsupported,
+                "num_hidden_layers: H3 reads the first 50 layers, found 49",
+            ),
+            (
+                "/num_hidden_layers",
+                json!(0),
                 io::ErrorKind::InvalidData,
                 "num_hidden_layers",
             ),
@@ -828,7 +822,7 @@ pub(crate) mod tests {
             refuses::<Video>(&document, io::ErrorKind::Unsupported, key);
         }
         let source = &wrapper["source"];
-        VideoSource::parse(source).unwrap();
+        check_video_source(source).unwrap();
         for (path, value) in [
             ("/use_vit_decoder", json!(false)),
             ("/embed_dim", json!(1)),
@@ -849,8 +843,8 @@ pub(crate) mod tests {
         ] {
             let mut document = source.clone();
             *document.pointer_mut(path).unwrap() = value;
-            refuses::<VideoSource>(
-                &document,
+            assert_refusal(
+                check_video_source(&document),
                 io::ErrorKind::Unsupported,
                 path.rsplit('/').next().unwrap(),
             );
@@ -861,7 +855,7 @@ pub(crate) mod tests {
     fn checks_audio_wrapper_and_separate_decoder_metadata() {
         let (merged, _, metadata) = documents();
         Audio::parse(&merged["audio_vae"]).unwrap();
-        AudioMetadata::parse(&metadata).unwrap();
+        check_audio_metadata(&metadata).unwrap();
         for key in ["latent_channels", "sample_rate", "output_channel"] {
             let mut document = merged["audio_vae"].clone();
             document[key] = json!(1);
@@ -876,7 +870,11 @@ pub(crate) mod tests {
         ] {
             let mut document = metadata.clone();
             document["metadata"]["kwargs"][key] = value;
-            refuses::<AudioMetadata>(&document, io::ErrorKind::Unsupported, key);
+            assert_refusal(
+                check_audio_metadata(&document),
+                io::ErrorKind::Unsupported,
+                key,
+            );
         }
     }
 

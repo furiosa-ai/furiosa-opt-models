@@ -111,7 +111,7 @@ pub type AdaptiveNorm<W = Width, X = Hbm> =
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 pub type Refiner<W = Width, A = Attended, F = Expanded, X = Hbm> = Then<
-    Named<"blocks", Layers<[RefinerLayer<W, A, F, X>; 2], UnrolledRange>>,
+    Named<"blocks", Layers<[RefinerLayer<W, A, F, X>; REFINER_DEPTH], UnrolledRange>>,
     Named<"final_norm", Norm<W, X>>,
 >;
 
@@ -229,6 +229,7 @@ pub type GatherTiles = InTiles<GATHER_BODY, DEFAULT_GATHER_TILES, GATHER_HEAD>;
 
 /// Score multiplier fixed by the 128-feature heads.
 pub const SCALE: usize = geometry::scale(flash::Head::SIZE);
+pub(super) const REFINER_DEPTH: usize = 2;
 
 axes![
     Attended = 7168,
