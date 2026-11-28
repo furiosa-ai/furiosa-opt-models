@@ -9,29 +9,23 @@
 
 use super::config::TextEncoder;
 use crate::load::Named;
-use crate::models::decoder::{
-    self,
-    attention::{Head, KvHeads},
-};
-use crate::modules::{
-    attention, feedforward::glu::Glu, language::Backbone, parallel::RowParallel, transformer,
-};
+use crate::models::decoder::{self, attention::Geometry, form::ShardedAffine};
+use crate::models::vision_language::qwen3_vl;
+use crate::modules::{attention, language::Backbone, transformer};
 use crate::ops::{
     embedding,
     normalization::{PerRow, RmsNorm},
-    pointwise::{activation::Silu, add::Add, multiply::Multiply},
+    pointwise::{activation::Silu, add::Add},
 };
 use crate::tensor::{
     form::Weight,
-    mapping::Reshape,
     memory::{Hbm, Memory},
     parallel::{Parallel, Parallelism},
 };
-use crate::{Layers, Rolled, Sequential};
+use crate::{Layers, Rolled};
 use furiosa_opt_std::prelude::*;
 
 pub mod launch;
-pub mod parameters;
 pub mod position;
 pub mod request;
 
@@ -73,16 +67,21 @@ pub type Attention<P = Parallel<4>, X = Hbm> = attention::Cached<
     crate::ops::index::scatter::Scatter,
     (),
     decoder::Attend<Group, SCALE, P>,
-    Named<"o_proj", RowParallel<Rows<QueryWidth, Hidden, P, X>, P>>,
+    Named<"o_proj", decoder::Output<Projections, Hidden, Group, P, X>>,
 >;
 
 /// The checkpoint's separate gate/up matrices, BF16 SiLU/product, then a summed down projection.
-pub type Mlp<P = Parallel<4>, X = Hbm> = Glu<
-    Columns<Hidden, Intermediate, P, X>,
-    Silu,
-    Columns<Hidden, Intermediate, P, X>,
-    Multiply,
-    RowParallel<Rows<Intermediate, Hidden, P, X>, P>,
+pub type Mlp<P = Parallel<4>, X = Hbm> =
+    decoder::FeedForward<Projections, Hidden, Intermediate, Silu, P, X>;
+
+type Projections = decoder::Projections<
+    ShardedAffine<Hidden, QueryWidth>,
+    ShardedAffine<Hidden, KvWidth>,
+    ShardedAffine<Hidden, KvWidth>,
+    ShardedAffine<QueryWidth, Hidden>,
+    ShardedAffine<Hidden, Intermediate>,
+    ShardedAffine<Hidden, Intermediate>,
+    ShardedAffine<Intermediate, Hidden>,
 >;
 
 type Chips<P> = <P as Parallelism>::Chip;
@@ -93,33 +92,31 @@ type Norm<W, P, X> = RmsNorm<
     Chips<P>,
     Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
 >;
-type Heads<Width, Count, P, X> =
-    Sequential<Columns<Hidden, Width, P, X>, Reshape<m![{ Symbol<Local<P, Count>> }, Head]>>;
-type Columns<In, Out, P, X> = parameters::Projection<
-    In,
-    Local<P, Out>,
-    In,
-    Out,
-    Chips<P>,
-    <X as Memory>::Tensor<bf16, Chips<P>, m![{ Symbol<Local<P, Out>> }, In]>,
->;
-type Rows<In, Out, P, X> = parameters::Projection<
-    Local<P, In>,
-    Out,
-    In,
-    Out,
-    Chips<P>,
-    <X as Memory>::Tensor<bf16, Chips<P>, m![Out, { Symbol<Local<P, In>> }]>,
+type Heads<Width, Count, P, X> = decoder::Heads<
+    ShardedAffine<Hidden, Width>,
+    Hidden,
+    Width,
+    decoder::HeadView<Local<P, Count>, Head>,
+    bf16,
+    P,
+    X,
 >;
 
 /// One-row, full-head rotation and paged causal attention geometry.
 pub type Group =
     decoder::Group<KvHeads, Head, Groups, QueryWidth, KvWidth, Head, decoder::attention::Chunks>;
-pub type Hidden = crate::ops::attention::geometry::Hidden<5120>;
-pub type Intermediate = crate::ops::swiglu::Intermediate<25600>;
-pub type Groups = crate::ops::attention::geometry::QueryGroups<8>;
-pub type QueryWidth = crate::ops::attention::geometry::QueryWidth<8192>;
-axes![Queries = 64, KvWidth = 1024, Vocabulary = 151936];
+type Language = qwen3_vl::Size<"32B">;
+pub type Hidden = <Language as Geometry>::Hidden;
+pub type Intermediate = <Language as Geometry>::Intermediate;
+pub type Groups = <Language as Geometry>::Groups;
+pub type QueryWidth = <Language as Geometry>::Queries;
+pub(crate) type Head = <Language as Geometry>::Head;
+pub(crate) type KvHeads = <Language as Geometry>::KvHeads;
+
+pub type Queries = decoder::attention::qwen3::QueryHeads<Language>;
+pub type KvWidth = crate::ops::attention::geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;
+
+axes![Vocabulary = 151936];
 pub const LAYERS: usize = TextEncoder::READ_LAYERS;
-const EPSILON: usize = 1e-6_f32.to_bits() as usize;
+const EPSILON: usize = <Language as Geometry>::EPSILON;
 const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);

@@ -622,6 +622,30 @@ pub mod form {
     /// BF16 weights.
     pub struct Affine;
 
+    /// BF16 weights stored over the full input and output axes of a sharded projection.
+    pub struct ShardedAffine<WholeIn, WholeOut>(PhantomData<fn() -> (WholeIn, WholeOut)>);
+
+    impl<WholeIn: AxisName, WholeOut: AxisName> Form for ShardedAffine<WholeIn, WholeOut> {
+        type Stored = bf16;
+
+        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
+            linear::Affine<
+                tensor::form::sharded::Sharded<
+                    In,
+                    Out,
+                    WholeIn,
+                    WholeOut,
+                    Chips,
+                    X::Tensor<bf16, Chips, m![Out, In]>,
+                >,
+                (),
+            >;
+
+        const REQUIREMENT: Requirement = Requirement::Unquantized;
+
+        type Caches = (bf16,);
+    }
+
     /// FP8 weights with one FP32 scale per output channel.
     pub struct ChannelScaled;
 
@@ -871,8 +895,8 @@ impl<Query: Form, Key: Form, Value: Form, Output: Form, Gate: Form, U: Form, Dow
 
 /// `Hidden` rows projected in form `F` to `Width` features of scalar `D`, each chip of placement
 /// `P` holding its part of them, read as `View`.
-pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>> = Sequential<
-    Projection<F, Hidden, <P as Placement>::Local<Width>, D, <P as Placement>::Chip>,
+pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, X = Hbm> = Sequential<
+    Projection<F, Hidden, <P as Placement>::Local<Width>, D, <P as Placement>::Chip, X>,
     Reshape<View>,
 >;
 
@@ -901,26 +925,28 @@ pub type Attend<A, const SCALE: usize, P = Parallel<1>> = ops::attention::Attent
 
 /// Group `A`'s attended heads projected back to `Hidden` rows in `F`'s output form, the chips of
 /// placement `P` summing their parts.
-pub type Output<F, Hidden, A, P = Parallel<1>> = RowParallel<
+pub type Output<F, Hidden, A, P = Parallel<1>, X = Hbm> = RowParallel<
     Projection<
         <F as Forms>::Output,
         <P as Placement>::Local<<A as Attention>::QueryWidth>,
         Hidden,
         bf16,
         <P as Placement>::Chip,
+        X,
     >,
     P,
 >;
 
 /// The `Activation` of the gate projection times the up projection, projected back to `Hidden`;
 /// each chip of placement `P` holds its part of the intermediate features.
-pub type FeedForward<F, Hidden, Intermediate, Activation, P = Parallel<1>> = Glu<
+pub type FeedForward<F, Hidden, Intermediate, Activation, P = Parallel<1>, X = Hbm> = Glu<
     Projection<
         <F as Forms>::Gate,
         Hidden,
         <P as Placement>::Local<Intermediate>,
         bf16,
         <P as Placement>::Chip,
+        X,
     >,
     Activation,
     Projection<
@@ -929,6 +955,7 @@ pub type FeedForward<F, Hidden, Intermediate, Activation, P = Parallel<1>> = Glu
         <P as Placement>::Local<Intermediate>,
         bf16,
         <P as Placement>::Chip,
+        X,
     >,
     Multiply,
     RowParallel<
@@ -938,6 +965,7 @@ pub type FeedForward<F, Hidden, Intermediate, Activation, P = Parallel<1>> = Glu
             Hidden,
             bf16,
             <P as Placement>::Chip,
+            X,
         >,
         P,
     >,

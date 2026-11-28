@@ -16,6 +16,7 @@ pub mod fp8;
 pub mod grouped;
 pub mod nvfp4;
 pub mod rounded;
+pub mod sharded;
 pub mod split;
 
 /// Codes of `E` in [output, input] order with one `S` scale for each block of them, the scales

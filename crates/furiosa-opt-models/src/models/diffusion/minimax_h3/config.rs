@@ -1,7 +1,9 @@
 //! Owned checkpoint schemas checked against the supported H3 execution geometry.
 
 use crate::models::Family;
-use crate::models::config::{self as schema, Constant, Literal};
+use crate::models::config::{self as schema, Constant, Literal, Size};
+
+use super::text;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{io, num::NonZeroUsize};
@@ -253,18 +255,23 @@ pub struct TextHf {
 
 #[derive(Deserialize)]
 struct LanguageHf {
-    hidden_size: Constant<5120>,
-    num_attention_heads: Constant<64>,
-    num_key_value_heads: Constant<8>,
-    head_dim: Constant<128>,
-    intermediate_size: Constant<25600>,
+    #[serde(rename = "hidden_size")]
+    _hidden_size: Size<text::Hidden>,
+    #[serde(rename = "num_attention_heads")]
+    _num_attention_heads: Size<text::Queries>,
+    #[serde(rename = "num_key_value_heads")]
+    _num_key_value_heads: Size<text::KvHeads>,
+    #[serde(rename = "head_dim")]
+    _head_dim: Size<text::Head>,
+    #[serde(rename = "intermediate_size")]
+    _intermediate_size: Size<text::Intermediate>,
     num_hidden_layers: usize,
     rope_theta: f64,
     rms_norm_eps: f64,
     hidden_act: Option<String>,
     attention_bias: Option<bool>,
     #[serde(rename = "vocab_size")]
-    _vocab_size: Option<Constant<151936>>,
+    _vocab_size: Option<Size<text::Vocabulary>>,
     max_position_embeddings: Option<NonZeroUsize>,
     rope_scaling: Option<RotationHf>,
     quantization_config: Option<Value>,
@@ -282,20 +289,15 @@ impl TryFrom<TextHf> for TextEncoder {
     fn try_from(raw: TextHf) -> io::Result<Self> {
         unquantized(raw.quantization_config)?;
         let LanguageHf {
-            hidden_size: Constant,
-            num_attention_heads: Constant,
-            num_key_value_heads: Constant,
-            head_dim: Constant,
-            intermediate_size: Constant,
             num_hidden_layers,
             rope_theta,
             rms_norm_eps,
             hidden_act,
             attention_bias,
-            _vocab_size: _,
             max_position_embeddings,
             rope_scaling,
             quantization_config,
+            ..
         } = raw.language;
         if num_hidden_layers < Self::READ_LAYERS {
             return Err(invalid("num_hidden_layers: H3 reads the first 50 layers"));

@@ -1,13 +1,7 @@
-//! Strict checkpoint partitioning for the text encoder's BF16 projections.
-//!
-//! Public projection leaves consume chip-local matrices. The checkpoint stores the whole
-//! matrix: column-parallel projections take consecutive output rows, row-parallel projections
-//! take consecutive input columns. Conversion and updates share the same checked partition.
+//! Whole BF16 checkpoint matrices in the local layout of a tensor-parallel projection.
 
 use crate::load::{Checkpoint, Context, Load, LoadError};
-use crate::ops::linear::Affine;
 use crate::tensor::memory::residency::Residency;
-use crate::{Module, Op};
 use core::{borrow::Borrow, marker::PhantomData};
 use furiosa_opt_std::prelude::*;
 
@@ -16,65 +10,55 @@ use furiosa_opt_std::prelude::*;
 #[derive(DeviceSend, Load, Residency)]
 #[load(tree)]
 #[residency(children(T))]
-pub struct Projection<In: AxisName, Out: AxisName, WholeIn: AxisName, WholeOut: AxisName, C: M, T> {
-    pub weight: T,
+pub struct Sharded<In: AxisName, Out: AxisName, WholeIn: AxisName, WholeOut: AxisName, C: M, T> {
+    tensor: T,
     shape: PhantomData<fn() -> (In, Out, WholeIn, WholeOut, C)>,
 }
 
-impl<I, In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M, T> !Op<I>
-    for Projection<In, Out, WI, WO, C, T>
-{
-}
-
-impl<I, O, E, In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M, T>
-    Module<I, E, &mut ()> for Projection<In, Out, WI, WO, C, T>
-where
-    T: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
-    for<'a> Affine<&'a HbmTensor<bf16, C, m![Out, In]>, ()>: Op<I, Output = O>,
-{
-    type Output = O;
-    fn forward(&self, device: &mut Device, _: E, _: &mut (), input: I) -> O {
-        Op::forward(&Affine::new(self.weight.borrow(), ()), device, input)
-    }
-}
-
 impl<'a, In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, T>
-    Load<&'a Checkpoint> for Projection<In, Out, WI, WO, C, T>
+    Load<&'a Checkpoint> for Sharded<In, Out, WI, WO, C, T>
 where
     T: Load<HostTensor<bf16, m![{ C }, { m![Out, In] }]>>,
 {
     fn load(context: &mut Context<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(source, |cx| {
-            cx.field("weight", "weight", |cx| {
-                let host = image::<In, Out, WI, WO, C>(source, cx)?;
-                Ok(Self {
-                    weight: T::load(cx, host)?,
-                    shape: PhantomData,
-                })
+            let host = image::<In, Out, WI, WO, C>(source, cx)?;
+            Ok(Self {
+                tensor: T::load(cx, host)?,
+                shape: PhantomData,
             })
         })
     }
 }
 
 impl<'t, 's, In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, T>
-    Load<(&'t mut Projection<In, Out, WI, WO, C, T>, &'s Checkpoint)>
-    for &'t mut Projection<In, Out, WI, WO, C, T>
+    Load<(&'t mut Sharded<In, Out, WI, WO, C, T>, &'s Checkpoint)>
+    for &'t mut Sharded<In, Out, WI, WO, C, T>
 where
     for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, m![{ C }, { m![Out, In] }]>)>,
 {
     fn load(
         context: &mut Context<'_>,
-        (into, source): (&'t mut Projection<In, Out, WI, WO, C, T>, &'s Checkpoint),
+        (into, source): (&'t mut Sharded<In, Out, WI, WO, C, T>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         context.checkpoint(source, |cx| {
-            cx.field("weight", "weight", |cx| {
-                cx.rule(
-                    |cx| image::<In, Out, WI, WO, C>(source, cx),
-                    |cx, host| <&mut T as Load<_>>::load(cx, (&mut into.weight, host)).map(drop),
-                )
-            })
+            cx.rule(
+                |cx| image::<In, Out, WI, WO, C>(source, cx),
+                |cx, host| <&mut T as Load<_>>::load(cx, (&mut into.tensor, host)).map(drop),
+            )
         })?;
         Ok(into)
+    }
+}
+
+impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M, T>
+    Sharded<In, Out, WI, WO, C, T>
+where
+    T: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
+{
+    /// The matrix in the local axes the contraction reads on each chip.
+    pub(crate) fn tensor(&self) -> &HbmTensor<bf16, C, m![Out, In]> {
+        self.tensor.borrow()
     }
 }
 
@@ -90,27 +74,27 @@ fn image<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M>(
         );
     }
     context.compare(source)?;
-    let whole = source
-        .host::<bf16, m![WO, WI], m![WO, WI]>(context)?
-        .into_vec();
-    if const { WI::SIZE == In::SIZE } {
-        // Output partitions are consecutive rows in the checkpoint.
-        return Ok(HostTensor::from_vec(whole));
-    }
-    // Column partitions retain contiguous runs of each input row.
-    let mut local = Vec::with_capacity(whole.len());
-    for chip in 0..C::SIZE {
-        for row in 0..Out::SIZE {
-            let at = row * WI::SIZE + chip * In::SIZE;
-            local.extend_from_slice(&whole[at..at + In::SIZE]);
-        }
-    }
-    Ok(HostTensor::from_vec(local))
+    let bytes = if const { WI::SIZE == In::SIZE } {
+        type ByOutput<WO, Out, WI> = m![WO / ({ Symbol<Out> }), WO % ({ Symbol<Out> }), WI];
+        source
+            .host::<bf16, m![WO, WI], ByOutput<WO, Out, WI>>(context)?
+            .into_buffer()
+    } else {
+        type ByInput<WI, In, WO> = m![WI / ({ Symbol<In> }), WO, WI % ({ Symbol<In> })];
+        source
+            .host::<bf16, m![WO, WI], ByInput<WI, In, WO>>(context)?
+            .into_buffer()
+    };
+    HostTensor::try_from(bytes).map_err(|error| LoadError::InvalidData {
+        name: context.name(),
+        reason: error.to_string(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load::Named;
     use safetensors::Dtype;
 
     axes![Two = 2, Four = 4, Eight = 8];
@@ -143,14 +127,15 @@ mod tests {
                     f32::to_buf(&source),
                 )
                 .unwrap();
-            let projection = Projection::<In, Out, WI, WO, m![4], Image>::load(
+            let projection = Named::<"weight", Sharded<In, Out, WI, WO, m![4], Image>>::load(
                 &mut Context::new(None),
                 &checkpoint,
             )
-            .unwrap();
+            .unwrap()
+            .0;
             let mut product = vec![0.0_f64; WO::SIZE];
             for (chip, matrix) in projection
-                .weight
+                .tensor
                 .0
                 .chunks_exact(Out::SIZE * In::SIZE)
                 .enumerate()
