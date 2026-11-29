@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast, final
 
 import torch
@@ -13,24 +12,13 @@ from sglang.srt.mem_cache.memory_pool import KVCache
 from typing_extensions import override
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.cache_transfer import cache_copier
+from furiosa_opt_engine.cache_transfer import settle, submit
 from furiosa_opt_sglang.cache.pages import Pages
 from furiosa_opt_sglang.cache.registration import MooncakeRegistration
 from furiosa_opt_sglang.decoder import RELEASED
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
-
-
-@dataclass(slots=True)
-class _SnapshotCopierBinding:
-    """Own snapshot queue and HBM aliases for one engine-cache generation."""
-
-    storage: engine.decoder.Cache
-    copier: engine.Copier
-
-    def close(self) -> None:
-        self.copier.shutdown()
 
 
 @final
@@ -59,29 +47,10 @@ class Cache(KVCache):
         self.pages = pages
         self.transfer_backend = transfer_backend
         self.mooncake_registration: MooncakeRegistration | None = None
-        self._snapshot_binding: _SnapshotCopierBinding | None = None
         # The token pool's pages, rounded up, and its dummy page; None while released.
         self.storage: engine.decoder.Cache | None = engine.decoder.Cache(
             spec, (size + 2 * block - 1) // block
         )
-
-    def _copy_copier_for(self, storage: engine.decoder.Cache) -> engine.Copier:
-        """Keep synchronous snapshots on a queue independent of async transfer staging."""
-        binding = self._snapshot_binding
-        if binding is not None and binding.storage is storage:
-            return binding.copier
-        self.release_copy_copier()
-        binding = _SnapshotCopierBinding(storage, cache_copier(storage, self.pages.chips))
-        self._snapshot_binding = binding
-        return binding.copier
-
-    def release_copy_copier(self) -> None:
-        """Drop the queue's HBM aliases before SGLang releases cache storage."""
-        binding = self._snapshot_binding
-        if binding is None:
-            return
-        self._snapshot_binding = None
-        binding.close()
 
     @override
     def get_key_buffer(self, layer_id: int) -> torch.Tensor:
@@ -230,25 +199,58 @@ def copy(
         raise RuntimeError(RELEASED)
     storage = cache.storage
     block_ids = integers(blocks)
-    copier = cache._copy_copier_for(storage)
-    host_cache = engine.HostPool._for_layers(copier, len(block_ids), [layer])
-    host = host_cache._buffer()
-    routes = [(slot, [(layer, block)]) for slot, block in enumerate(block_ids)]
-    copier.copy_out(routes, host_cache).wait()
+    host_pool = engine.HostBufferPool(
+        pages.pool.bytes * pages.chips,
+        len(block_ids),
+        max_allocation_bytes=engine.HostBufferPool.MAX_ALLOCATION_BYTES,
+    )
+    host_buffers = [host_pool.buffer(index) for index in range(len(block_ids))]
+    layer_buffer = storage.layers[layer]
+    host_copies = submit(
+        layer_buffer[block : block + 1].to_host(host_buffer)
+        for block, host_buffer in zip(block_ids, host_buffers, strict=True)
+    )
+    failure = settle(host_copies)
+    if failure is not None:
+        raise failure
+
+    host_views = [host_buffer.access() for host_buffer in host_buffers]
     # Engine order is [chip, K/V, local head, width]. SGLang flattens heads chip-major
     # (2 chips × 4 heads -> chip 0's heads, then chip 1's).
-    data = torch.frombuffer(host, dtype=dtype).reshape(
-        len(block_ids), page, pages.chips, 2, pages.heads, pages.width
-    )
-    offsets = indices % page
-    if values is not None:
-        per_chip = (
-            values.contiguous()
-            .reshape(indices.numel(), 2, pages.chips, pages.heads, pages.width)
-            .permute(0, 2, 1, 3, 4)
-            .contiguous()
+    try:
+        data = [
+            torch.frombuffer(view, dtype=dtype).reshape(
+                page, pages.chips, 2, pages.heads, pages.width
+            )
+            for view in host_views
+        ]
+        offsets = integers(indices % page)
+        inverse_indices = integers(inverse)
+        if values is not None:
+            per_chip = (
+                values.contiguous()
+                .reshape(indices.numel(), 2, pages.chips, pages.heads, pages.width)
+                .permute(0, 2, 1, 3, 4)
+                .contiguous()
+            )
+            for row, (block, offset) in enumerate(zip(inverse_indices, offsets, strict=True)):
+                data[block][offset] = per_chip[row]
+
+        selected = torch.stack(
+            [data[block][offset] for block, offset in zip(inverse_indices, offsets, strict=True)]
         )
-        data[inverse, offsets] = per_chip
-        copier.copy_in(routes, host_cache).wait()
-    selected = data[inverse, offsets].permute(0, 2, 1, 3, 4).contiguous()
+        selected = selected.permute(0, 2, 1, 3, 4).contiguous()
+        del data
+    finally:
+        for view in host_views:
+            view.release()
+
+    if values is not None:
+        host_copies = submit(
+            host_buffer.to_hbm(layer_buffer[block : block + 1])
+            for block, host_buffer in zip(block_ids, host_buffers, strict=True)
+        )
+        failure = settle(host_copies)
+        if failure is not None:
+            raise failure
     return selected.reshape(-1, *shape)

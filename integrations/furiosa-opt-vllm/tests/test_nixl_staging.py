@@ -23,11 +23,11 @@ def _save_worker(
     def reservation_id(reservation):
         return reservations[id(reservation)]
 
-    def reserve_slots(slots):
+    def reserve_pages(pages):
         index = len(reservations)
         reservation = object()
         reservations[id(reservation)] = index
-        events.append(("reserve", index, slots))
+        events.append(("reserve", index, pages))
         return reservation
 
     def copy_pages(cache_arg, layers_arg, reservation, *, to_host):
@@ -51,7 +51,7 @@ def _save_worker(
 
     submission_error = RuntimeError("copy submission failed")
     staging = SimpleNamespace(
-        reserve_slots=reserve_slots,
+        reserve_pages=reserve_pages,
         copy_pages=copy_pages,
         release=release,
     )
@@ -69,7 +69,7 @@ def _save_worker(
         for index in range(request_count)
     }
     metadata = SimpleNamespace(
-        staging_slots_by_request={
+        staging_pages_by_request={
             request_id: ({index + 10: index},) for index, request_id in enumerate(requests)
         },
         reqs_to_save=requests,
@@ -89,8 +89,8 @@ def test_nixl_worker_routes_group_pages_to_engine_layers(
     reservation = object()
     staging = SimpleNamespace(layer_buffers=["host-0", "host-1"], chips=2)
 
-    def reserve_slots(slots):
-        events.append(("reserve", slots))
+    def reserve_pages(pages):
+        events.append(("reserve", pages))
         return reservation
 
     def copy_pages(cache_arg, layers_arg, reservation_arg, *, to_host):
@@ -100,7 +100,7 @@ def test_nixl_worker_routes_group_pages_to_engine_layers(
     def release(reservation_arg):
         events.append(("release", reservation_arg))
 
-    staging.reserve_slots = reserve_slots
+    staging.reserve_pages = reserve_pages
     staging.copy_pages = copy_pages
     staging.release = release
 
@@ -129,9 +129,9 @@ def test_nixl_worker_routes_group_pages_to_engine_layers(
     assert events[-1] == ("release", reservation)
     routes = copy_event[2]
     assert routes[0].device_pages == (20,)
-    assert routes[0].host_slots == (8,)
+    assert routes[0].host_pages == (8,)
     assert routes[1].device_pages == (10, 11)
-    assert routes[1].host_slots == (3, 4)
+    assert routes[1].host_pages == (3, 4)
     assert [event[0] for event in events] == (
         ["reserve", "copy", "wait", "reorder", "release"]
         if to_host
@@ -166,7 +166,7 @@ def test_nixl_save_drains_before_submitting_a_copy_with_shared_device_pages(
     events = []
     worker, metadata, _ = _save_worker(monkeypatch, events)
     metadata.reqs_to_save["request-1"].local_block_ids = ([10],)
-    metadata.staging_slots_by_request["request-1"] = ({10: 1},)
+    metadata.staging_pages_by_request["request-1"] = ({10: 1},)
 
     worker.save_kv_to_host(metadata)
 
@@ -243,8 +243,8 @@ def test_nixl_page_layout_conversion_round_trips() -> None:
     assert torch.equal(restored, engine_page)
 
 
-@pytest.mark.parametrize("slots", [(1, 2, 4), (3, 1, 4)], ids=["contiguous", "fragmented"])
-def test_nixl_worker_reorder_round_trips_aliased_staging_pages(slots) -> None:
+@pytest.mark.parametrize("pages", [(1, 2, 4), (3, 1, 4)], ids=["contiguous", "fragmented"])
+def test_nixl_worker_reorder_round_trips_aliased_staging_pages(pages) -> None:
     import torch
 
     import furiosa_opt_vllm.nixl as nixl
@@ -253,15 +253,15 @@ def test_nixl_worker_reorder_round_trips_aliased_staging_pages(slots) -> None:
     shape = (3, 2, 2, 4)
     dtype = torch.int32
     page_bytes = 3 * 2 * 2 * 4 * torch.empty((), dtype=dtype).element_size()
-    slot_bytes = 2 * page_bytes
-    backing = bytearray(capacity * slot_bytes)
+    page_bytes = 2 * page_bytes
+    backing = bytearray(capacity * page_bytes)
     page_major = torch.frombuffer(backing, dtype=torch.uint8)
     original_by_layer = []
     layers = {}
     for layer_index in range(2):
         raw = page_major.as_strided(
             (capacity, page_bytes),
-            (slot_bytes, 1),
+            (page_bytes, 1),
             storage_offset=layer_index * page_bytes,
         )
         engine_pages = raw.view(dtype).view(capacity, *shape)
@@ -292,34 +292,34 @@ def test_nixl_worker_reorder_round_trips_aliased_staging_pages(slots) -> None:
     )
 
     expected_by_layer = []
-    indices = torch.tensor(slots, dtype=torch.long)
+    indices = torch.tensor(pages, dtype=torch.long)
     for layer_index, original in enumerate(original_by_layer):
         nixl_pages = layers[f"layers.{layer_index}"].nixl
         expected = nixl_pages.clone()
-        converted = expected.new_empty((len(slots), 2, 3, 8))
-        nixl._engine_pages_to_nixl(original[list(slots)], converted)
+        converted = expected.new_empty((len(pages), 2, 3, 8))
+        nixl._engine_pages_to_nixl(original[list(pages)], converted)
         expected.index_copy_(0, indices, converted)
         expected_by_layer.append(expected)
 
-    worker._reorder_pages((slots,), to_nixl=True)
+    worker._reorder_pages((pages,), to_nixl=True)
     for index, expected in enumerate(expected_by_layer):
         assert torch.equal(layers[f"layers.{index}"].nixl, expected)
 
-    worker._reorder_pages((slots,), to_nixl=False)
+    worker._reorder_pages((pages,), to_nixl=False)
     for index, original in enumerate(original_by_layer):
         restored = layers[f"layers.{index}"].raw.view(dtype).view(capacity, *shape)
         assert torch.equal(restored, original)
 
 
-def test_nixl_staged_request_reuses_unchanged_slots_and_tracks_reordered_pages() -> None:
+def test_nixl_staged_request_reuses_unchanged_pages_and_tracks_reordered_pages() -> None:
     import furiosa_opt_vllm.nixl as nixl
 
     state = nixl._StagedRequest.create(SimpleNamespace(indices=(4, 5)), groups=1, source=True)
     state.add(([7, 8],))
-    mapping = state.slots_by_group[0]
+    mapping = state.pages_by_group[0]
 
     state.add(([7, 8],))
-    assert state.slots_by_group[0] is mapping
+    assert state.pages_by_group[0] is mapping
 
     state.add(([8, 7],))
     assert state.map(([8, 7],)) == ([5, 4],)

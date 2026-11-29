@@ -18,24 +18,66 @@ def test_staging_buffer_registers_its_allocation_once_across_cache_rebind(
     monkeypatch.setattr(staging, "cache_staging_page_bytes", lambda _cache, _chips: 16)
     cache = object()
     registered: list[tuple[int, int]] = []
-    region = SimpleNamespace(region=SimpleNamespace(address=0x1000, size=32))
+    regions = ((0x1000, 16), (0x2000, 16))
     pool = SimpleNamespace(
-        layout=SimpleNamespace(capacity_pages=2),
-        host_region_view=lambda: region,
+        layout=SimpleNamespace(capacity_pages=2, page_bytes=16),
+        regions=lambda: regions,
     )
-    bindings: list[tuple[object, int]] = []
+    attachments: list[tuple[object, int]] = []
 
-    def bind(existing: Any, capacity_pages: int) -> Any:
-        bindings.append((existing, capacity_pages))
+    def attach(existing: Any, capacity_pages: int) -> Any:
+        attachments.append((existing, capacity_pages))
         return pool
 
     buffer = staging.StagingBuffer(32, lambda address, size: registered.append((address, size)))
-    binding = SimpleNamespace(bind=bind)
+    group = SimpleNamespace(attach=attach)
 
-    assert buffer.attach_cache(cache, chips=1, binding=binding) is pool
-    assert buffer.attach_cache(cache, chips=1, binding=binding) is pool
-    assert bindings == [(None, 2), (pool, 2)]
-    assert registered == [(0x1000, 32)]
+    assert buffer.size_bytes == 32
+    size_attribute = "size_bytes"
+    with pytest.raises(AttributeError):
+        setattr(buffer, size_attribute, 64)
+    with pytest.raises(RuntimeError, match="not attached"):
+        buffer.get_ptr()
+    assert buffer.attach_cache(cache, chips=1, group=group) is pool
+    assert buffer.get_ptr() == regions[0][0]
+    assert buffer.get_size() == 32
+    assert buffer.attach_cache(cache, chips=1, group=group) is pool
+    assert attachments == [(None, 2), (pool, 2)]
+    assert registered == list(regions)
+
+
+@pytest.mark.parametrize("size_bytes", [True, 1.5, 0, -1])
+def test_staging_buffer_rejects_invalid_size(size_bytes: Any) -> None:
+    from furiosa_opt_sglang import staging
+
+    with pytest.raises(ValueError, match="must contain bytes"):
+        staging.StagingBuffer(size_bytes, lambda _address, _size: None)
+
+
+@pytest.mark.parametrize(
+    ("chunk_size", "page_size"),
+    [(True, 16), (1.5, 16), (-1, 16), (16, True), (16, 1.5), (16, 0)],
+)
+def test_staging_chunk_pages_rejects_non_integer_or_nonpositive_geometry(
+    chunk_size: Any, page_size: Any
+) -> None:
+    from furiosa_opt_sglang.staging import staging_chunk_pages
+
+    with pytest.raises(ValueError):
+        staging_chunk_pages(chunk_size, page_size, "test")
+
+
+@pytest.mark.parametrize(
+    ("size_bytes", "page_bytes"),
+    [(True, 16), (256.0, 16), (256, True), (256, 1.5), (256, 0)],
+)
+def test_decode_staging_allocator_rejects_invalid_geometry(
+    size_bytes: Any, page_bytes: Any
+) -> None:
+    from furiosa_opt_sglang.staging import init_decode_staging_allocator
+
+    with pytest.raises(ValueError):
+        init_decode_staging_allocator(lambda _address, _size: None, size_bytes, page_bytes)
 
 
 def test_sglang_packed_staging_builds_one_engine_route_per_layer(
@@ -50,8 +92,8 @@ def test_sglang_packed_staging_builds_one_engine_route_per_layer(
     reservation = object()
     result = SimpleNamespace(done=lambda: True, wait=lambda: None)
 
-    def reserve_slots(slots):
-        captured["slots"] = slots
+    def reserve_pages(pages):
+        captured["pages"] = pages
         return reservation
 
     def submit(cache_arg, routes, reservation_arg, *, to_host):
@@ -60,7 +102,7 @@ def test_sglang_packed_staging_builds_one_engine_route_per_layer(
         )
         return result
 
-    pool.reserve_slots = reserve_slots
+    pool.reserve_pages = reserve_pages
     pool.copy_pages = submit
     pool.release = released.append
 
@@ -74,7 +116,7 @@ def test_sglang_packed_staging_builds_one_engine_route_per_layer(
         handler, decode_req, pool, cache, [7, 9], [3, 4], to_host=False
     )
 
-    assert captured["slots"] == [3, 4]
+    assert captured["pages"] == [3, 4]
     assert captured["cache"] is cache
     assert captured["reservation"] is reservation
     assert captured["to_host"] is False
@@ -97,14 +139,14 @@ def test_scatter_region_maps_suffix_pages_past_protected_prefix(
         page_size=2,
         pages=SimpleNamespace(pool=SimpleNamespace(bytes=16), chips=2),
     )
-    pool = SimpleNamespace(layout=SimpleNamespace(slot_bytes=32, capacity_pages=8))
+    pool = SimpleNamespace(layout=SimpleNamespace(page_bytes=32, capacity_pages=8))
     staging_buffer = SimpleNamespace(
         buffer=SimpleNamespace(attach_cache=lambda cache_arg, chips, copier: pool)
     )
     handler = object.__new__(staging.EngineDecodeStagingHandler)
     handler.kv_manager = SimpleNamespace(
         engine_cache=cache,
-        _staging_binding=SimpleNamespace(copier=object()),
+        _staging_group=SimpleNamespace(copier=object()),
     )
     handler.scheduler = SimpleNamespace(
         req_to_token_pool=SimpleNamespace(req_to_token=torch.tensor([[0] * 8, list(range(10, 18))]))
@@ -116,9 +158,9 @@ def test_scatter_region_maps_suffix_pages_past_protected_prefix(
     calls: list[tuple[object, ...]] = []
     result = object()
 
-    def submit(handler_arg, decode_req_arg, pool_arg, cache_arg, page_ids, host_slots, *, to_host):
+    def submit(handler_arg, decode_req_arg, pool_arg, cache_arg, page_ids, host_pages, *, to_host):
         calls.append(
-            (handler_arg, decode_req_arg, pool_arg, cache_arg, page_ids, host_slots, to_host)
+            (handler_arg, decode_req_arg, pool_arg, cache_arg, page_ids, host_pages, to_host)
         )
         return result
 

@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 
@@ -29,8 +31,6 @@ def test_host_image_refuses_other_slot_tensors(shape: tuple[int, ...], floating:
 
 def test_pages_reject_a_directly_constructed_mismatched_layout() -> None:
     """Every Pages instance has the same byte-size invariant as one parsed from a decoder."""
-    from types import SimpleNamespace
-
     import torch
 
     from furiosa_opt_sglang.cache.pages import Pages
@@ -43,3 +43,38 @@ def test_pages_reject_a_directly_constructed_mismatched_layout() -> None:
     invalid_pool = SimpleNamespace(block=16, bytes=511)
     with pytest.raises(ValueError, match="511 bytes a block, SGLang 512"):
         Pages(invalid_pool, *fields)
+
+
+@pytest.mark.parametrize(
+    ("pool", "layers", "message"),
+    [
+        (SimpleNamespace(block=0, bytes=0), range(2), "positive block and byte sizes"),
+        (SimpleNamespace(block=16, bytes=512), range(0), "nonempty range"),
+        (SimpleNamespace(block=16, bytes=512), range(-1, 1), "nonnegative layers"),
+        (SimpleNamespace(block=16, bytes=512), range(0, 4, 2), "contiguous range"),
+    ],
+)
+def test_pages_rejects_invalid_pool_and_layer_metadata(
+    pool: SimpleNamespace, layers: range, message: str
+) -> None:
+    import torch
+
+    from furiosa_opt_sglang.cache.pages import Pages
+
+    with pytest.raises(ValueError, match=message):
+        Pages(pool, layers, 1, torch.bfloat16, 2, 4)
+
+
+@pytest.mark.parametrize(
+    ("chips", "heads", "width"),
+    [(True, 2, 4), (1, True, 4), (1, 2, 4.0)],
+    ids=["boolean-chips", "boolean-heads", "fractional-width"],
+)
+def test_pages_require_integer_dimensions(chips: int, heads: int, width: int) -> None:
+    import torch
+
+    from furiosa_opt_sglang.cache.pages import Pages
+
+    pool = SimpleNamespace(block=16, bytes=512)
+    with pytest.raises(ValueError, match="positive integer"):
+        Pages(pool, range(2), chips, torch.bfloat16, heads, width)

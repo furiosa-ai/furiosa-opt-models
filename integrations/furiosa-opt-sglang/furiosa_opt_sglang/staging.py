@@ -16,13 +16,12 @@ from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandle
 import furiosa_opt_engine as engine
 from furiosa_opt_engine.cache_transfer import (
     HostStaging,
-    HostStagingBinding,
     HostStagingCopy,
-    HostStagingSlot,
+    HostStagingGroup,
+    HostStagingPages,
     LayerPageRoutes,
     cache_staging_page_bytes,
 )
-from furiosa_opt_engine.host_region import HostRegionView
 
 CLEARED_CHUNK_STAGING_INFO = (-1, -1, 0, -1, 0)
 # SGLang 0.5.22 uses TP inequality as its staging selector; this is not a real TP size.
@@ -33,19 +32,21 @@ class StagingBuffer:
     """Adapt SGLang's staging API to a registered HostPool allocation."""
 
     def __init__(self, size_bytes: int, register_memory: Callable[[int, int], None]) -> None:
-        if size_bytes <= 0:
+        if type(size_bytes) is not int or size_bytes <= 0:
             raise ValueError("SGLang staging buffers must contain bytes")
-        self.size_bytes = size_bytes
+        self._size_bytes = size_bytes
         self._register_memory: Callable[[int, int], None] | None = register_memory
-        # Keep the HostPool-owned pinned allocation alive at its registered address.
-        self._region: HostRegionView | None = None
-        # Reserves slots and retains the HostPool allocation across cache generations.
-        self._pool: HostStaging | None = None
+        self._attachment: tuple[HostStaging, tuple[tuple[int, int], ...]] | None = None
+
+    @property
+    def size_bytes(self) -> int:
+        return self._size_bytes
 
     def get_ptr(self) -> int:
-        if self._region is None:
+        attachment = self._attachment
+        if attachment is None:
             raise RuntimeError("SGLang staging buffer is not attached to the engine cache")
-        return self._region.region.address
+        return attachment[1][0][0]
 
     def get_size(self) -> int:
         return self.size_bytes
@@ -57,10 +58,11 @@ class StagingBuffer:
         self,
         cache: engine.decoder.Cache,
         chips: int,
-        binding: HostStagingBinding,
+        group: HostStagingGroup,
     ) -> HostStaging:
-        """Bind an engine-owned pinned allocation to SGLang's registered staging protocol."""
-        existing = self._pool
+        """Attach an engine-owned pinned allocation to SGLang's registered staging protocol."""
+        attachment = self._attachment
+        existing = attachment[0] if attachment is not None else None
         if existing is None:
             page_bytes = cache_staging_page_bytes(cache, chips)
             capacity_pages = self.size_bytes // page_bytes
@@ -71,19 +73,20 @@ class StagingBuffer:
                 )
         else:
             capacity_pages = existing.layout.capacity_pages
-        staging = binding.bind(existing, capacity_pages)
+        staging = group.attach(existing, capacity_pages)
         if existing is None:
-            region = staging.host_region_view()
-            if region.region.size != self.size_bytes:
+            regions = staging.regions()
+            if capacity_pages * staging.layout.page_bytes != self.size_bytes:
                 raise ValueError(
-                    "SGLang staging size differs from its page-aligned engine allocation"
+                    "SGLang staging size differs from its page-aligned engine allocations"
                 )
-            self._pool = staging
-            self._region = region
+            self._attachment = (staging, regions)
 
         register_memory = self._register_memory
         if register_memory is not None:
-            register_memory(self.get_ptr(), self.get_size())
+            assert self._attachment is not None
+            for address, size in self._attachment[1]:
+                register_memory(address, size)
             self._register_memory = None
         return staging
 
@@ -100,47 +103,47 @@ def _manager_staging_buffers(manager: Any) -> tuple[StagingBuffer, ...]:
 
 def attach_manager_staging(
     manager: Any, cache: engine.decoder.Cache, chips: int
-) -> HostStagingBinding:
-    """Bind this manager's staging pools to the current engine cache generation."""
-    binding = getattr(manager, "_staging_binding", None)
-    if binding is not None and binding.cache is not cache:
+) -> HostStagingGroup:
+    """Attach this manager's staging pools to the current engine cache generation."""
+    group = getattr(manager, "_staging_group", None)
+    if group is not None and group.cache is not cache:
         release_manager_staging(manager)
-        binding = None
-    created = binding is None
+        group = None
+    created = group is None
     if created:
-        binding = HostStagingBinding(cache, chips)
+        group = HostStagingGroup(cache, chips)
     try:
         for buffer in _manager_staging_buffers(manager):
-            buffer.attach_cache(cache, chips, binding)
+            buffer.attach_cache(cache, chips, group)
     except BaseException as attach_error:
         if created:
             try:
-                binding.close()
+                group.close()
             except BaseException as close_error:
                 raise BaseExceptionGroup(
                     "SGLang staging attach and cleanup failed", [attach_error, close_error]
                 ) from None
             raise
     if created:
-        manager._staging_binding = binding
-    return binding
+        manager._staging_group = group
+    return group
 
 
-def manager_staging_binding(manager: Any) -> HostStagingBinding | None:
-    """Return the owner for this manager's current engine cache generation."""
-    return getattr(manager, "_staging_binding", None)
+def manager_staging_group(manager: Any) -> HostStagingGroup | None:
+    """Return this manager's group for its current engine cache generation."""
+    return getattr(manager, "_staging_group", None)
 
 
 def release_manager_staging(manager: Any) -> None:
-    """Drop the generation owner before SGLang releases its engine KV storage."""
-    binding = getattr(manager, "_staging_binding", None)
-    if binding is None:
+    """Close the generation group before SGLang releases its engine KV storage."""
+    group = getattr(manager, "_staging_group", None)
+    if group is None:
         return
     try:
-        binding.close()
+        group.close()
     finally:
-        if binding.closed:
-            manager._staging_binding = None
+        if group.closed:
+            manager._staging_group = None
 
 
 class BoundedStagingAllocator(StagingAllocator):
@@ -166,7 +169,9 @@ class BoundedStagingAllocator(StagingAllocator):
 
 def staging_chunk_pages(chunked_prefill_size: int, page_size: int, backend: str) -> int:
     """Return the page-aligned transfer grid used by SGLang's staging protocol."""
-    if page_size <= 0:
+    if type(chunked_prefill_size) is not int or chunked_prefill_size < 0:
+        raise ValueError(f"SGLang {backend} staging chunk size must be a nonnegative integer")
+    if type(page_size) is not int or page_size <= 0:
         raise ValueError(f"SGLang {backend} staging requires a positive page size")
     pages = staging_grid_tokens(chunked_prefill_size, page_size) // page_size
     if pages <= 0:
@@ -191,7 +196,9 @@ def init_decode_staging_allocator(
     register_memory: Callable[[int, int], None], size_bytes: int, page_bytes: int
 ) -> BoundedStagingAllocator:
     """Prepare SGLang's page-aligned decode ring for registration when its cache attaches."""
-    if page_bytes <= 0:
+    if type(size_bytes) is not int:
+        raise ValueError("SGLANG_DISAGG_STAGING_POOL_SIZE_MB must be an integer byte count")
+    if type(page_bytes) is not int or page_bytes <= 0:
         raise ValueError("SGLang decode staging requires a positive cache page size")
     size_bytes -= size_bytes % page_bytes
     if size_bytes < page_bytes:
@@ -205,16 +212,16 @@ def submit_packed_cache_pages(
     staging: HostStaging,
     cache: engine.decoder.Cache,
     page_ids: Sequence[int],
-    host_slots: Sequence[int],
+    host_pages: Sequence[int],
     *,
     to_host: bool,
 ) -> _TransferBatch:
     """Submit page routes and track their Engine and SGLang lifetimes together."""
-    if len(page_ids) != len(host_slots):
-        raise ValueError("SGLang page and staging slot lists must have equal lengths")
-    reservation = staging.reserve_slots(host_slots)
+    if len(page_ids) != len(host_pages):
+        raise ValueError("SGLang page and staging page lists must have equal lengths")
+    reservation = staging.reserve_pages(host_pages)
     pages_by_layer = {
-        index: LayerPageRoutes(page_ids, host_slots) for index in range(len(staging.layout.layers))
+        index: LayerPageRoutes(page_ids, host_pages) for index in range(len(staging.layout.layers))
     }
     try:
         transfer = staging.copy_pages(cache, pages_by_layer, reservation, to_host=to_host)
@@ -232,7 +239,7 @@ class _TransferBatch:
         handler: EngineDecodeStagingHandler,
         decode_req: Any,
         staging: HostStaging,
-        reservation: HostStagingSlot,
+        reservation: HostStagingPages,
         transfer: HostStagingCopy,
     ) -> None:
         self.handler = handler
@@ -363,12 +370,12 @@ class EngineDecodeStagingHandler(DecodeStagingHandler):
         if storage is None:
             raise RuntimeError("engine KV storage was released during staging receive")
         page_size = cache.page_size
-        binding = manager_staging_binding(self.kv_manager)
-        if binding is None:
-            raise RuntimeError("SGLang staging receive has no attached engine binding")
+        group = manager_staging_group(self.kv_manager)
+        if group is None:
+            raise RuntimeError("SGLang staging receive has no attached engine group")
         staging_buffer = self.staging_allocator.buffer
-        pool = staging_buffer.attach_cache(storage, cache.pages.chips, binding)
-        if staging_offset % pool.layout.slot_bytes:
+        pool = staging_buffer.attach_cache(storage, cache.pages.chips, group)
+        if staging_offset % pool.layout.page_bytes:
             raise ValueError("SGLang staging offset is not engine-page aligned")
 
         req_pool_idx = decode_req.req.kv.req_pool_idx
@@ -383,9 +390,9 @@ class EngineDecodeStagingHandler(DecodeStagingHandler):
         if len(page_ids) != num_pages:
             raise ValueError("SGLang request table page count differs from staging")
 
-        first_host_page = staging_offset // pool.layout.slot_bytes
-        host_slots = tuple(range(first_host_page, first_host_page + num_pages))
-        if host_slots[-1] >= pool.layout.capacity_pages:
+        first_host_page = staging_offset // pool.layout.page_bytes
+        host_pages = tuple(range(first_host_page, first_host_page + num_pages))
+        if host_pages[-1] >= pool.layout.capacity_pages:
             raise ValueError("SGLang staging scatter exceeds its HostPool capacity")
         return submit_packed_cache_pages(
             self,
@@ -393,6 +400,6 @@ class EngineDecodeStagingHandler(DecodeStagingHandler):
             pool,
             cache,
             page_ids,
-            host_slots,
+            host_pages,
             to_host=False,
         )

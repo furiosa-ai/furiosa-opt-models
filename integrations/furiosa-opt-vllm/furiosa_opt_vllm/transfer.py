@@ -34,6 +34,7 @@ from furiosa_opt_vllm.offloading import (
 from furiosa_opt_vllm.offloading import (
     offload as configure_offload,
 )
+
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, VllmConfig
 
@@ -201,9 +202,7 @@ def nixl_staging_budget_bytes(config: VllmConfig) -> int:
     if len(transfers) != 1:
         raise ValueError("bounded NIXL staging supports exactly one NIXL connector")
     return staging_budget_bytes(
-        transfers[0].get_from_extra_config(
-            STAGING_BUFFER_SIZE_MB, DEFAULT_STAGING_BUFFER_SIZE_MB
-        )
+        transfers[0].get_from_extra_config(STAGING_BUFFER_SIZE_MB, DEFAULT_STAGING_BUFFER_SIZE_MB)
     )
 
 

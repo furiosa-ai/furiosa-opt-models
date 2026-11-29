@@ -54,7 +54,7 @@ Within each layer's allocation, block `b` starts at byte offset `b * page_bytes`
 
 ## Offload cache pages
 
-Framework adapters own cache selection, keys, eviction and tier lifecycle. They translate scheduled blocks into host-buffer and device-block routes. The engine owns pinned `HostBufferPool` memory and moves bytes between those buffers and the device. `HostStaging` manages bounded reservations and transfer state; `HostStagingGroup` coordinates a shared `Copier` across pools for one cache generation. See [vLLM](../serving/vllm.md#kv-cache-offloading) and [SGLang](../serving/sglang.md#hierarchical-cache) for tier settings and byte formats.
+Framework adapters own cache selection, keys, eviction and tier lifecycle. They translate scheduled blocks into host-buffer and device-block routes. The engine owns pinned `HostBufferPool` memory and moves bytes between those buffers and the device. `HostStaging` manages bounded reservations and transfer state; standalone staging owns its `Copier`, while `HostStagingGroup` shares one `Copier` across pools for a cache generation. See [vLLM](../serving/vllm.md#kv-cache-offloading) and [SGLang](../serving/sglang.md#hierarchical-cache) for tier settings and byte formats.
 
 ### Copier and host pools
 
