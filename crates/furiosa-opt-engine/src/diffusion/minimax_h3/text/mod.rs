@@ -119,7 +119,7 @@ impl Encoder {
         let request = Arc::new(self.device.with_device(|device| {
             // This initial transfer has no kernel readers yet. No dependent kernel or weight
             // completion is waited under this lock.
-            block_on(prepared.upload(device))
+            block_on(request::Request::upload(device, prepared))
         })?);
         Ok(Prepared(request))
     }
@@ -193,12 +193,12 @@ impl Encoder {
 }
 
 /// Prompt metadata and cache backing storage uploaded at the explicit preparation boundary.
-pub(crate) struct Prepared(Arc<text::request::Request>);
+pub(crate) struct Prepared(Arc<request::Request>);
 
 /// Device rows plus their final readers and streamed-weight retirement. Field order drains
 /// readers before the eviction window is dropped, including a partially read result.
 pub(crate) struct Output {
-    flight: Flight<(Vec<HbmBuffer>, Arc<text::request::Request>, Cache)>,
+    flight: Flight<(Vec<HbmBuffer>, Arc<request::Request>, Cache)>,
     window: Window,
 }
 

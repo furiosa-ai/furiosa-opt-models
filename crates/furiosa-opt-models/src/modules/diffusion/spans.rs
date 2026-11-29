@@ -32,18 +32,35 @@ impl<I, M> !crate::Op<I> for WithSpans<M> {}
 type Hidden<R, W, C> = Live<Rows<R, W, C>, R>;
 
 /// A numerical child's borrowed view, holding the already decoded plan for this call only.
-struct BoundSpans<'m, 'p, M, R, const EDGE: usize> {
+struct BoundSpans<'m, 'p, M, R, const EDGE: usize, const TABLE_ROWS: [usize; 3]> {
     module: &'m M,
-    plan: &'p SpanPlan<R, EDGE>,
+    plan: &'p SpanPlan<R, EDGE, TABLE_ROWS>,
 }
 
-impl<I, M, R, const EDGE: usize> !crate::Op<I> for BoundSpans<'_, '_, M, R, EDGE> {}
+impl<I, M, R, const EDGE: usize, const TABLE_ROWS: [usize; 3]> !crate::Op<I>
+    for BoundSpans<'_, '_, M, R, EDGE, TABLE_ROWS>
+{
+}
 
-impl<'p, R: AxisName, W: AxisName, C: M, N, Modulation, Env, const EDGE: usize>
-    Module<(&Hidden<R, W, C>, &Modulation), Env, &mut ()> for BoundSpans<'_, 'p, N, R, EDGE>
+impl<
+    'p,
+    R: AxisName,
+    W: AxisName,
+    C: M,
+    N,
+    Modulation,
+    Env,
+    const EDGE: usize,
+    const TABLE_ROWS: [usize; 3],
+> Module<(&Hidden<R, W, C>, &Modulation), Env, &mut ()>
+    for BoundSpans<'_, 'p, N, R, EDGE, TABLE_ROWS>
 where
     N: for<'x, 'm, 's> Module<
-            (&'x Rows<R, W, C>, &'m Modulation, &'p SpanPlan<R, EDGE>),
+            (
+                &'x Rows<R, W, C>,
+                &'m Modulation,
+                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
+            ),
             (),
             &'s mut (),
             Output = Hidden<R, W, C>,
@@ -63,16 +80,25 @@ where
     }
 }
 
-impl<'p, R: AxisName, W: AxisName, C: M, G, Gate, Env, const EDGE: usize>
-    Module<(&Hidden<R, W, C>, &Hidden<R, W, C>, &Gate), Env, &mut ()>
-    for BoundSpans<'_, 'p, G, R, EDGE>
+impl<
+    'p,
+    R: AxisName,
+    W: AxisName,
+    C: M,
+    G,
+    Gate,
+    Env,
+    const EDGE: usize,
+    const TABLE_ROWS: [usize; 3],
+> Module<(&Hidden<R, W, C>, &Hidden<R, W, C>, &Gate), Env, &mut ()>
+    for BoundSpans<'_, 'p, G, R, EDGE, TABLE_ROWS>
 where
     G: for<'x, 'b, 'g, 's> Module<
             (
                 &'x Rows<R, W, C>,
                 &'b Rows<R, W, C>,
                 &'g Gate,
-                &'p SpanPlan<R, EDGE>,
+                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
             ),
             (),
             &'s mut (),
@@ -118,10 +144,11 @@ impl<
     FeedForwardNorm,
     Env: Copy,
     const EDGE: usize,
+    const TABLE_ROWS: [usize; 3],
 >
     Module<
         Hidden<R, W, C>,
-        (&'e E, (&'p SpanPlan<R, EDGE>, Env)),
+        (&'e E, (&'p SpanPlan<R, EDGE, TABLE_ROWS>, Env)),
         &'s mut (ModulationState, AttentionState, FeedForwardState),
     > for WithSpans<Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>>
 where
@@ -138,7 +165,7 @@ where
             (
                 &'x Rows<R, W, C>,
                 &'m ModulationValues,
-                &'p SpanPlan<R, EDGE>,
+                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
             ),
             (),
             &'d mut (),
@@ -148,7 +175,7 @@ where
             (
                 &'x Rows<R, W, C>,
                 &'m ModulationValues,
-                &'p SpanPlan<R, EDGE>,
+                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
             ),
             (),
             &'d mut (),
@@ -159,7 +186,7 @@ where
                 &'x Rows<R, W, C>,
                 &'b Rows<R, W, C>,
                 &'g GateValues,
-                &'p SpanPlan<R, EDGE>,
+                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
             ),
             (),
             &'d mut (),
@@ -174,7 +201,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (condition, (plan, env)): (&'e E, (&'p SpanPlan<R, EDGE>, Env)),
+        (condition, (plan, env)): (&'e E, (&'p SpanPlan<R, EDGE, TABLE_ROWS>, Env)),
         state: &'s mut (ModulationState, AttentionState, FeedForwardState),
         hidden: Hidden<R, W, C>,
     ) -> Self::Output {
@@ -202,9 +229,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    type SpanPlan<R, const EDGE: usize> =
+        crate::ops::index::packed::SpanPlan<R, EDGE, { [1, 5, 0] }>;
+    type SpanInputs<R, C, const EDGE: usize> =
+        crate::ops::index::packed::live::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
     use crate::Op;
     use crate::load::Named;
-    use crate::ops::index::packed::{Group, Table, live::SpanInputs};
+    use crate::ops::index::packed::{Group, Table};
     use crate::ops::normalization::adaptive::AdaptiveRms;
     use crate::ops::pointwise::gated;
     use crate::tensor::{axis, form::Weight, parallel::Chip};

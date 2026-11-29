@@ -1,4 +1,4 @@
-//! Checked prompt metadata and KV storage for the four-chip H3 text encoder.
+//! Checked prompt metadata format for the four-chip H3 text encoder.
 
 use super::super::packing::DEFAULT_MAX_TEXT;
 use super::{
@@ -7,35 +7,9 @@ use super::{
 };
 use crate::models::decoder::attention::Head;
 use crate::ops::{attention::gqa, index::table::BlockIndex};
-use crate::tensor::{
-    cache::Block,
-    memory::alias,
-    parallel::{Parallel, Parallelism},
-};
+use crate::tensor::{cache::Block, memory::alias};
 use furiosa_opt_std::prelude::*;
 use std::{io, ops::Range};
-
-type Chips = <Parallel<4> as Parallelism>::Chip;
-
-/// Uploaded prompt metadata and its allocated KV backing storage.
-pub struct Request {
-    rows: Vec<Row>,
-    image: HbmBuffer,
-    cache: HbmBuffer,
-}
-
-impl Request {
-    /// Borrow the rows only after the complete prompt metadata upload has finished.
-    pub fn rows(&self) -> &[Row] {
-        &self.rows
-    }
-
-    /// Each layer's normal SDK launch prepares this cache's indirect addresses. The Flight
-    /// retains its address table and backing allocations until every reader has completed.
-    pub fn cache(&self) -> io::Result<Cache> {
-        Cache::from_buffer(self.cache.alias(..).map_err(io::Error::other)?)
-    }
-}
 
 /// Checked host image. Alignment is shared by sizing and alias construction; no independent
 /// list of byte offsets can drift from the array dimensions.
@@ -44,7 +18,7 @@ pub struct Prepared {
     layout: Layout,
 }
 
-struct Layout {
+pub struct Layout {
     position: Range<usize>,
     slot: Range<usize>,
     blocks: Range<usize>,
@@ -58,7 +32,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(rows: usize, capacity: usize) -> io::Result<Self> {
+    pub fn new(rows: usize, capacity: usize) -> io::Result<Self> {
         if !(1..=DEFAULT_MAX_TEXT).contains(&capacity) || rows == 0 || rows > capacity {
             return Err(invalid_tokens());
         }
@@ -89,30 +63,36 @@ impl Layout {
         })
     }
 
-    /// Allocate the same metadata and cache storage for real upload and capacity admission.
-    /// Contents become readable only after Prepared::upload completes initialization.
-    fn allocate(&self, device: &mut Device) -> io::Result<Request> {
-        let image = HbmBuffer::alloc(device, self.rows * self.stride).map_err(io::Error::other)?;
-        let cache = HbmBuffer::alloc(device, self.cache_bytes).map_err(io::Error::other)?;
-        let rows = (0..self.rows)
+    /// Bytes per chip for the packed prompt metadata image.
+    pub fn image_bytes(&self) -> usize {
+        self.rows * self.stride
+    }
+
+    /// Bytes per chip for the KV backing storage.
+    pub fn cache_bytes(&self) -> usize {
+        self.cache_bytes
+    }
+
+    /// Interpret uploaded metadata using the same layout used to encode it.
+    pub fn bind_rows(&self, image: &HbmBuffer) -> io::Result<Vec<Row>> {
+        (0..self.rows)
             .map(|at| {
                 let shifted = |range: &Range<usize>| {
                     at * self.stride + range.start..at * self.stride + range.end
                 };
                 Ok(Row {
-                    position: alias(&image, shifted(&self.position))?,
-                    slot: alias(&image, shifted(&self.slot))?,
+                    position: alias(image, shifted(&self.position))?,
+                    slot: alias(image, shifted(&self.slot))?,
                     history: gqa::Read {
-                        blocks: alias(&image, shifted(&self.blocks))?,
-                        lengths: alias(&image, shifted(&self.lengths))?,
-                        bias: alias(&image, shifted(&self.bias))?,
-                        rest: alias(&image, shifted(&self.rest))?,
+                        blocks: alias(image, shifted(&self.blocks))?,
+                        lengths: alias(image, shifted(&self.lengths))?,
+                        bias: alias(image, shifted(&self.bias))?,
+                        rest: alias(image, shifted(&self.rest))?,
                     },
-                    token: alias(&image, shifted(&self.token))?,
+                    token: alias(image, shifted(&self.token))?,
                 })
             })
-            .collect::<io::Result<_>>()?;
-        Ok(Request { rows, image, cache })
+            .collect()
     }
 }
 
@@ -199,31 +179,10 @@ impl Prepared {
         Ok(Self { image, layout })
     }
 
-    /// Initial request setup lands one metadata image before submitting readers. Each row and
-    /// the returned request retain aliases of the image, independent of this host staging owner.
-    pub async fn upload(&self, device: &mut Device) -> io::Result<Request> {
-        let mut request = self.layout.allocate(device)?;
-        let copies = self.image.repeat(Chips::SIZE);
-        // The first layer reads whole cache blocks even for a partial causal prefix. Initialize
-        // future rows too: masking cannot make arbitrary NaNs from unwritten keys safe.
-        let zeros = vec![0; self.layout.cache_bytes * Chips::SIZE];
-        let target = request.image.slice_mut(.., ..).map_err(io::Error::other)?;
-        let cache_target = request.cache.slice_mut(.., ..).map_err(io::Error::other)?;
-        device
-            .pdma
-            .to_hbm([
-                (HostBufferSlice::from(&copies[..]), target),
-                (HostBufferSlice::from(&zeros[..]), cache_target),
-            ])
-            .await
-            .map_err(io::Error::other)?;
-        Ok(request)
+    /// Supply the checked transfer image and its layout to the request owner.
+    pub fn into_parts(self) -> (Layout, Vec<u8>) {
+        (self.layout, self.image)
     }
-}
-
-/// Uninitialized prompt storage held only for capacity admission; no rows are exposed.
-pub struct Reservation {
-    _request: Request,
 }
 
 fn invalid_tokens() -> io::Error {
@@ -231,13 +190,6 @@ fn invalid_tokens() -> io::Error {
         io::ErrorKind::InvalidInput,
         "H3 text requires nonempty in-vocabulary tokens within its configured capacity (at most 2048)",
     )
-}
-
-/// Reserve the ordinary metadata and cache allocations without exposing numerical rows.
-pub fn reserve(device: &mut Device, rows: usize, capacity: usize) -> io::Result<Reservation> {
-    Ok(Reservation {
-        _request: Layout::new(rows, capacity)?.allocate(device)?,
-    })
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ use crate::ops::{
     attention::flash,
     index::{
         gather::{Gather, RowStorage},
-        packed::{Join, Split, Timestep, Trim},
+        packed::{Join, RowPlan, Timestep, Trim},
     },
 };
 use crate::tensor::{axis::Rows, memory::Hbm};
@@ -144,7 +144,7 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
             .forward(&mut *device, (), &mut (), (times, media));
         let time = crate::Op::forward(&Trim, &mut *device, &time);
         let rows = inputs.rows.read();
-        let hidden = crate::Op::forward(&Join, device, (&media, text, &rows));
+        let hidden = crate::Op::forward(&Join, device, ((text, &media.1, &media.0), &rows));
         (hidden.into_value(), time)
     }
 }
@@ -203,10 +203,30 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
     ) -> Self::Output {
         let rows = inputs.rows.read();
         PackedHead {
-            split: Split,
+            split: SplitMedia,
             materialize: (),
             head: self.model,
         }
         .forward(device, (), &mut ((), ()), ((hidden, &rows), time))
+    }
+}
+
+/// Recover video and audio from the corresponding slots in the H3 packing plan.
+struct SplitMedia;
+
+impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName>
+    crate::Op<(&Hidden<R>, &RowPlan<R, T, A, V>)> for SplitMedia
+{
+    type Output = (Hidden<V>, Hidden<A>);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, plan): (&Hidden<R>, &RowPlan<R, T, A, V>),
+    ) -> Self::Output {
+        let (mut video, mut audio) = (HbmTensor::new(), HbmTensor::new());
+        plan.extract_into::<2, V, _, _>(device, input, &mut video);
+        plan.extract_into::<1, A, _, _>(device, input, &mut audio);
+        (video, audio)
     }
 }

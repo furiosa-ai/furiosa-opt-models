@@ -15,6 +15,9 @@ pub(crate) use geometry::{FIRST_TRANSFER, LAST_TRANSFER};
 
 mod geometry;
 
+/// Modulation table rows for H3's text, audio and video spans.
+pub(super) const TABLE_ROWS: [usize; 3] = [1, 5, 0];
+
 /// Checked runtime work within one capacity; valid text is counted before any padding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -48,14 +51,12 @@ impl Plan {
 
     /// Runtime modulation work for one local residual allocation. Refuse an envelope from a
     /// different compiled capacity before it can change the gather stride or allocation tail.
-    pub fn span_plan<R: AxisName>(&self) -> io::Result<SpanPlan<R, TEXT_STRIP>> {
-        if R::SIZE != self.capacity.gather_rows {
-            return Err(invalid(format!(
-                "span_plan: compiled allocation {} differs from packing allocation {}",
-                R::SIZE,
-                self.capacity.gather_rows
-            )));
-        }
+    pub fn span_plan<R: AxisName>(&self) -> io::Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>> {
+        self.capacity.check_rows::<R>()?;
+        self.spans()
+    }
+
+    pub(super) fn spans<R: AxisName>(&self) -> io::Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>> {
         SpanPlan::try_packed([self.work.text, AUDIO_ROWS, VIDEO_ROWS], self.work.computed)
     }
 
@@ -63,18 +64,17 @@ impl Plan {
     /// Derive both from this request before upload; neither text length nor allocation capacity
     /// is a projection block count. No rounding occurs at this boundary.
     pub fn block_prefix<R: AxisName>(&self) -> io::Result<BlockPrefix<(), R, Rows<ROW_BLOCK>>> {
-        let spans = self.span_plan::<R>()?;
-        BlockPrefix::try_over(spans.work_rows())
+        self.capacity.check_rows::<R>()?;
+        BlockPrefix::try_over(self.work.computed)
             .ok_or_else(|| invalid("block_prefix: work must consist of whole projection blocks"))
     }
 
     /// Pack prepared per-chip text and media rows into the same allocation used by the blocks.
     /// Sources must initialize each padded modality span, including text padding after its valid
-    /// tokens. Join clears the final work guard; Split extracts the same media spans for the heads.
-    pub fn row_plan<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
+    /// tokens. Join clears the final work guard; The heads extract the same media spans for the heads.
+    pub(super) fn row_plan<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
         &self,
     ) -> io::Result<RowPlan<R, T, A, V>> {
-        self.span_plan::<R>()?;
         let spans = [Modality::Text, Modality::Audio, Modality::Video]
             .map(|modality| self.coordinates(modality));
         RowPlan::try_new(
@@ -202,6 +202,17 @@ impl Capacity {
     #[cfg(test)]
     pub(super) fn with_gather_rows(max_text: usize, gather_rows: usize) -> io::Result<Self> {
         Self::checked(max_text, Some(gather_rows))
+    }
+
+    pub(super) fn check_rows<R: AxisName>(&self) -> io::Result<()> {
+        if R::SIZE != self.gather_rows {
+            return Err(invalid(format!(
+                "compiled allocation {} differs from packing allocation {}",
+                R::SIZE,
+                self.gather_rows
+            )));
+        }
+        Ok(())
     }
 
     pub fn max_text(&self) -> usize {
@@ -626,7 +637,7 @@ pub(super) mod tests {
             let mut first = 0;
             for (modality, rows) in [Modality::Text, Modality::Audio, Modality::Video]
                 .into_iter()
-                .zip(spans.modality_rows())
+                .zip(spans.span_rows())
             {
                 assert_eq!(first..first + rows, part.span(modality).rows());
                 first += rows;
@@ -651,7 +662,7 @@ pub(super) mod tests {
             .plan(513)
             .unwrap();
         let spans = plan.span_plan::<axis::Rows<11520>>().unwrap();
-        assert_eq!(spans.modality_rows(), [144, 112, 9328]);
+        assert_eq!(spans.span_rows(), [144, 112, 9328]);
         assert_eq!(spans.allocation_tail(), 9728..11520);
     }
 

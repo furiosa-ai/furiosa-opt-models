@@ -10,12 +10,20 @@ use furiosa_opt_std::prelude::*;
 
 /// Normalize only modulated spans and overwrite guards with exact zero. The allocation tail
 /// outside `plan.work()` is untouched; every row of returned work is initialized.
-impl<R: AxisName, W: AxisName, C: M, G, const EPSILON: usize, const EDGE: usize>
+impl<
+    R: AxisName,
+    W: AxisName,
+    C: M,
+    G,
+    const EPSILON: usize,
+    const EDGE: usize,
+    const TABLE_ROWS: [usize; 3],
+>
     Op<(
         &Rows<R, W, C>,
         &mut Rows<R, W, C>,
         &(Table<W, C>, Table<W, C>),
-        &SpanPlan<R, EDGE>,
+        &SpanPlan<R, EDGE, TABLE_ROWS>,
     )> for AdaptiveRms<W, EPSILON, C, G>
 where
     G: Borrow<HbmTensor<bf16, C, m![W]>>,
@@ -29,7 +37,7 @@ where
             &Rows<R, W, C>,
             &mut Rows<R, W, C>,
             &(Table<W, C>, Table<W, C>),
-            &SpanPlan<R, EDGE>,
+            &SpanPlan<R, EDGE, TABLE_ROWS>,
         ),
     ) {
         self.apply_spans::<R, EDGE>(
@@ -44,11 +52,19 @@ where
 }
 
 /// An owned result retains the complete work prefix, including initialized unmodulated guards.
-impl<R: AxisName, W: AxisName, C: M, G, const EPSILON: usize, const EDGE: usize>
+impl<
+    R: AxisName,
+    W: AxisName,
+    C: M,
+    G,
+    const EPSILON: usize,
+    const EDGE: usize,
+    const TABLE_ROWS: [usize; 3],
+>
     Op<(
         &Rows<R, W, C>,
         &(Table<W, C>, Table<W, C>),
-        &SpanPlan<R, EDGE>,
+        &SpanPlan<R, EDGE, TABLE_ROWS>,
     )> for AdaptiveRms<W, EPSILON, C, G>
 where
     G: Borrow<HbmTensor<bf16, C, m![W]>>,
@@ -61,7 +77,7 @@ where
         (input, modulation, plan): (
             &Rows<R, W, C>,
             &(Table<W, C>, Table<W, C>),
-            &SpanPlan<R, EDGE>,
+            &SpanPlan<R, EDGE, TABLE_ROWS>,
         ),
     ) -> Self::Output {
         let mut output = HbmTensor::new();
@@ -72,13 +88,13 @@ where
 
 /// Add the gated branch only within modulated spans. Guards are overwritten directly, including
 /// when their residual or branch contains NaN, and the allocation tail is untouched.
-impl<R: AxisName, W: AxisName, C: M, const EDGE: usize>
+impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]>
     Op<(
         &Rows<R, W, C>,
         &Rows<R, W, C>,
         &mut Rows<R, W, C>,
         &Table<W, C>,
-        &SpanPlan<R, EDGE>,
+        &SpanPlan<R, EDGE, TABLE_ROWS>,
     )> for gated::Add
 {
     type Output = ();
@@ -91,7 +107,7 @@ impl<R: AxisName, W: AxisName, C: M, const EDGE: usize>
             &Rows<R, W, C>,
             &mut Rows<R, W, C>,
             &Table<W, C>,
-            &SpanPlan<R, EDGE>,
+            &SpanPlan<R, EDGE, TABLE_ROWS>,
         ),
     ) {
         self.apply_spans::<R, W, C, EDGE>(
@@ -106,12 +122,12 @@ impl<R: AxisName, W: AxisName, C: M, const EDGE: usize>
     }
 }
 
-impl<R: AxisName, W: AxisName, C: M, const EDGE: usize>
+impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]>
     Op<(
         &Rows<R, W, C>,
         &Rows<R, W, C>,
         &Table<W, C>,
-        &SpanPlan<R, EDGE>,
+        &SpanPlan<R, EDGE, TABLE_ROWS>,
     )> for gated::Add
 {
     type Output = Live<Rows<R, W, C>, R>;
@@ -123,7 +139,7 @@ impl<R: AxisName, W: AxisName, C: M, const EDGE: usize>
             &Rows<R, W, C>,
             &Rows<R, W, C>,
             &Table<W, C>,
-            &SpanPlan<R, EDGE>,
+            &SpanPlan<R, EDGE, TABLE_ROWS>,
         ),
     ) -> Self::Output {
         let mut output = HbmTensor::new();
@@ -132,10 +148,10 @@ impl<R: AxisName, W: AxisName, C: M, const EDGE: usize>
     }
 }
 
-fn clear_guards<R: AxisName, W: AxisName, C: M, const EDGE: usize>(
+fn clear_guards<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]>(
     device: &mut Device,
     output: &mut Rows<R, W, C>,
-    plan: &SpanPlan<R, EDGE>,
+    plan: &SpanPlan<R, EDGE, TABLE_ROWS>,
 ) {
     let guards = plan.guards();
     let (first, count) = (guards.start() / EDGE, guards.rows() / EDGE);
@@ -149,7 +165,11 @@ fn clear_guards<R: AxisName, W: AxisName, C: M, const EDGE: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::index::packed::{Group, live::SpanInputs};
+    type SpanPlan<R, const EDGE: usize> =
+        crate::ops::index::packed::SpanPlan<R, EDGE, { [1, 5, 0] }>;
+    type SpanInputs<R, C, const EDGE: usize> =
+        crate::ops::index::packed::live::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
+    use crate::ops::index::packed::Group;
     use crate::tensor::axis;
     use crate::tensor::form::Weight;
     use crate::tensor::parallel::Chip;
@@ -221,7 +241,7 @@ mod tests {
         normalized: bool,
         include_tail: bool,
     ) {
-        let [text, audio, _] = plan.modality_rows();
+        let [text, audio, _] = plan.span_rows();
         let rows = if include_tail {
             R::SIZE
         } else {

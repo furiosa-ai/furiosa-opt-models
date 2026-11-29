@@ -1,13 +1,13 @@
 //! Checked transfers from three source allocations into one row prefix.
 
-use super::{Join, Rows, Split};
+use super::{Join, Rows};
 use crate::Op;
 use crate::tensor::{live::Live, scalar::Value};
 use core::{fmt, marker::PhantomData};
 use furiosa_opt_std::prelude::*;
 use std::{io, ops::Range};
 
-/// Transfers from text, audio and video allocations into nonoverlapping, ordered destinations
+/// Transfers from three input allocations into nonoverlapping, ordered destinations
 /// within `R`'s work prefix. Source capacities are types; copy lengths and offsets are rows.
 ///
 /// The constructor checks the caller's declared initialized source intervals. Like [`Live`],
@@ -17,12 +17,12 @@ use std::{io, ops::Range};
 ///
 /// This is transfer geometry only. A model derives it from its request plan; it carries no
 /// modulation rows, valid-token counts, attention layout, or model-specific rounding rules.
-pub struct RowPlan<R, Text, Audio, Video> {
+pub struct RowPlan<R, First, Second, Third> {
     source: [usize; 3],
     rows: [usize; 3],
     destination: [usize; 3],
     work: usize,
-    shape: PhantomData<(R, Text, Audio, Video)>,
+    shape: PhantomData<(R, First, Second, Third)>,
 }
 
 impl<R, T, A, V> Copy for RowPlan<R, T, A, V> {}
@@ -44,9 +44,8 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> fmt::Debug for RowPlan<
 }
 
 impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowPlan<R, T, A, V> {
-    /// Check initialized intervals and `(source range, destination start)` pairs, in text,
-    /// audio, video order. No rounding is performed. Empty copies, gaps, nonzero source starts,
-    /// and exact copy endpoints are supported by the checked descriptor. Device execution
+    /// Check initialized intervals and `(source range, destination start)` pairs in source order.
+    /// Empty copies, gaps, nonzero source starts and exact endpoints are supported. Device execution
     /// additionally requires transfer layouts supported by the compiler.
     ///
     /// Rejects reversed/out-of-capacity ranges, reads outside initialized sources, overlapping
@@ -99,7 +98,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowPlan<R, T, A, V> {
         })
     }
 
-    /// The checked source ranges and their destination starts, in text/audio/video order.
+    /// The checked source ranges and their destination starts, in source order.
     pub fn copies(&self) -> [(Range<usize>, usize); 3] {
         std::array::from_fn(|i| {
             (
@@ -147,27 +146,27 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowPlan<R, T, A, V> {
     // to physical source/destination allocations; a valid encoding is preserved exactly.
     fn bounded(source: [usize; 3], rows: [usize; 3], destination: [usize; 3], work: usize) -> Self {
         let work = work.min(R::SIZE);
-        let text = bounded_copy(source[0], rows[0], destination[0], T::SIZE, work, 0);
-        let audio = bounded_copy(
+        let first = bounded_copy(source[0], rows[0], destination[0], T::SIZE, work, 0);
+        let second = bounded_copy(
             source[1],
             rows[1],
             destination[1],
             A::SIZE,
             work,
-            text.1 + text.2,
+            first.1 + first.2,
         );
-        let video = bounded_copy(
+        let third = bounded_copy(
             source[2],
             rows[2],
             destination[2],
             V::SIZE,
             work,
-            audio.1 + audio.2,
+            second.1 + second.2,
         );
         Self {
-            source: [text.0, audio.0, video.0],
-            destination: [text.1, audio.1, video.1],
-            rows: [text.2, audio.2, video.2],
+            source: [first.0, second.0, third.0],
+            destination: [first.1, second.1, third.1],
+            rows: [first.2, second.2, third.2],
             work,
             shape: PhantomData,
         }
@@ -175,11 +174,11 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowPlan<R, T, A, V> {
 }
 
 /// Request-owned transport for one checked transfer plan. Decode once at a device entry and
-/// pass that local plan to Join/Split. These counts are rows, not strips or projection blocks.
+/// pass that local plan to the join or extraction. Counts are rows.
 #[derive(DeviceSend)]
-pub struct RowInputs<R, Text, Audio, Video, Chips: M = m![1]> {
+pub struct RowInputs<R, First, Second, Third, Chips: M = m![1]> {
     counts: [Value<Chips>; 10],
-    shape: PhantomData<(R, Text, Audio, Video)>,
+    shape: PhantomData<(R, First, Second, Third)>,
 }
 
 impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, C: M> RowInputs<R, T, A, V, C> {
@@ -228,12 +227,11 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, C: M> RowInputs<R, T, A
     }
 }
 
-impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, W: AxisName, C: M>
+impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>
     Op<(
-        &(Rows<V, W, C>, Rows<A, W, C>),
-        &Rows<T, W, C>,
+        (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
         &mut Rows<R, W, C>,
-        &RowPlan<R, T, A, V>,
+        &RowPlan<R, A, B, D>,
     )> for Join
 {
     type Output = ();
@@ -241,16 +239,15 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, W: AxisName, C: M>
     fn forward(
         &self,
         device: &mut Device,
-        ((video, audio), text, output, plan): (
-            &(Rows<V, W, C>, Rows<A, W, C>),
-            &Rows<T, W, C>,
+        ((first, second, third), output, plan): (
+            (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
             &mut Rows<R, W, C>,
-            &RowPlan<R, T, A, V>,
+            &RowPlan<R, A, B, D>,
         ),
     ) {
         copy(
             device,
-            text,
+            first,
             output,
             plan.source[0],
             plan.destination[0],
@@ -258,7 +255,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, W: AxisName, C: M>
         );
         copy(
             device,
-            audio,
+            second,
             output,
             plan.source[1],
             plan.destination[1],
@@ -266,25 +263,24 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, W: AxisName, C: M>
         );
         copy(
             device,
-            video,
+            third,
             output,
             plan.source[2],
             plan.destination[2],
             plan.rows[2],
         );
-        let [before_text, before_audio, before_video, after_video] = plan.gaps();
-        clear(device, output, before_text.start(), before_text.rows());
-        clear(device, output, before_audio.start(), before_audio.rows());
-        clear(device, output, before_video.start(), before_video.rows());
-        clear(device, output, after_video.start(), after_video.rows());
+        let [a, b, c, d] = plan.gaps();
+        clear(device, output, a.start(), a.rows());
+        clear(device, output, b.start(), b.rows());
+        clear(device, output, c.start(), c.rows());
+        clear(device, output, d.start(), d.rows());
     }
 }
 
-impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, W: AxisName, C: M>
+impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>
     Op<(
-        &(Rows<V, W, C>, Rows<A, W, C>),
-        &Rows<T, W, C>,
-        &RowPlan<R, T, A, V>,
+        (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
+        &RowPlan<R, A, B, D>,
     )> for Join
 {
     type Output = Live<Rows<R, W, C>, R>;
@@ -292,55 +288,34 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, W: AxisName, C: M>
     fn forward(
         &self,
         device: &mut Device,
-        (media, text, plan): (
-            &(Rows<V, W, C>, Rows<A, W, C>),
-            &Rows<T, W, C>,
-            &RowPlan<R, T, A, V>,
+        (sources, plan): (
+            (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
+            &RowPlan<R, A, B, D>,
         ),
     ) -> Self::Output {
         let mut output = HbmTensor::new();
-        self.forward(device, (media, text, &mut output, plan));
+        self.forward(device, (sources, &mut output, plan));
         plan.work().with(output)
     }
 }
 
-/// Invert the two media transfers. The caller supplies initialized packed work described by
-/// the same plan. Uncopied output rows are positive zero, so each returned allocation is fully
-/// initialized, including a partial last strip. Text is not extracted.
-impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, W: AxisName, C: M>
-    Op<(&Rows<R, W, C>, &RowPlan<R, T, A, V>)> for Split
-{
-    type Output = (Rows<V, W, C>, Rows<A, W, C>);
-
-    fn forward(
+impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowPlan<R, A, B, D> {
+    /// Invert one checked copy, producing a fully initialized destination.
+    /// The slot and its output axis are chosen by the caller.
+    pub(crate) fn extract_into<const SLOT: usize, O: AxisName, W: AxisName, C: M>(
         &self,
         device: &mut Device,
-        (packed, plan): (&Rows<R, W, C>, &RowPlan<R, T, A, V>),
-    ) -> Self::Output {
-        let (mut video, mut audio) = (HbmTensor::new(), HbmTensor::new());
-        copy(
-            device,
-            packed,
-            &mut video,
-            plan.destination[2],
-            plan.source[2],
-            plan.rows[2],
-        );
-        clear(device, &mut video, 0, plan.source[2]);
-        let end = plan.source[2] + plan.rows[2];
-        clear(device, &mut video, end, V::SIZE - end);
-        copy(
-            device,
-            packed,
-            &mut audio,
-            plan.destination[1],
-            plan.source[1],
-            plan.rows[1],
-        );
-        clear(device, &mut audio, 0, plan.source[1]);
-        let end = plan.source[1] + plan.rows[1];
-        clear(device, &mut audio, end, A::SIZE - end);
-        (video, audio)
+        packed: &Rows<R, W, C>,
+        output: &mut Rows<O, W, C>,
+    ) {
+        const {
+            assert!([A::SIZE, B::SIZE, D::SIZE][SLOT] == O::SIZE);
+        }
+        let at = self.source[SLOT];
+        let count = self.rows[SLOT];
+        copy(device, packed, output, self.destination[SLOT], at, count);
+        clear(device, output, 0, at);
+        clear(device, output, at + count, O::SIZE - (at + count));
     }
 }
 

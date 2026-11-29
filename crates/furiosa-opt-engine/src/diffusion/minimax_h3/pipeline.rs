@@ -7,7 +7,7 @@ use super::{
 use crate::residency::{SharedDevice, block_on};
 use furiosa_opt_models::models::diffusion::minimax_h3::embeddings::{Chips, Condition, Width};
 use furiosa_opt_models::models::diffusion::minimax_h3::packing::{Capacity, PARTS, Plan};
-use furiosa_opt_models::models::diffusion::minimax_h3::request::BlockPlan;
+use furiosa_opt_models::models::diffusion::minimax_h3::request::Envelope;
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};
 
@@ -16,6 +16,7 @@ use std::{io, sync::Arc};
 /// Public component views must retain this owner, including when the caller drops its pipeline.
 pub(super) struct Pipeline<const N: usize, R, K, T: AxisName, A, V> {
     weights: Arc<weights::Weights>,
+    envelope: Envelope<R, K>,
     device: SharedDevice,
     encoder: Arc<text::Encoder>,
     conditioner: Conditioner<N, T>,
@@ -53,9 +54,8 @@ impl<
         let capacity = Capacity::new(N)?;
         // Refuse incompatible allocations before placing any weight. The maximum text plan
         // also checks the largest source spans; shorter requests derive their own work later.
-        let maximum = capacity.plan(N)?;
-        BlockPlan::<R, K>::new(maximum)?;
-        maximum.row_plan::<R, T, A, V>()?;
+        let envelope = Envelope::<R, K>::new(capacity)?;
+        let maximum = envelope.check_maximum::<T, A, V>()?;
         let weights::Prepared { weights, text } = prepared;
         device.upload(weights.resident())?;
         device.admit(weights.resident())?.landed().await?;
@@ -66,6 +66,7 @@ impl<
         let audio = audio::Decoder::from_resident(weights.audio(), device.clone()).await?;
         let reserved = device.with_device(|device| {
             let prepared = request::Prepared::<R, K, T, A, V>::new(
+                &envelope,
                 maximum,
                 &vec![[0.0; 3]; maximum.key_count()],
                 weights.inputs().transformer().rope_theta(),
@@ -104,6 +105,7 @@ impl<
         drop(reserved);
         Ok(Arc::new(Self {
             weights,
+            envelope,
             device,
             encoder,
             conditioner,
@@ -162,6 +164,7 @@ impl<
     ) -> io::Result<Request<N, R, K, T, A, V>> {
         let lease = Arc::clone(&self.active).lock_owned().await;
         let prepared = request::Prepared::<R, K, T, A, V>::new(
+            &self.envelope,
             plan,
             positions,
             self.weights.inputs().transformer().rope_theta(),

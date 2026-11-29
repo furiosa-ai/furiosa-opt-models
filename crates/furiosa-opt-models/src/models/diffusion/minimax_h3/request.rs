@@ -1,7 +1,8 @@
 //! Bind the numerical consumers' work to one checked H3 request before uploading metadata.
 
 use super::packing::{
-    DEFAULT_MAX_TEXT, FIRST_TRANSFER, LAST_TRANSFER, PARTS, Plan, ROW_BLOCK, TEXT_STRIP,
+    Capacity, DEFAULT_MAX_TEXT, FIRST_TRANSFER, LAST_TRANSFER, PARTS, Plan, ROW_BLOCK, TABLE_ROWS,
+    TEXT_STRIP,
 };
 use super::{embeddings::Chips, positions::Positions};
 use crate::ops::attention::{
@@ -16,7 +17,53 @@ use crate::tensor::{
     live::{BlockPrefix, ExtentRange, PrefixInputs, PrefixPlan},
 };
 use furiosa_opt_std::prelude::*;
-use std::io;
+use std::{io, marker::PhantomData};
+
+/// Bind the pipeline's checked capacity to its compiled joint rows and key spans once.
+pub struct Envelope<R, K> {
+    capacity: Capacity,
+    axes: PhantomData<fn() -> (R, K)>,
+}
+
+impl<R: AxisName, K: AxisName> Envelope<R, K> {
+    pub fn new(capacity: Capacity) -> io::Result<Self> {
+        if capacity.max_text() > DEFAULT_MAX_TEXT {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("joint execution supports maximum text capacity {DEFAULT_MAX_TEXT}"),
+            ));
+        }
+        capacity.check_rows::<R>()?;
+        if K::SIZE != capacity.key_spans() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "compiled key spans differ from the request capacity",
+            ));
+        }
+        Ok(Self {
+            capacity,
+            axes: PhantomData,
+        })
+    }
+
+    fn check(&self, plan: Plan) -> io::Result<()> {
+        if plan.capacity() != self.capacity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "packing plan differs from the pipeline capacity",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check the largest request geometry before the engine places any weights.
+    pub fn check_maximum<T: AxisName, A: AxisName, V: AxisName>(&self) -> io::Result<Plan> {
+        let plan = self.capacity.plan(self.capacity.max_text())?;
+        BlockPlan::<R, K>::from_checked(plan)?;
+        plan.row_plan::<R, T, A, V>()?;
+        Ok(plan)
+    }
+}
 
 /// Host checks finish before the first transfer. Every numerical reader derives from `plan`;
 /// callers cannot mix another request's row transfers, modulation spans or packed-key order.
@@ -34,8 +81,14 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R
 
     /// Check joint geometry and positions from the caller's validated packing plan before
     /// allocating any device storage.
-    pub fn new(plan: Plan, positions: &[[f64; 3]], theta: f32) -> io::Result<Self> {
-        let blocks = BlockPlan::new(plan)?;
+    pub fn new(
+        envelope: &Envelope<R, K>,
+        plan: Plan,
+        positions: &[[f64; 3]],
+        theta: f32,
+    ) -> io::Result<Self> {
+        envelope.check(plan)?;
+        let blocks = BlockPlan::from_checked(plan)?;
         let rows = plan.row_plan()?;
         let positions = Positions::new(plan, positions, theta)?;
         Ok(Self {
@@ -45,36 +98,38 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R
         })
     }
 
-    /// Initial metadata upload has no kernel readers. The engine completes it before admitting
-    /// a launch and retains the resulting owner through all accepted request work.
-    pub async fn upload(self, device: &mut Device) -> io::Result<Inputs<R, K, T, A, V>> {
-        let (_, [low, high], visible) = self.positions.into_parts();
-        let blocks = self.blocks.upload(device).await?;
-        let rows = RowInputs::upload(device, &self.rows).await?;
-        let low = HostTensor::<bf16, m![{ Symbol<Pieces<R, PARTS>> }, { Symbol<flash::Head> }]>::from_vec(low.into_iter().map(|value| bf16::from_bits(value.to_bits())))
-            .to_hbm(&mut device.pdma)
-            .await
-            .map_err(io::Error::other)?;
-        let high = HostTensor::<bf16, m![{ Symbol<Pieces<R, PARTS>> }, { Symbol<flash::Head> }]>::from_vec(high.into_iter().map(|value| bf16::from_bits(value.to_bits())))
-            .to_hbm(&mut device.pdma)
-            .await
-            .map_err(io::Error::other)?;
-        let visible = HostTensor::<bf16, m![K, { Symbol<flash::Span> }]>::from_vec(
+    pub fn blocks(&self) -> &BlockPlan<R, K> {
+        &self.blocks
+    }
+
+    pub fn rows(&self) -> &RowPlan<R, T, A, V> {
+        &self.rows
+    }
+
+    /// Supply formatted coefficients for the same checked metadata.
+    pub fn into_coefficients(self) -> ([RotarySource<R>; 2], VisibleSource<K>) {
+        let (_, rotation, visible) = self.positions.into_parts();
+        let rotation = rotation.map(|values| {
+            RotarySource::from_vec(
+                values
+                    .into_iter()
+                    .map(|value| bf16::from_bits(value.to_bits())),
+            )
+        });
+        let visible = VisibleSource::from_vec(
             visible
                 .into_iter()
                 .map(|value| bf16::from_bits(value.to_bits())),
-        )
-        .to_hbm(&mut device.pdma)
-        .await
-        .map_err(io::Error::other)?;
-        Ok(Inputs {
-            blocks,
-            rows,
-            rotation: Rotation { low, high },
-            visible,
-        })
+        );
+        (rotation, visible)
     }
 }
+
+/// Host coefficient image for one half of the joint rotary table.
+pub type RotarySource<R> =
+    HostTensor<bf16, m![{ Symbol<Pieces<R, PARTS>> }, { Symbol<flash::Head> }]>;
+/// Host image of the visibility mask in packed key order.
+pub type VisibleSource<K> = HostTensor<bf16, m![K, { Symbol<flash::Span> }]>;
 
 /// Host preparation for a single compiled local-row and key-span allocation.
 ///
@@ -83,27 +138,26 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R
 /// addresses and initialized work; positions, visibility, hidden tensors and weights are separate.
 pub struct BlockPlan<R, K> {
     plan: Plan,
-    spans: SpanPlan<R, TEXT_STRIP>,
+    spans: SpanPlan<R, TEXT_STRIP, TABLE_ROWS>,
     prefix: WorkPlan<R>,
     keys: Keys<R, K>,
 }
 
 impl<R: AxisName, K: AxisName> BlockPlan<R, K> {
     pub fn new(plan: Plan) -> io::Result<Self> {
-        if plan.capacity().max_text() > DEFAULT_MAX_TEXT {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("joint execution supports maximum text capacity {DEFAULT_MAX_TEXT}"),
-            ));
-        }
-        if K::SIZE != plan.capacity().key_spans() {
-            return Err(io::Error::new(
+        Envelope::<R, K>::new(plan.capacity())?;
+        Self::from_checked(plan)
+    }
+
+    fn from_checked(plan: Plan) -> io::Result<Self> {
+        let spans = plan.spans::<R>()?;
+        let prefix = Prefix::try_over(spans.work_rows()).ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "compiled key spans differ from the request capacity",
-            ));
-        }
-        let spans = plan.span_plan::<R>()?;
-        let prefix = PrefixPlan::new(plan.block_prefix::<R>()?)?;
+                "work must consist of whole projection blocks",
+            )
+        })?;
+        let prefix = PrefixPlan::new(prefix)?;
         let keys = Keys::try_from_runs(
             0..plan.query_rows(),
             plan.key_runs().map(|run| (run.source(), run.destination())),
@@ -121,7 +175,7 @@ impl<R: AxisName, K: AxisName> BlockPlan<R, K> {
         self.plan
     }
 
-    pub fn spans(&self) -> &SpanPlan<R, TEXT_STRIP> {
+    pub fn spans(&self) -> &SpanPlan<R, TEXT_STRIP, TABLE_ROWS> {
         &self.spans
     }
 
@@ -149,7 +203,7 @@ impl<R: AxisName, K: AxisName> BlockPlan<R, K> {
 
 /// Immutable numerical transport. A request's flight guard retains this complete owner rather
 /// than only aliases of individual readers; the entry decodes block and row plans once.
-/// Constructed only through [`Prepared::upload`] from one checked request.
+/// The engine binds the uploaded fields from a single [`Prepared`] request.
 #[derive(DeviceSend)]
 pub struct Inputs<R: AxisName, K: AxisName, T, A, V> {
     /// Checked spans, initialized work and packed-key metadata.
@@ -162,11 +216,28 @@ pub struct Inputs<R: AxisName, K: AxisName, T, A, V> {
     pub(crate) visible: flash::Visible<K, Chips>,
 }
 
+impl<R: AxisName, K: AxisName, T, A, V> Inputs<R, K, T, A, V> {
+    /// Bind the transports produced from one checked request to its numerical entry.
+    pub fn new(
+        blocks: BlockInputs<R, K>,
+        rows: RowInputs<R, T, A, V, Chips>,
+        rotation: Rotation<flash::Head, Chips, Pieces<R, PARTS>>,
+        visible: flash::Visible<K, Chips>,
+    ) -> Self {
+        Self {
+            blocks,
+            rows,
+            rotation,
+            visible,
+        }
+    }
+}
+
 /// Immutable block metadata owned by request state. Fields are private: construction is only
 /// through [`BlockPlan::upload`], and consumers receive shared readers.
 #[derive(DeviceSend)]
 pub struct BlockInputs<R, K> {
-    spans: SpanInputs<R, Chips, TEXT_STRIP>,
+    spans: SpanInputs<R, Chips, TEXT_STRIP, TABLE_ROWS>,
     blocks: PrefixInputs<R, Transfers, Rows<ROW_BLOCK>, Chips>,
     keys: PackInputs<Pieces<R, PARTS>, K, Chips, KEY_RUNS, { flash::SINGLE_PASS_MIN_KEYS }>,
 }
@@ -187,14 +258,14 @@ impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
 /// Local decoded readers, shared by the block's norms, projections and attention. The key-count
 /// reference retains its request owner; this value does not own or initialize any hidden rows.
 pub struct BlockCall<'a, R, K> {
-    spans: SpanPlan<R, TEXT_STRIP>,
+    spans: SpanPlan<R, TEXT_STRIP, TABLE_ROWS>,
     prefix: WorkPlan<R>,
     keys: Keys<R, K>,
     key_count: &'a flash::KeyCount<K, Chips>,
 }
 
 impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
-    pub fn spans(&self) -> &SpanPlan<R, TEXT_STRIP> {
+    pub fn spans(&self) -> &SpanPlan<R, TEXT_STRIP, TABLE_ROWS> {
         &self.spans
     }
 

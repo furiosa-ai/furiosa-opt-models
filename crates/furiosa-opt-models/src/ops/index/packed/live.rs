@@ -1,6 +1,5 @@
 //! Checked runtime modulation spans within a fixed allocation of rows.
 
-use super::Join;
 use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;
 use core::{fmt, marker::PhantomData};
@@ -9,28 +8,30 @@ use std::{io, ops::Range};
 
 /// Three contiguous modulated spans, followed by unmodulated guard rows, within `R` rows.
 ///
-/// The spans follow [`super::Packed`]'s text/audio/video table order. `EDGE` is 16 or 64 rows;
+/// `TABLE_ROWS` selects the table entry for each span. `EDGE` is 16 or 64 rows;
 /// every span and the work endpoint must align to it. This is work geometry, including each
-/// modality's intentional padding, not a semantic token count or a promise of initialization.
+/// span's intentional padding, not a semantic token count or a promise of initialization.
 /// Consumers initialize the guard interval separately; it never acquires a modulation row.
-pub struct SpanPlan<R, const EDGE: usize> {
+pub struct SpanPlan<R, const EDGE: usize, const TABLE_ROWS: [usize; 3]> {
     strips: [usize; 3],
     work: usize,
     envelope: PhantomData<R>,
 }
 
-impl<R, const EDGE: usize> Copy for SpanPlan<R, EDGE> {}
+impl<R, const EDGE: usize, const TABLE_ROWS: [usize; 3]> Copy for SpanPlan<R, EDGE, TABLE_ROWS> {}
 
-impl<R, const EDGE: usize> Clone for SpanPlan<R, EDGE> {
+impl<R, const EDGE: usize, const TABLE_ROWS: [usize; 3]> Clone for SpanPlan<R, EDGE, TABLE_ROWS> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<R: AxisName, const EDGE: usize> fmt::Debug for SpanPlan<R, EDGE> {
+impl<R: AxisName, const EDGE: usize, const TABLE_ROWS: [usize; 3]> fmt::Debug
+    for SpanPlan<R, EDGE, TABLE_ROWS>
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SpanPlan")
-            .field("modality_rows", &self.modality_rows())
+            .field("span_rows", &self.span_rows())
             .field("work_rows", &self.work_rows())
             .field("capacity", &R::SIZE)
             .field("edge", &EDGE)
@@ -38,28 +39,31 @@ impl<R: AxisName, const EDGE: usize> fmt::Debug for SpanPlan<R, EDGE> {
     }
 }
 
-impl<R: AxisName, const EDGE: usize> SpanPlan<R, EDGE> {
+impl<R: AxisName, const EDGE: usize, const TABLE_ROWS: [usize; 3]> SpanPlan<R, EDGE, TABLE_ROWS> {
     const CAPACITY_STRIPS: usize = {
         assert!(EDGE == 16 || EDGE == 64);
         assert!(R::SIZE.is_multiple_of(EDGE));
+        assert!(TABLE_ROWS[0] < super::Group::SIZE);
+        assert!(TABLE_ROWS[1] < super::Group::SIZE);
+        assert!(TABLE_ROWS[2] < super::Group::SIZE);
         R::SIZE / EDGE
     };
 
     /// Check row counts without rounding or extending any modulated span into the guards.
     /// Empty spans and empty work are allowed. Invalid alignment, overflow, truncated work,
     /// or work outside `R` returns [`io::ErrorKind::InvalidInput`].
-    pub fn try_packed(modality_rows: [usize; 3], work_rows: usize) -> io::Result<Self> {
+    pub fn try_packed(span_rows: [usize; 3], work_rows: usize) -> io::Result<Self> {
         let capacity = const { Self::CAPACITY_STRIPS };
         let mut total = 0usize;
-        for (index, rows) in modality_rows.into_iter().enumerate() {
+        for (index, rows) in span_rows.into_iter().enumerate() {
             if !rows.is_multiple_of(EDGE) {
                 return Err(invalid(format!(
-                    "modality_rows[{index}]: {rows} is not aligned to {EDGE} rows"
+                    "span_rows[{index}]: {rows} is not aligned to {EDGE} rows"
                 )));
             }
             total = total
                 .checked_add(rows)
-                .ok_or_else(|| invalid("modality_rows: sum overflows usize"))?;
+                .ok_or_else(|| invalid("span_rows: sum overflows usize"))?;
         }
         if !work_rows.is_multiple_of(EDGE) {
             return Err(invalid(format!(
@@ -78,7 +82,7 @@ impl<R: AxisName, const EDGE: usize> SpanPlan<R, EDGE> {
             )));
         }
         Ok(Self {
-            strips: modality_rows.map(|rows| rows / EDGE),
+            strips: span_rows.map(|rows| rows / EDGE),
             work: work_rows / EDGE,
             envelope: PhantomData,
         })
@@ -87,11 +91,16 @@ impl<R: AxisName, const EDGE: usize> SpanPlan<R, EDGE> {
     /// Each span's `(first strip, strip count, table row)`, in packing order. The coordinates
     /// use `EDGE`-row strips, as the shared block/edge partition planner expects.
     pub fn spans(&self) -> [(usize, usize, usize); 3] {
-        Join::spans_in_strips(self.strips)
+        let [first, second, third] = self.strips;
+        [
+            (0, first, TABLE_ROWS[0]),
+            (first, second, TABLE_ROWS[1]),
+            (first + second, third, TABLE_ROWS[2]),
+        ]
     }
 
-    /// The text/audio/video work lengths in rows, excluding the separate guard interval.
-    pub fn modality_rows(&self) -> [usize; 3] {
+    /// The individual span lengths in rows, excluding the separate guard interval.
+    pub fn span_rows(&self) -> [usize; 3] {
         self.strips.map(|strips| strips * EDGE)
     }
 
@@ -120,7 +129,7 @@ impl<R: AxisName, const EDGE: usize> SpanPlan<R, EDGE> {
         self.work_rows()..R::SIZE
     }
 
-    /// Encode `[text, audio, video, work]` in **strip counts**, not row counts, for I32 transport.
+    /// Encode the three span lengths and total work in **strip counts**, not row counts, for I32 transport.
     /// Fails if a count does not fit I32; host-only geometry need not have that transport limit.
     pub fn strip_counts(&self) -> io::Result<[i32; 4]> {
         let counts = [self.strips[0], self.strips[1], self.strips[2], self.work];
@@ -134,13 +143,13 @@ impl<R: AxisName, const EDGE: usize> SpanPlan<R, EDGE> {
 
     // A device read bounds every count and their cumulative endpoint. Valid host encodings
     // survive unchanged; malformed memory still cannot make spans overlap or escape work.
-    fn bounded_strips([text, audio, video, work]: [usize; 4]) -> Self {
+    fn bounded_strips([first, second, third, work]: [usize; 4]) -> Self {
         let work = work.min(const { Self::CAPACITY_STRIPS });
-        let text = text.min(work);
-        let audio = audio.min(work - text);
-        let video = video.min(work - text - audio);
+        let first = first.min(work);
+        let second = second.min(work - first);
+        let third = third.min(work - first - second);
         Self {
-            strips: [text, audio, video],
+            strips: [first, second, third],
             work,
             envelope: PhantomData,
         }
@@ -150,15 +159,20 @@ impl<R: AxisName, const EDGE: usize> SpanPlan<R, EDGE> {
 /// Request-owned, immutable transport for a checked plan. All four I32 values count `EDGE`-row
 /// strips. Keeping tensors private prevents construction from unchecked headers or unit changes.
 #[derive(DeviceSend)]
-pub(crate) struct SpanInputs<R, Chips: M, const EDGE: usize> {
+pub(crate) struct SpanInputs<R, Chips: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]> {
     counts: [Value<Chips>; 4],
     envelope: PhantomData<R>,
 }
 
-impl<R: AxisName, Chips: M, const EDGE: usize> SpanInputs<R, Chips, EDGE> {
+impl<R: AxisName, Chips: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]>
+    SpanInputs<R, Chips, EDGE, TABLE_ROWS>
+{
     /// Validate the encoding before submitting any transfer. The caller retains these request
     /// inputs until its launches finish; preparation is outside the per-layer numerical leaves.
-    pub(crate) async fn upload(device: &mut Device, plan: &SpanPlan<R, EDGE>) -> io::Result<Self> {
+    pub(crate) async fn upload(
+        device: &mut Device,
+        plan: &SpanPlan<R, EDGE, TABLE_ROWS>,
+    ) -> io::Result<Self> {
         let counts = plan.strip_counts()?;
         let mut upload = async |value| {
             HostTensor::<i32, m![1]>::from_vec([value])
@@ -180,7 +194,7 @@ impl<R: AxisName, Chips: M, const EDGE: usize> SpanInputs<R, Chips, EDGE> {
 
     /// Decode once at the device entry, then share the local plan with all span consumers.
     /// Counts are strips, not rows or the projection's larger row-block units.
-    pub(crate) fn read(&self) -> SpanPlan<R, EDGE> {
+    pub(crate) fn read(&self) -> SpanPlan<R, EDGE, TABLE_ROWS> {
         SpanPlan::bounded_strips([
             self.counts[0].extent::<m![R / { EDGE }]>(),
             self.counts[1].extent::<m![R / { EDGE }]>(),
@@ -197,7 +211,9 @@ fn invalid(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::index::packed::Packed;
+    use crate::ops::index::packed::{Join, Packed};
+    type SpanPlan<R, const EDGE: usize> = super::SpanPlan<R, EDGE, { [1, 5, 0] }>;
+    type SpanInputs<R, C, const EDGE: usize> = super::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
     use crate::ops::normalization::adaptive::blocks::Block;
     use crate::tensor::axis::Rows;
 
@@ -215,7 +231,7 @@ mod tests {
                 }
             }
         }
-        let [text, audio, video] = plan.modality_rows();
+        let [text, audio, video] = plan.span_rows();
         for (row, &table) in actual.iter().enumerate() {
             let expected = if row < text {
                 Some(1)
@@ -285,9 +301,9 @@ mod tests {
     #[test]
     fn invalid_span_geometry_is_refused_before_planning() {
         for (rows, work, reason) in [
-            ([17, 16, 16], 256, "modality_rows[0]"),
-            ([16, 17, 16], 256, "modality_rows[1]"),
-            ([16, 16, 17], 256, "modality_rows[2]"),
+            ([17, 16, 16], 256, "span_rows[0]"),
+            ([16, 17, 16], 256, "span_rows[1]"),
+            ([16, 16, 17], 256, "span_rows[2]"),
             ([16, 16, 16], 255, "work_rows"),
             ([16, 16, 16], 32, "truncates"),
             ([16, 16, 16], 272, "exceeds capacity"),
@@ -337,7 +353,7 @@ mod tests {
             coverage(decoded);
         }
         let wide = SpanPlan::<Rows<1536>, 64>::bounded_strips([2, 7, 15, 24]);
-        assert_eq!(wide.modality_rows(), [128, 448, 960]);
+        assert_eq!(wide.span_rows(), [128, 448, 960]);
         coverage(wide);
         fn device_send<T: furiosa_opt_std::runtime::DeviceSend>() {}
         device_send::<SpanInputs<Rows<10496>, crate::tensor::parallel::Chip, 16>>();

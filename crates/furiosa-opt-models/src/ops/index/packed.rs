@@ -286,12 +286,6 @@ impl Join {
             (text + audio, V::SIZE / unit, 0),
         ]
     }
-
-    /// The shared table ordering for static and checked runtime spans. Callers establish that
-    /// these strip counts sum without overflow and fit their row envelope.
-    const fn spans_in_strips([text, audio, video]: [usize; 3]) -> [(usize, usize, usize); 3] {
-        [(0, text, 1), (text, audio, 5), (text + audio, video, 0)]
-    }
 }
 
 /// The embeddings of a step's timesteps out of a time embedding over a whole strip of rows: the
@@ -400,7 +394,7 @@ pub(crate) mod row_tests {
     //! their previous values. Head outputs initialize their aligned extensions.
 
     use crate::Op;
-    use crate::ops::index::packed::{Join, RowInputs, RowPlan, Rows, Split};
+    use crate::ops::index::packed::{Join, RowInputs, RowPlan, Rows};
     use crate::tensor::parallel::Shard;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -427,7 +421,7 @@ pub(crate) mod row_tests {
         output: &mut Rows<R, Width, Chips>,
     ) {
         let plan = header.read();
-        Join.forward(device, (media, text, output, &plan));
+        Join.forward(device, ((text, &media.1, &media.0), output, &plan));
     }
 
     #[device(chip = 4)]
@@ -438,7 +432,8 @@ pub(crate) mod row_tests {
         header: &Header<R, T, A, V>,
     ) -> Rows<R, Width, Chips> {
         let plan = header.read();
-        Join.forward(device, (media, text, &plan)).into_value()
+        Join.forward(device, ((text, &media.1, &media.0), &plan))
+            .into_value()
     }
 
     #[device(chip = 4)]
@@ -448,7 +443,10 @@ pub(crate) mod row_tests {
         header: &Header<R, T, A, V>,
     ) -> Media<A, V> {
         let plan = header.read();
-        Split.forward(device, (input, &plan))
+        let (mut video, mut audio) = (HbmTensor::new(), HbmTensor::new());
+        plan.extract_into::<2, V, _, _>(device, input, &mut video);
+        plan.extract_into::<1, A, _, _>(device, input, &mut audio);
+        (video, audio)
     }
 
     fn source(chip: usize, modality: usize, row: usize, column: usize) -> bf16 {

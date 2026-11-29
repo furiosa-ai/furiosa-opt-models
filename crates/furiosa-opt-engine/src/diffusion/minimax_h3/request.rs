@@ -1,6 +1,7 @@
 //! Engine-owned joint request with model-checked numerical metadata.
 
 use furiosa_opt_models::models::diffusion::minimax_h3::packing::Plan;
+use furiosa_opt_models::ops::{index::packed::RowInputs, rotary::Rotation};
 use furiosa_opt_std::prelude::*;
 use std::io;
 
@@ -19,7 +20,22 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Request<R,
         device: &mut Device,
     ) -> io::Result<Self> {
         let plan = prepared.plan();
-        let inputs = prepared.upload(device).await?;
+        let blocks = prepared.blocks().upload(device).await?;
+        let rows = RowInputs::upload(device, prepared.rows()).await?;
+        let ([low, high], visible) = prepared.into_coefficients();
+        let low = low
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?;
+        let high = high
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?;
+        let visible = visible
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?;
+        let inputs = Inputs::new(blocks, rows, Rotation { low, high }, visible);
         Ok(Self { plan, inputs })
     }
 }
