@@ -469,6 +469,54 @@ pub(super) mod tests {
     use crate::tensor::axis;
     use std::collections::BTreeSet;
 
+    /// A fixture describes the supported layout independently of the packing plan.
+    pub(in super::super) struct RequestRows {
+        text_tokens: usize,
+        text_rows: usize,
+        pub(in super::super) work: usize,
+    }
+
+    impl RequestRows {
+        pub(in super::super) fn new(text_tokens: usize) -> Self {
+            let text_rows = text_tokens.div_ceil(4 * 16) * 16;
+            let work = (text_rows + 112 + 9328).next_multiple_of(256);
+            Self {
+                text_tokens,
+                text_rows,
+                work,
+            }
+        }
+
+        pub(in super::super) fn modality(&self, local: usize) -> Option<Modality> {
+            if local < self.text_rows {
+                Some(Modality::Text)
+            } else if local < self.text_rows + 112 {
+                Some(Modality::Audio)
+            } else if local < self.text_rows + 112 + 9328 {
+                Some(Modality::Video)
+            } else {
+                None
+            }
+        }
+
+        /// The key order is video, audio, text. Within each stream, consecutive
+        /// token ranges occupy successive chips' slots in text/audio/video query order.
+        pub(in super::super) fn keys(&self) -> impl Iterator<Item = (Modality, usize, usize)> + '_ {
+            [
+                (Modality::Video, 37296, 9328, self.text_rows + 112),
+                (Modality::Audio, 414, 112, self.text_rows),
+                (Modality::Text, self.text_tokens, self.text_rows, 0),
+            ]
+            .into_iter()
+            .flat_map(move |(modality, count, stride, start)| {
+                (0..count).map(move |token| {
+                    let query = (token / stride) * self.work + start + token % stride;
+                    (modality, token, query)
+                })
+            })
+        }
+    }
+
     pub(super) fn key_plan<S: AxisName>(model: Plan) -> PackPlan<axis::Rows<41984>, S, 12> {
         assert_eq!(model.capacity().query_capacity(), 41984);
         assert_eq!(model.capacity().key_rows(), S::SIZE * KEY_SPAN);
@@ -481,18 +529,6 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(pack.key_count(), model.key_count());
         pack
-    }
-
-    // Keys use semantic video/audio/text order, independently of the transfer-run iterator.
-    pub(super) fn semantic_source(plan: Plan, key: usize) -> usize {
-        let (modality, row) = if key < VIDEO_TOKENS {
-            (Modality::Video, key)
-        } else if key < VIDEO_TOKENS + AUDIO_TOKENS {
-            (Modality::Audio, key - VIDEO_TOKENS)
-        } else {
-            (Modality::Text, key - VIDEO_TOKENS - AUDIO_TOKENS)
-        };
-        plan.locate(modality, row).unwrap().query_row()
     }
 
     #[test]
@@ -697,8 +733,9 @@ pub(super) mod tests {
     fn valid_keys_fill_checked_transfers_without_modality_padding() {
         fn check<S: AxisName>(model: Plan) {
             let pack = key_plan::<S>(model);
-            let expected: Vec<_> = (0..model.key_count())
-                .map(|key| semantic_source(model, key))
+            let expected: Vec<_> = RequestRows::new(model.text_tokens())
+                .keys()
+                .map(|(_, _, query)| query)
                 .collect();
             let mut end = 0;
             let mut actual = Vec::new();
@@ -767,7 +804,7 @@ pub(super) mod tests {
 mod device_tests {
     use super::{
         Capacity,
-        tests::{key_plan, semantic_source},
+        tests::{RequestRows, key_plan},
     };
     use crate::ops::attention::full::pack::tests::run;
     use crate::ops::index::packed::{
@@ -780,8 +817,9 @@ mod device_tests {
     async fn run_keys<S: AxisName>(device: &mut Device, texts: &[usize], maximum: usize) {
         let plans = texts.iter().map(|&text| {
             let model = Capacity::new(maximum).unwrap().plan(text).unwrap();
-            let sources = (0..model.key_count())
-                .map(|key| semantic_source(model, key))
+            let sources = RequestRows::new(model.text_tokens())
+                .keys()
+                .map(|(_, _, query)| query)
                 .collect();
             (key_plan::<S>(model), sources)
         });

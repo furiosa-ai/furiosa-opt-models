@@ -309,23 +309,24 @@ mod tests {
     type Local = Rows<10496>;
 
     #[test]
-    fn all_consumer_intervals_derive_from_the_same_validated_request() {
-        for tokens in 1..=2048 {
+    fn prepared_consumers_match_the_supported_row_layout() {
+        use super::super::packing::tests::RequestRows;
+
+        for tokens in [1, 64, 65, 77, 128, 129, 1152, 1153, 1202, 2048] {
             let source = Capacity::default().plan(tokens).unwrap();
             let prepared = BlockPlan::<Local, Twenty>::new(source).unwrap();
-            assert_eq!(prepared.packing(), source);
-            assert_eq!(prepared.spans().work_rows(), prepared.prefix().rows());
-            assert_eq!(
-                prepared.keys().source_work().rows(),
-                PARTS * prepared.prefix().rows()
-            );
-            assert_eq!(prepared.keys().key_count(), source.key_count());
-            assert_eq!(
-                prepared.keys().runs().collect::<Vec<_>>(),
-                source
-                    .key_runs()
-                    .map(|run| (run.source(), run.destination()))
-                    .collect::<Vec<_>>()
+            let rows = RequestRows::new(tokens);
+            assert_eq!(prepared.spans().work_rows(), rows.work);
+            assert_eq!(prepared.prefix().rows(), rows.work);
+            assert_eq!(prepared.keys().source_work().rows(), 4 * rows.work);
+            assert_eq!(prepared.keys().key_count(), 37296 + 414 + tokens);
+            assert!(
+                prepared
+                    .keys()
+                    .runs()
+                    .flat_map(|(source, _)| source)
+                    .eq(rows.keys().map(|(_, _, query)| query)),
+                "request key order at {tokens} text tokens"
             );
         }
     }
@@ -362,5 +363,227 @@ mod tests {
         let error = BlockPlan::<Local, Twenty>::new(source).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(error.to_string().contains("maximum text capacity 2048"));
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::super::packing::{Modality, tests::RequestRows};
+    use super::{BlockInputs, BlockPlan, Capacity, Chips, Rows};
+    use crate::Op;
+    use crate::ops::attention::{flash, full};
+    use crate::ops::collective::Pieces;
+    use crate::ops::index::packed::{Group, Rows as PackedRows, Table};
+    use crate::ops::normalization::AdaptiveRms;
+    use crate::ops::pointwise::SwiGlu;
+    use crate::ops::swiglu::{GateUp, Intermediate};
+    use crate::tensor::form::Weight;
+    use crate::tests::DEVICE;
+    use flash::{Duo, Head, Span};
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
+
+    axes![Width = 256, Twenty = 20, Nineteen = 19];
+    type Local = Rows<10496>;
+    type Joined = Pieces<Local, 4>;
+    type Input = PackedRows<Local, Width, Chips>;
+    type Source = PackedRows<Joined, Width, Chips>;
+    type Product = PackedRows<Local, Intermediate<128>, Chips>;
+    type Keys<K> = flash::Tokens<K, flash::HeadPairs<Width>, Chips>;
+    type Modulation = (Table<Width, Chips>, Table<Width, Chips>);
+    type Norm = AdaptiveRms<Width, EPSILON, Chips>;
+    const EPSILON: usize = (1e-5f32).to_bits() as usize;
+    const POISON: u16 = 0x7fc1;
+
+    #[device(chip = 4)]
+    fn consume<K: AxisName>(
+        device: &mut Device,
+        inputs: &BlockInputs<Local, K>,
+        norm: &Norm,
+        tables: &Modulation,
+        local: &Input,
+        source: &Source,
+        keys: &mut Keys<K>,
+    ) -> Product {
+        let call = inputs.read();
+        let normalized = norm.forward(&mut *device, (local, tables, call.spans()));
+        // SAFETY: this synthetic consumer interprets the same 256 features as consecutive
+        // gate/up halves of 128 features, without changing physical layout or initialized rows.
+        let normalized: PackedRows<Local, GateUp<Intermediate<128>>, Chips> =
+            unsafe { normalized.into_value().reshape() };
+        let product = SwiGlu.forward(&mut *device, &call.prefix().with(&normalized));
+        full::PackKeys::<K>::default().write(
+            device,
+            call.keys().source_work().with(source),
+            call.keys(),
+            keys,
+        );
+        product.into_value()
+    }
+
+    fn stream_value(modality: Modality) -> f32 {
+        match modality {
+            Modality::Text => 1.,
+            Modality::Audio => 2.,
+            Modality::Video => 4.,
+        }
+    }
+
+    fn payload(chip: usize, modality: Modality, token: usize, column: usize) -> bf16 {
+        let stream = match modality {
+            Modality::Text => 0x3c00,
+            Modality::Audio => 0x4000,
+            Modality::Video => 0x4400,
+        };
+        // Adjacent columns encode different parts of the semantic token number.
+        // A row swap cannot disappear behind a short-period payload.
+        let bits = (((token >> (column % 8 * 2)) + chip * 71 + column * 17) & 511) as u16;
+        bf16::from_bits(stream | bits)
+    }
+
+    async fn run<K: AxisName>(
+        device: &mut Device,
+        norm: &Norm,
+        tables: &Modulation,
+        maximum: usize,
+        lengths: &[usize],
+    ) {
+        let mut keys = Keys::<K>::alloc(device).unwrap();
+        for &length in lengths {
+            let fixture = RequestRows::new(length);
+            let expected_keys: Vec<_> = fixture.keys().collect();
+            let mut rows = vec![None; Joined::SIZE];
+            for &(modality, token, at) in &expected_keys {
+                assert!(rows[at].replace((modality, token)).is_none());
+            }
+            let plan = Capacity::new(maximum).unwrap().plan(length).unwrap();
+            let prepared = BlockPlan::<Local, K>::new(plan).unwrap();
+            let inputs = prepared.upload(device).await.unwrap();
+            let local: Input =
+                HostTensor::<bf16, m![{ Chips }, Local, Width]>::from_vec((0..4).flat_map(|_| {
+                    let fixture = &fixture;
+                    (0..Local::SIZE).flat_map(move |row| {
+                        (0..Width::SIZE).map(move |_| {
+                            bf16::from_bits(if fixture.modality(row).is_some() {
+                                0x3f80
+                            } else {
+                                POISON
+                            })
+                        })
+                    })
+                }))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let source: Source =
+                HostTensor::<bf16, m![{ Chips }, { Symbol<Joined> }, Width]>::from_vec(
+                    (0..4).flat_map(|chip| {
+                        rows.iter().flat_map(move |row| {
+                            (0..Width::SIZE).map(move |column| match *row {
+                                Some((modality, token)) => payload(chip, modality, token, column),
+                                None => bf16::from_bits(POISON),
+                            })
+                        })
+                    }),
+                )
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let result = launch(
+                consume,
+                (
+                    &mut *device,
+                    &inputs,
+                    norm,
+                    tables,
+                    &local,
+                    &source,
+                    &mut keys,
+                ),
+            )
+            .await
+            .unwrap();
+            // The result's allocation tail is deliberately uninitialized: read only computed work.
+            let bytes = result
+                .into_buffer()
+                .slice(.., ..fixture.work * 128 * 2)
+                .unwrap()
+                .to_host(&mut device.pdma)
+                .await
+                .unwrap();
+            let activated = bf16::from_f32((1_f64 / (1. + (-1_f64).exp())) as f32).to_f32();
+            for chip in 0..4 {
+                for row in 0..fixture.work {
+                    let expected = fixture.modality(row).map_or(0, |modality| {
+                        bf16::from_f32(activated * stream_value(modality)).to_bits()
+                    });
+                    for column in 0..128 {
+                        let at = ((chip * fixture.work + row) * 128 + column) * 2;
+                        assert_eq!(
+                            u16::from_le_bytes([bytes[at], bytes[at + 1]]),
+                            expected,
+                            "text={length} local chip={chip} row={row} column={column}"
+                        );
+                    }
+                }
+            }
+            let packed = keys
+                .to_host::<m![{ Chips }, { Symbol<flash::HeadPairs<Width>> }, Duo, K, Span, Head]>(
+                    &mut device.pdma,
+                )
+                .await
+                .unwrap()
+                .into_vec();
+            let capacity = K::SIZE * flash::Span::SIZE;
+            for chip in 0..4 {
+                for head in 0..2 {
+                    for key in 0..capacity {
+                        let source = expected_keys.get(key);
+                        for column in 0..128 {
+                            let expected = source.map_or(0, |&(modality, token, _)| {
+                                payload(chip, modality, token, head * 128 + column).to_bits()
+                            });
+                            let at = ((chip * 2 + head) * capacity + key) * 128 + column;
+                            assert_eq!(
+                                packed[at].to_bits(),
+                                expected,
+                                "text={length} key chip={chip} head={head} key={key} column={column}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepared_request_metadata_drives_all_three_consumers() {
+        let _lease = DEVICE.lock().await;
+        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let weight = HostTensor::<bf16, m![Width]>::from_vec(vec![bf16::from_f32(1.); Width::SIZE])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let norm = Norm::new(Weight::new(weight));
+        // Scale -1 makes the norm output exactly the shift. Select a different up
+        // operand for each stream so an incorrect modulation table row is observable.
+        let shift = HostTensor::<bf16, m![Group, Width]>::from_vec(
+            [4., 1., 8., 8., 8., 2.].into_iter().flat_map(|up| {
+                (0..Width::SIZE).map(move |lane| bf16::from_f32(if lane < 128 { 1. } else { up }))
+            }),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let scale = HostTensor::<bf16, m![Group, Width]>::from_vec(vec![
+            bf16::from_f32(-1.);
+            Group::SIZE * Width::SIZE
+        ])
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let tables: Modulation = (shift, scale);
+        run::<Twenty>(&mut device, &norm, &tables, 2048, &[77, 2048, 129, 77]).await;
+        run::<Nineteen>(&mut device, &norm, &tables, 1202, &[1202]).await;
     }
 }
