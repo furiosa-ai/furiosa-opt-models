@@ -11,7 +11,7 @@ readme = "README.md"
 [package.metadata.furiosa-opt]
 
 [dependencies]
-bytemuck = "1.25.2"
+bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 futures-executor = "0.3"
 safetensors = "=0.4.5"
 furiosa-opt-models = { path = "../furiosa-opt-models", version = "0.1.0" }

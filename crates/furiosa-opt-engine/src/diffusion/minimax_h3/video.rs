@@ -3,6 +3,10 @@
 //! One four-chip launch decodes each tile group. Across the 49 groups, submit the next
 //! group before downloading and stitching its predecessor.
 
+mod stitch;
+
+use stitch::{FrameCount, Stitch};
+
 use super::{flight::Flight, weights::Component};
 use crate::forward_four;
 use crate::residency::{SharedDevice, block_on};
@@ -16,8 +20,8 @@ use std::{io, sync::Arc};
 
 /// Checked framework video options owning one fixed-profile latent payload.
 pub(super) struct Input {
-    values: Vec<f32>,
-    frames: video::tiling::FrameCount,
+    latents: video::tiling::Latents,
+    frames: FrameCount,
 }
 
 impl Input {
@@ -37,18 +41,11 @@ impl Input {
         if shape != video::tiling::LATENT_SHAPE || process_image {
             return Err(invalid());
         }
-        video::tiling::Latents::new(&values).map_err(|_| invalid())?;
         Ok(Self {
-            values,
-            frames: video::tiling::FrameCount::try_from(
-                frame_num.unwrap_or(video::tiling::OUTPUT_SHAPE[2]),
-            )
-            .map_err(|_| invalid())?,
+            latents: video::tiling::Latents::new(values).map_err(|_| invalid())?,
+            frames: FrameCount::try_from(frame_num.unwrap_or(video::tiling::OUTPUT_SHAPE[2]))
+                .map_err(|_| invalid())?,
         })
-    }
-
-    fn latents(&self) -> video::tiling::Latents<'_> {
-        video::tiling::Latents::new(&self.values).expect("checked owned video payload")
     }
 
     /// The returned channel-first shape with the checked tail-frame count.
@@ -121,14 +118,14 @@ impl Decoder {
             self.device
                 .with_device(|device| Workspace::allocate(device, Arc::clone(&self.context)))?,
         );
-        let stitch = video::tiling::Stitch::with_frames(input.frames)?;
+        let stitch = Stitch::with_frames(input.frames)?;
         // Reuse one host pixel-group target for the complete decode. A failed
         // read ends this request, so its target is dropped before any later request can reuse it.
         let host = HostBuffer::zero(
             Chips::SIZE * TileRows::SIZE * PixelChannels::SIZE * std::mem::size_of::<f32>(),
         );
         let first = video::tiling::GroupIndex::try_from(0)?;
-        self.upload(input.latents().pack(first)?, &workspace.inputs[0])?;
+        self.upload(input.latents.pack(first)?, &workspace.inputs[0])?;
         Ok(Prepared {
             input,
             workspace,
@@ -167,7 +164,7 @@ impl Decoder {
         group: video::tiling::GroupIndex,
         flight: Flight<Arc<Workspace>>,
         host: &mut HostBuffer,
-        stitch: &mut video::tiling::Stitch,
+        stitch: &mut Stitch,
     ) -> io::Result<()> {
         let [pixels]: [HbmBuffer; 1] =
             flight.finish().await?.try_into().map_err(|_| {
@@ -238,7 +235,7 @@ impl Decoder {
 pub(super) struct Prepared {
     input: Input,
     workspace: Arc<Workspace>,
-    stitch: video::tiling::Stitch,
+    stitch: Stitch,
     host: HostBuffer,
 }
 
@@ -266,7 +263,7 @@ impl Decoding {
             let slot = index % 2;
             let work = &mut self.prepared;
             decoder.upload(
-                work.input.latents().pack(group)?,
+                work.input.latents.pack(group)?,
                 &work.workspace.inputs[slot],
             )?;
             let flight = decoder.submit(Arc::clone(&work.workspace), slot).await?;

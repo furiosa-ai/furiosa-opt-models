@@ -353,9 +353,9 @@ impl Video {
 #[derive(Deserialize)]
 pub struct VideoHf {
     latent_channels: Constant<24>,
-    vae_tile_size: Constant<256>,
-    vae_tile_overlap_min: Constant<64>,
-    vae_clip_length: Constant<17>,
+    vae_tile_size: Constant<{ video::tiling::TILE_SIZE }>,
+    vae_tile_overlap_min: Constant<{ video::tiling::MIN_OVERLAP }>,
+    vae_clip_length: Constant<{ video::tiling::CLIP_FRAMES }>,
     #[serde(flatten, deserialize_with = "schema::flattened")]
     statistics: StatisticsHf,
 }
@@ -385,8 +385,8 @@ impl Family for Video {
 struct VideoSourceHf {
     use_vit_decoder: bool,
     embed_dim: Constant<{ video::tiling::LATENT_SHAPE[1] }>,
-    vae_ratio: Constant<16>,
-    vae_ratio_t: Constant<4>,
+    vae_ratio: Constant<{ video::tiling::SPATIAL_RATIO }>,
+    vae_ratio_t: Constant<{ video::tiling::TEMPORAL_RATIO }>,
     pixel_norm_type: Literal<"imagenet">,
     vit_decoder_kwargs: VitHf,
     quantization_config: Option<Value>,
