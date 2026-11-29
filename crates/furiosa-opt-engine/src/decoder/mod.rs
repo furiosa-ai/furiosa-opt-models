@@ -23,7 +23,7 @@ mod cache;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Staged, Table};
-pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
+pub use cache::{Cache, CacheSpec, Group, Kind, PageFormat, Pool};
 
 use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
 use furiosa_opt_models::Module;
@@ -52,8 +52,9 @@ use std::pin::Pin;
 
 /// One sequence chunk: `tokens` appended after the `cached` positions already in the cache.
 pub struct Request {
-    /// The sequence's block IDs, a list for each cache group; block `j` of a paged group's list
-    /// holds positions `j * B..(j + 1) * B`.
+    /// The sequence's block IDs, one list per engine cache group in `CacheSpec::groups` order.
+    /// Groups sharing a logical group must name the same active block IDs; block `j` holds
+    /// positions `j * B..(j + 1) * B`.
     pub rows: Vec<Vec<u32>>,
     /// Positions already in the cache.
     pub cached: usize,
@@ -208,7 +209,7 @@ pub struct Instance<D> {
     tiling: Tiling,
 }
 
-impl<D> Instance<D> {
+impl<D: Decoder> Instance<D> {
     pub fn new(decoder: D, tiling: Tiling) -> Self {
         Self { decoder, tiling }
     }
