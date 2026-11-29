@@ -4,15 +4,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::ops::DerefMut;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use furiosa_opt_std::prelude::{self, HostBuffer};
 
-use super::{
-    layout::{LayerLayout, SlotLayout},
-    staging,
-};
+use super::{layout::TransferLayout, staging};
 use crate::{Context, Shared};
 
 const COPY_THREADS: usize = 6;
@@ -21,10 +18,8 @@ const COPY_CHUNK_BLOCKS: usize = 2;
 pub(super) struct Core {
     pub(super) context: Shared,
     pub(super) layers: Vec<prelude::HbmBuffer>,
-    pub(super) layer_layouts: Vec<LayerLayout>,
-    pub(super) groups: Vec<Vec<usize>>,
+    pub(super) layout: Arc<TransferLayout>,
     pub(super) blocks: usize,
-    pub(super) chips: usize,
 }
 
 impl Core {
@@ -36,8 +31,13 @@ impl Core {
 
 pub(super) struct Pool {
     pub(super) slots: Vec<Slot>,
-    pub(super) layout: Arc<SlotLayout>,
-    pub(super) core: Weak<Core>,
+    pub(super) layout: Arc<TransferLayout>,
+}
+
+impl Pool {
+    pub(super) fn new(slots: Vec<Slot>, layout: Arc<TransferLayout>) -> Self {
+        Self { slots, layout }
+    }
 }
 
 /// One pinned allocation and the gate that protects its bytes from overlapping DMA and host I/O.
@@ -418,7 +418,7 @@ impl Chunk {
             .pages
             .iter()
             .flat_map(|page| &page.routes)
-            .map(|(group, _)| core.groups[*group].len())
+            .map(|(group, _)| core.layout.groups[*group].len())
             .sum();
 
         if self.loading {
@@ -427,7 +427,7 @@ impl Chunk {
             let mut aliases = Vec::with_capacity(route_count);
             for page in &self.pages {
                 for &(group, _) in &page.routes {
-                    for &layer_id in &core.groups[group] {
+                    for layer_id in core.layout.groups[group].clone() {
                         aliases.push(core.layers[layer_id].alias(..).map_err(io::Error::other)?);
                     }
                 }
@@ -435,8 +435,8 @@ impl Chunk {
             let mut aliases = aliases.iter_mut();
             for (page_index, page) in self.pages.iter().enumerate() {
                 for &(group, block) in &page.routes {
-                    for &layer_id in &core.groups[group] {
-                        let layer_layout = &core.layer_layouts[layer_id];
+                    for layer_id in core.layout.groups[group].clone() {
+                        let layer_layout = &core.layout.layers[layer_id];
                         let source = hosts[page_index]
                             .slice(layer_layout.host_range.clone())
                             .map_err(io::Error::other)?;
@@ -461,8 +461,8 @@ impl Chunk {
                 let mut rest = host.slice_mut(..).map_err(io::Error::other)?;
                 let mut cursor = 0;
                 for &(group, block) in &page.routes {
-                    for &layer_id in &core.groups[group] {
-                        let layer_layout = &core.layer_layouts[layer_id];
+                    for layer_id in core.layout.groups[group].clone() {
+                        let layer_layout = &core.layout.layers[layer_id];
                         let range = &layer_layout.host_range;
                         let gap = range
                             .start
@@ -496,12 +496,16 @@ impl Chunk {
         executor: &tokio::runtime::Runtime,
         core: &Core,
     ) -> io::Result<()> {
-        let mut layout =
-            staging::Layout::new(&self.pages, &core.groups, &core.layer_layouts, self.loading)?;
+        let mut layout = staging::Layout::new(
+            &self.pages,
+            &core.layout.groups,
+            &core.layout.layers,
+            self.loading,
+        )?;
         if layout.bytes == 0 {
             return Ok(());
         }
-        let mut stages = (0..core.chips)
+        let mut stages = (0..core.layout.chips)
             .map(|_| HostBuffer::zero(layout.bytes))
             .collect::<Vec<_>>();
         if stages.iter().any(|stage| !stage.is_pinned()) {
@@ -527,10 +531,10 @@ impl Chunk {
         }
 
         if self.loading {
-            let mut pairs = Vec::with_capacity(layout.segments.len() * core.chips);
+            let mut pairs = Vec::with_capacity(layout.segments.len() * core.layout.chips);
             // Keep each HBM alias alive for the mutable slice submitted in its pair.
-            let mut aliases = Vec::with_capacity(layout.segments.len() * core.chips);
-            for _ in 0..core.chips {
+            let mut aliases = Vec::with_capacity(layout.segments.len() * core.layout.chips);
+            for _ in 0..core.layout.chips {
                 for segment in &layout.segments {
                     aliases.push(
                         core.layers[segment.layer]
@@ -559,7 +563,7 @@ impl Chunk {
             };
             executor.block_on(submitted).map_err(io::Error::other)?;
         } else {
-            let mut pairs = Vec::with_capacity(layout.segments.len() * core.chips);
+            let mut pairs = Vec::with_capacity(layout.segments.len() * core.layout.chips);
             for (chip, stage) in stages.iter_mut().enumerate() {
                 let mut rest = stage.slice_mut(..).map_err(io::Error::other)?;
                 let mut cursor = 0;
@@ -819,6 +823,13 @@ fn monotonic_ns() -> u64 {
 mod tests {
     use super::*;
 
+    fn empty_pool() -> Arc<Pool> {
+        Arc::new(Pool::new(
+            Vec::new(),
+            TransferLayout::intern(Vec::new(), Vec::new(), 1, 0),
+        ))
+    }
+
     #[test]
     fn slot_access_prioritizes_waiting_dma_over_new_leases() {
         let access = Arc::new(Slot::new(HostBuffer::zero(16)));
@@ -893,11 +904,7 @@ mod tests {
 
     #[test]
     fn page_reservations_follow_the_whole_copy_completion() {
-        let pool = Arc::new(Pool {
-            slots: Vec::new(),
-            layout: Arc::new(SlotLayout { slot_bytes: 0 }),
-            core: Weak::new(),
-        });
+        let pool = empty_pool();
         let completion = Arc::new(Completion::default());
         let chunks = Chunk::split(
             vec![(0, vec![(0, 4)]), (1, vec![(0, 4)]), (2, vec![(0, 4)])],
@@ -944,11 +951,7 @@ mod tests {
 
     #[test]
     fn coalesced_copies_keep_all_pages_in_one_stage_batch() {
-        let pool = Arc::new(Pool {
-            slots: Vec::new(),
-            layout: Arc::new(SlotLayout { slot_bytes: 0 }),
-            core: Weak::new(),
-        });
+        let pool = empty_pool();
         let job = Arc::new(Completion::default());
         let chunks = Chunk::split(
             (0..7).map(|slot| (slot, vec![(0, slot as u32)])).collect(),

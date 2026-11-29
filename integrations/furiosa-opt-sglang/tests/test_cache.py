@@ -69,6 +69,7 @@ def test_layer_load_callbacks_submit_one_engine_copy(coalescing: bool) -> None:
     host.coalescing = coalescing
     host.host_cache = object()
     host.copier = Copier()
+    host.engine_group_indices = (0,)
     host._pending_loads = {}
     host_indices = torch.tensor([4, 5], dtype=torch.int64)
     device_indices = torch.tensor([2, 3], dtype=torch.int64)

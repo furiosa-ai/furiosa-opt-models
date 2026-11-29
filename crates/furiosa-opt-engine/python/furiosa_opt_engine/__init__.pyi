@@ -28,6 +28,7 @@ __all__ = [
     "LoadOptions",
     "Placement",
     "Transfer",
+    "TransferLayout",
     "decoder",
     "llama",
     "minimax_h3",
@@ -69,33 +70,28 @@ class Copier:
 
     `copy_in` and `copy_out` return a `Copy` handle without waiting for its DMA. The caller owns
     host-slot and device-page lifetimes: before submitting work that reuses either, it must wait
-    for the earlier `Copy` to finish. An in-flight device-page overlap raises `BlockingIOError` and
-    queues no work; host-slot reuse is serialized by its per-slot gate. A failed copy leaves its
-    device pages unavailable for this copier's lifetime.
+    for the earlier `Copy` to finish. An in-flight device-page overlap through this copier raises
+    `BlockingIOError` and queues no work; host-slot reuse is serialized by its per-slot gate. Page
+    reservations are local to this copier. Callers using multiple copiers over one cache must
+    coordinate writes to the same layer and device block with every other transfer touching it.
+    A failed copy leaves its device pages unavailable for this copier's lifetime.
     Device-to-host DMA reads the selected HBM ranges, so the runtime orders it after earlier writes
     to those ranges; the API does not need a separate serving `Forward` token. Keep the device pages
     assigned until the returned `Copy` finishes because the queue submits DMA asynchronously.
     Coalescing gathers or scatters through temporary pinned buffers to reduce DMA commands.
-    Number groups from zero in the order supplied to the constructor.
+    Routes number groups from zero in the layout's selected logical-group order.
     """
-    @property
-    def slot_bytes(self) -> builtins.int:
+    def __new__(cls, cache: decoder.Cache, *, layout: TransferLayout | None = None) -> Copier:
         r"""
-        Bytes in one host slot.
-        """
-    @property
-    def layer_ranges(self) -> builtins.list[builtins.list[tuple[builtins.int, builtins.int]]]:
-        r"""
-        Host-slot byte offsets and lengths in transfer group and layer order.
-        """
-    def __new__(
-        cls, cache: decoder.Cache, groups: typing.Sequence[typing.Sequence[builtins.int]]
-    ) -> Copier:
-        r"""
-        Build a transfer queue over an allocated decoder cache.
+        Bind a transfer queue to an allocated decoder cache.
 
-        Each group lists the stable layer IDs that move together for one logical block. Group and
-        layer order determine the packed host slot layout. A layer can appear in at most one group.
+        By default the copier uses every cache logical group in ascending ID order. Pass a layout
+        from `Cache.layout` to transfer only selected groups or use a custom group order. Page
+        routes use group indexes in that layout's group order.
+
+        Raises:
+            ValueError: The layout does not match complete logical groups and page geometry of the
+                cache.
         """
     def copy_out(
         self,
@@ -433,17 +429,16 @@ class HostBuffer:
 @typing.final
 class HostPool:
     r"""
-    A pool that owns page-locked host slots for transfers and host I/O. Pools on the same copier
-    share its device-page reservations and hold independent host-slot gates.
+    A pool that owns page-locked host slots for one transfer layout.
     """
     @property
     def slot_bytes(self) -> builtins.int:
         r"""
         Bytes in one slot.
         """
-    def __new__(cls, copier: Copier, slots: builtins.int) -> HostPool:
+    def __new__(cls, layout: TransferLayout, slots: builtins.int) -> HostPool:
         r"""
-        Allocate pinned host slots for the copier's page layout.
+        Allocate pinned host slots for the given transfer layout.
         """
     def access(self, index: builtins.int) -> builtins.memoryview:
         r"""
@@ -653,4 +648,20 @@ class Transfer:
 
         Raises:
             RuntimeError: The copy failed.
+        """
+
+@typing.final
+class TransferLayout:
+    r"""
+    Immutable cache-page byte layout shared by copiers and host pools.
+    """
+    @property
+    def slot_bytes(self) -> builtins.int:
+        r"""
+        Bytes in one host slot.
+        """
+    @property
+    def layer_ranges(self) -> builtins.list[builtins.list[tuple[builtins.int, builtins.int]]]:
+        r"""
+        Host-slot byte offsets and lengths in transfer group and layer order.
         """

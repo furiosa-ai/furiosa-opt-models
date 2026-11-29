@@ -89,6 +89,18 @@ class Cache:
             ValueError: `blocks` is zero or more than a layer's I32 byte offsets reach.
             RuntimeError: The allocation fails.
         """
+    def layout(
+        self, logical_groups: typing.Sequence[builtins.int] | None = None
+    ) -> engine.TransferLayout:
+        r"""
+        Derive the packed host layout for all cache logical groups, or a selected ordered subset.
+
+        Cache groups that share a logical block table are combined. `logical_groups` selects and
+        orders logical group IDs; `None` selects them all in ascending ID order.
+
+        Raises:
+            ValueError: A logical group is unknown or repeated, or the selection is empty.
+        """
 
 @typing.final
 class CacheSpec:

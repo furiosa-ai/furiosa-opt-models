@@ -113,7 +113,7 @@ impl Layout {
     /// Build per-chip stage ranges and merge device-adjacent pages within each layer.
     pub(super) fn new(
         pages: &[TransferPage],
-        groups: &[Vec<usize>],
+        groups: &[Range<usize>],
         layers: &[LayerLayout],
         loading: bool,
     ) -> io::Result<Self> {
@@ -123,7 +123,7 @@ impl Layout {
                 let group_layers = groups
                     .get(group)
                     .ok_or_else(|| io::Error::other("cache staging names an unknown group"))?;
-                for &layer in group_layers {
+                for layer in group_layers.clone() {
                     let layout = layers
                         .get(layer)
                         .ok_or_else(|| io::Error::other("cache staging names an unknown layer"))?;
@@ -219,13 +219,15 @@ mod tests {
                 routes: vec![(0, 5)],
             },
         ];
-        let groups = [vec![0], vec![1]];
+        let groups = [0..1, 1..2];
         let layers = [
             LayerLayout {
+                id: 0,
                 page_bytes: 4,
                 host_range: 0..8,
             },
             LayerLayout {
+                id: 1,
                 page_bytes: 8,
                 host_range: 16..32,
             },
@@ -292,8 +294,9 @@ mod tests {
         ];
         let error = Layout::new(
             &pages,
-            &[vec![0]],
+            &[0..1],
             &[LayerLayout {
+                id: 0,
                 page_bytes: 8,
                 host_range: 0..16,
             }],
@@ -321,13 +324,15 @@ mod tests {
         ];
         let layout = Layout::new(
             &pages,
-            &[vec![0, 1]],
+            &[0..2],
             &[
                 LayerLayout {
+                    id: 0,
                     page_bytes: 2,
                     host_range: 0..4,
                 },
                 LayerLayout {
+                    id: 1,
                     page_bytes: 2,
                     host_range: 4..8,
                 },
@@ -383,8 +388,9 @@ mod tests {
         ];
         let layout = Layout::new(
             &pages,
-            &[vec![0]],
+            &[0..1],
             &[LayerLayout {
+                id: 0,
                 page_bytes: 4,
                 host_range: 0..8,
             }],
