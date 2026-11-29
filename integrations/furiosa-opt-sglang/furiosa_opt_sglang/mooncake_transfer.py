@@ -19,7 +19,7 @@ from furiosa_opt_sglang.staging import (
     attach_manager_staging,
     init_decode_staging_allocator,
     init_prefill_staging_buffers,
-    manager_staging_binding,
+    manager_staging_group,
 )
 
 
@@ -200,11 +200,11 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         page_ids = [int(page) for page in prefill_kv_indices]
         if not page_ids:
             return 0
-        binding = manager_staging_binding(self)
-        if binding is None:
-            raise RuntimeError("SGLang Mooncake has no attached engine staging binding")
-        pool = staging_buffer.attach_cache(storage, cache.pages.chips, binding)
-        host_block_bytes = pool.layout.slot_bytes
+        group = manager_staging_group(self)
+        if group is None:
+            raise RuntimeError("SGLang Mooncake has no attached engine staging group")
+        pool = staging_buffer.attach_cache(storage, cache.pages.chips, group)
+        host_block_bytes = pool.layout.page_bytes
         transfer_bytes = len(page_ids) * host_block_bytes
         if transfer_bytes > staging_buffer.get_size() or transfer_bytes > dst_staging_size:
             raise ValueError(
@@ -218,15 +218,15 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         transport_started = False
         try:
             pool.copy_pages(cache, pages_by_layer, reservation, to_host=True).wait()
-            pool.begin_transport(reservation)
+            source_addresses = pool.begin_transport(reservation)
             transport_started = True
             transfers = [
                 (
-                    staging_buffer.get_ptr() + slot * host_block_bytes,
+                    address,
                     dst_staging_ptr + index * host_block_bytes,
                     host_block_bytes,
                 )
-                for index, slot in enumerate(reservation.slots)
+                for index, address in enumerate(source_addresses)
             ]
             result = self._transfer_data(mooncake_session_id, transfers)
             if result != 0:

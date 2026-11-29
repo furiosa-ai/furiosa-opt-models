@@ -4,6 +4,27 @@ from types import SimpleNamespace
 import pytest
 
 
+def test_mooncake_staging_capacity_accounts_for_tensor_parallel_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import furiosa_opt_vllm.cache as cache
+    import furiosa_opt_vllm.mooncake_transfer as mooncake
+
+    class _Spec:
+        page_size_bytes = 64
+
+    monkeypatch.setattr(cache, "FullAttentionSpec", _Spec)
+    spec = _Spec()
+    group = SimpleNamespace(layer_names=["layers.0", "layers.1"], kv_cache_spec=spec)
+    config = SimpleNamespace(
+        transfer_groups=[group],
+        kv_cache_groups=[group],
+        num_blocks=10,
+    )
+
+    assert mooncake._staging_capacity_pages(config, chips=2, budget_bytes=768) == 3
+
+
 class _Transfer:
     def __init__(self, complete) -> None:
         self._complete = complete
@@ -26,11 +47,11 @@ class _Copier:
         self.host_block_bytes = host_block_bytes
 
     def _copy(self, routes, *, to_host: bool):
-        for slot, layer_routes in routes:
-            for group, page in layer_routes:
+        for host_page, layer_routes in routes:
+            for group, device_page in layer_routes:
                 layer = self.layers[group]
-                host_offset = slot * self.host_block_bytes + layer.host_offset
-                device_offset = page * layer.page_bytes
+                host_offset = host_page * self.host_block_bytes + layer.host_offset
+                device_offset = device_page * layer.page_bytes
                 if to_host:
                     layer.buffer.events.append(
                         ("hbm-to-host", layer.buffer.layer, device_offset, host_offset)
@@ -196,7 +217,7 @@ def test_mooncake_uses_bounded_staging_for_selected_pages(
             "hbm-to-host",
             layer,
             page * page_bytes,
-            layout.layers[layer].byte_offset + stage * layout.slot_bytes,
+            layout.layers[layer].byte_offset + stage * layout.page_bytes,
         )
         for page, stage in ((1, 0), (2, 1))
         for layer in range(2)
@@ -223,7 +244,10 @@ def test_connector_rewrites_native_send_and_receive_metadata(
 ) -> None:
     import furiosa_opt_vllm.mooncake_transfer as mooncake
 
-    send = SimpleNamespace(reservation=SimpleNamespace(identifier=1), staging_pages_by_group=[[31, 32]])
+    send = SimpleNamespace(
+        reservation=SimpleNamespace(identifier=1),
+        staging_pages_by_group=[[31, 32]],
+    )
     receive = SimpleNamespace(
         reservation=SimpleNamespace(identifier=2),
         device_pages_by_group=[[3]],
@@ -353,7 +377,9 @@ def test_connector_completes_staging_from_native_transfer_results(
     returned = connector.get_transfer_results(set())
 
     assert returned is result
-    assert {(event[1].reservation.identifier, event[2]) for event in events if event[0] == "receive"} == {
+    assert {
+        (event[1].reservation.identifier, event[2]) for event in events if event[0] == "receive"
+    } == {
         (1, True),
         (2, False),
     }
@@ -459,11 +485,11 @@ def test_connector_reports_full_receive_pool_as_native_async_failure(
 def test_connector_defers_receive_until_scheduler_staging_is_released(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from furiosa_opt_engine.cache_transfer import StagingSlotAllocator
+    from furiosa_opt_engine.cache_transfer import StagingPageAllocator
     from furiosa_opt_vllm.mooncake_transfer import FuriosaMooncakeConnector, _MooncakeConnector
 
     connector = object.__new__(FuriosaMooncakeConnector)
-    connector._receive_slots = StagingSlotAllocator(capacity_pages=1)
+    connector._receive_pages = StagingPageAllocator(capacity_pages=1)
     connector._receive_reservations = {}
     connector._active_receives = set()
     connector._request_pages = lambda _tokens: 1
