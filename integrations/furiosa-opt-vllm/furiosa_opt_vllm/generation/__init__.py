@@ -166,7 +166,7 @@ def sample(
                     runner.issued.append(collected)
                     return collected
                 case Speculation() as speculation:
-                    drawn = speculation.accept(values, runner.input_batch)
+                    drawn = speculation.take_accepted(values, runner.input_batch)
                 case _:
                     assert_never(runner.selection)
         case Logits(values=values):

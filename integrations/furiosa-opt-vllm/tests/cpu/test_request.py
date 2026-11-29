@@ -285,6 +285,40 @@ def test_retires_draft_prefix_when_vllm_replaces_blocks(
     assert cast(Selection, cast(object, runner.selection)).retired == expected_retired
 
 
+def test_retires_resumed_request_before_replacing_its_block_table(runner: Runner) -> None:
+    update(runner, schedule(runner, {"a": [1, 2]}, {}, {}))
+    old_blocks = runner.requests["a"].block_ids
+    retired: list[tuple[str, object]] = []
+    runner.selection = SimpleNamespace(
+        retire=lambda req_id: retired.append((req_id, runner.requests[req_id].block_ids))
+    )
+
+    update(runner, resent({"a": ([1, 2], [7])}, SamplingParams(temperature=0)))
+
+    assert retired == [("a", old_blocks)]
+    assert runner.requests["a"].block_ids == ([1],)
+
+
+def test_retires_cached_resume_before_replacing_its_block_table(runner: Runner) -> None:
+    update(runner, schedule(runner, {"a": [1, 2]}, {}, {}))
+    old_blocks = runner.requests["a"].block_ids
+    retired: list[tuple[str, object]] = []
+    runner.selection = SimpleNamespace(
+        retire=lambda req_id: retired.append((req_id, runner.requests[req_id].block_ids))
+    )
+    step = schedule(runner, {}, {"a": 0}, {})
+    cached = replace(
+        step.scheduled_cached_reqs,
+        resumed_req_ids={"a"},
+        new_block_ids=[([1],)],
+    )
+
+    update(runner, replace(step, scheduled_cached_reqs=cached))
+
+    assert retired == [("a", old_blocks)]
+    assert runner.requests["a"].block_ids == ([1],)
+
+
 def test_continues_stream(runner: Runner) -> None:
     """A seeded request draws the same token after preemption as an equal request that ran on."""
     params = SamplingParams(temperature=1, seed=7)

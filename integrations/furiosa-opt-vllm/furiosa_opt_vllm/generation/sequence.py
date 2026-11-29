@@ -14,6 +14,7 @@ from furiosa_opt_vllm import embedding, generation
 from furiosa_opt_vllm.decoder import RELEASED, Decoder
 from furiosa_opt_vllm.generation import Sampled, Scored, paged
 from furiosa_opt_vllm.runner import Argmax, Logits, Runner
+from furiosa_opt_vllm.selection import Speculation
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -185,6 +186,7 @@ def forward(
         elif runner.pooler is not None:
             read = Scored(torch.as_tensor(hidden.to_host().numpy()))
         # --8<-- [end:argmax]
+        ready: dict[str, list[tuple[engine.HbmTensor, int]]] = {}
         for row, (req_id, request, position) in enumerate(
             zip(ids, requests, positions, strict=True)
         ):
@@ -219,12 +221,20 @@ def forward(
                 match read:
                     case Sampled(tokens=tokens):
                         sampled.setdefault(req_id, []).append((tokens, selected[row]))
+                        if req_id not in pending and isinstance(runner.selection, Speculation):
+                            ready[req_id] = sampled[req_id]
                     case Scored(scores=scores):
                         logits.setdefault(req_id, []).append(scores[selected[row]])
                     case None:
                         raise RuntimeError("a completed row was read without its scores")
                     case _:
                         assert_never(read)
+        if ready and pending and isinstance(runner.selection, Speculation):
+            runner.selection.prefetch(
+                ready,
+                runner.input_batch,
+                scheduler.num_spec_tokens_to_schedule,
+            )
     if runner.pooler is not None:
         return embedding.pool(runner, runner.pooler, scheduled, features)
     runner.pending = (scheduler, Argmax(sampled) if greedy is not None else Logits(logits))

@@ -7,6 +7,7 @@ each position from the previous draft.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, cast, final
 
@@ -75,7 +76,12 @@ def pinned(handle: Callable[[ServerArgs], None], arguments: ServerArgs) -> None:
 
 @final
 class Draft:
-    """A draft model on the selected device, cached beside the target's token pool."""
+    """A draft model cached beside the target's token pool.
+
+    Token histories and block-table prefixes only grow under a request ID; the worker forgets a
+    request before EXTEND restarts either prefix, allowing session matching and snapshots to stay
+    incremental.
+    """
 
     def __init__(self, options: Standalone, target: Decoder, context: int) -> None:
         serving, model = get_serving(), get_model()
@@ -165,6 +171,7 @@ class Draft:
         except ValueError as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
         self._decoder: Decoder = draft
+        self._target_device: engine.Device = target.device
         self._mask: int | None = mask
         self._session: DraftSession[str] | None = None
 
@@ -177,8 +184,16 @@ class Draft:
         draft_memory = cache_memory_budget(device.available, device.capacity, utilization)
         return min(target.blocks(target_memory), draft.blocks(draft_memory))
 
+    @property
+    def disjoint(self) -> bool:
+        """Whether target and draft calls can run on separate physical placements."""
+        return self._decoder.device.placement != self._target_device.placement
+
     def allocate(self, blocks: int) -> None:
         """Allocate a shared draft session with the target token pool's block capacity."""
+        if self._session is not None:
+            self._session.close()
+            self._session = None
         self._session = DraftSession(
             self._decoder.cache_spec,
             self._decoder.device,
@@ -194,27 +209,53 @@ class Draft:
             raise RuntimeError(RELEASED)
         if session is None:
             raise RuntimeError("the target's token pool must be sized before drafting")
-        session.retain(tuple(request.rid for request in requests))
-        return session.propose(
-            model,
-            tuple(
-                DraftRequest(
-                    request.rid,
-                    request.tokens,
-                    request.cached,
-                    (request.blocks,),
-                    request.drafts,
-                )
-                for request in requests
-            ),
+        session.retain({request.rid for request in requests})
+        return session.propose(model, self._requests(requests))
+
+    def prefetch(self, requests: Sequence[DraftRequest[str]]) -> None:
+        """Submit requests completed by one target call as a single draft batch."""
+        model, session = self._decoder.model, self._session
+        if model is None:
+            raise RuntimeError(RELEASED)
+        if session is None:
+            raise RuntimeError("the target's token pool must be sized before drafting")
+        requests = tuple(request for request in requests if request.drafts)
+        if not requests:
+            return
+        _ = session.propose_async(model, requests)
+
+    def synchronize(self) -> None:
+        """Drain draft writes before SGLang can release or reuse request blocks."""
+        if self._session is not None:
+            self._session.synchronize()
+
+    @staticmethod
+    def _requests(requests: Sequence[Decoding]) -> tuple[DraftRequest[str], ...]:
+        return tuple(
+            DraftRequest(
+                request.rid,
+                request.tokens,
+                request.cached,
+                (request.blocks,),
+                request.drafts,
+            )
+            for request in requests
         )
 
     def forget(self, rids: Set[str]) -> None:
         """Drop the cached tokens of `rids`."""
         session = self._session
         if session is not None:
+            failures: list[BaseException] = []
             for rid in rids:
-                session.retire(rid)
+                try:
+                    session.retire(rid)
+                except BaseException as error:
+                    failures.append(error)
+            if len(failures) == 1:
+                raise failures[0]
+            if failures:
+                raise BaseExceptionGroup("multiple draft requests failed to retire", failures)
 
     def reset(self) -> None:
         """Forget every cached request prefix."""
