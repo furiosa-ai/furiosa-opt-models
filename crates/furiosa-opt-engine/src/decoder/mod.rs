@@ -23,7 +23,7 @@ mod cache;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Staged, Table};
-pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
+pub use cache::{Cache, CacheSpec, Group, Kind, PageFormat, Pool};
 
 use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
 use furiosa_opt_models::Module;
@@ -52,8 +52,9 @@ use std::pin::Pin;
 
 /// One sequence chunk: `tokens` appended after the `cached` positions already in the cache.
 pub struct Request {
-    /// The sequence's block IDs, a list for each cache group; block `j` of a paged group's list
-    /// holds positions `j * B..(j + 1) * B`.
+    /// The sequence's block IDs, one list per engine cache group in `CacheSpec::groups` order.
+    /// Groups sharing a logical group must name the same active block IDs; block `j` holds
+    /// positions `j * B..(j + 1) * B`.
     pub rows: Vec<Vec<u32>>,
     /// Positions already in the cache.
     pub cached: usize,
@@ -675,15 +676,21 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             Tiling::Fixed => None,
         },
         cache: CacheSpec {
+            layer_count: S::LAYERS,
             pools: vec![Pool {
                 block: Block::SIZE,
                 bytes: Blocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
+                format: PageFormat::contiguous(
+                    vec![Block::SIZE, 2, KvHeads::SIZE, Head::SIZE],
+                    std::mem::size_of::<bf16>(),
+                )
+                .expect("Qwen3 cache page dimensions fit usize"),
             }],
             groups: vec![Group {
                 pool: 0,
-                layers: 0..S::LAYERS,
-                kind: Kind::Paged,
-                window: None,
+                layers: (0..S::LAYERS).collect(),
+                logical_group: 0,
+                kind: Kind::Paged { window: None },
             }],
         },
         adapters,
