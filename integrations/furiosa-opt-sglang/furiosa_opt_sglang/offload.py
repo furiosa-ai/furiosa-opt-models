@@ -32,7 +32,7 @@ from furiosa_opt_sglang.transfer import AsyncL2TransferEngine
 ENGINE_CACHE_GROUP = 0
 
 
-@dataclass(frozen=True)
+@dataclass
 class _LoadRoute:
     """One SGLang page batch, reused by its per-layer callbacks."""
 
@@ -40,6 +40,7 @@ class _LoadRoute:
     host_indices: torch.Tensor
     page_key: _PageKey
     transfers: list[tuple[int, list[tuple[int, int]]]]
+    submitted: bool = False
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -323,6 +324,16 @@ class Host(HostKVCache):
         if not route.page_key.device:
             return
 
+        if copy_batch is not None:
+            # The pinned transfer lane invokes layer callbacks serially; keep dedup state per batch.
+            if not route.submitted:
+                copy = self.copier.copy_in(
+                    route.transfers, self.host_cache, coalesce=self.coalescing
+                )
+                self._submit_copy(copy)
+                route.submitted = True
+            return
+
         key = route.page_key
         pending_loads_lock = getattr(self, "_pending_loads_lock", None)
         if pending_loads_lock is None:
@@ -348,14 +359,11 @@ class Host(HostKVCache):
                 with pending_loads_lock:
                     self._pending_loads.pop(key, None)
                 raise
-            if copy_batch is not None and hasattr(copy_batch, "load_keys"):
-                copy_batch.load_keys.append(key)
 
     def begin_async_copy_batch(self) -> None:
         if hasattr(self._copy_batch, "copies"):
             raise RuntimeError("nested SGLang cache copy batch")
         self._copy_batch.copies = []
-        self._copy_batch.load_keys = []
         self._copy_batch.load_routes = {}
 
     def finish_async_copy_batch(self) -> list[engine.Copy]:
@@ -364,12 +372,7 @@ class Host(HostKVCache):
         if copies is None:
             return []
         del batch.copies
-        load_keys = batch.load_keys
-        del batch.load_keys
         del batch.load_routes
-        with self._pending_loads_lock:
-            for key in load_keys:
-                self._pending_loads.pop(key, None)
         return copies
 
     def _submit_copy(self, copy: engine.Copy) -> None:

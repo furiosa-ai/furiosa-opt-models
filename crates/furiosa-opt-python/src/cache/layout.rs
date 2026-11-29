@@ -6,8 +6,13 @@ use std::ops::Range;
 pub(super) struct SlotLayout {
     /// Number of bytes in each slot.
     pub(super) slot_bytes: usize,
-    /// Host ranges indexed by the copier's packed layer order.
-    pub(super) layer_ranges: Vec<Range<usize>>,
+}
+
+/// Host byte range and per-chip page size of one packed layer.
+#[derive(Clone, Debug)]
+pub(super) struct LayerLayout {
+    pub(super) page_bytes: usize,
+    pub(super) host_range: Range<usize>,
 }
 
 /// Byte placement of one selected model layer in a packed host slot.

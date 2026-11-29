@@ -12,9 +12,12 @@
 
 from __future__ import annotations
 
+import json
+import os
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
-from time import monotonic
+from time import monotonic, monotonic_ns
 from typing import TYPE_CHECKING, TypeAlias, final
 
 import torch
@@ -55,6 +58,7 @@ if TYPE_CHECKING:
 
 # vLLM's runner-side block descriptor is GPU-named, while this adapter runs on the NPU.
 DeviceLoadStoreSpec: TypeAlias = GPULoadStoreSpec
+RECORD_TIMES = "HOST_TIMES" in os.environ
 
 
 @final
@@ -323,7 +327,13 @@ class Host(OffloadingWorker):
         self, job_id: int, src_spec: DeviceLoadStoreSpec, dst_spec: LoadStoreSpec
     ) -> bool:
         groups = self._groups(src_spec, dst_spec)
-        self.jobs.submit(job_id, self.transfers(groups, store=True), self._size(groups))
+        self.jobs.submit(
+            job_id,
+            self.transfers(groups, store=True),
+            self._size(groups),
+            blocks=self._block_count(groups) if RECORD_TIMES else 0,
+            store=True,
+        )
         return True
 
     @override
@@ -331,7 +341,13 @@ class Host(OffloadingWorker):
         self, job_id: int, src_spec: LoadStoreSpec, dst_spec: DeviceLoadStoreSpec
     ) -> bool:
         groups = self._groups(dst_spec, src_spec)
-        self.jobs.submit(job_id, self.transfers(groups, store=False), self._size(groups))
+        self.jobs.submit(
+            job_id,
+            self.transfers(groups, store=False),
+            self._size(groups),
+            blocks=self._block_count(groups) if RECORD_TIMES else 0,
+            store=False,
+        )
         return True
 
     def submit_loads(
@@ -345,8 +361,16 @@ class Host(OffloadingWorker):
         pages = [page for _, groups in grouped for page in self.routed_pages(groups)]
         transfer = self.copier.copy_in(pages, self.host_cache, coalesce=True)
         self.jobs.submit_batch(
-            ((job_id, self._size(groups)) for job_id, groups in grouped),
+            (
+                (
+                    job_id,
+                    self._size(groups),
+                    self._block_count(groups) if RECORD_TIMES else 0,
+                )
+                for job_id, groups in grouped
+            ),
             (transfer,),
+            store=False,
         )
 
     @override
@@ -469,6 +493,17 @@ class Host(OffloadingWorker):
             for chunk in group.chunks
         )
 
+    def _block_count(self, groups: list[GroupWork]) -> int:
+        """Count distinct host blocks, shared across selected groups."""
+        return len(
+            {
+                chunk.chunk_id * self.blocks + slot
+                for group in groups
+                for chunk in group.chunks
+                for slot in chunk.host_slots
+            }
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ChunkWork:
@@ -485,11 +520,14 @@ class GroupWork:
 
 @dataclass(frozen=True, slots=True)
 class Job:
-    """A submitted store or load: its copies, their bytes and when they were submitted."""
+    """A submitted store or load: its copies, direction, block and byte counts, and handoff time."""
 
     transfers: tuple[PendingTransfer, ...]
     size: int
     started: float
+    handed: int
+    blocks: int
+    store: bool
 
     def done(self) -> bool:
         """Whether every copy ended; drains all copies before raising a failure."""
@@ -520,23 +558,35 @@ class Jobs:
     def __init__(self) -> None:
         self.running: dict[int, Job] = {}
 
-    def submit(self, job_id: int, transfers: Iterable[PendingTransfer], size: int) -> None:
+    def submit(
+        self,
+        job_id: int,
+        transfers: Iterable[PendingTransfer],
+        size: int,
+        *,
+        blocks: int = 0,
+        store: bool = False,
+    ) -> None:
         """Run job `job_id`, whose copies move `size` bytes: `transfers` submits each copy as it
         is read, and the job keeps it at once. A copy that fails to submit raises once the copies
         submitted before it ended."""
         started = monotonic()
-        self.running[job_id] = Job(submit_transfers(transfers), size, started)
+        self.running[job_id] = Job(
+            submit_transfers(transfers), size, started, int(started * 1e9), blocks, store
+        )
 
     def submit_batch(
         self,
-        jobs: Iterable[tuple[int, int]],
+        jobs: Iterable[tuple[int, int, int]],
         transfers: Iterable[PendingTransfer],
+        *,
+        store: bool = False,
     ) -> None:
         """Submit one shared copy completion for several independently reported jobs."""
         started = monotonic()
         copies = submit_transfers(transfers)
-        for job_id, size in jobs:
-            self.running[job_id] = Job(copies, size, started)
+        for job_id, size, blocks in jobs:
+            self.running[job_id] = Job(copies, size, started, int(started * 1e9), blocks, store)
 
     def finished(self) -> list[TransferResult]:
         """The jobs whose copies ended since the last call, without waiting."""
@@ -551,6 +601,29 @@ class Jobs:
                 ended.append((job_id, job))
         for job_id, _ in ended:
             del self.running[job_id]
+        if RECORD_TIMES:
+            for job_id, job in ended:
+                copies = []
+                for transfer in job.transfers:
+                    times = getattr(transfer, "times", None)
+                    copies.append(list(times()) if callable(times) else None)
+                copy_times = copies[0] if len(copies) == 1 else copies
+                print(
+                    "KV_JOB",
+                    json.dumps(
+                        {
+                            "t": monotonic_ns(),
+                            "job": job_id,
+                            "store": job.store,
+                            "blocks": job.blocks,
+                            "bytes": job.size,
+                            "handed": job.handed,
+                            "copy": copy_times,
+                        }
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
         return [
             TransferResult(job_id, True, job.size, monotonic() - job.started)
             for job_id, job in ended
