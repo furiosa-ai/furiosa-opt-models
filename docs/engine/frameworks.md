@@ -105,3 +105,22 @@ A `Copy` covers the whole request, including every DMA batch and staging step. S
 Release accessed host-buffer views before calling `Copier.shutdown()`, which drains the queue and joins the workers. Dropping a copier without shutdown closes the queue but detaches its workers so they can drain without blocking Python while an access needs the GIL; an unreleased view can therefore retain a worker and its buffer indefinitely.
 
 `Copy.times()` returns submit, first-start, and completion timestamps in `CLOCK_MONOTONIC` nanoseconds, or zero for a stage that has not happened. Each chunk uses an atomic read-modify-write to elect the first starter; the winner stores the start timestamp atomically without taking a timestamp mutex. Set `HOST_TIMES=1` in the vLLM process to emit `KV_JOB` JSON records to stderr. Each record has `t` (log time), `job`, `store`, `blocks`, `bytes`, and `handed` (handoff time); `copy` is one `[submit, start, end]` tuple or a list of tuples when a job uses multiple copies. `t`, `handed`, and the copy timestamps are monotonic nanoseconds.
+
+## Disaggregated KV transfer
+
+The design keeps framework request behavior native and shares the host staging and DMA path.
+
+| Component | Responsibility |
+| --- | --- |
+| vLLM/SGLang | Owns page assignment, peer pairing, admission, retries and request completion policy through its native connector and scheduler. |
+| Furiosa adapter | Maps framework page IDs to engine routes, registers pinned host memory with the native transport, and calls the engine copy API at upstream lifecycle hooks. |
+| `opt-engine` | Owns bounded `HostBufferPool` buffers and the `Copier` path between host memory and HBM. `copy_out()` and `copy_in()` submit DMA and return completion handles; callers wait before releasing or reusing buffers. |
+| NIXL/Mooncake | Moves bytes between registered host regions using the framework's native transfer protocol. It does not access engine HBM directly. |
+
+Each transfer uses pinned host memory as an explicit intermediate:
+
+1. **Prefill:** The adapter maps framework page IDs to engine routes. `opt-engine` submits HBM-to-host DMA; the native send starts after that copy completes.
+2. **Transport:** NIXL or Mooncake moves the registered host bytes between servers. Engine cache allocations are not registered directly.
+3. **Decode:** Native receive writes into pinned host slots. `opt-engine` submits host-to-HBM DMA; the adapter reports completion after that copy finishes.
+
+This costs one DMA copy on each server while pinned capacity stays bounded independently of KV cache size. The [serving guide](../serving/disaggregated-kv-transfer.md) owns paired-role recipes; framework references own startup refusals and framework-specific behavior.

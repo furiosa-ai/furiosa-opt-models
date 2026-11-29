@@ -170,13 +170,13 @@ class _FakeHostBuffer:
 
 class _FakeHostBufferPool:
     allocations: list[bytearray] = []
-    MAX_ALLOCATION_BYTES = 8
+    MAX_PACKED_ALLOCATION_BYTES = 8
 
-    def __init__(self, buffer_bytes, buffer_count, *, max_allocation_bytes) -> None:
+    def __init__(self, buffer_bytes, buffer_count, *, max_packed_allocation_bytes) -> None:
         self.buffer_bytes = buffer_bytes
         self._allocations: list[bytearray] = []
         self._buffers: list[_FakeHostBuffer] = []
-        buffers_per_allocation = max_allocation_bytes // buffer_bytes
+        buffers_per_allocation = max_packed_allocation_bytes // buffer_bytes
         for first in range(0, buffer_count, buffers_per_allocation):
             count = min(buffers_per_allocation, buffer_count - first)
             allocation = bytearray(count * buffer_bytes)
