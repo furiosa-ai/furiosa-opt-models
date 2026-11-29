@@ -296,10 +296,6 @@ pub struct Rolled;
 #[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct Unrolled;
 
-/// Unroll an explicit constant range when the device compiler cannot unroll enumeration.
-#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
-pub struct UnrolledRange;
-
 impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<X, Env, &'s mut [LayerState; N]>
     for Layers<C, Rolled>
 where
@@ -342,35 +338,6 @@ where
         if N > 0 {
             #[unroll]
             for (index, slot) in state.iter_mut().enumerate() {
-                hidden = self.layers.apply(&mut *device, env, slot, hidden, index);
-            }
-        }
-        hidden
-    }
-}
-
-impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<X, Env, &'s mut [LayerState; N]>
-    for Layers<C, UnrolledRange>
-where
-    C: Collection<X, Env, &'s mut LayerState, Output = X>,
-{
-    type Output = X;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: &'s mut [LayerState; N],
-        mut hidden: X,
-    ) -> X {
-        const { assert!(C::COUNT == N, "one state slot for each layer") };
-        if N > 0 {
-            let mut slots = state.iter_mut();
-            #[unroll]
-            for index in 0..N {
-                // The explicit constant range is the device compiler's unroll boundary. The
-                // iterator lends disjoint state slots for the full call lifetime.
-                let slot = slots.next().expect("one state slot for each layer");
                 hidden = self.layers.apply(&mut *device, env, slot, hidden, index);
             }
         }

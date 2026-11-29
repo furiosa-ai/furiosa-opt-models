@@ -9,8 +9,7 @@
 use super::Placement;
 use super::embeddings::{Chips, EPSILON, Time, Width};
 use super::packing::{DEFAULT_GATHER_TILES, GATHER_BODY, GATHER_HEAD};
-use crate::load::Named;
-use crate::modules::generic::Prefix;
+use crate::load::{Load, Named};
 use crate::modules::parallel::{Exchanged, Gathered};
 use crate::modules::residual::Residual;
 use crate::modules::{attention, diffusion, feedforward};
@@ -23,12 +22,17 @@ use crate::ops::pointwise::{SwiGlu, add::Add, gated};
 use crate::ops::swiglu::GateUp;
 use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::form::{Weight, grouped};
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::live::Live;
+use crate::tensor::memory::{Hbm, Memory, residency::Residency};
 use crate::tensor::parallel::Parallelism;
 use crate::tensor::scalar::F32;
-use crate::{First, Layers, Sequential, Then, UnrolledRange};
+use crate::{Collection, First, Layers, Module, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
+
+use prefix::Prefix;
+
+mod prefix;
 
 type ChipsOf<P> = <P as Parallelism>::Chip;
 type Local<W> = <Placement as Parallelism>::Local<W>;
@@ -48,11 +52,11 @@ pub type Block<W = Width, A = Attended, F = Expanded, T = Time, X = Hbm, Tiles =
 
 /// Packed joined QKV, explicit head norms, optimized attention and whole head-to-row exchange.
 /// The Live call uses [`super::joint::Context`]; the adaptive block also binds request spans
-/// through [`diffusion::WithSpans`]. Loading alone does not validate the numerical call.
+/// through [`super::denoiser::WithSpans`]. Loading alone does not validate the numerical call.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> = attention::Full<
-    attention::LiveNormalizedQkv<
+    LiveNormalizedQkv<
         attention::NormalizedQkv<
             Named<
                 "qkv_proj",
@@ -76,6 +80,52 @@ pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> =
     Attention<PhantomData<Heads<Local<A>>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
     Named<"out_proj", Exchanged<GroupedLinear<A, W, X>, Placement>>,
 >;
+
+/// Lift a [`attention::NormalizedQkv`] composition over the shared live interval returned by its projection.
+/// The existing projection, gain loading, residency tree and three child state slots are reused.
+/// Both normalization children must preserve their input interval. Their tile-padding contracts
+/// still apply; this wrapper neither initializes nor exposes the allocation tail.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(M))]
+pub struct LiveNormalizedQkv<M>(
+    #[load(rename = "")]
+    #[residency(transparent)]
+    pub M,
+);
+
+impl<'s, X, Q, K, V, NQ, NK, PS, QS, KS, P, QN, KN, Env: Copy, R: AxisName>
+    Module<&X, Env, &'s mut (PS, QS, KS)> for LiveNormalizedQkv<attention::NormalizedQkv<P, QN, KN>>
+where
+    P: for<'x> Module<&'x X, Env, &'s mut PS, Output = Live<(Q, K, V), R>>,
+    QN: for<'x> Module<Live<&'x Q, R>, Env, &'s mut QS, Output = Live<NQ, R>>,
+    KN: for<'x> Module<Live<&'x K, R>, Env, &'s mut KS, Output = Live<NK, R>>,
+{
+    type Output = Live<(NQ, NK, V), R>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection, query_norm, key_norm): &'s mut (PS, QS, KS),
+        input: &X,
+    ) -> Self::Output {
+        let projected = self
+            .0
+            .projection
+            .forward(&mut *device, env, projection, input);
+        let interval = projected.with(());
+        let (query, key, value) = projected.into_value();
+        let query = self
+            .0
+            .query_norm
+            .forward(&mut *device, env, query_norm, interval.with(&query));
+        let key = self
+            .0
+            .key_norm
+            .forward(device, env, key_norm, interval.with(&key));
+        interval.with((query.into_value(), key.into_value(), value))
+    }
+}
 
 /// Replicated K-grouped gate/up and down matrices, with `bf16(bf16(silu(gate)) * up)` products.
 ///
@@ -101,6 +151,39 @@ pub type Modulation<T = Time, W = Width, X = Hbm> = modulation::Projection<
 /// Packed adaptive RMS normalization with the family's epsilon.
 pub type AdaptiveNorm<W = Width, X = Hbm> =
     AdaptiveRms<W, EPSILON, Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>;
+
+/// Unroll an explicit constant range when the device compiler cannot unroll enumeration.
+#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
+pub struct UnrolledRange;
+
+impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<X, Env, &'s mut [LayerState; N]>
+    for Layers<C, UnrolledRange>
+where
+    C: Collection<X, Env, &'s mut LayerState, Output = X>,
+{
+    type Output = X;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        state: &'s mut [LayerState; N],
+        mut hidden: X,
+    ) -> X {
+        const { assert!(C::COUNT == N, "one state slot for each layer") };
+        if N > 0 {
+            let mut slots = state.iter_mut();
+            #[unroll]
+            for index in 0..N {
+                // The explicit constant range is the device compiler's unroll boundary. The
+                // iterator lends disjoint state slots for the full call lifetime.
+                let slot = slots.next().expect("one state slot for each layer");
+                hidden = self.layers.apply(&mut *device, env, slot, hidden, index);
+            }
+        }
+        hidden
+    }
+}
 
 /// Two checkpoint-named pre-norm text layers, followed by the final RMS norm.
 ///

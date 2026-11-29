@@ -1,8 +1,8 @@
 //! Bind a checked runtime span plan to an adaptive block's normalization and residual gates.
 
-use super::Adaptive;
 use crate::Module;
 use crate::load::Load;
+use crate::modules::diffusion::Adaptive;
 use crate::ops::index::packed::{Rows, SpanPlan};
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;

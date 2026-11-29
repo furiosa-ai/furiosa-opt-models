@@ -11,9 +11,8 @@ pub use fork::Fork;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 pub use interleave::{Branch, Interleave};
 pub(crate) use layers::Collection;
-pub use layers::{Layers, Repeat, Rolled, Unrolled, UnrolledRange};
+pub use layers::{Layers, Repeat, Rolled, Unrolled};
 pub(crate) use order::Order;
-pub use prefix::Prefix;
 pub use schedule::Scheduled;
 pub use sequential::{Sequential, Then};
 
@@ -85,8 +84,6 @@ where
         (u, v, self.2.forward(device, env, third, z))
     }
 }
-
-mod prefix;
 
 mod sequential;
 

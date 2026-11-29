@@ -10,6 +10,7 @@
 
 use furiosa_opt_models::Module;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, Named};
+use furiosa_opt_models::models::diffusion::minimax_h3::denoiser::WithSpans;
 use furiosa_opt_models::models::diffusion::minimax_h3::{
     embeddings::Chips,
     joint,
@@ -18,7 +19,6 @@ use furiosa_opt_models::models::diffusion::minimax_h3::{
     request::{BlockInputs, BlockPlan},
     transformer,
 };
-use furiosa_opt_models::modules::diffusion::WithSpans;
 use furiosa_opt_models::ops::attention::flash::{Head, Span, Visible};
 use furiosa_opt_models::ops::collective::Pieces;
 use furiosa_opt_models::ops::index::packed::Timestep;

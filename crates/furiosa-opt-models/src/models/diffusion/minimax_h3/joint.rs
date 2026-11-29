@@ -25,6 +25,10 @@ use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Borrow, marker::PhantomData};
 
+use exchange::ExchangedPrefix;
+
+mod exchange;
+
 impl<'i, 'p, 'e, 'c, 'a, 's, R, K, W, A, Qkv, QkvState, Storage>
     Module<
         &'i Live<Local<R, W>, R>,
@@ -113,10 +117,12 @@ where
         // SAFETY: inverse of the query view above; every row's head pairs remain consecutive.
         let attended: Split<R, A> = unsafe { attended.into_value().reshape() };
         let input = context.call.prefix_plan().with(&attended);
-        self.output
-            .0
-            .prefix::<Transfers>()
-            .forward(device, (), output_state, &input)
+        ExchangedPrefix::<_, Transfers, PARTS>::new(&self.output.0).forward(
+            device,
+            (),
+            output_state,
+            &input,
+        )
     }
 }
 
