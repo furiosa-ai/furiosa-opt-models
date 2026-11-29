@@ -29,20 +29,21 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     SendBlockMeta,
 )
 
-from furiosa_opt_engine.host_region import retain_until_exit
 from furiosa_opt_engine.cache_transfer import (
     HostStaging,
     HostStagingCopy,
-    HostStagingSlot,
-    StagingSlotAllocator,
+    HostStagingPages,
+    StagingPageAllocator,
+    bounded_staging_capacity,
     cache_staging_capacity,
 )
+from furiosa_opt_engine.host_region import retain_until_exit
 from furiosa_opt_vllm._staging import (
     DEFAULT_STAGING_BUFFER_SIZE_MB,
     STAGING_BUFFER_SIZE_MB,
     staging_budget_bytes,
 )
-from furiosa_opt_vllm.cache import assigned
+from furiosa_opt_vllm.cache import assigned, transfer_layer_specs
 from furiosa_opt_vllm.decoder import Decoder
 
 logger = logging.getLogger(__name__)
@@ -74,7 +75,7 @@ class _Layer:
 
 @dataclass(frozen=True, slots=True)
 class _StagedPages:
-    reservation: HostStagingSlot
+    reservation: HostStagingPages
     device_pages_by_layer: dict[int, list[int]]
     staging_pages_by_group: list[list[int]]
     device_pages_by_group: list[list[int]]
@@ -113,21 +114,15 @@ def _configured_staging_budget_bytes(config: VllmConfig) -> int:
 def _page_bytes_by_layer(config: KVCacheConfig, chips: int) -> dict[str, int]:
     if chips <= 0:
         raise ValueError("Mooncake staging requires at least one chip")
-    if len(config.transfer_groups) != len(config.kv_cache_groups):
-        raise ValueError("Mooncake requires every KV cache group to be transferable")
+    return {
+        name: spec.page_size_bytes * chips
+        for name, _group_index, spec in transfer_layer_specs(config)
+    }
 
-    page_bytes: dict[str, int] = {}
-    for group in config.transfer_groups:
-        for name in group.layer_names:
-            if name in page_bytes:
-                raise ValueError(f"vLLM cache layer {name} appears in multiple groups")
-            spec = assigned(group, name)
-            if spec.page_size_bytes <= 0:
-                raise ValueError(f"vLLM cache layer {name} has an invalid page size")
-            page_bytes[name] = spec.page_size_bytes * chips
-    if not page_bytes:
-        raise ValueError("Mooncake requires transferable decoder attention layers")
-    return page_bytes
+
+def _staging_capacity_pages(config: KVCacheConfig, chips: int, budget_bytes: int) -> int:
+    page_bytes = sum(_page_bytes_by_layer(config, chips).values())
+    return bounded_staging_capacity(page_bytes, budget_bytes, max_pages=config.num_blocks)
 
 
 class _CacheStaging:
@@ -190,14 +185,14 @@ class _CacheStaging:
                 raise ValueError(f"vLLM assigned layer {index} to unknown group {group}")
             view = page_major.as_strided(
                 (layout.capacity_pages, page_bytes),
-                (layout.slot_bytes, 1),
+                (layout.page_bytes, 1),
                 storage_offset=layout.layers[index].byte_offset,
             )
             self.layers[f"layers.{index}"] = _Layer(index, group, view)
 
     @property
     def views(self) -> dict[str, torch.Tensor]:
-        """The bounded byte slots Mooncake registers, in engine layer order."""
+        """The bounded byte pages Mooncake registers, in engine layer order."""
         return {name: layer.view for name, layer in self.layers.items()}
 
     def try_stage(self, pages_by_group: Sequence[Sequence[int]]) -> _StagedPages | None:
@@ -234,7 +229,7 @@ class _CacheStaging:
         return staged, transfer
 
     def try_receive(self, pages_by_group: Sequence[Sequence[int]]) -> _StagedPages | None:
-        """Reserve slots for incoming pages, or return `None` when pool is full."""
+        """Reserve pages for incoming pages, or return `None` when pool is full."""
         staged = self._try_reserve(pages_by_group)
         if staged is None:
             return None
@@ -266,7 +261,7 @@ class _CacheStaging:
             return _StagedPages(
                 reservation,
                 device_pages_by_layer,
-                [list(reservation.slots[: len(pages)]) for pages in normalized],
+                [list(reservation.indices[: len(pages)]) for pages in normalized],
                 normalized,
             )
         except BaseException:
@@ -333,8 +328,8 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
         self._uncertain_receives: set[str] = set()
         self._uncertain_receives_lock = threading.Lock()
         self._empty_receives: set[str] = set()
-        self._receive_slots: StagingSlotAllocator | None = None
-        self._receive_reservations: dict[str, HostStagingSlot] = {}
+        self._receive_pages: StagingPageAllocator | None = None
+        self._receive_reservations: dict[str, HostStagingPages] = {}
         self._active_receives: set[str] = set()
         self._shutdown_started = False
         super().__init__(vllm_config, role, kv_cache_config)
@@ -345,7 +340,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
 
             def handle_failed_recv(pull_metas: Any, request_ids: Any, reason: str) -> None:
                 # A failed ZMQ receive does not establish whether the producer's synchronous
-                # transfer stopped writing to these destination slots. Keep those slots reserved
+                # transfer stopped writing to these destination pages. Keep those pages reserved
                 # until process exit; explicit FINISH/ERROR responses remain safely releasable.
                 if reason.startswith("transfer failed:"):
                     with self._uncertain_receives_lock:
@@ -368,7 +363,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                 vllm_config.parallel_config.tensor_parallel_size,
                 budget_bytes,
             )
-            self._receive_slots = StagingSlotAllocator(capacity_pages)
+            self._receive_pages = StagingPageAllocator(capacity_pages)
 
     def register_engine_cache(self, runner: Runner, config: KVCacheConfig) -> None:
         """Register a fixed-size staging pool, never a cache-sized host image."""
@@ -376,14 +371,12 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
             raise RuntimeError("Mooncake cache registration requires a worker connector")
         if self._staging is not None:
             raise RuntimeError("Mooncake staging pool was already registered")
-        staging = _CacheStaging(
-            runner, config, _configured_staging_budget_bytes(self.vllm_config)
-        )
+        staging = _CacheStaging(runner, config, _configured_staging_budget_bytes(self.vllm_config))
         self._staging = staging
         super().register_kv_caches(staging.views)
 
-        # Each registered base points at one layer inside a page-major HostPool slot. Keep the
-        # whole-slot stride for block addressing, but transfer only that layer's bytes.
+        # Each registered base points at one layer inside a page-major HostPool page. Keep the
+        # whole-page stride for block addressing, but transfer only that layer's bytes.
         worker = self.connector_worker
         if len(worker.block_len_per_layer) != len(staging.layers):
             raise RuntimeError("Mooncake registered a different number of engine cache layers")
@@ -408,24 +401,24 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         count, asynchronous = super().get_num_new_matched_tokens(request, num_computed_tokens)
-        slots = self._receive_slots
-        if count <= 0 or not asynchronous or slots is None:
+        pages = self._receive_pages
+        if count <= 0 or not asynchronous or pages is None:
             return count, asynchronous
 
         request_id = request.request_id
         page_count = self._request_pages(count)
-        if page_count > slots.capacity_pages:
+        if page_count > pages.capacity_pages:
             # Do not depend on vLLM's KV-load failure policy for a request that can never fit.
             self._release_receive(request_id)
             return 0, False
 
         reservation = self._receive_reservations.get(request_id)
         if reservation is not None:
-            if len(reservation.slots) < page_count:
+            if len(reservation.indices) < page_count:
                 raise RuntimeError(f"Mooncake receive reservation shrank for request {request_id}")
             return count, asynchronous
 
-        reservation = slots.try_acquire(page_count)
+        reservation = pages.try_acquire(page_count)
         if reservation is None:
             # vLLM skips this request and asks again after other requests make progress.
             return None, False
@@ -438,12 +431,12 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
         request_id = request.request_id
         reservation = self._receive_reservations.get(request_id)
         page_count = self._request_pages(num_external_tokens) if num_external_tokens > 0 else 0
-        if reservation is not None and len(reservation.slots) < page_count:
+        if reservation is not None and len(reservation.indices) < page_count:
             raise RuntimeError(
                 f"Mooncake receive reservation is too small for request {request_id}"
             )
         if reservation is None and 0 < page_count <= (
-            self._receive_slots.capacity_pages if self._receive_slots else 0
+            self._receive_pages.capacity_pages if self._receive_pages else 0
         ):
             raise RuntimeError(
                 f"Mooncake receive admission has no reservation for request {request_id}"
@@ -878,7 +871,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
 
         def chunk_end(start: int, index: int) -> int:
             # Two adjacent chunks fit in the pool. For odd capacities, alternate the larger
-            # half so the pair still uses every slot. A one-page pool necessarily runs serially.
+            # half so the pair still uses every page. A one-page pool necessarily runs serially.
             if capacity == 1:
                 chunk_pages = 1
             else:
@@ -1038,7 +1031,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                 return current_error or error
 
             if following is None:
-                # Other transfers may own the remaining slots. Finish this chunk to return its
+                # Other transfers may own the remaining pages. Finish this chunk to return its
                 # reservation, then retry admission instead of holding one half of a full pool
                 # hostage.
                 current_error = await finish(current, transfer)
@@ -1087,10 +1080,10 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
     def _release_receive(self, request_id: str) -> None:
         reservation = self._receive_reservations.get(request_id)
         if reservation is not None:
-            slots = self._receive_slots
-            if slots is None:
+            pages = self._receive_pages
+            if pages is None:
                 raise RuntimeError("Mooncake receive reservation exists without its scheduler pool")
-            slots.release(reservation)
+            pages.release(reservation)
             del self._receive_reservations[request_id]
         self._active_receives.discard(request_id)
 
@@ -1190,7 +1183,8 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
             if native_start_called:
                 if native_start_submission_failed:
                     # vLLM 0.31.0 submits receives before sends. Keep receives that may have
-                    # started, but return unsubmitted send reservations and restore their source pages.
+                    # started, but return unsubmitted send reservations and restore their source
+                    # pages.
                     for request_id, staged in staged_sends.items():
                         try:
                             staging.finish_send(staged)
@@ -1379,8 +1373,8 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                 ) from None
             raise
         except BaseException:
-            # An interrupt can arrive after vLLM has accepted the coroutine. Keep reservations tracked
-            # until upstream shutdown has drained its worker.
+            # An interrupt can arrive after vLLM has accepted the coroutine. Keep reservations
+            # tracked until upstream shutdown has drained its worker.
             raise
         self._pending_sends = remaining
 

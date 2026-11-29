@@ -45,10 +45,28 @@ class Pages:
 
     def __post_init__(self) -> None:
         """Reject layouts whose page size disagrees with the engine pool."""
-        if self.chips <= 0:
-            raise ValueError("cache pages require at least one chip")
-        if self.heads <= 0 or self.width <= 0:
-            raise ValueError("cache pages require positive head count and width")
+        if type(self.chips) is not int or self.chips <= 0:
+            raise ValueError("cache pages require a positive integer chip count")
+        if (
+            type(self.pool.block) is not int
+            or self.pool.block <= 0
+            or type(self.pool.bytes) is not int
+            or self.pool.bytes <= 0
+        ):
+            raise ValueError("cache page pool requires positive block and byte sizes")
+        if not self.layers or self.layers.start < 0 or self.layers.step != 1:
+            raise ValueError(
+                "cache pages require a nonempty contiguous range of nonnegative layers"
+            )
+        if (
+            type(self.heads) is not int
+            or self.heads <= 0
+            or type(self.width) is not int
+            or self.width <= 0
+        ):
+            raise ValueError("cache pages require positive integer head count and width")
+        if self.dtype.itemsize <= 0:
+            raise ValueError("cache pages require a dtype with a positive element size")
         size = self.pool.block * 2 * self.heads * self.width * self.dtype.itemsize
         if size != self.pool.bytes:
             raise ValueError(f"the engine pages {self.pool.bytes} bytes a block, SGLang {size}")

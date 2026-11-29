@@ -14,7 +14,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheGroupSpec, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheSpec
 
     import furiosa_opt_engine as engine
 
@@ -85,3 +85,25 @@ def paged_attention_specs(
         if layer_spec.page_size_bytes <= 0:
             raise ValueError("KV cache page size must be positive")
     return specs
+
+
+def transfer_layer_specs(
+    config: KVCacheConfig,
+) -> list[tuple[str, int, FullAttentionSpec | SlidingWindowSpec]]:
+    """Return transferable full/sliding layers in vLLM transfer-group order."""
+    if len(config.transfer_groups) != len(config.kv_cache_groups):
+        raise ValueError("KV transfer requires every cache group to be transferable")
+
+    layers = []
+    names: set[str] = set()
+    for group_index, group in enumerate(config.transfer_groups):
+        for name in group.layer_names:
+            if name in names:
+                raise ValueError(f"KV cache layer {name} appears in multiple transfer groups")
+            names.add(name)
+            spec = paged_attention_specs(assigned(group, name))[0]
+            layers.append((name, group_index, spec))
+
+    if not layers:
+        raise ValueError("KV transfer requires transferable attention layers")
+    return layers

@@ -179,10 +179,6 @@ def release(
                         release_manager_staging(manager)
                     except BaseException as error:
                         errors.append(error)
-                try:
-                    cache.release_copy_copier()
-                except BaseException as error:
-                    errors.append(error)
                 if errors:
                     restore_errors = []
                     for manager in managers:

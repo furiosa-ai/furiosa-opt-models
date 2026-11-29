@@ -1,4 +1,4 @@
-"""vLLM's native NIXL protocol over bounded engine-owned staging slots."""
+"""vLLM's native NIXL protocol over bounded engine-owned staging pages."""
 
 from __future__ import annotations
 
@@ -36,19 +36,18 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
 )
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
 from furiosa_opt_engine.cache_transfer import (
     HostStaging,
     HostStagingCopy,
-    HostStagingSlot,
+    HostStagingPages,
     LayerPageRoutes,
-    StagingSlotAllocator,
+    StagingPageAllocator,
     bounded_staging_capacity,
     cache_staging_capacity,
 )
 from furiosa_opt_vllm import residency
-from furiosa_opt_vllm.cache import assigned
+from furiosa_opt_vllm.cache import assigned, transfer_layer_specs
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.transfer import nixl_staging_budget_bytes
 
@@ -60,7 +59,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
     import furiosa_opt_engine as engine
@@ -119,7 +118,7 @@ class EngineCacheViews(dict[str, torch.Tensor]):
         self._transform_lock = threading.Lock()
         page_major = torch.frombuffer(self._host_view, dtype=torch.uint8)
 
-        for name, group, spec in _layer_specs(config):
+        for name, group, spec in transfer_layer_specs(config):
             index = extract_layer_index(name)
             if not 0 <= index < len(cache.layers):
                 raise ValueError(f"engine cache has no storage for {name}")
@@ -135,7 +134,7 @@ class EngineCacheViews(dict[str, torch.Tensor]):
                 raise ValueError(f"NIXL page geometry differs from the engine cache for {name}")
             raw = page_major.as_strided(
                 (layout.capacity_pages, page_bytes),
-                (layout.slot_bytes, 1),
+                (layout.page_bytes, 1),
                 storage_offset=layer_layout.byte_offset,
             )
             nixl_view = raw.view(spec.dtype).view(
@@ -169,29 +168,10 @@ class EngineCacheViews(dict[str, torch.Tensor]):
             raise ValueError("NIXL metadata does not cover every transferable engine layer")
 
 
-def _layer_specs(config: KVCacheConfig) -> list[tuple[str, int, KVCacheSpec]]:
-    if len(config.transfer_groups) != len(config.kv_cache_groups):
-        raise ValueError("bounded NIXL staging requires every KV cache group to be transferable")
-    layers = []
-    names: set[str] = set()
-    for group_index, group in enumerate(config.transfer_groups):
-        for name in group.layer_names:
-            if name in names:
-                raise ValueError(f"NIXL cache layer {name} appears in multiple groups")
-            names.add(name)
-            spec = assigned(group, name)
-            if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
-                raise ValueError(f"bounded NIXL staging does not support {type(spec).__name__}")
-            layers.append((name, group_index, spec))
-    return layers
-
-
 def _staging_capacity(config: KVCacheConfig, budget_bytes: int) -> int:
-    layers = _layer_specs(config)
-    if not layers:
-        raise ValueError("NIXL staging requires transferable attention layers")
-    bytes_per_slot = sum(spec.page_size_bytes for _, _, spec in layers)
-    return bounded_staging_capacity(bytes_per_slot, budget_bytes, max_pages=config.num_blocks)
+    layers = transfer_layer_specs(config)
+    bytes_per_page = sum(spec.page_size_bytes for _, _, spec in layers)
+    return bounded_staging_capacity(bytes_per_page, budget_bytes, max_pages=config.num_blocks)
 
 
 def cache_views(runner: Runner, config: KVCacheConfig) -> EngineCacheViews:
@@ -201,29 +181,29 @@ def cache_views(runner: Runner, config: KVCacheConfig) -> EngineCacheViews:
 
 @dataclass(slots=True)
 class _StagedRequest:
-    reservation: HostStagingSlot
+    reservation: HostStagingPages
     source: bool
-    slots_by_group: list[dict[int, int]]
+    pages_by_group: list[dict[int, int]]
     _page_ids_by_group: list[list[int]]
-    _free_slots_by_group: list[deque[int]]
+    _free_pages_by_group: list[deque[int]]
 
     @classmethod
-    def create(cls, reservation: HostStagingSlot, groups: int, *, source: bool) -> _StagedRequest:
+    def create(cls, reservation: HostStagingPages, groups: int, *, source: bool) -> _StagedRequest:
         return cls(
             reservation,
             source,
             [{} for _ in range(groups)],
             [[] for _ in range(groups)],
-            [deque(reservation.slots) for _ in range(groups)],
+            [deque(reservation.indices) for _ in range(groups)],
         )
 
     def add(self, block_ids: BlockIds) -> None:
-        if len(block_ids) != len(self.slots_by_group):
+        if len(block_ids) != len(self.pages_by_group):
             raise ValueError("NIXL block groups differ from bounded staging groups")
         for group, ids in enumerate(block_ids):
-            previous = self.slots_by_group[group]
+            previous = self.pages_by_group[group]
             page_ids = list(dict.fromkeys(ids))
-            if len(page_ids) > len(self.reservation.slots):
+            if len(page_ids) > len(self.reservation.indices):
                 raise ValueError("NIXL request exceeds its bounded staging reservation")
             previous_ids = self._page_ids_by_group[group]
             if page_ids == previous_ids:
@@ -232,44 +212,44 @@ class _StagedRequest:
             if len(page_ids) > len(previous_ids) and all(
                 page == existing for page, existing in zip(page_ids, previous_ids, strict=False)
             ):
-                free_slots = self._free_slots_by_group[group]
+                free_pages = self._free_pages_by_group[group]
                 new_pages = page_ids[len(previous_ids) :]
-                if len(new_pages) > len(free_slots):
+                if len(new_pages) > len(free_pages):
                     raise ValueError("NIXL request exceeds its bounded staging reservation")
                 for page in new_pages:
-                    previous[page] = free_slots.popleft()
+                    previous[page] = free_pages.popleft()
                 previous_ids.extend(new_pages)
                 continue
 
             current = {page: previous[page] for page in page_ids if page in previous}
             used = set(current.values())
-            available = deque(slot for slot in self.reservation.slots if slot not in used)
+            available = deque(page for page in self.reservation.indices if page not in used)
             for page in page_ids:
                 if page not in current:
                     if not available:
                         raise ValueError("NIXL request exceeds its bounded staging reservation")
                     current[page] = available.popleft()
-            self.slots_by_group[group] = current
+            self.pages_by_group[group] = current
             self._page_ids_by_group[group] = page_ids
-            self._free_slots_by_group[group] = available
+            self._free_pages_by_group[group] = available
 
     def map(self, block_ids: BlockIds) -> tuple[list[int], ...]:
-        if len(block_ids) != len(self.slots_by_group):
+        if len(block_ids) != len(self.pages_by_group):
             raise ValueError("NIXL block groups differ from bounded staging groups")
         try:
             return tuple(
-                [self.slots_by_group[group][block_id] for block_id in ids]
+                [self.pages_by_group[group][block_id] for block_id in ids]
                 for group, ids in enumerate(block_ids)
             )
         except KeyError as error:
-            raise ValueError(f"NIXL block {error.args[0]} has no staging slot") from None
+            raise ValueError(f"NIXL block {error.args[0]} has no staging page") from None
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _PendingHostCopy:
     request_id: str
     stage_pages: BlockIds
-    reservation: HostStagingSlot
+    reservation: HostStagingPages
     copy: HostStagingCopy
 
 
@@ -278,9 +258,9 @@ class _BoundedScheduler:
         super().__init__(config, engine_id, kv_cache_config)
         budget_bytes = nixl_staging_budget_bytes(config)
         capacity_pages = _staging_capacity(kv_cache_config, budget_bytes)
-        self._staging_slots = StagingSlotAllocator(capacity_pages)
+        self._staging_pages = StagingPageAllocator(capacity_pages)
         self._staged_requests: dict[str, _StagedRequest] = {}
-        self._pending_receive_reservations: dict[str, HostStagingSlot] = {}
+        self._pending_receive_reservations: dict[str, HostStagingPages] = {}
         self._cache_config = kv_cache_config
 
     @override
@@ -299,16 +279,16 @@ class _BoundedScheduler:
             return count, asynchronous
 
         page_count = self._request_pages(count)
-        if page_count > self._staging_slots.capacity_pages:
+        if page_count > self._staging_pages.capacity_pages:
             if pending_reservation is not None:
                 self._release(request_id)
             return 0, False
         if pending_reservation is not None:
-            if len(pending_reservation.slots) < page_count:
+            if len(pending_reservation.indices) < page_count:
                 raise RuntimeError(f"NIXL receive reservation grew for request {request_id}")
             return count, asynchronous
 
-        reservation = self._staging_slots.try_acquire(page_count)
+        reservation = self._staging_pages.try_acquire(page_count)
         if reservation is None:
             return None, False
         self._pending_receive_reservations[request_id] = reservation
@@ -359,7 +339,7 @@ class _BoundedScheduler:
         delay, transfer_params = super().request_finished(request, block_ids)
         if state is None:
             # A match can reserve a reservation before allocation. If the request is aborted at that
-            # point, native NIXL has no transfer to report that could release the pending slots.
+            # point, native NIXL has no transfer to report that could release the pending pages.
             self._release(request_id)
             return delay, transfer_params
         if not state.source:
@@ -376,7 +356,8 @@ class _BoundedScheduler:
         newly_finished = getattr(self, "_newly_finished_push_blocks", None)
         if newly_finished is not None and request_id in newly_finished:
             newly_finished[request_id] = staged
-        # Save copies have completed before request_finished; NIXL now reads the reserved host slots.
+        # Save copies have completed before request_finished; NIXL now reads the reserved
+        # host pages.
         return False, transfer_params
 
     @override
@@ -409,10 +390,12 @@ class _BoundedScheduler:
             return current
         reservation = self._pending_receive_reservations.pop(request_id, None)
         if reservation is None:
-            reservation = self._staging_slots.try_acquire(pages)
+            reservation = self._staging_pages.try_acquire(pages)
         if reservation is None:
             return None
-        state = _StagedRequest.create(reservation, len(self._cache_config.transfer_groups), source=source)
+        state = _StagedRequest.create(
+            reservation, len(self._cache_config.transfer_groups), source=source
+        )
         self._staged_requests[request_id] = state
         return state
 
@@ -425,16 +408,16 @@ class _BoundedScheduler:
     def _release(self, request_id: str) -> None:
         state = self._staged_requests.get(request_id)
         if state is not None:
-            self._staging_slots.release(state.reservation)
+            self._staging_pages.release(state.reservation)
             del self._staged_requests[request_id]
         pending = self._pending_receive_reservations.get(request_id)
         if pending is not None:
-            self._staging_slots.release(pending)
+            self._staging_pages.release(pending)
             del self._pending_receive_reservations[request_id]
 
     def _attach_maps(self, metadata: NixlConnectorMetadata) -> None:
-        metadata.staging_slots_by_request = {
-            request_id: tuple(dict(group) for group in state.slots_by_group)
+        metadata.staging_pages_by_request = {
+            request_id: tuple(dict(group) for group in state.pages_by_group)
             for request_id, state in self._staged_requests.items()
         }
 
@@ -470,17 +453,17 @@ class _BoundedNixlWorker:
         self.host_xfer_buffers = {name: layer.nixl for name, layer in kv_caches.layers.items()}
 
     def save_kv_to_host(self, metadata: NixlConnectorMetadata) -> None:
-        slots_by_request = metadata.staging_slots_by_request
+        pages_by_request = metadata.staging_pages_by_request
         pending: list[_PendingHostCopy] = []
         pending_device_pages: set[tuple[int, int]] = set()
         failures: list[tuple[str, BaseException]] = []
         for request_id, request_meta in metadata.reqs_to_save.items():
             try:
-                slots_by_group = slots_by_request.get(request_id)
-                if slots_by_group is None:
+                pages_by_group = pages_by_request.get(request_id)
+                if pages_by_group is None:
                     raise RuntimeError(f"NIXL save {request_id} has no bounded staging map")
                 logical_pages = cast("BlockIds", request_meta.local_block_ids)
-                stage_pages = _map_page_ids(slots_by_group, logical_pages)
+                stage_pages = _map_page_ids(pages_by_group, logical_pages)
                 if not any(stage_pages):
                     continue
                 request_device_pages = {
@@ -495,9 +478,7 @@ class _BoundedNixlWorker:
                     logical_pages, stage_pages, to_host=True
                 )
             except BaseException as error:
-                failures.append(
-                    (f"preparing or submitting NIXL save copy for {request_id}", error)
-                )
+                failures.append((f"preparing or submitting NIXL save copy for {request_id}", error))
                 break
             pending.append(_PendingHostCopy(request_id, stage_pages, reservation, copy))
             pending_device_pages.update(request_device_pages)
@@ -536,19 +517,17 @@ class _BoundedNixlWorker:
         pending.clear()
 
     def sync_recved_kv_to_device(self, request_id: str, meta: Any) -> None:
-        slots_by_group = getattr(self, "_staging_slots_by_request", {}).get(request_id)
-        if slots_by_group is None:
+        pages_by_group = getattr(self, "_staging_pages_by_request", {}).get(request_id)
+        if pages_by_group is None:
             raise RuntimeError(f"NIXL receive {request_id} has no bounded staging map")
         logical_pages = cast("BlockIds", meta.local_block_ids)
-        stage_pages = _map_page_ids(slots_by_group, logical_pages)
+        stage_pages = _map_page_ids(pages_by_group, logical_pages)
         self._copy_pages(logical_pages, stage_pages, to_host=False)
 
     def _copy_pages(self, logical_pages: BlockIds, stage_pages: BlockIds, *, to_host: bool) -> None:
         if not any(stage_pages):
             return
-        reservation, copy = self._submit_copy_pages(
-            logical_pages, stage_pages, to_host=to_host
-        )
+        reservation, copy = self._submit_copy_pages(logical_pages, stage_pages, to_host=to_host)
         try:
             if to_host:
                 copy.wait()
@@ -561,26 +540,24 @@ class _BoundedNixlWorker:
 
     def _submit_copy_pages(
         self, logical_pages: BlockIds, stage_pages: BlockIds, *, to_host: bool
-    ) -> tuple[HostStagingSlot, HostStagingCopy]:
+    ) -> tuple[HostStagingPages, HostStagingCopy]:
         views = self._engine_views
         cache = residency.cache(views.runner)
         if cache is None:
             raise RuntimeError("NIXL cannot copy while the engine cache is released")
         transfers_by_layer: dict[int, LayerPageRoutes] = {}
         for _name, layer in views.layers.items():
-            pages = logical_pages[layer.group]
-            slots = stage_pages[layer.group]
-            if len(pages) != len(slots):
+            device_pages = logical_pages[layer.group]
+            host_pages = stage_pages[layer.group]
+            if len(device_pages) != len(host_pages):
                 raise ValueError(f"NIXL page map differs for cache group {layer.group}")
-            transfers_by_layer[layer.index] = LayerPageRoutes(pages, slots)
+            transfers_by_layer[layer.index] = LayerPageRoutes(device_pages, host_pages)
 
-        reservation = views.staging.reserve_slots(
-            sorted({slot for slots in stage_pages for slot in slots})
+        reservation = views.staging.reserve_pages(
+            sorted({page for pages in stage_pages for page in pages})
         )
         try:
-            copy = views.staging.copy_pages(
-                cache, transfers_by_layer, reservation, to_host=to_host
-            )
+            copy = views.staging.copy_pages(cache, transfers_by_layer, reservation, to_host=to_host)
         except BaseException as error:
             try:
                 views.staging.release(reservation)
@@ -598,23 +575,23 @@ class _BoundedNixlWorker:
     def _restore_furiosa_engine_cache(self, cache: engine.decoder.Cache) -> None:
         self._engine_views.staging.restore_engine_cache(cache)
 
-    def _reorder_pages(self, slots_by_group: BlockIds, *, to_nixl: bool) -> None:
+    def _reorder_pages(self, pages_by_group: BlockIds, *, to_nixl: bool) -> None:
         views = self._engine_views
         scratch_bytes = torch.frombuffer(views._transform_scratch, dtype=torch.uint8)
         source_bytes = scratch_bytes[: views._transform_buffer_bytes]
         target_bytes = scratch_bytes[views._transform_buffer_bytes :]
         batches_by_group: dict[int, list[tuple[tuple[int, ...], torch.Tensor | None]]] = {}
-        for group, slots in enumerate(slots_by_group):
-            unique_slots = tuple(dict.fromkeys(slots))
+        for group, pages in enumerate(pages_by_group):
+            unique_pages = tuple(dict.fromkeys(pages))
             batches = []
-            for offset in range(0, len(unique_slots), views._transform_batch_pages):
-                batch_slots = unique_slots[offset : offset + views._transform_batch_pages]
+            for offset in range(0, len(unique_pages), views._transform_batch_pages):
+                batch_pages = unique_pages[offset : offset + views._transform_batch_pages]
                 contiguous = all(
                     following == previous + 1
-                    for previous, following in zip(batch_slots, batch_slots[1:], strict=False)
+                    for previous, following in zip(batch_pages, batch_pages[1:], strict=False)
                 )
-                indices = None if contiguous else torch.tensor(batch_slots, dtype=torch.long)
-                batches.append((batch_slots, indices))
+                indices = None if contiguous else torch.tensor(batch_pages, dtype=torch.long)
+                batches.append((batch_pages, indices))
             batches_by_group[group] = batches
 
         with views._transform_lock:
@@ -622,24 +599,24 @@ class _BoundedNixlWorker:
                 raw_bytes = layer.raw
                 engine_pages = raw_bytes.view(layer.dtype).view(views.capacity_pages, *layer.shape)
                 nixl_pages = layer.nixl
-                for batch_slots, indices in batches_by_group[layer.group]:
-                    count = len(batch_slots)
+                for batch_pages, indices in batches_by_group[layer.group]:
+                    count = len(batch_pages)
                     source = source_bytes[: count * layer.page_bytes].view(layer.dtype)
                     engine_batch = source.view(count, *layer.shape)
                     if indices is None:
-                        first_slot = batch_slots[0]
+                        first_page = batch_pages[0]
                         if to_nixl:
                             # Gather before writing: the source and destination alias the same
-                            # pinned slot, but the conversion changes its in-page byte order.
-                            engine_batch.copy_(engine_pages[first_slot : first_slot + count])
+                            # pinned page, but the conversion changes its in-page byte order.
+                            engine_batch.copy_(engine_pages[first_page : first_page + count])
                             _engine_pages_to_nixl(
-                                engine_batch, nixl_pages[first_slot : first_slot + count]
+                                engine_batch, nixl_pages[first_page : first_page + count]
                             )
                         else:
                             nixl_batch = source.view(count, *nixl_pages.shape[1:])
-                            nixl_batch.copy_(nixl_pages[first_slot : first_slot + count])
+                            nixl_batch.copy_(nixl_pages[first_page : first_page + count])
                             _nixl_pages_to_engine(
-                                nixl_batch, engine_pages[first_slot : first_slot + count]
+                                nixl_batch, engine_pages[first_page : first_page + count]
                             )
                     else:
                         target = target_bytes[: count * layer.page_bytes].view(layer.dtype)
@@ -654,12 +631,12 @@ class _BoundedNixlWorker:
                             engine_pages.index_copy_(0, indices, engine_batch)
 
     def start_load_kv(self, metadata: NixlConnectorMetadata, *args: Any, **kwargs: Any) -> Any:
-        self._staging_slots_by_request = dict(getattr(metadata, "staging_slots_by_request", {}))
+        self._staging_pages_by_request = dict(getattr(metadata, "staging_pages_by_request", {}))
         return super().start_load_kv(metadata, *args, **kwargs)
 
     def get_transfer_results(self) -> Any:
         results = super().get_transfer_results()
-        mappings = getattr(self, "_staging_slots_by_request", {})
+        mappings = getattr(self, "_staging_pages_by_request", {})
         completed = (
             *(results.finished_recving or ()),
             *(results.finished_sending or ()),
@@ -672,12 +649,12 @@ class _BoundedNixlWorker:
 
 class BoundedNixlPullWorker(_BoundedNixlWorker, NixlPullConnectorWorker):
     def _read_blocks_for_req(self, request_id: str, meta: Any) -> None:
-        slots_by_group = self._staging_slots_by_request.get(request_id)
-        if slots_by_group is None:
+        pages_by_group = self._staging_pages_by_request.get(request_id)
+        if pages_by_group is None:
             return super()._read_blocks_for_req(request_id, meta)
         original_logical = meta.local_block_ids
         original_physical = meta.local_physical_block_ids
-        meta.local_block_ids = _map_page_ids(slots_by_group, original_logical)
+        meta.local_block_ids = _map_page_ids(pages_by_group, original_logical)
         meta.local_physical_block_ids = meta.local_block_ids
         try:
             super()._read_blocks_for_req(request_id, meta)
@@ -691,17 +668,17 @@ class BoundedNixlPushWorker(_BoundedNixlWorker, NixlPushConnectorWorker):
 
 
 def _map_page_ids(
-    slots_by_group: Sequence[dict[int, int]], block_ids: BlockIds
+    pages_by_group: Sequence[dict[int, int]], block_ids: BlockIds
 ) -> tuple[list[int], ...]:
-    if len(slots_by_group) != len(block_ids):
+    if len(pages_by_group) != len(block_ids):
         raise ValueError("NIXL block groups differ from bounded staging groups")
     try:
         return tuple(
-            [slots_by_group[group][block_id] for block_id in ids]
+            [pages_by_group[group][block_id] for block_id in ids]
             for group, ids in enumerate(block_ids)
         )
     except KeyError as error:
-        raise ValueError(f"NIXL block {error.args[0]} has no staging slot") from None
+        raise ValueError(f"NIXL block {error.args[0]} has no staging page") from None
 
 
 def _engine_page_to_nixl(source: torch.Tensor, target: torch.Tensor) -> None:

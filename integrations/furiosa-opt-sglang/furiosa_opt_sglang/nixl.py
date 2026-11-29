@@ -17,7 +17,7 @@ from sglang.srt.mem_cache.storage.nixl.hicache_nixl import HiCacheNixl
 from sglang.srt.runtime_context import get_schedule
 from typing_extensions import override
 
-from furiosa_opt_engine.cache_transfer import HostStaging, HostStagingSlot
+from furiosa_opt_engine.cache_transfer import HostStaging, HostStagingPages
 from furiosa_opt_sglang.cache import Cache
 from furiosa_opt_sglang.offload import pages
 from furiosa_opt_sglang.staging import (
@@ -26,7 +26,7 @@ from furiosa_opt_sglang.staging import (
     attach_manager_staging,
     init_decode_staging_allocator,
     init_prefill_staging_buffers,
-    manager_staging_binding,
+    manager_staging_group,
 )
 
 if TYPE_CHECKING:
@@ -173,9 +173,8 @@ class FuriosaHiCacheNixl(HiCacheNixl):
 
 @dataclass(slots=True)
 class _StagingHandle:
-    buffer: StagingBuffer
     pool: HostStaging
-    reservation: HostStagingSlot
+    reservation: HostStagingPages
     transport_completed: bool = False
 
 
@@ -231,7 +230,7 @@ class FuriosaNixlKVManager(NixlKVManager):
             )
 
     def ensure_staging_quiescent(self) -> None:
-        """Refuse cache release while a NIXL handle can still access a staging slot."""
+        """Refuse cache release while a NIXL handle can still access a staging page."""
         with self._staging_handle_lock:
             pending = len(self._staging_handles)
         if pending:
@@ -261,7 +260,7 @@ class FuriosaNixlKVManager(NixlKVManager):
                     del self._staging_handles[handle_id]
         if cleanup_errors:
             raise BaseExceptionGroup(
-                "could not release completed NIXL staging slots", cleanup_errors
+                "could not release completed NIXL staging pages", cleanup_errors
             )
         return settled, failed
 
@@ -374,13 +373,13 @@ class FuriosaNixlKVManager(NixlKVManager):
         storage = cache.storage if cache is not None else None
         if storage is None or staging_buffer is None:
             raise RuntimeError("engine NIXL staging is not initialized")
-        binding = manager_staging_binding(self)
-        if binding is None:
-            raise RuntimeError("SGLang NIXL has no attached engine staging binding")
+        group = manager_staging_group(self)
+        if group is None:
+            raise RuntimeError("SGLang NIXL has no attached engine staging group")
         page_ids = [int(page) for page in prefill_kv_indices]
         page_count = len(page_ids)
-        pool = staging_buffer.attach_cache(storage, cache.pages.chips, binding)
-        host_page_bytes = pool.layout.slot_bytes
+        pool = staging_buffer.attach_cache(storage, cache.pages.chips, group)
+        host_page_bytes = pool.layout.page_bytes
         transfer_bytes = page_count * host_page_bytes
         if transfer_bytes > staging_buffer.get_size():
             raise ValueError(
@@ -400,13 +399,10 @@ class FuriosaNixlKVManager(NixlKVManager):
         try:
             pages_by_layer = {index: page_ids for index in range(len(storage.layers))}
             pool.copy_pages(cache, pages_by_layer, reservation, to_host=True).wait()
-            pool.begin_transport(reservation)
+            source_addresses = pool.begin_transport(reservation)
             transport_started = True
             src_reqs = np.asarray(
-                [
-                    [staging_buffer.get_ptr() + slot * host_page_bytes, host_page_bytes, 0]
-                    for slot in reservation.slots
-                ],
+                [[address, host_page_bytes, 0] for address in source_addresses],
                 dtype=np.int64,
             )
             dst_reqs = np.asarray(
@@ -426,9 +422,7 @@ class FuriosaNixlKVManager(NixlKVManager):
             if self.agent.transfer(handle) == "ERR":
                 raise RuntimeError("NIXL could not post the engine staging transfer")
             with self._staging_handle_lock:
-                self._staging_handles[id(handle)] = _StagingHandle(
-                    staging_buffer, pool, reservation
-                )
+                self._staging_handles[id(handle)] = _StagingHandle(pool, reservation)
             return handle
         except BaseException as transfer_error:
             cleanup_errors = []

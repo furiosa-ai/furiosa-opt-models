@@ -48,7 +48,7 @@ class MooncakeRegistration:
     def infos(self) -> MooncakeRegistrationInfo:
         """Return the minimum valid region metadata needed by SGLang's Mooncake control plane."""
         return MooncakeRegistrationInfo(
-            [region.region.address for region in self._regions],
-            [region.region.size for region in self._regions],
-            [region.region.size for region in self._regions],
+            [region.address for region in self._regions],
+            [region.size for region in self._regions],
+            [region.size for region in self._regions],
         )
