@@ -28,8 +28,8 @@ from typing_extensions import override
 from furiosa_opt_vllm.contracts import Contract
 from furiosa_opt_vllm.offloading import (
     direct_connector_contracts,
-    direct_offloadings,
     offloading_contracts,
+    offloadings,
 )
 
 if TYPE_CHECKING:
@@ -178,7 +178,7 @@ CONTRACTS: Final = (
         lambda c: not c.aux_output_config.enable_return_routed_experts,
         "returns no routed experts",
     ),
-    *offloading_contracts(direct_offloadings),
+    *offloading_contracts(offloadings),
     *direct_connector_contracts(),
     # A consumer needs the checkpoint's language model, which the engine does not serve; of vLLM's
     # connectors, the example one saves a producer's host rows as they are.

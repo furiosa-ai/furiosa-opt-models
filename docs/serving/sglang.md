@@ -24,7 +24,7 @@ The platform accepts these values:
 | `rope_parameters` or `rope_scaling` and `max_position_embeddings` in `--json-model-override-args` | A `rope_type` the engine computes, within the compiled window ([Extend the context](index.md#extend-the-context-past-the-trained-length)) |
 | `--mem-fraction-static` | Unset defaults to 0.9, leaving the headroom a model split over chips needs |
 | `--enable-deterministic-inference` | Off, or on to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) with the radix cache on |
-| `--enable-hierarchical-cache` | A model without recurrent state, with the host tier sized by `--hicache-ratio` or `--hicache-size`; see [Hierarchical cache](#hierarchical-cache) for required modes and storage options |
+| `--enable-hierarchical-cache` | Models without recurrent state; configure host-tier size, storage backend, and required modes as described in [Hierarchical cache](#hierarchical-cache) |
 
 ## Hierarchical cache
 
@@ -32,11 +32,13 @@ HiCache manages KV page residency across device, host and filesystem tiers; this
 
 ### Configure the host tier
 
-Set the HiCache host-tier size with `--hicache-ratio` or `--hicache-size`. See the [serving task guide](index.md#offload-the-kv-cache-to-host-memory) for a filesystem launch command.
+The plugin connects SGLang's HiCache page selection and lifecycle to engine-pinned host slots. Choose a host-tier size with `--hicache-ratio` or `--hicache-size` and use `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel`, and `--hicache-mem-layout page_first`.
 
-The filesystem tier uses SGLang's `file` option and `FuriosaHiCacheFile`. Set `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel` and `--hicache-mem-layout page_first`. The storage backend must be unset or `file`; other backends need their own host-buffer integration. Automatic sizing from free host memory is available only for pools SGLang allocates itself.
+The accepted storage backends are unset, `file`, and `mooncake`; other backends need their own host-buffer integration. Automatic sizing from free host memory is available only for pools SGLang allocates itself.
 
-The adapter loads through SGLang's `dynamic` storage-backend factory and preserves SGLang's cache keys and file-tier lifecycle. It writes one raw cache page per file. See [Aligned filesystem I/O](../engine/frameworks.md#aligned-filesystem-io) for aligned I/O rules.
+### Filesystem tier
+
+The `file` backend selects `FuriosaHiCacheFile`; the [serving task guide](index.md#offload-the-kv-cache-to-host-memory) has its launch command. The adapter uses SGLang's `dynamic` storage-backend factory and preserves SGLang's cache keys and file-tier lifecycle. It writes one raw cache page per file. See [Aligned filesystem I/O](../engine/frameworks.md#aligned-filesystem-io) for the file format and alignment rules.
 
 ### Coalesce page restores
 
@@ -66,12 +68,55 @@ Failed copies surface at SGLang's next HiCache completion check after the engine
 
 A `/generate` response reports reused tokens by tier in `meta_info.cached_tokens_details`.
 
-These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
+### Mooncake storage
+
+SGLang's Mooncake Store backend lets HiCache persist complete engine KV pages for another server
+to reuse while preserving SGLang's lookup lifecycle. Install the optional `mooncake` extra as
+described in [Installation](../getting-started/installation.md#install-optional-mooncake-storage-support),
+configure the Store, and select the native HiCache backend:
+
+```bash
+SGLANG_HICACHE_MOONCAKE_CONFIG_PATH=/etc/mooncake/sglang.json \
+python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
+  --enable-hierarchical-cache --hicache-ratio 2 \
+  --hicache-host-memory-mode cache --hicache-io-backend kernel --hicache-mem-layout page_first \
+  --hicache-storage-backend mooncake
+```
+
+#### Compatibility
+
+The adapter must match the SGLang version pinned in
+`integrations/furiosa-opt-sglang/pyproject.toml`; that manifest's optional `mooncake` extra owns
+the Mooncake version range. The [shared Mooncake compatibility contract](../engine/frameworks.md#shared-mooncake-storage-compatibility)
+describes upgrade validation.
+
+The adapter registers the pinned slots in the engine-owned `HostPool` that backs HiCache's host tier. It requires `page_first`: one logical HiCache page must occupy one contiguous engine slot across all layers. Use `--hicache-host-memory-mode cache` so HiCache uses that pool.
+
+Leave `standalone_storage` unset or set it to `false`; the adapter rejects `true`. In SGLang's standalone mode, the host pool must use `MooncakeHostTensorAllocator`, and SGLang initializes a dummy client that connects to an external `mooncake_client`. Furiosa HiCache pages instead belong to the engine's `HostPool`, so the two modes have incompatible allocators. This does not require a second full cache image: the adapter registers and transfers the existing host slots directly.
+
+The key namespace includes model, parallelism and page layout, so instances share entries only when those match. It does not fingerprint checkpoint revisions; change `extra_backend_tag` when weights change under the same model name.
+
+#### Upgrade checks
+
+This adapter uses SGLang's private HiCache and Store hooks, so recheck these boundaries when upgrading SGLang or Mooncake:
+
+- Review `FuriosaHiCacheMooncake` in `integrations/furiosa-opt-sglang/furiosa_opt_sglang/mooncake_store.py`.
+- Check `_load_config`, `_tag_keys`, and `_batch_exist` signatures, initialization order, key semantics, and return values.
+- Recheck `register_mem_pool_host`, `register_mem_host_pool_v2`, `batch_exists`, `batch_exists_v2`, `batch_get_v1/v2`, and `batch_set_v1/v2`, including `PoolName`, `PoolTransfer`, and `PoolTransferResult` shapes.
+- Revalidate `_FuriosaHostPool` ownership and fields: `host_cache`, `_page_index`, `page_num`, `page_size`, `dtype`, `layer_num`, `start_layer`, `end_layer`, `chips`, and `sizes`.
+- Check that `offload.py` selects the backend through SGLang's dynamic storage configuration and that `platform.py` accepts `mooncake`.
+- Recheck the host-node lock through storage-write acknowledgment, synchronous backup writes, and prefetch completion before host-index release in `srt/managers/cache_controller.py` and `srt/mem_cache/unified_radix_cache.py`.
+- The adapter calls `batch_is_exist`, `batch_get_into`, and `batch_put_from` through `MooncakeStore`; check their signatures and return shapes on upgrade, following the shared pointer-I/O contract above.
+
+## Features not supported yet
+
+The plugin refuses these framework features at startup rather than ignore them:
 
 - LoRA and speculative algorithms other than NGRAM and STANDALONE.
 - Speculative decoding with more than one candidate a position, adaptive speculation or an external n-gram corpus.
 - Watermarking (`--enable-watermark`) and strict thinking (`--enable-strict-thinking`), which change the scores of each step.
 - Quantization and quantization parameter files.
+- HiSparse, unified memory, LMCache, FlexKV and the unified cache external linker; this plugin supports `file` and `mooncake` storage backends.
 - The memory saver (`--enable-memory-saver`) with speculative decoding, whose worker and draft model keep device memory a release does not reach yet.
 - Per-layer embedding offload (`ple_offload_embedding`).
 - Returning hidden states, routed experts or indexer top-k.

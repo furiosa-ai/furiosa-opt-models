@@ -106,3 +106,31 @@ A `Copy` covers the whole request, including every DMA batch and staging step. S
 Release accessed host-buffer views before calling `Copier.shutdown()`, which drains the queue and joins the workers. Dropping a copier without shutdown closes the queue but detaches its workers so they can drain without blocking Python while an access needs the GIL; an unreleased view can therefore retain a worker and its buffer indefinitely.
 
 `Copy.times()` returns submit, first-start, and completion timestamps in `CLOCK_MONOTONIC` nanoseconds, or zero for a stage that has not happened. Each chunk uses an atomic read-modify-write to elect the first starter; the winner stores the start timestamp atomically without taking a timestamp mutex. Set `HOST_TIMES=1` in the vLLM process to emit `KV_JOB` JSON records to stderr. Each record has `t` (log time), `job`, `store`, `blocks`, `bytes`, and `handed` (handoff time); `copy` is one `[submit, start, end]` tuple or a list of tuples when a job uses multiple copies. `t`, `handed`, and the copy timestamps are monotonic nanoseconds.
+
+## Shared Mooncake storage compatibility
+
+The adapters share engine page-lifetime and result-validation rules while retaining their frameworks' native Store lifecycles. Framework-specific API checks and upgrade lists live in the [SGLang](../serving/sglang.md#mooncake-storage) and [vLLM](../serving/vllm.md#shared-mooncake-store-prefix-cache) references.
+
+### Dependency and version checks
+
+Each plugin manifest owns its framework dependency and optional Mooncake range. The Mooncake contract workflow in `.github/workflows/test.yml` checks that both Mooncake ranges match and tests their minimum and newest allowed stable versions on RNGD.
+
+### Shared pointer and page-format contracts
+
+These invariants apply to both adapters and are implemented once in the shared engine modules.
+
+- `HostRegionRegistrar` retains each exported buffer view while its address is registered. Successful unregistration releases it; failed unregistration keeps the registrar, Store owner, and allocations rooted until process exit.
+- Mooncake v0.3.12 synchronous `BatchGet` and `BatchUpsert` drain transfers before returning. Every final per-key integer status, including a negative error status, therefore returns its page slots to staging; the adapter reports failed keys through the framework's normal miss/failure path. `MooncakeIOGuard` retains page views and Store state when a call raises or its result shape, type, or GET byte count is malformed.
+- `ENGINE_PAGE_FORMAT_VERSION` in `crates/furiosa-opt-engine/python/furiosa_opt_engine/_mooncake.py` changes when serialized page bytes or byte order change. Framework cache identity is separate and is documented in each serving page.
+- Existence responses must remain one integer `0` or `1` per key. Reject malformed responses before passing page pointers to a transfer call.
+
+### Transport and contract tests
+
+The current RNGD contract suite establishes TCP storage only. It covers registration, PUT, GET, unregistration, and shutdown with real engine host memory; it does not establish RDMA support or measure performance.
+
+| Framework | Upgrade contract tests |
+| --- | --- |
+| vLLM | `integrations/furiosa-opt-vllm/tests/test_mooncake_store.py`; `integrations/mooncake-contract-tests/test_vllm.py` |
+| SGLang | `integrations/furiosa-opt-sglang/tests/test_cache_transfer.py`; `integrations/furiosa-opt-sglang/tests/test_mooncake.py`; `integrations/mooncake-contract-tests/test_sglang.py` |
+
+Before documenting another storage transport, run the registration and pointer-I/O contracts on RNGD with that transport. Host fakes cannot validate DMA-heap registration. Never simulate RNGD kernels on CPU.

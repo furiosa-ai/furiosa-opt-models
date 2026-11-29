@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
-from pydantic import TypeAdapter
 from vllm import envs
 
 from furiosa_opt_vllm.contracts import Contract
@@ -18,6 +17,8 @@ if TYPE_CHECKING:
 # The connector selected for vLLM's native host and filesystem offloading.
 CONNECTOR: Final = "RNGDOffloadingConnector"
 CONNECTOR_MODULE: Final = "furiosa_opt_vllm.offload"
+MOONCAKE_STORE_CONNECTOR: Final = "FuriosaMooncakeStoreConnector"
+MOONCAKE_STORE_CONNECTOR_MODULE: Final = "furiosa_opt_vllm.mooncake_store"
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,18 +65,14 @@ def connector_configs(transfer: KVTransferConfig | None) -> tuple[KVTransferConf
     )
 
 
-def offloading(config: VllmConfig) -> Offloading | None:
-    """The settings for a config that uses the plugin's offloading connector."""
-    transfer = config.kv_transfer_config
-    if transfer is None or transfer.kv_connector != CONNECTOR:
-        return None
-    return Offloading.of(transfer)
-
-
-def direct_offloadings(config: VllmConfig) -> tuple[Offloading, ...]:
-    """The plugin's offloading settings when configured as vLLM's direct connector."""
-    settings = offloading(config)
-    return () if settings is None else (settings,)
+def offloadings(config: VllmConfig) -> tuple[Offloading, ...]:
+    """The plugin's offloading settings among the native connector configs."""
+    return tuple(
+        Offloading.of(transfer)
+        for transfer in connector_configs(config.kv_transfer_config)
+        if transfer.kv_connector == CONNECTOR
+        and transfer.kv_connector_module_path == CONNECTOR_MODULE
+    )
 
 
 def engine_cache(model: ModelConfig | None) -> bool:
@@ -85,9 +82,9 @@ def engine_cache(model: ModelConfig | None) -> bool:
     )
 
 
-def offloading_extra(extra: object, bytes_to_use: int | float) -> dict[str, object]:
+def offloading_extra(extra: Mapping[str, object], bytes_to_use: int | float) -> dict[str, object]:
     """Return vLLM offloading options with the byte budget and stock tier inference."""
-    options = dict(TypeAdapter(dict[str, object]).validate_python(extra))
+    options = dict(extra)
     options["cpu_bytes_to_use"] = bytes_to_use
     if options.get("spec_name") is None:
         if options.get("secondary_tiers"):
@@ -110,7 +107,7 @@ def offloading_budget(config: VllmConfig) -> int | float | None:
 
 
 def offload(config: VllmConfig) -> None:
-    """Configure the offload connector from `--kv-offloading-size` and consume that option."""
+    """Add or update local offloading and consume vLLM's native size option."""
     from vllm.config import KVTransferConfig
 
     cache = config.cache_config
@@ -118,20 +115,63 @@ def offload(config: VllmConfig) -> None:
     if bytes_to_use is None:
         return
     transfer = config.kv_transfer_config
-    if transfer is not None and (
-        transfer.kv_connector not in (None, CONNECTOR)
-        or transfer.kv_connector_module_path not in (None, CONNECTOR_MODULE)
+
+    offload_config = {
+        "kv_connector": CONNECTOR,
+        "kv_connector_module_path": CONNECTOR_MODULE,
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": offloading_extra({}, bytes_to_use),
+    }
+    if transfer is None:
+        config.kv_transfer_config = KVTransferConfig(**offload_config)
+    elif transfer.kv_connector == "MultiConnector" and transfer.kv_connector_module_path is None:
+        extra = dict(transfer.kv_connector_extra_config)
+        entries = list(extra.get("connectors", []))
+        offload_indices = [
+            index
+            for index, entry in enumerate(entries)
+            if entry.get("kv_connector") == CONNECTOR
+            and entry.get("kv_connector_module_path") == CONNECTOR_MODULE
+        ]
+        if len(offload_indices) > 1:
+            raise ValueError(f"--kv-offloading-size can configure only one {CONNECTOR}")
+        if offload_indices:
+            index = offload_indices[0]
+            entry = dict(entries[index])
+            entry["kv_connector_extra_config"] = offloading_extra(
+                entry.get("kv_connector_extra_config", {}), bytes_to_use
+            )
+            entries[index] = entry
+        else:
+            entries.append(offload_config)
+        extra["connectors"] = entries
+        transfer.kv_connector_extra_config = extra
+    elif transfer.kv_connector == CONNECTOR and transfer.kv_connector_module_path in (
+        None,
+        CONNECTOR_MODULE,
     ):
-        # Leave an explicit connector for admission to accept or refuse; do not erase its choice.
+        transfer.kv_connector_module_path = CONNECTOR_MODULE
+        transfer.kv_role = "kv_both"
+        transfer.kv_connector_extra_config = offloading_extra(
+            transfer.kv_connector_extra_config, bytes_to_use
+        )
+    elif (
+        transfer.kv_connector == MOONCAKE_STORE_CONNECTOR
+        and transfer.kv_connector_module_path == MOONCAKE_STORE_CONNECTOR_MODULE
+    ):
+        # Keep the native Store first; vLLM loads from the first matching child and stores to all.
+        store_config = asdict(transfer)
+        # vLLM supplies the parent engine_id when it constructs each child config.
+        store_config.pop("engine_id", None)
+        config.kv_transfer_config = KVTransferConfig(
+            engine_id=transfer.engine_id,
+            kv_connector="MultiConnector",
+            kv_role=transfer.kv_role,
+            kv_connector_extra_config={"connectors": [store_config, offload_config]},
+        )
+    else:
+        # Leave unsupported explicit connectors intact for startup admission to refuse.
         return
-    transfer = transfer or KVTransferConfig()
-    transfer.kv_connector = CONNECTOR
-    transfer.kv_connector_module_path = CONNECTOR_MODULE
-    transfer.kv_role = "kv_both"
-    transfer.kv_connector_extra_config = offloading_extra(
-        transfer.kv_connector_extra_config, bytes_to_use
-    )
-    config.kv_transfer_config = transfer
     cache.kv_offloading_size = None
 
 
@@ -211,13 +251,30 @@ def offloading_contracts(
 
 
 def direct_connector_contracts() -> tuple[Contract, ...]:
-    """The connectors accepted by the filesystem offload adapter without composition."""
+    """The direct and native MultiConnector leaves implemented by the Furiosa worker."""
 
-    def direct_offloading(config: VllmConfig) -> bool:
-        transfer = config.kv_transfer_config
-        return transfer is None or (
-            transfer.kv_connector == CONNECTOR
-            and transfer.kv_connector_module_path == CONNECTOR_MODULE
+    def accepted_connector(config: VllmConfig) -> bool:
+        transfers = connector_configs(config.kv_transfer_config)
+        return all(
+            (
+                transfer.kv_connector == CONNECTOR
+                and transfer.kv_connector_module_path == CONNECTOR_MODULE
+            )
+            or (
+                transfer.kv_connector == MOONCAKE_STORE_CONNECTOR
+                and transfer.kv_connector_module_path == MOONCAKE_STORE_CONNECTOR_MODULE
+            )
+            for transfer in transfers
+        )
+
+    def supported_connector_count(config: VllmConfig) -> bool:
+        transfers = connector_configs(config.kv_transfer_config)
+        if config.kv_transfer_config is not None and not transfers:
+            return False
+        return (
+            sum(transfer.kv_connector == CONNECTOR for transfer in transfers) <= 1
+            and sum(transfer.kv_connector == MOONCAKE_STORE_CONNECTOR for transfer in transfers)
+            <= 1
         )
 
     return (
@@ -232,7 +289,13 @@ def direct_connector_contracts() -> tuple[Contract, ...]:
         ),
         Contract(
             "kv_transfer_config",
-            direct_offloading,
-            f"serves no KV connector but {CONNECTOR}, which --kv-offloading-size selects",
+            accepted_connector,
+            f"serves {CONNECTOR} for host offloading and "
+            f"{MOONCAKE_STORE_CONNECTOR} for shared storage, directly or in a MultiConnector",
+        ),
+        Contract(
+            "kv_transfer_config",
+            supported_connector_count,
+            f"uses at most one {CONNECTOR} and one {MOONCAKE_STORE_CONNECTOR} in a MultiConnector",
         ),
     )

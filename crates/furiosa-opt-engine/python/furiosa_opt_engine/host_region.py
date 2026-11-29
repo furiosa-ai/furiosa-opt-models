@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import cast, final
 
@@ -81,6 +82,112 @@ class HostRegionView:
             self._view.release()
             self._keepalive = None
             self._released = True
+
+
+@dataclass(frozen=True, slots=True)
+class _RegisteredHostRegion:
+    size: int
+    keepalive: object
+
+
+@final
+class HostRegionRegistrar:
+    """Register stable host allocations; unregister them before releasing owners."""
+
+    def __init__(
+        self,
+        register: Callable[[HostRegion], None],
+        unregister: Callable[[HostRegion], None],
+    ) -> None:
+        self._register: Callable[[HostRegion], None] | None = register
+        self._unregister: Callable[[HostRegion], None] | None = unregister
+        self._retained_until_exit = False
+        self._registered: dict[int, _RegisteredHostRegion] = {}
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def register(self, regions: Iterable[HostRegionView]) -> None:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("host region registrar is closed")
+            register = self._register
+            if register is None:
+                raise RuntimeError("host region registrar callbacks were released")
+            for region in regions:
+                if not isinstance(region, HostRegionView):
+                    raise TypeError("host region registration requires a live view")
+                if region._released:
+                    raise RuntimeError("cannot register a released host region")
+                keepalive = region._keepalive
+                if keepalive is None:
+                    raise RuntimeError("cannot register a host region without its owner")
+                address = region.region.address
+                registered = self._registered.get(address)
+                if registered is not None:
+                    if registered.size != region.region.size:
+                        raise RuntimeError(
+                            "registered host address was reused with a different size"
+                        )
+                    continue
+                register(region.region)
+                self._registered[address] = _RegisteredHostRegion(region.region.size, keepalive)
+
+    def close(self) -> None:
+        """Unregister all regions, trying every address before reporting failures."""
+        with self._lock:
+            self._closed = True
+            region_count = len(self._registered)
+            failures: list[BaseException] = []
+            failed_regions: list[tuple[int, _RegisteredHostRegion]] = []
+            unregister = self._unregister
+            if self._registered and unregister is None:
+                self._retain_until_exit()
+                raise RuntimeError("host region registrar lost unregister callback")
+            while self._registered:
+                address, registered = self._registered.popitem()
+                try:
+                    assert unregister is not None
+                    unregister(HostRegion(address, registered.size))
+                except BaseException as error:
+                    failures.append(error)
+                    failed_regions.append((address, registered))
+            for address, registered in reversed(failed_regions):
+                self._registered[address] = registered
+            if failures:
+                self._retain_until_exit()
+                error = RuntimeError(
+                    f"failed to unregister {len(failures)} of {region_count} host regions"
+                )
+                for failure in failures:
+                    error.add_note(repr(failure))
+                failures.clear()
+                del failure
+                # The raised traceback keeps this frame alive; drop the bound callback so a later
+                # successful close can release its owner even while the first error is retained.
+                unregister = None
+                raise error
+            self._register = None
+            self._unregister = None
+
+    def _retain_until_exit(self) -> None:
+        if not self._retained_until_exit:
+            retain_until_exit(self)
+            self._retained_until_exit = True
+
+
+@contextlib.contextmanager
+def host_slot_region(slot: Buffer) -> Iterator[HostRegionView]:
+    """Borrow a pinned slot view from ``HostPool.access`` for a foreign pointer API."""
+    view = _byte_view(slot)
+    try:
+        region = HostRegionView(view, keepalive=slot)
+    except BaseException:
+        view.release()
+        raise
+    try:
+        yield region
+    finally:
+        region.release()
 
 
 def host_buffer_region(buffer: Buffer) -> HostRegionView:
