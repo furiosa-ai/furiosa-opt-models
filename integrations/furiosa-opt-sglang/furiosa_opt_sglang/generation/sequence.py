@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -24,6 +24,13 @@ if TYPE_CHECKING:
 
 # PyTorch erases element types from integer tensor list conversion.
 values = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
+
+
+def call_starts(lengths: Sequence[int], rows: int) -> range:
+    """Starting query row of each decoder call for the supplied request lengths."""
+    if rows < 1:
+        raise ValueError("decoder row capacity must be positive")
+    return range(0, sum(lengths), rows)
 
 
 def forward(
@@ -64,7 +71,7 @@ def paged(
         raise RuntimeError(RELEASED)
     block = decoder.pool.block
     queries = [(i, offset) for i, length in enumerate(lengths) for offset in range(length)]
-    for start in range(0, len(queries), decoder.rows):
+    for start in call_starts(lengths, decoder.rows):
         rows = queries[start : start + decoder.rows]
         query_positions = [positions[i] + offset for i, offset in rows]
         # Rows that take a selected token read none of the uploaded IDs.

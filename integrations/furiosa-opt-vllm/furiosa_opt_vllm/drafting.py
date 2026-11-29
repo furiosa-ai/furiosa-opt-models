@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, cast, final
 
@@ -33,7 +34,7 @@ from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.admission import Refused
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
     from numpy.typing import NDArray
     from vllm.config import ModelConfig
@@ -224,7 +225,9 @@ class _TokenRow:
 @final
 class Drafting:
     """A drafter with a cache of `blocks` blocks, addressed by the block tables of the runner's
-    `requests`. The mapping must remain live so each proposal reads current block tables."""
+    `requests`. The mapping must remain live so each proposal reads current block tables. Token
+    histories and block-table prefixes only grow under an ID; request lifecycle updates retire an
+    ID before replacing either prefix so async matching and snapshots stay incremental."""
 
     def __init__(
         self, drafter: Drafter, blocks: int, requests: Mapping[str, CachedRequestState]
@@ -242,22 +245,41 @@ class Drafting:
             drafter.draft.mask,
         )
 
+    @property
+    def disjoint(self) -> bool:
+        """Whether target and draft placement can execute device calls concurrently."""
+        return self._drafter.device.placement != self._drafter.target_device.placement
+
     def capacity(self, blocks: int, target_bytes_per_block: int) -> int:
         """Target blocks that fit beside this draft's cache."""
         return self._drafter.capacity(blocks, target_bytes_per_block)
 
     def with_cache(self, blocks: int, requests: Mapping[str, CachedRequestState]) -> Drafting:
         """Create a fresh drafting session for a newly sized cache and request table."""
+        self._session.close()
         return Drafting(self._drafter, blocks, requests)
 
     def release_weights(self, *, preserve_copy: bool) -> None:
         """Release draft weights while keeping or dropping their host checkpoint copy."""
-        self._session.release_weights()
-        self._drafter = self._drafter.release_weights(preserve_copy=preserve_copy)
+        drafter = self._drafter.release_weights(preserve_copy=preserve_copy)
+        try:
+            self._session.release_weights()
+        finally:
+            if not self._session.weights_loaded:
+                self._drafter = drafter
 
     def synchronize(self) -> None:
         """Wait for draft forwards before the runner releases draft memory."""
-        self._drafter.synchronize()
+        failures: list[BaseException] = []
+        for synchronize in (self._session.synchronize, self._drafter.synchronize):
+            try:
+                synchronize()
+            except BaseException as error:
+                failures.append(error)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup("draft synchronization failed", failures)
 
     def restore_weights(self, target: Decoder, target_config: ModelConfig) -> None:
         """Restore draft weights and reconnect the live session to the loaded model."""
@@ -279,6 +301,16 @@ class Drafting:
     def propose(self, batch: InputBatch, sampled: list[list[int]], count: int) -> list[list[int]]:
         """Up to `count` greedy drafts after each request's known tokens in `batch`, in batch order;
         none for a request that sampled no token this step."""
+        requests, indices = self._requests(batch, sampled, count)
+        drafted = self._session.propose(requests)
+        result: list[list[int]] = [[] for _ in sampled]
+        for index, proposals in zip(indices, drafted, strict=True):
+            result[index] = list(proposals)
+        return result
+
+    def _requests(
+        self, batch: InputBatch, sampled: list[list[int]], count: int
+    ) -> tuple[list[DraftRequest[str]], list[int]]:
         requests: list[DraftRequest[str]] = []
         indices: list[int] = []
         for index, tokens in enumerate(sampled):
@@ -296,11 +328,30 @@ class Drafting:
                 )
             )
             indices.append(index)
-        proposals = self._session.propose(requests)
-        result: list[list[int]] = [[] for _ in sampled]
-        for index, proposal in zip(indices, proposals, strict=True):
-            result[index] = list(proposal)
-        return result
+        return requests, indices
+
+    def prefetch(
+        self,
+        batch: InputBatch,
+        accepted: Mapping[str, Sequence[int]],
+        count: int,
+    ) -> None:
+        """Submit requests completed by one target call as a single draft batch."""
+        if not count or not accepted:
+            return
+        requests: list[DraftRequest[str]] = []
+        for req_id, accepted_tokens in accepted.items():
+            index = batch.req_id_to_index[req_id]
+            end = int(cast(np.int32, batch.num_tokens_no_spec[index]))
+            request = DraftRequest(
+                req_id,
+                _TokenRow(batch.token_ids_cpu, index, end),
+                end - 1,
+                self._requests[req_id].block_ids,
+                count,
+            )
+            requests.append(request.with_accepted(accepted_tokens))
+        _ = self._session.propose_async(requests)
 
     def retire(self, req_id: str) -> None:
         """Forget what the cache holds of `req_id`, whose blocks vLLM freed or replaced."""
