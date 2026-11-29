@@ -63,6 +63,7 @@ from furiosa_opt_engine._mooncake import (
 )
 from furiosa_opt_engine.cache_transfer import (
     HostStaging,
+    HostStagingCopy,
     HostStagingSlot,
     LayerPageRoutes,
     cache_staging_capacity,
@@ -93,6 +94,15 @@ class _PageOperation:
     start: int
     end: int
     block_hash: Any
+
+
+@dataclass(slots=True)
+class _PendingPageCopy:
+    operations: Sequence[_PageOperation]
+    slots: Sequence[int]
+    reservation: HostStagingSlot
+    copy: HostStagingCopy
+    waited: bool = False
 
 
 def _cache_signature(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> str:
@@ -146,6 +156,16 @@ def _namespace_cache_prefix(vllm_config: VllmConfig, kv_cache_config: KVCacheCon
     if prefix == marker or prefix.startswith(f"{marker}:"):
         return
     extra["cache_prefix"] = f"{marker}:{prefix}" if prefix else marker
+
+
+def _staging_batch_limits(capacity_pages: int, active_workers: int) -> tuple[int, bool]:
+    """Bound each worker's batch so the existing pool can hold two batches per worker."""
+    if capacity_pages <= 0 or active_workers <= 0:
+        raise ValueError("Mooncake staging capacity and active worker count must be positive")
+    pipeline_enabled = capacity_pages >= 2 * active_workers
+    reservations_per_worker = 2 if pipeline_enabled else 1
+    max_batch_pages = max(1, capacity_pages // (active_workers * reservations_per_worker))
+    return max_batch_pages, pipeline_enabled
 
 
 def _oversized_disk_groups(
@@ -262,6 +282,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         self._load_errors_lock = threading.Lock()
         self._load_error_block_ids: set[int] = set()
         self._max_batch_pages = 1
+        self._pipeline_enabled = False
         self._disk_oversized_groups: set[int] = set()
         self._close_lock = threading.Lock()
         self._closing = False
@@ -320,7 +341,9 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         self._staging = staging
         self._staging_region = region
         active_workers = self._load_workers + self._store_workers
-        self._max_batch_pages = max(1, capacity_pages // active_workers)
+        self._max_batch_pages, self._pipeline_enabled = _staging_batch_limits(
+            capacity_pages, active_workers
+        )
         layer_page_bytes = tuple(layer.page_bytes for layer in staging.layout.layers)
         self._disk_oversized_groups = _oversized_disk_groups(
             self._kv_cache_groups,
@@ -561,207 +584,390 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
             sizes.append([layout.layers[layer].page_bytes for layer in layer_ids])
         return addresses, sizes
 
+    def _submit_page_copy(
+        self,
+        cache: engine.decoder.Cache,
+        staging: HostStaging,
+        operations: Sequence[_PageOperation],
+        slots: Sequence[int],
+        reservation: HostStagingSlot,
+        *,
+        to_host: bool,
+    ) -> _PendingPageCopy:
+        try:
+            copy = staging.copy_pages(
+                cache, self._page_routes(operations, slots), reservation, to_host=to_host
+            )
+        except BaseException as operation_error:
+            try:
+                self._release_reservation(staging, reservation)
+            except BaseException as cleanup_error:
+                operation_error.add_note(
+                    f"Mooncake staging reservation cleanup failed: {cleanup_error!r}"
+                )
+            raise
+        return _PendingPageCopy(operations, slots, reservation, copy)
+
+    @staticmethod
+    def _wait_page_copy(pending: _PendingPageCopy) -> None:
+        if pending.waited:
+            return
+        try:
+            pending.copy.wait()
+        finally:
+            pending.waited = True
+
     def _put_pages(self, operations: Sequence[_PageOperation]) -> bool:
         cache, staging = self._require_staging()
+        batches = [
+            operations[offset : offset + self._max_batch_pages]
+            for offset in range(0, len(operations), self._max_batch_pages)
+        ]
+        pipeline_enabled = self._pipeline_enabled and len(batches) > 1
+        active_copies: dict[int, _PendingPageCopy] = {}
+        retained_reservations: set[int] = set()
         all_succeeded = True
-        for offset in range(0, len(operations), self._max_batch_pages):
-            batch = operations[offset : offset + self._max_batch_pages]
+        pending: _PendingPageCopy | None = None
+        batch_index = 0
+
+        def submit(index: int) -> _PendingPageCopy:
+            batch = batches[index]
             reservation = self._take_reservation(len(batch))
-            slots = reservation.slots
-            transport_started = False
-            retain_reservation = False
-            try:
-                staging.copy_pages(
-                    cache, self._page_routes(batch, slots), reservation, to_host=True
-                ).wait()
-                addresses, sizes = self._buffer_values(staging, batch, slots)
-                staging.begin_transport(reservation)
-                transport_started = True
-                put_started = perf_counter()
-                batch_bytes = sum(sum(value_sizes) for value_sizes in sizes)
-                if self.enable_group_semantics and self._supports_group_ids:
-                    self.store_replicate_config.group_ids = [
-                        _make_mooncake_group_id(
-                            self.token_dbs[operation.group].metadata,
-                            operation.key.rsplit("@", 1)[-1],
-                        )
-                        for operation in batch
-                    ]
+            copied = self._submit_page_copy(cache, staging, batch, reservation.slots, reservation, to_host=True)
+            active_copies[reservation.identifier] = copied
+            return copied
+
+        try:
+            if batches:
+                pending = submit(0)
+            while pending is not None:
+                current = pending
+                pending = None
+                self._wait_page_copy(current)
+                next_copy = None
+                if pipeline_enabled and batch_index + 1 < len(batches):
+                    next_copy = submit(batch_index + 1)
+
+                transport_started = False
+                retain_reservation = False
                 try:
-                    results = self._pointer_io.run_pointer_io(
-                        self,
-                        (cast(HostRegionView, self._staging_region),),
-                        partial(
-                            self.store.batch_put_from_multi_buffers,
-                            [operation.key for operation in batch],
-                            addresses,
-                            sizes,
-                            self.store_replicate_config,
-                        ),
-                        partial(require_confirmed_put, count=len(batch)),
-                        "PUT",
+                    addresses, sizes = self._buffer_values(
+                        staging, current.operations, current.slots
                     )
-                except BaseException:
-                    self._record_operation(
-                        "save_put",
-                        put_started,
-                        len(batch),
-                        num_bytes=batch_bytes,
-                        status="error",
-                        num_failed_keys=len(batch),
-                    )
+                    staging.begin_transport(current.reservation)
+                    transport_started = True
+                    succeeded = self._put_batch(current.operations, addresses, sizes)
+                except UnconfirmedMooncakeIO:
+                    retain_reservation = True
+                    retained_reservations.add(current.reservation.identifier)
                     raise
-                succeeded = [result == 0 for result in results]
-                failed_keys = len(batch) - sum(succeeded)
-                self._record_operation(
-                    "save_put",
-                    put_started,
-                    len(batch),
-                    num_bytes=batch_bytes,
-                    status="partial_failure" if failed_keys else "ok",
-                    num_failed_keys=failed_keys,
-                )
-                all_succeeded = all_succeeded and all(succeeded)
-            except UnconfirmedMooncakeIO:
-                retain_reservation = True
-                raise
-            finally:
-                if transport_started and not retain_reservation:
-                    staging.complete_transport(reservation)
-                if not retain_reservation:
-                    self._release_reservation(staging, reservation)
+                finally:
+                    if transport_started and not retain_reservation:
+                        staging.complete_transport(current.reservation)
+                    identifier = current.reservation.identifier
+                    active_copies.pop(identifier, None)
+                    if not retain_reservation:
+                        self._release_reservation(staging, current.reservation)
+                all_succeeded = all_succeeded and succeeded
+
+                batch_index += 1
+                if next_copy is not None:
+                    pending = next_copy
+                elif batch_index < len(batches):
+                    pending = submit(batch_index)
+        except BaseException as operation_error:
+            for identifier, unfinished in tuple(active_copies.items()):
+                try:
+                    self._wait_page_copy(unfinished)
+                except BaseException as cleanup_error:
+                    if isinstance(cleanup_error, UnconfirmedMooncakeIO):
+                        retained_reservations.add(identifier)
+                    operation_error.add_note(
+                        f"Mooncake staging copy cleanup failed: {cleanup_error!r}"
+                    )
+                active_copies.pop(identifier, None)
+                if identifier not in retained_reservations:
+                    try:
+                        self._release_reservation(staging, unfinished.reservation)
+                    except BaseException as cleanup_error:
+                        operation_error.add_note(
+                            f"Mooncake staging reservation cleanup failed: {cleanup_error!r}"
+                        )
+            raise
         return all_succeeded
+
+    def _put_batch(
+        self,
+        operations: Sequence[_PageOperation],
+        addresses: list[list[int]],
+        sizes: list[list[int]],
+    ) -> bool:
+        put_started = perf_counter()
+        batch_bytes = sum(sum(value_sizes) for value_sizes in sizes)
+        if self.enable_group_semantics and self._supports_group_ids:
+            self.store_replicate_config.group_ids = [
+                _make_mooncake_group_id(
+                    self.token_dbs[operation.group].metadata,
+                    operation.key.rsplit("@", 1)[-1],
+                )
+                for operation in operations
+            ]
+        try:
+            results = self._pointer_io.run_pointer_io(
+                self,
+                (cast(HostRegionView, self._staging_region),),
+                partial(
+                    self.store.batch_put_from_multi_buffers,
+                    [operation.key for operation in operations],
+                    addresses,
+                    sizes,
+                    self.store_replicate_config,
+                ),
+                partial(require_confirmed_put, count=len(operations)),
+                "PUT",
+            )
+        except BaseException:
+            self._record_operation(
+                "save_put",
+                put_started,
+                len(operations),
+                num_bytes=batch_bytes,
+                status="error",
+                num_failed_keys=len(operations),
+            )
+            raise
+        succeeded = [result == 0 for result in results]
+        failed_keys = len(operations) - sum(succeeded)
+        self._record_operation(
+            "save_put",
+            put_started,
+            len(operations),
+            num_bytes=batch_bytes,
+            status="partial_failure" if failed_keys else "ok",
+            num_failed_keys=failed_keys,
+        )
+        return all(succeeded)
 
     def _get_pages(self, req_id: str, operations: Sequence[_PageOperation]) -> bool:
         cache, staging = self._require_staging()
+        batches = [
+            operations[offset : offset + self._max_batch_pages]
+            for offset in range(0, len(operations), self._max_batch_pages)
+        ]
+        pipeline_enabled = self._pipeline_enabled and len(batches) > 1
+        active_copies: dict[int, _PendingPageCopy] = {}
+        active_reservations: dict[int, HostStagingSlot] = {}
+        retained_reservations: set[int] = set()
+        pending_copy: _PendingPageCopy | None = None
         all_succeeded = True
-        for offset in range(0, len(operations), self._max_batch_pages):
-            batch = operations[offset : offset + self._max_batch_pages]
-            reservation = self._take_reservation(len(batch))
-            slots = reservation.slots
-            transport_started = False
-            retain_reservation = False
-            try:
-                addresses, sizes = self._buffer_values(staging, batch, slots)
-                keys = [operation.key for operation in batch]
-                load_batches, oversized_key = _load_batches(
-                    keys,
-                    addresses,
-                    sizes,
-                    self.disk_offload_buffer_budget_bytes,
-                )
-                if oversized_key is not None:
-                    key_index = keys.index(oversized_key)
-                    required = _estimate_disk_offload_staging_bytes(sizes[key_index])
-                    assert self.disk_offload_buffer_budget_bytes is not None
-                    logger.warning(
-                        "Skipping Mooncake load for request %s because key %s requires %d "
-                        "staging bytes, exceeding budget %d",
-                        req_id,
-                        oversized_key,
-                        required,
-                        self.disk_offload_buffer_budget_bytes,
+        try:
+            for batch_index, batch in enumerate(batches):
+                reservation = self._take_reservation(len(batch))
+                active_reservations[reservation.identifier] = reservation
+                try:
+                    successful_operations, successful_slots, batch_succeeded = self._get_batch(
+                        req_id, batch, reservation
                     )
-                    self._report_load_errors(operation.block_id for operation in batch)
-                    all_succeeded = False
-                    continue
+                except UnconfirmedMooncakeIO:
+                    retained_reservations.add(reservation.identifier)
+                    raise
+                all_succeeded = all_succeeded and batch_succeeded
 
-                staging.begin_transport(reservation)
-                transport_started = True
-                successful_operations: list[_PageOperation] = []
-                successful_slots: list[int] = []
-                batch_succeeded = True
-                for batch_keys, batch_addresses, batch_sizes, indices in load_batches:
-                    batch_operations = [batch[index] for index in indices]
-                    batch_slots = [slots[index] for index in indices]
-                    capacities = [sum(value_sizes) for value_sizes in batch_sizes]
-                    tiers_by_key = (
-                        _get_replica_tiers_by_key(self.store, batch_keys)
-                        if envs.VLLM_MOONCAKE_STORE_TIER_LOG
-                        else None
-                    )
-                    get_started = perf_counter()
-                    batch_bytes = sum(capacities)
+                if pending_copy is not None:
+                    previous = pending_copy
+                    pending_copy = None
                     try:
-                        results = self._pointer_io.run_pointer_io(
-                            self,
-                            (cast(HostRegionView, self._staging_region),),
-                            partial(
-                                self.store.batch_get_into_multi_buffers,
-                                batch_keys,
-                                batch_addresses,
-                                batch_sizes,
-                            ),
-                            partial(require_confirmed_get, capacities=capacities),
-                            "GET",
+                        self._wait_page_copy(previous)
+                    except BaseException as copy_error:
+                        self._report_load_errors(
+                            operation.block_id for operation in previous.operations
                         )
-                    except BaseException:
-                        self._record_operation(
-                            "load_get",
-                            get_started,
-                            len(batch_keys),
-                            num_bytes=batch_bytes,
-                            status="error",
-                            num_failed_keys=len(batch_keys),
+                        self._report_load_errors(
+                            operation.block_id for operation in successful_operations
                         )
+                        if isinstance(copy_error, UnconfirmedMooncakeIO):
+                            retained_reservations.add(previous.reservation.identifier)
                         raise
-                    if tiers_by_key is not None:
-                        _log_mooncake_load_tier_summary(req_id, batch_keys, results, tiers_by_key)
-                    succeeded = [
-                        result == capacity
-                        for result, capacity in zip(results, capacities, strict=True)
-                    ]
-                    failed_keys = len(batch_keys) - sum(succeeded)
-                    self._record_operation(
-                        "load_get",
-                        get_started,
-                        len(batch_keys),
-                        num_bytes=batch_bytes,
-                        status="partial_failure" if failed_keys else "ok",
-                        num_failed_keys=failed_keys,
-                    )
-                    self._report_load_errors(
-                        operation.block_id
-                        for operation, success in zip(batch_operations, succeeded, strict=True)
-                        if not success
-                    )
-                    successful_operations.extend(
-                        operation
-                        for operation, success in zip(batch_operations, succeeded, strict=True)
-                        if success
-                    )
-                    successful_slots.extend(
-                        slot
-                        for slot, success in zip(batch_slots, succeeded, strict=True)
-                        if success
-                    )
-                    batch_succeeded = batch_succeeded and all(succeeded)
+                    finally:
+                        active_copies.pop(previous.reservation.identifier, None)
+                        if previous.reservation.identifier not in retained_reservations:
+                            active_reservations.pop(previous.reservation.identifier, None)
+                            self._release_reservation(staging, previous.reservation)
 
-                staging.complete_transport(reservation)
-                transport_started = False
                 if successful_operations:
                     try:
-                        staging.copy_pages(
+                        copy = staging.copy_pages(
                             cache,
                             self._page_routes(successful_operations, successful_slots),
                             reservation,
                             to_host=False,
-                        ).wait()
+                        )
                     except BaseException:
                         self._report_load_errors(
                             operation.block_id for operation in successful_operations
                         )
                         raise
-                all_succeeded = all_succeeded and batch_succeeded
-            except UnconfirmedMooncakeIO:
-                retain_reservation = True
-                raise
-            finally:
-                if transport_started and not retain_reservation:
-                    staging.complete_transport(reservation)
-                if not retain_reservation:
+                    pending_copy = _PendingPageCopy(
+                        successful_operations, successful_slots, reservation, copy
+                    )
+                    active_copies[reservation.identifier] = pending_copy
+                else:
+                    active_reservations.pop(reservation.identifier, None)
                     self._release_reservation(staging, reservation)
+
+                if pending_copy is not None and (
+                    not pipeline_enabled or batch_index + 1 == len(batches)
+                ):
+                    completed = pending_copy
+                    pending_copy = None
+                    try:
+                        self._wait_page_copy(completed)
+                    except BaseException as copy_error:
+                        self._report_load_errors(
+                            operation.block_id for operation in completed.operations
+                        )
+                        if isinstance(copy_error, UnconfirmedMooncakeIO):
+                            retained_reservations.add(completed.reservation.identifier)
+                        raise
+                    finally:
+                        active_copies.pop(completed.reservation.identifier, None)
+                        if completed.reservation.identifier not in retained_reservations:
+                            active_reservations.pop(completed.reservation.identifier, None)
+                            self._release_reservation(staging, completed.reservation)
+        except BaseException as operation_error:
+            for identifier, unfinished in tuple(active_copies.items()):
+                try:
+                    self._wait_page_copy(unfinished)
+                except BaseException as cleanup_error:
+                    self._report_load_errors(
+                        operation.block_id for operation in unfinished.operations
+                    )
+                    if isinstance(cleanup_error, UnconfirmedMooncakeIO):
+                        retained_reservations.add(identifier)
+                    operation_error.add_note(
+                        f"Mooncake staging copy cleanup failed: {cleanup_error!r}"
+                    )
+                active_copies.pop(identifier, None)
+            for identifier, reservation in tuple(active_reservations.items()):
+                active_reservations.pop(identifier, None)
+                if identifier not in retained_reservations:
+                    try:
+                        self._release_reservation(staging, reservation)
+                    except BaseException as cleanup_error:
+                        operation_error.add_note(
+                            f"Mooncake staging reservation cleanup failed: {cleanup_error!r}"
+                        )
+            raise
         return all_succeeded
+
+    def _get_batch(
+        self,
+        req_id: str,
+        batch: Sequence[_PageOperation],
+        reservation: HostStagingSlot,
+    ) -> tuple[list[_PageOperation], list[int], bool]:
+        _, staging = self._require_staging()
+        slots = reservation.slots
+        addresses, sizes = self._buffer_values(staging, batch, slots)
+        keys = [operation.key for operation in batch]
+        load_batches, oversized_key = _load_batches(
+            keys,
+            addresses,
+            sizes,
+            self.disk_offload_buffer_budget_bytes,
+        )
+        if oversized_key is not None:
+            key_index = keys.index(oversized_key)
+            required = _estimate_disk_offload_staging_bytes(sizes[key_index])
+            assert self.disk_offload_buffer_budget_bytes is not None
+            logger.warning(
+                "Skipping Mooncake load for request %s because key %s requires %d "
+                "staging bytes, exceeding budget %d",
+                req_id,
+                oversized_key,
+                required,
+                self.disk_offload_buffer_budget_bytes,
+            )
+            self._report_load_errors(operation.block_id for operation in batch)
+            return [], [], False
+
+        transport_started = False
+        retain_reservation = False
+        successful_operations: list[_PageOperation] = []
+        successful_slots: list[int] = []
+        batch_succeeded = True
+        try:
+            staging.begin_transport(reservation)
+            transport_started = True
+            for batch_keys, batch_addresses, batch_sizes, indices in load_batches:
+                batch_operations = [batch[index] for index in indices]
+                batch_slots = [slots[index] for index in indices]
+                capacities = [sum(value_sizes) for value_sizes in batch_sizes]
+                tiers_by_key = (
+                    _get_replica_tiers_by_key(self.store, batch_keys)
+                    if envs.VLLM_MOONCAKE_STORE_TIER_LOG
+                    else None
+                )
+                get_started = perf_counter()
+                batch_bytes = sum(capacities)
+                try:
+                    results = self._pointer_io.run_pointer_io(
+                        self,
+                        (cast(HostRegionView, self._staging_region),),
+                        partial(
+                            self.store.batch_get_into_multi_buffers,
+                            batch_keys,
+                            batch_addresses,
+                            batch_sizes,
+                        ),
+                        partial(require_confirmed_get, capacities=capacities),
+                        "GET",
+                    )
+                except BaseException:
+                    self._record_operation(
+                        "load_get",
+                        get_started,
+                        len(batch_keys),
+                        num_bytes=batch_bytes,
+                        status="error",
+                        num_failed_keys=len(batch_keys),
+                    )
+                    raise
+                if tiers_by_key is not None:
+                    _log_mooncake_load_tier_summary(req_id, batch_keys, results, tiers_by_key)
+                succeeded = [
+                    result == capacity for result, capacity in zip(results, capacities, strict=True)
+                ]
+                failed_keys = len(batch_keys) - sum(succeeded)
+                self._record_operation(
+                    "load_get",
+                    get_started,
+                    len(batch_keys),
+                    num_bytes=batch_bytes,
+                    status="partial_failure" if failed_keys else "ok",
+                    num_failed_keys=failed_keys,
+                )
+                self._report_load_errors(
+                    operation.block_id
+                    for operation, success in zip(batch_operations, succeeded, strict=True)
+                    if not success
+                )
+                successful_operations.extend(
+                    operation
+                    for operation, success in zip(batch_operations, succeeded, strict=True)
+                    if success
+                )
+                successful_slots.extend(
+                    slot for slot, success in zip(batch_slots, succeeded, strict=True) if success
+                )
+                batch_succeeded = batch_succeeded and all(succeeded)
+        except UnconfirmedMooncakeIO:
+            retain_reservation = True
+            raise
+        finally:
+            if transport_started and not retain_reservation:
+                staging.complete_transport(reservation)
+        return successful_operations, successful_slots, batch_succeeded
 
     def _store_request(self, request: ReqMeta) -> bool:
         request_lock = self._save_locks[hash(request.req_id) % len(self._save_locks)]

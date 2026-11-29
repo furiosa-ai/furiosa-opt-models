@@ -7,12 +7,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from furiosa_opt_engine._host_region import host_buffer_region
+from furiosa_opt_engine._mooncake import MooncakeIOGuard, UnconfirmedMooncakeIO
 from furiosa_opt_vllm.mooncake_store import (
     FuriosaMooncakeStoreConnector,
     FuriosaMooncakeStoreWorker,
     _load_batches,
     _namespace_cache_prefix,
     _oversized_disk_groups,
+    _PageOperation,
+    _staging_batch_limits,
 )
 from furiosa_opt_vllm.offload import spec as offload_spec
 
@@ -61,6 +65,300 @@ def test_load_batches_reject_a_single_key_over_raw_disk_budget() -> None:
 
     assert batches == []
     assert oversized_key == "oversized"
+
+
+@pytest.mark.parametrize(
+    ("capacity_pages", "active_workers", "expected"),
+    [
+        (8, 2, (2, True)),
+        (4, 2, (1, True)),
+        (3, 2, (1, False)),
+        (1, 1, (1, False)),
+    ],
+    ids=["two-page-batches", "minimum-pipelined-batch", "insufficient-for-two-reservations", "one-page"],
+)
+def test_staging_batch_limits_keep_two_reservations_within_existing_capacity(
+    capacity_pages: int,
+    active_workers: int,
+    expected: tuple[int, bool],
+) -> None:
+    assert _staging_batch_limits(capacity_pages, active_workers) == expected
+
+
+class _FakeCopy:
+    def __init__(self, staging: _FakeStaging, reservation_id: int, direction: str) -> None:
+        self.staging = staging
+        self.reservation_id = reservation_id
+        self.direction = direction
+        self.wait_count = 0
+
+    def wait(self) -> None:
+        self.wait_count += 1
+        self.staging.copying.pop(self.reservation_id)
+        self.staging.events.append(("copy_wait", self.reservation_id, self.direction))
+        if self.reservation_id in self.staging.fail_copy_wait_ids:
+            raise RuntimeError("fake DMA copy failed")
+
+
+class _FakeStaging:
+    def __init__(self, capacity_pages: int) -> None:
+        self.layout = SimpleNamespace(capacity_pages=capacity_pages)
+        self.active: dict[int, SimpleNamespace] = {}
+        self.copying: dict[int, _FakeCopy] = {}
+        self.transporting: set[int] = set()
+        self.events: list[tuple] = []
+        self.copied_routes: list[tuple[int, dict]] = []
+        self.fail_copy_wait_ids: set[int] = set()
+        self.next_identifier = 0
+        self.max_active = 0
+
+    def acquire(self, page_count: int, *, timeout: float) -> SimpleNamespace:
+        del timeout
+        free_slots = [
+            slot
+            for slot in range(self.layout.capacity_pages)
+            if slot not in {reserved for reservation in self.active.values() for reserved in reservation.slots}
+        ]
+        assert len(free_slots) >= page_count, "pipeline exceeded the configured staging capacity"
+        identifier = self.next_identifier
+        self.next_identifier += 1
+        reservation = SimpleNamespace(identifier=identifier, slots=tuple(free_slots[:page_count]))
+        self.active[identifier] = reservation
+        self.max_active = max(self.max_active, len(self.active))
+        self.events.append(("acquire", identifier))
+        return reservation
+
+    def copy_pages(self, cache, routes: dict, reservation, *, to_host: bool) -> _FakeCopy:
+        del cache
+        assert reservation.identifier in self.active
+        assert reservation.identifier not in self.transporting
+        direction = "d2h" if to_host else "h2d"
+        copy = _FakeCopy(self, reservation.identifier, direction)
+        self.copying[reservation.identifier] = copy
+        self.copied_routes.append((reservation.identifier, routes))
+        self.events.append(("copy_submit", reservation.identifier, direction))
+        return copy
+
+    def begin_transport(self, reservation) -> None:
+        assert reservation.identifier not in self.copying, "transport overlapped a copy on one reservation"
+        assert reservation.identifier not in self.transporting
+        self.transporting.add(reservation.identifier)
+        self.events.append(("transport_begin", reservation.identifier))
+
+    def complete_transport(self, reservation) -> None:
+        self.transporting.remove(reservation.identifier)
+        self.events.append(("transport_complete", reservation.identifier))
+
+    def release(self, reservation) -> None:
+        assert reservation.identifier not in self.copying, "released a reservation with DMA in flight"
+        assert reservation.identifier not in self.transporting, (
+            "released a reservation with Store I/O in flight"
+        )
+        self.active.pop(reservation.identifier)
+        self.events.append(("release", reservation.identifier))
+
+
+class _DirectPointerIO:
+    def ensure_safe(self) -> None:
+        pass
+
+    def run_pointer_io(self, _owner, _regions, operation, validate, _operation_name):
+        return validate(operation())
+
+
+class _FakeStore:
+    def __init__(self, staging: _FakeStaging) -> None:
+        self.staging = staging
+        self.put_results: dict[str, list[int]] = {}
+        self.get_results: dict[str, list[int]] = {}
+        self.put_pending_expectations: list[bool] = []
+
+    def batch_put_from_multi_buffers(self, keys, _addresses, _sizes, _config):
+        reservation_id = next(iter(self.staging.transporting))
+        pending = set(self.staging.copying)
+        assert reservation_id not in pending
+        if self.put_pending_expectations:
+            expected_pending = self.put_pending_expectations.pop(0)
+            assert bool(pending) is expected_pending
+        self.staging.events.append(("put_start", keys[0], reservation_id))
+        results = self.put_results.get(keys[0], [0] * len(keys))
+        self.staging.events.append(("put_end", keys[0], reservation_id))
+        return results
+
+    def batch_get_into_multi_buffers(self, keys, _addresses, sizes):
+        reservation_id = next(iter(self.staging.transporting))
+        assert reservation_id not in self.staging.copying
+        pending = set(self.staging.copying)
+        assert all(identifier != reservation_id for identifier in pending)
+        self.staging.events.append(("get_start", keys[0], reservation_id, bool(pending)))
+        default = [sum(size) for size in sizes]
+        results = [
+            value
+            for key, capacity in zip(keys, default, strict=True)
+            for value in self.get_results.get(key, [capacity])
+        ]
+        self.staging.events.append(("get_end", keys[0], reservation_id))
+        return results
+
+
+def _pipeline_worker(capacity_pages: int, *, pointer_io=None):
+    worker = object.__new__(FuriosaMooncakeStoreWorker)
+    cache = object()
+    staging = _FakeStaging(capacity_pages)
+    store = _FakeStore(staging)
+    worker._cache = cache
+    worker._staging = staging
+    worker._closed = False
+    worker._closing = False
+    worker._pipeline_enabled = True
+    worker._max_batch_pages = 1
+    worker._pointer_io = pointer_io or _DirectPointerIO()
+    worker._require_staging = lambda: (cache, staging)
+    worker._page_routes = lambda operations, slots: {
+        0: tuple(
+            (operation.block_id, slot) for operation, slot in zip(operations, slots, strict=True)
+        )
+    }
+    worker._buffer_values = lambda _staging, operations, slots: (
+        [[slot] for _operation, slot in zip(operations, slots, strict=True)],
+        [[1] for _operation in operations],
+    )
+    worker._staging_region = object()
+    worker._record_operation = lambda *args, **kwargs: None
+    worker._report_load_errors = lambda block_ids: worker.load_errors.update(block_ids)
+    worker.load_errors = set()
+    worker.store = store
+    worker.store_replicate_config = object()
+    worker.enable_group_semantics = False
+    worker._supports_group_ids = False
+    worker.disk_offload_buffer_budget_bytes = None
+    return worker, staging, store
+
+
+def _page_operations(count: int) -> list[_PageOperation]:
+    return [
+        _PageOperation(0, index, f"key-{index}", index, index + 1, f"hash-{index}")
+        for index in range(count)
+    ]
+
+
+def test_put_pipeline_submits_next_dma_before_current_put_and_stays_depth_two() -> None:
+    worker, staging, store = _pipeline_worker(2)
+    store.put_pending_expectations = [True, True, False]
+
+    assert worker._put_pages(_page_operations(3))
+
+    events = staging.events
+    next_copy = events.index(("copy_submit", 1, "d2h"))
+    first_put_start = next(
+        i for i, event in enumerate(events) if event[0:2] == ("put_start", "key-0")
+    )
+    first_put_end = next(i for i, event in enumerate(events) if event[0:2] == ("put_end", "key-0"))
+    next_copy_wait = events.index(("copy_wait", 1, "d2h"))
+    assert next_copy < first_put_start < first_put_end < next_copy_wait
+    assert staging.max_active == 2
+    assert not staging.active
+    assert not staging.copying
+    assert not staging.transporting
+
+
+def test_get_pipeline_overlaps_next_get_with_h2d_and_preserves_partial_results() -> None:
+    worker, staging, store = _pipeline_worker(2)
+    store.get_results["key-1"] = [0]
+
+    assert not worker._get_pages("request", _page_operations(3))
+
+    events = staging.events
+    first_h2d = events.index(("copy_submit", 0, "h2d"))
+    second_get_start = next(
+        i for i, event in enumerate(events) if event[0:2] == ("get_start", "key-1")
+    )
+    second_get_end = next(i for i, event in enumerate(events) if event[0:2] == ("get_end", "key-1"))
+    first_h2d_wait = events.index(("copy_wait", 0, "h2d"))
+    assert first_h2d < second_get_start < second_get_end < first_h2d_wait
+    assert worker.load_errors == {1}
+    assert [routes for _reservation, routes in staging.copied_routes] == [
+        {0: ((0, 0),)},
+        {0: ((2, 0),)},
+    ]
+    assert staging.max_active == 2
+    assert not staging.active
+    assert not staging.copying
+    assert not staging.transporting
+
+
+@pytest.mark.parametrize(
+    ("capacity_pages", "operation_count", "pipeline_enabled"),
+    [(2, 1, True), (1, 2, False)],
+    ids=["single-batch", "capacity-fallback"],
+)
+def test_put_sequential_fallback_waits_for_copy_before_store(
+    capacity_pages: int,
+    operation_count: int,
+    pipeline_enabled: bool,
+) -> None:
+    worker, staging, store = _pipeline_worker(capacity_pages)
+    worker._pipeline_enabled = pipeline_enabled
+    store.put_pending_expectations = [False] * operation_count
+
+    assert worker._put_pages(_page_operations(operation_count))
+
+    events = staging.events
+    for identifier in range(operation_count):
+        copy_wait = events.index(("copy_wait", identifier, "d2h"))
+        put_start = next(
+            i for i, event in enumerate(events) if event[0:2] == ("put_start", f"key-{identifier}")
+        )
+        assert copy_wait < put_start
+    assert staging.max_active <= 1
+
+
+def test_put_unconfirmed_io_drains_prefetch_and_retains_uncertain_reservation() -> None:
+    guard = MooncakeIOGuard()
+    worker, staging, store = _pipeline_worker(2, pointer_io=guard)
+    region = host_buffer_region(bytearray(16))
+    worker._staging_region = region
+    store.put_results["key-0"] = []
+
+    with pytest.raises(UnconfirmedMooncakeIO):
+        worker._put_pages(_page_operations(2))
+
+    retained_id = next(iter(staging.transporting))
+    assert set(staging.active) == {retained_id}
+    assert staging.copying == {}
+    assert region._retained
+    assert ("copy_wait", 1, "d2h") in staging.events
+
+
+def test_get_unconfirmed_io_drains_prior_h2d_and_retains_uncertain_reservation() -> None:
+    guard = MooncakeIOGuard()
+    worker, staging, store = _pipeline_worker(2, pointer_io=guard)
+    region = host_buffer_region(bytearray(16))
+    worker._staging_region = region
+    store.get_results["key-1"] = []
+
+    with pytest.raises(UnconfirmedMooncakeIO):
+        worker._get_pages("request", _page_operations(2))
+
+    retained_id = next(iter(staging.transporting))
+    assert set(staging.active) == {retained_id}
+    assert staging.copying == {}
+    assert region._retained
+    assert ("copy_wait", 0, "h2d") in staging.events
+
+
+def test_get_copy_failure_reports_failed_and_not_yet_copied_pages() -> None:
+    worker, staging, _store = _pipeline_worker(2)
+    staging.fail_copy_wait_ids.add(0)
+
+    with pytest.raises(RuntimeError, match="fake DMA copy failed"):
+        worker._get_pages("request", _page_operations(2))
+
+    assert worker.load_errors == {0, 1}
+    assert [routes for _reservation, routes in staging.copied_routes] == [{0: ((0, 0),)}]
+    assert staging.active == {}
+    assert staging.copying == {}
+    assert staging.transporting == set()
 
 
 def test_store_prefix_namespaces_engine_bytes_and_is_idempotent() -> None:
