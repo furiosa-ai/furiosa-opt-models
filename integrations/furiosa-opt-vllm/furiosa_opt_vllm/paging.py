@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, assert_never, cast
 
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 from vllm.v1.sample.logits_processor import build_logitsprocs
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
@@ -31,21 +31,31 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
         case _:
             assert_never(runner.model)
     config = runner.vllm_config.model_config
+    text = getattr(config.hf_config, "text_config", config.hf_config)
     # PyTorch exposes its named dtypes through an untyped module lookup.
     dtype = cast("torch.dtype", getattr(torch, loaded.kv_cache))
     specs: dict[str, KVCacheSpec] = {}
     for group in cache.groups:
         pool = cache.pools[group.pool]
-        match group.kind:
-            case engine.decoder.Kind.Paged() if group.window is None:
-                spec = FullAttentionSpec(
-                    block_size=pool.block,
-                    num_kv_heads=config.get_num_kv_heads(runner.vllm_config.parallel_config),
-                    head_size=config.get_head_size(),
-                    dtype=dtype,
-                )
-            case _:
-                raise NotImplementedError("the plugin pages only full-history attention groups")
+        if not isinstance(group.kind, engine.decoder.Kind.Paged):
+            raise NotImplementedError("the plugin pages attention cache groups")
+        window = group.window
+        full = window is None
+        heads = getattr(text, "num_global_key_value_heads", None) if full else None
+        head_size = getattr(text, "global_head_dim", None) if full else None
+        heads = heads or config.get_num_kv_heads(runner.vllm_config.parallel_config)
+        head_size = head_size or config.get_head_size()
+        arguments = dict(
+            block_size=pool.block,
+            num_kv_heads=heads,
+            head_size=head_size,
+            dtype=dtype,
+        )
+        spec = (
+            FullAttentionSpec(**arguments)
+            if window is None
+            else SlidingWindowSpec(**arguments, sliding_window=window)
+        )
         if spec.page_size_bytes != pool.bytes:
             raise ValueError(
                 f"the engine pages {pool.bytes} bytes a block, vLLM {spec.page_size_bytes}"

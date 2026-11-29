@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, assert_never, final
 
+from vllm.distributed.ec_transfer import has_ec_transfer
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
 
 from furiosa_opt_vllm import embedding, encoder, generation, load, paging, request
@@ -61,7 +63,13 @@ class FuriosaModelRunner(Runner):
         self.kv_connector.pre_forward(scheduler_output)
         match self.model:
             case Decoder():
-                output = sequence.forward(self, self.model, scheduler_output)
+                if has_ec_transfer():
+                    with ECConnectorModelRunnerMixin.maybe_get_ec_connector_output(
+                        scheduler_output, encoder_cache=self.encoder_cache
+                    ):
+                        output = sequence.forward(self, self.model, scheduler_output)
+                else:
+                    output = sequence.forward(self, self.model, scheduler_output)
             case _:
                 assert_never(self.model)
         self.kv_connector.finish_forward()

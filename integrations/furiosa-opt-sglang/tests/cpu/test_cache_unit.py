@@ -1,8 +1,69 @@
 """Pure-host hierarchical KV page parsing, coalescing, and Mamba pool slot contracts."""
 
 from collections.abc import Sequence
+from types import SimpleNamespace
 
 import pytest
+
+
+def test_interleaved_gemma_groups_keep_their_declared_page_geometry() -> None:
+    import torch
+
+    from furiosa_opt_sglang.cache import Pages
+
+    sliding = SimpleNamespace(block=16, bytes=16 * 2 * 8 * 256 * 2)
+    full = SimpleNamespace(block=16, bytes=16 * 2 * 1 * 512 * 2)
+    spec = SimpleNamespace(
+        pools=(sliding, full),
+        groups=(
+            SimpleNamespace(pool=0, window=256, layers=[0, 2]),
+            SimpleNamespace(pool=1, window=None, layers=[1]),
+        ),
+    )
+    checkpoint = SimpleNamespace(
+        config={
+            "text_config": {
+                "num_key_value_heads": 8,
+                "head_dim": 256,
+                "num_global_key_value_heads": 1,
+                "global_head_dim": 512,
+            }
+        }
+    )
+    model = SimpleNamespace(kv_cache="bfloat16", parallel=1)
+    decoder = SimpleNamespace(cache_spec=spec, checkpoint=checkpoint, model=model, pool=sliding)
+
+    pages = Pages.parse(decoder, 8, 256)
+
+    assert [(page.pool, page.storage, page.heads, page.width) for page in pages.layers] == [
+        (sliding, 0, 8, 256),
+        (full, 2, 1, 512),
+        (sliding, 1, 8, 256),
+    ]
+    assert all(page.dtype == torch.bfloat16 for page in pages.layers)
+
+
+def test_cache_storage_order_preserves_contiguous_models() -> None:
+    import torch
+
+    from furiosa_opt_sglang.cache import Pages
+
+    pool = SimpleNamespace(block=16, bytes=16 * 2 * 8 * 128 * 2)
+    spec = SimpleNamespace(
+        pools=(pool,),
+        groups=(SimpleNamespace(pool=0, window=None, layers=range(4)),),
+    )
+    decoder = SimpleNamespace(
+        cache_spec=spec,
+        checkpoint=SimpleNamespace(config={"num_key_value_heads": 8, "head_dim": 128}),
+        model=SimpleNamespace(kv_cache="bfloat16", parallel=1),
+        pool=pool,
+    )
+
+    pages = Pages.parse(decoder, 8, 128)
+
+    assert [(page.storage, page.pool) for page in pages.layers] == [(i, pool) for i in range(4)]
+    assert all(page.dtype == torch.bfloat16 for page in pages.layers)
 
 
 @pytest.mark.parametrize(

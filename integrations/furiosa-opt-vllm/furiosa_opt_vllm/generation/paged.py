@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, TypeAlias
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.batch import operand
+from furiosa_opt_vllm.generation.media import overrides as media_overrides
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -61,6 +62,7 @@ def forward(runner: Runner, entry: Entry, call: Call[str], feed: Feed) -> engine
     cache = runner.cache
     if cache is None:
         raise RuntimeError("initialize_kv_cache must precede paged execution")
+    model = runner.state
     # --8<-- [start:execute]
     kept = set(call.kept)
     requests: list[engine.decoder.Request] = []
@@ -79,8 +81,22 @@ def forward(runner: Runner, entry: Entry, call: Call[str], feed: Feed) -> engine
                 raise RuntimeError("rows with known tokens need the uploaded IDs")
             head_keep = keep if tail is None or feed.every else engine.decoder.Keep.NONE
             tokens = feed.operand[head[0] : head[-1] + 1]
+            media = media_overrides(
+                model,
+                runner.requests[request.sequence],
+                runner.encoder_cache,
+                request.cached,
+                request.cached + len(head),
+            )
             requests.append(
-                engine.decoder.Request(blocks, request.cached, tokens, head_keep, adapter=slot)
+                engine.decoder.Request(
+                    blocks,
+                    request.cached,
+                    tokens,
+                    head_keep,
+                    adapter=slot,
+                    overrides=media,
+                )
             )
         if tail is not None:
             selector, index = tail

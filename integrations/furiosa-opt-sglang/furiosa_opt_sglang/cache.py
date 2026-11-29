@@ -22,30 +22,60 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
-class Pages:
-    """A decoder's paged keys and values as the token pool keeps them: blocks of `pool`'s format for
-    each of `layers`, a part of each block on every one of `chips` chips, where a token's row holds
-    `heads` keys, then as many values, of `width` elements of `dtype` each, which the engine does
-    not report."""
+class LayerPage:
+    """One model layer's block format and its slot in the engine's group-ordered storage."""
 
     pool: engine.decoder.Pool
-    layers: range
+    storage: int
     chips: int
     dtype: torch.dtype
     heads: int
     width: int
 
+
+@dataclass(frozen=True, slots=True)
+class Pages:
+    """The engine cache's paged storage, indexed by model layer for SGLang's flat KV API."""
+
+    layers: tuple[LayerPage, ...]
+
     @classmethod
-    def parse(cls, decoder: Decoder, heads: int, width: int) -> Self:
-        """Refuse a row format whose blocks the engine sizes otherwise."""
+    def parse(cls, decoder: Decoder, heads: int, head: int | None = None) -> Self:
+        """Map each interleaved model layer to its group-ordered engine page."""
         if decoder.model is None:
             raise RuntimeError(RELEASED)
         # PyTorch exposes its named dtypes through an untyped module lookup.
         dtype = cast("torch.dtype", getattr(torch, decoder.model.kv_cache))
-        size = decoder.pool.block * 2 * heads * width * dtype.itemsize
-        if size != decoder.pool.bytes:
-            raise ValueError(f"the engine pages {decoder.pool.bytes} bytes a block, SGLang {size}")
-        return cls(decoder.pool, decoder.layers, decoder.model.chips, dtype, heads, width)
+        spec = decoder.cache_spec
+        document = decoder.checkpoint.config or {}
+        text = document.get("text_config", document)
+        text = text if isinstance(text, dict) else {}
+        layer_pages: dict[int, LayerPage] = {}
+        storage = 0
+        for group in spec.groups:
+            pool = spec.pools[group.pool]
+            full = len(spec.groups) > 1 and group.window is None
+            global_heads = text.get("num_global_key_value_heads") if full else None
+            global_width = text.get("global_head_dim") if full else None
+            layer_heads = global_heads if type(global_heads) is int else heads
+            width = global_width if type(global_width) is int else head
+            row_bytes = 2 * pool.block * layer_heads * dtype.itemsize
+            width = width or pool.bytes // row_bytes
+            if width == 0 or pool.bytes % (row_bytes * width):
+                raise ValueError("an engine page does not hold whole, nonempty key and value rows")
+            for layer in group.layers:
+                if layer in layer_pages:
+                    raise ValueError(f"cache layer {layer} belongs to more than one group")
+                layer_pages[layer] = LayerPage(
+                    pool, storage, decoder.model.parallel, dtype, layer_heads, width
+                )
+                storage += 1
+        layer_count = len(layer_pages)
+        if layer_count == 0:
+            raise ValueError("cache groups contain no model layers")
+        if sorted(layer_pages) != list(range(layer_count)):
+            raise ValueError("cache groups must cover every model layer")
+        return cls(tuple(layer_pages[layer] for layer in range(layer_count)))
 
 
 @final
@@ -54,16 +84,16 @@ class Cache(KVCache):
     saver drops the storage and allocates it again."""
 
     def __init__(self, spec: engine.decoder.CacheSpec, pages: Pages, size: int) -> None:
-        block, layers = pages.pool.block, pages.layers
+        block = pages.layers[0].pool.block
         super().__init__(
             size,
             block,
-            pages.dtype,
-            len(layers),
+            pages.layers[0].dtype,
+            len(pages.layers),
             "cpu",
             enable_memory_saver=False,
-            start_layer=layers.start,
-            end_layer=layers.stop - 1,
+            start_layer=0,
+            end_layer=len(pages.layers) - 1,
         )
         self.pages = pages
         # The token pool's pages, rounded up, and its dummy page; None while released.
@@ -175,7 +205,8 @@ def copy(
     cache: Cache, layer: int, indices: torch.Tensor, values: torch.Tensor | None = None
 ) -> torch.Tensor:
     """The `layer` rows at `indices` on the host, after writing `values` there when given."""
-    pages, page, dtype = cache.pages, cache.page_size, cache.dtype
+    page, dtype = cache.page_size, cache.dtype
+    pages = cache.pages.layers[layer]
     shape = (2, pages.heads, pages.width)
     if indices.numel() == 0:
         return torch.empty((0, *shape), dtype=dtype)
@@ -186,7 +217,7 @@ def copy(
     integers = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
     if cache.storage is None:
         raise RuntimeError(RELEASED)
-    size, storage = pages.pool.bytes, cache.storage.layers[layer]
+    size, storage = pages.pool.bytes, cache.storage.layers[pages.storage]
     windows = [storage.slice(block * size, size) for block in integers(blocks)]
 
     def read(window: engine.HbmBuffer) -> torch.Tensor:
