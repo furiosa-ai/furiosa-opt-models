@@ -27,6 +27,8 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.registry import initialize_model
 
+from .transformer import prepare_transformer
+
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
@@ -44,7 +46,7 @@ class PreparedCall(Protocol):
 
 
 class Component(Protocol):
-    """Native checked preparation of the framework module's arguments and uploads."""
+    """Native preparation and upload of the component's operands."""
 
     @property
     def prepare(self) -> Callable[..., PreparedCall]: ...
@@ -68,15 +70,21 @@ class Config(BaseModel):
 class Adapter(nn.Module):
     """A tensor-free module that computes through an engine component in place of `skeleton`."""
 
-    def __init__(self, component: Component, skeleton: nn.Module) -> None:
+    def __init__(
+        self,
+        component: Component,
+        skeleton: nn.Module,
+        prepare: Callable[..., PreparedCall] | None = None,
+    ) -> None:
         super().__init__()
         self.component = component
+        self._prepare = component.prepare if prepare is None else prepare
         # Outside the module registry, so traversals and device moves skip the replaced module.
         object.__setattr__(self, "skeleton", skeleton)
 
     @override
     def forward(self, *args: object, **kwargs: object) -> object:
-        host = self.component.prepare(*args, **kwargs).forward().to_host()
+        host = self._prepare(*args, **kwargs).forward().to_host()
         return self._host(host)
 
     def encode_ids(self, input_ids: object, **media: object) -> object:
@@ -94,7 +102,8 @@ class Adapter(nn.Module):
         self, decide: Callable[[tuple[float, float] | None], bool], /, **kwargs: object
     ) -> tuple[torch.Tensor, torch.Tensor]:
         component = cast("engine.minimax_h3.Transformer", self.component)
-        host = component.prepare(**kwargs).forward_cached(decide).to_host()
+        prepared = cast("engine.minimax_h3.PreparedStep", self._prepare(**kwargs))
+        host = prepared.forward_cached(decide).to_host()
         try:
             return cast(tuple[torch.Tensor, torch.Tensor], self._host(host))
         except BaseException:
@@ -177,7 +186,12 @@ def compose(pipeline: nn.Module, components: Mapping[str, Component]) -> nn.Modu
     for name, component in components.items():
         # A framework wrapper keeps its tiling and reaches the checkpoint architecture as `model`.
         architecture = dict(modules[name].named_children()).get("model", modules[name])
-        adapter = Adapter(component, architecture)
+        prepare = (
+            partial(prepare_transformer, cast("engine.minimax_h3.Transformer", component))
+            if name == "transformer"
+            else None
+        )
+        adapter = Adapter(component, architecture, prepare)
         for alias, child in [*pipeline.named_modules(remove_duplicate=False)]:
             if child is architecture:
                 pipeline.set_submodule(alias, adapter)

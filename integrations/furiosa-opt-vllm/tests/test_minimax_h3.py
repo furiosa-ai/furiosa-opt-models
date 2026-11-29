@@ -27,6 +27,8 @@ import pytest
 import torch
 from torch import nn
 
+from furiosa_opt_vllm.omni.transformer import prepare_transformer
+
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.diffusion.worker.utils import StepRequestState
@@ -405,7 +407,7 @@ def test_refuses_same_thread_calls_while_handle_is_live(
 ) -> None:
     native, kwargs = h3_pipeline.transformer, h3_forward.kwargs
     reason = "cannot reenter an H3 pipeline while this thread holds"
-    prepared = native.prepare(**kwargs)
+    prepared = prepare_transformer(native, **kwargs)
     with pytest.raises(RuntimeError, match=reason):
         native.reset_cache()
     with pytest.raises(RuntimeError, match=reason):
@@ -413,9 +415,9 @@ def test_refuses_same_thread_calls_while_handle_is_live(
     output = prepared.forward()
     output.wait()
     with pytest.raises(RuntimeError, match=reason):
-        _ = native.prepare(**kwargs)
+        _ = prepare_transformer(native, **kwargs)
     finite_output(output.to_host())
-    unused = native.prepare(**kwargs)
+    unused = prepare_transformer(native, **kwargs)
     del unused
     native.reset_cache()
 
@@ -428,7 +430,7 @@ def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward:
     audio = torch.zeros(2, 32, 207, dtype=torch.float32)
     calls: list[tuple[str, Callable[[], object]]] = [
         ("reset", native.reset_cache),
-        ("transformer", lambda: native.prepare(**kwargs)),
+        ("transformer", lambda: prepare_transformer(native, **kwargs)),
         ("text", lambda: h3_pipeline.text.prepare(ids)),
         ("video", lambda: h3_pipeline.video.prepare(video, frame_num=1)),
         ("audio", lambda: h3_pipeline.audio.prepare(audio)),
@@ -449,11 +451,11 @@ def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward:
         return True
 
     native.reset_cache()
-    finite_output(native.prepare(**kwargs).forward_cached(decide).to_host())
+    finite_output(prepare_transformer(native, **kwargs).forward_cached(decide).to_host())
     if not invoked:
         pytest.fail("native H3 did not invoke its decision callback", pytrace=False)
     # The caught refusals leave the outer evaluation and subsequent ordinary calls usable.
-    finite_output(native.prepare(**kwargs).forward().to_host())
+    finite_output(prepare_transformer(native, **kwargs).forward().to_host())
     _ = tensor(
         torch.from_numpy(h3_pipeline.text.prepare(ids).forward().to_host()).view(torch.bfloat16),
         (1, 5120),
@@ -469,7 +471,7 @@ def test_callback_exception_invalidates_cache(
 ) -> None:
     native, kwargs = h3_pipeline.transformer, h3_forward.kwargs
     native.reset_cache()
-    expected = native.prepare(**kwargs).forward_cached(lambda _: True).to_host()
+    expected = prepare_transformer(native, **kwargs).forward_cached(lambda _: True).to_host()
     failure = LookupError("opt H3 callback failure")
 
     def fail(means: Statistics) -> bool:
@@ -483,7 +485,7 @@ def test_callback_exception_invalidates_cache(
     kind = RuntimeError if failure_kind == "reentry" else LookupError
     reason = "cannot reenter" if failure_kind == "reentry" else "opt H3 callback failure"
     with pytest.raises(kind, match=reason) as caught:
-        _ = native.prepare(**kwargs).forward_cached(fail).to_host()
+        _ = prepare_transformer(native, **kwargs).forward_cached(fail).to_host()
     if failure_kind == "python" and caught.value is not failure:
         pytest.fail("native binding replaced the callback exception", pytrace=False)
 
@@ -492,12 +494,12 @@ def test_callback_exception_invalidates_cache(
             pytest.fail("failed callback left a published cache", pytrace=False)
         return True
 
-    actual = native.prepare(**kwargs).forward_cached(recover).to_host()
+    actual = prepare_transformer(native, **kwargs).forward_cached(recover).to_host()
     finite_output(actual)
     if any(not np.array_equal(left, right) for left, right in zip(actual, expected, strict=True)):
         pytest.fail("callback recovery changed a forced-compute output", pytrace=False)
     # The recovered anchor can also serve the cached branch on the next call.
-    finite_output(native.prepare(**kwargs).forward_cached(lambda _: False).to_host())
+    finite_output(prepare_transformer(native, **kwargs).forward_cached(lambda _: False).to_host())
 
 
 @pytest.mark.usefixtures("callback_deadline")
@@ -532,7 +534,7 @@ def test_callback_allows_queued_other_thread_reset(
 
     native.reset_cache()
     try:
-        finite_output(native.prepare(**kwargs).forward_cached(decide).to_host())
+        finite_output(prepare_transformer(native, **kwargs).forward_cached(decide).to_host())
     finally:
         # Never join inside the callback: the reset legitimately waits for this call to finish.
         if worker.ident is not None:
@@ -545,4 +547,4 @@ def test_callback_allows_queued_other_thread_reset(
             pytest.fail("queued reset did not invalidate the completed call's cache", pytrace=False)
         return True
 
-    finite_output(native.prepare(**kwargs).forward_cached(fresh).to_host())
+    finite_output(prepare_transformer(native, **kwargs).forward_cached(fresh).to_host())

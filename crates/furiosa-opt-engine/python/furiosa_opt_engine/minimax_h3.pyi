@@ -151,9 +151,24 @@ class Transformer(Component):
     r"""
     Transformer evaluations and optional retained rows, with solver updates in the framework.
     """
-    def prepare(self, *args: typing.Any, **kwargs: typing.Any) -> PreparedStep:
+    def prepare(
+        self,
+        *,
+        prompt: engine.HostTensor,
+        video: engine.HostTensor,
+        audio: engine.HostTensor,
+        positions: engine.HostTensor,
+        times: tuple[builtins.float, builtins.float],
+        text_rows: typing.Sequence[builtins.int],
+        audio_rows: typing.Sequence[builtins.int],
+        video_rows: typing.Sequence[builtins.int],
+        selected_video: typing.Sequence[builtins.int],
+        bounds: typing.Sequence[builtins.int],
+        video_mask: typing.Sequence[builtins.bool],
+        audio_mask: typing.Sequence[builtins.bool],
+    ) -> PreparedStep:
         r"""
-        Check framework arguments and upload operands explicitly, retaining exclusive staging.
+        Check host operands and upload them, retaining exclusive staging.
         """
     def reset_cache(self) -> None:
         r"""

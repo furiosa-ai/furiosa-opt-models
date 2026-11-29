@@ -239,3 +239,86 @@ def test_framework_uses_the_preflight_snapshot(
     first, _ = moving_checkpoint
     assert loaded == [first / "FL2VA"]
     assert config.model == "test-org/checkpoint" and config.revision == revision
+
+
+@pytest.fixture
+def transformer_kwargs() -> dict[str, object]:
+    """A small Omni-shaped call that needs no checkpoint or device."""
+    import torch
+
+    def rows(values: list[int]) -> dict[str, torch.Tensor]:
+        return {"position_ids": torch.tensor(values, dtype=torch.int64)}
+
+    return {
+        "x": torch.zeros(1, 4, 96, dtype=torch.float32),
+        "audio_x": torch.zeros(1, 4, 32, dtype=torch.float32),
+        "img_position_ids": torch.arange(12, dtype=torch.float64).view(1, 3, 4).transpose(1, 2),
+        "prompt_embeds": torch.ones(1, 5120, dtype=torch.bfloat16),
+        "unique_timesteps": torch.tensor([0.25, 0.75], dtype=torch.float32),
+        "inverse_indices": torch.tensor([1, 0, 0, 1], dtype=torch.int64),
+        "token_tags": torch.tensor([0, 2, 1, 0], dtype=torch.int64),
+        "update_mask": torch.tensor([False], dtype=torch.bool),
+        "img_pos_info": rows([0]),
+        "audio_pos_info": rows([1]),
+        "text_pos_info": rows([2]),
+        "img_pos_for_infer_output_info": rows([0]),
+        "packed_seq_params": {
+            "num_requests": 1,
+            "cu_seqlens_q": torch.tensor([0, 3, 4], dtype=torch.int32),
+            "max_seqlen_q": 3,
+        },
+        "refiner_packed_seq_params": {
+            "cu_seqlens_q": torch.tensor([0, 1, 1], dtype=torch.int32),
+            "max_seqlen_q": 1,
+        },
+        "video_token_layout": {"video_spans": [], "latent_grid": (37, 24, 42), "prefix_len": 0},
+    }
+
+
+def test_transformer_converts_omni_metadata_to_typed_operands(
+    transformer_kwargs: dict[str, object],
+) -> None:
+    import torch
+
+    from furiosa_opt_vllm.omni.transformer import transformer_inputs
+
+    inputs = transformer_inputs(**transformer_kwargs)
+    assert inputs["times"] == (0.75, 0.25)
+    assert inputs["bounds"] == [0, 3, 4]
+    assert (inputs["video_rows"], inputs["audio_rows"], inputs["text_rows"]) == ([0], [1], [2])
+    assert inputs["selected_video"] == [0]
+    assert inputs["video_mask"] == [False]
+    assert inputs["audio_mask"] == [True]
+    assert inputs["prompt"].dtype == "bfloat16"
+    assert inputs["video"].shape == [4, 96]
+    assert inputs["audio"].shape == [4, 32]
+    assert inputs["positions"].numpy().tolist() == [
+        [0.0, 4.0, 8.0],
+        [1.0, 5.0, 9.0],
+        [2.0, 6.0, 10.0],
+        [3.0, 7.0, 11.0],
+    ]
+    transformer_kwargs["update_audio_mask"] = torch.tensor([False], dtype=torch.bool)
+    assert transformer_inputs(**transformer_kwargs)["audio_mask"] == [False]
+    transformer_kwargs["skip_mask_out_condition"] = True
+    overridden = transformer_inputs(**transformer_kwargs)
+    assert (overridden["video_mask"], overridden["audio_mask"]) == ([True], [True])
+
+
+def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str, object]) -> None:
+    import torch
+
+    from furiosa_opt_vllm.omni.transformer import transformer_inputs
+
+    for change, message in [
+        ({"inverse_indices": torch.tensor([2, 0, 0, 1])}, "inverse_indices must select finite"),
+        ({"token_tags": torch.tensor([2, 2, 1, 0])}, "requires video/audio tags"),
+        ({"update_mask": torch.zeros(2, dtype=torch.bool)}, "update mask must cover selected rows"),
+        ({"rope_table": object()}, "prepared rope_table is unsupported"),
+        (
+            {"video_token_layout": {"video_spans": [{}, {}]}},
+            "reference video spans are unsupported",
+        ),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            _ = transformer_inputs(**(transformer_kwargs | change))

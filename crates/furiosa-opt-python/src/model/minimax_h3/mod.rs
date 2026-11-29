@@ -8,15 +8,13 @@ use furiosa_opt_models::tensor::memory::Dtype;
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyDict;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, PoisonError},
     thread::{self, ThreadId},
 };
-
-mod input;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Component>()?;
@@ -242,20 +240,69 @@ pub(super) struct Transformer;
 #[gen_stub_pymethods]
 #[pymethods]
 impl Transformer {
-    /// Check framework arguments and upload operands explicitly, retaining exclusive staging.
-    #[pyo3(signature = (*args, **kwargs))]
+    /// Check host operands and upload them, retaining exclusive staging.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each engine operand has its own Python keyword."
+    )]
+    #[pyo3(signature = (*, prompt, video, audio, positions, times, text_rows, audio_rows, video_rows, selected_video, bounds, video_mask, audio_mask))]
     fn prepare(
         slf: PyRef<'_, Self>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        prompt: &HostTensor,
+        video: &HostTensor,
+        audio: &HostTensor,
+        positions: &HostTensor,
+        times: (f32, f32),
+        text_rows: Vec<usize>,
+        audio_rows: Vec<usize>,
+        video_rows: Vec<usize>,
+        selected_video: Vec<usize>,
+        bounds: Vec<usize>,
+        video_mask: Vec<bool>,
+        audio_mask: Vec<bool>,
     ) -> Result<PreparedStep, Error> {
-        if !args.is_empty() {
-            return Err(PyTypeError::new_err("transformer takes forward keyword arguments").into());
+        let prompt_shape = tensor_shape::<2>(prompt, Dtype::BF16, "prompt")?;
+        let video_shape = tensor_shape::<2>(video, Dtype::F32, "video")?;
+        let audio_shape = tensor_shape::<2>(audio, Dtype::F32, "audio")?;
+        let [sequence, _] = video_shape;
+        if tensor_shape::<2>(positions, Dtype::F64, "positions")? != [sequence, 3] {
+            return Err(PyValueError::new_err("positions must be [sequence, 3] FP64").into());
         }
-        let kwargs = kwargs.ok_or_else(|| {
-            PyTypeError::new_err("transformer requires forward keyword arguments")
-        })?;
-        let values = input::parse(kwargs)?;
+        let values = engine::Input {
+            text_rows,
+            audio_rows,
+            video_rows,
+            selected_video,
+            bounds,
+            sequence,
+            prompt: prompt
+                .buffer
+                .chunks_exact(2)
+                .map(|bytes| {
+                    furiosa_opt_std::prelude::bf16::from_bits(u16::from_le_bytes(
+                        bytes.try_into().unwrap(),
+                    ))
+                })
+                .collect(),
+            prompt_shape,
+            positions: positions
+                .buffer
+                .chunks_exact(24)
+                .map(|bytes| {
+                    std::array::from_fn(|axis| {
+                        let start = axis * 8;
+                        f64::from_le_bytes(bytes[start..start + 8].try_into().unwrap())
+                    })
+                })
+                .collect(),
+            times: [times.0, times.1],
+            video: floats(video)?,
+            video_shape,
+            audio: floats(audio)?,
+            audio_shape,
+            video_mask,
+            audio_mask,
+        };
         let py = slf.py();
         let component = slf.into_super();
         let admission = component.admit()?;
@@ -676,6 +723,27 @@ fn host(value: &Bound<'_, PyAny>) -> PyResult<HostTensor> {
         ));
     }
     Ok(host)
+}
+
+fn tensor_shape<const N: usize>(
+    tensor: &HostTensor,
+    dtype: Dtype,
+    name: &str,
+) -> PyResult<[usize; N]> {
+    let bytes = tensor
+        .shape
+        .iter()
+        .try_fold(dtype.size(), |size, &axis| size.checked_mul(axis));
+    if tensor.dtype != dtype || bytes != Some(tensor.buffer.len()) {
+        return Err(PyValueError::new_err(format!(
+            "{name} must hold contiguous {dtype:?} values"
+        )));
+    }
+    tensor
+        .shape
+        .as_slice()
+        .try_into()
+        .map_err(|_| PyValueError::new_err(format!("{name} must have {N} dimensions")))
 }
 
 fn floats(host: &HostTensor) -> PyResult<Vec<f32>> {

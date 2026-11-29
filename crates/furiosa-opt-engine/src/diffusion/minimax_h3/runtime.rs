@@ -261,9 +261,9 @@ struct Key {
     positions: Vec<[f64; 3]>,
 }
 
-/// Raw owned host input from the native binding. The binding additionally checks keyword
-/// metadata and dtypes, derives media timesteps from tags/inverse_indices, and applies
-/// skip-mask overrides before populating these effective boolean masks.
+/// Owned host operands from the caller. Media timesteps and update masks already express the
+/// requested operation. Preparation checks their geometry against the compiled pipeline
+/// before uploading them.
 pub struct Input {
     pub text_rows: Vec<usize>,
     pub audio_rows: Vec<usize>,
