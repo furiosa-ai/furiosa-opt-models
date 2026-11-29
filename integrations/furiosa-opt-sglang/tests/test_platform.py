@@ -6,14 +6,15 @@ import pytest
 from sglang.srt.server_args import ServerArgs, prepare_server_args
 from transformers import AutoConfig
 
-from furiosa_opt_sglang.platform import (
+from furiosa_opt_sglang.admission import (
+    Disaggregation,
     Hierarchical,
-    Platform,
     Recurrent,
     Refused,
     Requested,
     Resolved,
 )
+from furiosa_opt_sglang.platform import Platform
 
 
 @pytest.mark.parametrize("shared", [True, False])
@@ -73,13 +74,6 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         (["--prefill-attention-backend", "flashinfer"], "prefill_attention_backend"),
         (["--decode-attention-backend", "flashinfer"], "decode_attention_backend"),
         (["--startup-weight-load-mode", "overlap"], "startup_weight_load_mode"),
-        pytest.param(
-            ["--disaggregation-mode", "prefill"],
-            "disaggregation_mode",
-            marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)"
-            ),
-        ),
         (["--load-format", "dummy"], "load_format"),
         (["--enable-unified-cache-external-linker"], "enable_unified_cache_external_linker"),
         (["--ple-offload-embedding"], "ple_offload_embedding"),
@@ -126,7 +120,7 @@ def test_refuses_unserved_cache(dtype: str) -> None:
 def test_reads_only_options_sglang_declares() -> None:
     """Every option the platform reads is an SGLang server option, so none reads as missing."""
     declared = set(ServerArgs.__annotations__)
-    for served in (Requested, Resolved, Recurrent, Hierarchical):
+    for served in (Requested, Resolved, Recurrent, Hierarchical, Disaggregation):
         assert set(served.model_fields) <= declared, served.__name__
 
 

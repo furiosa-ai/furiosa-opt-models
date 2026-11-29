@@ -181,7 +181,9 @@ class Controls(SchedulerWeightUpdaterManager):
         super().__post_init__()
         if isinstance(self.memory_saver_adapter, residency.Adapter):
             self.memory_saver_adapter.bind(
-                cast(Worker, self.tp_worker).runner.model, self.flush_cache
+                cast(Worker, self.tp_worker).runner.model,
+                self.flush_cache,
+                lambda: residency.transfer_managers(self),
             )
 
     @override
