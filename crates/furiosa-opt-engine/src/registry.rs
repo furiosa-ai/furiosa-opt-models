@@ -1095,7 +1095,9 @@ impl Implementation {
 #[cfg(test)]
 mod tests {
     use super::{ARCHITECTURES, Implementation, Tiling};
-    use crate::decoder::{Batch, Decoder, Limits, Output, Rows};
+    use crate::decoder::{
+        Batch, CacheSpec, Decoder, Group, Kind, Limits, Output, PageFormat, Pool, Rows,
+    };
     use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError};
     use furiosa_opt_models::models::{Class, Implements};
     use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, m};
