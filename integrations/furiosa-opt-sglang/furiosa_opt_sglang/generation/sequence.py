@@ -8,6 +8,7 @@ import torch
 import furiosa_opt_engine as engine
 from furiosa_opt_sglang.batch import Batch, Call, Row, operand
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
+from furiosa_opt_sglang.generation.media import overrides as media_overrides
 from furiosa_opt_sglang.generation.model import Model
 
 if TYPE_CHECKING:
@@ -94,12 +95,19 @@ def paged(
             if tokens is None:
                 assert uploaded is not None, "a row whose token is not on the device is uploaded"
                 tokens = uploaded[run[0] : run[-1] + 1]
+            overrides = media_overrides(
+                decoder,
+                batch.reqs[i],
+                request.cached,
+                request.cached + len(run),
+            )
             requests.append(
                 engine.decoder.Request(
-                    [values(blocks)],
+                    [values(blocks) for _ in decoder.cache_spec.groups],
                     request.cached,
                     tokens,
                     engine.decoder.Keep.ALL if every else last,
+                    overrides=overrides,
                 )
             )
         output = loaded.forward(requests, storage)

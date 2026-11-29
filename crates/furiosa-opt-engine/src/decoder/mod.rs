@@ -20,10 +20,13 @@
 mod adapters;
 mod batch;
 mod cache;
+mod gemma4;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Staged, Table};
-pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
+pub use cache::{Cache, CacheSpec, Group, Kind, Layers, Pool};
+pub use furiosa_opt_models::modules::language::EmbeddingOverride;
+pub use gemma4::Gemma4;
 
 use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
 use furiosa_opt_models::Module;
@@ -167,6 +170,8 @@ pub trait Decoder: Send + Sync {
     /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections
     /// take no adapter terms.
     const ADAPTERS: usize = 0;
+    /// Hidden features per BF16 embedding row accepted by this decoder, or `None` when unsupported.
+    const EMBEDDING_WIDTH: Option<usize> = None;
     /// What a call returns: the kept rows' token IDs, hidden values or scores.
     type Output: TryInto<HbmTensor, Error = io::Error>;
     /// The views a call borrows of a cache's layers.
@@ -251,7 +256,7 @@ impl<'r, 'c, 'l, 'a, D: Decoder>
         requests: &'r [Request],
     ) -> io::Result<D::Output> {
         let limits = Decoder::limits(&self.decoder, self.tiling);
-        let batch = Batch::new(requests, &limits, cache, adapters)?;
+        let batch = Batch::new(requests, &limits, cache, adapters, D::EMBEDDING_WIDTH)?;
         let mut layers = cache.lend(D::layers)?;
         self.decoder
             .call(device, &mut layers, batch, self.tiling)
@@ -681,7 +686,7 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             }],
             groups: vec![Group {
                 pool: 0,
-                layers: 0..S::LAYERS,
+                layers: (0..S::LAYERS).into(),
                 kind: Kind::Paged,
                 window: None,
             }],

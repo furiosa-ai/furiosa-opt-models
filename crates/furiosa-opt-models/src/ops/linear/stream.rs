@@ -12,7 +12,6 @@ use crate::ops::index::gather;
 use crate::ops::linear::kernel::{self, Unrounded};
 use crate::ops::linear::{Affine, Groups};
 use crate::ops::normalization::{self, FeatureSlices, Spread};
-use crate::ops::reduction::Candidates;
 use crate::specialize::vocabulary;
 use crate::tensor::{axis::Tile, mapping::Rows as Layout, parallel::Chip};
 use core::marker::PhantomData;
@@ -123,28 +122,22 @@ pub(crate) type Column<Hidden, V> = m![
     V % ({ PassRows<Hidden, V> })
 ];
 
-/// Every row's logits into `candidates`, pass by pass while each pass is live.
-impl<'c, Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>
-    Op<(
-        &Spread<Hidden, Rows, Chips>,
-        &mut Candidates<'c, Hidden, V, Rows, Chips>,
-    )> for Affine<Matrix, Offset>
+/// Every row's logits into `push`, pass by pass while each pass is live.
+impl<Hidden, V, Rows, Offset, Push, Chips: M + 'static> Op<(&Spread<Hidden, Rows, Chips>, Push)>
+    for Affine<&HbmTensor<bf16, Chips, m![V, Hidden]>, Offset>
 where
     Hidden: AxisName,
     V: AxisName,
     Rows: AxisName,
-    Matrix: Borrow<HbmTensor<bf16, Chips, m![V, Hidden]>>,
     Offset: Borrow<Columns<Hidden, V, f32, Chips>>,
+    Push: FnMut(&mut Device, &Logits<Hidden, V, Rows, Chips>, usize),
 {
     type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, candidates): (
-            &Spread<Hidden, Rows, Chips>,
-            &mut Candidates<'c, Hidden, V, Rows, Chips>,
-        ),
+        (input, mut push): (&Spread<Hidden, Rows, Chips>, Push),
     ) {
         let bias = self.bias.borrow();
         let lanes = stage::<Hidden, V, Rows, Groups<Rows>, _, _>(device, input.view());
@@ -154,7 +147,7 @@ where
                     sums.commit_trim::<m![{ Layout<Rows>::Lanes } # 8]>()
                         .commit()
                 });
-            candidates.push(device, &logits, pass);
+            push(device, &logits, pass);
         });
     }
 }

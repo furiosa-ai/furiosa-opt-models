@@ -6,6 +6,7 @@
 //!   whose axes this module declares.
 
 use crate::Sequential;
+use crate::load::{Checkpoint, Context as LoadContext, Load, LoadError, Named};
 use crate::models::Family;
 use crate::models::config::decoder::Language;
 use crate::models::config::{
@@ -16,20 +17,25 @@ use crate::models::decoder::{
     self, Attention, Declaration, Forms, Requirement, Rotation, Shape, form,
 };
 use crate::modules::attention;
+use crate::modules::generic::schedule::{IntoStream, Once, Stream};
+use crate::modules::language::{Call, Cap};
 use crate::modules::{language, multimodal, transformer};
 use crate::ops::attention::gqa::Cache;
 use crate::ops::embedding;
 use crate::ops::index::scatter::Scatter;
 use crate::ops::index::table::History;
-use crate::ops::linear::Affine;
+use crate::ops::linear::stream::{self, Logits};
+use crate::ops::linear::{Affine, Groups};
 use crate::ops::normalization::{RmsNorm, UnitRmsNorm};
 use crate::ops::pointwise::activation::NewGelu;
 use crate::ops::pointwise::activation::Tanh;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply;
 use crate::tensor::cache::Blocks;
-use crate::tensor::scalar::Value;
-use crate::{Branch, Then};
+use crate::tensor::live::Live;
+use crate::tensor::mapping::Rows as Layout;
+use crate::tensor::scalar::{self, Value};
+use crate::{Branch, Module, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData, num::NonZeroUsize};
@@ -43,7 +49,7 @@ pub type Model<
     const F: usize = FULL,
     const O: &'static [Branch] = ORDER,
 > = Gemma4ForCausalLM<
-    Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
+    Then<embedding::Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden>, Scale>,
     Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, P>,
     decoder::Position<<G as Shape>::First>,
     decoder::Attend<<G as Shape>::First, UNSCALED>,
@@ -64,6 +70,81 @@ pub type Model<
     O,
 >;
 
+/// Gemma 4's served decoder: it shares `Model`'s body and replaces dense vocabulary logits with
+/// the pass-streamed greedy head used by generation.
+pub type Served<
+    G = Sizes,
+    P = Quantized,
+    const S: usize = SLIDING,
+    const F: usize = FULL,
+    const O: &'static [Branch] = ORDER,
+> = Gemma4ForCausalLM<
+    Named<
+        "embed_tokens",
+        OverrideEmbedding<Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden>>,
+    >,
+    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, P>,
+    decoder::Position<<G as Shape>::First>,
+    decoder::Attend<<G as Shape>::First, UNSCALED>,
+    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::First>,
+    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::Second, P>,
+    decoder::Position<<G as Shape>::Second>,
+    decoder::Attend<<G as Shape>::Second, UNSCALED>,
+    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::Second>,
+    Scatter,
+    (),
+    decoder::FeedForward<P, <G as Shape>::Hidden, <G as Shape>::Intermediate, NewGelu>,
+    RmsNorm<<G as Shape>::Hidden>,
+    add::Add,
+    Named<"layer_scalar", Scale>,
+    ServedHead<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
+    S,
+    F,
+    O,
+>;
+
+pub type ServedHead<Vocabulary, Hidden> = language::Greedy<
+    Hidden,
+    Vocabulary,
+    Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, HbmTensor<f32, Chip, m![Vocabulary]>>,
+    crate::ops::reduction::Argmax<Vocabulary>,
+    Softcap,
+>;
+
+/// A loadable Gemma 4 text model: its body under `model.language_model`, then the tied greedy head.
+#[derive(DeviceSend, Load)]
+pub struct ForCausalLM<
+    G: Shape = Sizes,
+    P: Forms = Quantized,
+    const S: usize = SLIDING,
+    const F: usize = FULL,
+    const O: &'static [Branch] = ORDER,
+> {
+    pub model: Named<"language_model", Served<G, P, S, F, O>::Body>,
+    #[load(tied = "model.language_model.embed_tokens")]
+    pub lm_head: Served<G, P, S, F, O>::Head,
+}
+
+impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Branch]>
+    crate::models::Implements for ForCausalLM<G, P, S, F, O>
+{
+    const SIZE: &'static str = "12B";
+    const CLASS: crate::models::Class = crate::models::Class {
+        family: "gemma4",
+        name: "ForCausalLM",
+    };
+
+    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
+        Config::<G, P, S, F, O>::parse(source.config()).map_err(|error| {
+            LoadError::InvalidData {
+                name: "config.json:text_config".into(),
+                reason: error.to_string(),
+            }
+        })?;
+        Ok("")
+    }
+}
+
 /// Scaled embedding and interleaved decoder layers followed by final RMS normalization.
 pub type Body<
     G = Sizes,
@@ -74,7 +155,400 @@ pub type Body<
 > = Model<G, P, S, F, O>::Body;
 
 /// Token lookup scaled by the factor its configuration fixes.
-pub type Embedding<Vocabulary, Hidden> = Then<embedding::Embedding<Vocabulary, Hidden>, Scale>;
+pub type Embedding<Vocabulary, Hidden> =
+    Then<embedding::Embedding<Vocabulary, Hidden>, EmbeddingScale>;
+
+/// Token embedding scale, derived from the checkpoint's hidden width.
+#[derive(DeviceSend)]
+pub struct EmbeddingScale(Scale);
+
+impl<'a> Load<&'a Checkpoint> for EmbeddingScale
+where
+    HbmTensor<f32, Chip, m![1 # 8]>: Load<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+{
+    fn load(context: &mut LoadContext<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let (_, hidden) =
+                cx.config("text_config", |cx| cx.config_number(from, "hidden_size"))?;
+            let factor = bf16::from_f32((hidden as f32).sqrt()).to_f32();
+            let host: HostTensor<f32, m![{ Chip }, { m![1 # 8] }]> =
+                HostTensor::from_vec([factor, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            cx.field("0", "", |cx| {
+                cx.field("0", "", |cx| {
+                    Load::load(cx, host).map(|factor| Self(multiply::Scale(factor)))
+                })
+            })
+        })
+    }
+}
+
+impl<I> crate::Op<I> for EmbeddingScale
+where
+    Scale: crate::Op<I>,
+{
+    type Output = <Scale as crate::Op<I>>::Output;
+
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
+        crate::Op::forward(&self.0, device, input)
+    }
+}
+
+/// Gemma 4's final logit softcap, with the reciprocal and cap derived from `text_config`.
+#[derive(DeviceSend)]
+pub struct Softcap {
+    reciprocal: Scale,
+    cap: Scale,
+}
+
+impl<'a> Load<&'a Checkpoint> for Softcap
+where
+    HbmTensor<f32, Chip, m![1 # 8]>: Load<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+{
+    fn load(context: &mut LoadContext<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let (_, configured_cap) = cx.config("text_config", |cx| {
+                cx.config_number(from, "final_logit_softcapping")
+            })?;
+            let cap = configured_cap as f32;
+            let reciprocal = 1.0_f32 / cap;
+            if cap <= 0.0
+                || !cap.is_finite()
+                || reciprocal <= 0.0
+                || !reciprocal.is_finite()
+            {
+                return Err(LoadError::InvalidData {
+                    name: "config.json:text_config.final_logit_softcapping".into(),
+                    reason: format!(
+                        "{configured_cap} must be positive and finite as f32, with a positive finite reciprocal"
+                    ),
+                });
+            }
+            let factor = |value: f32, field: &'static str, cx: &mut LoadContext<'_>| {
+                let host: HostTensor<f32, m![{ Chip }, { m![1 # 8] }]> =
+                    HostTensor::from_vec([value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                cx.field(field, field, |cx| Load::load(cx, host).map(multiply::Scale))
+            };
+            Ok(Self {
+                reciprocal: factor(reciprocal, "reciprocal", cx)?,
+                cap: factor(cap, "cap", cx)?,
+            })
+        })
+    }
+}
+
+/// The two softcap scalars placed in the vocabulary pass registers.
+#[derive(DeviceSend)]
+struct SoftcapRegisters<Hidden: AxisName, Vocabulary: AxisName> {
+    reciprocal: VrfTensor<
+        f32,
+        Chip,
+        stream::Cluster<Vocabulary>,
+        stream::Reduced<Hidden, Vocabulary>,
+        m![1 # 8],
+    >,
+    cap: VrfTensor<
+        f32,
+        Chip,
+        stream::Cluster<Vocabulary>,
+        stream::Reduced<Hidden, Vocabulary>,
+        m![1 # 8],
+    >,
+}
+
+impl Softcap {
+    /// Place the cap scalars once before the pass stream begins.
+    fn to_vrf<Hidden: AxisName, Vocabulary: AxisName>(
+        &self,
+        device: &mut Device,
+    ) -> SoftcapRegisters<Hidden, Vocabulary> {
+        type Placed<Hidden, Vocabulary> = DmTensor<
+            f32,
+            Chip,
+            stream::Cluster<Vocabulary>,
+            stream::Reduced<Hidden, Vocabulary>,
+            m![1 # 8],
+        >;
+        let reciprocal: Placed<Hidden, Vocabulary> = self.reciprocal.0.to_dm(&mut device.tdma);
+        let cap: Placed<Hidden, Vocabulary> = self.cap.0.to_dm(&mut device.tdma);
+        SoftcapRegisters {
+            reciprocal: scalar::register(device, &reciprocal),
+            cap: scalar::register(device, &cap),
+        }
+    }
+}
+
+/// Apply the Gemma cap to each transient vocabulary pass before argmax sees it.
+impl<Hidden: AxisName, Vocabulary: AxisName, Rows: AxisName>
+    crate::Op<&Logits<Hidden, Vocabulary, Rows>> for SoftcapRegisters<Hidden, Vocabulary>
+{
+    type Output = Logits<Hidden, Vocabulary, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        logits: &Logits<Hidden, Vocabulary, Rows>,
+    ) -> Self::Output {
+        type Time<Hidden, Vocabulary, Rows> =
+            m![Vocabulary % ({ stream::PassRows<Hidden, Vocabulary> }), { Groups<Rows> }];
+        type Lanes<Rows> = m![{ Layout<Rows>::Lanes } # 8];
+        device
+            .main
+            .begin(logits.view())
+            .fetch::<Time<Hidden, Vocabulary, Rows>, Lanes<Rows>>()
+            .collect::<Time<Hidden, Vocabulary, Rows>, Lanes<Rows>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![
+                Vocabulary % ({ stream::PassRows<Hidden, Vocabulary> }),
+                { Groups<Rows> },
+                { Layout<Rows>::Lanes } # 8 / 4
+            ], m![{ Layout<Rows>::Lanes } # 8 % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &self.reciprocal)
+            .vector_fp_unary(FpUnaryOp::Tanh)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &self.cap)
+            .vector_widen_concat::<Time<Hidden, Vocabulary, Rows>, Lanes<Rows>>()
+            .vector_final()
+            .commit_trim::<Lanes<Rows>>()
+            .commit()
+    }
+}
+
+/// Stream Gemma logits through softcap without materializing the full vocabulary.
+impl<Hidden: AxisName, Vocabulary: AxisName> Cap<Hidden, Vocabulary> for Softcap {
+    fn project<Rows: AxisName>(
+        &self,
+        device: &mut Device,
+        (projection, input): (
+            &Affine<
+                &HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>,
+                stream::Columns<Hidden, Vocabulary, f32>,
+            >,
+            &crate::ops::normalization::Spread<Hidden, Rows>,
+        ),
+        mut push: impl FnMut(&mut Device, &Logits<Hidden, Vocabulary, Rows>, usize),
+    ) {
+        let cap = self.to_vrf::<Hidden, Vocabulary>(device);
+        let capped = |device: &mut Device, logits: &Logits<Hidden, Vocabulary, Rows>, pass| {
+            let logits = crate::Op::forward(&cap, device, logits);
+            push(device, &logits, pass);
+        };
+        crate::Op::forward(projection, device, (input, capped));
+    }
+}
+
+impl<D: crate::ops::pointwise::Float, S: M + 'static, Chips: M + 'static, Env: Copy>
+    Module<&HbmTensor<D, Chips, S>, Env, &mut ()> for Softcap
+where
+    Scale: for<'x, 's> Module<
+            &'x HbmTensor<D, Chips, S>,
+            Env,
+            &'s mut (),
+            Output = HbmTensor<D, Chips, S>,
+        >,
+    Tanh: for<'x, 's> Module<
+            &'x HbmTensor<D, Chips, S>,
+            Env,
+            &'s mut (),
+            Output = HbmTensor<D, Chips, S>,
+        >,
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        logits: &HbmTensor<D, Chips, S>,
+    ) -> Self::Output {
+        let normalized = self.reciprocal.forward(&mut *device, env, &mut (), logits);
+        let bounded = Tanh.forward(&mut *device, env, &mut (), &normalized);
+        self.cap.forward(device, env, &mut (), &bounded)
+    }
+}
+
+/// Token IDs plus already projected media rows to replace at their call-row offsets.
+#[derive(DeviceSend)]
+pub struct OverrideInput<Rows: AxisName, Hidden: AxisName> {
+    tokens: embedding::Ids<Rows>,
+    replacements: Vec<Replacement>,
+    axes: PhantomData<fn() -> Hidden>,
+}
+
+#[derive(DeviceSend)]
+struct Replacement {
+    offset: usize,
+    count: usize,
+    rows: HbmBuffer,
+}
+
+impl<Rows: AxisName, Hidden: AxisName> OverrideInput<Rows, Hidden> {
+    /// A call's token IDs and device-resident BF16 media rows; replacements must fit the compiled
+    /// row envelope, match the hidden width and not overlap.
+    pub fn new(
+        tokens: embedding::Ids<Rows>,
+        replacements: Vec<language::EmbeddingOverride>,
+    ) -> io::Result<Self> {
+        let row_bytes = Hidden::SIZE
+            .checked_mul(size_of::<bf16>())
+            .ok_or_else(|| io::Error::other("embedding row size overflows usize"))?;
+        let mut ranges = Vec::with_capacity(replacements.len());
+        let replacements = replacements
+            .into_iter()
+            .map(|replacement| {
+                let first = replacement.offset();
+                let rows = replacement.rows();
+                let invalid = || {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "embedding overrides are BF16 rows of the model width",
+                    )
+                };
+                if row_bytes == 0 || rows.size() % row_bytes != 0 {
+                    return Err(invalid());
+                }
+                let count = rows.size() / row_bytes;
+                let end = first
+                    .checked_add(count)
+                    .filter(|&end| end <= Rows::SIZE)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "embedding override rows lie outside the call envelope",
+                        )
+                    })?;
+                if count == 0 {
+                    return Err(invalid());
+                }
+                ranges.push(first..end);
+                Ok(Replacement {
+                    offset: first,
+                    count,
+                    rows: rows.alias(..).map_err(io::Error::other)?,
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        ranges.sort_unstable_by_key(|range| range.start);
+        if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedding override rows overlap",
+            ));
+        }
+        Ok(Self {
+            tokens,
+            replacements,
+            axes: PhantomData,
+        })
+    }
+}
+
+/// Gemma 4's token embedding with preprojected media rows copied over placeholder embeddings.
+#[derive(DeviceSend)]
+pub struct OverrideEmbedding<Embedding>(pub Embedding);
+
+impl<'a, Embedding: Load<&'a Checkpoint>> Load<&'a Checkpoint> for OverrideEmbedding<Embedding> {
+    fn load(context: &mut LoadContext<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        Embedding::load(context, from).map(Self)
+    }
+}
+
+/// Embed all call tokens, then replace complete row spans from encoder buffers in one device-side
+/// transfer per span.
+impl<'c, Rows, Hidden, Embedding, Env>
+    Module<(&'c OverrideInput<Rows, Hidden>, Live<(), Rows>), Env, &mut ()>
+    for OverrideEmbedding<Embedding>
+where
+    Rows: AxisName,
+    Hidden: AxisName,
+    Env: Copy,
+    Embedding: for<'s> Module<
+            (&'c embedding::Ids<Rows>, Live<(), Rows>),
+            Env,
+            &'s mut (),
+            Output = HbmTensor<bf16, Chip, m![Rows, Hidden]>,
+        >,
+{
+    type Output = HbmTensor<bf16, Chip, m![Rows, Hidden]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        (input, live): (&'c OverrideInput<Rows, Hidden>, Live<(), Rows>),
+    ) -> Self::Output {
+        let hidden = self.0.forward(device, env, &mut (), (&input.tokens, live));
+        let row_bytes = Hidden::SIZE * size_of::<bf16>();
+        for replacement in &input.replacements {
+            let bytes = replacement.count * row_bytes;
+            let source = replacement
+                .rows
+                .alias(..bytes)
+                .unwrap_or_else(|_| unreachable!("override input validates source row spans"));
+            let target = hidden
+                .buffer
+                .alias(
+                    replacement.offset * row_bytes
+                        ..(replacement.offset + replacement.count) * row_bytes,
+                )
+                .unwrap_or_else(|_| unreachable!("override input validates target row spans"));
+            source
+                .view()
+                .to_hbm_view(&mut device.tdma, target.view_mut());
+        }
+        hidden
+    }
+}
+
+/// The shared token embedding uses the first of a paired call's token and live operands; both
+/// attention collections keep their own context as the interleave advances the same tiles.
+impl<'m, 's, 'c, U, FirstContext, SecondContext, Rows, Hidden, Embedding>
+    IntoStream<
+        U,
+        (
+            Call<'c, FirstContext, OverrideInput<Rows, Hidden>, Rows>,
+            Call<'c, SecondContext, OverrideInput<Rows, Hidden>, Rows>,
+        ),
+        &'s mut (),
+    > for &'m OverrideEmbedding<Embedding>
+where
+    U: Stream,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Once<
+        'm,
+        OverrideEmbedding<Embedding>,
+        (
+            Call<'c, FirstContext, OverrideInput<Rows, Hidden>, Rows>,
+            Call<'c, SecondContext, OverrideInput<Rows, Hidden>, Rows>,
+        ),
+        (&'c OverrideInput<Rows, Hidden>, Live<(), Rows>),
+    >: Stream,
+{
+    type Stream = Once<
+        'm,
+        OverrideEmbedding<Embedding>,
+        (
+            Call<'c, FirstContext, OverrideInput<Rows, Hidden>, Rows>,
+            Call<'c, SecondContext, OverrideInput<Rows, Hidden>, Rows>,
+        ),
+        (&'c OverrideInput<Rows, Hidden>, Live<(), Rows>),
+    >;
+
+    fn into_stream(
+        self,
+        calls: (
+            Call<'c, FirstContext, OverrideInput<Rows, Hidden>, Rows>,
+            Call<'c, SecondContext, OverrideInput<Rows, Hidden>, Rows>,
+        ),
+        _: &'s mut (),
+        upstream: U,
+    ) -> Self::Stream {
+        let (tokens, live) = (calls.0.tokens, calls.0.live);
+        Once::new(self, calls, (tokens, live))
+    }
+}
 
 type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 
@@ -114,7 +588,7 @@ pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
 
 /// Tied vocabulary projection whose logits `z` become `c * tanh(z / c)`.
 pub type Head<Vocabulary, Hidden> =
-    Then<Then<Then<Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>, Scale>, Tanh>, Scale>;
+    Then<Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>, Softcap>;
 
 /// Token id, semantic attention context and writable sliding/full layer-cache arrays.
 pub type Context<
@@ -640,8 +1114,64 @@ pub type Gemma4ForCausalLM<
 mod tests {
     use super::*;
     use crate::models::Family;
+    use crate::modules::language::Greedy;
     use crate::ops::attention::geometry::{QueryGroups, QueryWidth};
+    use crate::ops::linear::Affine;
+    use crate::ops::reduction::Argmax;
     use crate::ops::rotary::PairFrequencies;
+    use crate::tests::DEVICE;
+
+    axes![
+        OracleHidden = 32,
+        OracleVocabulary = 256,
+        OracleRows = 1,
+        CapValues = 7,
+        OverrideRows = 16
+    ];
+
+    type OracleHead<'a> = Greedy<
+        OracleHidden,
+        OracleVocabulary,
+        Affine<
+            &'a HbmTensor<bf16, Chip, m![OracleVocabulary, OracleHidden]>,
+            &'a HbmTensor<f32, Chip, m![OracleVocabulary]>,
+        >,
+        Argmax<OracleVocabulary, Chip, &'a HbmTensor<i32, Chip, m![OracleVocabulary]>>,
+        Softcap,
+    >;
+
+    #[device(chip = 1)]
+    fn apply_cap(
+        device: &mut Device,
+        cap: &Softcap,
+        input: &HbmTensor<f32, Chip, m![CapValues]>,
+    ) -> HbmTensor<f32, Chip, m![CapValues]> {
+        Module::forward(cap, device, (), &mut (), input)
+    }
+
+    type OracleEmbedding = embedding::Embedding<OracleVocabulary, OracleHidden>;
+    type OracleOverride = OverrideEmbedding<OracleEmbedding>;
+
+    #[device(chip = 1)]
+    fn replace(
+        device: &mut Device,
+        model: &OracleOverride,
+        input: &OverrideInput<OverrideRows, OracleHidden>,
+        live: Live<(), OverrideRows>,
+    ) -> HbmTensor<bf16, Chip, m![OverrideRows, OracleHidden]> {
+        Module::forward(model, device, (), &mut (), (input, live))
+    }
+
+    #[device(chip = 1)]
+    fn select(
+        device: &mut Device,
+        head: &OracleHead<'_>,
+        input: &HbmTensor<bf16, Chip, m![OracleRows, OracleHidden]>,
+    ) -> HbmTensor<i32, Chip, m![OracleRows]> {
+        let input = input.to_dm(&mut device.tdma);
+        let head = head.to_dm(&mut *device);
+        Module::forward(&head, device, (), &mut (), &input)
+    }
 
     axes![
         Heads2 = 2,
@@ -991,5 +1521,242 @@ mod tests {
                 (io::ErrorKind::Unsupported, reason)
             );
         }
+    }
+
+    /// The configured cap matches `c * tanh(logit / c)`, and BF16-backed logits that cap to the
+    /// same FP32 value leave the first vocabulary index as the greedy result.
+    #[tokio::test(flavor = "current_thread")]
+    async fn softcap_matches_oracle_and_preserves_tied_greedy_output() {
+        let _lease = DEVICE.lock().await;
+        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(
+            directory.path(),
+            Some(serde_json::json!({
+                "text_config": {"final_logit_softcapping": 30.0},
+            })),
+        )
+        .unwrap();
+        let cap = Softcap::load(&mut LoadContext::new(&mut device), &checkpoint).unwrap();
+
+        let values = [-45.0, -30.0, -15.0, 0.0, 15.0, 30.0, 45.0];
+        let input = HostTensor::<f32, m![CapValues]>::from_vec(values.to_vec())
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let actual = launch(apply_cap, (&mut device, &cap, &input))
+            .await
+            .unwrap()
+            .to_host::<m![CapValues]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (&logit, actual) in values.iter().zip(actual) {
+            let expected = 30.0 * (logit / 30.0).tanh();
+            assert!((actual - expected).abs() < 0.02);
+        }
+
+        let mut values = vec![bf16::from_f32(0.0); OracleVocabulary::SIZE * OracleHidden::SIZE];
+        values[11 * OracleHidden::SIZE] = bf16::from_f32(300.0);
+        values[47 * OracleHidden::SIZE] = bf16::from_f32(330.0);
+        let weights = HostTensor::<bf16, m![OracleVocabulary, OracleHidden]>::from_vec(values)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let mut bias = vec![f32::MIN; OracleVocabulary::SIZE];
+        bias[11] = 0.0;
+        bias[47] = 0.0;
+        bias[7] = 0.0;
+        let bias = HostTensor::<f32, m![OracleVocabulary]>::from_vec(bias)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let stored = Argmax::<OracleVocabulary>::load(
+            &mut LoadContext::new(&mut device),
+            &Checkpoint::default(),
+        )
+        .unwrap();
+        let argmax: Argmax<OracleVocabulary, Chip, &HbmTensor<i32, Chip, m![OracleVocabulary]>> =
+            Load::load(&mut LoadContext::new(None), &stored).unwrap();
+        let head: OracleHead<'_> = Greedy::with_cap(Affine::new(&weights, &bias), argmax, cap);
+        let mut values = vec![bf16::from_f32(0.0); OracleRows::SIZE * OracleHidden::SIZE];
+        values[0] = bf16::from_f32(1.0);
+        let input = HostTensor::<bf16, m![OracleRows, OracleHidden]>::from_vec(values)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let selected = launch(select, (&mut device, &head, &input))
+            .await
+            .unwrap()
+            .to_host::<m![OracleRows]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(
+            30.0 * (300.0_f32 / 30.0).tanh(),
+            30.0 * (330.0_f32 / 30.0).tanh()
+        );
+        assert_eq!(selected, [11]);
+    }
+
+    /// Caps that cannot be represented along with their reciprocal in the FP32 pass are refused
+    /// before loading device scalars.
+    #[test]
+    fn softcap_rejects_unrepresentable_config_values() {
+        for cap in [1.0e-40, f64::MAX, 0.0, -1.0] {
+            let directory = tempfile::tempdir().unwrap();
+            let checkpoint = Checkpoint::new(
+                directory.path(),
+                Some(serde_json::json!({
+                    "text_config": {"final_logit_softcapping": cap},
+                })),
+            )
+            .unwrap();
+            let Err(error) = Softcap::load(&mut LoadContext::new(None), &checkpoint) else {
+                panic!("{cap} must not load as a softcap")
+            };
+            let LoadError::InvalidData { name, reason } = error else {
+                panic!("{cap} must fail as invalid configuration")
+            };
+            assert_eq!(name, "config.json:text_config.final_logit_softcapping");
+            assert!(reason.contains("positive and finite as f32"));
+        }
+    }
+
+    /// The embedding replacement copies every source BF16 row to exactly its placeholder row.
+    #[tokio::test]
+    async fn copies_encoder_rows_over_token_embeddings() {
+        let _lease = DEVICE.lock().await;
+        let mut device = Device::new(replace.topology()).unwrap();
+        let table = HostTensor::<bf16, m![OracleVocabulary, OracleHidden]>::from_vec(vec![
+            bf16::from_f32(1.0);
+            OracleVocabulary::SIZE * OracleHidden::SIZE
+        ]);
+        let table = table.to_hbm(&mut device.pdma).await.unwrap();
+        let model = OracleOverride(OracleEmbedding::new(crate::tensor::form::Weight::new(
+            table,
+        )));
+        let token_ids = HostTensor::<i32, crate::tensor::mapping::Packets<OverrideRows>>::from_vec(
+            vec![0; OverrideRows::SIZE],
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let source = HostTensor::<bf16, m![2, OracleHidden]>::from_vec(
+            (0..2).flat_map(|row| vec![bf16::from_f32(9.0 + row as f32); OracleHidden::SIZE]),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let input = OverrideInput::new(
+            token_ids,
+            vec![language::EmbeddingOverride::new(
+                2,
+                source.buffer.alias(..).unwrap(),
+            )],
+        )
+        .unwrap();
+
+        let actual = launch(
+            replace,
+            (
+                &mut device,
+                &model,
+                &input,
+                Live::<(), OverrideRows>::over(OverrideRows::SIZE),
+            ),
+        )
+        .await
+        .unwrap()
+        .to_host::<m![OverrideRows, OracleHidden]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+        let expected: Vec<_> = (0..OverrideRows::SIZE)
+            .flat_map(|row| {
+                let value = if (2..4).contains(&row) {
+                    7.0 + row as f32
+                } else {
+                    1.0
+                };
+                vec![bf16::from_f32(value); OracleHidden::SIZE]
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    type ProbeCalls<'c> = (
+        Call<'c, usize, (), OverrideRows>,
+        Call<'c, usize, (), OverrideRows>,
+    );
+
+    struct ScheduledProbe<'a> {
+        observed: &'a std::sync::Mutex<Vec<((usize, usize), Vec<(usize, usize)>)>>,
+    }
+
+    impl<'c> Module<ProbeCalls<'c>, ProbeCalls<'c>, &mut ()> for ScheduledProbe<'_> {
+        type Output = ();
+
+        fn forward(&self, _: &mut Device, _: ProbeCalls<'c>, _: &mut (), calls: ProbeCalls<'c>) {
+            let mut tiles = Vec::new();
+            calls.0.live.cover::<axis::Lanes<OverrideRows>, _>(
+                &mut tiles,
+                (
+                    |tiles| tiles.push((0, OverrideRows::SIZE)),
+                    |tiles, tile| {
+                        tiles.push((
+                            tile * axis::Lanes::<OverrideRows>::SIZE,
+                            axis::Lanes::<OverrideRows>::SIZE,
+                        ))
+                    },
+                    |tiles, row| tiles.push((row, 1)),
+                ),
+            );
+            self.observed
+                .lock()
+                .unwrap()
+                .push(((*calls.0.context, *calls.1.context), tiles));
+        }
+    }
+
+    impl<'m, 'a, 's, 'c>
+        IntoStream<crate::modules::generic::schedule::Empty<()>, ProbeCalls<'c>, &'s mut ()>
+        for &'m ScheduledProbe<'a>
+    {
+        type Stream = Once<'m, ScheduledProbe<'a>, ProbeCalls<'c>, ProbeCalls<'c>>;
+
+        fn into_stream(
+            self,
+            calls: ProbeCalls<'c>,
+            _: &'s mut (),
+            _: crate::modules::generic::schedule::Empty<()>,
+        ) -> Self::Stream {
+            Once::new(self, calls, calls)
+        }
+    }
+
+    /// One scheduled body entry receives both paired contexts and tiles nine live rows as 8+1.
+    #[tokio::test]
+    #[ignore = "needs an RNGD device"]
+    async fn schedules_paired_contexts_once_over_eight_plus_one_rows() {
+        let _lease = DEVICE.lock().await;
+        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let (first, second, tokens) = (11, 22, ());
+        let live = Live::<(), OverrideRows>::over(9);
+        let calls = (
+            Call::new(&first, &tokens, live),
+            Call::new(&second, &tokens, live),
+        );
+        let observed = std::sync::Mutex::new(Vec::new());
+        let body = ScheduledProbe {
+            observed: &observed,
+        };
+        let scheduled = Scheduled(&body);
+        Module::forward(&scheduled, &mut device, calls, &mut (), ());
+
+        assert_eq!(
+            *observed.lock().unwrap(),
+            [((11, 22), vec![(0, 8), (8, 1)])]
+        );
     }
 }

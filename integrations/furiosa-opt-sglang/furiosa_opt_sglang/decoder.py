@@ -2,8 +2,8 @@
 
 - `Decoder.load` loads a checkpoint as its causal model, whose calls return each kept row's greedy
   token, or as its base model, whose calls return the kept rows' hidden values.
-- A served decoder caches every layer in one paged group of full-history attention, which SGLang's
-  token pool pages as one pool.
+- A served decoder caches every model layer in a paged attention group; groups with different page
+  formats keep separate engine pools while SGLang addresses them through one shared token table.
 - A decoder keeps where its checkpoint is (`Location`) and the options it loads with: SGLang's
   memory saver drops the loaded model to free its device memory, and `loaded` brings the weights
   back by a new load. With a backup, the decoder loads a copy of the checkpoint's tensors in host
@@ -43,8 +43,7 @@ class Location:
 @dataclass(frozen=True, slots=True)
 class Decoder:
     """A loaded decoder, where its checkpoint is and the options it loads with, the device it runs
-    on, the vocabulary its token IDs index, and the block format and layers of its paged cache
-    group."""
+    on, the vocabulary its token IDs index, and the engine cache layout."""
 
     # None while SGLang's memory saver released the weights.
     model: engine.Decoder | None
@@ -55,8 +54,7 @@ class Decoder:
     options: engine.DecoderLoadOptions
     device: engine.Device
     vocabulary: int
-    pool: engine.decoder.Pool
-    layers: range
+    cache_spec: engine.decoder.CacheSpec
 
     @classmethod
     def load(
@@ -70,8 +68,8 @@ class Decoder:
     ) -> Decoder:
         """`checkpoint` loaded with `options` onto `device`, whose token IDs lie below `vocabulary`;
         with `backup`, loaded from a copy of its tensors in host memory, which the decoder keeps.
-        Refuses a decoder whose calls return scores or whose cache is not one paged full-history
-        group."""
+        Refuses a decoder whose calls return scores or whose paged groups disagree on token block
+        size or do not cover every layer."""
         mapped = checkpoint.mapped()
         copy = mapped.read() if backup else None
         loaded = options.load(mapped if copy is None else copy, device)
@@ -80,14 +78,27 @@ class Decoder:
                 pass
             case _:
                 raise NotImplementedError(f"{type(loaded).__name__} is no served decoder")
-        match loaded.cache.groups:
-            case [engine.decoder.Group(kind=engine.decoder.Kind.Paged(), window=None) as group]:
-                pool = loaded.cache.pools[group.pool]
-                return cls(
-                    loaded, copy, checkpoint, options, device, vocabulary, pool, group.layers
-                )
-            case _:
-                raise NotImplementedError("the plugin pages only one full-history attention group")
+        pools = loaded.cache.pools
+        groups = loaded.cache.groups
+        if not groups:
+            raise NotImplementedError("the decoder has no paged cache groups")
+        block_sizes: set[int] = set()
+        for group in groups:
+            if not isinstance(group.kind, engine.decoder.Kind.Paged):
+                raise NotImplementedError("the plugin pages attention cache groups")
+            pool = pools[group.pool]
+            block_sizes.add(pool.block)
+        if len(block_sizes) != 1:
+            raise NotImplementedError("the plugin shares one token page size across cache groups")
+        return cls(
+            loaded,
+            copy,
+            checkpoint,
+            options,
+            device,
+            vocabulary,
+            loaded.cache,
+        )
 
     def loaded(self, checkpoint: engine.Checkpoint) -> Decoder:
         """This decoder with the weights of `checkpoint` loaded onto its device by its options: the
@@ -101,9 +112,24 @@ class Decoder:
             raise RuntimeError(RELEASED)
         return self.model.rows
 
+    @property
+    def pool(self) -> engine.decoder.Pool:
+        """A group's common token page size, retained for framework allocators."""
+        group = self.cache_spec.groups[0]
+        return self.cache_spec.pools[group.pool]
+
     def blocks(self, memory: int, *others: Decoder) -> int:
         """Cache blocks that `memory` bytes a chip hold for this decoder and `others`, which number
         their blocks alike, within the I32 byte offsets a layer addresses its blocks by."""
         decoders = (self, *others)
-        page = sum(decoder.pool.bytes * len(decoder.layers) for decoder in decoders)
-        return min(max(0, memory) // page, *(2**31 // decoder.pool.bytes for decoder in decoders))
+        page = sum(
+            decoder.cache_spec.pools[group.pool].bytes * len(group.layers)
+            for decoder in decoders
+            for group in decoder.cache_spec.groups
+        )
+        maximum = min(
+            2**31 // decoder.cache_spec.pools[group.pool].bytes
+            for decoder in decoders
+            for group in decoder.cache_spec.groups
+        )
+        return min(max(0, memory) // page, maximum)

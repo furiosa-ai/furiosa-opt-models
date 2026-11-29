@@ -462,6 +462,7 @@ impl<'m, 'i, 'a, 's, 'b, Env>
             call: Call {
                 context: &context,
                 tokens: &input.tokens,
+                live,
             },
             live,
         };

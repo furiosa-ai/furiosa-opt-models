@@ -11,6 +11,7 @@ use super::Decoder;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
+use std::collections::HashSet;
 use std::io;
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
@@ -40,10 +41,40 @@ pub struct Group {
     /// Index of the pool in `CacheSpec::pools`.
     pub pool: usize,
     /// The model layers the group caches.
-    pub layers: Range<usize>,
+    pub layers: Layers,
     pub kind: Kind,
     /// Positions a row attends back to in a sliding window; `None` attends the whole history.
     pub window: Option<usize>,
+}
+
+/// The layers in one cache group: the common contiguous range, or explicit interleaved indices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Layers {
+    /// The contiguous model-layer indices in `start..end`.
+    Contiguous(Range<usize>),
+    /// Explicit model-layer indices, in cache-storage order.
+    Listed(Vec<usize>),
+}
+
+impl Layers {
+    /// Number of model layers represented.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Contiguous(range) => range.len(),
+            Self::Listed(indices) => indices.len(),
+        }
+    }
+
+    /// Whether the group caches no model layers.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl From<Range<usize>> for Layers {
+    fn from(range: Range<usize>) -> Self {
+        Self::Contiguous(range)
+    }
 }
 
 /// What the blocks of a group hold.
@@ -70,6 +101,21 @@ impl CacheSpec {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         if blocks == 0 {
             return Err(invalid("cache blocks must be positive"));
+        }
+        let mut assigned = HashSet::new();
+        for group in &self.groups {
+            let duplicate = match &group.layers {
+                Layers::Contiguous(range) => range.clone().find(|index| !assigned.insert(*index)),
+                Layers::Listed(indices) => indices
+                    .iter()
+                    .copied()
+                    .find(|index| !assigned.insert(*index)),
+            };
+            if let Some(index) = duplicate {
+                return Err(invalid(format!(
+                    "cache layer {index} is listed more than once"
+                )));
+            }
         }
         (self.groups.iter())
             .map(|group| {
@@ -224,12 +270,12 @@ mod tests {
     use super::*;
 
     /// One pool of `bytes`-byte pages, one paged group over `layers`.
-    fn paged(bytes: usize, layers: Range<usize>) -> CacheSpec {
+    fn paged(bytes: usize, layers: impl Into<Layers>) -> CacheSpec {
         CacheSpec {
             pools: vec![Pool { block: 16, bytes }],
             groups: vec![Group {
                 pool: 0,
-                layers,
+                layers: layers.into(),
                 kind: Kind::Paged,
                 window: None,
             }],
@@ -256,7 +302,7 @@ mod tests {
         });
         spec.groups.push(Group {
             pool: 1,
-            layers: 2..3,
+            layers: (2..3).into(),
             kind: Kind::State,
             window: None,
         });
@@ -270,6 +316,39 @@ mod tests {
         );
         assert_eq!(layers[0].addr() + layers[0].size(), layers[1].addr());
         Ok(())
+    }
+
+    /// A listed layer group has the same per-group page size as its contiguous equivalent.
+    #[test]
+    fn listed_layers_keep_group_page_size() -> io::Result<()> {
+        let contiguous = paged(64, 2..5);
+        let listed = paged(64, Layers::Listed(vec![2, 3, 4]));
+        assert_eq!(contiguous.sizes(3)?, listed.sizes(3)?);
+        assert_eq!(contiguous.sizes(3)?, [192]);
+        Ok(())
+    }
+
+    /// A model layer appears once across all cache groups.
+    #[test]
+    fn refuses_duplicate_layer_assignments() {
+        let same_group = paged(64, Layers::Listed(vec![0, 0]));
+        let mut across_groups = paged(64, 0..2);
+        across_groups.groups.push(Group {
+            pool: 0,
+            layers: Layers::Listed(vec![1, 2]),
+            kind: Kind::Paged,
+            window: None,
+        });
+        for (spec, message) in [
+            (same_group, "cache layer 0 is listed more than once"),
+            (across_groups, "cache layer 1 is listed more than once"),
+        ] {
+            let error = spec.sizes(1).unwrap_err();
+            assert_eq!(
+                (error.kind(), error.to_string()),
+                (io::ErrorKind::InvalidInput, message)
+            );
+        }
     }
 
     /// Each rule refuses a cache that breaks only it, as invalid input with its own message.

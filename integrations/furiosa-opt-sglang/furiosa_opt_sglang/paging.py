@@ -33,7 +33,6 @@ class Limits:
     states: int | None
     radix: bool
     layers: int
-    head: int | None
 
 
 def tokens(runner: Runner, limits: Limits, decoder: Decoder, pages: Pages) -> Cache:
@@ -127,7 +126,6 @@ def initialize(runner: Runner, loaded: Model) -> Model:
         cast("int | None", schedule.max_mamba_cache_size),
         not cast("bool", get_memory().disable_radix_cache),
         cast("int", runner.model_config.num_hidden_layers),
-        cast("int | None", runner.model_config.head_dim),
     )
     runner.dtype = torch.bfloat16
     runner.sliding_window_size = None
@@ -162,10 +160,8 @@ def model(runner: Runner, limits: Limits, loaded: Model) -> tuple[Model, int]:
             # Engine block IDs are request-table page starts divided by the page size.
             if limits.page != pool.block:
                 raise ValueError(f"the compiled cache pages hold {pool.block} tokens")
-            if limits.head is None:
-                raise ValueError("the framework must resolve the attention head width")
             heads = runner.model_config.get_num_kv_heads(1)
-            pages = Pages.parse(core, heads, limits.head)
+            pages = Pages.parse(core, heads)
             loaded = replace(loaded, cache=tokens(runner, limits, core, pages))
             requests(runner)
             return loaded, pool.block

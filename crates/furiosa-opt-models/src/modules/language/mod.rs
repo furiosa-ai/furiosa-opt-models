@@ -8,7 +8,7 @@ pub use head::{
 };
 
 use crate::load::Named;
-use crate::tensor::{parallel::Chip, scalar::Value};
+use crate::tensor::{live::Live, parallel::Chip, scalar::Value};
 use crate::{Branch, Collection, Interleave, Layers, Module, Then};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -16,6 +16,42 @@ use std::marker::PhantomData;
 mod backbone;
 mod embedding;
 mod head;
+
+/// Whole BF16 hidden-width rows to use instead of token embeddings at an appended request offset.
+pub struct EmbeddingOverride {
+    offset: usize,
+    rows: HbmBuffer,
+}
+
+impl EmbeddingOverride {
+    /// Replaces rows starting at `offset`; the buffer's size and hidden width determine its row
+    /// count.
+    pub const fn new(offset: usize, rows: HbmBuffer) -> Self {
+        Self { offset, rows }
+    }
+
+    /// The first appended row this buffer replaces.
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// The packed BF16 hidden rows that replace token embeddings.
+    pub const fn rows(&self) -> &HbmBuffer {
+        &self.rows
+    }
+}
+
+impl Clone for EmbeddingOverride {
+    fn clone(&self) -> Self {
+        Self {
+            offset: self.offset,
+            rows: self
+                .rows
+                .alias(..)
+                .unwrap_or_else(|_| unreachable!("an embedding override aliases itself")),
+        }
+    }
+}
 
 /// Device operands of one packed prefix of at most `R` rows on the chips `Chips`: its tokens, its
 /// live row count, and the cache operands that hold its logical history.
@@ -38,19 +74,43 @@ impl<R, Tokens, Cache, Chips: M> Input<R, Tokens, Cache, Chips> {
     }
 }
 
-/// What a call's leaves read: the context its preparation computed and its tokens.
-pub struct Call<'c, C, T> {
+/// What every node of a call reads: its shared context, tokens and live row envelope.
+pub struct Call<'c, C, T, R> {
     pub(crate) context: &'c C,
     pub(crate) tokens: &'c T,
+    pub(crate) live: Live<(), R>,
 }
 
-impl<C, T> Clone for Call<'_, C, T> {
+impl<'c, C, T, R> Call<'c, C, T, R> {
+    /// A call's shared context, tokens and live row envelope.
+    pub const fn new(context: &'c C, tokens: &'c T, live: Live<(), R>) -> Self {
+        Self {
+            context,
+            tokens,
+            live,
+        }
+    }
+}
+
+impl<C, T, R> Clone for Call<'_, C, T, R> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<C, T> Copy for Call<'_, C, T> {}
+impl<C, T, R> Copy for Call<'_, C, T, R> {}
+
+impl<C, T, R> From<Call<'_, C, T, R>> for Live<(), R> {
+    fn from(call: Call<'_, C, T, R>) -> Self {
+        call.live
+    }
+}
+
+impl<'c, C, T, R> From<Call<'c, C, T, R>> for (&'c T, Live<(), R>) {
+    fn from(call: Call<'c, C, T, R>) -> Self {
+        (call.tokens, call.live)
+    }
+}
 
 /// The iterations of a loop: one body for every iteration, each followed by its own norm.
 #[derive(DeviceSend)]

@@ -19,7 +19,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Classification and rewards from a score head | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Multimodal inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Multimodal inputs (images, video, audio) | <span class="support support-yes">Supported</span> (Gemma 4) | <span class="support support-yes">Supported</span> (Gemma 4) | [Serve Gemma 4 multimodal requests](#serve-gemma-4-multimodal-requests) |
 | Structured outputs | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Tool calling and reasoning outputs | <span class="support support-no">Not yet</span> | <span class="support support-yes">Supported</span> (`tool_choice` `auto`) | [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
 | Prompt embeddings | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
@@ -41,7 +41,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Pipeline, expert and context parallelism | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | LoRA | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Serve LoRA adapters](#serve-lora-adapters) |
 | Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Disaggregated encoder and encoder caches | <span class="support support-yes">Supported</span> (Gemma 4 producer only) | <span class="support support-yes">Supported</span> (Gemma 4 producer only) | [Embed media on an encoder-only instance](#embed-media-on-an-encoder-only-instance) |
+| Disaggregated encoder and encoder caches | <span class="support support-yes">Supported</span> (Gemma 4 producer and consumer) | <span class="support support-yes">Supported</span> (Gemma 4 producer and consumer) | [Serve Gemma 4 multimodal requests](#serve-gemma-4-multimodal-requests) |
 | Per-request metrics | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Report per-request metrics](#report-per-request-metrics) |
 | Batch invariance | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Keep outputs independent of the batch](#keep-outputs-independent-of-the-batch) |
 
@@ -362,13 +362,30 @@ Requests stay greedy: sampling, including SGLang's seeded deterministic sampling
 The fixed tiling is slower where the default one adapts to the step's rows.
 Measured on Qwen3-0.6B and Qwen3-8B, a call takes within 5% of the default time for histories up to 4,096 keys, 10 to 29% longer for rows just past 4,096 or 8,192 keys, which split into one more piece of attention work and a merge, and up to 14% less at 16,384 keys.
 
-## Embed media on an encoder-only instance
+## Serve Gemma 4 multimodal requests
 
-An encoder-only instance embeds image, video and audio features on the device, then sends each item's rows to a language-only instance. Both plugins support Gemma 4 unified as the producer; neither plugin serves the consumer.
+Gemma 4 media requests use an encoder to produce image, video-frame or audio rows, then replace the matching prompt embeddings in the language decoder. Both plugins serve this producer and consumer path; the consumer reads the cached rows for the scheduled prompt span and keeps ordinary token embeddings for the other positions.
 
-The batching, cache and transfer paths are model-neutral. A framework-specific processor adapter maps each model's inputs and placeholder counts to the engine's media API. Adding a model requires an engine encoder and one adapter in each framework plugin; Gemma 4 is the only registered adapter today.
+The batching, cache and transfer paths are model-neutral. Each framework maps its media fields and placeholder positions to the encoder API and associates the rows with the language request. Gemma 4 is the supported multimodal architecture.
 
-See the [vLLM encoder-only producer](vllm.md#gemma-4-encoder-only-producer) and [SGLang encoder-only server](sglang.md#gemma-4-encoder-only-server) instructions for framework-specific setup.
+The encoder can run in the same server or on a disaggregated encoder-only instance. See the [vLLM encoder-only producer](vllm.md#gemma-4-encoder-only-producer) and [SGLang encoder-only server](sglang.md#gemma-4-encoder-only-server) instructions for framework-specific setup.
+
+With vLLM, the producer uses `ECExampleConnector`:
+
+```bash
+vllm serve unsloth/gemma-4-12b-it-NVFP4 \
+  --ec-transfer-config '{"ec_connector": "ECExampleConnector", "ec_role": "ec_producer", "ec_connector_extra_config": {"shared_storage_path": "/tmp/encoder-cache"}}'
+```
+
+Each item's rows, one for each of its placeholder tokens, are written to `<shared_storage_path>/<item hash>/encoder_cache.safetensors`.
+
+With SGLang, start its EPD encoder server:
+
+```bash
+python -m sglang.launch_server --model-path unsloth/gemma-4-12b-it-NVFP4 --encoder-only
+```
+
+Pair the producer with a compatible language-only SGLang instance using SGLang's encoder-disaggregation settings. The consumer accepts image, video and audio requests for Gemma 4 and applies their cached encoder rows while decoding.
 
 ## Choose the chips
 
@@ -393,10 +410,10 @@ Why each feature is not served yet:
 - **Sampling, logprobs and logit changes**: structured outputs (and so a `required` or named tool choice), custom logits processors, watermarking, penalties and logit bias. A decoder call returns each row's greedy token, not the scores of the vocabulary.
 - **Reranking and score heads**: SGLang's reranking reads the logprobs of two tokens; vLLM's reranking and either plugin's classification run a score head, which the engine loads but neither plugin calls yet.
 - **Prompt embeddings**: a decoder call takes token IDs.
-- **Multimodal generation requests**: neither plugin's generation endpoint accepts images, video or audio. Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but neither plugin serves its language-only consumer.
+- **Multimodal generation requests for architectures other than Gemma 4**: the plugins have no media adapter for other model families. Gemma 4 image, video and audio requests are supported through [the encoder and language consumer path](#serve-gemma-4-multimodal-requests).
 - **Speculative methods other than ngram and suffix** (vLLM, which also has no draft model yet) or NGRAM and STANDALONE (SGLang).
 - **FP8 KV cache and quantized checkpoints**: the served checkpoints load BF16 weights and cache keys and values in BF16.
 - **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and the SGLang plugin passes no quantization to the load.
 - **Pipeline, expert and context parallelism**, and serving across nodes.
 - **LoRA with SGLang**: `--enable-lora` and `--lora-paths` are refused; the SGLang plugin runs no adapter yet.
-- **Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)**: no decoder cache row moves to another instance. The [Gemma 4 encoder-only producer](#embed-media-on-an-encoder-only-instance) is supported separately.
+- **Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)**: no decoder cache row moves to another instance. The [Gemma 4 encoder producer](#serve-gemma-4-multimodal-requests) is supported separately.
