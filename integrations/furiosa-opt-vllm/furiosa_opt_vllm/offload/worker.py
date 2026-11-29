@@ -269,12 +269,18 @@ class Host(OffloadingWorker):
             raise ValueError("vLLM selected no cache groups for offloading")
         if self.chunks <= 0 or self.blocks <= 0 or self.row_stride <= 0:
             raise ValueError("offloading allocation cannot hold one cache chunk")
-        self.group_indices = {group_id: index for index, group_id in enumerate(selected_group_ids)}
-        layer_groups: list[list[int]] = []
-        pools = cache_spec.pools
         for group_id in selected_group_ids:
             if not 0 <= group_id < len(kv_cache_config.kv_cache_groups):
                 raise ValueError(f"offloading selected unknown KV cache group {group_id}")
+        self.group_indices = {group_id: index for index, group_id in enumerate(selected_group_ids)}
+        logical_group_by_vllm_group = {
+            vllm_group: logical_group for logical_group, vllm_group in engine_group_indices.items()
+        }
+        selected_logical_groups = [
+            logical_group_by_vllm_group[group_id] for group_id in selected_group_ids
+        ]
+        pools = cache_spec.pools
+        for group_id in selected_group_ids:
             kv_group = kv_cache_config.kv_cache_groups[group_id]
             names = tuple(kv_group.layer_names)
             layers = [_layer_id(name) for name in names]
@@ -294,17 +300,17 @@ class Host(OffloadingWorker):
                     )
                 if spec.config.canonical_layout:
                     _require_identity_mapping(mappings.get(name), name, page_bytes)
-            layer_groups.append(layers)
 
-        self.copier = engine.Copier(cache, layer_groups)
+        self.layout = cache.layout(selected_logical_groups)
+        self.copier = engine.Copier(cache, layout=self.layout)
         try:
-            chunk_bytes = self.copier.slot_bytes * self.blocks
+            chunk_bytes = self.layout.slot_bytes * self.blocks
             if chunk_bytes > self.row_stride:
                 raise ValueError(
                     "engine cache pages exceed vLLM's host chunk layout "
                     f"({chunk_bytes} > {self.row_stride} bytes)"
                 )
-            layer_ranges = self.copier.layer_ranges
+            layer_ranges = self.layout.layer_ranges
             self.group_page_bytes = {
                 group_id: sum(size for _, size in ranges)
                 for group_id, ranges in zip(selected_group_ids, layer_ranges, strict=True)
@@ -314,7 +320,7 @@ class Host(OffloadingWorker):
                 for ranges in layer_ranges
                 for offset, size in ranges
             )
-            self.host_cache = engine.HostPool(self.copier, self.chunks * self.blocks)
+            self.host_cache = engine.HostPool(self.layout, self.chunks * self.blocks)
             self.engine_id = spec.config.engine_id
             self.jobs = Jobs()
             host_pool.register(self.engine_id, self.host_cache, file_layout)

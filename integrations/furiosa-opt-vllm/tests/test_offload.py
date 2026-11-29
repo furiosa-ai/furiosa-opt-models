@@ -292,14 +292,14 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
         slot_bytes = 8
         layer_ranges = [[(0, 8)]]
 
-        def __init__(self, *_args: object) -> None:
+        def __init__(self, _cache: object, *, layout: object | None = None) -> None:
             pass
 
         def shutdown(self) -> None:
             pass
 
     class FakeHostPool:
-        def __init__(self, _copier: FakeCopier, _slots: int) -> None:
+        def __init__(self, _layout: object, _slots: int) -> None:
             pass
 
     monkeypatch.setattr(worker.engine, "Copier", FakeCopier)
@@ -327,6 +327,10 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
     cache = SimpleNamespace(
         blocks=4,
         layers=[bytearray(32)],
+        layout=lambda logical_groups=None: SimpleNamespace(
+            slot_bytes=8,
+            layer_ranges=[[(0, 8)]],
+        ),
         spec=SimpleNamespace(
             pools=[pool],
             groups=[SimpleNamespace(pool=0, layers=[0], logical_group=0)],

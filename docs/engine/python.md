@@ -70,6 +70,22 @@ transfer.wait()
 1. The first cached layer's device storage.
 2. `len(layer)` bytes for each chip of the device, here one.
 
+## Copy cache pages to host memory
+
+`Cache.layout()` derives a packed host layout from the cache's logical groups. `Copier` binds the cache's device storage and transfer queue to that layout; `HostPool` allocates pinned slots with the same layout.
+
+```python
+host = engine.HostPool(cache.layout(), 4)  # All cache groups, in ascending logical-group ID order.
+copier = engine.Copier(cache)  # Uses the same all-groups layout.
+pages = [(0, [(0, 2)])]  # Host slot 0, logical group 0, device block 2.
+copier.copy_out(pages, host).wait()
+with host.access(0) as view:
+    page_bytes = bytes(view)
+copier.shutdown()
+```
+
+Pass an ordered subset of logical group IDs to `cache.layout(logical_groups)` when the transfer uses only some groups or needs a framework-defined order, then pass that layout to both `HostPool` and `Copier(cache, layout=layout)`. Cache groups sharing a logical block table are combined in one transfer group. `layout.layer_ranges` reports the byte offset and length of each layer in each group. The immutable layout and host pool have lifetimes independent of the copier. See [Offload cache pages](frameworks.md#offload-cache-pages) for transfer completion, cross-copier page ownership, slot access and batching rules.
+
 ## Run requests with LoRA adapters
 
 A decoder whose projections take LoRA adapters describes them as `decoder.adapters`, an `engine.decoder.AdapterSpec`, and any other decoder as `None`; a load for adapters, `engine.LoadOptions().adapters()`, refuses any other one from its config.
