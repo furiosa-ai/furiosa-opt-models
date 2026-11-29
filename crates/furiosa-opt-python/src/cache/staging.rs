@@ -3,15 +3,14 @@
 use std::io;
 use std::ops::{Deref, DerefMut, Range};
 
-use super::queue::TransferPage;
+use super::{layout::LayerLayout, queue::TransferPage};
 
-#[derive(Clone, Copy)]
-/// Per-layer byte size and offset in a host cache slot.
-pub(super) struct LayerLayout {
-    /// Bytes in one layer page on one chip.
-    pub(super) page_bytes: usize,
-    /// Byte offset of this layer's page in the host slot.
-    pub(super) host_offset: usize,
+struct LayerPageRoute {
+    host_offset: usize,
+    layer: usize,
+    block: u32,
+    page: usize,
+    page_bytes: usize,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -128,15 +127,21 @@ impl Layout {
                     let layout = layers
                         .get(layer)
                         .ok_or_else(|| io::Error::other("cache staging names an unknown layer"))?;
-                    routes.push((layout.host_offset, layer, block, page, layout.page_bytes));
+                    routes.push(LayerPageRoute {
+                        host_offset: layout.host_range.start,
+                        layer,
+                        block,
+                        page,
+                        page_bytes: layout.page_bytes,
+                    });
                 }
             }
         }
-        routes.sort_unstable_by_key(|&(offset, layer, block, _, _)| (offset, block, layer));
+        routes.sort_unstable_by_key(|route| (route.host_offset, route.block, route.layer));
         if loading
             && routes
                 .windows(2)
-                .any(|pair| pair[0].1 == pair[1].1 && pair[0].2 == pair[1].2)
+                .any(|pair| pair[0].layer == pair[1].layer && pair[0].block == pair[1].block)
         {
             return Err(io::Error::other(
                 "cache staging routes a device layer page more than once",
@@ -146,7 +151,14 @@ impl Layout {
         let mut bytes = 0usize;
         let mut items = Vec::with_capacity(routes.len());
         let mut segments: Vec<Segment> = Vec::new();
-        for (_, layer, block, page, page_bytes) in routes {
+        for route in routes {
+            let LayerPageRoute {
+                host_offset,
+                layer,
+                block,
+                page,
+                page_bytes,
+            } = route;
             let end = bytes
                 .checked_add(page_bytes)
                 .ok_or_else(|| io::Error::other("cache staging size overflows"))?;
@@ -161,7 +173,7 @@ impl Layout {
                 page,
                 layer,
                 page_bytes,
-                host_offset: layers[layer].host_offset,
+                host_offset,
                 stage: bytes..end,
             };
             match segments.last_mut() {
@@ -211,11 +223,11 @@ mod tests {
         let layers = [
             LayerLayout {
                 page_bytes: 4,
-                host_offset: 0,
+                host_range: 0..8,
             },
             LayerLayout {
                 page_bytes: 8,
-                host_offset: 16,
+                host_range: 16..32,
             },
         ];
 
@@ -283,7 +295,7 @@ mod tests {
             &[vec![0]],
             &[LayerLayout {
                 page_bytes: 8,
-                host_offset: 0,
+                host_range: 0..16,
             }],
             true,
         )
@@ -313,11 +325,11 @@ mod tests {
             &[
                 LayerLayout {
                     page_bytes: 2,
-                    host_offset: 0,
+                    host_range: 0..4,
                 },
                 LayerLayout {
                     page_bytes: 2,
-                    host_offset: 4,
+                    host_range: 4..8,
                 },
             ],
             true,
@@ -374,7 +386,7 @@ mod tests {
             &[vec![0]],
             &[LayerLayout {
                 page_bytes: 4,
-                host_offset: 0,
+                host_range: 0..8,
             }],
             true,
         )

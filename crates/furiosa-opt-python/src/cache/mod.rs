@@ -22,8 +22,8 @@ mod layout;
 mod queue;
 mod staging;
 
-use layout::SlotLayout;
-use queue::{Chunk, Completion, Core, DevicePage, Layer, Pool, Queue, Slot, Transfers};
+use layout::{LayerLayout, SlotLayout};
+use queue::{Chunk, Completion, Core, DevicePage, Pool, Queue, Slot, Transfers};
 
 const ALLOCATORS: usize = 8;
 const ALLOCATION_GROUP_BYTES: usize = 256 << 20;
@@ -36,6 +36,9 @@ const ALLOCATION_GROUP_BYTES: usize = 256 << 20;
 /// for the earlier `Copy` to finish. An in-flight device-page overlap raises `BlockingIOError` and
 /// queues no work; host-slot reuse is serialized by its per-slot gate. A failed copy leaves its
 /// device pages unavailable for this copier's lifetime.
+/// Device-to-host DMA reads the selected HBM ranges, so the runtime orders it after earlier writes
+/// to those ranges; the API does not need a separate serving `Forward` token. Keep the device pages
+/// assigned until the returned `Copy` finishes because the queue submits DMA asynchronously.
 /// Coalescing gathers or scatters through temporary pinned buffers to reduce DMA commands.
 /// Number groups from zero in the order supplied to the constructor.
 #[gen_stub_pyclass]
@@ -87,7 +90,7 @@ impl PyCopier {
         let (layout, slot_bytes) = layout::pack(cache.inner.layer_page_bytes(), &groups, chips)
             .map_err(PyValueError::new_err)?;
         let mut layers = Vec::new();
-        let mut layer_ranges = Vec::new();
+        let mut layer_layouts = Vec::new();
         let mut packed_groups = Vec::with_capacity(layout.len());
         for group in layout {
             let first = layers.len();
@@ -95,17 +98,18 @@ impl PyCopier {
                 let buffer = cache.inner.layers()[entry.id]
                     .alias(..)
                     .map_err(crate::Error::from)?;
-                layers.push(Layer {
-                    buffer,
+                layers.push(buffer);
+                layer_layouts.push(LayerLayout {
                     page_bytes: entry.page_bytes,
+                    host_range: entry.host_range,
                 });
-                layer_ranges.push(entry.host_range);
             }
             packed_groups.push((first..layers.len()).collect());
         }
         let core = Arc::new(Core {
             context: Arc::clone(&cache.context),
             layers,
+            layer_layouts,
             groups: packed_groups,
             blocks: cache.inner.blocks(),
             chips,
@@ -113,10 +117,7 @@ impl PyCopier {
         let queue = Queue::start(Arc::clone(&core)).map_err(crate::Error::from)?;
         Ok(Self {
             core,
-            layout: Arc::new(SlotLayout {
-                slot_bytes,
-                layer_ranges,
-            }),
+            layout: Arc::new(SlotLayout { slot_bytes }),
             queue,
             pending: Transfers::default(),
         })
@@ -138,7 +139,7 @@ impl PyCopier {
                 group
                     .iter()
                     .map(|&layer| {
-                        let range = &self.layout.layer_ranges[layer];
+                        let range = &self.core.layer_layouts[layer].host_range;
                         (range.start, range.len())
                     })
                     .collect()
@@ -147,6 +148,9 @@ impl PyCopier {
     }
 
     /// Queue device-to-host copies for host slots and their `(group, device_block)` routes.
+    ///
+    /// The runtime tracks reads of the selected HBM ranges and orders them after earlier writes
+    /// to those ranges. Keep each source page assigned until the returned copy completes.
     #[pyo3(signature = (pages, host, *, coalesce=false))]
     fn copy_out(
         &mut self,
@@ -197,9 +201,6 @@ impl PyCopier {
                 "host pool was allocated for a different copier",
             ));
         }
-        for (_, routes) in &mut pages {
-            routes.sort_unstable_by_key(|&(group, _)| group);
-        }
         if !loading {
             let mut host_slots = HashSet::new();
             for (slot, _) in &pages {
@@ -212,7 +213,7 @@ impl PyCopier {
         }
 
         let mut device_pages = Vec::new();
-        for (slot, routes) in &pages {
+        for (slot, routes) in &mut pages {
             if *slot >= pool.slots.len() {
                 return Err(PyValueError::new_err(format!(
                     "cache transfer names host slot {slot}, but host pool has {} slots",
@@ -224,13 +225,17 @@ impl PyCopier {
                     "cache transfer for host slot {slot} has no device routes"
                 )));
             }
-            if let Some(pair) = routes.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-                return Err(PyValueError::new_err(format!(
-                    "cache transfer for host slot {slot} repeats group {}",
-                    pair[0].0
-                )));
+            // Adapters commonly emit routes in copier order; keep that path to one scan.
+            if !routes.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                routes.sort_unstable_by_key(|&(group, _)| group);
+                if let Some(pair) = routes.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+                    return Err(PyValueError::new_err(format!(
+                        "cache transfer for host slot {slot} repeats group {}",
+                        pair[0].0
+                    )));
+                }
             }
-            for &(group, block) in routes {
+            for &(group, block) in routes.iter() {
                 if group >= self.core.groups.len() {
                     return Err(PyValueError::new_err(format!(
                         "cache transfer names unknown group {group}"
@@ -265,9 +270,10 @@ impl PyCopier {
             ));
         }
 
-        let completion = Arc::new(Completion::default());
+        let completion = Arc::new(Completion::submitted());
         let chunks = Chunk::split(pages, pool, loading, coalesce, &completion);
         let mut chunks = chunks.into_iter();
+        let mut submitted = false;
         while let Some(chunk) = chunks.next() {
             if let Err(error) = self.queue.send(chunk) {
                 for chunk in chunks {
@@ -282,8 +288,13 @@ impl PyCopier {
                         ),
                     ),
                 };
+                // Earlier chunks may have touched these pages even though this request failed.
+                if submitted {
+                    self.pending.insert(&device_pages, Arc::clone(&completion));
+                }
                 return Err(crate::Error::from(error).into());
             }
+            submitted = true;
         }
         self.pending.insert(&device_pages, Arc::clone(&completion));
         Ok(PyCopy(completion))
@@ -450,6 +461,12 @@ impl PyCopy {
             .detach(|| self.0.done(None).map(drop))
             .map_err(crate::Error::from)?)
     }
+
+    /// When the copy was submitted, began moving and ended (CLOCK_MONOTONIC ns, 0 until then).
+    fn times(&self) -> (u64, u64, u64) {
+        let times = self.0.times();
+        (times.submitted, times.started, times.ended)
+    }
 }
 
 #[cfg(test)]
@@ -466,10 +483,7 @@ mod tests {
         let cache = PyHostPool {
             pool: Arc::new(Pool {
                 slots: vec![Slot::new(HostBuffer::zero(8))],
-                layout: Arc::new(SlotLayout {
-                    slot_bytes: 8,
-                    layer_ranges: Vec::new(),
-                }),
+                layout: Arc::new(SlotLayout { slot_bytes: 8 }),
                 core: Weak::new(),
             }),
         };
@@ -514,12 +528,51 @@ mod tests {
             scope
                 .set_item("cache", Py::new(py, Cache { inner, context }).unwrap())
                 .unwrap();
-            let result = py.run(
+            let setup = py.run(
                 c"
 copier = engine.Copier(cache, [[0]])
 assert copier.slot_bytes == 8
 assert copier.layer_ranges == [[(0, 8)]]
-pool = engine.HostPool(copier, 2)
+",
+                Some(&scope),
+                None,
+            );
+            setup.unwrap();
+
+            let copier = scope
+                .get_item("copier")
+                .unwrap()
+                .unwrap()
+                .extract::<PyRef<'_, PyCopier>>()
+                .unwrap();
+            let pinned = HostBuffer::zero(8).is_pinned();
+            let (host, coalescing) = match PyHostPool::new(py, &copier, 2) {
+                Ok(host) => {
+                    assert!(pinned, "HostPool unexpectedly allocated pageable memory");
+                    (host, true)
+                }
+                Err(error) => {
+                    assert!(
+                        !pinned,
+                        "HostPool failed despite available pinned memory: {error}"
+                    );
+                    assert!(error.to_string().contains("page-locked"), "{error}");
+                    let pool = Arc::new(Pool {
+                        slots: (0..2)
+                            .map(|_| Slot::new(HostBuffer::from_vec(vec![0; 8])))
+                            .collect(),
+                        layout: Arc::clone(&copier.layout),
+                        core: Arc::downgrade(&copier.core),
+                    });
+                    (PyHostPool { pool }, false)
+                }
+            };
+            scope.set_item("pool", Py::new(py, host).unwrap()).unwrap();
+            scope.set_item("coalescing_supported", coalescing).unwrap();
+            drop(copier);
+
+            let result = py.run(
+                c"
 assert pool.slot_bytes == 8
 payload = bytes(range(1, 9))
 view = pool.access(0)
@@ -530,7 +583,7 @@ view.release()
 assert pending
 copy.wait()
 
-for coalesced in (False, True):
+for coalesced in ((False, True) if coalescing_supported else (False,)):
     copier.copy_in([(0, [(0, 0)])], pool, coalesce=coalesced).wait()
     copier.copy_out([(1, [(0, 0)])], pool, coalesce=coalesced).wait()
     with pool.access(1) as restored:

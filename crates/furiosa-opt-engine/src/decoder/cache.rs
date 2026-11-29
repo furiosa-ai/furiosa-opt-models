@@ -227,9 +227,10 @@ impl CacheSpec {
             .into_iter()
             .map(|bytes| {
                 // A device table holds a page's byte offset within its layer as an I32.
+                const I32_OFFSET_ADDRESS_SPACE_BYTES: usize = 1 << 31;
                 blocks
                     .checked_mul(bytes)
-                    .filter(|&size| size <= 1 << 31)
+                    .filter(|&size| size <= I32_OFFSET_ADDRESS_SPACE_BYTES)
                     .ok_or_else(|| invalid("cache blocks pass I32 byte offsets"))
             })
             .collect()

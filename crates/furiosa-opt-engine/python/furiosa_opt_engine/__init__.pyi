@@ -72,6 +72,9 @@ class Copier:
     for the earlier `Copy` to finish. An in-flight device-page overlap raises `BlockingIOError` and
     queues no work; host-slot reuse is serialized by its per-slot gate. A failed copy leaves its
     device pages unavailable for this copier's lifetime.
+    Device-to-host DMA reads the selected HBM ranges, so the runtime orders it after earlier writes
+    to those ranges; the API does not need a separate serving `Forward` token. Keep the device pages
+    assigned until the returned `Copy` finishes because the queue submits DMA asynchronously.
     Coalescing gathers or scatters through temporary pinned buffers to reduce DMA commands.
     Number groups from zero in the order supplied to the constructor.
     """
@@ -105,6 +108,9 @@ class Copier:
     ) -> Copy:
         r"""
         Queue device-to-host copies for host slots and their `(group, device_block)` routes.
+
+        The runtime tracks reads of the selected HBM ranges and orders them after earlier writes
+        to those ranges. Keep each source page assigned until the returned copy completes.
         """
     def copy_in(
         self,
@@ -135,6 +141,10 @@ class Copy:
     def wait(self) -> None:
         r"""
         Wait for the whole request and raise its transfer error, if any.
+        """
+    def times(self) -> tuple[builtins.int, builtins.int, builtins.int]:
+        r"""
+        When the copy was submitted, began moving and ended (CLOCK_MONOTONIC ns, 0 until then).
         """
 
 @typing_extensions.disjoint_base
