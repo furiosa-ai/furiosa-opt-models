@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
 logger = logging.getLogger(__name__)
+# One file-I/O batch and its per-worker scratch are no larger than one #322 host block.
+_LAYER_IO_BATCH_MAX_BYTES = 64 << 20
 
 
 def _noop() -> None:
@@ -74,7 +76,7 @@ class _ChunkStore:
             )
             with ExitStack() as leases:
                 views = [leases.enter_context(cache.access(slot)) for slot in slots]
-                if len(views) == 1:
+                if len(views) == 1 and cache.slot_bytes <= _LAYER_IO_BATCH_MAX_BYTES:
                     # One-block chunks already have the native layer-major byte order.
                     self.file_io.writev_at(self.temporary, 0, views)
                 else:
@@ -122,7 +124,13 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
         options.setdefault("n_write_threads", DEFAULT_WRITE_THREADS)
         super().__init__(offloading_spec, primary_kv_view, tier_type, **options)
         directory = os.path.dirname(self.file_mapper.get_config_file_path())
-        self._file_io = AlignedFileIO(directory, use_direct=self._use_o_direct)
+        # Match #322: use O_DIRECT whenever this filesystem and range support it. The file-I/O
+        # layer falls back only when the filesystem or a range cannot satisfy direct-I/O rules.
+        self._file_io = AlignedFileIO(directory, use_direct=True)
+        if not self._file_io.use_direct:
+            logger.warning(
+                "O_DIRECT is unavailable for %s; using buffered filesystem I/O", directory
+            )
         self._blocks_per_chunk = offloading_spec.blocks_per_chunk
         self._num_chunks = offloading_spec.num_chunks
         self._engine_id = offloading_spec.config.engine_id
@@ -230,7 +238,7 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
         try:
             with ExitStack() as leases:
                 views = [leases.enter_context(cache.access(slot)) for slot in slots]
-                if len(views) == 1:
+                if len(views) == 1 and cache.slot_bytes <= _LAYER_IO_BATCH_MAX_BYTES:
                     self._file_io.readv_at(path, 0, views)
                 else:
                     self._file_io.readv_at_many(path, _layer_vectors(views, file_layout))
@@ -251,11 +259,29 @@ def _layer_vectors(
     layout: Iterable[host_pool.FilePageSegment],
 ) -> Iterable[tuple[int, list[memoryview]]]:
     file_offset = 0
-    for layer in layout:
-        vectors = [slot[layer.host_offset : layer.host_offset + layer.page_bytes] for slot in slots]
-        try:
-            yield file_offset, vectors
-        finally:
-            for vector in vectors:
-                vector.release()
-        file_offset += layer.page_bytes * len(slots)
+    batch_offset = 0
+    batch_bytes = 0
+    vectors: list[memoryview] = []
+    try:
+        for layer in layout:
+            for slot in slots:
+                cursor = layer.host_offset
+                end = cursor + layer.page_bytes
+                while cursor < end:
+                    size = min(end - cursor, _LAYER_IO_BATCH_MAX_BYTES - batch_bytes)
+                    vectors.append(slot[cursor : cursor + size])
+                    cursor += size
+                    batch_bytes += size
+                    file_offset += size
+                    if batch_bytes == _LAYER_IO_BATCH_MAX_BYTES:
+                        yield batch_offset, vectors
+                        for vector in vectors:
+                            vector.release()
+                        vectors = []
+                        batch_offset = file_offset
+                        batch_bytes = 0
+        if vectors:
+            yield batch_offset, vectors
+    finally:
+        for vector in vectors:
+            vector.release()
