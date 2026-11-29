@@ -44,12 +44,23 @@ class FuriosaModelRunner(Runner):
         connector = get_kv_transfer_group()
         assert isinstance(self.model, Decoder) and self.model.model is not None
         assert self.cache is not None
-        if isinstance(connector, RNGDOffloadingConnector):
-            connector.register(self.cache, self.model.model.chips)
+        children = leaves(connector)
+        from furiosa_opt_vllm.mooncake_transfer import FuriosaMooncakeConnector
+        from furiosa_opt_vllm.nixl import cache_views
+        from furiosa_opt_vllm.transfer import nixl
+
+        for child in children:
+            if isinstance(child, RNGDOffloadingConnector):
+                child.register(self.cache, self.model.model.chips)
+            elif isinstance(child, FuriosaMooncakeConnector):
+                child.register_engine_cache(self, kv_cache_config)
+        if nixl(self.vllm_config):
+            # NIXL keeps its native protocol and registers only the bounded engine host slots.
+            views = cache_views(self, kv_cache_config)
+            self.kv_connector = get_kv_connector(self.vllm_config, views)
         else:
-            raise TypeError(f"unsupported vLLM KV connector: {type(connector).__name__}")
-        # vLLM's attention layers, which the engine replaces, hold no cache tensors to register.
-        self.kv_connector = get_kv_connector(self.vllm_config, {})
+            # Engine attention owns the cache; framework KV tensors need no registration.
+            self.kv_connector = get_kv_connector(self.vllm_config, {})
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | None:
         if self.model is None:

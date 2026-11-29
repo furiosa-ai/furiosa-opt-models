@@ -21,6 +21,8 @@ from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
+from furiosa_opt_sglang.admission import FAKE, MOONCAKE_TCP, Disaggregation, Refused
+
 if TYPE_CHECKING:
     from pydantic import JsonValue
     from sglang.srt.server_args import ServerArgs
@@ -132,7 +134,9 @@ class Resolved(Served):
     # The engine places every weight it loads; SGLang's per-layer embedding offload moves tables of
     # its own model, and its backend and directory options take effect only with it.
     ple_offload_embedding: Unset
-    disaggregation_mode: Literal["null"] = Field(description="requires disaggregation_mode=null")
+    disaggregation_mode: Literal["null", "prefill", "decode"] = Field(
+        description="requires disaggregation_mode null, prefill or decode"
+    )
     startup_weight_load_mode: Literal["serial"] = Field(
         description="requires startup_weight_load_mode=serial"
     )
@@ -279,21 +283,6 @@ class Recurrent(Served):
 
 
 @final
-class Refused(ValueError):
-    """A server option the plugin cannot honor, and the requirement it violates."""
-
-    # A plain exception: context managers and pickling set and read exception attributes.
-    def __init__(self, option: str, requirement: str) -> None:
-        super().__init__(option, requirement)
-        self.option = option
-        self.requirement = requirement
-
-    @override
-    def __str__(self) -> str:
-        return f"furiosa-opt-sglang {self.requirement}"
-
-
-@final
 class Platform(SRTPlatform):
     """Use CPU tensor operations for framework scheduling, not for model execution."""
 
@@ -323,6 +312,29 @@ class Platform(SRTPlatform):
         _ = Requested.parse(raw)
         resolved = Resolved.parse(server_args)
         speculative = Speculations.parse(server_args) is not None
+        disaggregation = None
+        if resolved.disaggregation_mode != "null":
+            disaggregation = Disaggregation.parse(server_args)
+            if (
+                disaggregation.disaggregation_transfer_backend == "mooncake"
+                and os.environ.get("MC_FORCE_TCP") != "1"
+            ):
+                raise Refused("disaggregation_transfer_backend", MOONCAKE_TCP)
+            if disaggregation.disaggregation_transfer_backend in ("nixl", "mooncake"):
+                from sglang.srt.environ import envs
+
+                if not envs.SGLANG_DISAGG_STAGING_BUFFER.get():
+                    raise Refused(
+                        "SGLANG_DISAGG_STAGING_BUFFER",
+                        "requires SGLANG_DISAGG_STAGING_BUFFER=1 for bounded engine staging",
+                    )
+                if speculative and disaggregation.disaggregation_transfer_backend == "nixl":
+                    raise Refused(
+                        "disaggregation_mode",
+                        "does not support speculative decoding with NIXL disaggregation",
+                    )
+            elif disaggregation.disaggregation_transfer_backend == "fake":
+                raise Refused("disaggregation_transfer_backend", FAKE)
         # One scheduler drives every chip of a split model, as SGLang's would drive one rank;
         # the engine reads the operator's degree, which SGLang's ranks would each load whole.
         # Each data-parallel replica's first chip then lies that many chips past the last one's.
@@ -336,6 +348,13 @@ class Platform(SRTPlatform):
         server_args.device = "cpu"
         server_args.dtype = "bfloat16"
         model_config = model_config_of(server_args)
+        if resolved.disaggregation_mode != "null" and recurrent(
+            cast("PretrainedConfig", model_config.hf_config).model_type
+        ):
+            raise Refused(
+                "disaggregation_mode",
+                "requires a full-history attention cache without recurrent state",
+            )
         # The engine refuses from the config alone, before a scheduler starts or a weight downloads,
         # what the scheduler's load of these options would.
         from furiosa_opt_sglang.checkpoint import configured
@@ -377,6 +396,8 @@ class Platform(SRTPlatform):
             or speculative
             or state
             or not model_config.is_generation
+            or resolved.disaggregation_mode == "prefill"
+            or (disaggregation is not None and disaggregation.enable_pd_role_switch)
         )
         # Prompt chunks share a step with decode rows, so long prompts neither stall them nor wait
         # for a prefill wave; a speculative step verifies decode rows only.

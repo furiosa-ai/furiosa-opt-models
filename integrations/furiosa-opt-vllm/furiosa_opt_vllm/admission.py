@@ -26,11 +26,7 @@ import torch
 from typing_extensions import override
 
 from furiosa_opt_vllm.contracts import Contract
-from furiosa_opt_vllm.offloading import (
-    connector_contracts,
-    direct_offloadings,
-    offloading_contracts,
-)
+from furiosa_opt_vllm.transfer import TRANSFER
 
 if TYPE_CHECKING:
     from vllm.config import (
@@ -178,8 +174,7 @@ CONTRACTS: Final = (
         lambda c: not c.aux_output_config.enable_return_routed_experts,
         "returns no routed experts",
     ),
-    *offloading_contracts(direct_offloadings),
-    *connector_contracts(),
+    *TRANSFER,
     # A consumer needs the checkpoint's language model, which the engine does not serve; of vLLM's
     # connectors, the example one saves a producer's host rows as they are.
     Contract(
@@ -251,6 +246,24 @@ QUANTIZATION: Final = (
     "quantizes a BF16 checkpoint at load only with --quantization fp8_per_tensor: E4M3 weights "
     "under one scale per tensor, which the projections restore to BF16"
 )
+
+
+def configure_mooncake(config: VllmConfig) -> None:
+    """Use Mooncake TCP because its RDMA transport cannot register engine-pinned staging."""
+    from furiosa_opt_vllm.transfer import is_mooncake
+
+    transfer = config.kv_transfer_config
+    if transfer is None or not is_mooncake(transfer):
+        return
+    extra = dict(transfer.kv_connector_extra_config)
+    protocol = extra.get("mooncake_protocol")
+    if protocol not in (None, "tcp"):
+        raise Refused(
+            "kv_transfer_config",
+            "uses Mooncake TCP because RDMA cannot register engine-pinned dma-heap staging",
+        )
+    extra["mooncake_protocol"] = "tcp"
+    transfer.kv_connector_extra_config = extra
 
 
 def quantization(config: ModelConfig, scope: str = "") -> Quantization | None:

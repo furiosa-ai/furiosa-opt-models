@@ -38,9 +38,11 @@ from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm import offload
 from furiosa_opt_vllm.additional import Placement, Section
-from furiosa_opt_vllm.admission import Draft, Method, Refused, quantization
+from furiosa_opt_vllm.admission import Draft, Method, Refused, configure_mooncake, quantization
 from furiosa_opt_vllm.offload.spec import FuriosaOffloadingSpec
+from furiosa_opt_vllm.offloading import MOONCAKE_CONNECTOR, MOONCAKE_MODULE
 from furiosa_opt_vllm.platform import FuriosaPlatform
+from furiosa_opt_vllm.transfer import CONNECTOR, CONNECTOR_MODULE
 
 # Every speculative method vLLM names.
 UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
@@ -69,6 +71,31 @@ def test_vllm_spec_keeps_native_chunk_capacity(
     assert spec.num_chunks == expected_chunks
     assert spec.num_chunks == requested_bytes // spec.kv_bytes_per_chunk
     assert spec.extra_config["cpu_bytes_to_use"] == requested_bytes
+
+
+@pytest.mark.parametrize(
+    ("registered_module", "raises"),
+    [(CONNECTOR_MODULE, False), ("another_connector", True)],
+    ids=["same-connector", "name-conflict"],
+)
+def test_pre_register_accepts_only_its_own_duplicate(
+    monkeypatch: pytest.MonkeyPatch, registered_module: str, raises: bool
+) -> None:
+    """Repeated hooks tolerate this connector's entry, and reject a conflicting class name."""
+    registered = type(CONNECTOR, (), {"__module__": registered_module})
+
+    def duplicate(*_: object) -> None:
+        raise ValueError(f"Connector '{CONNECTOR}' is already registered.")
+
+    monkeypatch.setattr(ModelRegistry, "register_model", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(KVConnectorFactory, "register_connector", duplicate)
+    monkeypatch.setattr(KVConnectorFactory, "get_connector_class", lambda *_args: registered)
+
+    if raises:
+        with pytest.raises(ValueError, match="already registered"):
+            FuriosaPlatform.pre_register_and_update()
+    else:
+        FuriosaPlatform.pre_register_and_update()
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -432,6 +459,33 @@ def connector(name: str, module: str | None = None) -> KVTransferConfig:
     )
 
 
+@pytest.mark.parametrize(
+    ("extra", "refuses"),
+    [({}, False), ({"mooncake_protocol": "tcp"}, False), ({"mooncake_protocol": "rdma"}, True)],
+    ids=["default-tcp", "explicit-tcp", "rdma"],
+)
+@pytest.mark.feature("Disaggregated prefill and KV transfer (NIXL, Mooncake TCP)")
+def test_mooncake_transfer_uses_tcp(extra: dict[str, object], refuses: bool) -> None:
+    """The bounded staging adapter selects Mooncake TCP and refuses explicit RDMA."""
+    transfer = KVTransferConfig(
+        kv_connector=MOONCAKE_CONNECTOR,
+        kv_connector_module_path=MOONCAKE_MODULE,
+        kv_role="kv_both",
+        kv_connector_extra_config=extra,
+    )
+    config = SimpleNamespace(kv_transfer_config=transfer)
+    if refuses:
+        with pytest.raises(Refused) as error:
+            configure_mooncake(config)
+        assert (error.value.option, error.value.requirement) == (
+            "kv_transfer_config",
+            "uses Mooncake TCP because RDMA cannot register engine-pinned dma-heap staging",
+        )
+    else:
+        configure_mooncake(config)
+        assert transfer.kv_connector_extra_config == {**extra, "mooncake_protocol": "tcp"}
+
+
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize(
     ("ignored", "options"),
@@ -521,7 +575,10 @@ def test_offloading_connector_accepts_its_registered_spec_on_reentry(monkeypatch
         (
             Ignored(kv_transfer_config=connector("RNGDOffloadingConnector", "example.offloading")),
             "kv_transfer_config",
-            "uses no KV connector or configures RNGDOffloadingConnector from furiosa-opt-vllm",
+            "serves no KV connector but RNGDOffloadingConnector, which --kv-offloading-size "
+            + "selects, the plugin's TCP Mooncake adapter, and vLLM's NIXL connectors with "
+            + "kv_buffer_device=cpu; compose either remote connector with local offloading "
+            + "in a MultiConnector",
         ),
         (
             Ignored(kv_offloading_size=1, kv_transfer_config=extra(spec_name="ExampleSpec")),

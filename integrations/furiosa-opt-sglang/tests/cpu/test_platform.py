@@ -80,14 +80,6 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         (["--prefill-attention-backend", "flashinfer"], "prefill_attention_backend"),
         (["--decode-attention-backend", "flashinfer"], "decode_attention_backend"),
         (["--startup-weight-load-mode", "overlap"], "startup_weight_load_mode"),
-        pytest.param(
-            ["--disaggregation-mode", "prefill"],
-            "disaggregation_mode",
-            marks=pytest.mark.feature(
-                "Disaggregated prefill and KV transfer (NIXL, Mooncake P/D, MoRIIO, LMCache)",
-                when="unsupported",
-            ),
-        ),
         (["--load-format", "dummy"], "load_format"),
         (["--enable-unified-cache-external-linker"], "enable_unified_cache_external_linker"),
         (["--ple-offload-embedding"], "ple_offload_embedding"),

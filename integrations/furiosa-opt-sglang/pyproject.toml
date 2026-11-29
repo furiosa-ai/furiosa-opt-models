@@ -28,6 +28,10 @@ diffusion = [
     "imageio-ffmpeg==0.5.1",
     "omegaconf==2.4.0",
 ]
+nixl = [
+    # SGLang declares no package bound; match the pinned vLLM connector's NIXL requirement.
+    "nixl==1.4.1",
+]
 mooncake = ["mooncake-transfer-engine-non-cuda>=0.3.12,<0.4.0"]
 
 # --8<-- [start:entry-points]
