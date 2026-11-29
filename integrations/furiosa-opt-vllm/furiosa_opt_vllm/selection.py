@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import accumulate
 from typing import TYPE_CHECKING, assert_never
 
@@ -63,6 +63,14 @@ def choose(
         case _:
             assert_never(speculative)
     return Speculation(RejectionSampler(sampler()), proposer)
+
+
+@dataclass(frozen=True, slots=True)
+class _Accepted:
+    """An early target acceptance tied to the output rows that produced it."""
+
+    rows: tuple[tuple[engine.HbmTensor, int], ...]
+    tokens: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,9 +180,12 @@ class Speculation:
     proposer: NgramProposer | SuffixDecodingProposer | Drafter | Drafting
     # The drafts proposed after the last sampled step, until vLLM takes them.
     drafts: DraftTokenIds | None = None
+    # Accepted rows read early to overlap draft work with remaining target calls.
+    _accepted: dict[str, _Accepted] = field(default_factory=dict, init=False)
 
     def release_weights(self, *, preserve_copy: bool) -> None:
         """Release a draft model with the same host-copy policy as the target weights."""
+        self._accepted.clear()
         match self.proposer:
             case Drafter() as drafter:
                 self.proposer = drafter.release_weights(preserve_copy=preserve_copy)
@@ -187,6 +198,7 @@ class Speculation:
 
     def synchronize(self) -> None:
         """Wait for a draft device as well as the target before a memory lifecycle change."""
+        self._accepted.clear()
         match self.proposer:
             case Drafter() as drafter:
                 drafter.synchronize()
@@ -199,6 +211,7 @@ class Speculation:
 
     def restore_weights(self, target: Decoder, target_config: ModelConfig) -> None:
         """Restore a draft model after the target weights are awake."""
+        self._accepted.clear()
         match self.proposer:
             case Drafter() as drafter:
                 self.proposer = drafter.restore_weights(target, target_config)
@@ -211,6 +224,7 @@ class Speculation:
 
     def release_cache(self) -> None:
         """Release a draft cache alongside the target KV cache."""
+        self._accepted.clear()
         match self.proposer:
             case Drafting() as drafting:
                 drafting.release_cache()
@@ -221,6 +235,7 @@ class Speculation:
 
     def restore_cache(self) -> None:
         """Restore empty draft cache storage after the target KV cache is awake."""
+        self._accepted.clear()
         match self.proposer:
             case Drafting() as drafting:
                 drafting.restore_cache()
@@ -241,6 +256,46 @@ class Speculation:
             for index, req_id in enumerate(batch.req_ids)
             if req_id in host
         }
+
+    def prefetch(
+        self,
+        tokens: Mapping[str, Sequence[tuple[engine.HbmTensor, int]]],
+        batch: InputBatch,
+        count: int,
+    ) -> None:
+        """Draft each completed request's next tokens during later target calls."""
+        match self.proposer:
+            case Drafting() as drafting if drafting.disjoint and count:
+                accepted = self.accept(tokens, batch)
+                self._accepted.update(
+                    {
+                        req_id: _Accepted(tuple(tokens[req_id]), tuple(accepted_tokens))
+                        for req_id, accepted_tokens in accepted.items()
+                    }
+                )
+                drafting.prefetch(batch, accepted, count)
+            case Drafting() | Drafter() | NgramProposer() | SuffixDecodingProposer():
+                pass
+            case _:
+                assert_never(self.proposer)
+
+    def take_accepted(
+        self,
+        tokens: Mapping[str, Sequence[tuple[engine.HbmTensor, int]]],
+        batch: InputBatch,
+    ) -> dict[str, list[int]]:
+        """Reuse early accepted tokens and read only target rows not read for overlap."""
+        reused: dict[str, list[int]] = {}
+        remaining: dict[str, Sequence[tuple[engine.HbmTensor, int]]] = {}
+        early, self._accepted = self._accepted, {}
+        for req_id, rows in tokens.items():
+            saved = early.get(req_id)
+            if saved is not None and _same_rows(saved.rows, rows):
+                reused[req_id] = list(saved.tokens)
+            else:
+                remaining[req_id] = rows
+        reused.update(self.accept(remaining, batch))
+        return reused
 
     def sample(
         self, logits: torch.Tensor, rows: Sequence[int], batch: InputBatch
@@ -304,6 +359,7 @@ class Speculation:
 
     def retire(self, req_id: str) -> None:
         """Forget what a draft model's cache holds of `req_id`."""
+        self._accepted.pop(req_id, None)
         match self.proposer:
             # Suffix decoding ends a request once the batch no longer holds it.
             case NgramProposer() | SuffixDecodingProposer() | Drafter():
@@ -347,3 +403,16 @@ def accepted(targets: Sequence[int], drafts: Sequence[int]) -> list[int]:
         len(drafts),
     )
     return list(targets[: kept + 1])
+
+
+def _same_rows(
+    saved: Sequence[tuple[engine.HbmTensor, int]],
+    current: Sequence[tuple[engine.HbmTensor, int]],
+) -> bool:
+    """Whether a cached acceptance belongs to the exact target output rows being sampled."""
+    return len(saved) == len(current) and all(
+        saved_output is current_output and saved_row == current_row
+        for (saved_output, saved_row), (current_output, current_row) in zip(
+            saved, current, strict=True
+        )
+    )

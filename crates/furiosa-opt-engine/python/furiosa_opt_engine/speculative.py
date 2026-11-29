@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping, Sequence
+from array import array
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypeVar, cast, final
+from threading import Lock, RLock
+from typing import Generic, Protocol, TypeVar, cast, final, overload
 
 import numpy as np
 from numpy.typing import NDArray
+from typing_extensions import override
 
 import furiosa_opt_engine as engine
 from furiosa_opt_engine.batch import Call, Row, chunks, operand
@@ -16,6 +20,7 @@ SequenceId = TypeVar("SequenceId", bound=Hashable)
 
 __all__ = [
     "DraftRequest",
+    "DraftJob",
     "DraftSession",
     "SequenceId",
     "TokenSource",
@@ -38,8 +43,31 @@ class TokenSource(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class _TokenAppend:
+    prefix: TokenSource
+    prefix_length: int
+    suffix: tuple[int, ...]
+
+    def __len__(self) -> int:
+        return self.prefix_length + len(self.suffix)
+
+    def __getitem__(self, position: int, /) -> int:
+        size = len(self)
+        index = position + size if position < 0 else position
+        if not 0 <= index < size:
+            raise IndexError("token position out of range")
+        prefix_size = self.prefix_length
+        return self.prefix[index] if index < prefix_size else self.suffix[index - prefix_size]
+
+
+@dataclass(frozen=True, slots=True)
 class DraftRequest(Generic[SequenceId]):
-    """One request's known tokens, maximum reusable prefix, cache tables and desired draft count."""
+    """Known tokens, reusable prefix, cache blocks and draft count for one sequence.
+
+    Token histories and block-table prefixes for a sequence ID only grow until the adapter retires
+    that ID. The block tables are copied when this request is built; the token source must remain
+    stable until the session snapshots it.
+    """
 
     sequence: SequenceId
     tokens: TokenSource
@@ -56,6 +84,20 @@ class DraftRequest(Generic[SequenceId]):
             raise ValueError("a draft request must contain at least one known token")
         if type(self.reusable) is not int or not 0 <= self.reusable <= end:
             raise ValueError("reusable prefix length must lie within the known tokens")
+
+    def with_accepted(self, tokens: Sequence[int]) -> DraftRequest[SequenceId]:
+        """Append accepted tokens to a fully reusable known prefix without copying it."""
+        prefix_length = len(self.tokens)
+        if self.reusable != prefix_length - 1:
+            raise ValueError("accepted target tokens require the full known prefix to be reusable")
+        appended = _TokenAppend(self.tokens, prefix_length, tuple(int(token) for token in tokens))
+        return DraftRequest(
+            self.sequence,
+            appended,
+            len(appended) - 1,
+            self.blocks,
+            self.drafts,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,22 +119,146 @@ class _Held:
 
 
 @dataclass(frozen=True, slots=True)
+class _CacheGroupLayout:
+    layers: tuple[int, ...]
+    window: int | None
+    tokens_per_block: int
+    page_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CacheLayout:
+    kv_cache_dtype: str
+    groups: tuple[_CacheGroupLayout, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _OutputRow:
     output: engine.HbmTensor
     row: int
+
+
+@dataclass(frozen=True, slots=True)
+class _IntPrefix(Sequence[int]):
+    """A fixed-length view into an append-only session-owned integer buffer."""
+
+    values: array[int]
+    end: int
+
+    @override
+    def __len__(self) -> int:
+        return self.end
+
+    @overload
+    def __getitem__(self, position: int, /) -> int: ...
+
+    @overload
+    def __getitem__(self, position: slice, /) -> Sequence[int]: ...
+
+    @override
+    def __getitem__(self, position: int | slice, /) -> int | Sequence[int]:
+        if isinstance(position, slice):
+            return self.values[: self.end][position]
+        index = position + self.end if position < 0 else position
+        if not 0 <= index < self.end:
+            raise IndexError("token position out of range")
+        return self.values[index]
+
+
+@dataclass(frozen=True, slots=True)
+class _Prefetched(Generic[SequenceId]):
+    job: DraftJob[SequenceId]
+    index: int
+
+
+@final
+class DraftJob(Generic[SequenceId]):
+    """One asynchronous proposal batch, which preserves request order when collected."""
+
+    def __init__(
+        self,
+        session: DraftSession[SequenceId],
+        future: Future[tuple[tuple[int, ...], ...]],
+        requests: tuple[DraftRequest[SequenceId], ...],
+        generations: tuple[object, ...],
+    ) -> None:
+        self._session = session
+        self._future = future
+        self._requests = requests
+        self._sequences = tuple(request.sequence for request in requests)
+        self._indices = {request.sequence: index for index, request in enumerate(requests)}
+        self._generations = generations
+
+    def done(self) -> bool:
+        """Whether all draft forwards and host collection have completed."""
+        return self._future.done()
+
+    def wait(self) -> None:
+        """Wait for forwards and host collection without consuming results.
+
+        Worker errors propagate and leave the job pending; call `result` or the session's
+        `synchronize` before retrying shared-cache work.
+        """
+        _ = self._future.result()
+
+    def result(self) -> tuple[tuple[int, ...], ...]:
+        """Collect one result per submitted request; retired requests keep an empty slot."""
+        try:
+            proposals = self._future.result()
+        except BaseException as error:
+            if self._future.done():
+                self._session._discard(self, error)  # pyright: ignore[reportPrivateUsage]
+            raise
+        return self._session._collect(self, proposals)  # pyright: ignore[reportPrivateUsage]
+
+    def matches(self, request: DraftRequest[SequenceId]) -> bool:
+        """Whether request metadata and append-only token/page-table tails still match."""
+        index = self._indices.get(request.sequence)
+        if index is None:
+            return False
+        submitted = self._requests[index]
+        return (
+            submitted.reusable == request.reusable
+            and self._same_block_table_shape_and_tail(request)
+            and submitted.drafts == request.drafts
+            and self._same_length_and_final_token(request)
+        )
+
+    def _same_block_table_shape_and_tail(self, request: DraftRequest[SequenceId]) -> bool:
+        """Check table group, length and final page under the append-only table contract."""
+        index = self._indices.get(request.sequence)
+        if index is None:
+            return False
+        submitted = self._requests[index]
+        return len(submitted.blocks) == len(request.blocks) and all(
+            len(previous) == len(current) and (not previous or previous[-1] == current[-1])
+            for previous, current in zip(submitted.blocks, request.blocks, strict=True)
+        )
+
+    def _same_length_and_final_token(self, request: DraftRequest[SequenceId]) -> bool:
+        """Check O(1) token identity under the append-only history contract."""
+        index = self._indices.get(request.sequence)
+        if index is None:
+            return False
+        submitted = self._requests[index]
+        return len(submitted.tokens) == len(request.tokens) and int(submitted.tokens[-1]) == int(
+            request.tokens[len(request.tokens) - 1]
+        )
 
 
 @final
 class DraftSession(Generic[SequenceId]):
     """A draft decoder cache and the known-token prefix each sequence has written into it.
 
-    Adapters translate framework requests into `DraftRequest` and retire IDs before replacing a
-    retained token or block prefix, or reusing its identity. Active decode may only append tokens
-    and blocks. The session requires paged attention cache groups; it does not manage recurrent-
-    state snapshots across speculative acceptance and rejection. With no mask, each proposed token
-    feeds the next decoder call; with a mask, proposals follow known tokens and masks in the same
-    calls. Proposals and lifecycle changes mutate shared state and must be serialized; token sources
-    must remain stable until `propose` returns.
+    Adapters retire IDs before replacing a retained token or block prefix, or reusing its identity;
+    active decode may only append tokens and blocks. Async matching checks request generations,
+    token length and final token, and block-table shape and final page in O(1). Token snapshots copy
+    each prefix once and append new tokens. The session requires paged attention cache groups; it
+    does not manage recurrent-state snapshots across speculative acceptance and rejection. With no
+    mask, each proposed token feeds the next decoder call; with a mask, proposals follow known tokens
+    and masks in the same calls. `propose_async` runs ready draft batches on one session worker,
+    allowing adapters to continue independent target calls. It snapshots draft tokens and drains
+    cache writes before lifecycle changes can release their blocks.
     """
 
     def __init__(
@@ -110,7 +276,7 @@ class DraftSession(Generic[SequenceId]):
         mask = validate_mask_token(mask, vocabulary)
         _require_token_output(model, "draft session")
         self._block_sizes: tuple[int, ...] = _paged_cache_blocks(model, "draft session")
-        self._cache_layout = _cache_layout(model)
+        self._cache_layout: _CacheLayout = _cache_layout(model)
         self._cache_spec: engine.decoder.CacheSpec = model.cache
         self._blocks = blocks
         self._model: engine.Decoder | None = model
@@ -119,10 +285,32 @@ class DraftSession(Generic[SequenceId]):
         self._mask = mask
         self._cache: engine.decoder.Cache | None = engine.decoder.Cache(model.cache, blocks)
         self._held: dict[SequenceId, _Held] = {}
+        # `_gate` orders submissions and lifecycle changes; `_state` protects the cache and prefix
+        # index while the draft worker executes.
+        self._gate = RLock()
+        self._state = Lock()
+        self._executor: ThreadPoolExecutor | None = None
+        self._pending: dict[DraftJob[SequenceId], None] = {}
+        self._generation: dict[SequenceId, object] = {}
+        self._token_history: dict[SequenceId, array[int]] = {}
+        self._block_history: dict[SequenceId, tuple[array[int], ...]] = {}
+        self._prefetched: dict[SequenceId, _Prefetched[SequenceId]] = {}
+        self._closed = False
+
+    @property
+    def weights_loaded(self) -> bool:
+        """Whether this session currently retains its draft model."""
+        with self._gate:
+            return self._model is not None
 
     def release_weights(self) -> None:
         """Drop the draft model while retaining cache state for a weights-only sleep."""
-        self._model = None
+        with self._gate:
+            failures = self._drain_locked()
+            self._invalidate_prefetched_locked()
+            with self._state:
+                self._model = None
+        _raise_drain_failures(failures)
 
     def restore_weights(self, model: engine.Decoder) -> None:
         """Restore a compatible draft model after a weights-only sleep.
@@ -136,37 +324,286 @@ class DraftSession(Generic[SequenceId]):
             raise ValueError(
                 f"draft cache block sizes changed from {self._block_sizes} to {block_sizes}"
             )
-        if self._cache is not None and _cache_layout(model) != self._cache_layout:
-            raise ValueError("draft cache layout changed while its KV storage remains awake")
-        self._cache_layout = _cache_layout(model)
-        self._cache_spec = model.cache
-        self._model = model
+        with self._gate:
+            _raise_drain_failures(self._drain_locked())
+            self._require_open()
+            with self._state:
+                if self._cache is not None and _cache_layout(model) != self._cache_layout:
+                    raise ValueError(
+                        "draft cache layout changed while its KV storage remains awake"
+                    )
+                self._cache_layout = _cache_layout(model)
+                self._cache_spec = model.cache
+                self._model = model
 
     def release_cache(self) -> None:
         """Drop draft cache storage and its prefix index for a KV-cache sleep."""
-        self._cache = None
-        self._held.clear()
+        with self._gate:
+            failures = self._drain_locked()
+            self._invalidate_prefetched_locked()
+            with self._state:
+                self._cache = None
+                self._held.clear()
+            self._generation.clear()
+            self._token_history.clear()
+            self._block_history.clear()
+        _raise_drain_failures(failures)
 
     def restore_cache(self) -> None:
         """Allocate empty draft cache storage after a KV-cache sleep."""
-        if self._cache is None:
-            self._cache = engine.decoder.Cache(self._cache_spec, self._blocks)
+        with self._gate:
+            _raise_drain_failures(self._drain_locked())
+            with self._state:
+                self._require_open()
+                if self._cache is None:
+                    self._cache = engine.decoder.Cache(self._cache_spec, self._blocks)
 
     def retire(self, sequence: SequenceId) -> None:
         """Forget a prefix before its request identity, tokens or block mapping are reused."""
-        _ = self._held.pop(sequence, None)
+        with self._gate:
+            self._retire_locked(sequence)
 
-    def retain(self, sequences: Sequence[SequenceId]) -> None:
+    def retain(self, sequences: Iterable[SequenceId]) -> None:
         """Keep prefixes only for sequence IDs the framework still owns."""
         active = set(sequences)
-        self._held = {sequence: held for sequence, held in self._held.items() if sequence in active}
+        with self._gate:
+            failures = self._drain_locked()
+            inactive = self._known_sequences_locked() - active
+            for sequence in inactive:
+                _ = self._generation.pop(sequence, None)
+                _ = self._token_history.pop(sequence, None)
+                _ = self._block_history.pop(sequence, None)
+                _ = self._prefetched.pop(sequence, None)
+            with self._state:
+                self._held = {
+                    sequence: held for sequence, held in self._held.items() if sequence in active
+                }
+        _raise_drain_failures(failures)
 
     def reset(self) -> None:
         """Forget all cached prefixes after the framework clears its cache pool."""
-        self._held.clear()
+        with self._gate:
+            failures = self._drain_locked()
+            self._invalidate_prefetched_locked()
+            with self._state:
+                self._held.clear()
+            self._token_history.clear()
+            self._block_history.clear()
+            self._generation.clear()
+        _raise_drain_failures(failures)
+
+    def close(self) -> None:
+        """Drain in-flight writes and shut down this session's lazy draft worker."""
+        with self._gate:
+            failures = self._drain_locked()
+            self._invalidate_prefetched_locked()
+            self._closed = True
+            executor = self._executor
+            self._executor = None
+            with self._state:
+                self._cache = None
+                self._held.clear()
+            self._token_history.clear()
+            self._block_history.clear()
+            self._generation.clear()
+        if executor is not None:
+            executor.shutdown(wait=True)
+        _raise_drain_failures(failures)
+
+    def synchronize(self) -> None:
+        """Wait for draft forwards already submitted by an overlap operation."""
+        with self._gate:
+            _raise_drain_failures(self._drain_locked())
 
     def propose(self, requests: Sequence[DraftRequest[SequenceId]]) -> tuple[tuple[int, ...], ...]:
         """Return each request's drafts in input order, bounded by cache and row capacity."""
+        with self._gate:
+            self._require_open()
+            _require_unique_sequences(requests)
+            requests = tuple(self._snapshot_block_request(request) for request in requests)
+            result: list[tuple[int, ...] | None] = [None] * len(requests)
+            collected: dict[DraftJob[SequenceId], tuple[tuple[int, ...], ...]] = {}
+            pending: list[tuple[int, DraftRequest[SequenceId]]] = []
+            prefetched = tuple(self._prefetched.get(request.sequence) for request in requests)
+            for index, request in enumerate(requests):
+                entry = prefetched[index]
+                if entry is None or not entry.job.matches(request):
+                    if entry is not None:
+                        if entry.job._same_length_and_final_token(request):  # pyright: ignore[reportPrivateUsage]
+                            _ = self._prefetched.pop(request.sequence, None)
+                        else:
+                            self._retire_locked(request.sequence)
+                            request = DraftRequest(
+                                request.sequence, request.tokens, 0, request.blocks, request.drafts
+                            )
+                    pending.append((index, request))
+                    continue
+                proposals = collected.get(entry.job)
+                if proposals is None:
+                    proposals = entry.job.result()
+                    collected[entry.job] = proposals
+                result[index] = proposals[entry.index]
+            if pending:
+                self._raise_drain_error_locked()
+                proposals = self._propose_serialized(tuple(request for _, request in pending))
+                for (index, _), proposal in zip(pending, proposals, strict=True):
+                    result[index] = proposal
+            if any(proposal is None for proposal in result):
+                raise RuntimeError("draft batch did not produce a result for every request")
+            return tuple(proposal for proposal in result if proposal is not None)
+
+    def propose_async(self, requests: Sequence[DraftRequest[SequenceId]]) -> DraftJob[SequenceId]:
+        """Submit proposals without waiting for their decoder calls or host collection.
+
+        Keep outstanding jobs bounded to one scheduled step: collect each returned job or drain
+        pending jobs with `synchronize` before the step ends.
+        """
+        with self._gate:
+            self._require_open()
+            _require_unique_sequences(requests)
+            snapshots = tuple(self._snapshot_request(request) for request in requests)
+            job = self._submit_locked(snapshots)
+            for index, request in enumerate(snapshots):
+                self._prefetched[request.sequence] = _Prefetched(job, index)
+            return job
+
+    def _snapshot_request(self, request: DraftRequest[SequenceId]) -> DraftRequest[SequenceId]:
+        """Snapshot tokens and block tables by copying once and extending only new suffixes."""
+        length = len(request.tokens)
+        tokens = self._token_history.get(request.sequence)
+        if (
+            tokens is None
+            or len(tokens) > length
+            or int(tokens[-1]) != int(request.tokens[len(tokens) - 1])
+        ):
+            tokens = array("i", (int(request.tokens[position]) for position in range(length)))
+            self._token_history[request.sequence] = tokens
+        else:
+            tokens.extend(int(request.tokens[position]) for position in range(len(tokens), length))
+        snapshot = _IntPrefix(tokens, len(tokens))
+        return DraftRequest(
+            request.sequence,
+            snapshot,
+            request.reusable,
+            self._snapshot_block_tables(request.sequence, request.blocks),
+            request.drafts,
+        )
+
+    def _snapshot_block_request(
+        self, request: DraftRequest[SequenceId]
+    ) -> DraftRequest[SequenceId]:
+        return DraftRequest(
+            request.sequence,
+            request.tokens,
+            request.reusable,
+            self._snapshot_block_tables(request.sequence, request.blocks),
+            request.drafts,
+        )
+
+    def _snapshot_block_tables(
+        self, sequence: SequenceId, blocks: Sequence[Sequence[int]]
+    ) -> tuple[_IntPrefix, ...]:
+        history = self._block_history.get(sequence)
+        changed = history is None or len(history) != len(blocks)
+        if not changed:
+            assert history is not None
+            changed = any(
+                len(previous) > len(current)
+                or (len(previous) > 0 and int(previous[-1]) != int(current[len(previous) - 1]))
+                for previous, current in zip(history, blocks, strict=True)
+            )
+        if changed:
+            history = tuple(array("i", (int(block) for block in table)) for table in blocks)
+            self._block_history[sequence] = history
+        else:
+            assert history is not None
+            for stored, current in zip(history, blocks, strict=True):
+                stored.extend(
+                    int(current[position]) for position in range(len(stored), len(current))
+                )
+        assert history is not None
+        return tuple(_IntPrefix(stored, len(stored)) for stored in history)
+
+    def _submit_locked(
+        self, requests: tuple[DraftRequest[SequenceId], ...]
+    ) -> DraftJob[SequenceId]:
+        self._require_open()
+        executor = self._executor
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="furiosa-draft")
+            self._executor = executor
+        for request in requests:
+            _ = self._generation.setdefault(request.sequence, object())
+        generations = tuple(self._generation[request.sequence] for request in requests)
+        future = executor.submit(self._propose_serialized, requests)
+        job = DraftJob(self, future, requests, generations)
+        self._pending[job] = None
+        return job
+
+    def _collect(
+        self,
+        job: DraftJob[SequenceId],
+        proposals: tuple[tuple[int, ...], ...],
+    ) -> tuple[tuple[int, ...], ...]:
+        """Filter completed proposals for requests retired since submission."""
+        if not job.done():
+            raise RuntimeError("cannot collect an unfinished draft job")
+        with self._gate:
+            self._forget_job_locked(job)
+            self._remove_job_locked(job)
+            filtered = tuple(
+                () if self._generation.get(sequence) is not generation else proposal
+                for sequence, generation, proposal in zip(
+                    job._sequences,  # pyright: ignore[reportPrivateUsage]
+                    job._generations,  # pyright: ignore[reportPrivateUsage]
+                    proposals,
+                    strict=True,
+                )
+            )
+            for sequence, generation in zip(
+                job._sequences,  # pyright: ignore[reportPrivateUsage]
+                job._generations,  # pyright: ignore[reportPrivateUsage]
+                strict=True,
+            ):
+                if self._generation.get(sequence) is generation and not self._sequence_active(
+                    sequence
+                ):
+                    _ = self._generation.pop(sequence, None)
+                    _ = self._token_history.pop(sequence, None)
+                    _ = self._block_history.pop(sequence, None)
+            return filtered
+
+    def _discard(self, job: DraftJob[SequenceId], failure: BaseException) -> None:
+        """Remove a completed failed job after its worker has stopped writing the cache."""
+        if not job.done():
+            raise RuntimeError("cannot discard an unfinished draft job")
+        with self._gate:
+            if job in self._pending:
+                try:
+                    self._device.synchronize()
+                except BaseException as sync_error:
+                    raise BaseExceptionGroup(
+                        "draft forward and device synchronization failed", [failure, sync_error]
+                    ) from sync_error
+            self._forget_job_locked(job)
+            self._remove_job_locked(job)
+
+    def _forget_job_locked(self, job: DraftJob[SequenceId]) -> None:
+        for sequence in job._sequences:  # pyright: ignore[reportPrivateUsage]
+            entry = self._prefetched.get(sequence)
+            if entry is not None and entry.job is job:
+                _ = self._prefetched.pop(sequence, None)
+
+    def _remove_job_locked(self, job: DraftJob[SequenceId]) -> None:
+        _ = self._pending.pop(job, None)
+
+    def _propose_serialized(
+        self, requests: Sequence[DraftRequest[SequenceId]]
+    ) -> tuple[tuple[int, ...], ...]:
+        with self._state:
+            return self._propose(requests)
+
+    def _propose(self, requests: Sequence[DraftRequest[SequenceId]]) -> tuple[tuple[int, ...], ...]:
         model, cache = self._ready()
         plans = self._plan(requests, model)
         # A failed decoder call may leave partial writes; retries must rebuild the prefix.
@@ -177,6 +614,68 @@ class DraftSession(Generic[SequenceId]):
             self._draft_sequential(plans, drafted, model, cache)
         return self._read_and_remember(requests, plans, drafted)
 
+    def _drain_locked(self) -> tuple[BaseException, ...]:
+        failures: list[BaseException] = []
+        failed_jobs: set[DraftJob[SequenceId]] = set()
+        jobs = tuple(self._pending)
+        for job in jobs:
+            try:
+                job.wait()
+            except BaseException as error:
+                if not job.done():
+                    raise
+                failures.append(error)
+                failed_jobs.add(job)
+        if failures:
+            try:
+                self._device.synchronize()
+            except BaseException as error:
+                raise BaseExceptionGroup(
+                    "draft jobs failed and device synchronization failed", [*failures, error]
+                ) from error
+        for job in jobs:
+            if job.done():
+                if job in failed_jobs:
+                    self._forget_job_locked(job)
+                self._remove_job_locked(job)
+        return tuple(failures)
+
+    def _raise_drain_error_locked(self) -> None:
+        _raise_drain_failures(self._drain_locked())
+
+    def _retire_locked(self, sequence: SequenceId) -> None:
+        failures = self._drain_locked()
+        _ = self._generation.pop(sequence, None)
+        _ = self._token_history.pop(sequence, None)
+        _ = self._block_history.pop(sequence, None)
+        _ = self._prefetched.pop(sequence, None)
+        with self._state:
+            _ = self._held.pop(sequence, None)
+        _raise_drain_failures(failures)
+
+    def _invalidate_prefetched_locked(self) -> None:
+        for sequence in self._prefetched:
+            self._generation[sequence] = object()
+        self._prefetched.clear()
+
+    def _known_sequences_locked(self) -> set[SequenceId]:
+        with self._state:
+            return (
+                set(self._generation)
+                | set(self._held)
+                | set(self._prefetched)
+                | set(self._token_history)
+                | set(self._block_history)
+            )
+
+    def _sequence_active(self, sequence: SequenceId) -> bool:
+        with self._state:
+            return sequence in self._held or sequence in self._prefetched
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("draft session is closed")
+
     def _ready(self) -> tuple[engine.Decoder, engine.decoder.Cache]:
         model, cache = self._model, self._cache
         if model is None or cache is None:
@@ -186,9 +685,6 @@ class DraftSession(Generic[SequenceId]):
     def _plan(
         self, requests: Sequence[DraftRequest[SequenceId]], model: engine.Decoder
     ) -> dict[int, _Plan[SequenceId]]:
-        if len({request.sequence for request in requests}) != len(requests):
-            raise ValueError("a drafting batch must contain each sequence at most once")
-
         groups = model.cache.groups
         if not groups:
             raise ValueError("a draft model must have at least one cache group")
@@ -363,16 +859,16 @@ def _paged_cache_blocks(decoder: engine.Decoder, role: str) -> tuple[int, ...]:
     return tuple(decoder.cache.pools[group.pool].block for group in groups)
 
 
-def _cache_layout(decoder: engine.Decoder) -> tuple[object, ...]:
+def _cache_layout(decoder: engine.Decoder) -> _CacheLayout:
     """Cache dtype and ordered paged-group formats that existing storage must match."""
-    return (
-        decoder.kv_cache,
-        tuple(
-            (
-                tuple(group.layers),
-                group.window,
-                decoder.cache.pools[group.pool].block,
-                decoder.cache.pools[group.pool].bytes,
+    return _CacheLayout(
+        kv_cache_dtype=decoder.kv_cache,
+        groups=tuple(
+            _CacheGroupLayout(
+                layers=tuple(group.layers),
+                window=group.window,
+                tokens_per_block=decoder.cache.pools[group.pool].block,
+                page_bytes=decoder.cache.pools[group.pool].bytes,
             )
             for group in decoder.cache.groups
         ),
@@ -475,3 +971,14 @@ def cache_memory_budget(
         raise ValueError("available memory, device capacity and workspace must be nonnegative")
     headroom = capacity - int(capacity * utilization)
     return max(0, min(available, capacity) - workspace - headroom)
+def _raise_drain_failures(failures: tuple[BaseException, ...]) -> None:
+    if not failures:
+        return
+    if len(failures) == 1:
+        raise failures[0]
+    raise BaseExceptionGroup("multiple draft jobs failed", list(failures))
+
+
+def _require_unique_sequences(requests: Sequence[DraftRequest[SequenceId]]) -> None:
+    if len({request.sequence for request in requests}) != len(requests):
+        raise ValueError("a drafting batch must contain each sequence at most once")
