@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from furiosa_opt_engine._host_region import HostRegionRegistrar, host_slot_region
-from furiosa_opt_engine._mooncake import (
+from furiosa_opt_engine.host_region import HostRegionGroup, host_buffer_region
+from furiosa_opt_engine.mooncake import (
     MooncakeIOGuard,
     UnconfirmedMooncakeIO,
     require_confirmed_get,
@@ -118,7 +118,7 @@ def _adapter(pool: _HostPool, store: _FakeStore) -> FuriosaHiCacheMooncake:
         if store.existence_results is not None
         else [int(key in store.objects) for key in keys]
     )
-    adapter._region_registrar = HostRegionRegistrar(
+    adapter._region_group = HostRegionGroup(
         adapter._register_mooncake_region, adapter._unregister_mooncake_region
     )
     return adapter
@@ -162,13 +162,13 @@ def test_sglang_put_checks_existence_before_leasing_only_missing_pages(monkeypat
 
     pool._page_index = page_index
     pool.host_cache.access = access
-    original_region = host_slot_region
+    original_region = host_buffer_region
 
-    def region_view(buffer):
+    def region_view(buffer, *, keepalive=None):
         events.append(("region_view", None))
-        return original_region(buffer)
+        return original_region(buffer, keepalive=keepalive)
 
-    monkeypatch.setattr("furiosa_opt_sglang.mooncake_store.host_slot_region", region_view)
+    monkeypatch.setattr("furiosa_opt_sglang.mooncake_store.host_buffer_region", region_view)
     original_exists = adapter._batch_exist
 
     def exists(keys: list[str], *_args) -> list[int]:
@@ -227,7 +227,7 @@ def test_sglang_mooncake_v2_registers_the_pool_before_transfer(monkeypatch) -> N
     adapter.store = store
     adapter._tag_keys = lambda keys: keys
     adapter._batch_exist = lambda keys, *_args: [int(key in store.objects) for key in keys]
-    adapter._region_registrar = HostRegionRegistrar(
+    adapter._region_group = HostRegionGroup(
         adapter._register_mooncake_region, adapter._unregister_mooncake_region
     )
     base_registrations = []
@@ -256,7 +256,7 @@ def test_sglang_mooncake_v2_registers_the_pool_before_transfer(monkeypatch) -> N
         assert adapter.batch_get_v2([transfer]) == {PoolName.KV: [True]}
         assert slots[1] == b"pagepage"
     finally:
-        adapter._region_registrar.close()
+        adapter._region_group.close()
 
 
 @pytest.mark.parametrize(
@@ -459,6 +459,28 @@ def test_sglang_registered_pool_requires_slot_size_to_match_layer_layout() -> No
         adapter._build_registered_pool(pool)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("page_num", True),
+        ("page_size", 2.0),
+        ("chips", 1.5),
+        ("layer_num", True),
+        ("start_layer", 0.5),
+        ("end_layer", True),
+        ("sizes", [4, 4.0]),
+    ],
+)
+def test_sglang_registered_pool_requires_integer_page_geometry(field, value) -> None:
+    pool = _HostPool([bytearray(8) for _ in range(5)])
+    setattr(pool, field, value)
+    adapter = FuriosaHiCacheMooncake.__new__(FuriosaHiCacheMooncake)
+    adapter.storage_config = SimpleNamespace(tp_size=1, pp_size=1, attn_cp_size=1)
+
+    with pytest.raises(ValueError, match="integer"):
+        adapter._build_registered_pool(pool)
+
+
 def test_sglang_close_unregisters_pages_and_keeps_store_ownership() -> None:
     slots = [bytearray(b"0000") for _ in range(5)]
     store = _FakeStore()
@@ -543,15 +565,16 @@ def test_mooncake_io_guard_retains_slots_after_unconfirmed_completion() -> None:
     slot = bytearray(b"page")
     guard = MooncakeIOGuard()
 
-    with host_slot_region(slot) as region:
-        with pytest.raises(UnconfirmedMooncakeIO):
-            guard.run_pointer_io(
-                owner=object(),
-                regions=[region],
-                operation=lambda: [5],
-                validate=lambda result: require_confirmed_get(result, [4]),
-                operation_name="GET",
-            )
+    region = host_buffer_region(slot)
+    with pytest.raises(UnconfirmedMooncakeIO):
+        guard.run_pointer_io(
+            owner=object(),
+            regions=[region],
+            operation=lambda: [5],
+            validate=lambda result: require_confirmed_get(result, [4]),
+            operation_name="GET",
+        )
+    region.release()
 
     with pytest.raises(BufferError):
         slot.extend(b"x")

@@ -6,9 +6,9 @@ from uuid import uuid4
 
 from mooncake.store import ReplicateConfig
 
-from furiosa_opt_engine._host_region import HostRegionView, HostRegionRegistrar
-from furiosa_opt_engine._mooncake import MooncakeIOGuard
 from furiosa_opt_engine.cache_transfer import HostStaging
+from furiosa_opt_engine.host_region import HostRegionGroup, HostRegionView
+from furiosa_opt_engine.mooncake import MooncakeIOGuard
 from furiosa_opt_vllm.mooncake_store import (
     FuriosaMooncakeStoreWorker,
     _PageOperation,
@@ -46,7 +46,7 @@ def _worker(
     worker._cache = cache
     worker._staging = staging
     worker._staging_region = None
-    worker._region_registrar = HostRegionRegistrar(
+    worker._region_group = HostRegionGroup(
         worker._register_mooncake_region, worker._unregister_mooncake_region
     )
     worker._pointer_io = MooncakeIOGuard()
@@ -59,7 +59,7 @@ def _worker(
     worker._closing = False
 
     region = staging.host_region_view()
-    worker._region_registrar.register((region,))
+    worker._region_group.register((region,))
     worker._staging_region = region
     operation = _PageOperation(
         group=0,
@@ -116,18 +116,14 @@ def test_vllm_native_store_moves_engine_pages_between_instances(
         assert contents_slot(reader_page, 0) == bytes([37]) * PAGE_BYTES
 
         # Each adapter registered one entire contiguous staging slab.
-        assert (
-            writer._staging_region.region.size == writer_staging.layout.capacity_pages * PAGE_BYTES
-        )
-        assert (
-            reader._staging_region.region.size == reader_staging.layout.capacity_pages * PAGE_BYTES
-        )
+        assert writer._staging_region.size == writer_staging.layout.capacity_pages * PAGE_BYTES
+        assert reader._staging_region.size == reader_staging.layout.capacity_pages * PAGE_BYTES
 
 
 def _release_adapter(
     worker: FuriosaMooncakeStoreWorker,
     staging: HostStaging,
 ) -> None:
-    worker._region_registrar.close()
+    worker._region_group.close()
     worker._staging_region.release()
     staging.release_engine_cache(worker._cache)

@@ -170,6 +170,7 @@ jobs:
       - name: Install vLLM Mooncake contract environment
         if: inputs.mooncake_contract
         run: |
+          # vLLM and SGLang pin incompatible framework dependencies, so each needs its own environment.
           python -m venv "$RUNNER_TEMP/mooncake-vllm"
           shopt -s nullglob
           engine_wheels=(products/build-wheel/furiosa_opt_engine-*.whl)
@@ -189,7 +190,9 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           python="$RUNNER_TEMP/mooncake-vllm/bin/python"
-          "$python" -m pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-engine/tests/test_cache_transfer.py"
+          "$python" -m pytest -p no:cacheprovider \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-engine/tests/test_cache_transfer.py" \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-engine/tests/test_host_region.py"
           "$python" -m pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-vllm/tests/test_mooncake_store.py"
           "$python" -m pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-vllm/tests/test_staging.py"
           "$python" -m pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/mooncake-contract-tests/test_vllm.py"

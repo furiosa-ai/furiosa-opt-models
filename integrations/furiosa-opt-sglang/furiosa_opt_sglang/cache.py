@@ -35,33 +35,58 @@ class Pages:
     heads: int
     width: int
 
-    @classmethod
-    def parse(cls, decoder: Decoder, heads: int, width: int) -> Self:
-        """Refuse a row format whose blocks the engine sizes otherwise."""
-        if decoder.model is None:
-            raise RuntimeError(RELEASED)
-        # PyTorch exposes its named dtypes through an untyped module lookup.
-        dtype = cast("torch.dtype", getattr(torch, decoder.model.kv_cache))
-        pool = decoder.pool
-        expected_shape = (pool.block, 2, heads, width)
+    def __post_init__(self) -> None:
+        """Keep every instance bound to the engine's contiguous page format."""
+        if type(self.chips) is not int or self.chips <= 0:
+            raise ValueError("cache pages require a positive integer chip count")
+        if (
+            type(self.heads) is not int
+            or self.heads <= 0
+            or type(self.width) is not int
+            or self.width <= 0
+        ):
+            raise ValueError("cache pages require positive integer head count and width")
+        if not isinstance(self.layers, range) or not self.layers:
+            raise ValueError("cache pages require a nonempty layer range")
+        if self.layers.start < 0 or self.layers.step != 1:
+            raise ValueError("cache pages require a contiguous range of nonnegative layers")
+        if (
+            type(self.pool.block) is not int
+            or self.pool.block <= 0
+            or type(self.pool.bytes) is not int
+            or self.pool.bytes <= 0
+        ):
+            raise ValueError("cache page pool requires positive block and byte sizes")
+        itemsize = self.dtype.itemsize
+        if itemsize <= 0:
+            raise ValueError("cache pages require a dtype with a positive element size")
+        expected_shape = (self.pool.block, 2, self.heads, self.width)
         expected_strides = (
-            2 * heads * width * dtype.itemsize,
-            heads * width * dtype.itemsize,
-            width * dtype.itemsize,
-            dtype.itemsize,
+            2 * self.heads * self.width * itemsize,
+            self.heads * self.width * itemsize,
+            self.width * itemsize,
+            itemsize,
         )
         if (
-            pool.element_bytes != dtype.itemsize
-            or tuple(pool.shape) != expected_shape
-            or tuple(pool.strides) != expected_strides
+            self.pool.element_bytes != itemsize
+            or tuple(self.pool.shape) != expected_shape
+            or tuple(self.pool.strides) != expected_strides
         ):
             raise ValueError(
                 "SGLang cache pages require contiguous [block, key/value, heads, width] layout"
             )
-        size = pool.block * 2 * heads * width * dtype.itemsize
-        if size != decoder.pool.bytes:
-            raise ValueError(f"the engine pages {decoder.pool.bytes} bytes a block, SGLang {size}")
-        return cls(pool, decoder.layers, decoder.model.chips, dtype, heads, width)
+        size = self.pool.block * 2 * self.heads * self.width * itemsize
+        if size != self.pool.bytes:
+            raise ValueError(f"the engine pages {self.pool.bytes} bytes a block, SGLang {size}")
+
+    @classmethod
+    def parse(cls, decoder: Decoder, heads: int, width: int) -> Self:
+        """Build a page layout; the constructor checks the row format."""
+        if decoder.model is None:
+            raise RuntimeError(RELEASED)
+        # PyTorch exposes its named dtypes through an untyped module lookup.
+        dtype = cast("torch.dtype", getattr(torch, decoder.model.kv_cache))
+        return cls(decoder.pool, decoder.layers, decoder.model.chips, dtype, heads, width)
 
 
 @final

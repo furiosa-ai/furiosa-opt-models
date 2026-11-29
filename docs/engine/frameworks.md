@@ -119,9 +119,9 @@ Each plugin manifest owns its framework dependency and optional Mooncake range. 
 
 These invariants apply to both adapters and are implemented once in the shared engine modules.
 
-- `HostRegionRegistrar` retains each exported buffer view while its address is registered. Successful unregistration releases it; failed unregistration keeps the registrar, Store owner, and allocations rooted until process exit.
-- Mooncake v0.3.12 synchronous `BatchGet` and `BatchUpsert` drain transfers before returning. Every final per-key integer status, including a negative error status, therefore returns its page slots to staging; the adapter reports failed keys through the framework's normal miss/failure path. `MooncakeIOGuard` retains page views and Store state when a call raises or its result shape, type, or GET byte count is malformed.
-- `ENGINE_PAGE_FORMAT_VERSION` in `crates/furiosa-opt-engine/python/furiosa_opt_engine/_mooncake.py` changes when serialized page bytes or byte order change. Framework cache identity is separate and is documented in each serving page.
+- `HostRegionGroup` in `furiosa_opt_engine.host_region` retains each allocation owner while its address is registered. Successful unregistration releases it; failed unregistration keeps the group, Store owner, and allocations rooted until process exit.
+- Mooncake v0.3.12 synchronous `BatchGet` and `BatchUpsert` drain transfers before returning. Every final per-key integer status, including a negative error status, therefore returns its page slots to staging; the adapter reports failed keys through the framework's normal miss/failure path. `MooncakeIOGuard` in `furiosa_opt_engine.mooncake` retains page views and Store state when a call raises or its result shape, type, or GET byte count is malformed.
+- `ENGINE_PAGE_FORMAT_VERSION` in `crates/furiosa-opt-engine/python/furiosa_opt_engine/mooncake.py` changes when serialized page bytes or byte order change. Framework cache identity is separate and is documented in each serving page.
 - Existence responses must remain one integer `0` or `1` per key. Reject malformed responses before passing page pointers to a transfer call.
 
 ### Transport and contract tests

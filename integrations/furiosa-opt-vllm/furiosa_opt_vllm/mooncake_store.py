@@ -45,15 +45,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheConfig,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine._host_region import HostRegion, HostRegionView, HostRegionRegistrar
-from furiosa_opt_engine._mooncake import (
+from furiosa_opt_engine.cache_transfer import (
+    HostStaging,
+    HostStagingCopy,
+    HostStagingPages,
+    LayerPageRoutes,
+    cache_staging_capacity,
+)
+from furiosa_opt_engine.host_region import HostRegionGroup, HostRegionView
+from furiosa_opt_engine.mooncake import (
     ENGINE_PAGE_FORMAT_VERSION,
     MooncakeIOGuard,
     UnconfirmedMooncakeIO,
@@ -61,19 +66,12 @@ from furiosa_opt_engine._mooncake import (
     require_confirmed_get,
     require_confirmed_put,
 )
-from furiosa_opt_engine.cache_transfer import (
-    HostStaging,
-    HostStagingCopy,
-    HostStagingSlot,
-    LayerPageRoutes,
-    cache_staging_capacity,
-)
 from furiosa_opt_vllm._staging import (
     DEFAULT_STAGING_BUFFER_SIZE_MB,
     STAGING_BUFFER_SIZE_MB,
     staging_budget_bytes,
 )
-from furiosa_opt_vllm.cache import assigned, group_indices
+from furiosa_opt_vllm.cache import assigned, group_indices, paged_attention_specs
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -96,13 +94,12 @@ class _PageOperation:
     block_hash: Any
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _PendingPageCopy:
     operations: Sequence[_PageOperation]
     slots: Sequence[int]
-    reservation: HostStagingSlot
+    reservation: HostStagingPages
     copy: HostStagingCopy
-    waited: bool = False
 
 
 def _cache_signature(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> str:
@@ -220,12 +217,6 @@ def _load_batches(
     ], None
 
 
-def _attention_specs(spec: Any) -> tuple[Any, ...]:
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        return tuple(spec.kv_cache_specs.values())
-    return (spec,)
-
-
 def _layer_id(name: str) -> int:
     prefix = "layers."
     if not name.startswith(prefix):
@@ -253,7 +244,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         self._staging: HostStaging | None = None
         # This reservation keeps the registered address alive until Mooncake unregisters it.
         self._staging_region: HostRegionView | None = None
-        self._region_registrar = HostRegionRegistrar(
+        self._region_group = HostRegionGroup(
             self._register_mooncake_region, self._unregister_mooncake_region
         )
         self._pointer_io = MooncakeIOGuard()
@@ -326,7 +317,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         region: HostRegionView | None = None
         try:
             region = staging.host_region_view()
-            self._region_registrar.register((region,))
+            self._region_group.register((region,))
         except BaseException as error:
             if region is not None:
                 region.release()
@@ -374,12 +365,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
             raise ValueError("vLLM Mooncake Store groups differ from prefix-cacheable groups")
         for group_id in self._kv_cache_config.prefix_cacheable_group_ids:
             group = all_vllm_groups[group_id]
-            for spec in _attention_specs(group.kv_cache_spec):
-                if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
-                    raise ValueError(
-                        "Furiosa Mooncake Store supports Paged full and sliding attention; "
-                        f"got {type(spec).__name__}"
-                    )
+            paged_attention_specs(group.kv_cache_spec)
 
         engine_to_vllm_group = group_indices(cache.spec, all_vllm_groups)
         vllm_to_store_group = {
@@ -424,20 +410,17 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
                 if cache.spec.pools[pool_index].bytes * chips != expected_page_bytes:
                     raise ValueError(f"vLLM and engine cache page sizes differ for {name}")
 
-    def _register_mooncake_region(self, region: HostRegion) -> None:
-        result = self.store.register_buffer(region.address, region.size)
+    def _register_mooncake_region(self, address: int, size: int) -> None:
+        result = self.store.register_buffer(address, size)
         if result != 0:
             raise RuntimeError(
-                f"Mooncake failed to register staging slab {region.address:#x} "
-                f"({region.size} bytes): {result}"
+                f"Mooncake failed to register staging slab {address:#x} ({size} bytes): {result}"
             )
 
-    def _unregister_mooncake_region(self, region: HostRegion) -> None:
-        result = self.store.unregister_buffer(region.address)
+    def _unregister_mooncake_region(self, address: int) -> None:
+        result = self.store.unregister_buffer(address)
         if result != 0:
-            raise RuntimeError(
-                f"Mooncake failed to unregister staging slab {region.address:#x}: {result}"
-            )
+            raise RuntimeError(f"Mooncake failed to unregister staging slab {address:#x}: {result}")
 
     def _require_staging(self) -> tuple[engine.decoder.Cache, HostStaging]:
         self._pointer_io.ensure_safe()
@@ -524,7 +507,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         block_size = self.coord.lcm_block_size
         return request.token_len_chunk // block_size * block_size
 
-    def _take_reservation(self, page_count: int) -> HostStagingSlot:
+    def _take_reservation(self, page_count: int) -> HostStagingPages:
         _, staging = self._require_staging()
         count = min(page_count, self._max_batch_pages, staging.layout.capacity_pages)
         while True:
@@ -538,7 +521,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
             if self._closed or self._closing:
                 raise RuntimeError("Furiosa Mooncake worker is closing")
 
-    def _release_reservation(self, staging: HostStaging, reservation: HostStagingSlot) -> None:
+    def _release_reservation(self, staging: HostStaging, reservation: HostStagingPages) -> None:
         staging.release(reservation)
 
     def _page_routes(
@@ -567,7 +550,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         region = self._staging_region
         if region is None:
             raise RuntimeError("Mooncake staging slab has no registered address")
-        base = region.region.address
+        base = region.address
         layout = staging.layout
         addresses: list[list[int]] = []
         sizes: list[list[int]] = []
@@ -590,7 +573,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         staging: HostStaging,
         operations: Sequence[_PageOperation],
         slots: Sequence[int],
-        reservation: HostStagingSlot,
+        reservation: HostStagingPages,
         *,
         to_host: bool,
     ) -> _PendingPageCopy:
@@ -610,12 +593,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
 
     @staticmethod
     def _wait_page_copy(pending: _PendingPageCopy) -> None:
-        if pending.waited:
-            return
-        try:
-            pending.copy.wait()
-        finally:
-            pending.waited = True
+        pending.copy.wait()
 
     def _put_pages(self, operations: Sequence[_PageOperation]) -> bool:
         cache, staging = self._require_staging()
@@ -633,7 +611,9 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         def submit(index: int) -> _PendingPageCopy:
             batch = batches[index]
             reservation = self._take_reservation(len(batch))
-            copied = self._submit_page_copy(cache, staging, batch, reservation.slots, reservation, to_host=True)
+            copied = self._submit_page_copy(
+                cache, staging, batch, reservation.indices, reservation, to_host=True
+            )
             active_copies[reservation.identifier] = copied
             return copied
 
@@ -756,7 +736,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         ]
         pipeline_enabled = self._pipeline_enabled and len(batches) > 1
         active_copies: dict[int, _PendingPageCopy] = {}
-        active_reservations: dict[int, HostStagingSlot] = {}
+        active_reservations: dict[int, HostStagingPages] = {}
         retained_reservations: set[int] = set()
         pending_copy: _PendingPageCopy | None = None
         all_succeeded = True
@@ -864,10 +844,10 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         self,
         req_id: str,
         batch: Sequence[_PageOperation],
-        reservation: HostStagingSlot,
+        reservation: HostStagingPages,
     ) -> tuple[list[_PageOperation], list[int], bool]:
         _, staging = self._require_staging()
-        slots = reservation.slots
+        slots = reservation.indices
         addresses, sizes = self._buffer_values(staging, batch, slots)
         keys = [operation.key for operation in batch]
         load_batches, oversized_key = _load_batches(
@@ -1267,7 +1247,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
             self._load_executor.shutdown(wait=True, cancel_futures=False)
             self._store_executor.shutdown(wait=True, cancel_futures=False)
             self._pointer_io.ensure_safe()
-            self._region_registrar.close()
+            self._region_group.close()
             if self._staging is not None and self._cache is not None:
                 self._staging.release_engine_cache(self._cache)
             if self._staging_region is not None:

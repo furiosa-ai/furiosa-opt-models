@@ -9,8 +9,8 @@ from uuid import uuid4
 import torch
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine._host_region import HostRegionRegistrar
-from furiosa_opt_engine._mooncake import MooncakeIOGuard
+from furiosa_opt_engine.host_region import HostRegionGroup
+from furiosa_opt_engine.mooncake import MooncakeIOGuard
 from furiosa_opt_sglang.mooncake_store import FuriosaHiCacheMooncake
 from support import (
     PAGE_BYTES,
@@ -54,7 +54,7 @@ def _adapter(page: PinnedPage, store: object, namespace: str) -> FuriosaHiCacheM
     adapter._tag_keys = lambda keys: [f"{namespace}:{key}" for key in keys]
     adapter._batch_exist = lambda keys, *_args: store.batch_is_exist(keys)
     adapter._pointer_io = MooncakeIOGuard()
-    adapter._region_registrar = HostRegionRegistrar(
+    adapter._region_group = HostRegionGroup(
         adapter._register_mooncake_region, adapter._unregister_mooncake_region
     )
     adapter._registered_pool = adapter._build_registered_pool(_EngineHostPool(page))
@@ -79,8 +79,8 @@ def test_sglang_store_and_load_between_adapter_instances(mooncake_master: str) -
         namespace = f"ci-sglang-{uuid4().hex}"
         writer = _adapter(writer_page, writer_store, namespace)
         reader = _adapter(reader_page, reader_store, namespace)
-        stack.callback(writer._region_registrar.close)
-        stack.callback(reader._region_registrar.close)
+        stack.callback(writer._region_group.close)
+        stack.callback(reader._region_group.close)
         fill_slot(writer_page, 0, 83)
         fill_slot(writer_page, 1, 84)
         fill_slot(reader_page, 0, 0)
@@ -124,7 +124,7 @@ def test_sglang_store_borrow_blocks_engine_dma_until_store_completion(
         stack.callback(raw_store.close)
         store = BlockingStore(raw_store)
         adapter = _adapter(page, store, f"ci-sglang-borrow-{uuid4().hex}")
-        stack.callback(adapter._region_registrar.close)
+        stack.callback(adapter._region_group.close)
         fill_slot(page, 0, 91)
 
         try:

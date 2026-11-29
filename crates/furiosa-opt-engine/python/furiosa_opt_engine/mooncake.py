@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from threading import Lock
 from typing import final
 
-from ._host_region import HostRegionView, retain_until_exit
+from .host_region import HostRegionView, retain_until_exit
 
 ENGINE_PAGE_FORMAT_VERSION = "furiosa-engine-page-v1"
 

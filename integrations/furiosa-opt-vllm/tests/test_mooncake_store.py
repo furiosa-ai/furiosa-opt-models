@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from furiosa_opt_engine._host_region import host_buffer_region
-from furiosa_opt_engine._mooncake import MooncakeIOGuard, UnconfirmedMooncakeIO
+from furiosa_opt_engine.host_region import host_buffer_region
+from furiosa_opt_engine.mooncake import MooncakeIOGuard, UnconfirmedMooncakeIO
 from furiosa_opt_vllm.mooncake_store import (
     FuriosaMooncakeStoreConnector,
     FuriosaMooncakeStoreWorker,
@@ -75,7 +75,12 @@ def test_load_batches_reject_a_single_key_over_raw_disk_budget() -> None:
         (3, 2, (1, False)),
         (1, 1, (1, False)),
     ],
-    ids=["two-page-batches", "minimum-pipelined-batch", "insufficient-for-two-reservations", "one-page"],
+    ids=[
+        "two-page-batches",
+        "minimum-pipelined-batch",
+        "insufficient-for-two-reservations",
+        "one-page",
+    ],
 )
 def test_staging_batch_limits_keep_two_reservations_within_existing_capacity(
     capacity_pages: int,
@@ -117,12 +122,15 @@ class _FakeStaging:
         free_slots = [
             slot
             for slot in range(self.layout.capacity_pages)
-            if slot not in {reserved for reservation in self.active.values() for reserved in reservation.slots}
+            if slot
+            not in {
+                reserved for reservation in self.active.values() for reserved in reservation.indices
+            }
         ]
         assert len(free_slots) >= page_count, "pipeline exceeded the configured staging capacity"
         identifier = self.next_identifier
         self.next_identifier += 1
-        reservation = SimpleNamespace(identifier=identifier, slots=tuple(free_slots[:page_count]))
+        reservation = SimpleNamespace(identifier=identifier, indices=tuple(free_slots[:page_count]))
         self.active[identifier] = reservation
         self.max_active = max(self.max_active, len(self.active))
         self.events.append(("acquire", identifier))
@@ -140,7 +148,9 @@ class _FakeStaging:
         return copy
 
     def begin_transport(self, reservation) -> None:
-        assert reservation.identifier not in self.copying, "transport overlapped a copy on one reservation"
+        assert reservation.identifier not in self.copying, (
+            "transport overlapped a copy on one reservation"
+        )
         assert reservation.identifier not in self.transporting
         self.transporting.add(reservation.identifier)
         self.events.append(("transport_begin", reservation.identifier))
@@ -150,7 +160,9 @@ class _FakeStaging:
         self.events.append(("transport_complete", reservation.identifier))
 
     def release(self, reservation) -> None:
-        assert reservation.identifier not in self.copying, "released a reservation with DMA in flight"
+        assert reservation.identifier not in self.copying, (
+            "released a reservation with DMA in flight"
+        )
         assert reservation.identifier not in self.transporting, (
             "released a reservation with Store I/O in flight"
         )

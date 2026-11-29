@@ -49,6 +49,7 @@ jobs:
               - 'integrations/furiosa-opt-sglang/furiosa_opt_sglang/{__init__.py,cache.py,hooks.py,mooncake_store.py,mooncake_transfer.py,offload.py,platform.py}'
               - 'integrations/furiosa-opt-sglang/pyproject.toml'
               - 'integrations/furiosa-opt-sglang/tests/test_{mooncake,cache_transfer,platform}.py'
+              - 'integrations/furiosa-opt-engine/tests/test_{cache_transfer,host_region}.py'
               - 'integrations/furiosa-opt-vllm/furiosa_opt_vllm/{__init__.py,admission.py,cache.py,decoder.py,model_runner.py,mooncake_store.py,mooncake_transfer.py,offloading.py,platform.py,transfer.py}'
               - 'integrations/furiosa-opt-vllm/furiosa_opt_vllm/offload/spec.py'
               - 'integrations/furiosa-opt-vllm/pyproject.toml'

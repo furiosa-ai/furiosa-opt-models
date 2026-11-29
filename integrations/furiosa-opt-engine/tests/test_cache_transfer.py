@@ -18,7 +18,7 @@ from furiosa_opt_engine.cache_transfer import (
     HostStagingPages,
     StagingPageAllocator,
 )
-from furiosa_opt_engine.host_region import HostRegion, HostRegionView
+from furiosa_opt_engine.host_region import HostRegionView
 
 
 def test_host_region_view_requires_an_allocation_owner() -> None:
@@ -28,18 +28,6 @@ def test_host_region_view_requires_an_allocation_owner() -> None:
             HostRegionView(view, keepalive=None)
     finally:
         view.release()
-
-
-@pytest.mark.parametrize("address", [0, -1, True])
-def test_host_region_rejects_invalid_address(address: int) -> None:
-    with pytest.raises(ValueError, match="address"):
-        HostRegion(address, 64)
-
-
-@pytest.mark.parametrize("size", [0, -1, True])
-def test_host_region_rejects_invalid_size(size: int) -> None:
-    with pytest.raises(ValueError, match="size"):
-        HostRegion(0x1000, size)
 
 
 def test_host_region_view_metadata_is_read_only() -> None:
