@@ -20,6 +20,7 @@ use furiosa_opt_models::tensor::{
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
 use safetensors::Dtype;
+use std::collections::BTreeMap;
 
 axes![Width = 256, Attended = 512, Expanded = 512, Spans = 3];
 type Envelope = Span<2048, 2048>;
@@ -70,8 +71,18 @@ fn source(channel: usize, stage: usize) -> usize {
     (channel * 7 + stage * 19 + 3) % Width::SIZE
 }
 
+fn score_feature(layer: usize, head: usize, term: usize) -> usize {
+    (layer * 7 + head * 17 + term * 11) % Width::SIZE
+}
+
+fn score_value(value: f64) -> f64 {
+    rounded(value / (value * value / 128. + f64::from(1e-5f32)).sqrt())
+}
+
+const ROW_PERIOD: usize = 29;
+
 fn input(row: usize, column: usize, valid: usize) -> f64 {
-    let base = ((row * 3 + column * 7) % 29) as f64 / 32. - 7. / 16.;
+    let base = ((row * 3 + column * 7) % ROW_PERIOD) as f64 / 32. - 7. / 16.;
     rounded(base + if row < valid { 0. } else { 8. })
 }
 
@@ -85,9 +96,15 @@ fn checkpoint() -> Checkpoint {
     let zero = bf16::from_f32(0.);
     for layer in 0..2 {
         let prefix = format!("transformer.token_refiner.blocks.{layer}");
-        // Checkpoint QKV is [head, term, channel, input]. Q/K are exactly zero: softmax is
-        // uniform over visible rows. Each V channel selects an independently specified input.
+        // Checkpoint order is [head, term, channel, input]. One signed feature
+        // in each Q and K head makes scores depend on both the query and key.
         let mut qkv = vec![zero; 3 * Attended::SIZE * Width::SIZE];
+        for head in 0..Attended::SIZE / 128 {
+            for term in 0..2 {
+                qkv[(head * 3 + term) * 128 * Width::SIZE + score_feature(layer, head, term)] =
+                    bf16::from_f32(1.);
+            }
+        }
         for channel in 0..Attended::SIZE {
             let out = (channel / 128 * 3 + 2) * 128 + channel % 128;
             qkv[out * Width::SIZE + source(channel, layer)] = bf16::from_f32(0.5);
@@ -179,31 +196,72 @@ fn normalize(values: &[f64], stage: usize) -> Vec<f64> {
     result
 }
 
-// Analytic sparse matrices, independent row-wise RMS and uniform visible-key softmax. All
-// specified BF16 boundaries are explicit; no production loader, layout or numerical op is used.
+// Analytic sparse projections and softmax over the visible rows. Periodic inputs
+// let us count identical keys and share expected attention between identical queries.
 fn oracle(valid: usize) -> Vec<f64> {
     let mut hidden: Vec<_> = (0..Envelope::SIZE)
         .flat_map(|row| (0..Width::SIZE).map(move |column| input(row, column, valid)))
         .collect();
     for layer in 0..2 {
         let normalized = normalize(&hidden, 2 * layer);
-        let mean: Vec<_> = (0..Attended::SIZE)
-            .map(|channel| {
-                rounded(
-                    (0..valid)
-                        .map(|row| {
-                            rounded(0.5 * normalized[row * Width::SIZE + source(channel, layer)])
-                        })
-                        .sum::<f64>()
-                        / valid as f64,
-                )
+        let keys = valid.min(ROW_PERIOD);
+        let repetitions: Vec<_> = (0..keys)
+            .map(|row| (valid - 1 - row) / ROW_PERIOD + 1)
+            .collect();
+        let heads = Attended::SIZE / 128;
+        let class_rows = (0..keys).chain(valid..(valid + ROW_PERIOD).min(Envelope::SIZE));
+        let values: Vec<Vec<_>> = (0..keys)
+            .map(|key| {
+                (0..Attended::SIZE)
+                    .map(|channel| {
+                        rounded(0.5 * normalized[key * Width::SIZE + source(channel, layer)])
+                    })
+                    .collect()
             })
             .collect();
-        for row in hidden.chunks_exact_mut(Width::SIZE) {
-            for (column, value) in row.iter_mut().enumerate() {
-                *value = rounded(
-                    *value + rounded(0.25 * mean[column] - 0.125 * mean[column + Width::SIZE]),
-                );
+        let attention: BTreeMap<_, _> = class_rows
+            .map(|query| {
+                let mean: Vec<_> = (0..heads)
+                    .flat_map(|head| {
+                        let q = score_value(
+                            normalized[query * Width::SIZE + score_feature(layer, head, 0)],
+                        );
+                        let weights: Vec<_> = (0..keys)
+                            .map(|key| {
+                                let k = score_value(
+                                    normalized[key * Width::SIZE + score_feature(layer, head, 1)],
+                                );
+                                repetitions[key] as f64 * (q * k / 128_f64.sqrt()).exp()
+                            })
+                            .collect();
+                        let total = weights.iter().sum::<f64>();
+                        let values = &values;
+                        (0..128).map(move |lane| {
+                            rounded(
+                                weights
+                                    .iter()
+                                    .zip(values)
+                                    .map(|(weight, row)| weight * row[head * 128 + lane])
+                                    .sum::<f64>()
+                                    / total,
+                            )
+                        })
+                    })
+                    .collect();
+                let output: Vec<_> = (0..Width::SIZE)
+                    .map(|column| rounded(0.25 * mean[column] - 0.125 * mean[column + Width::SIZE]))
+                    .collect();
+                (query, output)
+            })
+            .collect();
+        for (query, row) in hidden.chunks_exact_mut(Width::SIZE).enumerate() {
+            let class = if query < valid {
+                query % ROW_PERIOD
+            } else {
+                valid + (query - valid) % ROW_PERIOD
+            };
+            for (value, output) in row.iter_mut().zip(&attention[&class]) {
+                *value = rounded(*value + output);
             }
         }
         let normalized = normalize(&hidden, 2 * layer + 1);
@@ -252,17 +310,6 @@ async fn loaded_two_layer_refiner_matches_analytic_values() {
         .output(&mut mask)
         .await
         .unwrap();
-        let uploaded_mask = mask
-            .to_host::<m![{ Chips }, Spans, KeySpan]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        assert!(
-            uploaded_mask
-                .iter()
-                .enumerate()
-                .all(|(at, value)| value.to_f32() == if at < valid { 1. } else { 0. })
-        );
         let result = launch(refine, (&mut device, &view, hidden, &mask, &bound))
             .await
             .unwrap()

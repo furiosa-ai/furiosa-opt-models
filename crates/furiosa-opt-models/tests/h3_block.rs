@@ -13,7 +13,7 @@ use furiosa_opt_models::load::{Checkpoint, Context, Load, Named};
 use furiosa_opt_models::models::diffusion::minimax_h3::{
     embeddings::Chips,
     joint,
-    packing::{Capacity, Plan},
+    packing::Capacity,
     positions::Positions,
     request::{BlockInputs, BlockPlan},
     transformer,
@@ -48,6 +48,7 @@ type State = ((), (((), (), ()), ()), ((), ((), ())));
 type Class = (usize, usize, usize, bool);
 const LIMIT: f64 = 1e-2;
 const POISON: u16 = 0x7fc1;
+const TIMES: [f32; 2] = [-2., 2.];
 
 #[device(chip = 4)]
 fn block(
@@ -90,18 +91,48 @@ fn class(part: usize, row: usize, tokens: usize) -> Option<Class> {
     } else {
         return None;
     };
-    Some((part, row % 29, modality, valid))
+    Some((part, row % 6, modality, valid))
 }
 
 fn input((part, row, _, valid): Class, column: usize) -> f64 {
-    1. + ((part * 13 + row * 7 + column * 3) % 29) as f64 / 32. + if valid { 0. } else { 8. }
+    let magnitude =
+        1. + ((part * 13 + row * 7 + column * 3) % 29) as f64 / 32. + if valid { 0. } else { 8. };
+    if row % 2 == 1 && column % 4 < 2 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+fn phase((_, row, _, valid): Class) -> f64 {
+    if valid && row % 2 == 1 { 1.5 } else { 0. }
+}
+
+fn positions(tokens: usize) -> Vec<[f64; 3]> {
+    let text = tokens.div_ceil(64) * 16;
+    [
+        (tokens, text, 0),
+        (414, 112, text),
+        (37296, 9328, text + 112),
+    ]
+    .into_iter()
+    .flat_map(|(count, stride, first)| {
+        (0..count).map(move |row| {
+            [
+                phase(class(row / stride, first + row % stride, tokens).unwrap()),
+                0.,
+                0.,
+            ]
+        })
+    })
+    .collect()
 }
 
 fn gain(column: usize, stage: usize) -> f64 {
     0.75 + ((column * 3 + stage * 5) % 7) as f64 / 32.
 }
 
-fn modulation(modality: usize, chunk: usize) -> f64 {
+fn modulation_bias(modality: usize, chunk: usize) -> f64 {
     match chunk {
         0 => modality as f64 / 64.,
         1 => modality as f64 / 32.,
@@ -110,6 +141,34 @@ fn modulation(modality: usize, chunk: usize) -> f64 {
         4 => modality as f64 / 64.,
         5 => -0.25 - modality as f64 / 16.,
         _ => unreachable!(),
+    }
+}
+
+const MODULATION_WEIGHT: [f64; 6] = [0.125, 0.25, 1., -0.125, 0.25, 0.5];
+
+fn modulation(modality: usize, chunk: usize) -> f64 {
+    let time = f64::from(TIMES[usize::from(modality == 2)]);
+    let activated = rounded(time / (1. + (-time).exp()));
+    rounded(modulation_bias(modality, chunk) + MODULATION_WEIGHT[chunk] * activated)
+}
+
+// Even heads read a positive feature in the first rotated pair. Odd heads read
+// a signed feature in the unrotated tail, so they still discriminate without rotary.
+const SCORE_FEATURES: [(usize, usize); 2] = [(0, 2), (127, 0)];
+
+fn score_vector(values: &[f64], key: Class, family: usize) -> [f64; 2] {
+    let (_, feature) = SCORE_FEATURES[family];
+    let x = values[feature];
+    let rms = (x * x / 128. + f64::from(1e-5f32)).sqrt();
+    let x = rounded(x / rms);
+    if family == 0 {
+        let angle = phase(key);
+        [
+            rounded(x * rounded(angle.cos())),
+            rounded(x * rounded(angle.sin())),
+        ]
+    } else {
+        [x, 0.]
     }
 }
 
@@ -138,8 +197,13 @@ fn checkpoint() -> Checkpoint {
     let prefix = "transformer.blocks.0";
     let zero = bf16::from_f32(0.);
     let mut qkv = vec![zero; 3 * Attended::SIZE * Width::SIZE];
-    // Original checkpoint order is [head, Q/K/V, channel, input]. Zero Q/K make attention
-    // uniform over exactly the semantic keys. Each global head has a distinct V projection.
+    // Checkpoint order is [head, Q/K/V, channel, input].
+    for head in 0..Attended::SIZE / 128 {
+        let (lane, feature) = SCORE_FEATURES[head % 2];
+        for term in 0..2 {
+            qkv[((head * 3 + term) * 128 + lane) * Width::SIZE + feature] = bf16::from_f32(1.);
+        }
+    }
     for channel in 0..Attended::SIZE {
         let out = (channel / 128 * 3 + 2) * 128 + channel % 128;
         qkv[out * Width::SIZE + v_source(channel)] = bf16::from_f32(v_scale(channel) as f32);
@@ -204,14 +268,18 @@ fn checkpoint() -> Checkpoint {
         &[Width::SIZE, Expanded::SIZE],
         down,
     );
+    let mut modulation = vec![zero; 18 * Width::SIZE * Time::SIZE];
+    for (row, coefficients) in modulation.chunks_exact_mut(Time::SIZE).enumerate() {
+        coefficients[0] = bf16::from_f32(MODULATION_WEIGHT[row / Width::SIZE % 6] as f32);
+    }
     put(
         &mut cp,
         &format!("{prefix}.adaln_proj.linear.weight"),
         &[18 * Width::SIZE, Time::SIZE],
-        vec![zero; 18 * Width::SIZE * Time::SIZE],
+        modulation,
     );
     let bias: Vec<f32> = (0..18 * Width::SIZE)
-        .map(|row| modulation(row / (6 * Width::SIZE), row / Width::SIZE % 6) as f32)
+        .map(|row| modulation_bias(row / (6 * Width::SIZE), row / Width::SIZE % 6) as f32)
         .collect();
     cp.insert(
         &format!("{prefix}.adaln_proj.linear.bias"),
@@ -239,8 +307,8 @@ fn normalize(row: &[f64], modality: usize, stage: usize) -> Vec<f64> {
         .collect()
 }
 
-// Enumerate actual semantic keys, then solve the sparse matrices and uniform softmax on the
-// host. Class counts only avoid repeating identical arithmetic for periodic synthetic rows.
+// Solve the sparse projections, rotary, softmax and residuals on the host.
+// Class counts avoid repeating identical arithmetic for periodic synthetic rows.
 fn oracle(tokens: usize) -> BTreeMap<Class, Vec<f64>> {
     let text = tokens.div_ceil(64) * 16;
     let mut counts = BTreeMap::<Class, usize>::new();
@@ -256,32 +324,56 @@ fn oracle(tokens: usize) -> BTreeMap<Class, Vec<f64>> {
             (key, normalize(&row, key.2, 0))
         })
         .collect();
-    let key_count: usize = counts.iter().filter(|(key, _)| key.3).map(|(_, n)| n).sum();
-    assert_eq!(key_count, 37296 + 414 + tokens);
-    let mean: Vec<_> = (0..Attended::SIZE)
-        .map(|channel| {
-            rounded(
-                counts
-                    .iter()
-                    .filter(|(key, _)| key.3)
-                    .map(|(key, count)| {
-                        *count as f64
-                            * rounded(v_scale(channel) * normalized[key][v_source(channel)])
-                    })
-                    .sum::<f64>()
-                    / key_count as f64,
-            )
+    let keys: Vec<_> = counts
+        .iter()
+        .filter(|(class, _)| class.3)
+        .map(|(&class, &count)| {
+            let row = &normalized[&class];
+            let vectors = [0, 1].map(|family| score_vector(row, class, family));
+            let values: Vec<_> = (0..Attended::SIZE)
+                .map(|column| rounded(v_scale(column) * row[v_source(column)]))
+                .collect();
+            (count as f64, vectors, values)
         })
         .collect();
-    let attention: Vec<_> = (0..Width::SIZE)
-        .map(|column| {
-            let [a, b] = out_source(column);
-            rounded(0.25 * mean[a] - 0.125 * mean[b])
-        })
-        .collect();
+    assert_eq!(
+        keys.iter().map(|key| key.0 as usize).sum::<usize>(),
+        37296 + 414 + tokens
+    );
     counts
         .keys()
         .map(|&key| {
+            let norm = &normalized[&key];
+            let probabilities = [0, 1].map(|family| {
+                let q = score_vector(norm, key, family);
+                let mut weights: Vec<_> = keys
+                    .iter()
+                    .map(|(count, vectors, _)| {
+                        let k = vectors[family];
+                        let dot = q[0] * k[0] + q[1] * k[1];
+                        count * (dot / 128_f64.sqrt()).exp()
+                    })
+                    .collect();
+                let total = weights.iter().sum::<f64>();
+                for weight in &mut weights {
+                    *weight /= total;
+                }
+                weights
+            });
+            let attention: Vec<_> = (0..Width::SIZE)
+                .map(|column| {
+                    let mean = |at: usize| {
+                        rounded(
+                            keys.iter()
+                                .zip(&probabilities[at / 128 % 2])
+                                .map(|((_, _, values), weight)| weight * values[at])
+                                .sum(),
+                        )
+                    };
+                    let [first, second] = out_source(column);
+                    rounded(0.25 * mean(first) - 0.125 * mean(second))
+                })
+                .collect();
             let mut row: Vec<_> = (0..Width::SIZE)
                 .map(|column| {
                     rounded(input(key, column) + modulation(key.2, 2) * attention[column])
@@ -309,11 +401,14 @@ async fn loaded_live_joint_block_matches_analytic_values_across_alternating_requ
     let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
     let model: Model = checkpoint().load(&mut device).unwrap();
     let view = Model::<&Hbm>::load(&mut Context::new(None), &model).unwrap();
-    let condition: Condition =
-        HostTensor::<f32, m![Timestep, Time]>::from_vec(vec![0.; 2 * Time::SIZE])
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
+    let condition: Condition = HostTensor::<f32, m![Timestep, Time]>::from_vec(
+        TIMES
+            .into_iter()
+            .flat_map(|time| (0..Time::SIZE).map(move |index| if index == 0 { time } else { 0. })),
+    )
+    .to_hbm(&mut device.pdma)
+    .await
+    .unwrap();
     for tokens in [77, 2048, 129, 77] {
         let plan = Capacity::default().plan(tokens).unwrap();
         let metadata = BlockPlan::<Local, Spans>::new(plan)
@@ -334,7 +429,7 @@ async fn loaded_live_joint_block_matches_analytic_values_across_alternating_requ
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let positions = Positions::new(plan, &vec![[0.; 3]; plan.key_count()], 10000.).unwrap();
+        let positions = Positions::new(plan, &positions(tokens), 10000.).unwrap();
         let (_, [low, high], visible) = positions.into_parts();
         let rotation = Rotation {
             low: HostTensor::<bf16, m![{ Symbol<Joined> }, Head]>::from_vec(
@@ -373,24 +468,28 @@ async fn loaded_live_joint_block_matches_analytic_values_across_alternating_requ
         // The module owns its output; only the initialized work is downloaded.
         let bytes = result
             .into_buffer()
-            .slice(.., ..plan.work_rows_per_part() * Width::SIZE * 2)
+            .slice(.., ..work_rows(tokens) * Width::SIZE * 2)
             .unwrap()
             .to_host(&mut device.pdma)
             .await
             .unwrap();
-        check(plan, &bytes);
+        check(tokens, &bytes);
     }
 }
 
-fn check(plan: Plan, bytes: &[u8]) {
-    let expected = oracle(plan.text_tokens());
-    let work = plan.work_rows_per_part();
+fn work_rows(tokens: usize) -> usize {
+    (tokens.div_ceil(64) * 16 + 112 + 9328).next_multiple_of(256)
+}
+
+fn check(tokens: usize, bytes: &[u8]) {
+    let expected = oracle(tokens);
+    let work = work_rows(tokens);
     assert_eq!(bytes.len(), 4 * work * Width::SIZE * 2);
     let mut worst = 0_f64;
     for (at, row) in bytes.chunks_exact(Width::SIZE * 2).enumerate() {
         let part = at / work;
         let local = at % work;
-        if let Some(key) = class(part, local, plan.text_tokens()) {
+        if let Some(key) = class(part, local, tokens) {
             let mut error = 0.;
             let mut magnitude = 0.;
             for (column, pair) in row.chunks_exact(2).enumerate() {
@@ -400,7 +499,7 @@ fn check(plan: Plan, bytes: &[u8]) {
                 assert!(
                     got.is_finite(),
                     "tokens {}, part {part}, row {local}, column {column}",
-                    plan.text_tokens()
+                    tokens
                 );
                 error += (got - want).powi(2);
                 magnitude += want.powi(2);
@@ -409,7 +508,7 @@ fn check(plan: Plan, bytes: &[u8]) {
             assert!(
                 relative < LIMIT,
                 "tokens {}, part {part}, row {local}: RMS {relative}",
-                plan.text_tokens()
+                tokens
             );
             worst = worst.max(relative);
         } else {
@@ -421,6 +520,6 @@ fn check(plan: Plan, bytes: &[u8]) {
     }
     println!(
         "tokens={}, work={work}, worst_row_relative_rms={worst}",
-        plan.text_tokens()
+        tokens
     );
 }
