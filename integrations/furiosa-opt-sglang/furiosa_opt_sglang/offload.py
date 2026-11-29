@@ -29,8 +29,6 @@ from furiosa_opt_sglang.cache import Cache
 from furiosa_opt_sglang.platform import Hierarchical
 from furiosa_opt_sglang.transfer import AsyncL2TransferEngine
 
-ENGINE_CACHE_GROUP = 0
-
 
 @dataclass
 class _LoadRoute:
@@ -196,9 +194,11 @@ class Host(HostKVCache):
     ) -> None:
         # The platform refuses the memory saver beside this tier, so the storage is never released.
         assert cache.storage is not None, "a token pool holds its storage until it is released"
-        self.copier = engine.Copier(cache.storage, [list(range(cache.storage.spec.layer_count))])
+        self.layout = cache.storage.layout()
+        self.engine_group_indices = tuple(range(len(self.layout.layer_ranges)))
+        self.copier = engine.Copier(cache.storage)
         item_bytes = cache.dtype.itemsize
-        page_bytes = self.copier.slot_bytes
+        page_bytes = self.layout.slot_bytes
         if page_size <= 0 or page_bytes % (page_size * item_bytes):
             raise ValueError("the host cache page must align to its token count and storage dtype")
         # SGLang's pool reads these while it allocates the pages.
@@ -226,7 +226,7 @@ class Host(HostKVCache):
 
     @override
     def init_kv_buffer(self) -> list[engine.HostPool]:
-        self.host_cache = engine.HostPool(self.copier, self.page_num)
+        self.host_cache = engine.HostPool(self.layout, self.page_num)
         self._pending_loads: dict[_PageKey, set[int]] = {}
         self._pending_loads_lock = Lock()
         self._copy_batch = local()
@@ -279,8 +279,9 @@ class Host(HostKVCache):
         host = pages(host_indices, self.page_size)
         if len(device) != len(host):
             raise ValueError("hierarchical cache backup source and destination pages differ")
+        # SGLang names one block per full cache page; route it through every engine logical group.
         transfers = [
-            (target, [(ENGINE_CACHE_GROUP, source)])
+            (target, [(group, source) for group in self.engine_group_indices])
             for source, target in zip(device, host, strict=True)
         ]
         copy = self.copier.copy_out(transfers, self.host_cache)
@@ -315,7 +316,7 @@ class Host(HostKVCache):
             if len(device) != len(host):
                 raise ValueError("hierarchical cache load source and destination pages differ")
             transfers = [
-                (target, [(ENGINE_CACHE_GROUP, source)])
+                (target, [(group, source) for group in self.engine_group_indices])
                 for source, target in zip(device, host, strict=True)
             ]
             route = _LoadRoute(device_indices, host_indices, _PageKey(device, host), transfers)

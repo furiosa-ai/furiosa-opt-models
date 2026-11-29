@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
 logger = logging.getLogger(__name__)
-# One file-I/O batch and its per-worker scratch are no larger than one #322 host block.
+# One file-I/O batch and its per-worker scratch are capped at 64 MiB.
 _LAYER_IO_BATCH_MAX_BYTES = 64 << 20
 
 
@@ -124,8 +124,8 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
         options.setdefault("n_write_threads", DEFAULT_WRITE_THREADS)
         super().__init__(offloading_spec, primary_kv_view, tier_type, **options)
         directory = os.path.dirname(self.file_mapper.get_config_file_path())
-        # Match #322: use O_DIRECT whenever this filesystem and range support it. The file-I/O
-        # layer falls back only when the filesystem or a range cannot satisfy direct-I/O rules.
+        # Request O_DIRECT when the filesystem and range support it. The file-I/O layer falls back
+        # when the filesystem or a range cannot satisfy direct-I/O rules.
         self._file_io = AlignedFileIO(directory, use_direct=True)
         if not self._file_io.use_direct:
             logger.warning(

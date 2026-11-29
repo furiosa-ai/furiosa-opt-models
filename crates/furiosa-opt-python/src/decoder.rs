@@ -455,6 +455,22 @@ impl Cache {
         self.inner.blocks()
     }
 
+    /// Derive the packed host layout for all cache logical groups, or a selected ordered subset.
+    ///
+    /// Cache groups that share a logical block table are combined. `logical_groups` selects and
+    /// orders logical group IDs; `None` selects them all in ascending ID order.
+    ///
+    /// Raises:
+    ///     ValueError: A logical group is unknown or repeated, or the selection is empty.
+    #[pyo3(signature = (logical_groups=None))]
+    fn layout(
+        &self,
+        py: Python<'_>,
+        logical_groups: Option<Vec<usize>>,
+    ) -> PyResult<crate::cache::PyTransferLayout> {
+        crate::cache::transfer_layout_for_cache(py, self, logical_groups)
+    }
+
     /// Each model layer's storage, indexed by stable layer ID, for host snapshots of assigned blocks; a copy to the
     /// host waits for the calls submitted before it that write these bytes.
     #[getter]

@@ -1,6 +1,6 @@
 //! Python bindings for pinned host-pool slots and transfer submission.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_int;
 use std::io;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ mod layout;
 mod queue;
 mod staging;
 
-use layout::{LayerLayout, SlotLayout};
+use layout::TransferLayout;
 use queue::{Chunk, Completion, Core, DevicePage, Pool, Queue, Slot, Transfers};
 
 const ALLOCATORS: usize = 8;
@@ -33,25 +33,32 @@ const ALLOCATION_GROUP_BYTES: usize = 256 << 20;
 ///
 /// `copy_in` and `copy_out` return a `Copy` handle without waiting for its DMA. The caller owns
 /// host-slot and device-page lifetimes: before submitting work that reuses either, it must wait
-/// for the earlier `Copy` to finish. An in-flight device-page overlap raises `BlockingIOError` and
-/// queues no work; host-slot reuse is serialized by its per-slot gate. A failed copy leaves its
-/// device pages unavailable for this copier's lifetime.
+/// for the earlier `Copy` to finish. An in-flight device-page overlap through this copier raises
+/// `BlockingIOError` and queues no work; host-slot reuse is serialized by its per-slot gate. Page
+/// reservations are local to this copier. Callers using multiple copiers over one cache must
+/// coordinate writes to the same layer and device block with every other transfer touching it.
+/// A failed copy leaves its device pages unavailable for this copier's lifetime.
 /// Device-to-host DMA reads the selected HBM ranges, so the runtime orders it after earlier writes
 /// to those ranges; the API does not need a separate serving `Forward` token. Keep the device pages
 /// assigned until the returned `Copy` finishes because the queue submits DMA asynchronously.
 /// Coalescing gathers or scatters through temporary pinned buffers to reduce DMA commands.
-/// Number groups from zero in the order supplied to the constructor.
+/// Routes number groups from zero in the layout's selected logical-group order.
 #[gen_stub_pyclass]
 #[pyclass(name = "Copier", module = "engine")]
 pub(crate) struct PyCopier {
     core: Arc<Core>,
-    layout: Arc<SlotLayout>,
     queue: Queue,
     pending: Transfers,
 }
 
-/// A pool that owns page-locked host slots for transfers and host I/O. Pools on the same copier
-/// share its device-page reservations and hold independent host-slot gates.
+/// Immutable cache-page byte layout shared by copiers and host pools.
+#[gen_stub_pyclass]
+#[pyclass(name = "TransferLayout", module = "engine", frozen)]
+pub(crate) struct PyTransferLayout {
+    layout: Arc<TransferLayout>,
+}
+
+/// A pool that owns page-locked host slots for one transfer layout.
 #[gen_stub_pyclass]
 #[pyclass(name = "HostPool", module = "engine", frozen)]
 pub(crate) struct PyHostPool {
@@ -80,71 +87,46 @@ impl Drop for HostSlotAccess {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyCopier {
-    /// Build a transfer queue over an allocated decoder cache.
+    /// Bind a transfer queue to an allocated decoder cache.
     ///
-    /// Each group lists the stable layer IDs that move together for one logical block. Group and
-    /// layer order determine the packed host slot layout. A layer can appear in at most one group.
+    /// By default the copier uses every cache logical group in ascending ID order. Pass a layout
+    /// from `Cache.layout` to transfer only selected groups or use a custom group order. Page
+    /// routes use group indexes in that layout's group order.
+    ///
+    /// Raises:
+    ///     ValueError: The layout does not match complete logical groups and page geometry of the
+    ///         cache.
     #[new]
-    fn new(py: Python<'_>, cache: &Cache, groups: Vec<Vec<usize>>) -> PyResult<Self> {
-        let chips = usize::from(Context::lock(&cache.context, py).device.topology().chips);
-        let (layout, slot_bytes) = layout::pack(cache.inner.layer_page_bytes(), &groups, chips)
-            .map_err(PyValueError::new_err)?;
-        let mut layers = Vec::new();
-        let mut layer_layouts = Vec::new();
-        let mut packed_groups = Vec::with_capacity(layout.len());
-        for group in layout {
-            let first = layers.len();
-            for entry in group {
-                let buffer = cache.inner.layers()[entry.id]
-                    .alias(..)
-                    .map_err(crate::Error::from)?;
-                layers.push(buffer);
-                layer_layouts.push(LayerLayout {
-                    page_bytes: entry.page_bytes,
-                    host_range: entry.host_range,
-                });
+    #[pyo3(signature = (cache, *, layout=None))]
+    fn new(py: Python<'_>, cache: &Cache, layout: Option<&PyTransferLayout>) -> PyResult<Self> {
+        let layout = match layout {
+            Some(layout) => {
+                layout.validate_for_cache(py, cache)?;
+                Arc::clone(&layout.layout)
             }
-            packed_groups.push((first..layers.len()).collect());
-        }
+            None => transfer_layout_for_cache(py, cache, None)?.layout,
+        };
+        let layers = layout
+            .layers
+            .iter()
+            .map(|entry| {
+                cache.inner.layers()[entry.id]
+                    .alias(..)
+                    .map_err(crate::Error::from)
+            })
+            .collect::<Result<Vec<_>, crate::Error>>()?;
         let core = Arc::new(Core {
             context: Arc::clone(&cache.context),
             layers,
-            layer_layouts,
-            groups: packed_groups,
+            layout,
             blocks: cache.inner.blocks(),
-            chips,
         });
         let queue = Queue::start(Arc::clone(&core)).map_err(crate::Error::from)?;
         Ok(Self {
             core,
-            layout: Arc::new(SlotLayout { slot_bytes }),
             queue,
             pending: Transfers::default(),
         })
-    }
-
-    /// Bytes in one host slot.
-    #[getter]
-    fn slot_bytes(&self) -> usize {
-        self.layout.slot_bytes
-    }
-
-    /// Host-slot byte offsets and lengths in transfer group and layer order.
-    #[getter]
-    fn layer_ranges(&self) -> Vec<Vec<(usize, usize)>> {
-        self.core
-            .groups
-            .iter()
-            .map(|group| {
-                group
-                    .iter()
-                    .map(|&layer| {
-                        let range = &self.core.layer_layouts[layer].host_range;
-                        (range.start, range.len())
-                    })
-                    .collect()
-            })
-            .collect()
     }
 
     /// Queue device-to-host copies for host slots and their `(group, device_block)` routes.
@@ -184,6 +166,128 @@ impl PyCopier {
     }
 }
 
+#[gen_stub_pymethods]
+#[pymethods]
+impl PyTransferLayout {
+    /// Bytes in one host slot.
+    #[getter]
+    fn slot_bytes(&self) -> usize {
+        self.layout.slot_bytes
+    }
+
+    /// Host-slot byte offsets and lengths in transfer group and layer order.
+    #[getter]
+    fn layer_ranges(&self) -> Vec<Vec<(usize, usize)>> {
+        self.layout
+            .groups
+            .iter()
+            .map(|group| {
+                group
+                    .clone()
+                    .map(|layer| {
+                        let range = &self.layout.layers[layer].host_range;
+                        (range.start, range.len())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+impl PyTransferLayout {
+    /// Check that each packed group is a complete logical group of this cache.
+    fn validate_for_cache(&self, py: Python<'_>, cache: &Cache) -> PyResult<()> {
+        let cache_groups = logical_layer_groups(cache);
+        let mut selected_groups = Vec::with_capacity(self.layout.groups.len());
+        for group in &self.layout.groups {
+            let layer_ids = self.layout.layers[group.clone()]
+                .iter()
+                .map(|layer| layer.id)
+                .collect::<HashSet<_>>();
+            let logical_group = cache_groups
+                .iter()
+                .find(|(_, layers)| {
+                    layers.len() == layer_ids.len()
+                        && layers.iter().all(|layer| layer_ids.contains(layer))
+                })
+                .map(|(logical_group, _)| *logical_group)
+                .ok_or_else(|| {
+                    PyValueError::new_err(
+                        "transfer layout groups must match complete cache logical groups",
+                    )
+                })?;
+            selected_groups.push(logical_group);
+        }
+        if selected_groups
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>()
+            .len()
+            != selected_groups.len()
+        {
+            return Err(PyValueError::new_err(
+                "transfer layout repeats a cache logical group",
+            ));
+        }
+
+        let expected = transfer_layout_for_cache(py, cache, Some(selected_groups))?;
+        if !Arc::ptr_eq(&expected.layout, &self.layout) {
+            return Err(PyValueError::new_err(
+                "transfer layout does not match decoder cache page geometry",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn logical_layer_groups(cache: &Cache) -> Vec<(usize, Vec<usize>)> {
+    let mut groups = BTreeMap::<usize, Vec<usize>>::new();
+    for group in &cache.inner.spec().groups {
+        groups
+            .entry(group.logical_group)
+            .or_default()
+            .extend(group.layers.iter().copied());
+    }
+    groups.into_iter().collect()
+}
+
+pub(crate) fn transfer_layout_for_cache(
+    py: Python<'_>,
+    cache: &Cache,
+    logical_groups: Option<Vec<usize>>,
+) -> PyResult<PyTransferLayout> {
+    let available = logical_layer_groups(cache);
+    let selected = match logical_groups {
+        Some(logical_groups) => {
+            let mut seen = HashSet::with_capacity(logical_groups.len());
+            logical_groups
+                .into_iter()
+                .map(|logical_group| {
+                    if !seen.insert(logical_group) {
+                        return Err(PyValueError::new_err(format!(
+                            "cache layout repeats logical group {logical_group}"
+                        )));
+                    }
+                    available
+                        .iter()
+                        .find(|(available, _)| *available == logical_group)
+                        .map(|(_, layers)| layers.clone())
+                        .ok_or_else(|| {
+                            PyValueError::new_err(format!(
+                                "cache has no logical group {logical_group}"
+                            ))
+                        })
+                })
+                .collect::<PyResult<Vec<_>>>()?
+        }
+        None => available.iter().map(|(_, layers)| layers.clone()).collect(),
+    };
+    let chips = usize::from(Context::lock(&cache.context, py).device.topology().chips);
+    let layout = layout::pack(cache.inner.layer_page_bytes(), &selected, chips)
+        .map_err(PyValueError::new_err)?;
+    Ok(PyTransferLayout { layout })
+}
+
 impl PyCopier {
     fn submit(
         &mut self,
@@ -192,13 +296,9 @@ impl PyCopier {
         loading: bool,
         coalesce: bool,
     ) -> PyResult<PyCopy> {
-        if !pool
-            .core
-            .upgrade()
-            .is_some_and(|core| Arc::ptr_eq(&core, &self.core))
-        {
+        if !Arc::ptr_eq(&pool.layout, &self.core.layout) {
             return Err(PyValueError::new_err(
-                "host pool was allocated for a different copier",
+                "host pool transfer layout does not match copier layout",
             ));
         }
         if !loading {
@@ -236,7 +336,7 @@ impl PyCopier {
                 }
             }
             for &(group, block) in routes.iter() {
-                if group >= self.core.groups.len() {
+                if group >= self.core.layout.groups.len() {
                     return Err(PyValueError::new_err(format!(
                         "cache transfer names unknown group {group}"
                     )));
@@ -304,10 +404,10 @@ impl PyCopier {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyHostPool {
-    /// Allocate pinned host slots for the copier's page layout.
+    /// Allocate pinned host slots for the given transfer layout.
     #[new]
-    fn new(py: Python<'_>, copier: &PyCopier, slots: usize) -> PyResult<Self> {
-        let slot_bytes = copier.layout.slot_bytes;
+    fn new(py: Python<'_>, layout: &PyTransferLayout, slots: usize) -> PyResult<Self> {
+        let slot_bytes = layout.layout.slot_bytes;
         if slots == 0 {
             return Err(PyValueError::new_err("host pool needs at least one slot"));
         }
@@ -371,11 +471,7 @@ impl PyHostPool {
             .map(Slot::new)
             .collect();
         Ok(Self {
-            pool: Arc::new(Pool {
-                slots,
-                layout: Arc::clone(&copier.layout),
-                core: Arc::downgrade(&copier.core),
-            }),
+            pool: Arc::new(Pool::new(slots, Arc::clone(&layout.layout))),
         })
     }
 
@@ -476,16 +572,18 @@ mod tests {
         Cache as DeviceCache, CacheSpec, Group, Kind, PageFormat, Pool as Format,
     };
     use pyo3::types::PyDict;
-    use std::sync::Weak;
+
+    fn test_layout(slot_bytes: usize) -> Arc<TransferLayout> {
+        TransferLayout::intern(Vec::new(), Vec::new(), 1, slot_bytes)
+    }
 
     #[test]
     fn host_view_keeps_slot_alive() {
         let cache = PyHostPool {
-            pool: Arc::new(Pool {
-                slots: vec![Slot::new(HostBuffer::zero(8))],
-                layout: Arc::new(SlotLayout { slot_bytes: 8 }),
-                core: Weak::new(),
-            }),
+            pool: Arc::new(Pool::new(
+                vec![Slot::new(HostBuffer::zero(8))],
+                test_layout(8),
+            )),
         };
         let pool = Arc::downgrade(&cache.pool);
         Python::initialize();
@@ -530,9 +628,10 @@ mod tests {
                 .unwrap();
             let setup = py.run(
                 c"
-copier = engine.Copier(cache, [[0]])
-assert copier.slot_bytes == 8
-assert copier.layer_ranges == [[(0, 8)]]
+layout = cache.layout()
+copier = engine.Copier(cache)
+assert layout.slot_bytes == 8
+assert layout.layer_ranges == [[(0, 8)]]
 ",
                 Some(&scope),
                 None,
@@ -545,8 +644,14 @@ assert copier.layer_ranges == [[(0, 8)]]
                 .unwrap()
                 .extract::<PyRef<'_, PyCopier>>()
                 .unwrap();
+            let layout = scope
+                .get_item("layout")
+                .unwrap()
+                .unwrap()
+                .extract::<PyRef<'_, PyTransferLayout>>()
+                .unwrap();
             let pinned = HostBuffer::zero(8).is_pinned();
-            let (host, coalescing) = match PyHostPool::new(py, &copier, 2) {
+            let (host, coalescing) = match PyHostPool::new(py, &layout, 2) {
                 Ok(host) => {
                     assert!(pinned, "HostPool unexpectedly allocated pageable memory");
                     (host, true)
@@ -557,13 +662,12 @@ assert copier.layer_ranges == [[(0, 8)]]
                         "HostPool failed despite available pinned memory: {error}"
                     );
                     assert!(error.to_string().contains("page-locked"), "{error}");
-                    let pool = Arc::new(Pool {
-                        slots: (0..2)
+                    let pool = Arc::new(Pool::new(
+                        (0..2)
                             .map(|_| Slot::new(HostBuffer::from_vec(vec![0; 8])))
                             .collect(),
-                        layout: Arc::clone(&copier.layout),
-                        core: Arc::downgrade(&copier.core),
-                    });
+                        Arc::clone(&copier.core.layout),
+                    ));
                     (PyHostPool { pool }, false)
                 }
             };
