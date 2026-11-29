@@ -40,6 +40,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
 from furiosa_opt_engine.cache_transfer import (
     HostStaging,
+    HostStagingCopy,
     HostStagingSlot,
     LayerPageRoutes,
     StagingSlotAllocator,
@@ -264,6 +265,14 @@ class _StagedRequest:
             raise ValueError(f"NIXL block {error.args[0]} has no staging slot") from None
 
 
+@dataclass(slots=True)
+class _PendingHostCopy:
+    request_id: str
+    stage_pages: BlockIds
+    reservation: HostStagingSlot
+    copy: HostStagingCopy
+
+
 class _BoundedScheduler:
     def __init__(self, config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig) -> None:
         super().__init__(config, engine_id, kv_cache_config)
@@ -462,13 +471,69 @@ class _BoundedNixlWorker:
 
     def save_kv_to_host(self, metadata: NixlConnectorMetadata) -> None:
         slots_by_request = metadata.staging_slots_by_request
+        pending: list[_PendingHostCopy] = []
+        pending_device_pages: set[tuple[int, int]] = set()
+        failures: list[tuple[str, BaseException]] = []
         for request_id, request_meta in metadata.reqs_to_save.items():
-            slots_by_group = slots_by_request.get(request_id)
-            if slots_by_group is None:
-                raise RuntimeError(f"NIXL save {request_id} has no bounded staging map")
-            logical_pages = cast("BlockIds", request_meta.local_block_ids)
-            stage_pages = _map_page_ids(slots_by_group, logical_pages)
-            self._copy_pages(logical_pages, stage_pages, to_host=True)
+            try:
+                slots_by_group = slots_by_request.get(request_id)
+                if slots_by_group is None:
+                    raise RuntimeError(f"NIXL save {request_id} has no bounded staging map")
+                logical_pages = cast("BlockIds", request_meta.local_block_ids)
+                stage_pages = _map_page_ids(slots_by_group, logical_pages)
+                if not any(stage_pages):
+                    continue
+                request_device_pages = {
+                    (group, page) for group, pages in enumerate(logical_pages) for page in pages
+                }
+                if not pending_device_pages.isdisjoint(request_device_pages):
+                    self._drain_host_copies(pending, failures)
+                    pending_device_pages.clear()
+                    if failures:
+                        break
+                reservation, copy = self._submit_copy_pages(
+                    logical_pages, stage_pages, to_host=True
+                )
+            except BaseException as error:
+                failures.append(
+                    (f"preparing or submitting NIXL save copy for {request_id}", error)
+                )
+                break
+            pending.append(_PendingHostCopy(request_id, stage_pages, reservation, copy))
+            pending_device_pages.update(request_device_pages)
+
+        self._drain_host_copies(pending, failures)
+
+        if failures:
+            first_error = failures[0][1]
+            for context, error in failures[1:]:
+                first_error.add_note(f"{context} also failed: {error!r}")
+            raise first_error
+
+    def _drain_host_copies(
+        self, pending: list[_PendingHostCopy], failures: list[tuple[str, BaseException]]
+    ) -> None:
+        for request in pending:
+            copy_finished = False
+            try:
+                request.copy.wait()
+                copy_finished = True
+            except BaseException as error:
+                failures.append((f"waiting for NIXL save copy for {request.request_id}", error))
+
+            if copy_finished:
+                try:
+                    self._reorder_pages(request.stage_pages, to_nixl=True)
+                except BaseException as error:
+                    failures.append((f"reordering NIXL save pages for {request.request_id}", error))
+
+            try:
+                self._engine_views.staging.release(request.reservation)
+            except BaseException as error:
+                failures.append(
+                    (f"releasing NIXL save reservation for {request.request_id}", error)
+                )
+        pending.clear()
 
     def sync_recved_kv_to_device(self, request_id: str, meta: Any) -> None:
         slots_by_group = getattr(self, "_staging_slots_by_request", {}).get(request_id)
@@ -481,6 +546,22 @@ class _BoundedNixlWorker:
     def _copy_pages(self, logical_pages: BlockIds, stage_pages: BlockIds, *, to_host: bool) -> None:
         if not any(stage_pages):
             return
+        reservation, copy = self._submit_copy_pages(
+            logical_pages, stage_pages, to_host=to_host
+        )
+        try:
+            if to_host:
+                copy.wait()
+                self._reorder_pages(stage_pages, to_nixl=True)
+            else:
+                self._reorder_pages(stage_pages, to_nixl=False)
+                copy.wait()
+        finally:
+            self._engine_views.staging.release(reservation)
+
+    def _submit_copy_pages(
+        self, logical_pages: BlockIds, stage_pages: BlockIds, *, to_host: bool
+    ) -> tuple[HostStagingSlot, HostStagingCopy]:
         views = self._engine_views
         cache = residency.cache(views.runner)
         if cache is None:
@@ -497,14 +578,19 @@ class _BoundedNixlWorker:
             sorted({slot for slots in stage_pages for slot in slots})
         )
         try:
-            if to_host:
-                views.staging.copy_pages(cache, transfers_by_layer, reservation, to_host=True).wait()
-                self._reorder_pages(stage_pages, to_nixl=True)
-            else:
-                self._reorder_pages(stage_pages, to_nixl=False)
-                views.staging.copy_pages(cache, transfers_by_layer, reservation, to_host=False).wait()
-        finally:
-            views.staging.release(reservation)
+            copy = views.staging.copy_pages(
+                cache, transfers_by_layer, reservation, to_host=to_host
+            )
+        except BaseException as error:
+            try:
+                views.staging.release(reservation)
+            except BaseException as cleanup_error:
+                error.add_note(
+                    "releasing NIXL staging reservation after submit failure also failed: "
+                    f"{cleanup_error!r}"
+                )
+            raise
+        return reservation, copy
 
     def _release_furiosa_engine_cache(self, cache: engine.decoder.Cache) -> None:
         self._engine_views.staging.release_engine_cache(cache)
@@ -561,11 +647,11 @@ class _BoundedNixlWorker:
                         if to_nixl:
                             torch.index_select(engine_pages, 0, indices, out=engine_batch)
                             _engine_pages_to_nixl(engine_batch, nixl_batch)
-                            torch.index_copy_(nixl_pages, 0, indices, nixl_batch)
+                            nixl_pages.index_copy_(0, indices, nixl_batch)
                         else:
                             torch.index_select(nixl_pages, 0, indices, out=nixl_batch)
                             _nixl_pages_to_engine(nixl_batch, engine_batch)
-                            torch.index_copy_(engine_pages, 0, indices, engine_batch)
+                            engine_pages.index_copy_(0, indices, engine_batch)
 
     def start_load_kv(self, metadata: NixlConnectorMetadata, *args: Any, **kwargs: Any) -> Any:
         self._staging_slots_by_request = dict(getattr(metadata, "staging_slots_by_request", {}))
