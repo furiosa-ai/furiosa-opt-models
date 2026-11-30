@@ -53,7 +53,7 @@ Evicting a request releases its block assignments, not the cache allocation, and
 
 ## Offload cache pages
 
-Framework adapters own cache selection, keys, eviction and tier lifecycle. They translate scheduled blocks into host-buffer and device-block routes. The engine owns the pinned host memory and moves bytes between those buffers and the device. See [vLLM](../serving/vllm.md#kv-cache-offloading) and [SGLang](../serving/sglang.md#hierarchical-cache) for tier settings and byte formats.
+Framework adapters own cache selection, keys, eviction and tier lifecycle. They translate scheduled blocks into host-buffer and device-block routes. The engine owns pinned `HostBufferPool` memory and moves bytes between those buffers and the device. `HostStaging` manages bounded reservations and transfer state; `HostStagingGroup` coordinates a shared `Copier` across pools for one cache generation. See [vLLM](../serving/vllm.md#kv-cache-offloading) and [SGLang](../serving/sglang.md#hierarchical-cache) for tier settings and byte formats.
 
 ### Copier and host pools
 
