@@ -45,6 +45,25 @@ class Offloading:
         )
 
 
+def connector_configs(transfer: KVTransferConfig | None) -> tuple[KVTransferConfig, ...]:
+    """Return the leaf configs from vLLM's native MultiConnector tree."""
+    if transfer is None:
+        return ()
+    if transfer.kv_connector != "MultiConnector" or transfer.kv_connector_module_path is not None:
+        return (transfer,)
+
+    from vllm.config import KVTransferConfig
+
+    entries = transfer.kv_connector_extra_config.get("connectors", [])
+    return tuple(
+        child
+        for entry in entries
+        for child in connector_configs(
+            KVTransferConfig(**{"engine_id": transfer.engine_id, **entry})
+        )
+    )
+
+
 def offloading(config: VllmConfig) -> Offloading | None:
     """The settings for a config that uses the plugin's offloading connector."""
     transfer = config.kv_transfer_config
