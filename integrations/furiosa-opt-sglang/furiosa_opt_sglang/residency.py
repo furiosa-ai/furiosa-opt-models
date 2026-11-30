@@ -50,6 +50,8 @@ def release(module: Module, tags: Collection[str] | None, flush: Callable[[], bo
     if not cast("bool", get_exec().features.enable_memory_saver):
         return
     model, decoder, cache = served(module)
+    # Wait for queued RNGD work before dropping the buffers it can still reference.
+    decoder.device.synchronize()
     for tag in reversed(TAGS):
         if (tags and tag not in tags) or tag in module.asleep:
             continue
