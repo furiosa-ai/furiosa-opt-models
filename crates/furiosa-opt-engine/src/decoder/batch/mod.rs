@@ -162,20 +162,17 @@ impl<'a, A> Batch<'a, A> {
                 return Some(invalid("request has no tokens"));
             }
             if !request.overrides.is_empty() {
-                let Some(row_bytes) =
-                    embedding_width.and_then(|width| width.checked_mul(size_of::<bf16>()))
-                else {
-                    return Some(invalid("embedding width overflows its row size"));
+                let Some(width) = embedding_width else {
+                    return Some(unsupported("embedding overrides are not served"));
                 };
                 let mut replaced = Vec::with_capacity(request.overrides.len());
                 for replacement in &request.overrides {
                     let (offset, rows) = (replacement.offset(), replacement.rows());
-                    if row_bytes == 0 || rows.size() % row_bytes != 0 {
-                        return Some(invalid(
-                            "embedding overrides are BF16 rows of the model width",
-                        ));
-                    }
-                    let count = rows.size() / row_bytes;
+                    let count =
+                        match embedding_override_rows(width, replacement.width(), rows.size()) {
+                            Ok(count) => count,
+                            Err(error) => return Some(error),
+                        };
                     let Some(end) = offset.checked_add(count).filter(|&end| end <= len) else {
                         return Some(invalid(
                             "embedding override rows lie outside appended tokens",
@@ -246,6 +243,7 @@ impl<'a, A> Batch<'a, A> {
             for replacement in &request.overrides {
                 overrides.push(EmbeddingOverride::new(
                     span.start + replacement.offset(),
+                    replacement.width(),
                     replacement.rows().alias(..).map_err(io::Error::other)?,
                 ));
             }
@@ -307,6 +305,36 @@ impl<'a, A> Batch<'a, A> {
     }
 }
 
+fn embedding_override_rows(
+    decoder_width: usize,
+    source_width: usize,
+    source_bytes: usize,
+) -> io::Result<usize> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    if source_width != decoder_width {
+        return Err(invalid(
+            "embedding overrides are BF16 rows of the model width",
+        ));
+    }
+    let row_bytes = decoder_width
+        .checked_mul(size_of::<bf16>())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedding width overflows its row size",
+            )
+        })?;
+    if row_bytes == 0 {
+        return Err(invalid("embedding width is zero"));
+    }
+    if source_bytes % row_bytes != 0 {
+        return Err(invalid(
+            "embedding overrides are BF16 rows of the model width",
+        ));
+    }
+    Ok(source_bytes / row_bytes)
+}
+
 /// The call rows of requests of `lens` appended rows: the one-row requests' from row 0, then the
 /// others', each in request order, since a launch attends its one-row requests first.
 fn layout(lens: impl Iterator<Item = usize> + Clone) -> Vec<Range<usize>> {
@@ -325,6 +353,26 @@ fn layout(lens: impl Iterator<Item = usize> + Clone) -> Vec<Range<usize>> {
 mod tests {
     use super::super::{CacheSpec, Pool};
     use super::*;
+
+    #[test]
+    fn validates_embedding_override_shape_before_staging() {
+        let error = embedding_override_rows(0, 0, 2 * size_of::<bf16>()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "embedding width is zero");
+        let error = embedding_override_rows(2, 1, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "embedding overrides are BF16 rows of the model width"
+        );
+        let error = embedding_override_rows(2, 2, 3).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "embedding overrides are BF16 rows of the model width"
+        );
+        assert_eq!(embedding_override_rows(2, 2, 8).unwrap(), 2);
+    }
 
     /// One paged group of one layer whose blocks hold `block` tokens, and no adapter.
     fn limits(block: usize) -> Limits {
@@ -635,7 +683,7 @@ mod tests {
             ),
             (
                 Request {
-                    overrides: vec![EmbeddingOverride::new(0, values()?)],
+                    overrides: vec![EmbeddingOverride::new(0, 2, values()?)],
                     ..plain()?
                 },
                 "embedding overrides are not served",
@@ -686,7 +734,7 @@ mod tests {
         let features =
             HbmBuffer::alloc(&device, 4 * size_of::<bf16>()).map_err(io::Error::other)?;
         let request = Request {
-            overrides: vec![EmbeddingOverride::new(1, features)],
+            overrides: vec![EmbeddingOverride::new(1, 2, features)],
             ..request(&device, &[7], 0, 3)?
         };
         let batch = plan_with_width(&[request], &limits, &cache, Some(2))?;
@@ -700,6 +748,7 @@ mod tests {
         let second_request = Request {
             overrides: vec![EmbeddingOverride::new(
                 1,
+                2,
                 HbmBuffer::alloc(&device, 4).map_err(io::Error::other)?,
             )],
             ..request(&device, &[8], 0, 2)?
@@ -716,6 +765,7 @@ mod tests {
             Request {
                 overrides: vec![EmbeddingOverride::new(
                     0,
+                    2,
                     HbmBuffer::alloc(&device, 4)
                         .map_err(io::Error::other)?
                         .alias(0..0)
@@ -726,6 +776,7 @@ mod tests {
             Request {
                 overrides: vec![EmbeddingOverride::new(
                     3,
+                    2,
                     HbmBuffer::alloc(&device, 4).map_err(io::Error::other)?,
                 )],
                 ..request(&device, &[7], 0, 3)?
@@ -733,6 +784,15 @@ mod tests {
             Request {
                 overrides: vec![EmbeddingOverride::new(
                     0,
+                    1,
+                    HbmBuffer::alloc(&device, 4).map_err(io::Error::other)?,
+                )],
+                ..request(&device, &[7], 0, 3)?
+            },
+            Request {
+                overrides: vec![EmbeddingOverride::new(
+                    0,
+                    2,
                     HbmBuffer::alloc(&device, 3).map_err(io::Error::other)?,
                 )],
                 ..request(&device, &[7], 0, 3)?
@@ -741,10 +801,12 @@ mod tests {
                 overrides: vec![
                     EmbeddingOverride::new(
                         0,
+                        2,
                         HbmBuffer::alloc(&device, 4).map_err(io::Error::other)?,
                     ),
                     EmbeddingOverride::new(
                         0,
+                        2,
                         HbmBuffer::alloc(&device, 4).map_err(io::Error::other)?,
                     ),
                 ],
@@ -755,6 +817,7 @@ mod tests {
         .zip([
             "embedding override rows are empty",
             "embedding override rows lie outside appended tokens",
+            "embedding overrides are BF16 rows of the model width",
             "embedding overrides are BF16 rows of the model width",
             "embedding override rows overlap",
         ]) {

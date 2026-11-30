@@ -1,5 +1,5 @@
-//! Gemma 4's dense text function: a scaled token embedding, sliding and full attention layers
-//! interleaved in checkpoint order, and a softcapped tied vocabulary head.
+//! Gemma 4's served text function: a scaled token embedding, sliding and full attention layers
+//! interleaved in checkpoint order, and a pass-streamed softcapped greedy head.
 //!
 //! - A size is a [`decoder::Geometry`] of the model axes with the sliding group first, and the
 //!   projection forms are [`decoder::Projections`]; every default is the served 12B checkpoint,
@@ -28,7 +28,6 @@ use crate::ops::linear::stream::{self, Logits};
 use crate::ops::linear::{Affine, Groups};
 use crate::ops::normalization::{RmsNorm, UnitRmsNorm};
 use crate::ops::pointwise::activation::NewGelu;
-use crate::ops::pointwise::activation::Tanh;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply;
 use crate::tensor::cache::Blocks;
@@ -40,67 +39,35 @@ use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData, num::NonZeroUsize};
 
-/// Scaled embedding, `S` sliding and `F` full attention layers in order `O`, final norm and
-/// softcapped vocabulary logits, at geometry `G` with projection forms `P`.
-pub type Model<
-    G = Sizes,
-    P = Quantized,
-    const S: usize = SLIDING,
-    const F: usize = FULL,
-    const O: &'static [Branch] = ORDER,
-> = Gemma4ForCausalLM<
-    Then<embedding::Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden>, Scale>,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, P>,
-    decoder::Position<<G as Shape>::First>,
-    decoder::Attend<<G as Shape>::First, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::First>,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::Second, P>,
-    decoder::Position<<G as Shape>::Second>,
-    decoder::Attend<<G as Shape>::Second, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::Second>,
-    Scatter,
-    (),
-    decoder::FeedForward<P, <G as Shape>::Hidden, <G as Shape>::Intermediate, NewGelu>,
-    RmsNorm<<G as Shape>::Hidden>,
-    add::Add,
-    Scale,
-    Head<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
-    S,
-    F,
-    O,
->;
-
-/// Gemma 4's served decoder: it shares `Model`'s body and replaces dense vocabulary logits with
-/// the pass-streamed greedy head used by generation.
-pub type Served<
-    G = Sizes,
-    P = Quantized,
-    const S: usize = SLIDING,
-    const F: usize = FULL,
-    const O: &'static [Branch] = ORDER,
-> = Gemma4ForCausalLM<
+/// Gemma 4's served decoder, with media-row replacement and a pass-streamed greedy head.
+pub type Served = Gemma4ForCausalLM<
     Named<
         "embed_tokens",
-        OverrideEmbedding<Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden>>,
+        OverrideEmbedding<Embedding<<Sizes as Shape>::Vocabulary, <Sizes as Shape>::Hidden>>,
     >,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, P>,
-    decoder::Position<<G as Shape>::First>,
-    decoder::Attend<<G as Shape>::First, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::First>,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::Second, P>,
-    decoder::Position<<G as Shape>::Second>,
-    decoder::Attend<<G as Shape>::Second, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::Second>,
+    Qkv<<Sizes as Shape>::Hidden, <Sizes as Shape>::Queries, <Sizes as Shape>::First, Quantized>,
+    decoder::Position<<Sizes as Shape>::First>,
+    decoder::Attend<<Sizes as Shape>::First, UNSCALED>,
+    decoder::Output<Quantized, <Sizes as Shape>::Hidden, <Sizes as Shape>::First>,
+    Qkv<<Sizes as Shape>::Hidden, <Sizes as Shape>::Queries, <Sizes as Shape>::Second, Quantized>,
+    decoder::Position<<Sizes as Shape>::Second>,
+    decoder::Attend<<Sizes as Shape>::Second, UNSCALED>,
+    decoder::Output<Quantized, <Sizes as Shape>::Hidden, <Sizes as Shape>::Second>,
     Scatter,
     (),
-    decoder::FeedForward<P, <G as Shape>::Hidden, <G as Shape>::Intermediate, NewGelu>,
-    RmsNorm<<G as Shape>::Hidden>,
+    decoder::FeedForward<
+        Quantized,
+        <Sizes as Shape>::Hidden,
+        <Sizes as Shape>::Intermediate,
+        NewGelu,
+    >,
+    RmsNorm<<Sizes as Shape>::Hidden>,
     add::Add,
     Named<"layer_scalar", Scale>,
-    ServedHead<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
-    S,
-    F,
-    O,
+    ServedHead<<Sizes as Shape>::Vocabulary, <Sizes as Shape>::Hidden>,
+    SLIDING,
+    FULL,
+    ORDER,
 >;
 
 pub type ServedHead<Vocabulary, Hidden> = language::Greedy<
@@ -113,21 +80,13 @@ pub type ServedHead<Vocabulary, Hidden> = language::Greedy<
 
 /// A loadable Gemma 4 text model: its body under `model.language_model`, then the tied greedy head.
 #[derive(DeviceSend, Load)]
-pub struct ForCausalLM<
-    G: Shape = Sizes,
-    P: Forms = Quantized,
-    const S: usize = SLIDING,
-    const F: usize = FULL,
-    const O: &'static [Branch] = ORDER,
-> {
-    pub model: Named<"language_model", Served<G, P, S, F, O>::Body>,
+pub struct ForCausalLM {
+    pub model: Named<"language_model", Served::Body>,
     #[load(tied = "model.language_model.embed_tokens")]
-    pub lm_head: Served<G, P, S, F, O>::Head,
+    pub lm_head: Served::Head,
 }
 
-impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Branch]>
-    crate::models::Implements for ForCausalLM<G, P, S, F, O>
-{
+impl crate::models::Implements for ForCausalLM {
     const SIZE: &'static str = "12B";
     const CLASS: crate::models::Class = crate::models::Class {
         family: "gemma4",
@@ -135,24 +94,28 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
     };
 
     fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        Config::<G, P, S, F, O>::parse(source.config()).map_err(|error| {
-            LoadError::InvalidData {
-                name: "config.json:text_config".into(),
-                reason: error.to_string(),
-            }
-        })?;
+        Config::<Sizes, Quantized, SLIDING, FULL, ORDER>::parse(source.config())
+            .map_err(config_load_error)?;
         Ok("")
     }
 }
 
-/// Scaled embedding and interleaved decoder layers followed by final RMS normalization.
-pub type Body<
-    G = Sizes,
-    P = Quantized,
-    const S: usize = SLIDING,
-    const F: usize = FULL,
-    const O: &'static [Branch] = ORDER,
-> = Model<G, P, S, F, O>::Body;
+/// Classify an error from Gemma 4 config parsing for a model load boundary.
+///
+/// `error` is returned by [`Config::parse`]. Unsupported compiled configurations remain distinct
+/// from malformed configuration data.
+#[doc(hidden)]
+pub fn config_load_error(error: io::Error) -> LoadError {
+    let name = "config.json:text_config".into();
+    let reason = error.to_string();
+    match error.kind() {
+        io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
+        _ => LoadError::InvalidData { name, reason },
+    }
+}
+
+/// Served embedding and interleaved decoder layers followed by final RMS normalization.
+pub type Body = Served::Body;
 
 /// Token lookup scaled by the factor its configuration fixes.
 pub type Embedding<Vocabulary, Hidden> =
@@ -336,50 +299,54 @@ impl<Hidden: AxisName, Vocabulary: AxisName> Cap<Hidden, Vocabulary> for Softcap
     }
 }
 
-impl<D: crate::ops::pointwise::Float, S: M + 'static, Chips: M + 'static, Env: Copy>
-    Module<&HbmTensor<D, Chips, S>, Env, &mut ()> for Softcap
-where
-    Scale: for<'x, 's> Module<
-            &'x HbmTensor<D, Chips, S>,
-            Env,
-            &'s mut (),
-            Output = HbmTensor<D, Chips, S>,
-        >,
-    Tanh: for<'x, 's> Module<
-            &'x HbmTensor<D, Chips, S>,
-            Env,
-            &'s mut (),
-            Output = HbmTensor<D, Chips, S>,
-        >,
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        logits: &HbmTensor<D, Chips, S>,
-    ) -> Self::Output {
-        let normalized = self.reciprocal.forward(&mut *device, env, &mut (), logits);
-        let bounded = Tanh.forward(&mut *device, env, &mut (), &normalized);
-        self.cap.forward(device, env, &mut (), &bounded)
-    }
-}
-
 /// Token IDs plus already projected media rows to replace at their call-row offsets.
-#[derive(DeviceSend)]
 pub struct OverrideInput<Rows: AxisName, Hidden: AxisName> {
     tokens: embedding::Ids<Rows>,
     replacements: Vec<Replacement>,
     axes: PhantomData<fn() -> Hidden>,
 }
 
-#[derive(DeviceSend)]
+impl<Rows: AxisName, Hidden: AxisName> furiosa_opt_std::runtime::DeviceSend
+    for OverrideInput<Rows, Hidden>
+{
+    fn prepare(&self, device: &BindingDevice) -> Result<(), furiosa_opt_std::Error> {
+        self.tokens.prepare(device)?;
+        self.replacements
+            .iter()
+            .try_for_each(|replacement| replacement.prepare(device))
+    }
+
+    fn arguments<'a>(
+        &'a self,
+        access: furiosa_opt_std::runtime::Access,
+        bind: &mut furiosa_opt_std::runtime::Bind<'a, '_>,
+    ) -> Result<(), furiosa_opt_std::Error> {
+        self.tokens.arguments(access, bind)?;
+        self.replacements
+            .iter()
+            .try_for_each(|replacement| replacement.arguments(access, bind))
+    }
+}
+
+/// Host row range plus the only device-bound field in an embedding replacement.
 struct Replacement {
     offset: usize,
     count: usize,
     rows: HbmBuffer,
+}
+
+impl furiosa_opt_std::runtime::DeviceSend for Replacement {
+    fn prepare(&self, device: &BindingDevice) -> Result<(), furiosa_opt_std::Error> {
+        self.rows.prepare(device)
+    }
+
+    fn arguments<'a>(
+        &'a self,
+        access: furiosa_opt_std::runtime::Access,
+        bind: &mut furiosa_opt_std::runtime::Bind<'a, '_>,
+    ) -> Result<(), furiosa_opt_std::Error> {
+        self.rows.arguments(access, bind)
+    }
 }
 
 impl<Rows: AxisName, Hidden: AxisName> OverrideInput<Rows, Hidden> {
@@ -389,38 +356,14 @@ impl<Rows: AxisName, Hidden: AxisName> OverrideInput<Rows, Hidden> {
         tokens: embedding::Ids<Rows>,
         replacements: Vec<language::EmbeddingOverride>,
     ) -> io::Result<Self> {
-        let row_bytes = Hidden::SIZE
-            .checked_mul(size_of::<bf16>())
-            .ok_or_else(|| io::Error::other("embedding row size overflows usize"))?;
         let mut ranges = Vec::with_capacity(replacements.len());
         let replacements = replacements
             .into_iter()
             .map(|replacement| {
                 let first = replacement.offset();
                 let rows = replacement.rows();
-                let invalid = || {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "embedding overrides are BF16 rows of the model width",
-                    )
-                };
-                if row_bytes == 0 || rows.size() % row_bytes != 0 {
-                    return Err(invalid());
-                }
-                let count = rows.size() / row_bytes;
-                let end = first
-                    .checked_add(count)
-                    .filter(|&end| end <= Rows::SIZE)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "embedding override rows lie outside the call envelope",
-                        )
-                    })?;
-                if count == 0 {
-                    return Err(invalid());
-                }
-                ranges.push(first..end);
+                let count = override_rows(Hidden::SIZE, replacement.width(), rows.size())?;
+                ranges.push(override_range(first, count, Rows::SIZE)?);
                 Ok(Replacement {
                     offset: first,
                     count,
@@ -428,19 +371,64 @@ impl<Rows: AxisName, Hidden: AxisName> OverrideInput<Rows, Hidden> {
                 })
             })
             .collect::<io::Result<_>>()?;
-        ranges.sort_unstable_by_key(|range| range.start);
-        if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "embedding override rows overlap",
-            ));
-        }
+        validate_override_ranges(&mut ranges)?;
         Ok(Self {
             tokens,
             replacements,
             axes: PhantomData,
         })
     }
+}
+
+fn validate_override_ranges(ranges: &mut [std::ops::Range<usize>]) -> io::Result<()> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "embedding override rows overlap",
+        ));
+    }
+    Ok(())
+}
+
+fn override_range(
+    offset: usize,
+    count: usize,
+    capacity: usize,
+) -> io::Result<std::ops::Range<usize>> {
+    offset
+        .checked_add(count)
+        .filter(|&end| end <= capacity)
+        .map(|end| offset..end)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedding override rows lie outside the call envelope",
+            )
+        })
+}
+
+fn override_rows(
+    hidden_width: usize,
+    source_width: usize,
+    source_bytes: usize,
+) -> io::Result<usize> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "embedding overrides are BF16 rows of the model width",
+        )
+    };
+    if source_width != hidden_width {
+        return Err(invalid());
+    }
+    let row_bytes = hidden_width
+        .checked_mul(size_of::<bf16>())
+        .ok_or_else(|| io::Error::other("embedding row size overflows usize"))?;
+    if row_bytes == 0 || source_bytes == 0 || source_bytes % row_bytes != 0 {
+        return Err(invalid());
+    }
+    Ok(source_bytes / row_bytes)
 }
 
 /// Gemma 4's token embedding with preprojected media rows copied over placeholder embeddings.
@@ -459,7 +447,7 @@ impl<'c, Rows, Hidden, Embedding, Env>
     Module<(&'c OverrideInput<Rows, Hidden>, Live<(), Rows>), Env, &mut ()>
     for OverrideEmbedding<Embedding>
 where
-    Rows: AxisName,
+    Rows: AxisName + M,
     Hidden: AxisName,
     Env: Copy,
     Embedding: for<'s> Module<
@@ -478,24 +466,19 @@ where
         _: &mut (),
         (input, live): (&'c OverrideInput<Rows, Hidden>, Live<(), Rows>),
     ) -> Self::Output {
-        let hidden = self.0.forward(device, env, &mut (), (&input.tokens, live));
+        let mut hidden = self.0.forward(device, env, &mut (), (&input.tokens, live));
         let row_bytes = Hidden::SIZE * size_of::<bf16>();
         for replacement in &input.replacements {
-            let bytes = replacement.count * row_bytes;
-            let source = replacement
-                .rows
-                .alias(..bytes)
-                .unwrap_or_else(|_| unreachable!("override input validates source row spans"));
-            let target = hidden
-                .buffer
-                .alias(
-                    replacement.offset * row_bytes
-                        ..(replacement.offset + replacement.count) * row_bytes,
-                )
-                .unwrap_or_else(|_| unreachable!("override input validates target row spans"));
-            source
-                .view()
-                .to_hbm_view(&mut device.tdma, target.view_mut());
+            for row in 0..replacement.count {
+                let source = HbmTensorView::<bf16, Chip, m![1, Hidden]>::new(
+                    &replacement.rows,
+                    row * row_bytes,
+                );
+                let target = hidden
+                    .view_mut()
+                    .tile::<Rows, 1, m![Rows = 1 #{!} Rows, Hidden]>(replacement.offset + row);
+                source.to_hbm_view(&mut device.tdma, target);
+            }
         }
         hidden
     }
@@ -553,6 +536,8 @@ where
 type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 
 type Chip = m![1];
+type BindingDevice =
+    <furiosa_opt_std::runtime::CurrentBackend as furiosa_opt_std::backend::Runtime>::Device;
 
 /// Normalized queries and keys make scores need no multiplier.
 const UNSCALED: usize = 1.0_f32.to_bits() as usize;
@@ -585,10 +570,6 @@ pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
         UnitRmsNorm<<A as Attention>::Head>,
     >,
 >;
-
-/// Tied vocabulary projection whose logits `z` become `c * tanh(z / c)`.
-pub type Head<Vocabulary, Hidden> =
-    Then<Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>, Softcap>;
 
 /// Token id, semantic attention context and writable sliding/full layer-cache arrays.
 pub type Context<
@@ -722,33 +703,6 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
     for Config<G, P, S, F, O>
 {
     type Hf = Hf<G>;
-}
-
-impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Branch]> decoder::Paired
-    for Config<G, P, S, F, O>
-{
-    type Model<CacheScalar: Scalar> =
-        decoder::Interleaved<G, S, F, CacheScalar, Model<G, P, S, F, O>>;
-
-    type First = <Sliding<G> as Attention>::Rotated;
-    type Second = <Full<G> as Attention>::Rotated;
-
-    fn positions(&self) -> usize {
-        self.positions
-    }
-
-    fn groups(&self) -> ((Bound<Sliding<G>>, usize), (Bound<Full<G>>, usize)) {
-        let (sliding, full) = self.rotary.clone();
-        ((sliding, self.window), (full, self.positions))
-    }
-
-    fn constants(&self) -> decoder::Constants {
-        decoder::Constants {
-            embedding: Some(self.embedding),
-            softcap: Some(self.softcap),
-            ..Default::default()
-        }
-    }
 }
 
 /// The sliding attention group of geometry `G`.
@@ -1114,11 +1068,13 @@ pub type Gemma4ForCausalLM<
 mod tests {
     use super::*;
     use crate::models::Family;
+    use crate::modules::generic::schedule::Scheduled;
     use crate::modules::language::Greedy;
     use crate::ops::attention::geometry::{QueryGroups, QueryWidth};
     use crate::ops::linear::Affine;
     use crate::ops::reduction::Argmax;
     use crate::ops::rotary::PairFrequencies;
+    use crate::tensor::axis;
     use crate::tests::DEVICE;
 
     axes![
@@ -1128,6 +1084,64 @@ mod tests {
         CapValues = 7,
         OverrideRows = 16
     ];
+
+    #[test]
+    fn preserves_unsupported_configuration_error() {
+        let error = config_load_error(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "compiled geometry is unavailable",
+        ));
+        assert!(matches!(
+            error,
+            LoadError::Unsupported { name, reason }
+                if name == "config.json:text_config" && reason == "compiled geometry is unavailable"
+        ));
+    }
+
+    #[test]
+    fn accepts_unordered_disjoint_and_adjacent_override_ranges() {
+        let mut ranges = vec![8..10, 3..5, 0..3];
+        validate_override_ranges(&mut ranges).unwrap();
+        assert_eq!(ranges, [0..3, 3..5, 8..10]);
+    }
+
+    #[test]
+    fn rejects_overlapping_override_ranges() {
+        let mut ranges = vec![8..12, 3..9];
+        let error = validate_override_ranges(&mut ranges).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "embedding override rows overlap");
+    }
+
+    #[test]
+    fn checks_override_offset_addition_and_call_envelope_bounds() {
+        assert_eq!(override_range(14, 2, 16).unwrap(), 14..16);
+        for (offset, count) in [(15, 2), (usize::MAX, 1)] {
+            let error = override_range(offset, count, 16).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "embedding override rows lie outside the call envelope"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_override_source_width_before_counting_rows() {
+        assert_eq!(override_rows(2, 2, 8).unwrap(), 2);
+        let error = override_rows(2, 1, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "embedding overrides are BF16 rows of the model width"
+        );
+        let error = override_rows(2, 2, 0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "embedding overrides are BF16 rows of the model width"
+        );
+    }
 
     type OracleHead<'a> = Greedy<
         OracleHidden,
@@ -1157,8 +1171,8 @@ mod tests {
         device: &mut Device,
         model: &OracleOverride,
         input: &OverrideInput<OverrideRows, OracleHidden>,
-        live: Live<(), OverrideRows>,
     ) -> HbmTensor<bf16, Chip, m![OverrideRows, OracleHidden]> {
+        let live = Live::<(), OverrideRows>::all();
         Module::forward(model, device, (), &mut (), (input, live))
     }
 
@@ -1652,26 +1666,19 @@ mod tests {
             token_ids,
             vec![language::EmbeddingOverride::new(
                 2,
+                OracleHidden::SIZE,
                 source.buffer.alias(..).unwrap(),
             )],
         )
         .unwrap();
 
-        let actual = launch(
-            replace,
-            (
-                &mut device,
-                &model,
-                &input,
-                Live::<(), OverrideRows>::over(OverrideRows::SIZE),
-            ),
-        )
-        .await
-        .unwrap()
-        .to_host::<m![OverrideRows, OracleHidden]>(&mut device.pdma)
-        .await
-        .unwrap()
-        .into_vec();
+        let actual = launch(replace, (&mut device, &model, &input))
+            .await
+            .unwrap()
+            .to_host::<m![OverrideRows, OracleHidden]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
         let expected: Vec<_> = (0..OverrideRows::SIZE)
             .flat_map(|row| {
                 let value = if (2..4).contains(&row) {

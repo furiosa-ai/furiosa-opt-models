@@ -5,7 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Generic, Protocol, TypeGuard, TypeVar
 
 import furiosa_opt_engine as engine
 
@@ -13,12 +13,11 @@ if TYPE_CHECKING:
     import torch
 
 T = TypeVar("T")
-GEMMA4_MEDIA_MODALITIES: Final = frozenset({"image", "video", "audio"})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MediaSpan(Generic[T]):
-    """One half-open absolute prompt span `[start, stop)`, its source row start, and metadata."""
+    """One half-open prompt span `[start, stop)` and its source row start and identity."""
 
     start: int
     stop: int
@@ -35,7 +34,7 @@ class MediaSpan(Generic[T]):
 
 
 class MediaSpanIndex(Generic[T]):
-    """Sorted, disjoint media row spans with logarithmic chunk intersection lookup."""
+    """Sorted, disjoint prompt spans with ordered source rows and logarithmic chunk lookup."""
 
     __slots__: tuple[str, ...] = ("_regions", "_starts", "_stops")
     _regions: tuple[MediaSpan[T], ...]
@@ -46,10 +45,16 @@ class MediaSpanIndex(Generic[T]):
         """Index nonoverlapping spans from any order; each source range stays in prompt order."""
         ordered = tuple(sorted(regions, key=lambda region: region.start))
         previous_stop = 0
+        source_stops: dict[int, int] = {}
         for region in ordered:
             if region.start < previous_stop:
                 raise ValueError("media prompt spans overlap")
             previous_stop = region.stop
+            source_id = id(region.value)
+            source_stop = region.source_start + region.stop - region.start
+            if region.source_start < source_stops.get(source_id, 0):
+                raise ValueError("media source spans overlap or are out of order")
+            source_stops[source_id] = source_stop
         self._regions = ordered
         self._starts = tuple(region.start for region in ordered)
         self._stops = tuple(region.stop for region in ordered)
@@ -97,6 +102,20 @@ class MediaRows:
             raise ValueError("media request offset must be an integer")
         if self.offset < 0:
             raise ValueError("media request offset must be nonnegative")
+        if not _is_media_rows(self.rows):
+            raise ValueError("media rows must be nonempty rank-2 BF16 tensors")
+
+
+def _is_media_rows(rows: object) -> TypeGuard[torch.Tensor]:
+    import torch
+
+    return (
+        isinstance(rows, torch.Tensor)
+        and rows.ndim == 2
+        and rows.shape[0] > 0
+        and rows.shape[1] > 0
+        and rows.dtype == torch.bfloat16
+    )
 
 
 def cached_rows(
@@ -110,8 +129,6 @@ def cached_rows(
     `start` and `stop` are absolute prompt row bounds. `resolve` maps a source record to its
     framework-cached tensor or raises the framework's cache-miss error.
     """
-    import torch
-
     checked: dict[int, torch.Tensor] = {}
     output: list[MediaRows] = []
     for span in index.intersect(start, stop):
@@ -119,7 +136,7 @@ def cached_rows(
         rows = checked.get(id(source))
         if rows is None:
             rows = resolve(span.value)
-            if not isinstance(rows, torch.Tensor) or rows.ndim != 2 or rows.dtype != torch.bfloat16:
+            if not _is_media_rows(rows):
                 raise ValueError("Gemma 4 encoder cache holds rank-2 BF16 rows")
             if rows.shape[0] != source.rows:
                 raise ValueError(

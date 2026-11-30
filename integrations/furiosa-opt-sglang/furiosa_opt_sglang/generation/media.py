@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
+from furiosa_opt_engine.gemma4_media import GEMMA4_MEDIA_MODALITIES
 from furiosa_opt_engine.media import (
-    GEMMA4_MEDIA_MODALITIES,
     MediaRows,
     MediaSource,
     MediaSpan,

@@ -22,7 +22,8 @@ use std::sync::{Mutex, PoisonError};
 pub struct CacheSpec {
     /// Block formats, which groups name by index.
     pub pools: Vec<Pool>,
-    /// The cached layers, a kind and a pool each; a request names its blocks of every group.
+    /// The cached layers, a kind and a pool each; no layer belongs to more than one group, and a
+    /// request names its blocks of every group.
     pub groups: Vec<Group>,
 }
 

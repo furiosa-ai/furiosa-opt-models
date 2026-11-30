@@ -20,14 +20,19 @@ mod head;
 /// Whole BF16 hidden-width rows to use instead of token embeddings at an appended request offset.
 pub struct EmbeddingOverride {
     offset: usize,
+    width: usize,
     rows: HbmBuffer,
 }
 
 impl EmbeddingOverride {
-    /// Replaces rows starting at `offset`; the buffer's size and hidden width determine its row
-    /// count.
-    pub const fn new(offset: usize, rows: HbmBuffer) -> Self {
-        Self { offset, rows }
+    /// Replaces rows starting at `offset`; `width` preserves the source tensor's feature width
+    /// while its buffer stores only opaque bytes.
+    pub const fn new(offset: usize, width: usize, rows: HbmBuffer) -> Self {
+        Self {
+            offset,
+            width,
+            rows,
+        }
     }
 
     /// The first appended row this buffer replaces.
@@ -35,7 +40,12 @@ impl EmbeddingOverride {
         self.offset
     }
 
-    /// The packed BF16 hidden rows that replace token embeddings.
+    /// The source tensor's feature width, retained for decoder-width validation.
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+
+    /// The contiguous BF16 hidden-width rows to use at the offset.
     pub const fn rows(&self) -> &HbmBuffer {
         &self.rows
     }
@@ -45,6 +55,7 @@ impl Clone for EmbeddingOverride {
     fn clone(&self) -> Self {
         Self {
             offset: self.offset,
+            width: self.width,
             rows: self
                 .rows
                 .alias(..)

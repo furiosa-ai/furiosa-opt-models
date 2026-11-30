@@ -40,8 +40,13 @@ class Pages:
     layers: tuple[LayerPage, ...]
 
     @classmethod
-    def parse(cls, decoder: Decoder, heads: int, head: int | None = None) -> Self:
-        """Map each interleaved model layer to its group-ordered engine page."""
+    def parse(cls, decoder: Decoder, num_kv_heads: int, head_width: int | None = None) -> Self:
+        """Map each model layer to its group-ordered engine page.
+
+        `num_kv_heads` supplies a group's key/value head count when the checkpoint omits it.
+        `head_width` supplies the per-head width when the checkpoint omits it; otherwise width is
+        inferred from the page bytes after accounting for its block, head count, and dtype.
+        """
         if decoder.model is None:
             raise RuntimeError(RELEASED)
         # PyTorch exposes its named dtypes through an untyped module lookup.
@@ -57,8 +62,8 @@ class Pages:
             full = len(spec.groups) > 1 and group.window is None
             global_heads = text.get("num_global_key_value_heads") if full else None
             global_width = text.get("global_head_dim") if full else None
-            layer_heads = global_heads if type(global_heads) is int else heads
-            width = global_width if type(global_width) is int else head
+            layer_heads = global_heads if type(global_heads) is int else num_kv_heads
+            width = global_width if type(global_width) is int else head_width
             row_bytes = 2 * pool.block * layer_heads * dtype.itemsize
             width = width or pool.bytes // row_bytes
             if width == 0 or pool.bytes % (row_bytes * width):
