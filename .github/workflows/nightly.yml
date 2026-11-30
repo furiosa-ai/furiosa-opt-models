@@ -95,3 +95,10 @@ jobs:
     secrets:
       DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
       DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
+
+  # The docs show the date of the latest nightly run that verified them, so they deploy after it.
+  deploy:
+    needs: [build, report]
+    if: ${{ !cancelled() && github.event_name == 'schedule' }}
+    uses: ./.github/workflows/deploy.yml
+    permissions: {actions: read, contents: read, pages: write, id-token: write}

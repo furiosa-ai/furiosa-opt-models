@@ -16,12 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      # Only a nightly run on main that passed every job uploads a summary; the latest one supplies
-      # the verified date and serving numbers, and without one the docs build without them. The
-      # summary is taken from this repository's nightly workflow only, which no pull request starts:
-      # a fork's run on a branch named main uploads artifacts here too.
+      # Only a nightly run on main that passed every measurement and contract uploads a summary;
+      # the latest one supplies the verified date, and without one the docs build without it. A
+      # later job of that run, such as this deploy, may still fail, so any completed run qualifies.
+      # The summary is taken from this repository's nightly workflow only, which no pull request
+      # starts: a fork's run on a branch named main uploads artifacts here too.
       - run: |
-          for run in $(gh run list --workflow nightly.yml --branch main --status success \
+          for run in $(gh run list --workflow nightly.yml --branch main --status completed \
               --limit 10 --json databaseId --jq '.[].databaseId'); do
             gh run download "$run" --name nightly-summary --dir docs/theme/data && break
           done

@@ -94,7 +94,8 @@ jobs:
         timeout-minutes: 10
         # The engine's interface is its Python module, so its Rust reference documents internal items.
         run: RUSTDOCFLAGS=--document-private-items cargo furiosa-opt doc -p furiosa-opt-engine --no-deps
-      - if: matrix.package == 'engine' && github.event_name == 'push'
+      # The docs deploy after a push to main and after the nightly run.
+      - if: matrix.package == 'engine' && (github.event_name == 'push' || github.event_name == 'schedule')
         uses: actions/upload-artifact@v4
         with:
           name: rust-reference
