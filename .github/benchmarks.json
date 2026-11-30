@@ -12,6 +12,7 @@
       "serving": {
         "gate": [{"input": 128, "output": 128, "widths": [16]}],
         "nightly": [
+          {"input": 128, "output": 128, "widths": [16]},
           {"input": 1024, "output": 1024, "widths": [1, 2, 4, 8, 16, 32, 64]},
           {"input": 1024, "output": 8192, "widths": [16]},
           {"input": 8192, "output": 1024, "widths": [1, 4, 16]}

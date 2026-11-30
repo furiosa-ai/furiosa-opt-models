@@ -50,7 +50,7 @@ jobs:
         if: ${{ !cancelled() && inputs.tier == 'gate' }}
         with:
           message: |
-            **Performance: ${{ inputs.passed && job.status || 'failure' }}** · budgets: ${{ steps.budgets.outputs.budgets }}
+            **Performance: ${{ inputs.passed && job.status || 'failure' }}** · budgets: ${{ steps.budgets.outputs.budgets }} · baseline: ${{ steps.performance.outputs.baseline || 'none' }}
 
             [CI](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [History](${{ steps.budgets.outputs.history }})
 
