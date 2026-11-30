@@ -2,6 +2,11 @@ name: test
 
 on:
   workflow_call:
+    inputs:
+      nixl_adapter:
+        description: Run focused vLLM NIXL staging tests.
+        type: boolean
+        default: false
 
 permissions: {contents: read, packages: read}
 
@@ -93,3 +98,25 @@ jobs:
           FURIOSA_OPT_PROFILE: info
           # The runner's chips.
           SHARDS: '4'
+      - name: Install vLLM NIXL test environment
+        if: inputs.nixl_adapter
+        run: |
+          python -m venv "$RUNNER_TEMP/vllm-nixl"
+          shopt -s nullglob
+          engine_wheels=(products/build-wheel/furiosa_opt_engine-*.whl)
+          vllm_wheels=(products/build-wheel/furiosa_opt_vllm-*.whl)
+          if (( ${#engine_wheels[@]} != 1 || ${#vllm_wheels[@]} != 1 )); then
+            echo "expected one engine and one vLLM wheel under products/build-wheel" >&2
+            exit 1
+          fi
+          uv pip install --python "$RUNNER_TEMP/vllm-nixl/bin/python" --torch-backend cpu \
+            "${engine_wheels[0]}" "${vllm_wheels[0]}[nixl]" pytest
+      - name: Test engine host staging and vLLM bounded NIXL
+        if: inputs.nixl_adapter
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$RUNNER_TEMP/vllm-nixl/bin/python" -m pytest -p no:cacheprovider \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-engine/tests/test_cache_transfer.py"
+          "$RUNNER_TEMP/vllm-nixl/bin/python" -m pytest -p no:cacheprovider \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-vllm/tests/test_staging.py" \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-vllm/tests/test_nixl_staging.py"
