@@ -465,10 +465,10 @@ class StagingSlotAllocator:
 
 @final
 class HostStaging:
-    """Hold a bounded HostPool across engine-cache generations and external transfers.
+    """Manage reservations and transfer state for one bounded HostPool.
 
-    HostPool owns pinned bytes and DMA gates. HostStaging owns the slot reservations, transfer
-    state, and Copier lifecycle.
+    HostPool owns pinned bytes and DMA gates. Standalone HostStaging owns its Copier; use
+    HostStagingBinding when several staging pools share one cache-generation Copier.
     """
 
     def __init__(
@@ -476,6 +476,29 @@ class HostStaging:
         cache: engine.decoder.Cache,
         chips: int,
         capacity_pages: int,
+    ) -> None:
+        self._initialize(cache, chips, capacity_pages, copier=None)
+
+    @classmethod
+    def _with_copier(
+        cls,
+        cache: engine.decoder.Cache,
+        chips: int,
+        capacity_pages: int,
+        copier: engine.Copier,
+    ) -> HostStaging:
+        """Bind another pool to a caller-owned Copier with shared device-page gates."""
+        staging = cls.__new__(cls)
+        staging._initialize(cache, chips, capacity_pages, copier=copier)
+        return staging
+
+    def _initialize(
+        self,
+        cache: engine.decoder.Cache,
+        chips: int,
+        capacity_pages: int,
+        *,
+        copier: engine.Copier | None,
     ) -> None:
         if type(chips) is not int or chips <= 0:
             raise ValueError("cache staging requires at least one chip")
@@ -492,12 +515,14 @@ class HostStaging:
             capacity_pages=capacity_pages,
             layers=layer_layouts,
         )
-        copier = cache_copier(cache, chips)
-        self._copier: engine.Copier | None = copier
+        active_copier = copier if copier is not None else cache_copier(cache, chips)
+        self._owns_copier = copier is None
+        self._copier: engine.Copier | None = active_copier
         try:
-            self._host_pool = engine.HostPool._contiguous(copier, capacity_pages)
+            self._host_pool = engine.HostPool._contiguous(active_copier, capacity_pages)
         except BaseException as operation_error:
-            _shutdown_copier_after_failure(copier, operation_error)
+            if self._owns_copier:
+                _shutdown_copier_after_failure(active_copier, operation_error)
             raise
 
         self._slots = StagingSlotAllocator(capacity_pages)
@@ -511,6 +536,11 @@ class HostStaging:
     def layout(self) -> HostStagingLayout:
         """The stable page-major layout for transport tensor views."""
         return self._layout
+
+    def _matches_binding(self, cache: engine.decoder.Cache, copier: engine.Copier) -> bool:
+        """Whether this pool aliases the given cache generation and Copier."""
+        with self._lock:
+            return self._cache is cache and self._copier is copier
 
     def try_acquire(self, page_count: int) -> HostStagingPages | None:
         """Reserve page slots, or return `None` while full or detached from the engine cache."""
@@ -563,6 +593,8 @@ class HostStaging:
     def release_engine_cache(self, cache: engine.decoder.Cache) -> None:
         """Drain and drop Copier's HBM aliases before vLLM releases its cache."""
         with self._lock:
+            if not self._owns_copier:
+                raise RuntimeError("shared Copier lifecycle belongs to its owner")
             if self._cache is None:
                 return
             self._require_cache(cache)
@@ -590,6 +622,8 @@ class HostStaging:
     def restore_engine_cache(self, cache: engine.decoder.Cache) -> None:
         """Bind a replacement engine cache to the existing registered host buffer."""
         with self._lock:
+            if not self._owns_copier:
+                raise RuntimeError("shared Copier lifecycle belongs to its owner")
             if self._cache is cache:
                 return
             if self._cache is not None or self._cache_releasing:
@@ -600,6 +634,58 @@ class HostStaging:
             except BaseException as operation_error:
                 _shutdown_copier_after_failure(copier, operation_error)
                 raise
+            self._copier = copier
+            self._cache = cache
+            self._slots_available.notify_all()
+
+    def _begin_shared_copier_release(
+        self, cache: engine.decoder.Cache, copier: engine.Copier
+    ) -> None:
+        """Block new slots and copies before the shared Copier is shut down."""
+        with self._lock:
+            if self._owns_copier:
+                raise RuntimeError("bounded staging owns its Copier")
+            self._require_cache(cache)
+            if self._copier is not copier:
+                raise ValueError("current Copier differs from bounded staging Copier")
+            if self._cache_releasing:
+                raise RuntimeError("bounded staging cache is already releasing")
+            if self._slots.has_active_reservations() or self._copying or self._transport_access:
+                raise RuntimeError(
+                    "cannot detach cache while staging slots, copies, or network "
+                    "transfers remain active"
+                )
+            self._cache_releasing = True
+            self._slots_available.notify_all()
+
+    def _cancel_shared_copier_release(self) -> None:
+        """Allow work again when another pool prevents shared shutdown from starting."""
+        with self._lock:
+            self._cache_releasing = False
+            self._slots_available.notify_all()
+
+    def _finish_shared_copier_release(
+        self, cache: engine.decoder.Cache, copier: engine.Copier
+    ) -> None:
+        """Drop this pool's aliases after its shared Copier has shut down."""
+        with self._lock:
+            self._require_cache(cache)
+            if self._copier is not copier or not self._cache_releasing:
+                raise RuntimeError("bounded staging was not prepared for Copier release")
+            self._cache = None
+            self._copier = None
+            self._cache_releasing = False
+            self._slots_available.notify_all()
+
+    def _restore_shared_copier(self, cache: engine.decoder.Cache, copier: engine.Copier) -> None:
+        """Bind this pool's persistent allocation to a replacement shared Copier."""
+        with self._lock:
+            if self._owns_copier:
+                raise RuntimeError("bounded staging owns its Copier")
+            if self._cache is not None or self._cache_releasing:
+                raise RuntimeError("bounded staging must detach its old Copier before rebinding")
+            self._validate_cache_geometry(cache)
+            self._host_pool._validate_copier_layout(copier)
             self._copier = copier
             self._cache = cache
             self._slots_available.notify_all()
@@ -736,6 +822,85 @@ class HostStaging:
     def _finish_copy(self, identifier: int) -> None:
         with self._lock:
             self._copying.discard(identifier)
+
+
+class HostStagingBinding:
+    """Bind registered HostStaging pools to one cache-generation Copier and own its teardown."""
+
+    def __init__(self, cache: engine.decoder.Cache, chips: int) -> None:
+        if chips <= 0:
+            raise ValueError("cache staging requires at least one chip")
+        self._cache = cache
+        self._chips = chips
+        self._copier = cache_copier(cache, chips)
+        self._pools: list[HostStaging] = []
+        self._closed = False
+        self._lock = threading.Lock()
+
+    @property
+    def cache(self) -> engine.decoder.Cache:
+        """The engine cache generation served by this binding."""
+        return self._cache
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def bind(self, staging: HostStaging | None, capacity_pages: int) -> HostStaging:
+        """Create a pool or rebind its persistent allocation to this cache generation."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("cache staging binding is closed")
+            if capacity_pages <= 0:
+                raise ValueError("cache staging requires at least one page slot")
+            if staging is None:
+                staging = HostStaging._with_copier(
+                    self._cache, self._chips, capacity_pages, self._copier
+                )
+            elif staging.layout.capacity_pages != capacity_pages:
+                raise ValueError("staging capacity differs from its registered allocation")
+            else:
+                for pool in self._pools:
+                    if pool is staging:
+                        if not staging._matches_binding(self._cache, self._copier):
+                            raise RuntimeError("staging pool no longer belongs to this binding")
+                        return staging
+                staging._restore_shared_copier(self._cache, self._copier)
+            self._pools.append(staging)
+            return staging
+
+    def close(self) -> None:
+        """Drain the Copier and detach pools before release; reject active slots or transfers."""
+        with self._lock:
+            if self._closed:
+                return
+            prepared: list[HostStaging] = []
+            try:
+                for staging in self._pools:
+                    staging._begin_shared_copier_release(self._cache, self._copier)
+                    prepared.append(staging)
+            except BaseException:
+                for staging in reversed(prepared):
+                    staging._cancel_shared_copier_release()
+                raise
+
+            errors: list[BaseException] = []
+            try:
+                self._copier.shutdown()
+            except BaseException as error:
+                errors.append(error)
+            for staging in prepared:
+                try:
+                    staging._finish_shared_copier_release(self._cache, self._copier)
+                except BaseException as error:
+                    errors.append(error)
+            self._closed = True
+            self._pools.clear()
+            if errors:
+                if len(errors) == 1:
+                    raise errors[0]
+                raise BaseExceptionGroup("cache staging teardown failed", errors)
 
 
 @final
