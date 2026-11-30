@@ -8,7 +8,7 @@ mod common;
 use furiosa_opt_engine::LoadOptions;
 use furiosa_opt_models::load::{Context, Load, LoadError, Shapes};
 use furiosa_opt_models::models::Implements;
-use furiosa_opt_models::models::decoder::attention::qwen3;
+use furiosa_opt_models::models::decoder::attention::{self, qwen3};
 use furiosa_opt_models::models::decoder::{form, launch};
 use furiosa_opt_std::prelude::bf16;
 use safetensors::Dtype;
@@ -24,8 +24,18 @@ const QWEN3_8B_FP8: Published = Published::new(
     "6124ba90c39c8e2299ddd57f4b4f0df5845480c8",
 );
 
-/// The BF16 causal LM of Qwen3-8B over the memory that checks shapes.
-type Catalog = qwen3::Catalog<qwen3::Size<"8B">, form::Affine, bf16, Shapes>;
+/// Qwen3-8B's BF16 catalog body.
+type Body = qwen3::CatalogBody<qwen3::Size<"8B">, form::Affine, bf16, Shapes>;
+
+/// The BF16 causal LM of Qwen3-8B as a launch reads a checkpoint, over the memory that checks
+/// shapes: its body under `model`, then its head. A launch's rotary table is computed from the
+/// config, not read, so the model holds none.
+type Catalog = attention::ForCausalLM<
+    qwen3::Size<"8B">,
+    attention::Model<qwen3::Size<"8B">, Body, (), form::Affine>,
+    qwen3::LmHead<qwen3::Size<"8B">, Shapes>,
+    form::Affine,
+>;
 
 /// The BF16 Qwen3-8B causal line.
 type Causal = launch::Model<qwen3::Size<"8B">, form::Affine>;
