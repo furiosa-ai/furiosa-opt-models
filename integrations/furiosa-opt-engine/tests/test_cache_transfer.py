@@ -10,6 +10,7 @@ import pytest
 from furiosa_opt_engine import cache_transfer as cache_transfer_module
 from furiosa_opt_engine.cache_transfer import (
     HostStaging,
+    HostStagingBinding,
     HostStagingCopy,
     HostStagingLayerLayout,
     HostStagingLayout,
@@ -17,6 +18,7 @@ from furiosa_opt_engine.cache_transfer import (
     StagingSlotAllocator,
 )
 from furiosa_opt_engine.host_region import HostRegion, HostRegionView
+
 
 
 def test_host_region_view_requires_an_allocation_owner() -> None:
@@ -258,6 +260,56 @@ def test_host_pool_owns_buffer_across_cache_rebind(monkeypatch) -> None:
         assert region.address == address
     finally:
         region.release()
+
+
+def test_staging_binding_shares_copier_and_rejects_teardown_with_active_pool(monkeypatch) -> None:
+    _allocations, copiers = _patch_bounded_staging_engine(monkeypatch)
+    cache = _fake_engine_cache()
+    binding = HostStagingBinding(cache, chips=1)
+    first = binding.bind(None, capacity_pages=2)
+    second = binding.bind(None, capacity_pages=1)
+    reservation = second.try_acquire(1)
+    assert reservation is not None
+
+    assert first._copier is copiers[0]
+    assert second._copier is copiers[0]
+    with pytest.raises(RuntimeError, match="remain active"):
+        binding.close()
+    assert copiers[0].shutdown_calls == 0
+    available = first.try_acquire(1)
+    assert available is not None
+    first.release(available)
+
+    second.release(reservation)
+    binding.close()
+    assert copiers[0].shutdown_calls == 1
+    assert first._cache is None
+    assert second._cache is None
+    assert binding.closed
+
+
+def test_staging_binding_reuses_registered_pools_across_cache_generations(monkeypatch) -> None:
+    allocations, copiers = _patch_bounded_staging_engine(monkeypatch)
+    first_cache = _fake_engine_cache()
+    first_binding = HostStagingBinding(first_cache, chips=1)
+    first = first_binding.bind(None, capacity_pages=2)
+    second = first_binding.bind(None, capacity_pages=1)
+    first_region = first.host_region_view()
+    second_region = second.host_region_view()
+    addresses = (first_region.region.address, second_region.region.address)
+
+    first_binding.close()
+    next_binding = HostStagingBinding(_fake_engine_cache(), chips=1)
+    assert next_binding.bind(first, capacity_pages=2) is first
+    assert next_binding.bind(second, capacity_pages=1) is second
+    assert first._copier is copiers[1]
+    assert second._copier is copiers[1]
+    assert len(allocations) == 2
+    assert (first_region.region.address, second_region.region.address) == addresses
+
+    next_binding.close()
+    first_region.release()
+    second_region.release()
 
 
 @pytest.mark.parametrize("during_network_transfer", [False, True])
