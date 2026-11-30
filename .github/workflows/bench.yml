@@ -97,7 +97,8 @@ jobs:
       matrix:
         checkpoint: ${{ fromJSON(needs.plan.outputs.served) }}
     runs-on: furiosa-opt-models-rngd4-runner
-    timeout-minutes: 120
+    # A nightly sweep of a small checkpoint takes about 140 minutes.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with:
