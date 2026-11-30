@@ -661,10 +661,18 @@ pub mod form {
             Self::Key<Hidden, Heads, Head, X>;
         type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
             linear::Affine<X::Tensor<bf16, Chip, m![Hidden, Queries]>, ()>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            linear::Linear<Hidden, swiglu::GateUp<Intermediate>, Chip>;
-        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            linear::Linear<Intermediate, Hidden, Chip>;
+        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
+            Hidden,
+            swiglu::GateUp<Intermediate>,
+            Chip,
+            X::Tensor<bf16, Chip, m![{ Symbol<swiglu::GateUp<Intermediate>> }, Hidden]>,
+        >;
+        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
+            Intermediate,
+            Hidden,
+            Chip,
+            X::Tensor<bf16, Chip, m![Hidden, Intermediate]>,
+        >;
 
         const REQUIREMENT: Requirement = Requirement::Unquantized;
 

@@ -1,4 +1,4 @@
-use super::HeadNorm;
+use super::{GainBuilder, HeadNorm};
 use crate::Op;
 use crate::load::{Context, Load, LoadError};
 use crate::modules::generic::Either;
@@ -17,6 +17,34 @@ pub type Replicated<Head> = m![Replica, Head];
 pub(crate) type Scale<Head> = DmTensor<bf16, Chip, m![Replica / 256], m![Replica % 256], m![Head]>;
 
 /// A head's gain copied to every replica, in BF16 as the staged norm reads it.
+impl<'f, Head: AxisName, Chips: M + 'static, T> Load<&'f GainBuilder<'f, Head, Chips>>
+    for Weight<Replicated<Head>, Chips, T>
+where
+    T: for<'a> Load<
+        &'a (
+                dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { Replicated<Head> }]>, LoadError>
+                    + 'a
+            ),
+    >,
+{
+    fn load(
+        context: &mut Context<'_>,
+        gain: &'f GainBuilder<'f, Head, Chips>,
+    ) -> Result<Self, LoadError> {
+        let build = || {
+            let replicated = (gain()?.into_vec().chunks(Head::SIZE))
+                .flat_map(|head| {
+                    let head = head.iter().map(|&g| bf16::from_f32(g));
+                    head.cycle().take(Replica::SIZE * Head::SIZE)
+                })
+                .collect::<Vec<_>>();
+            Ok(HostTensor::from_vec(replicated))
+        };
+        T::load(context, &build).map(Self::new)
+    }
+}
+
+/// A head's materialized gain copied to every replica for an update.
 impl<Head: AxisName, Chips: M + 'static, T> Load<HostTensor<f32, m![{ Chips }, { m![Head] }]>>
     for Weight<Replicated<Head>, Chips, T>
 where

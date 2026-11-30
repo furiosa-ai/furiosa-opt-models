@@ -821,6 +821,8 @@ pub struct HeadNorm<
 /// The rotation-ordered gain of a head norm, on every chip of `C`.
 type Gain<Head, C> = HostTensor<f32, m![{ C }, { m![Head] }]>;
 
+type GainBuilder<'a, Head, C> = dyn Fn() -> Result<Gain<Head, C>, LoadError> + 'a;
+
 impl<
     Head: AxisName,
     Chips: M + 'static,
@@ -830,17 +832,39 @@ impl<
     Rotated: AxisName,
 > HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
 {
-    /// The stored gain at the context's name, feature `d` at `Rotary::paired(d)`.
-    fn gain(
-        from: &Checkpoint,
+    /// The gain's header checked before its values are read in the rotation's order.
+    fn gain<'a>(
+        from: &'a Checkpoint,
         context: &mut load::Context<'_>,
-    ) -> Result<Gain<Head, Chips>, LoadError> {
-        let stored = context.floats(from, &[Head::SIZE])?;
-        let mut ordered = vec![0.0; Head::SIZE];
-        for (d, value) in stored.into_iter().enumerate() {
-            ordered[Rotary::<Head, Rotated>::paired(d)] = value;
+    ) -> Result<Box<GainBuilder<'a, Head, Chips>>, LoadError> {
+        let (name, (dtype, shape)) = context.header(from)?;
+        let invalid = |reason| LoadError::InvalidData {
+            name: name.clone(),
+            reason,
+        };
+        if shape != [Head::SIZE] {
+            return Err(invalid(format!(
+                "shape {shape:?}, the leaf holds {:?}",
+                [Head::SIZE]
+            )));
         }
-        Ok(HostTensor::from_vec(ordered.repeat(Chips::SIZE)))
+        if !matches!(
+            dtype,
+            safetensors::Dtype::F32 | safetensors::Dtype::BF16 | safetensors::Dtype::F16
+        ) {
+            return Err(invalid(format!(
+                "stored as {dtype:?}, the leaf holds FP32 values"
+            )));
+        }
+        Ok(Box::new(move || {
+            let view = from.get(&name).expect("declared above");
+            let stored = Checkpoint::floats(&view).expect("float dtype admitted above");
+            let mut ordered = vec![0.0; Head::SIZE];
+            for (d, value) in stored.into_iter().enumerate() {
+                ordered[Rotary::<Head, Rotated>::paired(d)] = value;
+            }
+            Ok(HostTensor::from_vec(ordered.repeat(Chips::SIZE)))
+        }))
     }
 }
 
@@ -850,14 +874,14 @@ impl<'a, Head: AxisName, Chips, Parameter, Epsilon, const EPSILON: usize, Rotate
     Load<&'a Checkpoint> for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
 where
     Chips: M + 'static,
-    Parameter: Load<Gain<Head, Chips>>,
+    Parameter: for<'f> Load<&'f GainBuilder<'f, Head, Chips>>,
     Epsilon: Load<HostTensor<f32, m![{ Chips }, { m![1] }]>>,
 {
     fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             let weight = cx.field("weight", "weight", |cx| {
                 let gain = Self::gain(from, cx)?;
-                Parameter::load(cx, gain)
+                Parameter::load(cx, &*gain)
             })?;
             let epsilon = cx.field("epsilon", "epsilon", |cx| {
                 Epsilon::load(cx, F32::<EPSILON>::host::<Chips, m![1]>())
@@ -894,7 +918,7 @@ where
                     |cx| {
                         HeadNorm::<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>::gain(
                             from, cx,
-                        )
+                        )?()
                     },
                     |cx, host| {
                         <&mut Parameter as Load<_>>::load(cx, (&mut into.weight, host)).map(drop)

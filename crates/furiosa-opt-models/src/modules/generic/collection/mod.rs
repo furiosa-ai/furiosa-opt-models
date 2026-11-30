@@ -301,6 +301,18 @@ mod tests {
             }
         }
 
+        impl<'f, D: MaterializableScalar, C: M + 'static, S: M + 'static, L: M + 'static>
+            Load<&'f (dyn Fn() -> Result<HostTensor<D, m![{ C }, { L }]>, LoadError> + 'f)>
+            for Leaf<D, C, S>
+        {
+            fn load(
+                context: &mut Context<'_>,
+                build: &'f (dyn Fn() -> Result<HostTensor<D, m![{ C }, { L }]>, LoadError> + 'f),
+            ) -> Result<Self, LoadError> {
+                Self::load(context, build()?)
+            }
+        }
+
         impl<'a, D, C, S> Load<&'a Leaf<D, C, S>> for &'a Leaf<D, C, S> {
             fn load(_: &mut Context<'_>, from: &'a Leaf<D, C, S>) -> Result<Self, LoadError> {
                 Ok(from)

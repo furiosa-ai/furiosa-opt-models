@@ -73,8 +73,7 @@ impl Checkpoint {
 
     /// The leaf at the context's position, laid out as `E`, checked as `host` checks it without
     /// reading values: for other crates' tests of a published checkpoint, declared or stored.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn check<D: MaterializableScalar, S: M, E: M>(
+    pub(crate) fn check<D: MaterializableScalar, S: M, E: M>(
         &self,
         context: &mut Context<'_>,
     ) -> Result<(), LoadError> {

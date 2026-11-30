@@ -10,6 +10,10 @@ use furiosa_opt_models::load::{Context, Load, LoadError, Shapes};
 use furiosa_opt_models::models::Implements;
 use furiosa_opt_models::models::decoder::attention::{self, qwen3};
 use furiosa_opt_models::models::decoder::{form, launch};
+use furiosa_opt_models::ops::attention::full::{HeadNorm, head::Replicated};
+use furiosa_opt_models::tensor::form::Weight;
+use furiosa_opt_models::tensor::memory::Memory;
+use furiosa_opt_models::tensor::scalar::F32;
 use furiosa_opt_std::prelude::bf16;
 use safetensors::Dtype;
 
@@ -45,6 +49,37 @@ type Causal = launch::Model<qwen3::Size<"8B">, form::Affine>;
 fn qwen3_8b_loads_strictly() {
     let checkpoint = QWEN3_8B.declared();
     <Catalog as Load<_>>::load(&mut Context::new(None), &checkpoint).unwrap();
+}
+
+/// A head norm refuses a non-float dtype or a wrong shape without reading declared values.
+#[test]
+fn rejects_invalid_headers() {
+    use furiosa_opt_std::prelude::*;
+
+    axes![Head = 4];
+    type Norm = HeadNorm<
+        Head,
+        m![1],
+        Weight<Replicated<Head>, m![1], <Shapes as Memory>::Tensor<bf16, m![1], Replicated<Head>>>,
+        F32<0>,
+    >;
+    for (dtype, shape, bytes) in [("U8", vec![4], 4), ("BF16", vec![2, 2], 8)] {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("config.json"), b"{}").unwrap();
+        let header = serde_json::to_vec(&serde_json::json!({
+            "weight": {"dtype": dtype, "shape": shape, "data_offsets": [0, bytes]},
+        }))
+        .unwrap();
+        let length = u64::try_from(header.len()).unwrap().to_le_bytes();
+        std::fs::write(
+            folder.path().join("model.safetensors"),
+            [&length[..], &header].concat(),
+        )
+        .unwrap();
+        let checkpoint = furiosa_opt_models::load::Checkpoint::declared(folder.path()).unwrap();
+        let result = Norm::load(&mut Context::new(None), &checkpoint);
+        assert!(matches!(result, Err(LoadError::InvalidData { name, .. }) if name == "weight"));
+    }
 }
 
 /// The BF16 Qwen3-8B causal line serves only a BF16 checkpoint, and the block-FP8 tree only a
