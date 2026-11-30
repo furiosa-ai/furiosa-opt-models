@@ -9,6 +9,7 @@ use crate::ops::rotary::{
     self as rope, SplitHalf,
     group::{self, Coefficients, InputHalf, OutputHalf},
 };
+use crate::tensor::memory::Hbm;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -82,9 +83,9 @@ pub(crate) fn project<
 >(
     device: &mut Device,
     qkv: (
-        &QkvProjection<H, Q>,
-        &QkvProjection<H, K>,
-        &QkvProjection<H, K>,
+        &QkvProjection<H, Q, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
     ),
     prepared: (&Weight<H, Q>, &Weight<H, K>, &Weight<H, K>),
     input: &Owned<H, Span>,
@@ -134,9 +135,9 @@ pub(crate) fn project<
 pub fn inspect_qkv_heads<H: AxisName, Q: AxisName, K: AxisName, R: AxisName>(
     device: &mut Device,
     projections: (
-        &QkvProjection<H, Q>,
-        &QkvProjection<H, K>,
-        &QkvProjection<H, K>,
+        &QkvProjection<H, Q, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
     ),
     input: &Owned<H, R>,
     rows: usize,

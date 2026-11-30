@@ -4,9 +4,9 @@ use crate::ops::linear::nvfp4::tiled::Weights;
 
 /// Each cluster owns half the intermediate features and accumulates full-width outputs.
 #[derive(DeviceSend, crate::load::Load)]
-pub struct Down<I: AxisName, O: AxisName> {
+pub struct Down<I: AxisName, O: AxisName, X: Memory = Hbm> {
     #[load(rename = "")]
-    pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>>,
+    pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, X>,
 }
 pub type Stored<I, O> = m![
     I % 224 / 32,
@@ -87,7 +87,9 @@ impl<I: AxisName, O: AxisName> Down<I, O> {
         }
         packed
     }
+}
 
+impl<I: AxisName, O: AxisName> Down<I, O, &Hbm> {
     fn load<K: AxisName, const PARTS: usize>(
         &self,
         device: &mut Device,
@@ -510,19 +512,25 @@ impl<I: AxisName, O: AxisName> Down<I, O> {
     }
 }
 
-impl<I: AxisName, O: AxisName, const N: usize> View<N> for Down<I, O> {
-    type Storage = <Weights<I, O, Stored<I, O>, StoredScales<I, O>> as View<N>>::Storage;
-    type Layer = Self;
-    fn view(storage: &Self::Storage, layer: usize) -> Self {
-        Self {
-            weights: <Weights<I, O, Stored<I, O>, StoredScales<I, O>> as View<N>>::view(
+impl<I: AxisName, O: AxisName, X: Memory, const N: usize> View<N> for Down<I, O, X>
+where
+    Weights<I, O, Stored<I, O>, StoredScales<I, O>, X>:
+        for<'a> View<N, Layer<'a> = Weights<I, O, Stored<I, O>, StoredScales<I, O>, &'a Hbm>>,
+{
+    type Storage = <Weights<I, O, Stored<I, O>, StoredScales<I, O>, X> as View<N>>::Storage;
+    type Layer<'a> = Down<I, O, &'a Hbm>;
+
+    fn view<'a>(storage: &'a Self::Storage, layer: usize) -> Self::Layer<'a> {
+        Down {
+            weights: <Weights<I, O, Stored<I, O>, StoredScales<I, O>, X> as View<N>>::view(
                 storage, layer,
             ),
         }
     }
-    fn stack(layers: [Self; N], cx: &mut crate::load::Context<'_>) -> Self::Storage {
-        <Weights<I, O, Stored<I, O>, StoredScales<I, O>> as View<N>>::stack(
-            layers.map(|layer| layer.weights),
+
+    fn stack(layers: Vec<Self>, cx: &mut crate::load::Context<'_>) -> Self::Storage {
+        <Weights<I, O, Stored<I, O>, StoredScales<I, O>, X> as View<N>>::stack(
+            layers.into_iter().map(|layer| layer.weights).collect(),
             cx,
         )
     }
