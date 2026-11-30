@@ -8,13 +8,14 @@ use crate::modules::generic::collection::View;
 use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
 use crate::ops::normalization::span::Owned;
+use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::{live::Live, parallel::Chip};
 use furiosa_opt_std::prelude::*;
 
 #[derive(DeviceSend, crate::load::Load)]
-pub struct Output<I: AxisName, O: AxisName> {
+pub struct Output<I: AxisName, O: AxisName, X: Memory = Hbm> {
     #[load(rename = "")]
-    pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>>,
+    pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, X>,
 }
 pub type Stored<I, O> = m![I / (I / 2), O / 256, I % (I / 2) / 128, O % 256, I % 128];
 
@@ -45,7 +46,7 @@ type Rows<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
 pub(crate) type Staged<I, O> = (Weight<I, O, f4e2m1>, Scales<I, O>);
 
 /// Stage O's packed weights at the attention's final history transfer.
-impl<I: AxisName, O: AxisName> Op<&mut Staged<I, O>> for Output<I, O> {
+impl<I: AxisName, O: AxisName> Op<&mut Staged<I, O>> for Output<I, O, &Hbm> {
     type Output = ();
     fn forward(&self, device: &mut Device, staged: &mut Staged<I, O>) {
         self.stage_into(device, staged);
@@ -69,7 +70,9 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
         }
         result
     }
+}
 
+impl<I: AxisName, O: AxisName> Output<I, O, &Hbm> {
     fn block_scales(device: &mut Device, weight: &Scales<I, O>) -> BlockScales<I, O> {
         device
             .sub
@@ -152,8 +155,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
         // Request following operands before enqueueing the output transfer. Otherwise
         // that DMA waits for this contraction and holds the prefetch behind it.
         let next = next.at(device);
-        let factor =
-            block::scalar::<Selected<I>, Reduced<O>>(device, &self.weights.contract.output);
+        let factor = block::scalar::<Selected<I>, Reduced<O>>(device, self.weights.contract.output);
         Self::handoff::<R, PASS>(device, &partial, &factor, output, at);
         next
     }
@@ -204,7 +206,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
     }
 }
 
-impl<I: AxisName, O: AxisName> Output<I, O> {
+impl<I: AxisName, O: AxisName> Output<I, O, &Hbm> {
     fn handoff<R: AxisName, const P: usize>(
         device: &mut Device,
         partial: &Partial<I, O, R, P>,
@@ -327,7 +329,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
                 .collect::<m![O % 8, O % 256 / 8, I % 128 / 16], m![I % 16]>()
                 .to_trf();
             let factor =
-                block::scalar::<Selected<I>, Reduced<O>>(device, &self.weights.contract.output);
+                block::scalar::<Selected<I>, Reduced<O>>(device, self.weights.contract.output);
             // Round coverage to 32 rows, then pack four such groups into a
             // 128-row pass, matching Qwen's granularity without extra launches.
             let groups = live.rows().div_ceil(32);
@@ -400,7 +402,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
     }
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName> Op<(Live<(), R>, &Rows<R, I>)> for Output<I, O> {
+impl<I: AxisName, O: AxisName, R: AxisName> Op<(Live<(), R>, &Rows<R, I>)> for Output<I, O, &Hbm> {
     type Output = Rows<R, O>;
     fn forward(
         &self,
@@ -413,7 +415,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Op<(Live<(), R>, &Rows<R, I>)> for O
 
 /// A live window of a larger launch, preserving its starting row and source stride.
 impl<I: AxisName, O: AxisName, R: AxisName, All: AxisName> Op<(Live<(), R>, &Rows<All, I>, usize)>
-    for Output<I, O>
+    for Output<I, O, &Hbm>
 {
     type Output = Rows<R, O>;
     fn forward(
@@ -427,19 +429,25 @@ impl<I: AxisName, O: AxisName, R: AxisName, All: AxisName> Op<(Live<(), R>, &Row
     }
 }
 
-impl<I: AxisName, O: AxisName, const N: usize> View<N> for Output<I, O> {
-    type Storage = <Weights<I, O, Stored<I, O>, StoredScales<I, O>> as View<N>>::Storage;
-    type Layer = Self;
-    fn view(storage: &Self::Storage, layer: usize) -> Self {
-        Self {
-            weights: <Weights<I, O, Stored<I, O>, StoredScales<I, O>> as View<N>>::view(
+impl<I: AxisName, O: AxisName, X: Memory, const N: usize> View<N> for Output<I, O, X>
+where
+    Weights<I, O, Stored<I, O>, StoredScales<I, O>, X>:
+        for<'a> View<N, Layer<'a> = Weights<I, O, Stored<I, O>, StoredScales<I, O>, &'a Hbm>>,
+{
+    type Storage = <Weights<I, O, Stored<I, O>, StoredScales<I, O>, X> as View<N>>::Storage;
+    type Layer<'a> = Output<I, O, &'a Hbm>;
+
+    fn view<'a>(storage: &'a Self::Storage, layer: usize) -> Self::Layer<'a> {
+        Output {
+            weights: <Weights<I, O, Stored<I, O>, StoredScales<I, O>, X> as View<N>>::view(
                 storage, layer,
             ),
         }
     }
-    fn stack(layers: [Self; N], cx: &mut crate::load::Context<'_>) -> Self::Storage {
-        <Weights<I, O, Stored<I, O>, StoredScales<I, O>> as View<N>>::stack(
-            layers.map(|layer| layer.weights),
+
+    fn stack(layers: Vec<Self>, cx: &mut crate::load::Context<'_>) -> Self::Storage {
+        <Weights<I, O, Stored<I, O>, StoredScales<I, O>, X> as View<N>>::stack(
+            layers.into_iter().map(|layer| layer.weights).collect(),
             cx,
         )
     }
@@ -453,7 +461,7 @@ mod tests {
     use crate::tensor::form::BlockScaled;
     use crate::{
         Op,
-        tensor::{live::Live, scalar::Value as Count},
+        tensor::{live::Live, memory::Hbm, scalar::Value as Count},
     };
     use fixtures::*;
     use furiosa_opt_std::{prelude::*, runtime::launch};
@@ -463,7 +471,7 @@ mod tests {
     #[device(chip = 1)]
     fn project_output(
         device: &mut Device,
-        projection: &OutputProjection<Hidden, OutputWidth>,
+        projection: &OutputProjection<Hidden, OutputWidth, &Hbm>,
         count: &Count,
         input: &HbmTensor<bf16, m![1], m![Rows, Hidden]>,
     ) -> HbmTensor<bf16, m![1], m![Rows, OutputWidth]> {
@@ -473,7 +481,7 @@ mod tests {
     #[device(chip = 1)]
     fn project_window(
         device: &mut Device,
-        projection: &OutputProjection<Hidden, OutputWidth>,
+        projection: &OutputProjection<Hidden, OutputWidth, &Hbm>,
         count: &Count,
         input: &HbmTensor<bf16, m![1], m![Reach, Hidden]>,
     ) -> HbmTensor<bf16, m![1], m![Rows, OutputWidth]> {
@@ -490,9 +498,10 @@ mod tests {
             OutputProjection::<Hidden, OutputWidth>::reorder::<16, _>,
         )
         .await;
-        let projection = OutputProjection {
+        let projection: OutputProjection<Hidden, OutputWidth> = OutputProjection {
             weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
         };
+        let layer = borrowed(&projection);
         let input = input::<Hidden>(&mut device).await;
         let original = fixtures::read::<_, m![Rows, Hidden]>(&mut device.pdma, &input).await;
         for rows in [1, 8, 9, 16, 17, 32, 33, 129, 257, 512] {
@@ -501,7 +510,7 @@ mod tests {
             let input =
                 fixtures::upload::<bf16, m![Rows, Hidden]>(&mut device.pdma, padded.clone()).await;
             let count = count(&mut device, rows).await;
-            let result = launch(project_output, (&mut device, &projection, &count, &input))
+            let result = launch(project_output, (&mut device, &layer, &count, &input))
                 .await
                 .unwrap();
             check::<Hidden, OutputWidth>(&mut device, result, rows).await;
@@ -510,7 +519,7 @@ mod tests {
                 window.extend(padded);
                 let window =
                     fixtures::upload::<bf16, m![Reach, Hidden]>(&mut device.pdma, window).await;
-                let result = launch(project_window, (&mut device, &projection, &count, &window))
+                let result = launch(project_window, (&mut device, &layer, &count, &window))
                     .await
                     .unwrap();
                 check::<Hidden, OutputWidth>(&mut device, result, rows).await;
@@ -541,7 +550,7 @@ mod tests {
         // The two input halves nearly cancel: +/-1536 plus a 0.125..0.5 residual.
         // Rounding cluster partials to BF16 before exchange would erase that residual.
         let factor = 0.1337_f32;
-        let projection = OutputProjection {
+        let projection: OutputProjection<Hidden, OutputWidth> = OutputProjection {
             weights: BlockScaled::new(
                 weight,
                 Blocks::new(weight_scale),
@@ -561,9 +570,10 @@ mod tests {
         }
         let input =
             fixtures::upload::<bf16, m![Rows, Hidden]>(&mut device.pdma, cancellation).await;
+        let layer = borrowed(&projection);
         for rows in [32, 33, 257] {
             let count = count(&mut device, rows).await;
-            let result = launch(project_output, (&mut device, &projection, &count, &input))
+            let result = launch(project_output, (&mut device, &layer, &count, &input))
                 .await
                 .unwrap()
                 .to_host::<m![Rows, OutputWidth]>(&mut device.pdma)

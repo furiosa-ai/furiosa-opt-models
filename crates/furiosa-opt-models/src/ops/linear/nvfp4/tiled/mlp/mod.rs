@@ -6,6 +6,8 @@ use crate::modules::generic::collection::View;
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
+use crate::tensor::form::nvfp4::Scale;
+use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 pub use down::Down;
 use furiosa_opt_std::prelude::*;
@@ -18,26 +20,35 @@ mod restored_compact;
 
 /// The paired gate/up projections and partitioned down projection of a gated MLP.
 #[derive(DeviceSend, crate::load::Load)]
-pub struct Mlp<H: AxisName, I: AxisName> {
-    pub gate_proj: Panels<H, I>,
-    pub up_proj: Panels<H, I>,
-    pub down_proj: Down<I, H>,
+pub struct Mlp<H: AxisName, I: AxisName, X: Memory = Hbm> {
+    pub gate_proj: Panels<H, I, X>,
+    pub up_proj: Panels<H, I, X>,
+    pub down_proj: Down<I, H, X>,
 }
-impl<H: AxisName, I: AxisName, const N: usize> View<N> for Mlp<H, I> {
-    type Storage = <(Panels<H, I>, (Panels<H, I>, Down<I, H>)) as View<N>>::Storage;
-    type Layer = Self;
-    fn view(storage: &Self::Storage, layer: usize) -> Self {
+impl<H: AxisName, I: AxisName, X: Memory, const N: usize> View<N> for Mlp<H, I, X>
+where
+    Panels<H, I, X>: for<'a> View<N, Layer<'a> = Panels<H, I, &'a Hbm>>,
+    Down<I, H, X>: for<'a> View<N, Layer<'a> = Down<I, H, &'a Hbm>>,
+{
+    type Storage = <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::Storage;
+    type Layer<'a> = Mlp<H, I, &'a Hbm>;
+
+    fn view<'a>(storage: &'a Self::Storage, layer: usize) -> Self::Layer<'a> {
         let (gate_proj, (up_proj, down_proj)) =
-            <(Panels<H, I>, (Panels<H, I>, Down<I, H>)) as View<N>>::view(storage, layer);
-        Self {
+            <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::view(storage, layer);
+        Mlp {
             gate_proj,
             up_proj,
             down_proj,
         }
     }
-    fn stack(layers: [Self; N], cx: &mut crate::load::Context<'_>) -> Self::Storage {
-        <(Panels<H, I>, (Panels<H, I>, Down<I, H>)) as View<N>>::stack(
-            layers.map(|layer| (layer.gate_proj, (layer.up_proj, layer.down_proj))),
+
+    fn stack(layers: Vec<Self>, cx: &mut crate::load::Context<'_>) -> Self::Storage {
+        <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::stack(
+            layers
+                .into_iter()
+                .map(|layer| (layer.gate_proj, (layer.up_proj, layer.down_proj)))
+                .collect(),
             cx,
         )
     }
@@ -88,12 +99,12 @@ pub(crate) type Entry<H, I> = (
 
 /// Stage the first gate/up slab before the preceding O projection. The returned
 /// point loads down panel 0 while O's first contraction is in flight.
-pub(crate) fn stage<'a, H: AxisName, I: AxisName>(
+pub(crate) fn stage<'a, 'w, H: AxisName, I: AxisName>(
     device: &mut Device,
-    gate: &Panels<H, I>,
-    up: &Panels<H, I>,
-    down: &'a Down<I, H>,
-) -> impl Points<Device, Output = Entry<H, I>> + use<'a, H, I> {
+    gate: &Panels<H, I, &Hbm>,
+    up: &Panels<H, I, &Hbm>,
+    down: &'a Down<I, H, &'w Hbm>,
+) -> impl Points<Device, Output = Entry<H, I>> + use<'a, 'w, H, I> {
     let gate = gate.load(device, 0);
     let up = up.load(device, 0);
     crate::ops::linear::nvfp4::tiled::prefetch::Stage(move |device: &mut Device| {
@@ -104,9 +115,9 @@ pub(crate) fn stage<'a, H: AxisName, I: AxisName>(
 /// Gate and up share unquantized BF16 input rows; their weight scales remain independent.
 pub fn forward<H: AxisName, I: AxisName, R: AxisName>(
     device: &mut Device,
-    gate: &Panels<H, I>,
-    up: &Panels<H, I>,
-    down: &Down<I, H>,
+    gate: &Panels<H, I, &Hbm>,
+    up: &Panels<H, I, &Hbm>,
+    down: &Down<I, H, &Hbm>,
     input: &Owned<H, R>,
     rows: usize,
 ) -> Owned<H, R> {
@@ -116,9 +127,9 @@ pub fn forward<H: AxisName, I: AxisName, R: AxisName>(
 /// Host the caller's following operand loads at the first two down-panel boundaries.
 pub(crate) fn forward_with_next<H: AxisName, I: AxisName, R: AxisName, N: Points<Device>>(
     device: &mut Device,
-    gate: &Panels<H, I>,
-    up: &Panels<H, I>,
-    down: &Down<I, H>,
+    gate: &Panels<H, I, &Hbm>,
+    up: &Panels<H, I, &Hbm>,
+    down: &Down<I, H, &Hbm>,
     input: &Owned<H, R>,
     rows: usize,
     next: N,
@@ -129,9 +140,9 @@ pub(crate) fn forward_with_next<H: AxisName, I: AxisName, R: AxisName, N: Points
 
 pub(crate) fn forward_prepared<H: AxisName, I: AxisName, R: AxisName, N: Points<Device>>(
     device: &mut Device,
-    gate: &Panels<H, I>,
-    up: &Panels<H, I>,
-    down: &Down<I, H>,
+    gate: &Panels<H, I, &Hbm>,
+    up: &Panels<H, I, &Hbm>,
+    down: &Down<I, H, &Hbm>,
     input: &Owned<H, R>,
     rows: usize,
     entry: Entry<H, I>,
@@ -156,7 +167,7 @@ pub(crate) fn forward_prepared<H: AxisName, I: AxisName, R: AxisName, N: Points<
 /// FP32 panel sums remain in DM; no BF16 rounding occurs between panels.
 fn sum_scaled<C: M, S: M, Time: M, Feature: M>(
     device: &mut Device,
-    scales: &super::Scales,
+    scales: &super::Scales<&Scale>,
     left: &DmTensor<f32, Chip, C, S, m![{ Time }, { Feature }]>,
     right: &DmTensor<f32, Chip, C, S, m![{ Time }, { Feature }]>,
 ) -> DmTensor<bf16, Chip, C, S, m![{ Time }, { Feature }]> {
@@ -164,7 +175,7 @@ fn sum_scaled<C: M, S: M, Time: M, Feature: M>(
         assert!(Feature::SIZE <= 256 && Feature::SIZE.is_multiple_of(8));
     }
     axes![Term = 2];
-    let factor = block::scalar::<C, S>(device, &scales.output);
+    let factor = block::scalar::<C, S>(device, scales.output);
     device
         .main
         .begin_interleaved::<Term, _, _, _, _, _>(left.view(), right.view())
@@ -216,7 +227,7 @@ mod tests {
     use crate::{
         models::decoder::attention::llama::nvfp4::{Hidden, Intermediate, QWidth},
         ops::linear::nvfp4::tiled::{mlp, panels::Panels, qkv::QkvProjection},
-        tensor::scalar::Value as Count,
+        tensor::{memory::Hbm, scalar::Value as Count},
     };
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
@@ -226,7 +237,7 @@ mod tests {
     #[device(chip = 1)]
     fn fused(
         device: &mut Device,
-        mlp: &mlp::Mlp<Hidden, Intermediate>,
+        mlp: &mlp::Mlp<Hidden, Intermediate, &Hbm>,
         count: &Count,
         input: &HbmTensor<bf16, m![1], m![Rows, Hidden]>,
     ) -> HbmTensor<bf16, m![1], m![Rows, Hidden]> {
@@ -245,11 +256,11 @@ mod tests {
 
     /// Exercise the real next-layer prefetch while the down projection is still live.
     #[device(chip = 1)]
-    fn transition(
+    fn transition<'w>(
         device: &mut Device,
-        mlp: &mlp::Mlp<Hidden, Intermediate>,
-        norm: &crate::models::decoder::attention::llama::nvfp4::Norm,
-        qkv: &crate::models::decoder::attention::llama::nvfp4::Qkv,
+        mlp: &mlp::Mlp<Hidden, Intermediate, &'w Hbm>,
+        norm: &crate::models::decoder::attention::llama::nvfp4::Norm<&'w Hbm>,
+        qkv: &crate::models::decoder::attention::llama::nvfp4::Qkv<&'w Hbm>,
         count: &Count,
         input: &HbmTensor<bf16, m![1], m![Rows, Hidden]>,
     ) -> HbmTensor<bf16, m![1], m![Rows, QWidth]> {
@@ -354,7 +365,7 @@ mod tests {
             |out, term| ((out % 16 + 8 * (term % 2)) % 16) * 896 + term * 128 + out % 128,
         )
         .await;
-        let mlp = mlp::Mlp {
+        let mlp: mlp::Mlp<Hidden, Intermediate> = mlp::Mlp {
             gate_proj: gate,
             up_proj: up,
             down_proj: mlp::Down {
@@ -372,13 +383,18 @@ mod tests {
                 key: crate::load::Named(projection(&mut device).await),
                 value: crate::load::Named(projection(&mut device).await),
             };
-            let norm = Norm::new(Weight::new(
+            let norm = Norm::<Hbm>::new(Weight::new(
                 fixtures::upload::<bf16, m![Hidden]>(
                     &mut device.pdma,
                     vec![bf16::from_f32(1.0); 4096],
                 )
                 .await,
             ));
+            let layer = (
+                fixtures::borrowed(&mlp),
+                fixtures::borrowed(&norm),
+                fixtures::borrowed(&qkv),
+            );
             for rows in [8, 17, 33, 257] {
                 let input = fixtures::upload::<bf16, m![Rows, Hidden]>(
                     &mut device.pdma,
@@ -392,13 +408,16 @@ mod tests {
                 )
                 .await;
                 let count = fixtures::count(&mut device, rows).await;
-                let output = launch(transition, (&mut device, &mlp, &norm, &qkv, &count, &input))
-                    .await
-                    .unwrap()
-                    .to_host::<m![Rows, QWidth]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-                    .into_vec();
+                let output = launch(
+                    transition,
+                    (&mut device, &layer.0, &layer.1, &layer.2, &count, &input),
+                )
+                .await
+                .unwrap()
+                .to_host::<m![Rows, QWidth]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
                 for row in 0..rows {
                     let scale = (expected[row].iter().map(|x| x * x).sum::<f32>() / 4096.0 + 1e-5)
                         .sqrt()
@@ -567,13 +586,14 @@ mod tests {
             mlp::Down::<Intermediate, Hidden>::reorder::<16, _>,
         )
         .await;
-        let mlp = mlp::Mlp {
+        let mlp: mlp::Mlp<Hidden, Intermediate> = mlp::Mlp {
             gate_proj,
             up_proj,
             down_proj: mlp::Down {
                 weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
             },
         };
+        let layer = fixtures::borrowed(&mlp);
         let expected: [[f32; 16]; 4] = std::array::from_fn(dense_reference);
         // Cover both hybrid cutovers and the large-path wave boundary with dense blocks.
         for rows in [1, 8, 9, 16, 17, 64, 65, 128, 129, 256, 257, 512] {
@@ -589,7 +609,7 @@ mod tests {
             )
             .await;
             let count = fixtures::count(&mut device, rows).await;
-            let output = launch(fused, (&mut device, &mlp, &count, &input))
+            let output = launch(fused, (&mut device, &layer, &count, &input))
                 .await
                 .unwrap()
                 .to_host::<m![Rows, Hidden]>(&mut device.pdma)

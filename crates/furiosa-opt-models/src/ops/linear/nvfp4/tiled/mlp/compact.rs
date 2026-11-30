@@ -11,9 +11,9 @@ type Paired<H, I, R, const W: usize> =
 
 pub(super) fn prepare<H: AxisName, I: AxisName, R: AxisName, const W: usize>(
     device: &mut Device,
-    gate: &Panels<H, I>,
-    up: &Panels<H, I>,
-    down: &Down<I, H>,
+    gate: &Panels<H, I, &Hbm>,
+    up: &Panels<H, I, &Hbm>,
+    down: &Down<I, H, &Hbm>,
     input: &Owned<H, R>,
     entry: Entry<H, I>,
     product: &mut Products<I, R>,
@@ -209,10 +209,10 @@ fn term<H: AxisName, I: AxisName, R: AxisName, const W: usize>(
 /// separate stream because FP AddF and inter-slice Add share a hardware ALU.
 fn finish<H: AxisName, I: AxisName, R: AxisName, const W: usize>(
     device: &mut Device,
-    scales: &super::super::Scales,
+    scales: &super::super::Scales<&Scale>,
     sums: &Partial<H, I, R, W>,
 ) -> tile::Output<I, R, W> {
-    let factor = block::scalar::<tile::Cluster, tile::Slices<H>>(device, &scales.output);
+    let factor = block::scalar::<tile::Cluster, tile::Slices<H>>(device, scales.output);
     device
         .main
         .begin(sums.view())
