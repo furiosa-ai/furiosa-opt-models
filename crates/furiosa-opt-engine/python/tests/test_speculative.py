@@ -805,6 +805,58 @@ def test_releasing_resources_waits_for_draft_writes(
     session.close()
 
 
+def test_close_waits_for_draft_writes_and_rejects_later_submissions(
+    model: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release, finished = Event(), Event(), Event()
+    forward = model.forward
+
+    def blocked_forward(requests: Sequence[Request], cache: Cache) -> Tensor:
+        entered.set()
+        assert release.wait(5)
+        return forward(requests, cache)
+
+    draft = decoder_view(model, blocked_forward)
+    session = engine_speculative.DraftSession[str](
+        cast(engine.decoder.CacheSpec, model.cache),
+        cast(engine.Device, cast(object, None)),
+        8,
+        4,
+    )
+    job = session.propose_async(draft, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
+    assert entered.wait(5)
+    waiting = observe_job_wait(job, monkeypatch)
+    errors: list[BaseException] = []
+
+    def close() -> None:
+        try:
+            session.close()
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            finished.set()
+
+    thread = Thread(target=close)
+    thread.start()
+    try:
+        assert waiting.wait(5)
+        assert not finished.is_set()
+        assert tuple(session._pending) == (job,)
+    finally:
+        release.set()
+
+    assert finished.wait(5)
+    thread.join(5)
+    assert not thread.is_alive()
+    assert not errors
+    assert session._closed
+    assert session._executor is None
+    assert not session._pending
+    assert job.result() == ((),)
+    with pytest.raises(RuntimeError, match="draft session is closed"):
+        session.propose_async(draft, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
+
+
 def test_interrupted_drain_keeps_running_job_registered(
     model: Model, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1156,6 +1208,28 @@ def test_retire_resets_an_in_place_prefix_replacement(model: Model) -> None:
     session.close()
 
 
+def test_invalidate_token_snapshot_reuses_only_the_target_reusable_prefix(model: Model) -> None:
+    draft = decoder_of(model)
+    session = engine_speculative.DraftSession[str](
+        cast(engine.decoder.CacheSpec, model.cache),
+        cast(engine.Device, cast(object, None)),
+        8,
+        16,
+    )
+    original = DraftRequest("request", (1, 2, 3, 4), 3, ((3, 4),), 1)
+    changed = DraftRequest("request", (1, 2, 9, 4), 2, ((3, 4),), 1)
+
+    assert session.propose_async(draft, (original,)).result() == ((0,),)
+    session.invalidate_tokens("request")
+    model.calls.clear()
+    assert session.propose_async(draft, (changed,)).result() == ((0,),)
+
+    assert model.calls[0][0].cached == 2
+    assert model.calls[0][0].tokens.values == (9, 4)
+    assert tuple(session._token_history["request"]) == changed.tokens
+    session.close()
+
+
 def test_block_table_growth_reuses_the_common_cached_prefix(model: Model) -> None:
     class CountingBlocks:
         def __init__(self, values: Sequence[int]) -> None:
@@ -1203,4 +1277,42 @@ def test_block_table_growth_reuses_the_common_cached_prefix(model: Model) -> Non
     assert session._held["request"] == 16
     assert session._token_history["request"] is history
     assert session._block_history["request"][0] is block_history
+    session.close()
+
+
+def test_unchanged_block_prefix_uses_only_boundary_page_reads(model: Model) -> None:
+    class CountingBlocks:
+        def __init__(self, values: Sequence[int]) -> None:
+            self.values = tuple(values)
+            self.reads: list[int] = []
+
+        def __len__(self) -> int:
+            return len(self.values)
+
+        def __getitem__(self, position: int) -> int:
+            self.reads.append(position)
+            return self.values[position]
+
+        def __iter__(self) -> Iterator[int]:
+            for position, value in enumerate(self.values):
+                self.reads.append(position)
+                yield value
+
+    model.rows = 2048
+    blocks = CountingBlocks(range(128))
+    tokens = tuple(range(1600))
+    request = DraftRequest("sequence", tokens, len(tokens) - 1, (blocks,), 1)
+    draft = decoder_of(model)
+    session = engine_speculative.DraftSession[str](
+        cast(engine.decoder.CacheSpec, model.cache),
+        cast(engine.Device, cast(object, None)),
+        128,
+        1600,
+    )
+    assert session.propose_async(draft, (request,)).result() == ((0,),)
+
+    blocks.reads.clear()
+    assert session.propose_async(draft, (request,)).result() == ((0,),)
+
+    assert len(blocks.reads) <= 2
     session.close()

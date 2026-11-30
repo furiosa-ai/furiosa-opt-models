@@ -503,7 +503,7 @@ def test_serving_loop_prefetches_after_acceptance_during_later_target_calls(
             [accepted_tokens.get(req_id, []) for req_id in batch.req_ids],
             1,
         )
-        assert not run.drafting._session._pending
+        assert not run.drafting.session._pending
         assert selection.drafts is not None
         assert selection.drafts.req_ids == batch.req_ids
         assert all(request.adapter is None for call in run.model.calls for request in call)
@@ -512,6 +512,34 @@ def test_serving_loop_prefetches_after_acceptance_during_later_target_calls(
         )
     finally:
         release.set()
+        run.drafting.session.close()
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize("changed_row", [False, True], ids=["new-output", "new-row"])
+def test_take_accepted_rereads_rows_when_prefetch_rows_changed(
+    session: Callable[[VllmConfig], Session],
+    changed_row: bool,
+) -> None:
+    run = session(configuration(TARGET, parallel=False))
+    run.drafting.drafter.decoder = replace(
+        run.drafting.drafter.decoder,
+        device=cast(engine.Device, cast(object, SimpleNamespace(placement=object()))),
+    )
+    selection = Speculation(cast(RejectionSampler, cast(object, None)), run.drafting)
+    batch = run.runner.input_batch
+    batch.spec_token_ids = [[14], [14]]
+    old_output = Tensor((13, 17))
+    old_rows = {"short": [(old_output, 0)]}
+
+    try:
+        selection.prefetch(old_rows, batch, 1)
+
+        current = old_output if changed_row else Tensor((17,))
+        row = 1 if changed_row else 0
+        assert selection.take_accepted({"short": [(current, row)]}, batch) == {"short": [17]}
+        assert not selection._accepted
+    finally:
         run.drafting.session.close()
 
 
