@@ -2,10 +2,10 @@
 
 - `Worker` starts a step's stores in the next step, ends the stores a step flushes before its calls,
   and reports a load's request once the load landed.
-- `Host` keeps one pinned engine slot per device block, including all selected cache-group page
+- `Host` keeps one pinned engine buffer per device block, including all selected cache-group page
   ranges.
-  Six native workers submit two-slot DMA batches, each batching every routed layer into one runtime
-  call.
+  Six native workers submit two-buffer DMA batches, each batching every routed layer into one
+  runtime call.
 - Copies return after their chunks enter the engine queue. `Jobs` keeps each copy until DMA
   completes and vLLM can reuse its source or destination blocks.
 """
@@ -223,7 +223,7 @@ def _require_identity_mapping(
 
 @final
 class Host(OffloadingWorker):
-    """Pinned slots for vLLM blocks and the engine queue that copies cache pages."""
+    """Pinned buffers for vLLM blocks and the engine queue that copies cache pages."""
 
     def __init__(
         self,
@@ -304,7 +304,7 @@ class Host(OffloadingWorker):
         self.layout = cache.layout(selected_logical_groups)
         self.copier = engine.Copier(cache, layout=self.layout)
         try:
-            chunk_bytes = self.layout.slot_bytes * self.blocks
+            chunk_bytes = self.layout.buffer_bytes * self.blocks
             if chunk_bytes > self.row_stride:
                 raise ValueError(
                     "engine cache pages exceed vLLM's host chunk layout "
@@ -320,7 +320,9 @@ class Host(OffloadingWorker):
                 for ranges in layer_ranges
                 for offset, size in ranges
             )
-            self.host_cache = engine.HostPool(self.layout, self.chunks * self.blocks)
+            self.host_cache = engine.HostBufferPool(
+                self.layout.buffer_bytes, self.chunks * self.blocks
+            )
             self.engine_id = spec.config.engine_id
             self.jobs = Jobs()
             host_pool.register(self.engine_id, self.host_cache, file_layout)
@@ -408,7 +410,7 @@ class Host(OffloadingWorker):
             raise failure
 
     def transfers(self, groups: list[GroupWork], *, store: bool) -> Iterable[PendingTransfer]:
-        """Route each pinned host slot across its cache groups in two-page DMA batches."""
+        """Route each pinned host buffer across its cache groups in two-page DMA batches."""
         routed_pages = self.routed_pages(groups)
         transfer = (
             self.copier.copy_out(routed_pages, self.host_cache)
@@ -418,14 +420,14 @@ class Host(OffloadingWorker):
         yield transfer
 
     def routed_pages(self, groups: list[GroupWork]) -> list[tuple[int, list[tuple[int, int]]]]:
-        """Route each job's host slots across its selected cache groups."""
+        """Route each job's host buffers across its selected cache groups."""
         pages: dict[int, list[tuple[int, int]]] = {}
         for work in groups:
             group_index = self.group_indices[work.group_id]
             for chunk in work.chunks:
                 for block, slot in zip(chunk.device_blocks, chunk.host_slots, strict=True):
-                    host_slot = chunk.chunk_id * self.blocks + slot
-                    pages.setdefault(host_slot, []).append((group_index, block))
+                    host_buffer_index = chunk.chunk_id * self.blocks + slot
+                    pages.setdefault(host_buffer_index, []).append((group_index, block))
         # Preserve the framework's page-pair order: the engine forms two-page DMA chunks from
         # consecutive pairs, matching the cache transfer core's reference implementation.
         return list(pages.items())

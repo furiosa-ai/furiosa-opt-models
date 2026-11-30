@@ -289,7 +289,7 @@ def test_canonical_mapping_uses_metadata_views_and_fails_closed(
 
 def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None:
     class FakeCopier:
-        slot_bytes = 8
+        buffer_bytes = 8
         layer_ranges = [[(0, 8)]]
 
         def __init__(self, _cache: object, *, layout: object | None = None) -> None:
@@ -298,12 +298,12 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
         def shutdown(self) -> None:
             pass
 
-    class FakeHostPool:
-        def __init__(self, _layout: object, _slots: int) -> None:
+    class FakeHostBufferPool:
+        def __init__(self, _buffer_bytes: int, _buffer_count: int) -> None:
             pass
 
     monkeypatch.setattr(worker.engine, "Copier", FakeCopier)
-    monkeypatch.setattr(worker.engine, "HostPool", FakeHostPool)
+    monkeypatch.setattr(worker.engine, "HostBufferPool", FakeHostBufferPool)
     monkeypatch.setattr(worker.host_pool, "register", lambda *_args: None)
     monkeypatch.setattr(worker.host_pool, "unregister", lambda *_args: None)
 
@@ -328,7 +328,7 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
         blocks=4,
         layers=[bytearray(32)],
         layout=lambda logical_groups=None: SimpleNamespace(
-            slot_bytes=8,
+            buffer_bytes=8,
             layer_ranges=[[(0, 8)]],
         ),
         spec=SimpleNamespace(
@@ -443,23 +443,32 @@ def test_vllm_chunk_store_round_trips_layer_major_pages(tmp_path) -> None:
         _LoadProgress,
     )
 
-    class HostPool:
+    class HostBufferPool:
+        buffer_bytes = 7
+
         def __init__(self, *pages: bytes) -> None:
             self.pages = [bytearray(page) for page in pages]
 
-        def access(self, index: int) -> memoryview:
-            return memoryview(self.pages[index])
+        def buffer(self, index: int) -> object:
+            class Buffer:
+                def __init__(self, page: bytearray) -> None:
+                    self.page = page
+
+                def access(self) -> memoryview:
+                    return memoryview(self.page)
+
+            return Buffer(self.pages[index])
 
     file_io = AlignedFileIO(str(tmp_path), use_direct=False)
     path = tmp_path / "cache" / "chunk.bin"
     layout = (FilePageSegment(0, 3), FilePageSegment(3, 4))
-    cache = HostPool(b"abcWXYZ", b"def1234")
+    cache = HostBufferPool(b"abcWXYZ", b"def1234")
     chunk = _ChunkStore(file_io, str(path), 7, 2, 16, layout)
 
     chunk.write(cache, range(2))
 
     assert path.read_bytes() == b"abcdefWXYZ1234\0\0"
-    restored = HostPool(bytes(7), bytes(7))
+    restored = HostBufferPool(bytes(7), bytes(7))
     manager = FuriosaFileSystemTierManager.__new__(FuriosaFileSystemTierManager)
     manager._file_io = file_io
     manager._load_progress = {}

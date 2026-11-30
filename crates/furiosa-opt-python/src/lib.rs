@@ -31,6 +31,7 @@ use tokio::runtime::Runtime;
 
 mod cache;
 mod decoder;
+mod host_buffer_pool;
 mod model;
 mod stub;
 mod tensor;
@@ -54,7 +55,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<tensor::HostBuffer>()?;
     module.add_class::<cache::PyCopier>()?;
     module.add_class::<cache::PyTransferLayout>()?;
-    module.add_class::<cache::PyHostPool>()?;
+    module.add_class::<host_buffer_pool::PyHostBufferPool>()?;
     module.add_class::<cache::PyCopy>()?;
     module.add_class::<tensor::Transfer>()?;
     module.add_class::<tensor::HostTensor>()?;

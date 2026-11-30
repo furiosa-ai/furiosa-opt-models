@@ -126,7 +126,7 @@ class FuriosaHiCacheFile(HiCacheFile):
         suffixed = self._get_suffixed_key(storage_key)
         path = os.path.join(self.file_path, f"{suffixed}.bin")
         try:
-            with host_pool.host_cache.access(host_pool._page_index(page_offset)) as page:
+            with host_pool.host_cache.buffer(host_pool._page_index(page_offset)).access() as page:
                 self.file_io.read(path, page)
         except FileNotFoundError:
             if self.metadata_cache is not None:
@@ -150,13 +150,13 @@ class FuriosaHiCacheFile(HiCacheFile):
             return True
 
         index = host_pool._page_index(page_offset)
-        size = host_pool.host_cache.slot_bytes
+        size = host_pool.host_cache.buffer_bytes
         if not self._evictor.reserve(suffixed, size, key=storage_key):
             return False
 
         temporary = os.path.join(self.file_path, f".{uuid.uuid4().hex}.tmp")
         try:
-            with host_pool.host_cache.access(index) as page:
+            with host_pool.host_cache.buffer(index).access() as page:
                 self.file_io.write(temporary, page)
             os.replace(temporary, path)
             self._evictor.commit(suffixed)

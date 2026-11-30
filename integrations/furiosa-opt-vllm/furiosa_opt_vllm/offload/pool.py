@@ -1,4 +1,4 @@
-"""Worker host slots shared with the vLLM scheduler and filesystem tier."""
+"""Worker host buffers shared with the vLLM scheduler and filesystem tier."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import furiosa_opt_engine as engine
 
 @dataclass(frozen=True, slots=True)
 class FilePageSegment:
-    """One layer page's location in an engine slot and order in a vLLM chunk file."""
+    """One layer page's location in an engine host buffer and vLLM chunk file."""
 
     host_offset: int
     page_bytes: int
@@ -18,7 +18,7 @@ class FilePageSegment:
 
 @dataclass(frozen=True, slots=True)
 class _Registration:
-    cache: engine.HostPool
+    cache: engine.HostBufferPool
     file_layout: tuple[FilePageSegment, ...]
 
 
@@ -28,7 +28,7 @@ _POOLS: dict[str, _Registration] = {}
 
 def register(
     engine_id: str,
-    host: engine.HostPool,
+    host: engine.HostBufferPool,
     file_layout: tuple[FilePageSegment, ...],
 ) -> None:
     with _LOCK:
@@ -49,7 +49,7 @@ def get(engine_id: str) -> _Registration:
             ) from error
 
 
-def unregister(engine_id: str, host: engine.HostPool) -> None:
+def unregister(engine_id: str, host: engine.HostBufferPool) -> None:
     with _LOCK:
         registration = _POOLS.get(engine_id)
         if registration is not None and registration.cache is host:

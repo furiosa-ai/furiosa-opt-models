@@ -1,8 +1,8 @@
 """SGLang's host-pool adapter over the engine cache.
 
-Each pinned slot holds one whole page across all layers. Six native workers batch up to two slots,
-with every layer copy in one runtime DMA batch. SGLang keeps page selection and lifecycle; the
-adapter tracks engine copies so SGLang's native events are recorded only after DMA completion.
+Each pinned buffer holds one whole page across all layers. Six native workers batch up to two
+buffers, with every layer copy in one runtime DMA batch. SGLang keeps page selection and
+lifecycle; the adapter records native events after engine DMA completes.
 """
 
 from __future__ import annotations
@@ -198,7 +198,7 @@ class Host(HostKVCache):
         self.engine_group_indices = tuple(range(len(self.layout.layer_ranges)))
         self.copier = engine.Copier(cache.storage)
         item_bytes = cache.dtype.itemsize
-        page_bytes = self.layout.slot_bytes
+        page_bytes = self.layout.buffer_bytes
         if page_size <= 0 or page_bytes % (page_size * item_bytes):
             raise ValueError("the host cache page must align to its token count and storage dtype")
         # SGLang's pool reads these while it allocates the pages.
@@ -225,15 +225,15 @@ class Host(HostKVCache):
         return self.size_per_token
 
     @override
-    def init_kv_buffer(self) -> list[engine.HostPool]:
-        self.host_cache = engine.HostPool(self.layout, self.page_num)
+    def init_kv_buffer(self) -> list[engine.HostBufferPool]:
+        self.host_cache = engine.HostBufferPool(self.layout.buffer_bytes, self.page_num)
         self._pending_loads: dict[_PageKey, set[int]] = {}
         self._pending_loads_lock = Lock()
         self._copy_batch = local()
         return [self.host_cache]
 
     @override
-    def get_hybrid_pool_buffer(self) -> list[engine.HostPool]:
+    def get_hybrid_pool_buffer(self) -> list[engine.HostBufferPool]:
         return [self.host_cache]
 
     @override
@@ -389,8 +389,8 @@ class Host(HostKVCache):
         if not flat:
             raise ValueError("the engine cache exposes opaque flat pages to storage")
         page = self._page_index(index)
-        slot = self.host_cache.access(page)
-        return torch.frombuffer(slot, dtype=torch.uint8).view(self.dtype)
+        page_bytes = self.host_cache.buffer(page).access()
+        return torch.frombuffer(page_bytes, dtype=torch.uint8).view(self.dtype)
 
     @override
     def get_dummy_flat_data_page(self) -> torch.Tensor:
@@ -405,12 +405,12 @@ class Host(HostKVCache):
         source = memoryview(data_page.contiguous().view(torch.uint8).reshape(-1).numpy()).cast("B")
         if len(source) != self._page_bytes:
             raise ValueError("stored page size differs from the engine cache page")
-        with self.host_cache.access(page) as destination:
+        with self.host_cache.buffer(page).access() as destination:
             destination[:] = source
 
     @property
     def _page_bytes(self) -> int:
-        return self.host_cache.slot_bytes
+        return self.host_cache.buffer_bytes
 
     def _page_index(self, index: int) -> int:
         if index < 0 or index % self.page_size:
