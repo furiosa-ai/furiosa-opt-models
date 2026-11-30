@@ -211,11 +211,13 @@ pub trait Decoder: Send + Sync {
 pub struct Instance<D> {
     decoder: D,
     tiling: Tiling,
+    limits: Limits,
 }
 
-impl<D> Instance<D> {
+impl<D: Decoder> Instance<D> {
     pub fn new(decoder: D, tiling: Tiling) -> Self {
-        Self { decoder, tiling }
+        let limits = decoder.limits(tiling);
+        Self { decoder, tiling, limits }
     }
 
     pub fn decoder(&self) -> &D {
@@ -255,8 +257,7 @@ impl<'r, 'c, 'l, 'a, D: Decoder>
         (cache, adapters): (&'c Cache, &'l [Option<&'a D::Adapter>]),
         requests: &'r [Request],
     ) -> io::Result<D::Output> {
-        let limits = Decoder::limits(&self.decoder, self.tiling);
-        let batch = Batch::new(requests, &limits, cache, adapters, D::EMBEDDING_WIDTH)?;
+        let batch = Batch::new(requests, &self.limits, cache, adapters, D::EMBEDDING_WIDTH)?;
         let mut layers = cache.lend(D::layers)?;
         self.decoder
             .call(device, &mut layers, batch, self.tiling)
@@ -267,7 +268,8 @@ impl<'r, 'c, 'l, 'a, D: Decoder>
 /// A decoder as a framework serves it, one object whatever its model: what its calls hold and
 /// return, its adapters, and a call that returns the kept rows as an `HbmTensor`.
 pub trait Served: Send + Sync {
-    fn limits(&self) -> Limits;
+    /// Borrow the cache geometry and call bounds captured by this serving instance.
+    fn limits(&self) -> &Limits;
 
     /// What a call returns of each kept row.
     fn output(&self) -> Output;
@@ -291,8 +293,8 @@ pub trait Served: Send + Sync {
 /// An instance serves as itself, its call's rows erased to their dtype and its adapters to
 /// `Adapter`s.
 impl<D: Decoder> Served for Instance<D> {
-    fn limits(&self) -> Limits {
-        Decoder::limits(&self.decoder, self.tiling)
+    fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     fn output(&self) -> Output {
@@ -737,6 +739,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use furiosa_opt_models::models::decoder::attention::qwen3;
     use furiosa_opt_std::prelude::Topology;
 
@@ -779,7 +782,7 @@ mod tests {
             for row in 0..rows / 2 {
                 requests.push(request(1, context, 2 + row)?);
             }
-            let batch = Batch::<Infallible>::new(&requests, &limits, &cache, &[])?;
+            let batch = Batch::<Infallible>::new(&requests, &limits, &cache, &[], None)?;
             batch.operands::<
                 launch::Capacity<S>,
                 <S as Decode>::Reach,
@@ -793,4 +796,53 @@ mod tests {
         }
         Ok(())
     }
+
+    struct CountingLimits(AtomicUsize);
+
+    impl Decoder for CountingLimits {
+        const OUTPUT: Output = Output::Tokens;
+        type Output = Rows<i32, m![1]>;
+        type Layers = ();
+        type Adapter = Infallible;
+
+        fn limits(&self, _: Tiling) -> Limits {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Limits {
+                window: 64,
+                rows: 8,
+                cache: CacheSpec {
+                    pools: Vec::new(),
+                    groups: Vec::new(),
+                },
+                adapters: 0,
+            }
+        }
+
+        fn layers(_: &[HbmBuffer]) -> io::Result<Self::Layers> {
+            Ok(())
+        }
+
+        async fn call(
+            &self,
+            _: &mut Device,
+            _: &mut Self::Layers,
+            _: Batch<'_, Self::Adapter>,
+            _: Tiling,
+        ) -> io::Result<Self::Output> {
+            unreachable!("the limits test does not serve a call")
+        }
+    }
+
+    #[test]
+    fn instance_captures_decoder_limits_once() {
+        let instance = Instance::new(CountingLimits(AtomicUsize::new(0)), Tiling::Fixed);
+        let first = Served::limits(&instance);
+        let second = Served::limits(&instance);
+
+        assert_eq!(first.window, 64);
+        assert_eq!(first, second);
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(instance.decoder().0.load(Ordering::Relaxed), 1);
+    }
+
 }

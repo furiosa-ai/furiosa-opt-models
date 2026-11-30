@@ -43,8 +43,8 @@ class Source:
 def test_shared_media_span_index_selects_only_intersections() -> None:
     index = MediaSpanIndex(
         [
-            MediaSpan(start=2, stop=4, source_start=5, value="image"),
             MediaSpan(start=7, stop=10, source_start=8, value="audio"),
+            MediaSpan(start=2, stop=4, source_start=5, value="image"),
         ]
     )
 
@@ -62,8 +62,31 @@ def test_shared_media_span_index_selects_only_intersections() -> None:
                 MediaSpan(start=4, stop=7, source_start=0, value="video"),
             ]
         )
+    source = Source(modality="video", rows=4)
+    with pytest.raises(ValueError) as error:
+        MediaSpanIndex(
+            [
+                MediaSpan(start=2, stop=4, source_start=5, value=source),
+                MediaSpan(start=7, stop=9, source_start=6, value=source),
+            ]
+        )
+    assert str(error.value) == "media source spans overlap or are out of order"
+    with pytest.raises(ValueError) as error:
+        MediaSpanIndex(
+            [
+                MediaSpan(start=2, stop=4, source_start=5, value=source),
+                MediaSpan(start=7, stop=9, source_start=0, value=source),
+            ]
+        )
+    assert str(error.value) == "media source spans overlap or are out of order"
     with pytest.raises(ValueError, match="media spans must be nonempty"):
         MediaSpan(start=3, stop=3, source_start=0, value="empty")
+    with pytest.raises(ValueError) as error:
+        MediaSpan(start=-1, stop=1, source_start=0, value="negative prompt")
+    assert str(error.value) == "media spans must be nonempty and start at a prompt row"
+    with pytest.raises(ValueError) as error:
+        MediaSpan(start=1, stop=2, source_start=-1, value="negative source")
+    assert str(error.value) == "media source rows must start at a nonnegative row"
     with pytest.raises(ValueError, match="media span bounds must be integers"):
         MediaSpan(start=True, stop=4, source_start=0, value="bool")
     with pytest.raises(ValueError, match="media span bounds must be integers"):
@@ -72,6 +95,50 @@ def test_shared_media_span_index_selects_only_intersections() -> None:
         index.intersect(3, cast(int, 4.5))
     with pytest.raises(ValueError, match="prompt chunk bounds must be integers"):
         index.intersect(True, 4)
+    with pytest.raises(ValueError) as error:
+        index.intersect(-1, 1)
+    assert str(error.value) == "prompt chunk is not an ordered nonnegative row range"
+    with pytest.raises(ValueError) as error:
+        index.intersect(4, 3)
+    assert str(error.value) == "prompt chunk is not an ordered nonnegative row range"
+
+
+def test_media_rows_accept_nonempty_rank2_bf16() -> None:
+    rows = torch.ones((1, 4), dtype=torch.bfloat16)
+    assert MediaRows(offset=0, rows=rows).rows is rows
+    assert MediaRows(offset=2, rows=rows).offset == 2
+
+
+def test_media_rows_reject_noninteger_offset() -> None:
+    with pytest.raises(ValueError) as error:
+        MediaRows(offset=cast(int, 1.5), rows=torch.ones((1, 4), dtype=torch.bfloat16))
+
+    assert str(error.value) == "media request offset must be an integer"
+
+
+def test_media_rows_reject_negative_offset() -> None:
+    with pytest.raises(ValueError) as error:
+        MediaRows(offset=-1, rows=torch.ones((1, 4), dtype=torch.bfloat16))
+
+    assert str(error.value) == "media request offset must be nonnegative"
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        object(),
+        torch.ones((4,), dtype=torch.bfloat16),
+        torch.ones((1, 4), dtype=torch.float32),
+        torch.empty((0, 4), dtype=torch.bfloat16),
+        torch.empty((1, 0), dtype=torch.bfloat16),
+    ],
+    ids=["not-tensor", "wrong-rank", "wrong-dtype", "no-rows", "no-columns"],
+)
+def test_media_rows_reject_malformed_tensors(rows: object) -> None:
+    with pytest.raises(ValueError) as error:
+        MediaRows(offset=0, rows=cast(torch.Tensor, rows))
+
+    assert str(error.value) == "media rows must be nonempty rank-2 BF16 tensors"
 
 
 @pytest.mark.parametrize(
@@ -224,10 +291,12 @@ def test_unsupported_sglang_modality_is_rejected() -> None:
 
 @pytest.mark.parametrize("modality", list(Modality))
 @pytest.mark.parametrize("cached", [True, False], ids=["cache-hit", "cache-miss"])
+@pytest.mark.parametrize("request_count", [1, 2], ids=["one-request", "two-requests"])
 def test_paged_request_consumes_framework_encoder_rows(
-    monkeypatch: pytest.MonkeyPatch, modality: Modality, cached: bool
+    monkeypatch: pytest.MonkeyPatch, modality: Modality, cached: bool, request_count: int
 ) -> None:
     submitted: list[Request] = []
+    uploads: list[object] = []
 
     @final
     class Request:
@@ -246,7 +315,7 @@ def test_paged_request_consumes_framework_encoder_rows(
             self.rows = rows
 
         def __getitem__(self, index: slice) -> Tensor:
-            return self
+            return Tensor(self.rows[index])
 
     @final
     class HostTensor:
@@ -263,6 +332,7 @@ def test_paged_request_consumes_framework_encoder_rows(
 
         def to_hbm(self, device: object) -> Tensor:
             assert device is decoder.device
+            uploads.append(self.rows)
             return Tensor(self.rows)
 
     @final
@@ -292,13 +362,23 @@ def test_paged_request_consumes_framework_encoder_rows(
         cache_spec=SimpleNamespace(groups=(object(), object())),
     )
     model = SimpleNamespace(cache=SimpleNamespace(storage=object()))
-    pool = SimpleNamespace(req_to_token=torch.tensor([[0, 0, 0, 0]]))
-    encoder_rows = torch.ones((1, 4), dtype=torch.bfloat16) if cached else None
-    request_state = request(encoder_rows, modality)
-    request_state.multimodal_inputs.mm_items[0].offsets = [(0, 0)]
-    request_state.kv = SimpleNamespace(req_pool_idx=0)
-    batch = SimpleNamespace(reqs=[request_state])
-    snapshot = SimpleNamespace(tokens=((5,),), cached=(0,))
+    positions = (0,) if request_count == 1 else (1, 4)
+    token_rows = ((5,),) if request_count == 1 else ((5, 6), (7, 8))
+    request_rows = [
+        torch.full((1, 4), index + 1, dtype=torch.bfloat16) if cached else None
+        for index in range(request_count)
+    ]
+    requests = []
+    for index, rows in enumerate(request_rows):
+        request_state = request(rows, modality)
+        media_position = positions[index] + (1 if request_count == 2 and index == 0 else 0)
+        request_state.multimodal_inputs.mm_items[0].offsets = [(media_position, media_position)]
+        request_state.kv = SimpleNamespace(req_pool_idx=index)
+        requests.append(request_state)
+    pool_rows = torch.zeros((request_count, max(positions) + len(token_rows[-1])), dtype=torch.long)
+    pool = SimpleNamespace(req_to_token=pool_rows)
+    batch = SimpleNamespace(reqs=requests)
+    snapshot = SimpleNamespace(tokens=token_rows, cached=positions)
 
     if not cached:
         message = f"{modality.name.lower()} encoder rows are not cached"
@@ -329,11 +409,20 @@ def test_paged_request_consumes_framework_encoder_rows(
         )
     )
 
-    assert len(submitted) == 1
-    assert submitted[0].rows == [[0], [0]]
-    assert isinstance(submitted[0].overrides, list)
-    assert len(submitted[0].overrides) == 1
-    assert encoder_rows is not None
-    replacement = cast(list[Replacement], submitted[0].overrides)[0]
-    assert replacement.offset == 0
-    assert torch.equal(cast(torch.Tensor, replacement.rows.rows), encoder_rows)
+    assert len(submitted) == request_count
+    assert all(request.rows == [[0], [0]] for request in submitted)
+    assert all(isinstance(request.overrides, list) for request in submitted)
+    assert all(len(request.overrides) == 1 for request in submitted)
+    media_uploads = [
+        rows for rows in uploads if isinstance(rows, torch.Tensor) and rows.dtype == torch.bfloat16
+    ]
+    assert len(media_uploads) == 1
+    assert torch.equal(media_uploads[0], torch.cat(cast(list[torch.Tensor], request_rows)))
+    expected_offsets = [0] if request_count == 1 else [1, 0]
+    for index, (submitted_request, expected_offset) in enumerate(
+        zip(submitted, expected_offsets, strict=True)
+    ):
+        replacement = cast(list[Replacement], submitted_request.overrides)[0]
+        assert replacement.offset == expected_offset
+        assert request_rows[index] is not None
+        assert torch.equal(cast(torch.Tensor, replacement.rows.rows), request_rows[index])

@@ -28,6 +28,8 @@ pub(crate) struct StagedPair<R: AxisName, A: AxisName, B: AxisName, Chips: M> {
     pub(crate) overrides: Vec<EmbeddingOverride>,
 }
 
+/// The exclusive token staging routes: reuse in place only when one request already fills the
+/// compiled envelope; otherwise gather request token rows into that envelope.
 enum TokenBuffers {
     /// The call is one request whose token rows already fill the compiled envelope.
     InPlace(HbmBuffer),
@@ -267,6 +269,7 @@ impl<A> Batch<'_, A> {
             .map(|replacement| {
                 Ok(EmbeddingOverride::new(
                     replacement.offset(),
+                    replacement.width(),
                     replacement.rows().alias(..).map_err(io::Error::other)?,
                 ))
             })
@@ -481,10 +484,12 @@ mod tests {
                 let overrides = match block {
                     0 => vec![EmbeddingOverride::new(
                         1,
+                        2,
                         word_buffer(&mut device, &[101]).await?,
                     )],
                     _ => vec![EmbeddingOverride::new(
                         0,
+                        2,
                         word_buffer(&mut device, &[201, 202]).await?,
                     )],
                 };

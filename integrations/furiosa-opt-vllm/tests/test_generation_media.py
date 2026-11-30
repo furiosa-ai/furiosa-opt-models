@@ -218,6 +218,7 @@ def test_media_error_finishes_connector_and_preserves_forward_error(
     runner.kv_connector = cast(KVConnector, cast(object, connector))
     model_request = vars(model_runner)["request"]
     model_sequence = vars(model_runner)["sequence"]
+
     def update_request(*_args: object) -> None:
         return None
 

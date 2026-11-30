@@ -106,6 +106,39 @@ where
     }
 }
 
+/// A quantized projection of a period of a pair of tiles or its last single tile.
+impl<'r, W, Hidden: AxisName, KvHeads: AxisName, OP, OS, Env: Copy>
+    Module<
+        &'r Either<
+            super::fp8::PairPeriod<Hidden, KvHeads>,
+            super::fp8::SinglePeriod<Hidden, KvHeads>,
+        >,
+        Env,
+        &mut (),
+    > for Affine<W, ()>
+where
+    Self: for<'s> Module<&'r super::fp8::PairPeriod<Hidden, KvHeads>, Env, &'s mut (), Output = OP>
+        + for<'s> Module<&'r super::fp8::SinglePeriod<Hidden, KvHeads>, Env, &'s mut (), Output = OS>,
+{
+    type Output = Either<OP, OS>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        period: &'r Either<
+            super::fp8::PairPeriod<Hidden, KvHeads>,
+            super::fp8::SinglePeriod<Hidden, KvHeads>,
+        >,
+    ) -> Self::Output {
+        match period {
+            Either::Left(rows) => Either::Left(self.forward(device, env, &mut (), rows)),
+            Either::Right(rows) => Either::Right(self.forward(device, env, &mut (), rows)),
+        }
+    }
+}
+
 /// The span rows a norm leaves, by groups of eight rows; the rows of a launch of at most eight
 /// rows, or of a span's single wave, move alone.
 impl<'r, Hidden: AxisName, Capacity: AxisName>

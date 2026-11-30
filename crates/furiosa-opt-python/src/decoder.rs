@@ -240,6 +240,7 @@ impl Request {
                     let replacement = replacement.get();
                     Ok(decoder::EmbeddingOverride::new(
                         replacement.offset,
+                        replacement.rows.get().shape[1],
                         buffer(&replacement.rows)?,
                     ))
                 })
@@ -357,7 +358,7 @@ impl CacheSpec {
     /// The cache the calls of `model`, on the device of `context`, read.
     pub(super) fn of(model: &dyn Served, context: &Shared) -> Self {
         Self {
-            inner: model.limits().cache,
+            inner: model.limits().cache.clone(),
             context: context.clone(),
         }
     }

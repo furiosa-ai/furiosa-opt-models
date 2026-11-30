@@ -85,11 +85,7 @@ pub struct Gemma4 {
 
 impl<'a> Load<&'a Checkpoint> for Gemma4 {
     fn load(context: &mut Context<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
-        let config =
-            gemma4::Config::parse(source.config()).map_err(|error| LoadError::InvalidData {
-                name: "config.json:text_config".into(),
-                reason: error.to_string(),
-            })?;
+        let config = gemma4::Config::parse(source.config()).map_err(gemma4::config_load_error)?;
         let ((first_frequencies, first_window), (second_frequencies, second_window)) =
             config.groups();
         context.checkpoint(source, |cx| {
@@ -142,15 +138,8 @@ impl Decoder for Gemma4 {
     type Layers = ([FirstBlocks; gemma4::SLIDING], [SecondBlocks; gemma4::FULL]);
     type Adapter = Infallible;
 
-    fn limits(&self) -> Limits {
-        let mut first = Vec::with_capacity(gemma4::SLIDING);
-        let mut second = Vec::with_capacity(gemma4::FULL);
-        for (layer, branch) in gemma4::ORDER.iter().enumerate() {
-            match branch {
-                Branch::First => first.push(layer),
-                Branch::Second => second.push(layer),
-            }
-        }
+    fn limits(&self, _: Tiling) -> Limits {
+        let (first, second) = layer_groups();
         Limits {
             window: self.config.positions,
             rows: CallRows::SIZE,
@@ -295,20 +284,34 @@ impl Decoder for Gemma4 {
         Function::new(&scheduled, forward)
             .forward(device, calls, &mut state, ())
             .await?;
-        let kept = keep(device, &hidden.buffer, batch.kept())?;
-        if kept.len() == 0 {
-            return Rows::new(kept.buffer(), 0..0);
+        let kept = batch.kept();
+        if kept.is_empty() {
+            return Rows::new(&hidden.buffer, 0..0);
         }
+        let kept_count = kept.len();
         let row_bytes = Rows::<bf16, Hidden>::bytes();
-        let storage: gather::RowStorage<Hidden, bf16> = (0..kept.len())
-            .map(|row| alias(kept.buffer(), row * row_bytes..(row + 1) * row_bytes))
+        let storage: gather::RowStorage<Hidden, bf16> = kept
+            .iter()
+            .map(|&row| alias(&hidden.buffer, row * row_bytes..(row + 1) * row_bytes))
             .collect::<io::Result<_>>()?;
         let mut rows = gather::Rows::<bf16, Hidden, CallRows>::new(device, &storage).await?;
         let tokens = Function::new(&self.model.lm_head, forward)
             .forward(device, (), &mut (), &mut rows)
             .await?;
-        Rows::new(&tokens.into_buffer(), 0..kept.len())
+        Rows::new(&tokens.into_buffer(), 0..kept_count)
     }
+}
+
+fn layer_groups() -> (Vec<usize>, Vec<usize>) {
+    let mut first = Vec::with_capacity(gemma4::SLIDING);
+    let mut second = Vec::with_capacity(gemma4::FULL);
+    for (layer, branch) in gemma4::ORDER.iter().enumerate() {
+        match branch {
+            Branch::First => first.push(layer),
+            Branch::Second => second.push(layer),
+        }
+    }
+    (first, second)
 }
 
 type QkvState = ((((), ()), ()), (((), ()), ()), (((), ()), ()));
@@ -324,38 +327,24 @@ fn mlp_state() -> MlpState {
     ((((), ()), ()), ((), ()))
 }
 
-/// The kept rows in order, a view when they are contiguous and a device-side gather otherwise.
-fn keep<W: AxisName>(
-    device: &mut Device,
-    hidden: &HbmBuffer,
-    kept: &[usize],
-) -> io::Result<Rows<bf16, W>> {
-    let first = kept.first().copied().unwrap_or(0);
-    if kept.iter().enumerate().all(|(at, &row)| row == first + at) {
-        return Rows::new(hidden, first..first + kept.len());
-    }
-    let bytes = Rows::<bf16, W>::bytes();
-    let target = HbmBuffer::alloc(device, kept.len() * bytes).map_err(io::Error::other)?;
-    let row = |buffer: &HbmBuffer, at: usize| {
-        buffer
-            .alias(at * bytes..(at + 1) * bytes)
-            .map_err(io::Error::other)
-    };
-    let mut pairs = kept
-        .iter()
-        .enumerate()
-        .map(|(at, &source)| Ok((row(hidden, source)?, row(&target, at)?)))
-        .collect::<io::Result<Vec<_>>>()?;
-    furiosa_opt_models::ops::index::copy(
-        &mut *device,
-        pairs.iter_mut().map(|(from, to)| (&*from, to)),
-    )?;
-    Rows::new(&target, 0..kept.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_groups_form_the_exact_disjoint_layer_partition() {
+        let (first, second) = layer_groups();
+        let expected_second = [5, 11, 17, 23, 29, 35, 41, 47];
+        let expected_first = (0..48)
+            .filter(|layer| !expected_second.contains(layer))
+            .collect::<Vec<_>>();
+        assert_eq!(first, expected_first);
+        assert_eq!(second, expected_second);
+        let mut all = first;
+        all.extend(second);
+        all.sort_unstable();
+        assert_eq!(all, (0..48).collect::<Vec<_>>());
+    }
 
     /// Nine live rows of a batched body are covered as one full eight-row packet and one row.
     #[test]
