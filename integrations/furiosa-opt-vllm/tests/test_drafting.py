@@ -118,19 +118,27 @@ class Cache:
     slots: dict[int, int] = field(default_factory=dict)
 
 
-@dataclass(slots=True)
+@dataclass
 class Model:
     """A causal model: a call writes each appended token at its slot and returns, for each kept
     row, `greedy` of the tokens its cache holds up to that row's position."""
 
     cache: SimpleNamespace = field(
         default_factory=lambda: SimpleNamespace(
-            pools=[SimpleNamespace(block=BLOCK)],
-            groups=[SimpleNamespace(pool=0, kind=engine.decoder.Kind.Paged())],
+            pools=[SimpleNamespace(block=BLOCK, bytes=8)],
+            groups=[
+                SimpleNamespace(
+                    pool=0,
+                    kind=engine.decoder.Kind.Paged(),
+                    layers=range(1),
+                    window=None,
+                )
+            ],
         )
     )
     rows: int = ROWS
     window: int = 2048
+    kv_cache: str = "bfloat16"
     output: engine.decoder.Output = field(default_factory=lambda: engine.decoder.Output.TOKENS)
     # Every call's requests, in call order.
     calls: list[list[Request]] = field(default_factory=list)
@@ -380,7 +388,7 @@ def test_drafts_one_ready_request_while_verifying_another(
         target.join(5)
         assert not target.is_alive()
         assert target_output == [(greedy(PROMPTS["short"]),)]
-        expected = (
+        expected = [
             [
                 greedy([*PROMPTS["short"], 18]),
                 greedy([*PROMPTS["short"], 18, greedy([*PROMPTS["short"], 18])]),
@@ -389,7 +397,7 @@ def test_drafts_one_ready_request_while_verifying_another(
                 greedy([*PROMPTS["long"], 17]),
                 greedy([*PROMPTS["long"], 17, greedy([*PROMPTS["long"], 17])]),
             ],
-        )
+        ]
         assert drafts == expected
         assert [request.tokens.values[0] for request in run.model.calls[0]] == [
             PROMPTS["short"][0],
@@ -500,13 +508,18 @@ def test_serving_loop_prefetches_after_acceptance_during_later_target_calls(
 
     monkeypatch.setattr(target_model, "forward", verify_target)
     selection = cast(Speculation, run.runner.selection)
-    prefetch = selection.prefetch
+    prefetch = Speculation.prefetch
 
-    def submitted_prefetch(*args: object, **kwargs: object) -> None:
-        prefetch(*args, **kwargs)
+    def submitted_prefetch(
+        self: Speculation,
+        tokens: Mapping[str, Sequence[tuple[engine.HbmTensor, int]]],
+        batch: InputBatch,
+        count: int,
+    ) -> None:
+        prefetch(self, tokens, batch, count)
         submitted.set()
 
-    monkeypatch.setattr(selection, "prefetch", submitted_prefetch)
+    monkeypatch.setattr(Speculation, "prefetch", submitted_prefetch)
 
     batch = run.runner.input_batch
     batch.spec_token_ids = [[23] for _ in batch.req_ids]
@@ -563,15 +576,123 @@ def test_take_accepted_rereads_rows_when_prefetch_rows_changed(
     batch = run.runner.input_batch
     batch.spec_token_ids = [[14], [14]]
     old_output = Tensor((13, 17))
-    old_rows = {"short": [(old_output, 0)]}
+    old_rows = {"short": [(old_output, 0), (old_output, 1)]}
 
     try:
         selection.prefetch(old_rows, batch, 1)
 
-        current = old_output if changed_row else Tensor((17,))
-        row = 1 if changed_row else 0
-        assert selection.take_accepted({"short": [(current, row)]}, batch) == {"short": [17]}
+        current = old_output if changed_row else Tensor((15, 16))
+        rows = [(current, 1), (current, 0)] if changed_row else [(current, 0), (current, 1)]
+        expected = {"short": [17]} if changed_row else {"short": [15]}
+        assert selection.take_accepted({"short": rows}, batch) == expected
         assert not selection._accepted
+    finally:
+        run.drafting._session.close()
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_take_accepted_does_not_read_reused_rows_again(
+    session: Callable[[VllmConfig], Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = session(configuration(TARGET, parallel=False))
+    run.drafting._drafter = replace(
+        run.drafting._drafter,
+        device=cast(engine.Device, cast(object, SimpleNamespace(placement=object()))),
+    )
+    selection = Speculation(cast(RejectionSampler, cast(object, None)), run.drafting)
+    batch = run.runner.input_batch
+    batch.spec_token_ids = [[14], [14]]
+    output = Tensor((13, 17))
+    rows = {"short": [(output, 0), (output, 1)]}
+
+    try:
+        selection.prefetch(rows, batch, 1)
+        monkeypatch.setattr(selection_module, "read", lambda _tokens: pytest.fail("duplicate read"))
+
+        assert selection.take_accepted(rows, batch) == {"short": [13]}
+    finally:
+        run.drafting._session.close()
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_take_accepted_directly_reads_all_rows_without_early_acceptance(
+    session: Callable[[VllmConfig], Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = session(configuration(TARGET, parallel=False))
+    selection = Speculation(cast(RejectionSampler, cast(object, None)), run.drafting)
+    batch = run.runner.input_batch
+    batch.spec_token_ids = [[], []]
+    rows = {"short": [(Tensor((13,)), 0)]}
+    reads: list[Mapping[str, Sequence[tuple[engine.HbmTensor, int]]]] = []
+    read = selection_module.read
+
+    def record_read(
+        current: Mapping[str, Sequence[tuple[engine.HbmTensor, int]]],
+    ) -> dict[str, list[int]]:
+        reads.append(current)
+        return read(current)
+
+    monkeypatch.setattr(selection_module, "read", record_read)
+
+    try:
+        assert selection.take_accepted(rows, batch) == {"short": [13]}
+        assert reads == [rows]
+        assert reads[0] is rows
+    finally:
+        run.drafting._session.close()
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_take_accepted_empty_rows_discards_early_acceptance(
+    session: Callable[[VllmConfig], Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = session(configuration(TARGET, parallel=False))
+    selection = Speculation(cast(RejectionSampler, cast(object, None)), run.drafting)
+    selection._accepted["short"] = selection_module._Accepted((), (13,))
+    monkeypatch.setattr(
+        selection_module, "read", lambda _tokens: pytest.fail("empty rows must not be read")
+    )
+
+    try:
+        assert selection.take_accepted({}, run.runner.input_batch) == {}
+        assert not selection._accepted
+    finally:
+        run.drafting._session.close()
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_colocated_drafting_waits_for_target_completion(
+    session: Callable[[VllmConfig], Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = session(configuration(TARGET, parallel=False))
+    target_completed = Event()
+    forward = run.model.forward
+
+    def draft_after_target(
+        requests: Sequence[Request], cache: Cache, adapters: list[object | None] | None = None
+    ) -> Tensor:
+        assert target_completed.is_set()
+        return forward(requests, cache, adapters)
+
+    monkeypatch.setattr(run.model, "forward", draft_after_target)
+    run.drafting._drafter = replace(
+        run.drafting._drafter,
+        device=run.drafting._drafter.target_device,
+    )
+    selection = Speculation(cast(RejectionSampler, cast(object, None)), run.drafting)
+    batch = run.runner.input_batch
+
+    try:
+        selection.prefetch({"short": [(Tensor((18,)), 0)]}, batch, 1)
+        assert not run.drafting._session._pending
+        assert not run.model.calls
+
+        target_completed.set()
+        run.runner.extend(run.runner.requests["short"], [18])
+        drafts = run.drafting.propose(batch, [[18], []], 1)
+
+        assert drafts[0]
+        assert run.model.calls
     finally:
         run.drafting._session.close()
 
@@ -619,10 +740,10 @@ def test_retiring_one_prefetched_request_keeps_its_batched_sibling(
         run.runner.extend(run.runner.requests["short"], [11])
         run.runner.extend(run.runner.requests["long"], [12])
         proposals = run.drafting.propose(run.runner.input_batch, [[11], [12]], 1)
-        assert proposals == (
+        assert proposals == [
             [greedy([*PROMPTS["short"], 11])],
             [greedy([*PROMPTS["long"], 12])],
-        )
+        ]
     finally:
         release.set()
         run.drafting._session.close()
@@ -642,10 +763,20 @@ def test_uses_each_cache_group_and_tightest_capacity(
     run = session(configuration(TARGET, parallel=False))
     tables = ((128, 129), (512,))
     cache = SimpleNamespace(
-        pools=[SimpleNamespace(block=BLOCK), SimpleNamespace(block=8)],
+        pools=[SimpleNamespace(block=BLOCK, bytes=8), SimpleNamespace(block=8, bytes=4)],
         groups=[
-            SimpleNamespace(pool=0, kind=engine.decoder.Kind.Paged()),
-            SimpleNamespace(pool=1, kind=engine.decoder.Kind.Paged()),
+            SimpleNamespace(
+                pool=0,
+                kind=engine.decoder.Kind.Paged(),
+                layers=range(1),
+                window=None,
+            ),
+            SimpleNamespace(
+                pool=1,
+                kind=engine.decoder.Kind.Paged(),
+                layers=range(1, 2),
+                window=None,
+            ),
         ],
     )
     run.model.cache = cache
@@ -666,7 +797,11 @@ def test_uses_each_cache_group_and_tightest_capacity(
     assert len(proposals[0]) == 4
     assert proposals[1] == []
     assert run.model.calls
-    assert all(request.rows == list(tables) for call in run.model.calls for request in call)
+    assert all(
+        tuple(tuple(group) for group in request.rows) == tables
+        for call in run.model.calls
+        for request in call
+    )
 
 
 @pytest.mark.usefixtures("platform_env")
