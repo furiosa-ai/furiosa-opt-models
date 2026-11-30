@@ -234,17 +234,7 @@ class Drafting:
         for index, tokens in enumerate(sampled):
             if not tokens or not count:
                 continue
-            req_id = batch.req_ids[index]
-            end = int(cast(np.int32, batch.num_tokens_no_spec[index]))
-            requests.append(
-                DraftRequest(
-                    req_id,
-                    _TokenRow(batch.token_ids_cpu, index, end),
-                    end - 1,
-                    self._requests[req_id].block_ids,
-                    count,
-                )
-            )
+            requests.append(self._request(batch, index, count))
             indices.append(index)
         return requests, indices
 
@@ -253,6 +243,18 @@ class Drafting:
         if model is None or session is None:
             raise RuntimeError("draft weights and KV cache must be awake before drafting")
         return model, session
+
+    def _request(self, batch: InputBatch, index: int, count: int) -> DraftRequest[str]:
+        """Build one framework-neutral request from vLLM's current batch row."""
+        req_id = batch.req_ids[index]
+        end = int(cast(np.int32, batch.num_tokens_no_spec[index]))
+        return DraftRequest(
+            req_id,
+            _TokenRow(batch.token_ids_cpu, index, end),
+            end - 1,
+            self._requests[req_id].block_ids,
+            count,
+        )
 
     def prefetch(
         self,
@@ -266,15 +268,7 @@ class Drafting:
         requests: list[DraftRequest[str]] = []
         for req_id, accepted_tokens in accepted.items():
             index = batch.req_id_to_index[req_id]
-            end = int(cast(np.int32, batch.num_tokens_no_spec[index]))
-            request = DraftRequest(
-                req_id,
-                _TokenRow(batch.token_ids_cpu, index, end),
-                end - 1,
-                self._requests[req_id].block_ids,
-                count,
-            )
-            requests.append(request.with_accepted(accepted_tokens))
+            requests.append(self._request(batch, index, count).with_accepted(accepted_tokens))
         model, session = self._ready()
         _ = session.propose_async(model, requests)
 
