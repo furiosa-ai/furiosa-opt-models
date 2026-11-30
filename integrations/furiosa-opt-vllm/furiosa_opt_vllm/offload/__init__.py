@@ -2,7 +2,7 @@
 platform makes `--kv-offloading-size` select.
 
 - Its scheduler side keeps vLLM's offloading and tiering policies.
-- Its worker side moves pages through the engine's pinned HostPool and DMA queue.
+- Its worker side moves pages through the engine's pinned HostBufferPool and DMA queue.
 """
 
 from __future__ import annotations

@@ -28,20 +28,20 @@ class WatchedCopier:
     def copy_out(
         self,
         pages: list[tuple[int, list[tuple[int, int]]]],
-        host: engine.HostPool,
+        host: engine.HostBufferPool,
         *,
         coalesce: bool = False,
     ) -> engine.Copy:
         if not pages:
             return self.copier.copy_out(pages, host, coalesce=coalesce)
-        lease = host.access(pages[0][0])
+        view = host.buffer(pages[0][0]).access()
         try:
             copy = self.copier.copy_out(pages, host, coalesce=coalesce)
-            for slot, _ in pages:
-                self.written[slot] = copy
-            Timer(0.5, lease.release).start()
+            for buffer_index, _ in pages:
+                self.written[buffer_index] = copy
+            Timer(0.5, view.release).start()
         except BaseException:
-            lease.release()
+            view.release()
             raise
         return copy
 

@@ -102,7 +102,7 @@ class AlignedFileIO:
             raise ValueError("file writes require a nonempty buffer and nonnegative offset")
         direct = self._direct_compatible(offset, (source,))
         bounce = direct
-        # HostPool exposes DMA-BUF mappings; this path does not pass them to O_DIRECT.
+        # HostBufferPool exposes DMA-BUF mappings; this path does not pass them to O_DIRECT.
         target = self._buffer(len(source)) if bounce else source
         try:
             if bounce:
