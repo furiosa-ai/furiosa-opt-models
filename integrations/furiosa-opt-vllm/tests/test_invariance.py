@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from vllm import LLM
     from vllm.config.model import ConvertOption, RunnerOption
 
-FEATURE: Final = "Batch invariance"
 # A step's token budget: behind another request's 76-token prompt, this 68-token prompt prefills
 # over two steps, alone in one.
 BUDGET: Final = 128
@@ -71,7 +70,7 @@ def bits(embedding: list[float]) -> bytes:
     return array("d", embedding).tobytes()
 
 
-@pytest.mark.feature(FEATURE)
+@pytest.mark.feature("Batch invariance")
 @pytest.mark.parametrize("llm", ["generate"], indirect=True)
 @COMPOSITIONS
 def test_tokens_keep_bits(llm: LLM, before: str, after: str) -> None:
@@ -84,7 +83,7 @@ def test_tokens_keep_bits(llm: LLM, before: str, after: str) -> None:
     assert outputs[at].outputs[0].token_ids == alone[0].outputs[0].token_ids
 
 
-@pytest.mark.feature(FEATURE)
+@pytest.mark.feature("Batch invariance")
 @pytest.mark.parametrize("llm", ["pooling"], indirect=True)
 @COMPOSITIONS
 def test_embedding_keeps_bits(llm: LLM, before: str, after: str) -> None:

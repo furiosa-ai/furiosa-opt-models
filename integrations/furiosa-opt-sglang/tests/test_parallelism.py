@@ -4,6 +4,17 @@ replica."""
 
 import pytest
 
+from furiosa_opt_sglang.platform import Refused
+
+TP2_PENDING = pytest.mark.xfail(
+    reason="Qwen3-1.7B has no compiled two-chip decoder",
+    raises=pytest.RaisesExc(
+        Refused,
+        match=r"^furiosa-opt-sglang chips: unsupported, every implementation runs on one chip$",
+    ),
+    strict=True,
+)
+
 
 @pytest.mark.parametrize(
     "option",
@@ -38,6 +49,7 @@ def test_refuses_parallelism_derived_from_another_option() -> None:
 
 
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
+@TP2_PENDING
 def test_drives_tensor_ranks_from_one_scheduler() -> None:
     """A tensor degree starts one scheduler, which reads that degree from the operator's options."""
     from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -50,6 +62,7 @@ def test_drives_tensor_ranks_from_one_scheduler() -> None:
 
 
 @pytest.mark.feature("Data parallelism")
+@TP2_PENDING
 def test_starts_one_scheduler_per_data_parallel_replica() -> None:
     """Data-parallel replicas start one scheduler each, every one over the tensor degree's chips."""
     from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -80,8 +93,6 @@ def test_refuses_replica_spacing() -> None:
 def test_refuses_speculation() -> None:
     """Data-parallel replicas with speculative decoding are refused by name and reason."""
     from sglang.srt.server_args import prepare_server_args
-
-    from furiosa_opt_sglang.platform import Refused
 
     flags = ["--dp-size", "2", "--speculative-algorithm", "NGRAM"]
     flags += ["--speculative-ngram-max-bfs-breadth", "1"]

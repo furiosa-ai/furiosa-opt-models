@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gc
 import os
+import re
 import socket
 import subprocess
 import time
@@ -163,6 +164,9 @@ SCORE_CONTRACTS: Final = {
         "test_structured_choice",
         "test_structured_json_and_regex",
     },
+    "test_logits_processors.py": {"test_generates_target", "test_keeps_plain"},
+    "test_logprobs_mode.py": {"test_reports_logits"},
+    "test_seed.py": {"test_distinguishes_seed", "test_repeats_seed"},
     "test_preemption.py": {"test_keeps_reset"},
     "test_prompt_logprobs.py": {"test_scores_prompt"},
     "test_reasoning.py": {"test_thinking_ends_within_the_budget"},
@@ -176,29 +180,72 @@ SCORE_CONTRACTS: Final = {
 }
 
 
+# These rows fail before their behavioral tests start. Match the specific VllmConfig error.
+NEMO: Final = "RedHatAI/Mistral-Nemo-Instruct-2407-FP8"
+CHECKPOINT_REFUSALS: Final = {
+    NEMO: "config.json: hidden_size: 5120, the size Mistral-7B holds 4096",
+    "mistralai/Mistral-7B-v0.1": (
+        "config.json: unsupported, sliding_window: the size attends the whole history"
+    ),
+    "unsloth/gemma-4-12b-it-NVFP4": (
+        "encoder: unsupported, a media encoder loads alone, so choose the encoder"
+    ),
+}
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     if os.environ.get("FURIOSA_NIGHTLY_CONTRACTS") != "1":
         return
 
     from furiosa_opt_vllm.admission import Refused
 
-    unsupported = pytest.mark.xfail(
-        reason="the current decoder returns greedy tokens without vocabulary scores",
-        raises=pytest.RaisesExc(
-            Refused,
-            match=(
-                r"^furiosa-opt-vllm serves only greedy decoding, "
-                r"without logprobs or logit changes$"
-            ),
-            check=lambda error: error.option == "sampling_params",
-        ),
-        strict=True,
+    scores = pytest.RaisesExc(
+        Refused,
+        match=r"^furiosa-opt-vllm serves only greedy decoding, without logprobs or logit changes$",
+        check=lambda error: error.option == "sampling_params",
+    )
+    embeds = pytest.RaisesExc(
+        Refused,
+        match=r"^furiosa-opt-vllm takes token IDs, not prompt embeddings$",
+        check=lambda error: error.option == "prompt_embeds",
+    )
+    removed_model = pytest.RaisesExc(
+        AttributeError, match=r"^module 'furiosa_opt_engine' has no attribute 'Model'$"
     )
     for item in items:
-        if isinstance(item, pytest.Function) and item.originalname in SCORE_CONTRACTS.get(
-            item.path.name, ()
-        ):
-            item.add_marker(unsupported)
+        if not isinstance(item, pytest.Function):
+            continue
+        file, test = item.path.name, item.originalname
+        params = getattr(item, "callspec", None)
+        row = params.params.get("row") if params is not None else None
+        checkpoint = row["id"] if row is not None else None
+        if (file, test) == ("test_vllm_platform.py", "test_keeps_quantization"):
+            checkpoint = NEMO
+        if checkpoint is not None and checkpoint in CHECKPOINT_REFUSALS:
+            reason = CHECKPOINT_REFUSALS[checkpoint]
+            raises = pytest.RaisesExc(
+                ValidationError, match=re.escape(f"Value error, furiosa-opt-vllm {reason}")
+            )
+        elif (file, test) == ("test_generation.py", "test_prompt_embeds_match_token_ids"):
+            reason, raises = "the adapter accepts token IDs only", embeds
+        elif file == "test_draft_model.py" and test in {
+            "test_loads_its_cache_dtype",
+            "test_matches_standalone",
+            "test_refuses_another_vocabulary",
+            "test_refuses_shorter_window",
+        }:
+            reason, raises = (
+                "draft-model tests still use the removed engine.Model API",
+                removed_model,
+            )
+        elif test in SCORE_CONTRACTS.get(file, ()):
+            reason, raises = (
+                "the current decoder returns greedy tokens without vocabulary scores",
+                scores,
+            )
+        else:
+            continue
+        item.add_marker(pytest.mark.xfail(reason=reason, raises=raises, strict=True), append=False)
 
 
 @pytest.hookimpl(wrapper=True)

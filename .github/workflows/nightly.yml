@@ -76,13 +76,24 @@ jobs:
           python -c 'import cv2'
       # SGLang pins a pre-release dependency, which uv resolves only when allowed.
       - if: matrix.framework == 'sglang'
-        run: uv pip install --prerelease=allow products/furiosa_opt_{engine,sglang}-*.whl pytest
+        run: uv pip install --prerelease=allow products/furiosa_opt_{engine,sglang}-*.whl 'pytest>=9.1'
       # Run outside the checkout so the installed wheel, not the source package, is imported.
       - working-directory: ${{ runner.temp }}
-        run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-$FRAMEWORK/tests"
+        run: |
+          pytest -p no:cacheprovider --basetemp "$RUNNER_TEMP/contract-pytest" \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-$FRAMEWORK/tests"
         env:
           FRAMEWORK: ${{ matrix.framework }}
           FURIOSA_NIGHTLY_CONTRACTS: '1'
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() }}
+        with:
+          name: contract-server-logs-${{ matrix.framework }}
+          path: |
+            ${{ runner.temp }}/contract-pytest/**/serve.log
+            ${{ runner.temp }}/contract-pytest/**/server.log
+          if-no-files-found: ignore
+          retention-days: 7
       # A contract test of a task that `vllm bench serve` cannot send records its request latency.
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

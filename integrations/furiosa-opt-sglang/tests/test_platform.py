@@ -83,11 +83,13 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
 
 
 @pytest.mark.feature("FP8 KV cache")
-@pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3"])
-def test_refuses_unserved_cache(dtype: str) -> None:
+def test_refuses_unserved_cache() -> None:
     """Startup refuses a cache dtype the engine does not cache the model in, with the engine's
     reason, before a scheduler starts."""
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", "--kv-cache-dtype", dtype])
+    # SGLang rejects bare "fp8" before the adapter can check the checkpoint.
+    arguments = prepare_server_args(
+        ["--model-path", "Qwen/Qwen3-1.7B", "--kv-cache-dtype", "fp8_e4m3"]
+    )
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert error.value.option == "model_path"
@@ -155,17 +157,12 @@ HIERARCHICAL = ("--enable-hierarchical-cache", "--hicache-ratio", "2")
             "keeps host pages in the engine's layout; omit --hicache-mem-layout",
         ),
         (
-            ("--model-path", "state-spaces/mamba-130m-hf"),
-            "enable_hierarchical_cache",
-            "keeps attention pages in host memory, not recurrent state",
-        ),
-        (
             ("--enable-memory-saver",),
             "enable_memory_saver",
             "releases no memory under a hierarchical cache yet; omit --enable-memory-saver",
         ),
     ],
-    ids=["storage", "buffer-only", "io-backend", "layout", "recurrent", "memory-saver"],
+    ids=["storage", "buffer-only", "io-backend", "layout", "memory-saver"],
 )
 @pytest.mark.feature("KV cache offloading")
 def test_refuses_hierarchical_cache(flags: tuple[str, ...], option: str, requirement: str) -> None:
@@ -175,6 +172,25 @@ def test_refuses_hierarchical_cache(flags: tuple[str, ...], option: str, require
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert (error.value.option, error.value.requirement) == (option, requirement)
+
+
+@pytest.mark.feature("KV cache offloading")
+def test_refuses_hierarchical_cache_for_recurrent_state() -> None:
+    """Check the recurrent policy directly because checkpoint admission rejects Mamba first."""
+    options = {
+        "enable_hierarchical_cache": True,
+        "enable_int8_mamba_checkpoint": False,
+        "enable_linear_replayssm": False,
+        "enable_linear_replayssm_spec": False,
+        "mamba_radix_cache_strategy": "auto",
+        "mamba_ssm_dtype": None,
+    }
+    with pytest.raises(Refused) as error:
+        Recurrent.parse(options)
+    assert (error.value.option, error.value.requirement) == (
+        "enable_hierarchical_cache",
+        "keeps attention pages in host memory, not recurrent state",
+    )
 
 
 @pytest.mark.feature("KV cache offloading")
