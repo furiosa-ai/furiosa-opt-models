@@ -3,43 +3,61 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable
-from typing import Generic, NamedTuple, TypeVar
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
+
+import furiosa_opt_engine as engine
+
+if TYPE_CHECKING:
+    import torch
 
 T = TypeVar("T")
+GEMMA4_MEDIA_MODALITIES: Final = frozenset({"image", "video", "audio"})
 
 
-class MediaIntersection(NamedTuple, Generic[T]):
-    """One chunk-clipped media span and its first source feature row."""
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MediaSpan(Generic[T]):
+    """One half-open absolute prompt span `[start, stop)`, its source row start, and metadata."""
 
     start: int
     stop: int
     source_start: int
     value: T
 
+    def __post_init__(self) -> None:
+        if any(type(bound) is not int for bound in (self.start, self.stop, self.source_start)):
+            raise ValueError("media span bounds must be integers")
+        if self.start < 0 or self.start >= self.stop:
+            raise ValueError("media spans must be nonempty and start at a prompt row")
+        if self.source_start < 0:
+            raise ValueError("media source rows must start at a nonnegative row")
+
 
 class MediaSpanIndex(Generic[T]):
     """Sorted, disjoint media row spans with logarithmic chunk intersection lookup."""
 
-    __slots__ = ("_regions", "_starts", "_stops")
+    __slots__: tuple[str, ...] = ("_regions", "_starts", "_stops")
+    _regions: tuple[MediaSpan[T], ...]
+    _starts: tuple[int, ...]
+    _stops: tuple[int, ...]
 
-    def __init__(self, regions: Iterable[tuple[int, int, int, T]]) -> None:
-        ordered = tuple(sorted(regions, key=lambda region: region[0]))
+    def __init__(self, regions: Iterable[MediaSpan[T]]) -> None:
+        """Index nonoverlapping spans from any order; each source range stays in prompt order."""
+        ordered = tuple(sorted(regions, key=lambda region: region.start))
         previous_stop = 0
-        for start, stop, source_start, _ in ordered:
-            if start < 0 or start >= stop:
-                raise ValueError("media spans must be nonempty and start at a prompt row")
-            if source_start < 0:
-                raise ValueError("media source rows must start at a nonnegative row")
-            if start < previous_stop:
+        for region in ordered:
+            if region.start < previous_stop:
                 raise ValueError("media prompt spans overlap")
-            previous_stop = stop
+            previous_stop = region.stop
         self._regions = ordered
-        self._starts = tuple(region[0] for region in ordered)
-        self._stops = tuple(region[1] for region in ordered)
+        self._starts = tuple(region.start for region in ordered)
+        self._stops = tuple(region.stop for region in ordered)
 
-    def intersect(self, start: int, stop: int) -> tuple[MediaIntersection[T], ...]:
+    def intersect(self, start: int, stop: int) -> tuple[MediaSpan[T], ...]:
         """Clip indexed spans to `[start, stop)` and map their first source feature row."""
+        if type(start) is not int or type(stop) is not int:
+            raise ValueError("prompt chunk bounds must be integers")
         if start < 0 or stop < start:
             raise ValueError("prompt chunk is not an ordered nonnegative row range")
         if start == stop:
@@ -47,11 +65,112 @@ class MediaSpanIndex(Generic[T]):
         first = bisect_right(self._stops, start)
         last = bisect_left(self._starts, stop)
         return tuple(
-            MediaIntersection(
-                max(start, region_start),
-                min(stop, region_stop),
-                source_start + max(start, region_start) - region_start,
-                value,
+            MediaSpan(
+                start=max(start, region.start),
+                stop=min(stop, region.stop),
+                source_start=region.source_start + max(start, region.start) - region.start,
+                value=region.value,
             )
-            for region_start, region_stop, source_start, value in self._regions[first:last]
+            for region in self._regions[first:last]
         )
+
+
+class MediaSource(Protocol):
+    """The shared cache metadata needed to validate one framework's encoder rows."""
+
+    modality: str
+    rows: int
+
+
+S = TypeVar("S", bound=MediaSource)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MediaRows:
+    """BF16 encoder rows replacing prompt rows starting at this request-local offset."""
+
+    offset: int
+    rows: torch.Tensor
+
+    def __post_init__(self) -> None:
+        if type(self.offset) is not int:
+            raise ValueError("media request offset must be an integer")
+        if self.offset < 0:
+            raise ValueError("media request offset must be nonnegative")
+
+
+def cached_rows(
+    index: MediaSpanIndex[S],
+    start: int,
+    stop: int,
+    resolve: Callable[[S], object],
+) -> list[MediaRows]:
+    """Validate cached BF16 rows and clip indexed source rows to this prompt chunk.
+
+    `start` and `stop` are absolute prompt row bounds. `resolve` maps a source record to its
+    framework-cached tensor or raises the framework's cache-miss error.
+    """
+    import torch
+
+    checked: dict[int, torch.Tensor] = {}
+    output: list[MediaRows] = []
+    for span in index.intersect(start, stop):
+        source = span.value
+        rows = checked.get(id(source))
+        if rows is None:
+            rows = resolve(span.value)
+            if not isinstance(rows, torch.Tensor) or rows.ndim != 2 or rows.dtype != torch.bfloat16:
+                raise ValueError("Gemma 4 encoder cache holds rank-2 BF16 rows")
+            if rows.shape[0] != source.rows:
+                raise ValueError(
+                    f"{source.modality} has {rows.shape[0]} cached rows for "
+                    + f"{source.rows} placeholder positions"
+                )
+            checked[id(source)] = rows
+        source_stop = span.source_start + span.stop - span.start
+        if source_stop > source.rows:
+            raise ValueError(
+                f"{source.modality} span source rows [{span.source_start}, {source_stop}) "
+                + f"exceed {source.rows} encoder rows"
+            )
+        values = rows[span.source_start : source_stop]
+        prompt_rows = span.stop - span.start
+        if values.shape[0] != prompt_rows:
+            raise ValueError(
+                f"{source.modality} span maps to {values.shape[0]} cached rows for "
+                + f"{prompt_rows} placeholder positions"
+            )
+        output.append(MediaRows(offset=span.start - start, rows=values))
+    return output
+
+
+def upload_overrides(
+    device: engine.Device, groups: Sequence[Sequence[MediaRows]]
+) -> list[list[engine.decoder.EmbeddingOverride]]:
+    """Pack rows for a scheduled batch into one upload and return aliases grouped by request.
+
+    `device` is the destination NPU. `groups` are requests in call order; each group's offsets stay
+    request-local. Rows on one source device are packed there before one CPU transfer; mixed source
+    devices are copied to CPU separately.
+    """
+    overrides: list[list[engine.decoder.EmbeddingOverride]] = [[] for _ in groups]
+    spans = [(group_index, row) for group_index, group in enumerate(groups) for row in group]
+    if not spans:
+        return overrides
+
+    import torch
+
+    values = [row.rows.detach() for _, row in spans]
+    if len({rows.device for rows in values}) > 1:
+        values = [rows.to(device="cpu").contiguous() for rows in values]
+    packed = values[0].contiguous() if len(values) == 1 else torch.cat(values, dim=0)
+    packed = packed.to(device="cpu").contiguous()
+    uploaded = engine.HostTensor.from_dlpack(packed).to_hbm(device)
+    first = 0
+    for group_index, row in spans:
+        stop = first + row.rows.shape[0]
+        overrides[group_index].append(
+            engine.decoder.EmbeddingOverride(row.offset, uploaded[first:stop])
+        )
+        first = stop
+    return overrides

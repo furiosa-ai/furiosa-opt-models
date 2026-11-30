@@ -1,16 +1,37 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Protocol, cast, final
 
 import pytest
 import torch
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine.media import MediaSpan, MediaSpanIndex
 from furiosa_opt_vllm.batch import Call, Row
 from furiosa_opt_vllm.generation import paged
 from furiosa_opt_vllm.generation.media import spans
 
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+    from vllm.v1.worker.gpu.kv_connector import KVConnector
+    from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+    from furiosa_opt_vllm.runner import Runner
+else:
+    CachedRequestState = FullAttentionSpec = KVConnector = Runner = SchedulerOutput = (
+        SlidingWindowSpec
+    ) = object
+
+
+class _RequestFeature(Protocol):
+    identifier: str
+    mm_position: object
+
+
+@final
 class Placeholder:
     offset = 2
     length = 5
@@ -26,8 +47,8 @@ class Placeholder:
         return sum(self._embeds[:start]), sum(self._embeds[:stop])
 
 
-def request(modality: str) -> SimpleNamespace:
-    return SimpleNamespace(
+def request(modality: str) -> CachedRequestState:
+    fake = SimpleNamespace(
         mm_features=[
             SimpleNamespace(
                 modality=modality,
@@ -36,6 +57,7 @@ def request(modality: str) -> SimpleNamespace:
             )
         ]
     )
+    return cast(CachedRequestState, cast(object, fake))
 
 
 def test_vllm_describes_interleaved_gemma4_cache_groups() -> None:
@@ -51,7 +73,14 @@ def test_vllm_describes_interleaved_gemma4_cache_groups() -> None:
             SimpleNamespace(pool=1, window=None, layers=[1], kind=engine.decoder.Kind.Paged()),
         ),
     )
-    decoder = Decoder(SimpleNamespace(cache=cache, kv_cache="bfloat16"), None, None, None, None, 32)
+    decoder = cast(
+        Decoder,
+        cast(object, SimpleNamespace(cache=cache, kv_cache="bfloat16")),
+    )
+
+    def get_num_kv_heads(_config: object) -> int:
+        return 8
+
     config = SimpleNamespace(
         hf_config=SimpleNamespace(
             text_config=SimpleNamespace(
@@ -62,23 +91,46 @@ def test_vllm_describes_interleaved_gemma4_cache_groups() -> None:
             )
         ),
         parallel_config=object(),
-        get_num_kv_heads=lambda _: 8,
+        get_num_kv_heads=get_num_kv_heads,
         get_head_size=lambda: 256,
     )
 
-    specs = describe(
-        SimpleNamespace(model=decoder, vllm_config=SimpleNamespace(model_config=config))
+    runner = cast(
+        Runner,
+        cast(
+            object,
+            SimpleNamespace(model=decoder, vllm_config=SimpleNamespace(model_config=config)),
+        ),
     )
+    specs = describe(runner)
+    sliding_spec = cast(SlidingWindowSpec, specs["layers.0"])
+    full_spec = cast(FullAttentionSpec, specs["layers.1"])
 
     assert set(specs) == {"layers.0", "layers.1", "layers.2"}
-    assert specs["layers.0"].page_size_bytes == sliding.bytes
-    assert specs["layers.0"].sliding_window == 256
-    assert specs["layers.0"].num_kv_heads == 8
-    assert specs["layers.0"].head_size == 256
-    assert specs["layers.1"].page_size_bytes == full.bytes
-    assert specs["layers.1"].num_kv_heads == 1
-    assert specs["layers.1"].head_size == 512
+    assert sliding_spec.page_size_bytes == sliding.bytes
+    assert sliding_spec.sliding_window == 256
+    assert sliding_spec.num_kv_heads == 8
+    assert sliding_spec.head_size == 256
+    assert full_spec.page_size_bytes == full.bytes
+    assert full_spec.num_kv_heads == 1
+    assert full_spec.head_size == 512
     assert specs["layers.2"] == specs["layers.0"]
+
+
+def test_shared_media_span_index_selects_only_intersections() -> None:
+    index = MediaSpanIndex(
+        [
+            MediaSpan(start=2, stop=4, source_start=5, value="image"),
+            MediaSpan(start=7, stop=10, source_start=8, value="audio"),
+        ]
+    )
+
+    assert index.intersect(0, 2) == ()
+    assert index.intersect(3, 8) == (
+        MediaSpan(start=3, stop=4, source_start=6, value="image"),
+        MediaSpan(start=7, stop=8, source_start=8, value="audio"),
+    )
+    assert index.intersect(4, 7) == ()
 
 
 @pytest.mark.parametrize("modality", ["image", "video", "audio"])
@@ -91,22 +143,116 @@ def test_cached_media_rows_follow_placeholder_offsets_across_prefill_chunks(
     actual = spans(state, cache, 4, 7)
 
     assert len(actual) == 1
-    offset, values = actual[0]
-    assert offset == 1
-    assert torch.equal(values, rows[1:3])
-    index = state._furiosa_opt_media_index
+    assert actual[0].offset == 1
+    assert torch.equal(actual[0].rows, rows[1:3])
+    index = vars(state)["_furiosa_opt_media_index"]
     assert spans(state, cache, 0, 2) == []
-    assert state._furiosa_opt_media_index is index
+    assert vars(state)["_furiosa_opt_media_index"] is index
 
 
 @pytest.mark.parametrize("modality", ["image", "video", "audio"])
 def test_missing_cached_media_rows_fail_only_when_the_chunk_uses_them(modality: str) -> None:
-    with pytest.raises(RuntimeError, match=f"{modality} encoder rows.*not cached"):
+    with pytest.raises(RuntimeError) as error:
         spans(request(modality), {}, 5, 6)
+
+    assert str(error.value) == f"{modality} encoder rows for {modality}-hash are not cached"
 
     assert spans(request(modality), {}, 0, 2) == []
     # A Gemma placeholder can contain ordinary marker tokens between embedded media rows.
     assert spans(request(modality), {}, 2, 3) == []
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        (torch.ones(3, dtype=torch.bfloat16), "Gemma 4 encoder cache holds rank-2 BF16 rows"),
+        (torch.ones((3, 4), dtype=torch.float32), "Gemma 4 encoder cache holds rank-2 BF16 rows"),
+        (
+            torch.ones((2, 4), dtype=torch.bfloat16),
+            "image has 2 cached rows for 3 placeholder positions",
+        ),
+    ],
+)
+def test_malformed_cached_media_rows_are_rejected(rows: torch.Tensor, message: str) -> None:
+    state = request("image")
+
+    with pytest.raises(ValueError) as error:
+        spans(state, {"image-hash": rows}, 3, 7)
+
+    assert str(error.value) == message
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_media_error_finishes_connector_and_preserves_forward_error(
+    monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool
+) -> None:
+    from furiosa_opt_vllm import model_runner
+    from furiosa_opt_vllm.decoder import Decoder
+
+    forward_error = ValueError("malformed cached media rows")
+    cleanup_error = RuntimeError("connector cleanup failed")
+
+    @final
+    class Connector:
+        finished = 0
+        active = False
+
+        def pre_forward(self, _scheduler: object) -> None:
+            if self.active:
+                raise RuntimeError("previous connector step is still active")
+            self.active = True
+
+        def finish_forward(self) -> None:
+            self.finished += 1
+            self.active = False
+            if cleanup_fails:
+                raise cleanup_error
+
+        def post_forward(self, _finished_req_ids: set[str]) -> None:
+            return None
+
+    runner = object.__new__(model_runner.FuriosaModelRunner)
+    runner.model = object.__new__(Decoder)
+    runner.pending = None
+    connector = Connector()
+    runner.kv_connector = cast(KVConnector, cast(object, connector))
+    model_request = vars(model_runner)["request"]
+    model_sequence = vars(model_runner)["sequence"]
+    def update_request(*_args: object) -> None:
+        return None
+
+    monkeypatch.setattr(model_request, "update", update_request)
+    monkeypatch.setattr(model_runner, "has_ec_transfer", lambda: False)
+
+    def fail_forward(*_args: object) -> object:
+        raise forward_error
+
+    monkeypatch.setattr(model_sequence, "forward", fail_forward)
+    scheduler = cast(
+        SchedulerOutput,
+        cast(
+            object,
+            SimpleNamespace(num_scheduled_tokens={"request": 1}, finished_req_ids=set()),
+        ),
+    )
+
+    with pytest.raises(ValueError) as error:
+        runner.execute_model(scheduler)
+
+    assert error.value is forward_error
+    assert connector.finished == 1
+    assert (error.value.__cause__ is cleanup_error) is cleanup_fails
+    if not cleanup_fails:
+        successful_output = object()
+
+        def successful_forward(*_args: object) -> object:
+            return successful_output
+
+        monkeypatch.setattr(model_sequence, "forward", successful_forward)
+
+        assert runner.execute_model(scheduler) is successful_output
+        assert connector.finished == 2
+        assert not connector.active
 
 
 def test_unsupported_vllm_modality_is_rejected() -> None:
@@ -119,19 +265,32 @@ def test_unsupported_vllm_modality_is_rejected() -> None:
 def test_paged_request_consumes_framework_encoder_rows(
     monkeypatch: pytest.MonkeyPatch, modality: str, cached: bool
 ) -> None:
+    @final
     class Request:
-        def __init__(self, rows: list[list[int]], *args: object, **kwargs: object) -> None:
-            self.rows = rows
-            self.overrides = kwargs["overrides"]
+        rows: Sequence[Sequence[int]]
+        overrides: list[engine.decoder.EmbeddingOverride]
 
+        def __init__(self, rows: Sequence[Sequence[int]], *_args: object, **kwargs: object) -> None:
+            self.rows = rows
+            self.overrides = cast(list[engine.decoder.EmbeddingOverride], kwargs["overrides"])
+
+    @final
     class DeviceRows:
         def __init__(self, rows: torch.Tensor) -> None:
             self.rows = rows
 
+        def __getitem__(self, index: slice) -> DeviceRows:
+            return DeviceRows(self.rows[index])
+
+    uploaded: list[torch.Tensor] = []
+    hbm_uploads: list[DeviceRows] = []
+
+    @final
     class HostTensor:
         @classmethod
         def from_dlpack(cls, rows: torch.Tensor) -> HostTensor:
             assert rows.device.type == "cpu"
+            uploaded.append(rows)
             return cls(rows)
 
         def __init__(self, rows: torch.Tensor) -> None:
@@ -139,61 +298,113 @@ def test_paged_request_consumes_framework_encoder_rows(
 
         def to_hbm(self, device: object) -> DeviceRows:
             assert device is decoder.device
-            return DeviceRows(self.rows)
+            rows = DeviceRows(self.rows)
+            hbm_uploads.append(rows)
+            return rows
 
-    monkeypatch.setattr(paged.engine.decoder, "Request", Request)
-    monkeypatch.setattr(
-        paged.engine.decoder,
-        "EmbeddingOverride",
-        lambda offset, rows: SimpleNamespace(offset=offset, rows=rows),
-        raising=False,
-    )
-    monkeypatch.setattr(paged.engine, "HostTensor", HostTensor)
-    request_state = request(modality)
-    request_state.block_ids = ([4], [19])
-    request_state.mm_features[0].mm_position = SimpleNamespace(
-        offset=0,
-        length=1,
-        get_num_embeds=lambda: 1,
-        extract_embeds_range=lambda: [(0, 0)],
-        get_embeds_indices_in_range=lambda start, stop: (start, stop),
-    )
-    rows = torch.arange(4, dtype=torch.bfloat16).reshape(1, 4)
+    class DeviceOverride(Protocol):
+        offset: int
+        rows: DeviceRows
+
+    def make_override(offset: int, rows: object) -> object:
+        return SimpleNamespace(offset=offset, rows=rows)
+
+    paged_engine = vars(paged)["engine"]
+    monkeypatch.setattr(paged_engine.decoder, "Request", Request)
+    monkeypatch.setattr(paged_engine.decoder, "EmbeddingOverride", make_override, raising=False)
+    monkeypatch.setattr(paged_engine, "HostTensor", HostTensor)
+
+    def with_media(
+        offset: int, identifier: str, block_ids: tuple[list[int], ...]
+    ) -> CachedRequestState:
+        state = request(modality)
+        state.block_ids = block_ids
+        feature = cast(_RequestFeature, cast(object, state.mm_features[0]))
+        feature.identifier = identifier
+
+        def embed_range() -> list[tuple[int, int]]:
+            return [(offset, offset)]
+
+        def get_embed_indices(start: int, stop: int) -> tuple[int, int]:
+            return start, stop
+
+        feature.mm_position = SimpleNamespace(
+            offset=offset,
+            length=1,
+            get_num_embeds=lambda: 1,
+            extract_embeds_range=embed_range,
+            get_embeds_indices_in_range=get_embed_indices,
+        )
+        return state
+
+    first_id = f"{modality}-first"
+    first_state = with_media(0, first_id, ([4], [19]))
+    requests = {"request-1": first_state}
+    scheduled_rows: list[Row[str]] = [Row("request-1", 0, True)]
+    rows = {first_id: torch.arange(4, dtype=torch.bfloat16).reshape(1, 4)}
+    second_id = f"{modality}-second"
+    if cached:
+        requests["request-2"] = with_media(1, second_id, ([5], [20]))
+        scheduled_rows.extend((Row("request-2", 0, False), Row("request-2", 1, True)))
+        rows[second_id] = torch.arange(4, 8, dtype=torch.bfloat16).reshape(1, 4)
+
     decoder = SimpleNamespace(
         device=object(), model=SimpleNamespace(cache=SimpleNamespace(groups=[1, 2]))
     )
     runner = SimpleNamespace(
         cache=object(),
         state=decoder,
-        requests={"request": request_state},
-        encoder_cache={f"{modality}-hash": rows} if cached else {},
+        requests=requests,
+        encoder_cache=rows if cached else {},
         adapters=None,
     )
-    call = Call.plan([Row("request", 0, True)], every=True)
+    call: Call[str] = Call.plan(scheduled_rows, every=True)
 
     class Tensor:
         def __getitem__(self, index: slice) -> Tensor:
             return self
 
-    tokens = Tensor()
+    tokens = cast(engine.HbmTensor, cast(object, Tensor()))
     feed = paged.Feed(tokens, {}, True, {})
     submitted: list[Request] = []
 
-    def entry(requests: list[Request], cache: object, adapters: object) -> object:
-        submitted.extend(requests)
-        return object()
+    def entry(
+        requests: list[engine.decoder.Request],
+        _cache: engine.decoder.Cache,
+        _adapters: list[engine.decoder.Adapter | None] | None,
+    ) -> engine.HbmTensor:
+        submitted.extend(cast(list[Request], cast(object, requests)))
+        return cast(engine.HbmTensor, object())
 
     if not cached:
-        with pytest.raises(RuntimeError, match=f"{modality} encoder rows.*not cached"):
-            paged.forward(runner, entry, call, feed)
+        with pytest.raises(RuntimeError) as error:
+            paged.forward(cast(Runner, cast(object, runner)), entry, call, feed)
+
+        assert str(error.value) == f"{modality} encoder rows for {first_id} are not cached"
         assert submitted == []
+        assert uploaded == []
+        assert hbm_uploads == []
         return
 
-    paged.forward(runner, entry, call, feed)
+    paged.forward(cast(Runner, cast(object, runner)), entry, call, feed)
 
-    assert len(submitted) == 1
+    assert len(submitted) == 2
     assert submitted[0].rows == ([4], [19])
-    assert len(submitted[0].overrides) == 1
-    replacement = submitted[0].overrides[0]
-    assert replacement.offset == 0
-    assert torch.equal(replacement.rows.rows, rows)
+    assert submitted[1].rows == ([5], [20])
+    assert len(submitted[0].overrides) == len(submitted[1].overrides) == 1
+    first_override = cast(DeviceOverride, cast(object, submitted[0].overrides[0]))
+    second_override = cast(DeviceOverride, cast(object, submitted[1].overrides[0]))
+    assert first_override.offset == 0
+    assert second_override.offset == 1
+    assert torch.equal(first_override.rows.rows, rows[first_id])
+    assert torch.equal(second_override.rows.rows, rows[second_id])
+    assert len(uploaded) == len(hbm_uploads) == 1
+    assert torch.equal(uploaded[0], torch.cat((rows[first_id], rows[second_id])))
+    uploaded_rows = hbm_uploads[0].rows
+    storage_pointer = uploaded_rows.untyped_storage().data_ptr()
+    assert first_override.rows.rows.untyped_storage().data_ptr() == storage_pointer
+    assert second_override.rows.rows.untyped_storage().data_ptr() == storage_pointer
+    assert first_override.rows.rows.storage_offset() == uploaded_rows.storage_offset()
+    assert second_override.rows.rows.storage_offset() == (
+        uploaded_rows.storage_offset() + rows[first_id].numel()
+    )

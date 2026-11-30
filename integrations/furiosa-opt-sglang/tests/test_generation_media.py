@@ -1,14 +1,31 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum, auto
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast, final
 
 import pytest
 import torch
 
-from furiosa_opt_engine.media import MediaSpanIndex
+import furiosa_opt_engine as engine
+from furiosa_opt_engine.media import (
+    MediaRows,
+    MediaSource,
+    MediaSpan,
+    MediaSpanIndex,
+    cached_rows,
+    upload_overrides,
+)
+from furiosa_opt_sglang.batch import Batch
+from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.generation import sequence
 from furiosa_opt_sglang.generation.media import spans
+from furiosa_opt_sglang.generation.model import Model
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 
 
 class Modality(Enum):
@@ -17,17 +34,120 @@ class Modality(Enum):
     AUDIO = auto()
 
 
+@dataclass(slots=True)
+class Source:
+    modality: str
+    rows: int
+
+
 def test_shared_media_span_index_selects_only_intersections() -> None:
-    index = MediaSpanIndex([(2, 4, 5, "image"), (7, 10, 8, "audio")])
+    index = MediaSpanIndex(
+        [
+            MediaSpan(start=2, stop=4, source_start=5, value="image"),
+            MediaSpan(start=7, stop=10, source_start=8, value="audio"),
+        ]
+    )
 
     assert index.intersect(0, 2) == ()
+    assert index.intersect(3, 3) == ()
     assert index.intersect(3, 8) == (
-        (3, 4, 6, "image"),
-        (7, 8, 8, "audio"),
+        MediaSpan(start=3, stop=4, source_start=6, value="image"),
+        MediaSpan(start=7, stop=8, source_start=8, value="audio"),
     )
     assert index.intersect(4, 7) == ()
     with pytest.raises(ValueError, match="media prompt spans overlap"):
-        MediaSpanIndex([(2, 5, 0, "image"), (4, 7, 0, "video")])
+        MediaSpanIndex(
+            [
+                MediaSpan(start=2, stop=5, source_start=0, value="image"),
+                MediaSpan(start=4, stop=7, source_start=0, value="video"),
+            ]
+        )
+    with pytest.raises(ValueError, match="media spans must be nonempty"):
+        MediaSpan(start=3, stop=3, source_start=0, value="empty")
+    with pytest.raises(ValueError, match="media span bounds must be integers"):
+        MediaSpan(start=True, stop=4, source_start=0, value="bool")
+    with pytest.raises(ValueError, match="media span bounds must be integers"):
+        MediaSpan(start=2, stop=cast(int, 4.5), source_start=0, value="float")
+    with pytest.raises(ValueError, match="prompt chunk bounds must be integers"):
+        index.intersect(3, cast(int, 4.5))
+    with pytest.raises(ValueError, match="prompt chunk bounds must be integers"):
+        index.intersect(True, 4)
+
+
+@pytest.mark.parametrize(
+    "many_spans",
+    [False, True],
+    ids=["one-span", "many-spans"],
+)
+def test_shared_media_selection_and_upload_is_one_transfer_with_row_aliases(
+    monkeypatch: pytest.MonkeyPatch, many_spans: bool
+) -> None:
+    uploads: list[torch.Tensor] = []
+    source = Source(modality="image", rows=4 if many_spans else 2)
+    rows = torch.arange(source.rows * 4, dtype=torch.bfloat16).reshape(source.rows, 4)
+    indexed: list[MediaSpan[MediaSource]] = [
+        MediaSpan[MediaSource](start=2, stop=4, source_start=0, value=source)
+    ]
+    if many_spans:
+        indexed.append(MediaSpan[MediaSource](start=7, stop=9, source_start=2, value=source))
+    index: MediaSpanIndex[MediaSource] = MediaSpanIndex(indexed)
+
+    def resolve(_source: MediaSource) -> object:
+        return rows
+
+    selected = cached_rows(index, 3, 9 if many_spans else 4, resolve)
+    expected_offsets = [0, 4] if many_spans else [0]
+    expected_rows = [rows[1:2], rows[2:4]] if many_spans else [rows[1:2]]
+    groups = [selected, [MediaRows(offset=1, rows=rows[:1])]]
+
+    @final
+    class DeviceRows:
+        rows: torch.Tensor
+
+        def __init__(self, rows: torch.Tensor) -> None:
+            self.rows = rows
+
+        def __getitem__(self, index: slice) -> DeviceRows:
+            return DeviceRows(self.rows[index])
+
+    @final
+    class HostTensor:
+        rows: torch.Tensor
+
+        def __init__(self, rows: torch.Tensor) -> None:
+            self.rows = rows
+
+        @classmethod
+        def from_dlpack(cls, rows: torch.Tensor) -> HostTensor:
+            return cls(rows)
+
+        def to_hbm(self, device: object) -> DeviceRows:
+            assert device is target_device
+            uploads.append(self.rows)
+            return DeviceRows(self.rows)
+
+    @final
+    class EmbeddingOverride:
+        offset: int
+        rows: DeviceRows
+
+        def __init__(self, offset: int, rows: DeviceRows) -> None:
+            self.offset = offset
+            self.rows = rows
+
+    target_device = cast(engine.Device, object())
+    monkeypatch.setattr(engine, "HostTensor", HostTensor)
+    monkeypatch.setattr(engine.decoder, "EmbeddingOverride", EmbeddingOverride, raising=False)
+
+    actual = upload_overrides(target_device, groups)
+
+    assert len(uploads) == 1
+    assert [override.offset for override in actual[0]] == expected_offsets
+    assert [override.offset for override in actual[1]] == [1]
+    assert torch.equal(uploads[0], torch.cat([*expected_rows, rows[:1]]))
+    for override, expected in zip(actual[0], expected_rows, strict=True):
+        assert torch.equal(cast(DeviceRows, cast(object, override.rows)).rows, expected)
+    assert torch.equal(cast(DeviceRows, cast(object, actual[1][0].rows)).rows, rows[:1])
 
 
 def request(rows: torch.Tensor | None, modality: Modality = Modality.VIDEO) -> SimpleNamespace:
@@ -39,15 +159,28 @@ def request(rows: torch.Tensor | None, modality: Modality = Modality.VIDEO) -> S
     return SimpleNamespace(multimodal_inputs=SimpleNamespace(mm_items=[item]))
 
 
+def test_media_span_cannot_select_rows_past_the_encoder_source() -> None:
+    source = Source(modality="image", rows=4)
+    index: MediaSpanIndex[MediaSource] = MediaSpanIndex(
+        [MediaSpan[MediaSource](start=2, stop=5, source_start=3, value=source)]
+    )
+    rows = torch.ones((4, 2), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError) as error:
+        cached_rows(index, 2, 5, lambda _source: rows)
+
+    assert str(error.value) == "image span source rows [3, 6) exceed 4 encoder rows"
+
+
 @pytest.mark.parametrize("modality", list(Modality))
 def test_cached_media_rows_follow_offsets_across_prefill_chunks(modality: Modality) -> None:
     rows = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
     state = request(rows, modality)
     actual = spans(state, 4, 8)
 
-    assert [(offset, values.shape[0]) for offset, values in actual] == [(0, 1), (3, 1)]
-    assert torch.equal(actual[0][1], rows[1:2])
-    assert torch.equal(actual[1][1], rows[2:3])
+    assert [(item.offset, item.rows.shape[0]) for item in actual] == [(0, 1), (3, 1)]
+    assert torch.equal(actual[0].rows, rows[1:2])
+    assert torch.equal(actual[1].rows, rows[2:3])
     index = state._furiosa_opt_media_index
     assert spans(state, 0, 3) == []
     assert state._furiosa_opt_media_index is index
@@ -59,6 +192,26 @@ def test_missing_cached_media_rows_fail_only_for_intersecting_rows(modality: Mod
         spans(request(None, modality), 7, 8)
 
     assert spans(request(None, modality), 0, 3) == []
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        (torch.ones(4, dtype=torch.bfloat16), "Gemma 4 encoder cache holds rank-2 BF16 rows"),
+        (torch.ones((4, 4), dtype=torch.float32), "Gemma 4 encoder cache holds rank-2 BF16 rows"),
+        (
+            torch.ones((3, 4), dtype=torch.bfloat16),
+            "video has 3 cached rows for 4 placeholder positions",
+        ),
+    ],
+)
+def test_malformed_cached_media_rows_are_rejected(rows: torch.Tensor, message: str) -> None:
+    state = request(rows)
+
+    with pytest.raises(ValueError) as error:
+        spans(state, 3, 9)
+
+    assert str(error.value) == message
 
 
 def test_unsupported_sglang_modality_is_rejected() -> None:
@@ -74,21 +227,31 @@ def test_unsupported_sglang_modality_is_rejected() -> None:
 def test_paged_request_consumes_framework_encoder_rows(
     monkeypatch: pytest.MonkeyPatch, modality: Modality, cached: bool
 ) -> None:
-    submitted: list[object] = []
+    submitted: list[Request] = []
 
+    @final
     class Request:
+        rows: list[list[int]]
+        overrides: object
+
         def __init__(self, rows: list[list[int]], *args: object, **kwargs: object) -> None:
             self.rows = rows
             self.overrides = kwargs["overrides"]
 
+    @final
     class Tensor:
+        rows: object
+
         def __init__(self, rows: object) -> None:
             self.rows = rows
 
         def __getitem__(self, index: slice) -> Tensor:
             return self
 
+    @final
     class HostTensor:
+        rows: object
+
         @classmethod
         def from_dlpack(cls, rows: object) -> HostTensor:
             if isinstance(rows, torch.Tensor):
@@ -102,17 +265,21 @@ def test_paged_request_consumes_framework_encoder_rows(
             assert device is decoder.device
             return Tensor(self.rows)
 
-    monkeypatch.setattr(sequence.engine.decoder, "Request", Request)
-    monkeypatch.setattr(
-        sequence.engine.decoder,
-        "EmbeddingOverride",
-        lambda offset, rows: SimpleNamespace(offset=offset, rows=rows),
-        raising=False,
-    )
-    monkeypatch.setattr(sequence.engine, "HostTensor", HostTensor)
+    @final
+    class Replacement:
+        offset: int
+        rows: Tensor
+
+        def __init__(self, offset: int, rows: Tensor) -> None:
+            self.offset = offset
+            self.rows = rows
+
+    monkeypatch.setattr(engine.decoder, "Request", Request)
+    monkeypatch.setattr(engine.decoder, "EmbeddingOverride", Replacement, raising=False)
+    monkeypatch.setattr(engine, "HostTensor", HostTensor)
 
     class Loaded:
-        def forward(self, requests: list[Request], storage: object) -> object:
+        def forward(self, requests: list[Request], _storage: object) -> object:
             submitted.extend(requests)
             return object()
 
@@ -136,16 +303,37 @@ def test_paged_request_consumes_framework_encoder_rows(
     if not cached:
         message = f"{modality.name.lower()} encoder rows are not cached"
         with pytest.raises(RuntimeError, match=message):
-            list(sequence.paged(model, decoder, pool, batch, snapshot, every=True, feed={}))
+            list(
+                sequence.paged(
+                    cast(Model, cast(object, model)),
+                    cast(Decoder, cast(object, decoder)),
+                    cast("ReqToTokenPool", cast(object, pool)),
+                    cast("ScheduleBatch", cast(object, batch)),
+                    cast(Batch, cast(object, snapshot)),
+                    every=True,
+                    feed={},
+                )
+            )
         assert submitted == []
         return
 
-    list(sequence.paged(model, decoder, pool, batch, snapshot, every=True, feed={}))
+    list(
+        sequence.paged(
+            cast(Model, cast(object, model)),
+            cast(Decoder, cast(object, decoder)),
+            cast("ReqToTokenPool", cast(object, pool)),
+            cast("ScheduleBatch", cast(object, batch)),
+            cast(Batch, cast(object, snapshot)),
+            every=True,
+            feed={},
+        )
+    )
 
     assert len(submitted) == 1
     assert submitted[0].rows == [[0], [0]]
+    assert isinstance(submitted[0].overrides, list)
     assert len(submitted[0].overrides) == 1
     assert encoder_rows is not None
-    replacement = submitted[0].overrides[0]
+    replacement = cast(list[Replacement], submitted[0].overrides)[0]
     assert replacement.offset == 0
-    assert torch.equal(replacement.rows.rows, encoder_rows)
+    assert torch.equal(cast(torch.Tensor, replacement.rows.rows), encoder_rows)

@@ -61,18 +61,27 @@ class FuriosaModelRunner(Runner):
         if not scheduler_output.num_scheduled_tokens:
             return self.kv_connector.no_forward(scheduler_output)
         self.kv_connector.pre_forward(scheduler_output)
-        match self.model:
-            case Decoder():
-                if has_ec_transfer():
-                    with ECConnectorModelRunnerMixin.maybe_get_ec_connector_output(
-                        scheduler_output, encoder_cache=self.encoder_cache
-                    ):
+        try:
+            match self.model:
+                case Decoder():
+                    if has_ec_transfer():
+                        with ECConnectorModelRunnerMixin.maybe_get_ec_connector_output(
+                            scheduler_output, encoder_cache=self.encoder_cache
+                        ):
+                            output = sequence.forward(self, self.model, scheduler_output)
+                    else:
                         output = sequence.forward(self, self.model, scheduler_output)
-                else:
-                    output = sequence.forward(self, self.model, scheduler_output)
-            case _:
-                assert_never(self.model)
-        self.kv_connector.finish_forward()
+                case _:
+                    assert_never(self.model)
+        except BaseException as forward_error:
+            # Media validation or upload can fail after connector loads have started.
+            try:
+                self.kv_connector.finish_forward()
+            except BaseException as cleanup_error:
+                raise forward_error from cleanup_error
+            raise
+        else:
+            self.kv_connector.finish_forward()
         if output is None:
             # Sampling reports the step's transfers with its tokens.
             return None

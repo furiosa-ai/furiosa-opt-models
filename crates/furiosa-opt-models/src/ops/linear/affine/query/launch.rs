@@ -19,8 +19,11 @@ use furiosa_opt_std::prelude::*;
 pub(crate) type Normalized<Hidden, All> =
     HbmTensor<bf16, Chip, m![All / 8, Hidden / 16, All % 8, Hidden % 16]>;
 
+type PairPeriod<Hidden, All> = super::matrix::Period<Hidden, TilePair, All>;
+type SinglePeriod<Hidden, All> = super::matrix::Period<Hidden, Tiles<1>, All>;
+
 /// A launch's live rows `live` and `staging`: what the value projection's form keeps from one
-/// period to the next.
+/// period to the next; staging also records its stored spans and tiles.
 pub struct Launch<Hidden: AxisName, F, All: AxisName> {
     live: Live<(), All>,
     staging: F,
@@ -80,10 +83,12 @@ impl<W, Hidden: AxisName, All: AxisName, Env>
 }
 
 /// A projection of a period of a pair of tiles or of a single tile.
-impl<'r, W, P, S, OP, OS, Env: Copy> Module<&'r Either<P, S>, Env, &mut ()> for Affine<W, ()>
+impl<'r, W, Hidden: AxisName, All: AxisName, OP, OS, Env: Copy>
+    Module<&'r Either<PairPeriod<Hidden, All>, SinglePeriod<Hidden, All>>, Env, &mut ()>
+    for Affine<W, ()>
 where
-    Self: for<'s> Module<&'r P, Env, &'s mut (), Output = OP>
-        + for<'s> Module<&'r S, Env, &'s mut (), Output = OS>,
+    Self: for<'s> Module<&'r PairPeriod<Hidden, All>, Env, &'s mut (), Output = OP>
+        + for<'s> Module<&'r SinglePeriod<Hidden, All>, Env, &'s mut (), Output = OS>,
 {
     type Output = Either<OP, OS>;
 
@@ -92,7 +97,7 @@ where
         device: &mut Device,
         env: Env,
         _: &mut (),
-        period: &'r Either<P, S>,
+        period: &'r Either<PairPeriod<Hidden, All>, SinglePeriod<Hidden, All>>,
     ) -> Self::Output {
         match period {
             Either::Left(rows) => Either::Left(self.forward(device, env, &mut (), rows)),

@@ -49,6 +49,34 @@ EMBEDDING_ALL = INVENTORY.task("embedding")
 EMBEDDING_WITNESS = INVENTORY.row("Qwen/Qwen3-Embedding-0.6B")
 RERANKING = INVENTORY.task("reranking")
 CLASSIFICATION = INVENTORY.task("classification")
+GEMMA4_MEDIA = {
+    "id": "unsloth/gemma-4-12b-it-NVFP4",
+    "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4",
+    "task": "multimodal",
+    "multimodal": True,
+    "context_length": 4096,
+    "chunked_prefill_size": 512,
+}
+MEDIA_REQUESTS = [
+    pytest.param(
+        "image_data",
+        "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/stop_sign.jpg",
+        "What is shown in this image? Answer briefly.",
+        id="image",
+    ),
+    pytest.param(
+        "video_data",
+        "https://huggingface.co/datasets/raushan-testing-hf/videos-test/resolve/main/sample_demo_1.mp4",
+        "What happens in this video? Answer briefly.",
+        id="video",
+    ),
+    pytest.param(
+        "audio_data",
+        "https://vllm-public-assets.s3.us-west-2.amazonaws.com/multimodal_asset/mary_had_lamb.ogg",
+        "Transcribe this audio.",
+        id="audio",
+    ),
+]
 WATERMARK_KEY = "0x5eed"
 WATERMARKED = DEFAULT | {
     "flags": [
@@ -75,7 +103,6 @@ PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 CACHE_DTYPE = "--kv-cache-dtype"
 """The one row flag SGLang reads as vLLM does; the others select vLLM's own loading."""
 TOP = 5
-
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     """Accuracy tests serve one checkpoint per signature, or every one under `--all-models`."""
@@ -221,7 +248,7 @@ class Chips:
         try:
             timeout = (
                 ENCODER_START_TIMEOUT_SECONDS
-                if row.get("task") == "encoder"
+                if row.get("task") in {"encoder", "multimodal"}
                 else SERVER_START_TIMEOUT_SECONDS
             )
             deadline = time.monotonic() + timeout
@@ -278,7 +305,7 @@ class Chips:
                         "sglang.launch_server",
                         "--model-path",
                         row["id"],
-                        *(["--revision", row["revision"]] if "revision" in row else []),
+                        *(["--revision", row["revision"]] if row.get("revision") else []),
                         *(["--is-embedding"] if pooling else []),
                         # SGLang serves `dimensions` only for Matryoshka embeddings, and its
                         # `--language-model-only` refuses most multimodal architectures, so a
@@ -286,7 +313,7 @@ class Chips:
                         "--json-model-override-args",
                         json.dumps(
                             {}
-                            if encoder
+                            if encoder or row.get("multimodal")
                             else {"is_matryoshka": True}
                             if embedding
                             else {"language_model_only": True}
@@ -295,9 +322,9 @@ class Chips:
                         *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
                         # Small budgets prefill prompts in chunks and batch two requests.
                         "--context-length",
-                        "128",
+                        str(row.get("context_length", 128)),
                         "--chunked-prefill-size",
-                        "32",
+                        str(row.get("chunked_prefill_size", 32)),
                         "--max-running-requests",
                         "2",
                         "--host",
@@ -369,6 +396,31 @@ class Server:
 
     def __call__(self, path: str, body: Mapping[str, object] | None = None) -> HTTPResponse:
         return self._send(path, dict(body) if body is not None else None)
+
+
+@pytest.mark.parametrize(("field", "media", "text"), MEDIA_REQUESTS)
+@pytest.mark.feature("Multimodal inputs (images, video, audio)")
+def test_gemma4_consumes_media_and_generates_text(
+    tmp_path_factory: pytest.TempPathFactory,
+    chips: Chips,
+    field: str,
+    media: str,
+    text: str,
+) -> None:
+    """A real Gemma 4 decoder step consumes each media input and returns a token."""
+    with chips.serve(tmp_path_factory, GEMMA4_MEDIA) as send:
+        with send(
+            "/generate",
+            {
+                "text": text,
+                field: media,
+                "sampling_params": {"temperature": 0, "max_new_tokens": 1, "ignore_eos": True},
+            },
+            timeout=600,
+        ) as response:
+            result = json.load(response)
+
+    assert len(result["output_ids"]) == 1
 
 
 @pytest.fixture(scope="module")
