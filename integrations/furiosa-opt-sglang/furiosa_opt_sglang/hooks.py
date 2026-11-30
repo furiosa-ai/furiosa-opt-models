@@ -14,6 +14,12 @@ def register() -> None:
         LinearAttnModelSpec,
         register_linear_attn_model,
     )
+    from sglang.srt.constants import (
+        GPU_MEMORY_ALL_TYPES,
+        GPU_MEMORY_TYPE_CUDA_GRAPH,
+        GPU_MEMORY_TYPE_KV_CACHE,
+        GPU_MEMORY_TYPE_WEIGHTS,
+    )
     from sglang.srt.managers.io_struct import (
         ReleaseMemoryOccupationReqInput,
         ReleaseMemoryOccupationReqOutput,
@@ -22,6 +28,7 @@ def register() -> None:
     )
     from sglang.srt.managers.scheduler_components.weight_updater import (
         SchedulerWeightUpdaterManager,
+        _export_static_state,  # pyright: ignore[reportPrivateUsage]
     )
     from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import register_stack_strategy
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
@@ -75,12 +82,38 @@ def register() -> None:
         # SGLang leaves the updater's worker untyped; the plugin replaces SGLang's worker.
         return cast("Worker", updater.tp_worker).runner.model
 
-    def released(
-        _result: ReleaseMemoryOccupationReqOutput,
+    def release_memory(
         updater: SchedulerWeightUpdaterManager,
         request: ReleaseMemoryOccupationReqInput,
-    ) -> None:
-        release(module(updater), request.tags, updater.flush_cache)
+    ) -> ReleaseMemoryOccupationReqOutput:
+        # SGLang 0.5.22 synchronizes the default torch accelerator. RNGD memory belongs to the
+        # engine, so retain SGLang's bookkeeping and let the engine synchronize its own device.
+        scheduler = updater.scheduler
+        assert updater.is_fully_idle(
+            ignore_waiting=scheduler is not None and scheduler._engine_paused
+        ), "release_memory_occupation should be called only when server is idle."
+
+        tags = request.tags or GPU_MEMORY_ALL_TYPES
+        model = module(updater)
+        if GPU_MEMORY_TYPE_WEIGHTS in tags:
+            updater._assert_weight_cache_inactive(  # pyright: ignore[reportPrivateUsage]
+                "release_memory_occupation"
+            )
+
+        updater.offload_tags.update(tags)
+        # The platform admits only non-disaggregated serving.
+        if GPU_MEMORY_TYPE_KV_CACHE in tags:
+            updater.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+            updater.flush_cache()
+        if GPU_MEMORY_TYPE_WEIGHTS in tags:
+            updater.stashed_model_static_state = _export_static_state(model)
+            torch.distributed.barrier(updater.tp_cpu_group)
+            updater.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
+        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+            updater.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
+
+        release(model, request.tags, updater.flush_cache)
+        return ReleaseMemoryOccupationReqOutput()
 
     def resumed(
         _result: ResumeMemoryOccupationReqOutput,
@@ -162,7 +195,7 @@ def register() -> None:
             saver,
         ),
         # Releasing and resuming memory by tag move the engine's weights and cache storage.
-        (f"{manager}.release_memory_occupation", HookType.AFTER, released),
+        (f"{manager}.release_memory_occupation", HookType.REPLACE, release_memory),
         (f"{manager}.resume_memory_occupation", HookType.AFTER, resumed),
         # Watermarking keeps every other check SGLang makes of its options.
         (
