@@ -5,9 +5,9 @@ use crate::ops::pointwise::add::Add;
 
 pub(super) fn prepare<H: AxisName, I: AxisName, R: AxisName, const W: usize>(
     device: &mut Device,
-    gate: &Panels<H, I>,
-    up: &Panels<H, I>,
-    down: &Down<I, H>,
+    gate: &Panels<H, I, &Hbm>,
+    up: &Panels<H, I, &Hbm>,
+    down: &Down<I, H, &Hbm>,
     input: &Owned<H, R>,
     entry: Entry<H, I>,
     product: &mut Products<I, R>,

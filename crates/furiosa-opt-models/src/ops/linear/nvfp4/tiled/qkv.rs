@@ -7,6 +7,7 @@ use super::prefetch::{Points, Stage};
 use crate::modules::generic::collection::View;
 use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::ops::normalization::span::Owned;
+use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 type Cluster<O> = m![O / (O / 2)];
@@ -23,9 +24,9 @@ pub type StoredScales<H, O> = m![O / (O / 8), H / 64, O % (O / 8), H % 64 / 16];
 
 /// Packed checkpoint tensors, reordered once on the host into contraction slices.
 #[derive(DeviceSend, crate::load::Load)]
-pub struct QkvProjection<H: AxisName, O: AxisName> {
+pub struct QkvProjection<H: AxisName, O: AxisName, X: Memory = Hbm> {
     #[load(rename = "")]
-    pub weights: Weights<H, O, Stored<H, O>, StoredScales<H, O>>,
+    pub weights: Weights<H, O, Stored<H, O>, StoredScales<H, O>, X>,
 }
 impl<H: AxisName, O: AxisName> QkvProjection<H, O> {
     #[cfg(test)]
@@ -88,19 +89,25 @@ type PackRows<R, const N: usize> = m![R % { N } / 4];
 type DirectTiles<R, const W: usize> = m![R % 128 / { W }];
 type WaveCount<R, const W: usize> = m![R % { W } / 128];
 
-impl<H: AxisName, O: AxisName, const N: usize> View<N> for QkvProjection<H, O> {
-    type Storage = <Weights<H, O, Stored<H, O>, StoredScales<H, O>> as View<N>>::Storage;
-    type Layer = Self;
-    fn view(storage: &Self::Storage, layer: usize) -> Self {
-        Self {
-            weights: <Weights<H, O, Stored<H, O>, StoredScales<H, O>> as View<N>>::view(
+impl<H: AxisName, O: AxisName, X: Memory, const N: usize> View<N> for QkvProjection<H, O, X>
+where
+    Weights<H, O, Stored<H, O>, StoredScales<H, O>, X>:
+        for<'a> View<N, Layer<'a> = Weights<H, O, Stored<H, O>, StoredScales<H, O>, &'a Hbm>>,
+{
+    type Storage = <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::Storage;
+    type Layer<'a> = QkvProjection<H, O, &'a Hbm>;
+
+    fn view<'a>(storage: &'a Self::Storage, layer: usize) -> Self::Layer<'a> {
+        QkvProjection {
+            weights: <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::view(
                 storage, layer,
             ),
         }
     }
-    fn stack(layers: [Self; N], cx: &mut crate::load::Context<'_>) -> Self::Storage {
-        <Weights<H, O, Stored<H, O>, StoredScales<H, O>> as View<N>>::stack(
-            layers.map(|layer| layer.weights),
+
+    fn stack(layers: Vec<Self>, cx: &mut crate::load::Context<'_>) -> Self::Storage {
+        <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::stack(
+            layers.into_iter().map(|layer| layer.weights).collect(),
             cx,
         )
     }
@@ -128,7 +135,7 @@ pub(crate) fn prepared<H: AxisName, O: AxisName>(
 }
 pub(crate) fn prepare<H: AxisName, O: AxisName>(
     device: &mut Device,
-    projection: &QkvProjection<H, O>,
+    projection: &QkvProjection<H, O, &Hbm>,
     rows: usize,
 ) -> Weight<H, O> {
     let packed = stage(device, projection);
@@ -136,7 +143,7 @@ pub(crate) fn prepare<H: AxisName, O: AxisName>(
 }
 pub(crate) fn stage<H: AxisName, O: AxisName>(
     device: &mut Device,
-    projection: &QkvProjection<H, O>,
+    projection: &QkvProjection<H, O, &Hbm>,
 ) -> Staged<H, O> {
     let codes: DmTensor<
         f4e2m1,
@@ -241,7 +248,7 @@ fn fill<H: AxisName, R: AxisName, const W: usize>(
 /// scaled block sum before local and inter-slice reduction, without output spills.
 fn output_factor<H: AxisName, O: AxisName>(
     device: &mut Device,
-    projection: &QkvProjection<H, O>,
+    projection: &QkvProjection<H, O, &Hbm>,
 ) -> DmTensor<f32, Chip, Cl, Sl<H>, m![1 # 8]> {
     let landed: DmTensor<f32, Chip, m![2], m![1 # 256], m![1 # 8]> =
         projection.weights.contract.output.to_dm(&mut device.tdma);
@@ -259,7 +266,7 @@ fn output_factor<H: AxisName, O: AxisName>(
 
 fn project<H: AxisName, O: AxisName, R: AxisName, const W: usize>(
     device: &mut Device,
-    projection: &QkvProjection<H, O>,
+    projection: &QkvProjection<H, O, &Hbm>,
     weight: &Weight<H, O>,
     input: &Operand<H, R, W>,
 ) -> Values<O, R, W> {
@@ -307,12 +314,12 @@ fn project<H: AxisName, O: AxisName, R: AxisName, const W: usize>(
 
 fn project_restored<H: AxisName, O: AxisName, R: AxisName, const W: usize>(
     device: &mut Device,
-    projection: &QkvProjection<H, O>,
+    projection: &QkvProjection<H, O, &Hbm>,
     weight: &Restored<H, O>,
     input: &Operand<H, R, W>,
     groups: usize,
 ) -> Values<O, R, W> {
-    let factor = block::scalar::<Cl, Reduced<O, R, W>>(device, &projection.weights.contract.output);
+    let factor = block::scalar::<Cl, Reduced<O, R, W>>(device, projection.weights.contract.output);
     let mut output = Values::new();
     let products = device
         .main
@@ -367,9 +374,9 @@ fn land<O: AxisName, R: AxisName, const W: usize, const HALF: usize>(
 pub(crate) fn consume<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
     device: &mut Device,
     projections: (
-        &QkvProjection<H, Q>,
-        &QkvProjection<H, K>,
-        &QkvProjection<H, K>,
+        &QkvProjection<H, Q, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
     ),
     weights: (&Weight<H, Q>, &Weight<H, K>, &Weight<H, K>),
     input: &Owned<H, R>,
@@ -490,9 +497,9 @@ pub(crate) fn consume<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
 fn single<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
     device: &mut Device,
     projections: (
-        &QkvProjection<H, Q>,
-        &QkvProjection<H, K>,
-        &QkvProjection<H, K>,
+        &QkvProjection<H, Q, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
     ),
     weights: (&Weight<H, Q>, &Weight<H, K>, &Weight<H, K>),
     stored: &StoredRows<H, R>,
@@ -532,9 +539,9 @@ fn single<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
 fn single_tile<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, const W: usize>(
     device: &mut Device,
     projections: (
-        &QkvProjection<H, Q>,
-        &QkvProjection<H, K>,
-        &QkvProjection<H, K>,
+        &QkvProjection<H, Q, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
     ),
     weights: (&Weight<H, Q>, &Weight<H, K>, &Weight<H, K>),
     stored: &StoredRows<H, R>,
@@ -608,9 +615,9 @@ fn two_restored<
 >(
     device: &mut Device,
     projections: (
-        &QkvProjection<H, Q>,
-        &QkvProjection<H, K>,
-        &QkvProjection<H, K>,
+        &QkvProjection<H, Q, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
     ),
     weights: (&Weight<H, Q>, &Weight<H, K>, &Weight<H, K>),
     stored: &StoredRows<H, R>,
@@ -663,9 +670,9 @@ fn run_restored<
 >(
     device: &mut Device,
     projections: (
-        &QkvProjection<H, Q>,
-        &QkvProjection<H, K>,
-        &QkvProjection<H, K>,
+        &QkvProjection<H, Q, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
+        &QkvProjection<H, K, &Hbm>,
     ),
     weights: (&Weight<H, Q>, &Weight<H, K>, &Weight<H, K>),
     lanes: Operand<H, R, W>,
@@ -721,6 +728,7 @@ mod tests {
     use crate::ops::linear::nvfp4::tiled::Blocks;
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
     use crate::tensor::form::BlockScaled;
+    use crate::tensor::memory::Hbm;
     use crate::tensor::scalar::Value as Count;
     use fixtures::*;
     use furiosa_opt_std::{prelude::*, runtime::launch};
@@ -728,9 +736,9 @@ mod tests {
     #[device(chip = 1)]
     fn shared(
         device: &mut Device,
-        q: &QkvProjection<Hidden, OutputWidth>,
-        k: &QkvProjection<Hidden, KvWidth>,
-        v: &QkvProjection<Hidden, KvWidth>,
+        q: &QkvProjection<Hidden, OutputWidth, &Hbm>,
+        k: &QkvProjection<Hidden, KvWidth, &Hbm>,
+        v: &QkvProjection<Hidden, KvWidth, &Hbm>,
         count: &Count,
         input: &HbmTensor<bf16, m![1], m![Rows, Hidden]>,
     ) -> (
@@ -768,6 +776,7 @@ mod tests {
             fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![-0.5; 8]).await;
         let input = input::<Hidden>(&mut device).await;
         let original = fixtures::read::<_, m![Rows, Hidden]>(&mut device.pdma, &input).await;
+        let layer = (borrowed(&qn), borrowed(&kn), borrowed(&vn));
         // DMA capacities, direct/restored cutover, paired waves, and every tail capacity.
         for rows in [
             1, 8, 9, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 264, 265, 272, 273, 288, 289, 320,
@@ -777,9 +786,12 @@ mod tests {
             padded[rows * Hidden::SIZE..].fill(bf16::from_f32(f32::NAN));
             let input = fixtures::upload::<bf16, m![Rows, Hidden]>(&mut device.pdma, padded).await;
             let count = count(&mut device, rows).await;
-            let (qo, ko, vo) = launch(shared, (&mut device, &qn, &kn, &vn, &count, &input))
-                .await
-                .unwrap();
+            let (qo, ko, vo) = launch(
+                shared,
+                (&mut device, &layer.0, &layer.1, &layer.2, &count, &input),
+            )
+            .await
+            .unwrap();
             let kh = fixtures::read::<_, m![Rows, KvWidth]>(&mut device.pdma, &ko).await;
             let vh = fixtures::read::<_, m![Rows, KvWidth]>(&mut device.pdma, &vo).await;
             assert!(
@@ -832,6 +844,7 @@ mod tests {
                 QkvProjection::<Hidden, OutputWidth>::reorder::<16, _>(&scales),
             )
             .await;
+        let layer = (borrowed(&qn), borrowed(&kn), borrowed(&vn));
         // Distinct row values detect reuse of the first operand in a prefetched tail.
         for rows in [32, 33, 257] {
             let input = fixtures::upload::<bf16, m![Rows, Hidden]>(
@@ -847,9 +860,12 @@ mod tests {
             )
             .await;
             let count = fixtures::count(&mut device, rows).await;
-            let (q, _, _) = launch(shared, (&mut device, &qn, &kn, &vn, &count, &input))
-                .await
-                .unwrap();
+            let (q, _, _) = launch(
+                shared,
+                (&mut device, &layer.0, &layer.1, &layer.2, &count, &input),
+            )
+            .await
+            .unwrap();
             let values = fixtures::read::<_, m![Rows, OutputWidth]>(&mut device.pdma, &q).await;
             for (i, value) in values.iter().take(rows * OutputWidth::SIZE).enumerate() {
                 let expected = (if i % OutputWidth::SIZE % 2 == 0 {
@@ -895,6 +911,7 @@ mod tests {
         for factor in [1.3_f32, -0.7, 2.0_f32.powi(-120)] {
             qn.weights.contract.output =
                 fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![factor; 8]).await;
+            let layer = (borrowed(&qn), borrowed(&kn), borrowed(&vn));
             let expected = 3072.0_f64 * factor as f64;
             let rounded = bf16::from_f32(expected as f32);
             assert_ne!(rounded.to_f32(), 0.0);
@@ -902,9 +919,12 @@ mod tests {
             let tolerance = 0.5 * ulp + 1e-6 * expected.abs();
             for rows in [32, 33] {
                 let count = fixtures::count(&mut device, rows).await;
-                let (q, _, _) = launch(shared, (&mut device, &qn, &kn, &vn, &count, &input))
-                    .await
-                    .unwrap();
+                let (q, _, _) = launch(
+                    shared,
+                    (&mut device, &layer.0, &layer.1, &layer.2, &count, &input),
+                )
+                .await
+                .unwrap();
                 let values = fixtures::read::<_, m![Rows, OutputWidth]>(&mut device.pdma, &q).await;
                 for (index, value) in values.iter().take(rows * OutputWidth::SIZE).enumerate() {
                     let actual = value.to_f32() as f64;

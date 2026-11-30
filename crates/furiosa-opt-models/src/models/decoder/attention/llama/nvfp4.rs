@@ -13,7 +13,7 @@ use crate::modules::generic::collection::Stack;
 use crate::ops::attention::full;
 use crate::ops::index::{gather::Gather, scatter::Scatter};
 use crate::ops::linear::nvfp4::tiled::{mlp::Mlp, output::Output, qkv::QkvProjection};
-use crate::ops::rotary::Rotary;
+use crate::ops::rotary::{self, Rotary, group::Table};
 use crate::ops::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
 use crate::specialize::attention::Decode;
 use crate::tensor::{
@@ -25,46 +25,65 @@ use crate::tensor::{
 use furiosa_opt_std::prelude::*;
 use std::{io, marker::PhantomData};
 
-/// The served causal model: a native catalog tree and validated, unused cache calibration.
+/// The served causal model `M`: a native catalog tree and validated, unused cache calibration.
 #[derive(DeviceSend, Load)]
-pub struct ForCausalLM {
+pub struct ForCausalLM<M = Model> {
     #[load(rename = "")]
-    pub model: attention::ForCausalLM<
-        Size,
-        launch::Over<Size, Body, form::Nvfp4BlockScaled<W4A16>>,
-        qwen3::LmHead<Size, Hbm>,
-        form::Nvfp4BlockScaled<W4A16>,
-    >,
+    pub model: M,
     #[load(rename = "", with = calibration)]
     pub calibration: Calibration,
 }
 
+/// The catalog's causal model over leaves in memory `X`, its layers held as `K` and its rotary
+/// table as `F`.
+pub type Model<X = Hbm, K = Stack, F = Table<launch::Positions<Size>, rotary::Row<Head>>> =
+    attention::ForCausalLM<
+        Size,
+        launch::Over<Size, Body<X, K>, form::Nvfp4BlockScaled<W4A16>, F>,
+        qwen3::LmHead<Size, X>,
+        form::Nvfp4BlockScaled<W4A16>,
+    >;
+
 /// Source: <https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/llama/modeling_llama.py>.
-pub type Catalog = attention::Qwen2ForCausalLM<
+pub type Catalog<X = Hbm, K = Stack> = attention::Qwen2ForCausalLM<
     Named<
         "embed_tokens",
-        Embedding<Vocabulary, Hidden, Chip, Weight<m![Vocabulary, Hidden], Chip>>,
+        Embedding<
+            Vocabulary,
+            Hidden,
+            Chip,
+            Weight<
+                m![Vocabulary, Hidden],
+                Chip,
+                <X as Memory>::Tensor<bf16, Chip, m![Vocabulary, Hidden]>,
+            >,
+        >,
     >,
-    Qkv,
+    Qkv<X>,
     Rotary<Head, Head, bf16>,
     Scatter,
     Gather,
     full::Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
-    Named<"o_proj", Output<QWidth, Hidden>>,
-    Mlp<Hidden, Intermediate>,
-    Norm,
+    Named<"o_proj", Output<QWidth, Hidden, X>>,
+    Mlp<Hidden, Intermediate, X>,
+    Norm<X>,
     Add,
-    qwen3::LmHead<Size, Hbm>,
+    qwen3::LmHead<Size, X>,
     DEPTH,
-    Stack,
+    K,
 >;
-pub type Body = Catalog::Body;
-pub type Qkv = Projection<
-    Named<"q_proj", QkvProjection<Hidden, QWidth>>,
-    Named<"k_proj", QkvProjection<Hidden, KvWidth>>,
-    Named<"v_proj", QkvProjection<Hidden, KvWidth>>,
+pub type Body<X = Hbm, K = Stack> = Catalog<X, K>::Body;
+pub type Qkv<X = Hbm> = Projection<
+    Named<"q_proj", QkvProjection<Hidden, QWidth, X>>,
+    Named<"k_proj", QkvProjection<Hidden, KvWidth, X>>,
+    Named<"v_proj", QkvProjection<Hidden, KvWidth, X>>,
 >;
-pub type Norm = RmsNorm<Hidden, EPSILON, Chip>;
+pub type Norm<X = Hbm> = RmsNorm<
+    Hidden,
+    EPSILON,
+    Chip,
+    Weight<m![Hidden], Chip, <X as Memory>::Tensor<bf16, Chip, m![Hidden]>>,
+>;
 
 /// The 8B geometry with Llama 3.1's scaled rotary spectrum and position table.
 pub struct Size;

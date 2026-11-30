@@ -242,12 +242,12 @@ fn last<H: AxisName, I: AxisName, R: AxisName>(
     weight: &Weight<H, I>,
     previous: &Both<I, R>,
     term: usize,
-    scales: &super::super::Scales,
+    scales: &super::super::Scales<&Scale>,
     mut current: Lanes<H, I, R>,
     rows: usize,
 ) -> (Ready<I, R>, Lanes<H, I, R>) {
     axes![Side = 2];
-    let factor = block::scalar::<Cluster<I>, Slices<I, R>>(device, &scales.output);
+    let factor = block::scalar::<Cluster<I>, Slices<I, R>>(device, scales.output);
     let mut part = Part::<I, R>::new();
     let mut output = Ready::new();
     let waves = rows.div_ceil(128);
@@ -296,9 +296,9 @@ fn last<H: AxisName, I: AxisName, R: AxisName>(
 
 pub(super) fn sweep<H: AxisName, I: AxisName, R: AxisName>(
     device: &mut Device,
-    gate: &Panels<H, I>,
-    up: &Panels<H, I>,
-    down: &Down<I, H>,
+    gate: &Panels<H, I, &Hbm>,
+    up: &Panels<H, I, &Hbm>,
+    down: &Down<I, H, &Hbm>,
     normalized: &Owned<H, R>,
     rows: usize,
     entry: super::Entry<H, I>,

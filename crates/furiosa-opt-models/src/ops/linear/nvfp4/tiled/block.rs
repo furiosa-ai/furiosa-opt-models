@@ -40,10 +40,10 @@ pub(crate) fn scalar<C: M, S: M>(
 /// Apply the tensor-scale product once, after every contraction partial has accumulated in FP32.
 pub(crate) fn finish<C: M, S: M, E: M + 'static>(
     device: &mut Device,
-    scales: &Scales,
+    scales: &Scales<&Scale>,
     input: DmTensor<f32, Chip, C, S, E>,
 ) -> DmTensor<bf16, Chip, C, S, E> {
-    let factor = scalar::<C, S>(device, &scales.output);
+    let factor = scalar::<C, S>(device, scales.output);
     // SAFETY: flatten the same contiguous local elements without changing chip/slice ownership.
     let input = unsafe { input.reshape::<Chip, C, S, m![{ Symbol<Flat<E>> }]>() };
     let output: DmTensor<bf16, Chip, C, S, m![{ Symbol<Flat<E>> }]> = device
