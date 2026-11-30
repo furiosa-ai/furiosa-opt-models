@@ -4,6 +4,7 @@
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
 use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::*};
 use crate::models::decoder::launch;
+use crate::modules::generic::collection::{Interval, Stack};
 use crate::modules::language::Backbone;
 use crate::modules::residual::Residual;
 use crate::ops::attention::full::paged::Retained;
@@ -14,8 +15,11 @@ use crate::ops::normalization::{
     span::{self, Span, Stage},
 };
 use crate::ops::pointwise::add::Add;
+use crate::ops::rotary::{self, group::Table};
 use crate::tensor::live::{Fill, Live, Spill};
+use crate::tensor::memory::Hbm;
 use crate::tensor::parallel::Chip;
+use crate::tensor::scalar::Value;
 use crate::{Module, Op, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 
@@ -23,13 +27,14 @@ mod prefetch;
 type Capacity = launch::Capacity<Size>;
 type Reach = <Size as crate::specialize::attention::Decode>::Reach;
 type Slots = <Size as crate::specialize::attention::Decode>::Slots;
+type Rotation<'w> = &'w Table<launch::Positions<Size>, rotary::Row<Head>>;
 
-impl<'i, 'a, 's, 'b, Env>
+impl<'i, 'a, 's, 'b, 'w, Env>
     Module<
         &'i mut launch::Input<'a, Size>,
         Env,
         launch::State<'s, Size, [launch::Layer<'b>; DEPTH]>,
-    > for ForCausalLM
+    > for ForCausalLM<Model<&'w Hbm, Stack<Interval<Value>>, Rotation<'w>>>
 {
     type Output = ();
     fn forward(
@@ -215,11 +220,11 @@ impl<'i, 'a, 's, 'b, Env>
 
 /// Exercise the production MLP-to-next-layer prefetch before normalizing and projecting.
 #[cfg(test)]
-pub fn inspect_transition(
+pub fn inspect_transition<'w>(
     device: &mut Device,
-    mlp: &mlp::Mlp<Hidden, Intermediate>,
-    norm: &Norm,
-    qkv: &Qkv,
+    mlp: &mlp::Mlp<Hidden, Intermediate, &'w Hbm>,
+    norm: &Norm<&'w Hbm>,
+    qkv: &Qkv<&'w Hbm>,
     input: &span::Owned<Hidden, Span>,
     rows: usize,
 ) -> (

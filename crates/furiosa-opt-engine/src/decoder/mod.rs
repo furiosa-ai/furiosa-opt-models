@@ -414,6 +414,9 @@ impl Root for llama::nvfp4::ForCausalLM {
     type Place = launch::Tokens<llama::nvfp4::Size>;
     type Row = m![1];
     type Adapting = Infallible;
+    type View<'a> = llama::nvfp4::ForCausalLM<
+        llama::nvfp4::Model<&'a Hbm, LaunchStack, Rotation<'a, llama::nvfp4::Size>>,
+    >;
 }
 
 type Size8B = furiosa_opt_models::models::decoder::attention::qwen3::Size<"8B">;

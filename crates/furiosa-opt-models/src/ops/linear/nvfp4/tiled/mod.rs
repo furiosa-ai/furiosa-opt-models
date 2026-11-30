@@ -6,8 +6,9 @@ use crate::modules::generic::collection::View;
 use crate::tensor::{
     form::{
         BlockScaled,
-        nvfp4::{self, Scale},
+        nvfp4::{self, Held, Scale},
     },
+    memory::{Hbm, Memory},
     parallel::Chip,
 };
 use furiosa_opt_std::prelude::*;
@@ -22,31 +23,31 @@ pub mod panels;
 pub(crate) mod prefetch;
 pub mod qkv;
 
-/// The existing block-scaled form with each kernel's packed storage mapping.
-/// Canonical checkpoint tensors are transposed by the host upload, never at runtime.
-pub type Weights<I, O, W, B> = BlockScaled<
+/// The existing block-scaled form with each kernel's packed storage mapping, every leaf in
+/// memory `X`. Canonical checkpoint tensors are transposed by the host upload, never at runtime.
+pub type Weights<I, O, W, B, X = Hbm> = Coded<
     I,
     O,
-    f4e2m1,
-    f8e4m3,
-    nvfp4::Scales<I, O>,
-    Scales,
-    Chip,
-    HbmTensor<f4e2m1, Chip, W>,
-    Blocks<I, O, B>,
+    <X as Memory>::Tensor<f4e2m1, Chip, W>,
+    Blocks<I, O, B, <X as Memory>::Tensor<f8e4m3, Chip, B>>,
+    Held<X>,
 >;
 
-/// A scale per 16 canonical input features, uploaded into a kernel's storage mapping.
-/// The explicit source shape avoids inferring checkpoint axes from a partitioned mapping.
+/// [`Weights`] by its leaves: the codes `K`, their block scales `T` and the tensor scale `S`.
+type Coded<I, O, K, T, S> =
+    BlockScaled<I, O, f4e2m1, f8e4m3, nvfp4::Scales<I, O>, Scales<S>, Chip, K, T>;
+
+/// A scale per 16 canonical input features in a kernel's storage mapping, held as `T`, owned or
+/// borrowed. The explicit source shape avoids inferring checkpoint axes from a partitioned mapping.
 #[derive(DeviceSend, Load)]
 #[load(tree)]
-pub struct Blocks<I: AxisName, O: AxisName, B: M> {
-    pub tensor: HbmTensor<f8e4m3, Chip, B>,
-    shape: PhantomData<fn() -> (I, O)>,
+pub struct Blocks<I: AxisName, O: AxisName, B: M, T = HbmTensor<f8e4m3, Chip, B>> {
+    pub tensor: T,
+    shape: PhantomData<fn() -> (I, O, B)>,
 }
 
-impl<I: AxisName, O: AxisName, B: M> Blocks<I, O, B> {
-    pub(crate) fn new(tensor: HbmTensor<f8e4m3, Chip, B>) -> Self {
+impl<I: AxisName, O: AxisName, B: M, T> Blocks<I, O, B, T> {
+    pub(crate) fn new(tensor: T) -> Self {
         Self {
             tensor,
             shape: PhantomData,
@@ -55,7 +56,7 @@ impl<I: AxisName, O: AxisName, B: M> Blocks<I, O, B> {
 }
 
 impl<'a, I: AxisName, O: AxisName, W: M + 'static, B: M + 'static> Load<&'a Checkpoint>
-    for Weights<I, O, W, B>
+    for Coded<I, O, HbmTensor<f4e2m1, Chip, W>, Blocks<I, O, B>, Scale>
 {
     fn load(cx: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         cx.checkpoint(from, |cx| Self::read(from, cx, "weight"))
@@ -63,12 +64,12 @@ impl<'a, I: AxisName, O: AxisName, W: M + 'static, B: M + 'static> Load<&'a Chec
 }
 
 impl<'t, 's, I: AxisName, O: AxisName, W: M + 'static, B: M + 'static>
-    Load<(&'t mut Weights<I, O, W, B>, &'s Checkpoint)> for &'t mut Weights<I, O, W, B>
+    Load<(
+        &'t mut Coded<I, O, HbmTensor<f4e2m1, Chip, W>, Blocks<I, O, B>, Scale>,
+        &'s Checkpoint,
+    )> for &'t mut Coded<I, O, HbmTensor<f4e2m1, Chip, W>, Blocks<I, O, B>, Scale>
 {
-    fn load(
-        cx: &mut Context<'_>,
-        (into, from): (&'t mut Weights<I, O, W, B>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
+    fn load(cx: &mut Context<'_>, (into, from): (Self, &'s Checkpoint)) -> Result<Self, LoadError> {
         cx.checkpoint(from, |cx| into.update(from, cx, "weight"))?;
         Ok(into)
     }
@@ -99,25 +100,25 @@ impl<'t, 's, I: AxisName, O: AxisName, B: M + 'static>
     }
 }
 
-impl<I: AxisName, O: AxisName, B: M, const N: usize> View<N> for Blocks<I, O, B> {
-    type Storage = <HbmTensor<f8e4m3, Chip, B> as View<N>>::Storage;
-    type Layer = Self;
-    fn view(storage: &Self::Storage, layer: usize) -> Self {
-        Self::new(<HbmTensor<f8e4m3, Chip, B> as View<N>>::view(
-            storage, layer,
-        ))
+impl<I: AxisName, O: AxisName, B: M, T: View<N>, const N: usize> View<N> for Blocks<I, O, B, T> {
+    type Storage = T::Storage;
+    type Layer<'a> = Blocks<I, O, B, T::Layer<'a>>;
+
+    fn view<'a>(storage: &'a Self::Storage, layer: usize) -> Self::Layer<'a> {
+        Blocks::new(T::view(storage, layer))
     }
-    fn stack(layers: [Self; N], cx: &mut Context<'_>) -> Self::Storage {
-        <HbmTensor<f8e4m3, Chip, B> as View<N>>::stack(layers.map(|layer| layer.tensor), cx)
+
+    fn stack(layers: Vec<Self>, cx: &mut Context<'_>) -> Self::Storage {
+        T::stack(layers.into_iter().map(|layer| layer.tensor).collect(), cx)
     }
 }
 
-/// Only the weight tensor scale participates in W4A16 arithmetic. Input calibration is
-/// validated when loading and discarded; activations and cached keys/values remain BF16.
+/// Only the weight tensor scale participates in W4A16 arithmetic, held as `T`. Input calibration
+/// is validated when loading and discarded; activations and cached keys/values remain BF16.
 #[derive(DeviceSend, Load)]
 #[load(tree)]
-pub struct Scales {
-    pub output: Scale,
+pub struct Scales<T = Scale> {
+    pub output: T,
 }
 
 impl<'a> Load<&'a Checkpoint> for Scales {
@@ -149,16 +150,18 @@ impl<'t, 's> Load<(&'t mut Scales, &'s Checkpoint)> for &'t mut Scales {
     }
 }
 
-impl<const N: usize> View<N> for Scales {
-    type Storage = <Scale as View<N>>::Storage;
-    type Layer = Self;
-    fn view(storage: &Self::Storage, layer: usize) -> Self {
-        Self {
-            output: <Scale as View<N>>::view(storage, layer),
+impl<T: View<N>, const N: usize> View<N> for Scales<T> {
+    type Storage = T::Storage;
+    type Layer<'a> = Scales<T::Layer<'a>>;
+
+    fn view<'a>(storage: &'a Self::Storage, layer: usize) -> Self::Layer<'a> {
+        Scales {
+            output: T::view(storage, layer),
         }
     }
-    fn stack(layers: [Self; N], cx: &mut Context<'_>) -> Self::Storage {
-        <Scale as View<N>>::stack(layers.map(|layer| layer.output), cx)
+
+    fn stack(layers: Vec<Self>, cx: &mut Context<'_>) -> Self::Storage {
+        T::stack(layers.into_iter().map(|layer| layer.output).collect(), cx)
     }
 }
 
@@ -204,6 +207,7 @@ fn tensor_scale(
 mod tests {
     // Scalar oracle and transfers shared by the child projection tests.
     use crate::{
+        load::{Context, Load},
         ops::linear::nvfp4::tiled::Scales,
         tensor::{form::nvfp4::Scale, scalar::Value as Count},
     };
@@ -219,7 +223,7 @@ mod tests {
     /// Checkpoint scales retain the canonical matrix shape and finite, nonnegative E4M3 values.
     #[test]
     fn reads_canonical_block_scales() {
-        use crate::load::{Checkpoint, Context, LoadError};
+        use crate::load::{Checkpoint, LoadError};
         use safetensors::Dtype;
         axes![I = 32, O = 2];
         let read = |dtype, shape: &[usize], bytes: Vec<u8>| {
@@ -286,6 +290,11 @@ mod tests {
         tensor: &HbmTensor<D, m![1], Shape>,
     ) -> Vec<D> {
         tensor.to_host::<Shape>(pdma).await.unwrap().into_vec()
+    }
+
+    /// `tree` with its leaves borrowed, as a layer of a loaded stack holds them.
+    pub(super) fn borrowed<'a, T: Load<&'a U>, U>(tree: &'a U) -> T {
+        T::load(&mut Context::new(None), tree).unwrap()
     }
 
     async fn scalar(device: &mut Device, value: f32) -> Scale {

@@ -4,7 +4,7 @@ use super::{InDm, Tree};
 use crate::Module;
 use crate::ops::index::scatter::Store;
 use crate::ops::normalization::span::{Selection, Span, Tile};
-use crate::ops::normalization::{Blocked, RmsNorm, Spread};
+use crate::ops::normalization::{Blocked, Learned, RmsNorm, Spread};
 use crate::ops::reduction;
 use crate::tensor::live::{Fill, Live, OnTile, Spill};
 use crate::tensor::scalar::Value;
@@ -78,14 +78,16 @@ where
 
     /// Gather only the requested rows, normalizing each 8/64/128-row head tile. Limiting
     /// the norm to a tile also keeps its row inverses within the vector register file.
-    pub(crate) fn read_normalized<Capacity: AxisName, const EPSILON: usize>(
+    pub(crate) fn read_normalized<Capacity: AxisName, const EPSILON: usize, P>(
         &self,
         context: &mut Device,
         hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
         selected: &Selected<Capacity>,
         tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
-        norm: &RmsNorm<Width, EPSILON, Chip>,
-    ) {
+        norm: &RmsNorm<Width, EPSILON, Chip, P>,
+    ) where
+        P: Learned<Width, Chip>,
+    {
         self.read_with(context, hidden, selected, tokens, norm);
     }
 
@@ -131,7 +133,9 @@ impl<Width: AxisName> Prepare<Width> for () {
         rows
     }
 }
-impl<Width: AxisName, const EPSILON: usize> Prepare<Width> for &RmsNorm<Width, EPSILON, Chip> {
+impl<Width: AxisName, const EPSILON: usize, P: Learned<Width, Chip>> Prepare<Width>
+    for &RmsNorm<Width, EPSILON, Chip, P>
+{
     fn apply<R: AxisName>(&self, device: &mut Device, rows: Spread<Width, R>) -> Spread<Width, R> {
         crate::Op::forward(*self, device, &rows)
     }

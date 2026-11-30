@@ -11,29 +11,29 @@ pub(super) struct Projection {
     pub value: Weight<Hidden, KvWidth>,
 }
 
-pub(super) struct Head<'a> {
-    pub norm: &'a super::Norm,
-    pub qkv: &'a Qkv,
+pub(super) struct Head<'a, 'w> {
+    pub norm: &'a super::Norm<&'w Hbm>,
+    pub qkv: &'a Qkv<&'w Hbm>,
     pub enabled: bool,
     pub rows: usize,
 }
 
-pub(super) struct First<'a> {
-    qkv: &'a Qkv,
+pub(super) struct First<'a, 'w> {
+    qkv: &'a Qkv<&'w Hbm>,
     enabled: bool,
     rows: usize,
     norm: Norm,
     value: Weight<Hidden, KvWidth>,
 }
 
-impl Head<'_> {
+impl Head<'_, '_> {
     pub(super) fn load(self, device: &mut Device) -> (Norm, Projection) {
         self.finish(device)
     }
 }
 
-impl<'a> Points<Device> for Head<'a> {
-    type Next = First<'a>;
+impl<'a, 'w> Points<Device> for Head<'a, 'w> {
+    type Next = First<'a, 'w>;
     type Output = (Norm, Projection);
 
     fn at(self, device: &mut Device) -> Self::Next {
@@ -60,7 +60,7 @@ impl<'a> Points<Device> for Head<'a> {
     }
 }
 
-impl Points<Device> for First<'_> {
+impl Points<Device> for First<'_, '_> {
     type Next = Issued<(Norm, Projection)>;
     type Output = (Norm, Projection);
 
