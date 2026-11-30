@@ -1,7 +1,7 @@
 """Requests for readouts the plugin does not compute are refused before tokenization."""
 
 from collections.abc import Callable
-from typing import TypeAlias
+from typing import ClassVar, TypeAlias
 
 import pytest
 import torch
@@ -106,6 +106,21 @@ def test_refuses_multimodal(
     with pytest.raises(Refused) as error:
         validate_request(manager, request_input, [1, 2])
     assert error.value.option == option
+
+
+@pytest.mark.feature("Multimodal inputs (images, video, audio)")
+@pytest.mark.parametrize("option", ["image_data", "video_data", "audio_data"])
+def test_admits_gemma4_media_request(manager: TokenizerManager, option: str) -> None:
+    """Gemma 4 admits image, video and audio inputs to its unified decoder request path."""
+
+    class Gemma4Config(PretrainedConfig):
+        model_type: ClassVar[str] = "gemma4_unified"
+
+    manager.model_config.hf_config = Gemma4Config()
+    request = GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY)
+    setattr(request, option, ["media"])
+
+    validate_request(manager, request, [1, 2])
 
 
 REFUSED = "serves only greedy decoding, without logprobs or logit changes"

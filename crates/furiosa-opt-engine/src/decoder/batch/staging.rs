@@ -28,9 +28,11 @@ pub(crate) struct StagedPair<R: AxisName, A: AxisName, B: AxisName, Chips: M> {
     pub(crate) overrides: Vec<EmbeddingOverride>,
 }
 
-struct TokenBuffers {
-    lone: Option<HbmBuffer>,
-    target: Option<HbmBuffer>,
+enum TokenBuffers {
+    /// The call is one request whose token rows already fill the compiled envelope.
+    InPlace(HbmBuffer),
+    /// The call gathers one or more requests into the compiled token-row envelope.
+    Gather(HbmBuffer),
 }
 
 struct HistoryCapacity {
@@ -69,9 +71,11 @@ impl<A> Batch<'_, A> {
         );
         let mut token_buffers = self.token_buffers::<R, Chips>(device)?;
         // A row past the call's reads token 0: the lookup gathers every row's embedding.
-        let buffer = staging
-            .to_hbm::<Chips>(device, token_buffers.target.as_mut())
-            .await?;
+        let target = match &mut token_buffers {
+            TokenBuffers::InPlace(_) => None,
+            TokenBuffers::Gather(target) => Some(target),
+        };
+        let buffer = staging.to_hbm::<Chips>(device, target).await?;
         let mut ranges = staging.ranges.into_iter();
         let [segments, blocks, selected, extents, count] =
             <[_; 5]>::try_from(ranges.by_ref().take(5).collect::<Vec<_>>())
@@ -138,9 +142,11 @@ impl<A> Batch<'_, A> {
             reads.iter().map(|(values, words)| (&values[..], *words)),
         );
         let mut token_buffers = self.token_buffers::<R, Chips>(device)?;
-        let buffer = staging
-            .to_hbm::<Chips>(device, token_buffers.target.as_mut())
-            .await?;
+        let target = match &mut token_buffers {
+            TokenBuffers::InPlace(_) => None,
+            TokenBuffers::Gather(target) => Some(target),
+        };
+        let buffer = staging.to_hbm::<Chips>(device, target).await?;
         let mut ranges = staging.ranges.into_iter();
         let first_ranges = take_history(&mut ranges);
         let second_ranges = take_history(&mut ranges);
@@ -221,28 +227,27 @@ impl<A> Batch<'_, A> {
         device: &mut Device,
     ) -> io::Result<TokenBuffers> {
         let bytes = R::SIZE * Rows::<i32, m![1]>::bytes();
-        let lone = match &self.tokens[..] {
-            [(tokens, _)] if tokens.buffer().size() == bytes => {
-                Some(tokens.buffer().alias(..).map_err(io::Error::other)?)
-            }
-            _ => None,
-        };
-        if lone.is_none() && Chips::SIZE > 1 {
+        if let [(tokens, _)] = &self.tokens[..]
+            && tokens.buffer().size() == bytes
+        {
+            return Ok(TokenBuffers::InPlace(
+                tokens.buffer().alias(..).map_err(io::Error::other)?,
+            ));
+        }
+        if Chips::SIZE > 1 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "a call on several chips reads one request of the compiled rows in place",
             ));
         }
-        let target = match lone {
-            Some(_) => None,
-            None => Some(HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?),
-        };
-        Ok(TokenBuffers { lone, target })
+        Ok(TokenBuffers::Gather(
+            HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?,
+        ))
     }
 
     fn finish_tokens(&self, device: &mut Device, buffers: TokenBuffers) -> io::Result<HbmBuffer> {
-        match buffers.target {
-            Some(target) => {
+        match buffers {
+            TokenBuffers::Gather(target) => {
                 let bytes = Rows::<i32, m![1]>::bytes();
                 let mut targets = (self.tokens.iter())
                     .map(|(_, rows)| target.alias(rows.start * bytes..rows.end * bytes))
@@ -252,9 +257,7 @@ impl<A> Batch<'_, A> {
                 copy(&mut *device, sources.zip(&mut targets))?;
                 Ok(target)
             }
-            None => buffers
-                .lone
-                .ok_or_else(|| io::Error::other("a call has no staged token buffer")),
+            TokenBuffers::InPlace(buffer) => Ok(buffer),
         }
     }
 
@@ -431,6 +434,15 @@ mod tests {
         Rows::new(&buffer, 0..ids.len())
     }
 
+    /// Uploads words used as opaque staged BF16 payloads in this oracle.
+    async fn word_buffer(device: &mut Device, values: &[i32]) -> io::Result<HbmBuffer> {
+        let bytes: Vec<u8> = values.iter().flat_map(|word| word.to_le_bytes()).collect();
+        HostBufferSlice::from(&bytes[..])
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)
+    }
+
     /// Each request's token IDs fill its call rows of the staged tokens, the rows past them hold
     /// token 0, the live count is the call's rows, and a read array's view leads with its values.
     #[test]
@@ -467,6 +479,16 @@ mod tests {
                     .to_hbm(&mut device.pdma)
                     .await)
                     .map_err(io::Error::other)?;
+                let overrides = match block {
+                    0 => vec![EmbeddingOverride::new(
+                        1,
+                        word_buffer(&mut device, &[101]).await?,
+                    )],
+                    _ => vec![EmbeddingOverride::new(
+                        0,
+                        word_buffer(&mut device, &[201, 202]).await?,
+                    )],
+                };
                 requests.push(Request {
                     rows: vec![vec![u32::try_from(block).unwrap()]],
                     cached: 0,
@@ -475,10 +497,10 @@ mod tests {
                     adapter: None,
                     positions: None,
                     mask: None,
-                    overrides: Vec::new(),
+                    overrides,
                 });
             }
-            let batch = Batch::<()>::new(&requests, &limits, &cache, &[])?;
+            let batch = Batch::<()>::new(&requests, &limits, &cache, &[], Some(2))?;
             let read = vec![5, 6, 7];
             let (staged, views) = batch
                 .stage::<Envelope, Tables, Chip>(
@@ -493,6 +515,19 @@ mod tests {
             assert_eq!(count, [5]);
             let view = words(&mut device, &views[0]).await?;
             assert_eq!(view[..read.len()], read);
+            assert_eq!(
+                staged
+                    .overrides
+                    .iter()
+                    .map(|replacement| (replacement.offset(), replacement.rows().size()))
+                    .collect::<Vec<_>>(),
+                [(1, 4), (3, 8)]
+            );
+            assert_eq!(words(&mut device, staged.overrides[0].rows()).await?, [101]);
+            assert_eq!(
+                words(&mut device, staged.overrides[1].rows()).await?,
+                [201, 202]
+            );
             Ok(())
         })
     }
@@ -560,7 +595,7 @@ mod tests {
                     overrides: Vec::new(),
                 },
             ];
-            let batch = Batch::<()>::new(&requests, &limits, &cache, &[], 0)?;
+            let batch = Batch::<()>::new(&requests, &limits, &cache, &[], None)?;
             let first_attention = batch.operands::<
                 Envelope,
                 axis::Rows<16>,

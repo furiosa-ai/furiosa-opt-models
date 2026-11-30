@@ -48,6 +48,34 @@ ENCODERS = [
         id="gemma4",
     )
 ]
+GEMMA4_MEDIA = {
+    "id": "unsloth/gemma-4-12b-it-NVFP4",
+    "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4",
+    "task": "multimodal",
+    "multimodal": True,
+    "context_length": 4096,
+    "chunked_prefill_size": 512,
+}
+MEDIA_REQUESTS = [
+    pytest.param(
+        "image_data",
+        "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/stop_sign.jpg",
+        "What is shown in this image? Answer briefly.",
+        id="image",
+    ),
+    pytest.param(
+        "video_data",
+        "https://huggingface.co/datasets/raushan-testing-hf/videos-test/resolve/main/sample_demo_1.mp4",
+        "What happens in this video? Answer briefly.",
+        id="video",
+    ),
+    pytest.param(
+        "audio_data",
+        "https://vllm-public-assets.s3.us-west-2.amazonaws.com/multimodal_asset/mary_had_lamb.ogg",
+        "Transcribe this audio.",
+        id="audio",
+    ),
+]
 WATERMARK_KEY = "0x5eed"
 WATERMARKED = DEFAULT | {
     "flags": [
@@ -79,7 +107,6 @@ PENDING = {
     "mistralai/Mistral-7B-v0.3": "a Mistral line",
     "mistralai/Mistral-7B-v0.1": "a Mistral line",
     "RedHatAI/Mistral-Nemo-Instruct-2407-FP8": "a Mistral line of FP8 weights and an FP8 cache",
-    "unsloth/gemma-4-12b-it-NVFP4": "a Gemma 4 line of NVFP4 weights",
 }
 
 
@@ -200,7 +227,7 @@ class Chips:
         try:
             timeout = (
                 ENCODER_START_TIMEOUT_SECONDS
-                if row.get("task") == "encoder"
+                if row.get("task") in {"encoder", "multimodal"}
                 else SERVER_START_TIMEOUT_SECONDS
             )
             deadline = time.monotonic() + timeout
@@ -260,15 +287,17 @@ class Chips:
                         if encoder
                         else {"is_matryoshka": True}
                         if embedding
+                        else {}
+                        if row.get("multimodal")
                         else {"language_model_only": True}
                     ),
                     *shared(row.get("serve", [])),
                     *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
                     # Small budgets prefill every prompt in several chunks and batch two requests.
                     "--context-length",
-                    "128",
+                    str(row.get("context_length", 128)),
                     "--chunked-prefill-size",
-                    "32",
+                    str(row.get("chunked_prefill_size", 32)),
                     "--max-running-requests",
                     "2",
                     "--host",
@@ -317,6 +346,31 @@ def test_encoder_only_server_passes_media_health_check(
     """SGLang loads each registered engine media producer through its encoder-only service."""
     with chips.serve(tmp_path_factory, row):
         pass
+
+
+@pytest.mark.parametrize(("field", "media", "text"), MEDIA_REQUESTS)
+@pytest.mark.feature("Multimodal inputs (images, video, audio)")
+def test_gemma4_consumes_media_and_generates_text(
+    tmp_path_factory: pytest.TempPathFactory,
+    chips: Chips,
+    field: str,
+    media: str,
+    text: str,
+) -> None:
+    """A real Gemma 4 decoder step consumes each media input and returns a token."""
+    with chips.serve(tmp_path_factory, GEMMA4_MEDIA) as send:
+        with send(
+            "/generate",
+            {
+                "text": text,
+                field: media,
+                "sampling_params": {"temperature": 0, "max_new_tokens": 1, "ignore_eos": True},
+            },
+            timeout=600,
+        ) as response:
+            result = json.load(response)
+
+    assert len(result["output_ids"]) == 1
 
 
 @pytest.fixture(scope="module")

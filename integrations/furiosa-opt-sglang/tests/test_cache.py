@@ -68,6 +68,74 @@ def test_cache_storage_order_preserves_contiguous_models() -> None:
     assert all(page.dtype == torch.bfloat16 for page in pages.layers)
 
 
+def test_interleaved_cache_copy_round_trip_uses_model_layer_storage() -> None:
+    """CPU-backed HBM fakes verify each logical layer uses its interleaved storage slot."""
+    import torch
+
+    from furiosa_opt_sglang import cache as cache_module
+    from furiosa_opt_sglang.cache import LayerPage, Pages, copy
+
+    class Window:
+        def __init__(self, storage: bytearray, start: int, size: int) -> None:
+            self.bytes = memoryview(storage)[start : start + size]
+
+        def __len__(self) -> int:
+            return len(self.bytes)
+
+        def to_host(self, host: bytearray) -> SimpleNamespace:
+            host[:] = self.bytes
+            return SimpleNamespace(wait=lambda: None)
+
+    class Storage:
+        def __init__(self, size: int) -> None:
+            self.bytes = bytearray(size)
+
+        def slice(self, start: int, size: int) -> Window:
+            return Window(self.bytes, start, size)
+
+    class HostBuffer(bytearray):
+        def __new__(cls, source: int | memoryview) -> "HostBuffer":
+            return super().__new__(cls)
+
+        def __init__(self, source: int | memoryview) -> None:
+            super().__init__(source if isinstance(source, int) else bytes(source))
+
+        def to_hbm(self, window: Window) -> None:
+            window.bytes[:] = self
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(cache_module.engine, "HostBuffer", HostBuffer)
+    try:
+        sliding = SimpleNamespace(block=2, bytes=64)
+        full = SimpleNamespace(block=2, bytes=64)
+        pages = Pages(
+            (
+                LayerPage(sliding, 0, 1, torch.bfloat16, 2, 4),
+                LayerPage(full, 2, 1, torch.bfloat16, 1, 8),
+                LayerPage(sliding, 1, 1, torch.bfloat16, 2, 4),
+            )
+        )
+        cache = SimpleNamespace(
+            page_size=2,
+            dtype=torch.bfloat16,
+            pages=pages,
+            storage=SimpleNamespace(layers=[Storage(128), Storage(128), Storage(128)]),
+        )
+        indices = torch.tensor([0, 3], dtype=torch.int64)
+        for layer, page in enumerate(pages.layers):
+            expected = (
+                torch.arange(2 * 2 * page.heads * page.width, dtype=torch.float32)
+                .reshape(2, 2, page.heads, page.width)
+                .add_(layer * 100)
+                .to(torch.bfloat16)
+            )
+            copy(cache, layer, indices, expected)
+            actual = copy(cache, layer, indices)
+            assert torch.equal(actual, expected)
+    finally:
+        monkeypatch.undo()
+
+
 def test_offload_hooks_copy_cache_rows() -> None:
     # Isolate the device owner from the HTTP server started by the other tests.
     _ = subprocess.run([sys.executable, __file__, "copy"], check=True, timeout=180)

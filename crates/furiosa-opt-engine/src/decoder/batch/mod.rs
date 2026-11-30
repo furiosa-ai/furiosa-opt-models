@@ -17,7 +17,7 @@ pub use staging::Staged;
 use super::{Binding, Cache, EmbeddingOverride, Group, Keep, Kind, Limits, Request};
 use furiosa_opt_models::ops::index::table::FIELDS;
 use furiosa_opt_std::prelude::*;
-use std::{collections::HashSet, io, marker::PhantomData, ops::Range};
+use std::{collections::HashSet, io, marker::PhantomData, mem::size_of, ops::Range};
 
 /// Rotary positions are F32 values, exact below this.
 const POSITIONS: usize = 1 << 24;
@@ -162,7 +162,9 @@ impl<'a, A> Batch<'a, A> {
                 return Some(invalid("request has no tokens"));
             }
             if !request.overrides.is_empty() {
-                let Some(row_bytes) = embedding_width.and_then(|width| width.checked_mul(2)) else {
+                let Some(row_bytes) =
+                    embedding_width.and_then(|width| width.checked_mul(size_of::<bf16>()))
+                else {
                     return Some(invalid("embedding width overflows its row size"));
                 };
                 let mut replaced = Vec::with_capacity(request.overrides.len());

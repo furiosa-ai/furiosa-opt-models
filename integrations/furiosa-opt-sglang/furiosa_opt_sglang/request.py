@@ -12,7 +12,7 @@ from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 from furiosa_opt_sglang.batch import admit
-from furiosa_opt_sglang.platform import Served, Unset
+from furiosa_opt_sglang.platform import Refused, Served, Unset
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -106,10 +106,12 @@ def validate_request(
     gemma4_media = manager.model_config.hf_config.model_type == "gemma4_unified"
     images = getattr(obj, "image_data", None)
     videos = getattr(obj, "video_data", None)
-    if (images is not None or videos is not None) and not gemma4_media:
-        raise ValueError("image and video inputs require the Gemma 4 multimodal decoder")
+    if images is not None and not gemma4_media:
+        raise Refused("image_data", "requires the Gemma 4 multimodal decoder")
+    if videos is not None and not gemma4_media:
+        raise Refused("video_data", "requires the Gemma 4 multimodal decoder")
     if audio and not (acoustic or gemma4_media):
-        raise ValueError("audio inputs require an acoustic encoder-decoder model")
+        raise Refused("audio_data", "requires an acoustic encoder-decoder model")
     if not input_ids and not audio:
         raise ValueError("furiosa-opt-sglang requires token IDs or audio")
     # SGLang admits any token ID, and the engine's own refusal would stop the scheduler while it

@@ -4,25 +4,31 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.media import MediaSpanIndex
+from furiosa_opt_engine.media import (
+    GEMMA4_MEDIA_MODALITIES,
+    MediaRows,
+    MediaSource,
+    MediaSpan,
+    MediaSpanIndex,
+    cached_rows,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
-    from furiosa_opt_vllm.decoder import Decoder
+
+class _MediaFeature(Protocol):
+    identifier: str
+    modality: str
 
 
 @dataclass(frozen=True, slots=True)
-class _Region:
-    start: int
-    stop: int
-    feature: object
-    row_start: int
+class _Region(MediaSource):
+    feature: _MediaFeature
     rows: int
     modality: str
 
@@ -35,37 +41,34 @@ def _index(request: CachedRequestState) -> MediaSpanIndex[_Region]:
     if cached is not None:
         return cached
 
-    regions: list[_Region] = []
+    spans: list[MediaSpan[_Region]] = []
     for feature in request.mm_features:
-        if feature.modality not in {"image", "video", "audio"}:
+        if feature.modality not in GEMMA4_MEDIA_MODALITIES:
             raise NotImplementedError(f"Gemma 4 consumes no {feature.modality} encoder rows")
         position = feature.mm_position
-        feature_start = len(regions)
+        feature_start = len(spans)
+        region = _Region(cast(_MediaFeature, feature), position.get_num_embeds(), feature.modality)
         for start, end in position.extract_embeds_range():
             row_start, row_end = position.get_embeds_indices_in_range(
                 start - position.offset, end + 1 - position.offset
             )
             if row_end - row_start != end - start + 1:
                 raise ValueError("Gemma 4 media placeholder rows do not map to encoder rows")
-            regions.append(
-                _Region(
-                    start,
-                    end + 1,
-                    feature,
-                    row_start,
-                    position.get_num_embeds(),
-                    feature.modality,
+            spans.append(
+                MediaSpan(
+                    start=start,
+                    stop=end + 1,
+                    source_start=row_start,
+                    value=region,
                 )
             )
         if (
-            sum(region.stop - region.start for region in regions[feature_start:])
+            sum(span.stop - span.start for span in spans[feature_start:])
             != position.get_num_embeds()
         ):
             raise ValueError("Gemma 4 media placeholder count differs from encoder rows")
 
-    cached = MediaSpanIndex(
-        (region.start, region.stop, region.row_start, region) for region in regions
-    )
+    cached = MediaSpanIndex(spans)
     setattr(request, _INDEX, cached)
     return cached
 
@@ -75,57 +78,15 @@ def spans(
     encoder_cache: Mapping[str, torch.Tensor],
     start: int,
     stop: int,
-) -> list[tuple[int, torch.Tensor]]:
+) -> list[MediaRows]:
     """The cached BF16 encoder spans intersecting absolute prompt rows `[start, stop)`."""
     index = _index(request)
-    output: list[tuple[int, torch.Tensor]] = []
-    checked: dict[int, torch.Tensor] = {}
-    for intersection in index.intersect(start, stop):
-        region = intersection.value
-        feature = region.feature
-        rows = encoder_cache.get(feature.identifier)
+
+    def resolve(region: _Region) -> object:
+        identifier = region.feature.identifier
+        rows = encoder_cache.get(identifier)
         if rows is None:
-            raise RuntimeError(
-                f"{region.modality} encoder rows for {feature.identifier} are not cached"
-            )
-        if id(feature) not in checked:
-            if rows.ndim != 2 or rows.dtype != torch.bfloat16:
-                raise ValueError("Gemma 4 encoder cache holds rank-2 BF16 rows")
-            if rows.shape[0] != region.rows:
-                raise ValueError(
-                    f"{region.modality} has {rows.shape[0]} cached rows for "
-                    f"{region.rows} placeholders"
-                )
-            checked[id(feature)] = rows
-        else:
-            rows = checked[id(feature)]
-        output.append(
-            (
-                intersection.start - start,
-                rows[
-                    intersection.source_start : intersection.source_start
-                    + intersection.stop
-                    - intersection.start
-                ],
-            )
-        )
-    return output
+            raise RuntimeError(f"{region.modality} encoder rows for {identifier} are not cached")
+        return rows
 
-
-def overrides(
-    decoder: Decoder,
-    request: CachedRequestState,
-    encoder_cache: Mapping[str, torch.Tensor],
-    start: int,
-    stop: int,
-) -> list[engine.decoder.EmbeddingOverride]:
-    """Upload only the cached rows used by this prompt chunk to the decoder's device."""
-    return [
-        engine.decoder.EmbeddingOverride(
-            offset,
-            engine.HostTensor.from_dlpack(rows.detach().to(device="cpu").contiguous()).to_hbm(
-                decoder.device
-            ),
-        )
-        for offset, rows in spans(request, encoder_cache, start, stop)
-    ]
+    return cached_rows(index, start, stop, resolve)
