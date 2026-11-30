@@ -18,6 +18,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
+from urllib.error import HTTPError
 
 import pytest
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
@@ -192,6 +193,35 @@ CHECKPOINT_REFUSALS: Final = {
     ),
 }
 
+# Run only these fixtures' synchronous engines inline so worker errors reach pytest unchanged.
+INLINE_STARTUP: Final = {
+    ("test_classification", "llm"),
+    ("test_reranking", "llm"),
+    ("test_score_heads", "served"),
+    ("test_draft_model", "llm"),
+}
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_fixture_setup(
+    fixturedef: pytest.FixtureDef[object], request: pytest.FixtureRequest
+) -> Generator[None, object, object]:
+    if (
+        os.environ.get("FURIOSA_NIGHTLY_CONTRACTS") == "1"
+        and (
+            fixturedef.func.__module__,
+            fixturedef.argname,
+        )
+        in INLINE_STARTUP
+    ):
+        from vllm import envs
+
+        with pytest.MonkeyPatch.context() as patch:
+            # Override the module attribute so even a cached environment lookup sees the value.
+            patch.setitem(vars(envs), "VLLM_ENABLE_V1_MULTIPROCESSING", False)
+            return (yield)
+    return (yield)
+
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     if os.environ.get("FURIOSA_NIGHTLY_CONTRACTS") != "1":
@@ -199,9 +229,10 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 
     from furiosa_opt_vllm.admission import Refused
 
+    greedy_only = "furiosa-opt-vllm serves only greedy decoding, without logprobs or logit changes"
     scores = pytest.RaisesExc(
         Refused,
-        match=r"^furiosa-opt-vllm serves only greedy decoding, without logprobs or logit changes$",
+        match=f"^{re.escape(greedy_only)}$",
         check=lambda error: error.option == "sampling_params",
     )
     embeds = pytest.RaisesExc(
@@ -212,6 +243,18 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     removed_model = pytest.RaisesExc(
         AttributeError, match=r"^module 'furiosa_opt_engine' has no attribute 'Model'$"
     )
+    missing_head = pytest.RaisesExc(
+        ValueError,
+        match=r"^\['Qwen3ForSequenceClassification'\] has no score head to classify with$",
+    )
+    vocabulary_scores = pytest.RaisesExc(
+        NotImplementedError,
+        match=r"^classifier_from_token reads vocabulary scores, which the engine does not return$",
+    )
+    draft_cache = pytest.RaisesExc(
+        AttributeError, match=r"^'engine\.decoder\.CacheSpec' object has no attribute 'vocabulary'$"
+    )
+    tool_choice = pytest.RaisesExc(HTTPError, match=re.escape(greedy_only))
     for item in items:
         if not isinstance(item, pytest.Function):
             continue
@@ -228,6 +271,30 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             )
         elif (file, test) == ("test_generation.py", "test_prompt_embeds_match_token_ids"):
             reason, raises = "the adapter accepts token IDs only", embeds
+        elif (
+            file == "test_classification.py"
+            and checkpoint == "tomaarsen/Qwen3-Reranker-0.6B-seq-cls"
+        ) or (
+            file == "test_score_heads.py"
+            and test in {"test_scores_last", "test_activates", "test_scores_tokens"}
+        ):
+            reason, raises = "the adapter does not serve this classification head", missing_head
+        elif file == "test_reranking.py" and checkpoint in {
+            "Qwen/Qwen3-Reranker-0.6B",
+            "Qwen/Qwen3-Reranker-4B",
+            "Qwen/Qwen3-Reranker-8B",
+        }:
+            reason, raises = "reranking requires vocabulary scores", vocabulary_scores
+        elif file == "test_draft_model.py" and test in {
+            "test_keeps_greedy",
+            "test_sampling_finishes",
+        }:
+            reason, raises = (
+                "the standalone drafter still reads the removed cache vocabulary",
+                draft_cache,
+            )
+        elif (file, test) == ("test_serving.py", "test_calls_tool"):
+            reason, raises = "required tool choices need constrained decoding", tool_choice
         elif file == "test_draft_model.py" and test in {
             "test_loads_its_cache_dtype",
             "test_matches_standalone",

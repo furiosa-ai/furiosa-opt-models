@@ -8,6 +8,7 @@ import subprocess
 import sys
 from contextlib import suppress
 from typing import TYPE_CHECKING, Final
+from urllib.error import HTTPError
 
 import pytest
 from conftest import post, stop
@@ -69,7 +70,12 @@ def test_calls_tool(server: str, row: Row, choice: object) -> None:
             "chat_template_kwargs": {"enable_thinking": False},
         }
     )
-    response = post(f"{server}/v1/chat/completions", request, ChatCompletionResponse)
+    try:
+        response = post(f"{server}/v1/chat/completions", request, ChatCompletionResponse)
+    except HTTPError as error:
+        with error:
+            error.add_note(error.read(4096).decode(errors="replace"))
+        raise
     (call,) = response.choices[0].message.tool_calls
     assert call.function.name == "weather"
     assert "city" in json.loads(call.function.arguments)
