@@ -287,6 +287,99 @@ def test_extend_forgets_requests_before_rewriting_their_prefixes() -> None:
     assert result.next_token_ids.tolist() == [5, 9]
 
 
+def test_worker_serializes_colocated_drafts_after_target_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    target_completed = Event()
+
+    class Session:
+        proposals = 0
+
+        def retain(self, _sequences: set[str]) -> None:
+            pass
+
+        def propose(self, _requests: tuple[DraftRequest[str], ...]) -> tuple[tuple[int, ...], ...]:
+            self.proposals += 1
+            if self.proposals > 1:
+                assert target_completed.is_set()
+            events.append("draft")
+            return ((0,), (0,))
+
+        def propose_async(self, _requests: object) -> None:
+            pytest.fail("colocated drafting must not be prefetched during target calls")
+
+        def synchronize(self) -> None:
+            pass
+
+    class Output:
+        def __init__(self, values: Sequence[int]) -> None:
+            self.values = tuple(values)
+
+        def to_host(self) -> Output:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return np.asarray(self.values, dtype=np.int64)
+
+    target_device = SimpleNamespace(placement=object())
+    proposer = Draft.__new__(Draft)
+    proposer._decoder = SimpleNamespace(device=target_device)
+    proposer._target_device = target_device
+    proposer._session = Session()
+    speculative = Speculative(
+        SimpleNamespace(pool=SimpleNamespace(block=16), device=target_device, rows=1),
+        proposer,
+        width=2,
+    )
+    pool = SimpleNamespace(
+        req_to_token_pool=SimpleNamespace(
+            req_to_token=torch.tensor([[48] * 16, [80] * 16], dtype=torch.int64)
+        )
+    )
+    runner = SimpleNamespace(speculative=speculative, selected=set())
+    target_worker = SimpleNamespace(
+        runner=runner,
+        model_config=SimpleNamespace(context_len=16),
+        model_runner=SimpleNamespace(),
+    )
+    worker = object.__new__(Worker)
+    worker.speculative = speculative
+    worker.pool = pool.req_to_token_pool
+    worker._target_worker = target_worker
+    worker.model_runner = target_worker.model_runner
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        reqs=[
+            SimpleNamespace(
+                rid=rid,
+                origin_input_ids=[token, token + 1],
+                output_ids=[],
+                kv=SimpleNamespace(req_pool_idx=index),
+            )
+            for index, (rid, token) in enumerate((("A", 4), ("B", 8)))
+        ],
+        seq_lens=torch.tensor([1, 1]),
+    )
+
+    def forward(*_args: object, **_kwargs: object):
+        for row, token in (((0, 0), 5), ((0, 1), 6), ((1, 0), 9), ((1, 1), 10)):
+            events.append("target")
+            yield [row], Output((token,))
+        target_completed.set()
+
+    monkeypatch.setattr(speculative_module.sequence, "forward", forward)
+
+    first = worker.forward_batch_generation(batch)
+    assert first.next_token_ids.tolist() == [5, 0, 9, 0]
+    assert events == ["draft", "target", "target", "target", "target"]
+
+    events.clear()
+    second = worker.forward_batch_generation(batch)
+    assert second.next_token_ids.tolist() == [5, 0, 9, 0]
+    assert events == ["draft", "target", "target", "target", "target"]
+
+
 def test_drafts_one_ready_request_while_verifying_another(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

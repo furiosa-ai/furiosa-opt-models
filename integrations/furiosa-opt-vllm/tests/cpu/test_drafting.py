@@ -514,13 +514,18 @@ def test_serving_loop_prefetches_after_acceptance_during_later_target_calls(
 
     monkeypatch.setattr(target_model, "forward", verify_target)
     selection = cast(Speculation, run.runner.selection)
-    prefetch = selection.prefetch
+    prefetch = Speculation.prefetch
 
-    def submitted_prefetch(*args: object, **kwargs: object) -> None:
-        prefetch(*args, **kwargs)
+    def submitted_prefetch(
+        self: Speculation,
+        tokens: Mapping[str, Sequence[tuple[engine.HbmTensor, int]]],
+        batch: InputBatch,
+        count: int,
+    ) -> None:
+        prefetch(self, tokens, batch, count)
         submitted.set()
 
-    monkeypatch.setattr(selection, "prefetch", submitted_prefetch)
+    monkeypatch.setattr(Speculation, "prefetch", submitted_prefetch)
 
     batch = run.runner.input_batch
     batch.spec_token_ids = [[23] for _ in batch.req_ids]
@@ -577,15 +582,123 @@ def test_take_accepted_rereads_rows_when_prefetch_rows_changed(
     batch = run.runner.input_batch
     batch.spec_token_ids = [[14], [14]]
     old_output = Tensor((13, 17))
-    old_rows = {"short": [(old_output, 0)]}
+    old_rows = {"short": [(old_output, 0), (old_output, 1)]}
 
     try:
         selection.prefetch(old_rows, batch, 1)
 
-        current = old_output if changed_row else Tensor((17,))
-        row = 1 if changed_row else 0
-        assert selection.take_accepted({"short": [(current, row)]}, batch) == {"short": [17]}
+        current = old_output if changed_row else Tensor((15, 16))
+        rows = [(current, 1), (current, 0)] if changed_row else [(current, 0), (current, 1)]
+        expected = {"short": [17]} if changed_row else {"short": [15]}
+        assert selection.take_accepted({"short": rows}, batch) == expected
         assert not selection._accepted
+    finally:
+        run.drafting._session.close()
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_take_accepted_does_not_read_reused_rows_again(
+    session: Callable[[VllmConfig], Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = session(configuration(TARGET, parallel=False))
+    run.drafting._drafter = replace(
+        run.drafting._drafter,
+        device=cast(engine.Device, cast(object, SimpleNamespace(placement=object()))),
+    )
+    selection = Speculation(cast(RejectionSampler, cast(object, None)), run.drafting)
+    batch = run.runner.input_batch
+    batch.spec_token_ids = [[14], [14]]
+    output = Tensor((13, 17))
+    rows = {"short": [(output, 0), (output, 1)]}
+
+    try:
+        selection.prefetch(rows, batch, 1)
+        monkeypatch.setattr(selection_module, "read", lambda _tokens: pytest.fail("duplicate read"))
+
+        assert selection.take_accepted(rows, batch) == {"short": [13]}
+    finally:
+        run.drafting._session.close()
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_take_accepted_directly_reads_all_rows_without_early_acceptance(
+    session: Callable[[VllmConfig], Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = session(configuration(TARGET, parallel=False))
+    selection = Speculation(cast(RejectionSampler, cast(object, None)), run.drafting)
+    batch = run.runner.input_batch
+    batch.spec_token_ids = [[], []]
+    rows = {"short": [(Tensor((13,)), 0)]}
+    reads: list[Mapping[str, Sequence[tuple[engine.HbmTensor, int]]]] = []
+    read = selection_module.read
+
+    def record_read(
+        current: Mapping[str, Sequence[tuple[engine.HbmTensor, int]]],
+    ) -> dict[str, list[int]]:
+        reads.append(current)
+        return read(current)
+
+    monkeypatch.setattr(selection_module, "read", record_read)
+
+    try:
+        assert selection.take_accepted(rows, batch) == {"short": [13]}
+        assert reads == [rows]
+        assert reads[0] is rows
+    finally:
+        run.drafting._session.close()
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_take_accepted_empty_rows_discards_early_acceptance(
+    session: Callable[[VllmConfig], Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = session(configuration(TARGET, parallel=False))
+    selection = Speculation(cast(RejectionSampler, cast(object, None)), run.drafting)
+    selection._accepted["short"] = selection_module._Accepted((), (13,))
+    monkeypatch.setattr(
+        selection_module, "read", lambda _tokens: pytest.fail("empty rows must not be read")
+    )
+
+    try:
+        assert selection.take_accepted({}, run.runner.input_batch) == {}
+        assert not selection._accepted
+    finally:
+        run.drafting._session.close()
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_colocated_drafting_waits_for_target_completion(
+    session: Callable[[VllmConfig], Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = session(configuration(TARGET, parallel=False))
+    target_completed = Event()
+    forward = run.model.forward
+
+    def draft_after_target(
+        requests: Sequence[Request], cache: Cache, adapters: list[object | None] | None = None
+    ) -> Tensor:
+        assert target_completed.is_set()
+        return forward(requests, cache, adapters)
+
+    monkeypatch.setattr(run.model, "forward", draft_after_target)
+    run.drafting._drafter = replace(
+        run.drafting._drafter,
+        device=run.drafting._drafter.target_device,
+    )
+    selection = Speculation(cast(RejectionSampler, cast(object, None)), run.drafting)
+    batch = run.runner.input_batch
+
+    try:
+        selection.prefetch({"short": [(Tensor((18,)), 0)]}, batch, 1)
+        assert not run.drafting._session._pending
+        assert not run.model.calls
+
+        target_completed.set()
+        run.runner.extend(run.runner.requests["short"], [18])
+        drafts = run.drafting.propose(batch, [[18], []], 1)
+
+        assert drafts[0]
+        assert run.model.calls
     finally:
         run.drafting._session.close()
 

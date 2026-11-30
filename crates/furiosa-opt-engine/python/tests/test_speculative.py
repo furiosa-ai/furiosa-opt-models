@@ -1164,6 +1164,75 @@ def test_invalidate_token_snapshot_reuses_only_the_target_reusable_prefix(model:
     session.close()
 
 
+@pytest.mark.parametrize("rewrite", ["tokens", "blocks"])
+def test_equal_length_rewrite_discards_stale_prefetch(model: Model, rewrite: str) -> None:
+    def oracle(request: Request) -> int:
+        if rewrite == "tokens":
+            return int(request.tokens.values[1])
+        return int(request.rows[0][1])
+
+    def forward(requests: Sequence[Request], _cache: Cache) -> Tensor:
+        model.calls.append(list(requests))
+        return Tensor(tuple(oracle(request) for request in requests))
+
+    candidate = decoder_view(model, forward)
+    session = engine_speculative.DraftSession[str](
+        candidate,
+        cast(engine.Device, cast(object, None)),
+        8,
+        4,
+    )
+    original = DraftRequest("request", (1, 2, 3), 0, ((3, 4, 5),), 1)
+    if rewrite == "tokens":
+        changed = DraftRequest("request", (1, 3, 3), 0, ((3, 4, 5),), 1)
+
+        def invalidate() -> None:
+            session.invalidate_tokens("request")
+
+        expected = 3
+    else:
+        changed = DraftRequest("request", (1, 2, 3), 0, ((3, 99, 5),), 1)
+
+        def invalidate() -> None:
+            session.retire("request")
+
+        expected = 99
+
+    try:
+        job = session.propose_async((original,))
+        job.wait()
+        assert job.matches(original)
+        assert model.calls[0][0].tokens.values == original.tokens
+
+        invalidate()
+
+        assert not job.matches(changed)
+        assert session.propose((changed,)) == ((expected,),)
+        assert model.calls[1][0].tokens.values == changed.tokens
+        assert model.calls[1][0].rows[0][1] == changed.blocks[0][1]
+    finally:
+        session.close()
+
+
+def test_synchronous_propose_skips_prefetch_lookup_when_no_job_exists(model: Model) -> None:
+    class NoLookup(dict[str, object]):
+        def get(self, *_args: object, **_kwargs: object) -> object:
+            raise AssertionError("the synchronous path looked for prefetched work")
+
+    session = engine_speculative.DraftSession[str](
+        model,
+        cast(engine.Device, cast(object, None)),
+        8,
+        4,
+    )
+    session._prefetched = NoLookup()  # type: ignore[assignment]
+
+    try:
+        assert session.propose((DraftRequest("request", (1, 2), 1, ((3, 4),), 1),)) == ((0,),)
+    finally:
+        session.close()
+
+
 def test_block_table_growth_reuses_the_common_cached_prefix(model: Model) -> None:
     class CountingBlocks:
         def __init__(self, values: Sequence[int]) -> None:

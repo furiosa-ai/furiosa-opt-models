@@ -289,15 +289,20 @@ class Speculation:
     ) -> dict[str, list[int]]:
         """Reuse early accepted tokens and read only target rows not read for overlap."""
         reused: dict[str, list[int]] = {}
-        remaining: dict[str, Sequence[tuple[engine.HbmTensor, int]]] = {}
         early, self._accepted = self._accepted, {}
+        if not tokens:
+            return reused
+        if not early:
+            return self.accept(tokens, batch)
+        remaining: dict[str, Sequence[tuple[engine.HbmTensor, int]]] = {}
         for req_id, rows in tokens.items():
             saved = early.get(req_id)
             if saved is not None and _same_rows(saved.rows, rows):
                 reused[req_id] = list(saved.tokens)
             else:
                 remaining[req_id] = rows
-        reused.update(self.accept(remaining, batch))
+        if remaining:
+            reused.update(self.accept(remaining, batch))
         return reused
 
     def sample(

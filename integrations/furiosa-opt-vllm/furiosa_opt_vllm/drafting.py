@@ -301,14 +301,14 @@ class Drafting:
     def propose(self, batch: InputBatch, sampled: list[list[int]], count: int) -> list[list[int]]:
         """Up to `count` greedy drafts after each request's known tokens in `batch`, in batch order;
         none for a request that sampled no token this step."""
-        requests, indices = self._requests(batch, sampled, count)
+        requests, indices = self._request_specs(batch, sampled, count)
         drafted = self._session.propose(requests)
         result: list[list[int]] = [[] for _ in sampled]
         for index, proposals in zip(indices, drafted, strict=True):
             result[index] = list(proposals)
         return result
 
-    def _requests(
+    def _request_specs(
         self, batch: InputBatch, sampled: list[list[int]], count: int
     ) -> tuple[list[DraftRequest[str]], list[int]]:
         requests: list[DraftRequest[str]] = []
@@ -316,19 +316,21 @@ class Drafting:
         for index, tokens in enumerate(sampled):
             if not tokens or not count:
                 continue
-            req_id = batch.req_ids[index]
-            end = int(cast(np.int32, batch.num_tokens_no_spec[index]))
-            requests.append(
-                DraftRequest(
-                    req_id,
-                    _TokenRow(batch.token_ids_cpu, index, end),
-                    end - 1,
-                    self._requests[req_id].block_ids,
-                    count,
-                )
-            )
+            requests.append(self._request(batch, index, count))
             indices.append(index)
         return requests, indices
+
+    def _request(self, batch: InputBatch, index: int, count: int) -> DraftRequest[str]:
+        """Build one framework-neutral request from vLLM's current batch row."""
+        req_id = batch.req_ids[index]
+        end = int(cast(np.int32, batch.num_tokens_no_spec[index]))
+        return DraftRequest(
+            req_id,
+            _TokenRow(batch.token_ids_cpu, index, end),
+            end - 1,
+            self._requests[req_id].block_ids,
+            count,
+        )
 
     def prefetch(
         self,
@@ -342,15 +344,7 @@ class Drafting:
         requests: list[DraftRequest[str]] = []
         for req_id, accepted_tokens in accepted.items():
             index = batch.req_id_to_index[req_id]
-            end = int(cast(np.int32, batch.num_tokens_no_spec[index]))
-            request = DraftRequest(
-                req_id,
-                _TokenRow(batch.token_ids_cpu, index, end),
-                end - 1,
-                self._requests[req_id].block_ids,
-                count,
-            )
-            requests.append(request.with_accepted(accepted_tokens))
+            requests.append(self._request(batch, index, count).with_accepted(accepted_tokens))
         _ = self._session.propose_async(requests)
 
     def retire(self, req_id: str) -> None:

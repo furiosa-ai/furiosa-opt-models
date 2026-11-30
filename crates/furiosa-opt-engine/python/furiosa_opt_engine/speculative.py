@@ -213,13 +213,14 @@ class DraftJob(Generic[SequenceId]):
         return self._session._collect(self, proposals)  # pyright: ignore[reportPrivateUsage]
 
     def matches(self, request: DraftRequest[SequenceId]) -> bool:
-        """Whether request metadata and append-only token/page-table tails still match."""
+        """Whether lifecycle generation and append-only token/page-table tails still match."""
         index = self._indices.get(request.sequence)
         if index is None:
             return False
         submitted = self._requests[index]
         return (
-            submitted.reusable == request.reusable
+            self._session._generation.get(request.sequence) is self._generations[index]
+            and submitted.reusable == request.reusable
             and self._same_block_table_shape_and_tail(request)
             and submitted.drafts == request.drafts
             and self._same_length_and_final_token(request)
@@ -294,6 +295,7 @@ class DraftSession(Generic[SequenceId]):
         self._state = Lock()
         self._executor: ThreadPoolExecutor | None = None
         self._pending: dict[DraftJob[SequenceId], None] = {}
+        # Identity tokens invalidate prefetched results when a request's cache history changes.
         self._generation: dict[SequenceId, object] = {}
         self._token_history: dict[SequenceId, array[int]] = {}
         self._block_history: dict[SequenceId, tuple[array[int], ...]] = {}
@@ -436,6 +438,8 @@ class DraftSession(Generic[SequenceId]):
             self._require_open()
             _require_unique_sequences(requests)
             requests = tuple(self._snapshot_block_request(request) for request in requests)
+            if requests and not self._pending and not self._prefetched:
+                return self._propose_serialized(requests)
             result: list[tuple[int, ...] | None] = [None] * len(requests)
             collected: dict[DraftJob[SequenceId], tuple[tuple[int, ...], ...]] = {}
             pending: list[tuple[int, DraftRequest[SequenceId]]] = []
