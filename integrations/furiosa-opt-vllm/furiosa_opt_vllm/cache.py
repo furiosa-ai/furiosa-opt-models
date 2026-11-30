@@ -6,7 +6,11 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import TYPE_CHECKING, Final
 
-from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 if TYPE_CHECKING:
@@ -59,3 +63,25 @@ def assigned(group: KVCacheGroupSpec, layer: str) -> KVCacheSpec:
             return specs[layer]
         case shared:
             return shared
+
+
+def paged_attention_specs(
+    spec: KVCacheSpec,
+) -> tuple[FullAttentionSpec | SlidingWindowSpec, ...]:
+    """Validate and return the attention specs in a full or sliding cache group."""
+    specs = (
+        tuple(spec.kv_cache_specs.values())
+        if isinstance(spec, UniformTypeKVCacheSpecs)
+        else (spec,)
+    )
+    if not specs:
+        raise ValueError("KV cache groups must contain at least one layer spec")
+    for layer_spec in specs:
+        if not isinstance(layer_spec, (FullAttentionSpec, SlidingWindowSpec)):
+            raise ValueError(
+                "Supported cache kinds are Paged full and sliding attention; "
+                f"got {type(layer_spec).__name__}"
+            )
+        if layer_spec.page_size_bytes <= 0:
+            raise ValueError("KV cache page size must be positive")
+    return specs
