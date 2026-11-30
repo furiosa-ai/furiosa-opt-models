@@ -225,9 +225,9 @@ class _TokenRow:
 @final
 class Drafting:
     """A drafter with a cache of `blocks` blocks, addressed by the block tables of the runner's
-    `requests`. The mapping must remain live so each proposal reads current block tables. Token
-    histories and block-table prefixes only grow under an ID; request lifecycle updates retire an
-    ID before replacing either prefix so async matching and snapshots stay incremental."""
+    `requests`. The mapping must remain live so each proposal reads current block tables. Block
+    tables only grow under an ID; request lifecycle updates retire before replacing them and
+    invalidate token snapshots before rewriting tokens while keeping the same blocks."""
 
     def __init__(
         self, drafter: Drafter, blocks: int, requests: Mapping[str, CachedRequestState]
@@ -356,3 +356,7 @@ class Drafting:
     def retire(self, req_id: str) -> None:
         """Forget what the cache holds of `req_id`, whose blocks vLLM freed or replaced."""
         self._session.retire(req_id)
+
+    def invalidate_tokens(self, req_id: str) -> None:
+        """Drop a rewritten token snapshot while retaining the target-reusable draft prefix."""
+        self._session.invalidate_tokens(req_id)

@@ -69,9 +69,13 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
             runner.prompt_scores[new.req_id] = asked
     for index, req_id in enumerate(cached.req_ids):
         request = runner.requests[req_id]
-        runner.acknowledge(request, cached.num_output_tokens[index])
+        output_count = cached.num_output_tokens[index]
+        if output_count < len(request.output_token_ids):
+            # Rollback can replay a same-size token prefix before its next async snapshot.
+            runner.selection.invalidate_tokens(req_id)
+        runner.acknowledge(request, output_count)
         request.num_computed_tokens = cached.num_computed_tokens[index]
-        del request.output_token_ids[cached.num_output_tokens[index] :]
+        del request.output_token_ids[output_count:]
         if (blocks := cached.new_block_ids[index]) is not None:
             if req_id in cached.resumed_req_ids:
                 # Reset draft history before replacing the resumed block table.

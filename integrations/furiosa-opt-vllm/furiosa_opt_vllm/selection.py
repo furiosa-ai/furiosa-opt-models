@@ -167,6 +167,9 @@ class Sampling:
     def retire(self, _req_id: str) -> None:
         """Nothing, since sampling holds no request's state."""
 
+    def invalidate_tokens(self, _req_id: str) -> None:
+        """Nothing, since sampling holds no token snapshot."""
+
     def propose(self, _batch: InputBatch, _sampled: list[list[int]], _count: int) -> None:
         """Nothing, since sampling drafts no tokens."""
 
@@ -368,6 +371,12 @@ class Speculation:
                 self.proposer.retire(req_id)
             case _:
                 assert_never(self.proposer)
+
+    def invalidate_tokens(self, req_id: str) -> None:
+        """Invalidate cached tokens for a rollback without discarding reusable draft cache rows."""
+        self._accepted.pop(req_id, None)
+        if isinstance(self.proposer, Drafting):
+            self.proposer.invalidate_tokens(req_id)
 
     def propose(self, batch: InputBatch, sampled: list[list[int]], count: int) -> None:
         """Draft up to `count` tokens after each request's `sampled` tokens, in batch order, from

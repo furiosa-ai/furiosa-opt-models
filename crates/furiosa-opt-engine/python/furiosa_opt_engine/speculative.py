@@ -64,9 +64,10 @@ class _TokenAppend:
 class DraftRequest(Generic[SequenceId]):
     """Known tokens, reusable prefix, cache blocks and draft count for one sequence.
 
-    Token histories and block-table prefixes for a sequence ID only grow until the adapter retires
-    that ID. The block tables are copied when this request is built; the token source must remain
-    stable until the session snapshots it.
+    Token histories and block-table prefixes for a sequence ID only grow within one history. The
+    adapter invalidates a rewritten token history or retires the ID before replacing its blocks.
+    Block tables are copied when this request is built; token sources must remain stable until the
+    session snapshots them.
     """
 
     sequence: SequenceId
@@ -250,15 +251,17 @@ class DraftJob(Generic[SequenceId]):
 class DraftSession(Generic[SequenceId]):
     """A draft decoder cache and the known-token prefix each sequence has written into it.
 
-    Adapters retire IDs before replacing a retained token or block prefix, or reusing its identity;
-    active decode may only append tokens and blocks. Async matching checks request generations,
-    token length and final token, and block-table shape and final page in O(1). Token snapshots copy
-    each prefix once and append new tokens. The session requires paged attention cache groups; it
-    does not manage recurrent-state snapshots across speculative acceptance and rejection. With no
-    mask, each proposed token feeds the next decoder call; with a mask, proposals follow known tokens
-    and masks in the same calls. `propose_async` runs ready draft batches on one session worker,
-    allowing adapters to continue independent target calls. It snapshots draft tokens and drains
-    cache writes before lifecycle changes can release their blocks.
+    Adapters translate framework requests into `DraftRequest`, then retire sequence IDs when
+    their blocks are released or before replacing a page-table entry. They call `invalidate_tokens`
+    before rewriting tokens while retaining the same blocks. Token and block-table prefixes for an
+    ID must otherwise only grow. Async matching checks request generations, token length and final
+    token, and block-table shape and final page in O(1). Token snapshots copy each prefix once and
+    append new tokens. The session requires paged attention cache groups; it does not manage
+    recurrent-state snapshots across speculative acceptance and rejection. With no mask, each
+    proposed token feeds the next decoder call; with a mask, proposals follow known tokens and masks
+    in the same calls. `propose_async` runs ready draft batches on one session worker, allowing
+    adapters to continue independent target calls. It snapshots draft tokens and drains cache writes
+    before lifecycle changes can release their blocks.
     """
 
     def __init__(
@@ -362,6 +365,18 @@ class DraftSession(Generic[SequenceId]):
         """Forget a prefix before its request identity, tokens or block mapping are reused."""
         with self._gate:
             self._retire_locked(sequence)
+
+    def invalidate_tokens(self, sequence: SequenceId) -> None:
+        """Invalidate a rewritten token snapshot while keeping its block-backed draft prefix.
+
+        The next request's reusable target prefix limits which cached draft rows can be retained.
+        """
+        with self._gate:
+            failures = self._drain_locked()
+            _ = self._generation.pop(sequence, None)
+            _ = self._token_history.pop(sequence, None)
+            _ = self._prefetched.pop(sequence, None)
+        _raise_drain_failures(failures)
 
     def retain(self, sequences: Iterable[SequenceId]) -> None:
         """Keep prefixes only for sequence IDs the framework still owns."""

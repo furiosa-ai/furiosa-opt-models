@@ -125,6 +125,22 @@ def test_keeps_tokens(runner: Runner) -> None:
     assert rows == {"a": [1, 2, 3, 6, 8, 10], "b": [4, 5, 7, 11]}
 
 
+def test_invalidates_draft_snapshot_before_cached_output_rollback(runner: Runner) -> None:
+    update(runner, schedule(runner, {"a": [1, 2]}, {}, {}))
+    runner.extend(runner.requests["a"], [7, 9])
+    invalidated: list[tuple[str, tuple[int, ...]]] = []
+    runner.selection = SimpleNamespace(
+        invalidate_tokens=lambda req_id: invalidated.append(
+            (req_id, tuple(runner.requests[req_id].output_token_ids))
+        )
+    )
+
+    update(runner, schedule(runner, {}, {"a": 1}, {}))
+
+    assert invalidated == [("a", (7, 9))]
+    assert runner.requests["a"].output_token_ids == [7]
+
+
 def resent(
     requests: Mapping[str, tuple[list[int], list[int]]], params: SamplingParams
 ) -> SchedulerOutput:

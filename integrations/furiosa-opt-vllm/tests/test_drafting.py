@@ -549,6 +549,34 @@ def test_serving_loop_prefetches_after_acceptance_during_later_target_calls(
 
 
 @pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize("changed_row", [False, True], ids=["new-output", "new-row"])
+def test_take_accepted_rereads_rows_when_prefetch_rows_changed(
+    session: Callable[[VllmConfig], Session],
+    changed_row: bool,
+) -> None:
+    run = session(configuration(TARGET, parallel=False))
+    run.drafting._drafter = replace(
+        run.drafting._drafter,
+        device=cast(engine.Device, cast(object, SimpleNamespace(placement=object()))),
+    )
+    selection = Speculation(cast(RejectionSampler, cast(object, None)), run.drafting)
+    batch = run.runner.input_batch
+    batch.spec_token_ids = [[14], [14]]
+    old_output = Tensor((13, 17))
+    old_rows = {"short": [(old_output, 0)]}
+
+    try:
+        selection.prefetch(old_rows, batch, 1)
+
+        current = old_output if changed_row else Tensor((17,))
+        row = 1 if changed_row else 0
+        assert selection.take_accepted({"short": [(current, row)]}, batch) == {"short": [17]}
+        assert not selection._accepted
+    finally:
+        run.drafting._session.close()
+
+
+@pytest.mark.usefixtures("platform_env")
 def test_retiring_one_prefetched_request_keeps_its_batched_sibling(
     session: Callable[[VllmConfig], Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:

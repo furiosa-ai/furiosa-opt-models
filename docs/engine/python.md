@@ -80,10 +80,11 @@ prefixes between calls.
 
 Framework adapters own speculative configuration, target scheduling, verification and accepted
 token commits. They translate request IDs, tokens and block tables to `DraftRequest`, then map
-proposed token IDs back to framework order. Token histories and block-table prefixes for each ID
-must only grow; retire an ID when its blocks are released or before replacing an earlier token or
-page ID. Call `retain` when only a supplied set of IDs remains active, or `reset` after clearing the
-framework cache pool.
+proposed token IDs back to framework order. Block-table prefixes for each ID must only grow; retire
+an ID when its blocks are released or before replacing a page ID. Call `invalidate_tokens` before
+rewriting a token prefix while keeping its page table; the next request's reusable target prefix
+limits which draft rows can be retained. Call `retain` when only a supplied set of IDs remains
+active, or `reset` after clearing the framework cache pool.
 
 `DraftSession.propose_async` is the overlap batch API. Each call returns a `DraftJob`; `done` checks
 readiness, `wait` blocks without consuming results, and `result` collects proposals. A worker error
@@ -102,8 +103,10 @@ cache release, reset or close.
 `result` keeps one output slot per request and returns an empty tuple for a request retired in flight.
 `matches` compares sequence identity, reusable prefix length, block-table group lengths and final
 page IDs, draft count, token count and final token without scanning earlier entries. Same-size
-in-place changes are not detected. When a block table grows, matching drops the stale prefetch and
-the planner reuses its common cached prefix.
+in-place changes are not detected. When a block table changes shape, matching drops the stale
+prefetch; the planner checks one relevant page boundary per group and scans the common prefix only
+if that boundary changed. Unchanged append-only prefixes are reused without rereading every page on
+each proposal.
 
 `DraftSession` coordinates cache and worker lifetime. Call `synchronize` before releasing device
 resources. Lifecycle changes drain pending writes before cache blocks or weights can be released,
