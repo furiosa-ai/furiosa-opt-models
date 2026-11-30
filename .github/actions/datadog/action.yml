@@ -10,6 +10,9 @@ outputs:
   regressions:
     description: Markdown list of measurements exceeding the budget.
     value: ${{ steps.compare.outputs.regressions }}
+  baseline:
+    description: What the measurements were compared with, `base` or `nightly <commit>`.
+    value: ${{ steps.compare.outputs.baseline }}
 runs:
   using: composite
   steps:
@@ -53,7 +56,8 @@ runs:
         tree="$(curl --fail-with-body -sS -H "Authorization: Bearer $GITHUB_TOKEN" \
           "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/commits/$BASE" | jq -er '.tree.sha')"
         current="run:$GITHUB_RUN_ID AND attempt:$GITHUB_RUN_ATTEMPT"
-        baseline="tree:$tree OR commit:${BASE:0:7}"
+        # A base commit nobody measured compares with the latest nightly run on main.
+        baseline="tree:$tree OR commit:${BASE:0:7} OR event:schedule"
         for retry in {0..5}; do
           if [ "$retry" -gt 0 ]; then sleep 10; fi
           while read -r metric dimensions; do
@@ -62,7 +66,7 @@ runs:
               -H "DD-API-KEY: $DATADOG_API_KEY" -H "DD-APPLICATION-KEY: $DATADOG_APP_KEY" \
               --data-urlencode "from=$(date -d '30 days ago' +%s)" \
               --data-urlencode "to=$(date +%s)" \
-              --data-urlencode "query=$query by {$dimensions,run,attempt}.fill(null)" |
+              --data-urlencode "query=$query by {$dimensions,run,attempt,commit,tree,event}.fill(null)" |
               jq -c --arg dimensions "$dimensions" '
                 def validate:
                   if (.errors // [] | length) > 0
@@ -70,13 +74,17 @@ runs:
                 def tags:
                   .scope | split(",") |
                   map(select(split(":")[0] | IN($dimensions | split(",")[]))) | sort;
+                def tag($name):
+                  .scope | split(",") | map(select(startswith("\($name):")) | ltrimstr("\($name):"))
+                  | first;
                 def current:
                   .scope | split(",") | index("run:\(env.GITHUB_RUN_ID)") != null
                     and index("attempt:\(env.GITHUB_RUN_ATTEMPT)") != null;
                 def measure:
                   [.pointlist[] | select(.[1] != null)] | last | select(. != null) |
                   {timestamp: .[0], value: .[1]};
-                validate | .series[]? | {metric, tags: tags, current: current} + measure
+                validate | .series[]? | {metric, tags: tags, current: current,
+                  commit: tag("commit"), tree: tag("tree"), event: tag("event")} + measure
               '
           done > "$DIRECTORY/points.jsonl" <<'QUERIES'
         forward.step_ms model,test,case
@@ -92,11 +100,20 @@ runs:
           echo "Waiting for complete Datadog measurements (attempt $((retry + 1))/6)"
           test "$retry" -lt 5
         done
-        jq -s '
+        jq -s --arg tree "$tree" --arg commit "${BASE:0:7}" '
           def key: [.metric, .tags] | tojson;
+          def base: .tree == $tree or .commit == $commit;
+          def latest: sort_by(.timestamp) | last;
+          # Each measurement takes the value of its base commit, else the latest nightly one.
           def baseline:
-            map(select(.current | not)) | sort_by(.timestamp) | INDEX(.[]; key);
-          def pair($baseline): {metric, tags, value, baseline: $baseline[key].value};
+            map(select(.current | not)) | group_by(key)
+            | map((map(select(base)) | latest) // (map(select(.event == "schedule")) | latest))
+            | INDEX(.[]; key);
+          def pair($baseline):
+            $baseline[key] as $point |
+            {metric, tags, value, baseline: $point.value,
+             against: ($point | if . == null then null elif base then "base"
+               else "nightly \(.commit)" end)};
           baseline as $baseline | map(select(.current) | pair($baseline))
         ' "$DIRECTORY/points.jsonl" > "$DIRECTORY/comparison.json"
     - name: Compare
@@ -129,5 +146,7 @@ runs:
           echo 'regressions<<EOF'
           cat "$DIRECTORY/regression.md"
           echo EOF
+          echo "baseline=$(jq -r 'map(.against // "none") | unique | join(", ")' \
+            "$DIRECTORY/comparison.json")"
         } >> "$GITHUB_OUTPUT"
         test ! -s "$DIRECTORY/regression.md"
