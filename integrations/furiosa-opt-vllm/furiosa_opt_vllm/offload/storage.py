@@ -1,4 +1,4 @@
-"""vLLM filesystem tier I/O directly over the engine's pinned cache slots."""
+"""vLLM filesystem tier I/O directly over the engine's pinned host buffers."""
 
 from __future__ import annotations
 
@@ -61,11 +61,11 @@ class _ChunkStore:
                 raise ValueError("vLLM filesystem layout has an invalid layer segment")
             host_bytes += segment.page_bytes
         if host_bytes != page_bytes:
-            raise ValueError("vLLM filesystem layer pages do not cover the host slot")
+            raise ValueError("vLLM filesystem layer pages do not cover the host buffer")
         if host_bytes * pages > file_bytes:
             raise ValueError("vLLM filesystem layer pages exceed the chunk file size")
 
-    def write(self, cache: engine.HostPool, slots: range) -> None:
+    def write(self, cache: engine.HostBufferPool, buffers: range) -> None:
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             self.file_io.prepare(
@@ -74,9 +74,9 @@ class _ChunkStore:
                 self.pages,
                 file_bytes=self.file_bytes,
             )
-            with ExitStack() as leases:
-                views = [leases.enter_context(cache.access(slot)) for slot in slots]
-                if len(views) == 1 and cache.slot_bytes <= _LAYER_IO_BATCH_MAX_BYTES:
+            with ExitStack() as accesses:
+                views = [accesses.enter_context(cache.buffer(index).access()) for index in buffers]
+                if len(views) == 1 and cache.buffer_bytes <= _LAYER_IO_BATCH_MAX_BYTES:
                     # One-block chunks already have the native layer-major byte order.
                     self.file_io.writev_at(self.temporary, 0, views)
                 else:
@@ -111,7 +111,7 @@ class _LoadProgress:
 
 
 class FuriosaFileSystemTierManager(FileSystemTierManager):
-    """Keep vLLM's lookup and file naming while reading pinned slots with aligned I/O."""
+    """Keep vLLM's lookup and file naming while reading pinned buffers with aligned I/O."""
 
     def __init__(
         self,
@@ -154,17 +154,17 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
                 if os.path.exists(path):
                     tasks.append(_noop)
                     continue
-                slots = self._chunk_slots(chunk_id)
+                buffers = self._chunk_buffers(chunk_id)
                 batch = _ChunkStore(
                     self._file_io,
                     path,
-                    cache.slot_bytes,
-                    len(slots),
+                    cache.buffer_bytes,
+                    len(buffers),
                     self._block_size,
                     file_layout,
                 )
                 batches.append(batch)
-                tasks.append(functools.partial(batch.write, cache, slots))
+                tasks.append(functools.partial(batch.write, cache, buffers))
         except Exception:
             for batch in batches:
                 batch.abort()
@@ -191,14 +191,14 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
         progress = _LoadProgress(job_id, len(paths))
         tasks = []
         for file_index, (path, chunk_id) in enumerate(zip(paths, chunk_ids, strict=True)):
-            slots = self._chunk_slots(chunk_id)
+            buffers = self._chunk_buffers(chunk_id)
             tasks.append(
                 functools.partial(
                     self._load_chunk,
                     path,
                     file_index,
                     cache,
-                    slots,
+                    buffers,
                     file_layout,
                     progress,
                 )
@@ -219,7 +219,7 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
                 result.transfer_bytes = transfer_bytes
             yield result
 
-    def _chunk_slots(self, chunk_id: int) -> range:
+    def _chunk_buffers(self, chunk_id: int) -> range:
         if not 0 <= chunk_id < self._num_chunks:
             raise ValueError(f"vLLM filesystem chunk {chunk_id} is outside the host pool")
         first = chunk_id * self._blocks_per_chunk
@@ -229,16 +229,16 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
         self,
         path: str,
         file_index: int,
-        cache: engine.HostPool,
-        slots: range,
+        cache: engine.HostBufferPool,
+        buffers: range,
         file_layout: tuple[host_pool.FilePageSegment, ...],
         progress: _LoadProgress,
     ) -> None:
         succeeded = False
         try:
-            with ExitStack() as leases:
-                views = [leases.enter_context(cache.access(slot)) for slot in slots]
-                if len(views) == 1 and cache.slot_bytes <= _LAYER_IO_BATCH_MAX_BYTES:
+            with ExitStack() as accesses:
+                views = [accesses.enter_context(cache.buffer(index).access()) for index in buffers]
+                if len(views) == 1 and cache.buffer_bytes <= _LAYER_IO_BATCH_MAX_BYTES:
                     self._file_io.readv_at(path, 0, views)
                 else:
                     self._file_io.readv_at_many(path, _layer_vectors(views, file_layout))
@@ -255,7 +255,7 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
 
 
 def _layer_vectors(
-    slots: list[memoryview],
+    buffers: list[memoryview],
     layout: Iterable[host_pool.FilePageSegment],
 ) -> Iterable[tuple[int, list[memoryview]]]:
     file_offset = 0
@@ -264,12 +264,12 @@ def _layer_vectors(
     vectors: list[memoryview] = []
     try:
         for layer in layout:
-            for slot in slots:
+            for buffer in buffers:
                 cursor = layer.host_offset
                 end = cursor + layer.page_bytes
                 while cursor < end:
                     size = min(end - cursor, _LAYER_IO_BATCH_MAX_BYTES - batch_bytes)
-                    vectors.append(slot[cursor : cursor + size])
+                    vectors.append(buffer[cursor : cursor + size])
                     cursor += size
                     batch_bytes += size
                     file_offset += size

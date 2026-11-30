@@ -145,20 +145,27 @@ def test_file_storage_round_trips_engine_host_slots(tmp_path) -> None:
     from furiosa_opt_sglang.offload import Host
     from furiosa_opt_sglang.storage import FuriosaHiCacheFile
 
-    class HostPool:
-        slot_bytes = 12
+    class HostBufferPool:
+        buffer_bytes = 12
 
         def __init__(self) -> None:
-            self.pages = [bytearray(self.slot_bytes) for _ in range(2)]
+            self.pages = [bytearray(self.buffer_bytes) for _ in range(2)]
 
-        def access(self, index: int) -> memoryview:
-            return memoryview(self.pages[index])
+        def buffer(self, index: int) -> object:
+            class Buffer:
+                def __init__(self, page: bytearray) -> None:
+                    self.page = page
+
+                def access(self) -> memoryview:
+                    return memoryview(self.page)
+
+            return Buffer(self.pages[index])
 
     host = Host.__new__(Host)
     host.page_size = 4
     host.page_num = 2
     host.dtype = torch.uint8
-    host_cache = HostPool()
+    host_cache = HostBufferPool()
     host.host_cache = host_cache
     expected = bytes(range(1, 13))
     host_cache.pages[1][:] = expected

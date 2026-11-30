@@ -1,4 +1,4 @@
-"""vLLM spec backed by the engine's pinned host slots and batched DMA queue."""
+"""vLLM spec backed by the engine's pinned host buffers and batched DMA queue."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
 class _LayoutView:
-    """Primary-tier size metadata; cache bytes live in engine-owned pinned slots."""
+    """Primary-tier size metadata; cache bytes live in engine-owned pinned buffers."""
 
     def __init__(self, block_size: int) -> None:
         self.strides = (block_size, 1)

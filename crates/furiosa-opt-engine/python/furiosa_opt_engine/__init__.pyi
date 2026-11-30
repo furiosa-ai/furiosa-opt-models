@@ -23,7 +23,7 @@ __all__ = [
     "HbmBuffer",
     "HbmTensor",
     "HostBuffer",
-    "HostPool",
+    "HostBufferPool",
     "HostTensor",
     "LoadOptions",
     "Placement",
@@ -69,9 +69,9 @@ class Copier:
     returned `Copy` handles can be waited or queried from worker threads.
 
     `copy_in` and `copy_out` return a `Copy` handle without waiting for its DMA. The caller owns
-    host-slot and device-page lifetimes: before submitting work that reuses either, it must wait
+    host-buffer and device-page lifetimes: before submitting work that reuses either, it must wait
     for the earlier `Copy` to finish. An in-flight device-page overlap through this copier raises
-    `BlockingIOError` and queues no work; host-slot reuse is serialized by its per-slot gate. Page
+    `BlockingIOError` and queues no work; managed host access is serialized with DMA. Page
     reservations are local to this copier. Callers using multiple copiers over one cache must
     coordinate writes to the same layer and device block with every other transfer touching it.
     A failed copy leaves its device pages unavailable for this copier's lifetime.
@@ -98,12 +98,12 @@ class Copier:
         pages: typing.Sequence[
             tuple[builtins.int, typing.Sequence[tuple[builtins.int, builtins.int]]]
         ],
-        host: HostPool,
+        host: HostBufferPool,
         *,
         coalesce: builtins.bool = False,
     ) -> Copy:
         r"""
-        Queue device-to-host copies for host slots and their `(group, device_block)` routes.
+        Queue device-to-host copies for host-buffer indexes and their `(group, device_block)` routes.
 
         The runtime tracks reads of the selected HBM ranges and orders them after earlier writes
         to those ranges. Keep each source page assigned until the returned copy completes.
@@ -113,16 +113,16 @@ class Copier:
         pages: typing.Sequence[
             tuple[builtins.int, typing.Sequence[tuple[builtins.int, builtins.int]]]
         ],
-        host: HostPool,
+        host: HostBufferPool,
         *,
         coalesce: builtins.bool = False,
     ) -> Copy:
         r"""
-        Queue host-to-device copies for host slots and their `(group, device_block)` routes.
+        Queue host-to-device copies for host-buffer indexes and their `(group, device_block)` routes.
         """
     def shutdown(self) -> None:
         r"""
-        Wait for every submitted copy and stop the workers. Drop all host-slot access leases first.
+        Wait for every submitted copy and stop the workers. Drop accessed host-buffer views first.
         """
 
 @typing.final
@@ -382,13 +382,10 @@ class HbmTensor:
 @typing.final
 class HostBuffer:
     r"""
-    Host memory that copies read and write, page-locked where the system provides it; a `slice`
-    shares it, so one buffer holds the bytes of many copies. The buffer protocol lets `memoryview`,
-    NumPy and PyTorch read and change its bytes in place once a copy's `Transfer` is done.
-
-    Exporting waits for the copies already submitted on the bytes, and only for those. A later
-    copy through any view of the same bytes reads or writes them while the export is held, so wait
-    for that copy's `Transfer` before using the export.
+    Host memory that copies read and write, page-locked where the system provides it. Call
+    `access()` on a buffer from `HostBufferPool` before using its buffer protocol. Release that view
+    before submitting a direct transfer from the buffer; queued copier transfers wait for the view.
+    Wait for the corresponding `Transfer` or `Copy` before reusing bytes.
     """
     def __new__(cls, source: int | typing_extensions.Buffer) -> HostBuffer:
         r"""
@@ -415,6 +412,10 @@ class HostBuffer:
         Raises:
             ValueError: `size` is zero, or the range is outside the buffer.
         """
+    def access(self) -> builtins.memoryview:
+        r"""
+        Return a writable view held against cache DMA until this view and its derived views end.
+        """
     def to_hbm(self, buffer: HbmBuffer) -> Transfer:
         r"""
         Copy the bytes into `buffer`, chip after chip; return once submitted. It runs after the
@@ -427,23 +428,51 @@ class HostBuffer:
         """
 
 @typing.final
-class HostPool:
+class HostBufferPool:
     r"""
-    A pool that owns page-locked host slots for one transfer layout.
+    Fixed-size pinned host buffers, packed into allocations of at most 256 MiB.
+    """
+
+    MAX_ALLOCATION_BYTES: builtins.int = 268435456
+    r"""
+    Maximum size of one pinned allocation.
     """
     @property
-    def slot_bytes(self) -> builtins.int:
+    def buffer_bytes(self) -> builtins.int:
         r"""
-        Bytes in one slot.
+        Bytes in each logical host buffer.
         """
-    def __new__(cls, layout: TransferLayout, slots: builtins.int) -> HostPool:
+    def __new__(
+        cls,
+        buffer_bytes: builtins.int,
+        buffer_count: builtins.int,
+        *,
+        max_allocation_bytes: builtins.int | None = None,
+    ) -> HostBufferPool:
         r"""
-        Allocate pinned host slots for the given transfer layout.
+        Allocate equal-sized logical buffers in pinned allocations of at most 256 MiB.
+
+        Args:
+            max_allocation_bytes: Maximum backing-allocation size. Defaults to `buffer_bytes`,
+                which keeps each logical buffer in its own allocation.
+
+        Raises:
+            ValueError: A size or count is zero, an allocation exceeds 256 MiB or total size
+                overflows.
+            MemoryError: The pool metadata cannot be allocated.
+            RuntimeError: Host memory could not be allocated or page-locked.
         """
-    def access(self, index: builtins.int) -> builtins.memoryview:
+    def __len__(self) -> builtins.int:
         r"""
-        Borrow one slot as a writable memoryview. DMA waits until every view of this borrow is
-        released. Coordinate other host users yourself and wait for relevant copies before reuse.
+        Number of host buffers.
+        """
+    def buffer(self, index: builtins.int) -> HostBuffer:
+        r"""
+        Return one zero-copy host buffer. Use its `access()` view for CPU or external I/O.
+        """
+    def regions(self) -> builtins.list[tuple[builtins.int, builtins.int]]:
+        r"""
+        Address and size of each pinned allocation; valid while this pool is alive.
         """
 
 @typing.final
@@ -653,15 +682,15 @@ class Transfer:
 @typing.final
 class TransferLayout:
     r"""
-    Immutable cache-page byte layout shared by copiers and host pools.
+    Immutable cache-page byte layout used by copiers.
     """
     @property
-    def slot_bytes(self) -> builtins.int:
+    def buffer_bytes(self) -> builtins.int:
         r"""
-        Bytes in one host slot.
+        Bytes in one host buffer.
         """
     @property
     def layer_ranges(self) -> builtins.list[builtins.list[tuple[builtins.int, builtins.int]]]:
         r"""
-        Host-slot byte offsets and lengths in transfer group and layer order.
+        Host-buffer byte offsets and lengths in transfer group and layer order.
         """

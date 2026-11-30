@@ -6,7 +6,7 @@ const SIZE: usize = 2 << 20;
 const THREADS: usize = 8;
 const NONE: libc::c_ulong = 0;
 
-/// Faults huge pages before allocating the pinned slots that consume them.
+/// Faults huge pages before allocating pinned host buffers.
 pub(super) struct Pages {
     _region: MmapMut,
 }

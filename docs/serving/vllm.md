@@ -26,13 +26,13 @@ The platform accepts these values:
 
 ## KV cache offloading
 
-The plugin maps vLLM's offload chunks to engine-owned pinned slots and preserves vLLM's native chunk scheduling and file layout.
+The plugin maps vLLM's offload chunks to engine-owned pinned host buffers and preserves vLLM's native chunk scheduling and file layout.
 
 ### Configure the host tier
 
 Set `--kv-offloading-size` to the pinned host-tier capacity in GiB. The plugin uses vLLM's CPU offloading contract through `RNGDOffloadingConnector`. See the [serving task guide](index.md#offload-the-kv-cache-to-host-memory) for a filesystem launch command.
 
-The filesystem tier uses vLLM's `TieringOffloadingSpec`. Its native `secondary_tiers` field belongs in `kv_connector_extra_config`; Furiosa supplies the tier manager over engine-pinned slots.
+The filesystem tier uses vLLM's `TieringOffloadingSpec`. Its native `secondary_tiers` field belongs in `kv_connector_extra_config`; Furiosa supplies the tier manager over engine-pinned host buffers.
 
 Keep `blocks_per_chunk` and `eviction_policy` in vLLM's `kv_connector_extra_config`.
 
@@ -42,7 +42,7 @@ The Furiosa-only `coalescing` option defaults to `false`; set it to `true` besid
 
 ### Filesystem tier
 
-The filesystem tier writes vLLM's native layer-major chunks, including trailing alignment padding, and leaves capacity and stale-directory cleanup to the operator. The adapter requests `O_DIRECT` and uses the shared transfer guide's 64 MiB file-batch limit; larger host slots remain supported across multiple batches. This changes syscall grouping, not the stored bytes or the tier's ability to move a larger block. See [Aligned filesystem I/O](../engine/frameworks.md#aligned-filesystem-io) for alignment probing, buffered fallback, and scratch-buffer behavior.
+The filesystem tier writes vLLM's native layer-major chunks, including trailing alignment padding, and leaves capacity and stale-directory cleanup to the operator. The adapter requests `O_DIRECT` and uses the shared transfer guide's 64 MiB file-batch limit; larger host buffers remain supported across multiple batches. This changes syscall grouping, not the stored bytes or the tier's ability to move a larger block. See [Aligned filesystem I/O](../engine/frameworks.md#aligned-filesystem-io) for alignment probing, buffered fallback, and scratch-buffer behavior.
 
 ### Page layout
 

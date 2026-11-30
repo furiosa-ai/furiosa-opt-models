@@ -72,19 +72,20 @@ transfer.wait()
 
 ## Copy cache pages to host memory
 
-`Cache.layout()` derives a packed host layout from the cache's logical groups. `Copier` binds the cache's device storage and transfer queue to that layout; `HostPool` allocates pinned slots with the same layout.
+`Cache.layout()` derives a packed host-buffer layout from the cache's logical groups. `Copier` binds the cache's device storage and transfer queue to that layout. `HostBufferPool(buffer_bytes, buffer_count)` allocates equal-sized pinned host buffers. Each allocation is at most 256 MiB; by default each logical buffer has a separate allocation, while `max_allocation_bytes` packs adjacent logical buffers together. `regions()` reports physical allocation addresses and sizes for framework transports that register pinned memory; keep the pool alive until those registrations end.
 
 ```python
-host = engine.HostPool(cache.layout(), 4)  # All cache groups, in ascending logical-group ID order.
+layout = cache.layout()  # All cache groups, in ascending logical-group ID order.
+host = engine.HostBufferPool(layout.buffer_bytes, 4)
 copier = engine.Copier(cache)  # Uses the same all-groups layout.
-pages = [(0, [(0, 2)])]  # Host slot 0, logical group 0, device block 2.
+pages = [(0, [(0, 2)])]  # Host buffer 0, logical group 0, device block 2.
 copier.copy_out(pages, host).wait()
-with host.access(0) as view:
+with host.buffer(0).access() as view:
     page_bytes = bytes(view)
 copier.shutdown()
 ```
 
-Pass an ordered subset of logical group IDs to `cache.layout(logical_groups)` when the transfer uses only some groups or needs a framework-defined order, then pass that layout to both `HostPool` and `Copier(cache, layout=layout)`. Cache groups sharing a logical block table are combined in one transfer group. `layout.layer_ranges` reports the byte offset and length of each layer in each group. The immutable layout and host pool have lifetimes independent of the copier. See [Offload cache pages](frameworks.md#offload-cache-pages) for transfer completion, cross-copier page ownership, slot access and batching rules.
+Pass an ordered subset of logical group IDs to `cache.layout(logical_groups)` when the transfer uses only some groups or needs a framework-defined order, then pass that layout to `Copier(cache, layout=layout)`. Construct `HostBufferPool(layout.buffer_bytes, count)` for the same byte size; the pool does not retain the layout. Cache groups sharing a logical block table are combined in one transfer group. `layout.layer_ranges` reports the byte offset and length of each layer in each group. The layout, pool and copier have independent lifetimes. See [Offload cache pages](frameworks.md#offload-cache-pages) for completion, cross-copier page ownership, host-buffer access and batching rules.
 
 ## Run requests with LoRA adapters
 
