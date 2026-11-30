@@ -72,44 +72,49 @@ can read lazily from framework storage, so the adapter need not copy the whole t
 target verification, `DraftRequest.with_accepted` adds accepted tokens without copying that prefix;
 it requires every known token except the last to be reusable.
 
-Without a mask, the session feeds each proposed token into the next decoder call. With a mask token,
-it appends the known tokens and masks together, then reads all proposed rows from those calls. Both
-paths split work fairly across `decoder.rows`, cap proposals at the decoder window and every cache
-group's block capacity, and retain draft cache prefixes between calls. Call `retire` when the
-framework releases a request's blocks; call `retain` when only a supplied set of requests remains
-active, or `reset` after clearing the framework cache pool.
+`DraftSession` supports sequential and masked drafting. Without a mask, it feeds each proposed token
+into the next decoder call. With a mask token, it appends the known tokens and masks together, then
+reads all proposed rows from those calls. Both paths split work fairly across `decoder.rows`, cap
+proposals at the decoder window and each cache group's block capacity, and retain draft cache
+prefixes between calls.
 
-The framework still owns speculative configuration, target scheduling, verification and accepted
-token commits. Its adapter translates request IDs, tokens and block tables to `DraftRequest`, then
-maps proposed token IDs back to framework order. Token histories and block-table prefixes for an ID
-must only grow; retire the ID before replacing an earlier token or page ID.
+Framework adapters own speculative configuration, target scheduling, verification and accepted
+token commits. They translate request IDs, tokens and block tables to `DraftRequest`, then map
+proposed token IDs back to framework order. Token histories and block-table prefixes for each ID
+must only grow; retire an ID when its blocks are released or before replacing an earlier token or
+page ID. Call `retain` when only a supplied set of IDs remains active, or `reset` after clearing the
+framework cache pool.
 
-`DraftSession.propose_async` accepts a batch whose tokens are already known and returns a
-`DraftJob`; `done` checks readiness, `wait` blocks without consuming results, and `result` collects
-proposals in submission order. A worker error raised by `wait` leaves its job pending; call `result`
-or `synchronize` to clean it up before retrying shared-cache work. The session does not cap queued
-submissions, so keep outstanding jobs bounded to the current scheduled step: collect each job with
-`result` or call `synchronize` before that step ends. It copies first-seen token IDs into a compact
-session-owned buffer and appends only newly accepted tokens on later snapshots. It snapshots each
-block table once and copies only appended page IDs on
-growth. This avoids copying growing histories and page tables on every overlap step; their compact
-host metadata remains for active requests and is released on retirement, cache release, reset or
-close. The session serializes cache writes on one worker and filters results for requests retired
-while a job runs.
-`result` keeps one output slot per submitted request and returns an empty tuple for a request retired
-in flight. `matches` checks sequence identity, reusable prefix length, block-table group lengths and
-final page IDs, draft count, token count and the final known token. To keep matching incremental, the
-session does not scan earlier tokens or block IDs on each step. A sequence ID must keep append-only
-token and block-table prefixes, and the adapter must call `retire` before replacing either. Same-size
-in-place rewrites without retirement are not detected. When a block table grows, matching drops the
-stale prefetch and the planner reuses its common cached prefix. Call `synchronize` before releasing
-device resources. Lifecycle changes drain pending writes before cache blocks or weights can be
-released, and surface completed worker failures after cleanup. The `weights_loaded` property reports
-whether cleanup released the model, including when a worker failure is raised after the release.
-Call `close` when replacing or dropping a session; it drains writes, shuts down the draft worker and
-releases cache and prefix state. Framework adapters submit completed requests after target acceptance
-and may continue independent target calls while the draft job runs; they must not submit a request's
-next proposal before its accepted tokens are known.
+`DraftSession.propose_async` is the overlap batch API. Each call returns a `DraftJob`; `done` checks
+readiness, `wait` blocks without consuming results, and `result` collects proposals. A worker error
+raised by `wait` leaves its job pending; call `result` or `synchronize` to
+clean it up before retrying shared-cache work. The session does not cap queued submissions, so keep
+outstanding jobs bounded to the current scheduled step: collect each job with `result` or call
+`synchronize` before that step ends.
+
+`DraftSession` stores compact host snapshots for active requests. It copies first-seen token IDs once
+and appends only newly accepted tokens on later snapshots; it copies each block table once and only
+copies newly appended page IDs as tables grow. This avoids recopying growing histories on every
+overlap step. This compact host metadata stays for active requests and is released on retirement,
+cache release, reset or close.
+
+`DraftJob` collects results in submission order and matches prefetches against request metadata.
+`result` keeps one output slot per request and returns an empty tuple for a request retired in flight.
+`matches` compares sequence identity, reusable prefix length, block-table group lengths and final
+page IDs, draft count, token count and final token without scanning earlier entries. Same-size
+in-place changes are not detected. When a block table grows, matching drops the stale prefetch and
+the planner reuses its common cached prefix.
+
+`DraftSession` coordinates cache and worker lifetime. Call `synchronize` before releasing device
+resources. Lifecycle changes drain pending writes before cache blocks or weights can be released,
+and surface completed worker failures after cleanup. `weights_loaded` reports whether cleanup
+released the model, including when a worker failure is raised after release. Call `close` when
+replacing or dropping a session; it drains writes, shuts down the draft worker, and releases cache
+and prefix state.
+
+Framework adapters overlap target and draft work by submitting requests after target acceptance and
+continuing independent target calls while a draft job runs. They must not submit a request's next
+proposal until its accepted tokens are known.
 
 The engine also owns the checks both adapters share: draft and target vocabulary size, causal token
 output, paged-cache block layout and minimum context. `validate_mask_token` checks mask IDs after an

@@ -663,6 +663,7 @@ def test_worker_overlaps_ready_draft_with_later_target_calls(
         assert result[0].accept_lens.tolist() == [1, 1]
         assert result[0].next_token_ids.tolist() == [5, 0, 9, 0]
         assert prepared_sequences == [(1, 2, 5), (3, 4, 9)]
+        assert not session._pending
 
         monkeypatch.setattr(Draft, "propose", original_propose)
         proposals = proposer.propose(
