@@ -110,6 +110,6 @@ A call takes one `Request` per sequence and the `Cache` they append to; `Cache(s
 
 ::: furiosa_opt_engine.Copier
 
-::: furiosa_opt_engine.HostPool
+::: furiosa_opt_engine.HostBufferPool
 
 ::: furiosa_opt_engine.Copy
