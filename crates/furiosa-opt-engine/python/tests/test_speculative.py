@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -504,6 +505,55 @@ def test_memory_budget_respects_headroom_and_workspace() -> None:
     for available, capacity, workspace in [(-1, 100, 0), (100, -1, 0), (100, 100, -1)]:
         with pytest.raises(ValueError, match="must be nonnegative"):
             _ = cache_memory_budget(available, capacity, 0.8, workspace=workspace)
+
+
+def test_draft_job_wait_blocks_on_its_public_future_result() -> None:
+    """A job wait stays blocked until its underlying public result is released."""
+
+    class BlockingFuture:
+        entered: Event
+        release: Event
+
+        def __init__(self) -> None:
+            self.entered, self.release = Event(), Event()
+
+        def result(self) -> tuple[tuple[int, ...], ...]:
+            self.entered.set()
+            assert self.release.wait(5)
+            return ((7,),)
+
+    controlled_future = BlockingFuture()
+    future = cast(Future[tuple[tuple[int, ...], ...]], cast(object, controlled_future))
+    session = cast(engine_speculative.DraftSession[str], cast(object, None))
+    job = engine_speculative.DraftJob[str](
+        session,
+        future,
+        (DraftRequest("sequence", (1,), 0, ((3,),), 1),),
+        (object(),),
+    )
+    finished = Event()
+    errors: list[BaseException] = []
+
+    def wait_for_job() -> None:
+        try:
+            job.wait()
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            finished.set()
+
+    thread = Thread(target=wait_for_job)
+    thread.start()
+    try:
+        assert controlled_future.entered.wait(5)
+        assert not finished.is_set()
+    finally:
+        controlled_future.release.set()
+        thread.join(5)
+
+    assert not thread.is_alive()
+    assert not errors
+    assert finished.is_set()
 
 
 def test_verifies_an_independent_request_while_draft_is_in_flight(model: Model) -> None:

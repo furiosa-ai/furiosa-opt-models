@@ -550,6 +550,7 @@ def test_serving_loop_prefetches_after_acceptance_during_later_target_calls(
             [accepted_tokens.get(req_id, []) for req_id in batch.req_ids],
             1,
         )
+        assert not run.drafting._session._pending
         assert selection.drafts is not None
         assert selection.drafts.req_ids == batch.req_ids
         assert all(request.adapter is None for call in run.model.calls for request in call)
