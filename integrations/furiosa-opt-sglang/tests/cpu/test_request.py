@@ -111,7 +111,7 @@ def test_refuses_multimodal(
     assert error.value.option == option
 
 
-REFUSED = "serves only greedy decoding, without logprobs or logit changes"
+REFUSED = "serves no penalties, minimum token counts, logit bias or beam search"
 
 
 @pytest.mark.parametrize(
@@ -143,28 +143,6 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
                 ("beam_width", 2),
             )
         ),
-        *(
-            pytest.param(
-                {field: value},
-                field,
-                REFUSED,
-                marks=pytest.mark.feature("Structured outputs", when="unsupported"),
-                id=field,
-            )
-            for field, value in (
-                ("regex", "a"),
-                ("json_schema", "{}"),
-                ("ebnf", 'root ::= "a"'),
-                ("structural_tag", "{}"),
-            )
-        ),
-        pytest.param(
-            {"watermark": {"enabled": True}},
-            "watermark",
-            REFUSED,
-            marks=pytest.mark.feature("Watermarking", when="unsupported"),
-            id="watermark",
-        ),
         # SGLang biases the scores of a request given any logit bias, even an empty one.
         pytest.param(
             {"logit_bias": {}},
@@ -179,59 +157,64 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
 def test_refuses_sampling(
     manager: TokenizerManager, sampling: dict[str, Value], option: str, requirement: str
 ) -> None:
-    """A request's sampling other than plain greedy decoding, which the engine's calls return, is
-    refused by name and reason."""
+    """A request's penalty, bias or beam option is refused by name and reason."""
     request = GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY | sampling)
     with pytest.raises(Refused) as error:
         validate_request(manager, request, [1, 2])
     assert (error.value.option, error.value.requirement) == (option, requirement)
 
 
+@pytest.mark.parametrize(
+    ("sampling", "request_fields"),
+    [
+        ({"regex": "Paris|Rome"}, {}),
+        ({"json_schema": "{}"}, {}),
+        ({"ebnf": 'root ::= "Paris"'}, {}),
+        ({"watermark": {"enabled": True}}, {}),
+        ({"temperature": 0.8}, {"return_logprob": True}),
+        ({"temperature": 0.8}, {"custom_logit_processor": "processor"}),
+    ],
+    ids=["regex", "json", "ebnf", "watermark", "logprobs", "processor"],
+)
+@pytest.mark.feature("Structured outputs")
+@pytest.mark.feature("Watermarking")
+@pytest.mark.feature("Custom logits processors")
+def test_admits_shared_generation_controls(
+    manager: TokenizerManager,
+    sampling: dict[str, object],
+    request_fields: dict[str, object],
+) -> None:
+    """Structured outputs, processors, watermarking and scoring reach the shared logits path."""
+    request = GenerateReqInput(
+        input_ids=[1, 2], sampling_params=GREEDY | sampling, **request_fields
+    )
+    validate_request(manager, request, [1, 2])
+
+
 @pytest.mark.feature("Text generation")
-@pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported")
-def test_refuses_preferred_sampling(manager: TokenizerManager) -> None:
-    """The server's preferred sampling counts where a request leaves a parameter out."""
+def test_serves_preferred_sampling(manager: TokenizerManager) -> None:
+    """The shared logits path applies preferred sampling when a request omits it."""
     manager.preferred_sampling_params = {"temperature": 0.7}
-    with pytest.raises(Refused) as error:
-        validate_request(manager, GenerateReqInput(input_ids=[1, 2], sampling_params={}), [1, 2])
-    assert error.value.option == "top_k"
+    validate_request(manager, GenerateReqInput(input_ids=[1, 2], sampling_params={}), [1, 2])
     validate_request(manager, GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY), [1, 2])
 
 
 @pytest.mark.parametrize(
     ("option", "value"),
     [
-        pytest.param(
-            "custom_logit_processor",
-            "processor",
-            marks=pytest.mark.feature("Custom logits processors", when="unsupported"),
-        ),
-        pytest.param(
-            "return_logprob",
-            True,
-            marks=[
-                pytest.mark.feature("Text generation"),
-                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
-            ],
-        ),
-        pytest.param(
-            "return_sampling_mask",
-            True,
-            marks=[
-                pytest.mark.feature("Text generation"),
-                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
-            ],
-        ),
+        pytest.param("return_sampling_mask", True, marks=pytest.mark.feature("Text generation")),
     ],
 )
-def test_refuses_readout(manager: TokenizerManager, option: str, value: str | bool) -> None:
-    """A request's own logit processor, logprobs or sampling mask, which read scores, are refused
-    by name and reason."""
+def test_refuses_readout(manager: TokenizerManager, option: str, value: bool) -> None:
+    """A request's sampling mask is refused because support reporting is not implemented."""
     request = GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY)
     setattr(request, option, value)
     with pytest.raises(Refused) as error:
         validate_request(manager, request, [1, 2])
-    assert (error.value.option, error.value.requirement) == (option, REFUSED)
+    assert (error.value.option, error.value.requirement) == (
+        option,
+        "does not return the filtered vocabulary support",
+    )
 
 
 @pytest.mark.parametrize(

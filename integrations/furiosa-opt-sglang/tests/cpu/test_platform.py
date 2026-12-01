@@ -188,6 +188,21 @@ def test_uses_host_device_name() -> None:
     assert Platform().get_device() == "cpu"
 
 
+@pytest.mark.feature("Watermarking")
+def test_accepts_watermarking() -> None:
+    """The platform admits SGLang's host-side TextSeal selector."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--enable-watermark",
+            "--watermark-config",
+            '{"key":"1"}',
+        ]
+    )
+    arguments.resolve_once()
+
+
 def test_reports_host_memory_and_process_backend() -> None:
     platform = Platform()
     assert platform.get_device_total_memory() > 0

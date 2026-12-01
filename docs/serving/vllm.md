@@ -2,6 +2,7 @@
 
 This page lists the vLLM options the plugin overrides or checks; other options keep vLLM's behavior.
 For H3's `--omni`, eager-mode requirements and option refusals, see [MiniMax H3](minimax-h3.md).
+[Generation controls](generation-controls.md) describes shared logits, structured outputs, processors and watermarking.
 [Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
 
 ## Options
@@ -34,5 +35,3 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - KV offloading through LMCache (`--kv-offloading-backend lmcache`), the simple CPU connector (`VLLM_USE_SIMPLE_KV_OFFLOAD=1`), an offloading spec other than `CPUOffloadingSpec` or `canonical_layout` in `kv_connector_extra_config`, `kv_load_failure_policy` `recompute`, over several chips (`--tensor-parallel-size`, `--pipeline-parallel-size`) or replicas (`--data-parallel-size`), or with sleep mode (`--enable-sleep-mode`).
 - Quantizing at load: `--quantization` must name a quantized checkpoint's own method; a BF16 checkpoint takes only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor`, without `ignore`, `targets` or an activation override.
 - `--prefix-match-unit` for a hybrid model with `--mamba-cache-mode align`, because the plugin copies no cache blocks.
-
-Watermarking and requested prompt-token scoring are supported.
