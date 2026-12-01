@@ -229,10 +229,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    type SpanPlan<R, const EDGE: usize> =
-        crate::ops::index::packed::SpanPlan<R, EDGE, { [1, 5, 0] }>;
-    type SpanInputs<R, C, const EDGE: usize> =
-        crate::ops::index::packed::live::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
     use crate::Op;
     use crate::load::Named;
     use crate::ops::index::packed::{Group, Table};
@@ -241,6 +237,11 @@ mod tests {
     use crate::tensor::{axis, form::Weight, parallel::Chip};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
+
+    type SpanPlan<R, const EDGE: usize> =
+        crate::ops::index::packed::SpanPlan<R, EDGE, { [1, 5, 0] }>;
+    type SpanInputs<R, C, const EDGE: usize> =
+        crate::ops::index::packed::live::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
 
     const EPSILON: usize = (1e-5f32).to_bits() as usize;
     type Conditions<W, C = Chip> = (
