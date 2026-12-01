@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_engine::decoder::{Cache, Keep, Request, Rows};
 use furiosa_opt_engine::{Checkpoint, LoadOptions};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
+use safetensors::Dtype;
 use tracing::Instrument;
 
 /// Unmeasured calls before a case's samples, while the device and the host's caches settle.
@@ -37,7 +38,6 @@ forward! {
     qwen3_0_6b_forward: ("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca");
     qwen3_1_7b_forward: ("Qwen/Qwen3-1.7B", "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e");
     qwen3_4b_forward: ("Qwen/Qwen3-4B", "1cfa9a7208912126459214e8b04321603b3df60c");
-    qwen3_8b_forward: ("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218");
     llama31_8b_nvfp4_forward: ("nvidia/Llama-3.1-8B-Instruct-NVFP4", "bdb54e24298451af785c0ac63c1b485e9b7400a2");
     llama31_8b_fp8_forward: ("RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "442e7f522277df12f53d63e8384087af31fbfc4b");
     llama3_8b_forward: ("NousResearch/Meta-Llama-3-8B", "315b20096dc791d381d514deb5f8bd9c8d6d3061");
@@ -45,12 +45,37 @@ forward! {
         ("mistralai/Mistral-7B-v0.3", "caa1feb0e54d415e2df31207e5f4e273e33509b1");
 }
 
+/// Compare BF16 and unit-scale FP8 cache performance for the same Qwen3-8B workloads.
+#[test]
+#[ignore = "opens a device"]
+fn qwen3_8b_forward() {
+    let hub = ("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218");
+    let _trace = trace(hub.0);
+    measure_cache(hub, None, "bf16", "");
+    measure_cache(hub, Some(Dtype::F8_E4M3), "fp8", "fp8-kv-");
+}
+
 /// One call of each case the workloads reach on the decoder that the checkpoint of hub `repo` at
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
+    let _trace = trace(repo);
+    measure_cache((repo, revision), None, "default", "");
+}
+
+/// Measure one cache format on the checkpoint, tagging its allocation and trace cases.
+fn measure_cache(
+    (repo, revision): (&str, &str),
+    cache_dtype: Option<Dtype>,
+    cache_format: &str,
+    case_prefix: &str,
+) {
     let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
-    let model = LoadOptions::new()
+    let mut options = LoadOptions::new();
+    if let Some(cache_dtype) = cache_dtype {
+        options = options.kv_cache(cache_dtype);
+    }
+    let model = options
         .load(&mut device, &checkpoint)
         .unwrap()
         .decoder()
@@ -68,11 +93,11 @@ fn measure((repo, revision): (&str, &str)) {
             let decode = std::iter::once(1)
                 .chain(widths.iter().copied())
                 .map(move |rows| {
-                    let case = format!("in-{input}-out-{output}-decode-rows-{rows}");
+                    let case = format!("{case_prefix}in-{input}-out-{output}-decode-rows-{rows}");
                     (case, input + output / 2, 1, rows)
                 });
             let chunk = input.min(chunk);
-            let prefill = format!("in-{input}-prefill-chunk-{chunk}");
+            let prefill = format!("{case_prefix}in-{input}-prefill-chunk-{chunk}");
             std::iter::once((prefill, input - chunk, chunk, 1)).chain(decode)
         })
         .filter(|&(_, cached, tokens, rows)| cached + tokens <= limits.window && rows <= chunk)
@@ -90,10 +115,11 @@ fn measure((repo, revision): (&str, &str)) {
         .enable_all()
         .build()
         .unwrap();
-    // Profiling attaches to functions as they load, at their first call.
-    let _trace = trace(repo);
+    let free_before_cache = device.memory().usage().available;
     runtime.block_on(async {
         let cache = Cache::new(&device, &limits.cache, blocks * rows).unwrap();
+        let cache_bytes = free_before_cache - device.memory().usage().available;
+        tracing::info!(cache_format, cache_bytes, "allocated KV cache");
         let zeros = vec![0_u8; chunk * size_of::<i32>()];
         let ids = HostBufferSlice::from(&zeros[..])
             .to_hbm(&mut device.pdma)

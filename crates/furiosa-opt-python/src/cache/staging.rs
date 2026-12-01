@@ -212,8 +212,13 @@ impl Layout {
 mod tests {
     use super::*;
     use crate::tensor::{BufferAccess, HostBuffer as PyHostBuffer};
+    use furiosa_opt_engine::decoder::PageFormat;
     use furiosa_opt_std::prelude::HostBuffer;
     use std::sync::{Arc, Mutex};
+
+    fn format(page_bytes: usize) -> PageFormat {
+        PageFormat::contiguous(vec![1, page_bytes], 1).unwrap()
+    }
 
     fn page(buffer_index: usize, routes: Vec<(usize, u32)>) -> TransferPage {
         TransferPage {
@@ -236,11 +241,13 @@ mod tests {
             LayerLayout {
                 id: 0,
                 page_bytes: 4,
+                format: format(4),
                 host_range: 0..8,
             },
             LayerLayout {
                 id: 1,
                 page_bytes: 8,
+                format: format(8),
                 host_range: 16..32,
             },
         ];
@@ -313,6 +320,7 @@ mod tests {
             &[LayerLayout {
                 id: 0,
                 page_bytes: 8,
+                format: format(8),
                 host_range: 0..16,
             }],
             true,
@@ -340,6 +348,7 @@ mod tests {
             &[LayerLayout {
                 id: 0,
                 page_bytes,
+                format: format(page_bytes),
                 host_range: 0..page_bytes,
             }],
             true,
@@ -359,8 +368,8 @@ mod tests {
     }
 
     #[test]
-    /// Gathers and restores each chip's slice of the host pages.
-    fn places_and_takes_each_chip_layer_page() {
+    /// Copies E4M3 page codes byte-for-byte.
+    fn places_and_takes_fp8_page_bytes_unchanged() {
         let pages = [page(0, vec![(0, 3)]), page(1, vec![(0, 4)])];
         let layout = Layout::new(
             &pages,
@@ -369,11 +378,13 @@ mod tests {
                 LayerLayout {
                     id: 0,
                     page_bytes: 2,
+                    format: PageFormat::fp8_e4m3(vec![1, 2]).unwrap(),
                     host_range: 0..4,
                 },
                 LayerLayout {
                     id: 1,
                     page_bytes: 2,
+                    format: format(2),
                     host_range: 4..8,
                 },
             ],
@@ -382,8 +393,8 @@ mod tests {
         )
         .unwrap();
         let buffers = [
-            [10, 11, 12, 13, 20, 21, 22, 23],
-            [30, 31, 32, 33, 40, 41, 42, 43],
+            [0x38, 0xb8, 0x30, 0xb0, 0x40, 0xc0, 0x20, 0xa0],
+            [0x38, 0xb8, 0x30, 0xb0, 0x40, 0xc0, 0x20, 0xa0],
         ];
         let mut stages = [vec![0; layout.bytes], vec![0; layout.bytes]];
 
@@ -394,8 +405,8 @@ mod tests {
         assert_eq!(
             stages,
             [
-                vec![10, 11, 30, 31, 20, 21, 40, 41],
-                vec![12, 13, 32, 33, 22, 23, 42, 43]
+                vec![0x38, 0xb8, 0x38, 0xb8, 0x40, 0xc0, 0x40, 0xc0],
+                vec![0x30, 0xb0, 0x30, 0xb0, 0x20, 0xa0, 0x20, 0xa0]
             ]
         );
 
@@ -421,6 +432,7 @@ mod tests {
             &[LayerLayout {
                 id: 0,
                 page_bytes: 4,
+                format: format(4),
                 host_range: 0..8,
             }],
             true,
