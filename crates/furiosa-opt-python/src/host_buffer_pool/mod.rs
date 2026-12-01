@@ -13,6 +13,8 @@ use crate::tensor::{BufferAccess, HostBuffer as PyHostBuffer};
 
 mod huge;
 
+// Keep each runtime DMA-BUF allocation at the current driver-safe size. Raise this only after
+// the PDMA large-allocation ENOMEM failure is fixed and verified in the runtime.
 pub(super) const MAX_HOST_ALLOCATION_BYTES: usize = 256 << 20;
 const ALLOCATORS: usize = 8;
 
@@ -182,12 +184,7 @@ impl PyHostBufferPool {
     }
 
     #[cfg(test)]
-    pub(super) fn unpinned_for_test(buffer_bytes: usize, buffer_count: usize) -> Self {
-        Self::unpinned_grouped_for_test(buffer_bytes, buffer_count, 1)
-    }
-
-    #[cfg(test)]
-    fn unpinned_grouped_for_test(
+    pub(super) fn unpinned_grouped_for_test(
         buffer_bytes: usize,
         buffer_count: usize,
         buffers_per_allocation: usize,
@@ -255,7 +252,7 @@ fn allocate(
                             break;
                         }
                         let group_buffers = buffers_per_group.min(buffer_count - first_buffer);
-                        drop(huge::Pages::fault(group_buffers * buffer_bytes)?);
+                        huge::fault(group_buffers * buffer_bytes)?;
                         let mut first_in_group = first_buffer;
                         let group_end = first_buffer + group_buffers;
                         while first_in_group < group_end {

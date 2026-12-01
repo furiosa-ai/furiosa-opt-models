@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -461,22 +462,17 @@ impl Chunk {
             let mut rest = host.slice_mut(..).map_err(io::Error::other)?;
             let mut allocation_cursor = 0;
             for transfer in &transfers {
-                let gap = transfer
-                    .host
-                    .start
-                    .checked_sub(allocation_cursor)
-                    .ok_or_else(|| io::Error::other("host allocation ranges overlap"))?;
-                let (before, tail) = rest.split_at(gap).map_err(io::Error::other)?;
-                drop(before);
-                let (destination, tail) = rest
-                    .split_at(transfer.host.len())
-                    .map_err(io::Error::other)?;
+                let (destination, tail) = take_host_range(
+                    rest,
+                    &mut allocation_cursor,
+                    &transfer.host,
+                    |rest, bytes| rest.split_at(bytes).map_err(io::Error::other),
+                )?;
                 let source = core.layers[transfer.layer]
                     .slice(.., transfer.device.clone())
                     .map_err(io::Error::other)?;
                 pairs.push((source, destination));
                 rest = tail;
-                allocation_cursor = transfer.host.end;
             }
             let submitted = {
                 let mut context = core.lock_context();
@@ -492,7 +488,7 @@ impl Chunk {
         core: &Core,
     ) -> io::Result<()> {
         let pages = &self.pages;
-        let mut layout = staging::Layout::new(
+        let layout = staging::Layout::new(
             pages,
             &core.layout.groups,
             &core.layout.layers,
@@ -501,118 +497,123 @@ impl Chunk {
         if layout.bytes == 0 {
             return Ok(());
         }
+        let windows = layout.window_ranges(crate::host_buffer_pool::MAX_HOST_ALLOCATION_BYTES)?;
+        let stage_bytes = windows
+            .iter()
+            .map(|range| range.end - range.start)
+            .max()
+            .ok_or_else(|| io::Error::other("cache staging layout has no windows"))?;
         let mut stages = (0..core.layout.chips)
-            .map(|_| HostBuffer::zero(layout.bytes))
+            .map(|_| HostBuffer::zero(stage_bytes))
             .collect::<Vec<_>>();
         if stages.iter().any(|stage| !stage.is_pinned()) {
             return Err(io::Error::other(
                 "coalesced cache copies require pinned staging buffers",
             ));
         }
-        layout
-            .items
-            .sort_unstable_by_key(|item| (pages[item.page].buffer_index, item.stage.start));
 
-        if self.loading {
-            Self::for_each_buffer_group(pages, &layout.items, |page, items| {
-                let _access = page.buffer.acquire_dma()?;
-                let memory = page
-                    .buffer
-                    .memory
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let source_view = memory
-                    .slice(page.buffer.bytes.clone())
-                    .map_err(io::Error::other)?;
-                let source = source_view.bytes().map_err(io::Error::other)?;
-                for item in items {
-                    item.place(&mut stages, &source)?;
-                }
-                // Staging now owns the load snapshot; release the host buffer before DMA.
-                Ok(())
-            })?;
-        }
+        for range in windows {
+            let window = layout.window(range)?;
+            if self.loading {
+                Self::for_each_buffer_group(pages, &window.items, |page, items| {
+                    let _access = page.buffer.acquire_dma()?;
+                    let memory = page
+                        .buffer
+                        .memory
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let source_view = memory
+                        .slice(page.buffer.bytes.clone())
+                        .map_err(io::Error::other)?;
+                    let source = source_view.bytes().map_err(io::Error::other)?;
+                    for item in items {
+                        item.place(&mut stages, &source)?;
+                    }
+                    // Staging now owns the load snapshot; release the host buffer before DMA.
+                    Ok(())
+                })?;
+            }
 
-        if self.loading {
-            let mut pairs = Vec::with_capacity(layout.segments.len() * core.layout.chips);
-            // Keep each HBM alias alive for the mutable slice submitted in its pair.
-            let mut aliases = Vec::with_capacity(layout.segments.len() * core.layout.chips);
-            for _ in 0..core.layout.chips {
-                for segment in &layout.segments {
-                    aliases.push(
-                        core.layers[segment.layer]
-                            .alias(..)
-                            .map_err(io::Error::other)?,
-                    );
+            if self.loading {
+                let mut pairs = Vec::with_capacity(window.segments.len() * core.layout.chips);
+                // Keep each HBM alias alive for the mutable slice submitted in its pair.
+                let mut aliases = Vec::with_capacity(window.segments.len() * core.layout.chips);
+                for _ in 0..core.layout.chips {
+                    for segment in &window.segments {
+                        aliases.push(
+                            core.layers[segment.layer]
+                                .alias(..)
+                                .map_err(io::Error::other)?,
+                        );
+                    }
                 }
-            }
-            let mut aliases = aliases.iter_mut();
-            for (chip, stage) in stages.iter().enumerate() {
-                for segment in &layout.segments {
-                    let source = stage
-                        .slice(segment.stage.clone())
-                        .map_err(io::Error::other)?;
-                    let destination = aliases
-                        .next()
-                        .expect("one alias per segment and chip")
-                        .slice_mut(chip, segment.device.clone())
-                        .map_err(io::Error::other)?;
-                    pairs.push((source, destination));
+                let mut aliases = aliases.iter_mut();
+                for (chip, stage) in stages.iter().enumerate() {
+                    for segment in &window.segments {
+                        let source = stage
+                            .slice(segment.stage.clone())
+                            .map_err(io::Error::other)?;
+                        let destination = aliases
+                            .next()
+                            .expect("one alias per segment and chip")
+                            .slice_mut(chip, segment.device.clone())
+                            .map_err(io::Error::other)?;
+                        pairs.push((source, destination));
+                    }
                 }
-            }
-            let submitted = {
-                let mut context = core.lock_context();
-                context.device.pdma.to_hbm(pairs).submit()
-            };
-            executor.block_on(submitted).map_err(io::Error::other)?;
-        } else {
-            let mut pairs = Vec::with_capacity(layout.segments.len() * core.layout.chips);
-            for (chip, stage) in stages.iter_mut().enumerate() {
-                let mut rest = stage.slice_mut(..).map_err(io::Error::other)?;
-                let mut cursor = 0;
-                for segment in &layout.segments {
-                    let source = core.layers[segment.layer]
-                        .slice(chip, segment.device.clone())
-                        .map_err(io::Error::other)?;
-                    let gap = segment
-                        .stage
-                        .start
-                        .checked_sub(cursor)
-                        .ok_or_else(|| io::Error::other("cache staging segments overlap"))?;
-                    let (before, tail) = rest.split_at(gap).map_err(io::Error::other)?;
-                    drop(before);
-                    let size = segment.stage.len();
-                    let (destination, tail) = tail.split_at(size).map_err(io::Error::other)?;
-                    rest = tail;
-                    cursor = segment.stage.end;
-                    pairs.push((source, destination));
+                let submitted = {
+                    let mut context = core.lock_context();
+                    context.device.pdma.to_hbm(pairs).submit()
+                };
+                executor.block_on(submitted).map_err(io::Error::other)?;
+            } else {
+                let mut pairs = Vec::with_capacity(window.segments.len() * core.layout.chips);
+                for (chip, stage) in stages.iter_mut().enumerate() {
+                    let mut rest = stage.slice_mut(..).map_err(io::Error::other)?;
+                    let mut cursor = 0;
+                    for segment in &window.segments {
+                        let source = core.layers[segment.layer]
+                            .slice(chip, segment.device.clone())
+                            .map_err(io::Error::other)?;
+                        let gap =
+                            segment.stage.start.checked_sub(cursor).ok_or_else(|| {
+                                io::Error::other("cache staging segments overlap")
+                            })?;
+                        let (before, tail) = rest.split_at(gap).map_err(io::Error::other)?;
+                        drop(before);
+                        let size = segment.stage.len();
+                        let (destination, tail) = tail.split_at(size).map_err(io::Error::other)?;
+                        rest = tail;
+                        cursor = segment.stage.end;
+                        pairs.push((source, destination));
+                    }
+                    if cursor != window.bytes {
+                        return Err(io::Error::other("cache staging has unrouted bytes"));
+                    }
                 }
-                if cursor != layout.bytes {
-                    return Err(io::Error::other("cache staging has unrouted bytes"));
-                }
-            }
-            let submitted = {
-                let mut context = core.lock_context();
-                context.device.pdma.to_host(pairs).submit()
-            };
-            executor.block_on(submitted).map_err(io::Error::other)?;
+                let submitted = {
+                    let mut context = core.lock_context();
+                    context.device.pdma.to_host(pairs).submit()
+                };
+                executor.block_on(submitted).map_err(io::Error::other)?;
 
-            Self::for_each_buffer_group(pages, &layout.items, |page, items| {
-                let _access = page.buffer.acquire_dma()?;
-                let mut memory = page
-                    .buffer
-                    .memory
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let destination = memory
-                    .slice_mut(page.buffer.bytes.clone())
-                    .map_err(io::Error::other)?;
-                let mut destination = destination.into_bytes().map_err(io::Error::other)?;
-                for item in items {
-                    item.take(&stages, &mut destination)?;
-                }
-                Ok(())
-            })?;
+                Self::for_each_buffer_group(pages, &window.items, |page, items| {
+                    let _access = page.buffer.acquire_dma()?;
+                    let mut memory = page
+                        .buffer
+                        .memory
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let destination = memory
+                        .slice_mut(page.buffer.bytes.clone())
+                        .map_err(io::Error::other)?;
+                    let mut destination = destination.into_bytes().map_err(io::Error::other)?;
+                    for item in items {
+                        item.take(&stages, &mut destination)?;
+                    }
+                    Ok(())
+                })?;
+            }
         }
         Ok(())
     }
@@ -690,6 +691,31 @@ fn allocation_transfers(
         return Err(io::Error::other("host allocation ranges overlap"));
     }
     Ok(transfers)
+}
+
+fn next_host_range(cursor: &mut usize, host: &Range<usize>) -> io::Result<(usize, usize)> {
+    let gap = host
+        .start
+        .checked_sub(*cursor)
+        .ok_or_else(|| io::Error::other("host allocation ranges overlap"))?;
+    let bytes = host
+        .end
+        .checked_sub(host.start)
+        .ok_or_else(|| io::Error::other("host allocation range is reversed"))?;
+    *cursor = host.end;
+    Ok((gap, bytes))
+}
+
+fn take_host_range<T>(
+    rest: T,
+    cursor: &mut usize,
+    range: &Range<usize>,
+    mut split_at: impl FnMut(T, usize) -> io::Result<(T, T)>,
+) -> io::Result<(T, T)> {
+    let (gap, bytes) = next_host_range(cursor, range)?;
+    let (before, tail) = split_at(rest, gap)?;
+    drop(before);
+    split_at(tail, bytes)
 }
 
 fn layer_range(page_bytes: usize, block: u32) -> io::Result<std::ops::Range<usize>> {
@@ -1158,6 +1184,31 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn shared_allocation_ranges_consume_gaps_before_each_page() {
+        use std::collections::VecDeque;
+
+        let mut cursor = 0;
+        let mut rest = VecDeque::from_iter(0..32);
+        let mut destinations = Vec::new();
+        for range in [4..8, 20..24] {
+            let (destination, tail) =
+                take_host_range(rest, &mut cursor, &range, |mut rest, bytes| {
+                    if bytes > rest.len() {
+                        return Err(io::Error::other("range exceeds test buffer"));
+                    }
+                    let tail = rest.split_off(bytes);
+                    Ok((rest, tail))
+                })
+                .unwrap();
+            destinations.push(destination.into_iter().collect::<Vec<_>>());
+            rest = tail;
+        }
+        assert_eq!(destinations, [vec![4, 5, 6, 7], vec![20, 21, 22, 23]]);
+        assert_eq!(cursor, 24);
+        assert!(next_host_range(&mut cursor, &(16..20)).is_err());
     }
 
     #[test]

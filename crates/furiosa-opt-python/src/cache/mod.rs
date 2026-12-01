@@ -384,7 +384,10 @@ impl PyCopier {
 #[pymethods]
 impl PyCopy {
     /// Return whether the copy finished before `timeout` elapsed.
-    #[pyo3(signature = (timeout=Some(0.0)))]
+    #[pyo3(
+        signature = (timeout=Some(0.0)),
+        text_signature = "($self, timeout=0.0)"
+    )]
     fn done(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<bool> {
         let timeout = timeout
             .map(Duration::try_from_secs_f64)
@@ -464,7 +467,7 @@ assert layout.layer_ranges == [[(0, 8)]]
                 .extract::<PyRef<'_, PyCopier>>()
                 .unwrap();
             let pinned = HostBuffer::zero(8).is_pinned();
-            let (host, coalescing) = match PyHostBufferPool::new(py, 8, 2, None) {
+            let (host, coalescing) = match PyHostBufferPool::new(py, 8, 2, Some(16)) {
                 Ok(host) => {
                     assert!(
                         pinned,
@@ -478,9 +481,10 @@ assert layout.layer_ranges == [[(0, 8)]]
                         "HostBufferPool failed despite available pinned memory: {error}"
                     );
                     assert!(error.to_string().contains("page-locked"), "{error}");
-                    (PyHostBufferPool::unpinned_for_test(8, 2), false)
+                    (PyHostBufferPool::unpinned_grouped_for_test(8, 2, 2), false)
                 }
             };
+            assert_eq!(host.allocation_index(0), host.allocation_index(1));
             scope.set_item("pool", Py::new(py, host).unwrap()).unwrap();
             scope.set_item("coalescing_supported", coalescing).unwrap();
             drop(copier);
@@ -502,6 +506,18 @@ for coalesced in ((False, True) if coalescing_supported else (False,)):
     copier.copy_out([(1, [(0, 0)])], pool, coalesce=coalesced).wait()
     with pool.buffer(1).access() as restored:
         assert bytes(restored) == payload
+
+second_payload = bytes(range(11, 19))
+with pool.buffer(0).access() as first:
+    first[:] = payload
+with pool.buffer(1).access() as second:
+    second[:] = second_payload
+copier.copy_in([(0, [(0, 0)]), (1, [(0, 1)])], pool).wait()
+copier.copy_out([(0, [(0, 0)]), (1, [(0, 1)])], pool).wait()
+with pool.buffer(0).access() as restored:
+    assert bytes(restored) == payload
+with pool.buffer(1).access() as restored:
+    assert bytes(restored) == second_payload
 copier.shutdown()
 ",
                 Some(&scope),
