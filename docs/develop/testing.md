@@ -57,13 +57,14 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
 ### H3 reference tests
 
 Install the vLLM plugin with its `omni` extra.
-Supply a local FL2VA checkpoint and private GPU reference files as described in [Environment variables](../reference/environment.md#tests).
+Supply a local FL2VA checkpoint and place the private GPU reference files in `MiniMaxAI--MiniMax-H3@42ed227/` under [`FURIOSA_OPT_REFERENCES`](../reference/environment.md#tests).
+The tag directory contains `manifest.json`, `inputs.safetensors`, and `outputs.safetensors`.
 Select four free chips and pass `--h3` to enable the tests.
 
 ```bash
 FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
 FURIOSA_H3_CHECKPOINT=/path/to/MiniMax-H3/FL2VA \
-FURIOSA_H3_GOLDEN=/private/h3-reference \
+FURIOSA_OPT_REFERENCES=/private/references \
 python -m pytest --h3 integrations/furiosa-opt-vllm/tests/test_minimax_h3.py
 ```
 
@@ -80,7 +81,7 @@ A reference output is what the upstream framework returns for one fixed request,
 A test compares with it when that framework cannot run beside the test, as vLLM-Omni's GPU pipeline cannot run beside an RNGD test.
 It is never our own output, which would only pin today's behavior ([Assert against an oracle](../design/testing.md#assert-against-an-oracle)).
 
-The [H3 reference tests](#h3-reference-tests) read explicitly supplied private files.
+The [H3 reference tests](#h3-reference-tests) use the same tag layout with private files supplied locally.
 The following workflow applies to checkpoints with a published inventory reference.
 
 Each reference is a release of this repository, tagged `references/<org>--<name>@<revision>` with the first seven characters of the checkpoint revision.

@@ -122,7 +122,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--h3",
         action="store_true",
         default=False,
-        help="run H3 tests with a local checkpoint and user-provided external golden data",
+        help="run H3 tests with a local checkpoint and private reference outputs",
     )
 
 
@@ -279,11 +279,20 @@ def post(url: str, request: BaseModel, reply: type[Reply]) -> Reply:
 
 
 @pytest.fixture(scope="module")
-def reference(row: Row) -> Path:
-    """The row's reference outputs, where the checkpoints action downloads them."""
+def reference_tag(row: Row) -> str:
+    """The reference release named by the inventory row."""
     if "reference" not in row:
         raise LookupError(f"{row['id']} documents no reference outputs")
-    return Path(os.environ["FURIOSA_OPT_REFERENCES"], row["reference"])
+    return row["reference"]
+
+
+@pytest.fixture(scope="module")
+def reference(reference_tag: str) -> Path:
+    """Locate reference outputs by tag under the configured local directory."""
+    root = os.environ.get("FURIOSA_OPT_REFERENCES")
+    if not root:
+        pytest.fail("Set FURIOSA_OPT_REFERENCES to the reference outputs directory", pytrace=False)
+    return Path(root, reference_tag)
 
 
 @pytest.fixture
