@@ -51,9 +51,11 @@ def checkout(directory: str, revision: str | None) -> str:
 
 
 def text(core: Decoder) -> Model:
-    """A text model over `core`, pooling the last row of each sequence."""
+    """A text model over `core`, pooling its last row without normalizing a score head."""
     from sglang.srt.layers.pooler import Pooler, PoolingType
 
+    import furiosa_opt_engine as engine
     from furiosa_opt_sglang.generation.model import Model
 
-    return Model(core, Pooler(PoolingType.LAST, normalize=True))
+    normalize = core.model is not None and core.model.output == engine.decoder.Output.HIDDEN
+    return Model(core, Pooler(PoolingType.LAST, normalize=normalize))

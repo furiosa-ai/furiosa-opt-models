@@ -99,6 +99,7 @@ class Options(TypedDict, total=False):
     """`LLM` keyword arguments of the flags the inventory documents."""
 
     model: Required[str]
+    revision: str
     runner: RunnerOption
     convert: ConvertOption
     dtype: ModelDType
@@ -182,6 +183,8 @@ def parse_options(row: Row, flags: list[str]) -> Options:
     from huggingface_hub import hf_hub_download
 
     arguments: dict[str, JsonValue] = {"model": row["id"]}
+    if revision := row.get("revision"):
+        arguments["revision"] = revision
     name = ""
     for flag in flags:
         if flag.startswith("--"):

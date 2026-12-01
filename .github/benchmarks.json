@@ -37,7 +37,7 @@
     "reranking": {
       "serve": [
         "--runner", "pooling", "--dtype", "bfloat16", "--hf-overrides",
-        "{\"architectures\":[\"Qwen3ForSequenceClassification\"],\"classifier_from_token\":[\"no\",\"yes\"],\"is_original_qwen3_reranker\":true}",
+        "{\"architectures\":[\"Qwen3ForSequenceClassification\"],\"classifier_from_token\":[\"no\",\"yes\"]}",
         "--chat-template", "{checkpoint}/chat_template.jinja"
       ],
       "bench": [
@@ -97,6 +97,11 @@
     {
       "id": "Qwen/Qwen3-Embedding-8B", "tier": "nightly", "task": "embedding",
       "doc": "qwen3-embedding", "measured_as": "Qwen/Qwen3-8B"
+    },
+    {
+      "id": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls", "tier": "nightly", "task": "classification",
+      "doc": "qwen3-reranker", "measured_as": "Qwen/Qwen3-0.6B",
+      "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7"
     },
     {
       "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "tier": "nightly", "task": "text",

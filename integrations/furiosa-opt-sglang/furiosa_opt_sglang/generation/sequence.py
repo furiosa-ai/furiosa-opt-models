@@ -34,8 +34,8 @@ def forward(
     every: bool,
     feed: Mapping[int, engine.HbmTensor],
 ) -> Rows:
-    """Each call's rows with the request rows they hold: hidden rows, or a causal decoder's greedy
-    token of each kept row; a request in `feed` takes its one row's token on the device."""
+    """Each call's rows with their request rows: hidden values, sequence scores or a causal
+    decoder's greedy token; a request in `feed` takes its row's token on the device."""
     model = runner.model.loaded
     pool = runner.req_to_token_pool
     if pool is None:
@@ -53,7 +53,7 @@ def paged(
     every: bool,
     feed: Mapping[int, engine.HbmTensor],
 ) -> Rows:
-    """Causal rows over the paged cache, as many a call as the decoder runs."""
+    """Model rows over the paged cache, as many calls as the decoder runs."""
     inputs = snapshot.tokens
     positions = snapshot.cached
     lengths = [len(tokens) for tokens in inputs]

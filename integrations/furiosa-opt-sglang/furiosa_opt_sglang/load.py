@@ -28,7 +28,7 @@ def options(
 ) -> engine.LoadOptions:
     """The engine's options of the load of `model_config`'s checkpoint: on `tensor` chips, with the
     cache dtype SGLang spells `dtype`, batch invariant under deterministic inference, as its base
-    model when SGLang pools the hidden rows of a causal checkpoint."""
+    model when SGLang pools a causal checkpoint or as its score head for sequence classification."""
     from sglang.srt.configs.model_config import is_generation_model
     from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
 
@@ -40,7 +40,13 @@ def options(
         loads = loads.kv_cache(cache_dtype)
     if deterministic:
         loads = loads.batch_invariant()
-    if not model_config.is_generation and is_generation_model(hf_config.architectures or []):
+    architectures = hf_config.architectures or []
+    # Let engine parsing decide which sequence-classification architectures have a score decoder.
+    score_head = any(name.endswith("ForSequenceClassification") for name in architectures)
+    config = hf_config.to_dict()
+    if score_head and config.get("classifier_from_token"):
+        raise NotImplementedError("vocabulary-token reranking is not a sequence score head")
+    if not model_config.is_generation and is_generation_model(architectures) and not score_head:
         # SGLang pools the hidden rows of a causal checkpoint's base model.
         base = MODEL_MAPPING_NAMES.get(hf_config.model_type)
         if base is None:
@@ -51,8 +57,8 @@ def options(
 
 def bind(model_config: ModelConfig, first: int) -> Model:
     """The checkpoint of `model_config` on the chips from SGLang's device index `first`, with the
-    options the platform checked at startup: its causal model to generate with, or its base model
-    when SGLang pools hidden rows."""
+    options the platform checked at startup: its causal model to generate with, its base model for
+    embeddings, or a sequence score head for classification."""
     from sglang.srt.environ import envs
     from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
@@ -76,6 +82,10 @@ def bind(model_config: ModelConfig, first: int) -> Model:
         (Path(directory) / "config.json").read_bytes()
     )
     config.update(overrides)
+    architectures = cast("list[str]", config.get("architectures", []))
+    sequence_classifier = any(
+        architecture.endswith("ForSequenceClassification") for architecture in architectures
+    )
     checkpoint = Location(str(Path(directory).resolve()), config)
     # The operator's options keep the tensor degree the platform resolved to one scheduler.
     tensor = cast("int", get_parallel().tp_size)
@@ -96,9 +106,17 @@ def bind(model_config: ModelConfig, first: int) -> Model:
             raise Refused("context_length", f"requires context_length at most {window}")
         case engine.Decoder(output=engine.decoder.Output.HIDDEN) if model_config.is_generation:
             raise ValueError("the checkpoint has no output head")
+        case engine.Decoder(output=output) if (
+            sequence_classifier and output is not engine.decoder.Output.SCORES
+        ):
+            raise NotImplementedError(
+                "the engine did not load a sequence-classification score head"
+            )
         case engine.Decoder(output=engine.decoder.Output.TOKENS) if not model_config.is_generation:
             raise NotImplementedError(
                 "SGLang pools hidden rows, which the calls of a causal model do not return"
             )
+        case engine.Decoder(output=engine.decoder.Output.SCORES) if model_config.is_generation:
+            raise NotImplementedError("a sequence score head requires SGLang's embedding runner")
         case _:
             return text(decoder)

@@ -230,6 +230,7 @@ class Chips:
                     "sglang.launch_server",
                     "--model-path",
                     row["id"],
+                    *(["--revision", row["revision"]] if row.get("revision") else []),
                     *(["--is-embedding"] if pooling else []),
                     # SGLang serves `dimensions` only for Matryoshka embeddings, and its
                     # `--language-model-only` refuses most multimodal architectures, so a checkpoint
@@ -458,15 +459,6 @@ def test_refuses_scored_requests(
             "kv_cache: unsupported, every implementation caches keys and values in BF16",
             marks=pytest.mark.feature("FP8 KV cache"),
             id="fp8-cache",
-        ),
-        *(
-            pytest.param(
-                row,
-                "ForSequenceClassification is no served decoder",
-                marks=pytest.mark.feature("Classification and rewards from a score head"),
-                id="score-head",
-            )
-            for row in CLASSIFICATION
         ),
         pytest.param(
             DEFAULT | {"flags": ["--tp-size", "2"]},
@@ -870,9 +862,14 @@ def test_detects_watermark(server: Callable[..., HTTPResponse]) -> None:
     assert p_values[True] < 1e-3 <= p_values[False]
 
 
-@pytest.mark.parametrize("server", CLASSIFICATION, indirect=True, ids=lambda row: row["id"])
+@pytest.mark.parametrize(
+    ("row", "server"),
+    [(row, row) for row in CLASSIFICATION],
+    indirect=["server"],
+    ids=[row["id"] for row in CLASSIFICATION],
+)
 @pytest.mark.feature("Classification and rewards from a score head")
-def test_classifies(server: Callable[..., HTTPResponse]) -> None:
+def test_classifies(row: dict[str, Any], server: Callable[..., HTTPResponse]) -> None:
     """Each prompt's label scores equal the checkpoint's score head on its last hidden row, up to
     each BF16 hidden value's weighted relative precision."""
     import torch
@@ -880,11 +877,16 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
 
     with server("/model_info") as response:
         checkpoint = json.load(response)["model_path"]
+    revision = row["revision"]
     with server("/v1/tokenize", {"prompt": PROMPTS}) as response:
         prompts: list[list[int]] = json.load(response)["tokens"]
     with server("/encode", {"input_ids": prompts}) as response:
         actual = torch.tensor([item["embedding"] for item in json.load(response)])
-    model = AutoModelForSequenceClassification.from_pretrained(checkpoint).float().eval()
+    model = (
+        AutoModelForSequenceClassification.from_pretrained(checkpoint, revision=revision)
+        .float()
+        .eval()
+    )
     weight = model.score.weight
     with torch.inference_mode():
         rows = torch.stack(
@@ -897,6 +899,52 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
         bound = rows.abs() @ weight.abs().T * 2**-8
     assert actual.shape == expected.shape
     assert ((actual - expected).abs() <= bound).all(), (actual, expected, bound)
+
+
+@pytest.mark.parametrize(
+    ("row", "server"),
+    [(row, row) for row in CLASSIFICATION],
+    indirect=["server"],
+    ids=[row["id"] for row in CLASSIFICATION],
+)
+@pytest.mark.feature("Reranking")
+def test_reranks_with_score_head(row: dict[str, Any], server: Callable[..., HTTPResponse]) -> None:
+    """SGLang's cross-encoder route orders documents by the checkpoint's raw score head."""
+    import torch
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+    request = {
+        "query": "What is the capital of France?",
+        "documents": ["Tokyo is the capital of Japan.", "Paris is the capital of France."],
+    }
+    with server("/model_info") as response:
+        checkpoint = json.load(response)["model_path"]
+    revision = row["revision"]
+    with server("/v1/rerank", request) as response:
+        actual = json.load(response)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
+    model = (
+        AutoModelForSequenceClassification.from_pretrained(checkpoint, revision=revision)
+        .float()
+        .eval()
+    )
+    encoded = tokenizer(
+        [request["query"]] * len(request["documents"]),
+        request["documents"],
+        padding=True,
+        return_tensors="pt",
+    )
+    with torch.inference_mode():
+        hidden = model.base_model(**encoded).last_hidden_state
+        lengths = encoded["attention_mask"].sum(dim=1) - 1
+        rows = hidden[torch.arange(len(lengths)), lengths]
+        expected = torch.nn.functional.linear(rows, model.score.weight, model.score.bias)[:, 0]
+        bound = torch.nn.functional.linear(rows.abs(), model.score.weight.abs())[:, 0] * 2**-8
+    scores = torch.empty_like(expected)
+    for result in actual:
+        scores[result["index"]] = result["score"]
+    assert ((scores - expected).abs() <= bound).all(), (scores, expected, bound)
+    assert actual[0]["index"] == int(expected.argmax())
 
 
 @pytest.mark.parametrize("server", [PROCESSING], indirect=True, ids=lambda row: row["id"])

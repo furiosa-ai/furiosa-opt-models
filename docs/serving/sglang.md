@@ -1,5 +1,6 @@
 # SGLang options
 
+{% set score_head = benchmarks.models | selectattr("doc", "equalto", "qwen3-reranker") | selectattr("task", "equalto", "classification") | first %}
 This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
 [Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
 
@@ -49,6 +50,19 @@ The platform disables CUDA graphs and piecewise CUDA graphs, and sets the schedu
 | Speculative decoding | 16 | Off | Off |
 
 A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `float32` and `mamba_radix_cache_strategy` `auto` or `no_buffer`, and does not support `enable_int8_mamba_checkpoint`, `enable_linear_replayssm` or `enable_linear_replayssm_spec` yet.
+
+## Sequence score head
+
+Serve the pinned Qwen3 score-head checkpoint as an embedding model:
+
+```bash
+python -m sglang.launch_server \
+  --model-path {{ score_head.id }} \
+  --revision {{ score_head.revision }} --is-embedding \
+  --json-model-override-args '{"language_model_only":true}'
+```
+
+`/encode` returns each raw score in `embedding`. With no Qwen3 token-logprob chat template, the native cross-encoder `/v1/rerank` route returns raw scores ordered by relevance. The plugin preserves SGLang's last-row pooling and disables embedding normalization for score outputs. Requests for `dimensions` and `return_pooled_hidden_states` are refused for scores.
 [Integrating frameworks](../engine/frameworks.md#sglang-specifics) explains the overlap schedule and mixed chunks.
 
 ## Speculative decoding
