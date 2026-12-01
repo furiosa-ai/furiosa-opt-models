@@ -41,9 +41,186 @@ def test_staging_buffer_registers_its_allocation_once_across_cache_rebind(
     assert buffer.attach_cache(cache, chips=1, group=group) is pool
     assert buffer.get_ptr() == regions[0][0]
     assert buffer.get_size() == 32
+    payload = buffer.segment_metadata()
+    assert payload is not None
+    segments = staging.StagingSegments.decode(payload, base_ptr=regions[0][0], total_bytes=32)
+    assert segments.regions == regions
     assert buffer.attach_cache(cache, chips=1, group=group) is pool
     assert attachments == [(None, 2), (pool, 2)]
     assert registered == list(regions)
+
+
+def test_staging_segments_map_page_offsets_across_allocations() -> None:
+    from furiosa_opt_sglang.staging import StagingSegments
+
+    segments = StagingSegments(((0x1000, 32), (0x8000, 48)))
+    decoded = StagingSegments.decode(segments.encode(), base_ptr=0x1000, total_bytes=80)
+
+    assert decoded.page_addresses(offset=16, page_count=4, page_bytes=16) == (
+        0x1010,
+        0x8000,
+        0x8010,
+        0x8020,
+    )
+
+
+def test_staging_buffer_retries_only_unregistered_regions_after_partial_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from furiosa_opt_sglang import staging
+
+    monkeypatch.setattr(staging, "cache_staging_page_bytes", lambda _cache, _chips: 16)
+    regions = ((0x1000, 16), (0x2000, 16))
+    pool = SimpleNamespace(
+        layout=SimpleNamespace(capacity_pages=2, page_bytes=16),
+        regions=lambda: regions,
+    )
+    registered: list[tuple[int, int]] = []
+    attempted: list[int] = []
+    fail_once = True
+
+    def register(address: int, size: int) -> None:
+        nonlocal fail_once
+        attempted.append(address)
+        if address == 0x2000 and fail_once:
+            fail_once = False
+            raise RuntimeError("temporary registration failure")
+        registered.append((address, size))
+
+    buffer = staging.StagingBuffer(32, register)
+    group = SimpleNamespace(attach=lambda _existing, _capacity_pages: pool)
+
+    with pytest.raises(RuntimeError, match="temporary registration failure"):
+        buffer.attach_cache(object(), chips=1, group=group)
+
+    assert registered == [(0x1000, 16)]
+    assert buffer.attach_cache(object(), chips=1, group=group) is pool
+    assert attempted == [0x1000, 0x2000, 0x2000]
+    assert registered == list(regions)
+
+
+@pytest.mark.parametrize(
+    ("payload", "base_ptr", "total_bytes", "message"),
+    [
+        (b"short", 0x1000, 80, "truncated"),
+        (b"FURSG001" + b"\x00\x00\x00\x01" + b"\x00" * 16, 0x1000, 80, "invalid"),
+        (None, 0x3000, 80, "published base"),
+        (None, 0x1000, 81, "published base"),
+    ],
+)
+def test_staging_segments_reject_invalid_protocol_metadata(
+    payload: bytes | None, base_ptr: int, total_bytes: int, message: str
+) -> None:
+    from furiosa_opt_sglang.staging import StagingSegments
+
+    payload = payload or StagingSegments(((0x1000, 32), (0x8000, 48))).encode()
+    with pytest.raises(ValueError, match=message):
+        StagingSegments.decode(payload, base_ptr=base_ptr, total_bytes=total_bytes)
+
+
+def test_staging_segments_reject_page_split_by_allocation_boundary() -> None:
+    from furiosa_opt_sglang.staging import StagingSegments
+
+    segments = StagingSegments(((0x1000, 24), (0x8000, 40)))
+    with pytest.raises(ValueError, match="splits a cache page"):
+        segments.page_addresses(offset=16, page_count=1, page_bytes=16)
+
+
+def test_staging_registration_appends_metadata_only_to_peer_registration() -> None:
+    from furiosa_opt_sglang.staging import _StagingRegistrationSocket
+
+    class Socket:
+        def __init__(self) -> None:
+            self.messages = []
+
+        def send_multipart(self, message, *args, **kwargs):
+            self.messages.append((message, args, kwargs))
+
+    socket = Socket()
+    staging_buffer = SimpleNamespace(segment_metadata=lambda: b"segment metadata")
+    adapter = _StagingRegistrationSocket(socket, staging_buffer, frame_count=4, room_frame_index=1)
+
+    adapter.send_multipart([b"guard", b"None", b"peer", b"metadata"])
+    adapter.send_multipart([b"guard", b"12", b"peer", b"request"])
+
+    assert socket.messages == [
+        ([b"guard", b"None", b"peer", b"metadata", b"segment metadata"], (), {}),
+        ([b"guard", b"12", b"peer", b"request"], (), {}),
+    ]
+
+
+def test_staging_registration_parser_attaches_the_segment_map() -> None:
+    from furiosa_opt_sglang.staging import StagingSegments, parse_staging_registration
+
+    segments = StagingSegments(((0x1000, 32), (0x8000, 48)))
+
+    def parse(_cls, _message):
+        return SimpleNamespace(staging_base_ptr=0x1000, staging_total_size=80)
+
+    registration = parse_staging_registration(
+        parse,
+        object,
+        [b"field0", b"field1", segments.encode()],
+        segment_frame_index=2,
+    )
+
+    assert registration._furiosa_staging_segments == segments
+
+
+@pytest.mark.parametrize(
+    ("frame_count", "room_frame", "parser_frame", "strip_guard"),
+    [
+        (24, 1, 23, True),
+        (20, 0, 20, False),
+    ],
+)
+def test_staging_segment_frame_matches_pinned_framework_registration_layout(
+    frame_count: int,
+    room_frame: int,
+    parser_frame: int,
+    strip_guard: bool,
+) -> None:
+    from furiosa_opt_sglang.staging import (
+        StagingSegments,
+        _StagingRegistrationSocket,
+        parse_staging_registration,
+    )
+
+    segments = StagingSegments(((0x1000, 32), (0x8000, 48)))
+    frame = segments.encode()
+    message = [b"field"] * frame_count
+    message[room_frame] = b"None"
+
+    class Socket:
+        sent = None
+
+        def send_multipart(self, parts, *_args, **_kwargs):
+            self.sent = parts
+
+    socket = Socket()
+    adapter = _StagingRegistrationSocket(
+        socket,
+        SimpleNamespace(segment_metadata=lambda: frame),
+        frame_count=frame_count,
+        room_frame_index=room_frame,
+    )
+    adapter.send_multipart(message)
+    parsed_message = socket.sent[1:] if strip_guard else socket.sent
+
+    def parse(_cls, _message):
+        return SimpleNamespace(staging_base_ptr=0x1000, staging_total_size=80)
+
+    registration = parse_staging_registration(
+        parse, object, parsed_message, segment_frame_index=parser_frame
+    )
+
+    assert registration._furiosa_staging_segments == segments
+
+
+def test_staging_page_addresses_preserve_native_contiguous_destinations() -> None:
+    from furiosa_opt_sglang.staging import staging_page_addresses
+
+    assert staging_page_addresses(None, 0x1000, 32, 2, 16) == (0x1000, 0x1010)
 
 
 @pytest.mark.parametrize("size_bytes", [True, 1.5, 0, -1])
