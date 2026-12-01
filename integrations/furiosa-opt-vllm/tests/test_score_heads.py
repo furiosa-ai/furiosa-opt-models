@@ -16,6 +16,8 @@ import pytest
 from conftest import Reference
 from pydantic import JsonValue, TypeAdapter
 
+from furiosa_opt_vllm.admission import Refused
+
 if TYPE_CHECKING:
     import torch
     from transformers import PreTrainedModel
@@ -142,6 +144,7 @@ def scores(served: Served, use_activation: bool | None) -> tuple[torch.Tensor, l
 
 
 @heads
+@pytest.mark.requires("SCORE_HEAD")
 def test_scores_last(served: Served, decoder: PreTrainedModel) -> None:
     import torch
 
@@ -157,6 +160,7 @@ def test_scores_last(served: Served, decoder: PreTrainedModel) -> None:
 
 
 @heads
+@pytest.mark.requires("SCORE_HEAD")
 def test_activates(served: Served) -> None:
     import torch
 
@@ -181,9 +185,8 @@ def test_activates(served: Served) -> None:
     ("model", "overrides", "refusal"),
     [
         (FRAME, {"head_dtype": "model"}, "computes in float32"),
-        ("Qwen/Qwen3-0.6B", {}, "has no score head"),
     ],
-    ids=["head-dtype", "vocabulary-head"],
+    ids=["head-dtype"],
 )
 def test_refuses_head(
     model: str, overrides: dict[str, str], refusal: str, monkeypatch: pytest.MonkeyPatch
@@ -202,9 +205,20 @@ def test_refuses_head(
         )
 
 
+def test_refuses_classifier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Classification without a score head reports the plugin's admission refusal."""
+    from vllm import LLM
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with pytest.raises(Refused) as error:
+        _ = LLM("Qwen/Qwen3-0.6B", runner="pooling", convert="classify", dtype="bfloat16")
+    assert error.value.option == "convert"
+
+
 @pytest.mark.parametrize(
     "head", [HEADS[0]._replace(task="token_classify")], ids=["tokens"], scope="module"
 )
+@pytest.mark.requires("SCORE_HEAD")
 def test_scores_tokens(served: Served, decoder: PreTrainedModel) -> None:
     import torch
     from vllm import PoolingParams
