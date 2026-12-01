@@ -7,6 +7,7 @@ lifecycle; the adapter records native events after engine DMA completes.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from threading import Lock, local
 from typing import TYPE_CHECKING, Final, final
@@ -28,6 +29,8 @@ import furiosa_opt_engine as engine
 from furiosa_opt_sglang.cache import Cache
 from furiosa_opt_sglang.platform import Hierarchical
 from furiosa_opt_sglang.transfer import AsyncL2TransferEngine
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -63,6 +66,8 @@ class _PageKey:
 
 def _take_coalescing_option(
     options: dict[str, object] | None,
+    *,
+    storage_backend: str | None = None,
 ) -> tuple[bool, dict[str, object] | None]:
     if options is None:
         return False, None
@@ -70,6 +75,11 @@ def _take_coalescing_option(
     coalescing = storage_options.pop("coalescing", False)
     if type(coalescing) is not bool:
         raise ValueError("coalescing must be a boolean")
+    if coalescing and storage_backend == "mooncake":
+        raise ValueError(
+            "Mooncake storage does not support coalescing because it copies payloads between "
+            + "host buffers"
+        )
     return coalescing, storage_options
 
 
@@ -106,10 +116,10 @@ class Strategy(StackStrategy):
         enable_storage_metrics: bool = False,
     ) -> StackBuildResult:
         assert isinstance(kvcache, Cache)
-        if storage_backend not in (None, "file"):
+        if storage_backend not in (None, "file", "mooncake"):
             raise ValueError(
-                "the Furiosa engine cache supports SGLang HiCache storage only "
-                "with its file backend"
+                "the Furiosa engine cache supports SGLang HiCache storage only with "
+                "the file or Mooncake backend"
             )
         if params.mtp_draft_device_pools:
             raise ValueError(
@@ -118,7 +128,9 @@ class Strategy(StackStrategy):
             )
         # The scheduler's cache parameters carry its tensor-parallel group.
         assert params.tp_cache_group is not None
-        coalescing, storage_options = _take_coalescing_option(storage_backend_extra_config)
+        coalescing, storage_options = _take_coalescing_option(
+            storage_backend_extra_config, storage_backend=storage_backend
+        )
         storage_backend_extra_config = storage_options
         options = Hierarchical.parse(get_memory())
         host = Host(
@@ -128,13 +140,19 @@ class Strategy(StackStrategy):
             params.page_size,
             coalescing=coalescing,
         )
-        if storage_backend == "file":
+        if storage_backend in ("file", "mooncake"):
+            backend_name = f"furiosa_{storage_backend}"
+            module_path, class_name = (
+                ("furiosa_opt_sglang.storage", "FuriosaHiCacheFile")
+                if storage_backend == "file"
+                else ("furiosa_opt_sglang.mooncake", "FuriosaHiCacheMooncake")
+            )
             storage_backend = "dynamic"
             storage_backend_extra_config = {
                 **(storage_options or {}),
-                "backend_name": "furiosa_file",
-                "module_path": "furiosa_opt_sglang.storage",
-                "class_name": "FuriosaHiCacheFile",
+                "backend_name": backend_name,
+                "module_path": module_path,
+                "class_name": class_name,
             }
         layers = kvcache.layer_num
         group = HostPoolGroup(
@@ -206,10 +224,15 @@ class Host(HostKVCache):
         self.layer_num = self.target_layer_num = cache.layer_num
         self.transfer_engine = None
         self.coalescing = coalescing
+        size_per_token = page_bytes // page_size
+        if size > 0:
+            self._host_budget_bytes = int(size * 1_000_000_000)
+        else:
+            self._host_budget_bytes = int(cache.size * ratio) * size_per_token
         super().__init__(
             dtype=cache.dtype,
             device_capacity_tokens=cache.size,
-            size_per_token=page_bytes // page_size,
+            size_per_token=size_per_token,
             start_layer=cache.start_layer,
             end_layer=cache.end_layer,
             host_to_device_ratio=ratio,
@@ -221,12 +244,31 @@ class Host(HostKVCache):
         )
 
     @override
+    def _allocate_host_buffer(self) -> None:
+        self.page_num = engine.HostBufferPool.buffer_count_for_budget(
+            self.layout.buffer_bytes, self._host_budget_bytes
+        )
+        self.size = self.page_num * self.page_size
+        logger.info(
+            "SGLang HiCache host capacity: requested %.2f GiB, rounded to 256 MiB "
+            "slab units; %d pages (%.2f GiB usable)",
+            self._host_budget_bytes / (1 << 30),
+            self.page_num,
+            self.page_num * self.layout.buffer_bytes / (1 << 30),
+        )
+        super()._allocate_host_buffer()
+
+    @override
     def get_size_per_token(self) -> int:
         return self.size_per_token
 
     @override
     def init_kv_buffer(self) -> list[engine.HostBufferPool]:
-        self.host_cache = engine.HostBufferPool(self.layout.buffer_bytes, self.page_num)
+        self.host_cache = engine.HostBufferPool(
+            self.layout.buffer_bytes,
+            self.page_num,
+            max_allocation_bytes=engine.HostBufferPool.MAX_ALLOCATION_BYTES,
+        )
         self._pending_loads: dict[_PageKey, set[int]] = {}
         self._pending_loads_lock = Lock()
         self._copy_batch = local()
