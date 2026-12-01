@@ -16,11 +16,11 @@
 
 use super::{Context, Error, Shared};
 use furiosa_opt_models::tensor::memory::Dtype;
-use furiosa_opt_std::prelude;
+use furiosa_opt_std::{ToPlacements, prelude};
 use half::bf16;
 use numpy::IntoPyArray;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyIndexError, PyMemoryError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyMemoryError, PyOSError, PyTypeError, PyValueError};
 use pyo3::types::{
     IntoPyDict, PyByteArray, PyInt, PyList, PyMemoryView, PyRange, PyRangeMethods, PySlice,
     PySliceMethods, PyString, PyTuple,
@@ -66,21 +66,35 @@ impl Placement {
     }
 
     /// The chips at `positions` of `FURIOSA_VISIBLE_CHIPS`, with `pes` on each: position `i` is
-    /// the `i`-th chip the variable lists, or chip `i` while it lists none, as a framework numbers
-    /// the devices a process sees.
+    /// the `i`-th chip the variable lists, or the `i`-th installed chip while it lists none, as a
+    /// framework numbers the devices a process sees.
     ///
     /// Raises:
     ///     ValueError: An entry of the variable is no chip index, or `pes` has a step other
     ///         than 1.
-    ///     IndexError: A position lies past the chips the variable lists.
+    ///     IndexError: A position lies past the chips the variable lists, or past the installed
+    ///         chips while it lists none.
+    ///     OSError: No chip is listed and the installed chips cannot be read.
     #[staticmethod]
     fn visible(
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int]", imports = ("collections.abc",)))]
         positions: Vec<u8>,
         #[gen_stub(override_type(type_repr = "range"))] pes: &Bound<'_, PyRange>,
     ) -> PyResult<Self> {
+        // The runtime lists the installed chips; one placement a chip and PE names each chip once.
+        let installed = || {
+            let topology = furiosa_opt_std::Topology { chips: 1, pes: 1 };
+            let placements = <furiosa_opt_std::Topology as ToPlacements>::to_placements(&topology)
+                .map_err(|why| PyOSError::new_err(why.to_string()))?;
+            let mut chips: Vec<u8> = placements
+                .into_iter()
+                .flat_map(|placement| placement.chips)
+                .collect();
+            chips.dedup();
+            Ok(chips)
+        };
         Self::new(
-            Self::listed(env::var("FURIOSA_VISIBLE_CHIPS"), &positions)?,
+            Self::listed(env::var("FURIOSA_VISIBLE_CHIPS"), installed, &positions)?,
             pes,
         )
     }
@@ -107,8 +121,13 @@ impl Placement {
 
 impl Placement {
     /// The chips `Placement.visible` places at `positions` while `FURIOSA_VISIBLE_CHIPS` holds
-    /// `value`, read as the runtime reads it: split at commas, entries trimmed, empty ones skipped.
-    fn listed(value: Result<String, VarError>, positions: &[u8]) -> PyResult<Vec<u8>> {
+    /// `value`, read as the runtime reads it: split at commas, entries trimmed, empty ones skipped;
+    /// `installed` is read only while the variable lists none.
+    fn listed(
+        value: Result<String, VarError>,
+        installed: impl FnOnce() -> PyResult<Vec<u8>>,
+        positions: &[u8],
+    ) -> PyResult<Vec<u8>> {
         let value = match value {
             Err(VarError::NotPresent) => String::new(),
             value => value
@@ -126,16 +145,20 @@ impl Placement {
                 })
             })
             .collect::<PyResult<Vec<u8>>>()?;
+        let (chips, source) = if listed.is_empty() {
+            (installed()?, "chips are installed")
+        } else {
+            (listed, "chips are listed in FURIOSA_VISIBLE_CHIPS")
+        };
         positions
             .iter()
-            .map(|&position| match listed.as_slice() {
-                [] => Ok(position),
-                chips => chips.get(usize::from(position)).copied().ok_or_else(|| {
+            .map(|&position| {
+                chips.get(usize::from(position)).copied().ok_or_else(|| {
                     PyIndexError::new_err(format!(
-                        "FURIOSA_VISIBLE_CHIPS lists {} chips, none at position {position}",
+                        "{} {source}, none at position {position}",
                         chips.len()
                     ))
-                }),
+                })
             })
             .collect()
     }
@@ -1106,19 +1129,25 @@ pub(crate) mod tests {
         });
     }
 
-    /// A visible placement takes the `i`-th listed chip for position `i`, or chip `i` while none is
-    /// listed, reads the list as the runtime does and refuses a bad entry or a position past it.
+    /// A visible placement takes the `i`-th listed chip for position `i`, or the `i`-th installed
+    /// chip while none is listed, reads the list as the runtime does and refuses a bad entry or a
+    /// position past the chips it chose from.
     #[test]
     fn places_positions_on_visible_chips() {
         Python::initialize();
         let placed = |value: Option<&str>, positions: &[u8]| {
             let value = value.map(str::to_owned).ok_or(VarError::NotPresent);
-            Placement::listed(value, positions).map_err(|error| error.to_string())
+            Placement::listed(value, || Ok(vec![4, 5, 6, 7]), positions)
+                .map_err(|error| error.to_string())
         };
         let refused = |reason: &str| Err(reason.to_owned());
-        assert_eq!(placed(None, &[0, 1]), Ok(vec![0, 1]));
-        assert_eq!(placed(None, &[2, 3]), Ok(vec![2, 3]));
-        assert_eq!(placed(Some(""), &[1]), Ok(vec![1]));
+        assert_eq!(placed(None, &[0, 1]), Ok(vec![4, 5]));
+        assert_eq!(placed(None, &[2, 3]), Ok(vec![6, 7]));
+        assert_eq!(placed(Some(""), &[1]), Ok(vec![5]));
+        assert_eq!(
+            placed(None, &[4]),
+            refused("IndexError: 4 chips are installed, none at position 4"),
+        );
         assert_eq!(placed(Some("5,3"), &[0, 1]), Ok(vec![5, 3]));
         assert_eq!(placed(Some("5,3"), &[1]), Ok(vec![3]));
         assert_eq!(placed(Some(" 5, ,3,"), &[0, 1]), Ok(vec![5, 3]));
@@ -1132,7 +1161,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             placed(Some("5,3"), &[2]),
-            refused("IndexError: FURIOSA_VISIBLE_CHIPS lists 2 chips, none at position 2"),
+            refused("IndexError: 2 chips are listed in FURIOSA_VISIBLE_CHIPS, none at position 2"),
         );
     }
 
