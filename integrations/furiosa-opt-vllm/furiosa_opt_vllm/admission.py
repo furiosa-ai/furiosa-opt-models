@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, assert_never, final
 
@@ -72,6 +72,28 @@ class Refused(ValueError):
     @override
     def __str__(self) -> str:
         return f"furiosa-opt-vllm {self.requirement}"
+
+
+class Capability(Enum):
+    VOCABULARY_SCORES = (
+        False,
+        "sampling_params",
+        "serves only greedy decoding, without logprobs or logit changes",
+    )
+    PROMPT_EMBEDDINGS = (False, "prompt_embeds", "takes token IDs, not prompt embeddings")
+    SCORE_HEAD = (False, "convert", "serves no classification score head")
+
+    @property
+    def supported(self) -> bool:
+        return self.value[0]
+
+    @property
+    def refusal(self) -> Refused:
+        return Refused(*self.value[1:])
+
+    def require(self) -> None:
+        if not self.supported:
+            raise self.refusal
 
 
 @dataclass(frozen=True, slots=True)

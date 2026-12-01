@@ -9,7 +9,7 @@ from vllm.platforms import current_platform
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm import checkpoint, lora, selection
-from furiosa_opt_vllm.admission import options
+from furiosa_opt_vllm.admission import Capability, options
 from furiosa_opt_vllm.decoder import PES, Decoder
 from furiosa_opt_vllm.multimodal import Media
 from furiosa_opt_vllm.runner import Labels, Vocabulary
@@ -24,13 +24,9 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
     config = runner.vllm_config
     match runner.classifier:
         case Labels():
-            raise ValueError(
-                f"{config.model_config.architectures} has no score head to classify with"
-            )
+            Capability.SCORE_HEAD.require()
         case Vocabulary():
-            raise NotImplementedError(
-                "classifier_from_token reads vocabulary scores, which the engine does not return"
-            )
+            Capability.VOCABULARY_SCORES.require()
         case None:
             pass
     if config.is_mm_encoder_only:

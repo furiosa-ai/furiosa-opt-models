@@ -3,6 +3,54 @@
 import ast
 from pathlib import Path
 
+import pytest
+from conftest import parse_options, pytest_collection_modifyitems
+from pydantic import ValidationError
+
+from furiosa_opt_vllm.admission import Capability
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["--language-model-only"], {"language_model_only": True}),
+        (["--no-language-model-only"], {"language_model_only": False}),
+        (["--no-enable-prefix-caching"], {"enable_prefix_caching": False}),
+        (
+            ["--no-enable-prefix-caching", "--enable-prefix-caching"],
+            {"enable_prefix_caching": True},
+        ),
+    ],
+)
+def test_parses_booleans(flags: list[str], expected: dict[str, bool]) -> None:
+    """Documented boolean flags preserve their polarity and last occurrence."""
+    parsed = parse_options({"id": "checkpoint", "task": "text"}, flags)
+    assert parsed == {"model": "checkpoint", **expected}
+
+
+def test_refuses_unknown() -> None:
+    """Unknown documented flags fail at the options boundary."""
+    with pytest.raises(ValidationError):
+        _ = parse_options({"id": "checkpoint", "task": "text"}, ["--no-unknown"])
+
+
+@pytest.mark.parametrize("capability", list(Capability))
+def test_skips_requirement(capability: Capability, request: pytest.FixtureRequest) -> None:
+    """Capability requirements skip unavailable behavior before fixtures run."""
+    module = pytest.Module.from_parent(request.session, path=Path(__file__))
+    item = pytest.Function.from_parent(module, name="contract", callobj=lambda: None)
+    item.add_marker(pytest.mark.requires(capability.name))
+    pytest_collection_modifyitems([item])
+    assert (item.get_closest_marker("skip") is None) == capability.supported
+
+
+def test_keeps_supported(request: pytest.FixtureRequest) -> None:
+    """A contract with no unavailable requirement is never skipped by capability admission."""
+    module = pytest.Module.from_parent(request.session, path=Path(__file__))
+    item = pytest.Function.from_parent(module, name="contract", callobj=lambda: None)
+    pytest_collection_modifyitems([item])
+    assert item.get_closest_marker("skip") is None
+
 
 def test_covers_every_feature() -> None:
     """Every documented cell has a marked test, and every feature mark names a documented row."""
