@@ -17,7 +17,7 @@ mod layout;
 mod queue;
 mod staging;
 
-use layout::TransferLayout;
+use layout::{LayerPageSpec, TransferLayout};
 use queue::{Chunk, Completion, Core, LayerPage, Queue, Transfers};
 
 /// Python handle for asynchronous device-cache copies. Submit calls from one caller at a time;
@@ -261,8 +261,18 @@ pub(crate) fn transfer_layout_for_cache(
         None => available.iter().map(|(_, layers)| layers.clone()).collect(),
     };
     let chips = usize::from(Context::lock(&cache.context, py).device.topology().chips);
-    let layout = layout::pack(cache.inner.layer_page_bytes(), &selected, chips)
-        .map_err(PyValueError::new_err)?;
+    let page_sizes = cache.inner.layer_page_bytes();
+    let mut layers = vec![None; cache.inner.spec().layer_count];
+    for group in &cache.inner.spec().groups {
+        let format = cache.inner.spec().pools[group.pool].format.clone();
+        for &layer in &group.layers {
+            layers[layer] = Some(LayerPageSpec {
+                page_bytes: page_sizes[layer],
+                format: format.clone(),
+            });
+        }
+    }
+    let layout = layout::pack(layers, &selected, chips).map_err(PyValueError::new_err)?;
     Ok(PyTransferLayout { layout })
 }
 
