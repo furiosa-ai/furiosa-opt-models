@@ -1,13 +1,10 @@
 //! Packs selected decoder layers into a host buffer in the copy groups' order.
 
-use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::Arc;
 
 /// Immutable byte layout used by copiers.
-#[derive(Debug, Eq, Hash, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub(super) struct TransferLayout {
     /// Flat ranges of layer indexes, one per logical copy group.
     pub(super) groups: Vec<Range<usize>>,
@@ -19,45 +16,8 @@ pub(super) struct TransferLayout {
     pub(super) buffer_bytes: usize,
 }
 
-impl TransferLayout {
-    pub(super) fn intern(
-        groups: Vec<Range<usize>>,
-        layers: Vec<LayerLayout>,
-        chips: usize,
-        buffer_bytes: usize,
-    ) -> Arc<Self> {
-        static LAYOUTS: OnceLock<Mutex<HashMap<u64, Vec<Weak<TransferLayout>>>>> = OnceLock::new();
-        let candidate = Self {
-            groups,
-            layers,
-            chips,
-            buffer_bytes,
-        };
-        let mut hasher = DefaultHasher::new();
-        candidate.hash(&mut hasher);
-        let hash = hasher.finish();
-
-        let layouts = LAYOUTS.get_or_init(Default::default);
-        let mut layouts = layouts.lock().unwrap_or_else(PoisonError::into_inner);
-        layouts.retain(|_, candidates| {
-            candidates.retain(|layout| layout.strong_count() > 0);
-            !candidates.is_empty()
-        });
-        let candidates = layouts.entry(hash).or_default();
-        for layout in candidates.iter().filter_map(Weak::upgrade) {
-            if layout.as_ref() == &candidate {
-                return layout;
-            }
-        }
-
-        let layout = Arc::new(candidate);
-        candidates.push(Arc::downgrade(&layout));
-        layout
-    }
-}
-
 /// Host byte range and per-chip page size of one packed layer.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct LayerLayout {
     /// Stable model layer ID, indexing the decoder's layer buffers.
     pub(super) id: usize,
@@ -105,12 +65,12 @@ pub(super) fn pack(
         }
         packed_groups.push(start..packed_layers.len());
     }
-    Ok(TransferLayout::intern(
-        packed_groups,
-        packed_layers,
+    Ok(Arc::new(TransferLayout {
+        groups: packed_groups,
+        layers: packed_layers,
         chips,
         buffer_bytes,
-    ))
+    }))
 }
 
 #[cfg(test)]

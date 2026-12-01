@@ -203,7 +203,7 @@ impl PyTransferLayout {
         }
 
         let expected = transfer_layout_for_cache(py, cache, Some(selected_groups))?;
-        if !Arc::ptr_eq(&expected.layout, &self.layout) {
+        if expected.layout.as_ref() != self.layout.as_ref() {
             return Err(PyValueError::new_err(
                 "transfer layout does not match decoder cache page geometry",
             ));
