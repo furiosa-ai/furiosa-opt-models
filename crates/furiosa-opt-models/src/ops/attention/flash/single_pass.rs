@@ -16,64 +16,16 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::{Duo, Head, Queries, Rows, Scattered, Span, TailRows, Term, Tokens, Visible};
+use super::{Duo, Head, KeyCount, Queries, Rows, Scattered, Span, TailRows, Term, Tokens, Visible};
 use crate::Op;
 use crate::ops::attention::Attention;
 use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
-use crate::tensor::scalar::Value as Count;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 
 mod half;
-
-/// The first key count whose ceiling in spans is three. The sweep primes two spans,
-/// then lands a third while retiring the first.
-pub const SINGLE_PASS_MIN_KEYS: usize = 2 * Span::SIZE + 1;
-
-/// Immutable uploaded key extent within `Spans`. SinglePass takes the default minimum.
-/// The extent bounds the work. The visibility mask still selects which keys contribute.
-#[derive(DeviceSend)]
-pub struct KeyCount<Spans, Chips: M = Chip, const MIN: usize = SINGLE_PASS_MIN_KEYS> {
-    count: Count<Chips>,
-    shape: PhantomData<Spans>,
-}
-
-impl<Spans: AxisName, Chips: M, const MIN: usize> KeyCount<Spans, Chips, MIN> {
-    /// Check the host extent and upload one copy per chip.
-    pub async fn upload(device: &mut Device, keys: usize) -> io::Result<Self> {
-        let count = HostTensor::<i32, m![1]>::from_vec([Self::encode(keys)?])
-            .to_hbm::<Chips, m![1]>(&mut device.pdma)
-            .await
-            .map_err(io::Error::other)?;
-        Ok(Self {
-            count,
-            shape: PhantomData,
-        })
-    }
-
-    fn encode(keys: usize) -> io::Result<i32> {
-        if keys < MIN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("key extent {keys} is below the minimum of {MIN} keys"),
-            ));
-        }
-        if keys.div_ceil(Span::SIZE) > Spans::SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "key extent exceeds the key span capacity",
-            ));
-        }
-        i32::try_from(keys)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "key extent exceeds I32"))
-    }
-
-    pub(crate) fn as_value(&self) -> &Count<Chips> {
-        &self.count
-    }
-}
 
 axes![Channel = 136];
 
@@ -1382,7 +1334,7 @@ impl<
         if interval.rows() == 0 {
             return interval.with(output);
         }
-        let keys = spans.as_value().extent::<m![Spans, Span]>();
+        let keys = spans.extent();
         let live = (keys + Span::SIZE - 1) / Span::SIZE;
         // The last span's live keys within its first half take the half span's geometry.
         let short = V::PREFIX && keys - (live - 1) * Span::SIZE <= half::HalfSpan::SIZE;
@@ -1404,25 +1356,5 @@ impl<
             .forward(device, (query, &mut output, interval));
         }
         interval.with(output)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{KeyCount, Span};
-    use crate::tensor::axis::Rows;
-    use furiosa_opt_std::prelude::AxisName;
-    use std::io;
-
-    #[test]
-    fn single_pass_key_extent_requires_a_third_span() {
-        type Keys = KeyCount<Rows<3>>;
-        let error = Keys::encode(2 * Span::SIZE).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(
-            error.to_string(),
-            "key extent 4096 is below the minimum of 4097 keys"
-        );
-        assert_eq!(Keys::encode(2 * Span::SIZE + 1).unwrap(), 4097);
     }
 }

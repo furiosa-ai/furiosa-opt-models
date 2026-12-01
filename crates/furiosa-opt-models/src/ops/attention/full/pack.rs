@@ -258,7 +258,7 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize>
     }
 }
 
-impl<R, S, C: M, const N: usize> PackInputs<R, S, C, N, { flash::SINGLE_PASS_MIN_KEYS }> {
+impl<R, S, C: M, const N: usize> PackInputs<R, S, C, N, { flash::MULTI_SPAN_MIN_KEYS }> {
     /// The same uploaded extent, checked for the SinglePass sweep.
     pub(crate) fn flash_key_count(&self) -> &flash::KeyCount<S, C> {
         &self.keys

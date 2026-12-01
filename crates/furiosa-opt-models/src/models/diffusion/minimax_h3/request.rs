@@ -239,7 +239,7 @@ impl<R: AxisName, K: AxisName, T, A, V> Inputs<R, K, T, A, V> {
 pub struct BlockInputs<R, K> {
     spans: SpanInputs<R, Chips, TEXT_STRIP, TABLE_ROWS>,
     blocks: PrefixInputs<R, Transfers, Rows<ROW_BLOCK>, Chips>,
-    keys: PackInputs<Pieces<R, PARTS>, K, Chips, KEY_RUNS, { flash::SINGLE_PASS_MIN_KEYS }>,
+    keys: PackInputs<Pieces<R, PARTS>, K, Chips, KEY_RUNS, { flash::MULTI_SPAN_MIN_KEYS }>,
 }
 
 impl<R: AxisName, K: AxisName> BlockInputs<R, K> {

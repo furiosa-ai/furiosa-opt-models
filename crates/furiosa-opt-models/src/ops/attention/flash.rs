@@ -20,10 +20,8 @@ use crate::ops::attention::Attention;
 use crate::specialize::SLICES;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar;
-use crate::tensor::scalar::Value;
 use core::marker::PhantomData;
-
-pub use single_pass::{KeyCount, SINGLE_PASS_MIN_KEYS};
+use std::io;
 
 mod single_pass;
 
@@ -36,6 +34,57 @@ axes![
     Channel = 144,
     Term = 2
 ];
+
+/// The first key count whose ceiling in spans is three. The sweep primes two spans,
+/// then lands a third while retiring the first.
+pub const MULTI_SPAN_MIN_KEYS: usize = 2 * Span::SIZE + 1;
+
+/// Immutable uploaded key extent within `Spans`, with the three-span minimum by default.
+/// The extent bounds the work. The visibility mask still selects which keys contribute.
+#[derive(DeviceSend)]
+pub struct KeyCount<Spans, Chips: M = Chip, const MIN: usize = MULTI_SPAN_MIN_KEYS> {
+    count: scalar::Value<Chips>,
+    shape: PhantomData<Spans>,
+}
+
+impl<Spans: AxisName, Chips: M, const MIN: usize> KeyCount<Spans, Chips, MIN> {
+    /// Check the host extent and upload one copy per chip.
+    pub async fn upload(device: &mut Device, keys: usize) -> io::Result<Self> {
+        let count = HostTensor::<i32, m![1]>::from_vec([Self::encode(keys)?])
+            .to_hbm::<Chips, m![1]>(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            count,
+            shape: PhantomData,
+        })
+    }
+
+    fn encode(keys: usize) -> io::Result<i32> {
+        if keys < MIN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("key extent {keys} is below the minimum of {MIN} keys"),
+            ));
+        }
+        if keys.div_ceil(Span::SIZE) > Spans::SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "key extent exceeds the key span capacity",
+            ));
+        }
+        i32::try_from(keys)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "key extent exceeds I32"))
+    }
+
+    fn extent(&self) -> usize {
+        self.count.extent::<m![Spans, Span]>()
+    }
+
+    pub(crate) fn as_value(&self) -> &scalar::Value<Chips> {
+        &self.count
+    }
+}
 
 /// A span's first half, the keys a last span takes alone when its live keys fit them.
 #[derive(Clone, Debug)]
@@ -1966,7 +2015,7 @@ impl<
         &Queries<R, Pairs, Chips>,
         &Tokens<Spans, Pairs, Chips>,
         &Tokens<Spans, Pairs, Chips>,
-        (&V, &Value<Chips>),
+        (&V, &KeyCount<Spans, Chips>),
     )> for Attention<PhantomData<Heads>, scalar::F32<BITS>>
 {
     type Output = Queries<R, Pairs, Chips>;
@@ -1978,7 +2027,7 @@ impl<
             &Queries<R, Pairs, Chips>,
             &Tokens<Spans, Pairs, Chips>,
             &Tokens<Spans, Pairs, Chips>,
-            (&V, &Value<Chips>),
+            (&V, &KeyCount<Spans, Chips>),
         ),
     ) -> Self::Output {
         const {
@@ -1988,12 +2037,7 @@ impl<
             )
         };
         let mut output = HbmTensor::new();
-        visible.sweep::<R, Pairs, BITS>(
-            device,
-            (query, key, value),
-            keys.extent::<m![Spans, Span]>(),
-            &mut output,
-        );
+        visible.sweep::<R, Pairs, BITS>(device, (query, key, value), keys.extent(), &mut output);
         output
     }
 }
@@ -2357,7 +2401,7 @@ mod tests {
             >::default()
             .forward(device, (query, key, value, (visible, keys)))
         } else {
-            attention.forward(device, (query, key, value, (visible, keys.as_value())))
+            attention.forward(device, (query, key, value, (visible, keys)))
         };
         result
             .view()
@@ -2833,6 +2877,18 @@ mod tests {
             );
             assert!(relative < 1e-2, "relative L2 {relative}");
         }
+    }
+
+    #[test]
+    fn key_extent_requires_a_third_span() {
+        type Keys = KeyCount<Three>;
+        let error = Keys::encode(2 * Span::SIZE).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "key extent 4096 is below the minimum of 4097 keys"
+        );
+        assert_eq!(Keys::encode(2 * Span::SIZE + 1).unwrap(), 4097);
     }
 
     /// Two heads over three spans, the third's last 300 keys absent.

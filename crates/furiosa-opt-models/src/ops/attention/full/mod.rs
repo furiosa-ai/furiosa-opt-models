@@ -17,7 +17,6 @@ use crate::ops::rotary::Rotary;
 use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
-use crate::tensor::scalar;
 use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
 use core::marker::{ConstParamTy, PhantomData};
@@ -316,7 +315,7 @@ type Rotation<R, C = Chip> = rotary::Rotation<flash::Head, C, R>;
 type Context<'a, R, K, Chips> = (
     &'a Rotation<R, Chips>,
     &'a flash::Visible<K, Chips>,
-    &'a scalar::Value<Chips>,
+    &'a flash::KeyCount<K, Chips>,
 );
 
 /// Bidirectional attention of a packed text, audio and video sequence over its visible keys, each
@@ -779,7 +778,7 @@ impl<
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        (&flash::Visible<K, Chips>, &scalar::Value<Chips>),
+        (&flash::Visible<K, Chips>, &flash::KeyCount<K, Chips>),
     )> for Attention<PhantomData<Heads>, F32<BITS>>
 {
     type Output = Rows<bf16, Text<LIVE, ROWS>, W, Chips>;
@@ -791,7 +790,7 @@ impl<
             &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
             &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
             &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            (&flash::Visible<K, Chips>, &scalar::Value<Chips>),
+            (&flash::Visible<K, Chips>, &flash::KeyCount<K, Chips>),
         ),
     ) -> Self::Output {
         use super::flash::{self, HeadPairs, Rows as TileRows};
@@ -883,7 +882,7 @@ impl<
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        &'c mut (&'v flash::Visible<K, Chips>, &'n scalar::Value<Chips>),
+        &'c mut (&'v flash::Visible<K, Chips>, &'n flash::KeyCount<K, Chips>),
     )> for Attention<PhantomData<Heads>, F32<BITS>>
 {
     type Output = Rows<bf16, Text<LIVE, ROWS>, W, Chips>;
@@ -895,7 +894,7 @@ impl<
             &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
             &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
             &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            &'c mut (&'v flash::Visible<K, Chips>, &'n scalar::Value<Chips>),
+            &'c mut (&'v flash::Visible<K, Chips>, &'n flash::KeyCount<K, Chips>),
         ),
     ) -> Self::Output {
         self.forward(device, (query, key, value, *context))
@@ -2421,12 +2420,10 @@ impl<D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::ops::attention::flash::{Head as Dims, Span as KeySpan, Visible};
+    use crate::ops::attention::flash::{Head as Dims, KeyCount, Span as KeySpan, Visible};
     use crate::ops::linear::Linear;
     use crate::ops::normalization::tests::random;
     use crate::tensor::form::Weight;
-    use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     use std::f32::consts::FRAC_1_SQRT_2;
@@ -2601,7 +2598,7 @@ mod tests {
                         &'a Rows<bf16, S, W>,
                         &'a Rows<bf16, S, W>,
                         &'a Rows<bf16, S, W>,
-                        (&'a Rotation<S>, &'a Visible<K>, &'a Value),
+                        (&'a Rotation<S>, &'a Visible<K>, &'a KeyCount<K>),
                     ),
                     (),
                     &'a mut (),
@@ -2675,8 +2672,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-            let limit = count(K::SIZE * 2048)
-                .to_hbm(&mut device.pdma)
+            let limit = KeyCount::upload(&mut device, K::SIZE * KeySpan::SIZE)
                 .await
                 .unwrap();
             let operands = (
@@ -2844,7 +2840,7 @@ mod tests {
         (query, key, value): (&Rows<bf16, S, W>, &Rows<bf16, S, W>, &Rows<bf16, S, W>),
         rotation: &Rotation<S>,
         visible: &Visible<K>,
-        live: &Value,
+        live: &KeyCount<K>,
     ) -> Rows<bf16, S, W>
     where
         Attention<PhantomData<H>, F32<INVERSE_ROOT>>: for<'a> Module<
@@ -2852,7 +2848,7 @@ mod tests {
                     &'a Rows<bf16, S, W>,
                     &'a Rows<bf16, S, W>,
                     &'a Rows<bf16, S, W>,
-                    (&'a Rotation<S>, &'a Visible<K>, &'a Value),
+                    (&'a Rotation<S>, &'a Visible<K>, &'a KeyCount<K>),
                 ),
                 (),
                 &'a mut (),
@@ -2888,7 +2884,7 @@ mod tests {
             &Rows<bf16, Envelope, PairWidth>,
         ),
         visible: &Visible<Three>,
-        live: &Value,
+        live: &KeyCount<Three>,
     ) -> Rows<bf16, Envelope, PairWidth> {
         Op::forward(
             &Attention::<_, _> {
@@ -2936,7 +2932,9 @@ mod tests {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-        let live = count(3 * 2048).to_hbm(&mut device.pdma).await.unwrap();
+        let live = KeyCount::upload(&mut device, Three::SIZE * KeySpan::SIZE)
+            .await
+            .unwrap();
         let operands = (
             upload(&mut device, &q).await,
             upload(&mut device, &k).await,
@@ -3242,11 +3240,7 @@ mod envelope_tests {
                 } else {
                     launch(
                         attend,
-                        (
-                            &mut device,
-                            &ordinary,
-                            (&q, &k, &v, &mask, bound.as_value()),
-                        ),
+                        (&mut device, &ordinary, (&q, &k, &v, &mask, &bound)),
                     )
                     .await
                     .unwrap()
