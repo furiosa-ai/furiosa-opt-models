@@ -51,6 +51,7 @@ def thinking(tokenizer: "PreTrainedTokenizerBase", tokens: list[int]) -> int | N
 
 
 @pytest.mark.feature("Tool calling and reasoning outputs")
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_thinking_ends_within_the_budget(llm: "LLM", tokenizer: "PreTrainedTokenizerBase") -> None:
     from vllm import SamplingParams
 
