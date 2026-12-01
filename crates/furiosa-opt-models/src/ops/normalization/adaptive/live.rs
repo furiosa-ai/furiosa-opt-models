@@ -165,16 +165,17 @@ fn clear_guards<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_R
 #[cfg(test)]
 mod tests {
     use super::*;
-    type SpanPlan<R, const EDGE: usize> =
-        crate::ops::index::packed::SpanPlan<R, EDGE, { [1, 5, 0] }>;
-    type SpanInputs<R, C, const EDGE: usize> =
-        crate::ops::index::packed::live::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
     use crate::ops::index::packed::Group;
     use crate::tensor::axis;
     use crate::tensor::form::Weight;
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
+
+    type SpanPlan<R, const EDGE: usize> =
+        crate::ops::index::packed::SpanPlan<R, EDGE, { [1, 5, 0] }>;
+    type SpanInputs<R, C, const EDGE: usize> =
+        crate::ops::index::packed::live::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
 
     const EPSILON: usize = (1e-5f32).to_bits() as usize;
 

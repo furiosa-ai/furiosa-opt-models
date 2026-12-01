@@ -212,10 +212,11 @@ fn invalid(message: impl Into<String>) -> io::Error {
 mod tests {
     use super::*;
     use crate::ops::index::packed::{Join, Packed};
-    type SpanPlan<R, const EDGE: usize> = super::SpanPlan<R, EDGE, { [1, 5, 0] }>;
-    type SpanInputs<R, C, const EDGE: usize> = super::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
     use crate::ops::normalization::adaptive::blocks::Block;
     use crate::tensor::axis::Rows;
+
+    type SpanPlan<R, const EDGE: usize> = super::SpanPlan<R, EDGE, { [1, 5, 0] }>;
+    type SpanInputs<R, C, const EDGE: usize> = super::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
 
     fn coverage<R: AxisName, const EDGE: usize>(plan: SpanPlan<R, EDGE>) {
         let mut actual = vec![None; R::SIZE];
