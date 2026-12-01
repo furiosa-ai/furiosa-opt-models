@@ -36,10 +36,10 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Reload weights | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reload the served checkpoint](#put-the-server-to-sleep) |
 | Long contexts, up to the compiled window | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve long contexts](#serve-long-contexts) |
 | Context extension past the trained length | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Extend the context past the trained length](#extend-the-context-past-the-trained-length) |
-| Tensor parallelism over a compiled chip count | <span class="support support-yes">Supported</span> (Mistral NeMo FP8 on two chips) | <span class="support support-no">Not yet</span> | [MiniMax H3](minimax-h3.md#serving) uses four chips through one vLLM-Omni worker |
+| Tensor parallelism over a compiled chip count | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Data parallelism | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Run data-parallel replicas](#run-data-parallel-replicas) |
 | Pipeline, expert and context parallelism | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| LoRA | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Serve LoRA adapters](#serve-lora-adapters) |
+| LoRA | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve LoRA adapters](#serve-lora-adapters) |
 | Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Disaggregated encoder and encoder caches | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Per-request metrics | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Report per-request metrics](#report-per-request-metrics) |
@@ -317,25 +317,50 @@ Each response can carry its own timings beside the server's aggregated metrics:
 
 ## Serve LoRA adapters
 
-With vLLM, each request may name a LoRA adapter of the served model, saved as PEFT saves it; requests of different adapters and of the base model share a step.
+Each request may name a LoRA adapter of the served model, saved as PEFT saves it; requests of different adapters and of the base model share a step.
 The engine adds an adapter's updates to the attention projections `q_proj`, `k_proj`, `v_proj` and `o_proj` and the MLP projections `gate_proj`, `up_proj` and `down_proj`, up to rank 32, at most two adapters a step.
 [Qwen3 0.6B](../models/qwen3-0.6b.md) on one chip runs them, its tokens those of Transformers with each adapter merged by PEFT; `--enable-lora` with a quantized checkpoint, such as the block-scaled FP8 [Qwen3 8B](../models/qwen3-8b.md), or with an online quantization is refused at startup, as those loads run no adapter.
 
-```python
-from vllm import LLM, SamplingParams
-from vllm.lora.request import LoRARequest
+=== "vLLM"
 
-llm = LLM("Qwen/Qwen3-0.6B", enable_lora=True, max_loras=2, max_lora_rank=32)
-sky = LoRARequest("sky", 1, "/path/to/adapter")
-outputs = llm.generate(["Why is the sky blue?"], SamplingParams(temperature=0), lora_request=sky)
-```
+    ```python
+    from vllm import LLM, SamplingParams
+    from vllm.lora.request import LoRARequest
 
-A loaded adapter stays on the device, out of the memory the KV cache leaves free.
-`max_loras` sets the adapters a step runs, at most 2, and `max_cpu_loras` the adapters kept loaded, the least recently used unloaded first.
-`llm.llm_engine.add_lora`, `pin_lora` and `remove_lora` act on the loaded adapters: a load also makes its adapter one of the `max_loras` active ones, as vLLM activates every adapter it adds, and a pinned adapter stays loaded and active until it is removed, so a load while `max_loras` pinned adapters are active is refused and changes nothing; a `LoRARequest` with `load_inplace=True` replaces the adapter of its ID.
+    llm = LLM("Qwen/Qwen3-0.6B", enable_lora=True, max_loras=2, max_lora_rank=32)
+    sky = LoRARequest("sky", 1, "/path/to/adapter")
+    outputs = llm.generate(["Why is the sky blue?"], SamplingParams(temperature=0), lora_request=sky)
+    ```
+
+    A loaded adapter stays in host memory. The device holds the `max_loras` active adapters in storage reserved before KV cache sizing, so a load after startup allocates no additional device storage.
+
+    `max_loras` sets active device slots and `max_cpu_loras` sets loaded host revisions, with the least recently used unloaded first. A step's inactive adapter is copied into a free slot or the least recently used unpinned active slot.
+
+    `llm.llm_engine.add_lora`, `pin_lora` and `remove_lora` manage loaded adapters. As vLLM activates each adapter it adds, a load also makes it active. A pinned adapter stays loaded and active until removal. A load that would require evicting a pinned host revision or device slot is refused before residency changes. A `LoRARequest` with `load_inplace=True` replaces the adapter of its ID.
+
+=== "SGLang"
+
+    ```bash
+    python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --enable-lora --lora-paths sky=/path/to/adapter
+    ```
+
+    Requests name an adapter in `lora_path` for `/generate` or `/encode`, and in the model for an OpenAI request, as `"model": "Qwen/Qwen3-0.6B:sky"`. `/load_lora_adapter` with `{"lora_name": ..., "lora_path": ...}` adds an adapter while the server runs, `/load_lora_adapter_from_tensors` adds one from its configuration and serialized factors, and `/unload_lora_adapter` with `{"lora_name": ...}` removes it; naming an unloaded adapter loads it again.
+
+    Each load gets a new adapter ID, so a request does not reuse a prefix cached by an earlier load of the same name. Unloading frees the adapter after steps already running with it finish.
+
+    Loaded adapters stay in host memory until unload. SGLang's pool allocates `--max-loras-per-batch` device entries, including the base model's entry, before KV cache sizing, so a load after startup allocates no additional device storage.
+
+    SGLang's `--lora-eviction-policy` selects the pool entry for a missing adapter; it does not evict an entry held by the batch or a pinned adapter. SGLang refuses to pin the last entry.
+
+    Requests naming more adapters than the current pool capacity wait for a later batch.
+
+    SGLang refuses a load with malformed configuration, added tokens or factors, and keeps serving.
+
+    Under NGRAM speculation, each request's draft is verified with its adapter. SGLang refuses LoRA with STANDALONE speculation.
 
 The adapter directory holds `adapter_config.json` and `adapter_model.safetensors`.
-An adapter that adapts another module, such as the embedding or the output head, or that uses DoRA, bias terms or per-module ranks is refused when it loads, naming what it holds, before any of it reaches the device; [vLLM options](vllm.md#options) lists the refused settings.
+An adapter that adapts another module, such as the embedding or the output head, or that uses DoRA, bias terms or per-module ranks is refused when it loads, naming what it holds, before any of it reaches the device; [vLLM options](vllm.md#options) and [SGLang options](sglang.md#options) list the refused settings.
+An embedding model's adapter names its modules as PEFT names those of the causal model of the same checkpoint.
 
 ## Keep outputs independent of the batch
 
@@ -401,5 +426,4 @@ Why each feature is not served yet:
 - **FP8 KV cache and quantized checkpoints**: the served checkpoints load BF16 weights and cache keys and values in BF16.
 - **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and the SGLang plugin passes no quantization to the load.
 - **Pipeline, expert and context parallelism**, and serving across nodes.
-- **LoRA with SGLang**: `--enable-lora` and `--lora-paths` are refused; the SGLang plugin runs no adapter yet.
 - **Disaggregated prefill, KV connectors and a disaggregated encoder**: no cache row moves to another instance, and of a disaggregated encoder only the [encoder-only instance](#embed-media-on-an-encoder-only-instance) runs.

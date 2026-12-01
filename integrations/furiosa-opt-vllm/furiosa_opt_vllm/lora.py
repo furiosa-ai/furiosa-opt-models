@@ -1,146 +1,219 @@
-"""vLLM's LoRA adapters as engine adapters, kept as vLLM's LRU LoRA manager keeps them.
+"""vLLM's LoRA adapters as engine adapters, with host revisions and reusable device slots.
 
 - Loaded adapters, by LoRA ID: the worker's `add_lora`, or a step that schedules a request naming
-  an adapter, loads the adapter's PEFT checkpoint onto the device, again when the request asks to
-  load in place; up to `max_cpu_loras` stay loaded, least recently used out first.
-- Active adapters: the slots of the list each call takes, `max_loras` of them. A load puts its
-  adapter into a slot, as vLLM activates every adapter it adds, and each engine request names its
-  sequence's slot; a slot holds an adapter by reference, which the engine reads where it lies.
-- A pinned adapter stays loaded and in its slot until it is removed. A load or a pin that would
-  have to evict a pinned adapter, or an adapter of the step, from the loaded adapters or from the
-  slots is refused before anything changes.
+  an adapter, builds the adapter's PEFT checkpoint on host, again when the request loads it in
+  place; up to `max_cpu_loras` stay loaded, least recently used out first.
+- Active adapters: the `max_loras` device adapters, allocated when the model loads, before the
+  cache sizes, are the slots of the list each call takes. vLLM activates every adapter it adds; an
+  inactive one loads its host revision into the device adapter of a free slot, or of the least
+  recently used unpinned active adapter, and holds the slot once the load returned. Each engine
+  request names its sequence's slot.
+- A pinned adapter stays loaded and in its slot until it is removed. An add or a pin that needs a
+  slot while pinned adapters hold every slot is refused before anything changes.
 """
 
 from __future__ import annotations
 
 import json
-from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, final
+from typing import TYPE_CHECKING, final
+
+from vllm.lora.model_manager import AdapterLRUCache
 
 import furiosa_opt_engine as engine
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Set
+    from collections.abc import Iterable
 
     from vllm.config import LoRAConfig
     from vllm.lora.request import LoRARequest
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
-# The LoRA IDs a load keeps by default besides the pinned ones: none.
-NOTHING: Final[frozenset[int]] = frozenset()
+
+@final
+@dataclass(slots=True)
+class DeviceSlot:
+    """A device adapter and the LoRA ID whose contents it currently holds."""
+
+    adapter: engine.decoder.Adapter
+    lora_id: int | None = None
 
 
 @final
 class Adapters:
-    """The adapters vLLM loaded, by LoRA ID, and the slot each active one holds in the calls'
-    list."""
+    """The adapters vLLM loaded, by LoRA ID, and the device adapters of the calls' slots, each
+    holding the active adapter's ID in its `DeviceSlot`."""
 
     def __init__(
         self, config: LoRAConfig, spec: engine.decoder.AdapterSpec, positions: int
     ) -> None:
+        """The adapters of a decoder of `spec` under vLLM's LoRA `config`; the device adapters
+        are allocated now."""
         self.config: LoRAConfig = config
         self.spec: engine.decoder.AdapterSpec = spec
         # The checkpoint's position limit, which vLLM's PEFT parser records.
         self.positions: int = positions
-        # LoRA ID -> its engine adapter, least recently used first.
-        self.loaded: OrderedDict[int, engine.decoder.Adapter] = OrderedDict()
-        self.pins: set[int] = set()
-        # LoRA ID -> its slot, least recently used first.
-        self.held: OrderedDict[int, int] = OrderedDict()
-        # The list every call takes: the adapter of each slot, or none.
-        self.slots: list[engine.decoder.Adapter | None] = [None] * config.max_loras
+        self._slots: list[DeviceSlot] = [
+            DeviceSlot(engine.decoder.Adapter(spec)) for _ in range(config.max_loras)
+        ]
+        self._call_slots: list[engine.decoder.Adapter | None] = [None] * config.max_loras
+        # vLLM's caches: an inactive adapter frees its slot, an unloaded one leaves it.
+        self.active: AdapterLRUCache[None] = AdapterLRUCache(config.max_loras, self._free)
+        self.registered: AdapterLRUCache[engine.decoder.HostAdapter] = AdapterLRUCache(
+            config.max_cpu_loras or config.max_loras, lambda lora_id: self.active.pop(lora_id, None)
+        )
 
-    def add(self, request: LoRARequest, keep: Set[int] = NOTHING) -> bool:
-        """Load the adapter of `request` unless it is loaded, or again in place when `request`
-        asks to, under its pin, and put it in a slot unless it holds one; refused, with nothing
-        changed, when it needs room among the loaded adapters or the slots that only pinned
-        adapters and those in `keep` hold."""
+    @property
+    def slots(self) -> list[engine.decoder.Adapter | None]:
+        """A snapshot of the adapters each slot holds."""
+        return [None if slot.lora_id is None else slot.adapter for slot in self._slots]
+
+    def _forward_slots(self) -> list[engine.decoder.Adapter | None]:
+        """The stable adapter list each engine call reads before it releases the GIL."""
+        return self._call_slots
+
+    def add(self, request: LoRARequest) -> bool:
+        """Build the adapter of `request` on host unless it is loaded, or again when `request`
+        loads it in place, unloading the least recently used one past `max_cpu_loras`; then
+        activate it."""
         lora_id = request.lora_int_id
-        unloaded, displaced = self._admit(lora_id, keep)
-        if lora_id not in self.loaded or request.load_inplace:
-            adapter = self._read(request)
-            if unloaded is not None:
-                _ = self.remove(unloaded)
-            self.loaded[lora_id] = adapter
-        self.loaded.move_to_end(lora_id)
-        self._hold(lora_id, displaced)
+        # Preflight even a host-resident miss: refusal must precede either LRU touch.
+        self._admit(lora_id)
+        pinned = False
+        if lora_id not in self.registered or request.load_inplace:
+            host = self._read(request)
+            pinned = lora_id in self.registered.pinned_items
+            _ = self.remove(lora_id)
+            if len(self.registered) + 1 > self.registered.capacity:
+                self.registered.remove_oldest()
+            self.registered[lora_id] = host
+            if pinned:
+                # Preserve the host pin if loading its new revision fails; a successful retry
+                # below restores the active pin after the device write returns.
+                self.registered.pin(lora_id)
+        else:
+            # A lookup touches the adapter's place in the cache.
+            _ = self.registered.get(lora_id)
+        self._activate(lora_id)
+        if lora_id in self.registered.pinned_items:
+            self.active.pin(lora_id)
         return True
 
     def remove(self, lora_id: int) -> bool:
-        """Unload adapter `lora_id`; `False` if it is not loaded. A request that names it loads it
-        again."""
-        self.pins.discard(lora_id)
-        if (slot := self.held.pop(lora_id, None)) is not None:
-            self.slots[slot] = None
-        return self.loaded.pop(lora_id, None) is not None
+        """Unload adapter `lora_id`, freeing its slot; `False` if it is not loaded. A request that
+        names it loads it again."""
+        return self.registered.pop(lora_id, None) is not None
+
+    def remove_all(self) -> None:
+        """Unload every adapter."""
+        self.registered.clear()
 
     def pin(self, lora_id: int) -> bool:
-        """Keep the loaded adapter `lora_id` loaded and in a slot until it is removed; refused,
-        with nothing changed, when every slot holds a pinned adapter."""
-        if lora_id not in self.loaded:
-            raise ValueError(f"LoRA adapter {lora_id} is not loaded")
-        _, displaced = self._admit(lora_id, NOTHING)
-        self._hold(lora_id, displaced)
-        self.pins.add(lora_id)
+        """Keep the loaded adapter `lora_id` loaded and in a slot until it is removed."""
+        if lora_id not in self.registered:
+            raise ValueError(f"Pinning failed. LoRA adapter {lora_id} is not loaded")
+        self._admit(lora_id)
+        self._activate(lora_id)
+        self.registered.pin(lora_id)
+        self.active.pin(lora_id)
         return True
 
     def ids(self) -> set[int]:
         """The LoRA IDs of the loaded adapters."""
-        return set(self.loaded)
+        return set(self.registered)
 
     def activate(self, requests: Iterable[CachedRequestState]) -> dict[str, int]:
-        """The slot of each of `requests` that names an adapter, once each of their adapters is
-        loaded and holds a slot, as `add` puts it there."""
-        named = {
-            request.req_id: lora
-            for request in requests
-            if (lora := request.lora_request) is not None and lora.lora_int_id
-        }
-        adapters = {lora.lora_int_id: lora for lora in named.values()}
-        if len(adapters) > self.config.max_loras:
-            raise RuntimeError(f"a step runs {len(adapters)} adapters, above --max-loras")
-        step = frozenset(adapters)
+        """The slot of each of `requests` that names an adapter, once vLLM added each of their
+        adapters in turn."""
+        named: dict[str, LoRARequest] = {}
+        adapters: dict[int, LoRARequest] = {}
+        for request in requests:
+            lora = request.lora_request
+            if lora is None or not lora.lora_int_id:
+                continue
+            if request.req_id in named:
+                named[request.req_id] = lora
+                # Preserve dict-overwrite behavior for malformed duplicate request IDs.
+                adapters = {item.lora_int_id: item for item in named.values()}
+            else:
+                named[request.req_id] = lora
+                adapters[lora.lora_int_id] = lora
+        if len(adapters) > (capacity := self.config.max_loras):
+            requested = f"Number of requested LoRAs ({len(adapters)})"
+            raise RuntimeError(
+                f"{requested} is greater than the number of GPU LoRA slots ({capacity})."
+            )
+        pinned = self.active.pinned_items
+        required_slots = len(set(adapters) | pinned)
+        if required_slots > capacity:
+            raise RuntimeError(
+                f"This step needs {required_slots} GPU LoRA slots "
+                f"({len(adapters)} requested, {len(pinned)} pinned), "
+                f"but max_loras={capacity}; raise --max-loras or reduce requested/pinned adapters."
+            )
+        # Keep every loaded adapter this step needs newer than adapters it can evict while
+        # loading misses. Touch both caches because host eviction also frees its active slot.
+        for lora_id in adapters:
+            self.active.touch(lora_id)
+            self.registered.touch(lora_id)
         for lora in adapters.values():
-            _ = self.add(lora, step)
-        return {req_id: self.held[lora.lora_int_id] for req_id, lora in named.items()}
+            _ = self.add(lora)
+        # An adapter a later one of the step evicted has no slot, which vLLM fails on as well.
+        slot_by_id = {
+            slot.lora_id: index
+            for index, slot in enumerate(self._slots)
+            if slot.lora_id is not None
+        }
+        result: dict[str, int] = {}
+        for req_id, lora in named.items():
+            try:
+                result[req_id] = slot_by_id[lora.lora_int_id]
+            except KeyError:
+                raise ValueError(f"{lora.lora_int_id} is not in list") from None
+        return result
 
-    def _admit(self, lora_id: int, keep: Set[int]) -> tuple[int | None, int | None]:
-        """The adapters that make room for adapter `lora_id`, each the least recently used one
-        neither pinned nor in `keep`: one to unload when `lora_id` is not loaded and
-        `max_cpu_loras` are, and one to leave its slot when `lora_id` holds none and no slot is
-        free once the first is unloaded; refused when room is needed and there is no such one."""
-        kept = self.pins | keep | {lora_id}
-        unloaded = None
-        capacity = self.config.max_cpu_loras or self.config.max_loras
-        if lora_id not in self.loaded and len(self.loaded) >= capacity:
-            unloaded = next((other for other in self.loaded if other not in kept), None)
-            if unloaded is None:
-                held = f"the {capacity} loaded adapters are pinned or in use"
-                raise RuntimeError(f"LoRA adapter {lora_id}: {held}; raise --max-cpu-loras")
-        holders = [other for other in self.held if other != unloaded]
-        displaced = None
-        if lora_id not in self.held and len(holders) >= self.config.max_loras:
-            displaced = next((other for other in holders if other not in kept), None)
-            if displaced is None:
-                held = "pinned or running adapters hold every slot"
-                raise RuntimeError(f"LoRA adapter {lora_id}: {held}; raise --max-loras")
-        return unloaded, displaced
+    def _admit(self, lora_id: int) -> None:
+        """Refuse an adapter needing a full cache or slot held only by pinned adapters."""
+        registered = self.registered
+        host_full = len(registered) >= registered.capacity
+        # vLLM's LRU cache maintains `pinned_items` as a subset of its keys.
+        host_all_pinned = len(registered) == len(registered.pinned_items)
+        if host_full and host_all_pinned and lora_id not in registered:
+            raise RuntimeError(
+                f"LoRA adapter {lora_id}: all host adapters are pinned; raise --max-cpu-loras"
+            )
+        active = self.active
+        active_all_pinned = len(active) == len(active.pinned_items)
+        full = len(active) >= active.capacity and active_all_pinned
+        if full and lora_id not in active:
+            held = "pinned adapters hold every slot"
+            raise RuntimeError(f"LoRA adapter {lora_id}: {held}; raise --max-loras")
 
-    def _hold(self, lora_id: int, displaced: int | None) -> None:
-        """Put the loaded adapter `lora_id` in its slot, or in the slot `displaced` leaves, or in
-        a free one, as `_admit` found room."""
-        if displaced is not None:
-            self.slots[self.held.pop(displaced)] = None
-        slot = self.held.pop(lora_id, None)
-        if slot is None:
-            slot = min(set(range(self.config.max_loras)) - set(self.held.values()))
-        self.held[lora_id] = slot
-        self.slots[slot] = self.loaded[lora_id]
+    def _activate(self, lora_id: int) -> None:
+        """Put the loaded adapter `lora_id` in a slot unless it holds one, loading its host
+        revision into the slot's device adapter; the slot holds it once the load returned."""
+        if lora_id not in self.active:
+            if len(self.active) >= self.active.capacity:
+                self.active.remove_oldest()
+            index = next(index for index, slot in enumerate(self._slots) if slot.lora_id is None)
+            self._slots[index].adapter.load(self.registered[lora_id])
+            self.active[lora_id] = None
+            self._slots[index].lora_id = lora_id
+            self._call_slots[index] = self._slots[index].adapter
+        self.active.touch(lora_id)
 
-    def _read(self, request: LoRARequest) -> engine.decoder.Adapter:
-        """The PEFT checkpoint of `request` onto the device, its `adapter_config.json` read once
-        for vLLM's checks and the engine's."""
+    def _free(self, lora_id: int) -> None:
+        """Free the slot of the adapter `lora_id`, which left the active ones."""
+        for index, slot in enumerate(self._slots):
+            if slot.lora_id == lora_id:
+                slot.lora_id = None
+                self._call_slots[index] = None
+                return
+
+    def _read(self, request: LoRARequest) -> engine.decoder.HostAdapter:
+        """The PEFT checkpoint of `request` on host, its `adapter_config.json` read once for
+        vLLM's checks and the engine's."""
         from vllm.lora.peft_helper import PEFTHelper
         from vllm.lora.utils import get_adapter_absolute_path
 
@@ -150,7 +223,11 @@ class Adapters:
         if not (path / "adapter_model.safetensors").is_file():
             raise ValueError(f"LoRA adapter {request.lora_name}: reads adapter_model.safetensors")
         config = json.loads((path / "adapter_config.json").read_text())
+        if not isinstance(config, dict):
+            raise ValueError(
+                f"LoRA adapter {request.lora_name}: adapter_config.json must be an object"
+            )
         # vLLM's own refusals, such as a rank above --max-lora-rank.
         peft = PEFTHelper.from_dict(config | {"vllm_max_position_embeddings": self.positions})
         peft.validate_legal(self.config)
-        return engine.decoder.Adapter(self.spec, engine.Checkpoint(path, config))
+        return engine.decoder.HostAdapter(self.spec, engine.Checkpoint(path, config))

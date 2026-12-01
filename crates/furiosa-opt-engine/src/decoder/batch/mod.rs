@@ -14,7 +14,7 @@ mod staging;
 pub use compact::Table;
 pub use staging::Staged;
 
-use super::{Binding, Cache, Group, Keep, Kind, Limits, Request};
+use super::{Binding, Cache, Group, Keep, Kind, Limits, Request, SLOTS};
 use furiosa_opt_models::ops::index::table::FIELDS;
 use furiosa_opt_std::prelude::*;
 use std::{collections::HashSet, io, marker::PhantomData, ops::Range};
@@ -134,11 +134,8 @@ impl<'a, A> Batch<'a, A> {
             return Err(invalid("call holds more adapters than compiled"));
         }
         let refusal = |request: &Request| -> Option<io::Error> {
-            if request
-                .adapter
-                .is_some_and(|slot| adapters.get(slot).is_none_or(Option::is_none))
-            {
-                return Some(invalid("request names a slot that holds no adapter"));
+            if let Err(error) = Binding::<_, SLOTS>::validate(adapters, request.adapter) {
+                return Some(error);
             }
             if request.positions.is_some() {
                 return Some(unsupported("explicit positions are not served"));
@@ -241,7 +238,7 @@ impl<'a, A> Batch<'a, A> {
                 .map(|(request, rows)| (request.tokens.clone(), rows))
                 .collect(),
             kept,
-            adapters: Binding::new(adapters, slots),
+            adapters: Binding::<_, SLOTS>::new(adapters, slots),
         })
     }
 
@@ -626,14 +623,14 @@ mod tests {
         Ok(())
     }
 
-    /// A call with adapters refuses a list longer than the call holds and a request that names a
-    /// slot outside the list or empty, each as invalid input with its own message.
+    /// A call with adapters refuses a list longer than the call holds and a request that names an
+    /// unsupported, out-of-list or empty slot, each as invalid input with its own message.
     #[test]
     #[ignore = "needs a device: run on a chip with --ignored"]
     fn refuses_unheld_adapters() -> io::Result<()> {
         let device = device()?;
         let limits = Limits {
-            adapters: 2,
+            adapters: 6,
             ..limits(16)
         };
         let cache = Cache::new(&device, &limits.cache, 8)?;
@@ -647,7 +644,7 @@ mod tests {
         let cases = [
             (
                 naming(0)?,
-                vec![Some(&adapter); 3],
+                vec![Some(&adapter); 7],
                 "call holds more adapters than compiled",
             ),
             (
@@ -657,8 +654,13 @@ mod tests {
             ),
             (
                 naming(2)?,
-                vec![Some(&adapter); 2],
-                "request names a slot that holds no adapter",
+                vec![Some(&adapter); 3],
+                "request names adapter slot 2, but decoder supports 2 slots",
+            ),
+            (
+                naming(5)?,
+                vec![Some(&adapter); 6],
+                "request names adapter slot 5, but decoder supports 2 slots",
             ),
         ];
         for (request, adapters, message) in cases {

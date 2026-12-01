@@ -87,6 +87,6 @@ def forward(runner: Runner, entry: Entry, call: Call[str], feed: Feed) -> engine
             token = selector[index : index + 1]
             cached = request.cached + len(head)
             requests.append(engine.decoder.Request(blocks, cached, token, keep, adapter=slot))
-    adapters = runner.adapters.slots if runner.adapters is not None else None
+    adapters = runner.adapters._forward_slots() if runner.adapters is not None else None
     return entry(requests, cache, adapters)
     # --8<-- [end:execute]

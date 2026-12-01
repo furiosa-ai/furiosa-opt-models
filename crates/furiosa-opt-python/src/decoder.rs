@@ -3,8 +3,9 @@
 //! - A `Request` appends token IDs to one sequence, in the cache blocks its `rows` name.
 //! - A loaded decoder describes its cache as a `CacheSpec` on its device; `Cache(spec, blocks)`
 //!   allocates `blocks` blocks of every layer there, which the framework assigns to sequences.
-//! - A decoder whose projections take LoRA adapters describes them as an `AdapterSpec`;
-//!   `Adapter(spec, checkpoint)` loads a PEFT checkpoint onto its device as one.
+//! - A decoder whose projections take LoRA adapters describes them as an `AdapterSpec`:
+//!   `HostAdapter(spec, checkpoint)` builds one on host, `Adapter(spec)` allocates reusable device
+//!   storage, and `Adapter.load(host)` replaces its contents.
 //! - A decoder's `forward(requests, cache, adapters)` takes a list of requests, the cache they
 //!   append to and the adapters they run with, which a request names by index, and returns the
 //!   rows they keep as its `Output` names them.
@@ -22,7 +23,7 @@ use pyo3_stub_gen::derive::{
     gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pyclass_enum, gen_stub_pymethods,
 };
 use pyo3_stub_gen::{PyStubType, TypeInfo};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Adds the request and cache classes to `module`.
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -35,6 +36,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Kind>()?;
     module.add_class::<Cache>()?;
     module.add_class::<AdapterSpec>()?;
+    module.add_class::<HostAdapter>()?;
     module.add_class::<Adapter>()?;
     Ok(())
 }
@@ -56,18 +58,31 @@ pub(super) fn forward(
     let requests = (requests.iter())
         .map(|request| request.on(context))
         .collect::<Result<Vec<_>, Error>>()?;
-    let adapters = (adapters.iter())
-        .map(|adapter| {
-            adapter
-                .as_ref()
-                .map(|adapter| adapter.on(context))
-                .transpose()
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+    let adapter_count = adapters.len();
+    if adapter_count > decoder::SLOTS {
+        return Err(PyValueError::new_err("call holds more adapters than decoder supports").into());
+    }
+    let mut adapters_on_device = [None; decoder::SLOTS];
+    for (slot, adapter) in adapters.iter().enumerate() {
+        if let Some(adapter) = adapter {
+            adapters_on_device[slot] = Some(adapter.on(context)?);
+        }
+    }
+    preflight_adapter_slots(&adapters_on_device[..adapter_count])?;
     let rows = py.detach(|| {
+        // Adapter::load takes these locks in the same order; keep device access deadlock-free.
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let adapter_guards: [Option<std::sync::MutexGuard<'_, decoder::Adapter>>; decoder::SLOTS] =
+            std::array::from_fn(|slot| {
+                adapters_on_device
+                    .get(slot)
+                    .copied()
+                    .flatten()
+                    .map(|adapter| adapter.lock().unwrap_or_else(PoisonError::into_inner))
+            });
+        let adapters = adapter_guards.each_ref().map(Option::as_deref);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward(device, &cache.inner, &requests, &adapters))
+        runtime.block_on(model.forward(device, &cache.inner, &requests, &adapters[..adapter_count]))
     })?;
     Ok(HbmTensor {
         buffer: rows.buffer,
@@ -445,8 +460,8 @@ impl Cache {
 }
 
 /// The LoRA adapters a loaded decoder's calls run their requests with: `RANK`, the rank every
-/// update holds, and `SLOTS`, the adapters one call runs with. `Adapter(spec, checkpoint)` loads
-/// one onto the decoder's device.
+/// update holds, and `SLOTS`, the adapters one call runs with. Host adapters are built separately
+/// from reusable device storage.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct AdapterSpec {
@@ -476,49 +491,108 @@ impl AdapterSpec {
     const SLOTS: usize = decoder::SLOTS;
 }
 
-/// A PEFT LoRA checkpoint loaded onto a decoder's device as its adapter tree: each adapted
-/// module's `lora_A` and `lora_B`, the scale folded in. Nothing changes it, so a call reads it in
-/// place; a framework makes it active by putting it in a slot of the list a call takes.
+/// A PEFT LoRA checkpoint built on host as a decoder's adapter tree. It does not hold a device.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
-pub(super) struct Adapter {
-    inner: decoder::Adapter,
-    context: Shared,
-}
+pub(super) struct HostAdapter(decoder::HostAdapter);
 
 #[gen_stub_pymethods]
 #[pymethods]
-impl Adapter {
-    /// Load `checkpoint`, a PEFT LoRA checkpoint opened with its `adapter_config.json` as its
-    /// config, as an adapter of the decoder `spec` describes.
+impl HostAdapter {
+    /// Build `checkpoint`, a PEFT LoRA checkpoint opened with its `adapter_config.json` as its
+    /// config, as an adapter of the decoder `spec` describes. This does not access a device.
     ///
     /// Raises:
     ///     ValueError: A factor is missing, malformed or of another shape, or the checkpoint
     ///         holds a tensor no adapted module reads.
     ///     NotImplementedError: The configuration asks for an update a term does not hold, such as
     ///         DoRA, a bias or a rank past `AdapterSpec.RANK`.
-    ///     RuntimeError: The device fails.
     #[new]
     fn new(py: Python<'_>, spec: &AdapterSpec, checkpoint: &Checkpoint) -> Result<Self, Error> {
-        let inner = py.detach(|| {
-            let mut context = spec.context.lock().unwrap_or_else(PoisonError::into_inner);
-            (spec.load)(&checkpoint.0, &mut context.device)
+        Ok(Self(py.detach(|| spec.load.stage(&checkpoint.0))?))
+    }
+}
+
+/// A decoder's adapter tree in HBM: `Adapter(spec)` allocates it with every term zero, and
+/// `load` writes a host adapter into its storage. A call reads it where it lies, so a framework
+/// makes it active by putting it in a slot of the list a call takes.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.decoder")]
+pub(super) struct Adapter {
+    inner: Mutex<decoder::Adapter>,
+    spec: Py<AdapterSpec>,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Adapter {
+    /// Allocate an adapter of the decoder `spec` describes on its device, which updates no row.
+    ///
+    /// Raises:
+    ///     RuntimeError: The device fails or has no room for it.
+    #[new]
+    fn new(py: Python<'_>, spec: Bound<'_, AdapterSpec>) -> Result<Self, Error> {
+        let AdapterSpec { load, context } = spec.get();
+        let (load, context) = (*load, context.clone());
+        let inner = py.detach(move || {
+            let mut context = context.lock().unwrap_or_else(PoisonError::into_inner);
+            load.alloc(&mut context.device)
         })?;
         Ok(Self {
-            inner,
-            context: spec.context.clone(),
+            inner: Mutex::new(inner),
+            spec: spec.unbind(),
         })
+    }
+
+    /// Write `host` into this adapter's storage, every term, holding the device lock while it
+    /// writes: a call already submitted reads the old adapter, and a later call reads `host`.
+    ///
+    /// Raises:
+    ///     ValueError: `host` is not a host adapter for this model, before anything is written.
+    ///     RuntimeError: The device fails; this storage may be partially written and must not be
+    ///         served until it is replaced successfully.
+    fn load(&self, py: Python<'_>, host: &HostAdapter) -> Result<(), Error> {
+        let Adapter { inner, spec } = self;
+        let AdapterSpec { load, context } = spec.get();
+        let (load, context) = (*load, context.clone());
+        py.detach(move || {
+            let mut context = context.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut inner = inner.lock().unwrap_or_else(PoisonError::into_inner);
+            load.load(&mut inner, &host.0, &mut context.device)
+        })?;
+        Ok(())
     }
 }
 
 impl Adapter {
     /// This adapter as a call on the device of `context` reads it; refuses one on another device.
-    fn on(&self, context: &Shared) -> Result<&decoder::Adapter, Error> {
-        if !Arc::ptr_eq(&self.context, context) {
+    fn on(&self, context: &Shared) -> Result<&Mutex<decoder::Adapter>, Error> {
+        if !Arc::ptr_eq(&self.spec.get().context, context) {
             return Err(PyValueError::new_err("an adapter lies on another device").into());
         }
         Ok(&self.inner)
     }
+}
+
+fn preflight_adapter_slots<T>(adapters: &[Option<&T>]) -> PyResult<()> {
+    if adapters.len() > decoder::SLOTS {
+        return Err(PyValueError::new_err(
+            "call holds more adapters than decoder supports",
+        ));
+    }
+    for (slot, adapter) in adapters.iter().enumerate() {
+        let Some(adapter) = *adapter else {
+            continue;
+        };
+        if let Some(previous) = adapters[..slot].iter().position(|candidate| {
+            candidate.is_some_and(|candidate| std::ptr::eq(candidate, adapter))
+        }) {
+            return Err(PyValueError::new_err(format!(
+                "adapter slots {previous} and {slot} refer to the same adapter object"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -526,6 +600,32 @@ mod tests {
     use super::*;
     use pyo3::exceptions::PyTypeError;
     use pyo3::types::PyDict;
+
+    #[test]
+    fn preflights_adapter_slots_before_locking() {
+        let first = Mutex::new(());
+        let second = Mutex::new(());
+        Python::initialize();
+        Python::attach(|py| {
+            let repeated = preflight_adapter_slots(&[Some(&first), Some(&first)]).unwrap_err();
+            assert!(repeated.is_instance_of::<PyValueError>(py));
+            assert_eq!(
+                repeated.value(py).to_string(),
+                "adapter slots 0 and 1 refer to the same adapter object"
+            );
+
+            let too_many =
+                preflight_adapter_slots(&[Some(&first), Some(&second), None]).unwrap_err();
+            assert!(too_many.is_instance_of::<PyValueError>(py));
+            assert_eq!(
+                too_many.value(py).to_string(),
+                "call holds more adapters than decoder supports"
+            );
+
+            preflight_adapter_slots(&[Some(&first), Some(&second)]).unwrap();
+            preflight_adapter_slots::<Mutex<()>>(&[None, None]).unwrap();
+        });
+    }
 
     /// Kept rows read as a `Keep` or as a range of consecutive rows; a range with another step or
     /// a negative bound is refused with `ValueError`, and another value with `TypeError`.

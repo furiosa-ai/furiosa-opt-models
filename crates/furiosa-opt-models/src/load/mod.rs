@@ -1,9 +1,9 @@
 //! Loading weight trees: one trait for every direction a tree is loaded in.
 //!
 //! - A tree is built from a [`Checkpoint`] into HBM, updated in place from one (an [`Update`]
-//!   gathers the chunks), borrowed for a call, or written in place from a value of its own type.
-//!   Each direction is an impl of [`Load`]; `#[derive(Load)]` writes them field-wise, and every
-//!   one fails with [`LoadError`].
+//!   gathers the chunks), borrowed for a call, or written in place from its own value or a borrowed
+//!   host tree. Each direction is an impl of [`Load`]; `#[derive(Load)]` writes them field-wise,
+//!   and every one fails with [`LoadError`].
 //! - Names: a field's checkpoint segment is its name or `rename`; array elements and the layers of
 //!   a stack are "0".."N-1", a stack's leaves each filling one backing of every layer; a
 //!   tuple field or element adds no checkpoint segment; [`Named`] names a generic child; a child
@@ -230,6 +230,20 @@ impl<'a, T: Load<&'a U>, U, const N: usize> Load<&'a [U; N]> for [T; N] {
     }
 }
 
+impl<T: Load<U>, U, const N: usize> Load<[U; N]> for [T; N] {
+    fn load(context: &mut Context<'_>, from: [U; N]) -> Result<Self, LoadError> {
+        let built = from
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let name = i.to_string();
+                context.field(&name, &name, |cx| T::load(cx, value))
+            })
+            .collect::<Result<Vec<T>, LoadError>>()?;
+        Ok(built.try_into().ok().expect("one element per element"))
+    }
+}
+
 impl<'t, T, const N: usize> Load<(&'t mut [T; N], [T; N])> for &'t mut [T; N]
 where
     for<'u> &'u mut T: Load<(&'u mut T, T)>,
@@ -245,6 +259,29 @@ where
                 context
                     .field(&i.to_string(), &i.to_string(), |cx| {
                         <&mut T as Load<_>>::load(cx, (t, value))
+                    })
+                    .map(|_| ())
+            })?;
+        Ok(into)
+    }
+}
+
+impl<'t, 'h, T, U, const N: usize> Load<(&'t mut [T; N], &'h [U; N])> for &'t mut [T; N]
+where
+    for<'u> &'u mut T: Load<(&'u mut T, &'u U)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut [T; N], &'h [U; N]),
+    ) -> Result<Self, LoadError> {
+        into.iter_mut()
+            .zip(from)
+            .enumerate()
+            .try_for_each(|(i, (held, host))| {
+                let name = i.to_string();
+                context
+                    .field(&name, &name, |cx| {
+                        <&mut T as Load<(&mut T, &U)>>::load(cx, (held, host))
                     })
                     .map(|_| ())
             })?;

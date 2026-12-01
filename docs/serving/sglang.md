@@ -2,6 +2,7 @@
 
 This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
 [Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
+The shared LoRA support and adapter lifecycle are documented in [Serve LoRA adapters](index.md#serve-lora-adapters).
 
 ## Options
 
@@ -28,7 +29,7 @@ The platform accepts these values:
 
 These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
 
-- LoRA and speculative algorithms other than NGRAM and STANDALONE.
+- LoRA with STANDALONE speculation, and speculative algorithms other than NGRAM and STANDALONE.
 - Speculative decoding with more than one candidate a position, adaptive speculation or an external n-gram corpus.
 - Watermarking (`--enable-watermark`) and strict thinking (`--enable-strict-thinking`), which change the scores of each step.
 - Quantization and quantization parameter files.
