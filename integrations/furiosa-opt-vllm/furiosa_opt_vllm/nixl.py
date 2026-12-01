@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import ctypes
 import threading
+from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass, replace
 from math import prod
 from typing import TYPE_CHECKING, Any, cast
 
+import msgspec
+import numpy as np
 import torch
 from typing_extensions import override
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    _SHARED_REGION_GROUP_ID,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
     NixlBaseConnector as _NixlBaseConnector,
 )
@@ -21,7 +28,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
     NixlPushConnector as _NixlPushConnector,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    NixlAgentMetadata,
     NixlConnectorMetadata,
+    NixlHandshakePayload,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
     NixlPullConnectorScheduler,
@@ -34,6 +43,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
+    _is_attention_spec,
 )
 from vllm.model_executor.models.utils import extract_layer_index
 
@@ -67,14 +79,29 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
+class _LayerSegment:
+    first_page: int
+    page_count: int
+    raw: torch.Tensor
+    nixl: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
 class _Layer:
     index: int
     group: int
     shape: tuple[int, ...]
     dtype: torch.dtype
     page_bytes: int
-    raw: torch.Tensor
-    nixl: torch.Tensor
+    segments: tuple[_LayerSegment, ...]
+
+    @property
+    def raw(self) -> torch.Tensor:
+        return self.segments[0].raw
+
+    @property
+    def nixl(self) -> torch.Tensor:
+        return self.segments[0].nixl
 
 
 class EngineCacheViews(dict[str, torch.Tensor]):
@@ -105,8 +132,8 @@ class EngineCacheViews(dict[str, torch.Tensor]):
             raise ValueError("vLLM and engine cache geometries disagree on bounded capacity")
         self.staging = HostStaging(cache, self.chips, self.capacity_pages)
         layout = self.staging.layout
-        self._host_region = self.staging.host_region_view()
-        self._host_view = self._host_region.view
+        self.segments = _tensor_segments(self.staging.regions(), layout.page_bytes)
+        self._segment_starts = tuple(segment.first_page for segment in self.segments)
         self.layers: dict[str, _Layer] = {}
         max_page_bytes = max(layer.page_bytes for layer in layout.layers)
         self._transform_batch_pages = min(
@@ -116,8 +143,6 @@ class EngineCacheViews(dict[str, torch.Tensor]):
         self._transform_scratch = bytearray(2 * transform_buffer_bytes)
         self._transform_buffer_bytes = transform_buffer_bytes
         self._transform_lock = threading.Lock()
-        page_major = torch.frombuffer(self._host_view, dtype=torch.uint8)
-
         for name, group, spec in transfer_layer_specs(config):
             index = extract_layer_index(name)
             if not 0 <= index < len(cache.layers):
@@ -132,17 +157,22 @@ class EngineCacheViews(dict[str, torch.Tensor]):
             shape = (spec.block_size, 2, spec.num_kv_heads, spec.head_size)
             if prod(shape) * spec.dtype.itemsize != page_bytes:
                 raise ValueError(f"NIXL page geometry differs from the engine cache for {name}")
-            raw = page_major.as_strided(
-                (layout.capacity_pages, page_bytes),
-                (layout.page_bytes, 1),
-                storage_offset=layer_layout.byte_offset,
-            )
-            nixl_view = raw.view(spec.dtype).view(
-                layout.capacity_pages,
-                spec.num_kv_heads,
-                spec.block_size,
-                2 * spec.head_size,
-            )
+            segments = []
+            for segment in self.segments:
+                raw = segment.page_major.as_strided(
+                    (segment.page_count, page_bytes),
+                    (layout.page_bytes, 1),
+                    storage_offset=layer_layout.byte_offset,
+                )
+                nixl_view = raw.view(spec.dtype).view(
+                    segment.page_count,
+                    spec.num_kv_heads,
+                    spec.block_size,
+                    2 * spec.head_size,
+                )
+                segments.append(
+                    _LayerSegment(segment.first_page, segment.page_count, raw, nixl_view)
+                )
             meta_view = torch.empty(
                 (
                     layout.capacity_pages,
@@ -159,13 +189,45 @@ class EngineCacheViews(dict[str, torch.Tensor]):
                 shape,
                 spec.dtype,
                 page_bytes,
-                raw,
-                nixl_view,
+                tuple(segments),
             )
             self[name] = meta_view
         layer_indices = {layer.index for layer in self.layers.values()}
         if layer_indices != set(range(len(cache.layers))):
             raise ValueError("NIXL metadata does not cover every transferable engine layer")
+
+    def segment_for_page(self, page: int) -> tuple[int, _LayerSegment]:
+        if not 0 <= page < self.capacity_pages:
+            raise ValueError(f"NIXL staging page {page} is outside the bounded pool")
+        segment_index = bisect_right(self._segment_starts, page) - 1
+        segment = self.segments[segment_index]
+        return segment_index, segment
+
+
+@dataclass(frozen=True, slots=True)
+class _TensorSegment:
+    first_page: int
+    page_count: int
+    page_major: torch.Tensor
+
+
+def _tensor_segments(
+    regions: Sequence[tuple[int, int]], page_bytes: int
+) -> tuple[_TensorSegment, ...]:
+    """Map pinned allocation ranges to page-aligned tensor backings."""
+    if page_bytes <= 0 or not regions:
+        raise ValueError("NIXL staging requires nonempty page-aligned host allocations")
+    segments = []
+    first_page = 0
+    for address, size in regions:
+        if address <= 0 or size <= 0 or size % page_bytes:
+            raise ValueError("NIXL host allocations must contain whole staging pages")
+        backing = (ctypes.c_ubyte * size).from_address(address)
+        page_major = torch.frombuffer(backing, dtype=torch.uint8)
+        page_count = size // page_bytes
+        segments.append(_TensorSegment(first_page, page_count, page_major))
+        first_page += page_count
+    return tuple(segments)
 
 
 def _staging_capacity(config: KVCacheConfig, budget_bytes: int) -> int:
@@ -441,11 +503,401 @@ class _BoundedNixlWorker:
         self._engine_views = kv_caches
         if self._physical_blocks_per_logical_kv_block != 1:
             raise NotImplementedError("bounded NIXL staging requires one physical page per block")
-        self.num_blocks = kv_caches.capacity_pages
-        self._logical_num_blocks = kv_caches.capacity_pages
-        self.kv_cache_config = replace(self.kv_cache_config, num_blocks=kv_caches.capacity_pages)
-        # Registration geometry remains vLLM's logical NIXL layout; the host tensors are bounded.
-        super().register_kv_caches(kv_caches)
+        if len(kv_caches.segments) > 1 and self._has_mamba:
+            raise NotImplementedError("segmented NIXL staging does not support SSM regions")
+        if len(kv_caches.segments) > 1 and self.pp_size > 1:
+            raise NotImplementedError(
+                "segmented NIXL staging currently requires pipeline parallel size 1"
+            )
+
+        # Let vLLM register one real region per layer, using the first physical segment. The
+        # adapter appends the remaining regions and publishes their page ranges below.
+        cache_config = self.kv_cache_config
+        capacity_pages = kv_caches.capacity_pages
+        first_segment_pages = kv_caches.segments[0].page_count
+        self.num_blocks = first_segment_pages
+        self._logical_num_blocks = first_segment_pages
+        self.kv_cache_config = replace(cache_config, num_blocks=first_segment_pages)
+        try:
+            super().register_kv_caches(kv_caches)
+        finally:
+            self.kv_cache_config = cache_config
+            self.num_blocks = capacity_pages
+            self._logical_num_blocks = capacity_pages
+
+        if len(kv_caches.segments) > 1:
+            self._register_staging_segments(kv_caches)
+
+    def _register_staging_segments(self, views: EngineCacheViews) -> None:
+        """Expose each pinned allocation as per-layer NIXL regions with global page ranges."""
+        if self._has_mamba:
+            raise NotImplementedError("segmented NIXL staging does not support SSM regions")
+
+        old_names = tuple(self.region_names)
+        if len(old_names) != len(views.layers) or len(set(old_names)) != len(old_names):
+            raise RuntimeError("vLLM NIXL registration did not produce one region per layer")
+
+        old_bases = self.kv_caches_base_addr[self.engine_id][self.tp_rank]
+        old_counts = tuple(self.region_num_blocks)
+        old_group_ids = tuple(self.region_group_ids)
+        old_block_lens = tuple(self.block_len_per_layer)
+        old_block_strides = tuple(self.block_stride_per_layer)
+        old_mem_types = tuple(self.region_mem_types)
+        old_mla = tuple(self._region_is_mla)
+        if not all(
+            len(values) == len(old_names)
+            for values in (
+                old_bases,
+                old_counts,
+                old_group_ids,
+                old_block_lens,
+                old_block_strides,
+                old_mem_types,
+                old_mla,
+            )
+        ):
+            raise RuntimeError("vLLM NIXL registration produced inconsistent region metadata")
+
+        bases = []
+        counts = []
+        group_ids = []
+        block_lens = []
+        block_strides = []
+        mem_types = []
+        region_names = []
+        region_mla = []
+        for index, name in enumerate(old_names):
+            try:
+                layer = views.layers[name]
+            except KeyError:
+                raise RuntimeError(f"NIXL registered unknown engine cache layer {name}") from None
+            for segment_index, segment in enumerate(layer.segments):
+                bases.append(old_bases[index] if segment_index == 0 else segment.raw.data_ptr())
+                counts.append(segment.page_count)
+                group_ids.append(old_group_ids[index])
+                block_lens.append(old_block_lens[index])
+                block_strides.append(old_block_strides[index])
+                mem_types.append(old_mem_types[index])
+                region_names.append(name)
+                region_mla.append(old_mla[index])
+
+        # The first allocation was registered by vLLM. Register the remaining pinned ranges
+        # once each; per-layer regions below point into those shared allocations.
+        mem_type = self.region_mem_types[0]
+        for segment in views.segments[1:]:
+            base = segment.page_major.data_ptr()
+            length = segment.page_major.numel()
+            descs = self.nixl_wrapper.get_reg_descs([(base, length, 0, "")], mem_type)
+            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+            self._registered_descs.append(descs)
+
+        old_handle = self.src_xfer_handles_by_block_size[self.block_size]
+        self.nixl_wrapper.release_dlist_handle(old_handle)
+        self.kv_caches_base_addr[self.engine_id][self.tp_rank] = bases
+        self.num_regions = len(bases)
+        self.region_num_blocks = counts
+        self.region_group_ids = group_ids
+        self.block_len_per_layer = block_lens
+        self.block_stride_per_layer = block_strides
+        self.region_mem_types = mem_types
+        self.region_names = region_names
+        self._region_is_mla = region_mla
+        self._uses_region_group_mapping = len(set(group_ids)) > 1
+        self.num_descs = sum(counts)
+        self.dst_num_blocks[self.engine_id] = views.capacity_pages
+        self.dst_region_num_blocks[self.engine_id] = counts
+        self.dst_region_group_ids[self.engine_id] = group_ids
+        self.dst_uses_region_group_mapping[self.engine_id] = self._uses_region_group_mapping
+        self.dst_region_mem_types[self.engine_id] = mem_types
+        self.region_members = [[name] for name in region_names]
+
+        # vLLM 0.31's descriptor table already supports one count per region. The plugin's
+        # matching page→region ranges are implied by repeated layer names and per-region counts.
+        self.src_xfer_handles_by_block_size[self.block_size], self.src_blocks_data = (
+            self.register_local_xfer_handler(self.block_size)
+        )
+        payload = self.xfer_handshake_metadata
+        metadata = msgspec.msgpack.decode(
+            payload.agent_metadata_bytes,
+            type=NixlAgentMetadata,
+        )
+        metadata = replace(
+            metadata,
+            kv_caches_base_addr=bases,
+            num_blocks=views.capacity_pages,
+            block_lens=block_lens,
+            block_strides=block_strides,
+            region_num_blocks=counts,
+            region_group_ids=group_ids,
+            region_names=region_names,
+            region_mem_types=mem_types,
+            region_members=self.region_members,
+        )
+        self.xfer_handshake_metadata = NixlHandshakePayload(
+            compatibility_hash=payload.compatibility_hash,
+            agent_metadata_bytes=msgspec.msgpack.Encoder().encode(metadata),
+        )
+
+    def _compute_desc_ids(
+        self,
+        block_ids: BlockIds,
+        dst_num_blocks: int,
+        block_size_ratio: float | None,
+        physical_blocks_per_logical: int,
+        region_num_blocks: list[int] | None = None,
+        region_group_ids: list[int] | None = None,
+        uses_region_group_mapping: bool | None = None,
+    ) -> np.ndarray:
+        region_count = (
+            len(region_num_blocks) if region_num_blocks is not None else len(self.region_names)
+        )
+        if self._has_mamba or (
+            len(self._engine_views.segments) == 1 and region_count == len(self._engine_views.layers)
+        ):
+            return super()._compute_desc_ids(
+                block_ids,
+                dst_num_blocks,
+                block_size_ratio,
+                physical_blocks_per_logical,
+                region_num_blocks,
+                region_group_ids,
+                uses_region_group_mapping,
+            )
+        if physical_blocks_per_logical != 1:
+            raise NotImplementedError(
+                "segmented NIXL staging requires one physical page per logical block"
+            )
+
+        if not region_count:
+            return np.empty(0, dtype=np.int64)
+        layer_count = len(self._engine_views.layers)
+        if region_count % layer_count:
+            raise ValueError("NIXL region count is not divisible by the layer count")
+        segments_per_layer = region_count // layer_count
+        scale = 1 if block_size_ratio is None else int(block_size_ratio)
+        if scale <= 0 or (block_size_ratio is not None and scale != block_size_ratio):
+            raise ValueError("NIXL block size ratio must be a positive integer")
+        counts = [
+            count * scale
+            for count in (
+                region_num_blocks
+                if region_num_blocks is not None
+                else [dst_num_blocks] * region_count
+            )
+        ]
+        if len(counts) != region_count:
+            raise ValueError("NIXL region block counts differ from the region count")
+        groups = list(region_group_ids or self.region_group_ids)
+        if not groups and region_count == 1:
+            groups = [0]
+        if len(groups) != region_count:
+            raise ValueError("NIXL region groups differ from the region count")
+
+        offsets = np.cumsum([0, *counts[:-1]], dtype=np.int64)
+        if len(block_ids) == region_count and groups == list(range(region_count)):
+            direct = []
+            for region, ids in enumerate(block_ids):
+                values = np.asarray(ids, dtype=np.int64)
+                if np.any(values < 0) or np.any(values >= counts[region]):
+                    raise ValueError("NIXL region-local block ID is outside its segment")
+                direct.append(offsets[region] + values)
+            return np.concatenate(direct) if direct else np.empty(0, dtype=np.int64)
+
+        region_starts = [0] * region_count
+        for layer in range(layer_count):
+            start = layer * segments_per_layer
+            page_start = 0
+            for region in range(start, start + segments_per_layer):
+                region_starts[region] = page_start
+                page_start += counts[region]
+        layer_capacity = sum(counts[:segments_per_layer])
+
+        descriptor_ids = []
+        for group_id, group_blocks in enumerate(block_ids):
+            values = np.asarray(group_blocks, dtype=np.int64)
+            if values.size and (np.any(values < 0) or np.any(values >= layer_capacity)):
+                raise ValueError("NIXL block ID is outside the registered staging pages")
+            group_regions = [
+                region
+                for region, region_group in enumerate(groups)
+                if region_group in (group_id, _SHARED_REGION_GROUP_ID)
+            ]
+            if not group_regions and values.size:
+                raise ValueError(f"NIXL group {group_id} has no registered region")
+            for region in group_regions:
+                start = region_starts[region]
+                selected = values[(values >= start) & (values < start + counts[region])]
+                descriptor_ids.append(offsets[region] + selected - start)
+        return np.concatenate(descriptor_ids) if descriptor_ids else np.empty(0, dtype=np.int64)
+
+    def _validate_remote_agent_handshake(
+        self,
+        nixl_agent_meta: NixlAgentMetadata,
+        remote_tp_size: int,
+        remote_dcp_size: int = 1,
+    ) -> None:
+        remote_region_count = len(
+            nixl_agent_meta.region_num_blocks or nixl_agent_meta.region_names or ()
+        )
+        if self._has_mamba or (
+            len(self._engine_views.segments) == 1
+            and remote_region_count == len(self._engine_views.layers)
+        ):
+            return super()._validate_remote_agent_handshake(
+                nixl_agent_meta, remote_tp_size, remote_dcp_size
+            )
+
+        local_names = tuple(dict.fromkeys(self.region_names))
+        remote_names = tuple(dict.fromkeys(nixl_agent_meta.region_names or ()))
+        if local_names != remote_names:
+            raise ValueError(
+                "segmented NIXL peers must register the same cache layers in the same order"
+            )
+
+        local_fields = (
+            "block_len_per_layer",
+            "block_stride_per_layer",
+            "region_group_ids",
+            "region_mem_types",
+            "region_names",
+            "region_num_blocks",
+            "_region_is_mla",
+            "num_regions",
+            "_uses_region_group_mapping",
+        )
+        saved_local = {name: getattr(self, name) for name in local_fields}
+        metadata_fields = (
+            "kv_caches_base_addr",
+            "block_lens",
+            "block_strides",
+            "region_num_blocks",
+            "region_group_ids",
+            "region_names",
+            "region_mem_types",
+            "region_members",
+        )
+        saved_remote = {name: getattr(nixl_agent_meta, name) for name in metadata_fields}
+        remote_engine_id = nixl_agent_meta.engine_id
+        saved_dst_groups = self.dst_region_group_ids[remote_engine_id]
+        try:
+            local_first = [self.region_names.index(name) for name in local_names]
+            remote_first = [
+                (nixl_agent_meta.region_names or []).index(name) for name in remote_names
+            ]
+            remote_groups = saved_remote["region_group_ids"] or [0] * len(
+                saved_remote["kv_caches_base_addr"]
+            )
+            remote_mem_types = saved_remote["region_mem_types"] or [self.nixl_memory_type] * len(
+                saved_remote["kv_caches_base_addr"]
+            )
+            self.block_len_per_layer = [self.block_len_per_layer[i] for i in local_first]
+            self.block_stride_per_layer = [self.block_stride_per_layer[i] for i in local_first]
+            self.region_group_ids = [self.region_group_ids[i] for i in local_first]
+            self.region_mem_types = [self.region_mem_types[i] for i in local_first]
+            self.region_names = list(local_names)
+            self.region_num_blocks = [self.num_blocks] * len(local_names)
+            self._region_is_mla = [self._region_is_mla[i] for i in local_first]
+            self.num_regions = len(local_names)
+            self._uses_region_group_mapping = len(set(self.region_group_ids)) > 1
+
+            nixl_agent_meta.kv_caches_base_addr = [
+                nixl_agent_meta.kv_caches_base_addr[i] for i in remote_first
+            ]
+            nixl_agent_meta.block_lens = [nixl_agent_meta.block_lens[i] for i in remote_first]
+            nixl_agent_meta.block_strides = [nixl_agent_meta.block_strides[i] for i in remote_first]
+            nixl_agent_meta.region_num_blocks = [nixl_agent_meta.num_blocks] * len(remote_names)
+            nixl_agent_meta.region_group_ids = [remote_groups[i] for i in remote_first]
+            nixl_agent_meta.region_names = list(remote_names)
+            nixl_agent_meta.region_mem_types = [remote_mem_types[i] for i in remote_first]
+            nixl_agent_meta.region_members = [[name] for name in remote_names]
+            self.dst_region_group_ids[remote_engine_id] = nixl_agent_meta.region_group_ids
+            return super()._validate_remote_agent_handshake(
+                nixl_agent_meta, remote_tp_size, remote_dcp_size
+            )
+        finally:
+            for name, value in saved_local.items():
+                setattr(self, name, value)
+            for name, value in saved_remote.items():
+                setattr(nixl_agent_meta, name, value)
+            self.dst_region_group_ids[remote_engine_id] = saved_dst_groups
+
+    def _build_fa_local(
+        self,
+        base_addresses: list[int],
+        block_size_ratio: int,
+    ) -> np.ndarray:
+        if len(self._engine_views.segments) == 1 or self._has_mamba:
+            return super()._build_fa_local(base_addresses, block_size_ratio)
+
+        parts = []
+        for region, base_address in enumerate(base_addresses):
+            block_len = self.block_len_per_layer[region] // block_size_ratio
+            logical_blocks = np.repeat(
+                np.arange(self.region_num_blocks[region], dtype=np.uint64),
+                block_size_ratio,
+            )
+            split_offsets = np.tile(
+                np.arange(block_size_ratio, dtype=np.uint64),
+                self.region_num_blocks[region],
+            )
+            addresses = (
+                base_address
+                + logical_blocks * self.block_stride_per_layer[region]
+                + split_offsets * block_len
+            )
+            parts.append(self._stack_descs(addresses, block_len, self.device_id))
+        return np.concatenate(parts)
+
+    def _build_fa_remote(
+        self,
+        plan: Any,
+        nixl_agent_meta: NixlAgentMetadata,
+        block_size_ratio: int,
+    ) -> np.ndarray:
+        remote_region_count = len(
+            nixl_agent_meta.region_num_blocks or nixl_agent_meta.region_names or ()
+        )
+        if self._has_mamba or (
+            len(self._engine_views.segments) == 1
+            and remote_region_count == len(self._engine_views.layers)
+        ):
+            return super()._build_fa_remote(plan, nixl_agent_meta, block_size_ratio)
+
+        fa_group_index = next(
+            index
+            for index, spec_type in enumerate(self._group_spec_types)
+            if _is_attention_spec(spec_type)
+        )
+        split_reads = len(plan.source_ranks_per_group[fa_group_index])
+        remote_counts = nixl_agent_meta.region_num_blocks or [nixl_agent_meta.num_blocks] * len(
+            nixl_agent_meta.kv_caches_base_addr
+        )
+        remote_names = nixl_agent_meta.region_names
+        if remote_names is None or len(remote_names) != len(remote_counts):
+            raise ValueError("segmented NIXL metadata must name every transfer region")
+        local_region_by_name: dict[str, int] = {}
+        for index, name in enumerate(self.region_names):
+            local_region_by_name.setdefault(name, index)
+        device_id = nixl_agent_meta.device_id
+        parts = []
+        for region, base_address in enumerate(nixl_agent_meta.kv_caches_base_addr):
+            name = remote_names[region]
+            try:
+                local_region = local_region_by_name[name]
+            except KeyError:
+                raise ValueError(f"NIXL remote names unknown cache layer {name}") from None
+            replicated = self._is_region_replicated(local_region)
+            local_block_len = self.block_len_per_layer[local_region]
+            remote_block_len = local_block_len // block_size_ratio
+            num_reads = 1 if replicated else split_reads
+            rank_offset = 0 if replicated else plan.rank_offset_factor * remote_block_len
+            transfer_len = local_block_len // num_reads
+            block_arange = np.arange(remote_counts[region], dtype=np.uint64)
+            addresses = (
+                base_address + rank_offset + block_arange * nixl_agent_meta.block_strides[region]
+            )
+            parts.append(self._stack_descs(addresses, transfer_len, device_id))
+        return np.concatenate(parts)
 
     def initialize_host_xfer_buffer(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if not isinstance(kv_caches, EngineCacheViews):
@@ -527,13 +979,16 @@ class _BoundedNixlWorker:
     def _copy_pages(self, logical_pages: BlockIds, stage_pages: BlockIds, *, to_host: bool) -> None:
         if not any(stage_pages):
             return
+        if not to_host:
+            # The engine DMA reads host staging as soon as submitted, so convert NIXL's
+            # page layout before scheduling the copy into HBM.
+            self._reorder_pages(stage_pages, to_nixl=False)
         reservation, copy = self._submit_copy_pages(logical_pages, stage_pages, to_host=to_host)
         try:
             if to_host:
                 copy.wait()
                 self._reorder_pages(stage_pages, to_nixl=True)
             else:
-                self._reorder_pages(stage_pages, to_nixl=False)
                 copy.wait()
         finally:
             self._engine_views.staging.release(reservation)
@@ -580,55 +1035,69 @@ class _BoundedNixlWorker:
         scratch_bytes = torch.frombuffer(views._transform_scratch, dtype=torch.uint8)
         source_bytes = scratch_bytes[: views._transform_buffer_bytes]
         target_bytes = scratch_bytes[views._transform_buffer_bytes :]
-        batches_by_group: dict[int, list[tuple[tuple[int, ...], torch.Tensor | None]]] = {}
+        batches_by_group: dict[int, list[tuple[int, ...]]] = {}
         for group, pages in enumerate(pages_by_group):
             unique_pages = tuple(dict.fromkeys(pages))
             batches = []
             for offset in range(0, len(unique_pages), views._transform_batch_pages):
                 batch_pages = unique_pages[offset : offset + views._transform_batch_pages]
-                contiguous = all(
-                    following == previous + 1
-                    for previous, following in zip(batch_pages, batch_pages[1:], strict=False)
-                )
-                indices = None if contiguous else torch.tensor(batch_pages, dtype=torch.long)
-                batches.append((batch_pages, indices))
+                batches.append(batch_pages)
             batches_by_group[group] = batches
 
         with views._transform_lock:
             for layer in views.layers.values():
-                raw_bytes = layer.raw
-                engine_pages = raw_bytes.view(layer.dtype).view(views.capacity_pages, *layer.shape)
-                nixl_pages = layer.nixl
-                for batch_pages, indices in batches_by_group[layer.group]:
-                    count = len(batch_pages)
-                    source = source_bytes[: count * layer.page_bytes].view(layer.dtype)
-                    engine_batch = source.view(count, *layer.shape)
-                    if indices is None:
-                        first_page = batch_pages[0]
-                        if to_nixl:
-                            # Gather before writing: the source and destination alias the same
-                            # pinned page, but the conversion changes its in-page byte order.
-                            engine_batch.copy_(engine_pages[first_page : first_page + count])
-                            _engine_pages_to_nixl(
-                                engine_batch, nixl_pages[first_page : first_page + count]
+                for batch_pages in batches_by_group[layer.group]:
+                    pages_by_segment: dict[int, list[int]] = {}
+                    for page in batch_pages:
+                        segment_index, segment = views.segment_for_page(page)
+                        pages_by_segment.setdefault(segment_index, []).append(
+                            page - segment.first_page
+                        )
+
+                    for segment_index, local_pages in pages_by_segment.items():
+                        segment = layer.segments[segment_index]
+                        count = len(local_pages)
+                        contiguous = all(
+                            following == previous + 1
+                            for previous, following in zip(
+                                local_pages, local_pages[1:], strict=False
                             )
+                        )
+                        local_indices = (
+                            None if contiguous else torch.tensor(local_pages, dtype=torch.long)
+                        )
+                        engine_pages = segment.raw.view(layer.dtype).view(
+                            segment.page_count, *layer.shape
+                        )
+                        nixl_pages = segment.nixl
+                        source = source_bytes[: count * layer.page_bytes].view(layer.dtype)
+                        engine_batch = source.view(count, *layer.shape)
+                        if local_indices is None:
+                            first_page = local_pages[0]
+                            if to_nixl:
+                                # Gather before writing: the source and destination alias the same
+                                # pinned page, but the conversion changes its in-page byte order.
+                                engine_batch.copy_(engine_pages[first_page : first_page + count])
+                                _engine_pages_to_nixl(
+                                    engine_batch, nixl_pages[first_page : first_page + count]
+                                )
+                            else:
+                                nixl_batch = source.view(count, *nixl_pages.shape[1:])
+                                nixl_batch.copy_(nixl_pages[first_page : first_page + count])
+                                _nixl_pages_to_engine(
+                                    nixl_batch, engine_pages[first_page : first_page + count]
+                                )
                         else:
-                            nixl_batch = source.view(count, *nixl_pages.shape[1:])
-                            nixl_batch.copy_(nixl_pages[first_page : first_page + count])
-                            _nixl_pages_to_engine(
-                                nixl_batch, engine_pages[first_page : first_page + count]
-                            )
-                    else:
-                        target = target_bytes[: count * layer.page_bytes].view(layer.dtype)
-                        nixl_batch = target.view(count, *nixl_pages.shape[1:])
-                        if to_nixl:
-                            torch.index_select(engine_pages, 0, indices, out=engine_batch)
-                            _engine_pages_to_nixl(engine_batch, nixl_batch)
-                            nixl_pages.index_copy_(0, indices, nixl_batch)
-                        else:
-                            torch.index_select(nixl_pages, 0, indices, out=nixl_batch)
-                            _nixl_pages_to_engine(nixl_batch, engine_batch)
-                            engine_pages.index_copy_(0, indices, engine_batch)
+                            target = target_bytes[: count * layer.page_bytes].view(layer.dtype)
+                            nixl_batch = target.view(count, *nixl_pages.shape[1:])
+                            if to_nixl:
+                                torch.index_select(engine_pages, 0, local_indices, out=engine_batch)
+                                _engine_pages_to_nixl(engine_batch, nixl_batch)
+                                nixl_pages.index_copy_(0, local_indices, nixl_batch)
+                            else:
+                                torch.index_select(nixl_pages, 0, local_indices, out=nixl_batch)
+                                _nixl_pages_to_engine(nixl_batch, engine_batch)
+                                engine_pages.index_copy_(0, local_indices, engine_batch)
 
     def start_load_kv(self, metadata: NixlConnectorMetadata, *args: Any, **kwargs: Any) -> Any:
         self._staging_pages_by_request = dict(getattr(metadata, "staging_pages_by_request", {}))

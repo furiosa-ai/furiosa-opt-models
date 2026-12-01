@@ -14,12 +14,16 @@ from sglang.srt.runtime_context import get_schedule
 
 from furiosa_opt_sglang.cache import Cache
 from furiosa_opt_sglang.staging import (
+    _MOONCAKE_REGISTRATION_FRAME_COUNT,
+    _MOONCAKE_ROOM_FRAME_INDEX,
     STAGING_BRANCH_TP_SENTINEL,
     StagingBuffer,
+    _StagingRegistrationMixin,
     attach_manager_staging,
     init_decode_staging_allocator,
     init_prefill_staging_buffers,
     manager_staging_group,
+    staging_page_addresses,
 )
 
 
@@ -100,6 +104,7 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
     def _publish_peer_registration(self, mooncake_session_id: str, decode_kv_args: Any):
         """Select SGLang staging without changing the TP used for actual transfer math."""
         tp_size = decode_kv_args.dst_attn_tp_size
+        staging_segments = getattr(decode_kv_args, "_furiosa_staging_segments", None)
         with self._remote_tp_sizes_lock:
             previous_tp_size = self._remote_tp_sizes.get(mooncake_session_id)
             self._remote_tp_sizes[mooncake_session_id] = tp_size
@@ -116,10 +121,12 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
             # restores the real size before SGLang computes transfer layout and head slicing.
             # Workers can observe registration immediately, so never mutate the input afterward.
             try:
-                mismatch = super()._publish_peer_registration(
-                    mooncake_session_id,
-                    replace(decode_kv_args, dst_attn_tp_size=STAGING_BRANCH_TP_SENTINEL),
+                published_info = replace(
+                    decode_kv_args, dst_attn_tp_size=STAGING_BRANCH_TP_SENTINEL
                 )
+                if staging_segments is not None:
+                    published_info._furiosa_staging_segments = staging_segments
+                mismatch = super()._publish_peer_registration(mooncake_session_id, published_info)
             except BaseException:
                 restore_tp_size()
                 raise
@@ -211,6 +218,18 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
                 f"Mooncake chunk needs {transfer_bytes} staging bytes, source has "
                 f"{staging_buffer.get_size()} and destination has {dst_staging_size}"
             )
+        peer_info = self.decode_kv_args_table.get(mooncake_session_id)
+        if peer_info is None:
+            raise RuntimeError(
+                f"Mooncake has no registration for staging session {mooncake_session_id}"
+            )
+        destination_addresses = staging_page_addresses(
+            getattr(peer_info, "_furiosa_staging_segments", None),
+            dst_staging_ptr,
+            dst_staging_size,
+            len(page_ids),
+            host_block_bytes,
+        )
         reservation = pool.try_acquire(len(page_ids))
         if reservation is None:
             raise RuntimeError("SGLang Mooncake staging buffer is already in use")
@@ -223,7 +242,7 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
             transfers = [
                 (
                     address,
-                    dst_staging_ptr + index * host_block_bytes,
+                    destination_addresses[index],
                     host_block_bytes,
                 )
                 for index, address in enumerate(source_addresses)
@@ -255,8 +274,11 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
             raise
 
 
-class FuriosaMooncakeKVReceiver(MooncakeKVReceiver):
+class FuriosaMooncakeKVReceiver(_StagingRegistrationMixin, MooncakeKVReceiver):
     """Wait for the engine scatter after SGLang reports a received staging chunk."""
+
+    _registration_frame_count = _MOONCAKE_REGISTRATION_FRAME_COUNT
+    _registration_room_frame_index = _MOONCAKE_ROOM_FRAME_INDEX
 
     def init(self, *args: Any, **kwargs: Any) -> Any:
         result = super().init(*args, **kwargs)

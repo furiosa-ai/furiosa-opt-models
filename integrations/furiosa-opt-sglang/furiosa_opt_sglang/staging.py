@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import struct
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from sglang.srt.disaggregation.base import KVPoll
@@ -26,16 +28,244 @@ from furiosa_opt_engine.cache_transfer import (
 CLEARED_CHUNK_STAGING_INFO = (-1, -1, 0, -1, 0)
 # SGLang 0.5.22 uses TP inequality as its staging selector; this is not a real TP size.
 STAGING_BRANCH_TP_SENTINEL = -1
+# SGLang 0.5.22 NIXL includes the GUARD frame in sends and strips it before parsing.
+_NIXL_REGISTRATION_FRAME_COUNT = 24
+_NIXL_SEGMENT_FRAME_INDEX = 23
+_NIXL_ROOM_FRAME_INDEX = 1
+# Mooncake parses its registration frames directly, without a GUARD frame.
+_MOONCAKE_REGISTRATION_FRAME_COUNT = 20
+_MOONCAKE_SEGMENT_FRAME_INDEX = 20
+_MOONCAKE_ROOM_FRAME_INDEX = 0
+_STAGING_SEGMENTS_MAGIC = b"FURSG001"
+_STAGING_SEGMENTS_HEADER = struct.Struct("!8sI")
+_STAGING_SEGMENT = struct.Struct("!QQ")
+
+
+@dataclass(frozen=True, slots=True)
+class StagingSegments:
+    """Map SGLang's logical staging offsets to registered host allocations."""
+
+    regions: tuple[tuple[int, int], ...]
+
+    def __post_init__(self) -> None:
+        regions = tuple(tuple(region) for region in self.regions)
+        if not regions:
+            raise ValueError("staging segments require at least one registered region")
+        for region in regions:
+            if (
+                len(region) != 2
+                or type(region[0]) is not int
+                or type(region[1]) is not int
+                or region[0] <= 0
+                or region[1] <= 0
+                or region[0] + region[1] > (1 << 64) - 1
+                or region[1] > engine.HostBufferPool.MAX_ALLOCATION_BYTES
+            ):
+                raise ValueError(
+                    "staging segments require valid addresses within the host allocation limit"
+                )
+        by_address = sorted(regions)
+        if any(
+            previous[0] + previous[1] > following[0]
+            for previous, following in zip(by_address, by_address[1:], strict=False)
+        ):
+            raise ValueError("staging segment address ranges must not overlap")
+        object.__setattr__(self, "regions", regions)
+
+    @property
+    def base_ptr(self) -> int:
+        return self.regions[0][0]
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(size for _, size in self.regions)
+
+    def encode(self) -> bytes:
+        payload = bytearray(
+            _STAGING_SEGMENTS_HEADER.pack(_STAGING_SEGMENTS_MAGIC, len(self.regions))
+        )
+        for address, size in self.regions:
+            payload.extend(_STAGING_SEGMENT.pack(address, size))
+        return bytes(payload)
+
+    @classmethod
+    def decode(cls, payload: bytes, *, base_ptr: int, total_bytes: int) -> StagingSegments:
+        if len(payload) < _STAGING_SEGMENTS_HEADER.size:
+            raise ValueError("truncated SGLang staging segment metadata")
+        magic, count = _STAGING_SEGMENTS_HEADER.unpack_from(payload)
+        if magic != _STAGING_SEGMENTS_MAGIC:
+            raise ValueError("unsupported SGLang staging segment protocol")
+        expected_bytes = _STAGING_SEGMENTS_HEADER.size + count * _STAGING_SEGMENT.size
+        if count < 2 or len(payload) != expected_bytes:
+            raise ValueError("invalid SGLang staging segment count or payload size")
+        regions = tuple(
+            _STAGING_SEGMENT.unpack_from(
+                payload, _STAGING_SEGMENTS_HEADER.size + index * _STAGING_SEGMENT.size
+            )
+            for index in range(count)
+        )
+        segments = cls(regions)
+        if segments.base_ptr != base_ptr or segments.total_bytes != total_bytes:
+            raise ValueError("SGLang staging segment map differs from its published base and size")
+        return segments
+
+    def page_addresses(self, offset: int, page_count: int, page_bytes: int) -> tuple[int, ...]:
+        """Translate page-aligned ring offsets into physical allocation addresses."""
+        if (
+            type(offset) is not int
+            or type(page_count) is not int
+            or type(page_bytes) is not int
+            or offset < 0
+            or page_count <= 0
+            or page_bytes <= 0
+            or offset % page_bytes
+        ):
+            raise ValueError("staging page transfer needs a nonnegative, page-aligned range")
+        required_bytes = page_count * page_bytes
+        if offset + required_bytes > self.total_bytes:
+            raise ValueError("staging page transfer exceeds the registered segment map")
+        boundary = 0
+        for _, size in self.regions[:-1]:
+            boundary += size
+            if boundary % page_bytes:
+                raise ValueError("staging segment boundary splits a cache page")
+
+        addresses = []
+        logical_start = 0
+        next_page_offset = offset
+        pages_left = page_count
+        for address, size in self.regions:
+            logical_end = logical_start + size
+            if next_page_offset >= logical_end:
+                logical_start = logical_end
+                continue
+            local_offset = next_page_offset - logical_start
+            pages_here = min(pages_left, (size - local_offset) // page_bytes)
+            if pages_here == 0:
+                raise ValueError("staging segment boundary splits a cache page")
+            addresses.extend(
+                address + local_offset + index * page_bytes for index in range(pages_here)
+            )
+            pages_left -= pages_here
+            next_page_offset += pages_here * page_bytes
+            logical_start = logical_end
+            if pages_left == 0:
+                return tuple(addresses)
+        raise ValueError("staging page transfer exceeds the registered segment map")
+
+
+def parse_staging_registration(
+    original: Callable[..., Any],
+    cls: type,
+    message: list[bytes],
+    *,
+    segment_frame_index: int,
+) -> Any:
+    """Attach the optional Furiosa segment map to an upstream peer registration."""
+    registration = original(cls, message)
+    if len(message) <= segment_frame_index:
+        return registration
+    payload = message[segment_frame_index]
+    if not payload.startswith(_STAGING_SEGMENTS_MAGIC):
+        raise ValueError("unexpected trailing frame in SGLang staging registration")
+    segments = StagingSegments.decode(
+        payload,
+        base_ptr=registration.staging_base_ptr,
+        total_bytes=registration.staging_total_size,
+    )
+    registration._furiosa_staging_segments = segments
+    return registration
+
+
+def staging_page_addresses(
+    segments: StagingSegments | None,
+    start_address: int,
+    available_bytes: int,
+    page_count: int,
+    page_bytes: int,
+) -> tuple[int, ...]:
+    """Resolve a framework destination range, falling back to its native contiguous ABI."""
+    if (
+        type(start_address) is not int
+        or type(available_bytes) is not int
+        or type(page_count) is not int
+        or type(page_bytes) is not int
+        or start_address <= 0
+        or available_bytes < 0
+        or page_count <= 0
+        or page_bytes <= 0
+    ):
+        raise ValueError("staging destination needs a valid byte range and page geometry")
+    required_bytes = page_count * page_bytes
+    if required_bytes > available_bytes:
+        raise ValueError(
+            f"staging transfer needs {required_bytes} bytes, destination has {available_bytes}"
+        )
+    if segments is None:
+        return tuple(start_address + index * page_bytes for index in range(page_count))
+    return segments.page_addresses(start_address - segments.base_ptr, page_count, page_bytes)
+
+
+class _StagingRegistrationSocket:
+    """Append segment metadata to SGLang's existing peer-registration message."""
+
+    def __init__(
+        self,
+        socket: Any,
+        staging_buffer: StagingBuffer,
+        *,
+        frame_count: int,
+        room_frame_index: int,
+    ) -> None:
+        self._socket = socket
+        self._staging_buffer = staging_buffer
+        self._frame_count = frame_count
+        self._room_frame_index = room_frame_index
+
+    def send_multipart(self, message: Sequence[bytes], *args: Any, **kwargs: Any) -> Any:
+        if len(message) == self._frame_count and message[self._room_frame_index] == b"None":
+            payload = self._staging_buffer.segment_metadata()
+            if payload is not None:
+                message = [*message, payload]
+        return self._socket.send_multipart(message, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._socket, name)
+
+
+class _StagingRegistrationMixin:
+    """Add segment metadata while leaving SGLang's registration messages intact."""
+
+    _registration_frame_count: int
+    _registration_room_frame_index: int
+
+    def _connect_to_bootstrap_server(self, bootstrap_info: Any) -> tuple[Any, Any]:
+        socket, lock = super()._connect_to_bootstrap_server(bootstrap_info)
+        context = getattr(self.kv_mgr, "_staging_ctx", None)
+        allocator = getattr(context, "allocator", None)
+        if allocator is not None:
+            socket = _StagingRegistrationSocket(
+                socket,
+                allocator.buffer,
+                frame_count=self._registration_frame_count,
+                room_frame_index=self._registration_room_frame_index,
+            )
+        return socket, lock
 
 
 class StagingBuffer:
-    """Adapt SGLang's staging API to a registered HostPool allocation."""
+    """Adapt SGLang's logical staging ring to registered engine host allocations.
+
+    For a multi-region ring, `get_ptr()` is the published base address; Furiosa peers use the
+    attached segment metadata to resolve logical offsets to physical addresses.
+    """
 
     def __init__(self, size_bytes: int, register_memory: Callable[[int, int], None]) -> None:
         if type(size_bytes) is not int or size_bytes <= 0:
             raise ValueError("SGLang staging buffers must contain bytes")
         self._size_bytes = size_bytes
         self._register_memory: Callable[[int, int], None] | None = register_memory
+        self._registered_regions: set[tuple[int, int]] = set()
         self._attachment: tuple[HostStaging, tuple[tuple[int, int], ...]] | None = None
 
     @property
@@ -47,6 +277,13 @@ class StagingBuffer:
         if attachment is None:
             raise RuntimeError("SGLang staging buffer is not attached to the engine cache")
         return attachment[1][0][0]
+
+    def segment_metadata(self) -> bytes | None:
+        attachment = self._attachment
+        if attachment is None:
+            raise RuntimeError("SGLang staging buffer is not attached to the engine cache")
+        segments = StagingSegments(attachment[1])
+        return segments.encode() if len(segments.regions) > 1 else None
 
     def get_size(self) -> int:
         return self.size_bytes
@@ -86,7 +323,10 @@ class StagingBuffer:
         if register_memory is not None:
             assert self._attachment is not None
             for address, size in self._attachment[1]:
+                if (address, size) in self._registered_regions:
+                    continue
                 register_memory(address, size)
+                self._registered_regions.add((address, size))
             self._register_memory = None
         return staging
 

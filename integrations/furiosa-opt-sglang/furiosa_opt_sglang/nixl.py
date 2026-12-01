@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.disaggregation.base.conn import DisaggregationMode
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager, NixlKVReceiver
+from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.storage.nixl.hicache_nixl import HiCacheNixl
 from sglang.srt.runtime_context import get_schedule
@@ -21,12 +21,16 @@ from furiosa_opt_engine.cache_transfer import HostStaging, HostStagingPages
 from furiosa_opt_sglang.cache import Cache
 from furiosa_opt_sglang.offload import pages
 from furiosa_opt_sglang.staging import (
+    _NIXL_REGISTRATION_FRAME_COUNT,
+    _NIXL_ROOM_FRAME_INDEX,
     STAGING_BRANCH_TP_SENTINEL,
     StagingBuffer,
+    _StagingRegistrationMixin,
     attach_manager_staging,
     init_decode_staging_allocator,
     init_prefill_staging_buffers,
     manager_staging_group,
+    staging_page_addresses,
 )
 
 if TYPE_CHECKING:
@@ -189,6 +193,7 @@ class FuriosaNixlKVManager(NixlKVManager):
 
     def _add_remote_peer(self, decode_kv_args: Any) -> None:
         """Select SGLang's native staging branch for engine-owned KV pages."""
+        staging_segments = getattr(decode_kv_args, "_furiosa_staging_segments", None)
         if (
             self.disaggregation_mode == DisaggregationMode.PREFILL
             and decode_kv_args.agent_name not in self.decode_kv_args_table
@@ -202,6 +207,8 @@ class FuriosaNixlKVManager(NixlKVManager):
             # the real TP size above, then use this sentinel only to select that staging branch;
             # Furiosa's staged sender does not use it as a TP size.
             decode_kv_args = replace(decode_kv_args, decode_tp_size=STAGING_BRANCH_TP_SENTINEL)
+            if staging_segments is not None:
+                decode_kv_args._furiosa_staging_segments = staging_segments
         super()._add_remote_peer(decode_kv_args)
 
     def register_buffer_to_engine(self) -> None:
@@ -391,6 +398,16 @@ class FuriosaNixlKVManager(NixlKVManager):
                 f"prefill chunk needs {transfer_bytes} decode staging bytes, "
                 f"available {dst_staging_size}"
             )
+        peer_info = self.decode_kv_args_table.get(peer_name)
+        if peer_info is None:
+            raise RuntimeError(f"NIXL has no registration for staging peer {peer_name}")
+        destination_addresses = staging_page_addresses(
+            getattr(peer_info, "_furiosa_staging_segments", None),
+            dst_staging_ptr,
+            dst_staging_size,
+            page_count,
+            host_page_bytes,
+        )
 
         reservation = pool.try_acquire(page_count)
         if reservation is None:
@@ -406,10 +423,7 @@ class FuriosaNixlKVManager(NixlKVManager):
                 dtype=np.int64,
             )
             dst_reqs = np.asarray(
-                [
-                    [dst_staging_ptr + index * host_page_bytes, host_page_bytes, 0]
-                    for index in range(page_count)
-                ],
+                [[address, host_page_bytes, 0] for address in destination_addresses],
                 dtype=np.int64,
             )
             src_descs = self.agent.get_xfer_descs(src_reqs, "DRAM")
@@ -444,8 +458,11 @@ class FuriosaNixlKVManager(NixlKVManager):
             raise
 
 
-class FuriosaNixlKVReceiver(NixlKVReceiver):
+class FuriosaNixlKVReceiver(_StagingRegistrationMixin, NixlKVReceiver):
     """Require scatter/completion tracking for engine pages even when TP matches."""
+
+    _registration_frame_count = _NIXL_REGISTRATION_FRAME_COUNT
+    _registration_room_frame_index = _NIXL_ROOM_FRAME_INDEX
 
     def init(self, *args: Any, **kwargs: Any) -> Any:
         result = super().init(*args, **kwargs)

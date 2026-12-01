@@ -244,7 +244,9 @@ def test_nixl_page_layout_conversion_round_trips() -> None:
 
 
 @pytest.mark.parametrize("pages", [(1, 2, 4), (3, 1, 4)], ids=["contiguous", "fragmented"])
-def test_nixl_worker_reorder_round_trips_aliased_staging_pages(pages) -> None:
+def test_nixl_worker_reorder_round_trips_segmented_staging_pages(pages) -> None:
+    import ctypes
+
     import torch
 
     import furiosa_opt_vllm.nixl as nixl
@@ -254,41 +256,66 @@ def test_nixl_worker_reorder_round_trips_aliased_staging_pages(pages) -> None:
     dtype = torch.int32
     page_bytes = 3 * 2 * 2 * 4 * torch.empty((), dtype=dtype).element_size()
     page_bytes = 2 * page_bytes
-    backing = bytearray(capacity * page_bytes)
-    page_major = torch.frombuffer(backing, dtype=torch.uint8)
+    first_backing = bytearray(3 * page_bytes)
+    second_backing = bytearray(2 * page_bytes)
+    segments = nixl._tensor_segments(
+        (
+            (ctypes.addressof(ctypes.c_ubyte.from_buffer(first_backing)), len(first_backing)),
+            (ctypes.addressof(ctypes.c_ubyte.from_buffer(second_backing)), len(second_backing)),
+        ),
+        page_bytes,
+    )
+    views = object.__new__(nixl.EngineCacheViews)
+    views.capacity_pages = capacity
+    views.segments = segments
+    views._segment_starts = tuple(segment.first_page for segment in segments)
     original_by_layer = []
     layers = {}
     for layer_index in range(2):
-        raw = page_major.as_strided(
-            (capacity, page_bytes),
-            (page_bytes, 1),
-            storage_offset=layer_index * page_bytes,
-        )
-        engine_pages = raw.view(dtype).view(capacity, *shape)
         original = (
             torch.arange(capacity * 3 * 2 * 2 * 4, dtype=dtype).view(capacity, *shape)
             + layer_index * 10_000
         )
-        engine_pages.copy_(original)
-        nixl_pages = raw.view(dtype).view(capacity, 2, 3, 8)
+        layer_segments = []
+        for segment in segments:
+            raw = segment.page_major.as_strided(
+                (segment.page_count, page_bytes),
+                (page_bytes, 1),
+                storage_offset=layer_index * page_bytes,
+            )
+            engine_pages = raw.view(dtype).view(segment.page_count, *shape)
+            engine_pages.copy_(
+                original[segment.first_page : segment.first_page + segment.page_count]
+            )
+            nixl_pages = raw.view(dtype).view(segment.page_count, 2, 3, 8)
+            layer_segments.append(
+                nixl._LayerSegment(segment.first_page, segment.page_count, raw, nixl_pages)
+            )
         original_by_layer.append(original)
         layers[f"layers.{layer_index}"] = SimpleNamespace(
             group=0,
-            raw=raw,
-            nixl=nixl_pages,
+            segments=tuple(layer_segments),
             shape=shape,
             dtype=dtype,
             page_bytes=page_bytes,
         )
 
     worker = object.__new__(nixl._BoundedNixlWorker)
+    views.layers = layers
+    views._transform_scratch = bytearray(4 * page_bytes)
+    views._transform_buffer_bytes = 2 * page_bytes
+    views._transform_batch_pages = 2
+    views._transform_lock = threading.Lock()
     worker._engine_views = SimpleNamespace(
-        capacity_pages=capacity,
-        layers=layers,
-        _transform_scratch=bytearray(4 * page_bytes),
-        _transform_buffer_bytes=2 * page_bytes,
-        _transform_batch_pages=2,
-        _transform_lock=threading.Lock(),
+        capacity_pages=views.capacity_pages,
+        layers=views.layers,
+        segments=views.segments,
+        _segment_starts=views._segment_starts,
+        segment_for_page=views.segment_for_page,
+        _transform_scratch=views._transform_scratch,
+        _transform_buffer_bytes=views._transform_buffer_bytes,
+        _transform_batch_pages=views._transform_batch_pages,
+        _transform_lock=views._transform_lock,
     )
 
     expected_by_layer = []
@@ -303,12 +330,74 @@ def test_nixl_worker_reorder_round_trips_aliased_staging_pages(pages) -> None:
 
     worker._reorder_pages((pages,), to_nixl=True)
     for index, expected in enumerate(expected_by_layer):
-        assert torch.equal(layers[f"layers.{index}"].nixl, expected)
+        actual = torch.cat([segment.nixl for segment in layers[f"layers.{index}"].segments], dim=0)
+        assert torch.equal(actual, expected)
 
     worker._reorder_pages((pages,), to_nixl=False)
     for index, original in enumerate(original_by_layer):
-        restored = layers[f"layers.{index}"].raw.view(dtype).view(capacity, *shape)
+        restored = torch.cat(
+            [
+                segment.raw.view(dtype).view(segment.page_count, *shape)
+                for segment in layers[f"layers.{index}"].segments
+            ],
+            dim=0,
+        )
         assert torch.equal(restored, original)
+
+
+def test_nixl_descriptor_ids_map_remote_pages_across_segments() -> None:
+    import furiosa_opt_vllm.nixl as nixl
+
+    worker = object.__new__(nixl._BoundedNixlWorker)
+    worker._engine_views = SimpleNamespace(
+        # Local process has one segment; remote process has two per layer.
+        segments=(object(),),
+        layers={
+            "layers.0": SimpleNamespace(index=0, group=0),
+            "layers.1": SimpleNamespace(index=1, group=0),
+        },
+    )
+    worker._has_mamba = False
+    worker.region_names = ["layers.0", "layers.1"]
+    worker.region_group_ids = [0, 0]
+
+    descriptor_ids = worker._compute_desc_ids(
+        block_ids=([0, 1, 2],),
+        dst_num_blocks=3,
+        block_size_ratio=None,
+        physical_blocks_per_logical=1,
+        region_num_blocks=[2, 1, 2, 1],
+        region_group_ids=[0, 0, 0, 0],
+    )
+
+    assert descriptor_ids.tolist() == [0, 1, 2, 3, 4, 5]
+
+
+def test_nixl_descriptor_ids_accept_region_local_page_ids() -> None:
+    import furiosa_opt_vllm.nixl as nixl
+
+    worker = object.__new__(nixl._BoundedNixlWorker)
+    worker._engine_views = SimpleNamespace(
+        segments=(object(),),
+        layers={
+            "layers.0": SimpleNamespace(index=0, group=0),
+            "layers.1": SimpleNamespace(index=1, group=1),
+        },
+    )
+    worker._has_mamba = False
+    worker.region_names = ["layers.0", "layers.1"]
+    worker.region_group_ids = [0, 1]
+
+    descriptor_ids = worker._compute_desc_ids(
+        block_ids=([1], [0], [1], [0]),
+        dst_num_blocks=3,
+        block_size_ratio=None,
+        physical_blocks_per_logical=1,
+        region_num_blocks=[2, 1, 2, 1],
+        region_group_ids=[0, 1, 2, 3],
+    )
+
+    assert descriptor_ids.tolist() == [1, 2, 4, 5]
 
 
 def test_nixl_staged_request_reuses_unchanged_pages_and_tracks_reordered_pages() -> None:
