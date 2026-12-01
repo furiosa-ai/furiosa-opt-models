@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 import torch
-from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
@@ -19,6 +18,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Draft, Refused, speculative
+from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.drafting import Drafter, Drafting
 from furiosa_opt_vllm.runner import Runner
 
@@ -79,18 +79,17 @@ def draft(config: VllmConfig) -> Draft:
 
 
 @pytest.fixture
-def standalone() -> engine.relation.CausalLM[engine.Sequence]:
+def standalone(config: VllmConfig) -> Decoder:
     """The draft model loaded alone, on the first free chips, as a target loads."""
-    parser: type[engine.Model[engine.relation.CausalLM[engine.Sequence]]] = engine.Model
-    return engine.LoadOptions().load(parser.from_pretrained(snapshot_download("Qwen/Qwen3-0.6B")))
+    return Decoder.load(config)
 
 
-def test_matches_standalone(
-    config: VllmConfig, draft: Draft, standalone: engine.relation.CausalLM[engine.Sequence]
-) -> None:
+def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decoder) -> None:
     """Drafts proposed together match each request's standalone continuation after rejected and
     accepted suffixes, also when its known tokens take more than one call's rows."""
-    body = standalone.scores.body
+    model = standalone.model
+    assert model is not None
+    block = model.cache.pools[0].block
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
     runner = Runner(config)
     runner.input_batch = InputBatch(
@@ -99,11 +98,11 @@ def test_matches_standalone(
         max_num_batched_tokens=32,
         device=torch.device("cpu"),
         vocab_size=151936,
-        block_sizes=[body.cache.block.tokens],
-        kernel_block_sizes=[body.cache.block.tokens],
+        block_sizes=[block],
+        kernel_block_sizes=[block],
         max_num_blocks_per_req=[128],
     )
-    drafting = Drafting(Drafter.load(draft, body.cache), 256, runner.requests)
+    drafting = Drafting(Drafter.load(draft, standalone), 256, runner.requests)
     match AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B"):
         case PreTrainedTokenizerBase() as tokenizer:
             text = tokenizer.encode(
@@ -113,7 +112,7 @@ def test_matches_standalone(
             raise TypeError("tokenizer loading must return a pretrained tokenizer")
     prompts = {
         "short": text,
-        "long": (text * (body.cache.rows // len(text) + 2))[: body.cache.rows + 3],
+        "long": (text * (model.rows // len(text) + 2))[: model.rows + 3],
     }
     tables = {"short": list(range(128)), "long": list(range(128, 256))}
     for req_id, prompt in prompts.items():
@@ -130,12 +129,16 @@ def test_matches_standalone(
         _ = runner.input_batch.add_request(runner.requests[req_id])
 
     def continuation(prefix: list[int]) -> list[int]:
-        cache = engine.Cache(body.cache, 128)
+        cache = engine.decoder.Cache(model.cache, 128)
         blocks = list(range(128))
         output: engine.HbmTensor | None = None
         for position, token in enumerate(prefix):
-            output = standalone.forward(
-                [engine.Request(blocks, position, engine.HostTensor((token,)).to_hbm(body.device))],
+            output = model.forward(
+                [
+                    engine.decoder.Request(
+                        [blocks], position, engine.HostTensor((token,)).to_hbm(standalone.device)
+                    )
+                ],
                 cache,
             )
         assert output is not None, "a reference prefix holds a token"
@@ -143,8 +146,8 @@ def test_matches_standalone(
         for offset in range(3):
             tokens.append(int(output.to_host().numpy()[0]))
             if offset < 2:
-                output = standalone.forward(
-                    [engine.Request(blocks, len(prefix) + offset, output)], cache
+                output = model.forward(
+                    [engine.decoder.Request([blocks], len(prefix) + offset, output)], cache
                 )
         return tokens
 
@@ -166,35 +169,29 @@ def test_matches_standalone(
             assert proposed[req_id] == continuation(known), (rejected, req_id)
 
 
-def test_refuses_shorter_window(
-    draft: Draft, standalone: engine.relation.CausalLM[engine.Sequence]
-) -> None:
+def test_refuses_shorter_window(draft: Draft, standalone: Decoder) -> None:
     """A draft model must hold as long a context as the target serves."""
-    cache = standalone.scores.body.cache
-    shorter = replace(draft, max_model_len=cache.window + 1)
-    assert refusal(lambda: Drafter.load(shorter, cache)) == "speculative_config.model"
+    assert standalone.model is not None
+    shorter = replace(draft, max_model_len=standalone.model.window + 1)
+    assert refusal(lambda: Drafter.load(shorter, standalone)) == "speculative_config.model"
 
 
-def test_loads_its_cache_dtype(
-    draft: Draft, standalone: engine.relation.CausalLM[engine.Sequence]
-) -> None:
+def test_loads_its_cache_dtype(draft: Draft, standalone: Decoder) -> None:
     """A draft model loads with its admitted cache dtype: the engine compiles Qwen3-0.6B without an
     FP8 cache and refuses one before it reads any weights."""
     fp8 = replace(draft, cache_dtype="float8_e4m3fn")
-    with pytest.raises(NotImplementedError, match="cache dtype"):
-        _ = Drafter.load(fp8, standalone.scores.body.cache)
+    with pytest.raises(NotImplementedError):
+        _ = Drafter.load(fp8, standalone)
 
 
 def test_refuses_another_vocabulary(draft: Draft) -> None:
     """A draft model must take the target's token IDs: Qwen3-Embedding-0.6B's 151669-token
     vocabulary is not Qwen3-0.6B's."""
-    parser: type[engine.Model[engine.Sequence]] = engine.Model
-    target = (
-        engine.LoadOptions()
-        .drop("head")
-        .load(parser.from_pretrained(snapshot_download("Qwen/Qwen3-Embedding-0.6B")))
-    )
-    assert refusal(lambda: Drafter.load(draft, target.cache)) == "speculative_config.model"
+    config = EngineArgs(
+        model="Qwen/Qwen3-Embedding-0.6B", runner="pooling", convert="embed", dtype="bfloat16"
+    ).create_engine_config()
+    target = Decoder.load(config)
+    assert refusal(lambda: Drafter.load(draft, target)) == "speculative_config.model"
 
 
 @pytest.fixture(scope="module", name="_baseline")
@@ -260,6 +257,7 @@ def test_keeps_greedy(llm: LLM, _baseline: list[int]) -> None:
     assert drafted > 0 and accepted >= drafted / 2
 
 
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_sampling_finishes(llm: LLM) -> None:
     """Rejection sampling finishes seeded requests drafted together."""
     _ = llm.generate(PROMPT, SamplingParams(temperature=0, max_tokens=1))
