@@ -155,9 +155,9 @@ class Hierarchical(Served):
     hicache_ratio: float
     hicache_size: int
     hicache_write_policy: str
-    hicache_storage_backend: Literal["file"] | None = Field(
+    hicache_storage_backend: Literal["file", "mooncake"] | None = Field(
         default=None,
-        description="uses SGLang's file backend for L3; omit --hicache-storage-backend otherwise",
+        description="uses SGLang's file or Mooncake Store backend; omit to disable storage",
     )
     hicache_storage_backend_extra_config: str | None = Field(
         default=None,

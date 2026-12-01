@@ -28,19 +28,58 @@ The platform accepts these values:
 
 ## Hierarchical cache
 
-HiCache manages KV page residency across device, host and filesystem tiers; this adapter supplies engine-backed host storage and the filesystem implementation.
+HiCache manages KV page residency across device, host and storage tiers; this adapter supplies engine-backed host pages and the file and Mooncake Store backends.
 
 ### Configure the host tier
 
 Set the HiCache host-tier size with `--hicache-ratio` or `--hicache-size`. See the [serving task guide](index.md#offload-the-kv-cache-to-host-memory) for a filesystem launch command.
 
+The engine rounds the requested host budget up to 256 MiB slab units and exposes all complete cache pages that fit in those slabs. A page cannot cross a slab boundary, so a tail smaller than one page remains unusable. Startup reports the effective page count and KV capacity.
+
 The filesystem tier uses SGLang's `file` option and `FuriosaHiCacheFile`. Set `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel` and `--hicache-mem-layout page_first`. The storage backend must be unset or `file`; other backends need their own host-buffer integration. Automatic sizing from free host memory is available only for pools SGLang allocates itself.
 
 The adapter loads through SGLang's `dynamic` storage-backend factory and preserves SGLang's cache keys and file-tier lifecycle. It writes one raw cache page per file. See [Aligned filesystem I/O](../engine/frameworks.md#aligned-filesystem-io) for aligned I/O rules.
 
+### Mooncake Store
+
+Mooncake Store shares HiCache KV pages through Mooncake's Store API. Install the plugin with its optional `mooncake` dependency, then set a Mooncake config file that uses TCP and embedded storage:
+
+```bash
+CARGO=cargo-furiosa-opt uv pip install --prerelease=allow \
+  './integrations/furiosa-opt-sglang[mooncake]'
+```
+
+```json
+{
+  "local_hostname": "localhost",
+  "metadata_server": "http://127.0.0.1:8080/metadata",
+  "master_server_address": "127.0.0.1:50051",
+  "protocol": "tcp",
+  "device_name": "",
+  "global_segment_size": "4gb",
+  "standalone_storage": false,
+  "enable_ssd_offload": true,
+  "ssd_offload_path": "/mnt/mooncake-ssd"
+}
+```
+
+Select `mooncake` as HiCache's storage backend:
+
+```bash
+SGLANG_HICACHE_MOONCAKE_CONFIG_PATH=/etc/mooncake/sglang.json \
+python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
+  --enable-hierarchical-cache --hicache-ratio 2 \
+  --hicache-host-memory-mode cache --hicache-io-backend kernel \
+  --hicache-mem-layout page_first --hicache-storage-backend mooncake
+```
+
+SGLang keeps its HiCache page selection, worker pool and keys. The adapter packs logical pages into exact 256 MiB engine allocations, then passes page addresses directly to Mooncake; RNGD HBM↔host movement uses engine PDMA. A page stays contiguous within one allocation, while the full pool may span several allocations. One complete logical page must fit within 256 MiB. See [Mooncake Store copy behavior](index.md#share-kv-pages-with-mooncake-store) for TCP and SSD copy limits.
+
+The adapter supports one rank-local engine KV host pool with causal full-attention or sliding-window pages. Reuse requires matching model, cache format and parallel layout. SGLang's cross-TP `should_split_heads` path and sidecar pools are unsupported because the engine adapter exposes only its current KV page layout. Standalone storage is unsupported because the engine owns the registered host memory. SGLang is pinned to 0.5.22; the optional Mooncake dependency is `>=0.3.12,<0.4.0`. SSD offload requires a Mooncake build that supports `enable_ssd_offload`.
+
 ### Coalesce page restores
 
-The Furiosa-only `coalescing` option defaults to `false`; set it to `true` beside `file_storage_path` in `--hicache-storage-backend-extra-config` to stage each selected all-layer page batch.
+The Furiosa-only `coalescing` option defaults to `false`; use it only with the filesystem backend. Mooncake rejects `coalescing=true` because staging coalesced pages adds a host-to-host payload copy, which its direct registered-page path avoids.
 
 The adapter submits one all-layer engine copy for the selected page batch when its first per-layer callback arrives. Separate restore calls remain separate.
 

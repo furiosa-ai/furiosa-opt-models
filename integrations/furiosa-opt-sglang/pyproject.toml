@@ -28,6 +28,7 @@ diffusion = [
     "imageio-ffmpeg==0.5.1",
     "omegaconf==2.4.0",
 ]
+mooncake = ["mooncake-transfer-engine-non-cuda>=0.3.12,<0.4.0"]
 
 # --8<-- [start:entry-points]
 [project.entry-points."sglang.srt.platforms"]

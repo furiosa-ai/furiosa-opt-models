@@ -82,6 +82,55 @@ def test_layer_load_callbacks_submit_one_engine_copy(coalescing: bool) -> None:
     assert host._pending_loads == {}
 
 
+def test_host_pages_share_pinned_allocations_up_to_256_mib(monkeypatch) -> None:
+    from furiosa_opt_sglang import offload
+    from furiosa_opt_sglang.offload import Host
+
+    class HostBufferPool:
+        MAX_ALLOCATION_BYTES = 256 << 20
+
+        def __init__(self, buffer_bytes, buffer_count, *, max_allocation_bytes=None):
+            self.args = (buffer_bytes, buffer_count, max_allocation_bytes)
+
+    monkeypatch.setattr(offload.engine, "HostBufferPool", HostBufferPool, raising=False)
+    host = Host.__new__(Host)
+    host.layout = type("Layout", (), {"buffer_bytes": 64})()
+    host.page_num = 9
+
+    assert host.init_kv_buffer() == [host.host_cache]
+    assert host.host_cache.args == (64, 9, 256 << 20)
+
+
+@pytest.mark.parametrize(("budget_mib", "expected_pages"), [(250, 12), (257, 24)])
+def test_sglang_host_capacity_uses_whole_pages_in_rounded_slabs(
+    monkeypatch, budget_mib: int, expected_pages: int
+) -> None:
+    from furiosa_opt_sglang import offload
+    from furiosa_opt_sglang.offload import Host
+
+    class HostBufferPool:
+        MAX_ALLOCATION_BYTES = 256 << 20
+
+        @staticmethod
+        def buffer_count_for_budget(buffer_bytes: int, budget_bytes: int) -> int:
+            slab_bytes = 256 << 20
+            allocations = (budget_bytes + slab_bytes - 1) // slab_bytes
+            per_allocation = slab_bytes // buffer_bytes
+            return allocations * per_allocation
+
+    monkeypatch.setattr(offload.engine, "HostBufferPool", HostBufferPool, raising=False)
+    monkeypatch.setattr(offload.HostKVCache, "_allocate_host_buffer", lambda self: None)
+    host = Host.__new__(Host)
+    host.layout = type("Layout", (), {"buffer_bytes": 20 << 20})()
+    host._host_budget_bytes = budget_mib << 20
+    host.page_size = 16
+
+    host._allocate_host_buffer()
+
+    assert host.page_num == expected_pages
+    assert host.size == expected_pages * host.page_size
+
+
 def test_sglang_coalescing_option_leaves_storage_config_unchanged() -> None:
     from furiosa_opt_sglang.offload import _take_coalescing_option
 
@@ -89,6 +138,13 @@ def test_sglang_coalescing_option_leaves_storage_config_unchanged() -> None:
 
     assert _take_coalescing_option(options) == (True, {"file_storage_path": "/tmp/cache"})
     assert options == {"coalescing": True, "file_storage_path": "/tmp/cache"}
+
+
+def test_mooncake_storage_rejects_host_copy_coalescing() -> None:
+    from furiosa_opt_sglang.offload import _take_coalescing_option
+
+    with pytest.raises(ValueError, match="Mooncake storage does not support coalescing"):
+        _take_coalescing_option({"coalescing": True}, storage_backend="mooncake")
 
 
 def test_sglang_coalescing_option_must_be_boolean() -> None:
