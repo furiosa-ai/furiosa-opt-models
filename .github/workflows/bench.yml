@@ -111,7 +111,11 @@ jobs:
               ([.["rust-suites"][] | select(.["binary-name"] == "forward") | .testcases | keys[]]) as $have |
               ($want - $have) | length == 0' >/dev/null
 
-          cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 1 -E "$CASES"
+          tests="$CASES"
+          if [[ " $CASES " == *"test(=qwen3_8b_forward)"* ]]; then
+            tests="$tests | (binary(=qwen3_bf16) & test(=qwen3_8b_fp8_kv_matches_bf16_kv))"
+          fi
+          cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 1 -E "$tests"
 
       - name: Upload forward traces
         uses: actions/upload-artifact@v4

@@ -592,7 +592,8 @@ def test_refuses_scored_requests(
         ),
         pytest.param(
             DEFAULT | {"serve": [CACHE_DTYPE, "fp8_e4m3"]},
-            "kv_cache: unsupported, every implementation caches keys and values in BF16",
+            "kv_cache: unsupported, Qwen3ForCausalLM checkpoint supports KV cache dtype(s) "
+            "[BF16], not F8_E4M3",
             marks=pytest.mark.feature("FP8 KV cache", when="unsupported"),
             id="fp8-cache",
         ),

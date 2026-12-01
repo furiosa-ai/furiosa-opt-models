@@ -8,9 +8,9 @@
 //!   checkpoint.
 //! - A load reads the whole model, or its media encoder alone, which the registry lists as an
 //!   implementation of its own.
-//! - The registry chooses the implementation's chip count. Decoders use BF16 KV caches;
-//!   pipelines prepare host weights before shared-device placement and have no KV cache. Both
-//!   load whole.
+//! - The registry chooses the implementation's chip count. Cache dtypes come from the selected
+//!   decoder implementation; pipelines prepare host weights before shared-device placement and
+//!   have no KV cache. Both load whole.
 //! - A batch-invariant load asks every implementation's calls to tile their attention fixed, which
 //!   they serve as an `Instance` of their decoder.
 //! - A quantization reads the checkpoint quantized, so only an implementation whose projections a
@@ -230,24 +230,36 @@ impl LoadOptions {
             });
         }
         let (architecture, implementations) = Implementation::listed(&names)?;
-        let implementation = Implementation::choose(architecture, implementations, checkpoint)?;
-        let unsupported = |name: &str, reason: &str| LoadError::Unsupported {
-            name: name.into(),
-            reason: reason.into(),
-        };
-        let chips = implementation.chips();
-        implementation.options(
+        let bf16_implementation =
+            Implementation::choose(architecture, implementations, checkpoint)?;
+        bf16_implementation.options(
             self.chips.map(NonZeroUsize::get),
             self.kv_cache,
             self.quantization,
             self.tiling,
         )?;
-        if self.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) {
+        let unsupported = |name: &str, reason: &str| LoadError::Unsupported {
+            name: name.into(),
+            reason: reason.into(),
+        };
+        let cache_dtype = self.kv_cache.unwrap_or(Dtype::BF16);
+        if cache_dtype != Dtype::BF16 && self.quantization.is_some() {
             return Err(unsupported(
                 "kv_cache",
-                "every implementation caches keys and values in BF16",
+                "a non-BF16 KV cache cannot be combined with online weight quantization",
             ));
         }
+        let implementation = if cache_dtype == Dtype::BF16 {
+            bf16_implementation
+        } else {
+            Implementation::choose_for_cache(
+                architecture,
+                implementations,
+                checkpoint,
+                cache_dtype,
+            )?
+        };
+        let chips = implementation.chips();
         if self.layers.is_some() {
             return Err(unsupported("layers", "every implementation loads whole"));
         }
@@ -282,7 +294,7 @@ impl LoadOptions {
                 }
                 _ => Dtype::F8_E4M3,
             },
-            kv_cache: Dtype::BF16,
+            kv_cache: implementation.kv_cache_dtype(),
             chips,
             tiling: self.tiling,
         })

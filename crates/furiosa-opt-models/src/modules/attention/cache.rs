@@ -13,6 +13,7 @@ use crate::Module;
 use crate::load::Load;
 use crate::ops::attention::full::paged;
 use crate::ops::index::scatter;
+use crate::ops::pointwise::cast::CacheStoreScalar;
 use crate::tensor::cache::{Blocks, Layer};
 use crate::tensor::live::{Live, Spill};
 use crate::tensor::parallel::Chip;
@@ -171,6 +172,7 @@ impl<
     WI: Deref<Target = HbmTensor<i32, Chip, m![Reach]>>,
     W,
     R,
+    D: CacheStoreScalar,
     Env,
 >
     Module<
@@ -183,10 +185,15 @@ impl<
             Live<(), L>,
         ),
         Env,
-        &'s mut Layer<&'b mut Blocks<KvHeads, Head>>,
+        &'s mut Layer<&'b mut Blocks<KvHeads, Head, D>>,
     > for KeyValue<W, R>
 where
-    W: for<'d, 'r> Module<scatter::Rows<'r, Reach, KvHeads, Head, L>, (), &'d mut (), Output = ()>,
+    W: for<'d, 'r> Module<
+            scatter::Rows<'r, Reach, KvHeads, Head, L, Chip, D>,
+            (),
+            &'d mut (),
+            Output = (),
+        >,
 {
     type Output = Deferred<L>;
 
@@ -194,7 +201,7 @@ where
         &self,
         device: &mut Device,
         _: Env,
-        pool: &'s mut Layer<&'b mut Blocks<KvHeads, Head>>,
+        pool: &'s mut Layer<&'b mut Blocks<KvHeads, Head, D>>,
         ((key, value), (slot, work), live): (
             &'p Retention<Reach, KvHeads, Head>,
             (
@@ -224,11 +231,11 @@ where
 }
 
 /// The deferred rows stored, once attention no longer reads them as retained rows.
-impl<'p, 'w, 's, 'b, Reach, KvHeads, Head, L, WI, W, R, Env>
+impl<'p, 'w, 's, 'b, Reach, KvHeads, Head, L, WI, W, R, D, Env>
     Module<
         (Deferred<L>, &'p Retention<Reach, KvHeads, Head>, &'w WI),
         Env,
-        &'s mut Layer<&'b mut Blocks<KvHeads, Head>>,
+        &'s mut Layer<&'b mut Blocks<KvHeads, Head, D>>,
     > for KeyValue<W, R>
 where
     Reach: AxisName,
@@ -236,7 +243,13 @@ where
     Head: AxisName,
     L: AxisName,
     WI: Deref<Target = HbmTensor<i32, Chip, m![Reach]>>,
-    W: for<'d, 'r> Module<scatter::Rows<'r, Reach, KvHeads, Head, L>, (), &'d mut (), Output = ()>,
+    D: CacheStoreScalar,
+    W: for<'d, 'r> Module<
+            scatter::Rows<'r, Reach, KvHeads, Head, L, Chip, D>,
+            (),
+            &'d mut (),
+            Output = (),
+        >,
 {
     type Output = ();
 
@@ -244,7 +257,7 @@ where
         &self,
         device: &mut Device,
         _: Env,
-        pool: &'s mut Layer<&'b mut Blocks<KvHeads, Head>>,
+        pool: &'s mut Layer<&'b mut Blocks<KvHeads, Head, D>>,
         (Deferred(rows), (key, value), slot): (
             Deferred<L>,
             &'p Retention<Reach, KvHeads, Head>,
