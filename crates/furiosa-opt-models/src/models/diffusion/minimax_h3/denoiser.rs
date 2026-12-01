@@ -450,6 +450,7 @@ mod tests {
             .await
             .unwrap();
         // Check repeated calls through the same loaded, borrowed tree.
+        let projections = (&view.0.time, &view.0.video, &view.0.audio);
         for _ in 0..4 {
             let output = launch(four, (&mut device, &view.0.text, (), &mut (), &text))
                 .await
@@ -461,31 +462,32 @@ mod tests {
                 .unwrap()
                 .into_vec();
             check_text(&got);
-            let output = launch(
+            let (time_out, video_out, audio_out) = launch(
                 four,
-                (&mut device, &view, (), &mut (), (&times, (&video, &audio))),
+                (
+                    &mut device,
+                    &projections,
+                    (),
+                    &mut ((), (), ()),
+                    (&times, &video, &audio),
+                ),
             )
             .await
             .unwrap();
-            output.0.ready().await.unwrap();
-            output.1.0.ready().await.unwrap();
-            output.1.1.ready().await.unwrap();
-            let got_time = output
-                .0
+            time_out.ready().await.unwrap();
+            video_out.ready().await.unwrap();
+            audio_out.ready().await.unwrap();
+            let got_time = time_out
                 .to_host::<m![{ Chips }, TimeRows, Time]>(&mut device.pdma)
                 .await
                 .unwrap()
                 .into_vec();
-            let got_video = output
-                .1
-                .0
+            let got_video = video_out
                 .to_host::<m![{ Chips }, Rows, Width]>(&mut device.pdma)
                 .await
                 .unwrap()
                 .into_vec();
-            let got_audio = output
-                .1
-                .1
+            let got_audio = audio_out
                 .to_host::<m![{ Chips }, Rows, Width]>(&mut device.pdma)
                 .await
                 .unwrap()

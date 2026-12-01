@@ -8,7 +8,6 @@
 //! return FP32 results.
 
 use super::Placement;
-use crate::Module;
 use crate::load::{Load, Named};
 use crate::modules::diffusion;
 use crate::ops::linear::{Linear, modulation, split};
@@ -39,31 +38,6 @@ pub struct Embeddings<
     pub audio: Audio,
     #[load(rename = "time_embedder")]
     pub time: Time,
-}
-
-/// Runs the step's time and media projections. The text child is deliberately called separately
-/// once before refinement; this step does not rerun it or join rows into a packed buffer.
-impl<T, V, A, U, I, J, E, F, H, O, Env: Copy> Module<(U, (I, J)), Env, &mut ()>
-    for Embeddings<T, V, A, O>
-where
-    O: for<'s> Module<U, Env, &'s mut (), Output = E>,
-    V: for<'s> Module<I, Env, &'s mut (), Output = F>,
-    A: for<'s> Module<J, Env, &'s mut (), Output = H>,
-{
-    type Output = (E, (F, H));
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        (time, (video, audio)): (U, (I, J)),
-    ) -> Self::Output {
-        let time = self.time.forward(&mut *device, env, &mut (), time);
-        let video = self.video.forward(&mut *device, env, &mut (), video);
-        let audio = self.audio.forward(device, env, &mut (), audio);
-        (time, (video, audio))
-    }
 }
 
 /// BF16 prompt rows times a BF16 matrix, with the FP32 bias added before the BF16 rounding.

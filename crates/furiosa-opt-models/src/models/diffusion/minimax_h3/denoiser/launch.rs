@@ -1,21 +1,24 @@
 //! Borrowed numerical compositions for the separately launched H3 denoising stages.
 
 use super::super::request;
-use crate::Module;
 use crate::models::diffusion::minimax_h3::{
     denoiser::{self, BlockState},
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},
     joint, transformer,
 };
-use crate::modules::{attention, diffusion::PackedHead};
+use crate::modules::{
+    attention,
+    diffusion::{PackedEmbedding, PackedHead},
+};
 use crate::ops::{
     attention::flash,
     index::{
         gather::{Gather, RowStorage},
-        packed::{Join, RowPlan, Timestep, Trim},
+        packed::{Join, RowInputs, RowPlan, Timestep, Trim},
     },
 };
 use crate::tensor::{axis::Rows, memory::Hbm};
+use crate::{Identity, Module};
 use furiosa_opt_std::prelude::*;
 
 /// Joined text/audio/video hidden rows on the pipeline's four chips.
@@ -120,8 +123,6 @@ pub type EmbeddedTime = HbmTensor<f32, Chips, m![Timestep, { Symbol<embeddings::
 pub type StepInput<'a, T, A, V> = (&'a Times, (&'a Video<V>, &'a Audio<A>), &'a Hidden<T>);
 
 /// Project media and timesteps, then join media with the request's conditioned text.
-/// `PackedEmbedding` trims time before the media projections. This launch trims it afterward
-/// and passes the projected media directly to the live join.
 #[derive(DeviceSend)]
 pub struct Embed<'a, 'w: 'a> {
     /// Borrowed media and timestep projections.
@@ -137,15 +138,36 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
         device: &mut Device,
         inputs: &'e request::Inputs<R, K, T, A, V>,
         _: &mut (),
-        (times, media, text): StepInput<'i, T, A, V>,
+        input: StepInput<'i, T, A, V>,
     ) -> Self::Output {
-        let (time, media) = self
-            .model
-            .forward(&mut *device, (), &mut (), (times, media));
-        let time = crate::Op::forward(&Trim, &mut *device, &time);
-        let rows = inputs.rows.read();
-        let hidden = crate::Op::forward(&Join, device, ((text, &media.1, &media.0), &rows));
-        (hidden.into_value(), time)
+        PackedEmbedding {
+            time: &self.model.time,
+            trim: Trim,
+            media: (&self.model.video, &self.model.audio),
+            spans: Identity,
+            join: JoinLiveRows,
+        }
+        .forward(device, &inputs.rows, &mut (((), ()), ()), input)
+    }
+}
+
+/// Read the request's row plan and pack the projections with the conditioned text.
+struct JoinLiveRows;
+
+impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName>
+    Module<(&(&Hidden<V>, &Hidden<A>), &Hidden<T>), &RowInputs<R, T, A, V, Chips>, &mut ()>
+    for JoinLiveRows
+{
+    type Output = Hidden<R>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        inputs: &RowInputs<R, T, A, V, Chips>,
+        _: &mut (),
+        ((video, audio), text): (&(&Hidden<V>, &Hidden<A>), &Hidden<T>),
+    ) -> Self::Output {
+        crate::Op::forward(&Join, device, ((text, *audio, *video), &inputs.read())).into_value()
     }
 }
 

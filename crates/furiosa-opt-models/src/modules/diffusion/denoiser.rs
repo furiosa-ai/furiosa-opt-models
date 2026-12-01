@@ -196,33 +196,23 @@ pub struct PackedEmbedding<Time, Trim, Media, Spans, Join> {
 }
 
 /// The state holds the media embeddings' and the spans' slots.
-impl<
-    's,
-    T,
-    M,
-    X,
-    E,
-    U,
-    V,
-    W,
-    S,
-    O,
-    MediaState,
-    SpansState,
-    Time,
-    Trim,
-    Media,
-    Spans,
-    Join,
-    Env: Copy,
-> Module<(T, M, X), Env, &'s mut (MediaState, SpansState)>
+impl<'s, T, M, X, E, U, V, W, O, MediaState, SpansState, Time, Trim, Media, Spans, Join, Env: Copy>
+    Module<(T, M, X), Env, &'s mut (MediaState, SpansState)>
     for PackedEmbedding<Time, Trim, Media, Spans, Join>
 where
     Time: for<'d> Module<T, Env, &'d mut (), Output = E>,
     Trim: for<'d, 'e> Module<&'e E, Env, &'d mut (), Output = U>,
     Media: Module<M, Env, &'s mut MediaState, Output = (V, W)>,
-    Spans: for<'v> Module<(&'v V, &'v W), Env, &'s mut SpansState, Output = S>,
-    Join: for<'d, 'p> Module<(&'p S, X), Env, &'d mut (), Output = O>,
+    Spans: for<'v> Module<(&'v V, &'v W), Env, &'s mut SpansState>,
+    Join: for<'d, 'p, 'v> Module<
+            (
+                &'p <Spans as Module<(&'v V, &'v W), Env, &'s mut SpansState>>::Output,
+                X,
+            ),
+            Env,
+            &'d mut (),
+            Output = O,
+        >,
 {
     type Output = (O, U);
 
