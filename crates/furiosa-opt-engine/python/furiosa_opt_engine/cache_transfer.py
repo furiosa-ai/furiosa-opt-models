@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from math import isfinite
 from time import monotonic
-from typing import NamedTuple, Protocol, TypeVar, cast, final
-
-from typing_extensions import Buffer
+from typing import NamedTuple, Protocol, TypeVar, final
 
 import furiosa_opt_engine as engine
 
@@ -30,28 +29,28 @@ TransferT = TypeVar("TransferT", bound=PendingTransfer)
 @final
 @dataclass(frozen=True, slots=True, init=False)
 class LayerPageRoutes:
-    """Device pages and corresponding HostPool slots for one cache layer."""
+    """Device pages and corresponding host pages for one cache layer."""
 
     device_pages: tuple[int, ...]
-    host_slots: tuple[int, ...]
+    host_pages: tuple[int, ...]
 
-    def __init__(self, device_pages: Sequence[int], host_slots: Sequence[int]) -> None:
+    def __init__(self, device_pages: Sequence[int], host_pages: Sequence[int]) -> None:
         device_pages = tuple(device_pages)
-        host_slots = tuple(host_slots)
-        if len(device_pages) != len(host_slots):
-            raise ValueError("cache page and staging slot lists must have equal lengths")
+        host_pages = tuple(host_pages)
+        if len(device_pages) != len(host_pages):
+            raise ValueError("cache page and staging page lists must have equal lengths")
         if any(type(page) is not int or page < 0 for page in device_pages):
             raise ValueError("cache device page IDs must be nonnegative integers")
-        if any(type(slot) is not int or slot < 0 for slot in host_slots):
-            raise ValueError("cache staging slot IDs must be nonnegative integers")
+        if any(type(page) is not int or page < 0 for page in host_pages):
+            raise ValueError("cache staging page IDs must be nonnegative integers")
         object.__setattr__(self, "device_pages", device_pages)
-        object.__setattr__(self, "host_slots", host_slots)
+        object.__setattr__(self, "host_pages", host_pages)
 
 
 @final
 @dataclass(frozen=True, slots=True)
 class HostStagingLayerLayout:
-    """One layer's byte range within each page-major host slot."""
+    """One layer's byte range within each page-major host page."""
 
     byte_offset: int
     page_bytes: int
@@ -68,13 +67,13 @@ class HostStagingLayerLayout:
 class HostStagingLayout:
     """Immutable page-major geometry shared by transfer adapters."""
 
-    slot_bytes: int
+    page_bytes: int
     capacity_pages: int
     layers: tuple[HostStagingLayerLayout, ...]
 
     def __post_init__(self) -> None:
-        if type(self.slot_bytes) is not int or self.slot_bytes <= 0:
-            raise ValueError("cache staging slot size must be a positive integer")
+        if type(self.page_bytes) is not int or self.page_bytes <= 0:
+            raise ValueError("cache staging page size must be a positive integer")
         if type(self.capacity_pages) is not int or self.capacity_pages <= 0:
             raise ValueError("cache staging capacity must be a positive integer")
         layers = tuple(self.layers)
@@ -90,10 +89,10 @@ class HostStagingLayout:
         cursor = 0
         for start, end in ranges:
             if start != cursor:
-                raise ValueError("cache staging layers must exactly cover each page slot")
+                raise ValueError("cache staging layer ranges must cover a packed page")
             cursor = end
-        if cursor != self.slot_bytes:
-            raise ValueError("cache staging layer ranges differ from the page slot size")
+        if cursor != self.page_bytes:
+            raise ValueError("cache staging layer ranges differ from the packed page size")
 
 
 def submit(transfers: Iterable[TransferT]) -> tuple[TransferT, ...]:
@@ -191,7 +190,7 @@ def _cache_transfer_geometry(
             raise ValueError("engine transfer layout differs from cache layer membership")
         for layer, (offset, size) in zip(group_layers, ranges, strict=True):
             expected_bytes = page_bytes[layer] * chips
-            if size != expected_bytes or offset < 0 or offset + size > layout.slot_bytes:
+            if size != expected_bytes or offset < 0 or offset + size > layout.buffer_bytes:
                 raise ValueError("engine transfer layout differs from cache page geometry")
             if layers[layer] is not None:
                 raise ValueError(f"engine transfer layout repeats cache layer {layer}")
@@ -199,20 +198,20 @@ def _cache_transfer_geometry(
 
     if any(layer is None for layer in layers):
         raise ValueError("engine transfer layout does not cover every cache layer")
-    expected_slot_bytes = sum(page_bytes) * chips
-    if layout.slot_bytes != expected_slot_bytes:
-        raise ValueError("engine transfer layout slot size differs from cache page geometry")
+    expected_page_bytes = sum(page_bytes) * chips
+    if layout.buffer_bytes != expected_page_bytes:
+        raise ValueError("engine transfer layout page size differs from cache page geometry")
     return layout, tuple(layer for layer in layers if layer is not None), groups
 
 
 def cache_staging_page_bytes(cache: engine.decoder.Cache, chips: int) -> int:
-    """Return pinned bytes needed for one page slot across every cache logical group."""
+    """Return pinned bytes needed for one cache page across all logical groups."""
     layout, _layers, _groups = _cache_transfer_geometry(cache, chips)
-    return layout.slot_bytes
+    return layout.buffer_bytes
 
 
 def bounded_staging_capacity(page_bytes: int, budget_bytes: int, *, max_pages: int) -> int:
-    """Fit a bounded number of page slots into a pinned-memory budget."""
+    """Fit a bounded number of pages into a pinned-memory budget."""
     if type(page_bytes) is not int or page_bytes <= 0:
         raise ValueError("cache staging page size must be positive")
     if type(budget_bytes) is not int or budget_bytes <= 0:
@@ -236,7 +235,7 @@ def cache_staging_capacity(
     *,
     max_pages: int | None = None,
 ) -> int:
-    """Fit a bounded number of engine page slots into a pinned-memory budget."""
+    """Fit a bounded number of engine pages into a pinned-memory budget."""
     page_bytes = cache_staging_page_bytes(cache, chips)
     if max_pages is not None and (type(max_pages) is not int or max_pages <= 0):
         raise ValueError("cache staging maximum page count must be positive")
@@ -248,7 +247,7 @@ def cache_staging_capacity(
 
 
 def cache_layer_offsets(cache: engine.decoder.Cache, chips: int) -> tuple[int, ...]:
-    """Return each layer's byte offset in the engine's logical-group packed slot."""
+    """Return each layer's byte offset in the engine's logical-group packed page."""
     _layout, layers, _groups = _cache_transfer_geometry(cache, chips)
     return tuple(layer.byte_offset for layer in layers)
 
@@ -303,12 +302,12 @@ class _FreeRun(NamedTuple):
 
 
 @final
-class StagingSlotAllocator:
-    """Reserve bounded host-slot IDs where framework scheduling runs."""
+class StagingPageAllocator:
+    """Reserve bounded host-page IDs where framework scheduling runs."""
 
     def __init__(self, capacity_pages: int) -> None:
         if type(capacity_pages) is not int or capacity_pages <= 0:
-            raise ValueError("cache staging requires at least one page slot")
+            raise ValueError("cache staging requires at least one page")
         self._capacity_pages = capacity_pages
         self._owner = object()
         # Sorted, disjoint, nonadjacent free runs.
@@ -319,13 +318,13 @@ class StagingSlotAllocator:
 
     @property
     def capacity_pages(self) -> int:
-        """The fixed number of slots managed by this allocator."""
+        """The fixed number of pages managed by this allocator."""
         return self._capacity_pages
 
     def try_acquire(self, page_count: int) -> HostStagingPages | None:
         """Reserve sorted page IDs, or return ``None`` when total free capacity is insufficient."""
         if type(page_count) is not int or page_count <= 0:
-            raise ValueError("cache staging slots require at least one page")
+            raise ValueError("cache staging pages require at least one page")
         if page_count > self.capacity_pages:
             return None
         with self._lock:
@@ -340,7 +339,7 @@ class StagingSlotAllocator:
             free_index = exact_fit if exact_fit is not None else first_fit
             if free_index is not None:
                 start, length = self._free_runs[free_index]
-                slots = tuple(range(start, start + page_count))
+                pages = tuple(range(start, start + page_count))
                 if length == page_count:
                     del self._free_runs[free_index]
                 else:
@@ -358,24 +357,24 @@ class StagingSlotAllocator:
                     if len(selected) == page_count:
                         remaining_runs.extend(self._free_runs[index + 1 :])
                         break
-                slots = tuple(selected)
+                pages = tuple(selected)
                 self._free_runs = remaining_runs
             identifier = self._next_identifier
             self._next_identifier += 1
-            self._reservations[identifier] = slots
-            return HostStagingPages(identifier, slots, self._owner)
+            self._reservations[identifier] = pages
+            return HostStagingPages(identifier, pages, self._owner)
 
-    def reserve(self, slots: Sequence[int]) -> HostStagingPages:
-        """Reserve exact slot IDs supplied by a separate scheduler."""
-        if any(type(slot) is not int for slot in slots):
-            raise ValueError("cache staging slot IDs must be integers")
-        requested = tuple(sorted(slots))
+    def reserve(self, pages: Sequence[int]) -> HostStagingPages:
+        """Reserve exact page IDs supplied by a separate scheduler."""
+        if any(type(page) is not int for page in pages):
+            raise ValueError("cache staging page IDs must be integers")
+        requested = tuple(sorted(pages))
         if not requested:
-            raise ValueError("cache staging slots require at least one page")
+            raise ValueError("cache staging pages require at least one page")
         if len(set(requested)) != len(requested):
-            raise ValueError("cache staging cannot reserve a page slot more than once")
+            raise ValueError("cache staging cannot reserve a page more than once")
         if requested[0] < 0 or requested[-1] >= self.capacity_pages:
-            raise ValueError("cache staging slot index is out of range")
+            raise ValueError("cache staging page index is out of range")
 
         with self._lock:
             requested_index = 0
@@ -384,17 +383,17 @@ class StagingSlotAllocator:
                 cursor = run.start
                 end = run.start + run.length
                 while requested_index < len(requested) and requested[requested_index] < end:
-                    slot = requested[requested_index]
-                    if slot < cursor:
-                        raise ValueError("cache staging slots are already reserved")
-                    if cursor < slot:
-                        free_runs.append(_FreeRun(cursor, slot - cursor))
-                    cursor = slot + 1
+                    page = requested[requested_index]
+                    if page < cursor:
+                        raise ValueError("cache staging pages are already reserved")
+                    if cursor < page:
+                        free_runs.append(_FreeRun(cursor, page - cursor))
+                    cursor = page + 1
                     requested_index += 1
                 if cursor < end:
                     free_runs.append(_FreeRun(cursor, end - cursor))
             if requested_index < len(requested):
-                raise ValueError("cache staging slots are already reserved")
+                raise ValueError("cache staging pages are already reserved")
             self._free_runs = free_runs
             identifier = self._next_identifier
             self._next_identifier += 1
@@ -402,41 +401,41 @@ class StagingSlotAllocator:
             return HostStagingPages(identifier, requested, self._owner)
 
     def release(self, reservation: HostStagingPages) -> None:
-        """Return a slot reservation's IDs exactly once."""
+        """Return a page reservation's IDs exactly once."""
         with self._lock:
-            slots = self._require_locked(reservation)
+            pages = self._require_locked(reservation)
             del self._reservations[reservation.identifier]
-            self._return_slots(slots)
+            self._return_pages(pages)
 
     def require(self, reservation: HostStagingPages) -> tuple[int, ...]:
-        """Validate and return the IDs of an active slot reservation."""
+        """Validate and return the IDs of an active page reservation."""
         with self._lock:
             return self._require_locked(reservation)
 
     def has_active_reservations(self) -> bool:
-        """Whether any staging slots are still reserved by a transfer caller."""
+        """Whether any staging pages are still reserved by a transfer caller."""
         with self._lock:
             return bool(self._reservations)
 
     def _require_locked(self, reservation: HostStagingPages) -> tuple[int, ...]:
         if reservation._owner is not self._owner:
-            raise ValueError("cache staging slot reservation belongs to another pool")
-        slots = self._reservations.get(reservation.identifier)
-        if slots is None or slots != reservation.indices:
-            raise ValueError("cache staging slot reservation is no longer active")
-        return slots
+            raise ValueError("cache staging page reservation belongs to another pool")
+        pages = self._reservations.get(reservation.identifier)
+        if pages is None or pages != reservation.indices:
+            raise ValueError("cache staging page reservation is no longer active")
+        return pages
 
-    def _return_slots(self, slots: tuple[int, ...]) -> None:
+    def _return_pages(self, pages: tuple[int, ...]) -> None:
         returned_runs: list[_FreeRun] = []
-        run_start = slots[0]
+        run_start = pages[0]
         run_end = run_start + 1
-        for slot in slots[1:]:
-            if slot == run_end:
+        for page in pages[1:]:
+            if page == run_end:
                 run_end += 1
                 continue
             returned_runs.append(_FreeRun(run_start, run_end - run_start))
-            run_start = slot
-            run_end = slot + 1
+            run_start = page
+            run_end = page + 1
         returned_runs.append(_FreeRun(run_start, run_end - run_start))
 
         existing_index = 0
@@ -465,10 +464,10 @@ class StagingSlotAllocator:
 
 @final
 class HostStaging:
-    """Manage reservations and transfer state for one bounded HostPool.
+    """Manage reservations and transfer state for one bounded host buffer pool.
 
-    HostPool owns pinned bytes and DMA gates. Standalone HostStaging owns its Copier; use
-    HostStagingBinding when several staging pools share one cache-generation Copier.
+    HostBufferPool owns pinned bytes and DMA gates. Standalone HostStaging owns its Copier; use
+    HostStagingGroup when several staging pools share one cache-generation Copier.
     """
 
     def __init__(
@@ -503,15 +502,17 @@ class HostStaging:
         if type(chips) is not int or chips <= 0:
             raise ValueError("cache staging requires at least one chip")
         if type(capacity_pages) is not int or capacity_pages <= 0:
-            raise ValueError("cache staging requires at least one page slot")
+            raise ValueError("cache staging requires at least one page")
         transfer_layout, layer_layouts, logical_groups = _cache_transfer_geometry(cache, chips)
+        if transfer_layout.buffer_bytes > engine.HostBufferPool.MAX_ALLOCATION_BYTES:
+            raise ValueError("one cache staging page exceeds the HostBufferPool allocation limit")
         self._cache: engine.decoder.Cache | None = cache
         self._blocks = cache.blocks
         self._chips = chips
         self._page_bytes = tuple(layer.page_bytes // chips for layer in layer_layouts)
         self._logical_groups = logical_groups
         self._layout = HostStagingLayout(
-            slot_bytes=transfer_layout.slot_bytes,
+            page_bytes=transfer_layout.buffer_bytes,
             capacity_pages=capacity_pages,
             layers=layer_layouts,
         )
@@ -519,17 +520,21 @@ class HostStaging:
         self._owns_copier = copier is None
         self._copier: engine.Copier | None = active_copier
         try:
-            self._host_pool = engine.HostPool._contiguous(active_copier, capacity_pages)
+            self._host_pool = engine.HostBufferPool(
+                transfer_layout.buffer_bytes,
+                capacity_pages,
+                max_allocation_bytes=engine.HostBufferPool.MAX_ALLOCATION_BYTES,
+            )
         except BaseException as operation_error:
             if self._owns_copier:
                 _shutdown_copier_after_failure(active_copier, operation_error)
             raise
 
-        self._slots = StagingSlotAllocator(capacity_pages)
+        self._page_allocator = StagingPageAllocator(capacity_pages)
         self._copying: set[int] = set()
         self._transport_access: dict[int, tuple[memoryview, ...]] = {}
         self._lock = threading.Lock()
-        self._slots_available = threading.Condition(self._lock)
+        self._pages_available = threading.Condition(self._lock)
         self._cache_releasing = False
 
     @property
@@ -537,58 +542,58 @@ class HostStaging:
         """The stable page-major layout for transport tensor views."""
         return self._layout
 
-    def _matches_binding(self, cache: engine.decoder.Cache, copier: engine.Copier) -> bool:
+    def _matches_group(self, cache: engine.decoder.Cache, copier: engine.Copier) -> bool:
         """Whether this pool aliases the given cache generation and Copier."""
         with self._lock:
             return self._cache is cache and self._copier is copier
 
     def try_acquire(self, page_count: int) -> HostStagingPages | None:
-        """Reserve page slots, or return `None` while full or detached from the engine cache."""
+        """Reserve pages, or return `None` while full or detached from the engine cache."""
         with self._lock:
             if self._cache is None or self._cache_releasing:
                 return None
-            return self._slots.try_acquire(page_count)
+            return self._page_allocator.try_acquire(page_count)
 
     def acquire(self, page_count: int, *, timeout: float) -> HostStagingPages | None:
-        """Wait up to ``timeout`` seconds for a bounded set of reusable page slots."""
+        """Wait up to ``timeout`` seconds for a bounded set of reusable pages."""
         if (
             type(page_count) is not int
             or page_count <= 0
             or page_count > self._layout.capacity_pages
         ):
-            raise ValueError("cache staging acquisition exceeds its slot capacity")
+            raise ValueError("cache staging acquisition exceeds its page capacity")
         if not isfinite(timeout) or timeout < 0:
             raise ValueError("cache staging acquisition timeout must be finite and nonnegative")
 
         deadline = monotonic() + timeout
-        with self._slots_available:
+        with self._pages_available:
             while True:
                 if self._cache is None or self._cache_releasing:
                     raise RuntimeError(
-                        "cannot acquire staging slots while the engine cache is released"
+                        "cannot acquire staging pages while the engine cache is released"
                     )
-                slot = self._slots.try_acquire(page_count)
-                if slot is not None:
-                    return slot
+                pages = self._page_allocator.try_acquire(page_count)
+                if pages is not None:
+                    return pages
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     return None
-                self._slots_available.wait(remaining)
+                self._pages_available.wait(remaining)
 
-    def reserve_slots(self, slots: Sequence[int]) -> HostStagingPages:
+    def reserve_pages(self, pages: Sequence[int]) -> HostStagingPages:
         """Reserve exact page IDs supplied by a framework scheduler."""
         with self._lock:
             if self._cache is None or self._cache_releasing:
-                raise RuntimeError("cannot reserve slots while the engine cache is released")
-            return self._slots.reserve(slots)
+                raise RuntimeError("cannot reserve pages while the engine cache is released")
+            return self._page_allocator.reserve(pages)
 
-    def host_region_view(self) -> _host_region.HostRegionView:
-        """Borrow the HostPool-owned allocation for external memory registration."""
+    def regions(self) -> tuple[tuple[int, int], ...]:
+        """Return the pinned allocations used by this staging pool, in logical order."""
         with self._lock:
             if self._cache is None or self._cache_releasing:
                 raise RuntimeError("cannot borrow host memory while the engine cache is releasing")
             host_pool = self._host_pool
-        return _host_region.host_buffer_region(cast(Buffer, host_pool._buffer()))
+        return tuple(host_pool.regions())
 
     def release_engine_cache(self, cache: engine.decoder.Cache) -> None:
         """Drain and drop Copier's HBM aliases before vLLM releases its cache."""
@@ -598,16 +603,20 @@ class HostStaging:
             if self._cache is None:
                 return
             self._require_cache(cache)
-            if self._slots.has_active_reservations() or self._copying or self._transport_access:
+            if (
+                self._page_allocator.has_active_reservations()
+                or self._copying
+                or self._transport_access
+            ):
                 raise RuntimeError(
-                    "cannot release engine cache while staging slots, copies, or network "
+                    "cannot release engine cache while staging pages, copies, or network "
                     "transfers remain active"
                 )
             copier = self._copier
             if copier is None:
                 raise RuntimeError("bounded staging cache has no Copier")
             self._cache_releasing = True
-            self._slots_available.notify_all()
+            self._pages_available.notify_all()
 
         try:
             copier.shutdown()
@@ -617,7 +626,7 @@ class HostStaging:
                     self._cache = None
                     self._copier = None
                 self._cache_releasing = False
-                self._slots_available.notify_all()
+                self._pages_available.notify_all()
 
     def restore_engine_cache(self, cache: engine.decoder.Cache) -> None:
         """Bind a replacement engine cache to the existing registered host buffer."""
@@ -629,19 +638,14 @@ class HostStaging:
             if self._cache is not None or self._cache_releasing:
                 raise RuntimeError("bounded staging must release its old cache before rebinding")
             copier = self._new_copier(cache)
-            try:
-                self._host_pool._validate_copier_layout(copier)
-            except BaseException as operation_error:
-                _shutdown_copier_after_failure(copier, operation_error)
-                raise
             self._copier = copier
             self._cache = cache
-            self._slots_available.notify_all()
+            self._pages_available.notify_all()
 
     def _begin_shared_copier_release(
         self, cache: engine.decoder.Cache, copier: engine.Copier
     ) -> None:
-        """Block new slots and copies before the shared Copier is shut down."""
+        """Block new pages and copies before the shared Copier is shut down."""
         with self._lock:
             if self._owns_copier:
                 raise RuntimeError("bounded staging owns its Copier")
@@ -650,19 +654,23 @@ class HostStaging:
                 raise ValueError("current Copier differs from bounded staging Copier")
             if self._cache_releasing:
                 raise RuntimeError("bounded staging cache is already releasing")
-            if self._slots.has_active_reservations() or self._copying or self._transport_access:
+            if (
+                self._page_allocator.has_active_reservations()
+                or self._copying
+                or self._transport_access
+            ):
                 raise RuntimeError(
-                    "cannot detach cache while staging slots, copies, or network "
+                    "cannot detach cache while staging pages, copies, or network "
                     "transfers remain active"
                 )
             self._cache_releasing = True
-            self._slots_available.notify_all()
+            self._pages_available.notify_all()
 
     def _cancel_shared_copier_release(self) -> None:
         """Allow work again when another pool prevents shared shutdown from starting."""
         with self._lock:
             self._cache_releasing = False
-            self._slots_available.notify_all()
+            self._pages_available.notify_all()
 
     def _finish_shared_copier_release(
         self, cache: engine.decoder.Cache, copier: engine.Copier
@@ -675,7 +683,7 @@ class HostStaging:
             self._cache = None
             self._copier = None
             self._cache_releasing = False
-            self._slots_available.notify_all()
+            self._pages_available.notify_all()
 
     def _restore_shared_copier(self, cache: engine.decoder.Cache, copier: engine.Copier) -> None:
         """Bind this pool's persistent allocation to a replacement shared Copier."""
@@ -685,10 +693,9 @@ class HostStaging:
             if self._cache is not None or self._cache_releasing:
                 raise RuntimeError("bounded staging must detach its old Copier before rebinding")
             self._validate_cache_geometry(cache)
-            self._host_pool._validate_copier_layout(copier)
             self._copier = copier
             self._cache = cache
-            self._slots_available.notify_all()
+            self._pages_available.notify_all()
 
     def _new_copier(self, cache: engine.decoder.Cache) -> engine.Copier:
         self._validate_cache_geometry(cache)
@@ -715,33 +722,35 @@ class HostStaging:
         # Engine Cache is frozen; identity preserves the geometry validated at creation/rebind.
 
     def release(self, reservation: HostStagingPages) -> None:
-        """Return a completed transfer's slots to the pool exactly once."""
+        """Return a completed transfer's pages to the pool exactly once."""
         with self._lock:
-            self._slots.require(reservation)
+            self._page_allocator.require(reservation)
             if reservation.identifier in self._copying:
-                raise RuntimeError("cannot release cache staging slots during an engine copy")
+                raise RuntimeError("cannot release cache staging pages during an engine copy")
             if reservation.identifier in self._transport_access:
-                raise RuntimeError("cannot release cache staging slots during a network transfer")
-            self._slots.release(reservation)
-            self._slots_available.notify_all()
+                raise RuntimeError("cannot release cache staging pages during a network transfer")
+            self._page_allocator.release(reservation)
+            self._pages_available.notify_all()
 
-    def begin_transport(self, reservation: HostStagingPages) -> None:
-        """Mark reserved bytes in use by a transport until `complete_transport`."""
+    def begin_transport(self, reservation: HostStagingPages) -> tuple[int, ...]:
+        """Hold reserved buffers for transport and return their addresses in reservation order."""
         with self._lock:
             if self._cache is None or self._cache_releasing:
                 raise RuntimeError("cannot begin transport while the engine cache is released")
-            slots = self._slots.require(reservation)
+            pages = self._page_allocator.require(reservation)
             if reservation.identifier in self._copying:
                 raise RuntimeError("cannot start a network transfer during an engine copy")
             if reservation.identifier in self._transport_access:
                 raise RuntimeError("cache staging reservation already has a network transfer")
-            access = tuple(self._host_pool.access(slot) for slot in slots)
+            access = tuple(self._host_pool.buffer(page).access() for page in pages)
+            addresses = tuple(ctypes.addressof(ctypes.c_ubyte.from_buffer(view)) for view in access)
             self._transport_access[reservation.identifier] = access
+            return addresses
 
     def complete_transport(self, reservation: HostStagingPages) -> None:
-        """Mark a transport complete so its slots can be copied or released."""
+        """Mark a transport complete so its pages can be copied or released."""
         with self._lock:
-            self._slots.require(reservation)
+            self._page_allocator.require(reservation)
             if reservation.identifier not in self._transport_access:
                 raise RuntimeError("cache staging reservation has no network transfer in flight")
             self._transport_access.pop(reservation.identifier)
@@ -754,21 +763,21 @@ class HostStaging:
         *,
         to_host: bool,
     ) -> HostStagingCopy:
-        """Submit a page copy; wait before reusing or releasing its slot reservation."""
+        """Submit a page copy; wait before reusing or releasing its page reservation."""
         with self._lock:
             if self._cache_releasing:
                 raise RuntimeError("cannot copy while the engine cache is being released")
             self._require_cache(cache)
-            reserved_slots = set(self._slots.require(reservation))
+            reserved_pages = set(self._page_allocator.require(reservation))
             if reservation.identifier in self._copying:
                 raise RuntimeError("cache staging reservation already has an engine copy in flight")
             if reservation.identifier in self._transport_access:
-                raise RuntimeError("cannot copy cache staging slots during a network transfer")
+                raise RuntimeError("cannot copy cache staging pages during a network transfer")
             copier = self._copier
             host_pool = self._host_pool
             if copier is None:
                 raise RuntimeError("bounded staging has no active Copier")
-            routes_by_slot: dict[int, list[tuple[int, int]]] = {}
+            routes_by_page: dict[int, list[tuple[int, int]]] = {}
             if any(
                 type(index) is not int or not 0 <= index < len(self._page_bytes)
                 for index in pages_by_layer
@@ -783,28 +792,28 @@ class HostStaging:
                     raise ValueError("cache staging routes must cover a complete logical group")
                 first_routes = layer_routes[0]
                 assert first_routes is not None
-                pages = first_routes.device_pages
-                route_slots = first_routes.host_slots
+                device_pages = first_routes.device_pages
+                host_pages = first_routes.host_pages
                 if any(
-                    routes.device_pages != pages or routes.host_slots != route_slots
+                    routes.device_pages != device_pages or routes.host_pages != host_pages
                     for routes in layer_routes[1:]
                     if routes is not None
                 ):
                     raise ValueError(
                         "layers in one logical cache group must use identical page routes"
                     )
-                for page, slot in zip(pages, route_slots, strict=True):
-                    if slot not in reserved_slots:
-                        raise ValueError("cache staging routes use an unreserved slot")
-                    if not 0 <= page < self._blocks:
+                for device_page, host_page in zip(device_pages, host_pages, strict=True):
+                    if host_page not in reserved_pages:
+                        raise ValueError("cache staging routes use an unreserved page")
+                    if not 0 <= device_page < self._blocks:
                         raise ValueError("engine cache page index is out of range")
-                    slot_routes = routes_by_slot.setdefault(slot, [])
-                    if any(existing_group == group_index for existing_group, _ in slot_routes):
+                    page_routes = routes_by_page.setdefault(host_page, [])
+                    if any(existing_group == group_index for existing_group, _ in page_routes):
                         raise ValueError(
-                            "cache staging routes repeat a logical group in one host slot"
+                            "cache staging routes repeat a logical group in one host page"
                         )
-                    slot_routes.append((group_index, page))
-            copy_routes = [(slot, routes_by_slot[slot]) for slot in sorted(routes_by_slot)]
+                    page_routes.append((group_index, device_page))
+            copy_routes = [(page, routes_by_page[page]) for page in sorted(routes_by_page)]
             if not copy_routes:
                 return HostStagingCopy.completed(self)
             self._copying.add(reservation.identifier)
@@ -824,61 +833,69 @@ class HostStaging:
             self._copying.discard(identifier)
 
 
-class HostStagingBinding:
-    """Bind registered HostStaging pools to one cache-generation Copier and own its teardown."""
+@final
+class HostStagingGroup:
+    """Share one cache-generation Copier across HostStaging pools and own its teardown."""
 
     def __init__(self, cache: engine.decoder.Cache, chips: int) -> None:
-        if chips <= 0:
+        if type(chips) is not int or chips <= 0:
             raise ValueError("cache staging requires at least one chip")
-        self._cache = cache
+        self._cache: engine.decoder.Cache | None = cache
         self._chips = chips
-        self._copier = cache_copier(cache, chips)
+        self._copier: engine.Copier | None = cache_copier(cache, chips)
         self._pools: list[HostStaging] = []
         self._closed = False
         self._lock = threading.Lock()
 
     @property
-    def cache(self) -> engine.decoder.Cache:
-        """The engine cache generation served by this binding."""
-        return self._cache
+    def cache(self) -> engine.decoder.Cache | None:
+        """The engine cache generation served while this group is open."""
+        with self._lock:
+            return self._cache
 
     @property
     def closed(self) -> bool:
         with self._lock:
             return self._closed
 
-    def bind(self, staging: HostStaging | None, capacity_pages: int) -> HostStaging:
-        """Create a pool or rebind its persistent allocation to this cache generation."""
+    def attach(self, staging: HostStaging | None, capacity_pages: int) -> HostStaging:
+        """Create a pool or attach its persistent allocation to this cache generation."""
         with self._lock:
             if self._closed:
-                raise RuntimeError("cache staging binding is closed")
-            if capacity_pages <= 0:
-                raise ValueError("cache staging requires at least one page slot")
+                raise RuntimeError("cache staging group is closed")
+            cache = self._cache
+            copier = self._copier
+            if cache is None or copier is None:
+                raise RuntimeError("open cache staging group has no active Copier")
+            if type(capacity_pages) is not int or capacity_pages <= 0:
+                raise ValueError("cache staging requires at least one page")
             if staging is None:
-                staging = HostStaging._with_copier(
-                    self._cache, self._chips, capacity_pages, self._copier
-                )
+                staging = HostStaging._with_copier(cache, self._chips, capacity_pages, copier)
             elif staging.layout.capacity_pages != capacity_pages:
                 raise ValueError("staging capacity differs from its registered allocation")
             else:
                 for pool in self._pools:
                     if pool is staging:
-                        if not staging._matches_binding(self._cache, self._copier):
-                            raise RuntimeError("staging pool no longer belongs to this binding")
+                        if not staging._matches_group(cache, copier):
+                            raise RuntimeError("staging pool no longer belongs to this group")
                         return staging
-                staging._restore_shared_copier(self._cache, self._copier)
+                staging._restore_shared_copier(cache, copier)
             self._pools.append(staging)
             return staging
 
     def close(self) -> None:
-        """Drain the Copier and detach pools before release; reject active slots or transfers."""
+        """Drain the Copier and detach pools before release; reject active pages or transfers."""
         with self._lock:
             if self._closed:
                 return
+            cache = self._cache
+            copier = self._copier
+            if cache is None or copier is None:
+                raise RuntimeError("open cache staging group has no active Copier")
             prepared: list[HostStaging] = []
             try:
                 for staging in self._pools:
-                    staging._begin_shared_copier_release(self._cache, self._copier)
+                    staging._begin_shared_copier_release(cache, copier)
                     prepared.append(staging)
             except BaseException:
                 for staging in reversed(prepared):
@@ -887,16 +904,18 @@ class HostStagingBinding:
 
             errors: list[BaseException] = []
             try:
-                self._copier.shutdown()
+                copier.shutdown()
             except BaseException as error:
                 errors.append(error)
             for staging in prepared:
                 try:
-                    staging._finish_shared_copier_release(self._cache, self._copier)
+                    staging._finish_shared_copier_release(cache, copier)
                 except BaseException as error:
                     errors.append(error)
             self._closed = True
             self._pools.clear()
+            self._cache = None
+            self._copier = None
             if errors:
                 if len(errors) == 1:
                     raise errors[0]
@@ -905,7 +924,7 @@ class HostStagingBinding:
 
 @final
 class HostStagingCopy:
-    """Completion handle that keeps a slot reservation busy through asynchronous DMA."""
+    """Completion handle that keeps a page reservation busy through asynchronous DMA."""
 
     def __init__(
         self,
