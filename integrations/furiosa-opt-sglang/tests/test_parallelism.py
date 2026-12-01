@@ -5,6 +5,22 @@ replica."""
 import pytest
 
 
+@pytest.fixture(scope="module")
+def split_checkpoint() -> str:
+    from test_server import TEXT
+
+    import furiosa_opt_engine as engine
+    from furiosa_opt_sglang.checkpoint import configured
+
+    for row in TEXT:
+        try:
+            engine.LoadOptions().chips(2).parse(configured(row["id"], row.get("revision"), {}))
+        except (ValueError, NotImplementedError):
+            continue
+        return row["id"]
+    pytest.skip("the inventory has no checkpoint admitted by a two-chip decoder")
+
+
 @pytest.mark.parametrize(
     "option",
     [
@@ -38,25 +54,25 @@ def test_refuses_parallelism_derived_from_another_option() -> None:
 
 
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
-def test_drives_tensor_ranks_from_one_scheduler() -> None:
+def test_drives_tensor_ranks_from_one_scheduler(split_checkpoint: str) -> None:
     """A tensor degree starts one scheduler, which reads that degree from the operator's options."""
     from sglang.srt.arg_groups.model_override_base import resolving_view
     from sglang.srt.server_args import prepare_server_args
 
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", "--tp-size", "2"])
+    arguments = prepare_server_args(["--model-path", split_checkpoint, "--tp-size", "2"])
     arguments.resolve_once()
     assert resolving_view(arguments).tp_size == 1
     assert arguments.tp_size == 2
 
 
 @pytest.mark.feature("Data parallelism")
-def test_starts_one_scheduler_per_data_parallel_replica() -> None:
+def test_starts_one_scheduler_per_data_parallel_replica(split_checkpoint: str) -> None:
     """Data-parallel replicas start one scheduler each, every one over the tensor degree's chips."""
     from sglang.srt.arg_groups.model_override_base import resolving_view
     from sglang.srt.server_args import prepare_server_args
 
     flags = ["--tp-size", "2", "--dp-size", "3"]
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *flags])
+    arguments = prepare_server_args(["--model-path", split_checkpoint, *flags])
     arguments.resolve_once()
     view = resolving_view(arguments)
     assert (view.tp_size, view.dp_size, arguments.tp_size) == (1, 3, 2)
