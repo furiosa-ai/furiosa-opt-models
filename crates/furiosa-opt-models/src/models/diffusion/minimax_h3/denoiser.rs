@@ -6,8 +6,8 @@
 //! the transformer's physical checkpoint prefix; this owner consumes its whole weight subtree.
 
 use super::{embeddings, transformer};
-use crate::load::{Load, Named};
-use crate::modules::diffusion::PairedHead;
+use crate::load::{Checkpoint, Children, Context, Load, LoadError, Named};
+use crate::modules::diffusion::{Head, PairedHead};
 use crate::tensor::memory::{Hbm, residency::Residency};
 use crate::{Layers, Rolled};
 use furiosa_opt_std::prelude::DeviceSend;
@@ -49,8 +49,10 @@ pub type Block<X = Hbm> = WithSpans<
 >;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-/// The same final projections, also lent to a separately launched readout stage.
-pub type Heads<X = Hbm> = Named<
+/// Final heads sharing the modulation and norm parameters from the checkpoint.
+pub type Heads<X = Hbm> = TiedHeads<Readout<X>>;
+
+pub(super) type Readout<X> = Named<
     "final_layer",
     PairedHead<
         embeddings::VideoHead<
@@ -69,6 +71,73 @@ pub type Heads<X = Hbm> = Named<
         >,
     >,
 >;
+
+/// Loads the paired head's common weights once while preserving its execution types.
+#[derive(DeviceSend, Load, Residency)]
+#[load(tree)]
+#[residency(children(T))]
+pub struct TiedHeads<T>(#[residency(transparent)] T);
+
+impl<T> TiedHeads<T> {
+    /// The paired head lent to the readout launch.
+    pub fn readout(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<'s, V, A> Load<&'s Checkpoint> for TiedHeads<Named<"final_layer", PairedHead<V, A>>>
+where
+    V: Load<&'s Checkpoint>,
+    A: Load<&'s Checkpoint>,
+{
+    fn load(context: &mut Context<'_>, source: &'s Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(source, |cx| {
+            cx.field("final_layer", "final_layer", |cx| {
+                // Both heads read these checkpoint subtrees at the same physical prefix.
+                cx.ties(&["adaln_proj.linear", "norm"], |cx| {
+                    let mut children = Children::default();
+                    let video = children.ask(cx.field("video", "", |cx| V::load(cx, source)))?;
+                    let audio = children.ask(cx.tied("audio", "", "", |cx| A::load(cx, source)))?;
+                    children
+                        .node(video.zip(audio))
+                        .map(|(video, audio)| Self(Named(PairedHead { video, audio })))
+                })
+            })
+        })
+    }
+}
+
+impl<'t, 's, V, M, N, P>
+    Load<(
+        &'t mut TiedHeads<Named<"final_layer", PairedHead<V, Head<M, N, P>>>>,
+        &'s Checkpoint,
+    )> for &'t mut TiedHeads<Named<"final_layer", PairedHead<V, Head<M, N, P>>>>
+where
+    for<'u> &'u mut V: Load<(&'u mut V, &'s Checkpoint)>,
+    for<'u> &'u mut P: Load<(&'u mut P, &'s Checkpoint)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, source): (Self, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        let Named(heads) = &mut into.0;
+        context.checkpoint(source, |cx| {
+            cx.field("final_layer", "final_layer", |cx| {
+                cx.field("video", "", |cx| {
+                    <&mut V as Load<_>>::load(cx, (&mut heads.video, source)).map(drop)
+                })?;
+                // The video update also writes the modulation and norm seen by audio.
+                cx.field("audio", "", |cx| {
+                    cx.field("projection", "", |cx| {
+                        <&mut P as Load<_>>::load(cx, (&mut heads.audio.projection, source))
+                            .map(drop)
+                    })
+                })
+            })
+        })?;
+        Ok(into)
+    }
+}
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// Owning composition of the stages; all weight names stay relative to the transformer root.
@@ -613,7 +682,13 @@ mod tests {
         for _ in 0..4 {
             let output = launch(
                 four,
-                (&mut device, &view, (), &mut ((), ()), (&hidden, &times)),
+                (
+                    &mut device,
+                    view.0.readout(),
+                    (),
+                    &mut ((), ()),
+                    (&hidden, &times),
+                ),
             )
             .await
             .unwrap();

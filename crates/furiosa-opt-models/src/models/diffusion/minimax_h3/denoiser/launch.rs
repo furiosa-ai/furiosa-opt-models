@@ -186,7 +186,7 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 #[derive(DeviceSend)]
 pub struct Heads<'a, 'w: 'a> {
     /// Borrowed video and audio readout weights.
-    pub model: &'a denoiser::Heads<&'w Hbm>,
+    pub model: &'a denoiser::Readout<&'w Hbm>,
 }
 
 impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>

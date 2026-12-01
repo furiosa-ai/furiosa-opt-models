@@ -311,7 +311,9 @@ impl<
             let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
             let mut output: (Video<V>, Audio<A>) = (alias(video, ..)?, alias(audio, ..)?);
             let accepted = launches.forward_into_tracked(
-                kernel::Heads { model },
+                kernel::Heads {
+                    model: model.readout(),
+                },
                 kernel::heads,
                 &state.request.inputs,
                 &mut (),
