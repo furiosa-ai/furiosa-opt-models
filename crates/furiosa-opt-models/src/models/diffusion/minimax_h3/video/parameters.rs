@@ -54,20 +54,20 @@ where
     }
 }
 
-impl<'a, In: AxisName, Out: AxisName, C: M + 'static, T, B> Load<&'a Checkpoint>
-    for Dense<In, Out, C, T, B>
+impl<'a, In: AxisName, Out: AxisName, C: M, T, B> Load<&'a Checkpoint> for Dense<In, Out, C, T, B>
 where
-    T: Load<HostTensor<bf16, m![{ C }, { m![Out, In] }]>>,
-    B: Load<HostTensor<f32, m![{ C }, { m![Out] }]>>,
+    T: Load<&'a Checkpoint>,
+    Bf16Rounded<C, m![Out], B>: Load<&'a Checkpoint>,
 {
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
+    fn load(context: &mut Context<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(source, |cx| {
             let mut children = Children::default();
             let weight = children.ask(cx.field("weight", "weight", |cx| {
-                let image = Self::weight_image(from, cx)?;
-                T::load(cx, image)
+                check_shape(cx, source, &[Out::SIZE, In::SIZE])?;
+                T::load(cx, source)
             }))?;
-            let bias = children.ask(cx.field("bias", "bias", |cx| Bf16Rounded::load(cx, from)))?;
+            let bias =
+                children.ask(cx.field("bias", "bias", |cx| Bf16Rounded::load(cx, source)))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             Ok(Self {
                 weight,
@@ -78,38 +78,28 @@ where
     }
 }
 
-impl<'t, 's, In: AxisName, Out: AxisName, C: M + 'static, T, B>
+impl<'t, 's, In: AxisName, Out: AxisName, C: M, T, B>
     Load<(&'t mut Dense<In, Out, C, T, B>, &'s Checkpoint)> for &'t mut Dense<In, Out, C, T, B>
 where
-    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, m![{ C }, { m![Out, In] }]>)>,
-    for<'u> &'u mut B: Load<(&'u mut B, HostTensor<f32, m![{ C }, { m![Out] }]>)>,
+    for<'u> &'u mut T: Load<(&'u mut T, &'s Checkpoint)>,
+    for<'u> &'u mut Bf16Rounded<C, m![Out], B>:
+        Load<(&'u mut Bf16Rounded<C, m![Out], B>, &'s Checkpoint)>,
 {
     fn load(
         context: &mut Context<'_>,
-        (into, from): (&'t mut Dense<In, Out, C, T, B>, &'s Checkpoint),
+        (into, source): (Self, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
+        context.checkpoint(source, |cx| {
             cx.field("weight", "weight", |cx| {
-                cx.rule(
-                    |cx| Dense::<In, Out, C, T, B>::weight_image(from, cx),
-                    |cx, host| <&mut T as Load<_>>::load(cx, (&mut into.weight, host)).map(drop),
-                )
+                check_shape(cx, source, &[Out::SIZE, In::SIZE])?;
+                <&mut T as Load<_>>::load(cx, (&mut into.weight, source))
             })?;
             cx.field("bias", "bias", |cx| {
-                <&mut Bf16Rounded<C, m![Out], B> as Load<_>>::load(cx, (&mut into.bias, from))
+                <&mut Bf16Rounded<C, m![Out], B> as Load<_>>::load(cx, (&mut into.bias, source))
             })
             .map(drop)
         })?;
         Ok(into)
-    }
-}
-
-impl<In: AxisName, Out: AxisName, C: M + 'static, T, B> Dense<In, Out, C, T, B> {
-    fn weight_image(
-        source: &Checkpoint,
-        context: &mut Context<'_>,
-    ) -> Result<HostTensor<bf16, m![{ C }, { m![Out, In] }]>, LoadError> {
-        bf16_image(source, context, &[Out::SIZE, In::SIZE])
     }
 }
 
@@ -200,55 +190,39 @@ where
     }
 }
 
-impl<'a, C: M + 'static, T, E> Load<&'a Checkpoint> for FinalNorm<C, T, E>
+impl<'a, C: M, T, E> Load<&'a Checkpoint> for FinalNorm<C, T, E>
 where
-    T: Load<HostTensor<bf16, m![{ C }, { m![Hidden] }]>>,
-    E: Load<HostTensor<f32, m![{ C }, { m![1] }]>>,
+    LayerNorm<T, E, EPSILON>: Load<&'a Checkpoint>,
 {
     fn load(context: &mut Context<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(source, |cx| {
-            let (weight, bias) = norm_images::<C>(source, cx)?;
-            let weight = cx.field("norm.weight", "weight", |cx| T::load(cx, weight))?;
-            let bias = cx.field("norm.bias", "bias", |cx| T::load(cx, bias))?;
-            let epsilon = cx.field("norm.epsilon", "", |cx| {
-                E::load(
-                    cx,
-                    HostTensor::from_vec(vec![f32::from_bits(EPSILON as u32); C::SIZE]),
-                )
-            })?;
-            Ok(Self {
-                norm: LayerNorm::new(weight, bias, epsilon),
-                shape: PhantomData,
+            cx.field("norm", "", |cx| {
+                check_norm_shapes(cx, source)?;
+                Ok(Self {
+                    norm: LayerNorm::load(cx, source)?,
+                    shape: PhantomData,
+                })
             })
         })
     }
 }
 
-impl<'t, 's, C: M + 'static, T, E> Load<(&'t mut FinalNorm<C, T, E>, &'s Checkpoint)>
+impl<'t, 's, C: M, T, E> Load<(&'t mut FinalNorm<C, T, E>, &'s Checkpoint)>
     for &'t mut FinalNorm<C, T, E>
 where
-    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, m![{ C }, { m![Hidden] }]>)>,
+    for<'u> &'u mut LayerNorm<T, E, EPSILON>:
+        Load<(&'u mut LayerNorm<T, E, EPSILON>, &'s Checkpoint)>,
 {
     fn load(
         context: &mut Context<'_>,
-        (into, from): (&'t mut FinalNorm<C, T, E>, &'s Checkpoint),
+        (into, source): (Self, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("norm.weight", "weight", |cx| {
-                cx.rule(
-                    |cx| norm_parameter::<C>(from, cx),
-                    |cx, host| {
-                        <&mut T as Load<_>>::load(cx, (&mut into.norm.weight, host)).map(drop)
-                    },
-                )
-            })?;
-            cx.field("norm.bias", "bias", |cx| {
-                cx.rule(
-                    |cx| norm_parameter::<C>(from, cx),
-                    |cx, host| <&mut T as Load<_>>::load(cx, (&mut into.norm.bias, host)).map(drop),
-                )
+        context.checkpoint(source, |cx| {
+            cx.field("norm", "", |cx| {
+                check_norm_shapes(cx, source)?;
+                <&mut LayerNorm<T, E, EPSILON> as Load<_>>::load(cx, (&mut into.norm, source))
+                    .map(drop)
             })
-            .map(drop)
         })?;
         Ok(into)
     }
@@ -257,41 +231,29 @@ where
 /// A feature scale represented as one row for the public gated residual add.
 pub type Gate = m![Single, Hidden];
 
-fn norm_images<C: M>(
-    source: &Checkpoint,
-    context: &mut Context<'_>,
-) -> Result<
-    (
-        HostTensor<bf16, m![{ C }, { m![Hidden] }]>,
-        HostTensor<bf16, m![{ C }, { m![Hidden] }]>,
-    ),
-    LoadError,
-> {
-    let mut children = Children::default();
-    let weight =
-        children.ask(context.field("weight", "weight", |cx| norm_parameter::<C>(source, cx)))?;
-    let bias = children.ask(context.field("bias", "bias", |cx| norm_parameter::<C>(source, cx)))?;
-    children.node(weight.zip(bias))
+fn check_norm_shapes(context: &mut Context<'_>, source: &Checkpoint) -> Result<(), LoadError> {
+    context.field("weight", "weight", |cx| {
+        check_shape(cx, source, &[Hidden::SIZE])
+    })?;
+    context.field("bias", "bias", |cx| {
+        check_shape(cx, source, &[Hidden::SIZE])
+    })
 }
 
-fn norm_parameter<C: M>(
-    source: &Checkpoint,
+/// Require the stored dimensions exactly. The leaf accounts for missing tensors in updates.
+fn check_shape(
     context: &mut Context<'_>,
-) -> Result<HostTensor<bf16, m![{ C }, { m![Hidden] }]>, LoadError> {
-    bf16_image(source, context, &[Hidden::SIZE])
-}
-
-fn bf16_image<C: M, E: M>(
     source: &Checkpoint,
-    context: &mut Context<'_>,
     shape: &[usize],
-) -> Result<HostTensor<bf16, m![{ C }, { E }]>, LoadError> {
-    let values: Vec<bf16> = context
-        .floats(source, shape)?
-        .into_iter()
-        .map(bf16::from_f32)
-        .collect();
-    Ok(HostTensor::from_vec(values.repeat(C::SIZE)))
+) -> Result<(), LoadError> {
+    match context.header(source) {
+        Ok((name, (_, stored))) if stored != shape => Err(LoadError::InvalidData {
+            name,
+            reason: format!("shape {stored:?}, the leaf holds {shape:?}"),
+        }),
+        Ok(_) | Err(LoadError::Missing(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Validate stored shapes, read FP32 values and round through BF16 back to FP32.
