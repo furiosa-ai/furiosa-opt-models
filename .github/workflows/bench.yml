@@ -115,8 +115,7 @@ jobs:
         with:
           name: build-wheel
           path: products
-      # triton-cpu and torch.compile build vLLM's host sampling kernels with a C compiler.
-      - run: command -v cc > /dev/null || { sudo apt-get update -qq; sudo apt-get install -yqq gcc; }
+      - uses: ./.github/actions/host
       - run: |
           tar xzf products/products.tar.gz -C products
           # The serving sweep writes its summary with pandas, which vLLM does not install.

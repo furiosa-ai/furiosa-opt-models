@@ -1,0 +1,21 @@
+name: host
+description: >-
+  Install the host packages a serving or contract job needs that the RNGD runner image lacks; the
+  list shrinks as the image provides them.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        # gcc and g++ build vLLM's host sampling kernels and SGLang's NGRAM corpus; vLLM's CPU
+        # extension links libnuma; OpenCV, which vLLM-Omni installs, loads libGL and GLib.
+        packages=(gcc g++ libnuma1 libgl1 libglib2.0-0t64)
+        missing=()
+        for package in "${packages[@]}"; do
+          [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2> /dev/null)" = installed ] ||
+            missing+=("$package")
+        done
+        if [ "${#missing[@]}" -gt 0 ]; then
+          sudo apt-get update -qq
+          sudo apt-get install -yqq "${missing[@]}"
+        fi
