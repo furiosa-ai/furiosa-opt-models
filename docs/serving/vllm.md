@@ -23,6 +23,7 @@ The platform accepts these values:
 | `VLLM_BATCH_INVARIANT` | `0`, or `1` to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) |
 | `--ec-transfer-config` | An encoder-only instance (`ec_role` `ec_producer`) through `ECExampleConnector`, for a checkpoint whose media encoder the engine loads alone |
 | `--kv-offloading-size` | Enables native offloading through `RNGDOffloadingConnector`; [KV cache offloading](#kv-cache-offloading) lists supported layouts, settings and limits |
+| `--kv-transfer-config` | `RNGDOffloadingConnector`; use `secondary_tiers` for filesystem or Mooncake storage |
 
 ## KV cache offloading
 
@@ -56,13 +57,56 @@ Offloading supports causal full-attention and sliding-window `Paged` cache group
 
 The adapter propagates transfer errors through vLLM's native offload worker; the [shared transfer guide](../engine/frameworks.md#completion-and-failures) documents page reuse after failure. The `vllm:kv_offload_store_bytes` and `vllm:kv_offload_load_bytes` metrics count bytes moved in each direction. Set `HOST_TIMES=1` to emit per-copy `KV_JOB` timing records to stderr; the [shared transfer guide](../engine/frameworks.md#completion-and-failures) documents their fields and timestamp semantics.
 
+## Filesystem and Mooncake storage tiers
+
+vLLM's `TieringOffloadingSpec` keeps its CPU primary tier and schedules one or more secondary storage tiers. The plugin maps its native `fs` and `mooncake` choices to engine-backed managers that use the same pinned host pages and copy queue.
+
+Use `--kv-offloading-size` to size the CPU primary tier. The plugin rounds the budget up to 256 MiB slab units, then limits capacity to complete engine pages and complete vLLM chunks that fit those slabs. Chunk geometry can leave some slab space unusable. Startup reports the requested budget and effective KV capacity.
+
+Install the plugin with its optional Mooncake dependency only when selecting Mooncake, then configure Mooncake with TCP:
+
+```bash
+CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu \
+  './integrations/furiosa-opt-vllm[mooncake]'
+```
+
+```json
+{
+  "metadata_server": "P2PHANDSHAKE",
+  "master_server_address": "127.0.0.1:50051",
+  "protocol": "tcp",
+  "device_name": "",
+  "mode": "embedded",
+  "global_segment_size": "4gb",
+  "enable_offload": true
+}
+```
+
+Save this as `/etc/mooncake/store.json`. Select either backend or both in `secondary_tiers`:
+
+```bash
+MOONCAKE_CONFIG_PATH=/etc/mooncake/store.json \
+MOONCAKE_OFFLOAD_FILE_STORAGE_PATH=/mnt/mooncake-ssd \
+vllm serve Qwen/Qwen3-0.6B \
+  --kv-offloading-size 16 \
+  --kv-transfer-config '{"kv_connector_extra_config":{"secondary_tiers":[{"type":"fs","root_dir":"/mnt/kv-cache"},{"type":"mooncake"}]}}'
+```
+
+The filesystem tier uses vLLM's native block keys, scheduler policy and `root_dir`; files remain under operator-managed storage. The Mooncake tier uses the same keys and vLLM tier lifecycle, with configured read/write worker counts. Both operate on the engine's registered 256 MiB host slabs, so their storage descriptors do not require the entire host pool to be one contiguous address range. A full logical cache page must fit within one slab. Mooncake setup requires `MOONCAKE_CONFIG_PATH`; set `protocol` to `tcp`. The optional dependency supports Mooncake `>=0.3.12,<0.4.0`; vLLM is pinned to 0.31.0.
+
+RNGD HBM↔host movement uses engine PDMA. Mooncake receives the existing pinned pages directly, with no adapter-side host-to-host payload copy. If embedded Mooncake SSD offload is enabled, set `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` to an absolute writable directory. This path belongs to Mooncake's SSD tier and is separate from the filesystem tier's `root_dir`.
+
+vLLM can cascade each stored chunk to multiple configured secondary tiers. Enabling both filesystem and Mooncake therefore writes to both and uses their combined I/O and storage capacity. A lookup follows vLLM's configured tier order. Cross-framework key reuse and cross-TP canonical Store layouts (`store_tp_size` and `enable_store_tp_lcm`) are not supported. The top-level `cache_prefix` option is included in the Mooncake namespace; set it to a checkpoint revision when a model name can refer to changing weights.
+
+These storage tiers support causal full-attention and sliding-window `Paged` groups under the existing RNGD offloading constraints. Reuse requires matching model, cache format and parallel layout. Recurrent `State`, encoder `Cross`, custom memory pools, `load_async=false`, and cross-TP Store layouts remain unsupported. Set Mooncake `protocol` to `tcp`; other transports are refused.
+
 These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
 
 - Dynamic KV scales and mixed layer KV dtypes (`kv_cache_dtype_skip_layers`).
 - LoRA settings past the engine's adapter terms: `--enable-lora` with a model or an online quantization whose load runs no adapter, such as the block-scaled FP8 Qwen3 8B or `--quantization fp8_per_tensor`, `--max-lora-rank` above 32, `--max-loras` above 2, `--lora-target-modules` that leave out an attention or MLP projection, `--lora-dtype` other than `auto` or `bfloat16`, `--fully-sharded-loras`, and LoRA on vision towers, experts or classification heads; an adapter saved as `adapter_model.bin` is refused when it loads.
 - Speculative decoding with a method other than `ngram`, `suffix` or `draft_model`, with a `rejection_sample_method` other than `standard`, or with a recurrent model; suffix decoding with a batch-size schedule (`num_speculative_tokens_per_batch_size`); a draft model with `draft_sample_method` `probabilistic`, `use_heterogeneous_vocab`, or a `kv_cache_dtype` outside the values above.
 - Expert parallelism.
-- KV connectors other than `RNGDOffloadingConnector` (`--kv-transfer-config`), among them vLLM's own `OffloadingConnector`, an encoder cache connector other than the encoder-only one above (`--ec-transfer-config`), and weight offloading to the host (`--cpu-offload-gb`, `--offload-group-size`).
+- KV connectors other than `RNGDOffloadingConnector` (`--kv-transfer-config`), among them vLLM's own `OffloadingConnector`; an encoder cache connector other than the encoder-only one above (`--ec-transfer-config`); and weight offloading to the host (`--cpu-offload-gb`, `--offload-group-size`).
 - Alternative KV-offload paths: LMCache (`--kv-offloading-backend lmcache`) and the simple CPU connector (`VLLM_USE_SIMPLE_KV_OFFLOAD=1`).
 - Quantizing at load: `--quantization` must name a quantized checkpoint's own method; a BF16 checkpoint takes only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor`, without `ignore`, `targets` or an activation override.
 - `--prefix-match-unit` for a hybrid model with `--mamba-cache-mode align`, because the plugin copies no cache blocks.
