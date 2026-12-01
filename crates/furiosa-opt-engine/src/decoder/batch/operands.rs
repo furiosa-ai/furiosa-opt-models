@@ -57,6 +57,7 @@ impl<W: AxisName> Plans<W> {
         Sequences: AxisName,
         KvHeads: AxisName,
         Head: AxisName,
+        D: Scalar,
     >(
         appended: &[Appended],
         kept: &[usize],
@@ -70,8 +71,8 @@ impl<W: AxisName> Plans<W> {
             return Err(invalid("live rows exceed the compiled envelope"));
         }
         let (slot, table) = (
-            Blocks::<KvHeads, Head>::ROW_STRIDE as usize,
-            Blocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
+            Blocks::<KvHeads, Head, D>::ROW_STRIDE as usize,
+            Blocks::<KvHeads, Head, D>::BLOCK_STRIDE as usize,
         );
         let mut plans = Self {
             positions: (0..Capacity::SIZE).map(int).collect::<io::Result<_>>()?,
@@ -153,18 +154,19 @@ impl<A> Batch<'_, A> {
         Head: AxisName,
         Waves: AxisName,
         W: AxisName,
+        D: Scalar,
     >(
         &self,
         group: usize,
         tiling: Tiling,
     ) -> io::Result<Vec<(Vec<i32>, usize)>> {
-        let plans = Plans::<W>::new::<Capacity, Reach, Sequences, KvHeads, Head>(
+        let plans = Plans::<W>::new::<Capacity, Reach, Sequences, KvHeads, Head, D>(
             &self.appended[group],
             &self.kept,
             tiling,
         )?;
         let items =
-            Plan::new::<KvHeads, G, Head, Waves, Reach>(&plans.decode, &plans.history, tiling);
+            Plan::new::<KvHeads, G, Head, Waves, Reach, D>(&plans.decode, &plans.history, tiling);
         let items = (items.reads()).map(|(values, words)| (values.to_vec(), words));
         let mut selected = plans.selected.clone();
         selected.resize(Capacity::SIZE, 0);
@@ -219,7 +221,7 @@ mod tests {
                 blocks: blocks.to_vec(),
             })
             .collect();
-        Plans::new::<Capacity, Reach, Sequences, KvHeads, Head>(&appended, kept, tiling)
+        Plans::new::<Capacity, Reach, Sequences, KvHeads, Head, bf16>(&appended, kept, tiling)
     }
 
     /// The plans of requests `(rows, cached, blocks)` in call row order, keeping `kept`.

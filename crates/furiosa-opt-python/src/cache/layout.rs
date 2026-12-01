@@ -1,5 +1,6 @@
 //! Packs selected decoder layers into a host buffer in the copy groups' order.
 
+use furiosa_opt_engine::decoder::PageFormat;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -23,13 +24,22 @@ pub(super) struct LayerLayout {
     pub(super) id: usize,
     /// Bytes per chip for one block of the layer.
     pub(super) page_bytes: usize,
+    /// Page encoding and K/V scale convention copied with the opaque page bytes.
+    pub(super) format: PageFormat,
     /// Byte range occupied by all chips of the layer, in chip order.
     pub(super) host_range: Range<usize>,
 }
 
+/// The per-layer inputs needed to pack one host buffer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LayerPageSpec {
+    pub(super) page_bytes: usize,
+    pub(super) format: PageFormat,
+}
+
 /// Derive one packed host buffer from validated formats and requested copy groups.
 pub(super) fn pack(
-    mut page_sizes: Vec<usize>,
+    mut layers: Vec<Option<LayerPageSpec>>,
     groups: &[Vec<usize>],
     chips: usize,
 ) -> Result<Arc<TransferLayout>, &'static str> {
@@ -42,12 +52,13 @@ pub(super) fn pack(
     for group in groups {
         let start = packed_layers.len();
         for &id in group {
-            let page_bytes = page_sizes
+            let LayerPageSpec { page_bytes, format } = layers
                 .get_mut(id)
-                .map(std::mem::take)
-                .ok_or("cache copy group names an unknown layer")?;
+                .ok_or("cache copy group names an unknown layer")?
+                .take()
+                .ok_or("cache copy groups must not repeat a layer")?;
             if page_bytes == 0 {
-                return Err("cache copy groups must not repeat a layer");
+                return Err("cache copy pages must not be empty");
             }
             if !page_bytes.is_multiple_of(8) {
                 return Err("cache layers need eight-byte-aligned pages");
@@ -59,6 +70,7 @@ pub(super) fn pack(
             packed_layers.push(LayerLayout {
                 id,
                 page_bytes,
+                format,
                 host_range: buffer_bytes..end,
             });
             buffer_bytes = end;
@@ -79,7 +91,16 @@ mod tests {
 
     #[test]
     fn packs_selected_layers_in_route_order() {
-        let layout = pack(vec![8, 16, 8, 16], &[vec![3, 0], vec![1]], 2).unwrap();
+        let layers = vec![8, 16, 8, 16]
+            .into_iter()
+            .map(|page_bytes| {
+                Some(LayerPageSpec {
+                    page_bytes,
+                    format: PageFormat::contiguous(vec![1, page_bytes], 1).unwrap(),
+                })
+            })
+            .collect();
+        let layout = pack(layers, &[vec![3, 0], vec![1]], 2).unwrap();
         let positions = layout
             .layers
             .iter()
@@ -88,8 +109,58 @@ mod tests {
         assert_eq!(positions, [(3, 16, 0..32), (0, 8, 32..48), (1, 16, 48..80)]);
         assert_eq!(layout.buffer_bytes, 80);
         assert_eq!(layout.groups, [0..2, 2..3]);
-        assert!(pack(vec![8, 16, 8, 16], &[vec![0], vec![0]], 2).is_err());
-        assert!(pack(vec![8, 16, 8, 16], &[vec![4]], 2).is_err());
-        assert!(pack(vec![8, 16, 8, 16], &[vec![0], vec![]], 2).is_err());
+        let layers = || {
+            vec![8, 16, 8, 16]
+                .into_iter()
+                .map(|page_bytes| {
+                    Some(LayerPageSpec {
+                        page_bytes,
+                        format: PageFormat::contiguous(vec![1, page_bytes], 1).unwrap(),
+                    })
+                })
+                .collect()
+        };
+        assert!(pack(layers(), &[vec![0], vec![0]], 2).is_err());
+        assert!(pack(layers(), &[vec![4]], 2).is_err());
+        assert!(pack(layers(), &[vec![0], vec![]], 2).is_err());
+        assert_eq!(
+            pack(
+                vec![Some(LayerPageSpec {
+                    page_bytes: 0,
+                    format: PageFormat::contiguous(vec![1, 8], 1).unwrap(),
+                })],
+                &[vec![0]],
+                2,
+            )
+            .unwrap_err(),
+            "cache copy pages must not be empty"
+        );
+    }
+
+    #[test]
+    fn carries_fp8_encoding_with_selected_page_bytes() {
+        let layers = vec![
+            Some(LayerPageSpec {
+                page_bytes: 8,
+                format: PageFormat::contiguous(vec![1, 8], 1).unwrap(),
+            }),
+            Some(LayerPageSpec {
+                page_bytes: 8,
+                format: PageFormat::fp8_e4m3(vec![1, 8]).unwrap(),
+            }),
+        ];
+        let layout = pack(layers, &[vec![1, 0]], 1).unwrap();
+        assert_eq!(layout.layers[0].id, 1);
+        assert_eq!(layout.layers[0].page_bytes, 8);
+        assert_eq!(
+            layout.layers[0].format.encoding,
+            furiosa_opt_engine::decoder::Encoding::Fp8E4M3UnitScale
+        );
+        assert_eq!(layout.layers[1].id, 0);
+        assert_eq!(
+            layout.layers[1].format.encoding,
+            furiosa_opt_engine::decoder::Encoding::Native
+        );
+        assert_eq!(layout.buffer_bytes, 16);
     }
 }

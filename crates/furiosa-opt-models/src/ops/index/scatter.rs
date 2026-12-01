@@ -7,6 +7,7 @@ use crate::ops::index::gather::RowStorage;
 use crate::ops::index::table::{self, Access, Length, Offsets};
 use crate::ops::normalization::Chunk;
 use crate::ops::normalization::{RowMajor, Spread};
+use crate::ops::pointwise::cast::CacheStoreScalar;
 use crate::ops::reduction::Selected;
 use crate::specialize::index::store;
 use crate::tensor::cache::Blocks;
@@ -771,6 +772,7 @@ pub(crate) struct Rows<
     Head: AxisName,
     R: AxisName,
     Chips: M + 'static = Chip,
+    D: MaterializableScalar = bf16,
 > {
     pub pair: (
         &'a HbmTensor<bf16, Chips, m![Reach, Heads, Head]>,
@@ -778,21 +780,23 @@ pub(crate) struct Rows<
     ),
     pub slot: &'a HbmTensor<i32, Chips, m![Reach]>,
     pub rows: Live<(), R>,
-    pub pool: Layer<&'a mut Blocks<Heads, Head, bf16, Chips>>,
+    pub pool: Layer<&'a mut Blocks<Heads, Head, D, Chips>>,
 }
 
 /// A store's `T` rows in DM, `P` a slice: each cluster copies and scatters its own four heads, so
 /// no scatter reads the other cluster's copy.
-type Token<Chips, T, const P: usize, Heads, Head> = DmTensor<
-    bf16,
-    Chips,
-    m![Heads / 4],
-    m![Heads % 4, T / { P } # 64],
-    m![T % { P }, KeyValue, Head],
->;
+type Token<Chips, T, const P: usize, Heads, Head, D = bf16> =
+    DmTensor<D, Chips, m![Heads / 4], m![Heads % 4, T / { P } # 64], m![T % { P }, KeyValue, Head]>;
 
-impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + 'static>
-    Rows<'a, Reach, Heads, Head, R, Chips>
+impl<
+    'a,
+    Reach: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    R: AxisName,
+    Chips: M + 'static,
+    D: CacheStoreScalar,
+> Rows<'a, Reach, Heads, Head, R, Chips, D>
 {
     /// Copies the `T` rows from `row` and writes each to its slot; `N` is `T`'s size.
     fn store<T: AxisName, const N: usize, const P: usize>(
@@ -801,7 +805,7 @@ impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M
         row: usize,
     ) {
         const { assert!(T::SIZE == N && P == per_slice(N)) };
-        let mut token = Token::<Chips, T, P, Heads, Head>::new();
+        let mut source = Token::<Chips, T, P, Heads, Head>::new();
         let (key, value) = self.pair;
         let window = |tensor: &'a HbmTensor<bf16, Chips, m![Reach, Heads, Head]>| {
             // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
@@ -814,16 +818,17 @@ impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M
         };
         window(key).to_dm_view(
             &mut device.tdma,
-            token
+            source
                 .view_mut()
                 .tile::<m![KeyValue], 1, m![T % { P }, KeyValue = 1 #{!} 2, Head]>(0),
         );
         window(value).to_dm_view(
             &mut device.tdma,
-            token
+            source
                 .view_mut()
                 .tile::<m![KeyValue], 1, m![T % { P }, KeyValue = 1 #{!} 2, Head]>(1),
         );
+        let token = D::encode(device, source);
         // SAFETY: the immutable window contains the store's slots in row order.
         let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
             self.slot
@@ -849,12 +854,14 @@ impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M
 
 /// Only the live rows write, each into its slot: stores of each of [`store::LENGTHS`], longest
 /// first, while the live rows fill one, then the rest a packet, then a row, at a time.
-impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + 'static>
-    Op<Rows<'_, Reach, Heads, Head, R, Chips>> for Scatter
+impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + 'static, D>
+    Op<Rows<'_, Reach, Heads, Head, R, Chips, D>> for Scatter
+where
+    D: CacheStoreScalar,
 {
     type Output = ();
 
-    fn forward(&self, device: &mut Device, mut rows: Rows<'_, Reach, Heads, Head, R, Chips>) {
+    fn forward(&self, device: &mut Device, mut rows: Rows<'_, Reach, Heads, Head, R, Chips, D>) {
         const LONG: usize = store::LENGTHS[0];
         const MEDIUM: usize = store::LENGTHS[1];
         const SHORT: usize = store::LENGTHS[2];

@@ -5,7 +5,7 @@
 
 mod common;
 
-use furiosa_opt_engine::{Decoder, decoder};
+use furiosa_opt_engine::{Decoder, Quantization, decoder};
 use furiosa_opt_models::load::{Context, Load, LoadError, Shapes};
 use furiosa_opt_models::models::Implements;
 use furiosa_opt_models::models::decoder::attention::{self, qwen3};
@@ -82,8 +82,8 @@ fn rejects_invalid_headers() {
     }
 }
 
-/// The BF16 Qwen3-8B causal line serves only a BF16 checkpoint, and the block-FP8 tree only a
-/// block-FP8 one.
+/// The BF16 Qwen3-8B causal line serves BF16 weights with BF16 or unit-scale FP8 KV; the separate
+/// block-FP8 tree serves only its block-FP8 checkpoint.
 #[test]
 fn one_line_serves_each_precision() {
     let (bf16, fp8) = (QWEN3_8B.checkpoint(), QWEN3_8B_FP8.checkpoint());
@@ -94,6 +94,35 @@ fn one_line_serves_each_precision() {
     ));
     assert_eq!(qwen3::fp8::ForCausalLM::scope(&fp8).unwrap(), "");
     assert!(qwen3::fp8::ForCausalLM::scope(&bf16).is_err());
-    let model = Decoder::new(&bf16, decoder::Options::new()).unwrap();
-    assert_eq!((model.size(), model.precision()), ("8B", Dtype::BF16));
+    let config = Decoder::new(&bf16, decoder::Options::new()).unwrap();
+    assert_eq!((config.size(), config.precision()), ("8B", Dtype::BF16));
+    let fp8_cache = Decoder::new(&bf16, decoder::Options::new()
+        .kv_cache(Dtype::F8_E4M3))
+        .unwrap();
+    assert_eq!(
+        (
+            fp8_cache.size(),
+            fp8_cache.precision(),
+            fp8_cache.kv_cache()
+        ),
+        ("8B", Dtype::BF16, Dtype::F8_E4M3)
+    );
+}
+
+/// FP8 KV admission comes from a matching registry implementation, not from the weight dtype.
+#[test]
+fn fp8_cache_refuses_other_qwen3_precision_combinations() {
+    let error = Decoder::new(&QWEN3_8B_FP8.checkpoint(), decoder::Options::new()
+        .kv_cache(Dtype::F8_E4M3))
+        .unwrap_err();
+    assert!(matches!(error, LoadError::Unsupported { .. }), "{error}");
+
+    let error = Decoder::new(&QWEN3_8B.checkpoint(), decoder::Options::new()
+        .quantization(Quantization::Fp8PerTensor)
+        .kv_cache(Dtype::F8_E4M3))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        LoadError::Unsupported { ref name, .. } if name == "kv_cache"
+    ));
 }

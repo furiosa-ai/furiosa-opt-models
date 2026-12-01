@@ -135,8 +135,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
     /// An item tensor on the token slices of a cluster's 64 columns, `E` its elements.
     type PackedDm<D: Scalar, E: M> = Self::ItemDm<m![Column, Block / 4], D, E>;
     type PackedVrf<D: MaterializableScalar, E: M> = Self::ItemVrf<m![Column, Block / 4], D, E>;
-    type PackedInDm =
-        Self::PackedDm<bf16, m![Slot, KeyValue, KvHeads % ({ Local<KvHeads> }), Head]>;
+    type PackedInDm<D: Scalar> =
+        Self::PackedDm<D, m![Slot, KeyValue, KvHeads % ({ Local<KvHeads> }), Head]>;
     type PackedKeys = Self::PackedDm<i32, m![Pack, Slot]>;
     /// Four consecutive waves' lane limits of each column, wave `w`'s at `w % 4`, on each of its
     /// token slices: a pair of waves arrives while the pair before it is still being read.

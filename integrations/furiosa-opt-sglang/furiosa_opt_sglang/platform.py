@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
     from transformers import PretrainedConfig
 
-CacheDtype = Literal["auto", "bf16", "bfloat16", "fp8", "fp8_e4m3"]
+CacheDtype = Literal["auto", "bf16", "bfloat16", "fp8_e4m3"]
 # SGLang's spellings of a `--kv-cache-dtype` of one element type, under the engine's dtype name;
 # `auto` keeps the engine's. Whether a model caches in that dtype is the engine's to decide.
 CACHE_DTYPES: Final[Mapping[CacheDtype, str | None]] = MappingProxyType(
@@ -34,7 +34,6 @@ CACHE_DTYPES: Final[Mapping[CacheDtype, str | None]] = MappingProxyType(
         "auto": None,
         "bf16": "bfloat16",
         "bfloat16": "bfloat16",
-        "fp8": "float8_e4m3fn",
         "fp8_e4m3": "float8_e4m3fn",
     }
 )
@@ -138,7 +137,7 @@ class Resolved(Served):
     )
     kv_cache_dtype: CacheDtype = Field(
         description=(
-            "names the engine a cache dtype only for --kv-cache-dtype auto, bf16, bfloat16, fp8 "
+            "names the engine a cache dtype only for --kv-cache-dtype auto, bf16, bfloat16 "
             "or fp8_e4m3"
         )
     )

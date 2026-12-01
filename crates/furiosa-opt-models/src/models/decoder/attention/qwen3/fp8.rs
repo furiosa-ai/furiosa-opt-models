@@ -106,7 +106,6 @@ impl Implements for ForCausalLM {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Bound;
     use super::*;
     use crate::load::Checkpoint;
     use crate::models::decoder::attention::extra_large::Hidden;

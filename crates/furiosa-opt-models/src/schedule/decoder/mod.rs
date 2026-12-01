@@ -41,7 +41,7 @@ use crate::modules::generic::collection::View;
 use crate::modules::language::{Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
 use crate::modules::residual::Residual;
-use crate::ops::attention::full::paged::Retained;
+use crate::ops::attention::full::paged::{CacheFetch, Retained};
 use crate::ops::embedding;
 use crate::ops::index::{gather::Gather, scatter::Scatter};
 use crate::ops::linear::query::group::{Group, TilePair, Tiles};
@@ -71,7 +71,7 @@ mod rows;
 pub struct Tokenwise<A, B>(pub A, pub B);
 
 /// A decoder run by its family's loops over its layers and its row tiles.
-pub struct Decoder<M>(pub M);
+pub struct Decoder<M, D = bf16>(pub M, PhantomData<D>);
 
 /// The catalog's layer of the size `Z` whose projections hold form `P`: a [`Layer`] of the
 /// form's leaves.
@@ -832,6 +832,7 @@ impl<
     Z,
     P,
     T,
+    D,
     const DEPTH: usize,
     H,
     const E: usize,
@@ -844,8 +845,8 @@ impl<
     Module<
         &'i mut launch::Input<'a, Z>,
         Env,
-        launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH]>>,
-    > for Decoder<&'m launch::Base<Z, P>>
+        launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH], D>>,
+    > for Decoder<&'m launch::Base<Z, P>, D>
 where
     Z: Geometry<
             KvHeads = KvHeads,
@@ -858,6 +859,7 @@ where
         + 'static,
     H: Tiled<Capacity = axis::Rows<C>, Last = axis::Rows<L>>,
     P: Form,
+    D: Scalar + CacheFetch,
     T: States,
     swiglu::Down<Intermediate<Z>>: AxisName,
     Catalog<P, Z>: View<DEPTH, Layer = Catalog<P, Z>> + Cut<Z, T, Landed = OL, First = DF>,
@@ -871,7 +873,7 @@ where
         &self,
         device: &mut Device,
         _: Env,
-        body: launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH]>>,
+        body: launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH], D>>,
         input: &'i mut launch::Input<'a, Z>,
     ) -> Self::Output {
         let model = self.0;
@@ -896,7 +898,7 @@ where
         // to its range of the cache before, the deferred rows after.
         let attend = |device: &mut Device,
                       layer: &Catalog<P, Z>,
-                      mut pool: cache::Layer<&mut Blocks<KvHeads, Head>>,
+                      mut pool: cache::Layer<&mut Blocks<KvHeads, Head, D>>,
                       places: &mut Places<Z>| {
             let Sequential(Residual(_, attention, _), Residual(_, mlp, _)) = layer;
             let Attention {
@@ -997,12 +999,16 @@ type Loops<'a, Z> = (Rows<Z>, &'a Selected<Capacity<Z>>);
 
 /// A launch of the catalog's causal model: its base model's loops, then the selected rows' greedy
 /// tokens.
-impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L, Env>
-    Module<&'i mut launch::Input<'a, Z>, Env, launch::State<'s, Z, L>>
+impl<'i, 'a, 's, 'b, Z: Geometry + Decode + 'static, B, P: Form, L, D: Scalar, Env>
+    Module<&'i mut launch::Input<'a, Z>, Env, launch::State<'s, Z, launch::Stack<'b, L, D>>>
     for ForCausalLM<Z, launch::Over<Z, B, P>, LmHead<Z, Hbm>, P>
 where
-    for<'m> Decoder<&'m launch::Over<Z, B, P>>:
-        Module<&'i mut launch::Input<'a, Z>, Env, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
+    for<'m> Decoder<&'m launch::Over<Z, B, P>, D>: Module<
+            &'i mut launch::Input<'a, Z>,
+            Env,
+            launch::Body<'s, Z, launch::Stack<'b, L, D>>,
+            Output = Loops<'a, Z>,
+        >,
 {
     type Output = ();
 
@@ -1010,22 +1016,30 @@ where
         &self,
         device: &mut Device,
         env: Env,
-        state: launch::State<'s, Z, L>,
+        state: launch::State<'s, Z, launch::Stack<'b, L, D>>,
         input: &'i mut launch::Input<'a, Z>,
     ) {
         let (body, tokens) = state;
-        let (head, selected) = Decoder(&self.model).forward(&mut *device, env, body, input);
+        let (head, selected) =
+            Decoder::<_, D>(&self.model, PhantomData).forward(&mut *device, env, body, input);
         self.lm_head.read(device, &head, selected, tokens);
     }
 }
 
 /// A launch of the catalog's base model: its loops, then the selected rows' hidden values.
-impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L, Env>
-    Module<&'i mut launch::Input<'a, Z>, Env, launch::State<'s, Z, L, launch::Values<Z>>>
-    for launch::Over<Z, B, P>
+impl<'i, 'a, 's, 'b, Z: Geometry + Decode + 'static, B, P: Form, L, D: Scalar, Env>
+    Module<
+        &'i mut launch::Input<'a, Z>,
+        Env,
+        launch::State<'s, Z, launch::Stack<'b, L, D>, launch::Values<Z>>,
+    > for launch::Over<Z, B, P>
 where
-    for<'m> Decoder<&'m Self>:
-        Module<&'i mut launch::Input<'a, Z>, Env, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
+    for<'m> Decoder<&'m Self, D>: Module<
+            &'i mut launch::Input<'a, Z>,
+            Env,
+            launch::Body<'s, Z, launch::Stack<'b, L, D>>,
+            Output = Loops<'a, Z>,
+        >,
 {
     type Output = ();
 
@@ -1033,23 +1047,31 @@ where
         &self,
         device: &mut Device,
         env: Env,
-        state: launch::State<'s, Z, L, launch::Values<Z>>,
+        state: launch::State<'s, Z, launch::Stack<'b, L, D>, launch::Values<Z>>,
         input: &'i mut launch::Input<'a, Z>,
     ) {
         let (body, rows) = state;
-        let (head, selected) = Decoder(self).forward(&mut *device, env, body, input);
+        let (head, selected) =
+            Decoder::<_, D>(self, PhantomData).forward(&mut *device, env, body, input);
         selected.hidden(device, &head, rows);
     }
 }
 
 /// A launch of the catalog's sequence classifier: its base model's loops, then the selected rows'
 /// scores.
-impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L, Env>
-    Module<&'i mut launch::Input<'a, Z>, Env, launch::State<'s, Z, L, launch::Scores<Z>>>
-    for ForSequenceClassification<Z, launch::Over<Z, B, P>, Classifier<Width<Z>>, P>
+impl<'i, 'a, 's, 'b, Z: Geometry + Decode + 'static, B, P: Form, L, D: Scalar, Env>
+    Module<
+        &'i mut launch::Input<'a, Z>,
+        Env,
+        launch::State<'s, Z, launch::Stack<'b, L, D>, launch::Scores<Z>>,
+    > for ForSequenceClassification<Z, launch::Over<Z, B, P>, Classifier<Width<Z>>, P>
 where
-    for<'m> Decoder<&'m launch::Over<Z, B, P>>:
-        Module<&'i mut launch::Input<'a, Z>, Env, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
+    for<'m> Decoder<&'m launch::Over<Z, B, P>, D>: Module<
+            &'i mut launch::Input<'a, Z>,
+            Env,
+            launch::Body<'s, Z, launch::Stack<'b, L, D>>,
+            Output = Loops<'a, Z>,
+        >,
 {
     type Output = ();
 
@@ -1057,11 +1079,12 @@ where
         &self,
         device: &mut Device,
         env: Env,
-        state: launch::State<'s, Z, L, launch::Scores<Z>>,
+        state: launch::State<'s, Z, launch::Stack<'b, L, D>, launch::Scores<Z>>,
         input: &'i mut launch::Input<'a, Z>,
     ) {
         let (body, scores) = state;
-        let (head, selected) = Decoder(&self.model).forward(&mut *device, env, body, input);
+        let (head, selected) =
+            Decoder::<_, D>(&self.model, PhantomData).forward(&mut *device, env, body, input);
         self.score.read(device, &head, selected, scores);
     }
 }

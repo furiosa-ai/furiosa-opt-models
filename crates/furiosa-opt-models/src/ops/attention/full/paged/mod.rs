@@ -22,6 +22,7 @@ use std::marker::PhantomData;
 use crate::ops::index::gather::Gather;
 use crate::ops::index::table::FIELDS;
 use crate::tensor::cache::{Blocks, Layer};
+pub(crate) use gqa::items::CacheFetch;
 use gqa::items::SINKS;
 use gqa::items::Shape;
 use gqa::items::{GroupTile, Tiled};
@@ -105,7 +106,16 @@ impl<
         ids: &[i32],
         tiling: Tiling,
     ) -> io::Result<Vec<(Vec<i32>, usize)>> {
-        let items = Plan::new::<KvHeads, G, Head, Waves, Sinked<R>>(segments, ids, tiling);
+        Self::sequential_with_cache::<R, bf16>(segments, ids, tiling)
+    }
+
+    /// Like [`Work::sequential`], with block offsets for cache pages whose elements have type `D`.
+    pub fn sequential_with_cache<R: AxisName, D: Scalar>(
+        segments: &[[i32; FIELDS]],
+        ids: &[i32],
+        tiling: Tiling,
+    ) -> io::Result<Vec<(Vec<i32>, usize)>> {
+        let items = Plan::new::<KvHeads, G, Head, Waves, Sinked<R>, D>(segments, ids, tiling);
         let items = items.reads().map(|(read, words)| (read.to_vec(), words));
         let chunks = chunks::Plan::<W>::new::<Sequences>().reads()?;
         Ok(items.chain(chunks).collect())
@@ -151,8 +161,8 @@ impl<
 /// The history a scheduled step attends: the layer's range of the pool of committed and item
 /// rows' keys and values, and the launch rows' as the projection retains them; `read` reads the
 /// pool's blocks.
-pub struct Retained<'a, Reach: AxisName, Heads: AxisName, Head: AxisName> {
-    pub pool: Layer<&'a Blocks<Heads, Head>>,
+pub struct Retained<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, D: Scalar = bf16> {
+    pub pool: Layer<&'a Blocks<Heads, Head, D>>,
     pub key: &'a HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
     pub value: &'a HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
     pub read: &'a Gather,
@@ -221,11 +231,12 @@ impl<
     H,
     G,
     Env: Copy,
+    D: CacheFetch,
 >
     Module<
         (
             &Rows<Reach, Heads, Groups, Head>,
-            &Retained<'_, Reach, Heads, Head>,
+            &Retained<'_, Reach, Heads, Head, D>,
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
             (&H, &mut G),
             &mut Rows<Reach, Heads, Groups, Head>,
@@ -245,7 +256,7 @@ where
         _: &mut (),
         (query, history, work, (boundary, state), attended): (
             &Rows<Reach, Heads, Groups, Head>,
-            &Retained<'_, Reach, Heads, Head>,
+            &Retained<'_, Reach, Heads, Head, D>,
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
             (&H, &mut G),
             &mut Rows<Reach, Heads, Groups, Head>,
@@ -297,11 +308,12 @@ impl<
     W: AxisName,
     L: AxisName,
     Env: Copy,
+    D: CacheFetch,
 >
     Module<
         (
             &Rows<Reach, Heads, Groups, Head>,
-            Retained<'a, Reach, Heads, Head>,
+            Retained<'a, Reach, Heads, Head, D>,
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
         ),
         Env,
@@ -317,7 +329,7 @@ impl<
         _: &mut (),
         (query, history, work): (
             &Rows<Reach, Heads, Groups, Head>,
-            Retained<'a, Reach, Heads, Head>,
+            Retained<'a, Reach, Heads, Head, D>,
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
         ),
     ) -> Self::Output {
@@ -366,11 +378,12 @@ impl<
     Waves: AxisName,
     W: AxisName,
     Env: Copy,
+    D: CacheFetch,
 >
     Module<
         (
             &Live<attention::Heads<R, Heads, Groups, Head>, R>,
-            Layer<&Blocks<Heads, Head>>,
+            Layer<&Blocks<Heads, Head, D>>,
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
         ),
         Env,
@@ -386,7 +399,7 @@ impl<
         _: &mut (),
         (query, pool, work): (
             &Live<attention::Heads<R, Heads, Groups, Head>, R>,
-            Layer<&Blocks<Heads, Head>>,
+            Layer<&Blocks<Heads, Head, D>>,
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
         ),
     ) -> Self::Output {

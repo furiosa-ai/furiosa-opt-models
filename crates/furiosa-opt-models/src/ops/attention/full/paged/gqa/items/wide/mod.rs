@@ -192,7 +192,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
     /// An item tensor on the token slices of a cluster's 16 columns, `E` its elements.
     pub(super) type WideDm<D: Scalar, E: M> = Self::ItemDm<ColumnSlices<m![Block]>, D, E>;
     type WideVrf<D: MaterializableScalar, E: M> = Self::ItemVrf<ColumnSlices<m![Block]>, D, E>;
-    type WideInDm = Self::WideDm<bf16, m![Time, KeyValue, KvHeads % ({ Local<KvHeads> }), Head]>;
+    type WideInDm<D: Scalar> =
+        Self::WideDm<D, m![Time, KeyValue, KvHeads % ({ Local<KvHeads> }), Head]>;
     type WideKeys = Self::WideDm<i32, m![Time]>;
     /// A column's limit on each of its token slices.
     type WideLimit = Self::WideDm<i32, m![1 # 8]>;
