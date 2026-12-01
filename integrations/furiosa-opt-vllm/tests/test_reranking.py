@@ -38,6 +38,7 @@ def score(llm: "LLM", query: str, documents: list[str]) -> list[float]:
 
 
 @pytest.mark.feature("Reranking")
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_reranking_matches_transformers(row: dict[str, Any], llm: "LLM") -> None:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -58,6 +59,7 @@ def test_reranking_matches_transformers(row: dict[str, Any], llm: "LLM") -> None
     torch.testing.assert_close(actual, torch.stack(expected), atol=0.01, rtol=0.02)
 
 
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_prefix_cache(llm: "LLM") -> None:
     # A query no other test sends, so the first request misses the cache.
     query = "Which city is the capital of France?"
