@@ -109,7 +109,13 @@ impl Placement {
 impl Plan {
     /// The items of packed rows `segments`, whose block IDs are `ids`, tiled as `tiling` says;
     /// `Reach` holds the attended rows, its last [`SINKS`] the column lanes' sinks.
-    pub(in super::super) fn new<KvHeads: AxisName, G: AxisName, Head: AxisName, Reach: AxisName>(
+    pub(in super::super) fn new<
+        KvHeads: AxisName,
+        G: AxisName,
+        Head: AxisName,
+        Reach: AxisName,
+        D: Scalar,
+    >(
         segments: &[&[i32; FIELDS]],
         ids: &[i32],
         tiling: Tiling,
@@ -163,7 +169,7 @@ impl Plan {
             let table = usize::try_from(segments[row][TABLE]).expect("a table index");
             for round in 0..rounds {
                 entries[column * Round::SIZE + base + round] =
-                    ids[table + round * columns + place] * Blocks::<KvHeads, Head>::BLOCK_STRIDE;
+                    ids[table + round * columns + place] * Blocks::<KvHeads, Head, D>::BLOCK_STRIDE;
             }
             if rounds > 0 {
                 lengths[column] = lengths[column].max(int(base + rounds));
@@ -283,7 +289,7 @@ mod tests {
             firsts.push(next);
             next += used;
         }
-        let plan = Plan::new::<KvHeads, Groups, Head, Reach>(
+        let plan = Plan::new::<KvHeads, Groups, Head, Reach, bf16>(
             &segments.iter().collect::<Vec<_>>(),
             &ids,
             Tiling::Adaptive,

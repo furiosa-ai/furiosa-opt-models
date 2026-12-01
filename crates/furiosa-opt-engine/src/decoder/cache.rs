@@ -10,7 +10,8 @@
 
 use super::Decoder;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
-use furiosa_opt_std::prelude::{Device, HbmBuffer};
+use furiosa_opt_models::tensor::memory::Dtype;
+use furiosa_opt_std::prelude::{Device, HbmBuffer, Scalar, bf16, f8e4m3};
 use std::any::Any;
 use std::io;
 use std::mem;
@@ -53,6 +54,35 @@ pub struct PageFormat {
     pub shape: Vec<usize>,
     /// Byte stride of each dimension.
     pub strides: Vec<usize>,
+    /// Storage encoding, including the K/V scale convention for encoded cache values.
+    pub encoding: Encoding,
+}
+
+/// The bytes in a cache page and the decoding convention used for its keys and values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    /// Values are stored directly in the scalar named by the page element size.
+    Native,
+    /// E4M3 codes use unit K/V scales. Non-unit scales are not supported by this cache path.
+    Fp8E4M3UnitScale,
+}
+
+/// A scalar type that a decoder can store in its KV cache.
+pub trait CacheElement: Scalar {
+    /// The scalar's runtime dtype.
+    const DTYPE: Dtype;
+    /// The encoding and scale convention represented by cache pages of this scalar.
+    const ENCODING: Encoding;
+}
+
+impl CacheElement for bf16 {
+    const DTYPE: Dtype = Dtype::BF16;
+    const ENCODING: Encoding = Encoding::Native;
+}
+
+impl CacheElement for f8e4m3 {
+    const DTYPE: Dtype = Dtype::F8_E4M3;
+    const ENCODING: Encoding = Encoding::Fp8E4M3UnitScale;
 }
 
 impl PageFormat {
@@ -79,7 +109,15 @@ impl PageFormat {
             element_bytes,
             shape,
             strides,
+            encoding: Encoding::Native,
         })
+    }
+
+    /// A contiguous E4M3 page whose K/V tensors use unit scales.
+    pub fn fp8_e4m3(shape: Vec<usize>) -> io::Result<Self> {
+        let mut format = Self::contiguous(shape, 1)?;
+        format.encoding = Encoding::Fp8E4M3UnitScale;
+        Ok(format)
     }
 
     fn validate(&self, page_bytes: usize, block: usize) -> io::Result<()> {
@@ -91,6 +129,9 @@ impl PageFormat {
                 "cache page format has invalid dimensions: element_bytes={}, shape={:?}, strides={:?}",
                 self.element_bytes, self.shape, self.strides
             )));
+        }
+        if self.encoding == Encoding::Fp8E4M3UnitScale && self.element_bytes != 1 {
+            return Err(invalid("FP8 cache pages must use one-byte elements"));
         }
         if self.shape[0] != block || self.shape.iter().any(|&dim| dim == 0) {
             return Err(invalid_cache(format!(
@@ -468,6 +509,21 @@ impl<V: Send + 'static> Drop for Lent<'_, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fp8_page_format_records_unit_scale() {
+        let format = PageFormat::fp8_e4m3(vec![16, 2, 8]).unwrap();
+        assert_eq!(format.element_bytes, 1);
+        assert_eq!(format.encoding, Encoding::Fp8E4M3UnitScale);
+        assert!(format.validate(256, 16).is_ok());
+
+        let mut malformed = format;
+        malformed.element_bytes = 2;
+        assert_eq!(
+            malformed.validate(512, 16).unwrap_err().to_string(),
+            "FP8 cache pages must use one-byte elements"
+        );
+    }
     use std::ops::Range;
 
     fn pool(block: usize, bytes: usize) -> Pool {
@@ -694,6 +750,7 @@ mod tests {
             element_bytes: 2,
             shape: vec![16, 2],
             strides: vec![8, 2],
+            encoding: Encoding::Native,
         };
         assert_eq!(
             spec.validate().unwrap_err().to_string(),
@@ -703,6 +760,7 @@ mod tests {
             element_bytes: 2,
             shape: vec![8, 8],
             strides: vec![16, 2],
+            encoding: Encoding::Native,
         };
         assert_eq!(
             spec.validate().unwrap_err().to_string(),
@@ -731,6 +789,7 @@ mod tests {
                         element_bytes: 2,
                         shape: shape.to_vec(),
                         strides: strides.to_vec(),
+                        encoding: Encoding::Native,
                     },
                 }],
                 groups: vec![Group {
