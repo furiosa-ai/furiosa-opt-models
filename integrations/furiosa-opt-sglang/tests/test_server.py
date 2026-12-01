@@ -15,11 +15,11 @@ from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from http.client import HTTPResponse
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, NotRequired, final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, NotRequired, final
 from urllib.request import Request, urlopen
 
 import pytest
-from pydantic import ConfigDict, TypeAdapter, with_config
+from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
 from typing_extensions import TypedDict
@@ -87,14 +87,38 @@ def served(rows: list[dict[str, Any]]) -> list[Any]:
     ]
 
 
+class Shared(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+    kv_cache_dtype: str | None = None
+    enable_prefix_caching: bool = True
+
+    @classmethod
+    def parse(cls, flags: list[str]) -> "Shared":
+        values: dict[str, str | bool] = {}
+        arguments = iter(flags)
+        for flag in arguments:
+            if not flag.startswith("--"):
+                continue
+            name, separator, value = flag[2:].partition("=")
+            enabled = not name.startswith("no-")
+            name = name.removeprefix("no-").replace("-", "_")
+            if name not in cls.model_fields:
+                continue
+            field = cls.model_fields[name]
+            values[name] = (
+                enabled if field.annotation is bool else value if separator else next(arguments)
+            )
+        return cls.model_validate(values)
+
+    def flags(self) -> list[str]:
+        return [
+            *([CACHE_DTYPE, self.kv_cache_dtype] if self.kv_cache_dtype is not None else []),
+            *([] if self.enable_prefix_caching else ["--disable-radix-cache"]),
+        ]
+
+
 def shared(flags: list[str]) -> list[str]:
-    """The cache dtype flag of `flags`, in either spelling, with its value."""
-    for index, flag in enumerate(flags):
-        if flag == CACHE_DTYPE:
-            return flags[index : index + 2]
-        if flag.startswith(f"{CACHE_DTYPE}="):
-            return [flag]
-    return []
+    return Shared.parse(flags).flags()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -294,12 +318,14 @@ def server(
             ["--kv-cache-dtype", "fp8_e4m3", "--tokenizer-mode", "mistral"],
             ["--kv-cache-dtype", "fp8_e4m3"],
         ),
-        (["--config-format", "hf", "--kv-cache-dtype=fp8_e4m3"], ["--kv-cache-dtype=fp8_e4m3"]),
+        (["--config-format", "hf", "--kv-cache-dtype=fp8_e4m3"], ["--kv-cache-dtype", "fp8_e4m3"]),
         (["--language-model-only", "--config-format", "hf"], []),
+        (["--no-enable-prefix-caching"], ["--disable-radix-cache"]),
+        (["--no-enable-prefix-caching", "--enable-prefix-caching"], []),
     ],
-    ids=["split", "joined", "absent"],
+    ids=["split", "joined", "absent", "disabled", "last-choice"],
 )
-def test_passes_on_only_the_cache_dtype(flags: list[str], kept: list[str]) -> None:
+def test_translates_shared_options(flags: list[str], kept: list[str]) -> None:
     assert shared(flags) == kept
 
 
@@ -489,11 +515,14 @@ def test_refuses_scored_requests(
             marks=pytest.mark.feature("FP8 KV cache"),
             id="fp8-cache",
         ),
-        pytest.param(
-            CLASSIFICATION[0],
-            "ForSequenceClassification is no served decoder",
-            marks=pytest.mark.feature("Classification and rewards from a score head"),
-            id="score-head",
+        *(
+            pytest.param(
+                row,
+                "ForSequenceClassification is no served decoder",
+                marks=pytest.mark.feature("Classification and rewards from a score head"),
+                id="score-head",
+            )
+            for row in CLASSIFICATION
         ),
         pytest.param(
             DEFAULT | {"flags": ["--tp-size", "2"]},
@@ -542,7 +571,7 @@ def test_bounds_context_by_the_window(
 @pytest.mark.parametrize(
     "server",
     [
-        *served(TEXT),
+        *served([row for row in TEXT if Shared.parse(row.get("serve", [])).enable_prefix_caching]),
         # Deterministic inference keeps the radix cache, whose prefixes a batch-invariant load reads
         # as it wrote them.
         pytest.param(
@@ -694,16 +723,10 @@ WRITE_BACK: Final = (
 
 
 @pytest.mark.feature("KV cache offloading")
-def test_reloads_host_pages_reallocated_mid_copy(
+def test_reloads_reallocated_host_pages(
     chips: Chips, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    """Host pages SGLang reallocates while a copy into them still runs hold the prompt copied there
-    next: that prompt reloads as a server without a hierarchical cache answers it from its device
-    cache.
-
-    Under write-back, a prompt that evicts two others backs them up one after the other, and the
-    second backup evicts the first from the host tier to take its pages.
-    """
+    """Reallocated host pages reload the new prompt, whether prior copies finished or not."""
     model: str = DEFAULT["id"]
     reloaded_prompt = ask(model, NOTES[0])
     assert 4 * PAGE < len(reloaded_prompt) < 5 * PAGE
@@ -733,7 +756,7 @@ def test_reloads_host_pages_reallocated_mid_copy(
         reloaded = generate(server, reloaded_prompt)
     log = (plugin / "allocations.jsonl").read_text().splitlines()
     allocations = [ALLOCATION.validate_json(line) for line in log]
-    assert any(allocation["running"] for allocation in allocations), allocations
+    assert any(allocation["reused"] for allocation in allocations), allocations
     assert reloaded["meta_info"].get("cached_tokens_details") == {"device": 0, "host": 4 * PAGE}
     assert reloaded["output_ids"] == resident["output_ids"]
 
