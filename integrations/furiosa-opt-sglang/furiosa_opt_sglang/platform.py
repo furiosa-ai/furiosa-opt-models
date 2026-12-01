@@ -114,11 +114,9 @@ class Resolved(Served):
     enable_return_hidden_states: Unset
     enable_return_routed_experts: Unset
     enable_return_indexer_topk: Unset
-    enable_watermark: Unset = Field(
-        description="serves no watermarking, which samples from scores the engine does not return"
-    )
+    enable_watermark: bool = False
     enable_strict_thinking: Unset = Field(
-        description="serves no strict thinking, which masks scores the engine does not return"
+        description="serves no strict thinking score mask; omit --enable-strict-thinking"
     )
     dllm_algorithm: Unset
     enable_unified_memory: Unset

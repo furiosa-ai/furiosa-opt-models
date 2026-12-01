@@ -1,6 +1,7 @@
 //! Heads that read a body's output: readouts, poolers, and retrieval, sparse and masked heads.
 
-pub use readout::Selected;
+pub(crate) use readout::ReadoutInto;
+pub use readout::{LogitsOutput, Selected};
 
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::embedding::{Embedding, Table};
@@ -20,26 +21,6 @@ use std::borrow::Borrow;
 use std::marker::PhantomData;
 
 mod readout;
-
-/// Applies a head to borrowed body output and returns only the head output; the body and the head
-/// read under the names their family gives them.
-pub type Readout<Body, Head> = Then<Body, Head>;
-
-impl<Body, Head> Readout<Body, Head> {
-    /// The body whose output the head reads, so a family names it through its catalog binding.
-    pub type Body = Body;
-
-    /// The head that reads the body's output, so a family names it through its catalog binding.
-    pub type Head = Head;
-
-    pub const fn body(&self) -> &Body {
-        &self.0
-    }
-
-    pub const fn head(&self) -> &Head {
-        &self.1
-    }
-}
 
 /// Returns both body features and the head output computed from those features.
 #[derive(Clone, DeviceSend)]
@@ -150,6 +131,26 @@ pub struct RetrievalHead<Dense, Tokens, Sparse> {
     pub dense: Dense,
     pub tokens: Tokens,
     pub sparse: Sparse,
+}
+
+/// Applies a head to borrowed body output and returns only the head output; the body and the head
+/// read under the names their family gives them.
+pub type Readout<Body, Head> = Then<Body, Head>;
+
+impl<Body, Head> Readout<Body, Head> {
+    /// The body whose output the head reads, so a family names it through its catalog binding.
+    pub type Body = Body;
+
+    /// The head that reads the body's output, so a family names it through its catalog binding.
+    pub type Head = Head;
+
+    pub const fn body(&self) -> &Body {
+        &self.0
+    }
+
+    pub const fn head(&self) -> &Head {
+        &self.1
+    }
 }
 
 /// The state holds the dense head's slot, the token head's and the sparse head's.
@@ -278,6 +279,10 @@ pub(crate) type InDm<'a, H, V> = Greedy<
     Argmax<V, Chip, Columns<H, V, i32>>,
 >;
 
+/// A greedy head's projection with its bias columns in data memory, without argmax ranks.
+pub(crate) type InDmProjection<'a, H, V> =
+    Affine<&'a HbmTensor<bf16, Chip, m![V, H]>, Columns<H, V, f32>>;
+
 /// A greedy head whose projection's weight, bias and argmax ranks are held as `W`, `B` and `I`:
 /// HBM tensors, or borrows of them in a borrowed tree.
 type Tree<H, V, W, B, I> = Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>>;
@@ -290,13 +295,15 @@ where
 {
     /// This head with its bias and indices written in data memory.
     pub(crate) fn to_dm(&self, device: &mut Device) -> InDm<'_, H, V> {
+        Greedy::new(self.to_dm_projection(device), self.argmax.to_dm(device))
+    }
+
+    /// This head's projection and bias in data memory, without copying unused argmax ranks.
+    pub(crate) fn to_dm_projection(&self, device: &mut Device) -> InDmProjection<'_, H, V> {
         let columns = ToDm::<H>(PhantomData);
-        Greedy::new(
-            Affine::new(
-                self.head.weight.borrow(),
-                columns.forward(&mut *device, (), &mut (), self.head.bias.borrow()),
-            ),
-            self.argmax.to_dm(device),
+        Affine::new(
+            self.head.weight.borrow(),
+            columns.forward(&mut *device, (), &mut (), self.head.bias.borrow()),
         )
     }
 }

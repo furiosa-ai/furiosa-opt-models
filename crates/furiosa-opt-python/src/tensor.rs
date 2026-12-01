@@ -705,7 +705,7 @@ impl HostTensor {
         Ok(())
     }
 
-    /// Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
+    /// Return a host snapshot; NumPy widens stored BF16 values to their exact F32 representation.
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.generic]", imports = ("numpy", "numpy.typing")))]
     fn numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if self.dtype == Dtype::BF16 {
@@ -1300,9 +1300,9 @@ listed = HostTensor([[1, 2, 3], (4, 5, 6)])
 assert listed.shape == [2, 3] and listed.dtype == 'int32'
 np.testing.assert_array_equal(listed.numpy(), [[1, 2, 3], [4, 5, 6]])
 assert HostTensor([1, 2.5]).dtype == 'float32'
-halves = HostTensor([1.0, -2.0], dtype='bfloat16').numpy()
+halves = HostTensor([1.1, -2.3], dtype='bfloat16').numpy()
 assert halves.dtype == np.float32
-np.testing.assert_array_equal(halves, [1.0, -2.0])
+np.testing.assert_array_equal(halves, [1.1015625, -2.296875])
 ");
     }
 

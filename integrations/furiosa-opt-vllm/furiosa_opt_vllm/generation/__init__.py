@@ -8,7 +8,7 @@ its drafts and proposing the next ones take them on the host.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, assert_never, final
 
@@ -17,21 +17,27 @@ from typing_extensions import override
 from vllm.sampling_params import SamplingType
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsTensors, ModelRunnerOutput
 from vllm.v1.sample.logits_processor import BUILTIN_LOGITS_PROCESSORS
+from vllm.v1.sample.logits_processor.state import LogitsProcessors
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
 
+import furiosa_opt_engine as engine
 from furiosa_opt_vllm.device import read
 from furiosa_opt_vllm.replay import Replay
-from furiosa_opt_vllm.runner import Argmax, Logits, Runner, Tokens
+from furiosa_opt_vllm.runner import Argmax, Logits, Tokens
 from furiosa_opt_vllm.selection import Sampling, Speculation
 
 if TYPE_CHECKING:
+    from numpy import float32
+    from numpy.typing import NDArray
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.outputs import KVConnectorOutput, LogprobsLists, SamplingMaskLists
+    from vllm.v1.sample.logits_processor import LogitsProcessor
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
     import furiosa_opt_engine as engine
+    from furiosa_opt_vllm.runner import Runner
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,34 +201,102 @@ def draw(
         return {}, None, None
     ids = runner.input_batch.req_ids
     vocab = runner.vllm_config.model_config.get_vocab_size()
-    # The sampler draws for every batch row: a request without sampled rows takes a zero row,
-    # made only for it.
-    scores = [values.get(req_id) or [torch.zeros(vocab)] for req_id in ids]
-    logits = torch.stack([row for rows in scores for row in rows])
+    # The sampler draws for every batch row. Dense single-token rows stack in one operation;
+    # sparse and speculative rows share one destination, where only missing rows are zeroed.
+    scores = [values.get(req_id) or [] for req_id in ids]
+    row_counts = [len(rows) or 1 for rows in scores]
+    prototype = next((row for rows in scores for row in rows), None)
+    if ids and all(len(rows) == 1 for rows in scores):
+        logits = torch.stack([rows[0] for rows in scores])
+    else:
+        destination = 0
+        missing: list[int] = []
+        source_rows: list[torch.Tensor] = []
+        destinations: list[int] = []
+        for rows in scores:
+            if not rows:
+                missing.append(destination)
+                destination += 1
+                continue
+            for row in rows:
+                source_rows.append(row)
+                destinations.append(destination)
+                destination += 1
+        if not missing and source_rows:
+            logits = torch.stack(source_rows)
+        elif not missing:
+            logits = (
+                prototype.new_empty((0, vocab))
+                if prototype is not None
+                else torch.empty((0, vocab), dtype=torch.float32)
+            )
+        else:
+            logits = (
+                prototype.new_empty((sum(row_counts), vocab))
+                if prototype is not None
+                else torch.empty((sum(row_counts), vocab), dtype=torch.float32)
+            )
+            missing_rows = torch.tensor(missing, dtype=torch.long, device=logits.device)
+            logits.index_fill_(0, missing_rows, 0.0)
+            if source_rows:
+                source_index = torch.tensor(destinations, dtype=torch.long, device=logits.device)
+                logits.index_copy_(0, source_index, torch.stack(source_rows))
+    metadata = runner.input_batch.sampling_metadata
+    original_processors = metadata.logitsprocs
+    custom_processors = [
+        processor
+        for processor in original_processors.all
+        if type(processor) not in BUILTIN_LOGITS_PROCESSORS
+    ]
+    processors: list[Callable[[NDArray[float32]], NDArray[float32]]] = []
+    for processor in custom_processors:
+
+        def custom(
+            scores: NDArray[float32], processor: LogitsProcessor = processor
+        ) -> NDArray[float32]:
+            return processor.apply(torch.from_numpy(scores)).numpy()
+
+        processors.append(custom)
     if grammar_output is not None:
-        apply_grammar_bitmask(scheduler, grammar_output, runner.input_batch, logits)
-    # Preserve each seeded request's random stream when the sampler draws for idle rows.
-    saved = {i: generator.get_state() for i, generator in runner.input_batch.generators.items()}
-    for i, state in saved.items():
-        if ids[i] in values:
-            position = len(runner.requests[ids[i]].output_token_ids)
-            runner.draws.setdefault(ids[i], {})[position] = state
-    match runner.selection:
-        case Sampling() as sampling:
-            replay = Replay.of(
-                [runner.requests[req_id] for req_id in ids],
-                {row for row, req_id in enumerate(ids) if req_id in values},
-                runner.vllm_config.model_config.return_sampling_mask,
-            )
-            drawn, logprobs, masks = sampling.sample(logits, runner.input_batch, replay)
-        case Speculation() as speculation:
-            # vLLM serves neither trace replay nor sampling masks with speculative decoding.
-            drawn, logprobs = speculation.sample(
-                logits, [len(rows) for rows in scores], runner.input_batch
-            )
-            masks = None
-        case _:
-            assert_never(runner.selection)
+
+        def grammar(scores: NDArray[float32]) -> NDArray[float32]:
+            logits = torch.from_numpy(scores)
+            apply_grammar_bitmask(scheduler, grammar_output, runner.input_batch, logits)
+            return logits.numpy()
+
+        processors.append(grammar)
+    try:
+        if processors:
+            engine.apply_logits_controls_in_place(logits.numpy(), processors=processors)
+            # The common control path has already run user processors; retain vLLM's built-ins.
+            if custom_processors:
+                metadata.logitsprocs = LogitsProcessors(
+                    processor
+                    for processor in original_processors.all
+                    if type(processor) in BUILTIN_LOGITS_PROCESSORS
+                )
+        # Preserve each seeded request's random stream when the sampler draws for idle rows.
+        saved = {i: generator.get_state() for i, generator in runner.input_batch.generators.items()}
+        for i, state in saved.items():
+            if ids[i] in values:
+                position = len(runner.requests[ids[i]].output_token_ids)
+                runner.draws.setdefault(ids[i], {})[position] = state
+        match runner.selection:
+            case Sampling() as sampling:
+                replay = Replay.of(
+                    [runner.requests[req_id] for req_id in ids],
+                    {row for row, req_id in enumerate(ids) if req_id in values},
+                    runner.vllm_config.model_config.return_sampling_mask,
+                )
+                drawn, logprobs, masks = sampling.sample(logits, runner.input_batch, replay)
+            case Speculation() as speculation:
+                # vLLM serves neither trace replay nor sampling masks with speculative decoding.
+                drawn, logprobs = speculation.sample(logits, row_counts, runner.input_batch)
+                masks = None
+            case _:
+                assert_never(runner.selection)
+    finally:
+        metadata.logitsprocs = original_processors
     for i, state in saved.items():
         if ids[i] not in values:
             _ = runner.input_batch.generators[i].set_state(state)

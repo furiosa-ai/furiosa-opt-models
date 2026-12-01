@@ -228,6 +228,12 @@ def test_matches_fp64(variant: Literal["plain", "rejection", "dual-key"], served
         case unreachable:
             assert_never(unreachable)
     assert tokens == reference[:, None].tolist(), (tokens, reference.tolist())
+    if variant == "dual-key":
+        # The token draw consumes the first per-request draw; key routing consumes and advances
+        # the second, as in the upstream dual-key reference above.
+        torch.testing.assert_close(
+            drafted.generators[0].get_state(), generator.get_state(), rtol=0, atol=0
+        )
 
 
 def test_tokens_match_logits() -> None:

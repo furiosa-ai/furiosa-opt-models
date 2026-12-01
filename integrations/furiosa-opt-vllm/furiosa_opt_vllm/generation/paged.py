@@ -44,7 +44,9 @@ def upload(
     return engine.HostTensor.from_dlpack(operand(ids, decoder.vocabulary)).to_hbm(decoder.device)
 
 
-def forward(runner: Runner, decoder: Decoder, call: Call[str], feed: Feed) -> engine.HbmTensor:
+def forward(
+    runner: Runner, decoder: Decoder, call: Call[str], feed: Feed, *, logits: bool = False
+) -> engine.HbmTensor:
     """`decoder`'s output of `call`'s rows, appended to the runner's cache with one engine request
     per run of a sequence's rows and one more for a run's device token, each with its sequence's
     adapter slot."""
@@ -81,5 +83,7 @@ def forward(runner: Runner, decoder: Decoder, call: Call[str], feed: Feed) -> en
             cached = request.cached + len(head)
             requests.append(engine.decoder.Request(blocks, cached, token, keep, adapter=slot))
     adapters = runner.adapters.slots if runner.adapters is not None else None
+    if logits:
+        return decoder.model.logits(weights, cache, requests, adapters)
     return decoder.model.forward(weights, cache, requests, adapters)
     # --8<-- [end:execute]

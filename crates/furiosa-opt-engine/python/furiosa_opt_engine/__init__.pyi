@@ -12,6 +12,17 @@ import numpy.typing
 import typing_extensions
 
 from . import decoder, encoder, minimax_h3
+from .generation import (
+    DualKeyGumbelWatermark,
+    GumbelWatermark,
+    TextSealWatermark,
+    Watermark,
+    WatermarkSampling,
+    apply_logits_controls,
+    apply_logits_controls_in_place,
+    apply_textseal_watermark,
+    textseal_context_hashes,
+)
 
 __all__ = [
     "Checkpoint",
@@ -25,6 +36,15 @@ __all__ = [
     "Placement",
     "Transfer",
     "Weights",
+    "DualKeyGumbelWatermark",
+    "GumbelWatermark",
+    "TextSealWatermark",
+    "Watermark",
+    "WatermarkSampling",
+    "apply_logits_controls",
+    "apply_logits_controls_in_place",
+    "apply_textseal_watermark",
+    "textseal_context_hashes",
     "decoder",
     "encoder",
     "minimax_h3",
@@ -163,6 +183,26 @@ class Decoder:
             ValueError: A request breaks a rule of the call, names an empty slot, `weights` were
                 loaded for another model, or a cache, tensor or adapter lies on another device.
             NotImplementedError: A request asks for what the model does not serve.
+            RuntimeError: The device refuses the call.
+        """
+    def logits(
+        self,
+        weights: Weights,
+        cache: decoder.Cache,
+        requests: typing.Sequence[decoder.Request],
+        adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
+    ) -> HbmTensor:
+        r"""
+        The vocabulary scores of every kept row, `[rows, vocabulary]`. Supported causal decoders
+        return BF16 scores, reported by `HbmTensor.dtype`; projection accumulates in FP32 and
+        rounds once to BF16. `to_host().numpy()` widens those stored values to their exact FP32
+        representation. Llama NVFP4 uses its normalized root output for the same score path.
+        Scores and classifier `Scores` output are distinct APIs.
+        Padded vocabulary columns, if present, follow the checkpoint's vocabulary.
+
+        Raises:
+            ValueError: A request or adapter is invalid, or lies on another device or model.
+            NotImplementedError: The model has no causal vocabulary head.
             RuntimeError: The device refuses the call.
         """
 
@@ -466,7 +506,7 @@ class HostTensor:
         """
     def numpy(self) -> numpy.typing.NDArray[numpy.generic]:
         r"""
-        Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
+        Return a host snapshot; NumPy widens stored BF16 values to their exact F32 representation.
         """
     def to_hbm(self, device: Device) -> HbmTensor:
         r"""

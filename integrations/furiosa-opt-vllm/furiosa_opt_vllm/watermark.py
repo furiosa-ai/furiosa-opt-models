@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
+from numbers import Real
 from typing import TYPE_CHECKING, assert_never
 
 import torch
+from vllm.config.watermarking import derive_watermark_key
 from vllm.v1.sample.ops.topk_topp_sampler import random_sample
-from vllm.v1.watermarking import DualKeyGumbelWatermarker, Watermarker, create_watermarker
 from vllm.v1.worker.gpu.sample.watermark import repeated_context_mask
+
+import furiosa_opt_engine as engine
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -19,13 +23,24 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class DualKey:
-    """vLLM's dual-key watermark: key A's watermarker, and key B's, which a row draws with
-    probability `alpha` in a race of float64 noise if `fp64`."""
+    """The shared dual-key strategy and the framework's per-request key-choice stream."""
 
-    a: Watermarker
-    b: Watermarker
+    strategy: engine.DualKeyGumbelWatermark
     alpha: float
     fp64: bool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.strategy, engine.DualKeyGumbelWatermark):
+            raise ValueError("dual-key watermark requires a shared dual-key strategy")
+        if (
+            not isinstance(self.alpha, Real)
+            or isinstance(self.alpha, bool)
+            or not isfinite(self.alpha)
+            or not 0 < self.alpha < 1
+        ):
+            raise ValueError("dual-key alpha must be finite and between 0 and 1")
+        if type(self.fp64) is not bool:
+            raise ValueError("dual-key fp64 must be a boolean")
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +50,14 @@ class Search:
 
     prompt: bool
     history: int | None
+
+    def __post_init__(self) -> None:
+        if type(self.prompt) is not bool:
+            raise ValueError("watermark context search prompt flag must be a boolean")
+        if self.history is not None and (
+            not isinstance(self.history, int) or isinstance(self.history, bool) or self.history < 0
+        ):
+            raise ValueError("watermark context search history must be nonnegative or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,27 +72,54 @@ class Marked:
 
 @dataclass(frozen=True, slots=True)
 class Watermark:
-    """A server's watermark: the watermarker a marked row draws with, the context width, and the
-    search that leaves a row whose context repeats to the sampler, or `None` to search nowhere."""
+    """Translate vLLM's context search and key routing into shared Gumbel strategies."""
 
-    keys: Watermarker | DualKey
-    width: int
+    keys: engine.GumbelWatermark | DualKey
     search: Search | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.keys, (DualKey, engine.GumbelWatermark)):
+            raise ValueError("watermark requires a supported shared Gumbel strategy")
+        if self.search is not None and not isinstance(self.search, Search):
+            raise ValueError("watermark context search must be a Search value or None")
+
+    @property
+    def width(self) -> int:
+        if isinstance(self.keys, DualKey):
+            return self.keys.strategy.context_width
+        return self.keys.context_width
 
     @classmethod
     def parse(cls, config: WatermarkConfig, fp64: bool) -> Watermark:
         """The watermark vLLM's `config` describes, whose race between two keys takes float64
         noise if `fp64`, as vLLM's does under --use-fp64-gumbel."""
-        watermarker = create_watermarker(config)
-        # vLLM routes between the keys on its device sampler's random stream, which needs Triton;
-        # with an alpha of 0 or 1 it draws the one key itself.
-        match watermarker:
-            case DualKeyGumbelWatermarker(alpha=alpha) if 0 < alpha < 1:
-                keys: Watermarker | DualKey = DualKey(
-                    watermarker.draft_watermarker, watermarker.target_watermarker, alpha, fp64
+        match config.algorithm:
+            case "gumbel":
+                keys: engine.GumbelWatermark | DualKey = engine.GumbelWatermark(
+                    config.key, config.context_width
+                )
+            case "dual_key_gumbel" if 0 < config.alpha < 1:
+                keys = DualKey(
+                    engine.DualKeyGumbelWatermark(
+                        derive_watermark_key(config.key, b"key_a"),
+                        derive_watermark_key(config.key, b"key_b"),
+                        config.context_width,
+                    ),
+                    config.alpha,
+                    fp64,
+                )
+            case "dual_key_gumbel" if config.alpha == 0:
+                keys = engine.GumbelWatermark(
+                    derive_watermark_key(config.key, b"key_a"), config.context_width
+                )
+            case "dual_key_gumbel" if config.alpha == 1:
+                keys = engine.GumbelWatermark(
+                    derive_watermark_key(config.key, b"key_b"), config.context_width
                 )
             case _:
-                keys = watermarker
+                raise ValueError(
+                    f"unsupported watermark configuration: {config.algorithm}, alpha={config.alpha}"
+                )
         history = config.deduplicate_contexts_max_history
         match config.deduplicate_contexts:
             case "none":
@@ -80,7 +130,7 @@ class Watermark:
                 search = Search(prompt=True, history=history)
             case _:
                 assert_never(config.deduplicate_contexts)
-        return cls(keys, config.context_width, search)
+        return cls(keys, search)
 
     def mark(self, batch: InputBatch, requests: Mapping[str, CachedRequestState]) -> Marked:
         """The rows of `batch` that draw the watermark: each request that keeps it and samples at a
@@ -96,8 +146,9 @@ class Watermark:
             dtype=torch.int64,
         )
         # A row's context is its last `width` generated tokens, -1 before the first.
+        width = self.width
         known = batch.num_tokens_no_spec_cpu_tensor[rows].long().unsqueeze(-1)
-        positions = known + torch.arange(-self.width, 0)
+        positions = known + torch.arange(-width, 0)
         prompt = batch.num_prompt_tokens_cpu_tensor[rows].long().unsqueeze(-1)
         tokens = batch.token_ids_cpu_tensor[rows.unsqueeze(-1), positions.clamp(min=0)].long()
         contexts = torch.where(positions >= prompt, tokens, -1)
@@ -118,26 +169,34 @@ class Watermark:
                 rows, contexts = rows[kept], contexts[kept]
             case _:
                 assert_never(self.search)
-        streams = {
-            index: batch.generators[int(row)]
-            for index, row in enumerate(rows)
-            if int(row) in batch.generators
-        }
+        # Sampling consumes the request generator before the dual-key routing draw. Keep its
+        # mutable generator so apply() uses and advances that next draw, matching vLLM's stream.
+        streams = (
+            {
+                index: batch.generators[int(row)]
+                for index, row in enumerate(rows)
+                if int(row) in batch.generators
+            }
+            if isinstance(self.keys, DualKey)
+            else {}
+        )
         return Marked(rows, contexts, streams)
 
     def apply(self, masked: torch.Tensor, sampled: torch.Tensor, marked: Marked) -> torch.Tensor:
-        """Replace marked tokens; each row's stream selects a dual key."""
-        logits = masked[marked.rows]
+        """Replace marked rows with the token selected by the shared watermark strategy."""
+        if not len(marked.rows):
+            return sampled
+        logits = masked[marked.rows].detach().to(device="cpu", dtype=torch.float32).numpy()
+        contexts = marked.contexts.detach().to(device="cpu").tolist()
         match self.keys:
-            case DualKey(a=a, b=b, alpha=alpha, fp64=fp64):
+            case DualKey(strategy=strategy, alpha=alpha, fp64=fp64):
                 odds = torch.tensor([1 - alpha, alpha]).repeat(len(marked.rows), 1)
-                tokens = torch.where(
-                    random_sample(odds, marked.streams, fp64) == 1,
-                    b.sample(logits, marked.contexts).token_ids,
-                    a.sample(logits, marked.contexts).token_ids,
-                )
-            case Watermarker() as watermarker:
-                tokens = watermarker.sample(logits, marked.contexts).token_ids
+                choices = random_sample(odds, marked.streams, fp64).tolist()
+                selected = strategy.apply(logits, contexts, [choice == 1 for choice in choices])
+                tokens = torch.from_numpy(selected)
+            case engine.GumbelWatermark() as watermarker:
+                selected = watermarker.apply(logits, contexts)
+                tokens = torch.from_numpy(selected)
             case _:
                 assert_never(self.keys)
         return sampled.index_copy(0, marked.rows, tokens)

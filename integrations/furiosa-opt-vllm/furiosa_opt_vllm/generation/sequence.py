@@ -149,10 +149,11 @@ def forward(
                 hidden = paged.forward(runner, model, call, feed)
             case engine.decoder.Output.TOKENS:
                 if scoring or (final and greedy is None):
-                    raise NotImplementedError(
-                        "sampling and scoring read scores the engine's calls do not return"
-                    )
-                read = Sampled(paged.forward(runner, model, call, feed))
+                    values = paged.forward(runner, model, call, feed, logits=True)
+                    vocab = runner.vllm_config.model_config.get_vocab_size()
+                    read = Scored(torch.as_tensor(values.to_host().numpy()).float()[:, :vocab])
+                else:
+                    read = Sampled(paged.forward(runner, model, call, feed))
             case engine.decoder.Output.SCORES:
                 raise NotImplementedError("a sequence classifier's calls are not served")
         pooling = runner.vllm_config.model_config.pooler_config
