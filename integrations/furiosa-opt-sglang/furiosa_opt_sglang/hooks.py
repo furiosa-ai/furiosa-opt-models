@@ -6,6 +6,7 @@ or precedes, beside the reason."""
 def register() -> None:
     """Register extensions before SGLang starts its workers."""
     from collections.abc import Callable
+    from types import ModuleType
     from typing import cast
 
     import torch
@@ -45,6 +46,14 @@ def register() -> None:
 
     def unbound(*, device: str) -> None:
         _ = device
+
+    def device_module(
+        resolve: Callable[[torch.device | str | None], ModuleType],
+        device: torch.device | str | None = None,
+    ) -> ModuleType:
+        from sglang.srt.platforms import current_platform
+
+        return resolve(current_platform.device_type if device is None else device)
 
     def watermark(check: Callable[[object], None], arguments: ServerArgs) -> None:
         # SGLang requires CUDA for its Triton selector; the plugin samples with its torch one.
@@ -127,6 +136,8 @@ def register() -> None:
 
     manager = f"{SchedulerWeightUpdaterManager.__module__}.{SchedulerWeightUpdaterManager.__name__}"
     for target, kind, function in (
+        # Default torch operations belong to the platform's host tensors, not another accelerator.
+        ("torch.get_device_module", HookType.AROUND, device_module),
         # The engine executes the scheduled batches.
         ("sglang.srt.managers.tp_worker.TpModelWorker", HookType.REPLACE, Worker),
         # SGLang's speculative workers run torch draft models; the engine drafts and verifies.
