@@ -7,12 +7,11 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import Reference, leased_llm, post
+from conftest import Reference, post
 
 if TYPE_CHECKING:
     import torch
-    from conftest import Options
-    from integrations.conftest import Row
+    from conftest import Options, Row
     from vllm import LLM
     from vllm.entrypoints.pooling.scoring.typing import ScoreInput
 
@@ -31,8 +30,6 @@ DOCUMENTS: Final[list[ScoreInput]] = [
 
 @pytest.fixture(scope="module")
 def reference(row: Row) -> Reference:
-    from huggingface_hub import hf_hub_download
-    from safetensors import safe_open
     from transformers import AutoModelForSequenceClassification
 
     revision = row.get("revision")
@@ -41,24 +38,23 @@ def reference(row: Row) -> Reference:
         .float()
         .eval()
     )
-    with safe_open(
-        hf_hub_download(row["id"], "model.safetensors", revision=revision), "pt"
-    ) as tensors:
-        weight = tensors.get_tensor("score.weight").float()
-    return Reference(model, weight)
+    return Reference(model, model.score.weight, model.score.bias)
 
 
 @pytest.fixture(scope="module")
 def llm(options: Options) -> Generator[LLM]:
-    with leased_llm(
+    from vllm import LLM
+
+    llm = LLM(
         **options,
         max_num_seqs=2,
         # Smaller than the first prompt, so it is prefilled in chunks.
         max_num_batched_tokens=16,
         enable_chunked_prefill=True,
         enable_prefix_caching=True,
-    ) as llm:
-        yield llm
+    )
+    yield llm
+    llm.llm_engine.engine_core.shutdown()
 
 
 def raw(llm: LLM, prompts: list[str]) -> tuple[torch.Tensor, list[list[int]]]:

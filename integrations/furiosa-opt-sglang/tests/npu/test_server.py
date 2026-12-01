@@ -549,17 +549,6 @@ def test_refuses_scored_requests(
             marks=pytest.mark.feature("FP8 KV cache", when="unsupported"),
             id="fp8-cache",
         ),
-        *(
-            pytest.param(
-                row,
-                "ForSequenceClassification is no served decoder",
-                marks=pytest.mark.feature(
-                    "Classification and rewards from a score head", when="unsupported"
-                ),
-                id="score-head",
-            )
-            for row in CLASSIFICATION
-        ),
         pytest.param(
             DEFAULT | {"flags": ["--tp-size", "2"]},
             "chips: unsupported, every implementation runs on one chip",

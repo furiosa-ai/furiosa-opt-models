@@ -23,14 +23,16 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
         raise ValueError("the backend loads checkpoint parameters")
     config = runner.vllm_config
     match runner.classifier:
-        case Labels():
-            raise ValueError(
-                f"{config.model_config.architectures} has no score head to classify with"
-            )
         case Vocabulary():
             raise NotImplementedError(
                 "classifier_from_token reads vocabulary scores, which the engine does not return"
             )
+        # The engine parser decides which sequence-classification architectures have score heads.
+        case Labels():
+            if config.model_config.hf_text_config.to_dict().get("classifier_from_token"):
+                raise NotImplementedError(
+                    "classifier_from_token reads vocabulary scores, not a sequence score head"
+                )
         case None:
             pass
     if config.is_mm_encoder_only:
@@ -50,6 +52,8 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
     model = decoder.model
     if model is None:
         raise RuntimeError("a load returns its model")
+    if isinstance(runner.classifier, Labels) and model.output is not engine.decoder.Output.SCORES:
+        raise ValueError("classification conversion requires a sequence score head")
     match model.output:
         case engine.decoder.Output.HIDDEN if runner.pooler is None:
             raise ValueError("the checkpoint has no output head")
@@ -57,6 +61,8 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
             raise NotImplementedError(
                 "vLLM pools hidden rows, which the calls of a causal model do not return"
             )
+        case engine.decoder.Output.SCORES if not isinstance(runner.classifier, Labels):
+            raise ValueError("a sequence score head requires vLLM classification conversion")
         case _:
             pass
     cache = model.cache

@@ -32,7 +32,7 @@
     "reranking": {
       "serve": [
         "--runner", "pooling", "--dtype", "bfloat16", "--hf-overrides",
-        "{\"architectures\":[\"Qwen3ForSequenceClassification\"],\"classifier_from_token\":[\"no\",\"yes\"],\"is_original_qwen3_reranker\":true}",
+        "{\"architectures\":[\"Qwen3ForSequenceClassification\"],\"classifier_from_token\":[\"no\",\"yes\"]}",
         "--chat-template", "{checkpoint}/chat_template.jinja"
       ],
       "bench": [
@@ -107,6 +107,12 @@
       "measured_as": "Qwen/Qwen3-8B"
     },
     {
+      "id": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
+      "architecture": "Qwen3ForSequenceClassification", "task": "classification",
+      "doc": "qwen3-reranker", "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7",
+      "measured_as": "Qwen/Qwen3-0.6B"
+    },
+    {
       "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "architecture": "LlamaForCausalLM", "task": "text",
       "doc": "llama3.1-8b-nvfp4", "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
       "forward": "llama31_8b_nvfp4_forward",
@@ -144,10 +150,6 @@
     {
       "id": "unsloth/gemma-4-12b-it-NVFP4",
       "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"
-    },
-    {
-      "id": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
-      "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7"
     },
     {
       "id": "furiosa-ai/Qwen3-8B-FP8",
