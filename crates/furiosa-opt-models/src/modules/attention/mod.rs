@@ -22,8 +22,10 @@ pub use shared::Shared;
 pub use stored::{Source, Stored};
 
 use crate::load::Load;
-
+use crate::modules::generic::schedule::{Begin, IntoStream, Slot, Stream};
+use crate::tensor::live::Live;
 use crate::Module;
+use core::task::Poll;
 
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
@@ -193,6 +195,328 @@ where
             .forward(&mut *device, env, query_norm, &query);
         let key = self.key_norm.forward(device, env, key_norm, &key);
         (query, key, value)
+    }
+}
+
+/// The node of a composite of the attention's front, over its upstream's tiles or its child's
+/// stream: its module, what it holds across polls (its leaves' written forms, written at its first
+/// poll, or the positions of the tile its child works on), the call's env and the state it lends.
+pub(crate) struct Front<M, H, E, S, U> {
+    module: M,
+    held: Option<H>,
+    env: E,
+    state: S,
+    upstream: U,
+}
+
+impl<M, H, E, S, U> Front<M, H, E, S, U> {
+    const fn new(module: M, env: E, state: S, upstream: U) -> Self {
+        Self {
+            module,
+            held: None,
+            env,
+            state,
+            upstream,
+        }
+    }
+}
+
+impl<T, M, H, E, S, U: AsMut<Slot<T>>> AsMut<Slot<T>> for Front<M, H, E, S, U> {
+    fn as_mut(&mut self) -> &mut Slot<T> {
+        self.upstream.as_mut()
+    }
+}
+
+/// The projections stream over their upstream's tiles: each writes its weights on the first poll
+/// (`Begin(())`), and the value projection begins the input form all three read. Each upstream
+/// tile is staged into that form, which gives the tiles the projections read, as many and of what
+/// rows it takes; each is lent to all three.
+impl<
+    's,
+    U: Stream,
+    E,
+    QueryState,
+    KeyState,
+    ValueState,
+    Query,
+    Key,
+    Value,
+    QueryForm,
+    KeyForm,
+    ValueForm,
+    T,
+> IntoStream<U, E, &'s mut (QueryState, KeyState, ValueState)> for Projection<Query, Key, Value>
+where
+    Query: for<'x> Module<Begin<()>, E, &'x mut QueryState, Output = QueryForm>,
+    Key: for<'x> Module<Begin<()>, E, &'x mut KeyState, Output = KeyForm>,
+    Value: for<'x> Module<Begin<()>, E, &'x mut ValueState, Output = ValueForm>,
+    ValueForm: for<'x> Module<Begin<()>, E, &'x mut ValueState, Output = T>,
+    Front<
+        Self,
+        ((QueryForm, KeyForm, ValueForm), T),
+        E,
+        &'s mut (QueryState, KeyState, ValueState),
+        U,
+    >: Stream,
+{
+    type Stream = Front<
+        Self,
+        ((QueryForm, KeyForm, ValueForm), T),
+        E,
+        &'s mut (QueryState, KeyState, ValueState),
+        U,
+    >;
+
+    fn into_stream(
+        self,
+        env: E,
+        state: &'s mut (QueryState, KeyState, ValueState),
+        upstream: U,
+    ) -> Self::Stream {
+        Front::new(self, env, state, upstream)
+    }
+}
+
+/// A loaded QKV projection streams by borrowing its projection modules.
+impl<'m, 's, U: Stream, E, QueryState, KeyState, ValueState, Query, Key, Value>
+    IntoStream<U, E, &'s mut (QueryState, KeyState, ValueState)>
+    for &'m Projection<Query, Key, Value>
+where
+    Projection<&'m Query, &'m Key, &'m Value>:
+        IntoStream<U, E, &'s mut (QueryState, KeyState, ValueState)>,
+{
+    type Stream = <Projection<&'m Query, &'m Key, &'m Value> as IntoStream<
+        U,
+        E,
+        &'s mut (QueryState, KeyState, ValueState),
+    >>::Stream;
+
+    fn into_stream(
+        self,
+        env: E,
+        state: &'s mut (QueryState, KeyState, ValueState),
+        upstream: U,
+    ) -> Self::Stream {
+        Projection {
+            query: &self.query,
+            key: &self.key,
+            value: &self.value,
+        }
+        .into_stream(env, state, upstream)
+    }
+}
+
+impl<
+    's,
+    X,
+    U,
+    E: Copy,
+    QueryState,
+    KeyState,
+    ValueState,
+    Query,
+    Key,
+    Value,
+    QueryForm,
+    KeyForm,
+    ValueForm,
+    T,
+    I,
+    R,
+    Q,
+    K,
+    V,
+> Stream
+    for Front<
+        Projection<Query, Key, Value>,
+        ((QueryForm, KeyForm, ValueForm), T),
+        E,
+        &'s mut (QueryState, KeyState, ValueState),
+        U,
+    >
+where
+    U: Stream<Item = X>,
+    R: AxisName,
+    Query: for<'x> Module<Begin<()>, E, &'x mut QueryState, Output = QueryForm>,
+    Key: for<'x> Module<Begin<()>, E, &'x mut KeyState, Output = KeyForm>,
+    Value: for<'x> Module<Begin<()>, E, &'x mut ValueState, Output = ValueForm>,
+    ValueForm: for<'x> Module<Begin<()>, E, &'x mut ValueState, Output = T>
+        + for<'x, 't> Module<(&'t mut T, X), E, &'x mut ValueState, Output = ()>
+        + for<'x, 't> Module<&'t mut T, E, &'x mut ValueState, Output = Poll<Option<Live<I, R>>>>
+        + for<'x, 't> Module<&'t I, E, &'x mut ValueState, Output = V>,
+    QueryForm: for<'x, 't> Module<&'t I, E, &'x mut QueryState, Output = Q>,
+    KeyForm: for<'x, 't> Module<&'t I, E, &'x mut KeyState, Output = K>,
+{
+    type Item = Live<(Q, K, V), R>;
+
+    fn poll_next(&mut self, device: &mut Device) -> Poll<Option<Self::Item>> {
+        let Self {
+            module,
+            held,
+            env,
+            state,
+            upstream,
+        } = self;
+        let (query, key, value) = &mut **state;
+        if matches!(held, None) {
+            let written = module
+                .value
+                .forward(&mut *device, *env, &mut *value, Begin(()));
+            let keyed = module.key.forward(&mut *device, *env, &mut *key, Begin(()));
+            let queried = module
+                .query
+                .forward(&mut *device, *env, &mut *query, Begin(()));
+            let input = written.forward(&mut *device, *env, &mut *value, Begin(()));
+            *held = Some(((queried, keyed, written), input));
+            // The writing poll reads no count, so the polls that follow, which do, keep its state.
+            return Poll::Pending;
+        }
+        let Some(((queries, keys, values), input)) = held else {
+            return Poll::Pending;
+        };
+        // A poll gives a staged tile, lets the form stage, or takes one upstream tile, so every
+        // count a poll reads ends its run of polls at the same trip.
+        let tile = match values.forward(&mut *device, *env, &mut *value, &mut *input) {
+            Poll::Ready(Some(tile)) => tile,
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(None) => {
+                return match upstream.poll_next(&mut *device) {
+                    Poll::Ready(Some(tile)) => {
+                        values.forward(&mut *device, *env, &mut *value, (&mut *input, tile));
+                        Poll::Pending
+                    }
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                };
+            }
+        };
+        let rows = tile.value();
+        Poll::Ready(Some(tile.with((
+            queries.forward(&mut *device, *env, &mut *query, rows),
+            keys.forward(&mut *device, *env, &mut *key, rows),
+            values.forward(device, *env, &mut *value, rows),
+        ))))
+    }
+}
+
+/// The norms stream over their projection's stream: each writes its gain on the first poll, then
+/// normalizes the queries or keys of every projected tile; values pass unchanged.
+impl<
+    's,
+    U: Stream,
+    E: Copy,
+    ProjectionState,
+    QueryNormState,
+    KeyNormState,
+    P,
+    QueryNorm,
+    KeyNorm,
+    QueryForm,
+    KeyForm,
+    C,
+> IntoStream<U, E, &'s mut (ProjectionState, QueryNormState, KeyNormState)>
+    for NormalizedQkv<P, QueryNorm, KeyNorm>
+where
+    P: IntoStream<U, E, &'s mut ProjectionState, Stream = C>,
+    QueryNorm: for<'x> Module<Begin<()>, E, &'x mut QueryNormState, Output = QueryForm>,
+    KeyNorm: for<'x> Module<Begin<()>, E, &'x mut KeyNormState, Output = KeyForm>,
+    Front<
+        NormalizedQkv<(), QueryNorm, KeyNorm>,
+        (QueryForm, KeyForm),
+        E,
+        (&'s mut QueryNormState, &'s mut KeyNormState),
+        C,
+    >: Stream,
+{
+    type Stream = Front<
+        NormalizedQkv<(), QueryNorm, KeyNorm>,
+        (QueryForm, KeyForm),
+        E,
+        (&'s mut QueryNormState, &'s mut KeyNormState),
+        C,
+    >;
+
+    fn into_stream(
+        self,
+        env: E,
+        (projection, query_norm, key_norm): &'s mut (ProjectionState, QueryNormState, KeyNormState),
+        upstream: U,
+    ) -> Self::Stream {
+        let norms = NormalizedQkv {
+            projection: (),
+            query_norm: self.query_norm,
+            key_norm: self.key_norm,
+        };
+        let projection = self.projection.into_stream(env, projection, upstream);
+        Front::new(norms, env, (query_norm, key_norm), projection)
+    }
+}
+
+impl<
+    'q,
+    'k,
+    U,
+    E: Copy,
+    QueryNormState,
+    KeyNormState,
+    QueryNorm,
+    KeyNorm,
+    QueryForm,
+    KeyForm,
+    Q,
+    K,
+    V,
+    NormalizedQuery,
+    NormalizedKey,
+    R,
+> Stream
+    for Front<
+        NormalizedQkv<(), QueryNorm, KeyNorm>,
+        (QueryForm, KeyForm),
+        E,
+        (&'q mut QueryNormState, &'k mut KeyNormState),
+        U,
+    >
+where
+    U: Stream<Item = Live<(Q, K, V), R>>,
+    R: AxisName,
+    QueryNorm: for<'x> Module<Begin<()>, E, &'x mut QueryNormState, Output = QueryForm>,
+    KeyNorm: for<'x> Module<Begin<()>, E, &'x mut KeyNormState, Output = KeyForm>,
+    QueryForm: for<'x> Module<Q, E, &'x mut QueryNormState, Output = NormalizedQuery>,
+    KeyForm: for<'x> Module<K, E, &'x mut KeyNormState, Output = NormalizedKey>,
+{
+    type Item = Live<(NormalizedQuery, NormalizedKey, V), R>;
+
+    fn poll_next(&mut self, device: &mut Device) -> Poll<Option<Self::Item>> {
+        let Self {
+            module,
+            held,
+            env,
+            state: (query, key),
+            upstream,
+        } = self;
+        if matches!(held, None) {
+            let queried = module
+                .query_norm
+                .forward(&mut *device, *env, &mut **query, Begin(()));
+            let keyed = module
+                .key_norm
+                .forward(&mut *device, *env, &mut **key, Begin(()));
+            *held = Some((queried, keyed));
+        }
+        match (upstream.poll_next(&mut *device), held) {
+            (Poll::Ready(Some(tile)), Some((query_norm, key_norm))) => {
+                let rows = tile.with(());
+                let (queries, keys, values) = tile.into_value();
+                Poll::Ready(Some(rows.with((
+                    query_norm.forward(&mut *device, *env, &mut **query, queries),
+                    key_norm.forward(device, *env, &mut **key, keys),
+                    values,
+                ))))
+            }
+            (Poll::Ready(None), _) => Poll::Ready(None),
+            _ => Poll::Pending,
+        }
     }
 }
 

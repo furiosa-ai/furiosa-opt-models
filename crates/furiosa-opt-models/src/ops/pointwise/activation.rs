@@ -4,7 +4,7 @@ use super::{Float, Registers, Rows, Segment, SpreadPacket, SpreadTime, Width, Wi
 use crate::Op;
 use crate::load::Load;
 use crate::ops::index::packed::Timestep;
-use crate::ops::normalization::{Chunk, Spread};
+use crate::ops::normalization::{self, Chunk, Element, FeatureSlices, Spread};
 use crate::ops::vector::Silu as _;
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
@@ -198,6 +198,89 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
     }
 }
 
+/// Tanh-approximate GELU over a live spread tensor, without materializing the rows in HBM.
+impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Op<&'x Live<Spread<W, R, Chips>, R>>
+    for NewGelu
+{
+    type Output = Live<Spread<W, R, Chips>, R>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Live<Spread<W, R, Chips>, R>,
+    ) -> Self::Output {
+        let source = device
+            .sub
+            .begin(input.value().view())
+            .fetch::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .fetch_cast::<f32>()
+            .collect::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .to_vrf::<Element<W, R>>();
+        // Mirror the three low-pressure passes of the HBM path while keeping both intermediates
+        // in DM: scaled square, tanh argument, then the final product.
+        let scaled_square: DmTensor<
+            f32,
+            Chips,
+            normalization::Cluster,
+            FeatureSlices<W>,
+            Element<W, R>,
+        > = device
+            .main
+            .begin(input.value().view())
+            .fetch::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .fetch_cast::<f32>()
+            .collect::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![R, W % ({ Symbol<Chunk<W>> }) / 4], m![W % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.044715_f32)
+            .vector_fp_binary(FpBinaryOp::AddF, 1.0_f32)
+            .vector_widen_concat::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .vector_final()
+            .commit_trim::<m![W % 8]>()
+            .commit();
+        let argument: DmTensor<
+            f32,
+            Chips,
+            normalization::Cluster,
+            FeatureSlices<W>,
+            Element<W, R>,
+        > = device
+            .main
+            .begin(scaled_square.view())
+            .fetch::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .collect::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![R, W % ({ Symbol<Chunk<W>> }) / 4], m![W % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.79788456_f32)
+            .vector_fp_unary(FpUnaryOp::Tanh)
+            .vector_widen_concat::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .vector_final()
+            .commit_trim::<m![W % 8]>()
+            .commit();
+        let value: Spread<W, R, Chips> = device
+            .main
+            .begin(argument.view())
+            .fetch::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .collect::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![R, W % ({ Symbol<Chunk<W>> }) / 4], m![W % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, 1.0_f32)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.5_f32)
+            .vector_widen_concat::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .vector_final()
+            .cast::<bf16, m![W % 8 # 16]>()
+            .commit_trim::<m![W % 8]>()
+            .commit();
+        input.with(value)
+    }
+}
+
 /// x * sigmoid(x), preserving any input chip mapping.
 #[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct Silu;
@@ -328,7 +411,9 @@ impl<In: AxisName, Chips: M> Op<HbmTensorView<'_, f32, Chips, m![Timestep, In]>>
 mod tests {
     use super::{Gelu, NewGelu, QuickGelu, Sigmoid, Tanh};
     use crate::Op;
+    use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
+    use crate::{ops::index::scatter::Store, ops::normalization::Spread, tensor::live::Live};
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
     axes![Gates = 4096, Rows = 8, Expanded = 15360];
@@ -469,5 +554,59 @@ mod tests {
         };
         matches::<_, m![Gates]>(NewGelu, definition).await;
         matches::<_, m![Rows, Expanded]>(NewGelu, definition).await;
+    }
+
+    #[device(chip = 1)]
+    fn new_gelu_live_rows(
+        device: &mut Device,
+        input: &HbmTensor<bf16, m![1], m![Rows, Gates]>,
+        count: &Value,
+    ) -> HbmTensor<bf16, m![1], m![Rows, Gates]> {
+        let live = Live::<(), Rows>::read(count);
+        let input: Live<Spread<Gates, Rows>, Rows> = live.with(input.to_dm(&mut device.tdma));
+        let output = NewGelu.forward(&mut *device, &input);
+        Store.forward(device, &output)
+    }
+
+    /// The live spread path matches the tanh GELU definition and stores only its live rows.
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_gelu_activates_live_spread_rows() {
+        let _lease = DEVICE.lock().await;
+        let mut device = Device::new(new_gelu_live_rows.topology()).unwrap();
+        let live_rows = 5;
+        let inputs: Vec<bf16> = (0..Rows::SIZE * Gates::SIZE)
+            .map(|at| bf16::from_f32((at % 4096) as f32 / 256.0 - 8.0))
+            .collect();
+        let input = HostTensor::<bf16, m![Rows, Gates]>::from_vec(inputs.clone())
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let count = crate::tensor::live::tests::count(live_rows)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let output = launch(new_gelu_live_rows, (&mut device, &input, &count))
+            .await
+            .unwrap()
+            .to_host::<m![Rows, Gates]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (at, (x, got)) in inputs[..live_rows * Gates::SIZE]
+            .iter()
+            .zip(&output[..live_rows * Gates::SIZE])
+            .enumerate()
+        {
+            let x = f64::from(x.to_f32());
+            let expected = x / 2.0
+                * (1.0
+                    + ((2.0 / core::f64::consts::PI).sqrt() * (x + 0.044715 * x.powi(3))).tanh());
+            let got = f64::from(got.to_f32());
+            let step = 2f64.powf(expected.abs().log2().floor() - 7.0);
+            assert!(
+                (got - expected).abs() <= step.max(2f64.powi(-16)),
+                "live GELU at {at}: {got} vs {expected}"
+            );
+        }
     }
 }

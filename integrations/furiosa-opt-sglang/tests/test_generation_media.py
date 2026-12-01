@@ -5,6 +5,7 @@ from enum import Enum, auto
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, final
 
+import numpy as np
 import pytest
 import torch
 
@@ -20,7 +21,7 @@ from furiosa_opt_engine.media import (
 from furiosa_opt_sglang.batch import Batch
 from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.generation import sequence
-from furiosa_opt_sglang.generation.media import spans
+from furiosa_opt_sglang.generation.gemma4_media import spans
 from furiosa_opt_sglang.generation.model import Model
 
 if TYPE_CHECKING:
@@ -309,9 +310,9 @@ def test_paged_request_consumes_framework_encoder_rows(
 
     @final
     class Tensor:
-        rows: object
+        rows: np.ndarray | torch.Tensor
 
-        def __init__(self, rows: object) -> None:
+        def __init__(self, rows: np.ndarray | torch.Tensor) -> None:
             self.rows = rows
 
         def __getitem__(self, index: slice) -> Tensor:
@@ -319,15 +320,17 @@ def test_paged_request_consumes_framework_encoder_rows(
 
     @final
     class HostTensor:
-        rows: object
+        rows: np.ndarray | torch.Tensor
 
         @classmethod
         def from_dlpack(cls, rows: object) -> HostTensor:
             if isinstance(rows, torch.Tensor):
                 assert rows.device.type == "cpu"
+                return cls(rows)
+            assert isinstance(rows, np.ndarray)
             return cls(rows)
 
-        def __init__(self, rows: object) -> None:
+        def __init__(self, rows: np.ndarray | torch.Tensor) -> None:
             self.rows = rows
 
         def to_hbm(self, device: object) -> Tensor:
@@ -412,7 +415,8 @@ def test_paged_request_consumes_framework_encoder_rows(
     assert len(submitted) == request_count
     assert all(request.rows == [[0], [0]] for request in submitted)
     assert all(isinstance(request.overrides, list) for request in submitted)
-    assert all(len(request.overrides) == 1 for request in submitted)
+    overrides = [cast(list[object], request.overrides) for request in submitted]
+    assert all(len(request_overrides) == 1 for request_overrides in overrides)
     media_uploads = [
         rows for rows in uploads if isinstance(rows, torch.Tensor) and rows.dtype == torch.bfloat16
     ]
@@ -424,5 +428,7 @@ def test_paged_request_consumes_framework_encoder_rows(
     ):
         replacement = cast(list[Replacement], submitted_request.overrides)[0]
         assert replacement.offset == expected_offset
-        assert request_rows[index] is not None
-        assert torch.equal(cast(torch.Tensor, replacement.rows.rows), request_rows[index])
+        assert isinstance(replacement.rows.rows, torch.Tensor)
+        source_rows = request_rows[index]
+        assert source_rows is not None
+        assert torch.equal(replacement.rows.rows, source_rows)

@@ -919,7 +919,7 @@ where
                 pool: pool.read(),
                 key: &places.stored.retained.0,
                 value: &places.stored.retained.1,
-                read: &stage.read,
+                read: crate::ops::index::gather::Gather,
             };
             let rows = (&places.stored.queries, &history, &context.read);
             // The down projection's first panel lands while the attention's last history is in

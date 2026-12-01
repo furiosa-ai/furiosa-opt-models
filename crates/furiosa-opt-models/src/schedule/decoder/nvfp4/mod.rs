@@ -150,7 +150,7 @@ impl<M: Mode> ForCausalLM<M> {
                 pool: pool.read(),
                 key: &retained.0,
                 value: &retained.1,
-                read: &attention.cache.read,
+                read: crate::ops::index::gather::Gather,
             };
             let mut output_weight = (DmTensor::new(), DmTensor::new());
             let mut attended: HbmTensor<bf16, Chip, m![Reach, KvHeads, Groups, Head]> =

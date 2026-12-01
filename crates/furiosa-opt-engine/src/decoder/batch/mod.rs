@@ -181,7 +181,7 @@ impl<'a, A> Batch<'a, A> {
                     if count == 0 {
                         return Some(invalid("embedding override rows are empty"));
                     }
-                    replaced.push(*offset..end);
+                    replaced.push(offset..end);
                 }
                 replaced.sort_unstable_by_key(|range| range.start);
                 if replaced.windows(2).any(|pair| pair[0].end > pair[1].start) {
@@ -736,11 +736,11 @@ mod tests {
         let cache = Cache::new(&device, &limits.cache, 8)?;
         let features =
             HbmBuffer::alloc(&device, 4 * size_of::<bf16>()).map_err(io::Error::other)?;
-        let request = Request {
+        let overridden_request = Request {
             overrides: vec![EmbeddingOverride::new(1, 2, features)],
             ..request(&device, &[7], 0, 3)?
         };
-        let batch = plan_with_width(&[request], &limits, &cache, Some(2))?;
+        let batch = plan_with_width(&[overridden_request], &limits, &cache, Some(2))?;
         let [replacement] = batch.overrides.as_slice() else {
             return Err(io::Error::other("one embedding replacement was planned"));
         };
@@ -764,7 +764,7 @@ mod tests {
         };
         assert_eq!(replacement.offset(), 3);
 
-        for request in [
+        for (request, message) in [
             Request {
                 overrides: vec![EmbeddingOverride::new(
                     0,

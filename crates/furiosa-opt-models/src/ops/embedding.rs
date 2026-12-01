@@ -25,6 +25,29 @@ use furiosa_opt_std::runtime::HostBuffer;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 
+/// Compile-time embedding tile width; nameable because it appears in [`Vectors`] mappings.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct FeatureTile<Hidden>(PhantomData<Hidden>);
+
+impl<Hidden: AxisName> AxisName for FeatureTile<Hidden> {
+    const NAME: Ident = Ident::new("FeatureTile");
+
+    const SIZE: usize = {
+        let mut width = FEATURES;
+        while width > 16 && Hidden::SIZE % width != 0 {
+            width -= 16;
+        }
+        assert!(
+            Hidden::SIZE % width == 0,
+            "embedding width is a multiple of 16"
+        );
+        width
+    };
+}
+
+type FeatureTiles<Hidden> = Symbol<FeatureTile<Hidden>>;
+
 /// The ids of `Rows` tokens, a packet of eight per row group as the DMA moves them; the lanes past
 /// `Rows` are ignored.
 pub type Ids<Rows, Chips = Chip> = HbmTensor<i32, Chips, Packets<Rows>>;
@@ -162,9 +185,9 @@ pub type Vectors<Hidden, Rows, Chips = Chip> = DmTensor<
     bf16,
     Chips,
     m![Rows / ({ Symbol<Lanes<Rows>> }) % ({ Symbol<Clusters<Rows>> }) # 2],
-    m![Rows % ({ Symbol<Lanes<Rows>> }) # 8, Hidden % { FEATURES } / 16],
+    m![Rows % ({ Symbol<Lanes<Rows>> }) # 8, Hidden % ({ FeatureTiles<Hidden> }) / 16],
     m![
-        Hidden / { FEATURES },
+        Hidden / ({ FeatureTiles<Hidden> }),
         Rows / ({ Symbol<Lanes<Rows>> }) / ({ Symbol<Clusters<Rows>> }),
         Hidden % 16
     ],
@@ -184,28 +207,29 @@ where
     ) -> Vectors<Hidden, Rows, Chips> {
         let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = self.weight.borrow();
         let mut output = DmTensor::new();
-        for tile in 0..(Hidden::SIZE / FEATURES) {
+        for tile in 0..(Hidden::SIZE / FeatureTile::<Hidden>::SIZE) {
             let gathered: DmTensor<
                 bf16,
                 Chips,
                 m![{ Layout<Rows>::Spatial } # 2],
-                m![{ Layout<Rows>::Lanes } # 8, Hidden % { FEATURES } / 16],
+                m![{ Layout<Rows>::Lanes } # 8, Hidden % ({ FeatureTiles<Hidden> }) / 16],
                 m![{ Layout<Rows>::Serial }, Hidden % 16],
             > = weight
                 .view()
-                .tile::<m![Hidden / { FEATURES }], 1, m![
-                    Vocabulary, Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }),
-                    Hidden % { FEATURES }
+                .tile::<m![Hidden / ({ FeatureTiles<Hidden> })], 1, m![
+                    Vocabulary, Hidden / ({ FeatureTiles<Hidden> }) = 1 # (Hidden / ({ FeatureTiles<Hidden> })),
+                    Hidden % ({ FeatureTiles<Hidden> })
                 ]>(tile)
                 .gather::<m![Vocabulary], m![
-                    Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }), Hidden % { FEATURES }
+                    Hidden / ({ FeatureTiles<Hidden> }) = 1 # (Hidden / ({ FeatureTiles<Hidden> })),
+                    Hidden % ({ FeatureTiles<Hidden> })
                 ]>()
                 .by_byte_offsets(offsets)
                 .to_dm(&mut device.tdma);
             gathered.view().to_dm_view(
                 &mut device.tdma,
-                output.view_mut().tile::<m![Hidden / { FEATURES }], 1, m![
-                    1 #{!} (Hidden / { FEATURES }), { Layout<Rows>::Serial }, Hidden % 16
+                output.view_mut().tile::<m![Hidden / ({ FeatureTiles<Hidden> })], 1, m![
+                    1 #{!} (Hidden / ({ FeatureTiles<Hidden> })), { Layout<Rows>::Serial }, Hidden % 16
                 ]>(tile),
             );
         }
@@ -503,7 +527,7 @@ impl<Hidden: AxisName, Rows: AxisName, Env: Copy, Chips: M + 'static>
             value
                 .view()
                 .tile::<Layout<Rows>::Serial, 1, m![
-                    Hidden / 512,
+                    Hidden / ({ FeatureTiles<Hidden> }),
                     { Layout<Rows>::Serial } = 1 # ({ Layout<Rows>::Serial }),
                     Hidden % 16
                 ]>(serial)
@@ -624,21 +648,29 @@ mod tests {
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::{Module, Op};
 
-    use super::{Embedding, Ids};
+    use super::{Embedding, FeatureTile, Ids, Vectors};
     use crate::tensor::mapping::Packets;
     use std::io;
     use std::marker::PhantomData;
 
-    axes![Table = 64, Served = 1024, Wide = 5120];
+    axes![Table = 64, Served = 1024, Wide = 5120, GemmaHidden = 3840];
 
     type Chip = m![1];
-
     type Two = <Replicated<2> as Parallelism>::Chip;
-
-    axes![Model = 4096];
-
     /// A launch's rows: the span gathers' rows, as every launch names them.
     type Capacity = crate::tensor::axis::Rows<1024>;
+
+    /// Keep the largest valid feature tile for ordinary widths, and cover Gemma's 3840 features
+    /// in eight 480-feature gathers rather than imposing a 512-divisibility requirement.
+    #[test]
+    fn feature_tile_divides_the_hidden_width() {
+        assert_eq!(FeatureTile::<Served>::SIZE, 512);
+        assert_eq!(FeatureTile::<Wide>::SIZE, 512);
+        assert_eq!(FeatureTile::<GemmaHidden>::SIZE, 480);
+        let _: Option<Vectors<GemmaHidden, Eight>> = None;
+    }
+
+    axes![Model = 4096];
 
     #[device(chip = 1)]
     fn forward<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName>(

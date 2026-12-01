@@ -9,7 +9,7 @@ import furiosa_opt_engine as engine
 from furiosa_opt_engine.media import upload_overrides
 from furiosa_opt_sglang.batch import Batch, Call, Row, operand
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
-from furiosa_opt_sglang.generation.media import spans as media_spans
+from furiosa_opt_sglang.generation.gemma4_media import spans as media_spans
 from furiosa_opt_sglang.generation.model import Model
 
 if TYPE_CHECKING:

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, TypeAlias
 import furiosa_opt_engine as engine
 from furiosa_opt_engine.media import MediaRows, upload_overrides
 from furiosa_opt_vllm.batch import operand
-from furiosa_opt_vllm.generation.media import spans as media_spans
+from furiosa_opt_vllm.generation.gemma4_media import spans as media_spans
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

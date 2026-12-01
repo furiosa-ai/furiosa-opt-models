@@ -11,10 +11,10 @@ use crate::{Op, ops::linear::Affine};
 pub(crate) use activation::{Fill, Quantize, RowScales};
 use furiosa_opt_std::prelude::*;
 pub(crate) use spread::{PairRows, PairScales, Stage};
-pub(crate) type PairPeriod<Hidden, KvHeads> = produce::Period<Hidden, TilePair, KvHeads>;
-pub(crate) type SinglePeriod<Hidden, KvHeads> = produce::Period<Hidden, Tiles<1>, KvHeads>;
 use std::marker::PhantomData;
 pub(crate) use to_dm::ToDm;
+pub(crate) type PairPeriod<Hidden, KvHeads> = produce::Period<Hidden, TilePair, KvHeads>;
+pub(crate) type SinglePeriod<Hidden, KvHeads> = produce::Period<Hidden, Tiles<1>, KvHeads>;
 
 mod activation;
 pub mod channel;

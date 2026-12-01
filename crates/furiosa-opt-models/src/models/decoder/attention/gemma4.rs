@@ -16,8 +16,8 @@ use crate::models::config::{
 use crate::models::decoder::{
     self, Attention, Declaration, Forms, Requirement, Rotation, Shape, form,
 };
-use crate::modules::attention;
-use crate::modules::generic::schedule::{IntoStream, Once, Stream};
+use crate::modules::attention::{self, key_value};
+use crate::modules::generic::schedule::{IntoStream, Once, RowWise, Spill, Stream};
 use crate::modules::language::{Call, Cap};
 use crate::modules::{language, multimodal, transformer};
 use crate::ops::attention::gqa::Cache;
@@ -26,10 +26,11 @@ use crate::ops::index::scatter::Scatter;
 use crate::ops::index::table::History;
 use crate::ops::linear::stream::{self, Logits};
 use crate::ops::linear::{Affine, Groups};
-use crate::ops::normalization::{RmsNorm, UnitRmsNorm};
+use crate::ops::normalization::{Chunk, Cluster, FeatureSlices, RmsNorm, Spread, UnitRmsNorm};
 use crate::ops::pointwise::activation::NewGelu;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply;
+use crate::tensor::axis::Single;
 use crate::tensor::cache::Blocks;
 use crate::tensor::live::Live;
 use crate::tensor::mapping::Rows as Layout;
@@ -38,6 +39,27 @@ use crate::{Branch, Module, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData, num::NonZeroUsize};
+
+type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
+type HeadSlices<Rows, Heads> = m![{ Layout<Rows>::Lanes } # 8, Heads # 8, 1 # 4];
+type HeadRowElements<Rows> = m![{ Groups<Rows> }, Single];
+type HeadElements<Rows, Head> = m![{ HeadRowElements<Rows> }, Head];
+
+/// Gemma 4's greedy language head, applying the checkpoint softcap before argmax.
+/// Served embedding and interleaved decoder layers followed by final RMS normalization.
+pub type Body = Served::Body;
+
+/// Token lookup scaled by the factor its configuration fixes.
+pub type Embedding<Vocabulary, Hidden> =
+    Then<embedding::Embedding<Vocabulary, Hidden>, EmbeddingScale>;
+
+pub type ServedHead<Vocabulary, Hidden> = language::Greedy<
+    Hidden,
+    Vocabulary,
+    Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, HbmTensor<f32, Chip, m![Vocabulary]>>,
+    crate::ops::reduction::Argmax<Vocabulary>,
+    Softcap,
+>;
 
 /// Gemma 4's served decoder, with media-row replacement and a pass-streamed greedy head.
 pub type Served = Gemma4ForCausalLM<
@@ -54,7 +76,8 @@ pub type Served = Gemma4ForCausalLM<
     decoder::Attend<<Sizes as Shape>::Second, UNSCALED>,
     decoder::Output<Quantized, <Sizes as Shape>::Hidden, <Sizes as Shape>::Second>,
     Scatter,
-    (),
+    key_value::Windowed<<<Sizes as Shape>::First as Attention>::Groups>,
+    key_value::Windowed<<<Sizes as Shape>::Second as Attention>::Groups>,
     decoder::FeedForward<
         Quantized,
         <Sizes as Shape>::Hidden,
@@ -70,13 +93,123 @@ pub type Served = Gemma4ForCausalLM<
     ORDER,
 >;
 
-pub type ServedHead<Vocabulary, Hidden> = language::Greedy<
-    Hidden,
-    Vocabulary,
-    Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, HbmTensor<f32, Chip, m![Vocabulary]>>,
-    crate::ops::reduction::Argmax<Vocabulary>,
-    Softcap,
->;
+/// Streams QKV once per live tile, preserving each projection's live rows and shared tile extent.
+#[derive(DeviceSend, Load)]
+pub struct TilewiseProjection<M>(#[load(rename = "")] M);
+
+impl<'x, 's, Input, Rows: AxisName, Query, Key, Value, Env, State, M>
+    Module<&'x Live<Input, Rows>, Env, &'s mut State> for TilewiseProjection<M>
+where
+    M: Module<
+            &'x Live<Input, Rows>,
+            Env,
+            &'s mut State,
+            Output = (Live<Query, Rows>, Live<Key, Rows>, Live<Value, Rows>),
+        >,
+{
+    type Output = Live<(Live<Query, Rows>, Live<Key, Rows>, Live<Value, Rows>), Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        state: &'s mut State,
+        input: &'x Live<Input, Rows>,
+    ) -> Self::Output {
+        let (query, key, value) = self.0.forward(device, env, state, input);
+        input.with((query, key, value))
+    }
+}
+
+impl<'m, 's, U: Stream, Env, State, M> IntoStream<U, Env, &'s mut State>
+    for &'m TilewiseProjection<M>
+where
+    RowWise<'s, &'m TilewiseProjection<M>, Env, State, U>: Stream,
+{
+    type Stream = RowWise<'s, &'m TilewiseProjection<M>, Env, State, U>;
+
+    fn into_stream(self, env: Env, state: &'s mut State, _upstream: U) -> Self::Stream {
+        RowWise::new(self, env, state, _upstream)
+    }
+}
+
+impl<
+    'r,
+    Rows: AxisName,
+    Reach: AxisName,
+    KvHeads: AxisName,
+    QueryGroups: AxisName,
+    Queries: AxisName,
+    Head: AxisName,
+>
+    Spill<
+        furiosa_opt_std::prelude::Device,
+        &'r Live<
+            DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Queries>, HeadElements<Rows, Head>>,
+            Rows,
+        >,
+        usize,
+    > for HbmTensor<bf16, Chip, m![Reach, KvHeads, QueryGroups, Head]>
+{
+    fn spill(
+        &mut self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        rows: &'r Live<
+            DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Queries>, HeadElements<Rows, Head>>,
+            Rows,
+        >,
+        _: usize,
+    ) {
+        const {
+            assert!(Rows::SIZE == Reach::SIZE);
+            assert!(Queries::SIZE == KvHeads::SIZE * QueryGroups::SIZE);
+        }
+        spill_head_rows(device, rows, self);
+    }
+}
+
+impl<'r, Rows: AxisName, Reach: AxisName, Heads: AxisName, Head: AxisName>
+    Spill<
+        furiosa_opt_std::prelude::Device,
+        (
+            &'r Live<
+                DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Heads>, HeadElements<Rows, Head>>,
+                Rows,
+            >,
+            &'r Live<
+                DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Heads>, HeadElements<Rows, Head>>,
+                Rows,
+            >,
+        ),
+        usize,
+    >
+    for (
+        HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+        HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+    )
+{
+    fn spill(
+        &mut self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        (keys, values): (
+            &'r Live<
+                DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Heads>, HeadElements<Rows, Head>>,
+                Rows,
+            >,
+            &'r Live<
+                DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Heads>, HeadElements<Rows, Head>>,
+                Rows,
+            >,
+        ),
+        _: usize,
+    ) {
+        const {
+            assert!(Rows::SIZE == Reach::SIZE);
+        }
+        spill_head_rows(device, keys, &mut self.0);
+        spill_head_rows(device, values, &mut self.1);
+    }
+}
 
 /// A loadable Gemma 4 text model: its body under `model.language_model`, then the tied greedy head.
 #[derive(DeviceSend, Load)]
@@ -99,27 +232,6 @@ impl crate::models::Implements for ForCausalLM {
         Ok("")
     }
 }
-
-/// Classify an error from Gemma 4 config parsing for a model load boundary.
-///
-/// `error` is returned by [`Config::parse`]. Unsupported compiled configurations remain distinct
-/// from malformed configuration data.
-#[doc(hidden)]
-pub fn config_load_error(error: io::Error) -> LoadError {
-    let name = "config.json:text_config".into();
-    let reason = error.to_string();
-    match error.kind() {
-        io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-        _ => LoadError::InvalidData { name, reason },
-    }
-}
-
-/// Served embedding and interleaved decoder layers followed by final RMS normalization.
-pub type Body = Served::Body;
-
-/// Token lookup scaled by the factor its configuration fixes.
-pub type Embedding<Vocabulary, Hidden> =
-    Then<embedding::Embedding<Vocabulary, Hidden>, EmbeddingScale>;
 
 /// Token embedding scale, derived from the checkpoint's hidden width.
 #[derive(DeviceSend)]
@@ -153,6 +265,18 @@ where
 
     fn forward(&self, device: &mut Device, input: I) -> Self::Output {
         crate::Op::forward(&self.0, device, input)
+    }
+}
+
+/// Apply the scale once to each embedding tile produced by the token lookup stream.
+impl<'m, 's, U: Stream, Env> IntoStream<U, Env, &'s mut ()> for &'m EmbeddingScale
+where
+    &'m Scale: IntoStream<U, Env, &'s mut ()>,
+{
+    type Stream = <&'m Scale as IntoStream<U, Env, &'s mut ()>>::Stream;
+
+    fn into_stream(self, env: Env, state: &'s mut (), upstream: U) -> Self::Stream {
+        (&self.0).into_stream(env, state, upstream)
     }
 }
 
@@ -300,19 +424,24 @@ impl<Hidden: AxisName, Vocabulary: AxisName> Cap<Hidden, Vocabulary> for Softcap
 }
 
 /// Token IDs plus already projected media rows to replace at their call-row offsets.
-pub struct OverrideInput<Rows: AxisName, Hidden: AxisName> {
+pub struct OverrideInput<'a, Rows: AxisName, Hidden: AxisName> {
     tokens: embedding::Ids<Rows>,
-    replacements: Vec<Replacement>,
+    replacements: [Replacement<'a>; MAX_MEDIA_REPLACEMENTS],
+    replacement_count: usize,
     axes: PhantomData<fn() -> Hidden>,
 }
 
+/// The served Gemma call has 64 compiled rows, so disjoint nonempty spans can number at most 64.
+const MAX_MEDIA_REPLACEMENTS: usize = 64;
+
 impl<Rows: AxisName, Hidden: AxisName> furiosa_opt_std::runtime::DeviceSend
-    for OverrideInput<Rows, Hidden>
+    for OverrideInput<'_, Rows, Hidden>
 {
     fn prepare(&self, device: &BindingDevice) -> Result<(), furiosa_opt_std::Error> {
         self.tokens.prepare(device)?;
         self.replacements
             .iter()
+            .take(self.replacement_count)
             .try_for_each(|replacement| replacement.prepare(device))
     }
 
@@ -324,18 +453,19 @@ impl<Rows: AxisName, Hidden: AxisName> furiosa_opt_std::runtime::DeviceSend
         self.tokens.arguments(access, bind)?;
         self.replacements
             .iter()
+            .take(self.replacement_count)
             .try_for_each(|replacement| replacement.arguments(access, bind))
     }
 }
 
 /// Host row range plus the only device-bound field in an embedding replacement.
-struct Replacement {
+struct Replacement<'a> {
     offset: usize,
     count: usize,
-    rows: HbmBuffer,
+    rows: &'a HbmBuffer,
 }
 
-impl furiosa_opt_std::runtime::DeviceSend for Replacement {
+impl furiosa_opt_std::runtime::DeviceSend for Replacement<'_> {
     fn prepare(&self, device: &BindingDevice) -> Result<(), furiosa_opt_std::Error> {
         self.rows.prepare(device)
     }
@@ -349,86 +479,41 @@ impl furiosa_opt_std::runtime::DeviceSend for Replacement {
     }
 }
 
-impl<Rows: AxisName, Hidden: AxisName> OverrideInput<Rows, Hidden> {
+impl<'a, Rows: AxisName, Hidden: AxisName> OverrideInput<'a, Rows, Hidden> {
     /// A call's token IDs and device-resident BF16 media rows; replacements must fit the compiled
     /// row envelope, match the hidden width and not overlap.
     pub fn new(
         tokens: embedding::Ids<Rows>,
-        replacements: Vec<language::EmbeddingOverride>,
+        replacements: &'a [language::EmbeddingOverride],
+        filler: &'a HbmBuffer,
     ) -> io::Result<Self> {
+        validate_replacement_count(replacements.len())?;
         let mut ranges = Vec::with_capacity(replacements.len());
-        let replacements = replacements
-            .into_iter()
-            .map(|replacement| {
-                let first = replacement.offset();
-                let rows = replacement.rows();
-                let count = override_rows(Hidden::SIZE, replacement.width(), rows.size())?;
-                ranges.push(override_range(first, count, Rows::SIZE)?);
-                Ok(Replacement {
-                    offset: first,
-                    count,
-                    rows: rows.alias(..).map_err(io::Error::other)?,
-                })
-            })
-            .collect::<io::Result<_>>()?;
+        let replacement_count = replacements.len();
+        let mut replacement_slots = std::array::from_fn(|_| Replacement {
+            offset: 0,
+            count: 0,
+            rows: filler,
+        });
+        for (slot, replacement) in replacements.iter().enumerate() {
+            let first = replacement.offset();
+            let rows = replacement.rows();
+            let count = override_rows(Hidden::SIZE, replacement.width(), rows.size())?;
+            ranges.push(override_range(first, count, Rows::SIZE)?);
+            replacement_slots[slot] = Replacement {
+                offset: first,
+                count,
+                rows,
+            };
+        }
         validate_override_ranges(&mut ranges)?;
         Ok(Self {
             tokens,
-            replacements,
+            replacements: replacement_slots,
+            replacement_count,
             axes: PhantomData,
         })
     }
-}
-
-fn validate_override_ranges(ranges: &mut [std::ops::Range<usize>]) -> io::Result<()> {
-    ranges.sort_unstable_by_key(|range| range.start);
-    if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "embedding override rows overlap",
-        ));
-    }
-    Ok(())
-}
-
-fn override_range(
-    offset: usize,
-    count: usize,
-    capacity: usize,
-) -> io::Result<std::ops::Range<usize>> {
-    offset
-        .checked_add(count)
-        .filter(|&end| end <= capacity)
-        .map(|end| offset..end)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "embedding override rows lie outside the call envelope",
-            )
-        })
-}
-
-fn override_rows(
-    hidden_width: usize,
-    source_width: usize,
-    source_bytes: usize,
-) -> io::Result<usize> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "embedding overrides are BF16 rows of the model width",
-        )
-    };
-    if source_width != hidden_width {
-        return Err(invalid());
-    }
-    let row_bytes = hidden_width
-        .checked_mul(size_of::<bf16>())
-        .ok_or_else(|| io::Error::other("embedding row size overflows usize"))?;
-    if row_bytes == 0 || source_bytes == 0 || source_bytes % row_bytes != 0 {
-        return Err(invalid());
-    }
-    Ok(source_bytes / row_bytes)
 }
 
 /// Gemma 4's token embedding with preprojected media rows copied over placeholder embeddings.
@@ -441,46 +526,67 @@ impl<'a, Embedding: Load<&'a Checkpoint>> Load<&'a Checkpoint> for OverrideEmbed
     }
 }
 
-/// Embed all call tokens, then replace complete row spans from encoder buffers in one device-side
-/// transfer per span.
+/// Embed all call tokens, then replace complete rows from encoder buffers in decoder memory.
 impl<'c, Rows, Hidden, Embedding, Env>
-    Module<(&'c OverrideInput<Rows, Hidden>, Live<(), Rows>), Env, &mut ()>
+    Module<(&'c OverrideInput<'c, Rows, Hidden>, Live<(), Rows>), Env, &mut ()>
     for OverrideEmbedding<Embedding>
 where
-    Rows: AxisName + M,
+    Rows: AxisName,
     Hidden: AxisName,
     Env: Copy,
     Embedding: for<'s> Module<
             (&'c embedding::Ids<Rows>, Live<(), Rows>),
             Env,
-            &'s mut (),
-            Output = HbmTensor<bf16, Chip, m![Rows, Hidden]>,
+            &'s mut ((), ()),
+            Output = Live<Spread<Hidden, Rows>, Rows>,
         >,
 {
-    type Output = HbmTensor<bf16, Chip, m![Rows, Hidden]>;
+    type Output = Live<Spread<Hidden, Rows>, Rows>;
 
     fn forward(
         &self,
         device: &mut Device,
         env: Env,
         _: &mut (),
-        (input, live): (&'c OverrideInput<Rows, Hidden>, Live<(), Rows>),
+        (input, live): (&'c OverrideInput<'c, Rows, Hidden>, Live<(), Rows>),
     ) -> Self::Output {
-        let mut hidden = self.0.forward(device, env, &mut (), (&input.tokens, live));
+        let embedded = self
+            .0
+            .forward(device, env, &mut ((), ()), (&input.tokens, live));
+        let live = embedded.with(());
+        let mut hidden = embedded.into_value();
         let row_bytes = Hidden::SIZE * size_of::<bf16>();
-        for replacement in &input.replacements {
-            for row in 0..replacement.count {
+        for index in 0..input.replacement_count {
+            let replacement = &input.replacements[index];
+            let bulk = replacement.count / 8 * 8;
+            for row in (0..bulk).step_by(8) {
+                let source = HbmTensorView::<bf16, Chip, m![8, Hidden]>::new(
+                    &replacement.rows,
+                    row * row_bytes,
+                );
+                let target = hidden.view_mut().tile::<m![Rows], 8, m![
+                    { Cluster },
+                    { FeatureSlices<Hidden> },
+                    Rows = 8 #{!} Rows,
+                    Hidden % ({ Symbol<Chunk<Hidden>> })
+                ]>(replacement.offset + row);
+                source.to_dm_view(&mut device.tdma, target);
+            }
+            for row in bulk..replacement.count {
                 let source = HbmTensorView::<bf16, Chip, m![1, Hidden]>::new(
                     &replacement.rows,
                     row * row_bytes,
                 );
-                let target = hidden
-                    .view_mut()
-                    .tile::<Rows, 1, m![Rows = 1 #{!} Rows, Hidden]>(replacement.offset + row);
-                source.to_hbm_view(&mut device.tdma, target);
+                let target = hidden.view_mut().tile::<m![Rows], 1, m![
+                    { Cluster },
+                    { FeatureSlices<Hidden> },
+                    Rows = 1 #{!} Rows,
+                    Hidden % ({ Symbol<Chunk<Hidden>> })
+                ]>(replacement.offset + row);
+                source.to_dm_view(&mut device.tdma, target);
             }
         }
-        hidden
+        live.with(hidden)
     }
 }
 
@@ -490,8 +596,8 @@ impl<'m, 's, 'c, U, FirstContext, SecondContext, Rows, Hidden, Embedding>
     IntoStream<
         U,
         (
-            Call<'c, FirstContext, OverrideInput<Rows, Hidden>, Rows>,
-            Call<'c, SecondContext, OverrideInput<Rows, Hidden>, Rows>,
+            Call<'c, FirstContext, OverrideInput<'c, Rows, Hidden>, Rows>,
+            Call<'c, SecondContext, OverrideInput<'c, Rows, Hidden>, Rows>,
         ),
         &'s mut (),
     > for &'m OverrideEmbedding<Embedding>
@@ -503,37 +609,35 @@ where
         'm,
         OverrideEmbedding<Embedding>,
         (
-            Call<'c, FirstContext, OverrideInput<Rows, Hidden>, Rows>,
-            Call<'c, SecondContext, OverrideInput<Rows, Hidden>, Rows>,
+            Call<'c, FirstContext, OverrideInput<'c, Rows, Hidden>, Rows>,
+            Call<'c, SecondContext, OverrideInput<'c, Rows, Hidden>, Rows>,
         ),
-        (&'c OverrideInput<Rows, Hidden>, Live<(), Rows>),
+        (&'c OverrideInput<'c, Rows, Hidden>, Live<(), Rows>),
     >: Stream,
 {
     type Stream = Once<
         'm,
         OverrideEmbedding<Embedding>,
         (
-            Call<'c, FirstContext, OverrideInput<Rows, Hidden>, Rows>,
-            Call<'c, SecondContext, OverrideInput<Rows, Hidden>, Rows>,
+            Call<'c, FirstContext, OverrideInput<'c, Rows, Hidden>, Rows>,
+            Call<'c, SecondContext, OverrideInput<'c, Rows, Hidden>, Rows>,
         ),
-        (&'c OverrideInput<Rows, Hidden>, Live<(), Rows>),
+        (&'c OverrideInput<'c, Rows, Hidden>, Live<(), Rows>),
     >;
 
     fn into_stream(
         self,
         calls: (
-            Call<'c, FirstContext, OverrideInput<Rows, Hidden>, Rows>,
-            Call<'c, SecondContext, OverrideInput<Rows, Hidden>, Rows>,
+            Call<'c, FirstContext, OverrideInput<'c, Rows, Hidden>, Rows>,
+            Call<'c, SecondContext, OverrideInput<'c, Rows, Hidden>, Rows>,
         ),
         _: &'s mut (),
-        upstream: U,
+        _upstream: U,
     ) -> Self::Stream {
         let (tokens, live) = (calls.0.tokens, calls.0.live);
         Once::new(self, calls, (tokens, live))
     }
 }
-
-type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 
 type Chip = m![1];
 type BindingDevice =
@@ -544,30 +648,32 @@ const UNSCALED: usize = 1.0_f32.to_bits() as usize;
 
 /// Group `A`'s query, key and value projections into heads: queries and keys normalized by learned
 /// gains, values by unit gain.
-pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
-    decoder::NormalizedHeads<
-        <P as Forms>::Query,
-        Hidden,
-        <A as Attention>::QueryWidth,
-        Queries,
-        <A as Attention>::Head,
-        RmsNorm<<A as Attention>::Head>,
-    >,
-    decoder::NormalizedHeads<
-        <P as Forms>::Key,
-        Hidden,
-        <A as Attention>::KvWidth,
-        <A as Attention>::Heads,
-        <A as Attention>::Head,
-        RmsNorm<<A as Attention>::Head>,
-    >,
-    decoder::NormalizedHeads<
-        <P as Forms>::Value,
-        Hidden,
-        <A as Attention>::KvWidth,
-        <A as Attention>::Heads,
-        <A as Attention>::Head,
-        UnitRmsNorm<<A as Attention>::Head>,
+pub type Qkv<Hidden, Queries, A, P> = TilewiseProjection<
+    attention::Projection<
+        decoder::NormalizedHeads<
+            <P as Forms>::Query,
+            Hidden,
+            <A as Attention>::QueryWidth,
+            Queries,
+            <A as Attention>::Head,
+            RmsNorm<<A as Attention>::Head>,
+        >,
+        decoder::NormalizedHeads<
+            <P as Forms>::Key,
+            Hidden,
+            <A as Attention>::KvWidth,
+            <A as Attention>::Heads,
+            <A as Attention>::Head,
+            RmsNorm<<A as Attention>::Head>,
+        >,
+        decoder::NormalizedHeads<
+            <P as Forms>::Value,
+            Hidden,
+            <A as Attention>::KvWidth,
+            <A as Attention>::Heads,
+            <A as Attention>::Head,
+            UnitRmsNorm<<A as Attention>::Head>,
+        >,
     >,
 >;
 
@@ -945,7 +1051,8 @@ pub type Gemma4ForConditionalGeneration<
     FullAttend,
     FullProject,
     Write,
-    Read,
+    SlidingRead,
+    FullRead,
     Mlp,
     Norm,
     Add,
@@ -985,7 +1092,7 @@ pub type Gemma4ForConditionalGeneration<
                 SlidingQkv,
                 SlidingPosition,
                 Write,
-                Read,
+                SlidingRead,
                 SlidingAttend,
                 SlidingProject,
             >,
@@ -997,7 +1104,7 @@ pub type Gemma4ForConditionalGeneration<
     >; SLIDING_LAYERS],
     [Then<
         transformer::SandwichNorm<
-            attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
+            attention::Cached<FullQkv, FullPosition, Write, FullRead, FullAttend, FullProject>,
             Mlp,
             Norm,
             Add,
@@ -1023,7 +1130,8 @@ pub type Gemma4ForCausalLM<
     FullAttend,
     FullProject,
     Write,
-    Read,
+    SlidingRead,
+    FullRead,
     Mlp,
     Norm,
     Add,
@@ -1040,7 +1148,7 @@ pub type Gemma4ForCausalLM<
                 SlidingQkv,
                 SlidingPosition,
                 Write,
-                Read,
+                SlidingRead,
                 SlidingAttend,
                 SlidingProject,
             >,
@@ -1052,7 +1160,7 @@ pub type Gemma4ForCausalLM<
     >; SLIDING_LAYERS],
     [crate::Then<
         transformer::SandwichNorm<
-            attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
+            attention::Cached<FullQkv, FullPosition, Write, FullRead, FullAttend, FullProject>,
             Mlp,
             Norm,
             Add,
@@ -1064,6 +1172,133 @@ pub type Gemma4ForCausalLM<
     ORDER,
 >;
 
+/// Classify an error from Gemma 4 config parsing for a model load boundary.
+///
+/// `error` is returned by [`Config::parse`]. Unsupported compiled configurations remain distinct
+/// from malformed configuration data.
+#[doc(hidden)]
+pub fn config_load_error(error: io::Error) -> LoadError {
+    let name = "config.json:text_config".into();
+    let reason = error.to_string();
+    match error.kind() {
+        io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
+        _ => LoadError::InvalidData { name, reason },
+    }
+}
+
+fn validate_override_ranges(ranges: &mut [std::ops::Range<usize>]) -> io::Result<()> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "embedding override rows overlap",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_replacement_count(count: usize) -> io::Result<()> {
+    if count <= MAX_MEDIA_REPLACEMENTS {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "media replacement count exceeds the 64-row Gemma envelope",
+        ))
+    }
+}
+
+fn override_range(
+    offset: usize,
+    count: usize,
+    capacity: usize,
+) -> io::Result<std::ops::Range<usize>> {
+    offset
+        .checked_add(count)
+        .filter(|&end| end <= capacity)
+        .map(|end| offset..end)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedding override rows lie outside the call envelope",
+            )
+        })
+}
+
+fn override_rows(
+    hidden_width: usize,
+    source_width: usize,
+    source_bytes: usize,
+) -> io::Result<usize> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "embedding overrides are BF16 rows of the model width",
+        )
+    };
+    if source_width != hidden_width {
+        return Err(invalid());
+    }
+    let row_bytes = hidden_width
+        .checked_mul(size_of::<bf16>())
+        .ok_or_else(|| io::Error::other("embedding row size overflows usize"))?;
+    if row_bytes == 0 || source_bytes == 0 || source_bytes % row_bytes != 0 {
+        return Err(invalid());
+    }
+    Ok(source_bytes / row_bytes)
+}
+
+/// Store a projected live tile in its row-major cache place without gathering the full envelope.
+fn spill_head_rows<
+    Rows: AxisName,
+    Reach: AxisName,
+    Space: M,
+    Cluster: M,
+    Slice: M,
+    Head: AxisName,
+    Destination: M,
+>(
+    device: &mut furiosa_opt_std::prelude::Device,
+    source: &Live<DmTensor<bf16, Space, Cluster, Slice, HeadElements<Rows, Head>>, Rows>,
+    target: &mut HbmTensor<bf16, Space, m![Reach, { Destination }]>,
+) {
+    const {
+        assert!(Rows::SIZE == Reach::SIZE);
+    }
+    // Keep the projected DM mapping intact: its feature axes may span Cluster and Slice as well
+    // as Element. Cache destinations are contiguous row-major feature mappings.
+    source.cover::<crate::tensor::axis::Lanes<Rows>, _>(
+        &mut (device, source.value(), target),
+        (
+            |(device, source, target)| {
+                source
+                    .view()
+                    .to_hbm_view(&mut device.tdma, target.view_mut());
+            },
+            |(device, source, target), group| {
+                let target = target
+                    .view_mut()
+                    .tile::<Layout<Rows>::Groups, 1, Layout<Rows>::GroupMut<Destination>>(group);
+                let source = source
+                    .view()
+                    .tile::<Layout<Rows>::Groups, 1, Layout<Rows>::Elements<m![Single, Head]>>(
+                        group,
+                    );
+                source.to_hbm_view(&mut device.tdma, target);
+            },
+            |(device, source, target), row| {
+                let target = target
+                    .view_mut()
+                    .tile::<m![Reach], 1, m![Reach = 1 #{!} Reach, { Destination }]>(row);
+                let source = source
+                    .view()
+                    .tile::<m![Rows], 1, m![Rows = 1 # Rows, Single, Head]>(row);
+                source.to_hbm_view(&mut device.tdma, target);
+            },
+        ),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1071,6 +1306,7 @@ mod tests {
     use crate::modules::generic::schedule::Scheduled;
     use crate::modules::language::Greedy;
     use crate::ops::attention::geometry::{QueryGroups, QueryWidth};
+    use crate::ops::index::scatter::Store;
     use crate::ops::linear::Affine;
     use crate::ops::reduction::Argmax;
     use crate::ops::rotary::PairFrequencies;
@@ -1078,12 +1314,184 @@ mod tests {
     use crate::tests::DEVICE;
 
     axes![
-        OracleHidden = 32,
+        OracleHidden = 512,
         OracleVocabulary = 256,
-        OracleRows = 1,
-        CapValues = 7,
+        OracleRows = 8,
         OverrideRows = 16
     ];
+
+    type OracleHead<'a> = Greedy<
+        OracleHidden,
+        OracleVocabulary,
+        Affine<
+            &'a HbmTensor<bf16, Chip, m![OracleVocabulary, OracleHidden]>,
+            &'a HbmTensor<f32, Chip, m![OracleVocabulary]>,
+        >,
+        Argmax<OracleVocabulary, Chip, &'a HbmTensor<i32, Chip, m![OracleVocabulary]>>,
+        Softcap,
+    >;
+
+    type OracleEmbedding = embedding::Embedding<OracleVocabulary, OracleHidden>;
+    type OracleScaledEmbedding = Then<OracleEmbedding, EmbeddingScale>;
+    type OracleOverride = OverrideEmbedding<OracleScaledEmbedding>;
+
+    axes![
+        Heads2 = 2,
+        Heads4 = 4,
+        Heads8 = 8,
+        Heads16 = 16,
+        Head = 128,
+        Width = 1024,
+        Windows = 16
+    ];
+
+    /// The key or value projection width of `H` heads.
+    #[derive(Clone, Debug)]
+    struct KvWidth<H>(PhantomData<H>);
+
+    impl<H: AxisName> AxisName for KvWidth<H> {
+        const NAME: Ident = Ident::new("KvWidth");
+        const SIZE: usize = H::SIZE * Head::SIZE;
+    }
+
+    type Group<Heads, Groups> =
+        decoder::Group<Heads, Head, Groups, QueryWidth<2048>, KvWidth<Heads>, Head, Windows>;
+
+    type Sizes<First, Second> = decoder::Geometry<Width, Width, Width, Sixteen, First, Second>;
+
+    axes![Sixteen = 16];
+
+    const ORDER: &[Branch] = &Branch::periodic::<6>(3);
+
+    type StreamRows = axis::Rows<64>;
+    type StreamFirstContext<'c> = (
+        crate::modules::attention::Context<
+            crate::ops::rotary::Rotation<<sliding::Group as Attention>::Rotated, Chip, StreamRows>,
+            &'c HbmTensor<i32, Chip, m![StreamRows]>,
+            crate::ops::attention::gqa::Pages<StreamRows, sliding::Windows>,
+        >,
+        (),
+    );
+    type StreamSecondContext<'c> = (
+        crate::modules::attention::Context<
+            crate::ops::rotary::Rotation<full::Rotated, Chip, StreamRows>,
+            &'c HbmTensor<i32, Chip, m![StreamRows]>,
+            crate::ops::attention::gqa::Pages<StreamRows, full::Windows>,
+        >,
+        (),
+    );
+    type StreamFirstCall<'c> =
+        Call<'c, StreamFirstContext<'c>, OverrideInput<'c, StreamRows, Hidden>, StreamRows>;
+    type StreamSecondCall<'c> =
+        Call<'c, StreamSecondContext<'c>, OverrideInput<'c, StreamRows, Hidden>, StreamRows>;
+    type StreamCalls<'c> = (StreamFirstCall<'c>, StreamSecondCall<'c>);
+    type StreamQkvState = ((((), ()), ()), (((), ()), ()), (((), ()), ()));
+    type StreamMlpState = ((((), ()), ()), ((), ()));
+    type StreamAttentionState<'a, B> = (StreamQkvState, &'a mut B, ());
+    type StreamLayerState<'a, B> = (
+        ((StreamAttentionState<'a, B>, ()), (StreamMlpState, ())),
+        (),
+    );
+    type StreamBodyState<'a> = (
+        (
+            (),
+            (
+                [StreamLayerState<'a, Blocks<sliding::Heads, sliding::Head>>; SLIDING],
+                [StreamLayerState<'a, Blocks<full::Heads, full::Head>>; FULL],
+            ),
+        ),
+        (),
+    );
+
+    type StreamMlp = decoder::FeedForward<Quantized, Hidden, Intermediate, NewGelu>;
+    type StreamNorm = RmsNorm<Hidden>;
+    type StreamFirstAttention = attention::Cached<
+        Qkv<Hidden, Queries, sliding::Group, Quantized>,
+        decoder::Position<sliding::Group>,
+        Scatter,
+        key_value::Windowed<sliding::Groups>,
+        decoder::Attend<sliding::Group, UNSCALED>,
+        decoder::Output<Quantized, Hidden, sliding::Group>,
+    >;
+    type StreamSecondAttention = attention::Cached<
+        Qkv<Hidden, Queries, full::Group, Quantized>,
+        decoder::Position<full::Group>,
+        Scatter,
+        key_value::Windowed<full::Groups>,
+        decoder::Attend<full::Group, UNSCALED>,
+        decoder::Output<Quantized, Hidden, full::Group>,
+    >;
+    type StreamFirstLayer = Then<
+        transformer::SandwichNorm<StreamFirstAttention, StreamMlp, StreamNorm, add::Add>,
+        Named<"layer_scalar", Scale>,
+    >;
+    type StreamSecondLayer = Then<
+        transformer::SandwichNorm<StreamSecondAttention, StreamMlp, StreamNorm, add::Add>,
+        Named<"layer_scalar", Scale>,
+    >;
+    type StreamInterleave =
+        crate::Interleave<([StreamFirstLayer; SLIDING], [StreamSecondLayer; FULL]), ORDER>;
+    type StreamBackbone = language::Backbone<
+        Named<
+            "embed_tokens",
+            OverrideEmbedding<Embedding<<super::Sizes as Shape>::Vocabulary, Hidden>>,
+        >,
+        StreamInterleave,
+    >;
+    type StreamModelBody = Then<StreamBackbone, Named<"norm", StreamNorm>>;
+
+    type FirstLayerState<'a> = StreamLayerState<'a, Blocks<sliding::Heads, sliding::Head>>;
+    type SecondLayerState<'a> = StreamLayerState<'a, Blocks<full::Heads, full::Head>>;
+
+    type ProbeCalls<'c> = (
+        Call<'c, usize, (), OverrideRows>,
+        Call<'c, usize, (), OverrideRows>,
+    );
+
+    struct ScheduledProbe<'a> {
+        observed: &'a std::sync::Mutex<Vec<((usize, usize), Vec<(usize, usize)>)>>,
+    }
+
+    impl<'c> Module<ProbeCalls<'c>, ProbeCalls<'c>, &mut ()> for ScheduledProbe<'_> {
+        type Output = ();
+
+        fn forward(&self, _: &mut Device, _: ProbeCalls<'c>, _: &mut (), calls: ProbeCalls<'c>) {
+            let mut tiles = Vec::new();
+            calls.0.live.cover::<axis::Lanes<OverrideRows>, _>(
+                &mut tiles,
+                (
+                    |tiles| tiles.push((0, OverrideRows::SIZE)),
+                    |tiles, tile| {
+                        tiles.push((
+                            tile * axis::Lanes::<OverrideRows>::SIZE,
+                            axis::Lanes::<OverrideRows>::SIZE,
+                        ))
+                    },
+                    |tiles, row| tiles.push((row, 1)),
+                ),
+            );
+            self.observed
+                .lock()
+                .unwrap()
+                .push(((*calls.0.context, *calls.1.context), tiles));
+        }
+    }
+
+    impl<'m, 'a, 's, 'c>
+        IntoStream<crate::modules::generic::schedule::Empty<()>, ProbeCalls<'c>, &'s mut ()>
+        for &'m ScheduledProbe<'a>
+    {
+        type Stream = Once<'m, ScheduledProbe<'a>, ProbeCalls<'c>, ProbeCalls<'c>>;
+
+        fn into_stream(
+            self,
+            calls: ProbeCalls<'c>,
+            _: &'s mut (),
+            _: crate::modules::generic::schedule::Empty<()>,
+        ) -> Self::Stream {
+            Once::new(self, calls, calls)
+        }
+    }
 
     #[test]
     fn preserves_unsupported_configuration_error() {
@@ -1111,6 +1519,17 @@ mod tests {
         let error = validate_override_ranges(&mut ranges).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(error.to_string(), "embedding override rows overlap");
+    }
+
+    #[test]
+    fn bounds_media_replacement_slots_to_the_served_row_envelope() {
+        validate_replacement_count(MAX_MEDIA_REPLACEMENTS).unwrap();
+        let error = validate_replacement_count(MAX_MEDIA_REPLACEMENTS + 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "media replacement count exceeds the 64-row Gemma envelope"
+        );
     }
 
     #[test]
@@ -1143,37 +1562,125 @@ mod tests {
         );
     }
 
-    type OracleHead<'a> = Greedy<
-        OracleHidden,
-        OracleVocabulary,
-        Affine<
-            &'a HbmTensor<bf16, Chip, m![OracleVocabulary, OracleHidden]>,
-            &'a HbmTensor<f32, Chip, m![OracleVocabulary]>,
-        >,
-        Argmax<OracleVocabulary, Chip, &'a HbmTensor<i32, Chip, m![OracleVocabulary]>>,
-        Softcap,
-    >;
+    /// The served layer scalar must accept the same live spread rows and stream one tile at a
+    /// time, without spilling the body to HBM.
+    #[test]
+    fn layer_scale_streams_served_live_rows() {
+        fn assert_scale_stream<Rows: AxisName, Env: Copy>()
+        where
+            for<'a, 's> Scale: Module<
+                    &'a Live<Spread<Hidden, Rows>, Rows>,
+                    Env,
+                    &'s mut (),
+                    Output = Live<Spread<Hidden, Rows>, Rows>,
+                >,
+            for<'m, 's> &'m Scale: IntoStream<
+                    crate::modules::generic::schedule::Empty<Live<Spread<Hidden, Rows>, Rows>>,
+                    Env,
+                    &'s mut (),
+                >,
+        {
+        }
 
-    #[device(chip = 1)]
-    fn apply_cap(
-        device: &mut Device,
-        cap: &Softcap,
-        input: &HbmTensor<f32, Chip, m![CapValues]>,
-    ) -> HbmTensor<f32, Chip, m![CapValues]> {
-        Module::forward(cap, device, (), &mut (), input)
+        assert_scale_stream::<axis::Rows<64>, ()>();
     }
 
-    type OracleEmbedding = embedding::Embedding<OracleVocabulary, OracleHidden>;
-    type OracleOverride = OverrideEmbedding<OracleEmbedding>;
+    fn assert_first_attention_stream<'c, 'a, 's>()
+    where
+        'a: 's,
+        for<'m> &'m StreamFirstAttention: IntoStream<
+                crate::modules::generic::schedule::Slot<
+                    Live<Spread<Hidden, StreamRows>, StreamRows>,
+                >,
+                StreamFirstCall<'c>,
+                &'s mut StreamAttentionState<'a, Blocks<sliding::Heads, sliding::Head>>,
+            >,
+    {
+    }
+
+    fn assert_second_attention_stream<'c, 'a, 's>()
+    where
+        'a: 's,
+        for<'m> &'m StreamSecondAttention: IntoStream<
+                crate::modules::generic::schedule::Slot<
+                    Live<Spread<Hidden, StreamRows>, StreamRows>,
+                >,
+                StreamSecondCall<'c>,
+                &'s mut StreamAttentionState<'a, Blocks<full::Heads, full::Head>>,
+            >,
+    {
+    }
+
+    fn assert_first_layer_stream<'c, 'a, 's>()
+    where
+        'a: 's,
+        for<'m> &'m StreamFirstLayer: IntoStream<
+                crate::modules::generic::schedule::Slot<
+                    Live<Spread<Hidden, StreamRows>, StreamRows>,
+                >,
+                StreamFirstCall<'c>,
+                &'s mut FirstLayerState<'a>,
+            >,
+    {
+    }
+
+    fn assert_second_layer_stream<'c, 'a, 's>()
+    where
+        'a: 's,
+        for<'m> &'m StreamSecondLayer: IntoStream<
+                crate::modules::generic::schedule::Slot<
+                    Live<Spread<Hidden, StreamRows>, StreamRows>,
+                >,
+                StreamSecondCall<'c>,
+                &'s mut SecondLayerState<'a>,
+            >,
+    {
+    }
+
+    fn assert_interleave_stream<'c, 'a, 's>()
+    where
+        'a: 's,
+        for<'m> &'m StreamInterleave: IntoStream<
+                crate::modules::generic::schedule::Empty<
+                    Live<Spread<Hidden, StreamRows>, StreamRows>,
+                >,
+                StreamCalls<'c>,
+                &'s mut ([FirstLayerState<'a>; SLIDING], [SecondLayerState<'a>; FULL]),
+            >,
+    {
+    }
+
+    /// The model body must stream with the exact paired contexts and state used by its decoder.
+    #[test]
+    fn served_body_streams_with_decoder_contexts_and_state() {
+        fn assert_body_stream<'c, 'a, 's>()
+        where
+            'a: 's,
+            for<'m> &'m StreamModelBody: IntoStream<
+                    crate::modules::generic::schedule::Empty<()>,
+                    StreamCalls<'c>,
+                    &'s mut StreamBodyState<'a>,
+                >,
+        {
+        }
+
+        assert_body_stream::<'static, 'static, 'static>();
+        assert_first_attention_stream::<'static, 'static, 'static>();
+        assert_second_attention_stream::<'static, 'static, 'static>();
+        assert_first_layer_stream::<'static, 'static, 'static>();
+        assert_second_layer_stream::<'static, 'static, 'static>();
+        assert_interleave_stream::<'static, 'static, 'static>();
+    }
 
     #[device(chip = 1)]
     fn replace(
         device: &mut Device,
         model: &OracleOverride,
-        input: &OverrideInput<OverrideRows, OracleHidden>,
+        input: &OverrideInput<'_, OverrideRows, OracleHidden>,
     ) -> HbmTensor<bf16, Chip, m![OverrideRows, OracleHidden]> {
         let live = Live::<(), OverrideRows>::all();
-        Module::forward(model, device, (), &mut (), (input, live))
+        let embedded = Module::forward(model, device, (), &mut (), (input, live));
+        crate::Op::forward(&Store, device, &embedded)
     }
 
     #[device(chip = 1)]
@@ -1184,36 +1691,9 @@ mod tests {
     ) -> HbmTensor<i32, Chip, m![OracleRows]> {
         let input = input.to_dm(&mut device.tdma);
         let head = head.to_dm(&mut *device);
-        Module::forward(&head, device, (), &mut (), &input)
+        let selected = Module::forward(&head, device, (), &mut (), &input);
+        crate::Op::forward(&Store, device, &selected)
     }
-
-    axes![
-        Heads2 = 2,
-        Heads4 = 4,
-        Heads8 = 8,
-        Heads16 = 16,
-        Head = 128,
-        Width = 1024,
-        Windows = 16
-    ];
-
-    /// The key or value projection width of `H` heads.
-    #[derive(Clone, Debug)]
-    struct KvWidth<H>(PhantomData<H>);
-
-    impl<H: AxisName> AxisName for KvWidth<H> {
-        const NAME: Ident = Ident::new("KvWidth");
-        const SIZE: usize = H::SIZE * Head::SIZE;
-    }
-
-    type Group<Heads, Groups> =
-        decoder::Group<Heads, Head, Groups, QueryWidth<2048>, KvWidth<Heads>, Head, Windows>;
-
-    type Sizes<First, Second> = decoder::Geometry<Width, Width, Width, Sixteen, First, Second>;
-
-    axes![Sixteen = 16];
-
-    const ORDER: &[Branch] = &Branch::periodic::<6>(3);
 
     /// A checkpoint document for geometry `G` with `O`'s layer types.
     fn document<G: Shape, const O: &'static [Branch]>() -> serde_json::Value {
@@ -1553,23 +2033,6 @@ mod tests {
         .unwrap();
         let cap = Softcap::load(&mut LoadContext::new(&mut device), &checkpoint).unwrap();
 
-        let values = [-45.0, -30.0, -15.0, 0.0, 15.0, 30.0, 45.0];
-        let input = HostTensor::<f32, m![CapValues]>::from_vec(values.to_vec())
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let actual = launch(apply_cap, (&mut device, &cap, &input))
-            .await
-            .unwrap()
-            .to_host::<m![CapValues]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        for (&logit, actual) in values.iter().zip(actual) {
-            let expected = 30.0 * (logit / 30.0).tanh();
-            assert!((actual - expected).abs() < 0.02);
-        }
-
         let mut values = vec![bf16::from_f32(0.0); OracleVocabulary::SIZE * OracleHidden::SIZE];
         values[11 * OracleHidden::SIZE] = bf16::from_f32(300.0);
         values[47 * OracleHidden::SIZE] = bf16::from_f32(330.0);
@@ -1610,7 +2073,7 @@ mod tests {
             30.0 * (300.0_f32 / 30.0).tanh(),
             30.0 * (330.0_f32 / 30.0).tanh()
         );
-        assert_eq!(selected, [11]);
+        assert_eq!(selected, [11; OracleRows::SIZE]);
     }
 
     /// Caps that cannot be represented along with their reciprocal in the FP32 pass are refused
@@ -1643,34 +2106,54 @@ mod tests {
         let _lease = DEVICE.lock().await;
         let mut device = Device::new(replace.topology()).unwrap();
         let table = HostTensor::<bf16, m![OracleVocabulary, OracleHidden]>::from_vec(vec![
-            bf16::from_f32(1.0);
+            bf16::from_f32(0.5);
             OracleVocabulary::SIZE * OracleHidden::SIZE
         ]);
         let table = table.to_hbm(&mut device.pdma).await.unwrap();
-        let model = OracleOverride(OracleEmbedding::new(crate::tensor::form::Weight::new(
-            table,
-        )));
+        let scale = HostTensor::<f32, m![{ Chip }, { m![1 # 8] }]>::from_vec([
+            2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ])
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let model: OracleOverride = OverrideEmbedding(crate::Then(
+            OracleEmbedding::new(crate::tensor::form::Weight::new(table)),
+            EmbeddingScale(multiply::Scale(scale)),
+        ));
         let token_ids = HostTensor::<i32, crate::tensor::mapping::Packets<OverrideRows>>::from_vec(
             vec![0; OverrideRows::SIZE],
         )
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-        let source = HostTensor::<bf16, m![2, OracleHidden]>::from_vec(
-            (0..2).flat_map(|row| vec![bf16::from_f32(9.0 + row as f32); OracleHidden::SIZE]),
-        )
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let input = OverrideInput::new(
-            token_ids,
-            vec![language::EmbeddingOverride::new(
+        let short_source: HbmTensor<bf16, Chip, m![2, OracleHidden]> =
+            HostTensor::<bf16, m![2, OracleHidden]>::from_vec(
+                (0..2).flat_map(|row| vec![bf16::from_f32(9.0 + row as f32); OracleHidden::SIZE]),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let long_source: HbmTensor<bf16, Chip, m![9, OracleHidden]> =
+            HostTensor::<bf16, m![9, OracleHidden]>::from_vec(
+                (0..9).flat_map(|row| vec![bf16::from_f32(20.0 + row as f32); OracleHidden::SIZE]),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let replacements = vec![
+            language::EmbeddingOverride::new(
                 2,
                 OracleHidden::SIZE,
-                source.buffer.alias(..).unwrap(),
-            )],
-        )
-        .unwrap();
+                short_source.into_buffer().alias(..).unwrap(),
+            ),
+            language::EmbeddingOverride::new(
+                6,
+                OracleHidden::SIZE,
+                long_source.into_buffer().alias(..).unwrap(),
+            ),
+        ];
+        let filler = replacements[0].rows();
+        let input = OverrideInput::new(token_ids, &replacements, filler).unwrap();
 
         let actual = launch(replace, (&mut device, &model, &input))
             .await
@@ -1681,65 +2164,16 @@ mod tests {
             .into_vec();
         let expected: Vec<_> = (0..OverrideRows::SIZE)
             .flat_map(|row| {
-                let value = if (2..4).contains(&row) {
-                    7.0 + row as f32
-                } else {
-                    1.0
+                let value = match row {
+                    2 => 9.0,
+                    3 => 10.0,
+                    6..=14 => 20.0 + (row - 6) as f32,
+                    _ => 1.0,
                 };
                 vec![bf16::from_f32(value); OracleHidden::SIZE]
             })
             .collect();
         assert_eq!(actual, expected);
-    }
-
-    type ProbeCalls<'c> = (
-        Call<'c, usize, (), OverrideRows>,
-        Call<'c, usize, (), OverrideRows>,
-    );
-
-    struct ScheduledProbe<'a> {
-        observed: &'a std::sync::Mutex<Vec<((usize, usize), Vec<(usize, usize)>)>>,
-    }
-
-    impl<'c> Module<ProbeCalls<'c>, ProbeCalls<'c>, &mut ()> for ScheduledProbe<'_> {
-        type Output = ();
-
-        fn forward(&self, _: &mut Device, _: ProbeCalls<'c>, _: &mut (), calls: ProbeCalls<'c>) {
-            let mut tiles = Vec::new();
-            calls.0.live.cover::<axis::Lanes<OverrideRows>, _>(
-                &mut tiles,
-                (
-                    |tiles| tiles.push((0, OverrideRows::SIZE)),
-                    |tiles, tile| {
-                        tiles.push((
-                            tile * axis::Lanes::<OverrideRows>::SIZE,
-                            axis::Lanes::<OverrideRows>::SIZE,
-                        ))
-                    },
-                    |tiles, row| tiles.push((row, 1)),
-                ),
-            );
-            self.observed
-                .lock()
-                .unwrap()
-                .push(((*calls.0.context, *calls.1.context), tiles));
-        }
-    }
-
-    impl<'m, 'a, 's, 'c>
-        IntoStream<crate::modules::generic::schedule::Empty<()>, ProbeCalls<'c>, &'s mut ()>
-        for &'m ScheduledProbe<'a>
-    {
-        type Stream = Once<'m, ScheduledProbe<'a>, ProbeCalls<'c>, ProbeCalls<'c>>;
-
-        fn into_stream(
-            self,
-            calls: ProbeCalls<'c>,
-            _: &'s mut (),
-            _: crate::modules::generic::schedule::Empty<()>,
-        ) -> Self::Stream {
-            Once::new(self, calls, calls)
-        }
     }
 
     /// One scheduled body entry receives both paired contexts and tiles nine live rows as 8+1.

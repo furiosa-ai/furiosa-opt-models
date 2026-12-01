@@ -11,8 +11,7 @@ use furiosa_opt_models::models::{Family, Implements};
 use furiosa_opt_models::modules::attention::key_value;
 use furiosa_opt_models::modules::generic::schedule::Scheduled;
 use furiosa_opt_models::modules::language::Call;
-use furiosa_opt_models::ops::attention::full::paged::{self, Tiling, chunks::Masks};
-use furiosa_opt_models::ops::attention::gqa::Cache as KvBlock;
+use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_models::ops::index::gather;
 use furiosa_opt_models::ops::index::scatter::Store;
 use furiosa_opt_models::ops::index::table::{BlockIndex, Derive};
@@ -21,13 +20,12 @@ use furiosa_opt_models::tensor::cache::{Block, Blocks};
 use furiosa_opt_models::tensor::live::Live;
 use furiosa_opt_models::tensor::memory::{Hbm, alias};
 use furiosa_opt_models::tensor::parallel::Chip;
-use furiosa_opt_models::{Module, Then};
+use furiosa_opt_models::{Module, Sequential};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::{convert::Infallible, io, marker::PhantomData};
 
 type CallRows = axis::Rows<64>;
-type Sequences = axis::Rows<32>;
 type First = sliding::Group;
 type Second = full::Group;
 type FirstHeads = <First as AttentionGroup>::Heads;
@@ -56,15 +54,8 @@ type SecondPaging = key_value::Paging<
 >;
 type FirstPreparation = key_value::Preparation<CallRows, FirstPaging, Chip, Hbm>;
 type SecondPreparation = key_value::Preparation<CallRows, SecondPaging, Chip, Hbm>;
-type FirstWork = paged::Work<Sequences, FirstHeads, FirstGroups, FirstHead, { waves::<First>() }>;
-type SecondWork =
-    paged::Work<Sequences, SecondHeads, SecondGroups, SecondHead, { waves::<Second>() }>;
 type TokenRows = m![1];
 type Hidden = <gemma4::Sizes as Shape>::Hidden;
-
-const fn waves<G: AttentionGroup>() -> usize {
-    paged::Plan::waves::<G::Groups>(CallRows::SIZE, G::Windows::SIZE * KvBlock::SIZE)
-}
 
 /// The flat block table capacities of one pair of attention groups.
 #[derive(Clone, Debug)]
@@ -86,8 +77,8 @@ pub struct Gemma4 {
 impl<'a> Load<&'a Checkpoint> for Gemma4 {
     fn load(context: &mut Context<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
         let config = gemma4::Config::parse(source.config()).map_err(gemma4::config_load_error)?;
-        let ((first_frequencies, first_window), (second_frequencies, second_window)) =
-            config.groups();
+        let (first_frequencies, second_frequencies) = config.rotary.clone();
+        let (first_window, second_window) = (config.window, config.positions);
         context.checkpoint(source, |cx| {
             for ignored in [
                 "model.vision_embedder",
@@ -202,63 +193,50 @@ impl Decoder for Gemma4 {
         device: &mut Device,
         layers: &mut Self::Layers,
         batch: Batch<'_, Infallible>,
-        tiling: Tiling,
+        _tiling: Tiling,
     ) -> io::Result<Self::Output> {
-        if tiling == Tiling::Fixed {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Gemma 4 paged prompt chunks attend apart from their history",
-            ));
-        }
-        let mut reads = batch.operands::<
-            CallRows,
-            CallRows,
-            Sequences,
-            FirstHeads,
-            FirstGroups,
-            FirstHead,
-            { waves::<First>() },
-        >(0)?;
-        reads.extend(batch.operands::<
-            CallRows,
-            CallRows,
-            Sequences,
-            SecondHeads,
-            SecondGroups,
-            SecondHead,
-            { waves::<Second>() },
-        >(1)?);
-        let (staged, views) = batch
+        let (staged, _) = batch
             .stage_pair::<CallRows, Tables<CallRows, FirstWindows>, Tables<CallRows, SecondWindows>, Chip>(
                 device,
-                &reads,
+                &[],
                 Table::Blocks,
                 Table::Blocks,
             )
             .await?;
-        let masks = Masks::new(device).await?;
-        let mut views = views.into_iter();
-        let mut next = || {
-            views
-                .next()
-                .ok_or_else(|| io::Error::other("a read array is missing"))
-        };
-        let first_work = FirstWork::bind(&mut next, &masks)?;
-        let second_work = SecondWork::bind(&mut next, &masks)?;
         let (first_history, second_history) = staged.histories;
         let live = Live::<(), CallRows>::read(&staged.count);
-        let mut first_cache = ((), (first_history, &first_work));
-        let first_context = self
+        let mut first_cache = ((), first_history);
+        let first_context: furiosa_opt_models::modules::attention::Context<
+            _,
+            _,
+            furiosa_opt_models::ops::attention::gqa::Pages<CallRows, FirstWindows>,
+        > = self
             .first
             .forward(&mut *device, (), &mut (), (live, &mut first_cache));
-        let mut second_cache = ((), (second_history, &second_work));
-        let second_context =
-            self.second
-                .forward(&mut *device, (), &mut (), (live, &mut second_cache));
-        let override_input = gemma4::OverrideInput::<CallRows, Hidden>::new(
-            alias(&staged.tokens, ..)?,
-            staged.overrides,
-        )?;
+        let mut second_cache = ((), second_history);
+        let second_context: furiosa_opt_models::modules::attention::Context<
+            _,
+            _,
+            furiosa_opt_models::ops::attention::gqa::Pages<CallRows, SecondWindows>,
+        > = self
+            .second
+            .forward(&mut *device, (), &mut (), (live, &mut second_cache));
+        let token_buffer = staged.tokens;
+        let empty_filler = if staged.overrides.is_empty() {
+            Some(token_buffer.alias(..).map_err(io::Error::other)?)
+        } else {
+            None
+        };
+        let token_ids = furiosa_opt_models::ops::embedding::Ids::<CallRows>::try_from(token_buffer)
+            .map_err(io::Error::other)?;
+        let filler = staged
+            .overrides
+            .first()
+            .map(|replacement| replacement.rows())
+            .or(empty_filler.as_ref())
+            .expect("empty calls use the token buffer as their filler");
+        let override_input =
+            gemma4::OverrideInput::<CallRows, Hidden>::new(token_ids, &staged.overrides, filler)?;
         let first_slots: [LayerState<'_, FirstBlocks>; gemma4::SLIDING] =
             layers.0.each_mut().map(|blocks| {
                 let attention = (qkv_state(), blocks, ());
@@ -272,27 +250,51 @@ impl Decoder for Gemma4 {
                 (((attention, ()), (mlp, ())), ())
             });
         let store = Store;
-        let body = Then(&self.model.model.0, &store);
-        let scheduled = Scheduled(&body);
+        let body = Sequential(&self.model.model.0, &store);
         let mut hidden: HbmTensor<bf16, Chip, m![CallRows, Hidden]> =
             DeviceOutput::alloc(device).map_err(io::Error::other)?;
-        let mut state = ((((), (first_slots, second_slots)), ()), &mut hidden);
-        let calls = (
-            Call::new(&first_context, &override_input, live),
-            Call::new(&second_context, &override_input, live),
+        let first_call_context: (
+            furiosa_opt_models::modules::attention::Context<
+                _,
+                _,
+                furiosa_opt_models::ops::attention::gqa::Pages<CallRows, FirstWindows>,
+            >,
+            (),
+        ) = (
+            furiosa_opt_models::modules::attention::Context {
+                positions: first_context.positions,
+                write: &first_context.write,
+                read: first_context.read,
+            },
+            (),
         );
+        let second_call_context = (
+            furiosa_opt_models::modules::attention::Context {
+                positions: second_context.positions,
+                write: &second_context.write,
+                read: second_context.read,
+            },
+            (),
+        );
+        let calls = (
+            Call::new(&first_call_context, &override_input, live),
+            Call::new(&second_call_context, &override_input, live),
+        );
+        let mut state = ((((), (first_slots, second_slots)), ()), hidden);
+        let scheduled = Scheduled(body);
         Function::new(&scheduled, forward)
             .forward(device, calls, &mut state, ())
             .await?;
+        let hidden = state.1.into_buffer();
         let kept = batch.kept();
         if kept.is_empty() {
-            return Rows::new(&hidden.buffer, 0..0);
+            return Rows::new(&hidden, 0..0);
         }
         let kept_count = kept.len();
-        let row_bytes = Rows::<bf16, Hidden>::bytes();
+        let row_bytes = size_of::<bf16>() * Hidden::SIZE;
         let storage: gather::RowStorage<Hidden, bf16> = kept
             .iter()
-            .map(|&row| alias(&hidden.buffer, row * row_bytes..(row + 1) * row_bytes))
+            .map(|&row| alias(&hidden, row * row_bytes..(row + 1) * row_bytes))
             .collect::<io::Result<_>>()?;
         let mut rows = gather::Rows::<bf16, Hidden, CallRows>::new(device, &storage).await?;
         let tokens = Function::new(&self.model.lm_head, forward)
@@ -309,6 +311,7 @@ fn layer_groups() -> (Vec<usize>, Vec<usize>) {
         match branch {
             Branch::First => first.push(layer),
             Branch::Second => second.push(layer),
+            Branch::Third => unreachable!("Gemma 4 has only sliding and full attention layers"),
         }
     }
     (first, second)

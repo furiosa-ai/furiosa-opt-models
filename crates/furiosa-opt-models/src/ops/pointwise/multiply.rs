@@ -5,7 +5,8 @@ use super::{
 };
 use crate::Op;
 use crate::load::Load;
-use crate::ops::normalization::{Chunk, Spread};
+use crate::modules::generic::schedule::{self, IntoStream, RowWise};
+use crate::ops::normalization::{Chunk, Cluster, FeatureSlices, Spread};
 use crate::ops::vector::Zip;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, live::Live, scalar};
@@ -21,6 +22,55 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, S>) -> Self::Output {
         todo!("NPU scaling by an unpadded scalar")
+    }
+}
+
+/// Scale streamed hidden rows in their spread layout without materializing them in HBM.
+impl<'x, Width: AxisName, Rows: AxisName, Chips: M + 'static>
+    Op<&'x Live<Spread<Width, Rows, Chips>, Rows>> for Scale<HbmTensor<f32, Chips, m![1 # 8]>>
+{
+    type Output = Live<Spread<Width, Rows, Chips>, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Live<Spread<Width, Rows, Chips>, Rows>,
+    ) -> Self::Output {
+        type Factor<Width, Chips> = DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]>;
+        let factor: Factor<Width, Chips> = self.0.to_dm(&mut device.tdma);
+        let factor = scalar::register(device, &factor);
+        let value = device
+            .main
+            .begin(input.value().view())
+            .fetch::<m![Rows, Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Rows, Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Rows, Width % ({ Symbol<Chunk<Width>> }) / 4], m![Width % 4]>(
+            )
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &factor)
+            .vector_widen_concat::<m![Rows, Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>(
+            )
+            .vector_final()
+            .cast::<bf16, m![Width % 8 # 16]>()
+            .commit_trim::<m![Width % 8]>()
+            .commit();
+        input.with(value)
+    }
+}
+
+/// A padded scalar scale streams as one row-wise operation per incoming tile.
+impl<'m, 's, U: schedule::Stream, Env, Chips: M + 'static> IntoStream<U, Env, &'s mut ()>
+    for &'m Scale<HbmTensor<f32, Chips, m![1 # 8]>>
+where
+    U: schedule::Stream,
+    RowWise<'s, &'m Scale<HbmTensor<f32, Chips, m![1 # 8]>>, Env, (), U>: schedule::Stream,
+{
+    type Stream = RowWise<'s, &'m Scale<HbmTensor<f32, Chips, m![1 # 8]>>, Env, (), U>;
+
+    fn into_stream(self, env: Env, state: &'s mut (), upstream: U) -> Self::Stream {
+        RowWise::new(self, env, state, upstream)
     }
 }
 
