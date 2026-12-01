@@ -40,11 +40,12 @@ class FuriosaModelRunner(Runner):
         if not has_kv_transfer_group():
             return
         connector = get_kv_transfer_group()
-        # The platform admits only the offloading connector, for the cache of a decoder the engine
-        # holds.
-        assert isinstance(connector, RNGDOffloadingConnector) and self.cache is not None
         assert isinstance(self.model, Decoder) and self.model.model is not None
-        connector.register(self.cache, self.model.model.chips)
+        assert self.cache is not None
+        if isinstance(connector, RNGDOffloadingConnector):
+            connector.register(self.cache, self.model.model.chips)
+        else:
+            raise TypeError(f"unsupported vLLM KV connector: {type(connector).__name__}")
         # vLLM's attention layers, which the engine replaces, hold no cache tensors to register.
         self.kv_connector = get_kv_connector(self.vllm_config, {})
 

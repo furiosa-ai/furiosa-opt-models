@@ -304,6 +304,15 @@ class Host(OffloadingWorker):
         self.layout = cache.layout(selected_logical_groups)
         self.copier = engine.Copier(cache, layout=self.layout)
         try:
+            page_capacity = engine.HostBufferPool.buffer_count_for_budget(
+                self.layout.buffer_bytes,
+                int(spec.extra_config["cpu_bytes_to_use"]),
+            )
+            if self.chunks * self.blocks > page_capacity:
+                raise ValueError(
+                    "vLLM offload chunks exceed the 256 MiB slab capacity "
+                    "for the engine page layout"
+                )
             chunk_bytes = self.layout.buffer_bytes * self.blocks
             if chunk_bytes > self.row_stride:
                 raise ValueError(
@@ -321,7 +330,9 @@ class Host(OffloadingWorker):
                 for offset, size in ranges
             )
             self.host_cache = engine.HostBufferPool(
-                self.layout.buffer_bytes, self.chunks * self.blocks
+                self.layout.buffer_bytes,
+                self.chunks * self.blocks,
+                max_allocation_bytes=engine.HostBufferPool.MAX_ALLOCATION_BYTES,
             )
             self.engine_id = spec.config.engine_id
             self.jobs = Jobs()

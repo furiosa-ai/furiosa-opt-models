@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ModelConfig, VllmConfig
 
 
-# The connector selected for vLLM's native host and filesystem offloading.
+# The connector selected for vLLM's host offloading and secondary tiers.
 CONNECTOR: Final = "RNGDOffloadingConnector"
 CONNECTOR_MODULE: Final = "furiosa_opt_vllm.offload"
 
@@ -54,7 +54,7 @@ def offloading(config: VllmConfig) -> Offloading | None:
 
 
 def direct_offloadings(config: VllmConfig) -> tuple[Offloading, ...]:
-    """The plugin's offloading settings when configured as vLLM's direct connector."""
+    """The plugin's offloading settings selected by `--kv-offloading-size`."""
     settings = offloading(config)
     return () if settings is None else (settings,)
 
@@ -191,12 +191,16 @@ def offloading_contracts(
     )
 
 
-def direct_connector_contracts() -> tuple[Contract, ...]:
-    """The connectors accepted by the filesystem offload adapter without composition."""
+def connector_contracts() -> tuple[Contract, ...]:
+    """Require vLLM's connector slot to select this engine's host-tier adapter."""
 
-    def direct_offloading(config: VllmConfig) -> bool:
+    def supported(config: VllmConfig) -> bool:
         transfer = config.kv_transfer_config
-        return transfer is None or (
+        if transfer is None:
+            return True
+        if transfer.kv_connector is None:
+            return transfer.kv_connector_module_path is None
+        return (
             transfer.kv_connector == CONNECTOR
             and transfer.kv_connector_module_path == CONNECTOR_MODULE
         )
@@ -213,7 +217,7 @@ def direct_connector_contracts() -> tuple[Contract, ...]:
         ),
         Contract(
             "kv_transfer_config",
-            direct_offloading,
-            f"serves no KV connector but {CONNECTOR}, which --kv-offloading-size selects",
+            supported,
+            f"uses no KV connector or configures {CONNECTOR} from furiosa-opt-vllm",
         ),
     )

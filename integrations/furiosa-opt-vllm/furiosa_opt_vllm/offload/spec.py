@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from typing_extensions import override
@@ -13,6 +14,38 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
 )
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+
+import furiosa_opt_engine as engine
+
+logger = logging.getLogger(__name__)
+
+
+def _host_capacity(page_bytes: int, budget_bytes: int, blocks_per_chunk: int) -> int:
+    """Return the whole vLLM chunks that fit in the engine's rounded slab budget."""
+    if page_bytes <= 0 or budget_bytes <= 0 or blocks_per_chunk <= 0:
+        raise ValueError("host page size, budget, and blocks per chunk must be positive")
+    page_count = engine.HostBufferPool.buffer_count_for_budget(page_bytes, budget_bytes)
+    return page_count // blocks_per_chunk
+
+
+def _tier_config(config: object, extra_config: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(config, dict):
+        raise ValueError("each secondary tier configuration must be a dictionary")
+    tier_type = config.get("type")
+    if tier_type == "fs":
+        manager_name = "FuriosaFileSystemTierManager"
+        module_path = "furiosa_opt_vllm.offload.storage"
+    elif tier_type == "mooncake":
+        manager_name = "FuriosaMooncakeTierManager"
+        module_path = "furiosa_opt_vllm.offload.mooncake"
+    else:
+        raise ValueError("Furiosa vLLM supports secondary tier types 'fs' and 'mooncake'")
+    options = {**config, "type": manager_name, "module_path": module_path}
+    if tier_type == "mooncake" and "preferred_segment" not in options:
+        preferred_segment = extra_config.get("preferred_segment")
+        if preferred_segment is not None:
+            options["preferred_segment"] = preferred_segment
+    return options
 
 
 class _LayoutView:
@@ -54,6 +87,29 @@ class _PinnedPrimaryTier(CPUPrimaryTierOffloadingManager):
 class FuriosaOffloadingSpec(CPUOffloadingSpec):
     """Keep vLLM's aggregate sizing and scheduler policy; engine slots hold all TP shards."""
 
+    def __init__(self, config: Any) -> None:
+        requested_bytes = int(config.extra_config.get("cpu_bytes_to_use", 0))
+        page_bytes = config.worker_kv_bytes_per_block * config.parallel.world_size
+        max_chunks = 0
+        if requested_bytes > 0:
+            max_chunks = _host_capacity(page_bytes, requested_bytes, config.cache.blocks_per_chunk)
+
+        super().__init__(config)
+        if requested_bytes <= 0 or page_bytes <= 0:
+            return
+
+        if max_chunks == 0:
+            raise ValueError("cpu_bytes_to_use cannot fit one whole vLLM offload chunk")
+        self.num_chunks = max_chunks
+        effective_bytes = self.num_chunks * self.blocks_per_chunk * page_bytes
+        logger.info(
+            "vLLM host KV capacity: requested %.2f GiB; %d chunks (%d pages, %.2f GiB usable)",
+            requested_bytes / (1 << 30),
+            self.num_chunks,
+            self.num_chunks * self.blocks_per_chunk,
+            effective_bytes / (1 << 30),
+        )
+
     @property
     def coalescing(self) -> bool:
         """Whether one vLLM step's loads share an engine staging batch."""
@@ -67,8 +123,15 @@ class FuriosaOffloadingSpec(CPUOffloadingSpec):
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
-        if extra_config.get("secondary_tiers"):
-            return TieringOffloadingSpec.build_metric_definitions(extra_config)
+        secondary_configs = extra_config.get("secondary_tiers")
+        if secondary_configs:
+            if not isinstance(secondary_configs, list):
+                raise ValueError("secondary_tiers must be a list of tier configurations")
+            options = dict(extra_config)
+            options["secondary_tiers"] = [
+                _tier_config(config, extra_config) for config in secondary_configs
+            ]
+            return TieringOffloadingSpec.build_metric_definitions(options)
         return CPUOffloadingSpec.build_metric_definitions(extra_config)
 
     @override
@@ -81,23 +144,15 @@ class FuriosaOffloadingSpec(CPUOffloadingSpec):
             return self._manager
 
         if int(self.extra_config.get("store_threshold", 0)) >= 2:
-            raise ValueError("store_threshold is not supported with filesystem offload")
+            raise ValueError("store_threshold is not supported with secondary storage tiers")
         if not isinstance(secondary_configs, list):
             raise ValueError("secondary_tiers must be a list of tier configurations")
 
         primary = _PinnedPrimaryTier(self)
         secondary_tiers = []
         try:
-            for tier_config in secondary_configs:
-                if not isinstance(tier_config, dict) or tier_config.get("type") != "fs":
-                    raise ValueError(
-                        "Furiosa vLLM offload supports the filesystem tier in this release"
-                    )
-                options = {
-                    **tier_config,
-                    "type": "FuriosaFileSystemTierManager",
-                    "module_path": "furiosa_opt_vllm.offload.storage",
-                }
+            for config in secondary_configs:
+                options = _tier_config(config, dict(self.extra_config))
                 secondary_tiers.append(
                     SecondaryTierFactory.create_secondary_tier(
                         options, primary.get_kv_memoryview(), self
