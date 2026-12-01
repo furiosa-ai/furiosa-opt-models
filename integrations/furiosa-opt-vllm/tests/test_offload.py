@@ -299,7 +299,22 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
             pass
 
     class FakeHostBufferPool:
-        def __init__(self, _buffer_bytes: int, _buffer_count: int) -> None:
+        MAX_ALLOCATION_BYTES = 256 << 20
+
+        @staticmethod
+        def buffer_count_for_budget(buffer_bytes: int, budget_bytes: int) -> int:
+            slab_bytes = 256 << 20
+            slabs = (budget_bytes + slab_bytes - 1) // slab_bytes
+            return slabs * (slab_bytes // buffer_bytes)
+
+        def __init__(
+            self,
+            _buffer_bytes: int,
+            _buffer_count: int,
+            *,
+            max_allocation_bytes: int | None = None,
+        ) -> None:
+            assert max_allocation_bytes in (None, self.MAX_ALLOCATION_BYTES)
             pass
 
     monkeypatch.setattr(worker.engine, "Copier", FakeCopier)
@@ -340,6 +355,7 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
         blocks_per_chunk=2,
         num_chunks=2,
         kv_bytes_per_chunk=16,
+        extra_config={"cpu_bytes_to_use": 256 << 20},
         config=SimpleNamespace(
             canonical_layout=True,
             parallel=SimpleNamespace(is_parallelism_agnostic=False),

@@ -1,4 +1,4 @@
-"""Worker host buffers shared with the vLLM scheduler and filesystem tier."""
+"""Worker host buffers shared with vLLM storage tiers."""
 
 from __future__ import annotations
 
