@@ -16,7 +16,7 @@ import pytest
 from conftest import Reference
 from pydantic import JsonValue, TypeAdapter
 
-from furiosa_opt_vllm.admission import Refused
+from furiosa_opt_vllm.admission import Capability, Refused
 
 if TYPE_CHECKING:
     import torch
@@ -209,10 +209,12 @@ def test_refuses_classifier(monkeypatch: pytest.MonkeyPatch) -> None:
     """Classification without a score head reports the plugin's admission refusal."""
     from vllm import LLM
 
+    if Capability.SCORE_HEAD.supported:
+        pytest.skip("classification is supported")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     with pytest.raises(Refused) as error:
         _ = LLM("Qwen/Qwen3-0.6B", runner="pooling", convert="classify", dtype="bfloat16")
-    assert error.value.option == "convert"
+    assert error.value.option == Capability.SCORE_HEAD.refusal.option
 
 
 @pytest.mark.parametrize(

@@ -36,7 +36,7 @@ from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm import offload
 from furiosa_opt_vllm.additional import Placement, Section
-from furiosa_opt_vllm.admission import Draft, Method, Refused, quantization
+from furiosa_opt_vllm.admission import Capability, Draft, Method, Refused, quantization
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
 # Every speculative method vLLM names.
@@ -77,21 +77,32 @@ def test_opens_visible_chips(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("inputs", "params", "option"),
+    ("inputs", "params", "capability"),
     [
-        (tokens_input([1, 2]), SamplingParams(temperature=1.0), "sampling_params"),
-        (tokens_input([1, 2]), SamplingParams(temperature=0, logprobs=1), "sampling_params"),
-        (embeds_input(torch.zeros(2, 8)), SamplingParams(temperature=0), "prompt_embeds"),
+        (tokens_input([1, 2]), SamplingParams(temperature=1.0), Capability.VOCABULARY_SCORES),
+        (
+            tokens_input([1, 2]),
+            SamplingParams(temperature=0, logprobs=1),
+            Capability.VOCABULARY_SCORES,
+        ),
+        (
+            embeds_input(torch.zeros(2, 8)),
+            SamplingParams(temperature=0),
+            Capability.PROMPT_EMBEDDINGS,
+        ),
     ],
     ids=["sampling", "logprobs", "embeddings"],
 )
 def test_refuses_unserved_requests(
-    inputs: EngineInput, params: SamplingParams, option: str
+    inputs: EngineInput, params: SamplingParams, capability: Capability
 ) -> None:
     """A request that needs vocabulary scores or takes embeddings is refused before it is queued."""
+    if capability.supported:
+        FuriosaPlatform.validate_request(inputs, params)
+        return
     with pytest.raises(Refused) as error:
         FuriosaPlatform.validate_request(inputs, params)
-    assert error.value.option == option
+    assert error.value.option == capability.refusal.option
 
 
 @pytest.mark.parametrize("name", sorted(UPSTREAM - set(Method)))
