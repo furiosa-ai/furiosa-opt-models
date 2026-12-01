@@ -40,9 +40,17 @@ A scheduler step can hold more rows than one call takes, so the plugin splits it
 | The last chunk of a prompt, or a decode step | `Keep.LAST`: the row the framework samples from |
 | Prompt logprobs or pooling | `Keep.ALL`: every appended row |
 
-A step whose requests are all greedy, without logprobs, penalties or other sampling modifiers, takes its tokens from `Decoder.forward` and keeps them on the device for the next step.
-Every other step needs scores for the framework's sampler, which a decoder's calls do not return yet, so the plugins refuse it.
+A step whose requests use only ordinary greedy sampling takes its tokens from `Decoder::call` and keeps them on the device for the next step.
+When a supported control or logprob request needs vocabulary scores, the plugin takes the shared `Decoder::logits` path for every kept row in the step; unsupported sampling options are refused.
 The complete conditions are in each plugin: [`greedy` in vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/__init__.py) and [`device_argmax` in SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/generation/__init__.py).
+
+## Read vocabulary scores
+
+Launch models use the same family loop for token and score output. When controls or logprobs need scores, plugins use `Decoder::logits`.
+
+The score-output buffer reserves padded projection capacity, and the returned tensor is trimmed to live rows. The projection accumulates scores in FP32 and rounds once to BF16 for HBM transport; `HbmTensor.dtype` reports BF16, while `to_host().numpy()` represents those already rounded values as FP32. For example, five kept rows require eight rows of storage for the eight-row projection tile.
+
+A partial compact projection rounds work to an 8-, 16- or 32-row tile. For example, 10 live rows use one 16-row projection, repeating row 9 into six padded lanes; only 10 score rows are returned. Each compact call uploads up to 256 bytes of row offsets per chip. The gather plan materializes one gathered tile in data memory and transposes it into the projection layout. BF16 transport halves the score payload: Qwen3 transfers 297 KiB per live row (9.28 MiB for 32 rows), Llama 256 KiB per row (8 MiB for 32), and Mistral 64 KiB per row (2 MiB for 32). Padding is not transferred. `to_host().numpy()` expands the transported BF16 values into FP32 host storage before controls run, so the smaller transfer still needs dense FP32 host rows. An empty selected-row set advances the body/cache without projecting scores or staging the dense head bias. Device and host latency have not been measured.
 
 ## Keep the cache allocation alive
 

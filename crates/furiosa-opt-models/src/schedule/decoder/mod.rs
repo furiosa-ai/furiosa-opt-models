@@ -38,6 +38,7 @@ use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::launch;
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::generic::collection::View;
+use crate::modules::language::ReadoutInto;
 use crate::modules::language::{Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
 use crate::modules::residual::Residual;
@@ -997,12 +998,13 @@ type Loops<'a, Z> = (Rows<Z>, &'a Selected<Capacity<Z>>);
 
 /// A launch of the catalog's causal model: its base model's loops, then the selected rows' greedy
 /// tokens.
-impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L, Env>
-    Module<&'i mut launch::Input<'a, Z>, Env, launch::State<'s, Z, L>>
+impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L, Env, O: DeviceSend>
+    Module<&'i mut launch::Input<'a, Z>, Env, launch::State<'s, Z, L, O>>
     for ForCausalLM<Z, launch::Over<Z, B, P>, LmHead<Z, Hbm>, P>
 where
     for<'m> Decoder<&'m launch::Over<Z, B, P>>:
         Module<&'i mut launch::Input<'a, Z>, Env, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
+    LmHead<Z, Hbm>: ReadoutInto<Width<Z>, <Z as Geometry>::Vocabulary, Capacity<Z>, O, ()>,
 {
     type Output = ();
 
@@ -1010,12 +1012,12 @@ where
         &self,
         device: &mut Device,
         env: Env,
-        state: launch::State<'s, Z, L>,
+        state: launch::State<'s, Z, L, O>,
         input: &'i mut launch::Input<'a, Z>,
     ) {
-        let (body, tokens) = state;
+        let (body, output) = state;
         let (head, selected) = Decoder(&self.model).forward(&mut *device, env, body, input);
-        self.lm_head.read(device, &head, selected, tokens);
+        self.lm_head.read_into(device, &head, selected, output, ());
     }
 }
 
@@ -1067,17 +1069,17 @@ where
 }
 
 /// Block-scaled FP8 Qwen3-8B's launch runs its catalog model.
-impl<'i, 'a, 's, L, Env>
+impl<'i, 'a, 's, L, Env, O: DeviceSend>
     Module<
         &'i mut launch::Input<'a, qwen3::Size<"8B">>,
         Env,
-        launch::State<'s, qwen3::Size<"8B">, L>,
+        launch::State<'s, qwen3::Size<"8B">, L, O>,
     > for fp8::ForCausalLM
 where
     launch::Model<qwen3::Size<"8B">, BlockScaled>: Module<
             &'i mut launch::Input<'a, qwen3::Size<"8B">>,
             Env,
-            launch::State<'s, qwen3::Size<"8B">, L>,
+            launch::State<'s, qwen3::Size<"8B">, L, O>,
             Output = (),
         >,
 {
@@ -1087,7 +1089,7 @@ where
         &self,
         device: &mut Device,
         env: Env,
-        state: launch::State<'s, qwen3::Size<"8B">, L>,
+        state: launch::State<'s, qwen3::Size<"8B">, L, O>,
         input: &'i mut launch::Input<'a, qwen3::Size<"8B">>,
     ) {
         self.model.forward(device, env, state, input)

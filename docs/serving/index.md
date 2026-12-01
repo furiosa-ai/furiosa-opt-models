@@ -15,16 +15,16 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
 | Text generation | <span class="support support-yes">Supported</span> (greedy decoding) | <span class="support support-yes">Supported</span> (greedy decoding) | [Quickstart](../getting-started/quickstart.md#serve-over-http) |
-| Sampling, logprobs and logit controls | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Sampling, logprobs and logit controls | <span class="support support-yes">Supported</span> (logprobs and request controls) | <span class="support support-yes">Supported</span> (shared controls; some native sampler options refused) | [Generation controls](generation-controls.md) |
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Classification and rewards from a score head | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Multimodal inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Structured outputs | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Tool calling and reasoning outputs | <span class="support support-no">Not yet</span> | <span class="support support-yes">Supported</span> (`tool_choice` `auto`) | [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
+| Structured outputs | <span class="support support-yes">Supported</span> (JSON and regex) | <span class="support support-yes">Supported</span> (JSON and regex) | [Generation controls](generation-controls.md#structured-outputs-and-tools) |
+| Tool calling and reasoning outputs | <span class="support support-yes">Supported</span> (`required` and named choices) | <span class="support support-yes">Supported</span> (`auto`, `required`, named choices; reasoning parser) | [Generation controls](generation-controls.md#structured-outputs-and-tools), [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
 | Prompt embeddings | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Custom logits processors | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Watermarking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Custom logits processors | <span class="support support-yes">Supported</span> (Model Runner V1) | <span class="support support-yes">Supported</span> | [Generation controls](generation-controls.md#custom-logits-processors) |
+| Watermarking | <span class="support support-yes">Supported</span> (Gumbel) | <span class="support support-yes">Supported</span> (TextSeal and Gumbel) | [Generation controls](generation-controls.md#watermarking) |
 | Speculative decoding (ngram, suffix, draft model) | <span class="support support-yes">Supported</span> (ngram and suffix; no draft model yet) | <span class="support support-yes">Supported</span> (ngram and draft model; no suffix decoding in SGLang) | [ngram or suffix](#speculate-with-ngram-or-suffix-decoding), [draft model](#speculate-with-a-draft-model) |
 | Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Automatic prefix caching | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reuse cached prefixes](#reuse-cached-prefixes) |
@@ -45,7 +45,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Per-request metrics | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Report per-request metrics](#report-per-request-metrics) |
 | Batch invariance | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Keep outputs independent of the batch](#keep-outputs-independent-of-the-batch) |
 
-A feature that is not supported yet is refused only in the ways [Features not supported yet](#features-not-supported-yet) lists.
+A feature that is not supported yet is refused only in the ways [Features not supported yet](#features-not-supported-yet) lists. Generation-control coverage and framework-specific limits are listed in [Generation controls](generation-controls.md).
 
 ## Serve embeddings
 
@@ -93,7 +93,7 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --tool-call-parser q
 ```
 
 Send `tools` with `/v1/chat/completions`; the parser returns the call the model writes, and the thinking is in `message.reasoning_content`.
-A `tool_choice` of `required` or a named function constrains the answer with a grammar, and `--enable-strict-thinking` constrains the thinking, so both are refused as structured outputs are.
+A `tool_choice` of `required` or a named function constrains the answer with a grammar. SGLang's separate `--enable-strict-thinking` option remains unsupported.
 The parser names depend on the checkpoint's chat template.
 
 ## Speculate with ngram or suffix decoding
@@ -357,7 +357,7 @@ To make a request's results independent of its batch, serve the model batch inva
     The radix cache stays on: a request whose prefix the cache holds keeps the bits it has without the cache.
 
 Each row's attention is then tiled by its own history alone: a request's tokens, embeddings and hidden rows keep their bits whatever other requests share its steps, wherever its rows lie in a step and however its prompt is chunked.
-Requests stay greedy: sampling, including SGLang's seeded deterministic sampling, and logprobs are [not supported yet](#features-not-supported-yet).
+Batch-invariant mode uses greedy selection; sampling and logprobs are not supported in that mode.
 
 The fixed tiling is slower where the default one adapts to the step's rows.
 Measured on Qwen3-0.6B and Qwen3-8B, a call takes within 5% of the default time for histories up to 4,096 keys, 10 to 29% longer for rows just past 4,096 or 8,192 keys, which split into one more piece of attention work and a merge, and up to 14% less at 16,384 keys.
@@ -387,13 +387,12 @@ Set `FURIOSA_VISIBLE_CHIPS` to a comma-separated list of chip indices, such as `
 
 Asking for a feature that is not supported yet has one of three outcomes:
 
-- **Refused** before it runs, with the reason: an option the [vLLM](vllm.md#options) or [SGLang](sglang.md#options) page names stops startup, and so does a checkpoint config no served decoder holds, such as a rope type the engine does not compute; a request field [SGLang requests](sglang.md#requests) names fails its request with HTTP 400, and vLLM refuses a request that is not greedy or holds prompt embeddings.
-- **Not verified**: tool calling and reasoning outputs with vLLM and `tool_choice` `auto` may work, as its parsers read the greedy answer, but no test runs them on RNGD yet.
+- **Refused** before it runs, with the reason: an option the [vLLM](vllm.md#options) or [SGLang](sglang.md#options) page names stops startup, and so does a checkpoint config no served decoder holds, such as a rope type the engine does not compute; a request field [SGLang requests](sglang.md#requests) names fails its request with HTTP 400.
 - **Not refused**: any other way to ask may fail with an internal error or not take effect. A vLLM draft model (`"method": "draft_model"`) passes the option check, then fails at load.
 
 Why each feature is not served yet:
 
-- **Sampling, logprobs and logit changes**: structured outputs (and so a `required` or named tool choice), custom logits processors, watermarking, penalties and logit bias. A decoder call returns each row's greedy token, not the scores of the vocabulary.
+- **Sampler features outside the shared controls**: SGLang penalties, `min_new_tokens`, `logit_bias`, sampling masks and beam search; and custom logits processors through vLLM Model Runner V2. See [Generation controls](generation-controls.md) for the supported paths and exact limits.
 - **Reranking and score heads**: SGLang's reranking reads the logprobs of two tokens; vLLM's reranking and either plugin's classification run a score head, which the engine loads but neither plugin calls yet.
 - **Prompt embeddings**: a decoder call takes token IDs.
 - **Multimodal inputs**: no served checkpoint answers about images, video or audio; Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but the engine serves no language model of it.
@@ -402,4 +401,5 @@ Why each feature is not served yet:
 - **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and the SGLang plugin passes no quantization to the load.
 - **Pipeline, expert and context parallelism**, and serving across nodes.
 - **LoRA with SGLang**: `--enable-lora` and `--lora-paths` are refused; the SGLang plugin runs no adapter yet.
+- **Strict thinking with SGLang**: `--enable-strict-thinking` uses a separate constrained-output path not handled by the shared grammar adapter.
 - **Disaggregated prefill, KV connectors and a disaggregated encoder**: no cache row moves to another instance, and of a disaggregated encoder only the [encoder-only instance](#embed-media-on-an-encoder-only-instance) runs.

@@ -1,6 +1,6 @@
 # SGLang options
 
-This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
+This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior. [Generation controls](generation-controls.md) describes shared logits, structured outputs, processors and watermarking.
 [Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
 
 ## Options
@@ -25,12 +25,14 @@ The platform accepts these values:
 | `--mem-fraction-static` | Unset defaults to 0.9, leaving the headroom a model split over chips needs |
 | `--enable-deterministic-inference` | Off, or on to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) with the radix cache on |
 | `--enable-hierarchical-cache` | A model without recurrent state, with the host tier sized by `--hicache-ratio` or `--hicache-size` and kept in memory: `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel`, `--hicache-mem-layout page_first`, no `--hicache-storage-backend` and no memory saver |
+| `--enable-watermark`, `--watermark-config` | SGLang's TextSeal strategy through shared host-side logits selection |
+| `--enable-custom-logit-processor` | SGLang's request-scoped custom logits processors through the shared control path |
 
 These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
 
 - LoRA and speculative algorithms other than NGRAM and STANDALONE.
 - Speculative decoding with more than one candidate a position, adaptive speculation or an external n-gram corpus.
-- Watermarking (`--enable-watermark`) and strict thinking (`--enable-strict-thinking`), which change the scores of each step.
+- Strict thinking (`--enable-strict-thinking`), which adds a score mask outside the shared grammar path.
 - Quantization and quantization parameter files.
 - Hierarchical cache storage backends, HiSparse, unified memory, LMCache, FlexKV and the unified cache external linker.
 - The memory saver (`--enable-memory-saver`) with speculative decoding, whose worker and draft model keep device memory a release does not reach yet, and with the hierarchical cache, whose host tier copies the cache storage a release frees.
@@ -66,9 +68,8 @@ A STANDALONE draft model loads on the target's chips and shares their memory; it
 
 ## Requests
 
-A decoder call takes token IDs and returns each row's greedy token, without the scores of the vocabulary.
-The plugin answers a request that asks for any of these with HTTP 400 and the reason, before the scheduler runs it:
+The plugin answers unsupported requests with HTTP 400 before the scheduler runs them:
 
-- Sampling other than greedy decoding (`temperature` 0 or `top_k` 1), penalties, `min_new_tokens`, `logit_bias` (even an empty one), grammars (`regex`, `json_schema`, `ebnf`, `structural_tag`, and so a `tool_choice` of `required` or a named function), beam search, watermarks, logprobs, sampling masks and a request's own logit processor.
+- Penalties, `min_new_tokens`, `logit_bias` (even an empty one), beam search, sampling masks and strict thinking.
 - Input embeddings and embedding overrides (`input_embeds`, `positional_embed_overrides`, `embed_overrides`) in place of token IDs.
 - Images, video and audio.

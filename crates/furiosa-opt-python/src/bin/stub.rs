@@ -54,6 +54,17 @@ fn main() -> pyo3_stub_gen::Result<()> {
                     "def __getitem__(self, rows: slice)",
                     "def __getitem__(self, rows: slice, /)",
                 );
+                // The package facade also exports its annotated pure-Python generation API.
+                text = patch(
+                    text,
+                    "\n__all__ = [\n",
+                    "\nfrom .generation import (\n    DualKeyGumbelWatermark,\n    GumbelWatermark,\n    TextSealWatermark,\n    Watermark,\n    WatermarkSampling,\n    apply_logits_controls,\n    apply_logits_controls_in_place,\n    apply_textseal_watermark,\n    textseal_context_hashes,\n)\n\n__all__ = [\n",
+                );
+                text = patch(
+                    text,
+                    "    \"Transfer\",\n",
+                    "    \"Transfer\",\n    \"DualKeyGumbelWatermark\",\n    \"GumbelWatermark\",\n    \"TextSealWatermark\",\n    \"Watermark\",\n    \"WatermarkSampling\",\n    \"apply_logits_controls\",\n    \"apply_logits_controls_in_place\",\n    \"apply_textseal_watermark\",\n    \"textseal_context_hashes\",\n",
+                );
                 "__init__.pyi".to_string()
             }
             Some(submodule) => {

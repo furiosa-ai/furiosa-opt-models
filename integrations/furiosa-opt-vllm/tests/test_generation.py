@@ -14,6 +14,8 @@ TASK = "text"
 QUESTION = "What is the capital of France? Answer with only the city name."
 BUDGET = 32
 """Tokens per scheduler step; a prompt longer than this is prefilled in chunks."""
+QWEN3_8B_FP8 = "furiosa-ai/Qwen3-8B-FP8"
+QWEN3_8B_FP8_REVISION = "6124ba90c39c8e2299ddd57f4b4f0df5845480c8"
 
 
 @pytest.fixture(scope="module")
@@ -144,6 +146,49 @@ def test_next_token_matches_transformers(
             # BF16 rounding can tie the two highest scores; compare the chosen probability.
             assert (expected[token] - expected.max()).exp() >= 0.95
             tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
+
+
+@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
+def test_block_fp8_logits_match_dequantized_transformers_reference() -> None:
+    """One partial-tile row returns the block-FP8 checkpoint's full numerical logits."""
+    import torch
+    from huggingface_hub import snapshot_download
+    from transformers import AutoConfig, AutoTokenizer
+    from vllm import LLM, SamplingParams
+
+    checkpoint = snapshot_download(QWEN3_8B_FP8, revision=QWEN3_8B_FP8_REVISION)
+    config = AutoConfig.from_pretrained(checkpoint)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+    reference = reference_model(checkpoint, config)
+    llm = LLM(
+        checkpoint,
+        dtype="bfloat16",
+        generation_config="vllm",
+        max_model_len=256,
+        max_num_seqs=1,
+        max_num_batched_tokens=BUDGET,
+        max_logprobs=-1,
+    )
+    try:
+        prompt = tokenizer("The capital of France is", return_tensors="pt").input_ids
+        actual = llm.generate(
+            [{"prompt_token_ids": prompt[0].tolist()}],
+            SamplingParams(temperature=0, max_tokens=2, logprobs=-1),
+        )[0].outputs[0]
+        assert actual.token_ids
+        assert actual.logprobs is not None and len(actual.logprobs) == len(actual.token_ids)
+        tokens = prompt
+        with torch.inference_mode():
+            for token, scores in zip(actual.token_ids, actual.logprobs, strict=True):
+                assert scores is not None
+                expected = reference(tokens).logits[0, -1].float().softmax(-1)
+                measured = torch.tensor(
+                    [scores[index].logprob for index in range(expected.numel())]
+                )
+                assert (measured.exp() - expected).abs().sum() / 2 < 0.02
+                tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
+    finally:
+        llm.llm_engine.engine_core.shutdown()
 
 
 @pytest.mark.feature("Prompt embeddings")
@@ -373,11 +418,11 @@ def test_structured_json_and_regex(llm: "LLM", tokenizer: "PreTrainedTokenizerBa
 
     schema = {
         "type": "object",
-        "properties": {"city": {"type": "string", "maxLength": 16}},
+        "properties": {"city": {"type": "string", "enum": ["Rome"]}},
         "required": ["city"],
         "additionalProperties": False,
     }
-    pattern = "[A-Z][a-z]{1,15}"
+    pattern = "(Rome|Tokyo)"
     prompt = render(tokenizer, "What is the capital of France? Answer in JSON.")
     shaped, matched = llm.generate(
         [prompt, prompt],
@@ -394,7 +439,8 @@ def test_structured_json_and_regex(llm: "LLM", tokenizer: "PreTrainedTokenizerBa
             ),
         ],
     )
-    assert set(json.loads(shaped.outputs[0].text)) == {"city"}
+    city = json.loads(shaped.outputs[0].text)
+    assert city == {"city": "Rome"}
     assert re.fullmatch(pattern, matched.outputs[0].text)
 
 

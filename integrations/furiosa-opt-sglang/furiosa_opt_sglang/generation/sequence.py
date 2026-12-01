@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
     from furiosa_opt_sglang.runner import Runner
 
-    # Each call's hidden rows or greedy tokens, with the (request, row) pairs they hold.
+    # Each call's hidden rows, greedy tokens or vocabulary scores and the (request, row) pairs.
     Rows = Iterator[tuple[list[tuple[int, int]], engine.HbmTensor]]
 
 
@@ -33,14 +33,17 @@ def forward(
     *,
     every: bool,
     feed: Mapping[int, engine.HbmTensor],
+    logits: bool = False,
 ) -> Rows:
-    """Each call's rows with the request rows they hold: hidden rows, or a causal decoder's greedy
-    token of each kept row; a request in `feed` takes its one row's token on the device."""
+    """Each call's rows with the request rows they hold: hidden rows, greedy tokens or vocabulary
+    scores; a request in `feed` takes its one row's token on the device."""
     model = runner.model.loaded
     pool = runner.req_to_token_pool
     if pool is None:
         raise RuntimeError("cache initialization must precede scheduled generation")
-    yield from paged(model, model.core, pool, batch, snapshot, every=every, feed=feed)
+    yield from paged(
+        model, model.core, pool, batch, snapshot, every=every, feed=feed, logits=logits
+    )
 
 
 def paged(
@@ -52,6 +55,7 @@ def paged(
     *,
     every: bool,
     feed: Mapping[int, engine.HbmTensor],
+    logits: bool,
 ) -> Rows:
     """Causal rows over the paged cache, as many a call as the decoder runs."""
     inputs = snapshot.tokens
@@ -102,6 +106,6 @@ def paged(
                     engine.decoder.Keep.ALL if every else last,
                 )
             )
-        output = loaded.forward(requests, storage)
+        output = loaded.logits(requests, storage) if logits else loaded.forward(requests, storage)
         # --8<-- [end:forward]
         yield [rows[row] for row in call.kept], output
