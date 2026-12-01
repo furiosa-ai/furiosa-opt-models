@@ -85,7 +85,9 @@ impl<R, Tokens, Cache, Chips: M> Input<R, Tokens, Cache, Chips> {
     }
 }
 
-/// What every node of a call reads: its shared context, tokens and live row envelope.
+/// What every node of a call reads: the context its preparation computed, its tokens and its live
+/// rows.
+#[derive(DeviceSend)]
 pub struct Call<'c, C, T, R> {
     pub(crate) context: &'c C,
     pub(crate) tokens: &'c T,

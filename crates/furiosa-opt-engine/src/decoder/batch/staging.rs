@@ -105,13 +105,13 @@ impl<A> Batch<'_, A> {
     /// Stages the first two cache groups in spec order, the live count and token rows in one
     /// transfer; `reads` holds the first group's arrays followed by the second group's arrays,
     /// with `first_table` and `second_table` selecting their table layouts.
-    pub(crate) async fn stage_pair<R: AxisName, A: AxisName, B: AxisName, Chips: M>(
+    pub(crate) async fn stage_pair<R: AxisName, First: AxisName, Second: AxisName, Chips: M>(
         &self,
         device: &mut Device,
         reads: &[(Vec<i32>, usize)],
         first_table: Table,
         second_table: Table,
-    ) -> io::Result<(StagedPair<R, A, B, Chips>, Vec<HbmBuffer>)> {
+    ) -> io::Result<(StagedPair<R, First, Second, Chips>, Vec<HbmBuffer>)> {
         let first_compact = self.compact.first().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "first cache group is missing")
         })?;
@@ -132,15 +132,15 @@ impl<A> Batch<'_, A> {
             ));
         }
         let live = [i32::try_from(first_rows).map_err(io::Error::other)?];
-        let first_arrays = first_compact.arrays::<R, A, R>(first_table)?;
-        let second_arrays = second_compact.arrays::<R, B, R>(second_table)?;
+        let first_arrays = first_compact.arrays::<R, First, R>(first_table)?;
+        let second_arrays = second_compact.arrays::<R, Second, R>(second_table)?;
         let written = first_arrays
             .iter()
             .map(Vec::as_slice)
             .chain(second_arrays.iter().map(Vec::as_slice))
             .chain([&live[..]]);
         let staging = Staging::new(
-            written.zip(StagedPair::<R, A, B, Chips>::capacities()),
+            written.zip(StagedPair::<R, First, Second, Chips>::capacities()),
             reads.iter().map(|(values, words)| (&values[..], *words)),
         );
         let mut token_buffers = self.token_buffers::<R, Chips>(device)?;

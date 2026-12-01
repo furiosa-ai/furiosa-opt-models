@@ -920,11 +920,14 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         device
             .main
             .begin(weight.view())
-            .fetch::<m![{ Rows }, { Inputs } / ({ Word<D> })], m![In % ({ Word<D> })]>()
-            .collect::<m![{ Rows }, { Inputs } / ({ Word<D> })], m![In % ({ Word<D> })]>()
+            .fetch::<m![{ Rows }, { Inputs } / ({ Word<D> })], m![{ Inputs } % ({ Word<D> })]>()
+            .collect::<
+                m![{ Rows }, { Inputs } / ({ Word<D> })],
+                m![{ Inputs } % ({ Word<D> })],
+            >()
             .contract_outer::<
                 m![{ Rows }, { Inputs } / ({ Symbol<Step<D>> }), { Time }],
-                m![In % ({ Symbol<Step<D>> })],
+                m![{ Inputs } % ({ Symbol<Step<D>> })],
                 _,
                 _,
                 _,

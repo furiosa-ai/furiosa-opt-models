@@ -113,9 +113,10 @@ impl CacheSpec {
                     .find(|index| !assigned.insert(*index)),
             };
             if let Some(index) = duplicate {
-                return Err(invalid(format!(
-                    "cache layer {index} is listed more than once"
-                )));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("cache layer {index} is listed more than once"),
+                ));
             }
         }
         (self.groups.iter())
@@ -347,7 +348,7 @@ mod tests {
             let error = spec.sizes(1).unwrap_err();
             assert_eq!(
                 (error.kind(), error.to_string()),
-                (io::ErrorKind::InvalidInput, message)
+                (io::ErrorKind::InvalidInput, message.to_string())
             );
         }
     }

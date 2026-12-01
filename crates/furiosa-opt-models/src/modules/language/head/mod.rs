@@ -7,7 +7,7 @@ use crate::ops::embedding::{Embedding, Table};
 use crate::ops::index::gather::{self, Rows};
 use crate::ops::index::scatter::Store;
 use crate::ops::linear::affine::{self, COLUMNS, Weights};
-use crate::ops::linear::stream::{self, Columns, Logits, ToDm};
+use crate::ops::linear::stream::{Columns, Logits, ToDm};
 use crate::ops::linear::{Affine, Bias, Biased};
 use crate::ops::normalization::span::Span;
 use crate::ops::normalization::{Blocked, Spread};

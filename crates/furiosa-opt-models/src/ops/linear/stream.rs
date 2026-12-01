@@ -141,7 +141,7 @@ where
     ) {
         let bias = self.bias.borrow();
         let lanes = stage::<Hidden, V, Rows, Groups<Rows>, _, _>(device, input.view());
-        stream(device, self.weight.borrow(), |device, weight, pass| {
+        stream(device, self.weight, |device, weight, pass| {
             let logits: Logits<Hidden, V, Rows, Chips> =
                 biased(device, (weight, &lanes, bias), pass, |sums| {
                     sums.commit_trim::<m![{ Layout<Rows>::Lanes } # 8]>()

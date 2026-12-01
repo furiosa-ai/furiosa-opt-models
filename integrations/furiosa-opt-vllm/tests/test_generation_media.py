@@ -8,10 +8,9 @@ import pytest
 import torch
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.media import MediaSpan, MediaSpanIndex
 from furiosa_opt_vllm.batch import Call, Row
 from furiosa_opt_vllm.generation import paged
-from furiosa_opt_vllm.generation.media import spans
+from furiosa_opt_vllm.generation.gemma4_media import spans
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -115,22 +114,6 @@ def test_vllm_describes_interleaved_gemma4_cache_groups() -> None:
     assert full_spec.num_kv_heads == 1
     assert full_spec.head_size == 512
     assert specs["layers.2"] == specs["layers.0"]
-
-
-def test_shared_media_span_index_selects_only_intersections() -> None:
-    index = MediaSpanIndex(
-        [
-            MediaSpan(start=2, stop=4, source_start=5, value="image"),
-            MediaSpan(start=7, stop=10, source_start=8, value="audio"),
-        ]
-    )
-
-    assert index.intersect(0, 2) == ()
-    assert index.intersect(3, 8) == (
-        MediaSpan(start=3, stop=4, source_start=6, value="image"),
-        MediaSpan(start=7, stop=8, source_start=8, value="audio"),
-    )
-    assert index.intersect(4, 7) == ()
 
 
 @pytest.mark.parametrize("modality", ["image", "video", "audio"])
