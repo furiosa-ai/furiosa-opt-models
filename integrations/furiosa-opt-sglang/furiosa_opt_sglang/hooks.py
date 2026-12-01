@@ -79,7 +79,12 @@ def register() -> None:
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
     from furiosa_opt_sglang.request import render, validate_request
     from furiosa_opt_sglang.residency import Adapter, transfer_managers
-    from furiosa_opt_sglang.staging import EngineDecodeStagingHandler
+    from furiosa_opt_sglang.staging import (
+        _MOONCAKE_SEGMENT_FRAME_INDEX,
+        _NIXL_SEGMENT_FRAME_INDEX,
+        EngineDecodeStagingHandler,
+        parse_staging_registration,
+    )
     from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
 
@@ -121,6 +126,16 @@ def register() -> None:
             check = getattr(manager, "ensure_staging_quiescent", None)
             if check is not None:
                 check()
+
+    def nixl_staging_registration(original, cls, message):
+        return parse_staging_registration(
+            original, cls, message, segment_frame_index=_NIXL_SEGMENT_FRAME_INDEX
+        )
+
+    def mooncake_staging_registration(original, cls, message):
+        return parse_staging_registration(
+            original, cls, message, segment_frame_index=_MOONCAKE_SEGMENT_FRAME_INDEX
+        )
 
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
     ENCODERS_BY_TYPE[torch.Tensor] = cast(
@@ -180,6 +195,16 @@ def register() -> None:
             "sglang.srt.disaggregation.prefill.PrefillBootstrapQueue._init_kv_manager",
             HookType.AROUND,
             attach_transfer_manager,
+        ),
+        (
+            "sglang.srt.disaggregation.nixl.conn.KVArgsRegisterInfo.from_zmq",
+            HookType.AROUND,
+            nixl_staging_registration,
+        ),
+        (
+            "sglang.srt.disaggregation.mooncake.conn.KVArgsRegisterInfo.from_zmq",
+            HookType.AROUND,
+            mooncake_staging_registration,
         ),
         (
             "sglang.srt.disaggregation.common.staging_handler.DecodeStagingHandler",

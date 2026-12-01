@@ -9,8 +9,8 @@ from furiosa_opt_engine.cache_transfer import (
     cache_layer_offsets,
     cache_layer_page_bytes,
     cache_staging_page_bytes,
-    host_buffer_region,
 )
+from furiosa_opt_engine.host_region import host_buffer_region
 
 if TYPE_CHECKING:
     from furiosa_opt_sglang.cache.pages import Pages

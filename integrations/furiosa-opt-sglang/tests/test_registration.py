@@ -25,12 +25,17 @@ class _DeviceBuffer:
 def _pool(chips: int = 2):
     page_bytes, blocks = 24, 4
     layers = [_DeviceBuffer(page_bytes * blocks) for _ in range(2)]
+    host_page_bytes = page_bytes * chips
     storage = SimpleNamespace(
         blocks=blocks,
         layers=layers,
         spec=SimpleNamespace(
-            groups=[SimpleNamespace(pool=0, layers=[0, 1])],
+            groups=[SimpleNamespace(pool=0, logical_group=0, layers=[0, 1])],
             pools=[SimpleNamespace(bytes=page_bytes)],
+        ),
+        layout=lambda: SimpleNamespace(
+            buffer_bytes=2 * host_page_bytes,
+            layer_ranges=[[(0, host_page_bytes), (host_page_bytes, host_page_bytes)]],
         ),
     )
     return SimpleNamespace(

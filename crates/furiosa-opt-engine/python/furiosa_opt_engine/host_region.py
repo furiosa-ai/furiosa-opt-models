@@ -5,38 +5,16 @@ from __future__ import annotations
 import ctypes
 import threading
 from collections.abc import Iterable
-from dataclasses import dataclass, field
 from typing import cast, final
 
 from typing_extensions import Buffer
 
 
 @final
-@dataclass(frozen=True, slots=True)
-class HostRegion:
-    """Address and length passed to a foreign memory-registration API."""
-
-    address: int
-    size: int
-
-    def __post_init__(self) -> None:
-        if type(self.address) is not int or self.address <= 0:
-            raise ValueError("registered host address must be a positive integer")
-        if type(self.size) is not int or self.size <= 0:
-            raise ValueError("registered host region size must be a positive integer")
-
-
-@final
-@dataclass(slots=True, init=False)
 class HostRegionView:
     """A borrowed host byte view that keeps its allocation owner alive."""
 
-    _address: int
-    _size: int
-    _view: memoryview = field(repr=False)
-    _keepalive: object | None = field(default=None, repr=False)
-    _retained: bool = field(default=False, init=False, repr=False)
-    _released: bool = field(default=False, init=False, repr=False)
+    __slots__ = ("_address", "_size", "_view", "_keepalive", "_retained", "_released")
 
     def __init__(self, view: memoryview, *, keepalive: object) -> None:
         if keepalive is None:
