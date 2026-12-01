@@ -22,16 +22,29 @@ from furiosa_opt_sglang.mooncake_store import (
 )
 
 
-class _HostPool:
+class _HostBuffer:
+    def __init__(self, slot: bytearray) -> None:
+        self.slot = slot
+
+    def access(self) -> memoryview:
+        return memoryview(self.slot)
+
+
+class _HostCache:
     def __init__(self, slots: list[bytearray]) -> None:
         self.slots = slots
 
     @property
-    def slot_bytes(self) -> int:
-        return len(self.slots[0])
+    def buffer_bytes(self) -> int:
+        return len(self.slots[0]) if self.slots else 0
 
-    def access(self, index: int) -> memoryview:
-        return memoryview(self.slots[index])
+    def buffer(self, index: int) -> _HostBuffer:
+        return _HostBuffer(self.slots[index])
+
+    def regions(self) -> tuple[tuple[int, int], ...]:
+        return tuple(
+            (ctypes.addressof(ctypes.c_ubyte.from_buffer(slot)), len(slot)) for slot in self.slots
+        )
 
 
 class _HostPool:
@@ -45,7 +58,7 @@ class _HostPool:
     sizes = [4, 4]
 
     def __init__(self, slots: list[bytearray]) -> None:
-        self.host_cache = _HostPool(slots)
+        self.host_cache = _HostCache(slots)
 
     def _page_index(self, token_index: int) -> int:
         return token_index // self.page_size
@@ -140,7 +153,7 @@ def test_sglang_mooncake_maps_and_transfers_whole_engine_pages() -> None:
     slots[4][:] = b"0000"
     assert adapter.batch_get_v1(["a", "b"], indices) == [True, True]
     assert (slots[1], slots[4]) == (b"page", b"data")
-    assert len(store.regions) == 2
+    assert len(store.regions) == 5
 
 
 def test_sglang_put_checks_existence_before_leasing_only_missing_pages(monkeypatch) -> None:
@@ -156,12 +169,12 @@ def test_sglang_put_checks_existence_before_leasing_only_missing_pages(monkeypat
         events.append(("page_index", token_index))
         return token_index // pool.page_size
 
-    def access(index: int) -> memoryview:
+    def buffer(index: int) -> _HostBuffer:
         events.append(("slot", index))
-        return memoryview(slots[index])
+        return _HostBuffer(slots[index])
 
     pool._page_index = page_index
-    pool.host_cache.access = access
+    pool.host_cache.buffer = buffer
     original_region = host_buffer_region
 
     def region_view(buffer, *, keepalive=None):
@@ -504,7 +517,7 @@ def test_sglang_close_preserves_unsafe_pages_and_store() -> None:
     with pytest.raises(UnconfirmedMooncakeIO):
         adapter.close()
 
-    assert len(store.regions) == 1
+    assert len(store.regions) == 5
     assert store.close_calls == 0
 
 

@@ -16,7 +16,9 @@ from support import (
     PAGE_BYTES,
     PinnedPage,
     contents_slot,
+    device_to_host,
     fill_slot,
+    host_to_device,
     open_device,
     open_store,
     pinned_page,
@@ -25,7 +27,7 @@ from support import (
 
 class _EngineHostPool:
     def __init__(self, page: PinnedPage) -> None:
-        self.host_cache: engine.HostPool = page.cache
+        self.host_cache: engine.HostBufferPool = page.host_cache
         self.page_num = page.slots
         self.page_size = 1
         self.dtype = torch.uint8
@@ -62,15 +64,13 @@ def _adapter(page: PinnedPage, store: object, namespace: str) -> FuriosaHiCacheM
 
 
 def test_sglang_store_and_load_between_adapter_instances(mooncake_master: str) -> None:
-    """A second SGLang storage adapter reads bytes written by the first from engine host slots."""
+    """A second SGLang storage adapter reads another instance's pinned HostBufferPool pages."""
     from furiosa_opt_sglang.decoder import PES
 
     with ExitStack() as stack:
         device = open_device(PES)
         writer_page = pinned_page(device, slots=2)
         reader_page = pinned_page(device, slots=2)
-        stack.callback(writer_page.copier.shutdown)
-        stack.callback(reader_page.copier.shutdown)
         writer_store = open_store(mooncake_master)
         reader_store = open_store(mooncake_master)
         stack.callback(writer_store.close)
@@ -83,6 +83,10 @@ def test_sglang_store_and_load_between_adapter_instances(mooncake_master: str) -
         stack.callback(reader._region_group.close)
         fill_slot(writer_page, 0, 83)
         fill_slot(writer_page, 1, 84)
+        for index in range(2):
+            host_to_device(writer_page, index)
+            fill_slot(writer_page, index, 0)
+            device_to_host(writer_page, index)
         fill_slot(reader_page, 0, 0)
         fill_slot(reader_page, 1, 0)
         keys = ["shared-prompt-0", "shared-prompt-1"]
@@ -91,14 +95,18 @@ def test_sglang_store_and_load_between_adapter_instances(mooncake_master: str) -
         assert writer.batch_set_v1(keys, indices) == [True, True]
         assert reader.batch_exists(keys) == 2
         assert reader.batch_get_v1(keys, indices) == [True, True]
+        for index in range(2):
+            host_to_device(reader_page, index)
+            fill_slot(reader_page, index, 0)
+            device_to_host(reader_page, index)
         assert contents_slot(reader_page, 0) == bytes([83]) * PAGE_BYTES
         assert contents_slot(reader_page, 1) == bytes([84]) * PAGE_BYTES
 
 
-def test_sglang_store_borrow_blocks_engine_dma_until_store_completion(
+def test_sglang_store_borrow_is_released_after_completion(
     mooncake_master: str,
 ) -> None:
-    """A Store borrow through HostSlot.access holds the same Rust gate as Copier DMA."""
+    """A completed Store call releases its HostBufferPool access for later device transfer."""
     from furiosa_opt_sglang.decoder import PES
 
     class BlockingStore:
@@ -119,7 +127,6 @@ def test_sglang_store_borrow_blocks_engine_dma_until_store_completion(
     with ExitStack() as stack:
         device = open_device(PES)
         page = pinned_page(device)
-        stack.callback(page.copier.shutdown)
         raw_store = open_store(mooncake_master)
         stack.callback(raw_store.close)
         store = BlockingStore(raw_store)
@@ -133,10 +140,9 @@ def test_sglang_store_borrow_blocks_engine_dma_until_store_completion(
                     adapter.batch_set_v1, ["borrowed-page"], torch.tensor([0])
                 )
                 assert store.entered.wait(timeout=30)
-                dma = page.copier.copy_out([(0, [(0, 0)])], page.cache)
-                assert not dma.done(timeout=0.1)
+                assert not store_call.done()
                 store.release.set()
                 assert store_call.result(timeout=30) == [True]
-                assert dma.done(timeout=30)
+                host_to_device(page, 0)
         finally:
             store.release.set()

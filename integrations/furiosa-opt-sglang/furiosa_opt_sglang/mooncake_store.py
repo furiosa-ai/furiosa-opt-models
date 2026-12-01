@@ -1,4 +1,4 @@
-"""SGLang's native Mooncake Store over its HiCache-owned engine HostPool."""
+"""SGLang's native Mooncake Store over HiCache's engine HostBufferPool."""
 
 from __future__ import annotations
 
@@ -40,9 +40,9 @@ if TYPE_CHECKING:
 
 
 class _FuriosaHostPool(Protocol):
-    """Furiosa-only fields required to map SGLang's page indices to engine slots."""
+    """Furiosa-only fields required to map SGLang's page indices to host buffers."""
 
-    host_cache: engine.HostPool
+    host_cache: engine.HostBufferPool
     page_num: int
     page_size: int | None
     dtype: torch.dtype
@@ -93,7 +93,7 @@ class FuriosaHiCacheMooncake(MooncakeStore):
         config = super()._load_config(storage_config)
         if config.standalone_storage:
             raise ValueError(
-                "Furiosa HiCache Mooncake uses engine-owned HostPool pages; "
+                "Furiosa HiCache Mooncake uses engine-owned HostBufferPool pages; "
                 "standalone_storage requires MooncakeHostTensorAllocator-backed host tensors"
             )
         return config
@@ -155,7 +155,7 @@ class FuriosaHiCacheMooncake(MooncakeStore):
         page_size = furiosa_pool.page_size
         if page_size is None or type(page_size) is not int or page_size <= 0:
             raise ValueError("Furiosa Mooncake requires a positive integer HiCache page size")
-        slot_size = furiosa_pool.host_cache.slot_bytes
+        slot_size = furiosa_pool.host_cache.buffer_bytes
         if type(slot_size) is not int or slot_size <= 0:
             raise ValueError("Furiosa Mooncake cache pages must contain a positive integer size")
         if furiosa_pool.chips <= 0:
@@ -382,10 +382,12 @@ class FuriosaHiCacheMooncake(MooncakeStore):
 
         first_token_indices = host_indices[::page_size].tolist()
         with ExitStack() as cleanup:
-            # HiCache already owns the bounded HostPool and its HBM-to-host copy lifecycle.
+            # HiCache already owns its bounded host pages and HBM-to-host copy lifecycle.
             # Hold its slots while Mooncake reads or writes the pinned bytes.
             slots = [
-                host_pool.host_cache.access(host_pool._page_index(first_token_indices[index]))
+                host_pool.host_cache.buffer(
+                    host_pool._page_index(first_token_indices[index])
+                ).access()
                 for index in transfer_indices
             ]
             for slot in slots:
@@ -395,17 +397,16 @@ class FuriosaHiCacheMooncake(MooncakeStore):
                 region = host_buffer_region(slot, keepalive=host_pool.host_cache)
                 cleanup.callback(region.release)
                 regions.append(region)
-            regions = tuple(regions)
-            if len({region.size for region in regions}) != 1:
+            page_regions = tuple(regions)
+            if len({region.size for region in page_regions}) != 1:
                 raise ValueError("Furiosa Mooncake cache pages have inconsistent sizes")
-            addresses = [region.address for region in regions]
-            sizes = [region.size for region in regions]
+            addresses = [region.address for region in page_regions]
+            sizes = [region.size for region in page_regions]
+            self._region_group.register(host_pool.host_cache.regions(), host_pool.host_cache)
             if is_set:
-                write_regions = regions
-                self._region_group.register(write_regions)
                 writes = self._pointer_io.run_pointer_io(
                     self,
-                    write_regions,
+                    page_regions,
                     lambda: self.store.batch_put_from(
                         [object_keys[index] for index in transfer_indices], addresses, sizes
                     ),
@@ -417,10 +418,9 @@ class FuriosaHiCacheMooncake(MooncakeStore):
                 if not all(succeeded):
                     succeeded = require_confirmed_exists(self._batch_exist(object_keys), len(keys))
             else:
-                self._region_group.register(regions)
                 reads = self._pointer_io.run_pointer_io(
                     self,
-                    regions,
+                    page_regions,
                     lambda: self.store.batch_get_into(
                         [object_keys[index] for index in transfer_indices], addresses, sizes
                     ),
@@ -434,10 +434,12 @@ class FuriosaHiCacheMooncake(MooncakeStore):
         result = self.store.register_buffer(address, size)
         if result != 0:
             raise RuntimeError(
-                f"Mooncake failed to register host slot {address:#x} ({size} bytes): {result}"
+                f"Mooncake failed to register host allocation {address:#x} ({size} bytes): {result}"
             )
 
     def _unregister_mooncake_region(self, address: int) -> None:
         result = self.store.unregister_buffer(address)
         if result != 0:
-            raise RuntimeError(f"Mooncake failed to unregister host slot {address:#x}: {result}")
+            raise RuntimeError(
+                f"Mooncake failed to unregister host allocation {address:#x}: {result}"
+            )

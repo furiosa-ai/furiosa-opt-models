@@ -11,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, fields, is_dataclass
 from functools import partial
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from typing_extensions import override
 from vllm import envs
@@ -57,7 +57,7 @@ from furiosa_opt_engine.cache_transfer import (
     LayerPageRoutes,
     cache_staging_capacity,
 )
-from furiosa_opt_engine.host_region import HostRegionGroup, HostRegionView
+from furiosa_opt_engine.host_region import HostRegionGroup
 from furiosa_opt_engine.mooncake import (
     ENGINE_PAGE_FORMAT_VERSION,
     MooncakeIOGuard,
@@ -70,6 +70,7 @@ from furiosa_opt_vllm._staging import (
     DEFAULT_STAGING_BUFFER_SIZE_MB,
     STAGING_BUFFER_SIZE_MB,
     staging_budget_bytes,
+    staging_page_addresses,
 )
 from furiosa_opt_vllm.cache import assigned, group_indices, paged_attention_specs
 
@@ -228,7 +229,7 @@ def _layer_id(name: str) -> int:
 
 
 class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
-    """Keep upstream Store keys and lookup; move engine pages through one pinned HostPool."""
+    """Keep upstream Store keys and lookup; move engine pages through pinned HostBufferPool."""
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
         transfer = vllm_config.kv_transfer_config
@@ -240,10 +241,9 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         super().__init__(vllm_config, kv_cache_config)
         self._vllm_config = vllm_config
         self._cache: engine.decoder.Cache | None = None
-        # HostStaging retains the HostPool that owns pinned bytes across cache generations.
+        # HostStaging retains the HostBufferPool across cache generations.
         self._staging: HostStaging | None = None
-        # This reservation keeps the registered address alive until Mooncake unregisters it.
-        self._staging_region: HostRegionView | None = None
+        self._page_addresses: tuple[int, ...] = ()
         self._region_group = HostRegionGroup(
             self._register_mooncake_region, self._unregister_mooncake_region
         )
@@ -314,23 +314,26 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
             max_pages=min(cache.blocks, self._kv_cache_config.num_blocks),
         )
         staging = HostStaging(cache, chips, capacity_pages)
-        region: HostRegionView | None = None
+        regions = tuple(staging.regions())
         try:
-            region = staging.host_region_view()
-            self._region_group.register((region,))
+            page_addresses = staging_page_addresses(
+                regions, staging.layout.page_bytes, capacity_pages
+            )
+            self._region_group.register(regions, staging)
         except BaseException as error:
-            if region is not None:
-                region.release()
+            try:
+                self._region_group.close()
+            except BaseException as cleanup_error:
+                error.add_note(f"Mooncake allocation unregister failed: {cleanup_error!r}")
             try:
                 staging.release_engine_cache(cache)
             except BaseException as cleanup_error:
                 error.add_note(f"Mooncake staging cleanup failed: {cleanup_error!r}")
             raise
 
-        assert region is not None
         self._cache = cache
         self._staging = staging
-        self._staging_region = region
+        self._page_addresses = page_addresses
         active_workers = self._load_workers + self._store_workers
         self._max_batch_pages, self._pipeline_enabled = _staging_batch_limits(
             capacity_pages, active_workers
@@ -414,13 +417,16 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         result = self.store.register_buffer(address, size)
         if result != 0:
             raise RuntimeError(
-                f"Mooncake failed to register staging slab {address:#x} ({size} bytes): {result}"
+                f"Mooncake failed to register staging allocation "
+                f"{address:#x} ({size} bytes): {result}"
             )
 
     def _unregister_mooncake_region(self, address: int) -> None:
         result = self.store.unregister_buffer(address)
         if result != 0:
-            raise RuntimeError(f"Mooncake failed to unregister staging slab {address:#x}: {result}")
+            raise RuntimeError(
+                f"Mooncake failed to unregister staging allocation {address:#x}: {result}"
+            )
 
     def _require_staging(self) -> tuple[engine.decoder.Cache, HostStaging]:
         self._pointer_io.ensure_safe()
@@ -547,20 +553,20 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         operations: Sequence[_PageOperation],
         slots: Sequence[int],
     ) -> tuple[list[list[int]], list[list[int]]]:
-        region = self._staging_region
-        if region is None:
-            raise RuntimeError("Mooncake staging slab has no registered address")
-        base = region.address
+        if not self._page_addresses:
+            raise RuntimeError("Mooncake staging has no registered page addresses")
         layout = staging.layout
         addresses: list[list[int]] = []
         sizes: list[list[int]] = []
         for operation, slot in zip(operations, slots, strict=True):
+            if not 0 <= slot < len(self._page_addresses):
+                raise ValueError("Mooncake staging page index is out of range")
             layer_ids = tuple(
                 _layer_id(name) for name in self._kv_cache_groups[operation.group].layer_names
             )
             addresses.append(
                 [
-                    base + slot * layout.slot_bytes + layout.layers[layer].byte_offset
+                    self._page_addresses[slot] + layout.layers[layer].byte_offset
                     for layer in layer_ids
                 ]
             )
@@ -631,11 +637,11 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
                 transport_started = False
                 retain_reservation = False
                 try:
+                    staging.begin_transport(current.reservation)
+                    transport_started = True
                     addresses, sizes = self._buffer_values(
                         staging, current.operations, current.slots
                     )
-                    staging.begin_transport(current.reservation)
-                    transport_started = True
                     succeeded = self._put_batch(current.operations, addresses, sizes)
                 except UnconfirmedMooncakeIO:
                     retain_reservation = True
@@ -695,7 +701,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
         try:
             results = self._pointer_io.run_pointer_io(
                 self,
-                (cast(HostRegionView, self._staging_region),),
+                (),
                 partial(
                     self.store.batch_put_from_multi_buffers,
                     [operation.key for operation in operations],
@@ -893,7 +899,7 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
                 try:
                     results = self._pointer_io.run_pointer_io(
                         self,
-                        (cast(HostRegionView, self._staging_region),),
+                        (),
                         partial(
                             self.store.batch_get_into_multi_buffers,
                             batch_keys,
@@ -1250,11 +1256,9 @@ class FuriosaMooncakeStoreWorker(MooncakeStoreWorker):
             self._region_group.close()
             if self._staging is not None and self._cache is not None:
                 self._staging.release_engine_cache(self._cache)
-            if self._staging_region is not None:
-                self._staging_region.release()
             super().close()
-            self._staging_region = None
             self._staging = None
+            self._page_addresses = ()
             self._cache = None
             self._closed = True
             self._closing = False

@@ -6,61 +6,57 @@ from uuid import uuid4
 
 from mooncake.store import ReplicateConfig
 
-from furiosa_opt_engine.cache_transfer import HostStaging
-from furiosa_opt_engine.host_region import HostRegionGroup, HostRegionView
+from furiosa_opt_engine.host_region import HostRegionGroup
 from furiosa_opt_engine.mooncake import MooncakeIOGuard
-from furiosa_opt_vllm.mooncake_store import (
-    FuriosaMooncakeStoreWorker,
-    _PageOperation,
-)
+from furiosa_opt_vllm._staging import staging_page_addresses
+from furiosa_opt_vllm.mooncake_store import FuriosaMooncakeStoreWorker, _PageOperation
 from support import (
     PAGE_BYTES,
     PinnedPage,
     contents_slot,
+    device_to_host,
     fill_slot,
+    host_to_device,
     open_device,
     open_store,
     pinned_page,
 )
 
 
-def _cache(page: PinnedPage) -> object:
-    return SimpleNamespace(
-        blocks=page.slots,
-        layers=[page.buffer],
-        spec=SimpleNamespace(
-            groups=[SimpleNamespace(logical_group=0, pool=0, layers=(0,))],
-            pools=[SimpleNamespace(bytes=PAGE_BYTES)],
-        ),
-    )
-
-
 def _worker(
     page: PinnedPage,
     store: object,
     key: str,
-) -> tuple[FuriosaMooncakeStoreWorker, HostStaging, HostRegionView]:
-    cache = _cache(page)
-    staging = HostStaging(cache, chips=1, capacity_pages=page.slots)
+) -> tuple[FuriosaMooncakeStoreWorker, _PageOperation]:
     worker = object.__new__(FuriosaMooncakeStoreWorker)
-    worker._cache = cache
-    worker._staging = staging
-    worker._staging_region = None
+    worker._cache = object()
+    worker._staging = SimpleNamespace(
+        layout=SimpleNamespace(
+            capacity_pages=page.slots,
+            layers=[SimpleNamespace(byte_offset=0, page_bytes=PAGE_BYTES)],
+        ),
+        begin_transport=lambda _reservation: None,
+        complete_transport=lambda _reservation: None,
+    )
+    regions = tuple(page.host_cache.regions())
+    worker._page_addresses = staging_page_addresses(regions, PAGE_BYTES, page.slots)
     worker._region_group = HostRegionGroup(
         worker._register_mooncake_region, worker._unregister_mooncake_region
     )
+    worker._region_group.register(regions, page.host_cache)
     worker._pointer_io = MooncakeIOGuard()
     worker._max_batch_pages = page.slots
     worker._disk_oversized_groups = frozenset()
     worker._kv_cache_groups = [SimpleNamespace(layer_names=("layers.0",))]
     worker.store = store
     worker.store_replicate_config = ReplicateConfig()
+    worker.enable_group_semantics = False
+    worker._supports_group_ids = False
+    worker.disk_offload_buffer_budget_bytes = None
     worker._closed = False
     worker._closing = False
-
-    region = staging.host_region_view()
-    worker._region_group.register((region,))
-    worker._staging_region = region
+    worker._record_operation = lambda *_args, **_kwargs: None
+    worker._report_load_errors = lambda _block_ids: None
     operation = _PageOperation(
         group=0,
         block_id=0,
@@ -69,61 +65,48 @@ def _worker(
         end=1,
         block_hash=b"contract",
     )
-    worker._contract_operation = operation
-    return worker, staging, region
-
-
-def _engine_copy_in(page: PinnedPage, slot: int) -> None:
-    page.copier.copy_in([(slot, [(0, 0)])], page.cache).wait()
-
-
-def _engine_copy_out(page: PinnedPage, slot: int) -> None:
-    page.copier.copy_out([(slot, [(0, 0)])], page.cache).wait()
+    return worker, operation
 
 
 def test_vllm_native_store_moves_engine_pages_between_instances(
     mooncake_master: str,
 ) -> None:
-    """Exercise the adapter with real RNGD HBM pages and one registered host slab."""
+    """Exercise HBM, pinned HostBufferPool pages, and Mooncake's native multi-buffer API."""
     from furiosa_opt_vllm.decoder import PES
 
     with ExitStack() as stack:
         device = open_device(PES)
-        writer_page = pinned_page(device, slots=2)
-        reader_page = pinned_page(device, slots=2)
-        stack.callback(writer_page.copier.shutdown)
-        stack.callback(reader_page.copier.shutdown)
+        writer_page = pinned_page(device)
+        reader_page = pinned_page(device)
         writer_store = open_store(mooncake_master)
-        reader_store = open_store(mooncake_master)
         stack.callback(writer_store.close)
+        reader_store = open_store(mooncake_master)
         stack.callback(reader_store.close)
 
         namespace = f"ci-vllm-store-{uuid4().hex}"
-        writer, writer_staging, _ = _worker(writer_page, writer_store, f"{namespace}@prompt")
-        reader, reader_staging, _ = _worker(reader_page, reader_store, f"{namespace}@prompt")
-        stack.callback(_release_adapter, writer, writer_staging)
-        stack.callback(_release_adapter, reader, reader_staging)
+        writer, write_operation = _worker(writer_page, writer_store, f"{namespace}@prompt")
+        stack.callback(writer._region_group.close)
+        reader, read_operation = _worker(reader_page, reader_store, f"{namespace}@prompt")
+        stack.callback(reader._region_group.close)
 
         fill_slot(writer_page, 0, 37)
-        _engine_copy_in(writer_page, 0)
+        host_to_device(writer_page, 0)
+        fill_slot(writer_page, 0, 0)
+        device_to_host(writer_page, 0)
+        assert contents_slot(writer_page, 0) == bytes([37]) * PAGE_BYTES
+
+        writer_address = writer._page_addresses[0]
+        assert writer._put_batch([write_operation], [[writer_address]], [[PAGE_BYTES]])
+
+        reservation = SimpleNamespace(indices=(0,))
+        loaded, slots, succeeded = reader._get_batch(
+            "contract-request", [read_operation], reservation
+        )
+        assert succeeded
+        assert loaded == [read_operation]
+        assert slots == [0]
+
+        host_to_device(reader_page, 0)
         fill_slot(reader_page, 0, 0)
-        _engine_copy_in(reader_page, 0)
-
-        assert writer._put_pages([writer._contract_operation])
-        assert reader._get_pages("contract-request", [reader._contract_operation])
-
-        _engine_copy_out(reader_page, 0)
+        device_to_host(reader_page, 0)
         assert contents_slot(reader_page, 0) == bytes([37]) * PAGE_BYTES
-
-        # Each adapter registered one entire contiguous staging slab.
-        assert writer._staging_region.size == writer_staging.layout.capacity_pages * PAGE_BYTES
-        assert reader._staging_region.size == reader_staging.layout.capacity_pages * PAGE_BYTES
-
-
-def _release_adapter(
-    worker: FuriosaMooncakeStoreWorker,
-    staging: HostStaging,
-) -> None:
-    worker._region_group.close()
-    worker._staging_region.release()
-    staging.release_engine_cache(worker._cache)

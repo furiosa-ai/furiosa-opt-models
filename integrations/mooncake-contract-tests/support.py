@@ -14,12 +14,14 @@ LOCAL_BUFFER_BYTES = 16 * 1024 * 1024
 
 @dataclass
 class PinnedPage:
-    """One real engine-owned pinned host slot and its backing device page."""
+    """Real engine-pinned host pages and their corresponding HBM buffers."""
 
-    buffer: engine.HbmBuffer
-    copier: engine.Copier
-    cache: engine.HostPool
-    slots: int
+    device_pages: tuple[engine.HbmBuffer, ...]
+    host_cache: engine.HostBufferPool
+
+    @property
+    def slots(self) -> int:
+        return len(self.host_cache)
 
 
 def open_device(pes: range) -> engine.Device:
@@ -29,15 +31,9 @@ def open_device(pes: range) -> engine.Device:
 
 
 def pinned_page(device: engine.Device, slots: int = 1) -> PinnedPage:
-    buffer = engine.HbmBuffer(device, PAGE_BYTES)
-    copier = engine.Copier(
-        [engine.CopierLayer(buffer, PAGE_BYTES, host_offset=0, group=0)], PAGE_BYTES
-    )
     return PinnedPage(
-        buffer=buffer,
-        copier=copier,
-        cache=engine.HostPool(copier, slots),
-        slots=slots,
+        device_pages=tuple(engine.HbmBuffer(device, PAGE_BYTES) for _ in range(slots)),
+        host_cache=engine.HostBufferPool(PAGE_BYTES, slots),
     )
 
 
@@ -46,8 +42,7 @@ def fill(page: PinnedPage, value: int) -> None:
 
 
 def fill_slot(page: PinnedPage, index: int, value: int) -> None:
-    access = page.cache.slot(index).access()
-    view = memoryview(access)
+    view = page.host_cache.buffer(index).access()
     try:
         view[:] = bytes([value]) * PAGE_BYTES
     finally:
@@ -59,12 +54,19 @@ def contents(page: PinnedPage) -> bytes:
 
 
 def contents_slot(page: PinnedPage, index: int) -> bytes:
-    access = page.cache.slot(index).access()
-    view = memoryview(access)
+    view = page.host_cache.buffer(index).access()
     try:
         return bytes(view)
     finally:
         view.release()
+
+
+def host_to_device(page: PinnedPage, index: int) -> None:
+    page.host_cache.buffer(index).to_hbm(page.device_pages[index]).wait()
+
+
+def device_to_host(page: PinnedPage, index: int) -> None:
+    page.device_pages[index].to_host(page.host_cache.buffer(index)).wait()
 
 
 def open_store(master_address: str) -> MooncakeDistributedStore:

@@ -81,14 +81,14 @@ This adapter follows vLLM's native Store scheduler and connector lifecycle, so r
 - Review `FuriosaMooncakeStoreConnector` and `FuriosaMooncakeStoreWorker` in `integrations/furiosa-opt-vllm/furiosa_opt_vllm/mooncake_store.py`.
 - Revalidate the inherited `MooncakeStoreScheduler` and `MooncakeStoreConnector` lifecycle: lookup, block pinning, completion metadata, request retirement, events, and shutdown.
 - Revalidate `ChunkedTokenDatabase`, `ReqMeta`, coordinator masks, Store layout, and projection of cache groups into request metadata.
-- Recheck engine group mapping, page byte counts, one slab registration, bounded staging-slot reservations, and uncertain-I/O retention. Keep supported cache groups and namespace inputs aligned with this page's contract.
+- Recheck engine group mapping, page byte counts, pinned-allocation registration, bounded staging-page reservations, and uncertain-I/O retention. Keep supported cache groups and namespace inputs aligned with this page's contract.
 - The connector replaces upstream's receiver; preserve its disk GET budget, usable-ratio, batch splitting, and oversized-key failure behavior.
 - Recheck `MooncakeStoreConfig`, `setup_mooncake_store`, `ReplicateConfig`, Store disk-budget configuration, and `VLLM_MOONCAKE_LOAD_RECV_THREADS`.
 - The adapter uses `batch_is_exist`, `batch_get_into_multi_buffers`, and `batch_put_from_multi_buffers`; check their signatures and return shapes on upgrade, following the shared pointer-I/O contract above.
 
 Use the same `cache_prefix` and model identifier on instances that share KV. The adapter adds an engine page-format, cache-spec, dtype, layout and parallelism namespace. vLLM's Store key does not fingerprint checkpoint revisions; change `cache_prefix` when weights change under the same model identifier. Use `kv_role` `kv_producer` or `kv_consumer` when an instance should only write or read.
 
-The adapter registers one bounded staging slab and passes page buffers to Mooncake's native multi-buffer Store API. `staging_buffer_size_mb` controls that pinned slab and defaults to 1024 MiB. If the Mooncake Store service has its own disk tier, configure it on the Mooncake deployment; the vLLM connector uses that tier through the same Store API. This option is separate from the local filesystem `secondary_tiers` configuration above. The Mooncake disk path has not been performance-compared with the local filesystem tier.
+The adapter registers each pinned allocation in its bounded staging pool and passes page buffers to Mooncake's native multi-buffer Store API. `staging_buffer_size_mb` controls the aggregate pinned capacity and defaults to 1024 MiB; each allocation is capped at 256 MiB. If the Mooncake Store service has its own disk tier, configure it on the Mooncake deployment; the vLLM connector uses that tier through the same Store API. This option is separate from the local filesystem `secondary_tiers` configuration above. The Mooncake disk path has not been performance-compared with the local filesystem tier.
 
 The native Store connector requires asynchronous loads and supports Paged full and sliding-window attention. It does not support recurrent `State` or encoder `Cross` cache groups. It uses one Store send worker, matching vLLM's native sender; GET worker count follows `VLLM_MOONCAKE_LOAD_RECV_THREADS`.
 

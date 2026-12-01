@@ -32,7 +32,7 @@ HiCache manages KV page residency across device, host and filesystem tiers; this
 
 ### Configure the host tier
 
-The plugin connects SGLang's HiCache page selection and lifecycle to engine-pinned host slots. Choose a host-tier size with `--hicache-ratio` or `--hicache-size` and use `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel`, and `--hicache-mem-layout page_first`.
+The plugin connects SGLang's HiCache page selection and lifecycle to engine-pinned host buffers. Choose a host-tier size with `--hicache-ratio` or `--hicache-size` and use `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel`, and `--hicache-mem-layout page_first`.
 
 The accepted storage backends are unset, `file`, and `mooncake`; other backends need their own host-buffer integration. Automatic sizing from free host memory is available only for pools SGLang allocates itself.
 
@@ -90,9 +90,9 @@ The adapter must match the SGLang version pinned in
 the Mooncake version range. The [shared Mooncake compatibility contract](../engine/frameworks.md#shared-mooncake-storage-compatibility)
 describes upgrade validation.
 
-The adapter registers the pinned slots in the engine-owned `HostPool` that backs HiCache's host tier. It requires `page_first`: one logical HiCache page must occupy one contiguous engine slot across all layers. Use `--hicache-host-memory-mode cache` so HiCache uses that pool.
+The adapter registers each pinned allocation in the engine-owned `HostBufferPool` behind HiCache's host tier, then passes page addresses to Mooncake. It requires `page_first`: one logical HiCache page must occupy one contiguous buffer across all layers. Use `--hicache-host-memory-mode cache` so HiCache uses that pool.
 
-Leave `standalone_storage` unset or set it to `false`; the adapter rejects `true`. In SGLang's standalone mode, the host pool must use `MooncakeHostTensorAllocator`, and SGLang initializes a dummy client that connects to an external `mooncake_client`. Furiosa HiCache pages instead belong to the engine's `HostPool`, so the two modes have incompatible allocators. This does not require a second full cache image: the adapter registers and transfers the existing host slots directly.
+Leave `standalone_storage` unset or set it to `false`; the adapter rejects `true`. In SGLang's standalone mode, the host pool must use `MooncakeHostTensorAllocator`, and SGLang initializes a dummy client that connects to an external `mooncake_client`. Furiosa HiCache pages instead belong to the engine's `HostBufferPool`, so the two modes have incompatible allocators. This does not require a second full cache image: the adapter registers and transfers the existing host buffers directly.
 
 The key namespace includes model, parallelism and page layout, so instances share entries only when those match. It does not fingerprint checkpoint revisions; change `extra_backend_tag` when weights change under the same model name.
 

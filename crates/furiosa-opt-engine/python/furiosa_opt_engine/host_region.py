@@ -77,7 +77,10 @@ class HostRegionGroup:
         self._lock = threading.Lock()
         self._closed = False
 
-    def register(self, regions: Iterable[HostRegionView]) -> None:
+    def register(self, regions: Iterable[tuple[int, int]], owner: object) -> None:
+        """Register allocation ranges and retain their owner until unregister."""
+        if owner is None:
+            raise ValueError("registered host allocations require an owner")
         with self._lock:
             if self._closed:
                 raise RuntimeError("host region group is closed")
@@ -85,23 +88,26 @@ class HostRegionGroup:
             if register is None:
                 raise RuntimeError("host region group callbacks were released")
             for region in regions:
-                if type(region) is not HostRegionView:
-                    raise TypeError("host region registration requires a live view")
-                if region._released:
-                    raise RuntimeError("cannot register a released host region")
-                keepalive = region._keepalive
-                if keepalive is None:
-                    raise RuntimeError("cannot register a host region without its owner")
-                address = region.address
+                if (
+                    type(region) is not tuple
+                    or len(region) != 2
+                    or type(region[0]) is not int
+                    or type(region[1]) is not int
+                    or region[0] <= 0
+                    or region[1] <= 0
+                    or region[0] + region[1] > (1 << 64) - 1
+                ):
+                    raise ValueError("registered host allocation needs a valid address and size")
+                address, size = region
                 registered = self._registered.get(address)
                 if registered is not None:
-                    if registered.size != region.size:
+                    if registered.size != size:
                         raise RuntimeError(
                             "registered host address was reused with a different size"
                         )
                     continue
-                register(address, region.size)
-                self._registered[address] = _RegisteredHostRegion(region.size, keepalive)
+                register(address, size)
+                self._registered[address] = _RegisteredHostRegion(size, owner)
 
     def close(self) -> None:
         """Unregister all regions, trying every address before reporting failures."""
