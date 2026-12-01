@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
@@ -10,15 +11,14 @@ import pytest
 from furiosa_opt_engine import cache_transfer as cache_transfer_module
 from furiosa_opt_engine.cache_transfer import (
     HostStaging,
-    HostStagingBinding,
     HostStagingCopy,
+    HostStagingGroup,
     HostStagingLayerLayout,
     HostStagingLayout,
     HostStagingPages,
-    StagingSlotAllocator,
+    StagingPageAllocator,
 )
 from furiosa_opt_engine.host_region import HostRegion, HostRegionView
-
 
 
 def test_host_region_view_requires_an_allocation_owner() -> None:
@@ -62,16 +62,16 @@ def test_host_region_view_rejects_read_only_memory() -> None:
 
 
 @pytest.mark.parametrize(
-    "slot_bytes,layers",
+    "page_bytes,layers",
     [
         (8, (HostStagingLayerLayout(0, 4),)),
         (8, (HostStagingLayerLayout(1, 4), HostStagingLayerLayout(5, 3))),
         (8, (HostStagingLayerLayout(0, 4), HostStagingLayerLayout(3, 5))),
     ],
 )
-def test_host_staging_layout_rejects_incomplete_or_overlapping_layers(slot_bytes, layers) -> None:
+def test_host_staging_layout_rejects_incomplete_or_overlapping_layers(page_bytes, layers) -> None:
     with pytest.raises(ValueError, match="cover|ranges"):
-        HostStagingLayout(slot_bytes, 2, layers)
+        HostStagingLayout(page_bytes, 2, layers)
 
 
 def test_host_staging_pages_normalizes_and_validates_indices() -> None:
@@ -86,38 +86,38 @@ def test_host_staging_pages_normalizes_and_validates_indices() -> None:
 
 def test_layer_page_routes_freezes_sequences() -> None:
     device_pages = [1, 2]
-    host_slots = [3, 4]
-    routes = cache_transfer_module.LayerPageRoutes(device_pages, host_slots)
+    host_pages = [3, 4]
+    routes = cache_transfer_module.LayerPageRoutes(device_pages, host_pages)
 
     device_pages[0] = 9
-    host_slots[0] = 9
+    host_pages[0] = 9
 
     assert routes.device_pages == (1, 2)
-    assert routes.host_slots == (3, 4)
+    assert routes.host_pages == (3, 4)
 
 
 @pytest.mark.parametrize(
-    "device_pages,host_slots,error",
+    "device_pages,host_pages,error",
     [
         ([0], [0, 1], "equal lengths"),
         ([True], [0], "device page IDs"),
-        ([0], [True], "staging slot IDs"),
+        ([0], [True], "staging page IDs"),
         ([-1], [0], "device page IDs"),
-        ([0], [-1], "staging slot IDs"),
+        ([0], [-1], "staging page IDs"),
     ],
 )
-def test_layer_page_routes_reject_invalid_indices(device_pages, host_slots, error) -> None:
+def test_layer_page_routes_reject_invalid_indices(device_pages, host_pages, error) -> None:
     with pytest.raises(ValueError, match=error):
-        cache_transfer_module.LayerPageRoutes(device_pages, host_slots)
+        cache_transfer_module.LayerPageRoutes(device_pages, host_pages)
 
 
-def test_staging_slot_allocator_keeps_fixed_capacity_and_rejects_bool_indices() -> None:
-    allocator = StagingSlotAllocator(2)
+def test_staging_page_allocator_keeps_fixed_capacity_and_rejects_bool_indices() -> None:
+    allocator = StagingPageAllocator(2)
     capacity_attribute = "capacity_pages"
     with pytest.raises(AttributeError):
         setattr(allocator, capacity_attribute, 3)
-    with pytest.raises(ValueError, match="page slot"):
-        StagingSlotAllocator(True)
+    with pytest.raises(ValueError, match="page"):
+        StagingPageAllocator(True)
     with pytest.raises(ValueError, match="integers"):
         allocator.reserve([True])
 
@@ -158,31 +158,46 @@ class _FakeCopy:
         return None
 
 
-class _FakeHostPool:
+class _FakeHostBuffer:
+    def __init__(self, allocation: bytearray, offset: int, size: int) -> None:
+        self._allocation = allocation
+        self._offset = offset
+        self._size = size
+
+    def access(self) -> memoryview:
+        return memoryview(self._allocation)[self._offset : self._offset + self._size]
+
+
+class _FakeHostBufferPool:
     allocations: list[bytearray] = []
+    MAX_ALLOCATION_BYTES = 8
 
-    def __init__(self, copier, _slots, buffer) -> None:
-        self.copier = copier
-        self.layout = copier.layout
-        self.buffer = buffer
-        self.slot_bytes = copier.layout.slot_bytes
+    def __init__(self, buffer_bytes, buffer_count, *, max_allocation_bytes) -> None:
+        self.buffer_bytes = buffer_bytes
+        self._allocations: list[bytearray] = []
+        self._buffers: list[_FakeHostBuffer] = []
+        buffers_per_allocation = max_allocation_bytes // buffer_bytes
+        for first in range(0, buffer_count, buffers_per_allocation):
+            count = min(buffers_per_allocation, buffer_count - first)
+            allocation = bytearray(count * buffer_bytes)
+            self._allocations.append(allocation)
+            self.allocations.append(allocation)
+            self._buffers.extend(
+                _FakeHostBuffer(allocation, index * buffer_bytes, buffer_bytes)
+                for index in range(count)
+            )
 
-    @classmethod
-    def _contiguous(cls, copier, slots):
-        buffer = bytearray(slots * copier.layout.slot_bytes)
-        cls.allocations.append(buffer)
-        return cls(copier, slots, buffer)
+    def __len__(self) -> int:
+        return len(self._buffers)
 
-    def _buffer(self) -> bytearray:
-        return self.buffer
+    def buffer(self, index: int) -> _FakeHostBuffer:
+        return self._buffers[index]
 
-    def _validate_copier_layout(self, copier) -> None:
-        assert self.layout.slot_bytes == copier.layout.slot_bytes
-        assert self.layout.layer_ranges == copier.layout.layer_ranges
-
-    def access(self, index: int) -> memoryview:
-        start = index * self.slot_bytes
-        return memoryview(self.buffer)[start : start + self.slot_bytes]
+    def regions(self) -> list[tuple[int, int]]:
+        return [
+            (ctypes.addressof(ctypes.c_ubyte.from_buffer(allocation)), len(allocation))
+            for allocation in self._allocations
+        ]
 
 
 def _fake_engine_cache(
@@ -200,7 +215,7 @@ def _fake_engine_cache(
             group_ranges.append((offset, page_bytes[layer]))
             offset += page_bytes[layer]
         layer_ranges.append(group_ranges)
-    layout = SimpleNamespace(slot_bytes=offset, layer_ranges=layer_ranges)
+    layout = SimpleNamespace(buffer_bytes=offset, layer_ranges=layer_ranges)
     engine_groups = [
         SimpleNamespace(pool=layer, layers=(layer,), logical_group=logical_group)
         for logical_group, layers in groups
@@ -220,7 +235,7 @@ def _fake_engine_cache(
 def _patch_bounded_staging_engine(monkeypatch):
     allocations = []
     copiers = []
-    _FakeHostPool.allocations = allocations
+    _FakeHostBufferPool.allocations = allocations
 
     def create_copier(cache, *, layout):
         assert layout is cache.layout()
@@ -229,87 +244,110 @@ def _patch_bounded_staging_engine(monkeypatch):
         return copier
 
     monkeypatch.setattr(cache_transfer_module.engine, "Copier", create_copier, raising=False)
-    monkeypatch.setattr(cache_transfer_module.engine, "HostPool", _FakeHostPool, raising=False)
+    monkeypatch.setattr(
+        cache_transfer_module.engine, "HostBufferPool", _FakeHostBufferPool, raising=False
+    )
     return allocations, copiers
 
 
-def test_host_pool_owns_buffer_across_cache_rebind(monkeypatch) -> None:
+def test_host_buffer_pool_owns_allocations_across_cache_rebind(monkeypatch) -> None:
     allocations, copiers = _patch_bounded_staging_engine(monkeypatch)
     first_cache = _fake_engine_cache()
     staging = HostStaging(first_cache, chips=1, capacity_pages=2)
     old_host_pool = staging._host_pool
-    allocation = old_host_pool.buffer
-    region = staging.host_region_view()
-    address = region.address
+    regions = staging.regions()
 
     assert len(allocations) == 1
-    assert old_host_pool.copier is staging._copier
-    assert region.size == staging.layout.capacity_pages * staging.layout.slot_bytes
+    assert len(regions) == 1
+    assert regions[0][1] == staging.layout.capacity_pages * staging.layout.page_bytes
+    assert old_host_pool.buffer_bytes == staging.layout.page_bytes
 
-    try:
-        staging.release_engine_cache(first_cache)
-        assert staging._host_pool is old_host_pool
-        assert old_host_pool.copier is copiers[0]
-        assert old_host_pool.buffer is allocation
-        assert region.address == address
+    staging.release_engine_cache(first_cache)
+    assert staging._host_pool is old_host_pool
 
-        staging.restore_engine_cache(_fake_engine_cache())
-        assert staging._host_pool is old_host_pool
-        assert old_host_pool.buffer is allocation
-        assert len(allocations) == 1
-        assert region.address == address
-    finally:
-        region.release()
+    staging.restore_engine_cache(_fake_engine_cache())
+    assert staging._host_pool is old_host_pool
+    assert staging.regions() == regions
+    assert len(allocations) == 1
 
 
-def test_staging_binding_shares_copier_and_rejects_teardown_with_active_pool(monkeypatch) -> None:
+def test_staging_maps_reserved_pages_across_bounded_allocations(monkeypatch) -> None:
+    _allocations, _copiers = _patch_bounded_staging_engine(monkeypatch)
+    staging = HostStaging(_fake_engine_cache(), chips=1, capacity_pages=3)
+    regions = staging.regions()
+    assert [size for _address, size in regions] == [8, 4]
+
+    reservation = staging.reserve_pages([0, 2])
+    addresses = staging.begin_transport(reservation)
+    assert addresses == (regions[0][0], regions[1][0])
+
+    staging.complete_transport(reservation)
+    staging.release(reservation)
+
+
+def test_staging_rejects_a_page_larger_than_one_dma_allocation(monkeypatch) -> None:
+    _allocations, copiers = _patch_bounded_staging_engine(monkeypatch)
+    with pytest.raises(ValueError, match="one cache staging page.*allocation limit"):
+        HostStaging(_fake_engine_cache(page_bytes=(9,)), chips=1, capacity_pages=1)
+    assert copiers == []
+
+
+def test_staging_group_shares_copier_and_rejects_teardown_with_active_pool(monkeypatch) -> None:
     _allocations, copiers = _patch_bounded_staging_engine(monkeypatch)
     cache = _fake_engine_cache()
-    binding = HostStagingBinding(cache, chips=1)
-    first = binding.bind(None, capacity_pages=2)
-    second = binding.bind(None, capacity_pages=1)
+    with pytest.raises(ValueError, match="at least one chip"):
+        HostStagingGroup(cache, chips=True)
+    with pytest.raises(ValueError, match="at least one chip"):
+        HostStagingGroup(cache, chips=1.5)
+    group = HostStagingGroup(cache, chips=1)
+    first = group.attach(None, capacity_pages=2)
+    second = group.attach(None, capacity_pages=1)
+    with pytest.raises(ValueError, match="page"):
+        group.attach(first, capacity_pages=True)
+    with pytest.raises(ValueError, match="page"):
+        group.attach(first, capacity_pages=2.0)
     reservation = second.try_acquire(1)
     assert reservation is not None
 
     assert first._copier is copiers[0]
     assert second._copier is copiers[0]
     with pytest.raises(RuntimeError, match="remain active"):
-        binding.close()
+        group.close()
     assert copiers[0].shutdown_calls == 0
     available = first.try_acquire(1)
     assert available is not None
     first.release(available)
 
     second.release(reservation)
-    binding.close()
+    group.close()
     assert copiers[0].shutdown_calls == 1
     assert first._cache is None
     assert second._cache is None
-    assert binding.closed
+    assert group.closed
+    assert group.cache is None
+    assert group._copier is None
+    with pytest.raises(RuntimeError, match="group is closed"):
+        group.attach(None, capacity_pages=1)
 
 
-def test_staging_binding_reuses_registered_pools_across_cache_generations(monkeypatch) -> None:
+def test_staging_group_reuses_registered_pools_across_cache_generations(monkeypatch) -> None:
     allocations, copiers = _patch_bounded_staging_engine(monkeypatch)
     first_cache = _fake_engine_cache()
-    first_binding = HostStagingBinding(first_cache, chips=1)
-    first = first_binding.bind(None, capacity_pages=2)
-    second = first_binding.bind(None, capacity_pages=1)
-    first_region = first.host_region_view()
-    second_region = second.host_region_view()
-    addresses = (first_region.region.address, second_region.region.address)
+    first_group = HostStagingGroup(first_cache, chips=1)
+    first = first_group.attach(None, capacity_pages=2)
+    second = first_group.attach(None, capacity_pages=1)
+    addresses = (first.regions()[0][0], second.regions()[0][0])
 
-    first_binding.close()
-    next_binding = HostStagingBinding(_fake_engine_cache(), chips=1)
-    assert next_binding.bind(first, capacity_pages=2) is first
-    assert next_binding.bind(second, capacity_pages=1) is second
+    first_group.close()
+    next_group = HostStagingGroup(_fake_engine_cache(), chips=1)
+    assert next_group.attach(first, capacity_pages=2) is first
+    assert next_group.attach(second, capacity_pages=1) is second
     assert first._copier is copiers[1]
     assert second._copier is copiers[1]
     assert len(allocations) == 2
-    assert (first_region.region.address, second_region.region.address) == addresses
+    assert (first.regions()[0][0], second.regions()[0][0]) == addresses
 
-    next_binding.close()
-    first_region.release()
-    second_region.release()
+    next_group.close()
 
 
 @pytest.mark.parametrize("during_network_transfer", [False, True])
@@ -324,7 +362,7 @@ def test_bounded_staging_rejects_cache_release_with_active_reservation(
     if during_network_transfer:
         staging.begin_transport(reservation)
 
-    with pytest.raises(RuntimeError, match="staging slots.*remain active"):
+    with pytest.raises(RuntimeError, match="staging pages.*remain active"):
         staging.release_engine_cache(cache)
     assert copiers[0].shutdown_calls == 0
 
@@ -332,10 +370,10 @@ def test_bounded_staging_rejects_cache_release_with_active_reservation(
         staging.complete_transport(reservation)
     staging.release(reservation)
     staging.release_engine_cache(cache)
-    assert staging._host_pool.copier is copiers[0]
+    assert staging._copier is None
 
 
-def test_bounded_staging_waits_for_its_slot_reservation_to_release(monkeypatch) -> None:
+def test_bounded_staging_waits_for_its_page_reservation_to_release(monkeypatch) -> None:
     _allocations, _copiers = _patch_bounded_staging_engine(monkeypatch)
     cache = _fake_engine_cache()
     staging = HostStaging(cache, chips=1, capacity_pages=1)
@@ -343,7 +381,7 @@ def test_bounded_staging_waits_for_its_slot_reservation_to_release(monkeypatch) 
     assert held is not None
 
     waiting = Event()
-    try_acquire = staging._slots.try_acquire
+    try_acquire = staging._page_allocator.try_acquire
 
     def observe_wait(page_count: int):
         reservation = try_acquire(page_count)
@@ -351,7 +389,7 @@ def test_bounded_staging_waits_for_its_slot_reservation_to_release(monkeypatch) 
             waiting.set()
         return reservation
 
-    monkeypatch.setattr(staging._slots, "try_acquire", observe_wait)
+    monkeypatch.setattr(staging._page_allocator, "try_acquire", observe_wait)
     with ThreadPoolExecutor(max_workers=1) as executor:
         waiting_acquisition = executor.submit(staging.acquire, 1, timeout=1)
         assert waiting.wait(timeout=1)
