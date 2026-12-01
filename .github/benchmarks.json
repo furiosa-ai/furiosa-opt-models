@@ -86,22 +86,6 @@
       "doc": "qwen3-embedding", "measured_as": "Qwen/Qwen3-8B"
     },
     {
-      "id": "Qwen/Qwen3-Reranker-0.6B", "tier": "nightly", "task": "reranking",
-      "doc": "qwen3-reranker", "measured_as": "Qwen/Qwen3-0.6B"
-    },
-    {
-      "id": "Qwen/Qwen3-Reranker-4B", "tier": "nightly", "task": "reranking",
-      "doc": "qwen3-reranker", "measured_as": "Qwen/Qwen3-4B"
-    },
-    {
-      "id": "Qwen/Qwen3-Reranker-8B", "tier": "nightly", "task": "reranking",
-      "doc": "qwen3-reranker", "measured_as": "Qwen/Qwen3-8B"
-    },
-    {
-      "id": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls", "tier": "nightly", "task": "classification",
-      "doc": "qwen3-reranker", "measured_as": "Qwen/Qwen3-0.6B"
-    },
-    {
       "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "tier": "nightly", "task": "text",
       "doc": "llama3.1-8b-nvfp4", "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
       "forward": "llama31_8b_nvfp4_forward",
@@ -122,31 +106,6 @@
       "doc": "mistral-7b",
       "forward": "mistral_7b_v0_3_forward",
       "download": ["*.json", "*.safetensors", "*.model"]
-    },
-    {
-      "id": "mistralai/Mistral-7B-v0.1", "tier": "nightly",
-      "task": "text",
-      "doc": "mistral-7b",
-      "download": ["*.json", "*.safetensors", "*.model"]
-    },
-    {
-      "id": "RedHatAI/Mistral-Nemo-Instruct-2407-FP8", "tier": "nightly",
-      "task": "text",
-      "doc": "mistral-nemo",
-      "quantization": {"weights": ["FP8"], "activations": ["Static FP8"]},
-      "serve": ["--kv-cache-dtype", "fp8_e4m3", "--max-model-len", "16384"],
-      "download": ["*.json", "*.safetensors", "*.model", "*.jinja"]
-    },
-    {
-      "id": "unsloth/gemma-4-12b-it-NVFP4", "tier": "nightly",
-      "task": "text",
-      "doc": "gemma4-12b",
-      "quantization": {
-        "weights": ["NVFP4 MLP", "FP8 attention"],
-        "activations": ["NVFP4 MLP", "Dynamic FP8 attention"]
-      },
-      "serve": ["--language-model-only", "--max-model-len", "-1"],
-      "download": ["*.json", "*.safetensors", "*.model", "*.jinja"]
     }
   ]
 }

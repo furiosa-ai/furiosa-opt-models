@@ -90,8 +90,8 @@ Add a row to `models` in `.github/benchmarks.json`, copying a similar model's ro
 Create `docs/models/<name>.md` and add it under `Models:` in the `nav` of `mkdocs.yml`; `mkdocs build --strict` fails on a page outside the `nav`.
 The page holds only a title and the benchmark include; the include renders the serve command and dashboard from the inventory:
 
-```markdown title="docs/models/mistral-nemo.md"
---8<-- "docs/models/mistral-nemo.md"
+```markdown title="docs/models/llama3-8b.md"
+--8<-- "docs/models/llama3-8b.md"
 ```
 
 ## Test it

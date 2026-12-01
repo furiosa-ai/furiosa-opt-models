@@ -149,13 +149,9 @@ nav:
               - models/llama3.1-8b-nvfp4.md
           - Mistral:
               - models/mistral-7b.md
-              - models/mistral-nemo.md
-          - Gemma 4:
-              - models/gemma4-12b.md
-      - Embedding & reranking:
+      - Embedding:
           - Qwen3:
               - models/qwen3-embedding.md
-              - models/qwen3-reranker.md
   - Developer guide:
       - design/architecture.md
       - develop/compose.md
