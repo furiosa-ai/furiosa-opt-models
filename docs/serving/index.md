@@ -33,6 +33,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Quantized checkpoints (FP8, NVFP4) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Online quantization | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Quantize a BF16 checkpoint at load](#quantize-a-bf16-checkpoint-at-load) |
 | KV cache offloading | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Offload the KV cache to host memory](#offload-the-kv-cache-to-host-memory) |
+| Shared KV storage (Mooncake Store) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Share KV pages with Mooncake Store](#share-kv-pages-with-mooncake-store) |
 | Sleep mode | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> (without speculative decoding) | [Put the server to sleep](#put-the-server-to-sleep) |
 | Reload weights | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reload the served checkpoint](#put-the-server-to-sleep) |
 | Long contexts, up to the compiled window | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve long contexts](#serve-long-contexts) |
@@ -41,7 +42,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Data parallelism | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Run data-parallel replicas](#run-data-parallel-replicas) |
 | Pipeline, expert and context parallelism | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | LoRA | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Serve LoRA adapters](#serve-lora-adapters) |
-| Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Disaggregated prefill and KV transfer (NIXL, Mooncake P/D, MoRIIO, LMCache) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Disaggregated encoder and encoder caches | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Per-request metrics | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Report per-request metrics](#report-per-request-metrics) |
 | Batch invariance | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Keep outputs independent of the batch](#keep-outputs-independent-of-the-batch) |
@@ -162,6 +163,34 @@ KV cache offload keeps evicted prefix blocks in host memory or on disk so a late
     See [SGLang hierarchical cache](sglang.md#hierarchical-cache) for settings and limits.
 
 See [Integrating frameworks](../engine/frameworks.md#offload-cache-pages) for how the engine moves cache pages.
+
+## Share KV pages with Mooncake Store
+
+Mooncake Store lets compatible instances of the same framework reuse stored prefix KV pages; it does not provide disaggregated prefill/decode transfer. The adapters preserve each framework's key format, so vLLM and SGLang do not reuse each other's objects. Reuse also requires matching model, cache format and parallel layout. Configure the Mooncake service and client for TCP, then select the framework's Store adapter.
+
+=== "vLLM"
+
+    ```bash
+    vllm serve Qwen/Qwen3-0.6B \
+      --kv-offloading-size 16 \
+      --kv-transfer-config '{"kv_connector_extra_config":{"secondary_tiers":[{"type":"mooncake"}]}}'
+    ```
+
+    See [vLLM storage tiers](vllm.md#filesystem-and-mooncake-storage-tiers) for filesystem, Mooncake, capacity and limits.
+
+=== "SGLang"
+
+    ```bash
+    SGLANG_HICACHE_MOONCAKE_CONFIG_PATH=/etc/mooncake/sglang.json \
+    python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
+      --enable-hierarchical-cache --hicache-ratio 2 \
+      --hicache-host-memory-mode cache --hicache-io-backend kernel \
+      --hicache-mem-layout page_first --hicache-storage-backend mooncake
+    ```
+
+    See [SGLang Mooncake Store](sglang.md#mooncake-store) for the config file and limits.
+
+The plugin passes registered pinned host pages directly to Mooncake without an adapter-side host-to-host payload copy. RNGD HBM↔host transfers use engine PDMA. This is not an end-to-end no-copy guarantee: TCP and Mooncake's SSD backend have their own transfer paths, and current local SSD writes use buffered I/O that may copy into Linux page cache. Mooncake storage options and their versions determine those internal copies.
 
 ## Put the server to sleep
 
