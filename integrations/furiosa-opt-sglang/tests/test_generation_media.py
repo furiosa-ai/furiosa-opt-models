@@ -197,11 +197,25 @@ def test_shared_media_selection_and_upload_is_one_transfer_with_row_aliases(
     @final
     class EmbeddingOverride:
         offset: int
+        base: DeviceRows
+        source_start: int
+        row_count: int
         rows: DeviceRows
 
-        def __init__(self, offset: int, rows: DeviceRows) -> None:
+        def __init__(
+            self, offset: int, base: DeviceRows, source_start: int, row_count: int
+        ) -> None:
             self.offset = offset
-            self.rows = rows
+            self.base = base
+            self.source_start = source_start
+            self.row_count = row_count
+            self.rows = base[source_start : source_start + row_count]
+
+        @classmethod
+        def packed(
+            cls, offset: int, base: DeviceRows, source_start: int, row_count: int
+        ) -> EmbeddingOverride:
+            return cls(offset, base, source_start, row_count)
 
     target_device = cast(engine.Device, object())
     monkeypatch.setattr(engine, "HostTensor", HostTensor)
@@ -213,6 +227,12 @@ def test_shared_media_selection_and_upload_is_one_transfer_with_row_aliases(
     assert [override.offset for override in actual[0]] == expected_offsets
     assert [override.offset for override in actual[1]] == [1]
     assert torch.equal(uploads[0], torch.cat([*expected_rows, rows[:1]]))
+    packed_base = actual[0][0].base
+    assert all(override.base is packed_base for group in actual for override in group)
+    assert [override.source_start for override in actual[0]] == [0, 1][: len(expected_rows)]
+    assert [override.row_count for override in actual[0]] == [1, 2][: len(expected_rows)]
+    assert actual[1][0].source_start == sum(value.shape[0] for value in expected_rows)
+    assert actual[1][0].row_count == 1
     for override, expected in zip(actual[0], expected_rows, strict=True):
         assert torch.equal(cast(DeviceRows, cast(object, override.rows)).rows, expected)
     assert torch.equal(cast(DeviceRows, cast(object, actual[1][0].rows)).rows, rows[:1])
@@ -237,7 +257,7 @@ def test_media_span_cannot_select_rows_past_the_encoder_source() -> None:
     with pytest.raises(ValueError) as error:
         cached_rows(index, 2, 5, lambda _source: rows)
 
-    assert str(error.value) == "image span source rows [3, 6) exceed 4 encoder rows"
+    assert str(error.value) == "cached media source rows [3, 6) exceed its declared 4 rows"
 
 
 @pytest.mark.parametrize("modality", list(Modality))
@@ -265,11 +285,14 @@ def test_missing_cached_media_rows_fail_only_for_intersecting_rows(modality: Mod
 @pytest.mark.parametrize(
     ("rows", "message"),
     [
-        (torch.ones(4, dtype=torch.bfloat16), "Gemma 4 encoder cache holds rank-2 BF16 rows"),
-        (torch.ones((4, 4), dtype=torch.float32), "Gemma 4 encoder cache holds rank-2 BF16 rows"),
+        (torch.ones(4, dtype=torch.bfloat16), "encoder cache must hold nonempty rank-2 BF16 rows"),
+        (
+            torch.ones((4, 4), dtype=torch.float32),
+            "encoder cache must hold nonempty rank-2 BF16 rows",
+        ),
         (
             torch.ones((3, 4), dtype=torch.bfloat16),
-            "video has 3 cached rows for 4 placeholder positions",
+            "cached media source has 3 rows for 4 placeholder positions",
         ),
     ],
 )
@@ -291,10 +314,13 @@ def test_unsupported_sglang_modality_is_rejected() -> None:
 
 
 @pytest.mark.parametrize("modality", list(Modality))
-@pytest.mark.parametrize("cached", [True, False], ids=["cache-hit", "cache-miss"])
-@pytest.mark.parametrize("request_count", [1, 2], ids=["one-request", "two-requests"])
+@pytest.mark.parametrize(
+    ("cache_mode", "request_count"),
+    [("cache-hit", 1), ("cache-hit", 2), ("cache-miss", 1), ("cache-miss", 2), ("mixed", 2)],
+    ids=["hit-one", "hit-two", "miss-one", "miss-two", "mixed-two"],
+)
 def test_paged_request_consumes_framework_encoder_rows(
-    monkeypatch: pytest.MonkeyPatch, modality: Modality, cached: bool, request_count: int
+    monkeypatch: pytest.MonkeyPatch, modality: Modality, cache_mode: str, request_count: int
 ) -> None:
     submitted: list[Request] = []
     uploads: list[object] = []
@@ -341,11 +367,23 @@ def test_paged_request_consumes_framework_encoder_rows(
     @final
     class Replacement:
         offset: int
+        base: Tensor
+        source_start: int
+        row_count: int
         rows: Tensor
 
-        def __init__(self, offset: int, rows: Tensor) -> None:
+        def __init__(self, offset: int, base: Tensor, source_start: int, row_count: int) -> None:
             self.offset = offset
-            self.rows = rows
+            self.base = base
+            self.source_start = source_start
+            self.row_count = row_count
+            self.rows = base[source_start : source_start + row_count]
+
+        @classmethod
+        def packed(
+            cls, offset: int, base: Tensor, source_start: int, row_count: int
+        ) -> Replacement:
+            return cls(offset, base, source_start, row_count)
 
     monkeypatch.setattr(engine.decoder, "Request", Request)
     monkeypatch.setattr(engine.decoder, "EmbeddingOverride", Replacement, raising=False)
@@ -368,7 +406,9 @@ def test_paged_request_consumes_framework_encoder_rows(
     positions = (0,) if request_count == 1 else (1, 4)
     token_rows = ((5,),) if request_count == 1 else ((5, 6), (7, 8))
     request_rows = [
-        torch.full((1, 4), index + 1, dtype=torch.bfloat16) if cached else None
+        torch.full((1, 4), index + 1, dtype=torch.bfloat16)
+        if cache_mode == "cache-hit" or (cache_mode == "mixed" and index == 0)
+        else None
         for index in range(request_count)
     ]
     requests = []
@@ -383,7 +423,7 @@ def test_paged_request_consumes_framework_encoder_rows(
     batch = SimpleNamespace(reqs=requests)
     snapshot = SimpleNamespace(tokens=token_rows, cached=positions)
 
-    if not cached:
+    if cache_mode != "cache-hit":
         message = f"{modality.name.lower()} encoder rows are not cached"
         with pytest.raises(RuntimeError, match=message):
             list(
@@ -398,6 +438,9 @@ def test_paged_request_consumes_framework_encoder_rows(
                 )
             )
         assert submitted == []
+        assert not any(
+            isinstance(rows, torch.Tensor) and rows.dtype == torch.bfloat16 for rows in uploads
+        )
         return
 
     list(
@@ -422,12 +465,16 @@ def test_paged_request_consumes_framework_encoder_rows(
     ]
     assert len(media_uploads) == 1
     assert torch.equal(media_uploads[0], torch.cat(cast(list[torch.Tensor], request_rows)))
+    packed_base = cast(list[Replacement], submitted[0].overrides)[0].base
     expected_offsets = [0] if request_count == 1 else [1, 0]
     for index, (submitted_request, expected_offset) in enumerate(
         zip(submitted, expected_offsets, strict=True)
     ):
         replacement = cast(list[Replacement], submitted_request.overrides)[0]
         assert replacement.offset == expected_offset
+        assert replacement.base is packed_base
+        assert replacement.source_start == index
+        assert replacement.row_count == 1
         assert isinstance(replacement.rows.rows, torch.Tensor)
         source_rows = request_rows[index]
         assert source_rows is not None

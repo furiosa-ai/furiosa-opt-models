@@ -364,11 +364,11 @@ Measured on Qwen3-0.6B and Qwen3-8B, a call takes within 5% of the default time 
 
 ## Serve Gemma 4 multimodal requests
 
-Gemma 4 media requests use an encoder to produce image, video-frame or audio rows, then replace the matching prompt embeddings in the language decoder. Both plugins serve this producer and consumer path; the consumer reads the cached rows for the scheduled prompt span and keeps ordinary token embeddings for the other positions.
+Both plugins serve Gemma 4 image, video-frame and audio requests by replacing matching prompt embeddings with encoder rows for the scheduled prompt span; other positions keep their ordinary token embeddings.
 
 The batching, cache and transfer paths are model-neutral. Each framework maps its media fields and placeholder positions to the encoder API and associates the rows with the language request. Gemma 4 is the supported multimodal architecture.
 
-The encoder can run in the same server or on a disaggregated encoder-only instance. See the [vLLM encoder-only producer](vllm.md#gemma-4-encoder-only-producer) and [SGLang encoder-only server](sglang.md#gemma-4-encoder-only-server) instructions for framework-specific setup.
+The encoder can run in the same server or on a disaggregated encoder-only instance. vLLM transfers rows through its encoder connector; SGLang can use its EPD encoder-only producer and language-only receiver. Both paths feed the same Gemma 4 decoder. See the [vLLM encoder-only producer](vllm.md#gemma-4-encoder-only-producer) and [SGLang encoder-only server](sglang.md#gemma-4-encoder-only-server) instructions for framework-specific setup.
 
 With vLLM, the producer uses `ECExampleConnector`:
 
@@ -379,13 +379,7 @@ vllm serve unsloth/gemma-4-12b-it-NVFP4 \
 
 Each item's rows, one for each of its placeholder tokens, are written to `<shared_storage_path>/<item hash>/encoder_cache.safetensors`.
 
-With SGLang, start its EPD encoder server:
-
-```bash
-python -m sglang.launch_server --model-path unsloth/gemma-4-12b-it-NVFP4 --encoder-only
-```
-
-Pair the producer with a compatible language-only SGLang instance using SGLang's encoder-disaggregation settings. The consumer accepts image, video and audio requests for Gemma 4 and applies their cached encoder rows while decoding.
+For SGLang setup, see [Gemma 4 encoder and language-only servers](sglang.md#gemma-4-encoder-and-language-only-servers).
 
 ## Choose the chips
 

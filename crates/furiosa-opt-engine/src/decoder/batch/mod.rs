@@ -241,11 +241,7 @@ impl<'a, A> Batch<'a, A> {
         let mut overrides = Vec::new();
         for (request, span) in requests.iter().zip(&spans) {
             for replacement in &request.overrides {
-                overrides.push(EmbeddingOverride::new(
-                    span.start + replacement.offset(),
-                    replacement.width(),
-                    replacement.rows().alias(..).map_err(io::Error::other)?,
-                ));
+                overrides.push(replacement.with_offset(span.start + replacement.offset()));
             }
         }
         let mut ascending = kept.clone();

@@ -42,6 +42,16 @@ class EmbeddingOverride:
         r"""
         `offset` is the first appended token replaced by the BF16 `rows` tensor.
         """
+    @staticmethod
+    def packed(
+        offset: builtins.int,
+        base: engine.HbmTensor,
+        source_start: builtins.int,
+        row_count: builtins.int,
+    ) -> EmbeddingOverride:
+        r"""
+        A span of `row_count` rows beginning at `source_start` in one packed BF16 tensor.
+        """
 
 @typing.final
 class Adapter:

@@ -17,11 +17,17 @@ mod backbone;
 mod embedding;
 mod head;
 
+/// Maximum nonempty, disjoint embedding spans in one 64-row decoder call.
+pub const MAX_EMBEDDING_OVERRIDES: usize = 64;
+
 /// Whole BF16 hidden-width rows to use instead of token embeddings at an appended request offset.
 pub struct EmbeddingOverride {
     offset: usize,
     width: usize,
     rows: HbmBuffer,
+    /// Present when `rows` aliases a range of a request-wide packed upload.
+    backing: Option<HbmBuffer>,
+    source_start: usize,
 }
 
 impl EmbeddingOverride {
@@ -32,7 +38,47 @@ impl EmbeddingOverride {
             offset,
             width,
             rows,
+            backing: None,
+            source_start: 0,
         }
+    }
+
+    /// Replaces rows with a contiguous view into a shared upload, retaining its parent and row
+    /// offset so a batched decoder call can bind the payload once.
+    pub fn from_packed(
+        offset: usize,
+        width: usize,
+        backing: HbmBuffer,
+        source_start: usize,
+        rows: HbmBuffer,
+    ) -> std::io::Result<Self> {
+        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+        let row_bytes = width
+            .checked_mul(std::mem::size_of::<bf16>())
+            .ok_or_else(|| invalid("embedding override row size overflows"))?;
+        if row_bytes == 0 || !rows.size().is_multiple_of(row_bytes) {
+            return Err(invalid("embedding override rows are not whole BF16 rows"));
+        }
+        let start = source_start
+            .checked_mul(row_bytes)
+            .ok_or_else(|| invalid("embedding override source offset overflows"))?;
+        let stop = start
+            .checked_add(rows.size())
+            .filter(|&stop| stop <= backing.size())
+            .ok_or_else(|| invalid("embedding override source rows exceed packed storage"))?;
+        let expected = backing.alias(start..stop).map_err(std::io::Error::other)?;
+        if expected.addr() != rows.addr() {
+            return Err(invalid(
+                "embedding override rows are not a view of packed storage",
+            ));
+        }
+        Ok(Self {
+            offset,
+            width,
+            rows,
+            backing: Some(backing),
+            source_start,
+        })
     }
 
     /// The first appended row this buffer replaces.
@@ -49,6 +95,23 @@ impl EmbeddingOverride {
     pub const fn rows(&self) -> &HbmBuffer {
         &self.rows
     }
+
+    /// The packed source buffer, or the rows buffer for a standalone replacement.
+    pub fn backing(&self) -> &HbmBuffer {
+        self.backing.as_ref().unwrap_or(&self.rows)
+    }
+
+    /// First source row within `backing`; standalone replacements start at zero.
+    pub const fn source_start(&self) -> usize {
+        self.source_start
+    }
+
+    /// This replacement at another call-row offset, retaining its packed source interval.
+    pub fn with_offset(&self, offset: usize) -> Self {
+        let mut cloned = self.clone();
+        cloned.offset = offset;
+        cloned
+    }
 }
 
 impl Clone for EmbeddingOverride {
@@ -59,7 +122,13 @@ impl Clone for EmbeddingOverride {
             rows: self
                 .rows
                 .alias(..)
-                .unwrap_or_else(|_| unreachable!("an embedding override aliases itself")),
+                .unwrap_or_else(|_| unreachable!("a buffer aliases itself")),
+            backing: self.backing.as_ref().map(|backing| {
+                backing
+                    .alias(..)
+                    .unwrap_or_else(|_| unreachable!("a buffer aliases itself"))
+            }),
+            source_start: self.source_start,
         }
     }
 }

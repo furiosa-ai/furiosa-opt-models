@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.kv_connector import KVConnector
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+    from furiosa_opt_vllm.checkpoint import Location
     from furiosa_opt_vllm.runner import Runner
 else:
     CachedRequestState = FullAttentionSpec = KVConnector = Runner = SchedulerOutput = (
@@ -72,9 +73,16 @@ def test_vllm_describes_interleaved_gemma4_cache_groups() -> None:
             SimpleNamespace(pool=1, window=None, layers=[1], kind=engine.decoder.Kind.Paged()),
         ),
     )
-    decoder = cast(
-        Decoder,
-        cast(object, SimpleNamespace(cache=cache, kv_cache="bfloat16")),
+    decoder = Decoder(
+        model=cast(
+            engine.Decoder,
+            cast(object, SimpleNamespace(cache=cache, kv_cache="bfloat16")),
+        ),
+        copy=None,
+        checkpoint=cast("Location", None),
+        options=cast("engine.DecoderLoadOptions", None),
+        device=cast(engine.Device, None),
+        vocabulary=0,
     )
 
     def get_num_kv_heads(_config: object) -> int:
@@ -98,7 +106,12 @@ def test_vllm_describes_interleaved_gemma4_cache_groups() -> None:
         Runner,
         cast(
             object,
-            SimpleNamespace(model=decoder, vllm_config=SimpleNamespace(model_config=config)),
+            SimpleNamespace(
+                model=decoder,
+                vllm_config=SimpleNamespace(
+                    model_config=config, parallel_config=config.parallel_config
+                ),
+            ),
         ),
     )
     specs = describe(runner)
@@ -148,11 +161,14 @@ def test_missing_cached_media_rows_fail_only_when_the_chunk_uses_them(modality: 
 @pytest.mark.parametrize(
     ("rows", "message"),
     [
-        (torch.ones(3, dtype=torch.bfloat16), "Gemma 4 encoder cache holds rank-2 BF16 rows"),
-        (torch.ones((3, 4), dtype=torch.float32), "Gemma 4 encoder cache holds rank-2 BF16 rows"),
+        (torch.ones(3, dtype=torch.bfloat16), "encoder cache must hold nonempty rank-2 BF16 rows"),
+        (
+            torch.ones((3, 4), dtype=torch.float32),
+            "encoder cache must hold nonempty rank-2 BF16 rows",
+        ),
         (
             torch.ones((2, 4), dtype=torch.bfloat16),
-            "image has 2 cached rows for 3 placeholder positions",
+            "cached media source has 2 rows for 3 placeholder positions",
         ),
     ],
 )
@@ -245,9 +261,9 @@ def test_unsupported_vllm_modality_is_rejected() -> None:
 
 
 @pytest.mark.parametrize("modality", ["image", "video", "audio"])
-@pytest.mark.parametrize("cached", [True, False], ids=["cache-hit", "cache-miss"])
+@pytest.mark.parametrize("cache_mode", ["cache-hit", "cache-miss", "mixed"])
 def test_paged_request_consumes_framework_encoder_rows(
-    monkeypatch: pytest.MonkeyPatch, modality: str, cached: bool
+    monkeypatch: pytest.MonkeyPatch, modality: str, cache_mode: str
 ) -> None:
     @final
     class Request:
@@ -288,14 +304,30 @@ def test_paged_request_consumes_framework_encoder_rows(
 
     class DeviceOverride(Protocol):
         offset: int
+        base: DeviceRows
+        source_start: int
+        row_count: int
         rows: DeviceRows
 
-    def make_override(offset: int, rows: object) -> object:
-        return SimpleNamespace(offset=offset, rows=rows)
+    class PackedOverride:
+        def __init__(
+            self, offset: int, base: DeviceRows, source_start: int, row_count: int
+        ) -> None:
+            self.offset = offset
+            self.base = base
+            self.source_start = source_start
+            self.row_count = row_count
+            self.rows = base[source_start : source_start + row_count]
+
+        @classmethod
+        def packed(
+            cls, offset: int, base: DeviceRows, source_start: int, row_count: int
+        ) -> PackedOverride:
+            return cls(offset, base, source_start, row_count)
 
     paged_engine = vars(paged)["engine"]
     monkeypatch.setattr(paged_engine.decoder, "Request", Request)
-    monkeypatch.setattr(paged_engine.decoder, "EmbeddingOverride", make_override, raising=False)
+    monkeypatch.setattr(paged_engine.decoder, "EmbeddingOverride", PackedOverride, raising=False)
     monkeypatch.setattr(paged_engine, "HostTensor", HostTensor)
 
     def with_media(
@@ -325,12 +357,15 @@ def test_paged_request_consumes_framework_encoder_rows(
     first_state = with_media(0, first_id, ([4], [19]))
     requests = {"request-1": first_state}
     scheduled_rows: list[Row[str]] = [Row("request-1", 0, True)]
-    rows = {first_id: torch.arange(4, dtype=torch.bfloat16).reshape(1, 4)}
+    rows: dict[str, torch.Tensor] = {}
+    if cache_mode != "cache-miss":
+        rows[first_id] = torch.arange(4, dtype=torch.bfloat16).reshape(1, 4)
     second_id = f"{modality}-second"
-    if cached:
+    if cache_mode != "cache-miss":
         requests["request-2"] = with_media(1, second_id, ([5], [20]))
         scheduled_rows.extend((Row("request-2", 0, False), Row("request-2", 1, True)))
-        rows[second_id] = torch.arange(4, 8, dtype=torch.bfloat16).reshape(1, 4)
+        if cache_mode == "cache-hit":
+            rows[second_id] = torch.arange(4, 8, dtype=torch.bfloat16).reshape(1, 4)
 
     decoder = SimpleNamespace(
         device=object(), model=SimpleNamespace(cache=SimpleNamespace(groups=[1, 2]))
@@ -339,7 +374,7 @@ def test_paged_request_consumes_framework_encoder_rows(
         cache=object(),
         state=decoder,
         requests=requests,
-        encoder_cache=rows if cached else {},
+        encoder_cache=rows,
         adapters=None,
     )
     call: Call[str] = Call.plan(scheduled_rows, every=True)
@@ -360,11 +395,12 @@ def test_paged_request_consumes_framework_encoder_rows(
         submitted.extend(cast(list[Request], cast(object, requests)))
         return cast(engine.HbmTensor, object())
 
-    if not cached:
+    if cache_mode != "cache-hit":
+        missing_id = first_id if cache_mode == "cache-miss" else second_id
         with pytest.raises(RuntimeError) as error:
             paged.forward(cast(Runner, cast(object, runner)), entry, call, feed)
 
-        assert str(error.value) == f"{modality} encoder rows for {first_id} are not cached"
+        assert str(error.value) == f"{modality} encoder rows for {missing_id} are not cached"
         assert submitted == []
         assert uploaded == []
         assert hbm_uploads == []
@@ -380,6 +416,11 @@ def test_paged_request_consumes_framework_encoder_rows(
     second_override = cast(DeviceOverride, cast(object, submitted[1].overrides[0]))
     assert first_override.offset == 0
     assert second_override.offset == 1
+    assert first_override.base is hbm_uploads[0]
+    assert second_override.base is first_override.base
+    assert first_override.source_start == 0
+    assert second_override.source_start == 1
+    assert first_override.row_count == second_override.row_count == 1
     assert torch.equal(first_override.rows.rows, rows[first_id])
     assert torch.equal(second_override.rows.rows, rows[second_id])
     assert len(uploaded) == len(hbm_uploads) == 1

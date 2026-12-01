@@ -121,7 +121,10 @@ def test_interleaved_cache_copy_round_trip_uses_model_layer_storage() -> None:
             pages=pages,
             storage=SimpleNamespace(layers=[Storage(128), Storage(128), Storage(128)]),
         )
+        for storage in cache.storage.layers:
+            storage.bytes[:] = bytes([0xA5]) * len(storage.bytes)
         indices = torch.tensor([0, 3], dtype=torch.int64)
+        storage_by_layer = (0, 2, 1)
         for layer, page in enumerate(pages.layers):
             expected = (
                 torch.arange(2 * 2 * page.heads * page.width, dtype=torch.float32)
@@ -130,6 +133,20 @@ def test_interleaved_cache_copy_round_trip_uses_model_layer_storage() -> None:
                 .to(torch.bfloat16)
             )
             copy(cache, layer, indices, expected)
+
+            row_bytes = (
+                2 * page.heads * page.width * torch.empty((), dtype=torch.bfloat16).element_size()
+            )
+            physical = bytearray([0xA5]) * 128
+            for index, value in zip(indices.tolist(), expected, strict=True):
+                offset = (index // cache.page_size) * page.pool.bytes + (
+                    index % cache.page_size
+                ) * row_bytes
+                physical[offset : offset + row_bytes] = (
+                    value.contiguous().view(torch.uint8).flatten().tolist()
+                )
+            assert cache.storage.layers[storage_by_layer[layer]].bytes == physical
+
             actual = copy(cache, layer, indices)
             assert torch.equal(actual, expected)
     finally:
