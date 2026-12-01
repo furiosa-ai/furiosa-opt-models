@@ -243,6 +243,7 @@ pub fn adapted<'t, S: Geometry + Decode + 'static, const N: usize>(
     held: [&'t Adapter<S, Hbm>; N],
     layer: usize,
     (one, two): &'t Selections<S, N>,
+    used: &'t lora::Used<N>,
 ) -> Adapted<'t, S, N>
 where
     <S as Geometry>::Layers<Terms<S, Hbm>>: AsRef<[Terms<S, Hbm>]>,
@@ -253,26 +254,32 @@ where
         query: lora::Adapters {
             terms: attention.map(|t| &t.0.0.0),
             selections: one,
+            used,
         },
         key: lora::Adapters {
             terms: attention.map(|t| &t.0.1.0),
             selections: one,
+            used,
         },
         value: lora::Adapters {
             terms: attention.map(|t| &t.0.2.0),
             selections: one,
+            used,
         },
         output: lora::Adapters {
             terms: attention.map(|t| &t.1.0),
             selections: one,
+            used,
         },
         gate_up: lora::Adapters {
             terms: mlp.map(|t| t.0.term()),
             selections: two,
+            used,
         },
         down: lora::Adapters {
             terms: mlp.map(|t| &t.1.0),
             selections: one,
+            used,
         },
     }
 }

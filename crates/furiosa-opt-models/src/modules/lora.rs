@@ -5,9 +5,8 @@
 //!   `lora_B`, `[outputs, rank]`, each a linear. [`load`] applies a PEFT checkpoint's configuration
 //!   once, the scale into `lora_B`, builds every term on host, the rank zero-padded, then uploads.
 //! - In a call that runs adapters, a projection's state is its [`Adapters`]: each adapter's term and
-//!   its selection of the call's rows, one on the rows that run with it and zero on every other. The
-//!   projection adds each adapter's update of the rows it selects to its own output; a call without
-//!   adapters keeps the state `()`.
+//!   its selection of the call's rows, one on the rows that run with it and zero on every other. A
+//!   slot with no selected rows skips its term; a call without adapters keeps the state `()`.
 //! - [`GateUp`] is the update of a feed-forward's packed gate and up projections.
 //! - A projection adds each adapter's update to the rows it writes in HBM ([`Adapters::add`]); a
 //!   layer's [`Layer`] holds each of its projections' adapters.
@@ -17,6 +16,7 @@
 
 use std::{collections::BTreeMap, marker::PhantomData};
 
+use furiosa_opt_std::backend::Runtime;
 use furiosa_opt_std::prelude::*;
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
@@ -42,6 +42,18 @@ impl<const N: usize> AxisName for Rank<N> {
     const SIZE: usize = N * RANK;
 }
 
+/// The type-level axis of a call's adapter-slot flags.
+#[derive(Clone, Debug)]
+pub struct SlotCount<const N: usize>;
+
+impl<const N: usize> AxisName for SlotCount<N> {
+    const NAME: Ident = Ident::new("AdapterSlots");
+    const SIZE: usize = N;
+}
+
+/// One I32 HBM flag for each adapter slot: one when call rows use it, zero otherwise.
+pub type Used<const N: usize> = HbmTensor<i32, m![1], m![{ Symbol<SlotCount<N>> }]>;
+
 /// One adapter's update of a projection, `lora_B (lora_A x)`: `A` holds `[Rank, In]` and `B`
 /// `[Out, Rank]`, the adapter's scale folded in.
 #[derive(DeviceSend)]
@@ -52,10 +64,26 @@ pub struct Term<A, B> {
 
 /// The `N` adapters of a call as one projection's state: each adapter's term, and its selection of
 /// the call's rows, `[rows, rank]` ones on the rows that run with it and zeros on every other.
-#[derive(DeviceSend)]
 pub struct Adapters<'a, T, S, const N: usize> {
     pub terms: [&'a T; N],
     pub selections: &'a [S; N],
+    /// Whether each slot has rows, shared by the call's projection states.
+    pub used: &'a Used<N>,
+}
+
+/// Bind the immutable HBM operands as reads; selection and slot flags are shared by projections.
+impl<T: DeviceSend, S: DeviceSend, const N: usize> DeviceSend for Adapters<'_, T, S, N> {
+    fn arguments<'a>(&'a self, _: Access, bind: &mut Bind<'a, '_>) -> Result<(), Error> {
+        self.terms.arguments(Access::Read, bind)?;
+        self.selections.arguments(Access::Read, bind)?;
+        self.used.arguments(Access::Read, bind)
+    }
+
+    fn prepare(&self, device: &<CurrentBackend as Runtime>::Device) -> Result<(), Error> {
+        self.terms.prepare(device)?;
+        self.selections.prepare(device)?;
+        self.used.prepare(device)
+    }
 }
 
 /// Written out, as a derive would ask the term and the selection to be `Copy` too.
@@ -225,25 +253,39 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
         let rows = Live::<(), Window>::all().subrange(0, live.rows());
         #[unroll]
         for slot in 0..N {
-            let term = self.terms[slot];
-            let mut shrunk = HbmTensor::new();
-            crate::Op::forward(&term.lora_a, &mut *device, (live, input, &mut shrunk));
-            // SAFETY: a window's rows of a selection are contiguous, and no launch writes one.
-            let selection: HbmTensor<bf16, Chip, m![Window, K]> = unsafe {
-                self.selections[slot]
-                    .view()
-                    .reshape::<Chip, m![{ Spans<All, Window> }, Window, K]>()
-                    .tile::<m![{ Spans<All, Window> }], 1, m![
-                        { Spans<All, Window> } = 1 # ({ Spans<All, Window> }),
-                        Window,
-                        K
-                    ]>(start / Window::SIZE)
-                    .alias()
+            let used = self
+                .used
+                .view()
+                .tile::<
+                    m![{ Symbol<SlotCount<N>> }],
+                    1,
+                    m![{ Symbol<SlotCount<N>> } = 1 # ({ Symbol<SlotCount<N>> })],
+                >(slot)
+                .to_spm(&mut device.tdma)
+                != 0;
+            lines = if used {
+                let term = self.terms[slot];
+                let mut shrunk = HbmTensor::new();
+                crate::Op::forward(&term.lora_a, &mut *device, (live, input, &mut shrunk));
+                // SAFETY: a window's rows of a selection are contiguous, and no launch writes one.
+                let selection: HbmTensor<bf16, Chip, m![Window, K]> = unsafe {
+                    self.selections[slot]
+                        .view()
+                        .reshape::<Chip, m![{ Spans<All, Window> }, Window, K]>()
+                        .tile::<m![{ Spans<All, Window> }], 1, m![
+                            { Spans<All, Window> } = 1 # ({ Spans<All, Window> }),
+                            Window,
+                            K
+                        ]>(start / Window::SIZE)
+                        .alias()
+                };
+                let selected = crate::Op::forward(&Multiply, &mut *device, (&shrunk, &selection));
+                let mut update = HbmTensor::new();
+                crate::Op::forward(&term.lora_b, &mut *device, (rows, &selected, &mut update));
+                crate::Op::forward(&Add, &mut *device, (&lines, &update))
+            } else {
+                lines
             };
-            let selected = crate::Op::forward(&Multiply, &mut *device, (&shrunk, &selection));
-            let mut update = HbmTensor::new();
-            crate::Op::forward(&term.lora_b, &mut *device, (rows, &selected, &mut update));
-            lines = crate::Op::forward(&Add, &mut *device, (&lines, &update));
         }
         lines
     }
@@ -528,6 +570,27 @@ impl<'h, T: Load<&'h U>, U> Load<&'h GateUp<U>> for GateUp<T> {
     }
 }
 
+/// A host gate/up term consumed to allocate its device factors without cloning host buffers.
+impl<T: Load<U>, U> Load<GateUp<U>> for GateUp<T> {
+    fn load(context: &mut Context<'_>, host: GateUp<U>) -> Result<Self, LoadError> {
+        Ok(GateUp(T::load(context, host.0)?))
+    }
+}
+
+/// A host gate/up term written into reusable device storage.
+impl<'t, 'h, T, U> Load<(&'t mut GateUp<T>, &'h GateUp<U>)> for &'t mut GateUp<T>
+where
+    for<'u> &'u mut T: Load<(&'u mut T, &'h U)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, host): (&'t mut GateUp<T>, &'h GateUp<U>),
+    ) -> Result<Self, LoadError> {
+        <&mut T as Load<(&mut T, &U)>>::load(context, (&mut into.0, &host.0))?;
+        Ok(into)
+    }
+}
+
 /// A term built on host, in HBM of the context's device.
 impl<'h, A: Load<HA>, B: Load<HB>, HA: Clone, HB: Clone> Load<&'h Term<HA, HB>> for Term<A, B> {
     fn load(context: &mut Context<'_>, host: &'h Term<HA, HB>) -> Result<Self, LoadError> {
@@ -540,16 +603,60 @@ impl<'h, A: Load<HA>, B: Load<HB>, HA: Clone, HB: Clone> Load<&'h Term<HA, HB>> 
     }
 }
 
-/// The tree `T` of a PEFT LoRA checkpoint's terms in HBM of `device`, built as `H` in [`Staged`]
-/// memory first: the checkpoint is read once with its configuration applied, and the strict
-/// traversal builds every term on host and refuses a tensor no term reads
-/// ([`LoadError::Unexpected`]), all before the first upload.
+/// A host term consumed to allocate its device factors without cloning the host buffers.
+impl<A: Load<HA>, B: Load<HB>, HA, HB> Load<Term<HA, HB>> for Term<A, B> {
+    fn load(context: &mut Context<'_>, host: Term<HA, HB>) -> Result<Self, LoadError> {
+        let a = context.field("lora_a", "", |cx| A::load(cx, host.lora_a.weight))?;
+        let b = context.field("lora_b", "", |cx| B::load(cx, host.lora_b.weight))?;
+        Ok(Term {
+            lora_a: Affine::new(a, ()),
+            lora_b: Affine::new(b, ()),
+        })
+    }
+}
+
+/// A term built on host, written into `into`'s storage; the host term stays its owner's.
+impl<'t, 'h, A, B, HA, HB> Load<(&'t mut Term<A, B>, &'h Term<HA, HB>)> for &'t mut Term<A, B>
+where
+    for<'u> &'u mut A: Load<(&'u mut A, &'h HA)>,
+    for<'u> &'u mut B: Load<(&'u mut B, &'h HB)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, host): (&'t mut Term<A, B>, &'h Term<HA, HB>),
+    ) -> Result<Self, LoadError> {
+        context.field("lora_a", "", |cx| {
+            <&mut A as Load<(&mut A, &HA)>>::load(
+                cx,
+                (&mut into.lora_a.weight, &host.lora_a.weight),
+            )
+        })?;
+        context.field("lora_b", "", |cx| {
+            <&mut B as Load<(&mut B, &HB)>>::load(
+                cx,
+                (&mut into.lora_b.weight, &host.lora_b.weight),
+            )
+        })?;
+        Ok(into)
+    }
+}
+
+/// A PEFT LoRA checkpoint with its configuration validated and applied to `lora_B`.
+/// Strict host traversal then builds every term and refuses a tensor no term reads
+/// ([`LoadError::Unexpected`]).
+pub fn prepare(checkpoint: &Checkpoint) -> Result<Checkpoint, LoadError> {
+    scaled(checkpoint)
+}
+
+/// The tree `T` of a PEFT LoRA checkpoint's terms in HBM of `device`, built on host first by
+/// applying [`prepare`] and then loading the staged terms to device.
 pub fn load<T, H>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, LoadError>
 where
     H: for<'c> Load<&'c Checkpoint>,
     T: for<'h> Load<&'h H>,
 {
-    let staged = H::load(&mut Context::new(None), &scaled(checkpoint)?)?;
+    let prepared = prepare(checkpoint)?;
+    let staged = H::load(&mut Context::new(None), &prepared)?;
     T::load(&mut Context::new(device), &staged)
 }
 
@@ -746,7 +853,8 @@ mod tests {
         };
         let stage = |tensors: &[(&str, Dtype, [usize; 2])]| {
             let (_directory, checkpoint) = saved(config.clone(), tensors);
-            Tree::load(&mut Context::new(None), &scaled(&checkpoint)?)
+            let prepared = prepare(&checkpoint)?;
+            Tree::load(&mut Context::new(None), &prepared)
         };
         let refusal = |tensors: &[(&str, Dtype, [usize; 2])]| stage(tensors).map(drop).err();
         let Named(Named(Named(term))) = stage(&factors([4, Inputs::SIZE], Dtype::F32)).unwrap();

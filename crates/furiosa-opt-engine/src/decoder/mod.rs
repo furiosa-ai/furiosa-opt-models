@@ -19,13 +19,15 @@
 
 mod adapters;
 mod batch;
+mod binding;
 mod cache;
 
-pub use adapters::{Adapter, Binding, Loader, SLOTS};
+pub use adapters::{Adapter, HostAdapter, Loader};
 pub use batch::{Batch, Rows, Staged, Table};
+pub use binding::{Binding, SLOTS};
 pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
 
-use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
+use crate::{AsyncModule, Checkpoint, Load, forward};
 use furiosa_opt_models::Module;
 use furiosa_opt_models::models::decoder::attention::qwen3::{LmHead, fp8};
 use furiosa_opt_models::models::decoder::attention::{
@@ -164,8 +166,9 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
 pub trait Decoder: Send + Sync {
     /// What a call returns of each kept row.
     const OUTPUT: Output;
-    /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections
-    /// take no adapter terms.
+    /// Adapters a call runs at most; this must be at most `SLOTS` and equal `limits.adapters`.
+    /// A nonzero value requires `adapters()` to return a loader for `Self::Adapter`; zero is for a
+    /// decoder whose projections take no adapter terms.
     const ADAPTERS: usize = 0;
     /// What a call returns: the kept rows' token IDs, hidden values or scores.
     type Output: TryInto<HbmTensor, Error = io::Error>;
@@ -181,13 +184,10 @@ pub trait Decoder: Send + Sync {
     /// Views of `storage`, the layers of a cache allocated for this decoder.
     fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers>;
 
-    /// `checkpoint`, a PEFT LoRA checkpoint, loaded onto `device` as an adapter of this decoder;
-    /// refused for a decoder that runs none.
-    fn adapter(_: &Checkpoint, _: &mut Device) -> Result<Self::Adapter, LoadError> {
-        Err(LoadError::Unsupported {
-            name: "adapters".into(),
-            reason: "the decoder's projections take no adapter".into(),
-        })
+    /// How this decoder builds host adapters and allocates mutable device storage, typed to its
+    /// `Adapter`; an external implementation can build its loader with [`Loader::of`].
+    fn adapters() -> Option<Loader<Self::Adapter>> {
+        None
     }
 
     /// Launches the call `batch` plans on `layers`, with the adapters it binds, its rows'
@@ -268,6 +268,7 @@ pub trait Served: Send + Sync {
     fn output(&self) -> Output;
 
     /// How the decoder loads the adapters its calls run with; none for a decoder that runs none.
+    /// The loader and `forward` implementation must describe the same decoder.
     fn adapters(&self) -> Option<Loader>;
 
     /// Appends each request's tokens to `cache` and returns the rows it keeps, by request and then
@@ -295,8 +296,7 @@ impl<D: Decoder> Served for Instance<D> {
     }
 
     fn adapters(&self) -> Option<Loader> {
-        let load: Loader = |checkpoint, device| Ok(Adapter::new(D::adapter(checkpoint, device)?));
-        (D::ADAPTERS > 0).then_some(load)
+        D::adapters().map(Loader::erase)
     }
 
     fn forward<'a>(
@@ -392,40 +392,53 @@ pub trait Adapting<S: Geometry + Decode + 'static> {
     /// Adapters a call runs at most.
     const ADAPTERS: usize;
 
-    /// `checkpoint`, a PEFT LoRA checkpoint, loaded onto `device` as an adapter.
-    fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError>;
+    /// How the root builds host adapters and reusable device slots; none when it runs no adapter.
+    fn adapters() -> Option<Loader<Self::Adapter>> {
+        None
+    }
 
-    /// Layer `layer`'s states with the call's adapters `held` and their `selections`.
+    /// Layer `layer`'s states with the call's adapters `held`, their `selections`, and used slots.
     fn states<'t>(
         held: [&'t Self::Adapter; SLOTS],
         layer: usize,
         selections: &'t launch::Selections<S, SLOTS>,
+        used: &'t lora::Used<SLOTS>,
     ) -> Self::States<'t>;
 }
 
 /// Dense BF16 projections add each adapter's update of the rows it selects.
 impl<S: Geometry + Decode + 'static> Adapting<S> for form::Affine
 where
-    launch::Adapter<S, Hbm>:
-        Send + Sync + 'static + for<'h> Load<&'h launch::Adapter<S, lora::Staged>>,
+    launch::Adapter<S, Hbm>: Send
+        + Sync
+        + 'static
+        + Load<launch::Adapter<S, lora::Staged>>
+        + for<'h> Load<&'h launch::Adapter<S, lora::Staged>>,
+    for<'a> &'a mut launch::Adapter<S, Hbm>: Load<(
+        &'a mut launch::Adapter<S, Hbm>,
+        &'a launch::Adapter<S, lora::Staged>,
+    )>,
     launch::Adapter<S, lora::Staged>: for<'c> Load<&'c Checkpoint>,
-    <S as Geometry>::Layers<launch::Terms<S, Hbm>>: AsRef<[launch::Terms<S, Hbm>]>,
+    <S as Geometry>::Layers<launch::Terms<S, Hbm>>: AsRef<[launch::Terms<S, Hbm>]> + Send + Sync,
+    <S as Geometry>::Layers<launch::Terms<S, lora::Staged>>: Send + Sync,
 {
     type Adapter = launch::Adapter<S, Hbm>;
     type States<'t> = launch::Adapted<'t, S, SLOTS>;
     const ADAPTERS: usize = SLOTS;
 
-    // A PEFT checkpoint's terms are built on host from the checkpoint read once, then uploaded.
-    fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError> {
-        lora::load::<launch::Adapter<S, Hbm>, launch::Adapter<S, lora::Staged>>(checkpoint, device)
+    fn adapters() -> Option<Loader<Self::Adapter>> {
+        Some(Loader::<Self::Adapter>::of_with::<
+            launch::Adapter<S, lora::Staged>,
+        >(furiosa_opt_models::modules::lora::prepare))
     }
 
     fn states<'t>(
         held: [&'t Self::Adapter; SLOTS],
         layer: usize,
         selections: &'t launch::Selections<S, SLOTS>,
+        used: &'t lora::Used<SLOTS>,
     ) -> Self::States<'t> {
-        launch::adapted(held, layer, selections)
+        launch::adapted(held, layer, selections, used)
     }
 }
 
@@ -435,14 +448,11 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for form::ChannelScaled {
     type States<'t> = ();
     const ADAPTERS: usize = 0;
 
-    fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Infallible, LoadError> {
-        <Infallible as Adapting<S>>::adapter(checkpoint, device)
-    }
-
     fn states<'t>(
         held: [&'t Infallible; SLOTS],
         _: usize,
         _: &'t launch::Selections<S, SLOTS>,
+        _: &'t lora::Used<SLOTS>,
     ) -> Self::States<'t> {
         match *held[0] {}
     }
@@ -454,17 +464,11 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for Infallible {
     type States<'t> = ();
     const ADAPTERS: usize = 0;
 
-    fn adapter(_: &Checkpoint, _: &mut Device) -> Result<Infallible, LoadError> {
-        Err(LoadError::Unsupported {
-            name: "adapters".into(),
-            reason: "the decoder's projections take no adapter".into(),
-        })
-    }
-
     fn states<'t>(
         held: [&'t Infallible; SLOTS],
         _: usize,
         _: &'t launch::Selections<S, SLOTS>,
+        _: &'t lora::Used<SLOTS>,
     ) -> Self::States<'t> {
         match *held[0] {}
     }
@@ -569,8 +573,8 @@ where
         Blocks::from_buffers(layers)
     }
 
-    fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError> {
-        <R::Adapting as Adapting<R::Size>>::adapter(checkpoint, device)
+    fn adapters() -> Option<Loader<Self::Adapter>> {
+        <R::Adapting as Adapting<R::Size>>::adapters()
     }
 
     // The root is captured and launched in place, never held across an await: that `Send` check
@@ -595,8 +599,23 @@ where
                 <R::Size as Decode>::Windows,
             >(0, tiling)?;
             if let Some(binding) = batch.adapters() {
-                reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
-                reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
+                reads.push((binding.used().into_iter().map(i32::from).collect(), SLOTS));
+                reads.extend(
+                    binding
+                        .used_selections::<launch::Capacity<R::Size>, Rank<1>>()
+                        .map(|values| {
+                            let capacity = values.len();
+                            (values, capacity)
+                        }),
+                );
+                reads.extend(
+                    binding
+                        .used_selections::<launch::Capacity<R::Size>, Rank<2>>()
+                        .map(|values| {
+                            let capacity = values.len();
+                            (values, capacity)
+                        }),
+                );
             }
             // ponytail: placed each call; a load-lifetime place would spare two small uploads a
             // call.
@@ -635,15 +654,25 @@ where
                     submit(device, root, &mut input, (layers, slots), place)?
                 }
                 Some(binding) => {
+                    let used_slots = binding.used();
+                    let used: lora::Used<SLOTS> = alias(&next()?, ..)?;
                     let selections = (
-                        adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
-                        adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
+                        binding::selected::<launch::Capacity<R::Size>, Rank<1>, Chip, SLOTS>(
+                            used_slots, &mut next,
+                        )?,
+                        binding::selected::<launch::Capacity<R::Size>, Rank<2>, Chip, SLOTS>(
+                            used_slots, &mut next,
+                        )?,
                     );
                     let held = binding.held();
                     let slots = (0..<R::Size as Geometry>::LAYERS)
                         .map(|at| -> launch::Layer<Held<'_, R>> {
-                            let states =
-                                <R::Adapting as Adapting<R::Size>>::states(held, at, &selections);
+                            let states = <R::Adapting as Adapting<R::Size>>::states(
+                                held,
+                                at,
+                                &selections,
+                                &used,
+                            );
                             (Default::default(), states)
                         })
                         .collect();
