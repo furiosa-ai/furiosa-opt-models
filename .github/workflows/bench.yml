@@ -5,7 +5,7 @@ name: bench
 on:
   workflow_call:
     inputs:
-      tier: {description: '`gate` for a pull request, `nightly` for the nightly run.', type: string, required: true}
+      tier: {description: '`gate` for a pull request, `nightly` or `weekly` for a scheduled run.', type: string, required: true}
       measure: {description: 'Measure at all; a skipped bench still reports its required status.', type: boolean, default: true}
 
 permissions: {contents: read}
@@ -32,14 +32,14 @@ jobs:
       - id: plan
         run: |
           inventory=.github/benchmarks.json
-          # The nightly run measures the gate tier's forward cases too, so one run holds every
+          # A scheduled run measures the gate tier's checkpoints too, so one run holds every
           # checkpoint's measurements.
-          echo "forward=$(jq -c '[.models[] | select(env.TIER == "nightly" or .tier == "gate")
+          echo "forward=$(jq -c '[.models[] | select(env.TIER != "gate" or .tier == "gate")
             | .forward // empty]' "$inventory")" >> "$GITHUB_OUTPUT"
-          # A pull request serves the gate tier's checkpoints of a task with gate workloads, the
-          # nightly run every checkpoint of a task with workloads; a checkpoint measured as another
-          # of its task compiles to its kernels and serves the same numbers.
-          echo "served=$(jq -c '. as $inventory | [.models[] | select(env.TIER == "nightly" or .tier == "gate")
+          # A pull request serves the gate tier's checkpoints of a task with gate workloads, a
+          # scheduled run every checkpoint of a task with workloads; a checkpoint measured
+          # as another of its task compiles to its kernels and serves the same numbers.
+          echo "served=$(jq -c '. as $inventory | [.models[] | select(env.TIER != "gate" or .tier == "gate")
             | select($inventory.tasks[.task].serving[env.TIER]) | . as $row
             | select(all($inventory.models[] | select(.id == $row.measured_as); .task != $row.task))
             | .id]' "$inventory")" >> "$GITHUB_OUTPUT"
@@ -97,7 +97,8 @@ jobs:
       matrix:
         checkpoint: ${{ fromJSON(needs.plan.outputs.served) }}
     runs-on: furiosa-opt-models-rngd4-runner
-    timeout-minutes: 120
+    # The longest daily sweep takes about 30 minutes and the longest weekly one about 90.
+    timeout-minutes: ${{ inputs.tier == 'weekly' && 150 || 60 }}
     steps:
       - uses: actions/checkout@v4
         with:

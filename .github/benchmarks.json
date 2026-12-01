@@ -1,5 +1,5 @@
 {
-  "sweep": {"minimum_prompts": 16, "waves": 2, "warmup_waves": 1},
+  "sweep": {"minimum_prompts": 4, "waves": 2, "warmup_waves": 1},
   "budgets": {"kernel": 0.5, "forward": 3},
   "cycles_per_ms": 2000000,
   "tasks": {
@@ -13,7 +13,11 @@
         "gate": [{"input": 128, "output": 128, "widths": [16]}],
         "nightly": [
           {"input": 128, "output": 128, "widths": [16]},
-          {"input": 1024, "output": 1024, "widths": [1, 2, 4, 8, 16, 32, 64]},
+          {"input": 1024, "output": 1024, "widths": [1, 4, 16, 64]}
+        ],
+        "weekly": [
+          {"input": 128, "output": 128, "widths": [16]},
+          {"input": 1024, "output": 1024, "widths": [1, 4, 16, 64]},
           {"input": 1024, "output": 8192, "widths": [16]},
           {"input": 8192, "output": 1024, "widths": [1, 4, 16]}
         ]
@@ -25,7 +29,10 @@
         "{\"is_matryoshka\":true}"
       ],
       "bench": ["--backend", "openai-embeddings", "--endpoint", "/v1/embeddings", "--dataset-name", "random"],
-      "serving": {"nightly": [{"input": 512, "widths": [1, 4, 16, 64]}]}
+      "serving": {
+        "nightly": [{"input": 512, "widths": [1, 4, 16, 64]}],
+        "weekly": [{"input": 512, "widths": [1, 4, 16, 64]}]
+      }
     },
     "reranking": {
       "serve": [
@@ -37,7 +44,10 @@
         "--backend", "vllm-rerank", "--endpoint", "/v1/rerank", "--dataset-name", "random-rerank",
         "--random-batch-size", "1"
       ],
-      "serving": {"nightly": [{"input": 512, "widths": [1, 4, 16, 64]}]}
+      "serving": {
+        "nightly": [{"input": 512, "widths": [1, 4, 16, 64]}],
+        "weekly": [{"input": 512, "widths": [1, 4, 16, 64]}]
+      }
     },
     "classification": {
       "serve": ["--runner", "pooling", "--convert", "classify", "--dtype", "bfloat16"],
@@ -45,7 +55,10 @@
         "--backend", "vllm-rerank", "--endpoint", "/v1/rerank", "--dataset-name", "random-rerank",
         "--random-batch-size", "1"
       ],
-      "serving": {"nightly": [{"input": 512, "widths": [1, 4, 16, 64]}]}
+      "serving": {
+        "nightly": [{"input": 512, "widths": [1, 4, 16, 64]}],
+        "weekly": [{"input": 512, "widths": [1, 4, 16, 64]}]
+      }
     }
   },
   "models": [

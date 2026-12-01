@@ -1,8 +1,10 @@
 name: nightly
 
 on:
+  # Saturday's run sweeps the long workloads too, so it replaces that day's nightly run.
   schedule:
-    - cron: '0 18 * * *'
+    - cron: '0 18 * * 0-5'
+    - cron: '0 18 * * 6'
   workflow_dispatch:
 
 permissions: {contents: read}
@@ -22,7 +24,7 @@ jobs:
     needs: build
     uses: ./.github/workflows/bench.yml
     with:
-      tier: nightly
+      tier: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
 
   # vLLM and SGLang pin different torch and transformers versions, so each framework's contract
   # tests have an environment of their own.
