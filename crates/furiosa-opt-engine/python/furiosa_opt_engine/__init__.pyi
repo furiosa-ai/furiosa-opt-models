@@ -76,7 +76,7 @@ class Decoder:
         The dtype of the projection weights.
         """
     @property
-    def parallel(self) -> builtins.int:
+    def chips(self) -> builtins.int:
         r"""
         The chips the model runs on.
         """
@@ -118,10 +118,10 @@ class Decoder:
     ) -> HbmTensor:
         r"""
         The rows `requests` keep, in request order and then position order, as `output` names
-        them: one-dimensional I32 token IDs, `[rows, hidden]` BF16 hidden values or `[rows, 256]`
-        FP32 scores with the label columns first. They are returned once the device accepted the
-        call; reading them waits for it. A request with an `adapter` runs with that slot of
-        `adapters`, a list of at most `AdapterSpec.SLOTS`.
+        them: one-dimensional I32 token IDs, `[rows, hidden]` BF16 hidden values or
+        `[rows, columns]` FP32 scores with the label columns first. They are returned once the
+        device accepted the call; reading them waits for it. A request with an `adapter` runs with
+        that slot of `adapters`, a list of at most `AdapterSpec.SLOTS`.
 
         Raises:
             ValueError: A request breaks a rule of the call, names an empty slot, or a tensor or an
@@ -502,6 +502,20 @@ class Placement:
         r"""
         Raises:
         ValueError: `pes` has a step other than 1.
+        """
+    @staticmethod
+    def visible(positions: collections.abc.Sequence[int], pes: range) -> Placement:
+        r"""
+        The chips at `positions` of `FURIOSA_VISIBLE_CHIPS`, with `pes` on each: position `i` is
+        the `i`-th chip the variable lists, or the `i`-th installed chip while it lists none, as a
+        framework numbers the devices a process sees.
+
+        Raises:
+            ValueError: An entry of the variable is no chip index, or `pes` has a step other
+                than 1.
+            IndexError: A position lies past the chips the variable lists, or past the installed
+                chips while it lists none.
+            OSError: No chip is listed and the installed chips cannot be read.
         """
     def __repr__(self) -> builtins.str: ...
 

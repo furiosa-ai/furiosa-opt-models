@@ -10,7 +10,7 @@ import psutil
 import torch
 from pydantic import ValidationError
 from typing_extensions import override
-from vllm.platforms.interface import Platform, PlatformEnum
+from vllm.platforms.interface import Platform, PlatformEnum, get_assigned_physical_gpu_ids
 
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import (
@@ -66,6 +66,18 @@ class FuriosaPlatform(Platform):
         # Framework tensors and streamed host sources use process memory. The engine accounts
         # for its NPU allocations separately, on the context owning those chips.
         return psutil.Process().memory_info().rss
+
+    @classmethod
+    @override
+    def device_id_to_physical_device_id(cls, device_id: int) -> int:
+        if get_assigned_physical_gpu_ids() is not None:
+            # A worker publishes the chips vLLM assigned its replica, whose ranks index them.
+            return super().device_id_to_physical_device_id(device_id)
+        # The engine loads once vLLM maps a device, not when vLLM imports the platform.
+        import furiosa_opt_engine as engine
+        from furiosa_opt_vllm.decoder import PES
+
+        return engine.Placement.visible([device_id], PES).chips[0]
 
     @override
     def uses_host_device_handling(self) -> bool:
