@@ -1309,6 +1309,7 @@ mod tests {
             let (name, implementations) =
                 Implementation::listed(&["Gemma4UnifiedForConditionalGeneration"]).unwrap();
             let decoder = Implementation::choose(name, implementations, &media).unwrap();
+            assert_eq!(decoder.class().family, "gemma4");
             assert_eq!(decoder.class().name, "ForCausalLM");
             let encoder = Implementation::choose(name, implementations, &media.encoder()).unwrap();
             assert_eq!(encoder.class().name, "Encoder");

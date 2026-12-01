@@ -3,6 +3,7 @@
 
 use super::{Batch, EmbeddingOverride, Rows, compact::Table};
 use furiosa_opt_models::modules::attention::key_value::History;
+use furiosa_opt_models::modules::language::MAX_EMBEDDING_OVERRIDES;
 use furiosa_opt_models::ops::index::{copy, table::FIELDS};
 use furiosa_opt_models::tensor::{memory::alias, scalar::Value};
 use furiosa_opt_std::prelude::*;
@@ -25,6 +26,12 @@ pub(crate) struct StagedPair<R: AxisName, A: AxisName, B: AxisName, Chips: M> {
     pub(crate) histories: (History<R, A, R, Chips>, History<R, B, R, Chips>),
     pub(crate) count: Value<Chips>,
     pub(crate) tokens: HbmBuffer,
+    /// One payload buffer shared by every replacement; text-only calls reuse token storage.
+    pub(crate) override_payload: HbmBuffer,
+    /// `[total rows, span count, (target row, source row start)*]`, included in the history
+    /// staging transfer. Active source starts are contiguous; each span's stop is the next start
+    /// or the total row count for the last span.
+    pub(crate) override_descriptors: HbmBuffer,
     pub(crate) overrides: Vec<EmbeddingOverride>,
 }
 
@@ -45,7 +52,75 @@ struct HistoryCapacity {
 }
 
 const LIVE_COUNT_WORDS: usize = 1;
+const OVERRIDE_DESCRIPTOR_WORDS: usize = 2 + 2 * MAX_EMBEDDING_OVERRIDES;
 const HISTORY_EXTENT_WORDS: usize = 3;
+
+/// Encode packed spans as `[total rows, span count, (target row, source start)*]`.
+fn encode_override_descriptors(spans: &[(usize, usize)]) -> io::Result<Vec<i32>> {
+    if spans.len() > MAX_EMBEDDING_OVERRIDES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "call has more media spans than its compiled row envelope",
+        ));
+    }
+    let total_rows = spans.iter().try_fold(0_usize, |total, &(_, rows)| {
+        total
+            .checked_add(rows)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "row count overflows"))
+    })?;
+    if total_rows > MAX_EMBEDDING_OVERRIDES
+        || spans.iter().any(|&(target, rows)| {
+            rows == 0
+                || target
+                    .checked_add(rows)
+                    .is_none_or(|end| end > MAX_EMBEDDING_OVERRIDES)
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "media spans exceed the compiled row envelope",
+        ));
+    }
+    let mut descriptors = vec![0; OVERRIDE_DESCRIPTOR_WORDS];
+    let total_rows = i32::try_from(total_rows).map_err(io::Error::other)?;
+    descriptors[0] = total_rows;
+    descriptors[1] = i32::try_from(spans.len()).map_err(io::Error::other)?;
+    let mut source_start = 0;
+    for (index, &(target, rows)) in spans.iter().enumerate() {
+        descriptors[2 + 2 * index] = i32::try_from(target).map_err(io::Error::other)?;
+        descriptors[3 + 2 * index] = i32::try_from(source_start).map_err(io::Error::other)?;
+        source_start += rows;
+    }
+    Ok(descriptors)
+}
+
+#[cfg(test)]
+mod override_descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn spans_use_contiguous_sources_and_independent_targets() {
+        let empty = encode_override_descriptors(&[]).unwrap();
+        assert_eq!(&empty[..2], &[0, 0]);
+        assert!(empty[2..].iter().all(|&word| word == 0));
+
+        let spans = encode_override_descriptors(&[(12, 2), (2, 9)]).unwrap();
+        assert_eq!(&spans[..6], &[11, 2, 12, 0, 2, 2]);
+        assert!(spans[6..].iter().all(|&word| word == 0));
+
+        let full = encode_override_descriptors(
+            &(0..MAX_EMBEDDING_OVERRIDES)
+                .map(|row| (row, 1))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(full[0], MAX_EMBEDDING_OVERRIDES as i32);
+        assert_eq!(full[1], MAX_EMBEDDING_OVERRIDES as i32);
+        assert_eq!(&full[2 + 2 * (MAX_EMBEDDING_OVERRIDES - 1)..], &[63, 63]);
+        assert!(encode_override_descriptors(&[(63, 2)]).is_err());
+        assert!(encode_override_descriptors(&[(1, 0)]).is_err());
+    }
+}
 
 impl<A> Batch<'_, A> {
     /// Stages the call for at most `R` rows, a copy on every chip of `Chips`, and `reads` (values
@@ -132,13 +207,14 @@ impl<A> Batch<'_, A> {
             ));
         }
         let live = [i32::try_from(first_rows).map_err(io::Error::other)?];
+        let (override_payload, override_descriptors) = self.override_payload(device)?;
         let first_arrays = first_compact.arrays::<R, First, R>(first_table)?;
         let second_arrays = second_compact.arrays::<R, Second, R>(second_table)?;
         let written = first_arrays
             .iter()
             .map(Vec::as_slice)
             .chain(second_arrays.iter().map(Vec::as_slice))
-            .chain([&live[..]]);
+            .chain([&live[..], &override_descriptors[..]]);
         let staging = Staging::new(
             written.zip(StagedPair::<R, First, Second, Chips>::capacities()),
             reads.iter().map(|(values, words)| (&values[..], *words)),
@@ -155,19 +231,31 @@ impl<A> Batch<'_, A> {
         let count_range = ranges
             .next()
             .unwrap_or_else(|| unreachable!("the live count is staged"));
+        let override_descriptors_range = ranges
+            .next()
+            .unwrap_or_else(|| unreachable!("the override descriptors are staged"));
         let histories = (
             history(&buffer, first_ranges)?,
             history(&buffer, second_ranges)?,
         );
         let count = alias(&buffer, count_range)?;
+        let override_descriptors = buffer
+            .alias(override_descriptors_range)
+            .map_err(io::Error::other)?;
         let views = ranges
             .map(|range| buffer.alias(range).map_err(io::Error::other))
             .collect::<io::Result<_>>()?;
         let tokens = self.finish_tokens(device, token_buffers)?;
+        let override_payload = match override_payload {
+            Some(payload) => payload,
+            None => tokens.alias(..).map_err(io::Error::other)?,
+        };
         let staged = StagedPair {
             histories,
             count,
             tokens,
+            override_payload,
+            override_descriptors,
             overrides: self.overrides()?,
         };
         Ok((staged, views))
@@ -199,8 +287,8 @@ impl<R: AxisName, B: AxisName, Chips: M> Staged<R, B, Chips> {
 }
 
 impl<R: AxisName, A: AxisName, B: AxisName, Chips: M> StagedPair<R, A, B, Chips> {
-    /// Both histories' compiled arrays, then the live row count in the paired transfer.
-    const fn capacities() -> [usize; 9] {
+    /// Both histories, live row count and fixed replacement table in the paired transfer.
+    const fn capacities() -> [usize; 10] {
         let [first_segments, first_blocks, first_selected, first_extents] =
             HistoryCapacity::for_rows::<R, A>().words();
         let [
@@ -219,11 +307,90 @@ impl<R: AxisName, A: AxisName, B: AxisName, Chips: M> StagedPair<R, A, B, Chips>
             second_selected,
             second_extents,
             LIVE_COUNT_WORDS,
+            OVERRIDE_DESCRIPTOR_WORDS,
         ]
     }
 }
 
 impl<A> Batch<'_, A> {
+    /// A single source payload and its fixed target/source-start table. Shared framework uploads
+    /// use the original packed buffer; direct heterogeneous callers take one bounded device copy.
+    fn override_payload(&self, device: &mut Device) -> io::Result<(Option<HbmBuffer>, Vec<i32>)> {
+        let count = self.overrides.len();
+        if count > MAX_EMBEDDING_OVERRIDES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "call has more media spans than its compiled row envelope",
+            ));
+        }
+        let mut span_lengths = Vec::with_capacity(count);
+        let mut shared = count > 0;
+        let mut expected_source = 0;
+        let mut row_bytes = None;
+        for replacement in &self.overrides {
+            let bytes_per_row = replacement
+                .width()
+                .checked_mul(size_of::<bf16>())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "row size overflows"))?;
+            if row_bytes.is_some_and(|expected| expected != bytes_per_row) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "media replacement widths differ",
+                ));
+            }
+            row_bytes = Some(bytes_per_row);
+            if replacement.rows().size() % bytes_per_row != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "media replacement bytes do not contain whole rows",
+                ));
+            }
+            let rows = replacement.rows().size() / bytes_per_row;
+            span_lengths.push((replacement.offset(), rows));
+            shared &= replacement.source_start() == expected_source;
+            expected_source = expected_source.checked_add(rows).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "row count overflows")
+            })?;
+        }
+        let descriptors = encode_override_descriptors(&span_lengths)?;
+        if count == 0 {
+            return Ok((None, descriptors));
+        }
+
+        let first_backing = self.overrides[0].backing();
+        let shared = shared
+            && self.overrides.iter().all(|replacement| {
+                replacement.backing().addr() == first_backing.addr()
+                    && replacement.backing().size() == first_backing.size()
+            });
+        let payload = if shared {
+            first_backing.alias(..).map_err(io::Error::other)?
+        } else {
+            let bytes = self
+                .overrides
+                .iter()
+                .try_fold(0_usize, |total, replacement| {
+                    total.checked_add(replacement.rows().size()).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "packed row size overflows")
+                    })
+                })?;
+            let packed = HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?;
+            let mut sources = Vec::with_capacity(count);
+            let mut targets = Vec::with_capacity(count);
+            let mut at = 0;
+            for replacement in &self.overrides {
+                let size = replacement.rows().size();
+                sources.push(replacement.rows().alias(..).map_err(io::Error::other)?);
+                targets.push(packed.alias(at..at + size).map_err(io::Error::other)?);
+                at += size;
+            }
+            copy(device, sources.iter().zip(targets.iter_mut()))?;
+            packed
+        };
+
+        Ok((Some(payload), descriptors))
+    }
+
     fn token_buffers<R: AxisName, Chips: M>(
         &self,
         device: &mut Device,
@@ -266,13 +433,7 @@ impl<A> Batch<'_, A> {
     fn overrides(&self) -> io::Result<Vec<EmbeddingOverride>> {
         self.overrides
             .iter()
-            .map(|replacement| {
-                Ok(EmbeddingOverride::new(
-                    replacement.offset(),
-                    replacement.width(),
-                    replacement.rows().alias(..).map_err(io::Error::other)?,
-                ))
-            })
+            .map(|replacement| Ok(replacement.with_offset(replacement.offset())))
             .collect()
     }
 }

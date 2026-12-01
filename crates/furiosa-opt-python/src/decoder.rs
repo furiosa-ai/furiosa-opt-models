@@ -50,6 +50,10 @@ pub(super) struct EmbeddingOverride {
     /// BF16 feature rows with one row for each replaced token.
     #[pyo3(get)]
     rows: Py<HbmTensor>,
+    /// Parent tensor for the packed row view, retained so decoder batching can bind it once.
+    base: Py<HbmTensor>,
+    /// First row of `rows` in `base`.
+    source_start: usize,
 }
 
 #[gen_stub_pymethods]
@@ -58,10 +62,56 @@ impl EmbeddingOverride {
     /// `offset` is the first appended token replaced by the BF16 `rows` tensor.
     #[new]
     fn new(offset: usize, rows: Bound<'_, HbmTensor>) -> Self {
+        let base = rows.clone();
         Self {
             offset,
             rows: rows.unbind(),
+            base: base.unbind(),
+            source_start: 0,
         }
+    }
+
+    /// A span of `row_count` rows beginning at `source_start` in one packed BF16 tensor.
+    #[staticmethod]
+    fn packed(
+        py: Python<'_>,
+        offset: usize,
+        base: Bound<'_, HbmTensor>,
+        source_start: usize,
+        row_count: usize,
+    ) -> PyResult<Self> {
+        let tensor = base.borrow();
+        if tensor.shape.len() != 2 || tensor.dtype != Dtype::BF16 {
+            return Err(PyValueError::new_err(
+                "packed overrides require rank-2 BF16 rows",
+            ));
+        }
+        let width = tensor.shape[1];
+        let source_stop = source_start
+            .checked_add(row_count)
+            .filter(|&stop| stop <= tensor.shape[0])
+            .ok_or_else(|| PyValueError::new_err("packed override rows exceed source tensor"))?;
+        let row_bytes = width
+            .checked_mul(std::mem::size_of::<furiosa_opt_models::tensor::bf16>())
+            .ok_or_else(|| PyValueError::new_err("packed override row size overflows"))?;
+        let start = source_start
+            .checked_mul(row_bytes)
+            .ok_or_else(|| PyValueError::new_err("packed override offset overflows"))?;
+        let stop = source_stop
+            .checked_mul(row_bytes)
+            .ok_or_else(|| PyValueError::new_err("packed override end overflows"))?;
+        let rows = HbmTensor {
+            buffer: tensor.buffer.alias(start..stop).map_err(Error::from)?,
+            shape: vec![row_count, width],
+            dtype: tensor.dtype,
+            context: tensor.context.clone(),
+        };
+        Ok(Self {
+            offset,
+            rows: Py::new(py, rows)?,
+            base: base.unbind(),
+            source_start,
+        })
     }
 }
 
@@ -238,11 +288,14 @@ impl Request {
             overrides: (self.overrides.iter())
                 .map(|replacement| {
                     let replacement = replacement.get();
-                    Ok(decoder::EmbeddingOverride::new(
+                    decoder::EmbeddingOverride::from_packed(
                         replacement.offset,
                         replacement.rows.get().shape[1],
+                        buffer(&replacement.base)?,
+                        replacement.source_start,
                         buffer(&replacement.rows)?,
-                    ))
+                    )
+                    .map_err(Error::from)
                 })
                 .collect::<Result<_, Error>>()?,
         })

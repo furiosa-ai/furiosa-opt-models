@@ -13,6 +13,7 @@ use crate::Module;
 use crate::load::Load;
 use crate::modules::generic::schedule::{Begin, IntoStream, Slot, Stream};
 use crate::modules::language::Call;
+use crate::ops::attention::gqa::{VirtualGroups, VirtualKv};
 use crate::ops::attention::{self as attention_op, full::paged, gqa};
 use crate::ops::index::{gather::Gather, scatter};
 use crate::tensor::cache::{Blocks, Layer};
@@ -284,6 +285,95 @@ impl<
                 history.live,
             ),
         )
+    }
+}
+
+/// Uses the batched eight-slot GQA kernel for Gemma 4's one-KV-head, sixteen-query-group layers.
+/// Cache storage and page tables remain shaped by the single real KV head.
+#[derive(DeviceSend, Load)]
+pub struct SingleKvWindowed<const SCALE: usize>;
+
+impl<
+    'b,
+    'p,
+    Rows: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    const SCALE: usize,
+>
+    Attend<
+        HbmTensor<bf16, Chip, m![Rows, KvHeads, Groups, Head]>,
+        GqaHistory<'b, 'p, Rows, KvHeads, Head, Windows>,
+    > for SingleKvWindowed<SCALE>
+{
+    type Output = gqa::Attended<Rows, gqa::VirtualKv, gqa::VirtualGroups, Head>;
+
+    fn attend(
+        &self,
+        device: &mut Device,
+        (query, history): (
+            &HbmTensor<bf16, Chip, m![Rows, KvHeads, Groups, Head]>,
+            GqaHistory<'b, 'p, Rows, KvHeads, Head, Windows>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(Groups::SIZE == 16);
+            assert!(KvHeads::SIZE == 1);
+            assert!(KvHeads::SIZE * Groups::SIZE == VirtualKv::SIZE * VirtualGroups::SIZE);
+        }
+        // SAFETY: Gemma's full projection has one KV head and sixteen query groups. The virtual
+        // view is eight slots by two groups, with the same row-major feature order and width.
+        let query = unsafe {
+            query
+                .view()
+                .reshape::<Chip, m![Rows, VirtualKv, VirtualGroups, Head]>()
+        };
+        let query: gqa::Heads<Rows, VirtualKv, VirtualGroups, Head> = query.to_dm(&mut device.tdma);
+        let paged = gqa::Paged {
+            blocks: history.blocks,
+            table: &history.pages.table,
+            lengths: &history.pages.lengths,
+        };
+        gqa::attend_single_kv::<Rows, KvHeads, Head, Windows, SCALE>(
+            device,
+            &query,
+            &paged,
+            &history.pages.bias,
+            &history.pages.rest,
+            history.live,
+        )
+    }
+}
+
+impl<
+    'a,
+    'b,
+    'p,
+    Rows: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    const SCALE: usize,
+>
+    Attend<
+        HbmTensor<bf16, Chip, m![Rows, KvHeads, Groups, Head]>,
+        GqaHistory<'b, 'p, Rows, KvHeads, Head, Windows>,
+    > for &'a SingleKvWindowed<SCALE>
+{
+    type Output = gqa::Attended<Rows, VirtualKv, VirtualGroups, Head>;
+
+    fn attend(
+        &self,
+        device: &mut Device,
+        input: (
+            &HbmTensor<bf16, Chip, m![Rows, KvHeads, Groups, Head]>,
+            GqaHistory<'b, 'p, Rows, KvHeads, Head, Windows>,
+        ),
+    ) -> Self::Output {
+        <SingleKvWindowed<SCALE> as Attend<_, _>>::attend(*self, device, input)
     }
 }
 

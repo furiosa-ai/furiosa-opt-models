@@ -84,10 +84,11 @@ def test_encoder_model_preserves_adapter_item_order_without_device(
     assert torch.equal(audio, torch.tensor([[7], [8], [9]], dtype=torch.bfloat16))
 
 
+@pytest.mark.parametrize("role", ["encoder_only", "language_only"])
 def test_encoder_disaggregation_allowlist_bypasses_only_registered_architecture(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, role: str
 ) -> None:
-    """The hook skips SGLang's allowlist refusal without swallowing unrelated errors."""
+    """EPD admits the registered Gemma producer/consumer but preserves unrelated refusals."""
     from sglang.srt.arg_groups import pd_disaggregation_hook
 
     from furiosa_opt_sglang.encoder import allow_registered_encoder_disaggregation
@@ -96,7 +97,9 @@ def test_encoder_disaggregation_allowlist_bypasses_only_registered_architecture(
     monkeypatch.setattr(
         pd_disaggregation_hook,
         "resolving_view",
-        lambda _arguments: SimpleNamespace(encoder_only=True),
+        lambda _arguments: SimpleNamespace(
+            encoder_only=role == "encoder_only", language_only=role == "language_only"
+        ),
     )
     monkeypatch.setattr(
         pd_disaggregation_hook,

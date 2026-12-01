@@ -137,25 +137,25 @@ def cached_rows(
         if rows is None:
             rows = resolve(span.value)
             if not _is_media_rows(rows):
-                raise ValueError("Gemma 4 encoder cache holds rank-2 BF16 rows")
+                raise ValueError("encoder cache must hold nonempty rank-2 BF16 rows")
             if rows.shape[0] != source.rows:
                 raise ValueError(
-                    f"{source.modality} has {rows.shape[0]} cached rows for "
+                    f"cached media source has {rows.shape[0]} rows for "
                     + f"{source.rows} placeholder positions"
                 )
             checked[id(source)] = rows
         source_stop = span.source_start + span.stop - span.start
         if source_stop > source.rows:
             raise ValueError(
-                f"{source.modality} span source rows [{span.source_start}, {source_stop}) "
-                + f"exceed {source.rows} encoder rows"
+                f"cached media source rows [{span.source_start}, {source_stop}) "
+                + f"exceed its declared {source.rows} rows"
             )
         values = rows[span.source_start : source_stop]
         prompt_rows = span.stop - span.start
         if values.shape[0] != prompt_rows:
             raise ValueError(
-                f"{source.modality} span maps to {values.shape[0]} cached rows for "
-                + f"{prompt_rows} placeholder positions"
+                f"cached media span maps to {values.shape[0]} rows for "
+                + f"{prompt_rows} prompt positions"
             )
         output.append(MediaRows(offset=span.start - start, rows=values))
     return output
@@ -185,9 +185,8 @@ def upload_overrides(
     uploaded = engine.HostTensor.from_dlpack(packed).to_hbm(device)
     first = 0
     for group_index, row in spans:
-        stop = first + row.rows.shape[0]
         overrides[group_index].append(
-            engine.decoder.EmbeddingOverride(row.offset, uploaded[first:stop])
+            engine.decoder.EmbeddingOverride.packed(row.offset, uploaded, first, row.rows.shape[0])
         )
-        first = stop
+        first += row.rows.shape[0]
     return overrides

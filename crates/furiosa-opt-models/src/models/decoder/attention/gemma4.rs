@@ -26,7 +26,7 @@ use crate::ops::index::scatter::Scatter;
 use crate::ops::index::table::History;
 use crate::ops::linear::stream::{self, Logits};
 use crate::ops::linear::{Affine, Groups};
-use crate::ops::normalization::{Chunk, Cluster, FeatureSlices, RmsNorm, Spread, UnitRmsNorm};
+use crate::ops::normalization::{Chunk, RmsNorm, Spread, UnitRmsNorm};
 use crate::ops::pointwise::activation::NewGelu;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply;
@@ -34,6 +34,7 @@ use crate::tensor::axis::Single;
 use crate::tensor::cache::Blocks;
 use crate::tensor::live::Live;
 use crate::tensor::mapping::Rows as Layout;
+use crate::tensor::memory::alias;
 use crate::tensor::scalar::{self, Value};
 use crate::{Branch, Module, Then};
 use furiosa_opt_std::prelude::*;
@@ -73,7 +74,7 @@ pub type Served = Gemma4ForCausalLM<
     decoder::Output<Quantized, <Sizes as Shape>::Hidden, <Sizes as Shape>::First>,
     Qkv<<Sizes as Shape>::Hidden, <Sizes as Shape>::Queries, <Sizes as Shape>::Second, Quantized>,
     decoder::Position<<Sizes as Shape>::Second>,
-    decoder::Attend<<Sizes as Shape>::Second, UNSCALED>,
+    attention::SingleKvWindowed<UNSCALED>,
     decoder::Output<Quantized, <Sizes as Shape>::Hidden, <Sizes as Shape>::Second>,
     Scatter,
     key_value::Windowed<<<Sizes as Shape>::First as Attention>::Groups>,
@@ -426,23 +427,23 @@ impl<Hidden: AxisName, Vocabulary: AxisName> Cap<Hidden, Vocabulary> for Softcap
 /// Token IDs plus already projected media rows to replace at their call-row offsets.
 pub struct OverrideInput<'a, Rows: AxisName, Hidden: AxisName> {
     tokens: embedding::Ids<Rows>,
-    replacements: [Replacement<'a>; MAX_MEDIA_REPLACEMENTS],
-    replacement_count: usize,
+    /// Host-validated `[total source rows, span count, (target row, packed-source start)*]` table.
+    descriptors: HbmTensor<i32, Chip, m![ReplacementWords]>,
+    payload: &'a HbmBuffer,
     axes: PhantomData<fn() -> Hidden>,
 }
 
 /// The served Gemma call has 64 compiled rows, so disjoint nonempty spans can number at most 64.
-const MAX_MEDIA_REPLACEMENTS: usize = 64;
+const MAX_MEDIA_REPLACEMENTS: usize = language::MAX_EMBEDDING_OVERRIDES;
+type ReplacementWords = crate::tensor::axis::Rows<{ 2 + 2 * MAX_MEDIA_REPLACEMENTS }>;
 
 impl<Rows: AxisName, Hidden: AxisName> furiosa_opt_std::runtime::DeviceSend
     for OverrideInput<'_, Rows, Hidden>
 {
     fn prepare(&self, device: &BindingDevice) -> Result<(), furiosa_opt_std::Error> {
         self.tokens.prepare(device)?;
-        self.replacements
-            .iter()
-            .take(self.replacement_count)
-            .try_for_each(|replacement| replacement.prepare(device))
+        self.descriptors.prepare(device)?;
+        self.payload.prepare(device)
     }
 
     fn arguments<'a>(
@@ -451,66 +452,46 @@ impl<Rows: AxisName, Hidden: AxisName> furiosa_opt_std::runtime::DeviceSend
         bind: &mut furiosa_opt_std::runtime::Bind<'a, '_>,
     ) -> Result<(), furiosa_opt_std::Error> {
         self.tokens.arguments(access, bind)?;
-        self.replacements
-            .iter()
-            .take(self.replacement_count)
-            .try_for_each(|replacement| replacement.arguments(access, bind))
+        self.descriptors.arguments(access, bind)?;
+        self.payload.arguments(access, bind)
     }
 }
 
-/// Host row range plus the only device-bound field in an embedding replacement.
-struct Replacement<'a> {
-    offset: usize,
-    count: usize,
-    rows: &'a HbmBuffer,
-}
-
-impl furiosa_opt_std::runtime::DeviceSend for Replacement<'_> {
-    fn prepare(&self, device: &BindingDevice) -> Result<(), furiosa_opt_std::Error> {
-        self.rows.prepare(device)
-    }
-
-    fn arguments<'a>(
-        &'a self,
-        access: furiosa_opt_std::runtime::Access,
-        bind: &mut furiosa_opt_std::runtime::Bind<'a, '_>,
-    ) -> Result<(), furiosa_opt_std::Error> {
-        self.rows.arguments(access, bind)
-    }
+/// Read one bounded replacement value from the HBM descriptor table as a device loop scalar.
+fn replacement_descriptor<Rows: AxisName>(
+    descriptors: &HbmTensor<i32, Chip, m![ReplacementWords]>,
+    word: usize,
+) -> usize {
+    let value = descriptors
+        .view()
+        .tile::<m![ReplacementWords], 1, m![ReplacementWords = 1 # ReplacementWords]>(word);
+    // SAFETY: the tile is one contiguous i32 in a read-only descriptor table; the alias writes
+    // nowhere and stays within its selected one-word view.
+    unsafe { value.alias::<Chip, m![Single]>() }.extent::<m![Rows]>()
 }
 
 impl<'a, Rows: AxisName, Hidden: AxisName> OverrideInput<'a, Rows, Hidden> {
-    /// A call's token IDs and device-resident BF16 media rows; replacements must fit the compiled
-    /// row envelope, match the hidden width and not overlap.
-    pub fn new(
+    /// A call's token IDs, one shared packed media payload, and its staged span descriptors.
+    ///
+    /// # Safety
+    /// The device entry reads the descriptor and payload without validating their contents. The
+    /// descriptor must use the fixed `ReplacementWords` layout, `Rows::SIZE` must be 64, and its
+    /// total source rows and span count must be at most 64. Active entries must form a prefix of
+    /// nonempty, pairwise-disjoint target ranges within `Rows`; their source starts must describe
+    /// contiguous rows in `payload`, starting at zero and ending at the header's total. `payload`
+    /// must contain at least the total number of BF16 rows of `Hidden` width. Violating these
+    /// conditions can make device transfers read or write outside the buffers.
+    pub unsafe fn new(
         tokens: embedding::Ids<Rows>,
-        replacements: &'a [language::EmbeddingOverride],
-        filler: &'a HbmBuffer,
+        descriptor_buffer: HbmBuffer,
+        payload: &'a HbmBuffer,
     ) -> io::Result<Self> {
-        validate_replacement_count(replacements.len())?;
-        let mut ranges = Vec::with_capacity(replacements.len());
-        let replacement_count = replacements.len();
-        let mut replacement_slots = std::array::from_fn(|_| Replacement {
-            offset: 0,
-            count: 0,
-            rows: filler,
-        });
-        for (slot, replacement) in replacements.iter().enumerate() {
-            let first = replacement.offset();
-            let rows = replacement.rows();
-            let count = override_rows(Hidden::SIZE, replacement.width(), rows.size())?;
-            ranges.push(override_range(first, count, Rows::SIZE)?);
-            replacement_slots[slot] = Replacement {
-                offset: first,
-                count,
-                rows,
-            };
-        }
-        validate_override_ranges(&mut ranges)?;
+        let descriptors = alias::<i32, Chip, m![ReplacementWords]>(&descriptor_buffer, ..)
+            .map_err(io::Error::other)?;
         Ok(Self {
             tokens,
-            replacements: replacement_slots,
-            replacement_count,
+            descriptors,
+            payload,
             axes: PhantomData,
         })
     }
@@ -556,34 +537,48 @@ where
         let live = embedded.with(());
         let mut hidden = embedded.into_value();
         let row_bytes = Hidden::SIZE * size_of::<bf16>();
-        for index in 0..input.replacement_count {
-            let replacement = &input.replacements[index];
-            let bulk = replacement.count / 8 * 8;
-            for row in (0..bulk).step_by(8) {
-                let source = HbmTensorView::<bf16, Chip, m![8, Hidden]>::new(
-                    &replacement.rows,
-                    row * row_bytes,
-                );
-                let target = hidden.view_mut().tile::<m![Rows], 8, m![
-                    { Cluster },
-                    { FeatureSlices<Hidden> },
-                    Rows = 8 #{!} Rows,
-                    Hidden % ({ Symbol<Chunk<Hidden>> })
-                ]>(replacement.offset + row);
-                source.to_dm_view(&mut device.tdma, target);
-            }
-            for row in bulk..replacement.count {
-                let source = HbmTensorView::<bf16, Chip, m![1, Hidden]>::new(
-                    &replacement.rows,
-                    row * row_bytes,
-                );
-                let target = hidden.view_mut().tile::<m![Rows], 1, m![
-                    { Cluster },
-                    { FeatureSlices<Hidden> },
-                    Rows = 1 #{!} Rows,
-                    Hidden % ({ Symbol<Chunk<Hidden>> })
-                ]>(replacement.offset + row);
-                source.to_dm_view(&mut device.tdma, target);
+        let total_source_rows = replacement_descriptor::<Rows>(&input.descriptors, 0);
+        if total_source_rows > 0 {
+            let span_count = replacement_descriptor::<Rows>(&input.descriptors, 1);
+            for index in 0..span_count {
+                let offset = replacement_descriptor::<Rows>(&input.descriptors, 2 + 2 * index);
+                let source_start =
+                    replacement_descriptor::<Rows>(&input.descriptors, 3 + 2 * index);
+                let source_stop = if index + 1 < span_count {
+                    replacement_descriptor::<Rows>(&input.descriptors, 5 + 2 * index)
+                } else {
+                    total_source_rows
+                };
+                let count = source_stop - source_start;
+                let bulk = count / 8 * 8;
+                for tile in 0..Rows::SIZE / 8 {
+                    if tile < count / 8 {
+                        let row = tile * 8;
+                        let source = HbmTensorView::<bf16, Chip, m![8, Hidden]>::new(
+                            input.payload,
+                            (source_start + row) * row_bytes,
+                        );
+                        let target = hidden.view_mut().tile::<m![Rows], 8, m![
+                            Rows = 8 #{!} Rows,
+                            Hidden % ({ Symbol<Chunk<Hidden>> })
+                        ]>(offset + row);
+                        source.to_dm_view(&mut device.tdma, target);
+                    }
+                }
+                for tail in 0..8 {
+                    if tail < count % 8 {
+                        let row = bulk + tail;
+                        let source = HbmTensorView::<bf16, Chip, m![1, Hidden]>::new(
+                            input.payload,
+                            (source_start + row) * row_bytes,
+                        );
+                        let target = hidden.view_mut().tile::<m![Rows], 1, m![
+                            Rows = 1 #{!} Rows,
+                            Hidden % ({ Symbol<Chunk<Hidden>> })
+                        ]>(offset + row);
+                        source.to_dm_view(&mut device.tdma, target);
+                    }
+                }
             }
         }
         live.with(hidden)
@@ -1317,7 +1312,7 @@ mod tests {
         OracleHidden = 512,
         OracleVocabulary = 256,
         OracleRows = 8,
-        OverrideRows = 16
+        OverrideRows = 64
     ];
 
     type OracleHead<'a> = Greedy<
@@ -1418,7 +1413,7 @@ mod tests {
         decoder::Position<full::Group>,
         Scatter,
         key_value::Windowed<full::Groups>,
-        decoder::Attend<full::Group, UNSCALED>,
+        attention::SingleKvWindowed<UNSCALED>,
         decoder::Output<Quantized, Hidden, full::Group>,
     >;
     type StreamFirstLayer = Then<
@@ -2120,40 +2115,40 @@ mod tests {
             OracleEmbedding::new(crate::tensor::form::Weight::new(table)),
             EmbeddingScale(multiply::Scale(scale)),
         ));
-        let token_ids = HostTensor::<i32, crate::tensor::mapping::Packets<OverrideRows>>::from_vec(
-            vec![0; OverrideRows::SIZE],
-        )
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let short_source: HbmTensor<bf16, Chip, m![2, OracleHidden]> =
-            HostTensor::<bf16, m![2, OracleHidden]>::from_vec(
-                (0..2).flat_map(|row| vec![bf16::from_f32(9.0 + row as f32); OracleHidden::SIZE]),
+        let token_ids: HbmTensor<i32, Chip, crate::tensor::mapping::Packets<OverrideRows>> =
+            HostTensor::<i32, crate::tensor::mapping::Packets<OverrideRows>>::from_vec(
+                vec![0; OverrideRows::SIZE],
             )
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let long_source: HbmTensor<bf16, Chip, m![9, OracleHidden]> =
-            HostTensor::<bf16, m![9, OracleHidden]>::from_vec(
-                (0..9).flat_map(|row| vec![bf16::from_f32(20.0 + row as f32); OracleHidden::SIZE]),
-            )
+        let payload: HbmTensor<bf16, Chip, m![11, OracleHidden]> =
+            HostTensor::<bf16, m![11, OracleHidden]>::from_vec((0..11).flat_map(|row| {
+                let value = if row < 2 {
+                    9.0 + row as f32
+                } else {
+                    18.0 + row as f32
+                };
+                vec![bf16::from_f32(value); OracleHidden::SIZE]
+            }))
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let replacements = vec![
-            language::EmbeddingOverride::new(
-                2,
-                OracleHidden::SIZE,
-                short_source.into_buffer().alias(..).unwrap(),
-            ),
-            language::EmbeddingOverride::new(
-                6,
-                OracleHidden::SIZE,
-                long_source.into_buffer().alias(..).unwrap(),
-            ),
-        ];
-        let filler = replacements[0].rows();
-        let input = OverrideInput::new(token_ids, &replacements, filler).unwrap();
+        let payload = payload.into_buffer();
+        let mut descriptor_words = vec![0; ReplacementWords::SIZE];
+        descriptor_words[0] = 11;
+        descriptor_words[1] = 2;
+        descriptor_words[2..6].copy_from_slice(&[12, 0, 2, 2]);
+        let descriptors: HbmTensor<i32, Chip, m![ReplacementWords]> =
+            HostTensor::<i32, m![ReplacementWords]>::from_vec(descriptor_words)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let descriptors = descriptors.into_buffer();
+        let token_ids = embedding::Ids::<OverrideRows>::try_from(token_ids.into_buffer()).unwrap();
+        // SAFETY: the descriptor uses the fixed 64-row format, its two disjoint target spans and
+        // contiguous packed-source spans match `payload`, and its count and starts bound the table.
+        let input = unsafe { OverrideInput::new(token_ids, descriptors, &payload) }.unwrap();
 
         let actual = launch(replace, (&mut device, &model, &input))
             .await
@@ -2165,9 +2160,9 @@ mod tests {
         let expected: Vec<_> = (0..OverrideRows::SIZE)
             .flat_map(|row| {
                 let value = match row {
-                    2 => 9.0,
-                    3 => 10.0,
-                    6..=14 => 20.0 + (row - 6) as f32,
+                    2..=10 => 18.0 + row as f32,
+                    12 => 9.0,
+                    13 => 10.0,
                     _ => 1.0,
                 };
                 vec![bf16::from_f32(value); OracleHidden::SIZE]

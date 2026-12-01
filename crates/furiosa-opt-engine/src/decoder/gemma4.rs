@@ -221,22 +221,19 @@ impl Decoder for Gemma4 {
         > = self
             .second
             .forward(&mut *device, (), &mut (), (live, &mut second_cache));
-        let token_buffer = staged.tokens;
-        let empty_filler = if staged.overrides.is_empty() {
-            Some(token_buffer.alias(..).map_err(io::Error::other)?)
-        } else {
-            None
-        };
-        let token_ids = furiosa_opt_models::ops::embedding::Ids::<CallRows>::try_from(token_buffer)
-            .map_err(io::Error::other)?;
-        let filler = staged
-            .overrides
-            .first()
-            .map(|replacement| replacement.rows())
-            .or(empty_filler.as_ref())
-            .expect("empty calls use the token buffer as their filler");
-        let override_input =
-            gemma4::OverrideInput::<CallRows, Hidden>::new(token_ids, &staged.overrides, filler)?;
+        let token_ids =
+            furiosa_opt_models::ops::embedding::Ids::<CallRows>::try_from(staged.tokens)
+                .map_err(io::Error::other)?;
+        // SAFETY: `Batch::new` validates nonempty, disjoint target ranges within the call's
+        // appended rows. Staging caps those rows and packed source starts at the 64-row envelope,
+        // writes the fixed prefix/sentinel format, and packs every source row into this payload.
+        let override_input = unsafe {
+            gemma4::OverrideInput::<CallRows, Hidden>::new(
+                token_ids,
+                staged.override_descriptors,
+                &staged.override_payload,
+            )
+        }?;
         let first_slots: [LayerState<'_, FirstBlocks>; gemma4::SLIDING] =
             layers.0.each_mut().map(|blocks| {
                 let attention = (qkv_state(), blocks, ());
