@@ -139,6 +139,7 @@ def test_rejects_errors(late: bool) -> None:
 
 
 @RUNNERS
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_keeps_preempted(
     runner: Literal["0", "1"], prompts: list[list[int]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -162,6 +163,7 @@ def test_keeps_preempted(
 
 
 @RUNNERS
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_keeps_reset(
     runner: Literal["0", "1"], prompts: list[list[int]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

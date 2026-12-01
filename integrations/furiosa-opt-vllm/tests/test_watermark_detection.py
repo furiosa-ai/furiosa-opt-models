@@ -42,12 +42,14 @@ def generated(llm: LLM, prompts: list[str], *, watermarking: bool, seed: int) ->
 
 
 @pytest.mark.feature("Watermarking")
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_detects_watermark(llm: LLM) -> None:
     """vLLM's detector finds the watermark in every text."""
     texts = generated(llm, PROMPTS, watermarking=True, seed=0)
     assert all(DETECTOR.detect(tokens).is_watermarked for tokens in texts)
 
 
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_honors_optout(llm: LLM) -> None:
     """vLLM's detector finds no watermark in the text of requests that opt out."""
     texts = generated(llm, PROMPTS, watermarking=False, seed=0)
@@ -55,6 +57,7 @@ def test_honors_optout(llm: LLM) -> None:
 
 
 @pytest.mark.parametrize("watermarking", [True, False], ids=["watermarked", "opted-out"])
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_repeats_seeded(llm: LLM, watermarking: bool) -> None:
     """A rerun with the same seed samples the same tokens."""
     # The engine starts a step once a request arrives, so a batch's later request joins its first

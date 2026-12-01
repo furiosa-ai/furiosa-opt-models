@@ -29,11 +29,13 @@ def first() -> list[list[int]]:
     return sample(1)
 
 
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_repeats_seed(first: list[list[int]]) -> None:
     """The same server seed repeats tokens under the same sampling order and call composition."""
     assert sample(1) == first
 
 
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_distinguishes_seed(first: list[list[int]]) -> None:
     """A different server seed changes the unseeded requests' sampled tokens."""
     assert sample(2) != first
