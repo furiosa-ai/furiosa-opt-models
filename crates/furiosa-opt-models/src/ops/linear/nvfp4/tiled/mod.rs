@@ -76,7 +76,9 @@ impl<'a, I: AxisName, O: AxisName, W: M + 'static, B: M + 'static> Load<&'a Chec
     for Weights<I, O, W, B>
 {
     fn load(cx: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        cx.checkpoint(from, |cx| Self::read(from, cx, "weight", core::convert::identity))
+        cx.checkpoint(from, |cx| {
+            Self::read(from, cx, "weight", core::convert::identity)
+        })
     }
 }
 
@@ -87,7 +89,9 @@ impl<'t, 's, I: AxisName, O: AxisName, W: M + 'static, B: M + 'static>
         cx: &mut Context<'_>,
         (into, from): (&'t mut Weights<I, O, W, B>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
-        cx.checkpoint(from, |cx| into.update(from, cx, "weight", core::convert::identity))?;
+        cx.checkpoint(from, |cx| {
+            into.update(from, cx, "weight", core::convert::identity)
+        })?;
         Ok(into)
     }
 }

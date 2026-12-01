@@ -274,7 +274,14 @@ trait Cut<A: decoder::Attention, C, T> {
         front: Self::Begun,
     ) -> Self::Front;
     fn exchange(&self, device: &mut Device, staged: Self::Staged) -> Self::Exchanging;
-    fn ahead(&self, _: &mut Device, _: Live<(), Self::Envelope>, ahead: Self::Ahead) -> Self::Ahead { ahead }
+    fn ahead(
+        &self,
+        _: &mut Device,
+        _: Live<(), Self::Envelope>,
+        ahead: Self::Ahead,
+    ) -> Self::Ahead {
+        ahead
+    }
 
     /// A tile's input `rows` through it up to its attention's store, its `front` landed: the input
     /// norm, then the tile's queries, keys and values, head-normed, rotated and stored in
@@ -321,7 +328,12 @@ trait Cut<A: decoder::Attention, C, T> {
         staged: Self::Exchanging,
         adapters: &mut T,
     ) -> Self::Updated;
-    fn finish(&self, device: &mut Device, updated: Self::Updated, adapters: &mut T) -> Live<Self::Rows, Self::Envelope>;
+    fn finish(
+        &self,
+        device: &mut Device,
+        updated: Self::Updated,
+        adapters: &mut T,
+    ) -> Live<Self::Rows, Self::Envelope>;
 }
 
 /// A layer's attention once every tile of a launch `stored` its rows' keys and values: its
@@ -814,7 +826,10 @@ where
         let Staged { ready, attended } = exchanging;
         let tile = attended.with(());
         let fed = tile.with(down.forward(&mut *device, (), adapters.down(), tile.with(ready)));
-        Staged { ready: fed, attended }
+        Staged {
+            ready: fed,
+            attended,
+        }
     }
     fn finish(&self, device: &mut Device, updated: Self::Updated, _: &mut T) -> RowTile<Z> {
         let Sequential(_, Residual(_, _, sum)) = self;
@@ -889,7 +904,10 @@ where
         let front = layer.land(device, tile, begun);
         let rows = tile.with(layer.fill(&mut *device, output, tile));
         let ahead = layer.ahead(&mut *device, tile, ahead);
-        (layer.start(device, call, front, rows, (stored, adapters), output), ahead)
+        (
+            layer.start(device, call, front, rows, (stored, adapters), output),
+            ahead,
+        )
     }
 }
 
@@ -930,7 +948,10 @@ where
         let updated = layer.update(device, exchanging, adapters);
         let ahead = next.ahead(&mut *device, tile, ahead);
         let rows = layer.finish(device, updated, adapters);
-        (next.start(device, call, front, rows, (stored, following), home), ahead)
+        (
+            next.start(device, call, front, rows, (stored, following), home),
+            ahead,
+        )
     }
 }
 

@@ -347,8 +347,12 @@ where
     type Ahead = GL;
     type Staged = Staged<DR, Live<Self::Rows, R>>;
     type Exchanging = Self::Staged;
-    fn land(&self, _: &mut Device, _: Live<(), R>, front: Self::Begun) -> Self::Front { front }
-    fn exchange(&self, _: &mut Device, staged: Self::Staged) -> Self::Exchanging { staged }
+    fn land(&self, _: &mut Device, _: Live<(), R>, front: Self::Begun) -> Self::Front {
+        front
+    }
+    fn exchange(&self, _: &mut Device, staged: Self::Staged) -> Self::Exchanging {
+        staged
+    }
     type Updated = Staged<(Live<Self::Rows, R>, NB, TB), Live<Self::Rows, R>>;
 
     fn fill(&self, device: &mut Device, home: &Self::Home, tile: Live<(), R>) -> Self::Rows {
@@ -483,7 +487,12 @@ where
         // The attention reads the cache's scales first: behind the stores they neither queue ahead
         // of the projections' moves nor land beside a pass over the heads' slices, slowing it.
         (attention.0.cache.write).forward(device, (), &mut (), scales);
-        <Self as Cut<A, &'c Context<P, R, Windows, Past>, ()>>::spill(self, device, home, rows.with(rows.value()));
+        <Self as Cut<A, &'c Context<P, R, Windows, Past>, ()>>::spill(
+            self,
+            device,
+            home,
+            rows.with(rows.value()),
+        );
         rows
     }
 
