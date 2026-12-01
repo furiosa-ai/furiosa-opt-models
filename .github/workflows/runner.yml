@@ -1,0 +1,30 @@
+name: runner
+
+# Builds the self-hosted runners' image. Only main's tree builds it, so no pull request changes what
+# the runners run.
+on:
+  push:
+    branches: [main]
+    paths: [.github/runner/**, .github/workflows/runner.yml]
+  workflow_dispatch:
+
+permissions: {contents: read, packages: write}
+
+jobs:
+  image:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .github/runner
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}-runner:latest
+            ghcr.io/${{ github.repository }}-runner:${{ github.sha }}
