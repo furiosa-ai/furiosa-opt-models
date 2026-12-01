@@ -48,6 +48,23 @@ impl<Hidden: AxisName> AxisName for FeatureTile<Hidden> {
 
 type FeatureTiles<Hidden> = Symbol<FeatureTile<Hidden>>;
 
+/// The padded feature slices of one gather, leaving the required 8-lane row packet intact.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct PaddedTileSlices<Hidden>(PhantomData<Hidden>);
+
+impl<Hidden: AxisName> AxisName for PaddedTileSlices<Hidden> {
+    const NAME: Ident = Ident::new("PaddedTileSlices");
+    const SIZE: usize = {
+        let chunks = FeatureTile::<Hidden>::SIZE / 16;
+        let padded = chunks.next_power_of_two();
+        if padded < 8 { 8 } else { padded }
+    };
+}
+
+type TileFeatureSlices<Hidden> =
+    m![{ m![Hidden % ({ FeatureTiles<Hidden> }) / 16] } # ({ Symbol<PaddedTileSlices<Hidden>> })];
+
 /// The ids of `Rows` tokens, a packet of eight per row group as the DMA moves them; the lanes past
 /// `Rows` are ignored.
 pub type Ids<Rows, Chips = Chip> = HbmTensor<i32, Chips, Packets<Rows>>;
@@ -185,7 +202,9 @@ pub type Vectors<Hidden, Rows, Chips = Chip> = DmTensor<
     bf16,
     Chips,
     m![Rows / ({ Symbol<Lanes<Rows>> }) % ({ Symbol<Clusters<Rows>> }) # 2],
-    m![Rows % ({ Symbol<Lanes<Rows>> }) # 8, Hidden % ({ FeatureTiles<Hidden> }) / 16],
+    // Row packets use eight lanes; the padded tile axis contributes 8, 16 or 32 slices, keeping
+    // the physical slice extent at a supported 64, 128 or 256.
+    m![Rows % ({ Symbol<Lanes<Rows>> }) # 8, { TileFeatureSlices<Hidden> }],
     m![
         Hidden / ({ FeatureTiles<Hidden> }),
         Rows / ({ Symbol<Lanes<Rows>> }) / ({ Symbol<Clusters<Rows>> }),
@@ -212,7 +231,7 @@ where
                 bf16,
                 Chips,
                 m![{ Layout<Rows>::Spatial } # 2],
-                m![{ Layout<Rows>::Lanes } # 8, Hidden % ({ FeatureTiles<Hidden> }) / 16],
+                m![{ Layout<Rows>::Lanes } # 8, { TileFeatureSlices<Hidden> }],
                 m![{ Layout<Rows>::Serial }, Hidden % 16],
             > = weight
                 .view()
@@ -640,7 +659,7 @@ mod tests {
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 
-    use crate::ops::normalization::{Blocked, RowMajor};
+    use crate::ops::normalization::{Blocked, FeatureSlices, PaddedFeatureSlices, RowMajor};
     use crate::tensor::axis::{Eight, Single, Sixteen};
     use crate::tensor::form::Weight;
     use crate::tensor::live::Live;
@@ -648,7 +667,7 @@ mod tests {
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::{Module, Op};
 
-    use super::{Embedding, FeatureTile, Ids, Vectors};
+    use super::{Embedding, FeatureTile, Ids, PaddedTileSlices, Vectors};
     use crate::tensor::mapping::Packets;
     use std::io;
     use std::marker::PhantomData;
@@ -667,6 +686,9 @@ mod tests {
         assert_eq!(FeatureTile::<Served>::SIZE, 512);
         assert_eq!(FeatureTile::<Wide>::SIZE, 512);
         assert_eq!(FeatureTile::<GemmaHidden>::SIZE, 480);
+        assert_eq!(PaddedFeatureSlices::<GemmaHidden>::SIZE, 256);
+        assert_eq!(FeatureSlices::<GemmaHidden>::SIZE, 256);
+        assert_eq!(PaddedTileSlices::<GemmaHidden>::SIZE, 32);
         let _: Option<Vectors<GemmaHidden, Eight>> = None;
     }
 
