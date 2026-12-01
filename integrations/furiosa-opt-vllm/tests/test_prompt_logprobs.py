@@ -18,6 +18,7 @@ START: Final = 2
 
 
 @pytest.mark.parametrize("cached", [False, True], ids=["scores", "prefix-hit"])
+@pytest.mark.requires("VOCABULARY_SCORES")
 def test_scores_prompt(tokenizer: PreTrainedTokenizerBase, cached: bool) -> None:
     """Requested prompt-token scores match prompt logprobs, or are omitted after a prefix hit."""
     match tokenizer.apply_chat_template(
