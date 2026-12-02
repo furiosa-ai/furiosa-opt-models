@@ -43,6 +43,7 @@ pub(super) struct Chunk {
     pages: Vec<TransferPage>,
     loading: bool,
     coalesced: bool,
+    layer_id: Option<usize>,
     job: Arc<Job>,
     // Drop reports a failure if a queued chunk is discarded before a worker runs it.
     finished: bool,
@@ -95,11 +96,11 @@ enum TransferStatus {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct DevicePage(pub(super) usize, pub(super) u32);
+pub(super) struct LayerPage(pub(super) usize, pub(super) u32);
 
 #[derive(Default)]
-// Device-page dependencies live for the whole Copy, across all its DMA chunks.
-pub(super) struct Transfers(BTreeMap<DevicePage, Arc<Completion>>);
+// Layer-page dependencies live for the whole Copy, across all its DMA chunks.
+pub(super) struct Transfers(BTreeMap<LayerPage, Arc<Completion>>);
 
 impl Queue {
     pub(super) fn start(core: Arc<Core>) -> io::Result<Self> {
@@ -202,6 +203,7 @@ impl Chunk {
         pages: Vec<TransferPage>,
         loading: bool,
         coalesced: bool,
+        layer_id: Option<usize>,
         completion: &Arc<Completion>,
     ) -> Vec<Self> {
         let chunks = Self::partition_pages(pages, coalesced);
@@ -220,6 +222,7 @@ impl Chunk {
                 pages,
                 loading,
                 coalesced,
+                layer_id,
                 job: Arc::clone(&job),
                 finished: false,
             })
@@ -341,7 +344,12 @@ impl Chunk {
             .pages
             .iter()
             .flat_map(|page| &page.routes)
-            .map(|(group, _)| core.layout.groups[*group].len())
+            .map(|(group, _)| {
+                core.layout.groups[*group]
+                    .clone()
+                    .filter(|&index| self.includes_layer(core, index))
+                    .count()
+            })
             .sum();
 
         if self.loading {
@@ -351,6 +359,9 @@ impl Chunk {
             for page in &self.pages {
                 for &(group, _) in &page.routes {
                     for layer_id in core.layout.groups[group].clone() {
+                        if !self.includes_layer(core, layer_id) {
+                            continue;
+                        }
                         aliases.push(core.layers[layer_id].alias(..).map_err(io::Error::other)?);
                     }
                 }
@@ -359,6 +370,9 @@ impl Chunk {
             for (page_index, page) in self.pages.iter().enumerate() {
                 for &(group, block) in &page.routes {
                     for layer_id in core.layout.groups[group].clone() {
+                        if !self.includes_layer(core, layer_id) {
+                            continue;
+                        }
                         let layer_layout = &core.layout.layers[layer_id];
                         let (host_range, device_range) = transfer_ranges(layer_layout, block)?;
                         let range = buffer_range(page, host_range)?;
@@ -386,6 +400,9 @@ impl Chunk {
                 let mut cursor = 0;
                 for &(group, block) in &page.routes {
                     for layer_id in core.layout.groups[group].clone() {
+                        if !self.includes_layer(core, layer_id) {
+                            continue;
+                        }
                         let layer_layout = &core.layout.layers[layer_id];
                         let (host_range, device_range) = transfer_ranges(layer_layout, block)?;
                         let gap = host_range
@@ -419,8 +436,12 @@ impl Chunk {
         executor: &tokio::runtime::Runtime,
         core: &Core,
     ) -> io::Result<()> {
-        let transfers =
-            allocation_transfers(&self.pages, &core.layout.groups, &core.layout.layers)?;
+        let transfers = allocation_transfers(
+            &self.pages,
+            &core.layout.groups,
+            &core.layout.layers,
+            self.layer_id,
+        )?;
         let mut buffer_indices = HashSet::with_capacity(self.pages.len());
         let _accesses = self
             .pages
@@ -502,6 +523,7 @@ impl Chunk {
             &core.layout.groups,
             &core.layout.layers,
             self.loading,
+            self.layer_id,
         )?;
         if layout.bytes == 0 {
             return Ok(());
@@ -646,6 +668,11 @@ impl Chunk {
         }
         Ok(())
     }
+
+    fn includes_layer(&self, core: &Core, index: usize) -> bool {
+        self.layer_id
+            .is_none_or(|layer_id| core.layout.layers[index].id == layer_id)
+    }
 }
 
 // A disconnected worker queue drops accepted chunks; settle their jobs rather than hang waiters.
@@ -673,6 +700,7 @@ fn allocation_transfers(
     pages: &[TransferPage],
     groups: &[Range<usize>],
     layers: &[LayerLayout],
+    layer_id: Option<usize>,
 ) -> io::Result<Vec<AllocationTransfer>> {
     let mut transfers = Vec::new();
     for page in pages {
@@ -684,6 +712,9 @@ fn allocation_transfers(
                 let layer = layers
                     .get(layer_index)
                     .ok_or_else(|| io::Error::other("cache copy names an unknown layer"))?;
+                if layer_id.is_some_and(|selected| selected != layer.id) {
+                    continue;
+                }
                 let (relative_host, device) = transfer_ranges(layer, block)?;
                 transfers.push(AllocationTransfer {
                     layer: layer_index,
@@ -777,13 +808,13 @@ impl Job {
 }
 
 impl Transfers {
-    pub(super) fn insert(&mut self, pages: &[DevicePage], completion: Arc<Completion>) {
+    pub(super) fn insert(&mut self, pages: &[LayerPage], completion: Arc<Completion>) {
         for &page in pages {
             self.0.insert(page, Arc::clone(&completion));
         }
     }
 
-    pub(super) fn conflicts(&mut self, pages: &[DevicePage]) -> io::Result<bool> {
+    pub(super) fn conflicts(&mut self, pages: &[LayerPage]) -> io::Result<bool> {
         let mut conflict = false;
         let mut poisoned = false;
         for &page in pages {
@@ -800,7 +831,7 @@ impl Transfers {
         }
         if poisoned {
             return Err(io::Error::other(
-                "a failed cache transfer left this device page unavailable",
+                "a failed cache transfer left this layer page unavailable",
             ));
         }
         Ok(conflict)
@@ -970,11 +1001,12 @@ mod tests {
             ],
             false,
             false,
+            None,
             &completion,
         );
         assert_eq!(chunks.len(), 2);
 
-        let page = DevicePage(0, 4);
+        let page = LayerPage(0, 4);
         let mut transfers = Transfers::default();
         transfers.insert(&[page], Arc::clone(&completion));
 
@@ -995,8 +1027,8 @@ mod tests {
     }
 
     #[test]
-    fn failed_copy_keeps_all_device_page_reservations() {
-        let pages = [DevicePage(0, 7), DevicePage(0, 8)];
+    fn failed_copy_keeps_all_layer_page_reservations() {
+        let pages = [LayerPage(0, 7), LayerPage(0, 8)];
         let completion = Arc::new(Completion::default());
         completion.finish(Err(io::Error::other("transfer failed")));
         let mut transfers = Transfers::default();
@@ -1009,6 +1041,18 @@ mod tests {
     }
 
     #[test]
+    fn layer_reservations_allow_disjoint_layers_of_the_same_block() {
+        let layer_zero = LayerPage(0, 7);
+        let layer_one = LayerPage(1, 7);
+        let completion = Arc::new(Completion::submitted());
+        let mut transfers = Transfers::default();
+        transfers.insert(&[layer_zero], completion);
+
+        assert!(transfers.conflicts(&[layer_zero]).unwrap());
+        assert!(!transfers.conflicts(&[layer_one]).unwrap());
+    }
+
+    #[test]
     fn coalesced_copy_keeps_all_pages_in_one_worker_chunk() {
         let job = Arc::new(Completion::default());
         let chunks = Chunk::split(
@@ -1017,6 +1061,7 @@ mod tests {
                 .collect(),
             true,
             true,
+            None,
             &job,
         );
         assert_eq!(chunks.len(), 1);
@@ -1167,7 +1212,7 @@ mod tests {
             },
         ];
 
-        let transfers = allocation_transfers(&pages, &groups, &layers).unwrap();
+        let transfers = allocation_transfers(&pages, &groups, &layers, None).unwrap();
 
         assert_eq!(
             transfers,
@@ -1186,6 +1231,23 @@ mod tests {
                     layer: 0,
                     host: 8..12,
                     device: 12..16,
+                },
+                AllocationTransfer {
+                    layer: 1,
+                    host: 12..16,
+                    device: 12..16,
+                },
+            ]
+        );
+
+        let layer_transfers = allocation_transfers(&pages, &groups, &layers, Some(1)).unwrap();
+        assert_eq!(
+            layer_transfers,
+            [
+                AllocationTransfer {
+                    layer: 1,
+                    host: 4..8,
+                    device: 4..8,
                 },
                 AllocationTransfer {
                     layer: 1,
