@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from typing_extensions import override
@@ -14,18 +13,6 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
 )
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
-
-import furiosa_opt_engine as engine
-
-logger = logging.getLogger(__name__)
-
-
-def _host_capacity(page_bytes: int, budget_bytes: int, blocks_per_chunk: int) -> int:
-    """Return the whole vLLM chunks that fit in the engine's rounded slab budget."""
-    if page_bytes <= 0 or budget_bytes <= 0 or blocks_per_chunk <= 0:
-        raise ValueError("host page size, budget, and blocks per chunk must be positive")
-    page_count = engine.HostBufferPool.buffer_count_for_budget(page_bytes, budget_bytes)
-    return page_count // blocks_per_chunk
 
 
 def _tier_config(config: object, extra_config: dict[str, Any]) -> dict[str, Any]:
@@ -48,24 +35,17 @@ def _tier_config(config: object, extra_config: dict[str, Any]) -> dict[str, Any]
     return options
 
 
-class _LayoutView:
-    """Primary-tier size metadata; cache bytes live in engine-owned pinned buffers."""
+class _PrimaryLayout:
+    """vLLM stride metadata; cache bytes live in engine-owned pinned buffers."""
 
     def __init__(self, block_size: int) -> None:
         self.strides = (block_size, 1)
 
+    def create_kv_memoryview(self) -> _PrimaryLayout:
+        return self
+
     def release(self) -> None:
         pass
-
-
-class _LayoutRegion:
-    """The Tiering manager's layout contract without allocating a duplicate KV mmap."""
-
-    def __init__(self, block_size: int) -> None:
-        self.view = _LayoutView(block_size)
-
-    def create_kv_memoryview(self) -> _LayoutView:
-        return self.view
 
     def cleanup(self) -> None:
         pass
@@ -77,7 +57,7 @@ class _PinnedPrimaryTier(CPUPrimaryTierOffloadingManager):
     def __init__(self, spec: CPUOffloadingSpec) -> None:
         super().__init__(
             num_chunks=spec.num_chunks,
-            mmap_region=_LayoutRegion(spec.kv_bytes_per_chunk),  # type: ignore[arg-type]
+            mmap_region=_PrimaryLayout(spec.kv_bytes_per_chunk),  # type: ignore[arg-type]
             cache_policy=spec.eviction_policy,
             cache_policy_module_path=spec.cache_policy_module_path,
             enable_events=spec.kv_events_config.enable_kv_cache_events,
@@ -89,26 +69,9 @@ class FuriosaOffloadingSpec(CPUOffloadingSpec):
 
     def __init__(self, config: Any) -> None:
         requested_bytes = int(config.extra_config.get("cpu_bytes_to_use", 0))
-        page_bytes = config.worker_kv_bytes_per_block * config.parallel.world_size
-        max_chunks = 0
-        if requested_bytes > 0:
-            max_chunks = _host_capacity(page_bytes, requested_bytes, config.cache.blocks_per_chunk)
-
         super().__init__(config)
-        if requested_bytes <= 0 or page_bytes <= 0:
-            return
-
-        if max_chunks == 0:
+        if requested_bytes > 0 and self.num_chunks <= 0:
             raise ValueError("cpu_bytes_to_use cannot fit one whole vLLM offload chunk")
-        self.num_chunks = max_chunks
-        effective_bytes = self.num_chunks * self.blocks_per_chunk * page_bytes
-        logger.info(
-            "vLLM host KV capacity: requested %.2f GiB; %d chunks (%d pages, %.2f GiB usable)",
-            requested_bytes / (1 << 30),
-            self.num_chunks,
-            self.num_chunks * self.blocks_per_chunk,
-            effective_bytes / (1 << 30),
-        )
 
     @property
     def coalescing(self) -> bool:

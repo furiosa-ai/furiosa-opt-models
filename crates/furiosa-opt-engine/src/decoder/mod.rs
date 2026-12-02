@@ -676,15 +676,21 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             Tiling::Fixed => None,
         },
         cache: CacheSpec {
+            layer_count: S::LAYERS,
             pools: vec![Pool {
                 block: Block::SIZE,
                 bytes: Blocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
+                format: PageFormat::contiguous(
+                    vec![Block::SIZE, 2, KvHeads::SIZE, Head::SIZE],
+                    size_of::<bf16>(),
+                )
+                .expect("decoder cache page dimensions fit usize"),
             }],
             groups: vec![Group {
                 pool: 0,
-                layers: 0..S::LAYERS,
-                kind: Kind::Paged,
-                window: None,
+                layers: (0..S::LAYERS).collect(),
+                logical_group: 0,
+                kind: Kind::Paged { window: None },
             }],
         },
         adapters,

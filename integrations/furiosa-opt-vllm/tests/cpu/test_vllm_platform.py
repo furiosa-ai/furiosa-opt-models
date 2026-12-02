@@ -39,7 +39,7 @@ import furiosa_opt_engine as engine
 from furiosa_opt_vllm import offload
 from furiosa_opt_vllm.additional import Placement, Section
 from furiosa_opt_vllm.admission import Draft, Method, Refused, quantization
-from furiosa_opt_vllm.offload.spec import FuriosaOffloadingSpec, _host_capacity
+from furiosa_opt_vllm.offload.spec import FuriosaOffloadingSpec
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
 # Every speculative method vLLM names.
@@ -47,33 +47,27 @@ UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
 
 
 @pytest.mark.parametrize(
-    ("budget_mib", "blocks_per_chunk", "expected_pages", "expected_chunks"),
-    [(250, 4, 12, 3), (257, 4, 24, 6), (250, 5, 12, 2)],
+    ("budget_mib", "blocks_per_chunk", "expected_chunks"),
+    [(250, 4, 3), (257, 4, 3), (250, 5, 2)],
 )
-def test_vllm_host_capacity_rounds_slabs_and_keeps_whole_chunks(
-    budget_mib: int, blocks_per_chunk: int, expected_pages: int, expected_chunks: int
+def test_vllm_spec_keeps_native_chunk_capacity(
+    budget_mib: int, blocks_per_chunk: int, expected_chunks: int
 ) -> None:
-    chunks = _host_capacity(20 << 20, budget_mib << 20, blocks_per_chunk)
-
-    assert chunks == expected_chunks
-    assert chunks * blocks_per_chunk <= expected_pages
-
-
-def test_vllm_spec_uses_rounded_engine_capacity_without_mutating_config() -> None:
-    requested_bytes = 257 << 20
+    requested_bytes = budget_mib << 20
     config = SimpleNamespace(
         extra_config={"cpu_bytes_to_use": requested_bytes},
         enable_kv_cache_events=False,
         replicated_layout=False,
         parallel=SimpleNamespace(world_size=1),
         worker_kv_bytes_per_block=20 << 20,
-        cache=SimpleNamespace(tokens_per_hash=16, blocks_per_chunk=4),
+        cache=SimpleNamespace(tokens_per_hash=16, blocks_per_chunk=blocks_per_chunk),
         groups=(SimpleNamespace(tokens_per_block=16),),
     )
 
     spec = FuriosaOffloadingSpec(config)
 
-    assert spec.num_chunks == 6
+    assert spec.num_chunks == expected_chunks
+    assert spec.num_chunks == requested_bytes // spec.kv_bytes_per_chunk
     assert spec.extra_config["cpu_bytes_to_use"] == requested_bytes
 
 

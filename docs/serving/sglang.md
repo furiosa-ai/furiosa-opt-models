@@ -34,11 +34,13 @@ HiCache manages KV page residency across device, host and storage tiers; this ad
 
 Set the HiCache host-tier size with `--hicache-ratio` or `--hicache-size`. See the [serving task guide](index.md#offload-the-kv-cache-to-host-memory) for a filesystem launch command.
 
-The engine rounds the requested host budget up to 256 MiB slab units and exposes all complete cache pages that fit in those slabs. A page cannot cross a slab boundary, so a tail smaller than one page remains unusable. Startup reports the effective page count and KV capacity.
+The engine exposes only complete pages that fit within the requested host budget. Pages are backed by fixed 256 MiB DMA-BUF allocations; physical pinned memory rounds up by slab, but pages beyond the configured budget are not exposed. A page cannot cross a slab boundary. Startup reports usable page capacity and total pinned slab memory.
 
 The filesystem tier uses SGLang's `file` option and `FuriosaHiCacheFile`. Set `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel` and `--hicache-mem-layout page_first`. The storage backend must be unset or `file`; other backends need their own host-buffer integration. Automatic sizing from free host memory is available only for pools SGLang allocates itself.
 
-The adapter loads through SGLang's `dynamic` storage-backend factory and preserves SGLang's cache keys and file-tier lifecycle. It writes one raw cache page per file. See [Aligned filesystem I/O](../engine/frameworks.md#aligned-filesystem-io) for aligned I/O rules.
+The adapter loads through SGLang's `dynamic` storage-backend factory and preserves SGLang's cache keys and file-tier lifecycle. It writes one raw cache page per file through buffered vectored I/O on the original host-page view. Linux page-cache copies and memory use may occur; the adapter does not use `O_DIRECT` or add a scratch copy. See [Buffered filesystem I/O](../engine/frameworks.md#buffered-filesystem-io) for shared I/O behavior.
+
+SGLang's native file backend uses one reader and one writer by default. Furiosa keeps that serial inline path; optional `n_read_threads` and `n_write_threads` values in `--hicache-storage-backend-extra-config` create per-direction worker pools for intra-batch I/O concurrency. Increase them only after measuring the target filesystem. The backend closes these pools when SGLang closes storage.
 
 ### Mooncake Store
 

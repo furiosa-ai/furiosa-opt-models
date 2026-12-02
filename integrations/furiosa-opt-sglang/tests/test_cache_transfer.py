@@ -1,245 +1,177 @@
 from __future__ import annotations
 
-import ctypes
-import mmap
 import os
 
 import pytest
 
-from furiosa_opt_engine.cache_file import AlignedFileIO, _probe_direct_io, _probe_o_direct
+from furiosa_opt_engine.cache_file import CacheFileIO
 
 
-def _aligned_view(size: int, alignment: int) -> tuple[mmap.mmap, memoryview]:
-    mapping = mmap.mmap(-1, size + alignment - 1)
-    address = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping))
-    offset = (-address) % alignment
-    return mapping, memoryview(mapping)[offset : offset + size]
-
-
-def _misaligned_view(size: int, alignment: int) -> tuple[bytearray, memoryview]:
-    storage = bytearray(size + alignment)
-    address = ctypes.addressof(ctypes.c_ubyte.from_buffer(storage))
-    offset = (1 - address % alignment) % alignment
-    view = memoryview(storage)[offset : offset + size]
-    assert (address + offset) % alignment != 0
-    return storage, view
-
-
-@pytest.mark.parametrize("use_direct", [False, True], ids=["buffered", "direct"])
-def test_aligned_file_io_round_trips_pages(tmp_path, use_direct: bool) -> None:
-    if use_direct and not _probe_o_direct(str(tmp_path)):
-        pytest.skip("temporary filesystem does not support O_DIRECT")
-
-    io = AlignedFileIO(str(tmp_path), use_direct=use_direct)
+def test_cache_file_round_trips_a_page(tmp_path) -> None:
+    file_io = CacheFileIO()
     source = bytearray(index % 251 for index in range(5003))
     destination = bytearray(len(source))
     path = tmp_path / "cache.bin"
 
-    io.write(str(path), source)
-    io.read(str(path), destination)
+    file_io.write(str(path), source)
+    file_io.read(str(path), destination)
 
     assert destination == source
     assert path.stat().st_size == len(source)
 
 
-def test_buffered_file_io_uses_host_slots_without_a_bounce_copy(tmp_path, monkeypatch) -> None:
-    io = AlignedFileIO(str(tmp_path), use_direct=False)
-    source = bytearray(range(128))
-    destination = bytearray(len(source))
+def test_vectored_ranges_preserve_offsets_and_use_original_buffers(tmp_path, monkeypatch) -> None:
+    file_io = CacheFileIO()
+    path = tmp_path / "cache.bin"
+    file_io.prepare(str(path), 4, 4, file_bytes=16)
+    sources = [bytearray(b"ab"), bytearray(b"cd"), bytearray(b"ef"), bytearray(b"gh")]
+    destinations = [bytearray(2) for _ in sources]
+    opened = []
+    original_open = os.open
+    original_pwritev = os.pwritev
+    original_preadv = os.preadv
 
-    def unexpected_bounce(_size: int) -> memoryview:
-        pytest.fail("buffered I/O should pass the pinned slot directly")
+    def observe_open(path, flags, *args, **kwargs):
+        opened.append(flags)
+        return original_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(io, "_buffer", unexpected_bounce)
-    path = tmp_path / "buffered-slot.bin"
-    io.write(str(path), source)
-    io.read(str(path), destination)
+    def observe_pwritev(fd, vectors, offset):
+        assert all(vector.obj in sources for vector in vectors)
+        return original_pwritev(fd, vectors, offset)
 
-    assert destination == source
-    assert path.stat().st_size == len(source)
+    def observe_preadv(fd, vectors, offset):
+        assert all(vector.obj in destinations for vector in vectors)
+        return original_preadv(fd, vectors, offset)
+
+    monkeypatch.setattr(os, "open", observe_open)
+    monkeypatch.setattr(os, "pwritev", observe_pwritev)
+    monkeypatch.setattr(os, "preadv", observe_preadv)
+
+    file_io.writev_at_many(
+        str(path),
+        ((0, sources[:2]), (8, sources[2:])),
+    )
+    file_io.readv_at_many(
+        str(path),
+        ((0, destinations[:2]), (8, destinations[2:])),
+    )
+
+    assert [bytes(view) for view in destinations] == [b"ab", b"cd", b"ef", b"gh"]
+    assert path.read_bytes() == b"abcd" + bytes(4) + b"efgh" + bytes(4)
+    assert len(opened) == 2
 
 
-def test_aligned_file_io_reports_short_writes(tmp_path, monkeypatch) -> None:
-    io = AlignedFileIO(str(tmp_path), use_direct=False)
-    path = tmp_path / "short-write.bin"
-    source = bytearray(5003)
-    monkeypatch.setattr(os, "pwrite", lambda fd, buffer, offset: len(buffer) - 1)
+def test_vectored_io_retries_partial_syscalls_without_copy(tmp_path, monkeypatch) -> None:
+    file_io = CacheFileIO()
+    path = tmp_path / "cache.bin"
+    source = [bytearray(b"abcdef"), bytearray(b"ghijkl")]
+    destination = [bytearray(6), bytearray(6)]
+    original_pwritev = os.pwritev
+    original_preadv = os.preadv
+    observed_sources = []
+    observed_destinations = []
 
-    with pytest.raises(OSError, match="short write"):
-        io.write(str(path), source)
+    def partial(vectors, limit):
+        result = []
+        remaining = limit
+        for vector in vectors:
+            if remaining == 0:
+                break
+            size = min(len(vector), remaining)
+            result.append(vector[:size])
+            remaining -= size
+        return result
+
+    def short_pwritev(fd, vectors, offset):
+        observed_sources.extend(vector.obj for vector in vectors)
+        short_vectors = partial(vectors, 3)
+        try:
+            return original_pwritev(fd, short_vectors, offset)
+        finally:
+            for vector in short_vectors:
+                vector.release()
+
+    def short_preadv(fd, vectors, offset):
+        observed_destinations.extend(vector.obj for vector in vectors)
+        short_vectors = partial(vectors, 3)
+        try:
+            return original_preadv(fd, short_vectors, offset)
+        finally:
+            for vector in short_vectors:
+                vector.release()
+
+    monkeypatch.setattr(os, "pwritev", short_pwritev)
+    monkeypatch.setattr(os, "preadv", short_preadv)
+    file_io.prepare(str(path), 12, 1)
+    file_io.writev_at(str(path), 0, source)
+    file_io.readv_at(str(path), 0, destination)
+
+    assert path.read_bytes() == b"abcdefghijkl"
+    assert [bytes(view) for view in destination] == [b"abcdef", b"ghijkl"]
+    assert set(map(id, observed_sources)) == set(map(id, source))
+    assert set(map(id, observed_destinations)) == set(map(id, destination))
 
 
-def test_aligned_file_io_reports_short_reads(tmp_path, monkeypatch) -> None:
-    io = AlignedFileIO(str(tmp_path), use_direct=False)
-    path = tmp_path / "short-read.bin"
-    destination = bytearray(5003)
-    io.prepare(str(path), len(destination), 1)
-    monkeypatch.setattr(os, "preadv", lambda fd, buffers, offset: len(buffers[0]) - 1)
+def test_short_reads_and_writes_report_errors(tmp_path, monkeypatch) -> None:
+    file_io = CacheFileIO()
+    empty = tmp_path / "empty.bin"
+    empty.touch()
 
     with pytest.raises(OSError, match="short read"):
-        io.read(str(path), destination)
+        file_io.read(str(empty), bytearray(4))
+
+    monkeypatch.setattr(os, "pwritev", lambda _fd, _vectors, _offset: 0)
+    path = tmp_path / "short-write.bin"
+    with pytest.raises(OSError, match="short write"):
+        file_io.write(str(path), bytearray(b"data"))
+    assert not path.exists()
 
 
-def test_vectored_file_io_uses_o_direct_for_aligned_buffers(tmp_path, monkeypatch) -> None:
-    alignment = _probe_direct_io(str(tmp_path))
-    if alignment is None:
-        pytest.skip("temporary filesystem does not support O_DIRECT")
-    memory_alignment, offset_alignment = alignment
-    io = AlignedFileIO(str(tmp_path), use_direct=True)
-    assert io.use_direct
-    path = tmp_path / "direct-vectors.bin"
-    offset = 2 * offset_alignment
-    length = offset_alignment
-    io.prepare(str(path), length, 2, file_bytes=offset + 2 * length)
+def test_sglang_file_backend_keeps_inline_default_and_closes_configured_pools() -> None:
+    import threading
 
-    source_owners = [_aligned_view(length, memory_alignment) for _ in range(2)]
-    source_views = [view for _, view in source_owners]
-    payloads = [bytes([index + 17]) * length for index in range(2)]
-    for view, payload in zip(source_views, payloads, strict=True):
-        view[:] = payload
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("sglang")
+    from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 
-    flags = []
-    open_file = os.open
-    bounce_sizes = []
-    aligned_buffer = io._buffer
+    from furiosa_opt_sglang.storage import FuriosaHiCacheFile, _io_executor
 
-    def observe_bounce(size: int) -> memoryview:
-        bounce_sizes.append(size)
-        return aligned_buffer(size)
+    class HostPool:
+        page_size = 1
 
-    def observe_open(path, mode, *args, **kwargs):
-        flags.append(mode)
-        return open_file(path, mode, *args, **kwargs)
+    backend = FuriosaHiCacheFile.__new__(FuriosaHiCacheFile)
+    backend.registered_pools = {PoolName.KV: HostPool()}
+    caller = threading.get_ident()
+    workers = []
 
-    monkeypatch.setattr(os, "open", observe_open)
-    monkeypatch.setattr(io, "_buffer", observe_bounce)
-    destination_owners = [_aligned_view(length, memory_alignment) for _ in range(2)]
-    destination_views = [view for _, view in destination_owners]
-    try:
-        io.writev_at(str(path), offset, source_views)
-        io.readv_at(str(path), offset, destination_views)
-        assert [bytes(view) for view in destination_views] == payloads
-        assert any(mode & os.O_DIRECT for mode in flags)
-        assert bounce_sizes == [2 * length, 2 * length]
-    finally:
-        for view in (*source_views, *destination_views):
-            view.release()
-        for mapping, _ in (*source_owners, *destination_owners):
-            mapping.close()
+    def read_page(_name: object, key: str, _pool: object, _index: int) -> bool:
+        workers.append(threading.get_ident())
+        return key in {"a", "b"}
 
+    transfer = PoolTransfer(
+        name=PoolName.KV,
+        keys=["a", "b"],
+        host_indices=torch.tensor([0, 1]),
+    )
+    assert _io_executor({}, "n_read_threads", "test") is None
+    assert backend._batch_io_v2([transfer], read_page, None) == {PoolName.KV: [True, True]}
+    assert workers == [caller, caller]
 
-def test_vectored_file_io_bounces_misaligned_addresses_for_o_direct(tmp_path, monkeypatch) -> None:
-    alignment = _probe_direct_io(str(tmp_path))
-    if alignment is None:
-        pytest.skip("temporary filesystem does not support O_DIRECT")
-    memory_alignment, offset_alignment = alignment
-    if memory_alignment == 1:
-        pytest.skip("filesystem accepts every buffer address")
-    io = AlignedFileIO(str(tmp_path), use_direct=True)
-    path = tmp_path / "buffered-vectors.bin"
-    length = offset_alignment
-    io.prepare(str(path), length, 2)
-    storage, source = _misaligned_view(length, memory_alignment)
-    source[:] = b"x" * length
-    aligned_owner, aligned = _aligned_view(length, memory_alignment)
-    aligned[:] = b"y" * length
-    flags = []
-    open_file = os.open
+    backend._read_io = _io_executor({"n_read_threads": 2}, "n_read_threads", "test")
+    backend._write_io = None
+    read_pool = backend._read_io
+    assert read_pool is not None
+    barrier = threading.Barrier(2)
+    workers.clear()
 
-    def observe_open(path, mode, *args, **kwargs):
-        flags.append(mode)
-        return open_file(path, mode, *args, **kwargs)
+    def concurrent_read(_name: object, _key: str, _pool: object, _index: int) -> bool:
+        barrier.wait(timeout=2)
+        workers.append(threading.get_ident())
+        return True
 
-    monkeypatch.setattr(os, "open", observe_open)
-    try:
-        io.writev_at(str(path), 0, (source, aligned))
-        assert path.read_bytes() == b"x" * length + b"y" * length
-        assert flags and all(mode & os.O_DIRECT for mode in flags)
-    finally:
-        source.release()
-        aligned.release()
-        aligned_owner.close()
-
-
-def test_vectored_file_io_many_reuses_direct_file_handle(tmp_path, monkeypatch) -> None:
-    alignment = _probe_direct_io(str(tmp_path))
-    if alignment is None:
-        pytest.skip("temporary filesystem does not support O_DIRECT")
-    memory_alignment, offset_alignment = alignment
-    io = AlignedFileIO(str(tmp_path), use_direct=True)
-    path = tmp_path / "direct-ranges.bin"
-    length = offset_alignment
-    io.prepare(str(path), length, 4)
-
-    source_owners = [_aligned_view(length, memory_alignment) for _ in range(2)]
-    source_views = [view for _, view in source_owners]
-    payloads = [bytes([index + 31]) * length for index in range(2)]
-    for view, payload in zip(source_views, payloads, strict=True):
-        view[:] = payload
-    destination_owners = [_aligned_view(length, memory_alignment) for _ in range(4)]
-    destination_views = [view for _, view in destination_owners]
-
-    flags = []
-    open_file = os.open
-
-    def observe_open(path, mode, *args, **kwargs):
-        flags.append(mode)
-        return open_file(path, mode, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", observe_open)
-    try:
-        io.writev_at_many(str(path), ((0, source_views), (2 * length, source_views)))
-        io.readv_at_many(
-            str(path),
-            ((0, destination_views[:2]), (2 * length, destination_views[2:])),
-        )
-        assert [bytes(view) for view in destination_views] == payloads * 2
-        assert len(flags) == 2
-        assert all(mode & os.O_DIRECT for mode in flags)
-    finally:
-        for view in (*source_views, *destination_views):
-            view.release()
-        for mapping, _ in (*source_owners, *destination_owners):
-            mapping.close()
-
-
-def test_vectored_file_io_many_keeps_per_range_alignment_fallback(tmp_path, monkeypatch) -> None:
-    alignment = _probe_direct_io(str(tmp_path))
-    if alignment is None:
-        pytest.skip("temporary filesystem does not support O_DIRECT")
-    memory_alignment, offset_alignment = alignment
-    if memory_alignment == 1:
-        pytest.skip("filesystem accepts every buffer address")
-    io = AlignedFileIO(str(tmp_path), use_direct=True)
-    path = tmp_path / "mixed-ranges.bin"
-    length = offset_alignment
-    io.prepare(str(path), length, 5)
-
-    storage, misaligned = _misaligned_view(length, memory_alignment)
-    aligned_owner, aligned = _aligned_view(length, memory_alignment)
-    misaligned[:] = b"m" * length
-    aligned[:] = b"a" * length
-    flags = []
-    open_file = os.open
-
-    def observe_open(path, mode, *args, **kwargs):
-        flags.append(mode)
-        return open_file(path, mode, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", observe_open)
-    try:
-        io.writev_at_many(
-            str(path),
-            ((1, (misaligned, aligned)), (3 * length, (aligned, aligned))),
-        )
-        assert path.read_bytes() == (
-            b"\0" + b"m" * length + b"a" * length + b"\0" * (length - 1) + b"a" * (2 * length)
-        )
-        assert len(flags) == 2
-        assert any(mode & os.O_DIRECT for mode in flags)
-        assert any(not mode & os.O_DIRECT for mode in flags)
-    finally:
-        misaligned.release()
-        aligned.release()
-        aligned_owner.close()
-        del storage
+    assert backend._batch_io_v2([transfer], concurrent_read, read_pool) == {
+        PoolName.KV: [True, True]
+    }
+    assert len(set(workers)) == 2
+    backend.close()
+    assert read_pool._shutdown

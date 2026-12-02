@@ -15,11 +15,7 @@ from typing_extensions import override
 from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 
-from furiosa_opt_engine.cache_file import (
-    DEFAULT_READ_THREADS,
-    DEFAULT_WRITE_THREADS,
-    AlignedFileIO,
-)
+from furiosa_opt_engine.cache_file import CacheFileIO
 from furiosa_opt_vllm.offload import pool as host_pool
 
 if TYPE_CHECKING:
@@ -28,8 +24,6 @@ if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
 logger = logging.getLogger(__name__)
-# One file-I/O batch and its per-worker scratch are capped at 64 MiB.
-_LAYER_IO_BATCH_MAX_BYTES = 64 << 20
 
 
 def _noop() -> None:
@@ -41,7 +35,7 @@ class _ChunkStore:
 
     def __init__(
         self,
-        file_io: AlignedFileIO,
+        file_io: CacheFileIO,
         path: str,
         page_bytes: int,
         pages: int,
@@ -76,7 +70,7 @@ class _ChunkStore:
             )
             with ExitStack() as accesses:
                 views = [accesses.enter_context(cache.buffer(index).access()) for index in buffers]
-                if len(views) == 1 and cache.buffer_bytes <= _LAYER_IO_BATCH_MAX_BYTES:
+                if len(views) == 1:
                     # One-block chunks already have the native layer-major byte order.
                     self.file_io.writev_at(self.temporary, 0, views)
                 else:
@@ -111,7 +105,7 @@ class _LoadProgress:
 
 
 class FuriosaFileSystemTierManager(FileSystemTierManager):
-    """Keep vLLM's lookup and file naming while reading pinned buffers with aligned I/O."""
+    """Keep vLLM's lookup and file naming while reading and writing pinned pages."""
 
     def __init__(
         self,
@@ -120,17 +114,8 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
         tier_type: str,
         **options: object,
     ) -> None:
-        options.setdefault("n_read_threads", DEFAULT_READ_THREADS)
-        options.setdefault("n_write_threads", DEFAULT_WRITE_THREADS)
         super().__init__(offloading_spec, primary_kv_view, tier_type, **options)
-        directory = os.path.dirname(self.file_mapper.get_config_file_path())
-        # Request O_DIRECT when the filesystem and range support it. The file-I/O layer falls back
-        # when the filesystem or a range cannot satisfy direct-I/O rules.
-        self._file_io = AlignedFileIO(directory, use_direct=True)
-        if not self._file_io.use_direct:
-            logger.warning(
-                "O_DIRECT is unavailable for %s; using buffered filesystem I/O", directory
-            )
+        self._file_io = CacheFileIO()
         self._blocks_per_chunk = offloading_spec.blocks_per_chunk
         self._num_chunks = offloading_spec.num_chunks
         self._engine_id = offloading_spec.config.engine_id
@@ -238,7 +223,7 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
         try:
             with ExitStack() as accesses:
                 views = [accesses.enter_context(cache.buffer(index).access()) for index in buffers]
-                if len(views) == 1 and cache.buffer_bytes <= _LAYER_IO_BATCH_MAX_BYTES:
+                if len(views) == 1:
                     self._file_io.readv_at(path, 0, views)
                 else:
                     self._file_io.readv_at_many(path, _layer_vectors(views, file_layout))
@@ -259,29 +244,13 @@ def _layer_vectors(
     layout: Iterable[host_pool.FilePageSegment],
 ) -> Iterable[tuple[int, list[memoryview]]]:
     file_offset = 0
-    batch_offset = 0
-    batch_bytes = 0
-    vectors: list[memoryview] = []
-    try:
-        for layer in layout:
-            for buffer in buffers:
-                cursor = layer.host_offset
-                end = cursor + layer.page_bytes
-                while cursor < end:
-                    size = min(end - cursor, _LAYER_IO_BATCH_MAX_BYTES - batch_bytes)
-                    vectors.append(buffer[cursor : cursor + size])
-                    cursor += size
-                    batch_bytes += size
-                    file_offset += size
-                    if batch_bytes == _LAYER_IO_BATCH_MAX_BYTES:
-                        yield batch_offset, vectors
-                        for vector in vectors:
-                            vector.release()
-                        vectors = []
-                        batch_offset = file_offset
-                        batch_bytes = 0
-        if vectors:
-            yield batch_offset, vectors
-    finally:
-        for vector in vectors:
-            vector.release()
+    for layer in layout:
+        vectors = [
+            buffer[layer.host_offset : layer.host_offset + layer.page_bytes] for buffer in buffers
+        ]
+        try:
+            yield file_offset, vectors
+        finally:
+            for vector in vectors:
+                vector.release()
+        file_offset += len(buffers) * layer.page_bytes

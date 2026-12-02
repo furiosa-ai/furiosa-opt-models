@@ -16,10 +16,15 @@ from furiosa_opt_sglang.mooncake import FuriosaHiCacheMooncake
 class _Page:
     def __init__(self, size: int) -> None:
         self.bytes = bytearray(size)
+        self.active = 0
 
     @contextmanager
     def access(self):
-        yield memoryview(self.bytes)
+        self.active += 1
+        try:
+            yield memoryview(self.bytes)
+        finally:
+            self.active -= 1
 
 
 class _Pages:
@@ -33,6 +38,9 @@ class _Pages:
 
     def buffer(self, index: int) -> _Page:
         return self.pages[index]
+
+    def regions(self) -> list[tuple[int, int]]:
+        return [(0x1000, 16), (0x3000, 16)]
 
 
 class _HostPool:
@@ -55,16 +63,50 @@ class _Store:
     def __init__(self) -> None:
         self.put: tuple[list[str], list[int], list[int]] | None = None
         self.get: tuple[list[str], list[int], list[int]] | None = None
+        self.values: dict[str, bytes] = {}
+        self.host_cache: _Pages | None = None
+        self.registered: list[tuple[int, int]] = []
+        self.unregistered: list[int] = []
+        self.fail_registration: int | None = None
+        self.fail_unregistration: int | None = None
+
+    def register_buffer(self, address: int, size: int) -> int:
+        self.registered.append((address, size))
+        return -1 if address == self.fail_registration else 0
+
+    def unregister_buffer(self, address: int) -> int:
+        self.unregistered.append(address)
+        return -1 if address == self.fail_unregistration else 0
+
+    def close(self) -> None:
+        pass
+
+    def _check_guards(self, addresses: list[int]) -> None:
+        if self.host_cache is None:
+            return
+        pages = {
+            ctypes.addressof(ctypes.c_ubyte.from_buffer(page.bytes)): page
+            for page in self.host_cache.pages
+        }
+        assert all(pages[address].active > 0 for address in addresses)
 
     def batch_is_exist(self, keys: list[str]) -> list[int]:
-        return [0] * len(keys)
+        return [int(key in self.values) for key in keys]
 
     def batch_put_from(self, keys: list[str], addresses: list[int], sizes: list[int]) -> list[int]:
+        self._check_guards(addresses)
         self.put = (keys, addresses, sizes)
+        self.values.update(
+            (key, ctypes.string_at(address, size))
+            for key, address, size in zip(keys, addresses, sizes, strict=True)
+        )
         return [0] * len(keys)
 
     def batch_get_into(self, keys: list[str], addresses: list[int], sizes: list[int]) -> list[int]:
+        self._check_guards(addresses)
         self.get = (keys, addresses, sizes)
+        for key, address, size in zip(keys, addresses, sizes, strict=True):
+            ctypes.memmove(address, self.values[key], size)
         return sizes
 
 
@@ -82,28 +124,82 @@ def _backend() -> tuple[FuriosaHiCacheMooncake, _HostPool, _Store]:
     backend.should_split_heads = False
     backend._use_group_semantics = False
     backend.store = store
+    store.host_cache = host_pool.host_cache
     return backend, host_pool, store
 
 
-@pytest.mark.parametrize("is_set", [False, True])
-def test_store_uses_the_registered_host_pages_directly(is_set: bool) -> None:
+def test_store_round_trips_registered_pages_while_holding_page_guards() -> None:
     backend, host_pool, store = _backend()
     keys = ["key-0", "key-1"]
     indices = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    expected = [bytes(range(1, 9)), bytes(range(11, 19))]
+    for page, payload in zip(host_pool.host_cache.pages, expected, strict=True):
+        page.bytes[:] = payload
 
-    succeeded = backend._transfer(keys, indices, is_set=is_set)
-
-    assert succeeded == [True, True]
-    recorded = store.put if is_set else store.get
-    assert recorded is not None
-    recorded_keys, addresses, sizes = recorded
+    assert backend._transfer(keys, indices, writing=True) == [True, True]
+    put = store.put
+    assert put is not None
+    storage_keys, addresses, sizes = put
     expected_addresses = [
         ctypes.addressof(ctypes.c_ubyte.from_buffer(page.bytes))
         for page in host_pool.host_cache.pages[:2]
     ]
-    assert recorded_keys == ["key-0_2_1_rngd_format", "key-1_2_1_rngd_format"]
+    assert storage_keys == ["key-0_2_1_rngd_format", "key-1_2_1_rngd_format"]
     assert addresses == expected_addresses
     assert sizes == [8, 8]
+    assert [store.values[key] for key in storage_keys] == expected
+
+    for page in host_pool.host_cache.pages[:2]:
+        page.bytes[:] = bytes(8)
+    assert backend._transfer(keys, indices, writing=False) == [True, True]
+    assert [bytes(page.bytes) for page in host_pool.host_cache.pages[:2]] == expected
+    assert store.get is not None
+    assert store.get[1] == expected_addresses
+    assert all(page.active == 0 for page in host_pool.host_cache.pages)
+
+
+def _registration_backend() -> tuple[FuriosaHiCacheMooncake, _HostPool, _Store]:
+    backend, host_pool, store = _backend()
+    backend._engine_host_pool = None
+    backend._page_format = None
+    backend.storage_config = SimpleNamespace(tp_size=1, pp_size=1, attn_cp_size=1)
+    host_pool.layout = SimpleNamespace(layer_ranges=[[(0, 8)]])
+    host_pool.layer_num = 1
+    host_pool.dtype = "bf16"
+    host_pool.start_layer = 0
+    host_pool.end_layer = 1
+    return backend, host_pool, store
+
+
+def test_registers_and_unregisters_every_pinned_slab() -> None:
+    backend, host_pool, store = _registration_backend()
+
+    backend._register_host_pool(host_pool)
+
+    assert store.registered == [(0x1000, 16), (0x3000, 16)]
+    assert backend._registered_regions == [0x1000, 0x3000]
+    backend.close()
+    assert store.unregistered == [0x3000, 0x1000]
+
+
+def test_partial_registration_rolls_back_all_regions_and_preserves_failures() -> None:
+    backend, host_pool, store = _registration_backend()
+    store.fail_registration = 0x3000
+    store.fail_unregistration = 0x1000
+
+    with pytest.raises(RuntimeError, match="failed to register pinned host region 0x3000") as error:
+        backend._register_host_pool(host_pool)
+
+    assert store.registered == [(0x1000, 16), (0x3000, 16)]
+    assert store.unregistered == [0x1000]
+    assert backend._engine_host_pool is host_pool
+    assert backend._registered_regions == [0x1000]
+    assert any("rollback failed" in note for note in error.value.__notes__)
+
+    store.fail_unregistration = None
+    backend.close()
+    assert store.unregistered == [0x1000, 0x1000]
+    assert backend._registered_regions == []
 
 
 def test_store_key_uses_upstream_rank_namespace() -> None:

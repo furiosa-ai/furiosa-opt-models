@@ -72,7 +72,7 @@ transfer.wait()
 
 ## Copy cache pages to host memory
 
-`Cache.layout()` derives a packed host-buffer layout from the cache's logical groups. `Copier` binds the cache's device storage and transfer queue to that layout. `HostBufferPool.buffer_count_for_budget(page_bytes, budget_bytes)` computes how many complete pages fit after rounding the budget up to 256 MiB slabs. Pass that count to `HostBufferPool(buffer_bytes, buffer_count)` to allocate equal-sized pinned pages. By default each page has a separate allocation. Set `max_allocation_bytes=256 MiB` to pack pages into exact 256 MiB slabs; the final slab is padded, and only complete pages are exposed. `regions()` reports the exact slab addresses and sizes for framework transports that register pinned memory; keep the pool alive until those registrations end.
+`Cache.layout()` derives a packed host-buffer layout from the cache's logical groups. `Copier` binds the cache's device storage and transfer queue to that layout. `HostBufferPool.buffer_count_for_budget(page_bytes, budget_bytes)` computes `budget_bytes // page_bytes`, so exposed pages stay within the framework budget. Pass that count to `HostBufferPool(buffer_bytes, buffer_count)` to allocate equal-sized pinned pages. By default each page has a separate allocation. Set `max_allocation_bytes=256 MiB` to pack pages into fixed-size 256 MiB slabs; each physical allocation remains 256 MiB, including a partially used final slab. `regions()` reports the exact slab addresses and sizes for framework transports that register pinned memory; keep the pool alive until those registrations end.
 
 ```python
 layout = cache.layout()  # All cache groups, in ascending logical-group ID order.
