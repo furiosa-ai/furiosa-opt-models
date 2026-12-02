@@ -9,6 +9,11 @@ on:
 
 permissions: {contents: read, packages: read}
 
+# A job container runs a step with `sh` unless told otherwise, and the steps are bash.
+defaults:
+  run:
+    shell: bash
+
 env:
   HF_HOME: /root/.cache/huggingface
   FURIOSA_OPT_REFERENCES: /root/.cache/furiosa-opt-models/references
