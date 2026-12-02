@@ -3,8 +3,8 @@
 
 use crate::ops::vector::{Restore, Scaled};
 use crate::specialize::contraction;
-use crate::tensor::form::BlockScaled;
 use crate::tensor::form::nvfp4::{Early, Held, Scale, Scales, W4A16};
+use crate::tensor::form::{BlockScaled, sharded::Sharded};
 use crate::tensor::memory::Memory;
 use crate::tensor::{parallel::Chip, scalar};
 use core::borrow::Borrow;
@@ -51,6 +51,23 @@ impl<In: AxisName, Out: AxisName, X: M> Matrix<X> for HbmTensor<bf16, X, m![Out,
         at: usize,
     ) -> DmTensor<bf16, X, T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> {
         T::to_dm(device, self, at)
+    }
+}
+
+impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, X: M, T> Matrix<X>
+    for Sharded<In, Out, WI, WO, X, T>
+where
+    T: Borrow<HbmTensor<bf16, X, m![Out, In]>>,
+{
+    type In = In;
+    type Out = Out;
+
+    fn tile<S: Tiling<In, Out>>(
+        &self,
+        device: &mut Device,
+        at: usize,
+    ) -> DmTensor<bf16, X, S::Cluster, S::Slices, m![{ S::Rows }, { S::Inputs }]> {
+        self.tensor().tile::<S>(device, at)
     }
 }
 

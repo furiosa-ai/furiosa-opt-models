@@ -9,10 +9,14 @@ use furiosa_opt_std::prelude::*;
 use crate::load::quantization::fp8 as online;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::tensor::memory::Memory;
+use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 
 pub mod fp8;
+pub mod grouped;
 pub mod nvfp4;
+pub mod rounded;
+pub mod sharded;
 pub mod split;
 
 /// Codes of `E` in [output, input] order with one `S` scale for each block of them, the scales
@@ -531,7 +535,8 @@ impl<In: AxisName, Out: AxisName, C, W, T> Nvfp4<In, Out, C, W, T> {
 
 /// Retained parameter of shape `S` on chips `Chips`, held as `T`: its BF16 HBM tensor, a borrow
 /// of it in a borrowed tree, or the codes and scales of a quantized form.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(T))]
 pub struct Weight<S: M, Chips: M = m![1], T = HbmTensor<bf16, Chips, S>> {
     #[load(rename = "")]
     tensor: T,

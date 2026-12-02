@@ -13,7 +13,7 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --test qwen3_bf16 \
   -- --include-ignored --test-threads 1
 ```
 
-A test that opens a device is ignored by default, so `--include-ignored` runs it with the others.
+Some tests that open a device are marked `#[ignore]`. Use `--include-ignored` to run them with the others.
 The first build on a new compiler revision is slow.
 To test one numerical operation, run a models test such as `adds_elementwise` with `-p furiosa-opt-models`.
 
@@ -32,11 +32,57 @@ python -m pytest integrations/furiosa-opt-sglang/tests  # SGLang
 
 A test that compares with [reference outputs](#reference-outputs) reads them from [`FURIOSA_OPT_REFERENCES`](../reference/environment.md#tests).
 
+## Test MiniMax H3
+
+The H3 kernel and composition tests use synthetic inputs and run in the normal models test suite on up to four RNGD chips.
+To run the four-chip attention and exchange case, select four free chips before starting.
+
+```bash
+FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
+cargo furiosa-opt test -p furiosa-opt-models --release --lib \
+  ops::collective::prefix::tests::attention::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
+  -- --exact --test-threads 1
+```
+
+The normal engine suite skips residency tests marked `#[ignore]`.
+Depending on the case, these tests require explicitly selected chips, page-locked host memory from `/dev/dma_heap/system`, or both.
+Select four free chips and use a host that provides page-locked memory to run the full residency group.
+
+```bash
+FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
+cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
+  -- --include-ignored --test-threads 1
+```
+
+### H3 reference tests
+
+Install the vLLM plugin with its `omni` extra.
+Supply a local FL2VA checkpoint and place the private GPU reference files in `MiniMaxAI--MiniMax-H3@42ed227/` under [`FURIOSA_OPT_REFERENCES`](../reference/environment.md#tests).
+The tag directory contains `manifest.json`, `inputs.safetensors`, and `outputs.safetensors`.
+Select four free chips and pass `--h3` to enable the tests.
+
+```bash
+FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
+FURIOSA_H3_CHECKPOINT=/path/to/MiniMax-H3/FL2VA \
+FURIOSA_OPT_REFERENCES=/private/references \
+python -m pytest --h3 integrations/furiosa-opt-vllm/tests/test_minimax_h3.py
+```
+
+`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference.
+The test enters after text encoding and calls the Omni components directly.
+Text-encoder numerical comparison and HTTP serving measurements require separate runs.
+The same test file covers callback failure, cache recovery, and queued reset.
+The tests compare media in memory and fail if the local checkpoint or reference files are missing or incompatible.
+Keep reference files and test logs in private storage.
+
 ## Reference outputs
 
 A reference output is what the upstream framework returns for one fixed request, recorded on the hardware it runs on.
 A test compares with it when that framework cannot run beside the test, as vLLM-Omni's GPU pipeline cannot run beside an RNGD test.
 It is never our own output, which would only pin today's behavior ([Assert against an oracle](../design/testing.md#assert-against-an-oracle)).
+
+The [H3 reference tests](#h3-reference-tests) use the same tag layout with private files supplied locally.
+The following workflow applies to checkpoints with a published inventory reference.
 
 Each reference is a release of this repository, tagged `references/<org>--<name>@<revision>` with the first seven characters of the checkpoint revision.
 An inventory row names it in `reference`.

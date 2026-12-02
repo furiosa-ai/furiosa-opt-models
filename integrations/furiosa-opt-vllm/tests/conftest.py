@@ -119,6 +119,15 @@ INVENTORY: Final = TypeAdapter(Inventory).validate_json(
 JSON: Final = TypeAdapter[JsonValue](JsonValue)
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.getgroup("h3").addoption(
+        "--h3",
+        action="store_true",
+        default=False,
+        help="run H3 tests with a local checkpoint and private reference outputs",
+    )
+
+
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     if "row" in metafunc.fixturenames:
         rows = [row for row in INVENTORY["models"] if row["task"] == metafunc.module.TASK]
@@ -127,11 +136,16 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     cells = features("vLLM")
+    disabled = pytest.mark.skip(reason="H3 requires explicit --h3 and private local inputs")
     for item in items:
         for mark in item.iter_markers("feature"):
             support = cells[mark.args[0]]
             if not support.supported:
                 item.add_marker(pytest.mark.skip(reason=support.reason))
+        if item.get_closest_marker("h3") is not None and not item.config.getoption(
+            "h3", default=False
+        ):
+            item.add_marker(disabled)
 
 
 @pytest.hookimpl(wrapper=True)
@@ -278,11 +292,20 @@ def post(url: str, request: BaseModel, reply: type[Reply]) -> Reply:
 
 
 @pytest.fixture(scope="module")
-def reference(row: Row) -> Path:
-    """The row's reference outputs, where the checkpoints action downloads them."""
+def reference_tag(row: Row) -> str:
+    """The reference release named by the inventory row."""
     if "reference" not in row:
         raise LookupError(f"{row['id']} documents no reference outputs")
-    return Path(os.environ["FURIOSA_OPT_REFERENCES"], row["reference"])
+    return row["reference"]
+
+
+@pytest.fixture(scope="module")
+def reference(reference_tag: str) -> Path:
+    """Locate reference outputs by tag under the configured local directory."""
+    root = os.environ.get("FURIOSA_OPT_REFERENCES")
+    if not root:
+        pytest.fail("Set FURIOSA_OPT_REFERENCES to the reference outputs directory", pytrace=False)
+    return Path(root, reference_tag)
 
 
 @pytest.fixture

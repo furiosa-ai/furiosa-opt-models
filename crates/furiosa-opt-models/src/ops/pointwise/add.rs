@@ -1,6 +1,6 @@
 //! Elementwise sums, in FP32 and rounded once.
 
-use super::{Flat, Float, Window};
+use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::normalization::span::{self, Owned};
@@ -8,11 +8,12 @@ use crate::ops::normalization::{
     Chunk, Cluster, Element, FeatureSlices, Offset, Spread, Tile, TilePart, TileRows,
 };
 use crate::ops::pointwise::gated;
+use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, live::Live};
 use furiosa_opt_std::prelude::*;
 
 /// Elementwise sum of two tensors in the same layout.
-#[derive(Clone, Default, DeviceSend, Load)]
+#[derive(Clone, Default, DeviceSend, Load, Residency)]
 pub struct Add;
 
 /// FP32 partial sums in any common DM layout, streamed together without a VRF-sized
@@ -53,6 +54,40 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, E: M + 'static>
             .commit();
         // SAFETY: inverse of the local flattening above.
         unsafe { output.reshape() }
+    }
+}
+
+/// One ordinary pointwise window from each operand, preserving the HBM mapper's rounding.
+impl<D: Float, S: M + 'static, Chips: M> Op<&(Rows<D, S, Chips>, Rows<D, S, Chips>)> for Add {
+    type Output = Rows<D, S, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (left, right): &(Rows<D, S, Chips>, Rows<D, S, Chips>),
+    ) -> Self::Output {
+        let right: Registers<S, Chips> = device
+            .sub
+            .begin(right.view())
+            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .to_vrf();
+        let sum: Rows<f32, S, Chips> = device
+            .main
+            .begin(left.view())
+            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &right)
+            .vector_widen_concat::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .vector_final()
+            .commit_trim::<m![{ Width<S> } % 8]>()
+            .commit();
+        D::narrow(device, sum)
     }
 }
 
@@ -211,14 +246,15 @@ impl<W: AxisName, R: AxisName, Chips: M>
             .fetch::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
             .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
             .to_vrf::<TilePart<W, VECTORS>>();
-        let input_to_dm = |device: &mut Device,
-                           at: usize,
-                           tile: &mut Tile<f32, R, W, VECTORS, Chips>| {
+        let input_tile = |at| {
             input
                 .view()
                 .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 # (R / ({ T<W> })), R % ({ T<W> }), W]>(at)
-                .to_dm_view(&mut device.tdma, tile.view_mut());
         };
+        let input_to_dm =
+            |device: &mut Device, at: usize, tile: &mut Tile<f32, R, W, VECTORS, Chips>| {
+                input_tile(at).to_dm_view(&mut device.tdma, tile.view_mut());
+            };
         let branch_to_dm =
             |device: &mut Device, at: usize, tile: &mut Tile<bf16, R, W, VECTORS, Chips>| {
                 branch
@@ -263,10 +299,7 @@ impl<W: AxisName, R: AxisName, Chips: M>
                 .commit_trim::<m![W % 8]>()
                 .commit_view(sum.view_mut());
         };
-        let (mut first, mut second): (
-            Tile<f32, R, W, VECTORS, Chips>,
-            Tile<f32, R, W, VECTORS, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        let mut first: Tile<f32, R, W, VECTORS, Chips> = DmTensor::new();
         let (mut update, mut next): (
             Tile<bf16, R, W, VECTORS, Chips>,
             Tile<bf16, R, W, VECTORS, Chips>,
@@ -277,10 +310,15 @@ impl<W: AxisName, R: AxisName, Chips: M>
         ) = (DmTensor::new(), DmTensor::new());
         input_to_dm(&mut *device, 0, &mut first);
         branch_to_dm(&mut *device, 0, &mut update);
-        if const { R::SIZE / TileRows::<W, VECTORS>::SIZE > 1 } {
-            input_to_dm(&mut *device, 1, &mut second);
-            branch_to_dm(&mut *device, 1, &mut next);
-        }
+        // The first DMA owns this slot so rolled layers can reuse its address on refill.
+        let mut second: Tile<f32, R, W, VECTORS, Chips> =
+            if const { R::SIZE / TileRows::<W, VECTORS>::SIZE > 1 } {
+                let loaded = input_tile(1).to_dm(&mut device.tdma);
+                branch_to_dm(&mut *device, 1, &mut next);
+                loaded
+            } else {
+                DmTensor::new()
+            };
         for pair in 0..tiles / 2 {
             let at = 2 * pair;
             add(&mut *device, (&first, &update), &mut kept);

@@ -3,6 +3,7 @@
 
 use crate::Module;
 use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
 pub use choice::Either;
 pub use collection::{Stacked, View};
 pub use each::Each;
@@ -30,7 +31,7 @@ impl<X, Env> Module<X, Env, &mut ()> for Identity {
 }
 
 /// Returns the first element of an input pair.
-#[derive(Clone, Default, DeviceSend, Load)]
+#[derive(Clone, Default, DeviceSend, Load, Residency)]
 pub struct First;
 
 impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for First {

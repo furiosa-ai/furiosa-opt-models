@@ -25,6 +25,7 @@ use crate::load::Load;
 
 use crate::Module;
 
+use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 mod appended;
@@ -105,7 +106,8 @@ pub struct Context<Positions, Write, Read> {
 
 /// Projects the same input independently into query, key and value rows; each reads under the
 /// name its family gives it.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Query, Key, Value))]
 pub struct Projection<Query, Key = Query, Value = Key> {
     #[load(rename = "")]
     pub query: Query,
@@ -140,7 +142,8 @@ where
 }
 
 /// Projects QKV, normalizes Q and K independently and leaves V unchanged.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Projection, QueryNorm, KeyNorm))]
 pub struct NormalizedQkv<Projection, QueryNorm, KeyNorm> {
     #[load(rename = "")]
     pub projection: Projection,
@@ -194,7 +197,8 @@ where
 }
 
 /// Projects Q/K/V, stores them in the cache, attends over the history and projects the result.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Qkv, Cache, Attend, Project))]
 pub struct Attention<Qkv, Cache, Attend, Project> {
     #[load(rename = "")]
     pub qkv: Qkv,
