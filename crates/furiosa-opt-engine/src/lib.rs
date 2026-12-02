@@ -24,8 +24,8 @@
 mod function;
 
 pub mod decoder;
-pub mod encoder;
 pub mod diffusion;
+pub mod encoder;
 pub mod load;
 pub mod registry;
 pub mod residency;
