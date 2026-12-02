@@ -110,7 +110,7 @@ jobs:
             exit 1
           fi
           uv pip install --python "$RUNNER_TEMP/vllm-nixl/bin/python" --torch-backend cpu \
-            "${engine_wheels[0]}" "${vllm_wheels[0]}[nixl]" pytest
+            "${engine_wheels[0]}" "${vllm_wheels[0]}" pytest
       - name: Test engine host staging and vLLM bounded NIXL
         if: inputs.nixl_adapter
         working-directory: ${{ runner.temp }}
