@@ -122,8 +122,6 @@ jobs:
           git diff --exit-code -- crates/furiosa-opt-engine/python
       - if: ${{ !cancelled() }}
         run: sccache --show-stats
-      - if: ${{ always() }}
-        run: df -h "$GITHUB_WORKSPACE"; du -sh target "${XDG_CACHE_HOME:-$HOME/.cache}" 2>/dev/null || true
       - run: tar -I 'gzip -1' -cf products.tar.gz -C products .
       - uses: actions/upload-artifact@v4
         with:
@@ -193,8 +191,6 @@ jobs:
           uv run --only-group dev --no-sync python -m mypy.stubtest furiosa_opt_engine
       - if: ${{ !cancelled() }}
         run: sccache --show-stats
-      - if: ${{ always() }}
-        run: df -h "$GITHUB_WORKSPACE"; du -sh target "${XDG_CACHE_HOME:-$HOME/.cache}" 2>/dev/null || true
       - run: tar -I 'gzip -1' -cf products.tar.gz -C products .
       - uses: actions/upload-artifact@v4
         with:
