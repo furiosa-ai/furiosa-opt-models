@@ -77,12 +77,13 @@ jobs:
       # SGLang pins a pre-release dependency, which uv resolves only when allowed.
       - if: matrix.framework == 'sglang'
         run: uv pip install --prerelease=allow --torch-backend cpu products/furiosa_opt_{engine,sglang}-*.whl pytest
+      # The engine suite is framework-neutral; run it once in the vLLM matrix job.
+      - if: matrix.framework == 'vllm'
+        working-directory: ${{ runner.temp }}
+        run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-engine/tests"
       # Run outside the checkout so the installed wheel, not the source package, is imported.
       - working-directory: ${{ runner.temp }}
-        run: |
-          pytest -p no:cacheprovider \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-engine/tests" \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-$FRAMEWORK/tests"
+        run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-$FRAMEWORK/tests"
         env:
           FRAMEWORK: ${{ matrix.framework }}
       # A contract test of a task that `vllm bench serve` cannot send records its request latency.
