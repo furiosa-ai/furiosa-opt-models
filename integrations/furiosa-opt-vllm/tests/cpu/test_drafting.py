@@ -141,6 +141,7 @@ class Model:
     )
     kv_cache: str = "bfloat16"
     rows: int = ROWS
+    prompt_slots: int | None = None
     window: int = 2048
     output: engine.decoder.Output = field(default_factory=lambda: engine.decoder.Output.TOKENS)
     # Every call's requests, in call order.
