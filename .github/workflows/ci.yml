@@ -40,6 +40,9 @@ jobs:
               - 'integrations/furiosa-opt-engine/tests/test_cache_transfer.py'
               - 'integrations/furiosa-opt-vllm/furiosa_opt_vllm/nixl.py'
               - 'integrations/furiosa-opt-vllm/tests/test_nixl_staging.py'
+              - 'integrations/furiosa-opt-sglang/furiosa_opt_sglang/{nixl,staging}.py'
+              - 'integrations/furiosa-opt-sglang/furiosa_opt_sglang/cache/{__init__,pages,registration}.py'
+              - 'integrations/furiosa-opt-sglang/tests/{test_nixl,test_staging}.py'
 
   build:
     if: >-

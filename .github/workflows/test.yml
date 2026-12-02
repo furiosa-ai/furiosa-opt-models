@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       nixl_adapter:
-        description: Run focused vLLM NIXL staging tests.
+        description: Run focused vLLM and SGLang NIXL staging tests.
         type: boolean
         default: false
 
@@ -120,3 +120,24 @@ jobs:
           "$RUNNER_TEMP/vllm-nixl/bin/python" -m pytest -p no:cacheprovider \
             "$GITHUB_WORKSPACE/integrations/furiosa-opt-vllm/tests/test_staging.py" \
             "$GITHUB_WORKSPACE/integrations/furiosa-opt-vllm/tests/test_nixl_staging.py"
+      - name: Install SGLang NIXL test environment
+        if: inputs.nixl_adapter
+        run: |
+          python -m venv "$RUNNER_TEMP/sglang-nixl"
+          shopt -s nullglob
+          engine_wheels=(products/build-wheel/furiosa_opt_engine-*.whl)
+          sglang_wheels=(products/build-wheel/furiosa_opt_sglang-*.whl)
+          if (( ${#engine_wheels[@]} != 1 || ${#sglang_wheels[@]} != 1 )); then
+            echo "expected one engine and one SGLang wheel under products/build-wheel" >&2
+            exit 1
+          fi
+          # The mocked host tests need SGLang's connector contracts, not its optional NIXL SDK.
+          uv pip install --prerelease=allow --python "$RUNNER_TEMP/sglang-nixl/bin/python" \
+            "${engine_wheels[0]}" "${sglang_wheels[0]}" pytest
+      - name: Test SGLang bounded NIXL staging
+        if: inputs.nixl_adapter
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$RUNNER_TEMP/sglang-nixl/bin/python" -m pytest -p no:cacheprovider \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_nixl.py" \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_staging.py"
