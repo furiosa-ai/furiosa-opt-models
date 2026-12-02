@@ -14,10 +14,6 @@ runs:
     - id: assets
       shell: bash
       run: |
-        if ! command -v gh; then
-          sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get -o Acquire::Retries=5 install -yqq gh
-        fi
         # The `compiler` release caches the installed compiler per pin and the Rust SDK; a repository
         # without it starts empty.
         gh release view compiler > /dev/null 2>&1 ||

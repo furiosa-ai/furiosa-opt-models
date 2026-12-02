@@ -18,7 +18,7 @@ env:
 jobs:
   build:
     uses: ./.github/workflows/build.yml
-    permissions: {actions: read, contents: write}
+    permissions: {actions: read, contents: write, packages: read}
 
   bench:
     needs: build
