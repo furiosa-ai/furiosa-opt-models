@@ -17,7 +17,6 @@ use core::f32::consts::TAU;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-
 use crate::ops::attention::{RowGroups, TileGroups};
 use crate::ops::vector::Zip;
 use crate::tensor::{axis::Lanes, parallel::Chip};

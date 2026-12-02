@@ -21,10 +21,10 @@ pub use shared::Shared;
 
 pub use stored::{Source, Stored};
 
+use crate::Module;
 use crate::load::Load;
 use crate::modules::generic::schedule::{Begin, IntoStream, Slot, Stream};
 use crate::tensor::live::Live;
-use crate::Module;
 use core::task::Poll;
 
 use crate::tensor::memory::residency::Residency;

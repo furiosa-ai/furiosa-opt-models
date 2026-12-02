@@ -1,11 +1,11 @@
 //! A projection stage that positions the queries and keys it projects.
 
+use super::Front;
 use crate::Module;
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
 use crate::modules::generic::schedule::{IntoStream, Slot, Stream};
 use crate::tensor::live::Live;
-use super::Front;
 use core::task::Poll;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
