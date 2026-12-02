@@ -442,6 +442,7 @@ impl<M: llama::nvfp4::Mode> Root for llama::nvfp4::ForCausalLM<M> {
 impl Root for llama::fp8::ForCausalLM {
     type Size = llama::fp8::Size;
     type Place = launch::Tokens<llama::fp8::Size>;
+    type LogitsPlace = Self::Place;
     type Row = m![1];
     type Adapting = Infallible;
 }
