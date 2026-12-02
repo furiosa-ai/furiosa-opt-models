@@ -117,7 +117,12 @@ fn fp8_cache_refuses_other_qwen3_precision_combinations() {
         .kv_cache(Dtype::F8_E4M3)
         .parse(&QWEN3_8B_FP8.checkpoint())
         .unwrap_err();
-    assert!(matches!(error, LoadError::Unsupported { .. }), "{error}");
+    assert!(matches!(
+        error,
+        LoadError::Unsupported { ref name, ref reason }
+            if name == "kv_cache"
+                && reason == "Qwen3ForCausalLM checkpoint supports KV cache dtype(s) [BF16], not F8_E4M3"
+    ));
 
     let error = LoadOptions::new()
         .quantization(Quantization::Fp8PerTensor)
