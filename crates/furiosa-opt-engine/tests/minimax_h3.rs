@@ -1,6 +1,8 @@
 //! H3 load-option refusals at the engine's checkpoint boundary.
 
-use furiosa_opt_engine::{Checkpoint, LoadError, LoadOptions, Quantization};
+use furiosa_opt_engine::{
+    Checkpoint, DecoderLoadOptions, EncoderLoadOptions, LoadError, Quantization,
+};
 use safetensors::Dtype;
 use serde_json::json;
 
@@ -15,17 +17,19 @@ fn refuses_h3_decoder_options_before_documents_and_weights() {
     )
     .unwrap();
     for (options, field) in [
-        (LoadOptions::new().chips(1).unwrap(), "chips"),
-        (LoadOptions::new().chips(8).unwrap(), "chips"),
-        (LoadOptions::new().kv_cache(Dtype::BF16), "kv_cache"),
-        (LoadOptions::new().layers(0..50), "layers"),
-        (LoadOptions::new().batch_invariant(), "batch_invariant"),
+        (DecoderLoadOptions::new().chips(1).unwrap(), "chips"),
+        (DecoderLoadOptions::new().chips(8).unwrap(), "chips"),
+        (DecoderLoadOptions::new().kv_cache(Dtype::BF16), "kv_cache"),
+        (DecoderLoadOptions::new().layers(0..50), "layers"),
         (
-            LoadOptions::new().quantization(Quantization::Fp8PerTensor),
+            DecoderLoadOptions::new().batch_invariant(),
+            "batch_invariant",
+        ),
+        (
+            DecoderLoadOptions::new().quantization(Quantization::Fp8PerTensor),
             "quantization",
         ),
-        (LoadOptions::new().adapters(), "adapters"),
-        (LoadOptions::new().encoder(), "encoder"),
+        (DecoderLoadOptions::new().adapters(), "adapters"),
     ] {
         match options
             .parse(&source)
@@ -41,12 +45,19 @@ fn refuses_h3_decoder_options_before_documents_and_weights() {
                     "batch_invariant" => "H3 uses its original attention tiling",
                     "quantization" => "H3 loads its checkpoint precision",
                     "adapters" => "the MiniMaxH3Pipeline FL2VA implementation takes no adapter",
-                    "encoder" => "H3 loads as one complete pipeline",
                     _ => unreachable!(),
                 };
                 assert_eq!(reason, expected);
             }
             other => panic!("{field}: {other:?}"),
         }
+    }
+
+    match EncoderLoadOptions::new().parse(&source) {
+        Err(LoadError::Unsupported { name, reason }) => {
+            assert_eq!(name, "encoder");
+            assert_eq!(reason, "H3 loads as one complete pipeline");
+        }
+        other => panic!("expected pipeline-only refusal, got {other:?}"),
     }
 }
