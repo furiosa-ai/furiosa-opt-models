@@ -382,10 +382,10 @@ class HbmTensor:
 @typing.final
 class HostBuffer:
     r"""
-    Host memory that copies read and write, page-locked where the system provides it. Call
-    `access()` on a buffer from `HostBufferPool` before using its buffer protocol. Release that view
-    before submitting a direct transfer from the buffer; queued copier transfers wait for the view.
-    Wait for the corresponding `Transfer` or `Copy` before reusing bytes.
+    Python binding for a runtime host allocation or a byte-range view into one. Call `access()` on
+    a buffer from `HostBufferPool` before using its buffer protocol. Release that view before
+    submitting a direct transfer from the buffer; queued copier transfers wait for the view. Wait
+    for the corresponding `Transfer` or `Copy` before reusing bytes.
     """
     def __new__(cls, source: int | typing_extensions.Buffer) -> HostBuffer:
         r"""
@@ -430,12 +430,12 @@ class HostBuffer:
 @typing.final
 class HostBufferPool:
     r"""
-    Fixed-size pinned host buffers, packed into same-sized pinned allocations.
+    Fixed-size pinned host buffers, packed as whole pages into bounded allocations.
     """
 
-    MAX_ALLOCATION_BYTES: builtins.int = 268435456
+    MAX_PACKED_ALLOCATION_BYTES: builtins.int = 268435456
     r"""
-    Maximum size of one pinned allocation.
+    Maximum size of a pinned allocation containing multiple buffers.
     """
     @staticmethod
     def buffer_count_for_budget(
@@ -455,19 +455,19 @@ class HostBufferPool:
         buffer_bytes: builtins.int,
         buffer_count: builtins.int,
         *,
-        max_allocation_bytes: builtins.int | None = None,
+        max_packed_allocation_bytes: builtins.int | None = None,
     ) -> HostBufferPool:
         r"""
-        Allocate equal-sized logical buffers in fixed-size pinned allocation slabs.
+        Allocate equal-sized pinned buffers, packing whole pages into backing allocations.
 
         Args:
-            max_allocation_bytes: Backing-allocation slab size. Each allocation uses this exact
-                size, including padding in the final allocation. Defaults to `buffer_bytes`,
-                which keeps each logical buffer in its own allocation.
+            max_packed_allocation_bytes: Maximum size of an allocation containing multiple buffers.
+                Each allocation uses an exact whole-page size. Buffers larger than this limit get
+                their own allocation at `buffer_bytes`.
 
         Raises:
-            ValueError: A size or count is zero, the slab is smaller than a logical buffer or
-                larger than 256 MiB, or total size overflows.
+            ValueError: A size or count is zero, the packed allocation limit exceeds 256 MiB, or
+                total size overflows.
             MemoryError: The pool metadata cannot be allocated.
             RuntimeError: Host memory could not be allocated or page-locked.
         """
