@@ -130,6 +130,39 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     assert error.value.option == option
 
 
+@pytest.mark.parametrize("quantization", ["modelopt_fp4", "modelopt"])
+def test_refuses_native_nvfp4_option_on_bf16_checkpoint(quantization: str) -> None:
+    """An explicit native NVFP4 method must not leave a BF16 checkpoint unquantized."""
+    arguments = prepare_server_args(
+        ["--model-path", "Qwen/Qwen3-1.7B", "--quantization", quantization]
+    )
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "quantization"
+    assert "NVFP4" in error.value.requirement
+
+
+@pytest.mark.parametrize(
+    "quantization", [None, "modelopt", "modelopt_fp4"], ids=["auto", "modelopt", "native-option"]
+)
+@pytest.mark.feature("Native quantized checkpoints")
+def test_accepts_native_nvfp4_checkpoint(quantization: str | None) -> None:
+    """The checkpoint config works by default and with SGLang's matching native option."""
+    flags = [
+        "--model-path",
+        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+        "--revision",
+        "bdb54e24298451af785c0ac63c1b485e9b7400a2",
+        "--kv-cache-dtype",
+        "bf16",
+        "--disable-radix-cache",
+    ]
+    if quantization is not None:
+        flags.extend(["--quantization", quantization])
+    arguments = prepare_server_args(flags)
+    arguments.resolve_once()
+
+
 @pytest.mark.feature("FP8 KV cache", when="unsupported")
 @pytest.mark.parametrize("dtype", ["fp8_e4m3"])
 def test_refuses_unserved_cache(dtype: str) -> None:

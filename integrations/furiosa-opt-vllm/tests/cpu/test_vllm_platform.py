@@ -721,6 +721,40 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
 
 
 @pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize("named", [None, "modelopt_fp4"], ids=["detected", "native-option"])
+@pytest.mark.feature("Native quantized checkpoints")
+def test_keeps_native_nvfp4(named: str | None, tmp_path: Path) -> None:
+    """The pinned ModelOpt NVFP4 config loads from its declaration or vLLM's native option."""
+    AutoConfig.from_pretrained(
+        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+        revision="bdb54e24298451af785c0ac63c1b485e9b7400a2",
+    ).save_pretrained(tmp_path)
+    arguments = EngineArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        kv_cache_dtype="bfloat16",
+        skip_tokenizer_init=True,
+        quantization=named,
+    )
+    config = arguments.create_engine_config()
+    assert config.model_config.quantization == "modelopt_fp4"
+    assert config.cache_config.cache_dtype == "bfloat16"
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.feature("Native quantized checkpoints")
+def test_refuses_modelopt_nvfp4_metadata_fp8_cache(tmp_path: Path) -> None:
+    """vLLM's ModelOpt-derived FP8 default is refused for a model compiled with BF16 cache."""
+    AutoConfig.from_pretrained(
+        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+        revision="bdb54e24298451af785c0ac63c1b485e9b7400a2",
+    ).save_pretrained(tmp_path)
+    refusal = refused(EngineArgs(model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True))
+    assert refusal.option == "model"
+    assert "bf16" in refusal.requirement.lower() or "bfloat16" in refusal.requirement.lower()
+
+
+@pytest.mark.usefixtures("platform_env")
 def test_refuses_kernels(served: Path) -> None:
     """Startup reports a model refusal when its architecture has no compiled kernels."""
 
