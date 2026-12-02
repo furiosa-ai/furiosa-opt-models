@@ -80,11 +80,29 @@ impl<'a, A, const N: usize> Binding<'a, A, N> {
         std::array::from_fn(|slot| self.selection::<R, K>(slot))
     }
 
-    /// Selections only for slots used by call rows, in slot order.
+    /// Kernel order moves used request slots first while preserving their relative slot order.
+    pub(super) fn kernel_order(&self) -> [usize; N] {
+        let mut order = [0; N];
+        let mut next = 0;
+        for used in [true, false] {
+            for slot in 0..N {
+                if self.used[slot] != used {
+                    continue;
+                }
+                order[next] = slot;
+                next += 1;
+            }
+        }
+        order
+    }
+
+    /// Selections for used slots in `kernel_order` order.
     pub(super) fn used_selections<R: AxisName, K: AxisName>(
         &self,
+        kernel_order: [usize; N],
     ) -> impl Iterator<Item = Vec<i32>> + '_ {
-        (0..N)
+        kernel_order
+            .into_iter()
             .filter(|&slot| self.used[slot])
             .map(|slot| self.selection::<R, K>(slot))
     }
@@ -195,14 +213,28 @@ mod tests {
         let only_first = Binding::<_, SLOTS>::new(&adapters, vec![Some(0), None, Some(0)]).unwrap();
         assert_eq!(only_first.used(), [true, false]);
         let all = only_first.selections::<Axis<4>, Axis<2>>();
-        let used: Vec<_> = only_first.used_selections::<Axis<4>, Axis<2>>().collect();
+        let used: Vec<_> = only_first
+            .used_selections::<Axis<4>, Axis<2>>(only_first.kernel_order())
+            .collect();
         assert_eq!(used, vec![all[0].clone()]);
 
-        let only_second = Binding::<_, SLOTS>::new(&adapters, vec![Some(1)]).unwrap();
+        let only_second = Binding::<_, SLOTS>::new(&adapters, vec![Some(1); 4]).unwrap();
         assert_eq!(only_second.used(), [false, true]);
         let all = only_second.selections::<Axis<4>, Axis<2>>();
-        let used: Vec<_> = only_second.used_selections::<Axis<4>, Axis<2>>().collect();
-        assert_eq!(used, vec![all[1].clone()]);
+        let order = only_second.kernel_order();
+        assert_eq!(order, [1, 0]);
+        assert_eq!(order.map(|slot| only_second.used()[slot]), [true, false]);
+        assert_eq!(
+            order.map(|slot| only_second.held()[slot]),
+            [&second, &first]
+        );
+        let used: Vec<_> = only_second
+            .used_selections::<Axis<4>, Axis<2>>(order)
+            .collect();
+        let one = bf16::from_f32(1.0).to_bits();
+        let all_one = i32::from(one) | (i32::from(one) << 16);
+        assert_eq!(used, vec![vec![all_one; 4]]);
+        assert_eq!(used[0], all[1]);
 
         assert_eq!(
             Binding::<_, SLOTS>::new(&adapters, vec![Some(0), Some(1)])
@@ -250,6 +282,11 @@ mod tests {
             binding.used(),
             std::array::from_fn(|slot| slot == 0 || slot == N - 1)
         );
+        let expected_order: Vec<_> = (0..N)
+            .filter(|&slot| binding.used()[slot])
+            .chain((0..N).filter(|&slot| !binding.used()[slot]))
+            .collect();
+        assert_eq!(binding.kernel_order().to_vec(), expected_order);
 
         let actual = binding.selections::<Axis<4>, Axis<2>>();
         let one = bf16::from_f32(1.0).to_bits();
