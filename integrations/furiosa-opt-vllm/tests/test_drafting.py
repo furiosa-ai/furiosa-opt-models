@@ -137,6 +137,7 @@ class Model:
         )
     )
     rows: int = ROWS
+    prompt_slots: int | None = None
     window: int = 2048
     kv_cache: str = "bfloat16"
     output: engine.decoder.Output = field(default_factory=lambda: engine.decoder.Output.TOKENS)
