@@ -14,6 +14,11 @@ on:
 
 permissions: {contents: read, packages: read}
 
+# A job container runs a step with `sh` unless told otherwise, and the steps are bash.
+defaults:
+  run:
+    shell: bash
+
 env:
   GH_TOKEN: ${{ github.token }}
   CARGO_TERM_COLOR: always
