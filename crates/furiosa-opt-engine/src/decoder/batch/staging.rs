@@ -251,6 +251,7 @@ mod tests {
             let limits = Limits {
                 window: 64,
                 rows: Envelope::SIZE,
+                prompt_slots: None,
                 cache: CacheSpec {
                     pools: vec![Pool {
                         block: 16,

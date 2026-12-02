@@ -286,6 +286,7 @@ mod tests {
         Limits {
             window: 64,
             rows: 8,
+            prompt_slots: None,
             cache: CacheSpec {
                 pools: vec![Pool { block, bytes: 64 }],
                 groups: vec![Group {

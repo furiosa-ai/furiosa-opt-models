@@ -857,7 +857,7 @@ mod tests {
             ),
             (
                 Declared::parse(&nested(Some(&compressed))),
-                r#"found "nvfp4-pack-quantized", compiled "float-quantized""#,
+                r#"found "nvfp4-pack-quantized", compiled "float-quantized" or "naive-quantized""#,
             ),
             (
                 Declared::parse(&nested(Some(

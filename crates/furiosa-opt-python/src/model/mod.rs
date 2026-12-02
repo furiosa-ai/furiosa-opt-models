@@ -334,6 +334,12 @@ impl Decoder {
         self.served.limits().rows
     }
 
+    /// Multi-row requests per call, or None when only the row budget applies.
+    #[getter]
+    fn prompt_slots(&self) -> Option<usize> {
+        self.served.limits().prompt_slots
+    }
+
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self) -> Output {

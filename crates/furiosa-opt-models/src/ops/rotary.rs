@@ -14,7 +14,6 @@ use core::f32::consts::FRAC_PI_2;
 use core::f32::consts::TAU;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 use crate::ops::attention::full::heads::tiles;
 use crate::ops::linear::Groups;

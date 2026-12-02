@@ -101,6 +101,11 @@ class Decoder:
         Rows of one call at most, across its requests.
         """
     @property
+    def prompt_slots(self) -> builtins.int | None:
+        r"""
+        Multi-row requests per call, or None when only the row budget applies.
+        """
+    @property
     def output(self) -> decoder.Output:
         r"""
         What a call returns of each kept row.

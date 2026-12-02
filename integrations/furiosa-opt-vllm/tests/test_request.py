@@ -11,6 +11,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
 from furiosa_opt_vllm.generation import draw, record, report
+from furiosa_opt_vllm.generation.sequence import prompt_prefix
 from furiosa_opt_vllm.request import update
 from furiosa_opt_vllm.runner import Runner
 from furiosa_opt_vllm.selection import Sampling
@@ -269,3 +270,15 @@ def test_restores_pending(runner: Runner) -> None:
     assert runner.draws == {}
     update(runner, replace(SchedulerOutput.make_empty(), finished_req_ids={"a"}))
     assert runner.requests == {} and runner.draws == {}
+
+
+def test_prompt_prefix() -> None:
+    decode = [str(i) for i in range(16)]
+    prompts = [req for req in decode for _ in range(16)]
+    assert prompt_prefix(decode, 8) == 16
+    assert prompt_prefix(prompts[:128], 8) == 128
+    assert prompt_prefix(prompts[:144], 8) == 128
+    mixed = ["decode", *prompts[:240]]
+    assert prompt_prefix(mixed, 8) == 129
+    assert prompt_prefix(mixed[129:], 8) == 112
+    assert prompt_prefix(mixed, None) == 241

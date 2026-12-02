@@ -34,6 +34,21 @@ def token_ids(input: list[int] | NDArray[np.float32]) -> list[int]:
             assert_never(input)
 
 
+def prompt_prefix(ids: list[str], slots: int | None) -> int:
+    """Length of the prefix whose multi-row runs fit the decoder's prompt slots."""
+    if slots is None or len(ids) < 2 * (slots + 1):
+        return len(ids)
+    start = 0
+    for _, run in groupby(ids):
+        count = sum(1 for _ in run)
+        if count > 1:
+            if slots == 0:
+                return start
+            slots -= 1
+        start += count
+    return start
+
+
 def forward(
     runner: Runner,
     model: Decoder,
@@ -54,6 +69,9 @@ def forward(
         if adapters is not None
         else {}
     )
+    if model.model is None:
+        raise RuntimeError(RELEASED)
+    prompt_slots = model.model.prompt_slots
     pending = dict(scheduled)
     sampled: dict[str, list[tuple[engine.HbmTensor, int]]] = {}
     logits: dict[str, list[torch.Tensor]] = {}
@@ -90,6 +108,8 @@ def forward(
         embedded, group = next(groupby(queries, key=lambda row: row[2] is not None))
         rows = list(islice(group, runner.state.rows))
         ids = [row[0] for row in rows]
+        end = prompt_prefix(ids, prompt_slots)
+        del rows[end:], ids[end:]
         positions = [row[1] for row in rows]
         requests = [runner.requests[req_id] for req_id in ids]
         held = (

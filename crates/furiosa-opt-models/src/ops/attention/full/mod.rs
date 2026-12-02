@@ -21,7 +21,6 @@ use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
 use core::marker::{ConstParamTy, PhantomData};
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HostBuffer;
 
 /// The attention op, as the FP8 execution form's files implement it from here.
 pub(crate) use super::Attention;

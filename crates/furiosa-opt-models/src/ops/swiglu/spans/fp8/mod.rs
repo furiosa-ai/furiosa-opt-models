@@ -12,11 +12,15 @@ use crate::tensor::form::{Projections, fp8};
 use crate::tensor::mapping;
 use activation::*;
 use contract::*;
+
 use input::*;
 use spread::*;
 use transfer::*;
 
 mod activation;
+pub mod channel;
+mod channel_compute;
+mod channel_down;
 mod compute;
 mod contract;
 mod down;
@@ -25,7 +29,7 @@ mod spread;
 mod transfer;
 
 const WAVE: usize = 256;
-axes![Copies = 32, Side = 2, Panels = 3];
+axes![Copies = 32, Side = 2, Panels = 3, DownGroups = 4];
 
 pub(crate) type Panel<H, I> =
     DmTensor<f8e4m3, Chip, Cluster<I>, Partition<H, I>, m![{ Out<I> }, { K<H> }]>;
@@ -50,10 +54,11 @@ type Lanes<H, I, Rows> = TrfTensor<
 >;
 /// The down projection's eight blocks of hidden outputs, one a slice of each output block.
 type DownSlice<H, I> = m![H / (H / 8), { Blocks<I> }];
-pub(crate) type Down<H, I> =
-    DmTensor<f8e4m3, Chip, Cluster<I>, DownSlice<H, I>, m![H % (H / 8), I % 64]>;
+pub(crate) type Down<H, I, const B: usize = 64> =
+    DmTensor<f8e4m3, Chip, Cluster<I>, DownSlice<H, I>, m![H % (H / 8), I % { B }]>;
 type Product<H, I, Rows> = DmTensor<bf16, Chip, Cluster<I>, DownSlice<H, I>, m![Rows, I % 64]>;
-type Activation<H, I, Rows> = DmTensor<f8e4m3, Chip, Cluster<I>, DownSlice<H, I>, m![Rows, I % 64]>;
+type Activation<H, I, Rows, const B: usize = 64> =
+    DmTensor<f8e4m3, Chip, Cluster<I>, DownSlice<H, I>, m![Rows, I % { B }]>;
 type Spread<I, Rows, E> =
     DmTensor<E, Chip, Cluster<I>, Slice<I, Rows>, m![Panels, Rows % (Rows / 8), I % 64]>;
 type Scale<H, I, Rows> = DmTensor<bf16, Chip, Cluster<I>, m![H / 16], m![Rows]>;
@@ -157,7 +162,7 @@ impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 1>> for DownWeights<H, I
         ))
     }
 }
-type Channels<I, Rows> = DmTensor<f32, Chip, Cluster<I>, Slice<I, Rows>, m![{ Out<I> }]>;
+type Channels<I, Rows, D = f32> = DmTensor<D, Chip, Cluster<I>, Slice<I, Rows>, m![{ Out<I> }]>;
 
 /// Gate/up weight pair `panel`, the weights of 1024 inputs, written on chip.
 impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<usize>>
@@ -166,12 +171,7 @@ impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<usize>>
     type Output = GateUp<Hidden, Intermediate>;
 
     fn forward(&self, context: &mut Device, Begin(panel): Begin<usize>) -> Self::Output {
-        self.0
-            .view()
-            .tile::<m![Hidden / 1024], 1, m![Term, Hidden / 1024 = 1 # (Hidden / 1024),
-                Intermediate / (Intermediate / 64), Hidden % 1024 / 128, { Out<Intermediate> },
-                Hidden % 128]>(panel)
-            .to_dm(&mut context.tdma)
+        stage_gate_up(context, &self.0, panel)
     }
 }
 
@@ -203,8 +203,6 @@ impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<usize>>
     }
 }
 
-/// The down projection begun before any product arrives: the place its first weight panel lands
-/// in, which it does when the place is given back, e.g. at an attention's boundary.
 impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<Begin<()>>>
     for DownWeights<Hidden, Intermediate>
 {
@@ -227,6 +225,19 @@ impl<Hidden: AxisName, Intermediate: AxisName> Op<&mut Down<Hidden, Intermediate
             .tile::<m![{ Out<Intermediate> } / 64], 1, StoredPanel<Hidden, Intermediate>>(0)
             .to_dm_view(&mut context.tdma, down.view_mut());
     }
+}
+
+fn stage_gate_up<Hidden: AxisName, Intermediate: AxisName>(
+    context: &mut Device,
+    stored: &HbmTensor<f8e4m3, Chip, Blocked<Hidden, Intermediate>>,
+    panel: usize,
+) -> GateUp<Hidden, Intermediate> {
+    stored
+        .view()
+        .tile::<m![Hidden / 1024], 1, m![Term, Hidden / 1024 = 1 # (Hidden / 1024),
+                Intermediate / (Intermediate / 64), Hidden % 1024 / 128, { Out<Intermediate> },
+                Hidden % 128]>(panel)
+        .to_dm(&mut context.tdma)
 }
 
 #[cfg(test)]

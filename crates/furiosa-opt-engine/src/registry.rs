@@ -188,6 +188,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
         "LlamaForCausalLM",
         &[
             Implementation::of::<llama::nvfp4::ForCausalLM>(),
+            Implementation::of::<llama::fp8::ForCausalLM>(),
             Implementation::of::<launch::Model<llama::Size<"8B">, form::Affine>>(),
         ],
     ),
