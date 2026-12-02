@@ -1,5 +1,7 @@
 //! A short native W8A8 continuation through the engine's checkpoint and request boundaries.
-use furiosa_opt_engine::decoder::{Cache, Instance, Keep, Request, Rows, Served};
+use furiosa_opt_engine::decoder::{
+    Cache, Instance, Keep, LogitsPlace, Request, Root, Rows, Served,
+};
 use furiosa_opt_engine::{Checkpoint, Tiling};
 use furiosa_opt_models::models::decoder::attention::llama::fp8::ForCausalLM;
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
@@ -16,6 +18,11 @@ const PROMPT: [i32; 27] = [
 /// Independent PyTorch W8A8 reference using the frozen vLLM v0.8.4 token quantizer,
 /// FP32 attention scores through softmax, and BF16 O/MLP partial-storage boundaries.
 const CONTINUATION: [i32; 8] = [720, 12465, 425, 220, 16, 25, 27647, 374];
+
+#[test]
+fn channel_fp8_root_does_not_claim_a_vocabulary_score_path() {
+    assert!(!<<ForCausalLM as Root>::LogitsPlace as LogitsPlace>::SUPPORTED);
+}
 
 fn checkpoint() -> Checkpoint {
     let output = Command::new("uvx")
