@@ -162,7 +162,7 @@ def forward(
                             values = paged.forward(runner, model.model.logits, call, feed)
                             host = values.to_host().numpy()
                             vocab = runner.vllm_config.model_config.get_vocab_size()
-                            read = Scored(torch.as_tensor(host).float()[:, :vocab])
+                            read = Scored(torch.as_tensor(host)[:, :vocab])
                         else:
                             read = Sampled(paged.forward(runner, model.model.forward, call, feed))
                     case engine.decoder.Output.SCORES:
