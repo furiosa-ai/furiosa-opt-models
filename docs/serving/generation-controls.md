@@ -12,7 +12,7 @@ Required and named function choices use the same constrained decoding path. Both
 
 Custom logits processors edit each step's vocabulary scores before token selection. vLLM uses its V1 `--logits-processors` interface, and SGLang uses `--enable-custom-logit-processor` with a request's `custom_logit_processor` and `custom_params`.
 
-The engine applies token constraints after custom processors, so a processor cannot restore a token excluded by a JSON, regex or tool grammar. Sampling modifiers remain framework-specific: vLLM delegates supported penalties, minimum-token and `logit_bias` options to its native sampler; SGLang refuses penalties, `min_new_tokens`, `logit_bias`, sampling masks and beam search.
+vLLM keeps its existing processor contract. SGLang's native sampling order is penalties, grammar mask, `logit_bias`, then custom logits processors; the adapter passes shared scores and native sampling state to `Runner.sample` so SGLang owns that order. SGLang supports frequency, presence and repetition penalties, `min_new_tokens`, `logit_bias`, and returned sampling masks through its native sampler. Per-row sampling-mask lists must match the input batch size and cannot be combined with `n > 1`; scalar flags follow SGLang's parallel-sample expansion. A one-item list on a single request is accepted as its scalar flag. Sampling masks retain SGLang's top-k and scheduler/backend restrictions. Beam search remains unsupported because it uses SGLang's separate beam-row and KV-cache scheduler path.
 
 ## Watermarking
 

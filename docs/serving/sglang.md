@@ -70,6 +70,6 @@ A STANDALONE draft model loads on the target's chips and shares their memory; it
 
 The plugin answers unsupported requests with HTTP 400 before the scheduler runs them:
 
-- Penalties, `min_new_tokens`, `logit_bias` (even an empty one), beam search, sampling masks and strict thinking.
+- Beam search and strict thinking. Native sampling penalties, `min_new_tokens`, `logit_bias`, and sampling-mask output are supported on the vocabulary-score path; beam search uses a separate scheduler and KV-cache path.
 - Input embeddings and embedding overrides (`input_embeds`, `positional_embed_overrides`, `embed_overrides`) in place of token IDs.
 - Images, video and audio.

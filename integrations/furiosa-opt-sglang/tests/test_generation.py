@@ -2,15 +2,27 @@
 
 from collections.abc import Sequence
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast, final
 
 import pytest
+import sglang.srt.layers.sampler as native_sampler
 import torch
+from sglang.srt.constrained.base_grammar_backend import GrammarMask as NativeGrammarMask
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.watermarking.core import force_watermark_tokens
 
 import furiosa_opt_engine as engine
 import furiosa_opt_engine.generation as engine_generation
 import furiosa_opt_sglang.generation as generation
 from furiosa_opt_sglang.generation import _assemble_logits, _sample_logits, _TextSealState
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+    from furiosa_opt_sglang.runner import Runner as PluginRunner
 
 
 def test_textseal_adapter_matches_native_dual_key_selection(
@@ -236,3 +248,104 @@ def test_sampling_cleanup_reuses_precomputed_request_slots(
 
     assert runner.selected == {}
     torch.testing.assert_close(result.next_token_ids, torch.tensor([3]), atol=0, rtol=0)
+
+
+def test_native_sampling_order_and_greedy_mask_result_are_forwarded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native preprocessors order score transforms and return the greedy support carrier."""
+    grammar_inputs: list[torch.Tensor] = []
+
+    class GrammarMask:
+        def apply(self, logits: torch.Tensor) -> None:
+            grammar_inputs.append(logits.clone())
+            logits[:, 2] = -10
+
+    sampling = SamplingBatchInfo(
+        temperatures=torch.ones(2),
+        top_ps=torch.ones(2),
+        top_ks=torch.ones(2, dtype=torch.int64),
+        min_ps=torch.zeros(2),
+        is_all_greedy=True,
+        is_any_greedy=True,
+        need_top_p_sampling=False,
+        need_top_k_sampling=False,
+        need_min_p_sampling=False,
+        vocab_size=4,
+        grammar_mask=cast(NativeGrammarMask, cast(object, GrammarMask())),
+        acc_additive_penalties=torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]),
+        has_custom_logit_processor=True,
+        custom_params=[{}, {}],
+        has_watermark_candidates=False,
+        logit_bias=torch.tensor([[0.0, 2.0, 3.0, 0.0], [3.0, 0.0, 3.0, 0.0]]),
+        return_sampling_masks=[False, True],
+        sampling_mask_batch_indices=torch.tensor([1]),
+    )
+
+    def update_regex_mask(_sampling: SamplingBatchInfo) -> None:
+        # This test supplies an already-built grammar mask; server grammar tests cover compilation.
+        return
+
+    monkeypatch.setattr(SamplingBatchInfo, "update_regex_vocab_mask", update_regex_mask)
+
+    def custom(logits: torch.Tensor, _sampling: SamplingBatchInfo) -> None:
+        _ = logits.mul_(2)
+
+    monkeypatch.setattr(native_sampler, "apply_custom_logit_processor", custom)
+
+    def init_forward_batch(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace()
+
+    monkeypatch.setattr(ForwardBatch, "init_new", init_forward_batch)
+
+    @final
+    class Runner:
+        selected: dict[int, object] = {7: object(), 8: object()}
+        watermark_state: object | None = None
+
+        def sample(self, output: LogitsProcessorOutput, forward: ForwardBatch) -> torch.Tensor:
+            assert forward.sampling_info is sampling
+            logits_output = output.next_token_logits
+            assert logits_output is not None
+            _ = ModelRunner._preprocess_logits(  # pyright: ignore[reportPrivateUsage]
+                cast(ModelRunner, cast(object, self)), output, sampling
+            )
+            _ = native_sampler.Sampler._preprocess_logits(  # pyright: ignore[reportPrivateUsage]
+                cast(native_sampler.Sampler, object()), logits_output, sampling
+            )
+            tokens = torch.tensor([2, 3])
+            batch_indices = sampling.sampling_mask_batch_indices
+            assert batch_indices is not None
+            output.sampling_mask_output = native_sampler.Sampler._build_greedy_sampling_mask_output(  # pyright: ignore[reportPrivateUsage]
+                cast(native_sampler.Sampler, object()),
+                batch_indices,
+                tokens,
+                None,
+            )
+            return tokens
+
+    logits = torch.zeros((2, 4), dtype=torch.float32)
+    result = _sample_logits(
+        cast("PluginRunner", cast(object, Runner())),
+        cast("ScheduleBatch", object()),
+        sampling,
+        logits,
+        [7, 8],
+    )
+
+    torch.testing.assert_close(
+        logits,
+        torch.tensor([[2.0, 4.0, -14.0, 0.0], [6.0, 0.0, -14.0, 0.0]]),
+    )
+    assert len(grammar_inputs) == 1
+    torch.testing.assert_close(grammar_inputs[0][:, 0], torch.tensor([1.0, 0.0]))
+    torch.testing.assert_close(grammar_inputs[0][:, 2], torch.tensor([0.0, 1.0]))
+    assert sampling.has_custom_logit_processor
+    assert sampling.grammar_mask is None
+    assert result.logits_output is not None
+    assert result.logits_output.sampling_mask_output is not None
+    torch.testing.assert_close(
+        result.logits_output.sampling_mask_output.token_ids, torch.tensor([[3]], dtype=torch.int32)
+    )
+    assert result.next_token_ids is not None
+    torch.testing.assert_close(result.next_token_ids, torch.tensor([2, 3]))
