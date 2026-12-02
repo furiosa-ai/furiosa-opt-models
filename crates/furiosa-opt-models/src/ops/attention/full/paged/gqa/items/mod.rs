@@ -796,7 +796,7 @@ impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
         const {
             assert!(G::SIZE == 4 && KvHeads::SIZE == 8 && Head::SIZE == 128 && Q::SIZE == 4096);
         }
-        let rounded = attention.run_wide::<Waves, Rows, H, S, Env, true>(
+        let rounded = attention.run_wide::<Waves, Rows, H, S, Env, bf16, true>(
             dev,
             env,
             (query, attended),
