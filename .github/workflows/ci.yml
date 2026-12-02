@@ -19,9 +19,9 @@ concurrency:
 permissions: {contents: read}
 
 # The RNGD runners are shared, so a pull request runs its tests and only a `bench`-labeled one its
-# measurements, which the nightly run takes otherwise. The merge queue lints only, as a pull
-# request built and tested the tree before it queued; its skipped jobs still report the statuses
-# the branch requires.
+# measurements, which the nightly run takes otherwise; `performance.yml` reports them once the run
+# completes. The merge queue lints only, as a pull request built and tested the tree before it
+# queued; its skipped jobs still report the statuses the branch requires.
 jobs:
   build:
     if: >-
@@ -58,24 +58,13 @@ jobs:
       run: pull-request
       measure: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
 
-  report:
-    needs: bench
-    if: >-
-      !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork &&
-      contains(github.event.pull_request.labels.*.name, 'bench')
-    uses: ./.github/workflows/report.yml
-    permissions: {contents: read, pull-requests: write}
-    with:
-      run: pull-request
-      passed: ${{ needs.bench.result == 'success' }}
-    secrets: &datadog
-      DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
-      DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
-
   publish:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/publish.yml
-    secrets: *datadog
+    permissions: {actions: read, contents: read}
+    secrets:
+      DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
+      DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
 
   deploy:
     if: github.event_name == 'push'

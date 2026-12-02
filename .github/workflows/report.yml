@@ -7,37 +7,45 @@ on:
     inputs:
       run: {description: '`pull-request`, `nightly` or `weekly`.', type: string, required: true}
       passed: {description: Whether every measuring job of the run passed., type: boolean, required: true}
+      measured: {description: Id of the run that measured; this run by default., type: string, default: ''}
+      pull-request: {description: Number of the pull request to comment on., type: string, default: ''}
+      base: {description: Base commit of the pull request., type: string, default: ''}
     secrets:
       DATADOG_API_KEY: {required: true}
       DATADOG_APP_KEY: {required: true}
 
-permissions: {contents: read, pull-requests: write}
+permissions: {actions: read, contents: read, pull-requests: write}
 
 jobs:
   run:
     runs-on: ubuntu-latest
     steps:
-      # The actions that hold the Datadog keys come from the base commit, not the pull request.
+      # The actions that hold the Datadog keys come from the commit this workflow runs at, never
+      # from the pull request it reports.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+      # Another run's artifacts are read with a token; this run's are not.
       - uses: actions/download-artifact@v4
         with:
           pattern: trace-*
           path: trace
           merge-multiple: true
+          run-id: ${{ inputs.measured || github.run_id }}
+          github-token: ${{ inputs.measured && github.token || '' }}
       - uses: actions/download-artifact@v4
         with:
           pattern: sweep-*
           path: sweep
           merge-multiple: true
+          run-id: ${{ inputs.measured || github.run_id }}
+          github-token: ${{ inputs.measured && github.token || '' }}
       - id: metrics
         uses: ./.github/actions/metrics
       - id: performance
         uses: ./.github/actions/datadog
         with:
           path: ${{ steps.metrics.outputs.path }}
-          baseline: ${{ github.event.pull_request.base.sha }}
+          run: ${{ inputs.measured || github.run_id }}
+          baseline: ${{ inputs.base }}
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
       - id: budgets
@@ -49,12 +57,13 @@ jobs:
       - uses: marocchino/sticky-pull-request-comment@v2
         if: ${{ !cancelled() && inputs.run == 'pull-request' }}
         with:
+          number: ${{ inputs.pull-request }}
           message: |
             **Performance: ${{ inputs.passed && job.status || 'failure' }}** · budgets: ${{ steps.budgets.outputs.budgets }} · baseline: ${{ steps.performance.outputs.baseline || 'none' }}
 
-            [CI](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [History](${{ steps.budgets.outputs.history }})
+            [CI](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ inputs.measured || github.run_id }}) · [Report](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [History](${{ steps.budgets.outputs.history }})
 
-            ${{ steps.performance.outputs.regressions || ((job.status != 'success' || !inputs.passed) && 'Measurements or comparison unavailable; see CI.' || '') }}
+            ${{ steps.performance.outputs.regressions || ((job.status != 'success' || !inputs.passed) && 'Measurements or comparison unavailable; see CI and the report.' || '') }}
       # The docs show the latest serving numbers of a nightly run that passed every job.
       - if: inputs.run != 'pull-request' && inputs.passed
         run: |

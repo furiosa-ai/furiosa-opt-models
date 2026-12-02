@@ -1,0 +1,65 @@
+name: performance
+
+# Reports a pull request's measurements once its CI run completes. This workflow runs at main and
+# reads the run's artifacts only, so it holds the Datadog keys and the token that comments, which
+# the run of a fork's pull request does not get.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {contents: read}
+
+jobs:
+  measured:
+    # A run that a newer one cancelled reports nothing.
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions: {actions: read, pull-requests: read}
+    outputs:
+      pull-request: ${{ steps.run.outputs.pull-request }}
+      base: ${{ steps.run.outputs.base }}
+      ran: ${{ steps.run.outputs.ran }}
+      passed: ${{ steps.run.outputs.passed }}
+    steps:
+      - id: run
+        # Explicit bash adds pipefail, so a failed query fails the step instead of reporting nothing.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # The event names no pull request for a fork's run, so the run's head branch and commit
+          # find it; only a `bench`-labeled pull request measures.
+          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f head="$OWNER:$BRANCH" --jq '
+            first(.[] | select(.head.sha == env.COMMIT and any(.labels[]; .name == "bench")))
+            | "pull-request=\(.number)", "base=\(.base.sha)"' >> "$GITHUB_OUTPUT"
+          # A label other than `bench` starts a run that skips every job, which measured nothing.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs" --jq '.jobs[]' |
+            jq -rs '
+            "ran=\(any(.conclusion != "skipped"))",
+            "passed=\(any(.name == "bench / run" and .conclusion == "success"))"' >> "$GITHUB_OUTPUT"
+
+  report:
+    needs: measured
+    if: needs.measured.outputs.pull-request && needs.measured.outputs.ran == 'true'
+    uses: ./.github/workflows/report.yml
+    # A pull request's newer run replaces the report of its older one.
+    concurrency:
+      group: ${{ github.workflow }}-${{ needs.measured.outputs.pull-request }}
+      cancel-in-progress: true
+    permissions: {actions: read, contents: read, pull-requests: write}
+    with:
+      run: pull-request
+      passed: ${{ needs.measured.outputs.passed == 'true' }}
+      measured: ${{ format('{0}', github.event.workflow_run.id) }}
+      pull-request: ${{ needs.measured.outputs.pull-request }}
+      base: ${{ needs.measured.outputs.base }}
+    secrets:
+      DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
+      DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
