@@ -125,7 +125,10 @@ def test_nixl_worker_routes_group_pages_to_engine_layers(
     assert copy_event[1] is cache
     assert copy_event[3] is reservation
     assert copy_event[4] is to_host
-    assert events[0] == ("reserve", [3, 4, 8])
+    assert next(event for event in events if event[0] == "reserve") == (
+        "reserve",
+        [3, 4, 8],
+    )
     assert events[-1] == ("release", reservation)
     routes = copy_event[2]
     assert routes[0].device_pages == (20,)
@@ -135,7 +138,7 @@ def test_nixl_worker_routes_group_pages_to_engine_layers(
     assert [event[0] for event in events] == (
         ["reserve", "copy", "wait", "reorder", "release"]
         if to_host
-        else ["reserve", "reorder", "copy", "wait", "release"]
+        else ["reorder", "reserve", "copy", "wait", "release"]
     )
     reorder_event = next(event for event in events if event[0] == "reorder")
     assert reorder_event[1] == staging_pages
@@ -254,18 +257,18 @@ def test_nixl_worker_reorder_round_trips_segmented_staging_pages(pages) -> None:
     capacity = 5
     shape = (3, 2, 2, 4)
     dtype = torch.int32
-    page_bytes = 3 * 2 * 2 * 4 * torch.empty((), dtype=dtype).element_size()
-    page_bytes = 2 * page_bytes
-    first_backing = bytearray(3 * page_bytes)
-    second_backing = bytearray(2 * page_bytes)
+    layer_page_bytes = 3 * 2 * 2 * 4 * torch.empty((), dtype=dtype).element_size()
+    staging_page_bytes = 2 * layer_page_bytes
+    first_backing = bytearray(3 * staging_page_bytes)
+    second_backing = bytearray(2 * staging_page_bytes)
     segments = nixl._tensor_segments(
         (
             (ctypes.addressof(ctypes.c_ubyte.from_buffer(first_backing)), len(first_backing)),
             (ctypes.addressof(ctypes.c_ubyte.from_buffer(second_backing)), len(second_backing)),
         ),
-        page_bytes,
+        staging_page_bytes,
     )
-    views = object.__new__(nixl.EngineCacheViews)
+    views = nixl.EngineCacheViews.__new__(nixl.EngineCacheViews)
     views.capacity_pages = capacity
     views.segments = segments
     views._segment_starts = tuple(segment.first_page for segment in segments)
@@ -279,9 +282,9 @@ def test_nixl_worker_reorder_round_trips_segmented_staging_pages(pages) -> None:
         layer_segments = []
         for segment in segments:
             raw = segment.page_major.as_strided(
-                (segment.page_count, page_bytes),
-                (page_bytes, 1),
-                storage_offset=layer_index * page_bytes,
+                (segment.page_count, layer_page_bytes),
+                (staging_page_bytes, 1),
+                storage_offset=layer_index * layer_page_bytes,
             )
             engine_pages = raw.view(dtype).view(segment.page_count, *shape)
             engine_pages.copy_(
@@ -297,13 +300,13 @@ def test_nixl_worker_reorder_round_trips_segmented_staging_pages(pages) -> None:
             segments=tuple(layer_segments),
             shape=shape,
             dtype=dtype,
-            page_bytes=page_bytes,
+            page_bytes=layer_page_bytes,
         )
 
     worker = object.__new__(nixl._BoundedNixlWorker)
     views.layers = layers
-    views._transform_scratch = bytearray(4 * page_bytes)
-    views._transform_buffer_bytes = 2 * page_bytes
+    views._transform_scratch = bytearray(4 * layer_page_bytes)
+    views._transform_buffer_bytes = 2 * layer_page_bytes
     views._transform_batch_pages = 2
     views._transform_lock = threading.Lock()
     worker._engine_views = SimpleNamespace(
@@ -321,7 +324,9 @@ def test_nixl_worker_reorder_round_trips_segmented_staging_pages(pages) -> None:
     expected_by_layer = []
     indices = torch.tensor(pages, dtype=torch.long)
     for layer_index, original in enumerate(original_by_layer):
-        nixl_pages = layers[f"layers.{layer_index}"].nixl
+        nixl_pages = torch.cat(
+            [segment.nixl for segment in layers[f"layers.{layer_index}"].segments], dim=0
+        )
         expected = nixl_pages.clone()
         converted = expected.new_empty((len(pages), 2, 3, 8))
         nixl._engine_pages_to_nixl(original[list(pages)], converted)
