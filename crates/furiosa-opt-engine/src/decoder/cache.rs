@@ -280,7 +280,7 @@ impl Cache {
             .collect::<Vec<Option<HbmBuffer>>>();
         for group in &spec.groups {
             let size = layer_sizes[group.layers[0]];
-            if group.kind == Kind::Paged && group.layers.len() > 1 {
+            if matches!(group.kind, Kind::Paged { .. }) && group.layers.len() > 1 {
                 // Keep each paged group's layer pages in one backing allocation. Each alias is
                 // still indexed by stable model layer ID for the decoder and storage adapters.
                 let bytes = size.checked_mul(group.layers.len()).ok_or_else(|| {
