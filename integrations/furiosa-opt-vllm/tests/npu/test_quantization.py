@@ -169,8 +169,10 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
     )
     logits = decoder.logits([request], cache)
     assert logits.shape[0] == 33
-    assert logits.dtype == "float32"
-    actual = torch.from_numpy(logits.to_host().numpy())
+    assert logits.dtype == "bfloat16"
+    host_logits = logits.to_host().numpy()
+    assert str(host_logits.dtype) == "float32"
+    actual = torch.from_numpy(host_logits)
     with torch.inference_mode():
         expected = reference(tokens).logits[0].float()
     assert actual.shape == expected.shape

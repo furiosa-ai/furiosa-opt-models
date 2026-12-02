@@ -370,7 +370,7 @@ def _assemble_logits(
     next_row = 0
     dense = True
     for kept, scores in outputs:
-        host = torch.as_tensor(scores.to_host().numpy()).float()
+        host = torch.as_tensor(scores.to_host().numpy())
         if kept:
             request_rows = torch.tensor([request for request, _ in kept], dtype=torch.int64)
             dense &= request_rows.numel() == host.shape[0] and torch.equal(

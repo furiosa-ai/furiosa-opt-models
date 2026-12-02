@@ -4,9 +4,11 @@ from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, final
 
+import numpy as np
 import pytest
 import sglang.srt.layers.sampler as native_sampler
 import torch
+from numpy.typing import NDArray
 from sglang.srt.constrained.base_grammar_backend import GrammarMask as NativeGrammarMask
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -165,8 +167,8 @@ def test_score_assembly_initializes_only_missing_rows(
         def to_host(self) -> "Scores":
             return self
 
-        def numpy(self) -> list[list[float]]:
-            return self.values
+        def numpy(self) -> NDArray[np.float32]:
+            return np.asarray(self.values, dtype=np.float32)
 
     zero_shapes: list[tuple[int, ...]] = []
     torch_zeros = torch.zeros

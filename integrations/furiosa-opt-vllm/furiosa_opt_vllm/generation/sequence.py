@@ -151,7 +151,7 @@ def forward(
                 if scoring or (final and greedy is None):
                     values = paged.forward(runner, model, call, feed, logits=True)
                     vocab = runner.vllm_config.model_config.get_vocab_size()
-                    read = Scored(torch.as_tensor(values.to_host().numpy()).float()[:, :vocab])
+                    read = Scored(torch.as_tensor(values.to_host().numpy())[:, :vocab])
                 else:
                     read = Sampled(paged.forward(runner, model, call, feed))
             case engine.decoder.Output.SCORES:
