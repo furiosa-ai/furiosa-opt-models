@@ -310,8 +310,7 @@ class Host(OffloadingWorker):
             )
             if self.chunks * self.blocks > page_capacity:
                 raise ValueError(
-                    "vLLM offload chunks exceed the 256 MiB slab capacity "
-                    "for the engine page layout"
+                    "vLLM offload chunks exceed the host page budget for the engine page layout"
                 )
             chunk_bytes = self.layout.buffer_bytes * self.blocks
             if chunk_bytes > self.row_stride:
@@ -332,7 +331,7 @@ class Host(OffloadingWorker):
             self.host_cache = engine.HostBufferPool(
                 self.layout.buffer_bytes,
                 self.chunks * self.blocks,
-                max_allocation_bytes=engine.HostBufferPool.MAX_ALLOCATION_BYTES,
+                max_packed_allocation_bytes=engine.HostBufferPool.MAX_PACKED_ALLOCATION_BYTES,
             )
             self.engine_id = spec.config.engine_id
             self.jobs = Jobs()

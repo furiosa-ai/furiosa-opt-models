@@ -289,17 +289,22 @@ impl HbmBuffer {
     }
 }
 
-/// Host memory that copies read and write, page-locked where the system provides it. Call
-/// `access()` on a buffer from `HostBufferPool` before using its buffer protocol. Release that view
-/// before submitting a direct transfer from the buffer; queued copier transfers wait for the view.
-/// Wait for the corresponding `Transfer` or `Copy` before reusing bytes.
+/// Python binding for a runtime host allocation or a byte-range view into one. Call `access()` on
+/// a buffer from `HostBufferPool` before using its buffer protocol. Release that view before
+/// submitting a direct transfer from the buffer; queued copier transfers wait for the view. Wait
+/// for the corresponding `Transfer` or `Copy` before reusing bytes.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 #[derive(Clone)]
 pub(super) struct HostBuffer {
+    /// Shared runtime allocation. `Arc` shares it across page views and queued DMA; `Mutex`
+    /// protects mutable runtime slicing during access and DMA submission, not DMA completion.
     pub(super) memory: Arc<Mutex<prelude::HostBuffer>>,
+    /// This wrapper's logical byte range within `memory`.
     pub(super) bytes: Range<usize>,
+    /// Per-view exclusion between CPU access and DMA; clones of this view share the gate.
     access: Option<Arc<BufferAccess>>,
+    /// Keeps an acquired Python buffer view active for its full exported lifetime.
     guard: Option<Arc<AccessGuard>>,
 }
 
@@ -311,7 +316,7 @@ struct BufferAccessState {
     waiting_accesses: usize,
 }
 
-/// Coordinates host access and one DMA transfer for a pool-backed buffer.
+/// Coordinates CPU access and DMA for one logical host buffer, not its whole allocation.
 #[derive(Default)]
 pub(super) struct BufferAccess {
     state: Mutex<BufferAccessState>,

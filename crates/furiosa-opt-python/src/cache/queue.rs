@@ -313,12 +313,13 @@ impl Chunk {
         if self.coalesced {
             return self.transfer_coalesced(executor, core);
         }
-        if self.pages.len() > 1
-            && self
-                .pages
+        // Use the shared-allocation path even for one page so its allocation mutex is released
+        // after DMA submission; another page in the same allocation can then submit concurrently.
+        if self.pages.first().is_some_and(|first| {
+            self.pages
                 .iter()
-                .all(|page| page.allocation_index == self.pages[0].allocation_index)
-        {
+                .all(|page| page.allocation_index == first.allocation_index)
+        }) {
             return self.transfer_shared_allocation(executor, core);
         }
         let _accesses = self
@@ -505,7 +506,8 @@ impl Chunk {
         if layout.bytes == 0 {
             return Ok(());
         }
-        let windows = layout.window_ranges(crate::host_buffer_pool::MAX_HOST_ALLOCATION_BYTES)?;
+        let windows =
+            layout.window_ranges(crate::host_buffer_pool::MAX_PACKED_ALLOCATION_LIMIT_BYTES)?;
         let stage_bytes = windows
             .iter()
             .map(|range| range.end - range.start)

@@ -251,16 +251,18 @@ class Host(HostKVCache):
         if self.page_num == 0:
             raise ValueError("SGLang HiCache host budget cannot fit one cache page")
         self.size = self.page_num * self.page_size
-        pages_per_slab = engine.HostBufferPool.MAX_ALLOCATION_BYTES // self.layout.buffer_bytes
-        slab_count = self.page_num.div_ceil(pages_per_slab)
+        pages_per_allocation = max(
+            1,
+            engine.HostBufferPool.MAX_PACKED_ALLOCATION_BYTES // self.layout.buffer_bytes,
+        )
+        allocation_count = self.page_num.div_ceil(pages_per_allocation)
         logger.info(
             "SGLang HiCache host capacity: requested %.2f GiB; %d pages "
-            "(%.2f GiB usable, %.2f GiB pinned in %d slabs)",
+            "(%.2f GiB usable and pinned in %d allocations)",
             self._host_budget_bytes / (1 << 30),
             self.page_num,
             self.page_num * self.layout.buffer_bytes / (1 << 30),
-            slab_count * engine.HostBufferPool.MAX_ALLOCATION_BYTES / (1 << 30),
-            slab_count,
+            allocation_count,
         )
         super()._allocate_host_buffer()
 
@@ -273,7 +275,7 @@ class Host(HostKVCache):
         self.host_cache = engine.HostBufferPool(
             self.layout.buffer_bytes,
             self.page_num,
-            max_allocation_bytes=engine.HostBufferPool.MAX_ALLOCATION_BYTES,
+            max_packed_allocation_bytes=engine.HostBufferPool.MAX_PACKED_ALLOCATION_BYTES,
         )
         self._pending_loads: dict[_PageKey, set[int]] = {}
         self._pending_loads_lock = Lock()

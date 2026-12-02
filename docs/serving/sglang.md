@@ -34,7 +34,7 @@ HiCache manages KV page residency across device, host and storage tiers; this ad
 
 Set the HiCache host-tier size with `--hicache-ratio` or `--hicache-size`. See the [serving task guide](index.md#offload-the-kv-cache-to-host-memory) for a filesystem launch command.
 
-The engine exposes only complete pages that fit within the requested host budget. Pages are backed by fixed 256 MiB DMA-BUF allocations; physical pinned memory rounds up by slab, but pages beyond the configured budget are not exposed. A page cannot cross a slab boundary. Startup reports usable page capacity and total pinned slab memory.
+The engine exposes only complete pages that fit within the requested host budget. It packs whole pages into DMA-BUF allocations up to 256 MiB, without padding the final allocation. Pages larger than 256 MiB get one contiguous allocation at their exact size; runtime or driver allocation limits may reject them. Startup reports usable page capacity and the number of backing allocations.
 
 The filesystem tier uses SGLang's `file` option and `FuriosaHiCacheFile`. Set `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel` and `--hicache-mem-layout page_first`. The storage backend must be unset or `file`; other backends need their own host-buffer integration. Automatic sizing from free host memory is available only for pools SGLang allocates itself.
 
@@ -75,7 +75,7 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
   --hicache-mem-layout page_first --hicache-storage-backend mooncake
 ```
 
-SGLang keeps its HiCache page selection, worker pool and keys. The adapter packs logical pages into exact 256 MiB engine allocations, then passes page addresses directly to Mooncake; RNGD HBM↔host movement uses engine PDMA. A page stays contiguous within one allocation, while the full pool may span several allocations. One complete logical page must fit within 256 MiB. See [Mooncake Store copy behavior](index.md#share-kv-pages-with-mooncake-store) for TCP and SSD copy limits.
+SGLang keeps its HiCache page selection, worker pool and keys. The adapter packs logical pages into engine allocations up to 256 MiB, then passes page addresses directly to Mooncake; RNGD HBM↔host movement uses engine PDMA. Each page stays contiguous within one allocation, while the full pool may span several allocations. See [Mooncake Store copy behavior](index.md#share-kv-pages-with-mooncake-store) for TCP and SSD copy limits.
 
 The adapter supports one rank-local engine KV host pool with causal full-attention or sliding-window pages. Reuse requires matching model, cache format and parallel layout. SGLang's cross-TP `should_split_heads` path and sidecar pools are unsupported because the engine adapter exposes only its current KV page layout. Standalone storage is unsupported because the engine owns the registered host memory. SGLang is pinned to 0.5.22; the optional Mooncake dependency is `>=0.3.12,<0.4.0`. SSD offload requires a Mooncake build that supports `enable_ssd_offload`.
 

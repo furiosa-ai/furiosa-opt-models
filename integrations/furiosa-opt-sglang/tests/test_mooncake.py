@@ -171,7 +171,7 @@ def _registration_backend() -> tuple[FuriosaHiCacheMooncake, _HostPool, _Store]:
     return backend, host_pool, store
 
 
-def test_registers_and_unregisters_every_pinned_slab() -> None:
+def test_registers_and_unregisters_every_pinned_allocation() -> None:
     backend, host_pool, store = _registration_backend()
 
     backend._register_host_pool(host_pool)

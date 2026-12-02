@@ -87,10 +87,10 @@ def test_host_pages_share_pinned_allocations_up_to_256_mib(monkeypatch) -> None:
     from furiosa_opt_sglang.offload import Host
 
     class HostBufferPool:
-        MAX_ALLOCATION_BYTES = 256 << 20
+        MAX_PACKED_ALLOCATION_BYTES = 256 << 20
 
-        def __init__(self, buffer_bytes, buffer_count, *, max_allocation_bytes=None):
-            self.args = (buffer_bytes, buffer_count, max_allocation_bytes)
+        def __init__(self, buffer_bytes, buffer_count, *, max_packed_allocation_bytes=None):
+            self.args = (buffer_bytes, buffer_count, max_packed_allocation_bytes)
 
     monkeypatch.setattr(offload.engine, "HostBufferPool", HostBufferPool, raising=False)
     host = Host.__new__(Host)
@@ -101,15 +101,23 @@ def test_host_pages_share_pinned_allocations_up_to_256_mib(monkeypatch) -> None:
     assert host.host_cache.args == (64, 9, 256 << 20)
 
 
-@pytest.mark.parametrize(("budget_mib", "expected_pages"), [(257, 12), (260, 13)])
+@pytest.mark.parametrize(
+    ("budget_mib", "page_mib", "expected_pages", "expected_allocations"),
+    [(257, 20, 12, 1), (260, 20, 13, 2), (600, 300, 2, 2)],
+)
 def test_sglang_host_capacity_uses_whole_pages_within_budget(
-    monkeypatch, budget_mib: int, expected_pages: int
+    monkeypatch,
+    caplog,
+    budget_mib: int,
+    page_mib: int,
+    expected_pages: int,
+    expected_allocations: int,
 ) -> None:
     from furiosa_opt_sglang import offload
     from furiosa_opt_sglang.offload import Host
 
     class HostBufferPool:
-        MAX_ALLOCATION_BYTES = 256 << 20
+        MAX_PACKED_ALLOCATION_BYTES = 256 << 20
 
         @staticmethod
         def buffer_count_for_budget(buffer_bytes: int, budget_bytes: int) -> int:
@@ -118,14 +126,16 @@ def test_sglang_host_capacity_uses_whole_pages_within_budget(
     monkeypatch.setattr(offload.engine, "HostBufferPool", HostBufferPool, raising=False)
     monkeypatch.setattr(offload.HostKVCache, "_allocate_host_buffer", lambda self: None)
     host = Host.__new__(Host)
-    host.layout = type("Layout", (), {"buffer_bytes": 20 << 20})()
+    host.layout = type("Layout", (), {"buffer_bytes": page_mib << 20})()
     host._host_budget_bytes = budget_mib << 20
     host.page_size = 16
+    caplog.set_level("INFO", logger=offload.logger.name)
 
     host._allocate_host_buffer()
 
     assert host.page_num == expected_pages
     assert host.size == expected_pages * host.page_size
+    assert f"{expected_allocations} allocations" in caplog.text
 
 
 def test_sglang_coalescing_option_leaves_storage_config_unchanged() -> None:

@@ -299,7 +299,7 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
             pass
 
     class FakeHostBufferPool:
-        MAX_ALLOCATION_BYTES = 256 << 20
+        MAX_PACKED_ALLOCATION_BYTES = 256 << 20
 
         @staticmethod
         def buffer_count_for_budget(buffer_bytes: int, budget_bytes: int) -> int:
@@ -310,9 +310,9 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
             _buffer_bytes: int,
             _buffer_count: int,
             *,
-            max_allocation_bytes: int | None = None,
+            max_packed_allocation_bytes: int | None = None,
         ) -> None:
-            assert max_allocation_bytes in (None, self.MAX_ALLOCATION_BYTES)
+            assert max_packed_allocation_bytes in (None, self.MAX_PACKED_ALLOCATION_BYTES)
             pass
 
     monkeypatch.setattr(worker.engine, "Copier", FakeCopier)

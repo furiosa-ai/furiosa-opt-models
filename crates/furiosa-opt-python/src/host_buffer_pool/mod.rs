@@ -1,4 +1,4 @@
-//! Pinned host allocations shared by equal-sized logical buffers.
+//! Pinned allocations shared by equal-sized logical buffers.
 
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,56 +9,58 @@ use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
+// This alias distinguishes the Python binding wrapper from the runtime allocation type above.
 use crate::tensor::{BufferAccess, HostBuffer as PyHostBuffer};
 
 mod thp;
 
-// Keep each runtime DMA-BUF allocation at the current driver-safe size. Raise this only after
-// the PDMA large-allocation ENOMEM failure is fixed and verified in the runtime.
-pub(super) const MAX_HOST_ALLOCATION_BYTES: usize = 256 << 20;
+// Keep packed runtime DMA-BUF allocations at the current workaround size. A logical page larger
+// than this is allocated alone at its own size and may still hit the runtime's large-allocation
+// ENOMEM failure.
+pub(super) const MAX_PACKED_ALLOCATION_LIMIT_BYTES: usize = 256 << 20;
 const ALLOCATORS: usize = 8;
 
-/// Fixed-size pinned host buffers, packed into same-sized pinned allocations.
+/// Fixed-size pinned host buffers, packed as whole pages into bounded allocations.
 #[gen_stub_pyclass]
 #[pyclass(name = "HostBufferPool", module = "engine", frozen)]
 pub(crate) struct PyHostBufferPool {
+    /// One logical buffer view per index; views in one allocation share the same runtime memory.
     buffers: Vec<PyHostBuffer>,
-    allocations: Vec<Arc<Mutex<HostBuffer>>>,
-    buffer_allocations: Vec<usize>,
-    pub(super) buffer_bytes: usize,
+    /// Consecutive buffer views per allocation; the final allocation may contain fewer.
+    buffers_per_allocation: usize,
 }
 
+/// One parallel allocator result, converted to logical views in buffer-index order.
 struct Allocation {
+    /// First logical buffer backed by this allocation, after parallel allocation is reordered.
     first_buffer: usize,
+    /// Consecutive logical buffers in this allocation; the final allocation may be shorter.
     buffer_count: usize,
+    /// Runtime owner shared by the logical buffer views created for this allocation.
     memory: Arc<Mutex<HostBuffer>>,
 }
 
 fn validate_pool(
     buffer_bytes: usize,
     buffer_count: usize,
-    max_allocation_bytes: usize,
+    max_packed_allocation_bytes: usize,
 ) -> PyResult<usize> {
     if buffer_bytes == 0 || buffer_count == 0 {
         return Err(PyValueError::new_err(
             "host buffer pool needs positive buffer size and count",
         ));
     }
-    if buffer_bytes > MAX_HOST_ALLOCATION_BYTES || max_allocation_bytes > MAX_HOST_ALLOCATION_BYTES
+    if max_packed_allocation_bytes == 0
+        || max_packed_allocation_bytes > MAX_PACKED_ALLOCATION_LIMIT_BYTES
     {
         return Err(PyValueError::new_err(format!(
-            "host buffer allocation exceeds the {MAX_HOST_ALLOCATION_BYTES}-byte limit"
+            "packed host allocation limit must be in 1..={MAX_PACKED_ALLOCATION_LIMIT_BYTES} bytes"
         )));
-    }
-    if max_allocation_bytes < buffer_bytes {
-        return Err(PyValueError::new_err(
-            "maximum host allocation is smaller than one logical buffer",
-        ));
     }
     buffer_bytes
         .checked_mul(buffer_count)
         .ok_or_else(|| PyValueError::new_err("host buffer pool size overflows"))?;
-    Ok(max_allocation_bytes / buffer_bytes)
+    Ok((max_packed_allocation_bytes / buffer_bytes).max(1))
 }
 
 fn budgeted_buffer_count(buffer_bytes: usize, budget_bytes: usize) -> PyResult<usize> {
@@ -67,43 +69,38 @@ fn budgeted_buffer_count(buffer_bytes: usize, budget_bytes: usize) -> PyResult<u
             "host buffer size and budget must be positive",
         ));
     }
-    if buffer_bytes > MAX_HOST_ALLOCATION_BYTES {
-        return Err(PyValueError::new_err(format!(
-            "host buffer exceeds the {MAX_HOST_ALLOCATION_BYTES}-byte allocation limit"
-        )));
-    }
-
     Ok(budget_bytes / buffer_bytes)
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyHostBufferPool {
-    /// Allocate equal-sized logical buffers in fixed-size pinned allocation slabs.
+    /// Allocate equal-sized pinned buffers, packing whole pages into backing allocations.
     ///
     /// Args:
-    ///     max_allocation_bytes: Slab allocation size. Each allocation uses this exact size,
-    ///         including padding in the final allocation. Defaults to `buffer_bytes`, which keeps
-    ///         each logical buffer in its own allocation.
+    ///     max_packed_allocation_bytes: Maximum size of an allocation containing multiple buffers.
+    ///         Each allocation uses an exact whole-page size. Buffers larger than this limit get
+    ///         their own allocation at `buffer_bytes`.
     ///
     /// Raises:
-    ///     ValueError: A size or count is zero, the slab is smaller than a logical buffer or larger
-    ///         than 256 MiB, or total size overflows.
+    ///     ValueError: A size or count is zero, the packed allocation limit exceeds 256 MiB, or
+    ///         total size overflows.
     ///     MemoryError: The pool metadata cannot be allocated.
     ///     RuntimeError: Host memory could not be allocated or page-locked.
     #[new]
-    #[pyo3(signature = (buffer_bytes, buffer_count, *, max_allocation_bytes=None))]
+    #[pyo3(signature = (buffer_bytes, buffer_count, *, max_packed_allocation_bytes=None))]
     pub(super) fn new(
         py: Python<'_>,
         buffer_bytes: usize,
         buffer_count: usize,
-        max_allocation_bytes: Option<usize>,
+        max_packed_allocation_bytes: Option<usize>,
     ) -> PyResult<Self> {
-        let max_allocation_bytes = max_allocation_bytes.unwrap_or(buffer_bytes);
+        let max_packed_allocation_bytes = max_packed_allocation_bytes
+            .unwrap_or(buffer_bytes.min(MAX_PACKED_ALLOCATION_LIMIT_BYTES));
         let buffers_per_allocation =
-            validate_pool(buffer_bytes, buffer_count, max_allocation_bytes)?;
+            validate_pool(buffer_bytes, buffer_count, max_packed_allocation_bytes)?;
         let memories = py
-            .detach(|| allocate(buffer_count, buffers_per_allocation, max_allocation_bytes))
+            .detach(|| allocate(buffer_bytes, buffer_count, buffers_per_allocation))
             .map_err(|error| {
                 if error.kind() == io::ErrorKind::OutOfMemory {
                     PyMemoryError::new_err(error.to_string())
@@ -115,16 +112,8 @@ impl PyHostBufferPool {
         buffers
             .try_reserve_exact(buffer_count)
             .map_err(|error| PyMemoryError::new_err(error.to_string()))?;
-        let mut allocations = Vec::new();
-        allocations
-            .try_reserve_exact(memories.len())
-            .map_err(|error| PyMemoryError::new_err(error.to_string()))?;
-        let mut buffer_allocations = Vec::new();
-        buffer_allocations
-            .try_reserve_exact(buffer_count)
-            .map_err(|error| PyMemoryError::new_err(error.to_string()))?;
         for allocation in memories {
-            let allocation_index = allocations.len();
+            debug_assert_eq!(allocation.first_buffer, buffers.len());
             for buffer_index in 0..allocation.buffer_count {
                 let start = buffer_index * buffer_bytes;
                 buffers.push(PyHostBuffer::from_shared(
@@ -132,21 +121,17 @@ impl PyHostBufferPool {
                     start..start + buffer_bytes,
                     Some(Arc::new(BufferAccess::default())),
                 ));
-                buffer_allocations.push(allocation_index);
             }
-            allocations.push(allocation.memory);
         }
         Ok(Self {
             buffers,
-            allocations,
-            buffer_allocations,
-            buffer_bytes,
+            buffers_per_allocation,
         })
     }
 
-    /// Maximum supported size of one pinned allocation slab.
+    /// Maximum size of a packed allocation; one larger page is allocated on its own.
     #[classattr]
-    const MAX_ALLOCATION_BYTES: usize = MAX_HOST_ALLOCATION_BYTES;
+    const MAX_PACKED_ALLOCATION_BYTES: usize = MAX_PACKED_ALLOCATION_LIMIT_BYTES;
 
     /// Number of whole buffers that fit within the requested budget.
     #[staticmethod]
@@ -161,8 +146,12 @@ impl PyHostBufferPool {
 
     /// Bytes in each logical host buffer.
     #[getter]
-    fn buffer_bytes(&self) -> usize {
-        self.buffer_bytes
+    pub(super) fn buffer_bytes(&self) -> usize {
+        self.buffers
+            .first()
+            .expect("a validated host buffer pool is nonempty")
+            .bytes
+            .len()
     }
 
     /// Return one zero-copy host buffer. Use its `access()` view for CPU or external I/O.
@@ -173,21 +162,24 @@ impl PyHostBufferPool {
             .ok_or_else(|| PyValueError::new_err("host buffer is outside the pool"))
     }
 
-    /// Address and exact slab size of each pinned allocation; valid while this pool is alive.
+    /// Address and exact size of each pinned allocation; valid while this pool is alive.
+    ///
+    /// The first logical view in each allocation shares the whole runtime allocation, so this
+    /// derives allocation regions without a second owner list.
     fn regions(&self) -> PyResult<Vec<(usize, usize)>> {
-        self.allocations
-            .iter()
-            .map(|allocation| {
-                let mut memory = allocation
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut bytes = memory
-                    .slice_mut(..)
-                    .and_then(|slice| slice.into_bytes())
-                    .map_err(crate::Error::from)?;
-                Ok((bytes.as_mut_ptr() as usize, bytes.len()))
-            })
-            .collect()
+        let mut regions = Vec::with_capacity(self.allocation_count());
+        for first_buffer in (0..self.buffer_count()).step_by(self.buffers_per_allocation) {
+            let mut memory = self.buffers[first_buffer]
+                .memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut bytes = memory
+                .slice_mut(..)
+                .and_then(|slice| slice.into_bytes())
+                .map_err(crate::Error::from)?;
+            regions.push((bytes.as_mut_ptr() as usize, bytes.len()));
+        }
+        Ok(regions)
     }
 }
 
@@ -196,13 +188,13 @@ impl PyHostBufferPool {
         self.buffers.len()
     }
 
-    #[cfg(test)]
     fn allocation_count(&self) -> usize {
-        self.allocations.len()
+        self.buffer_count().div_ceil(self.buffers_per_allocation)
     }
 
+    /// Derive backing allocation from the fixed-width buffer groups.
     pub(super) fn allocation_index(&self, buffer: usize) -> usize {
-        self.buffer_allocations[buffer]
+        buffer / self.buffers_per_allocation
     }
 
     #[cfg(test)]
@@ -210,16 +202,14 @@ impl PyHostBufferPool {
         buffer_bytes: usize,
         buffer_count: usize,
         buffers_per_allocation: usize,
-        allocation_bytes: usize,
     ) -> Self {
-        let mut allocations = Vec::new();
         let mut buffers = Vec::with_capacity(buffer_count);
-        let mut buffer_allocations = Vec::with_capacity(buffer_count);
+        assert!(buffers_per_allocation > 0);
         let mut first_buffer = 0;
         while first_buffer < buffer_count {
             let allocation_buffers = buffers_per_allocation.min(buffer_count - first_buffer);
+            let allocation_bytes = allocation_buffers * buffer_bytes;
             let memory = Arc::new(Mutex::new(HostBuffer::from_vec(vec![0; allocation_bytes])));
-            let allocation_index = allocations.len();
             for index in 0..allocation_buffers {
                 let start = index * buffer_bytes;
                 buffers.push(PyHostBuffer::from_shared(
@@ -227,25 +217,21 @@ impl PyHostBufferPool {
                     start..start + buffer_bytes,
                     Some(Arc::new(BufferAccess::default())),
                 ));
-                buffer_allocations.push(allocation_index);
             }
-            allocations.push(memory);
             first_buffer += allocation_buffers;
         }
         Self {
             buffers,
-            allocations,
-            buffer_allocations,
-            buffer_bytes,
+            buffers_per_allocation,
         }
     }
 }
 
-/// Fault each backing allocation before allocating its pinned buffer slab.
+/// Prefault each backing allocation before allocating its pinned buffer region.
 fn allocate(
+    buffer_bytes: usize,
     buffer_count: usize,
     buffers_per_allocation: usize,
-    allocation_bytes: usize,
 ) -> io::Result<Vec<Allocation>> {
     let next = AtomicUsize::new(0);
     let allocation_count = buffer_count.div_ceil(buffers_per_allocation);
@@ -270,6 +256,9 @@ fn allocate(
                             break;
                         }
                         let count = buffers_per_allocation.min(buffer_count - first_buffer);
+                        let allocation_bytes = count
+                            .checked_mul(buffer_bytes)
+                            .ok_or_else(|| io::Error::other("host allocation size overflows"))?;
                         thp::prefault(allocation_bytes)?;
                         let buffer = HostBuffer::zero(allocation_bytes);
                         if !buffer.is_pinned() {
@@ -345,9 +334,7 @@ mod tests {
                     Some(Arc::new(BufferAccess::default())),
                 ),
             ],
-            allocations: vec![first_memory, second_memory],
-            buffer_allocations: vec![0, 1],
-            buffer_bytes: 8,
+            buffers_per_allocation: 1,
         };
         let first = pool.buffer(0).unwrap();
         let second = pool.buffer(1).unwrap();
@@ -358,29 +345,29 @@ mod tests {
     }
 
     #[test]
-    fn every_buffer_fits_allocation_limit() {
+    fn packs_only_whole_pages_under_allocation_limit() {
         assert_eq!(validate_pool(8, 5, 24).unwrap(), 3);
-        assert!(validate_pool(2 << 20, 129, 2 << 20).is_ok());
-        assert!(validate_pool(3 << 20, 86, 3 << 20).is_ok());
-        assert!(validate_pool(0, 1, 8).is_err());
-        assert!(
-            validate_pool(MAX_HOST_ALLOCATION_BYTES + 1, 1, MAX_HOST_ALLOCATION_BYTES).is_err()
-        );
-        assert!(
+        assert_eq!(validate_pool(2 << 20, 129, 256 << 20).unwrap(), 128);
+        assert_eq!(validate_pool(3 << 20, 86, 256 << 20).unwrap(), 85);
+        assert_eq!(validate_pool(256 << 20, 2, 256 << 20).unwrap(), 1);
+        assert_eq!(
             validate_pool(
-                MAX_HOST_ALLOCATION_BYTES,
-                usize::MAX,
-                MAX_HOST_ALLOCATION_BYTES
+                MAX_PACKED_ALLOCATION_LIMIT_BYTES + 1,
+                2,
+                MAX_PACKED_ALLOCATION_LIMIT_BYTES
             )
-            .is_err()
+            .unwrap(),
+            1
         );
-        assert!(validate_pool(8, 2, 7).is_err());
-        assert!(validate_pool(8, 2, MAX_HOST_ALLOCATION_BYTES + 1).is_err());
+        assert!(validate_pool(0, 1, 8).is_err());
+        assert!(validate_pool(8, usize::MAX, MAX_PACKED_ALLOCATION_LIMIT_BYTES).is_err());
+        assert!(validate_pool(8, 2, 0).is_err());
+        assert!(validate_pool(8, 2, MAX_PACKED_ALLOCATION_LIMIT_BYTES + 1).is_err());
     }
 
     #[test]
     fn budget_uses_only_whole_buffers_within_requested_capacity() {
-        let allocation_bytes = MAX_HOST_ALLOCATION_BYTES;
+        let allocation_bytes = MAX_PACKED_ALLOCATION_LIMIT_BYTES;
         let page_bytes = 20 << 20;
 
         assert_eq!(budgeted_buffer_count(page_bytes, 257 << 20).unwrap(), 12);
@@ -390,14 +377,17 @@ mod tests {
             budgeted_buffer_count(allocation_bytes, allocation_bytes).unwrap(),
             1
         );
-        assert!(budgeted_buffer_count(allocation_bytes + 1, 1).is_err());
+        assert_eq!(
+            budgeted_buffer_count(allocation_bytes + 1, 1 << 30).unwrap(),
+            3
+        );
         assert!(budgeted_buffer_count(0, 1).is_err());
         assert!(budgeted_buffer_count(1, 0).is_err());
     }
 
     #[test]
     fn logical_buffers_share_only_the_requested_backing_allocations() {
-        let pool = PyHostBufferPool::unpinned_grouped_for_test(8, 5, 3, 32);
+        let pool = PyHostBufferPool::unpinned_grouped_for_test(8, 5, 3);
         assert_eq!(pool.buffer_count(), 5);
         assert_eq!(pool.allocation_count(), 2);
         assert_eq!(pool.allocation_index(0), 0);
@@ -419,12 +409,12 @@ mod tests {
 
     #[test]
     fn regions_report_one_address_and_size_per_allocation() {
-        let pool = PyHostBufferPool::unpinned_grouped_for_test(8, 5, 3, 32);
+        let pool = PyHostBufferPool::unpinned_grouped_for_test(8, 5, 3);
         let regions = pool.regions().unwrap();
 
         assert_eq!(regions.len(), 2);
-        assert_eq!(regions[0].1, 32);
-        assert_eq!(regions[1].1, 32);
+        assert_eq!(regions[0].1, 24);
+        assert_eq!(regions[1].1, 16);
         assert_ne!(regions[0].0, regions[1].0);
     }
 }
