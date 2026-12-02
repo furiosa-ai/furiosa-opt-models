@@ -537,7 +537,7 @@ def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, ser
             ),
             "kv_transfer_config",
             marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)"
+                "Disaggregated KV transfer (NIXL, Mooncake Transfer Engine, MoRIIO, LMCache)"
             ),
         ),
         pytest.param(

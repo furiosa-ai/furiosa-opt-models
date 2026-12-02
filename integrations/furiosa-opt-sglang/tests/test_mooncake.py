@@ -137,6 +137,7 @@ def _adapter(pool: _HostPool, store: _FakeStore) -> FuriosaHiCacheMooncake:
     return adapter
 
 
+@pytest.mark.feature("Shared prompt-prefix storage (Mooncake Store)")
 def test_sglang_mooncake_maps_and_transfers_whole_engine_pages() -> None:
     slots = [bytearray(b"0000") for _ in range(5)]
     slots[1][:] = b"page"
@@ -430,7 +431,7 @@ def test_sglang_pages_parse_requires_contiguous_engine_layout() -> None:
         strides=[16, 8, 4, 2],
     )
     decoder = SimpleNamespace(
-        model=SimpleNamespace(kv_cache="bfloat16", parallel=1),
+        model=SimpleNamespace(kv_cache="bfloat16", chips=1),
         pool=pool,
         layers=range(2),
     )

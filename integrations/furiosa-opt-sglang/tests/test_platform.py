@@ -7,7 +7,6 @@ from sglang.srt.server_args import ServerArgs, prepare_server_args
 from transformers import AutoConfig
 
 import furiosa_opt_sglang.offload as offload
-
 from furiosa_opt_sglang.platform import (
     Hierarchical,
     Platform,
@@ -79,7 +78,7 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
             ["--disaggregation-mode", "prefill"],
             "disaggregation_mode",
             marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)"
+                "Disaggregated KV transfer (NIXL, Mooncake Transfer Engine, MoRIIO, LMCache)"
             ),
         ),
         (["--load-format", "dummy"], "load_format"),
@@ -167,7 +166,7 @@ HIERARCHICAL = ("--enable-hierarchical-cache", "--hicache-ratio", "2")
     ("flags", "option", "requirement"),
     [
         (
-            ("--hicache-storage-backend", "lmcache"),
+            ("--hicache-storage-backend", "sim"),
             "hicache_storage_backend",
             "uses SGLang's file or Mooncake HiCache storage; omit otherwise",
         ),

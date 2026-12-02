@@ -139,6 +139,11 @@ class HostRegionGroup:
                     cleanup_error.add_note(repr(failure))
                 failures.clear()
                 del failure
+                # The traceback of this error keeps this frame alive. Do not let its locals keep
+                # allocations registered above alive after a later close successfully unregisters
+                # them.
+                failed_regions.clear()
+                registered = None
                 # The raised traceback keeps this frame alive; drop the bound callback so a later
                 # successful close can release its owner even while the first error is retained.
                 unregister = None

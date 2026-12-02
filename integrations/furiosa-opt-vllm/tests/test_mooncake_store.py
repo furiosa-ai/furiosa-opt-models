@@ -254,6 +254,7 @@ def _page_operations(count: int) -> list[_PageOperation]:
     ]
 
 
+@pytest.mark.feature("Shared prompt-prefix storage (Mooncake Store)")
 def test_put_pipeline_submits_next_dma_before_current_put_and_stays_depth_two() -> None:
     worker, staging, store = _pipeline_worker(2)
     store.put_pending_expectations = [True, True, False]
