@@ -268,7 +268,7 @@ impl PyCopier {
         loading: bool,
         coalesce: bool,
     ) -> PyResult<PyCopy> {
-        if host.buffer_bytes != self.core.layout.buffer_bytes {
+        if host.buffer_bytes() != self.core.layout.buffer_bytes {
             return Err(PyValueError::new_err(
                 "host buffer size does not match copier transfer layout",
             ));
@@ -481,10 +481,7 @@ assert layout.layer_ranges == [[(0, 8)]]
                         "HostBufferPool failed despite available pinned memory: {error}"
                     );
                     assert!(error.to_string().contains("page-locked"), "{error}");
-                    (
-                        PyHostBufferPool::unpinned_grouped_for_test(8, 2, 2, 16),
-                        false,
-                    )
+                    (PyHostBufferPool::unpinned_grouped_for_test(8, 2, 2), false)
                 }
             };
             assert_eq!(host.allocation_index(0), host.allocation_index(1));

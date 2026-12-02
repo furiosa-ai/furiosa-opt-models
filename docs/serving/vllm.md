@@ -61,7 +61,7 @@ The adapter propagates transfer errors through vLLM's native offload worker; the
 
 vLLM's `TieringOffloadingSpec` keeps its CPU primary tier and schedules one or more secondary storage tiers. The plugin maps its native `fs` and `mooncake` choices to engine-backed managers that use the same pinned host pages and copy queue.
 
-Use `--kv-offloading-size` to size the CPU primary tier. vLLM's native `CPUOffloadingSpec` computes complete `num_chunks` from its aligned chunk size and requested budget; the engine allocates exactly those chunks' pages. Pages are packed into 256 MiB slabs, so physical pinned memory rounds up by slab while vLLM's logical capacity remains unchanged.
+Use `--kv-offloading-size` to size the CPU primary tier. vLLM's native `CPUOffloadingSpec` computes complete `num_chunks` from its aligned chunk size and requested budget; the engine allocates exactly those chunks' pages. The engine packs whole pages into allocations up to 256 MiB, without padding the last allocation. A page larger than 256 MiB gets one contiguous allocation at its exact size; runtime or driver allocation limits may reject it.
 
 Install the plugin with its optional Mooncake dependency only when selecting Mooncake, then configure Mooncake with TCP:
 
@@ -92,7 +92,7 @@ vllm serve Qwen/Qwen3-0.6B \
   --kv-transfer-config '{"kv_connector_extra_config":{"secondary_tiers":[{"type":"fs","root_dir":"/mnt/kv-cache"},{"type":"mooncake"}]}}'
 ```
 
-The filesystem tier uses vLLM's native block keys, scheduler policy and `root_dir`; files remain under operator-managed storage. The Mooncake tier uses the same keys and vLLM tier lifecycle, with configured read/write worker counts. Both operate on the engine's registered 256 MiB host slabs, so their storage descriptors do not require the entire host pool to be one contiguous address range. A full logical cache page must fit within one slab. Mooncake setup requires `MOONCAKE_CONFIG_PATH`; set `protocol` to `tcp`. The optional dependency supports Mooncake `>=0.3.12,<0.4.0`; vLLM is pinned to 0.31.0.
+The filesystem tier uses vLLM's native block keys, scheduler policy and `root_dir`; files remain under operator-managed storage. The Mooncake tier uses the same keys and vLLM tier lifecycle, with configured read/write worker counts. Both register each engine allocation as a separate host range, so the full host pool need not be contiguous. Each page is contiguous within one allocation. Mooncake setup requires `MOONCAKE_CONFIG_PATH`; set `protocol` to `tcp`. The optional dependency supports Mooncake `>=0.3.12,<0.4.0`; vLLM is pinned to 0.31.0.
 
 RNGD HBM↔host movement uses engine PDMA. Mooncake receives the existing pinned pages directly, with no adapter-side host-to-host payload copy. If embedded Mooncake SSD offload is enabled, set `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` to an absolute writable directory. This path belongs to Mooncake's SSD tier and is separate from the filesystem tier's `root_dir`.
 
