@@ -902,6 +902,38 @@ def test_classifies(row: dict[str, Any], server: Callable[..., HTTPResponse]) ->
 
 
 @pytest.mark.parametrize(
+    ("path", "body", "reason"),
+    [
+        (
+            "/v1/embeddings",
+            {"model": "checkpoint", "input": PROMPTS, "dimensions": 128},
+            "a score head does not support embedding dimensions",
+        ),
+        (
+            "/encode",
+            {"text": PROMPTS, "return_pooled_hidden_states": True},
+            "a score head does not return pooled hidden states",
+        ),
+    ],
+    ids=["dimensions", "pooled-hidden"],
+)
+@pytest.mark.parametrize("server", CLASSIFICATION, indirect=True, ids=lambda row: row["id"])
+@pytest.mark.feature("Classification and rewards from a score head")
+def test_refuses_embedding_options_for_score_head(
+    server: Callable[..., HTTPResponse], path: str, body: dict[str, object], reason: str
+) -> None:
+    """Score heads refuse embedding-only request options with their specific reason."""
+    from urllib.error import HTTPError
+
+    if path == "/v1/embeddings":
+        with server("/model_info") as response:
+            body = body | {"model": json.load(response)["model_path"]}
+    with pytest.raises(HTTPError) as error:
+        server(path, body)
+    assert reason in json.load(error.value)["error"]["message"]
+
+
+@pytest.mark.parametrize(
     ("row", "server"),
     [(row, row) for row in CLASSIFICATION],
     indirect=["server"],
@@ -941,6 +973,8 @@ def test_reranks_with_score_head(row: dict[str, Any], server: Callable[..., HTTP
         expected = torch.nn.functional.linear(rows, model.score.weight, model.score.bias)[:, 0]
         bound = torch.nn.functional.linear(rows.abs(), model.score.weight.abs())[:, 0] * 2**-8
     scores = torch.empty_like(expected)
+    indices = [result["index"] for result in actual]
+    assert sorted(indices) == list(range(len(request["documents"])))
     for result in actual:
         scores[result["index"]] = result["score"]
     assert ((scores - expected).abs() <= bound).all(), (scores, expected, bound)

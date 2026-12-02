@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 def pool(
     runner: Runner, model: Model, batch: ScheduleBatch, forward_batch: ForwardBatch
 ) -> EmbeddingPoolerOutput:
-    """Every prompt row's hidden state or score, pooled."""
+    """Pool hidden rows for embeddings and only the last score for each sequence."""
     score_head = (
         model.core.model is not None and model.core.model.output == engine.decoder.Output.SCORES
     )
@@ -32,8 +32,8 @@ def pool(
         raise ValueError("a score head does not return pooled hidden states")
     lengths = batch.extend_lens
     snapshot = Batch.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
-    hidden = sequence.forward(runner, batch, snapshot, every=True, feed={})
-    rows = torch.cat([torch.as_tensor(block.to_host().numpy()) for _, block in hidden])
+    model_rows = sequence.forward(runner, batch, snapshot, every=not score_head, feed={})
+    rows = torch.cat([torch.as_tensor(block.to_host().numpy()) for _, block in model_rows])
     output = model.pooler.forward(rows, forward_batch)
     if forward_batch.return_pooled_hidden_states:
         output.pooled_hidden_states = pool_hidden_states(

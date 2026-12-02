@@ -15,6 +15,12 @@ from pydantic import JsonValue, TypeAdapter
 
 from furiosa_opt_sglang.platform import CACHE_DTYPES, CacheDtype, Refused
 
+
+def is_sequence_classifier(architectures: list[str]) -> bool:
+    """Whether the checkpoint declares a sequence-classification architecture."""
+    return any(name.endswith("ForSequenceClassification") for name in architectures)
+
+
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from transformers import PretrainedConfig
@@ -42,7 +48,7 @@ def options(
         loads = loads.batch_invariant()
     architectures = hf_config.architectures or []
     # Let engine parsing decide which sequence-classification architectures have a score decoder.
-    score_head = any(name.endswith("ForSequenceClassification") for name in architectures)
+    score_head = is_sequence_classifier(architectures)
     config = hf_config.to_dict()
     if score_head and config.get("classifier_from_token"):
         raise NotImplementedError("vocabulary-token reranking is not a sequence score head")
@@ -83,9 +89,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     )
     config.update(overrides)
     architectures = cast("list[str]", config.get("architectures", []))
-    sequence_classifier = any(
-        architecture.endswith("ForSequenceClassification") for architecture in architectures
-    )
+    sequence_classifier = is_sequence_classifier(architectures)
     checkpoint = Location(str(Path(directory).resolve()), config)
     # The operator's options keep the tensor degree the platform resolved to one scheduler.
     tensor = cast("int", get_parallel().tp_size)
