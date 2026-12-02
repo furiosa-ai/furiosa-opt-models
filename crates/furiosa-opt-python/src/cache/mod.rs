@@ -18,18 +18,18 @@ mod queue;
 mod staging;
 
 use layout::TransferLayout;
-use queue::{Chunk, Completion, Core, DevicePage, Queue, Transfers};
+use queue::{Chunk, Completion, Core, LayerPage, Queue, Transfers};
 
 /// Python handle for asynchronous device-cache copies. Submit calls from one caller at a time;
 /// returned `Copy` handles can be waited or queried from worker threads.
 ///
 /// `copy_in` and `copy_out` return a `Copy` handle without waiting for its DMA. The caller owns
-/// host-buffer and device-page lifetimes: before submitting work that reuses either, it must wait
-/// for the earlier `Copy` to finish. An in-flight device-page overlap through this copier raises
+/// host-buffer and device-layer-page lifetimes: before submitting work that reuses either, it must
+/// wait for the earlier `Copy` to finish. An in-flight device-layer-page overlap raises
 /// `BlockingIOError` and queues no work; managed host access is serialized with DMA. Page
 /// reservations are local to this copier. Callers using multiple copiers over one cache must
 /// coordinate writes to the same layer and device block with every other transfer touching it.
-/// A failed copy leaves its device pages unavailable for this copier's lifetime.
+/// A failed copy leaves its selected layer pages unavailable for this copier's lifetime.
 /// Device-to-host DMA reads the selected HBM ranges, so the runtime orders it after earlier writes
 /// to those ranges; the API does not need a separate serving `Forward` token. Keep the device pages
 /// assigned until the returned `Copy` finishes because the queue submits DMA asynchronously.
@@ -104,26 +104,32 @@ impl PyCopier {
     /// Queue device-to-host copies for host-buffer indexes and their `(group, device_block)` routes.
     ///
     /// The runtime tracks reads of the selected HBM ranges and orders them after earlier writes
-    /// to those ranges. Keep each source page assigned until the returned copy completes.
-    #[pyo3(signature = (pages, host, *, coalesce=false))]
+    /// to those ranges. Set `layer_id` to copy only that model layer in each route, or omit it to
+    /// copy every layer in the routed groups.
+    /// Keep each source page assigned until the returned copy completes.
+    #[pyo3(signature = (pages, host, *, coalesce=false, layer_id=None))]
     fn copy_out(
         &mut self,
         pages: Vec<(usize, Vec<(usize, u32)>)>,
         host: PyRef<'_, PyHostBufferPool>,
         coalesce: bool,
+        layer_id: Option<usize>,
     ) -> PyResult<PyCopy> {
-        self.submit(pages, &host, false, coalesce)
+        self.submit(pages, &host, false, coalesce, layer_id)
     }
 
     /// Queue host-to-device copies for host-buffer indexes and their `(group, device_block)` routes.
-    #[pyo3(signature = (pages, host, *, coalesce=false))]
+    /// Set `layer_id` to copy only that model layer in each route, or omit it to copy every layer
+    /// in the routed groups.
+    #[pyo3(signature = (pages, host, *, coalesce=false, layer_id=None))]
     fn copy_in(
         &mut self,
         pages: Vec<(usize, Vec<(usize, u32)>)>,
         host: PyRef<'_, PyHostBufferPool>,
         coalesce: bool,
+        layer_id: Option<usize>,
     ) -> PyResult<PyCopy> {
-        self.submit(pages, &host, true, coalesce)
+        self.submit(pages, &host, true, coalesce, layer_id)
     }
 
     /// Wait for every submitted copy and stop the workers. Drop accessed host-buffer views first.
@@ -267,11 +273,24 @@ impl PyCopier {
         host: &PyHostBufferPool,
         loading: bool,
         coalesce: bool,
+        layer_id: Option<usize>,
     ) -> PyResult<PyCopy> {
         if host.buffer_bytes() != self.core.layout.buffer_bytes {
             return Err(PyValueError::new_err(
                 "host buffer size does not match copier transfer layout",
             ));
+        }
+        if let Some(layer_id) = layer_id
+            && !self
+                .core
+                .layout
+                .layers
+                .iter()
+                .any(|layer| layer.id == layer_id)
+        {
+            return Err(PyValueError::new_err(format!(
+                "cache transfer layout has no layer {layer_id}"
+            )));
         }
         if !loading {
             let mut host_buffers = HashSet::new();
@@ -286,6 +305,7 @@ impl PyCopier {
 
         let mut device_pages = Vec::new();
         let mut transfer_pages = Vec::with_capacity(pages.len());
+        let mut selected_layer_found = false;
         for (buffer_index, routes) in &mut pages {
             if *buffer_index >= host.buffer_count() {
                 return Err(PyValueError::new_err(format!(
@@ -308,6 +328,7 @@ impl PyCopier {
                     )));
                 }
             }
+            let mut page_has_selected_layer = layer_id.is_none();
             for &(group, block) in routes.iter() {
                 if group >= self.core.layout.groups.len() {
                     return Err(PyValueError::new_err(format!(
@@ -319,23 +340,37 @@ impl PyCopier {
                         "cache transfer for host buffer {buffer_index} names block {block} outside group {group}"
                     )));
                 }
-                device_pages.push(DevicePage(group, block));
+                for layer_index in self.core.layout.groups[group].clone() {
+                    let layer = &self.core.layout.layers[layer_index];
+                    if layer_id.is_none_or(|selected| selected == layer.id) {
+                        selected_layer_found = true;
+                        page_has_selected_layer = true;
+                        device_pages.push(LayerPage(layer.id, block));
+                    }
+                }
             }
-            transfer_pages.push(queue::TransferPage {
-                buffer_index: *buffer_index,
-                allocation_index: host.allocation_index(*buffer_index),
-                buffer: host.buffer(*buffer_index)?,
-                routes: std::mem::take(routes),
-            });
+            if page_has_selected_layer {
+                transfer_pages.push(queue::TransferPage {
+                    buffer_index: *buffer_index,
+                    allocation_index: host.allocation_index(*buffer_index),
+                    buffer: host.buffer(*buffer_index)?,
+                    routes: std::mem::take(routes),
+                });
+            }
+        }
+        if layer_id.is_some() && !selected_layer_found {
+            return Err(PyValueError::new_err(
+                "cache transfer routes do not include the selected layer",
+            ));
         }
         device_pages.sort_unstable();
         for pair in device_pages.windows(2) {
             if pair[0] != pair[1] || !loading {
                 continue;
             }
-            let DevicePage(group, block) = pair[0];
+            let LayerPage(layer, block) = pair[0];
             return Err(PyValueError::new_err(format!(
-                "cache load writes group {group} block {block} more than once"
+                "cache load writes layer {layer} block {block} more than once"
             )));
         }
         device_pages.dedup();
@@ -345,12 +380,12 @@ impl PyCopier {
             .map_err(crate::Error::from)?
         {
             return Err(PyBlockingIOError::new_err(
-                "cache transfer overlaps an in-flight device page; wait for the prior Copy before reusing it",
+                "cache transfer overlaps an in-flight layer page; wait for the prior Copy before reusing it",
             ));
         }
 
         let completion = Arc::new(Completion::submitted());
-        let chunks = Chunk::split(transfer_pages, loading, coalesce, &completion);
+        let chunks = Chunk::split(transfer_pages, loading, coalesce, layer_id, &completion);
         let mut chunks = chunks.into_iter();
         let mut submitted = false;
         while let Some(chunk) = chunks.next() {

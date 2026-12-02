@@ -101,12 +101,14 @@ class Copier:
         host: HostBufferPool,
         *,
         coalesce: builtins.bool = False,
+        layer_id: builtins.int | None = None,
     ) -> Copy:
         r"""
         Queue device-to-host copies for host-buffer indexes and their `(group, device_block)` routes.
 
         The runtime tracks reads of the selected HBM ranges and orders them after earlier writes
-        to those ranges. Keep each source page assigned until the returned copy completes.
+        to those ranges. Set `layer_id` to copy only that model layer within each routed page.
+        Keep each source page assigned until the returned copy completes.
         """
     def copy_in(
         self,
@@ -116,9 +118,11 @@ class Copier:
         host: HostBufferPool,
         *,
         coalesce: builtins.bool = False,
+        layer_id: builtins.int | None = None,
     ) -> Copy:
         r"""
         Queue host-to-device copies for host-buffer indexes and their `(group, device_block)` routes.
+        Set `layer_id` to copy only that model layer within each routed page.
         """
     def shutdown(self) -> None:
         r"""
