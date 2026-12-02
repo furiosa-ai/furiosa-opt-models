@@ -3,7 +3,8 @@
 //!
 //! - A spec lists pools, each the tokens a block holds and the bytes a block of one layer spans
 //!   (its page), and groups, each layers of one kind whose blocks come from one pool.
-//! - A `Cache` holds `blocks` pages of every layer of every group, one allocation a layer.
+//! - A `Cache` holds `blocks` pages per model layer. Layers in one group share contiguous backing
+//!   storage, with one layer-relative view per layer.
 //! - A cache serves the decoders whose spec it was allocated for. A decoder's first call builds
 //!   its views of the layers; every later call borrows them, one call at a time.
 
@@ -305,7 +306,9 @@ impl Cache {
         let layers = layers
             .into_iter()
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache spec omits a layer"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "cache spec omits a layer")
+            })?;
         Ok(Self {
             layers,
             blocks,
@@ -462,7 +465,10 @@ mod tests {
             .map_err(io::Error::other)?;
         let cache = Cache::new(&device, &spec, 3)?;
         let layers = cache.layers();
-        assert_eq!(layers.iter().map(HbmBuffer::size).collect::<Vec<_>>(), [192, 192]);
+        assert_eq!(
+            layers.iter().map(HbmBuffer::size).collect::<Vec<_>>(),
+            [192, 192]
+        );
         assert_eq!(layers[0].addr() + layers[0].size(), layers[1].addr());
         Ok(())
     }
