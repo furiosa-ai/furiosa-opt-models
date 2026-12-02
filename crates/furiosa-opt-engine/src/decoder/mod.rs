@@ -587,6 +587,7 @@ where
         tiling: Tiling,
     ) -> impl Future<Output = io::Result<Self::Output>> + Send {
         let root = self;
+        let kernel_order = batch.adapters().map(|binding| binding.kernel_order());
         async move {
             let mut reads = batch.operands::<
                 launch::Capacity<R::Size>,
@@ -599,10 +600,12 @@ where
                 <R::Size as Decode>::Windows,
             >(0, tiling)?;
             if let Some(binding) = batch.adapters() {
-                reads.push((binding.used().into_iter().map(i32::from).collect(), SLOTS));
+                let kernel_order = kernel_order.expect("adapter binding has a kernel order");
+                let used = binding.used();
+                reads.push((kernel_order.map(|slot| i32::from(used[slot])).into(), SLOTS));
                 reads.extend(
                     binding
-                        .used_selections::<launch::Capacity<R::Size>, Rank<1>>()
+                        .used_selections::<launch::Capacity<R::Size>, Rank<1>>(kernel_order)
                         .map(|values| {
                             let capacity = values.len();
                             (values, capacity)
@@ -610,7 +613,7 @@ where
                 );
                 reads.extend(
                     binding
-                        .used_selections::<launch::Capacity<R::Size>, Rank<2>>()
+                        .used_selections::<launch::Capacity<R::Size>, Rank<2>>(kernel_order)
                         .map(|values| {
                             let capacity = values.len();
                             (values, capacity)
@@ -654,7 +657,9 @@ where
                     submit(device, root, &mut input, (layers, slots), place)?
                 }
                 Some(binding) => {
-                    let used_slots = binding.used();
+                    let kernel_order = kernel_order.expect("adapter binding has a kernel order");
+                    let original_used = binding.used();
+                    let used_slots = kernel_order.map(|slot| original_used[slot]);
                     let used: lora::Used<SLOTS> = alias(&next()?, ..)?;
                     let selections = (
                         binding::selected::<launch::Capacity<R::Size>, Rank<1>, Chip, SLOTS>(
@@ -664,7 +669,8 @@ where
                             used_slots, &mut next,
                         )?,
                     );
-                    let held = binding.held();
+                    let original_held = binding.held();
+                    let held = kernel_order.map(|slot| original_held[slot]);
                     let slots = (0..<R::Size as Geometry>::LAYERS)
                         .map(|at| -> launch::Layer<Held<'_, R>> {
                             let states = <R::Adapting as Adapting<R::Size>>::states(
