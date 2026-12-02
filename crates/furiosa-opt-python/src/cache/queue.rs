@@ -1131,7 +1131,12 @@ mod tests {
     fn shared_allocation_routes_map_each_page_and_layer_once() {
         use crate::tensor::BufferAccess;
 
-        let memory = Arc::new(Mutex::new(HostBuffer::from_vec(vec![0; 16])));
+        let memory = Arc::new(Mutex::new(HostBuffer::from_vec(vec![
+            0x10, 0x11, 0x12, 0x13, // layer 0, page 0
+            0x20, 0x21, 0x22, 0x23, // layer 1, page 0
+            0x30, 0x31, 0x32, 0x33, // layer 0, page 1
+            0x40, 0x41, 0x42, 0x43, // layer 1, page 1
+        ])));
         let page = |buffer_index, block| TransferPage {
             buffer_index,
             allocation_index: 0,
@@ -1182,6 +1187,29 @@ mod tests {
                     host: 12..16,
                     device: 12..16,
                 },
+            ]
+        );
+
+        let mut memory = memory.lock().unwrap();
+        let view = memory.slice(..).unwrap();
+        let bytes = view.bytes().unwrap();
+        let placements = transfers
+            .iter()
+            .map(|transfer| {
+                (
+                    transfer.layer,
+                    transfer.device.start,
+                    bytes[transfer.host.clone()].to_vec(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            placements,
+            [
+                (0, 4, vec![0x10, 0x11, 0x12, 0x13]),
+                (1, 4, vec![0x20, 0x21, 0x22, 0x23]),
+                (0, 12, vec![0x30, 0x31, 0x32, 0x33]),
+                (1, 12, vec![0x40, 0x41, 0x42, 0x43]),
             ]
         );
     }
