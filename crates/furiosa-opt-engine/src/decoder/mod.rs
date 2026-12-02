@@ -217,7 +217,11 @@ pub struct Instance<D> {
 impl<D: Decoder> Instance<D> {
     pub fn new(decoder: D, tiling: Tiling) -> Self {
         let limits = decoder.limits(tiling);
-        Self { decoder, tiling, limits }
+        Self {
+            decoder,
+            tiling,
+            limits,
+        }
     }
 
     pub fn decoder(&self) -> &D {
@@ -739,9 +743,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use furiosa_opt_models::models::decoder::attention::qwen3;
     use furiosa_opt_std::prelude::Topology;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A launch of Qwen3-4B admits and plans a call past the 40960 positions a Qwen3 checkpoint
     /// declares, up to the context its size is compiled for: decode rows and a prompt that end at
@@ -844,5 +848,4 @@ mod tests {
         assert!(std::ptr::eq(first, second));
         assert_eq!(instance.decoder().0.load(Ordering::Relaxed), 1);
     }
-
 }
