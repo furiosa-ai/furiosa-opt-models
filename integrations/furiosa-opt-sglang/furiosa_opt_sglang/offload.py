@@ -1,15 +1,15 @@
 """SGLang's host-pool adapter over the engine cache.
 
-Each pinned buffer holds one whole page across all layers. Six native workers batch up to two
-buffers, with every layer copy in one runtime DMA batch. SGLang keeps page selection and
-lifecycle; the adapter records native events after engine DMA completes.
+Each pinned buffer holds one whole page across all layers. The adapter submits one layer at a time,
+batching that layer's pages through the engine copier so SGLang can start compute as each layer
+arrives. SGLang keeps page selection and lifecycle; the adapter records native events after DMA.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from threading import Lock, local
+from threading import local
 from typing import TYPE_CHECKING, Final, final
 
 import torch
@@ -41,7 +41,7 @@ class _LoadRoute:
     host_indices: torch.Tensor
     page_key: _PageKey
     transfers: list[tuple[int, list[tuple[int, int]]]]
-    submitted: bool = False
+    submitted_layers: set[int] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -277,8 +277,6 @@ class Host(HostKVCache):
             self.page_num,
             max_packed_allocation_bytes=engine.HostBufferPool.MAX_PACKED_ALLOCATION_BYTES,
         )
-        self._pending_loads: dict[_PageKey, set[int]] = {}
-        self._pending_loads_lock = Lock()
         self._copy_batch = local()
         return [self.host_cache]
 
@@ -375,46 +373,25 @@ class Host(HostKVCache):
         if not route.page_key.device:
             return
 
-        if copy_batch is not None:
-            # The pinned transfer lane invokes layer callbacks serially; keep dedup state per batch.
-            if not route.submitted:
-                copy = self.copier.copy_in(
-                    route.transfers, self.host_cache, coalesce=self.coalescing
-                )
-                self._submit_copy(copy)
-                route.submitted = True
+        if copy_batch is not None and layer_id in route.submitted_layers:
             return
-
-        key = route.page_key
-        pending_loads_lock = getattr(self, "_pending_loads_lock", None)
-        if pending_loads_lock is None:
-            pending_loads_lock = self._pending_loads_lock = Lock()
-        with pending_loads_lock:
-            seen = self._pending_loads.get(key)
-            new_copy = seen is None
-            if seen is None:
-                seen = set()
-                self._pending_loads[key] = seen
-            seen.add(layer_id)
-            if len(seen) == self.layer_num:
-                del self._pending_loads[key]
-
-        if new_copy:
-            # SGLang calls once per layer; Copier moves every layer in one page batch.
-            try:
-                copy = self.copier.copy_in(
-                    route.transfers, self.host_cache, coalesce=self.coalescing
-                )
-                self._submit_copy(copy)
-            except BaseException:
-                with pending_loads_lock:
-                    self._pending_loads.pop(key, None)
-                raise
+        copy = self.copier.copy_in(
+            route.transfers,
+            self.host_cache,
+            coalesce=self.coalescing,
+            layer_id=layer_id,
+        )
+        if copy_batch is not None:
+            route.submitted_layers.add(layer_id)
+            copy_batch.layer_copies.setdefault(layer_id, []).append(copy)
+        else:
+            copy.wait()
 
     def begin_async_copy_batch(self) -> None:
         if hasattr(self._copy_batch, "copies"):
             raise RuntimeError("nested SGLang cache copy batch")
         self._copy_batch.copies = []
+        self._copy_batch.layer_copies = {}
         self._copy_batch.load_routes = {}
 
     def finish_async_copy_batch(self) -> list[engine.Copy]:
@@ -422,9 +399,17 @@ class Host(HostKVCache):
         copies = None if batch is None else getattr(batch, "copies", None)
         if copies is None:
             return []
+        copies.extend(copy for batch in batch.layer_copies.values() for copy in batch)
         del batch.copies
+        del batch.layer_copies
         del batch.load_routes
         return copies
+
+    def finish_layer_copy_batch(self, layer_id: int) -> list[engine.Copy]:
+        batch = getattr(self._copy_batch, "layer_copies", None)
+        if batch is None:
+            return []
+        return batch.pop(layer_id, [])
 
     def _submit_copy(self, copy: engine.Copy) -> None:
         batch = getattr(self, "_copy_batch", None)

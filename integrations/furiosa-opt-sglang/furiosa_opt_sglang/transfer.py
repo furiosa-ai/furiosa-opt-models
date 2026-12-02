@@ -151,6 +151,7 @@ class _TransferOperation:
         self._domains = []
         self._prepared = []
         self._copies = []
+        self._layer_copies: list[tuple[int, list[Any]]] = []
         self._failure = None
 
     def synchronize(self) -> None:
@@ -215,12 +216,10 @@ class _TransferOperation:
         copy_error = settle_transfers(self._copies)
         if copy_error is not None:
             self.fail(copy_error)
-
-        if self._failure is None and self.loading and self.on_layer_done is not None:
+        if self.loading:
             try:
                 with device_module.stream(self.stream):
-                    for layer_id in range(self.transfer_layer_id_max):
-                        self.on_layer_done(layer_id)
+                    self._complete_layers()
             except BaseException as error:
                 self.fail(error)
 
@@ -251,6 +250,8 @@ class _TransferOperation:
     def _load_layers(self, transfers: list[Any]) -> None:
         primary = transfers[0] if transfers else None
         for layer_id in range(self.transfer_layer_id_max):
+            copies: list[Any] = []
+            submitted_layers: list[tuple[Any, int]] = []
             for transfer in transfers:
                 local_layer_id = (
                     transfer.layer_mapper(layer_id)
@@ -271,6 +272,28 @@ class _TransferOperation:
                     self.engine.io_backend,
                     is_draft=transfer.is_draft,
                 )
+                submitted_layers.append((transfer.host_pool, local_layer_id))
+            for host_pool, local_layer_id in submitted_layers:
+                finish_layer_batch = getattr(host_pool, "finish_layer_copy_batch", None)
+                if finish_layer_batch is not None:
+                    copies.extend(finish_layer_batch(local_layer_id))
+            self._layer_copies.append((layer_id, copies))
+
+    def _complete_layers(self) -> None:
+        """Wait for queued layers in order, publishing readiness after each layer lands."""
+        publish_ready = self._failure is None
+        for layer_id, copies in self._layer_copies:
+            copy_error = settle_transfers(copies)
+            if copy_error is not None:
+                self.fail(copy_error)
+                publish_ready = False
+            if not publish_ready or self.on_layer_done is None:
+                continue
+            try:
+                self.on_layer_done(layer_id)
+            except BaseException as error:
+                self.fail(error)
+                publish_ready = False
 
     def _store_pages(self, transfers: list[Any]) -> None:
         for transfer in transfers:

@@ -137,6 +137,7 @@ impl Layout {
         groups: &[Range<usize>],
         layers: &[LayerLayout],
         loading: bool,
+        layer_id: Option<usize>,
     ) -> io::Result<Self> {
         let mut routes = Vec::new();
         for (page, transfer) in pages.iter().enumerate() {
@@ -148,6 +149,9 @@ impl Layout {
                     let layout = layers
                         .get(layer)
                         .ok_or_else(|| io::Error::other("cache staging names an unknown layer"))?;
+                    if layer_id.is_some_and(|selected| selected != layout.id) {
+                        continue;
+                    }
                     routes.push(LayerPageRoute {
                         host_offset: layout.host_range.start,
                         layer,
@@ -357,7 +361,7 @@ mod tests {
             },
         ];
 
-        let layout = Layout::new(&pages, &groups, &layers, true).unwrap();
+        let layout = Layout::new(&pages, &groups, &layers, true, None).unwrap();
 
         assert_eq!(layout.bytes, 16);
         assert_eq!(
@@ -401,6 +405,18 @@ mod tests {
                 },
             ]
         );
+
+        let layer_layout = Layout::new(&pages, &groups, &layers, true, Some(1)).unwrap();
+        assert_eq!(layer_layout.bytes, 8);
+        assert_eq!(
+            layer_layout
+                .items
+                .iter()
+                .map(|item| item.layer)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(layer_layout.items[0].host_offset, 16);
     }
 
     #[test]
@@ -416,6 +432,7 @@ mod tests {
                 host_range: 0..16,
             }],
             true,
+            None,
         )
         .unwrap_err();
         assert_eq!(
@@ -444,6 +461,7 @@ mod tests {
                 },
             ],
             true,
+            None,
         )
         .unwrap();
         let buffers = [
@@ -489,6 +507,7 @@ mod tests {
                 host_range: 0..8,
             }],
             true,
+            None,
         )
         .unwrap();
         let ranges = layout.window_ranges(8).unwrap();
@@ -566,6 +585,7 @@ mod tests {
                 host_range: 0..8,
             }],
             true,
+            None,
         )
         .unwrap();
 

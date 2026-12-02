@@ -40,7 +40,7 @@ The filesystem tier uses SGLang's `file` option and `FuriosaHiCacheFile`. Set `-
 
 The adapter loads through SGLang's `dynamic` storage-backend factory and preserves SGLang's cache keys and file-tier lifecycle. It writes one raw cache page per file through buffered vectored I/O on the original host-page view. Linux page-cache copies and memory use may occur; the adapter does not use `O_DIRECT` or add a scratch copy. See [Buffered filesystem I/O](../engine/frameworks.md#buffered-filesystem-io) for shared I/O behavior.
 
-SGLang's native file backend uses one reader and one writer by default. Furiosa keeps that serial inline path; optional `n_read_threads` and `n_write_threads` values in `--hicache-storage-backend-extra-config` create per-direction worker pools for intra-batch I/O concurrency. Increase them only after measuring the target filesystem. The backend closes these pools when SGLang closes storage.
+SGLang's controller calls file storage synchronously from its prefetch and backup workers. The adapter keeps that path inline by default. Optional `n_read_threads` and `n_write_threads` values in `--hicache-storage-backend-extra-config` create per-direction pools for intra-batch I/O concurrency; the backend closes them when SGLang closes storage.
 
 ### Mooncake Store
 
@@ -83,13 +83,13 @@ The adapter supports one rank-local engine KV host pool with causal full-attenti
 
 The Furiosa-only `coalescing` option defaults to `false`; use it only with the filesystem backend. Mooncake rejects `coalescing=true` because staging coalesced pages adds a host-to-host payload copy, which its direct registered-page path avoids.
 
-The adapter submits one all-layer engine copy for the selected page batch when its first per-layer callback arrives. Separate restore calls remain separate.
+For each per-layer restore callback, the adapter applies coalescing to the selected pages for that layer. It does not combine different layers into one copy.
 
 See [Optional coalescing](../engine/frameworks.md#optional-coalescing) for the shared costs and mechanics.
 
 ### Restore timing
 
-SGLang normally makes a restored layer available as soon as it is ready. This adapter reports all layer-ready callbacks only after the full engine copy finishes, so early layers may wait for later layers and lose compute/transfer overlap. Splitting the copy per layer could restore that overlap, but would add runtime submissions and change the all-layer DMA schedule.
+SGLang normally makes a restored layer available as soon as it is ready. The adapter submits one engine copy for each layer across the selected pages, then reports that layer ready when its copy completes. This preserves SGLang's layer-ready overlap; it submits more DMA work than batching all layers into one copy. No NPU benchmark establishes whether either submission granularity is faster.
 
 ### Supported cache pages
 

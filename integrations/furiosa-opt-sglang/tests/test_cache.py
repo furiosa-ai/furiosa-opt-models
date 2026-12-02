@@ -42,7 +42,7 @@ def test_hierarchical_cache_requires_positive_page_size() -> None:
 
 
 @pytest.mark.parametrize("coalescing", [False, True], ids=["direct", "coalesced"])
-def test_layer_load_callbacks_submit_one_engine_copy(coalescing: bool) -> None:
+def test_layer_load_callbacks_submit_one_copy_per_layer(coalescing: bool) -> None:
     import torch
 
     from furiosa_opt_sglang.offload import Host
@@ -59,8 +59,8 @@ def test_layer_load_callbacks_submit_one_engine_copy(coalescing: bool) -> None:
             self.calls = []
             self.copy = Copy()
 
-        def copy_in(self, pages, host_cache, *, coalesce=False):
-            self.calls.append((pages, host_cache, coalesce))
+        def copy_in(self, pages, host_cache, *, coalesce=False, layer_id=None):
+            self.calls.append((pages, host_cache, coalesce, layer_id))
             return self.copy
 
     host = Host.__new__(Host)
@@ -70,16 +70,158 @@ def test_layer_load_callbacks_submit_one_engine_copy(coalescing: bool) -> None:
     host.host_cache = object()
     host.copier = Copier()
     host.engine_group_indices = (0,)
-    host._pending_loads = {}
     host_indices = torch.tensor([4, 5], dtype=torch.int64)
     device_indices = torch.tensor([2, 3], dtype=torch.int64)
 
     host.load_to_device_per_layer(None, host_indices, device_indices, 0, "cpu")
     host.load_to_device_per_layer(None, host_indices, device_indices, 1, "cpu")
 
-    assert host.copier.calls == [([(2, [(0, 1)])], host.host_cache, coalescing)]
-    assert host.copier.copy.wait_count == 1
-    assert host._pending_loads == {}
+    assert host.copier.calls == [
+        ([(2, [(0, 1)])], host.host_cache, coalescing, 0),
+        ([(2, [(0, 1)])], host.host_cache, coalescing, 1),
+    ]
+    assert host.copier.copy.wait_count == 2
+
+
+def test_async_layer_copies_can_be_settled_individually() -> None:
+    from threading import local
+
+    import torch
+
+    from furiosa_opt_sglang.offload import Host
+
+    class Copy:
+        def wait(self) -> None:
+            pass
+
+    class Copier:
+        def __init__(self) -> None:
+            self.copies = [Copy(), Copy()]
+
+        def copy_in(self, pages, host_cache, *, coalesce=False, layer_id=None):
+            return self.copies[layer_id]
+
+    host = Host.__new__(Host)
+    host.page_size = 2
+    host.layer_num = 2
+    host.coalescing = False
+    host.host_cache = object()
+    host.copier = Copier()
+    host.engine_group_indices = (0,)
+    host._copy_batch = local()
+    host.begin_async_copy_batch()
+    host_indices = torch.tensor([4, 5], dtype=torch.int64)
+    device_indices = torch.tensor([2, 3], dtype=torch.int64)
+
+    host.load_to_device_per_layer(None, host_indices, device_indices, 0, "cpu")
+    host.load_to_device_per_layer(None, host_indices, device_indices, 1, "cpu")
+
+    assert host.finish_layer_copy_batch(0) == [host.copier.copies[0]]
+    assert host.finish_layer_copy_batch(1) == [host.copier.copies[1]]
+    assert host.finish_async_copy_batch() == []
+
+
+def test_transfer_enqueues_layers_before_waiting_and_signals_each_after_its_copy() -> None:
+    _ = subprocess.run([sys.executable, __file__, "transfer-concurrency"], check=True, timeout=30)
+
+
+def transfer_concurrency() -> None:
+    import types
+    from contextlib import nullcontext
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    repo = Path(__file__).resolve().parents[3]
+    sys.path.insert(0, str(repo / "integrations/furiosa-opt-sglang"))
+    sys.path.insert(0, str(repo / "crates/furiosa-opt-engine/python"))
+
+    def package(name: str) -> types.ModuleType:
+        module = types.ModuleType(name)
+        module.__path__ = []
+        sys.modules[name] = module
+        return module
+
+    package("sglang")
+    package("sglang.srt")
+    package("sglang.srt.mem_cache")
+    l2_transfer = types.ModuleType("sglang.srt.mem_cache.l2_transfer")
+    l2_transfer.L2TransferEngine = type("L2TransferEngine", (), {})
+    l2_transfer.TransferCompletion = type("TransferCompletion", (), {})
+    l2_transfer.device_module = SimpleNamespace(stream=lambda _stream: nullcontext())
+    l2_transfer.make_timing_event_pair = lambda: None
+    sys.modules[l2_transfer.__name__] = l2_transfer
+    package("sglang.srt.mem_cache.pool_host")
+    host_base = types.ModuleType("sglang.srt.mem_cache.pool_host.base")
+    host_base.shared_host_layout_domains = lambda _pools: []
+    sys.modules[host_base.__name__] = host_base
+
+    from furiosa_opt_sglang import transfer
+
+    events = []
+
+    class Copy:
+        def __init__(self, layer_id: int) -> None:
+            self.layer_id = layer_id
+
+        def wait(self) -> None:
+            events.append(("copy", self.layer_id))
+
+    class Host:
+        def __init__(self) -> None:
+            self.pending = {}
+
+        def load_to_device_per_layer_physical(
+            self, device_pool, host_indices, device_indices, layer_id, io_backend, *, is_draft
+        ) -> None:
+            events.append(("submit", layer_id))
+            self.pending[layer_id] = [Copy(layer_id)]
+
+        def finish_layer_copy_batch(self, layer_id: int) -> list[Copy]:
+            return self.pending.pop(layer_id, [])
+
+    host = Host()
+    entry = SimpleNamespace(
+        host_pool=host,
+        layer_mapper=lambda layer_id: 1 - layer_id,
+        device_pool=object(),
+        host_indices=object(),
+        device_indices=object(),
+        is_draft=False,
+    )
+    operation = object.__new__(transfer._TransferOperation)
+    operation.transfer_layer_id_max = 2
+    operation.on_layer_done = lambda layer_id: events.append(("ready", layer_id))
+    operation.engine = SimpleNamespace(io_backend="cpu")
+    operation._failure = None
+    operation._layer_copies = []
+
+    operation._load_layers([entry])
+
+    assert events == [("submit", 1), ("submit", 0)]
+
+    operation._complete_layers()
+
+    assert events == [
+        ("submit", 1),
+        ("submit", 0),
+        ("copy", 1),
+        ("ready", 0),
+        ("copy", 0),
+        ("ready", 1),
+    ]
+
+    class FailedCopy:
+        def wait(self) -> None:
+            events.append(("copy-error", 0))
+            raise RuntimeError("DMA failed")
+
+    events.clear()
+    operation._layer_copies = [(0, [FailedCopy()]), (1, [Copy(1)])]
+    operation._failure = None
+    operation._complete_layers()
+
+    assert events == [("copy-error", 0), ("copy", 1)]
+    assert isinstance(operation._failure, RuntimeError)
 
 
 def test_host_pages_share_pinned_allocations_up_to_256_mib(monkeypatch) -> None:
@@ -444,4 +586,8 @@ def follow_layout() -> None:
 
 
 if __name__ == "__main__":
-    {"copy": copy_blocks, "layout": follow_layout}[sys.argv[1]]()
+    {
+        "copy": copy_blocks,
+        "layout": follow_layout,
+        "transfer-concurrency": transfer_concurrency,
+    }[sys.argv[1]]()
