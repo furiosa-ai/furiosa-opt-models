@@ -80,8 +80,16 @@ def test_opens_visible_chips(monkeypatch: pytest.MonkeyPatch) -> None:
     ("inputs", "params", "option"),
     [
         (tokens_input([1, 2]), SamplingParams(temperature=1.0), "sampling_params"),
-        (tokens_input([1, 2]), SamplingParams(temperature=0, logprobs=1), "sampling_params"),
-        (embeds_input(torch.zeros(2, 8)), SamplingParams(temperature=0), "prompt_embeds"),
+        (
+            tokens_input([1, 2]),
+            SamplingParams(temperature=0, logprobs=1),
+            "sampling_params",
+        ),
+        (
+            embeds_input(torch.zeros(2, 8)),
+            SamplingParams(temperature=0),
+            "prompt_embeds",
+        ),
     ],
     ids=["sampling", "logprobs", "embeddings"],
 )
@@ -671,7 +679,13 @@ def test_refuses_experts(tmp_path: Path) -> None:
 @pytest.mark.parametrize("named", [None, "fp8"], ids=["detected", "named"])
 def test_keeps_quantization(named: QuantizationMethods | None, tmp_path: Path) -> None:
     """Checkpoint quantization remains accepted whether detected or explicitly named."""
-    AutoConfig.from_pretrained("RedHatAI/Mistral-Nemo-Instruct-2407-FP8").save_pretrained(tmp_path)
+    config = AutoConfig.from_pretrained("Qwen/Qwen3-8B")
+    config.quantization_config = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [128, 128],
+    }
+    config.save_pretrained(tmp_path)
     arguments = EngineArgs(
         model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, quantization=named
     )

@@ -43,19 +43,19 @@ jobs:
   test:
     needs: build
     if: >-
-      !cancelled() && needs.build.result != 'failure' &&
+      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
       (github.event.action != 'labeled' || github.event.label.name == 'bench')
     uses: ./.github/workflows/test.yml
 
   bench:
     if: >-
-      !cancelled() && needs.build.result != 'failure' &&
+      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
       (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
       (github.event.action != 'labeled' || github.event.label.name == 'bench')
     needs: build
     uses: ./.github/workflows/bench.yml
     with:
-      tier: gate
+      run: pull-request
       measure: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
 
   report:
@@ -66,7 +66,7 @@ jobs:
     uses: ./.github/workflows/report.yml
     permissions: {contents: read, pull-requests: write}
     with:
-      tier: gate
+      run: pull-request
       passed: ${{ needs.bench.result == 'success' }}
     secrets: &datadog
       DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}

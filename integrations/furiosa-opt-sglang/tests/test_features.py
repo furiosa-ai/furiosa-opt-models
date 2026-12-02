@@ -3,19 +3,28 @@
 import ast
 from pathlib import Path
 
+import pytest
+from conftest import pytest_collection_modifyitems
+from integrations.features import features
+
+
+@pytest.mark.parametrize("name", list(features("SGLang")))
+def test_follows_table(name: str, request: pytest.FixtureRequest) -> None:
+    module = pytest.Module.from_parent(request.session, path=Path(__file__))
+    item = pytest.Function.from_parent(module, name="contract", callobj=lambda: None)
+    item.add_marker(pytest.mark.feature(name))
+    pytest_collection_modifyitems([item])
+    support = features("SGLang")[name]
+    skip = item.get_closest_marker("skip")
+    assert (skip is None) == support.supported
+    if skip is not None:
+        assert skip.kwargs["reason"] == support.reason
+
 
 def test_covers_every_feature() -> None:
     """Every documented cell has a marked test, and every feature mark names a documented row."""
     directory = Path(__file__).resolve().parent
-    section = (
-        (directory.parents[2] / "docs/serving/index.md")
-        .read_text()
-        .split("## Feature support\n", 1)[1]
-        .split("\n## ", 1)[0]
-    )
-    table = [line.split("|")[1:-1] for line in section.splitlines() if line.startswith("|")]
-    column = [cell.strip() for cell in table[0]].index("SGLang")
-    cells = {row[0].strip(): row[column].strip() for row in table[2:]}
+    cells = features("SGLang")
     assert cells, "Feature support table has no cells"
     marks: set[str] = set()
     for path in sorted(directory.rglob("test_*.py")):

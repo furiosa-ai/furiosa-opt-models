@@ -86,6 +86,7 @@ def test_replicas_preserve_tokens(row: "Row", options: "Options") -> None:
 
 
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_preserves_tokens(row: "Row", options: "Options") -> None:
     """TP2 and TP1 greedy answers are mutually top-five-close from their first differing token."""
     if row["id"] != "RedHatAI/Mistral-Nemo-Instruct-2407-FP8":

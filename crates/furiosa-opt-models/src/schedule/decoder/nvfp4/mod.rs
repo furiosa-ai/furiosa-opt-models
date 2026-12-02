@@ -2,8 +2,8 @@
 //! overlapped with the preceding MLP, O weights with attention's last history transfer,
 //! and the first MLP operands with O. The native cache stage writes fresh BF16 K/V
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
-use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::*, qwen3::launch};
-use crate::modules::generic::schedule::{Fill, Spill};
+use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::*};
+use crate::models::decoder::launch;
 use crate::modules::language::Backbone;
 use crate::modules::residual::Residual;
 use crate::ops::attention::full::paged::Retained;
@@ -14,7 +14,9 @@ use crate::ops::normalization::{
     span::{self, Span, Stage},
 };
 use crate::ops::pointwise::add::Add;
-use crate::tensor::{live::Live, parallel::Chip};
+use crate::tensor::cache;
+use crate::tensor::live::{Fill, Live, Spill};
+use crate::tensor::parallel::Chip;
 use crate::{Module, Op, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 
@@ -23,15 +25,19 @@ type Capacity = launch::Capacity<Size>;
 type Reach = <Size as crate::specialize::attention::Decode>::Reach;
 type Slots = <Size as crate::specialize::attention::Decode>::Slots;
 
-impl<'i, 'a, 's, 'b, Env> Module<&'i mut launch::Input<'a, Size>, Env, launch::State<'s, 'b, Size>>
-    for ForCausalLM
+impl<'i, 'a, 's, 'b, Env>
+    Module<
+        &'i mut launch::Input<'a, Size>,
+        Env,
+        launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+    > for ForCausalLM
 {
     type Output = ();
     fn forward(
         &self,
         device: &mut Device,
         _: Env,
-        state: launch::State<'s, 'b, Size>,
+        state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
         input: &'i mut launch::Input<'a, Size>,
     ) {
         let causal = &self.model;
@@ -41,7 +47,8 @@ impl<'i, 'a, 's, 'b, Env> Module<&'i mut launch::Input<'a, Size>, Env, launch::S
             &mut *device,
             (live, &mut input.cache),
         );
-        let (((hidden, slots), ()), tokens) = state;
+        let (((hidden, (blocks, _)), ()), tokens) = state;
+        let range = blocks.tokens.len() / DEPTH;
         let Then(Backbone { embedding, body }, norm) = &causal.model.body;
         Op::forward(
             &embedding.0,
@@ -95,14 +102,17 @@ impl<'i, 'a, 's, 'b, Env> Module<&'i mut launch::Input<'a, Size>, Env, launch::S
             let Sequential(Residual(_, attention, _), Residual(ff_norm, feedforward, _)) = &layer;
             let Sequential(Residual(next_norm, next_attention, _), _) = &next;
             let attention = &attention.0;
-            let pool = &mut slots[index].0.1;
+            let mut pool = cache::Layer {
+                blocks: &mut **blocks,
+                entry: index * range,
+            };
             // Match Qwen FP8: item rows enter this layer's cache before attention;
             // prefill rows remain in scratch until attention has consumed them.
             let deferred = Module::forward(
                 &attention.cache,
                 &mut *device,
                 (),
-                &mut *pool,
+                &mut pool,
                 (&retained, (&context.write, &context.read), live),
             );
             // SAFETY: QWidth is exactly KvHeads * Groups * Head; only contiguous axes change.
@@ -112,7 +122,7 @@ impl<'i, 'a, 's, 'b, Env> Module<&'i mut launch::Input<'a, Size>, Env, launch::S
                     .alias::<Chip, m![Reach, KvHeads, Groups, Head]>()
             };
             let history = Retained {
-                pool: &**pool,
+                pool: pool.read(),
                 key: &retained.0,
                 value: &retained.1,
                 read: &attention.cache.read,
@@ -137,7 +147,7 @@ impl<'i, 'a, 's, 'b, Env> Module<&'i mut launch::Input<'a, Size>, Env, launch::S
                 &attention.cache,
                 &mut *device,
                 (),
-                &mut *pool,
+                &mut pool,
                 (deferred, &retained, &context.write),
             );
             // SAFETY: collapse the same head/group coordinates back into projection features.

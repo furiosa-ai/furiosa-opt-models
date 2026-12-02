@@ -52,7 +52,7 @@ def test_refuses_extension(tmp_path: Path) -> None:
     """The engine refuses a rotary scaling it does not compute before reading a weight."""
     config = AutoConfig.from_pretrained("Qwen/Qwen3-0.6B").to_dict()
     config["rope_parameters"] = {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1000000.0}
-    with pytest.raises(NotImplementedError, match=r'rope_type "dynamic"'):
+    with pytest.raises(ValueError, match=r'rope_type "dynamic"'):
         engine.LoadOptions().parse(engine.Checkpoint(tmp_path, config=config))
 
 

@@ -1,21 +1,21 @@
 name: kernels
-description: Restore and save a kernel store, which keeps one compiled artifact per kernel.
+description: Restore and save the kernel store, which keeps one compiled artifact per kernel.
 inputs:
-  store:
-    description: The store's name; jobs that compile the same kernels share one.
-    required: true
   revision:
     description: The compiler revision, whose artifacts no other revision reads.
+    required: true
+  writer:
+    description: The job saving the store; jobs of one run save under keys of their own.
     required: true
 runs:
   using: composite
   steps:
     - shell: bash
       run: echo "FURIOSA_OPT_OUT_DIR=$RUNNER_TEMP/kernel" >> "$GITHUB_ENV"
-    # The latest store of the revision holds every kernel an earlier run compiled, so a run
-    # compiles only the kernels it changed; a run saves its store under its own commit.
+    # Every job restores the revision's latest store, whichever job saved it, and saves it back with
+    # the kernels it compiled, so one store gathers the kernels of every job.
     - uses: actions/cache@v4
       with:
         path: ${{ runner.temp }}/kernel
-        key: kernels-${{ inputs.store }}-${{ inputs.revision }}-${{ github.sha }}
-        restore-keys: kernels-${{ inputs.store }}-${{ inputs.revision }}-
+        key: kernels-${{ inputs.revision }}-${{ github.sha }}-${{ inputs.writer }}
+        restore-keys: kernels-${{ inputs.revision }}-

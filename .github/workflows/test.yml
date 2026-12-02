@@ -41,12 +41,44 @@ jobs:
           export PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
           # Forward tests run alone in the bench workflow, which measures them.
           mapfile -t skip < <(jq -r '.models[].forward // empty | "--skip", .' .github/benchmarks.json)
-          # Device tests open the runner's chips, so the tests run one at a time; every binary runs,
-          # so one run reports all of its failures.
+          # A shard a chip; a test whose device failed to reserve its chips, which a sibling shard
+          # held, runs again alone. Every binary runs, so one run reports all of its failures.
+          reserved='Device[(]Reserved[(]|reserving npu[0-9]+:'
           failed=()
           for binary in products/*/tests/*; do
-            "$binary" "${skip[@]}" --test-threads 1 || failed+=("$binary")
+            mapfile -t tests < <("$binary" "${skip[@]}" --list --format terse | sed -n 's/: test$//p')
+            [ ${#tests[@]} -gt 0 ] || continue
+            for shard in $(seq 0 $((SHARDS - 1))); do
+              mapfile -t mine < <(printf '%s\n' "${tests[@]}" | awk -v n="$SHARDS" -v s="$shard" 'NR % n == s')
+              [ ${#mine[@]} -gt 0 ] || continue
+              (
+                status=0
+                "$binary" --exact "${mine[@]}" --test-threads 1 > "shard-$shard.log" 2>&1 || status=$?
+                echo "$status" > "shard-$shard.status"
+              ) &
+            done
+            wait
+            refused=()
+            for log in shard-*.log; do
+              cat "$log"
+              mapfile -t named < <(awk -v r="$reserved" '
+                /^---- .* stdout ----$/ { name = $2 } $0 ~ r && name { print name; name = "" }' "$log")
+              mapfile -t broken < <(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log" |
+                grep -vxF -f <(printf '%s\n' "${named[@]}" | grep .) || true)
+              refused+=("${named[@]}")
+              [ ${#broken[@]} -eq 0 ] || failed+=("$binary: ${broken[*]}")
+              # A shard that exits failing but names no failed test crashed or timed out.
+              if [ "$(cat "${log%.log}.status")" -ne 0 ] && [ ${#broken[@]} -eq 0 ] && [ ${#named[@]} -eq 0 ]; then
+                failed+=("$binary: ${log%.log} exited without a test result")
+              fi
+            done
+            rm -f shard-*.log shard-*.status
+            if [ ${#refused[@]} -gt 0 ]; then
+              "$binary" --exact "${refused[@]}" --test-threads 1 || failed+=("$binary: ${refused[*]}")
+            fi
           done
           [ ${#failed[@]} -eq 0 ] || { printf 'failed: %s\n' "${failed[@]}"; exit 1; }
         env:
           FURIOSA_OPT_PROFILE: info
+          # The runner's chips.
+          SHARDS: '4'

@@ -1,24 +1,24 @@
 name: checkpoints
 description: >-
-  Make the model checkpoints of a tier, and the reference outputs their tests compare with,
+  Make a run's model checkpoints, and the reference outputs their tests compare with,
   available on a measurement or test runner.
 inputs:
-  tier:
-    description: '`gate` downloads the checkpoints every pull request measures; `all` downloads every checkpoint.'
-    default: gate
+  run:
+    description: '`pull-request` downloads gate checkpoints; `nightly` and `weekly` download every checkpoint.'
+    default: pull-request
 runs:
   using: composite
   steps:
     - shell: bash
       run: |
-        jq -c --arg tier "$TIER" '.models[] | select($tier == "all" or .tier == $tier)' .github/benchmarks.json |
+        jq -c '.models[] | select(env.RUN != "pull-request" or .tier == "gate")' .github/benchmarks.json |
           while IFS= read -r model; do
             mapfile -t revision < <(jq -r '.revision // empty | "--revision", .' <<< "$model")
             mapfile -t patterns < <(jq -r '.download // [] | .[] | "--include", .' <<< "$model")
             uvx --from huggingface-hub hf download "$(jq -r .id <<< "$model")" "${revision[@]}" "${patterns[@]}"
             reference="$(jq -r '.reference // empty' <<< "$model")"
             if [ -n "$reference" ]; then
-              command -v gh > /dev/null || { sudo apt-get update -qq; sudo apt-get install -yqq gh; }
+              command -v gh > /dev/null || { sudo apt-get -o Acquire::Retries=5 update -qq; sudo apt-get -o Acquire::Retries=5 install -yqq gh; }
               directory="${FURIOSA_OPT_REFERENCES:?}/$reference"
               mkdir -p "$(dirname "$directory")"
               (
@@ -37,5 +37,5 @@ runs:
             fi
           done
       env:
-        TIER: ${{ inputs.tier }}
+        RUN: ${{ inputs.run }}
         GH_TOKEN: ${{ github.token }}

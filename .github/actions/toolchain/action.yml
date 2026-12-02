@@ -9,8 +9,8 @@ runs:
   steps:
     - shell: bash
       run: |
-        sudo apt-get update -qq
-        command -v gh || sudo apt-get install -yqq gh
+        sudo apt-get -o Acquire::Retries=5 update -qq
+        command -v gh || sudo apt-get -o Acquire::Retries=5 install -yqq gh
         sdk="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/toolchains/ubuntu-24.04-cross-$TOOLCHAIN"
         mkdir -p "$(dirname "$sdk")"
         (
@@ -24,7 +24,7 @@ runs:
             rm "$temporary/$name"
             mv "$temporary" "$sdk"
           fi
-          sudo apt-get --no-install-recommends install -yqq clang gcc-aarch64-linux-gnu libc6-dev-arm64-cross python3-dev zstd
+          sudo apt-get -o Acquire::Retries=5 --no-install-recommends install -yqq clang gcc-aarch64-linux-gnu libc6-dev-arm64-cross python3-dev zstd
         ) 9>"$sdk.lock"
         echo "$sdk/bin" >> "$GITHUB_PATH"
         echo "LD_LIBRARY_PATH=$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"

@@ -1,11 +1,11 @@
 name: bench
 
-# Measures a tier's forward cases and serving workloads, and uploads the traces and sweep summaries
+# Measures a run's forward cases and serving workloads, and uploads the traces and sweep summaries
 # for the report to record.
 on:
   workflow_call:
     inputs:
-      tier: {description: '`gate` for a pull request, `nightly` for the nightly run.', type: string, required: true}
+      run: {description: '`pull-request`, `nightly` or `weekly`.', type: string, required: true}
       measure: {description: 'Measure at all; a skipped bench still reports its required status.', type: boolean, default: true}
 
 permissions: {contents: read}
@@ -16,7 +16,7 @@ env:
   HF_HOME: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
   UV_PYTHON_INSTALL_DIR: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
   XDG_CACHE_HOME: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache' || '/root/.cache' }}
-  TIER: ${{ inputs.tier }}
+  RUN: ${{ inputs.run }}
 
 jobs:
   plan:
@@ -32,15 +32,16 @@ jobs:
       - id: plan
         run: |
           inventory=.github/benchmarks.json
-          # The nightly run measures the gate tier's forward cases too, so one run holds every
+          # A scheduled run measures the gate tier's checkpoints too, so one run holds every
           # checkpoint's measurements.
-          echo "forward=$(jq -c '[.models[] | select(env.TIER == "nightly" or .tier == "gate")
+          echo "forward=$(jq -c '[.models[] | select(env.RUN != "pull-request" or .tier == "gate")
             | .forward // empty]' "$inventory")" >> "$GITHUB_OUTPUT"
-          # A pull request serves the gate tier's checkpoints of a task with gate workloads, the
-          # nightly run every checkpoint of a task with workloads; a checkpoint measured as another
-          # of its task compiles to its kernels and serves the same numbers.
-          echo "served=$(jq -c '. as $inventory | [.models[] | select(env.TIER == "nightly" or .tier == "gate")
-            | select($inventory.tasks[.task].serving[env.TIER]) | . as $row
+          # A pull request serves the gate tier's checkpoints of a task with gate workloads, a
+          # scheduled run every checkpoint of a task with workloads; a checkpoint measured
+          # as another of its task compiles to its kernels and serves the same numbers.
+          echo "served=$(jq -L .github/actions/serving -c 'include "workloads";
+            . as $inventory | [.models[] | select(env.RUN != "pull-request" or .tier == "gate")
+            | select($inventory.tasks[.task].serving[env.RUN | workload]) | . as $row
             | select(all($inventory.models[] | select(.id == $row.measured_as); .task != $row.task))
             | .id]' "$inventory")" >> "$GITHUB_OUTPUT"
 
@@ -61,7 +62,7 @@ jobs:
           cache-local-path: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
       - uses: ./.github/actions/checkpoints
         with:
-          tier: ${{ inputs.tier == 'gate' && 'gate' || 'all' }}
+          run: ${{ inputs.run }}
       - uses: actions/download-artifact@v4
         with:
           name: build-engine
@@ -97,7 +98,8 @@ jobs:
       matrix:
         checkpoint: ${{ fromJSON(needs.plan.outputs.served) }}
     runs-on: furiosa-opt-models-rngd4-runner
-    timeout-minutes: 120
+    # The longest daily sweep takes about 30 minutes and the longest weekly one about 90.
+    timeout-minutes: ${{ inputs.run == 'weekly' && 150 || 60 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -110,20 +112,19 @@ jobs:
           cache-local-path: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
       - uses: ./.github/actions/checkpoints
         with:
-          tier: ${{ inputs.tier == 'gate' && 'gate' || 'all' }}
+          run: ${{ inputs.run }}
       - uses: actions/download-artifact@v4
         with:
           name: build-wheel
           path: products
-      # triton-cpu and torch.compile build vLLM's host sampling kernels with a C compiler.
-      - run: command -v cc > /dev/null || { sudo apt-get update -qq; sudo apt-get install -yqq gcc; }
+      - uses: ./.github/actions/host
       - run: |
           tar xzf products/products.tar.gz -C products
           # The serving sweep writes its summary with pandas, which vLLM does not install.
           uv pip install --torch-backend cpu products/furiosa_opt_{engine,vllm}-*.whl pandas
       - uses: ./.github/actions/serving
         with:
-          tier: ${{ inputs.tier }}
+          run: ${{ inputs.run }}
           checkpoints: ${{ matrix.checkpoint }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

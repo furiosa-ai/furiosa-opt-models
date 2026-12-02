@@ -142,6 +142,7 @@ def scores(served: Served, use_activation: bool | None) -> tuple[torch.Tensor, l
 
 
 @heads
+@pytest.mark.feature("Classification and rewards from a score head")
 def test_scores_last(served: Served, decoder: PreTrainedModel) -> None:
     import torch
 
@@ -157,6 +158,7 @@ def test_scores_last(served: Served, decoder: PreTrainedModel) -> None:
 
 
 @heads
+@pytest.mark.feature("Classification and rewards from a score head")
 def test_activates(served: Served) -> None:
     import torch
 
@@ -181,9 +183,8 @@ def test_activates(served: Served) -> None:
     ("model", "overrides", "refusal"),
     [
         (FRAME, {"head_dtype": "model"}, "computes in float32"),
-        ("Qwen/Qwen3-0.6B", {}, "has no score head"),
     ],
-    ids=["head-dtype", "vocabulary-head"],
+    ids=["head-dtype"],
 )
 def test_refuses_head(
     model: str, overrides: dict[str, str], refusal: str, monkeypatch: pytest.MonkeyPatch
@@ -202,9 +203,19 @@ def test_refuses_head(
         )
 
 
+def test_refuses_classifier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Classification without a score head reports the missing head."""
+    from vllm import LLM
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with pytest.raises(ValueError, match="has no score head to classify with"):
+        _ = LLM("Qwen/Qwen3-0.6B", runner="pooling", convert="classify", dtype="bfloat16")
+
+
 @pytest.mark.parametrize(
     "head", [HEADS[0]._replace(task="token_classify")], ids=["tokens"], scope="module"
 )
+@pytest.mark.feature("Classification and rewards from a score head")
 def test_scores_tokens(served: Served, decoder: PreTrainedModel) -> None:
     import torch
     from vllm import PoolingParams

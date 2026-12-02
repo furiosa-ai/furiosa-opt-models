@@ -15,7 +15,7 @@ use crate::Op;
 use crate::load::{self, Load, LoadError};
 use crate::ops::normalization::Spread;
 use crate::tensor::form::Weight;
-use crate::tensor::form::{Part, Projections};
+use crate::tensor::form::{BlockScaled, Part, Projections};
 use crate::tensor::mapping;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Lanes, live::Live};
@@ -80,31 +80,64 @@ where
 impl<'a, In: AxisName, Out: AxisName, Chips: M + 'static, T, const N: usize>
     Load<Projections<'a, N>> for Linear<In, Out, Chips, T>
 where
-    T: Load<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>>,
+    T: for<'f> Load<
+        &'f (dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>, LoadError> + 'f),
+    >,
 {
     fn load(
         context: &mut load::Context<'_>,
         projections: Projections<'a, N>,
     ) -> Result<Self, LoadError> {
-        let parts = projections.read(context, |from, cx| {
+        projections.read(context, |from, cx| {
             cx.field("weight", "weight", |cx| {
-                from.host::<
+                from.check::<
                     bf16,
                     m![{ Symbol<Part<Out, N>> }, In],
                     m![{ Chips }, { m![{ Symbol<Part<Out, N>> }, In] }],
                 >(cx)
             })
         })?;
-        let parts = parts.map(HostTensor::into_vec);
-        let share = Part::<Out, N>::SIZE * In::SIZE;
-        let rows = (0..Chips::SIZE)
-            .flat_map(|chip| {
-                parts
-                    .iter()
-                    .flat_map(move |part| &part[chip * share..][..share])
-            })
-            .copied();
-        T::load(context, HostTensor::from_vec(rows)).map(|weight| Self::new(Weight::new(weight)))
+        let name = context.name();
+        let build = || {
+            let parts = load::Context::new(None).field(&name, &name, |cx| {
+                projections.read(cx, |from, cx| {
+                    cx.field("weight", "weight", |cx| {
+                        type Rows<Out, const N: usize> = Symbol<Part<Out, N>>;
+                        from.host::<
+                            bf16,
+                            m![{ Rows<Out, N> }, In],
+                            m![{ Chips }, { Rows<Out, N> }, In],
+                        >(cx)
+                    })
+                })
+            })?;
+            let parts = parts.map(HostTensor::into_vec);
+            let share = Part::<Out, N>::SIZE * In::SIZE;
+            let rows = (0..Chips::SIZE)
+                .flat_map(|chip| {
+                    parts
+                        .iter()
+                        .flat_map(move |part| &part[chip * share..][..share])
+                })
+                .copied();
+            Ok(HostTensor::from_vec(rows))
+        };
+        T::load(context, &build).map(|weight| Self::new(Weight::new(weight)))
+    }
+}
+
+/// The projections as one channel-scaled matrix, their rows in order on every chip.
+impl<'a, In: AxisName, Out: AxisName, Chips: M + 'static, W, T, const N: usize>
+    Load<Projections<'a, N>>
+    for Linear<In, Out, Chips, BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>>
+where
+    BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>: Load<Projections<'a, N>>,
+{
+    fn load(
+        context: &mut load::Context<'_>,
+        projections: Projections<'a, N>,
+    ) -> Result<Self, LoadError> {
+        Load::load(context, projections).map(|weight| Self::new(Weight::new(weight)))
     }
 }
 

@@ -32,13 +32,14 @@ if TYPE_CHECKING:
 
     import furiosa_opt_engine as engine
     from furiosa_opt_vllm.admission import Speculative
+    from furiosa_opt_vllm.decoder import Decoder
     from furiosa_opt_vllm.replay import Replay
 
 
 def choose(
     config: VllmConfig,
     speculative: Speculative | None,
-    target: engine.decoder.CacheSpec | None,
+    target: Decoder | None,
     requests: Mapping[str, CachedRequestState],
 ) -> Sampling | Speculation:
     """Choose sampling or rejection; a draft model loads beside the target cache."""

@@ -2,9 +2,9 @@
 //! by row scales, with the weights' channel scales folded into the results.
 
 use super::*;
+use crate::Begin;
 use crate::Op;
 use crate::load::{Context, Load, LoadError};
-use crate::modules::generic::schedule::Begin;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
 use crate::ops::swiglu::Mlp;
@@ -12,7 +12,6 @@ use crate::tensor::form::{Projections, fp8};
 use crate::tensor::mapping;
 use activation::*;
 use contract::*;
-pub(crate) use down::Staging;
 use input::*;
 use spread::*;
 use transfer::*;
@@ -201,6 +200,32 @@ impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<usize>>
             .tile::<m![{ Out<Intermediate> } / 64], 1, StoredPanel<Hidden, Intermediate>>(panel)
             .to_dm_view(&mut context.tdma, down.view_mut());
         down
+    }
+}
+
+/// The down projection begun before any product arrives: the place its first weight panel lands
+/// in, which it does when the place is given back, e.g. at an attention's boundary.
+impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<Begin<()>>>
+    for DownWeights<Hidden, Intermediate>
+{
+    type Output = Down<Hidden, Intermediate>;
+
+    fn forward(&self, _: &mut Device, _: Begin<Begin<()>>) -> Self::Output {
+        Down::new()
+    }
+}
+
+/// The first down weight panel written into its place.
+impl<Hidden: AxisName, Intermediate: AxisName> Op<&mut Down<Hidden, Intermediate>>
+    for DownWeights<Hidden, Intermediate>
+{
+    type Output = ();
+
+    fn forward(&self, context: &mut Device, down: &mut Down<Hidden, Intermediate>) {
+        self.0
+            .view()
+            .tile::<m![{ Out<Intermediate> } / 64], 1, StoredPanel<Hidden, Intermediate>>(0)
+            .to_dm_view(&mut context.tdma, down.view_mut());
     }
 }
 

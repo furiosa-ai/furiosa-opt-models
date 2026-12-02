@@ -37,6 +37,7 @@ use std::{io, marker::PhantomData};
 
 pub mod attention;
 pub mod hybrid;
+pub mod launch;
 pub mod recurrent;
 
 /// A decoder's declaration, holding no parameters: its geometry, cache scalar, placement `P`, the
@@ -608,12 +609,15 @@ impl Declaration {
 
 /// The projection parameter forms a checkpoint can store.
 pub mod form {
-    use super::{Declaration, Form, Inputs, Memory, PhantomData, Requirement, fp8, linear};
+    use super::{
+        Declaration, Form, Inputs, Memory, PhantomData, Projection, Requirement, fp8, linear,
+    };
     use crate::models::config::Scheme;
     use crate::ops::linear::{output, query};
     use crate::ops::swiglu;
     use crate::tensor;
     use crate::tensor::form::fp8::Block;
+    use crate::tensor::form::fp8::Cancelled;
     use crate::tensor::form::fp8::Scales;
     use crate::tensor::form::nvfp4::{self, Early, Late, Summed, W4A4, W4A16};
     use crate::tensor::parallel::Chip;
@@ -682,10 +686,18 @@ pub mod form {
             Self::Key<Hidden, Heads, Head, X>;
         type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
             linear::Affine<X::Tensor<bf16, Chip, m![Hidden, Queries]>, ()>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            linear::Linear<Hidden, swiglu::GateUp<Intermediate>, Chip>;
-        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            linear::Linear<Intermediate, Hidden, Chip>;
+        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
+            Hidden,
+            swiglu::GateUp<Intermediate>,
+            Chip,
+            X::Tensor<bf16, Chip, m![{ Symbol<swiglu::GateUp<Intermediate>> }, Hidden]>,
+        >;
+        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
+            Intermediate,
+            Hidden,
+            Chip,
+            X::Tensor<bf16, Chip, m![Hidden, Intermediate]>,
+        >;
 
         const REQUIREMENT: Requirement = Requirement::Unquantized;
 
@@ -697,6 +709,27 @@ pub mod form {
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             fp8::ChannelScaled<In, Out, V, X::Tensor<f32, Chip, m![Out, 1 # 8]>>;
+
+        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            query::matrix::ChannelScaled<Hidden, Heads, Head, X>;
+        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            (Self::Query<Hidden, Heads, Head, X>, ());
+        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            Self::Key<Hidden, Heads, Head, X>;
+        type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
+            output::matrix::ChannelScaled<Queries, Hidden, X>;
+        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
+            Hidden,
+            swiglu::GateUp<Intermediate>,
+            Chip,
+            Projection<Self, Hidden, swiglu::GateUp<Intermediate>, bf16, Chip, X>,
+        >;
+        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
+            Intermediate,
+            Hidden,
+            Chip,
+            Projection<Self, Intermediate, Hidden, bf16, Chip, X>,
+        >;
 
         const REQUIREMENT: Requirement = Requirement::Undeclared;
 
@@ -730,19 +763,12 @@ pub mod form {
                 X::Tensor<f32, Chips, Scales<In, Out>>,
             >;
 
-        /// Each run of heads spread over the slices, the queries' and keys' with their heads'
-        /// squared scales, the values' with their heads' scales; every leaf in HBM, whatever `X`.
-        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = linear::Affine<
-            query::fp8::Weights<Hidden, Heads, Head, query::fp8::HeadSquares<Heads>>,
-            (),
-        >;
-        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = linear::Affine<
-            (
-                query::fp8::Weights<Hidden, Heads, Head, query::fp8::HeadSquares<Heads>>,
-                (),
-            ),
-            (),
-        >;
+        /// Each run of heads spread over the slices, the values' with their heads' scales (the head
+        /// norms cancel the queries' and keys'); every leaf in HBM, whatever `X`.
+        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            linear::Affine<query::fp8::Weights<Hidden, Heads, Head, Cancelled>, ()>;
+        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            linear::Affine<(query::fp8::Weights<Hidden, Heads, Head, Cancelled>, ()), ()>;
         type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = linear::Affine<
             query::fp8::Weights<Hidden, Heads, Head, query::fp8::HeadScales<Heads, Head>>,
             (),

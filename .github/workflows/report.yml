@@ -5,7 +5,7 @@ name: report
 on:
   workflow_call:
     inputs:
-      tier: {description: '`gate` for a pull request, `nightly` for the nightly run.', type: string, required: true}
+      run: {description: '`pull-request`, `nightly` or `weekly`.', type: string, required: true}
       passed: {description: Whether every measuring job of the run passed., type: boolean, required: true}
     secrets:
       DATADOG_API_KEY: {required: true}
@@ -41,22 +41,22 @@ jobs:
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
       - id: budgets
-        if: ${{ !cancelled() && inputs.tier == 'gate' }}
+        if: ${{ !cancelled() && inputs.run == 'pull-request' }}
         run: |
           echo "budgets=$(jq -r '.budgets | to_entries | map("\(.key) \(.value)%") | join(", ")' .github/benchmarks.json)" >> "$GITHUB_OUTPUT"
           # A pull request measures text generation only.
           echo "history=$(jq -r '.["text-generation"].share' .github/dashboard/dashboards.json)" >> "$GITHUB_OUTPUT"
       - uses: marocchino/sticky-pull-request-comment@v2
-        if: ${{ !cancelled() && inputs.tier == 'gate' }}
+        if: ${{ !cancelled() && inputs.run == 'pull-request' }}
         with:
           message: |
-            **Performance: ${{ inputs.passed && job.status || 'failure' }}** · budgets: ${{ steps.budgets.outputs.budgets }}
+            **Performance: ${{ inputs.passed && job.status || 'failure' }}** · budgets: ${{ steps.budgets.outputs.budgets }} · baseline: ${{ steps.performance.outputs.baseline || 'none' }}
 
             [CI](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [History](${{ steps.budgets.outputs.history }})
 
             ${{ steps.performance.outputs.regressions || ((job.status != 'success' || !inputs.passed) && 'Measurements or comparison unavailable; see CI.' || '') }}
       # The docs show the latest serving numbers of a nightly run that passed every job.
-      - if: inputs.tier == 'nightly' && inputs.passed
+      - if: inputs.run != 'pull-request' && inputs.passed
         run: |
           shopt -s nullglob
           for summary in sweep/*/*/*/summary.json; do
@@ -70,7 +70,7 @@ jobs:
           jq -n --slurpfile serving serving.json --arg date "$(date -u +%F)" --arg commit "$GITHUB_SHA" \
             --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             '{date: $date, commit: $commit, run: $run, serving: $serving[0]}' > nightly.json
-      - if: inputs.tier == 'nightly' && inputs.passed
+      - if: inputs.run != 'pull-request' && inputs.passed
         uses: actions/upload-artifact@v4
         with:
           name: nightly-summary

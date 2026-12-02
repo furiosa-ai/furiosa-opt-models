@@ -6,8 +6,9 @@ The composition example is Mistral NeMo, and the later steps follow the Qwen3 fi
 | Step | File |
 |---|---|
 | Define the composition | `crates/furiosa-opt-models/src/models/<family>/<model type>.rs` |
+| Schedule it | [`schedule/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/schedule/decoder/mod.rs) |
 | Load its weights | the same file |
-| Serve it from the engine | `crates/furiosa-opt-engine/src/decoder/<model type>.rs`, `crates/furiosa-opt-python/src/model/<model type>.rs` |
+| Serve it from the engine | `crates/furiosa-opt-engine/src/decoder/mod.rs`, `crates/furiosa-opt-python/src/model/<model type>.rs` |
 | Add it to the registry | [`registry.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-engine/src/registry.rs) |
 | List the checkpoint | `.github/benchmarks.json` |
 | Document it | `docs/models/<name>.md`, `nav` in `mkdocs.yml` |
@@ -39,6 +40,12 @@ Keep two conventions in model and catalog files:
     6. Tests.
 - Give every catalog template a `/// Source: <URL>` line that names the vLLM or Transformers file it follows, at a pinned commit.
 
+## Schedule it
+
+A decoder whose layer shape the schedule does not cut yet needs a `Cut` impl in [`schedule/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/schedule/decoder/mod.rs): the steps its leaves take over one row tile, up to its attention's store and from its attention to its next input rows. The `Tokenwise` impls run those steps between the embedded rows and the final norm.
+Reuse the leaves' own phases (a projection's landing, a cache stage's store and reads); a new phase belongs to the leaf, not to the schedule.
+A shape whose layers differ along the stack, such as a sliding-window layer between full ones, repeats one pattern of layer kinds; the loop runs the pattern unrolled and the periods rolled, so no branch picks a layer's kind at run time.
+
 ## Load its weights
 
 Derive `Load` on each struct the composition adds, and name each field as the checkpoint names it, so that `checkpoint.load::<T<Hbm>>(&mut device)` loads the whole tree strictly.
@@ -50,7 +57,7 @@ A checkpoint tensor that no field reads fails the load unless an `ignore` prefix
 
 A framework calls a model through its engine decoder and the Python class of its model type:
 
-- The decoder states what one call holds and returns, views each layer of the cache, and launches the call, as [`decoder/qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-engine/src/decoder/qwen3.rs) does.
+- The engine's one decoder serves every `Root` in [`decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-engine/src/decoder/mod.rs), launching the root once a call. A root the decoder family's loop runs, such as `launch::Model`, is one already; another root implements `Root`: its size, where its rows land and the adapters it takes.
 - The Python class names the model: it derives from `Decoder`, which serves every decoder alike, and adds nothing of its own. `register` in the binding's [`lib.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-python/src/lib.rs) adds its submodule, and `LoadOptions.load` in [`model.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-python/src/model/mod.rs) names the class of each architecture.
 - Regenerate the Python type stubs with `cargo furiosa-opt run -p furiosa-opt-python --release --bin stub`, which loads the Python library: put its directory, `sysconfig.get_config_var("LIBDIR")`, on `LD_LIBRARY_PATH`. CI fails when the stubs differ from the code.
 
@@ -90,8 +97,8 @@ Add a row to `models` in `.github/benchmarks.json`, copying a similar model's ro
 Create `docs/models/<name>.md` and add it under `Models:` in the `nav` of `mkdocs.yml`; `mkdocs build --strict` fails on a page outside the `nav`.
 The page holds only a title and the benchmark include; the include renders the serve command and dashboard from the inventory:
 
-```markdown title="docs/models/mistral-nemo.md"
---8<-- "docs/models/mistral-nemo.md"
+```markdown title="docs/models/llama3-8b.md"
+--8<-- "docs/models/llama3-8b.md"
 ```
 
 ## Test it

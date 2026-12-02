@@ -1,7 +1,7 @@
 use furiosa_opt_std::prelude::*;
 
 use super::Attention;
-use super::chunks::{Cache, Chunks, Epoch, Record, Run, Runs};
+use super::chunks::{Cache, Chunks, Epoch, Record, Run, Runs, SlotTable};
 use crate::ops::index::gather::Gather;
 use crate::tensor::cache::Block;
 use crate::tensor::cache::KeyValue;
@@ -12,7 +12,7 @@ use crate::{Module, Op};
 use super::chunks::Query;
 use std::marker::PhantomData;
 
-use crate::tensor::cache::Blocks;
+use crate::tensor::cache::{Blocks, Layer};
 use causal::CausalBlock;
 
 mod causal;
@@ -32,9 +32,9 @@ trait Group<KvHeads: AxisName, Groups: AxisName, Head: AxisName>: AxisName {
     type Fresh: Panel;
     /// The causal mask over the group's own fresh panels: below a tile's diagonal every key
     /// counts, on it the causal tile; a tile reads no panel past its own, so those stay visible.
-    fn mask<All: AxisName>(
+    fn mask<All: AxisName, W: AxisName>(
         context: &mut Device,
-        input: &Input<'_, KvHeads, Groups, Head, All>,
+        input: &Input<'_, KvHeads, Groups, Head, All, W>,
     ) -> GroupMask<KvHeads, Groups, Head, Self>;
     /// Writes the group's query tiles, from batch row `row`, in data memory.
     fn to_dm<All: AxisName>(
@@ -68,9 +68,9 @@ trait Group<KvHeads: AxisName, Groups: AxisName, Head: AxisName>: AxisName {
     );
     /// Folds the chunk's own panels between the last whole block before the record's first tile
     /// and that tile; four tiles always start at a whole block, so they have none.
-    fn within<All: AxisName>(
+    fn within<All: AxisName, W: AxisName>(
         _: &mut Device,
-        _: &Input<'_, KvHeads, Groups, Head, All>,
+        _: &Input<'_, KvHeads, Groups, Head, All, W>,
         _: Record,
         _: &history::Group<KvHeads, Groups, Head, Self>,
         _: (
@@ -84,9 +84,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
     for TileGroup
 {
     type Fresh = Half;
-    fn mask<All: AxisName>(
+    fn mask<All: AxisName, W: AxisName>(
         context: &mut Device,
-        input: &Input<'_, KvHeads, Groups, Head, All>,
+        input: &Input<'_, KvHeads, Groups, Head, All, W>,
     ) -> GroupMask<KvHeads, Groups, Head, Self> {
         // A tile's prefix is visible panels and its causal tile, so only that tile arrives, a
         // sixteenth of the group mask's bytes, and is placed on the diagonal of a zeroed mask.
@@ -400,15 +400,15 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, R: AxisName, const N: 
 /// The causal tile of a query tile over its own keys, written for every query head.
 struct Diagonal;
 
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName>
-    Op<&Input<'_, KvHeads, Groups, Head, All>> for Diagonal
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: AxisName>
+    Op<&Input<'_, KvHeads, Groups, Head, All, W>> for Diagonal
 {
     type Output = DmTensor<i8, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, Cache]>;
 
     fn forward(
         &self,
         context: &mut Device,
-        input: &Input<'_, KvHeads, Groups, Head, All>,
+        input: &Input<'_, KvHeads, Groups, Head, All, W>,
     ) -> Self::Output {
         // SAFETY: the two row axes have the same contiguous 128-element order.
         unsafe { input.causal.view().reshape::<Chip, m![Rows, Cache]>() }.to_dm(&mut context.tdma)
@@ -441,9 +441,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
     for SingleTile
 {
     type Fresh = Narrow;
-    fn mask<All: AxisName>(
+    fn mask<All: AxisName, W: AxisName>(
         context: &mut Device,
-        input: &Input<'_, KvHeads, Groups, Head, All>,
+        input: &Input<'_, KvHeads, Groups, Head, All, W>,
     ) -> GroupMask<KvHeads, Groups, Head, Self> {
         // SAFETY: unit tile and panel axes leave the tile's bytes in place.
         unsafe { Op::forward(&Diagonal, context, input).reshape() }
@@ -486,7 +486,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             context,
             (
                 attention,
-                (first, |context: &mut Device, s| source.key(context, s)),
+                (first, |context: &mut Device, s| source.key(context, s), 0),
                 queries,
                 &mut scores,
             ),
@@ -514,7 +514,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
                     m![{ Symbol<Self> }, Rows % 8, { Keys<Narrow> }]>(),
             )
         };
-        let mut masked = history::Keyed::<KvHeads, Groups, Narrow, Self>::new();
+        let mut masked = DmTensor::<
+            f32,
+            Chip,
+            Cluster<KvHeads>,
+            Slice<KvHeads, Groups>,
+            m![{ Symbol<Self> }, Rows % 8, { Keys<Narrow> }],
+        >::new();
         let mut probabilities = history::Keyed::<KvHeads, Groups, Narrow, Self>::new();
         let mut total = state::Running::<KvHeads, Groups, Self>::new();
         #[unroll]
@@ -562,9 +568,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         Op::forward(&state::Seed, context, (carry, &partials, &total));
     }
     /// The panels of the tiles a single tile follows inside a block, each its own softmax.
-    fn within<All: AxisName>(
+    fn within<All: AxisName, W: AxisName>(
         context: &mut Device,
-        input: &Input<'_, KvHeads, Groups, Head, All>,
+        input: &Input<'_, KvHeads, Groups, Head, All, W>,
         record: Record,
         queries: &history::Group<KvHeads, Groups, Head, Self>,
         (carry, running): (
@@ -612,15 +618,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
     }
 }
 const _: () = assert!(TileGroup::SIZE == Span512::SIZE && SingleTile::SIZE == Span128::SIZE);
-axes![
-    Span512 = 4,
-    Keys512 = 512,
-    Count512 = 80,
-    Span1024 = 8,
-    Keys1024 = 1024,
-    Count1024 = 40
-];
-axes![Span2048 = 16, Keys2048 = 2048, Count2048 = 20];
+axes![Span512 = 4, Keys512 = 512, Span1024 = 8, Keys1024 = 1024];
+axes![Span2048 = 16, Keys2048 = 2048];
 // What a four-tile group's causal block's tiles see: the keys and panels before their own end,
 // and the tiles from a panel's own on.
 axes![
@@ -633,46 +632,60 @@ axes![
 ];
 
 /// A history block width: `Span` 128-key panels normalized as one `Keys`-wide row, of which
-/// the sequence's table holds `Count`.
-pub(crate) trait Panel {
+/// the table of `W` windows of history holds `Count<W>`; its F32 scores are held a `Window`-wide
+/// block at a time, at most 512 keys.
+pub(crate) trait Panel: 'static {
     type Span: AxisName;
     type Keys: AxisName;
-    type Count: AxisName;
+    type Count<W: AxisName>: AxisName;
+    type Window: Panel;
 }
 pub(crate) struct Half;
 impl Panel for Half {
     type Span = Span512;
     type Keys = Keys512;
-    type Count = Count512;
+    type Count<W: AxisName> = Whole<W, 512>;
+    type Window = Half;
 }
 pub(crate) struct Wide;
 impl Panel for Wide {
     type Span = Span1024;
     type Keys = Keys1024;
-    type Count = Count1024;
+    type Count<W: AxisName> = Whole<W, 1024>;
+    type Window = Half;
 }
 pub(crate) struct Narrow;
 impl Panel for Narrow {
     type Span = Span128;
     type Keys = Cache;
-    type Count = Chunks;
+    type Count<W: AxisName> = Chunks<W>;
+    type Window = Narrow;
 }
 pub(crate) struct Double;
 impl Panel for Double {
     type Span = Span2048;
     type Keys = Keys2048;
-    type Count = Count2048;
+    type Count<W: AxisName> = Whole<W, 2048>;
+    type Window = Half;
 }
 const _: () = assert!(
     Keys2048::SIZE == Span2048::SIZE * Cache::SIZE
-        && Count2048::SIZE * Keys2048::SIZE == Chunks::SIZE * Cache::SIZE
-);
-const _: () = assert!(
-    Keys512::SIZE == Span512::SIZE * Cache::SIZE
+        && Keys512::SIZE == Span512::SIZE * Cache::SIZE
         && Keys1024::SIZE == Span1024::SIZE * Cache::SIZE
-        && Count512::SIZE * Keys512::SIZE == Chunks::SIZE * Cache::SIZE
-        && Count1024::SIZE * Keys1024::SIZE == Chunks::SIZE * Cache::SIZE
 );
+
+/// The whole `KEYS`-wide blocks of `W` windows of history.
+#[derive(Clone, Debug)]
+pub(crate) struct Whole<W, const KEYS: usize>(PhantomData<W>);
+
+impl<W: AxisName, const KEYS: usize> AxisName for Whole<W, KEYS> {
+    const NAME: Ident = match KEYS {
+        512 => Ident::new("Count512"),
+        1024 => Ident::new("Count1024"),
+        _ => Ident::new("Count2048"),
+    };
+    const SIZE: usize = Chunks::<W>::SIZE * Cache::SIZE / KEYS;
+}
 /// The panel and key axes of a `P`-wide block.
 type Panels<P> = m![{ Symbol<<P as Panel>::Span> }];
 type Keys<P> = m![{ Symbol<<P as Panel>::Keys> }];
@@ -685,16 +698,19 @@ type TileStatistic<T> = m![{ TileOf<T> }, Rows % 8, 1 # 8];
 type TileStatisticSlot<T> = m![{ TileSlot<T> }, Rows % 8, 1 # 8];
 type CachePanel<KvHeads, Head> = HbmTensor<bf16, Chip, m![Cache, KvHeads, Head]>;
 type Cluster<KvHeads> = m![KvHeads / 4];
-type Slice<KvHeads, Groups> = m![KvHeads % 4, Groups, Rows / 8];
+/// A slice's KV head of its cluster's four, its query group of four, and its eight rows of a tile;
+/// fewer query groups leave the slices of the absent ones empty.
+type Slice<KvHeads, Groups> = m![KvHeads % 4, Groups # 4, Rows / 8];
 type Scalar<KvHeads, Groups> =
     VrfTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, 1 # 8]>;
 type Local<KvHeads, Groups> =
     DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, 1 # 8]>;
+/// One tile's scaled scores over a 128-key panel, in F32 until their exponents.
 type Scores<KvHeads, Groups> =
-    DmTensor<bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, Cache]>;
+    DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, Cache]>;
 type Partial<KvHeads, Groups, Head> =
     DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, Head]>;
-pub(crate) type Table = HbmTensor<i32, Chip, m![Chunks, Cache / Block]>;
+pub(crate) type Table<W> = HbmTensor<i32, Chip, m![{ Symbol<Chunks<W>> }, Cache / Block]>;
 
 pub(crate) type Causal = HbmTensor<i8, Chip, m![Cache, Cache]>;
 type GroupMask<KvHeads, Groups, Head, T> = DmTensor<
@@ -705,20 +721,27 @@ type GroupMask<KvHeads, Groups, Head, T> = DmTensor<
     m![{ Symbol<T> }, Rows % 8, { Panels<<T as Group<KvHeads, Groups, Head>>::Fresh> }, Cache],
 >;
 
-pub(crate) struct Input<'a, KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName> {
+pub(crate) struct Input<
+    'a,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    All: AxisName,
+    W: AxisName,
+> {
     pub attention: &'a Attention<KvHeads, Groups, Head>,
     pub query: &'a HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
     pub key: &'a HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
     pub value: &'a HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
     pub start: usize,
     pub causal: &'a Causal,
-    pub table: &'a Table,
+    pub table: &'a Table<W>,
     /// The history key count as the history gathers read it.
     pub history: &'a Value,
     /// The committed history length in every lane: the partial last history panel keeps only the
     /// keys the history gather defines, since the fresh rows are attended from `key` and `value`.
     pub lanes: &'a HbmTensor<i32, Chip, m![Cache]>,
-    pub slots: &'a HbmTensor<i32, Chip, m![Chunks, Cache]>,
+    pub slots: &'a SlotTable<W>,
 }
 
 /// The attended rows of a batch `All`.
@@ -735,14 +758,18 @@ impl<
     Head: AxisName,
     All: AxisName,
     Sequences: AxisName,
+    W: AxisName,
     H,
     S,
     Env: Copy,
 >
     Module<
         (
-            (Input<'_, KvHeads, Groups, Head, All>, &Epoch<'_, Sequences>),
-            (&Gather, &Blocks<KvHeads, Head>),
+            (
+                Input<'_, KvHeads, Groups, Head, All, W>,
+                &Epoch<'_, Sequences, W>,
+            ),
+            (&Gather, Layer<&Blocks<KvHeads, Head>>),
             &mut Output<KvHeads, Groups, Head, All>,
             ((&H, &mut S), usize),
         ),
@@ -760,8 +787,11 @@ where
         env: Env,
         _: &mut (),
         ((input, epoch), pool, output, ((boundary, state), keeps)): (
-            (Input<'_, KvHeads, Groups, Head, All>, &Epoch<'_, Sequences>),
-            (&Gather, &Blocks<KvHeads, Head>),
+            (
+                Input<'_, KvHeads, Groups, Head, All, W>,
+                &Epoch<'_, Sequences, W>,
+            ),
+            (&Gather, Layer<&Blocks<KvHeads, Head>>),
             &mut Output<KvHeads, Groups, Head, All>,
             ((&H, &mut S), usize),
         ),
@@ -777,7 +807,8 @@ where
                 input
                     .table
                     .view()
-                    .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, Cache / Block]>(p)
+                    .tile::<m![{ Symbol<Chunks<W>> }], 1,
+                        m![{ Symbol<Chunks<W>> } = 1 # ({ Symbol<Chunks<W>> }), Cache / Block]>(p)
                     .alias()
             };
             let (key, value) = Module::forward(
@@ -854,8 +885,8 @@ where
 
 /// A chunk's committed history as a record reads it: the runs of its whole blocks, and the cleaned
 /// keys and values of its partial last panel.
-type Committed<'a, KvHeads, Head> = (
-    Runs,
+type Committed<'a, KvHeads, Head, W> = (
+    Runs<W>,
     (&'a CachePanel<KvHeads, Head>, &'a CachePanel<KvHeads, Head>),
 );
 
@@ -869,18 +900,19 @@ impl<
     Head: AxisName,
     T: Group<KvHeads, Groups, Head>,
     All: AxisName,
+    W: AxisName,
     H,
     S,
     Env: Copy,
 >
     Module<
         (
-            &Input<'_, KvHeads, Groups, Head, All>,
+            &Input<'_, KvHeads, Groups, Head, All, W>,
             (
-                (&Gather, &Blocks<KvHeads, Head>),
+                (&Gather, Layer<&Blocks<KvHeads, Head>>),
                 &mut Output<KvHeads, Groups, Head, All>,
             ),
-            Committed<'_, KvHeads, Head>,
+            Committed<'_, KvHeads, Head, W>,
             Record,
             ((&H, &mut S), usize),
             (
@@ -902,12 +934,12 @@ where
         env: Env,
         _: &mut (),
         (input, (pool, output), (runs, last), record, boundary, (own, previous)): (
-            &Input<'_, KvHeads, Groups, Head, All>,
+            &Input<'_, KvHeads, Groups, Head, All, W>,
             (
-                (&Gather, &Blocks<KvHeads, Head>),
+                (&Gather, Layer<&Blocks<KvHeads, Head>>),
                 &mut Output<KvHeads, Groups, Head, All>,
             ),
-            Committed<'_, KvHeads, Head>,
+            Committed<'_, KvHeads, Head, W>,
             Record,
             ((&H, &mut S), usize),
             (
@@ -958,7 +990,7 @@ where
                 ),
             );
         }
-        T::within::<All>(context, input, record, &queries, (&mut carry, &mut running));
+        T::within::<All, W>(context, input, record, &queries, (&mut carry, &mut running));
         let double = runs.double();
         for b in 0..double.count() {
             Module::forward(
@@ -1041,15 +1073,24 @@ where
 /// a 2048-key block) read once for both; with `keeps` 1 group 0 runs `boundary` `guest` times.
 struct Pairs;
 
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, H, S, Env: Copy>
+impl<
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    All: AxisName,
+    W: AxisName,
+    H,
+    S,
+    Env: Copy,
+>
     Module<
         (
-            &Input<'_, KvHeads, Groups, Head, All>,
+            &Input<'_, KvHeads, Groups, Head, All, W>,
             (
-                (&Gather, &Blocks<KvHeads, Head>),
+                (&Gather, Layer<&Blocks<KvHeads, Head>>),
                 &mut Output<KvHeads, Groups, Head, All>,
             ),
-            (Committed<'_, KvHeads, Head>, Record),
+            (Committed<'_, KvHeads, Head, W>, Record),
             ((&H, &mut S), usize),
         ),
         Env,
@@ -1066,12 +1107,12 @@ where
         env: Env,
         _: &mut (),
         (input, (pool, output), ((runs, last), record), (boundary, keeps)): (
-            &Input<'_, KvHeads, Groups, Head, All>,
+            &Input<'_, KvHeads, Groups, Head, All, W>,
             (
-                (&Gather, &Blocks<KvHeads, Head>),
+                (&Gather, Layer<&Blocks<KvHeads, Head>>),
                 &mut Output<KvHeads, Groups, Head, All>,
             ),
-            (Committed<'_, KvHeads, Head>, Record),
+            (Committed<'_, KvHeads, Head, W>, Record),
             ((&H, &mut S), usize),
         ),
     ) {
@@ -1347,9 +1388,18 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M, const G: usize>
 /// in `own`, then its queries into their half of `queries`.
 struct ToDm<const G: usize>;
 
-impl<'a, 'b, KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, const G: usize>
+impl<
+    'a,
+    'b,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    All: AxisName,
+    W: AxisName,
+    const G: usize,
+>
     Op<(
-        &'a Input<'b, KvHeads, Groups, Head, All>,
+        &'a Input<'b, KvHeads, Groups, Head, All, W>,
         &'a mut Kept<KvHeads, Head, Half>,
         Record,
         &mut Halved<KvHeads, Groups, bf16, m![Head]>,
@@ -1357,14 +1407,14 @@ impl<'a, 'b, KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName,
 {
     type Output = (
         fresh::Keys<KvHeads, Groups, Head>,
-        Load<'a, 'b, KvHeads, Groups, Head, All, Half>,
+        Load<'a, 'b, KvHeads, Groups, Head, All, W, Half>,
     );
 
     fn forward(
         &self,
         context: &mut Device,
         (input, own, record, queries): (
-            &'a Input<'b, KvHeads, Groups, Head, All>,
+            &'a Input<'b, KvHeads, Groups, Head, All, W>,
             &'a mut Kept<KvHeads, Head, Half>,
             Record,
             &mut Halved<KvHeads, Groups, bf16, m![Head]>,
@@ -1394,11 +1444,11 @@ impl<'a, 'b, KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName,
 /// into all `T` query tiles at once, then the partial last panel into each tile.
 struct Fold;
 
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: AxisName>
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: AxisName, W: AxisName>
     Op<(
-        &Input<'_, KvHeads, Groups, Head, All>,
-        (&Gather, &Blocks<KvHeads, Head>),
-        (Run, Committed<'_, KvHeads, Head>),
+        &Input<'_, KvHeads, Groups, Head, All, W>,
+        (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        (Run, Committed<'_, KvHeads, Head, W>),
         (
             &history::Group<KvHeads, Groups, Head, T>,
             &mut state::Carry<KvHeads, Groups, Head, T>,
@@ -1412,9 +1462,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
         &self,
         context: &mut Device,
         (input, pool, (wide, (runs, last)), (queries, carry, running)): (
-            &Input<'_, KvHeads, Groups, Head, All>,
-            (&Gather, &Blocks<KvHeads, Head>),
-            (Run, Committed<'_, KvHeads, Head>),
+            &Input<'_, KvHeads, Groups, Head, All, W>,
+            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+            (Run, Committed<'_, KvHeads, Head, W>),
             (
                 &history::Group<KvHeads, Groups, Head, T>,
                 &mut state::Carry<KvHeads, Groups, Head, T>,
@@ -1576,7 +1626,7 @@ impl<
             &mut *context,
             (
                 attention,
-                (key, |context: &mut Device, s| source.key(context, s)),
+                (key, |context: &mut Device, s| source.key(context, s), 0),
                 queries,
                 &mut scores,
             ),
@@ -1645,15 +1695,24 @@ trait Source<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> {
 
 /// The fresh rows from `start`, loaded and relaid once, their fill layouts kept in `kept` for a
 /// later block to [`Reuse`]; panel `s` is tile `tile + s` of `record`.
-struct Load<'a, 'b, KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, P: Panel> {
-    input: &'a Input<'b, KvHeads, Groups, Head, All>,
+struct Load<
+    'a,
+    'b,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    All: AxisName,
+    W: AxisName,
+    P: Panel,
+> {
+    input: &'a Input<'b, KvHeads, Groups, Head, All, W>,
     start: usize,
     kept: &'a mut Kept<KvHeads, Head, P>,
     record: Record,
     tile: usize,
 }
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, P: Panel>
-    Source<KvHeads, Groups, Head, P> for Load<'_, '_, KvHeads, Groups, Head, All, P>
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: AxisName, P: Panel>
+    Source<KvHeads, Groups, Head, P> for Load<'_, '_, KvHeads, Groups, Head, All, W, P>
 {
     fn key(&mut self, context: &mut Device, s: usize) -> fresh::Keys<KvHeads, Groups, Head> {
         let staged: DmTensor<
@@ -1739,7 +1798,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> Source<KvHea
 }
 
 /// The scaled scores of a block's `P::Span` panels for every tile of the group, into `scores`:
-/// one fill, the first already made, and one contraction per panel.
+/// one fill of the source's panels from `first`, the first already made, and one contraction per
+/// panel.
 struct ScoreBlock<P>(PhantomData<P>);
 
 impl<
@@ -1753,7 +1813,7 @@ impl<
 >
     Op<(
         &Attention<KvHeads, Groups, Head>,
-        (fresh::Keys<KvHeads, Groups, Head>, F),
+        (fresh::Keys<KvHeads, Groups, Head>, F, usize),
         &Q,
         &mut history::PanelScores<KvHeads, Groups, P, T>,
     )> for ScoreBlock<P>
@@ -1763,17 +1823,16 @@ impl<
     fn forward(
         &self,
         context: &mut Device,
-        (attention, (first, mut fill), queries, scores): (
+        (attention, (mut key, mut fill, first), queries, scores): (
             &Attention<KvHeads, Groups, Head>,
-            (fresh::Keys<KvHeads, Groups, Head>, F),
+            (fresh::Keys<KvHeads, Groups, Head>, F, usize),
             &Q,
             &mut history::PanelScores<KvHeads, Groups, P, T>,
         ),
     ) {
-        let mut key = first;
         #[unroll]
         for s in 1..P::Span::SIZE {
-            let next = fill(context, s);
+            let next = fill(context, first + s);
             Op::forward(
                 &history::Score::<P>(PhantomData),
                 &mut *context,
@@ -1840,43 +1899,43 @@ mod tests {
     use super::super::chunks::{self, Words};
     use super::*;
     use crate::tensor::axis::Rows;
-    use crate::tensor::cache::Blocks;
+    use crate::tensor::cache::{Blocks, Layer};
     use crate::tensor::live::tests::count;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
-    axes![KvHeads = 8, Groups = 4, Head = 128];
+    axes![KvHeads = 8, Groups = 4, Pairs = 2, Head = 128, Windows = 80];
     type FixtureRows = Rows<1024>;
     type Sequences = Rows<1>;
-    type Queries = HbmTensor<bf16, Chip, m![Query, KvHeads, Groups, Head]>;
+    type Queries<G> = HbmTensor<bf16, Chip, m![Query, KvHeads, G, Head]>;
     type Fresh = HbmTensor<bf16, Chip, m![FixtureRows, KvHeads, Head]>;
-    type Output = HbmTensor<bf16, Chip, m![FixtureRows, KvHeads, Groups, Head]>;
+    type Output<G> = HbmTensor<bf16, Chip, m![FixtureRows, KvHeads, G, Head]>;
 
     #[derive(DeviceSend)]
-    struct Chunk {
-        query: Queries,
+    struct Chunk<G: AxisName> {
+        query: Queries<G>,
         key: Fresh,
         value: Fresh,
         causal: Causal,
-        table: Table,
+        table: Table<Windows>,
         h: Value,
-        work: HbmTensor<i32, Chip, m![{ Symbol<Words<Sequences>> }]>,
+        work: HbmTensor<i32, Chip, m![{ Symbol<Words<Sequences, Windows>> }]>,
         lanes: HbmTensor<i32, Chip, m![Cache]>,
-        slots: HbmTensor<i32, Chip, m![Chunks, Cache]>,
+        slots: SlotTable<Windows>,
     }
 
     #[device(chip = 1)]
-    fn attend_chunk(
+    fn attend_chunk<G: AxisName>(
         device: &mut Device,
-        chunk: &Chunk,
+        chunk: &Chunk<G>,
         blocks: &mut Blocks<KvHeads, Head>,
-        output: &mut Output,
+        output: &mut Output<G>,
     ) {
         // SAFETY: fixture query rows are contiguous and share the same length.
         let query = unsafe {
             chunk
                 .query
                 .view()
-                .reshape::<Chip, m![FixtureRows, KvHeads, Groups, Head]>()
+                .reshape::<Chip, m![FixtureRows, KvHeads, G, Head]>()
                 .alias()
         };
         // A local: device code cannot read the constant that `&Attention {..}` is promoted to.
@@ -1890,7 +1949,7 @@ mod tests {
             &mut (),
             (
                 (
-                    Input::<KvHeads, Groups, Head, FixtureRows> {
+                    Input::<KvHeads, G, Head, FixtureRows, Windows> {
                         attention: &attention,
                         query: &query,
                         key: &chunk.key,
@@ -1904,7 +1963,13 @@ mod tests {
                     },
                     &Epoch::new(&chunk.work, 0),
                 ),
-                (&Gather, &*blocks),
+                (
+                    &Gather,
+                    Layer {
+                        blocks: &*blocks,
+                        entry: 0,
+                    },
+                ),
                 output,
                 ((&(), &mut ()), 0),
             ),
@@ -1928,12 +1993,13 @@ mod tests {
         ((j + head * 3 + group * 5) % 15) as f32 / 32.0 - 0.21875
     }
 
-    /// The attended rows of a chunk of `q` rows over `h` keys of a poisoned, shuffled pool; scratch
-    /// rows past the chunk's hold `past`, or else a NaN query and the next key's key and value, and
-    /// live row `nan` holds a NaN value.
-    async fn attend(
+    /// The attended rows of a chunk of `q` rows of `G` query groups a KV head, each query `gain`
+    /// times `query_value`, over `h` keys of a poisoned, shuffled pool; scratch rows past the
+    /// chunk's hold `past`, or else a NaN query and the next key's key and value, and live row
+    /// `nan` holds a NaN value.
+    async fn attend<G: AxisName>(
         context: &mut Device,
-        (q, h): (usize, usize),
+        (q, h, gain): (usize, usize, f32),
         (past, nan): (Option<f32>, Option<usize>),
     ) -> Vec<bf16> {
         let scratch = |row: usize, own: f32, next: f32| {
@@ -1964,21 +2030,23 @@ mod tests {
             .write(&mut *context, 0..blocks, data.iter().copied())
             .await
             .unwrap();
-        let table: Table = HostTensor::<i32, m![Chunks, Cache / Block]>::from_vec(
-            (0..Chunks::SIZE * 8)
-                .map(|i| i32::try_from(physical(i % blocks) * 16 * 2 * 8 * 128 * 2).unwrap()),
-        )
-        .to_hbm(&mut context.pdma)
-        .await
-        .expect("host transfer");
-        let slots = HostTensor::<i32, m![Chunks, Cache]>::from_vec(0..40960)
+        let table: Table<Windows> =
+            HostTensor::<i32, m![{ Symbol<Chunks<Windows>> }, Cache / Block]>::from_vec(
+                (0..Chunks::<Windows>::SIZE * 8)
+                    .map(|i| i32::try_from(physical(i % blocks) * 16 * 2 * 8 * 128 * 2).unwrap()),
+            )
             .to_hbm(&mut context.pdma)
             .await
             .expect("host transfer");
-        let query: Queries = HostTensor::<bf16, m![Query, KvHeads, Groups, Head]>::from_vec(
-            (0..1024 * 8 * 4 * 128).map(|at| {
-                let j = at / (8 * 4 * 128);
-                let own = query_value(j, at / (4 * 128) % 8, at / 128 % 4);
+        let slots = HostTensor::<i32, m![{ Symbol<Chunks<Windows>> }, Cache]>::from_vec(0..40960)
+            .to_hbm(&mut context.pdma)
+            .await
+            .expect("host transfer");
+        let groups = G::SIZE;
+        let query: Queries<G> = HostTensor::<bf16, m![Query, KvHeads, G, Head]>::from_vec(
+            (0..1024 * 8 * groups * 128).map(|at| {
+                let j = at / (8 * groups * 128);
+                let own = gain * query_value(j, at / (groups * 128) % 8, at / 128 % groups);
                 scratch(j, own, f32::NAN)
             }),
         )
@@ -1990,13 +2058,13 @@ mod tests {
                 .to_hbm(&mut context.pdma)
                 .await
                 .expect("host transfer");
-        let mut output: HbmTensor<bf16, Chip, m![FixtureRows, KvHeads, Groups, Head]> =
-            HostTensor::<bf16, m![FixtureRows, KvHeads, Groups, Head]>::from_vec(vec![
+        let mut output: Output<G> =
+            HostTensor::<bf16, m![FixtureRows, KvHeads, G, Head]>::from_vec(vec![
                 bf16::from_f32(
                     f32::INFINITY
                 );
                 1024 * 8
-                    * 4
+                    * groups
                     * 128
             ])
             .to_hbm(&mut context.pdma)
@@ -2032,7 +2100,7 @@ mod tests {
         .to_hbm(&mut context.pdma)
         .await
         .expect("host transfer");
-        let mut plan = chunks::Plan::new::<Sequences>();
+        let mut plan = chunks::Plan::<Windows>::new::<Sequences>();
         (plan.count, plan.q[0], plan.h[0]) = (1, q as i32, h as i32);
         let [.., (work, _)] = plan.reads().unwrap();
         let chunk = Chunk {
@@ -2045,7 +2113,7 @@ mod tests {
                 .to_hbm(&mut context.pdma)
                 .await
                 .expect("host transfer"),
-            work: HostTensor::<i32, m![{ Symbol<Words<Sequences>> }]>::from_vec(work)
+            work: HostTensor::<i32, m![{ Symbol<Words<Sequences, Windows>> }]>::from_vec(work)
                 .to_hbm(&mut context.pdma)
                 .await
                 .expect("host transfer"),
@@ -2059,7 +2127,7 @@ mod tests {
         .await
         .expect("device launch");
         output
-            .to_host::<m![FixtureRows, KvHeads, Groups, Head]>(&mut context.pdma)
+            .to_host::<m![FixtureRows, KvHeads, G, Head]>(&mut context.pdma)
             .await
             .expect("host transfer")
             .into_vec()
@@ -2071,6 +2139,12 @@ mod tests {
     async fn ignores_scratch_rows_past_the_live_ones() {
         let _lease = DEVICE.lock().await;
         let mut context = Device::new(attend_chunk.topology()).unwrap();
+        ignores_scratch_rows::<Groups>(&mut context).await;
+        ignores_scratch_rows::<Pairs>(&mut context).await;
+    }
+
+    /// The scratch rows' check at `G` query groups a KV head.
+    async fn ignores_scratch_rows<G: AxisName>(context: &mut Device) {
         let cases = [
             (1, 0),
             (127, 130),
@@ -2080,28 +2154,30 @@ mod tests {
             (613, 2049),
             (1000, 0),
         ];
-        let row = 8 * 4 * 128;
+        let row = 8 * G::SIZE * 128;
         for (q, h) in cases {
-            let zeroed = attend(&mut context, (q, h), (Some(0.0), None)).await;
+            let zeroed = attend::<G>(&mut *context, (q, h, 1.0), (Some(0.0), None)).await;
             let runs = [
                 (f32::NAN, None),
                 (f32::INFINITY, None),
                 (f32::NAN, Some(q - 1)),
             ];
             for (past, nan) in runs {
-                let got = attend(&mut context, (q, h), (Some(past), nan)).await;
+                let got = attend::<G>(&mut *context, (q, h, 1.0), (Some(past), nan)).await;
                 let clean = nan.unwrap_or(q) * row;
                 for (at, (got, zeroed)) in got[..clean].iter().zip(&zeroed[..clean]).enumerate() {
                     let (got, zeroed) = (got.to_f32(), zeroed.to_f32());
                     assert!(
                         got.is_finite() && got == zeroed,
-                        "q={q} h={h} past={past} row={}: {got} != {zeroed}",
+                        "{} groups q={q} h={h} past={past} row={}: {got} != {zeroed}",
+                        G::SIZE,
                         at / row
                     );
                 }
                 assert!(
                     got[clean..q * row].iter().all(|got| got.to_f32().is_nan()),
-                    "q={q} h={h}: the last row's NaN value does not reach its output"
+                    "{} groups q={q} h={h}: the last row's NaN value does not reach its output",
+                    G::SIZE
                 );
             }
         }
@@ -2109,11 +2185,46 @@ mod tests {
 
     /// A chunk of any tile count attends causally over its own rows and every history block
     /// width (2048, 1024, 512 and 128 keys, a partial panel), below, at and above each width's
-    /// edge, the pool holding NaN or infinities past the history and its blocks out of order.
+    /// edge, the pool holding NaN or infinities past the history and its blocks out of order: at
+    /// four query groups a KV head, and at two, whose slices are half empty.
     #[tokio::test(flavor = "current_thread")]
     async fn attends_causally_with_poisoned_padding() {
         let _lease = DEVICE.lock().await;
         let mut context = Device::new(attend_chunk.topology()).unwrap();
+        attends_causally::<Groups>(&mut context, 1.0).await;
+        attends_causally::<Pairs>(&mut context, 1.0).await;
+    }
+
+    /// The same chunks attend as precisely at the scores a trained model's heads reach, tens
+    /// rather than the fixture's fractions: queries 32 times larger, scores up to 35.
+    #[tokio::test(flavor = "current_thread")]
+    async fn attends_causally_at_trained_scores() {
+        let _lease = DEVICE.lock().await;
+        let mut context = Device::new(attend_chunk.topology()).unwrap();
+        attends_causally::<Groups>(&mut context, 32.0).await;
+        attends_causally::<Pairs>(&mut context, 32.0).await;
+    }
+
+    /// Row `j`'s attended value of `head` and `group` before its channel's scale, its query
+    /// `gain` times `query_value`, over `keys` keys, with a stable F32 softmax.
+    fn reference(gain: f32, (j, head, group): (usize, usize, usize), keys: usize) -> f32 {
+        let score = |k| gain * query_value(j, head, group) * kv(k, head) * 128.0 / 128.0f32.sqrt();
+        let scores: Vec<_> = (0..keys).map(score).collect();
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let (sum, weighted) =
+            scores
+                .iter()
+                .enumerate()
+                .fold((0.0f32, 0.0f32), |(sum, weighted), (k, score)| {
+                    let weight = (*score - max).exp();
+                    (sum + weight, weighted + weight * value(k, head))
+                });
+        weighted / sum
+    }
+
+    /// The causal check at `G` query groups a KV head, each query `gain` times `query_value`,
+    /// against the stable softmax of those F32 scores. Each case prints its largest output error.
+    async fn attends_causally<G: AxisName>(context: &mut Device, gain: f32) {
         let cases = [
             (128, 0),
             (256, 0),
@@ -2132,43 +2243,42 @@ mod tests {
             (897, 128),
             (1023, 2049),
         ];
+        let mut failures = Vec::new();
         for (q, h) in cases {
-            let got = attend(&mut context, (q, h), (None, None)).await;
+            let got = attend::<G>(&mut *context, (q, h, gain), (None, None)).await;
             let mut max_error = 0.0f32;
             for j in 0..q {
                 for head in 0..8 {
-                    for group in 0..4 {
-                        let scores: Vec<f32> = (0..=h + j)
-                            .map(|k| {
-                                query_value(j, head, group) * kv(k, head) * 128.0 / 128.0f32.sqrt()
-                            })
-                            .collect();
-                        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                        let mut sum = 0.0f32;
-                        let mut weighted = 0.0f32;
-                        for (k, score) in scores.into_iter().enumerate() {
-                            let weight = (score - max).exp();
-                            sum += weight;
-                            weighted += weight * value(k, head);
-                        }
+                    for group in 0..G::SIZE {
+                        let attended = reference(gain, (j, head, group), h + j + 1);
                         for channel in 0..128 {
-                            let expected = weighted / sum * scale(channel);
-                            let actual = got[((j * 8 + head) * 4 + group) * 128 + channel].to_f32();
+                            let expected = attended * scale(channel);
+                            let at = ((j * 8 + head) * G::SIZE + group) * 128 + channel;
+                            let actual = got[at].to_f32();
                             assert!(
                                 actual.is_finite(),
-                                "q={q} h={h} row={j} head={head} group={group}"
+                                "{} groups q={q} h={h} row={j} head={head} group={group} channel={channel}",
+                                G::SIZE
                             );
                             let error = (actual - expected).abs();
                             max_error = max_error.max(error);
-                            assert!(
-                                error <= 0.004,
-                                "q={q} h={h} row={j}: {actual} != {expected}"
-                            );
+                            if error > 0.004 && failures.len() < 8 {
+                                failures.push(format!(
+                                    "{} groups gain={gain} q={q} h={h} row={j} \
+                                     head={head} group={group} channel={channel}: \
+                                     actual={actual} f32_reference={expected}",
+                                    G::SIZE,
+                                ));
+                            }
                         }
                     }
                 }
             }
-            println!("q={q} h={h} max_error={max_error}");
+            println!(
+                "{} groups gain={gain} q={q} h={h} max_error={max_error}",
+                G::SIZE
+            );
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

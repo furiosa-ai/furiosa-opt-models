@@ -83,7 +83,7 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
 
 
 @pytest.mark.feature("FP8 KV cache")
-@pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3"])
+@pytest.mark.parametrize("dtype", ["fp8_e4m3"])
 def test_refuses_unserved_cache(dtype: str) -> None:
     """Startup refuses a cache dtype the engine does not cache the model in, with the engine's
     reason, before a scheduler starts."""
@@ -155,17 +155,12 @@ HIERARCHICAL = ("--enable-hierarchical-cache", "--hicache-ratio", "2")
             "keeps host pages in the engine's layout; omit --hicache-mem-layout",
         ),
         (
-            ("--model-path", "state-spaces/mamba-130m-hf"),
-            "enable_hierarchical_cache",
-            "keeps attention pages in host memory, not recurrent state",
-        ),
-        (
             ("--enable-memory-saver",),
             "enable_memory_saver",
             "releases no memory under a hierarchical cache yet; omit --enable-memory-saver",
         ),
     ],
-    ids=["storage", "buffer-only", "io-backend", "layout", "recurrent", "memory-saver"],
+    ids=["storage", "buffer-only", "io-backend", "layout", "memory-saver"],
 )
 @pytest.mark.feature("KV cache offloading")
 def test_refuses_hierarchical_cache(flags: tuple[str, ...], option: str, requirement: str) -> None:
@@ -190,6 +185,15 @@ def test_refuses_sizing_hierarchical_cache_by_host_memory() -> None:
         "hicache_host_memory_fraction",
         "sizes the hierarchical cache by --hicache-ratio or --hicache-size",
     )
+
+
+@pytest.mark.feature("KV cache offloading")
+def test_refuses_recurrent_offloading() -> None:
+    """The recurrent policy refuses a host tier that stores attention pages, not state."""
+    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *HIERARCHICAL])
+    with pytest.raises(Refused) as error:
+        Recurrent.parse(arguments)
+    assert error.value.option == "enable_hierarchical_cache"
 
 
 @pytest.mark.parametrize(

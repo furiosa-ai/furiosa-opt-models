@@ -66,12 +66,12 @@ From the [nightly run]({{ nightly_run.run }}) of {{ nightly_run.date }} at [`{{ 
 ## How availability is kept
 
 - <span class="tier tier-gate">Gate</span> checkpoints are measured on every pull request: their forward tests, and a serving smoke test of {{ sweep(benchmarks.tasks.text.serving.gate[0]) }}.
-- <span class="tier tier-nightly">Nightly</span> checkpoints, and the gate ones again, are measured once a day on main at every level they have, and the vLLM and SGLang contract tests run on them.
+- <span class="tier tier-nightly">Nightly</span> checkpoints, and the gate ones again, are measured once a day on main at every level they have, and the vLLM and SGLang contract tests run on them. The weekly run also sweeps the long text workloads.
 - Each family's dashboard keeps the history of its checkpoints: {% for d in dashboards.values() %}[{{ d.title }}]({{ d.share }}){{ ", " if not loop.last }}{% endfor %}. A model page embeds its checkpoint's.
 
 ### Regression gate
 
-A pull request is blocked when a measurement rises above the same measurement of its base commit by more than its level's budget:
+A pull request is blocked when a measurement rises above the same measurement of its base commit, or of the latest nightly run on main when nobody measured the base commit, by more than its level's budget:
 
 | Level | Budget | Measured by |
 | --- | --- | --- |
@@ -80,7 +80,7 @@ A pull request is blocked when a measurement rises above the same measurement of
 {%- endfor %}
 
 A kernel slowdown of more than {{ benchmarks.budgets.kernel }}% blocks even when the forward time stays within its {{ benchmarks.budgets.forward }}% budget.
-A measurement that the base commit never recorded has nothing to compare against and does not block.
+A measurement that neither the base commit nor a nightly run recorded has nothing to compare against and does not block; the comment names what each run was compared with.
 Serving measurements are recorded but do not block: each cell is one run compared with one run of the base commit, and a saturated cell's time to first token moves by about 15% between runs that leave the engine unchanged.
 The pull request's comment lists each measurement over its budget.
 
@@ -95,8 +95,8 @@ Three levels cover three layers of the stack, and a regression is attributed to 
 | Serving | Requests through vLLM, by the family's metrics | Milliseconds |
 
 - **Serving.** `vllm bench serve` sweeps each workload; a concurrency runs {{ benchmarks.sweep.warmup_waves }} warm-up wave and {{ benchmarks.sweep.waves }} measured waves of at least {{ benchmarks.sweep.minimum_prompts }} requests. Prompts are random tokens and outputs run to full length, so every run does the same work. CI records medians and skips a workload longer than the checkpoint's context.
-    - Text generation: {% for w in benchmarks.tasks.text.serving.nightly %}{{ sweep(w) }}{{ "; " if not loop.last }}{% endfor %}. Time to first token (TTFT) and time per output token (TPOT).
-    - Embedding & reranking: {{ sweep(benchmarks.tasks.embedding.serving.nightly[0]) }}, one input or query-document pair a request. Request latency.
+- Text generation: {% for w in benchmarks.tasks.text.serving.nightly %}{{ sweep(w) }}{{ "; " if not loop.last }}{% endfor %}, and in the weekly run {% for w in benchmarks.tasks.text.serving.weekly if w not in benchmarks.tasks.text.serving.nightly %}{{ sweep(w) }}{{ "; " if not loop.last }}{% endfor %}. Time to first token (TTFT) and time per output token (TPOT).
+    - Embedding: {{ sweep(benchmarks.tasks.embedding.serving.nightly[0]) }}, one input a request. Request latency.
 - **Phase.** A text checkpoint's forward test times the prompt's last chunk and the decode step halfway through the output, at one request and at each nightly concurrency.
 - **Shared layers.** A checkpoint sharing another's layers takes that checkpoint's kernel and forward measurements, and within its task its serving ones too.
 

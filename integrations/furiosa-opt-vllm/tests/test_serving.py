@@ -51,6 +51,7 @@ def serving(row: Row) -> list[str]:
     "choice", ["required", {"type": "function", "function": {"name": "weather"}}]
 )
 @pytest.mark.feature("Tool calling and reasoning outputs")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_calls_tool(server: str, row: Row, choice: object) -> None:
     """A required or named tool choice returns one call of the tool, with its required arguments."""
     from vllm.entrypoints.openai.chat_completion.protocol import (

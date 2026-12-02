@@ -13,7 +13,6 @@ pub use interleave::{Branch, Interleave};
 pub(crate) use layers::Collection;
 pub use layers::{Layers, Repeat, Rolled, Unrolled};
 pub(crate) use order::Order;
-pub use schedule::Scheduled;
 pub use sequential::{Sequential, Then};
 
 /// Returns the input unchanged.
@@ -100,8 +99,6 @@ pub mod collection;
 mod interleave;
 
 mod order;
-
-pub mod schedule;
 
 #[cfg(test)]
 mod tests {

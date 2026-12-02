@@ -1,8 +1,10 @@
 name: nightly
 
 on:
+  # The weekly run sweeps long workloads too, replacing one nightly run.
   schedule:
-    - cron: '0 18 * * *'
+    - cron: '0 18 * * 0-5'
+    - cron: '0 18 * * 6'
   workflow_dispatch:
 
 permissions: {contents: read}
@@ -22,7 +24,7 @@ jobs:
     needs: build
     uses: ./.github/workflows/bench.yml
     with:
-      tier: nightly
+      run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
 
   # vLLM and SGLang pin different torch and transformers versions, so each framework's contract
   # tests have an environment of their own.
@@ -45,27 +47,22 @@ jobs:
           cache-local-path: /root/.cache/furiosa-opt-models/uv
       - uses: ./.github/actions/checkpoints
         with:
-          tier: all
+          run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
       - uses: actions/download-artifact@v4
         with:
           name: build-wheel
           path: products
       - run: tar xzf products/products.tar.gz -C products
-      # triton-cpu and torch.compile build vLLM's host sampling kernels with a C compiler, and the
-      # suffix extra builds arctic-inference's extension with a C++ one; g++ installs both.
+      - uses: ./.github/actions/host
       - if: matrix.framework == 'vllm'
         run: |
-          command -v c++ > /dev/null || { sudo apt-get update -qq; sudo apt-get install -yqq g++; }
           # The omni extra installs vLLM-Omni, whose diffusion pipelines the contract tests also run,
           # and the suffix extra arctic-inference (built from source), which suffix decoding's tests
           # use.
           wheel=(products/furiosa_opt_vllm-*.whl)
           uv pip install --torch-backend cpu products/furiosa_opt_engine-*.whl "${wheel[0]}[omni,suffix]" pytest
-          # The omni extra's OpenCV loads libGL and GLib. When it cannot, it leaves its directory on
-          # sys.path, and every process vLLM spawns imports its `typing` module instead of Python's.
-          python -c 'import cv2' 2> /dev/null && exit
-          sudo apt-get update -qq
-          sudo apt-get install -yqq libgl1 libglib2.0-0t64
+          # OpenCV leaves its directory on sys.path when it cannot load, and every process vLLM
+          # spawns then imports its `typing` module instead of Python's.
           python -c 'import cv2'
       # SGLang pins a pre-release dependency, which uv resolves only when allowed.
       - if: matrix.framework == 'sglang'
@@ -90,8 +87,15 @@ jobs:
     uses: ./.github/workflows/report.yml
     permissions: {contents: read, pull-requests: write}
     with:
-      tier: nightly
+      run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
       passed: ${{ needs.bench.result == 'success' && needs.contracts.result == 'success' }}
     secrets:
       DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
       DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
+
+  # The docs show the date of the latest nightly run that verified them, so they deploy after it.
+  deploy:
+    needs: [build, report]
+    if: ${{ !cancelled() && github.event_name == 'schedule' }}
+    uses: ./.github/workflows/deploy.yml
+    permissions: {actions: read, contents: read, pages: write, id-token: write}

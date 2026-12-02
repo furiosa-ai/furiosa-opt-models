@@ -54,7 +54,7 @@ impl Request {
     }
 
     pub(super) fn cache(&self) -> io::Result<Cache> {
-        Cache::from_buffer(self.storage.cache.alias(..).map_err(io::Error::other)?)
+        Cache::from_buffers([self.storage.cache.alias(..).map_err(io::Error::other)?])
     }
 }
 

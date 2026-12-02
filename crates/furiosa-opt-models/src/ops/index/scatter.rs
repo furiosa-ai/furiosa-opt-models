@@ -2,7 +2,6 @@
 
 use crate::Op;
 use crate::load::{Checkpoint, Context, Load, LoadError};
-use crate::modules::generic::schedule::{IntoStream, RowWise, Stream};
 use crate::ops::attention;
 use crate::ops::index::gather::RowStorage;
 use crate::ops::index::table::{self, Access, Length, Offsets};
@@ -11,7 +10,7 @@ use crate::ops::normalization::{RowMajor, Spread};
 use crate::ops::reduction::Selected;
 use crate::specialize::index::store;
 use crate::tensor::cache::Blocks;
-use crate::tensor::cache::{Block, KeyValue};
+use crate::tensor::cache::{Block, KeyValue, Layer};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::{
     axis::{self, Lanes, Single, Tile},
@@ -316,7 +315,7 @@ impl<R: AxisName, Capacity: AxisName, Chips: M + 'static>
     }
 }
 
-/// A tile's live rows into the place the node's state holds, so a stream stores each tile in turn.
+/// A tile's live rows into the place the state holds, so a launch stores its tiles in turn.
 impl<Width: AxisName, Rows: AxisName, Env, Chips: M + 'static>
     crate::Module<&Live<Spread<Width, Rows, Chips>, Rows>, Env, &mut HiddenRows<Chips, Width, Rows>>
     for Store
@@ -331,18 +330,6 @@ impl<Width: AxisName, Rows: AxisName, Env, Chips: M + 'static>
         input: &Live<Spread<Width, Rows, Chips>, Rows>,
     ) {
         Op::forward(self, device, ((input.value(), input.with(())), output));
-    }
-}
-
-/// A store streams one `forward` a tile into the place its slot holds.
-impl<'m, 's, U: Stream, E, S> IntoStream<U, E, &'s mut S> for &'m Store
-where
-    RowWise<'s, &'m Store, E, S, U>: Stream,
-{
-    type Stream = RowWise<'s, &'m Store, E, S, U>;
-
-    fn into_stream(self, env: E, state: &'s mut S, upstream: U) -> Self::Stream {
-        RowWise::new(self, env, state, upstream)
     }
 }
 
@@ -776,7 +763,7 @@ impl<W: AxisName, Q: AxisName, D: MaterializableScalar, Chips: M + 'static>
 }
 
 /// The keys and values of a launch's rows in HBM, the slot each row names, its live rows and the
-/// layer they write.
+/// layer's range of the cache they write.
 pub(crate) struct Rows<
     'a,
     Reach: AxisName,
@@ -791,7 +778,7 @@ pub(crate) struct Rows<
     ),
     pub slot: &'a HbmTensor<i32, Chips, m![Reach]>,
     pub rows: Live<(), R>,
-    pub pool: &'a mut Blocks<Heads, Head, bf16, Chips>,
+    pub pool: Layer<&'a mut Blocks<Heads, Head, bf16, Chips>>,
 }
 
 /// A store's `T` rows in DM, `P` a slice: each cluster copies and scatters its own four heads, so
@@ -849,8 +836,10 @@ impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M
         // layer and exclude committed history.
         unsafe {
             self.pool
+                .blocks
                 .tokens
                 .scatter::<m![Block], m![KeyValue, Heads, Head]>()
+                .entry(self.pool.entry)
                 .by_byte_offsets(destination.view())
                 .unchecked()
                 .from_dm_view(&mut device.tdma, token.view())
@@ -1415,7 +1404,7 @@ mod tests {
                 pair: (key, value),
                 slot,
                 rows,
-                pool: blocks,
+                pool: Layer { blocks, entry: 0 },
             },
         );
     }

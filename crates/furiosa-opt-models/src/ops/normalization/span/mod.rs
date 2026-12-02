@@ -24,6 +24,9 @@ pub(crate) type Owned<Width, All, Chips = Chip> = DmTensor<
 
 /// A span's rows in one cluster's half.
 type Half = m![Span % (Span / 2)];
+/// The rows of a half a launch of at most `FEW` rows fills: a decode's, normalized alone.
+const FEW: usize = 8;
+type Few = m![{ Half } = { FEW }];
 
 /// A width whose norm runs a cluster's half of a span in tiles of `Capacity` rows, then a last one
 /// of `Last` rows: the rows its vector registers hold, which the norm checks.
@@ -61,7 +64,8 @@ where
     }
 }
 
-/// The live rows of each cluster's half of a span, capped at the half; the norm keeps them.
+/// The live rows of each cluster's half of a span, capped at the half; the norm keeps them, and
+/// reads only the first [`FEW`] rows of a half that holds no more.
 impl<Width, R: AxisName, const EPSILON: usize, const CAPACITY: usize, const LAST: usize>
     Op<&Live<Owned<Width, Span>, R>> for super::RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>
 where
@@ -82,14 +86,35 @@ where
         // The variances of the rows each slice holds, reduced over the slices of their features.
         let mut variance: DmTensor<f32, Chip, m![Span / (Span / 2)], m![256], m![{ Half }, 1 # 8]> =
             DmTensor::new();
-        Squares::<kernel::Rows<Half, Offset<Width>>, Width, Half, Part<Width>, EPSILON>::of(
-            &mut context.main,
-            rows.value().view(),
-        )
-        .vector_inter_slice_reduce::<m![256], Half>(InterSliceReduceOpF32::Add)
-        .vector_final()
-        .commit_trim::<m![1 # 2]>()
-        .commit_prefix::<Half, _, _>(variance.view_mut(), reach);
+        if reach <= FEW {
+            Squares::<kernel::Rows<Few, Offset<Width>>, Width, Few, Part<Width>, EPSILON>::of(
+                &mut context.main,
+                rows.value()
+                    .view()
+                    .tile::<Half, FEW, m![{ Half } = { FEW } # ({ Half } / 1), { Offset<Width> }]>(
+                        0,
+                    )
+                    .unpad::<m![{ Few }, { Offset<Width> }]>(),
+            )
+            .vector_inter_slice_reduce::<m![256], Few>(InterSliceReduceOpF32::Add)
+            .vector_final()
+            .commit_trim::<m![1 # 2]>()
+            .commit_prefix::<Few, _, _>(
+                variance.view_mut().tile::<Half, FEW, m![
+                    { Half } = { FEW } #{!} ({ Half } / 1), 1 # 8
+                ]>(0),
+                reach,
+            );
+        } else {
+            Squares::<kernel::Rows<Half, Offset<Width>>, Width, Half, Part<Width>, EPSILON>::of(
+                &mut context.main,
+                rows.value().view(),
+            )
+            .vector_inter_slice_reduce::<m![256], Half>(InterSliceReduceOpF32::Add)
+            .vector_final()
+            .commit_trim::<m![1 # 2]>()
+            .commit_prefix::<Half, _, _>(variance.view_mut(), reach);
+        }
         // SAFETY: the reduction broadcasts each scalar to the original feature partitions.
         let variance: DmTensor<
             f32,
@@ -100,70 +125,18 @@ where
         > = unsafe { variance.reshape() };
         let input = (rows.value(), &variance, &gain);
         let mut output = Owned::<Width, Span>::new();
-        tiles::<Width, CAPACITY, LAST>(context, input, &mut output, reach);
-        rows.with(output)
-    }
-}
-
-pub(crate) struct Tile<'i, 'o, Width: AxisName, Rows: M> {
-    pub(crate) input: DmTensorView<
-        'i,
-        bf16,
-        Chip,
-        super::Cluster,
-        super::FeatureSlices<Width>,
-        m![{ Rows }, { Offset<Width> }],
-    >,
-    pub(crate) output: DmTensorViewMut<
-        'o,
-        bf16,
-        Chip,
-        super::Cluster,
-        super::FeatureSlices<Width>,
-        m![{ Rows }, { Offset<Width> }],
-    >,
-}
-
-impl<'i, 'o, Width: AxisName, R: AxisName> Tile<'i, 'o, Width, m![Span % R]> {
-    /// Wave `index` of `R` rows of a span, normalized into `rows`.
-    pub(crate) fn of(
-        span: &'i super::Spread<Width, Span>,
-        index: usize,
-        rows: &'o mut super::Spread<Width, R>,
-    ) -> Self {
-        const { assert!(R::SIZE > 0 && Span::SIZE.is_multiple_of(R::SIZE)) };
-        // SAFETY: R divides Span; the view renames the same rows without moving coordinates.
-        let output = unsafe {
-            rows.view_mut()
-                .reshape::<
-                    Chip,
-                    super::Cluster,
-                    super::FeatureSlices<Width>,
-                    m![Span % R, { Offset<Width> }],
-                >()
-        };
-        Self {
-            input: span
-                .view()
-                .tile::<m![Span / R], 1, m![
-                    Span / R = 1 # (Span / R), Span % R, { Offset<Width> }
-                ]>(index)
-                .unpad::<m![Span % R, { Offset<Width> }]>(),
-            output,
+        if reach <= FEW {
+            kernel::normalized::<FEW, _, _, _, _>(context, input, 0)
+                .commit_prefix::<m![{ Half } = { FEW }], _, _>(
+                    output.view_mut().tile::<Half, FEW, m![
+                        { Half } = { FEW } #{!} ({ Half } / 1), { Offset<Width> }
+                    ]>(0),
+                    reach,
+                );
+        } else {
+            tiles::<Width, CAPACITY, LAST>(context, input, &mut output, reach);
         }
-    }
-}
-
-impl<Width: AxisName, Rows: M, const EPSILON: usize, Parameter> Op<Tile<'_, '_, Width, Rows>>
-    for super::RmsNorm<Width, EPSILON, Chip, Parameter>
-where
-    Parameter: super::Learned<Width, Chip>,
-{
-    type Output = ();
-
-    fn forward(&self, context: &mut Device, input: Tile<'_, '_, Width, Rows>) {
-        self.normalized::<Rows, _>(context, input.input)
-            .commit_view(input.output);
+        rows.with(output)
     }
 }
 
@@ -211,13 +184,12 @@ pub(crate) fn reach<Rows: AxisName>(rows: usize) -> usize {
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::modules::generic::schedule::{Fill, Spill};
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::normalization::tests::random;
     use crate::ops::normalization::{Blocked, EPSILON, RmsNorm};
     use crate::ops::pointwise::add::Add;
     use crate::tensor::form::Weight;
-    use crate::tensor::live::tests::count;
+    use crate::tensor::live::{Fill, Spill, tests::count};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -256,16 +228,6 @@ mod tests {
         {
         }
         accepts::<RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>>();
-    }
-
-    #[test]
-    fn accepts_tile_views_and_gain_in_dm() {
-        fn accepts<N>()
-        where
-            N: for<'d, 'i, 'o> Module<Tile<'i, 'o, Width, m![128]>, (), &'d mut (), Output = ()>,
-        {
-        }
-        accepts::<RmsNorm<Width, EPSILON, Chip, super::super::InDm<Width>>>();
     }
 
     /// A span's live rows normalized, then added to themselves as a layer's residual adds them.

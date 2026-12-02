@@ -46,6 +46,7 @@ def logprobs() -> list[torch.Tensor]:
 
 
 @pytest.mark.parametrize("mode", ["raw_logits", "processed_logits"])
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_reports_logits(mode: LogprobsMode, logprobs: list[torch.Tensor]) -> None:
     """Each prompt row's scores normalize to its logprobs without being normalized themselves."""
     logits = prompt_scores(mode)

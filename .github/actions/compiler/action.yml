@@ -15,8 +15,8 @@ runs:
       shell: bash
       run: |
         if ! command -v gh; then
-          sudo apt-get update -qq
-          sudo apt-get install -yqq gh
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -yqq gh
         fi
         # The `compiler` release caches the installed compiler per pin and the Rust SDK; a repository
         # without it starts empty.

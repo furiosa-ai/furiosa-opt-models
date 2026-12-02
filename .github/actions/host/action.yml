@@ -1,0 +1,12 @@
+name: host
+description: >-
+  Install the host packages a serving or contract job needs that the RNGD runner image lacks; the
+  list shrinks as the image provides them.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        # Host kernels need C/C++; vLLM links libnuma, and OpenCV loads libGL and GLib.
+        sudo apt-get -o Acquire::Retries=5 update -qq
+        sudo apt-get -o Acquire::Retries=5 install -yqq gcc g++ libnuma1 libgl1 libglib2.0-0t64

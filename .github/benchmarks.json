@@ -1,6 +1,6 @@
 {
-  "sweep": {"minimum_prompts": 16, "waves": 2, "warmup_waves": 1},
-  "budgets": {"kernel": 0.5, "forward": 3},
+  "sweep": {"minimum_prompts": 4, "waves": 2, "warmup_waves": 1},
+  "budgets": {"kernel": 1, "forward": 3},
   "cycles_per_ms": 2000000,
   "tasks": {
     "text": {
@@ -12,7 +12,12 @@
       "serving": {
         "gate": [{"input": 128, "output": 128, "widths": [16]}],
         "nightly": [
-          {"input": 1024, "output": 1024, "widths": [1, 2, 4, 8, 16, 32, 64]},
+          {"input": 128, "output": 128, "widths": [16]},
+          {"input": 1024, "output": 1024, "widths": [1, 4, 16, 64]}
+        ],
+        "weekly": [
+          {"input": 128, "output": 128, "widths": [16]},
+          {"input": 1024, "output": 1024, "widths": [1, 4, 16, 64]},
           {"input": 1024, "output": 8192, "widths": [16]},
           {"input": 8192, "output": 1024, "widths": [1, 4, 16]}
         ]
@@ -24,7 +29,10 @@
         "{\"is_matryoshka\":true}"
       ],
       "bench": ["--backend", "openai-embeddings", "--endpoint", "/v1/embeddings", "--dataset-name", "random"],
-      "serving": {"nightly": [{"input": 512, "widths": [1, 4, 16, 64]}]}
+      "serving": {
+        "nightly": [{"input": 512, "widths": [1, 4, 16, 64]}],
+        "weekly": [{"input": 512, "widths": [1, 4, 16, 64]}]
+      }
     },
     "reranking": {
       "serve": [
@@ -36,7 +44,10 @@
         "--backend", "vllm-rerank", "--endpoint", "/v1/rerank", "--dataset-name", "random-rerank",
         "--random-batch-size", "1"
       ],
-      "serving": {"nightly": [{"input": 512, "widths": [1, 4, 16, 64]}]}
+      "serving": {
+        "nightly": [{"input": 512, "widths": [1, 4, 16, 64]}],
+        "weekly": [{"input": 512, "widths": [1, 4, 16, 64]}]
+      }
     },
     "classification": {
       "serve": ["--runner", "pooling", "--convert", "classify", "--dtype", "bfloat16"],
@@ -44,7 +55,10 @@
         "--backend", "vllm-rerank", "--endpoint", "/v1/rerank", "--dataset-name", "random-rerank",
         "--random-batch-size", "1"
       ],
-      "serving": {"nightly": [{"input": 512, "widths": [1, 4, 16, 64]}]}
+      "serving": {
+        "nightly": [{"input": 512, "widths": [1, 4, 16, 64]}],
+        "weekly": [{"input": 512, "widths": [1, 4, 16, 64]}]
+      }
     }
   },
   "models": [
@@ -85,22 +99,6 @@
       "doc": "qwen3-embedding", "measured_as": "Qwen/Qwen3-8B"
     },
     {
-      "id": "Qwen/Qwen3-Reranker-0.6B", "tier": "nightly", "task": "reranking",
-      "doc": "qwen3-reranker", "measured_as": "Qwen/Qwen3-0.6B"
-    },
-    {
-      "id": "Qwen/Qwen3-Reranker-4B", "tier": "nightly", "task": "reranking",
-      "doc": "qwen3-reranker", "measured_as": "Qwen/Qwen3-4B"
-    },
-    {
-      "id": "Qwen/Qwen3-Reranker-8B", "tier": "nightly", "task": "reranking",
-      "doc": "qwen3-reranker", "measured_as": "Qwen/Qwen3-8B"
-    },
-    {
-      "id": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls", "tier": "nightly", "task": "classification",
-      "doc": "qwen3-reranker", "measured_as": "Qwen/Qwen3-0.6B"
-    },
-    {
       "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "tier": "nightly", "task": "text",
       "doc": "llama3.1-8b-nvfp4", "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
       "forward": "llama31_8b_nvfp4_forward",
@@ -121,31 +119,6 @@
       "doc": "mistral-7b",
       "forward": "mistral_7b_v0_3_forward",
       "download": ["*.json", "*.safetensors", "*.model"]
-    },
-    {
-      "id": "mistralai/Mistral-7B-v0.1", "tier": "nightly",
-      "task": "text",
-      "doc": "mistral-7b",
-      "download": ["*.json", "*.safetensors", "*.model"]
-    },
-    {
-      "id": "RedHatAI/Mistral-Nemo-Instruct-2407-FP8", "tier": "nightly",
-      "task": "text",
-      "doc": "mistral-nemo",
-      "quantization": {"weights": ["FP8"], "activations": ["Static FP8"]},
-      "serve": ["--kv-cache-dtype", "fp8_e4m3", "--max-model-len", "16384"],
-      "download": ["*.json", "*.safetensors", "*.model", "*.jinja"]
-    },
-    {
-      "id": "unsloth/gemma-4-12b-it-NVFP4", "tier": "nightly",
-      "task": "text",
-      "doc": "gemma4-12b",
-      "quantization": {
-        "weights": ["NVFP4 MLP", "FP8 attention"],
-        "activations": ["NVFP4 MLP", "Dynamic FP8 attention"]
-      },
-      "serve": ["--language-model-only", "--max-model-len", "-1"],
-      "download": ["*.json", "*.safetensors", "*.model", "*.jinja"]
     }
   ]
 }

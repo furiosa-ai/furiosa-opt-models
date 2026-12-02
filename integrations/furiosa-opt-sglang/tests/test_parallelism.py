@@ -50,6 +50,7 @@ def test_drives_tensor_ranks_from_one_scheduler() -> None:
 
 
 @pytest.mark.feature("Data parallelism")
+@pytest.mark.feature("Tensor parallelism over a compiled chip count")
 def test_starts_one_scheduler_per_data_parallel_replica() -> None:
     """Data-parallel replicas start one scheduler each, every one over the tensor degree's chips."""
     from sglang.srt.arg_groups.model_override_base import resolving_view
