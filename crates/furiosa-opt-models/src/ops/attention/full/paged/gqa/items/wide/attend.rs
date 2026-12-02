@@ -54,7 +54,7 @@ where
             ((&H, &mut S), usize),
         ),
     ) {
-        self.run_wide::<Waves, Rows, H, S, Env, false>(
+        self.run_wide::<Waves, Rows, H, S, Env, D, false>(
             context,
             env,
             (query, attended),
@@ -71,6 +71,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         H,
         S,
         Env: Copy,
+        D: CacheFetch,
         const SINGLE: bool,
     >(
         &self,
@@ -83,7 +84,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         (items, shape, pool): (
             &Wide<KvHeads, Head, Waves>,
             Shape,
-            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+            (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
         ),
         (boundary, state, guests): (&H, &mut S, usize),
     ) -> Self::WideRounded<Waves>
@@ -305,7 +306,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 let chain =
                     |context: &mut Device,
                      queries: &Self::WideQueries<Waves>,
-                     in_dm: &Self::WideInDm,
+                     in_dm: &Self::WideInDm<D>,
                      (wave, rounded): (usize, &mut Self::WideRounded<Waves>)| {
                         attend(
                             context,
