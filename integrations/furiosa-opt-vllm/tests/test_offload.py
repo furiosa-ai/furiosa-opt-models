@@ -303,9 +303,7 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
 
         @staticmethod
         def buffer_count_for_budget(buffer_bytes: int, budget_bytes: int) -> int:
-            slab_bytes = 256 << 20
-            slabs = (budget_bytes + slab_bytes - 1) // slab_bytes
-            return slabs * (slab_bytes // buffer_bytes)
+            return budget_bytes // buffer_bytes
 
         def __init__(
             self,
@@ -451,7 +449,7 @@ def test_vllm_tiering_uses_engine_owned_primary_layout(tmp_path) -> None:
 
 
 def test_vllm_chunk_store_round_trips_layer_major_pages(tmp_path) -> None:
-    from furiosa_opt_engine.cache_file import AlignedFileIO
+    from furiosa_opt_engine.cache_file import CacheFileIO
     from furiosa_opt_vllm.offload.pool import FilePageSegment
     from furiosa_opt_vllm.offload.storage import (
         FuriosaFileSystemTierManager,
@@ -475,7 +473,7 @@ def test_vllm_chunk_store_round_trips_layer_major_pages(tmp_path) -> None:
 
             return Buffer(self.pages[index])
 
-    file_io = AlignedFileIO(str(tmp_path), use_direct=False)
+    file_io = CacheFileIO()
     path = tmp_path / "cache" / "chunk.bin"
     layout = (FilePageSegment(0, 3), FilePageSegment(3, 4))
     cache = HostBufferPool(b"abcWXYZ", b"def1234")

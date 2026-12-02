@@ -60,10 +60,10 @@ impl Drop for RestoreMode {
     }
 }
 
-/// Fault and release huge-page-advised memory before allocating pinned host buffers.
+/// Prefault and release huge-page-advised memory before allocating pinned host buffers.
 /// This is a best-effort workaround for the runtime's large DMA-BUF `ENOMEM` failure; it does not
 /// guarantee DMA-BUF backing or physical contiguity. Remove it after the driver issue is fixed.
-pub(super) fn fault(bytes: usize) -> io::Result<()> {
+pub(super) fn prefault(bytes: usize) -> io::Result<()> {
     let mode = RestoreMode::enable()?;
     let touched = touch(bytes);
     let restore = mode.restore();

@@ -101,8 +101,8 @@ def test_host_pages_share_pinned_allocations_up_to_256_mib(monkeypatch) -> None:
     assert host.host_cache.args == (64, 9, 256 << 20)
 
 
-@pytest.mark.parametrize(("budget_mib", "expected_pages"), [(250, 12), (257, 24)])
-def test_sglang_host_capacity_uses_whole_pages_in_rounded_slabs(
+@pytest.mark.parametrize(("budget_mib", "expected_pages"), [(257, 12), (260, 13)])
+def test_sglang_host_capacity_uses_whole_pages_within_budget(
     monkeypatch, budget_mib: int, expected_pages: int
 ) -> None:
     from furiosa_opt_sglang import offload
@@ -113,10 +113,7 @@ def test_sglang_host_capacity_uses_whole_pages_in_rounded_slabs(
 
         @staticmethod
         def buffer_count_for_budget(buffer_bytes: int, budget_bytes: int) -> int:
-            slab_bytes = 256 << 20
-            allocations = (budget_bytes + slab_bytes - 1) // slab_bytes
-            per_allocation = slab_bytes // buffer_bytes
-            return allocations * per_allocation
+            return budget_bytes // buffer_bytes
 
     monkeypatch.setattr(offload.engine, "HostBufferPool", HostBufferPool, raising=False)
     monkeypatch.setattr(offload.HostKVCache, "_allocate_host_buffer", lambda self: None)
@@ -190,7 +187,7 @@ def test_hierarchical_cache_refuses_other_slot_tensors(
         _ = offload.pages(torch.arange(16, 32, dtype=dtype).reshape(shape), 16)
 
 
-def test_file_storage_round_trips_engine_host_slots(tmp_path) -> None:
+def test_file_storage_round_trips_engine_host_page(tmp_path) -> None:
     import torch
     from sglang.srt.mem_cache.hicache_storage import (
         HiCacheStorageConfig,
@@ -255,8 +252,7 @@ def test_file_storage_round_trips_engine_host_slots(tmp_path) -> None:
         assert storage.batch_get_v2([transfer]) == {PoolName.KV: [True]}
         assert bytes(host_cache.pages[1]) == expected
     finally:
-        storage._read_io.shutdown()
-        storage._write_io.shutdown()
+        storage.close()
 
 
 def test_mamba_pool_copies_and_restores_slots() -> None:

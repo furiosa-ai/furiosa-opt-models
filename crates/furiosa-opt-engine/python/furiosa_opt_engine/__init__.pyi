@@ -443,7 +443,7 @@ class HostBufferPool:
         budget_bytes: builtins.int,
     ) -> builtins.int:
         r"""
-        Number of whole buffers fitting in a budget rounded up to 256 MiB allocations.
+        Number of whole buffers that fit within the requested byte budget.
         """
     @property
     def buffer_bytes(self) -> builtins.int:

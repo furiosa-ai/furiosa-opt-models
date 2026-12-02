@@ -71,6 +71,10 @@ class FuriosaHiCacheMooncake(MooncakeStore):
 
     def _register_host_pool(self, host_pool: HostKVCache) -> None:
         if self._engine_host_pool is host_pool:
+            if self._page_format is None:
+                raise RuntimeError(
+                    "previous Mooncake host-pool registration failed; close the backend"
+                )
             return
         if self._engine_host_pool is not None:
             raise ValueError("Furiosa Mooncake supports one engine-backed KV host pool")
@@ -121,9 +125,17 @@ class FuriosaHiCacheMooncake(MooncakeStore):
                         + f"{address:#x} ({size} bytes): {result}"
                     )
                 registered.append(address)
-        except BaseException:
-            for address in reversed(registered):
-                self.store.unregister_buffer(address)
+        except BaseException as registration_error:
+            remaining, cleanup_errors = self._unregister_regions(registered)
+            self._registered_regions = remaining
+            if remaining:
+                # Keep the allocations alive while Mooncake still owns their addresses.
+                self._engine_host_pool = host_pool
+            if cleanup_errors:
+                registration_error.add_note(
+                    "Mooncake registration rollback failed: "
+                    + "; ".join(repr(error) for error in cleanup_errors)
+                )
             raise
 
         self._engine_host_pool = host_pool
@@ -207,7 +219,7 @@ class FuriosaHiCacheMooncake(MooncakeStore):
         host_indices: torch.Tensor,
         extra_info: HiCacheStorageExtraInfo | None = None,
     ) -> list[bool]:
-        return self._transfer(keys, host_indices, is_set=False, extra_info=extra_info)
+        return self._transfer(keys, host_indices, writing=False, extra_info=extra_info)
 
     @override
     def batch_set_v1(
@@ -216,7 +228,7 @@ class FuriosaHiCacheMooncake(MooncakeStore):
         host_indices: torch.Tensor,
         extra_info: HiCacheStorageExtraInfo | None = None,
     ) -> list[bool]:
-        return self._transfer(keys, host_indices, is_set=True, extra_info=extra_info)
+        return self._transfer(keys, host_indices, writing=True, extra_info=extra_info)
 
     @override
     def batch_get_v2(
@@ -224,7 +236,7 @@ class FuriosaHiCacheMooncake(MooncakeStore):
         transfers: list[PoolTransfer],
         extra_info: HiCacheStorageExtraInfo | None = None,
     ) -> dict[str, list[bool]]:
-        return self._transfer_v2(transfers, is_set=False, extra_info=extra_info)
+        return self._transfer_v2(transfers, writing=False, extra_info=extra_info)
 
     @override
     def batch_set_v2(
@@ -232,13 +244,13 @@ class FuriosaHiCacheMooncake(MooncakeStore):
         transfers: list[PoolTransfer],
         extra_info: HiCacheStorageExtraInfo | None = None,
     ) -> dict[str, list[bool]]:
-        return self._transfer_v2(transfers, is_set=True, extra_info=extra_info)
+        return self._transfer_v2(transfers, writing=True, extra_info=extra_info)
 
     def _transfer_v2(
         self,
         transfers: list[PoolTransfer],
         *,
-        is_set: bool,
+        writing: bool,
         extra_info: HiCacheStorageExtraInfo | None = None,
     ) -> dict[str, list[bool]]:
         results: dict[str, list[bool]] = {}
@@ -250,7 +262,7 @@ class FuriosaHiCacheMooncake(MooncakeStore):
             results[transfer.name] = self._transfer(
                 transfer.keys,
                 transfer.host_indices,
-                is_set=is_set,
+                writing=writing,
                 extra_info=extra_info,
             )
         return results
@@ -260,7 +272,7 @@ class FuriosaHiCacheMooncake(MooncakeStore):
         keys: list[str],
         host_indices: torch.Tensor,
         *,
-        is_set: bool,
+        writing: bool,
         extra_info: HiCacheStorageExtraInfo | None = None,
     ) -> list[bool]:
         if not keys:
@@ -272,7 +284,7 @@ class FuriosaHiCacheMooncake(MooncakeStore):
         storage_keys = self._keys(keys)
         succeeded = [False] * len(keys)
 
-        if is_set:
+        if writing:
             exists = self._batch_exist(storage_keys, extra_info)
             self._check_results(exists, len(keys), "EXISTS")
             pending = [index for index, value in enumerate(exists) if value != 1]
@@ -291,7 +303,7 @@ class FuriosaHiCacheMooncake(MooncakeStore):
             addresses = [self._address(view) for view in pages]
             sizes = [len(view) for view in pages]
             selected_keys = [storage_keys[index] for index in pending]
-            if is_set:
+            if writing:
                 group_ids = (
                     self._expand_group_ids(selected_keys, 1)
                     if self._can_use_group_semantics()
@@ -325,24 +337,14 @@ class FuriosaHiCacheMooncake(MooncakeStore):
     @override
     def close(self) -> None:
         failure: BaseException | None = None
-        remaining: list[int] = []
         if self.store is not None:
-            for address in reversed(self._registered_regions):
-                try:
-                    result = self.store.unregister_buffer(address)
-                    if result != 0:
-                        raise RuntimeError(
-                            "Mooncake failed to unregister pinned host region "
-                            + f"{address:#x}: {result}"
-                        )
-                except BaseException as error:
-                    remaining.append(address)
-                    failure = (
-                        error
-                        if failure is None
-                        else BaseExceptionGroup("Mooncake shutdown failed", [failure, error])
-                    )
-            self._registered_regions = list(reversed(remaining))
+            self._registered_regions, errors = self._unregister_regions(self._registered_regions)
+            for error in errors:
+                failure = (
+                    error
+                    if failure is None
+                    else BaseExceptionGroup("Mooncake shutdown failed", [failure, error])
+                )
         try:
             super().close()
         except BaseException as error:
@@ -353,3 +355,21 @@ class FuriosaHiCacheMooncake(MooncakeStore):
             )
         if failure is not None:
             raise failure
+
+    def _unregister_regions(self, addresses: list[int]) -> tuple[list[int], list[BaseException]]:
+        remaining: list[int] = []
+        errors: list[BaseException] = []
+        if self.store is None:
+            return list(addresses), errors
+        for address in reversed(addresses):
+            try:
+                result = self.store.unregister_buffer(address)
+                if result != 0:
+                    raise RuntimeError(
+                        "Mooncake failed to unregister pinned host region "
+                        + f"{address:#x}: {result}"
+                    )
+            except BaseException as error:
+                remaining.append(address)
+                errors.append(error)
+        return list(reversed(remaining)), errors

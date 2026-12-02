@@ -11,7 +11,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use crate::tensor::{BufferAccess, HostBuffer as PyHostBuffer};
 
-mod huge;
+mod thp;
 
 // Keep each runtime DMA-BUF allocation at the current driver-safe size. Raise this only after
 // the PDMA large-allocation ENOMEM failure is fixed and verified in the runtime.
@@ -73,11 +73,7 @@ fn budgeted_buffer_count(buffer_bytes: usize, budget_bytes: usize) -> PyResult<u
         )));
     }
 
-    let buffers_per_allocation = MAX_HOST_ALLOCATION_BYTES / buffer_bytes;
-    let allocation_count = budget_bytes.div_ceil(MAX_HOST_ALLOCATION_BYTES);
-    allocation_count
-        .checked_mul(buffers_per_allocation)
-        .ok_or_else(|| PyValueError::new_err("host buffer count overflows"))
+    Ok(budget_bytes / buffer_bytes)
 }
 
 #[gen_stub_pymethods]
@@ -152,7 +148,7 @@ impl PyHostBufferPool {
     #[classattr]
     const MAX_ALLOCATION_BYTES: usize = MAX_HOST_ALLOCATION_BYTES;
 
-    /// Number of whole buffers fitting in a budget rounded up to 256 MiB allocations.
+    /// Number of whole buffers that fit within the requested budget.
     #[staticmethod]
     fn buffer_count_for_budget(buffer_bytes: usize, budget_bytes: usize) -> PyResult<usize> {
         budgeted_buffer_count(buffer_bytes, budget_bytes)
@@ -274,7 +270,7 @@ fn allocate(
                             break;
                         }
                         let count = buffers_per_allocation.min(buffer_count - first_buffer);
-                        huge::fault(allocation_bytes)?;
+                        thp::prefault(allocation_bytes)?;
                         let buffer = HostBuffer::zero(allocation_bytes);
                         if !buffer.is_pinned() {
                             return Err(io::Error::other(
@@ -383,12 +379,13 @@ mod tests {
     }
 
     #[test]
-    fn budget_uses_only_whole_buffers_inside_rounded_allocations() {
+    fn budget_uses_only_whole_buffers_within_requested_capacity() {
         let allocation_bytes = MAX_HOST_ALLOCATION_BYTES;
         let page_bytes = 20 << 20;
 
-        assert_eq!(budgeted_buffer_count(page_bytes, 250 << 20).unwrap(), 12);
-        assert_eq!(budgeted_buffer_count(page_bytes, 257 << 20).unwrap(), 24);
+        assert_eq!(budgeted_buffer_count(page_bytes, 257 << 20).unwrap(), 12);
+        assert_eq!(budgeted_buffer_count(page_bytes, 260 << 20).unwrap(), 13);
+        assert_eq!(budgeted_buffer_count(page_bytes, 19 << 20).unwrap(), 0);
         assert_eq!(
             budgeted_buffer_count(allocation_bytes, allocation_bytes).unwrap(),
             1
