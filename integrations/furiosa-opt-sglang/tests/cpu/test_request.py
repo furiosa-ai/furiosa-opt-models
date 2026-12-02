@@ -14,7 +14,7 @@ from sglang.srt.server_args import prepare_server_args
 from transformers import PretrainedConfig
 
 from furiosa_opt_sglang.platform import Refused
-from furiosa_opt_sglang.request import validate_request
+from furiosa_opt_sglang.request import validate_request, validate_sampling_mask_batch
 
 Value: TypeAlias = float | int | str | dict[str, float] | dict[str, bool]
 
@@ -111,57 +111,13 @@ def test_refuses_multimodal(
     assert error.value.option == option
 
 
-REFUSED = "serves no penalties, minimum token counts, logit bias or beam search"
-
-
-@pytest.mark.parametrize(
-    ("sampling", "option", "requirement"),
-    [
-        pytest.param(
-            {"temperature": 0.8},
-            "top_k",
-            f"requires temperature 0 or top_k 1: {REFUSED}",
-            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
-            id="top_k",
-        ),
-        *(
-            pytest.param(
-                {field: value},
-                field,
-                REFUSED,
-                marks=pytest.mark.feature(
-                    "Sampling, logprobs and logit controls", when="unsupported"
-                ),
-                id=field,
-            )
-            for field, value in (
-                ("repetition_penalty", 1.2),
-                ("logit_bias", {"1": 2.0}),
-                ("frequency_penalty", 0.2),
-                ("presence_penalty", 0.2),
-                ("min_new_tokens", 2),
-                ("beam_width", 2),
-            )
-        ),
-        # SGLang biases the scores of a request given any logit bias, even an empty one.
-        pytest.param(
-            {"logit_bias": {}},
-            "logit_bias",
-            REFUSED,
-            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
-            id="logit_bias-empty",
-        ),
-    ],
-)
 @pytest.mark.feature("Text generation")
-def test_refuses_sampling(
-    manager: TokenizerManager, sampling: dict[str, Value], option: str, requirement: str
-) -> None:
-    """A request's penalty, bias or beam option is refused by name and reason."""
-    request = GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY | sampling)
+def test_refuses_beam_search(manager: TokenizerManager) -> None:
+    """Beam search stays refused because it uses SGLang's separate scheduler path."""
+    request = GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY | {"beam_width": 2})
     with pytest.raises(Refused) as error:
         validate_request(manager, request, [1, 2])
-    assert (error.value.option, error.value.requirement) == (option, requirement)
+    assert (error.value.option, error.value.requirement) == ("beam_width", "serves no beam search")
 
 
 @pytest.mark.parametrize(
@@ -200,21 +156,106 @@ def test_serves_preferred_sampling(manager: TokenizerManager) -> None:
 
 
 @pytest.mark.parametrize(
-    ("option", "value"),
+    "sampling",
     [
-        pytest.param("return_sampling_mask", True, marks=pytest.mark.feature("Text generation")),
+        {"frequency_penalty": 0.2},
+        {"presence_penalty": 0.3},
+        {"repetition_penalty": 1.2},
+        {"min_new_tokens": 2},
+        {"logit_bias": {"3": 4.0}},
+        {"logit_bias": {}},
+        {"beam_width": 1},
+        {
+            "frequency_penalty": 0.2,
+            "presence_penalty": 0.1,
+            "repetition_penalty": 1.3,
+            "min_new_tokens": 2,
+            "logit_bias": {"3": 4.0},
+        },
+    ],
+    ids=[
+        "frequency",
+        "presence",
+        "repetition",
+        "minimum",
+        "bias",
+        "empty-bias",
+        "beam-width-one",
+        "mixed",
     ],
 )
-def test_refuses_readout(manager: TokenizerManager, option: str, value: bool) -> None:
-    """A request's sampling mask is refused because support reporting is not implemented."""
-    request = GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY)
-    setattr(request, option, value)
-    with pytest.raises(Refused) as error:
-        validate_request(manager, request, [1, 2])
-    assert (error.value.option, error.value.requirement) == (
-        option,
-        "does not return the filtered vocabulary support",
+@pytest.mark.feature("Text generation")
+def test_admits_native_sglang_sampling_controls(
+    manager: TokenizerManager, sampling: dict[str, Value]
+) -> None:
+    """Native SGLang penalties, minimum length and additive bias pass request validation."""
+    validate_request(
+        manager,
+        GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY | sampling),
+        [1, 2],
     )
+
+
+@pytest.mark.feature("Text generation")
+def test_admits_mixed_native_controls_per_request(manager: TokenizerManager) -> None:
+    """A normalized input batch may give each row different native sampling controls."""
+    batch = GenerateReqInput(
+        input_ids=[[1, 2], [3, 4]],
+        sampling_params=[
+            {"frequency_penalty": 0.25, "min_new_tokens": 1},
+            {"repetition_penalty": 1.2, "logit_bias": {"5": 3.0}},
+        ],
+        return_sampling_mask=[False, True],
+    )
+    batch.normalize_batch_and_arguments()
+    validate_sampling_mask_batch(None, batch)
+    validate_request(manager, batch[0], [1, 2])
+    validate_request(manager, batch[1], [3, 4])
+
+
+@pytest.mark.parametrize("flags", [[], [True], [True, False, True]], ids=["empty", "short", "long"])
+@pytest.mark.feature("Text generation")
+def test_refuses_mismatched_sampling_mask_batch(
+    flags: list[bool],
+) -> None:
+    """Malformed per-row mask flags fail before SGLang indexes a batch item."""
+    request = GenerateReqInput(
+        input_ids=[[1, 2], [3, 4]], sampling_params=GREEDY, return_sampling_mask=flags
+    )
+    request.normalize_batch_and_arguments()
+    with pytest.raises(ValueError, match=r"return_sampling_mask.*batch size 2"):
+        validate_sampling_mask_batch(None, request)
+
+
+@pytest.mark.feature("Text generation")
+def test_normalizes_single_row_sampling_mask_list() -> None:
+    """A one-item list is reduced to the scalar expected by single-request tokenization."""
+    request = GenerateReqInput(
+        input_ids=[1, 2], sampling_params=GREEDY, return_sampling_mask=[True]
+    )
+    request.normalize_batch_and_arguments()
+    validate_sampling_mask_batch(None, request)
+    assert request.return_sampling_mask is True
+
+
+@pytest.mark.feature("Text generation")
+def test_expands_parallel_sampling_mask_flags() -> None:
+    """A scalar support flag expands with the requests created for parallel sampling."""
+    request = GenerateReqInput(
+        input_ids=[1, 2],
+        sampling_params=GREEDY | {"n": 2},
+        return_sampling_mask=True,
+    )
+    request.normalize_batch_and_arguments()
+    validate_sampling_mask_batch(None, request)
+    assert request.return_sampling_mask == [True, True]
+
+
+@pytest.mark.feature("Text generation")
+def test_admits_sampling_mask(manager: TokenizerManager) -> None:
+    """SGLang's native support output can be requested for a request."""
+    request = GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY, return_sampling_mask=True)
+    validate_request(manager, request, [1, 2])
 
 
 @pytest.mark.parametrize(

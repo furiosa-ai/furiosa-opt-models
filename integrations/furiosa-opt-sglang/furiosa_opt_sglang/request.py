@@ -19,9 +19,8 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
 
-# These sampling controls still change vocabulary scores outside the shared serving contract.
-UNSUPPORTED_SAMPLING: Final = "serves no penalties, minimum token counts, logit bias or beam search"
-SAMPLING_MASK: Final = "does not return the filtered vocabulary support"
+# Beam search needs SGLang's separate beam-row and KV-cache scheduler path.
+BEAM_SEARCH: Final = "serves no beam search"
 EMBEDS: Final = "takes token IDs, not input embeddings"
 OVERRIDES: Final = "takes token IDs, without embedding overrides"
 
@@ -41,24 +40,24 @@ class Generation(Served):
     image_data: Unset
     video_data: Unset
     return_logprob: bool | None = None
-    return_sampling_mask: Unset = Field(description=SAMPLING_MASK)
+    return_sampling_mask: bool | list[bool] | None = None
     custom_logit_processor: str | None = None
 
 
 class Sampling(Served):
     """Sampling parameters the plugin can process from vocabulary logits."""
 
-    repetition_penalty: Literal[1] = Field(description=UNSUPPORTED_SAMPLING)
-    frequency_penalty: Unset = Field(description=UNSUPPORTED_SAMPLING)
-    presence_penalty: Unset = Field(description=UNSUPPORTED_SAMPLING)
-    min_new_tokens: Unset = Field(description=UNSUPPORTED_SAMPLING)
-    # SGLang biases the scores of a request given any logit bias, even an empty one.
-    logit_bias: None = Field(description=UNSUPPORTED_SAMPLING)
+    repetition_penalty: float
+    frequency_penalty: float
+    presence_penalty: float
+    min_new_tokens: int
+    # SGLang accepts an empty map and still follows the native bias path.
+    logit_bias: dict[str, float] | None
     regex: str | None = None
     json_schema: str | None = None
     ebnf: str | None = None
     structural_tag: str | None = None
-    beam_width: Unset = Field(description=UNSUPPORTED_SAMPLING)
+    beam_width: Literal[1] | None = Field(description=BEAM_SEARCH)
     watermark: object | None = None
 
 
@@ -108,6 +107,21 @@ def validate_request(
     # runs a step; audio requests carry SGLang's placeholder IDs instead.
     if input_ids and not audio:
         admit(input_ids, manager.model_config.vocab_size)
+
+
+def validate_sampling_mask_batch(_result: object, request: GenerateReqInput) -> None:
+    """Check per-request mask flags after native batch normalization and before indexing."""
+    masks = request.return_sampling_mask
+    if not isinstance(masks, list):
+        return
+    expected = 1 if request.is_single else request.batch_size * request.parallel_sample_num
+    if len(masks) != expected:
+        raise ValueError(
+            f"return_sampling_mask has {len(masks)} flags for expanded batch size {expected}."
+        )
+    if request.is_single:
+        # Single-request tokenization expects a scalar; SGLang leaves a one-item list unchanged.
+        request.return_sampling_mask = masks[0]
 
 
 def render(

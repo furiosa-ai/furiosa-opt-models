@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Protocol, assert_never, cast, final
 
 import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.layers.sampler import apply_custom_logit_processor
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
@@ -26,8 +25,6 @@ from furiosa_opt_sglang.generation import sequence
 from furiosa_opt_sglang.generation.model import Model
 
 if TYPE_CHECKING:
-    from numpy import float32
-    from numpy.typing import NDArray
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.watermarking.core import WatermarkState
@@ -414,38 +411,6 @@ def _sample_logits(
         return_hidden_states_before_norm=False,
     )
     forward.sampling_info = sampling
-    controls = []
-    if sampling.has_custom_logit_processor:
-
-        def custom(scores: NDArray[float32]) -> NDArray[float32]:
-            values = torch.from_numpy(scores)
-            apply_custom_logit_processor(values, sampling)
-            return values.numpy()
-
-        controls.append(custom)
-    sampling.update_regex_vocab_mask()
-    grammar_mask = sampling.grammar_mask
-    if grammar_mask is not None:
-
-        def grammar(scores: NDArray[float32]) -> NDArray[float32]:
-            values = torch.from_numpy(scores)
-            grammar_mask.grammar.apply_vocab_mask(
-                logits=values,
-                vocab_mask=grammar_mask.vocab_mask.to(values.device),
-            )
-            return values.numpy()
-
-        controls.append(grammar)
-    old_processor, old_grammar, old_grammars = (
-        sampling.has_custom_logit_processor,
-        sampling.grammar_mask,
-        sampling.grammars,
-    )
-    if controls:
-        engine.apply_logits_controls_in_place(logits.numpy(), processors=controls)
-        sampling.has_custom_logit_processor = False
-        sampling.grammar_mask = None
-        sampling.grammars = None
     output = LogitsProcessorOutput(next_token_logits=logits)
     watermark_state = runner.watermark_state
     if watermark_state is not None and sampling.has_watermark_candidates:
@@ -455,9 +420,6 @@ def _sample_logits(
     try:
         tokens = runner.sample(output, forward)
     finally:
-        sampling.has_custom_logit_processor = old_processor
-        sampling.grammar_mask = old_grammar
-        sampling.grammars = old_grammars
         runner.watermark_state = watermark_state
     for slot in slots:
         runner.selected.pop(slot, None)
