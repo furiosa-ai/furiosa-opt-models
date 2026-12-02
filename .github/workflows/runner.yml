@@ -1,7 +1,7 @@
 name: runner
 
-# Builds the self-hosted runners' image. Only main's tree builds it, so no pull request changes what
-# the runners run.
+# Builds the image self-hosted jobs run in. Only main's tree builds it, so no pull request changes what
+# those jobs run.
 on:
   push:
     branches: [main]
