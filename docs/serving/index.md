@@ -14,8 +14,8 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
-| Text generation | <span class="support support-yes">Supported</span> (greedy decoding) | <span class="support support-yes">Supported</span> (greedy decoding) | [Quickstart](../getting-started/quickstart.md#serve-over-http) |
-| Sampling, logprobs and logit controls | <span class="support support-yes">Supported</span> (logprobs and request controls) | <span class="support support-yes">Supported</span> (shared controls; some native sampler options refused) | [Generation controls](generation-controls.md) |
+| Text generation | <span class="support support-yes">Supported</span> (greedy decoding) | <span class="support support-yes">Supported</span> (greedy and native sampling) | [Quickstart](../getting-started/quickstart.md#serve-over-http) |
+| Sampling, logprobs and logit controls | <span class="support support-yes">Supported</span> (logprobs and request controls) | <span class="support support-yes">Supported</span> (shared controls and native penalties, bias and sampling masks) | [Generation controls](generation-controls.md) |
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Classification and rewards from a score head | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
@@ -392,7 +392,7 @@ Asking for a feature that is not supported yet has one of three outcomes:
 
 Why each feature is not served yet:
 
-- **Sampler features outside the shared controls**: SGLang penalties, `min_new_tokens`, `logit_bias`, sampling masks and beam search; and custom logits processors through vLLM Model Runner V2. See [Generation controls](generation-controls.md) for the supported paths and exact limits.
+- **Sampler features outside the supported controls**: SGLang beam search and custom logits processors through vLLM Model Runner V2. See [Generation controls](generation-controls.md) for the supported paths and exact limits.
 - **Reranking and score heads**: SGLang's reranking reads the logprobs of two tokens; vLLM's reranking and either plugin's classification run a score head, which the engine loads but neither plugin calls yet.
 - **Prompt embeddings**: a decoder call takes token IDs.
 - **Multimodal inputs**: no served checkpoint answers about images, video or audio; Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but the engine serves no language model of it.

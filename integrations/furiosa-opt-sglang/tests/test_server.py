@@ -407,43 +407,6 @@ def test_refuses_checkpoints(
     assert f"furiosa-opt-sglang {requirement}" in chips.refusal(tmp_path_factory, row)
 
 
-GREEDY = "serves only greedy decoding, without logprobs or logit changes"
-
-
-@pytest.mark.parametrize(
-    ("body", "requirement"),
-    [
-        (
-            {"sampling_params": {"temperature": 0.8}},
-            f"requires temperature 0 or top_k 1: {GREEDY}",
-        ),
-        ({"sampling_params": {"temperature": 0, "frequency_penalty": 0.2}}, GREEDY),
-        # SGLang biases the scores of a request given any logit bias, even an empty one.
-        ({"sampling_params": {"temperature": 0, "logit_bias": {}}}, GREEDY),
-        ({"sampling_params": {"temperature": 0, "regex": " (Paris|Rome)"}}, GREEDY),
-        ({"sampling_params": {"temperature": 0}, "return_logprob": True}, GREEDY),
-    ],
-    ids=["sampling", "penalty", "empty-bias", "grammar", "logprobs"],
-)
-@pytest.mark.feature("Text generation")
-@pytest.mark.feature("Structured outputs")
-def test_refuses_scored_requests(
-    server: Callable[..., HTTPResponse], body: dict[str, object], requirement: str
-) -> None:
-    """A request that reads scores, which the engine's calls do not return, fails alone with the
-    reason, and the server goes on answering greedy requests."""
-    from urllib.error import HTTPError
-
-    prompt = {"text": "The capital of France is"}
-    with pytest.raises(HTTPError) as error:
-        server("/generate", prompt | body)
-    assert error.value.code == 400
-    assert json.load(error.value)["error"]["message"] == f"furiosa-opt-sglang {requirement}"
-    greedy = {"sampling_params": {"temperature": 0, "max_new_tokens": 1}}
-    with server("/generate", prompt | greedy) as response:
-        assert "Paris" in json.load(response)["text"]
-
-
 @pytest.mark.parametrize(
     ("row", "requirement"),
     [
