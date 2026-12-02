@@ -1,0 +1,32 @@
+name: probe-container
+
+on:
+  pull_request:
+    paths: [.github/workflows/probe-container.yml]
+
+permissions: {contents: read, packages: read}
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [furiosa-opt-models-container, furiosa-opt-models-rngd4-container]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    steps:
+      - run: |
+          set -x
+          id; echo "HOME=$HOME"; nproc; free -g; df -h / /__w "$HOME" /root 2>&1 || true
+          ls -la /dev/rngd* /dev/rngd 2>&1 | head -20 || true
+          ls -la /root/.cache /root/.cache/furiosa-opt-models /root/.cache/huggingface 2>&1 | head -30 || true
+          mount | grep -vE ' (proc|sysfs|cgroup2?|mqueue|devpts|tmpfs) ' | head -30
+          sudo -n true && echo sudo_ok
+          command -v clang gh jq git zstd
+      - uses: actions/checkout@v4
+      - run: git log -1 --oneline
