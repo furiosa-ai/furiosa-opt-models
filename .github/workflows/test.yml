@@ -3,7 +3,7 @@ name: test
 on:
   workflow_call:
 
-permissions: {contents: read}
+permissions: {contents: read, packages: read}
 
 env:
   # A fork's code, which a maintainer approved but nobody trusts, gets caches of its own, so it
@@ -13,7 +13,13 @@ env:
 jobs:
   run:
     if: github.event_name == 'pull_request'
-    runs-on: furiosa-opt-models-rngd4-runner
+    runs-on: furiosa-opt-models-rngd4-container
+    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
     # A runner without the checkpoints cached downloads the gate tier first, several minutes.
     timeout-minutes: 60
     steps:

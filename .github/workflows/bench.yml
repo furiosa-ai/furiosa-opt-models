@@ -8,7 +8,7 @@ on:
       run: {description: '`pull-request`, `nightly` or `weekly`.', type: string, required: true}
       measure: {description: 'Measure at all; a skipped bench still reports its required status.', type: boolean, default: true}
 
-permissions: {contents: read}
+permissions: {contents: read, packages: read}
 
 env:
   # A fork's code, which a maintainer approved but nobody trusts, gets caches of its own, so it
@@ -48,7 +48,13 @@ jobs:
   forward:
     needs: plan
     if: needs.plan.outputs.forward != '[]'
-    runs-on: furiosa-opt-models-rngd4-runner
+    runs-on: furiosa-opt-models-rngd4-container
+    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -97,7 +103,13 @@ jobs:
       fail-fast: false
       matrix:
         checkpoint: ${{ fromJSON(needs.plan.outputs.served) }}
-    runs-on: furiosa-opt-models-rngd4-runner
+    runs-on: furiosa-opt-models-rngd4-container
+    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
     # The longest daily sweep takes about 30 minutes and the longest weekly one about 90.
     timeout-minutes: ${{ inputs.run == 'weekly' && 150 || 60 }}
     steps:
@@ -117,7 +129,6 @@ jobs:
         with:
           name: build-wheel
           path: products
-      - uses: ./.github/actions/host
       - run: |
           tar xzf products/products.tar.gz -C products
           # The serving sweep writes its summary with pandas, which vLLM does not install.

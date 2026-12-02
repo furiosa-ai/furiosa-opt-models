@@ -7,7 +7,7 @@ on:
     - cron: '0 18 * * 6'
   workflow_dispatch:
 
-permissions: {contents: read}
+permissions: {contents: read, packages: read}
 
 env:
   HF_HOME: /root/.cache/huggingface
@@ -35,7 +35,13 @@ jobs:
       fail-fast: false
       matrix:
         framework: [vllm, sglang]
-    runs-on: furiosa-opt-models-rngd4-runner
+    runs-on: furiosa-opt-models-rngd4-container
+    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -53,7 +59,6 @@ jobs:
           name: build-wheel
           path: products
       - run: tar xzf products/products.tar.gz -C products
-      - uses: ./.github/actions/host
       - if: matrix.framework == 'vllm'
         run: |
           # The omni extra installs vLLM-Omni, whose diffusion pipelines the contract tests also run,
