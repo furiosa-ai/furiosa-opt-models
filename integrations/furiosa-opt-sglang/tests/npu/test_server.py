@@ -270,6 +270,9 @@ class Chips:
                             {"is_matryoshka": True} if embedding else {"language_model_only": True}
                         ),
                         *shared(row.get("serve", [])),
+                        # Native quantization options are framework-specific; the inventory keeps
+                        # the SGLang spelling beside, not in, the shared serve arguments.
+                        *row.get("sglang", []),
                         *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
                         # Small budgets prefill prompts in chunks and batch two requests.
                         "--context-length",

@@ -92,7 +92,6 @@ class Requested(Served):
 
 
 LORA: Final = "serves no LoRA adapter; omit --enable-lora and --lora-paths"
-QUANTIZATION: Final = "loads each checkpoint's own weights and quantizes none; omit --quantization"
 
 
 class Resolved(Served):
@@ -108,8 +107,11 @@ class Resolved(Served):
     attn_dp_size: Literal[1] = Field(description="requires attn_dp_size=1")
     enable_lora: Unset = Field(description=LORA)
     lora_paths: Unset = Field(description=LORA)
-    quantization: Unset = Field(description=QUANTIZATION)
-    quantization_param_path: Unset
+    # Keep SGLang's method string intact; load resolution checks it against the checkpoint.
+    quantization: str | None
+    quantization_param_path: Unset = Field(
+        description="loads no external quantization parameter file; omit --quantization-param-path"
+    )
     enable_hisparse: Unset
     enable_return_hidden_states: Unset
     enable_return_routed_experts: Unset
@@ -340,7 +342,10 @@ class Platform(SRTPlatform):
                 tensor,
                 resolved.kv_cache_dtype,
                 deterministic=resolved.enable_deterministic_inference,
+                quantization=resolved.quantization,
             ).parse(configured(server_args.model_path, server_args.revision, overrides))
+        except Refused:
+            raise
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
         # SGLang leaves the checkpoint's Transformers config untyped.
