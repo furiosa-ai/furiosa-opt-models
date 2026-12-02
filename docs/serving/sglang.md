@@ -10,6 +10,7 @@ The platform accepts these values:
 | Option | Accepted values |
 | --- | --- |
 | `--kv-cache-dtype` | `auto`, `bf16`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](index.md#features-not-supported-yet) is not supported yet) |
+| `--quantization` | SGLang's method string, checked against the checkpoint config at startup; unset uses checkpoint-config detection. Currently accepts `modelopt_fp4` / `modelopt` for the supported [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) config |
 | `--dtype` | `auto`, `bfloat16` |
 | `--load-format` | `auto`, `safetensors` |
 | `--device` | Unset or `cpu` (framework tensors stay on the host; the model runs on RNGD) |
@@ -31,7 +32,7 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - LoRA and speculative algorithms other than NGRAM and STANDALONE.
 - Speculative decoding with more than one candidate a position, adaptive speculation or an external n-gram corpus.
 - Watermarking (`--enable-watermark`) and strict thinking (`--enable-strict-thinking`), which change the scores of each step.
-- Quantization and quantization parameter files.
+- Explicit native quantization methods the plugin does not implement, online quantization, and external quantization parameter files.
 - Hierarchical cache storage backends, HiSparse, unified memory, LMCache, FlexKV and the unified cache external linker.
 - The memory saver (`--enable-memory-saver`) with speculative decoding, whose worker and draft model keep device memory a release does not reach yet, and with the hierarchical cache, whose host tier copies the cache storage a release frees.
 - Per-layer embedding offload (`ple_offload_embedding`).
