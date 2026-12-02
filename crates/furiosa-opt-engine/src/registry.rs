@@ -13,8 +13,8 @@
 
 use crate::decoder::{Decoder, Instance, Served};
 use crate::diffusion::minimax_h3;
-use crate::load::Quantization;
 use crate::encoder::{Builder, Encoder};
+use crate::load::Quantization;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError, Part};
 use furiosa_opt_models::models::decoder::attention::{llama, qwen3};
 use furiosa_opt_models::models::decoder::form;
@@ -1078,7 +1078,7 @@ impl Implementation {
             Loader::Model(load) => context.field("", scope, |cx| load(cx, source, tiling)),
             Loader::Pipeline { .. } => Err(LoadError::Unsupported {
                 name: "device".into(),
-                reason: "pipeline placement requires a retained SharedDevice; use LoadOptions::prepare_pipeline and the family's placement method".into(),
+                reason: "pipeline placement requires a retained SharedDevice; use DecoderLoadOptions::prepare_pipeline and the family's placement method".into(),
             }),
         }
     }
