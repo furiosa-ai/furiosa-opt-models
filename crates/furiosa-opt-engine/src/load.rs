@@ -372,7 +372,7 @@ impl DecoderLoadOptions {
         placement: &Placement,
     ) -> Result<P::Prepared, LoadError> {
         self.0.read(checkpoint, |checkpoint| {
-            let config = self.0.configure(checkpoint)?;
+            let config = self.0.select(checkpoint)?;
             if !config.implementation.is_pipeline_type::<P>() {
                 return Err(LoadError::Unsupported {
                     name: "pipeline".into(),

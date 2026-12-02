@@ -202,13 +202,13 @@ class DecoderLoadOptions:
         """
     def load(self, checkpoint: Checkpoint, device: Device) -> Decoder | minimax_h3.Pipeline:
         r"""
-        Load the decoder `checkpoint` selects strictly into HBM of `device`, as an object of its
-        model type's class such as `qwen3.ForCausalLM`. Dropping the object frees its device memory,
-        and a new load of the same model serves the caches the dropped one did.
+        Load the decoder or registered pipeline `checkpoint` selects onto `device`. A decoder is
+        loaded strictly into HBM as an object of its model type's class, such as
+        `qwen3.ForCausalLM`; a pipeline uses its registered preparation and placement path.
 
         Raises:
             ValueError: As `parse` does, or a tensor is missing, unexpected or malformed.
-            NotImplementedError: As `parse` does, or no class holds the model yet.
+            NotImplementedError: As `parse` does, or no Python class holds the selected model.
             RuntimeError: The device fails.
         """
 

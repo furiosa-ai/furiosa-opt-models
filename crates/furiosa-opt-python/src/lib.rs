@@ -58,7 +58,6 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // Calls
     submodule(module, "decoder", decoder::register)?;
     submodule(module, "encoder", encoder::register)?;
-    submodule(module, "minimax_h3", model::minimax_h3::register)?;
     for (name, register, _) in model::FAMILIES {
         submodule(module, name, register)?;
     }
