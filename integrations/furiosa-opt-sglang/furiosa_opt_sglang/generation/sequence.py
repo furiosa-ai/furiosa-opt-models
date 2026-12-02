@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
     from furiosa_opt_sglang.runner import Runner
 
-    # Each call's hidden rows or greedy tokens, with the (request, row) pairs they hold.
+    # Each call's hidden values, sequence scores or greedy tokens, with the (request, row) pairs.
     Rows = Iterator[tuple[list[tuple[int, int]], engine.HbmTensor]]
 
 

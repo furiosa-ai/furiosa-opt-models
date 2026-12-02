@@ -1009,6 +1009,86 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
     assert ((actual - expected).abs() <= bound).all(), (actual, expected, bound)
 
 
+@pytest.mark.parametrize(
+    ("path", "body", "reason"),
+    [
+        (
+            "/v1/embeddings",
+            {"model": "checkpoint", "input": PROMPTS, "dimensions": 128},
+            "a score head does not support embedding dimensions",
+        ),
+        (
+            "/encode",
+            {"text": PROMPTS, "return_pooled_hidden_states": True},
+            "a score head does not return pooled hidden states",
+        ),
+    ],
+    ids=["dimensions", "pooled-hidden"],
+)
+@pytest.mark.parametrize("server", CLASSIFICATION, indirect=True, ids=lambda row: row["id"])
+@pytest.mark.feature("Classification and rewards from a score head")
+def test_refuses_embedding_options_for_score_head(
+    server: Callable[..., HTTPResponse], path: str, body: dict[str, object], reason: str
+) -> None:
+    """Score heads refuse embedding-only request options with their specific reason."""
+    from urllib.error import HTTPError
+
+    if path == "/v1/embeddings":
+        with server("/model_info") as response:
+            body = body | {"model": json.load(response)["model_path"]}
+    with pytest.raises(HTTPError) as error:
+        server(path, body)
+    assert reason in json.load(error.value)["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("row", "server"),
+    [(row, row) for row in CLASSIFICATION],
+    indirect=["server"],
+    ids=[row["id"] for row in CLASSIFICATION],
+)
+@pytest.mark.feature("Reranking")
+def test_reranks_with_score_head(row: dict[str, Any], server: Callable[..., HTTPResponse]) -> None:
+    """SGLang's cross-encoder route orders documents by the checkpoint's raw score head."""
+    import torch
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+    request = {
+        "query": "What is the capital of France?",
+        "documents": ["Tokyo is the capital of Japan.", "Paris is the capital of France."],
+    }
+    with server("/model_info") as response:
+        checkpoint = json.load(response)["model_path"]
+    revision = row["revision"]
+    with server("/v1/rerank", request) as response:
+        actual = json.load(response)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
+    model = (
+        AutoModelForSequenceClassification.from_pretrained(checkpoint, revision=revision)
+        .float()
+        .eval()
+    )
+    encoded = tokenizer(
+        [request["query"]] * len(request["documents"]),
+        request["documents"],
+        padding=True,
+        return_tensors="pt",
+    )
+    with torch.inference_mode():
+        hidden = model.base_model(**encoded).last_hidden_state
+        lengths = encoded["attention_mask"].sum(dim=1) - 1
+        rows = hidden[torch.arange(len(lengths)), lengths]
+        expected = torch.nn.functional.linear(rows, model.score.weight, model.score.bias)[:, 0]
+        bound = torch.nn.functional.linear(rows.abs(), model.score.weight.abs())[:, 0] * 2**-8
+    scores = torch.empty_like(expected)
+    indices = [result["index"] for result in actual]
+    assert sorted(indices) == list(range(len(request["documents"])))
+    for result in actual:
+        scores[result["index"]] = result["score"]
+    assert ((scores - expected).abs() <= bound).all(), (scores, expected, bound)
+    assert actual[0]["index"] == int(expected.argmax())
+
+
 @pytest.mark.parametrize("server", [PROCESSING], indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Custom logits processors")
 @pytest.mark.feature("Sampling, logprobs and logit controls")
