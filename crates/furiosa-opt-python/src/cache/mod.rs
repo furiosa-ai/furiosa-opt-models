@@ -515,8 +515,14 @@ with pool.buffer(0).access() as first:
     first[:] = payload
 with pool.buffer(1).access() as second:
     second[:] = second_payload
-copier.copy_in([(0, [(0, 0)]), (1, [(0, 1)])], pool).wait()
-copier.copy_out([(0, [(0, 0)]), (1, [(0, 1)])], pool).wait()
+first_copy = copier.copy_in([(0, [(0, 0)])], pool)
+second_copy = copier.copy_in([(1, [(0, 1)])], pool)
+first_copy.wait()
+second_copy.wait()
+first_copy = copier.copy_out([(0, [(0, 0)])], pool)
+second_copy = copier.copy_out([(1, [(0, 1)])], pool)
+first_copy.wait()
+second_copy.wait()
 with pool.buffer(0).access() as restored:
     assert bytes(restored) == payload
 with pool.buffer(1).access() as restored:

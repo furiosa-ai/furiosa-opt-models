@@ -248,13 +248,19 @@ class Host(HostKVCache):
         self.page_num = engine.HostBufferPool.buffer_count_for_budget(
             self.layout.buffer_bytes, self._host_budget_bytes
         )
+        if self.page_num == 0:
+            raise ValueError("SGLang HiCache host budget cannot fit one cache page")
         self.size = self.page_num * self.page_size
+        pages_per_slab = engine.HostBufferPool.MAX_ALLOCATION_BYTES // self.layout.buffer_bytes
+        slab_count = self.page_num.div_ceil(pages_per_slab)
         logger.info(
-            "SGLang HiCache host capacity: requested %.2f GiB, rounded to 256 MiB "
-            "slab units; %d pages (%.2f GiB usable)",
+            "SGLang HiCache host capacity: requested %.2f GiB; %d pages "
+            "(%.2f GiB usable, %.2f GiB pinned in %d slabs)",
             self._host_budget_bytes / (1 << 30),
             self.page_num,
             self.page_num * self.layout.buffer_bytes / (1 << 30),
+            slab_count * engine.HostBufferPool.MAX_ALLOCATION_BYTES / (1 << 30),
+            slab_count,
         )
         super()._allocate_host_buffer()
 
@@ -479,6 +485,7 @@ def pages(indices: torch.Tensor, size: int) -> list[int]:
     first = rows[:, :1]
     offsets = torch.arange(size, dtype=rows.dtype, device=rows.device).expand_as(rows)
     valid = (first >= 0) & (first % size == 0) & (rows - first == offsets)
+    # Convert the validity flag with the page IDs to pay for one device-to-host sync.
     result = torch.cat(
         ((valid.all().reshape(1).to(indices.dtype)), first.flatten() // size)
     ).tolist()

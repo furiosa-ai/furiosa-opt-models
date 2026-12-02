@@ -43,7 +43,7 @@ The Furiosa-only `coalescing` option defaults to `false`; set it to `true` besid
 
 ### Filesystem tier
 
-The filesystem tier writes vLLM's native layer-major chunks, including trailing alignment padding, and leaves capacity and stale-directory cleanup to the operator. The adapter requests `O_DIRECT` and uses the shared transfer guide's 64 MiB file-batch limit; larger host buffers remain supported across multiple batches. This changes syscall grouping, not the stored bytes or the tier's ability to move a larger block. See [Aligned filesystem I/O](../engine/frameworks.md#aligned-filesystem-io) for alignment probing, buffered fallback, and scratch-buffer behavior.
+The filesystem tier writes vLLM's native layer-major chunks, including trailing alignment padding, and leaves file capacity and stale-directory cleanup to the operator. It uses buffered vectored I/O directly on the original pinned page views, preserving the byte format without an adapter scratch copy. Linux page-cache copies and memory use may occur; `O_DIRECT` is not used. vLLM's configured storage worker counts remain in effect. See [Buffered filesystem I/O](../engine/frameworks.md#buffered-filesystem-io) for syscall and copy details.
 
 ### Page layout
 
@@ -61,7 +61,7 @@ The adapter propagates transfer errors through vLLM's native offload worker; the
 
 vLLM's `TieringOffloadingSpec` keeps its CPU primary tier and schedules one or more secondary storage tiers. The plugin maps its native `fs` and `mooncake` choices to engine-backed managers that use the same pinned host pages and copy queue.
 
-Use `--kv-offloading-size` to size the CPU primary tier. The plugin rounds the budget up to 256 MiB slab units, then limits capacity to complete engine pages and complete vLLM chunks that fit those slabs. Chunk geometry can leave some slab space unusable. Startup reports the requested budget and effective KV capacity.
+Use `--kv-offloading-size` to size the CPU primary tier. vLLM's native `CPUOffloadingSpec` computes complete `num_chunks` from its aligned chunk size and requested budget; the engine allocates exactly those chunks' pages. Pages are packed into 256 MiB slabs, so physical pinned memory rounds up by slab while vLLM's logical capacity remains unchanged.
 
 Install the plugin with its optional Mooncake dependency only when selecting Mooncake, then configure Mooncake with TCP:
 

@@ -280,6 +280,7 @@ def test_manager_registers_each_pool_region_and_keeps_configured_threads(monkeyp
     monkeypatch.setattr(mooncake, "DualQueueThreadPool", _ThreadPool)
 
     host = _HostBufferPool([b"a" * 8, b"b" * 8, b"c" * 8, b"d" * 8])
+    host.regions = lambda: [(0x1000, 16), (0x3000, 16)]
     config = SimpleNamespace(
         model=SimpleNamespace(name="model", dtype="bf16"),
         kv_cache_layout="layout",
@@ -312,10 +313,17 @@ def test_manager_registers_each_pool_region_and_keeps_configured_threads(monkeyp
         preferred_segment="segment",
     )
 
-    assert ("register", 0x1000, 32) in calls
+    assert ("register", 0x1000, 16) in calls
+    assert ("register", 0x3000, 16) in calls
     assert ("threads", 3, 5, "furiosa_vllm_mooncake") in calls
     manager.shutdown()
-    assert calls[-4:] == ["wait", ("pool", True), ("unregister", 0x1000), "close"]
+    assert calls[-5:] == [
+        "wait",
+        ("pool", True),
+        ("unregister", 0x3000),
+        ("unregister", 0x1000),
+        "close",
+    ]
 
 
 def test_cache_namespace_changes_with_model_or_explicit_revision() -> None:
