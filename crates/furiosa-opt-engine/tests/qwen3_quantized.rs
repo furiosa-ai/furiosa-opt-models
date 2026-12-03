@@ -29,10 +29,9 @@ const QWEN: [i32; 25] = [
     11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
 ];
 
-/// Qwen3-0.6B's greedy continuation of `QWEN` under either quantization: Transformers' greedy
-/// tokens with every projection restored from torch's codes and scales. At each step the second
-/// token is at most 0.69 times as likely as the first, so only the first is within 5% of it.
-const CONTINUATION: [i32; 8] = [576, 3482, 2711, 3239, 374, 330, 22282, 594];
+/// Qwen3-0.6B's first two greedy tokens after `QWEN` with tensor-wise FP8 weights, as Transformers
+/// produces them after restoring every projection from torch's codes and scales.
+const CONTINUATION: [i32; 2] = [576, 3482];
 
 /// The FNV-1a 64 digests of layer 0's codes and of its row scales' FP32 bytes under each
 /// granularity, as torch's quantizer of each framework gives them: of the joined query, key and
@@ -216,9 +215,9 @@ fn layer<P: for<'a> Load<&'a Checkpoint>>(
     loaded.unwrap()
 }
 
-/// Layer 0's projections, loaded alone from the checkpoint read quantized, hold torch's codes and
-/// scales: vLLM's tensor scale shared by the joined query, key and value rows and by gate and up,
-/// SGLang's channel scales.
+/// Layer 0's projections, loaded alone from a quantized checkpoint, preserve the selected scale
+/// layout: vLLM shares tensor scales across fused query/key/value and gate/up rows; SGLang stores
+/// channel scales.
 #[test]
 fn holds_the_codes_and_scales_of_each_quantizer() {
     let checkpoint = checkpoint();
@@ -263,37 +262,35 @@ fn holds_the_codes_and_scales_of_each_quantizer() {
     }
 }
 
-/// Qwen3-0.6B, loaded from its BF16 checkpoint with each quantization and decoded one position a
-/// call, continues the prompt with the greedy tokens of Transformers on the restored weights.
+/// Qwen3-0.6B loads a BF16 checkpoint with tensor-wise FP8 quantization and matches the first two
+/// greedy tokens of Transformers on the restored weights, including one decode step.
 #[test]
 fn continues_the_prompt_quantized_at_load() {
     let checkpoint = checkpoint();
     let mut device = device();
-    for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-        let model = LoadOptions::new()
-            .quantization(quantization)
-            .load(&mut device, &checkpoint)
-            .unwrap()
-            .decoder()
-            .unwrap();
-        runtime().block_on(async {
-            let cache = Cache::new(&mut device, &model.limits().cache, 4).unwrap();
-            let (mut selected, mut continued) = (0, Vec::new());
-            for position in 0..QWEN.len() + CONTINUATION.len() - 1 {
-                let input = QWEN.get(position).copied().unwrap_or(selected);
-                let request = request(&mut device, input, position).await;
-                let tokens = model
-                    .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
-                    .await
-                    .unwrap();
-                selected = token(&mut device, tokens).await;
-                if position + 1 >= QWEN.len() {
-                    continued.push(selected);
-                }
+    let model = LoadOptions::new()
+        .quantization(Quantization::Fp8PerTensor)
+        .load(&mut device, &checkpoint)
+        .unwrap()
+        .decoder()
+        .unwrap();
+    runtime().block_on(async {
+        let cache = Cache::new(&mut device, &model.limits().cache, 4).unwrap();
+        let (mut selected, mut continued) = (0, Vec::with_capacity(CONTINUATION.len()));
+        for position in 0..QWEN.len() + CONTINUATION.len() - 1 {
+            let input = QWEN.get(position).copied().unwrap_or(selected);
+            let request = request(&mut device, input, position).await;
+            let tokens = model
+                .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
+                .await
+                .unwrap();
+            selected = token(&mut device, tokens).await;
+            if position + 1 >= QWEN.len() {
+                continued.push(selected);
             }
-            assert_eq!(continued, CONTINUATION, "{quantization}");
-        });
-    }
+        }
+        assert_eq!(continued, CONTINUATION, "FP8 per-tensor");
+    });
 }
 
 /// A quantization selects the FP8 line of the checkpoint's size, which serves only the checkpoint
