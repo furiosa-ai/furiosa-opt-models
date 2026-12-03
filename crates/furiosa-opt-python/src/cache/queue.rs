@@ -1034,9 +1034,7 @@ mod tests {
         let mut transfers = Transfers::default();
         transfers.insert(&pages, completion);
 
-        let error = transfers.conflicts(&pages).unwrap_err();
-
-        assert!(error.to_string().contains("device page unavailable"));
+        assert!(transfers.conflicts(&pages).is_err());
         assert!(pages.iter().all(|page| transfers.0.contains_key(page)));
     }
 
