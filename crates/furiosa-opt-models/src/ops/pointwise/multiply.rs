@@ -206,11 +206,11 @@ mod tests {
         factor: Factor,
     ) -> (Queries, Queries, Queries) {
         let owned = Scale(factor);
-        let scaled = owned.forward(&mut *device, &query);
+        let product = owned.forward(&mut *device, &query);
         // SAFETY: Single contributes one element, so the factor's eight cells retain their order.
         let factor = unsafe { owned.0.reshape::<m![1], m![Single, 1 # 8]>() };
         let (query, key) = QueryScale.forward(device, ((query, key), &factor));
-        (scaled, query, key)
+        (product, query, key)
     }
 
     /// Owned scaling and query scaling round the non-unit product once; keys retain every bit.
