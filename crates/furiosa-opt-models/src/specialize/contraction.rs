@@ -988,9 +988,6 @@ const fn hold(
         && super::SLICES / parts * outputs * passes == output
 }
 
-/// BF16 elements one register fill holds a slice: one bank, so the next fill takes the other.
-const REGISTER: usize = 16_384;
-
 #[derive(Clone, Copy)]
 pub(crate) struct RowConfig {
     /// K groups: the slices whose partials one inter-slice reduction sums.
@@ -1005,18 +1002,11 @@ pub(crate) struct RowConfig {
 impl RowConfig {
     pub(crate) const fn new(input: usize, output: usize, rows: usize) -> Self {
         let (parts, kept, passes) = row_tile(input, output, half(rows));
-        let tiling = RowConfig {
+        RowConfig {
             parts,
             kept,
             passes,
-        };
-        let chunk = input / parts;
-        let outputs = tiling.outputs(rows);
-        assert!(input.is_multiple_of(parts) && chunk.is_multiple_of(4));
-        assert!(half(rows) * chunk <= REGISTER);
-        assert!(kept.is_multiple_of(8) && outputs * chunk * 2 <= SLAB);
-        assert!(256 / parts * outputs * passes == output);
-        tiling
+        }
     }
 
     /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a

@@ -16,6 +16,7 @@ use super::Matrix;
 use super::kernel::{Contraction, Grid, Offset, Rounding, Tiling};
 use crate::Op;
 use crate::specialize::contraction;
+use crate::specialize::contraction::RowConfig;
 use furiosa_opt_std::prelude::*;
 
 pub(crate) use live::Projection as LiveProjection;
@@ -43,40 +44,13 @@ impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, F, D>
     }
 }
 
-#[derive(Clone, Copy)]
-struct Config {
-    /// K groups: the slices whose partials one inter-slice reduction sums.
-    parts: usize,
-    /// Outputs one slice holds after the reduction, for each of its rows.
-    kept: usize,
-    passes: usize,
-}
-
-/// The row tile of `(input, output)` at a cluster's rows of `rows`.
-impl Config {
-    const fn new(input: usize, output: usize, rows: usize) -> Self {
-        let (parts, kept, passes) = contraction::row_tile(input, output, contraction::half(rows));
-        Config {
-            parts,
-            kept,
-            passes,
-        }
-    }
-
-    /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a
-    /// slice.
-    const fn outputs(self, rows: usize) -> usize {
-        self.parts / (contraction::half(rows) / 8) * self.kept
-    }
-}
-
 /// Features of one K group.
 #[derive(Clone, Debug)]
 pub(crate) struct Chunked<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Chunked<I, O, R> {
     const NAME: Ident = Ident::new("RowChunk");
-    const SIZE: usize = I::SIZE / Config::new(I::SIZE, O::SIZE, R::SIZE).parts;
+    const SIZE: usize = I::SIZE / RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts;
 }
 
 /// Each slice keeps its output group's outputs over one K group; tile `at` is pass `at`.
@@ -106,7 +80,7 @@ pub(crate) struct SliceOutputs<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for SliceOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowSliceOutputs");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).outputs(R::SIZE);
+    const SIZE: usize = RowConfig::new(I::SIZE, O::SIZE, R::SIZE).outputs(R::SIZE);
 }
 
 /// Outputs a pass computes.
@@ -116,7 +90,7 @@ pub(crate) struct PassOutputs<I, O, R>(PhantomData<(I, O, R)>);
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PassOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowPassOutputs");
     const SIZE: usize = {
-        let tiling = Config::new(I::SIZE, O::SIZE, R::SIZE);
+        let tiling = RowConfig::new(I::SIZE, O::SIZE, R::SIZE);
         256 / tiling.parts * tiling.outputs(R::SIZE)
     };
 }
@@ -127,7 +101,7 @@ pub(crate) struct KeptOutputs<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for KeptOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowKeptOutputs");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).kept;
+    const SIZE: usize = RowConfig::new(I::SIZE, O::SIZE, R::SIZE).kept;
 }
 
 /// Weight passes.
@@ -136,7 +110,7 @@ pub(crate) struct Passes<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Passes<I, O, R> {
     const NAME: Ident = Ident::new("RowPasses");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).passes;
+    const SIZE: usize = RowConfig::new(I::SIZE, O::SIZE, R::SIZE).passes;
 }
 
 /// Rows a cluster holds of a block.
@@ -609,7 +583,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Bias<I, O, R, Chips>
             .vector_narrow_split::<m![{ Group<I, O, R> }, O % 8 / 4 % 2], m![O % 4]>()
             .vector_fp_binary(
                 FpBinaryOp::MulF(FpMulAlu::Mul0),
-                const { 1.0 / Config::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 },
+                const { 1.0 / RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 },
             )
             .vector_widen_concat::<Group<I, O, R>, m![O % 8]>()
             .vector_final()
