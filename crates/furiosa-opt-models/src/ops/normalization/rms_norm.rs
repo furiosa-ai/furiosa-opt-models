@@ -973,6 +973,9 @@ mod tests {
     /// FP32 rows.
     #[tokio::test(flavor = "current_thread")]
     async fn normalizes_fp32_rows_into_bf16() {
+        axes![One = 128, Three = 384];
+        normalizes::<f32, One, Quarters>(|v| v, |v| v).await;
+        normalizes::<f32, Three, Quarters>(|v| v, |v| v).await;
         normalizes::<f32, Residual, Quarters>(|v| v, |v| v).await;
     }
 
