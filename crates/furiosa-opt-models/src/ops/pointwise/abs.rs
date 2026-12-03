@@ -14,7 +14,7 @@ impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Abs {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Window::<S>::map(device, input, |device, input| magnitude(device, &input))
+        Window::<S>::map(device, [input], |device, [input]| magnitude(device, &input))
     }
 }
 
