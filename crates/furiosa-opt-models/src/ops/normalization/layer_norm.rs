@@ -1,6 +1,6 @@
 //! `(x - mean(x)) / sqrt(var(x) + epsilon) * w + b` per row.
 
-use super::{Lines, Tile, TilePart, TileParts, TileRows, Widen, tiles};
+use super::{Lines, Root, Tile, TilePart, TileParts, TileRows, Widen, tiles};
 use crate::Op;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::tensor::memory::residency::Residency;
@@ -207,20 +207,12 @@ where
                 .commit_trim::<m![1 # 8]>()
                 .commit();
                 let spread = agree(spread);
-                let inverse = device
-                    .sub
-                    .begin(spread.view())
-                    .fetch::<m![1], m![1 # 8]>()
-                    .collect::<m![1], m![1 # 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_trim::<m![1 # 4]>()
-                    .vector_fp_binary(FpBinaryOp::AddF, &epsilon)
-                    .vector_fp_unary(FpUnaryOp::Sqrt)
-                    .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
-                    .vector_widen_pad::<m![1 # 8]>()
-                    .vector_final()
-                    .to_vrf::<m![1 # 8]>();
+                let inverse = Root::<m![1], m![1 # 8]>::of(
+                    &mut device.sub,
+                    spread.view(),
+                    |square| square.vector_fp_binary(FpBinaryOp::AddF, &epsilon),
+                )
+                .to_vrf::<m![1 # 8]>();
                 device
                     .main
                     .begin(rows.view())
