@@ -251,14 +251,20 @@ mod tests {
                 .await
                 .unwrap()
                 .into_vec();
-            assert_eq!(result.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected);
+            assert_eq!(
+                result.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected
+            );
         }
         let key = key
             .to_host::<m![Features]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();
-        assert_eq!(key.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), original);
+        assert_eq!(
+            key.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            original
+        );
     }
 
     /// The scale steps at multiples of the original context and is BF16 in between.

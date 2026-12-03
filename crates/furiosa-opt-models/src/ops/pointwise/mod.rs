@@ -1,10 +1,10 @@
 //! Elementwise functions over bounded device-memory windows: FP32 arithmetic, rounded once to the
 //! source element type.
 
+use self::sum::Windowed;
 use crate::load::Load;
 use crate::ops::normalization::Chunk;
 use crate::specialize::pointwise;
-use self::sum::Windowed;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -189,10 +189,7 @@ impl<S: M + 'static> Window<S> {
             .to_vrf();
         Self::stream(&mut device.main, left)
             .vector_fp_binary(op, &right)
-            .vector_widen_concat::<
-                m![{ Width<S> } % ({ Segment<S> }) / 8],
-                m![{ Width<S> } % 8],
-            >()
+            .vector_widen_concat::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
             .vector_final()
             .commit_trim::<m![{ Width<S> } % 8]>()
             .commit()
@@ -284,8 +281,13 @@ mod tests {
                 .await
                 .unwrap();
             let sum = sum.to_host::<S>(&mut device.pdma).await.unwrap().into_vec();
-            let product = product.to_host::<S>(&mut device.pdma).await.unwrap().into_vec();
-            for ((sum, product), (added, multiplied)) in sum.into_iter().zip(product).zip(expected) {
+            let product = product
+                .to_host::<S>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            for ((sum, product), (added, multiplied)) in sum.into_iter().zip(product).zip(expected)
+            {
                 assert_eq!(decode(sum).to_bits(), added.to_bits());
                 assert_eq!(decode(product).to_bits(), multiplied.to_bits());
             }

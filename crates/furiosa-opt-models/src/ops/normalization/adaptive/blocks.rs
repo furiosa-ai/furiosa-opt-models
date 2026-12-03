@@ -456,7 +456,8 @@ where
                     if const { EDGE == 64 } {
                         Wide::<Width>::new().forward(device, (input, output, self, tables, strips));
                     } else {
-                        Narrow::<Width>::new().forward(device, (input, output, self, tables, strips));
+                        Narrow::<Width>::new()
+                            .forward(device, (input, output, self, tables, strips));
                     }
                 },
             ),

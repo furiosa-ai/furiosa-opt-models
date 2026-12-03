@@ -228,9 +228,7 @@ impl<S: M + 'static, G: M + 'static, A: Windowed<S, G>, B: Windowed<S, G>> Windo
     }
 }
 
-impl<S: M + 'static, G: M + 'static, A: Windowed<S, G>, const N: usize> Windowed<S, G>
-    for [A; N]
-{
+impl<S: M + 'static, G: M + 'static, A: Windowed<S, G>, const N: usize> Windowed<S, G> for [A; N] {
     type Tile = [A::Tile; N];
 
     fn land(&self, device: &mut Device, index: usize) -> Self::Tile {

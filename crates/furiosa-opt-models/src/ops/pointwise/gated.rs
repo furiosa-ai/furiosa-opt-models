@@ -94,9 +94,13 @@ impl<T: AxisName, A: AxisName, V: AxisName, W: AxisName, X: M>
             Block::<Packed<T, A, V>>::plan(Join::spans::<T, A, V>(), Packed::<T, A, V>::STRIP)
         };
         if const { Packed::<T, A, V>::STRIP == 64 } {
-            self.apply_spans::<Packed<T, A, V>, W, X, 64>(device, input, branch, output, gate, plan);
+            self.apply_spans::<Packed<T, A, V>, W, X, 64>(
+                device, input, branch, output, gate, plan,
+            );
         } else {
-            self.apply_spans::<Packed<T, A, V>, W, X, 16>(device, input, branch, output, gate, plan);
+            self.apply_spans::<Packed<T, A, V>, W, X, 16>(
+                device, input, branch, output, gate, plan,
+            );
         }
     }
 }
@@ -129,18 +133,15 @@ impl Add {
                         (DmTensor::new(), DmTensor::new());
                     let (mut kept, mut held): (Part<bf16, R, W, X>, Part<bf16, R, W, X>) =
                         (DmTensor::new(), DmTensor::new());
-                    Block::<R>::new()
-                        .forward(&mut *device, ((input, branch), first, &mut current));
+                    Block::<R>::new().forward(&mut *device, ((input, branch), first, &mut current));
                     Block::<R>::new().forward(
                         &mut *device,
                         ((input, branch), (first + 1).min(last), &mut next),
                     );
                     for pair in 0..(count + 1) / 2 {
                         let at = first + 2 * pair;
-                        Block::<R>::new().forward(
-                            &mut *device,
-                            ((&current.0, &current.1), &gate, &mut kept),
-                        );
+                        Block::<R>::new()
+                            .forward(&mut *device, ((&current.0, &current.1), &gate, &mut kept));
                         Block::<R>::new().forward(
                             &mut *device,
                             ((input, branch), (at + 2).min(last), &mut current),
@@ -158,15 +159,11 @@ impl Add {
                 },
                 |device, output, strips| {
                     if const { EDGE == 64 } {
-                        rows::Wide::<W>::new().forward(
-                            &mut *device,
-                            (input, branch, output, gate, strips),
-                        );
+                        rows::Wide::<W>::new()
+                            .forward(&mut *device, (input, branch, output, gate, strips));
                     } else {
-                        rows::Narrow::<W>::new().forward(
-                            &mut *device,
-                            (input, branch, output, gate, strips),
-                        );
+                        rows::Narrow::<W>::new()
+                            .forward(&mut *device, (input, branch, output, gate, strips));
                     }
                 },
             ),
