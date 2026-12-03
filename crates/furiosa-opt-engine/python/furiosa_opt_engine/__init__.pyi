@@ -69,12 +69,12 @@ class Copier:
     returned `Copy` handles can be waited or queried from worker threads.
 
     `copy_in` and `copy_out` return a `Copy` handle without waiting for its DMA. The caller owns
-    host-buffer and device-page lifetimes: before submitting work that reuses either, it must wait
-    for the earlier `Copy` to finish. An in-flight device-page overlap through this copier raises
+    host-buffer and device-layer-page lifetimes: before submitting work that reuses either, it must
+    wait for the earlier `Copy` to finish. An in-flight device-layer-page overlap raises
     `BlockingIOError` and queues no work; managed host access is serialized with DMA. Page
     reservations are local to this copier. Callers using multiple copiers over one cache must
     coordinate writes to the same layer and device block with every other transfer touching it.
-    A failed copy leaves its device pages unavailable for this copier's lifetime.
+    A failed copy leaves its selected layer pages unavailable for this copier's lifetime.
     Device-to-host DMA reads the selected HBM ranges, so the runtime orders it after earlier writes
     to those ranges; the API does not need a separate serving `Forward` token. Keep the device pages
     assigned until the returned `Copy` finishes because the queue submits DMA asynchronously.
@@ -107,7 +107,8 @@ class Copier:
         Queue device-to-host copies for host-buffer indexes and their `(group, device_block)` routes.
 
         The runtime tracks reads of the selected HBM ranges and orders them after earlier writes
-        to those ranges. Set `layer_id` to copy only that model layer within each routed page.
+        to those ranges. Set `layer_id` to copy only that model layer in each route, or omit it to
+        copy every layer in the routed groups.
         Keep each source page assigned until the returned copy completes.
         """
     def copy_in(
@@ -122,7 +123,8 @@ class Copier:
     ) -> Copy:
         r"""
         Queue host-to-device copies for host-buffer indexes and their `(group, device_block)` routes.
-        Set `layer_id` to copy only that model layer within each routed page.
+        Set `layer_id` to copy only that model layer in each route, or omit it to copy every layer
+        in the routed groups.
         """
     def shutdown(self) -> None:
         r"""
@@ -439,16 +441,8 @@ class HostBufferPool:
 
     MAX_PACKED_ALLOCATION_BYTES: builtins.int = 268435456
     r"""
-    Maximum size of a pinned allocation containing multiple buffers.
+    Maximum size of a packed allocation; one larger page is allocated on its own.
     """
-    @staticmethod
-    def buffer_count_for_budget(
-        buffer_bytes: builtins.int,
-        budget_bytes: builtins.int,
-    ) -> builtins.int:
-        r"""
-        Number of whole buffers that fit within the requested byte budget.
-        """
     @property
     def buffer_bytes(self) -> builtins.int:
         r"""
@@ -475,6 +469,13 @@ class HostBufferPool:
             MemoryError: The pool metadata cannot be allocated.
             RuntimeError: Host memory could not be allocated or page-locked.
         """
+    @staticmethod
+    def buffer_count_for_budget(
+        buffer_bytes: builtins.int, budget_bytes: builtins.int
+    ) -> builtins.int:
+        r"""
+        Number of whole buffers that fit within the requested budget.
+        """
     def __len__(self) -> builtins.int:
         r"""
         Number of host buffers.
@@ -485,7 +486,10 @@ class HostBufferPool:
         """
     def regions(self) -> builtins.list[tuple[builtins.int, builtins.int]]:
         r"""
-        Address and size of each pinned allocation; valid while this pool is alive.
+        Address and exact size of each pinned allocation; valid while this pool is alive.
+
+        The first logical view in each allocation shares the whole runtime allocation, so this
+        derives allocation regions without a second owner list.
         """
 
 @typing.final
