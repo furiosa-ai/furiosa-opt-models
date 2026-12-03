@@ -72,9 +72,8 @@ pub struct Request {
     /// `[n, n]` bytes, row-major: whether appended row `i` sees appended row `j`; every row sees
     /// the cached positions. `None` is causal.
     pub mask: Option<HbmBuffer>,
-    /// BF16 rows of the body's width that replace the embedding of the appended rows from each
-    /// offset on.
-    pub overrides: Vec<(usize, HbmBuffer)>,
+    /// BF16 rows replacing the embeddings at their appended-row offsets.
+    pub overrides: Vec<EmbeddingOverride>,
 }
 
 impl Clone for Request {
@@ -90,9 +89,7 @@ impl Clone for Request {
             adapter: self.adapter,
             positions: self.positions.as_ref().map(alias),
             mask: self.mask.as_ref().map(alias),
-            overrides: (self.overrides.iter())
-                .map(|(offset, rows)| (*offset, alias(rows)))
-                .collect(),
+            overrides: self.overrides.clone(),
         }
     }
 }
