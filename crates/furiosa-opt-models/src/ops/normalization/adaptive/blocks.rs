@@ -360,15 +360,14 @@ where
             &(Table<Width, Chips>, Table<Width, Chips>),
         ),
     ) {
-        self.apply_spans::<Packed<T, A, V>, { Packed::<T, A, V>::STRIP }>(
-            device,
-            input,
-            output,
-            tables,
-            const {
-                Block::<Packed<T, A, V>>::plan(Join::spans::<T, A, V>(), Packed::<T, A, V>::STRIP)
-            },
-        );
+        let plan = const {
+            Block::<Packed<T, A, V>>::plan(Join::spans::<T, A, V>(), Packed::<T, A, V>::STRIP)
+        };
+        if const { Packed::<T, A, V>::STRIP == 64 } {
+            self.apply_spans::<Packed<T, A, V>, 64>(device, input, output, tables, plan);
+        } else {
+            self.apply_spans::<Packed<T, A, V>, 16>(device, input, output, tables, plan);
+        }
     }
 }
 

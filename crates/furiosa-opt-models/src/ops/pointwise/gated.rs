@@ -90,16 +90,14 @@ impl<T: AxisName, A: AxisName, V: AxisName, W: AxisName, X: M>
             &Table<W, X>,
         ),
     ) {
-        self.apply_spans::<Packed<T, A, V>, W, X, { Packed::<T, A, V>::STRIP }>(
-            device,
-            input,
-            branch,
-            output,
-            gate,
-            const {
-                Block::<Packed<T, A, V>>::plan(Join::spans::<T, A, V>(), Packed::<T, A, V>::STRIP)
-            },
-        );
+        let plan = const {
+            Block::<Packed<T, A, V>>::plan(Join::spans::<T, A, V>(), Packed::<T, A, V>::STRIP)
+        };
+        if const { Packed::<T, A, V>::STRIP == 64 } {
+            self.apply_spans::<Packed<T, A, V>, W, X, 64>(device, input, branch, output, gate, plan);
+        } else {
+            self.apply_spans::<Packed<T, A, V>, W, X, 16>(device, input, branch, output, gate, plan);
+        }
     }
 }
 
