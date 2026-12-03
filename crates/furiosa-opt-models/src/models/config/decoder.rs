@@ -229,7 +229,9 @@ impl<Head: AxisName> TryFrom<Multimodal> for Interleaved<Head> {
                 format_args!("sections {pairs:?} in one block each"),
                 "interleaved sections",
             )),
-            Some(Sections { pairs, .. }) if pairs.iter().sum::<usize>() != Head::SIZE / 2 => {
+            Some(Sections { pairs, .. })
+                if pairs.iter().try_fold(0usize, |sum, pair| sum.checked_add(*pair))
+                    != Some(Head::SIZE / 2) => {
                 Err(format!(
                     "mrope_section: found {pairs:?}, expected sections of the {} pairs of a \
                      {}-wide head",
@@ -523,5 +525,9 @@ mod tests {
                 "{document}"
             );
         }
+        let document = sections(json!([usize::MAX, 65, 0]), true);
+        let error = parse::<Interleaved<Whole>>(&document).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().starts_with("mrope_section:"));
     }
 }
