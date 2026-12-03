@@ -47,14 +47,6 @@ jobs:
       (github.event.action != 'labeled' || github.event.label.name == 'bench')
     uses: ./.github/workflows/test.yml
     permissions: {contents: read, packages: read}
-
-  contracts:
-    needs: build
-    if: >-
-      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
-      (github.event.action != 'labeled' || github.event.label.name == 'bench')
-    uses: ./.github/workflows/contracts.yml
-    permissions: {contents: read, packages: read}
     with:
       run: pull-request
 
@@ -71,7 +63,7 @@ jobs:
       measure: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
 
   report:
-    needs: [bench, contracts]
+    needs: [bench, test]
     if: >-
       !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork &&
       contains(github.event.pull_request.labels.*.name, 'bench')

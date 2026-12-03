@@ -20,20 +20,20 @@ jobs:
     with:
       run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
 
-  contracts:
+  test:
     needs: build
-    uses: ./.github/workflows/contracts.yml
+    uses: ./.github/workflows/test.yml
     with:
       run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
 
   report:
-    needs: [bench, contracts]
+    needs: [bench, test]
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/report.yml
     permissions: {contents: read, pull-requests: write}
     with:
       run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
-      passed: ${{ needs.bench.result == 'success' && needs.contracts.result == 'success' }}
+      passed: ${{ needs.bench.result == 'success' && needs.test.result == 'success' }}
     secrets:
       DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
       DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}

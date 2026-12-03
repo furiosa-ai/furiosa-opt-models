@@ -2,6 +2,8 @@ name: test
 
 on:
   workflow_call:
+    inputs:
+      run: {description: '`pull-request`, `nightly` or `weekly`.', type: string, required: true}
 
 permissions: {contents: read, packages: read}
 
@@ -95,3 +97,78 @@ jobs:
           FURIOSA_OPT_PROFILE: info
           # The runner's chips.
           SHARDS: '4'
+
+  # The frameworks pin different torch and transformers versions, so their environments are separate.
+  frameworks:
+    name: ${{ matrix.framework }}
+    if: inputs.run != 'pull-request' || github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: [vllm, sglang]
+    runs-on: furiosa-opt-models-rngd4-container
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    timeout-minutes: 180
+    env:
+      FURIOSA_OPT_REFERENCES: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
+      UV_PYTHON_INSTALL_DIR: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
+      XDG_CACHE_HOME: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache' || '/root/.cache' }}
+      RUN: ${{ inputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.11'
+          activate-environment: true
+          enable-cache: false
+          cache-local-path: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
+      - uses: ./.github/actions/checkpoints
+        with:
+          run: ${{ inputs.run }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-wheel
+          path: products
+      - run: tar xzf products/products.tar.gz -C products
+      - if: matrix.framework == 'vllm'
+        run: |
+          # The omni and suffix extras provide the diffusion and suffix decoding dependencies.
+          wheel=(products/furiosa_opt_vllm-*.whl)
+          uv pip install --torch-backend cpu products/furiosa_opt_engine-*.whl "${wheel[0]}[omni,suffix]" pytest
+          # OpenCV's directory shadows Python's typing module in child processes if it cannot load.
+          python -c 'import cv2'
+      # SGLang pins a pre-release dependency, which uv resolves only when allowed.
+      - if: matrix.framework == 'sglang'
+        run: uv pip install --prerelease=allow products/furiosa_opt_{engine,sglang}-*.whl pytest
+      # Run outside the checkout so the installed wheel, not the source package, is imported.
+      - working-directory: ${{ runner.temp }}
+        run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-$FRAMEWORK/tests"
+        env:
+          FRAMEWORK: ${{ matrix.framework }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: trace-test-${{ matrix.framework }}
+          path: trace/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # A skipped matrix has no expanded statuses, so each framework reports its status on the merge queue.
+  untested:
+    if: inputs.run == 'pull-request' && github.event_name == 'merge_group'
+    name: ${{ matrix.framework }}
+    strategy:
+      matrix:
+        framework: [vllm, sglang]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "$FRAMEWORK is not tested on a $EVENT run"
+        env:
+          FRAMEWORK: ${{ matrix.framework }}
+          EVENT: ${{ github.event_name }}
