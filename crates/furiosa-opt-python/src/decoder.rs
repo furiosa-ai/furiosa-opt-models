@@ -14,6 +14,7 @@ use super::tensor::{HbmBuffer, HbmTensor};
 use super::{Context, Error, Shared};
 use furiosa_opt_engine::decoder::{self, Served};
 use furiosa_opt_models::tensor::memory::Dtype;
+use furiosa_opt_std::prelude::bf16;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -92,7 +93,7 @@ impl EmbeddingOverride {
             .filter(|&stop| stop <= tensor.shape[0])
             .ok_or_else(|| PyValueError::new_err("packed override rows exceed source tensor"))?;
         let row_bytes = width
-            .checked_mul(std::mem::size_of::<furiosa_opt_models::tensor::bf16>())
+            .checked_mul(std::mem::size_of::<bf16>())
             .ok_or_else(|| PyValueError::new_err("packed override row size overflows"))?;
         let start = source_start
             .checked_mul(row_bytes)

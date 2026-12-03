@@ -643,8 +643,16 @@ mod tests {
                     .await)
                     .map_err(io::Error::other)?;
                 let overrides = match block {
-                    0 => vec![(1, word_buffer(&mut device, &[101]).await?)],
-                    _ => vec![(0, word_buffer(&mut device, &[201, 202]).await?)],
+                    0 => vec![EmbeddingOverride::new(
+                        1,
+                        2,
+                        word_buffer(&mut device, &[101]).await?,
+                    )],
+                    _ => vec![EmbeddingOverride::new(
+                        0,
+                        2,
+                        word_buffer(&mut device, &[201, 202]).await?,
+                    )],
                 };
                 requests.push(Request {
                     rows: vec![vec![u32::try_from(block).unwrap()]],
