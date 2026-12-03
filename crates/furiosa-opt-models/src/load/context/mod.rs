@@ -118,6 +118,38 @@ mod tests {
         }
     }
 
+    /// A completed refusal stops traversal while the root still observes earlier pending work.
+    #[test]
+    fn drains_before_refusal() {
+        let mut context = Context::new(None);
+        let observed = Rc::new(Cell::new(false));
+        let completed = Rc::clone(&observed);
+        let mut pending = true;
+        let mut continued = false;
+        let result = context.checkpoint(&Checkpoint::default(), |cx| {
+            cx.submitted(poll_fn(move |cx| {
+                if std::mem::take(&mut pending) {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                completed.set(true);
+                Poll::Ready(Ok(()))
+            }))?;
+            cx.submitted(ready(Err(Error::Invalid("refused"))))?;
+            continued = true;
+            Ok(())
+        });
+        assert!(observed.get());
+        assert!(!continued);
+        assert!(matches!(
+            result,
+            Err(LoadError::Device {
+                source: Error::Invalid("refused"),
+                ..
+            })
+        ));
+    }
+
     /// Failure selection follows submission order, not the order in which copies complete.
     #[test]
     fn reports_first_leaf() {
