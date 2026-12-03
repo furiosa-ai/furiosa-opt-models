@@ -227,6 +227,26 @@ impl Yarn {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_reference_tables() {
+        let [pairs, scale, amplitude] = Yarn::tables();
+        for (pair, expected) in [
+            (10, 0.05623413251903491),
+            (11, 0.03900692656714386),
+            (22, 0.0001778279410038922),
+            (23, 0.0000333380358040831),
+        ] {
+            assert!((f64::from(pairs[pair]) / expected - 1.0).abs() < 2e-6);
+        }
+        assert!((f64::from(scale[0]) / 0.11472138679292612 - 1.0).abs() < 2e-6);
+        assert_eq!(amplitude, [1.0]);
+    }
+}
+
 /// A published DeepSeek-V2 checkpoint size, by its hub spelling.
 pub struct Size<const N: &'static str>;
 
