@@ -1174,9 +1174,24 @@ mod tests {
         device: &mut Device,
         rows: &Value,
         input: &HbmTensor<bf16, Chip, m![R, Width]>,
-    ) -> HiddenRows<Chip, Width, R> {
-        let input: Spread<Width, R> = input.to_dm(&mut device.tdma);
-        Store.forward(device, (&input, Live::<(), R>::read(rows)))
+    ) -> (HiddenRows<Chip, Width, R>, HiddenRows<Chip, Width, R>) {
+        let projection: Spread<Width, R> = input.to_dm(&mut device.tdma);
+        let projected = Store.forward(device, (&projection, Live::<(), R>::read(rows)));
+        let coefficients: DmTensor<
+            bf16,
+            Chip,
+            crate::tensor::mapping::BroadcastClusters,
+            m![Width / 8 # 256],
+            m![R, Width % 8],
+        > = input.to_dm(&mut device.tdma);
+        let mut stored = HbmTensor::new();
+        Store::live(
+            device,
+            &coefficients,
+            Live::<(), R>::read(rows),
+            &mut stored,
+        );
+        (projected, stored)
     }
 
     /// A store of `live` of `R` rows writes each live row as it is and leaves every later row of
@@ -1188,31 +1203,38 @@ mod tests {
             .await
             .unwrap();
         let canary = bf16::from_f32(3.0);
-        let mut output =
+        let mut output = (
             HostTensor::<bf16, m![R, Width]>::from_vec(vec![canary; R::SIZE * Width::SIZE])
                 .to_hbm::<Chip, m![R, Width]>(&mut device.pdma)
                 .await
-                .unwrap();
+                .unwrap(),
+            HostTensor::<bf16, m![R, Width]>::from_vec(vec![canary; R::SIZE * Width::SIZE])
+                .to_hbm::<Chip, m![R, Width]>(&mut device.pdma)
+                .await
+                .unwrap(),
+        );
         let rows = count(live).to_hbm(&mut device.pdma).await.unwrap();
         launch(store_live, (&mut *device, &rows, &input))
             .output(&mut output)
             .await
             .unwrap();
-        let output = output
-            .to_host::<m![R, Width]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        for (at, got) in output.iter().enumerate() {
-            let row = at / Width::SIZE;
-            let want = if row < live { values[at] } else { canary };
-            assert_eq!(
-                got.to_bits(),
-                want.to_bits(),
-                "{live} of {} rows live: row {row} column {}",
-                R::SIZE,
-                at % Width::SIZE
-            );
+        for output in [output.0, output.1] {
+            let output = output
+                .to_host::<m![R, Width]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            for (at, got) in output.iter().enumerate() {
+                let row = at / Width::SIZE;
+                let want = if row < live { values[at] } else { canary };
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{live} of {} rows live: row {row} column {}",
+                    R::SIZE,
+                    at % Width::SIZE
+                );
+            }
         }
     }
 
@@ -1226,7 +1248,7 @@ mod tests {
             stores_only_live_rows::<Eight>(&mut device, live).await;
         }
         stores_only_live_rows::<Sixteen>(&mut device, 9).await;
-        for live in [63, 64] {
+        for live in [0, 1, 7, 8, 9, 63, 64] {
             stores_only_live_rows::<SixtyFour>(&mut device, live).await;
         }
     }

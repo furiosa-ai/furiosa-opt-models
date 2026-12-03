@@ -599,7 +599,8 @@ mod tests {
         tests::{Head, KvHeads},
     };
     use crate::tensor::axis::{Rows, Single};
-    use crate::tensor::live::Live;
+    use crate::tensor::live::{Live, tests::count};
+    use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use std::iter;
 
@@ -1181,17 +1182,20 @@ mod tests {
         device: &mut Device,
         query: &QueryRows<Count>,
         key: &KeyRows<Count>,
-        low: &HbmTensor<bf16, Chip, m![Count, Head]>,
-        high: &HbmTensor<bf16, Chip, m![Count, Head]>,
+        (low, high, rows): (
+            &HbmTensor<bf16, Chip, m![Count, Head]>,
+            &HbmTensor<bf16, Chip, m![Count, Head]>,
+            &Value,
+        ),
     ) -> (QueryRows<Count>, KeyRows<Count>) {
         let query: Heads<Count, KvHeads, Groups, Head> = query.to_dm(&mut device.tdma);
         let key: Heads<Count, KvHeads, Single, Head> = key.to_dm(&mut device.tdma);
         let (query, key) = RotaryEmbedding::<Groups, Single, Count>::new()
-            .forward(&mut *device, (&query, &key, low, high, Live::all()));
+            .forward(&mut *device, (&query, &key, low, high, Live::read(rows)));
         (query.to_hbm(&mut device.tdma), key.to_hbm(&mut device.tdma))
     }
 
-    async fn check_rotation<Count: AxisName>(device: &mut Device) {
+    async fn check_rotation<Count: AxisName>(device: &mut Device, live: usize) {
         let low = (0..Count::SIZE * Head::SIZE)
             .map(|at| bf16::from_f32(((at * 3 + at / Head::SIZE) % 17) as f32 / 16.0))
             .collect::<Vec<_>>();
@@ -1225,9 +1229,15 @@ mod tests {
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
+        let rows = count(live).to_hbm(&mut device.pdma).await.unwrap();
         let (query_output, key_output) = launch(
             forward,
-            (&mut *device, &query_hbm, &key_hbm, &low_hbm, &high_hbm),
+            (
+                &mut *device,
+                &query_hbm,
+                &key_hbm,
+                (&low_hbm, &high_hbm, &rows),
+            ),
         )
         .await
         .unwrap();
@@ -1245,7 +1255,11 @@ mod tests {
             (Groups::SIZE, &query, &query_output),
             (1, &key, &key_output),
         ] {
-            for (at, found) in output.iter().enumerate() {
+            for (at, found) in output
+                .iter()
+                .take(live * KvHeads::SIZE * groups * Head::SIZE)
+                .enumerate()
+            {
                 let row = at / (KvHeads::SIZE * groups * Head::SIZE);
                 let channel = at % Head::SIZE;
                 let start = at / Head::SIZE * Head::SIZE;
@@ -1263,13 +1277,20 @@ mod tests {
         }
     }
 
+    /// Every live query and key matches the pair equation, including partial row groups.
     #[tokio::test(flavor = "current_thread")]
     async fn matches_rotation() {
         let _lease = DEVICE.lock().await;
         let mut device = Device::new(forward.topology()).unwrap();
-        check_rotation::<Single>(&mut device).await;
-        check_rotation::<Rows<32>>(&mut device).await;
-        check_rotation::<Rows<64>>(&mut device).await;
+        for live in [0, 1] {
+            check_rotation::<Single>(&mut device, live).await;
+        }
+        for live in [0, 1, 7, 8, 9, 32] {
+            check_rotation::<Rows<32>>(&mut device, live).await;
+        }
+        for live in [0, 1, 7, 8, 9, 63, 64] {
+            check_rotation::<Rows<64>>(&mut device, live).await;
+        }
     }
 
     #[device(chip = 1)]
