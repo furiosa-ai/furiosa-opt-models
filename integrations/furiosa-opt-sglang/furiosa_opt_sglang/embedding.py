@@ -26,15 +26,17 @@ def pool(
     score_head = (
         model.core.model is not None and model.core.model.output == engine.decoder.Output.SCORES
     )
-    if score_head and forward_batch.dimensions is not None:
-        raise ValueError("a score head does not support embedding dimensions")
-    if score_head and forward_batch.return_pooled_hidden_states:
-        raise ValueError("a score head does not return pooled hidden states")
     lengths = batch.extend_lens
     snapshot = Batch.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
     model_rows = sequence.forward(runner, batch, snapshot, every=not score_head, feed={})
     rows = torch.cat([torch.as_tensor(block.to_host().numpy()) for _, block in model_rows])
-    output = model.pooler.forward(rows, forward_batch)
+    # Score-head calls already keep one score row per sequence. Pooling those rows again with
+    # LAST would select from the score batch as though it contained every token's hidden state.
+    output = (
+        EmbeddingPoolerOutput(embeddings=rows)
+        if score_head
+        else model.pooler.forward(rows, forward_batch)
+    )
     if forward_batch.return_pooled_hidden_states:
         output.pooled_hidden_states = pool_hidden_states(
             model.pooler.pooling_type, rows, forward_batch
