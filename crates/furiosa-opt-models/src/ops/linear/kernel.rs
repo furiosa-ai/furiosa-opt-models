@@ -180,22 +180,6 @@ pub(crate) type Element<In, Out, Rows> =
 pub(crate) type Result<In, Out, Rows, X = m![1]> =
     DmTensor<bf16, X, Cluster<In, Out>, Reduced<In, Out>, Element<In, Out, Rows>>;
 
-/// The cells of a [`Table`] one slab writes for one batch of `B` of the `Rows`, to write.
-type CellsMut<'a, D, In, Out, Rows, B, X> = DmTensorViewMut<
-    'a,
-    D,
-    X,
-    Cluster<In, Out>,
-    Reduced<In, Out>,
-    m![
-        { SlabSelected<In, Out> },
-        Rows / B = 1 #{!} (Rows / B),
-        Rows % B,
-        { <D as Rounding>::Packets<m![Out % ({ Block<In, Out> })]> },
-        { <D as Rounding>::Packet<Out> }
-    ],
->;
-
 /// The outputs as `D`: each slab's outputs of each row, in eight-byte packets.
 type Table<D, In, Out, Rows, X> = DmTensor<
     D,
@@ -1100,24 +1084,19 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
             _,
             _,
             _,
-        >(offset, sums, Self::cells::<Rows, B, X, D>(result, slab, at));
-    }
-
-    /// The cells of `result` weight slab `slab` writes for batch `at` of `B` rows.
-    fn cells<Rows: AxisName, B: AxisName, X: M, D: Rounding>(
-        result: &mut Table<D, In, Out, Rows, X>,
-        slab: usize,
-        at: usize,
-    ) -> CellsMut<'_, D, In, Out, Rows, B, X> {
-        result
-            .view_mut()
-            .tile::<SlabIndex<In, Out>, 1, m![
-                { SlabSelected<In, Out> },
-                Rows,
-                { D::Packets<m![Out % ({ Block<In, Out> })]> },
-                { D::Packet<Out> }
-            ]>(slab)
-            .tile::<m![Rows / B], 1, _>(at)
+        >(
+            offset,
+            sums,
+            result
+                .view_mut()
+                .tile::<SlabIndex<In, Out>, 1, m![
+                    { SlabSelected<In, Out> },
+                    Rows,
+                    { D::Packets<m![Out % ({ Block<In, Out> })]> },
+                    { D::Packet<Out> }
+                ]>(slab)
+                .tile::<m![Rows / B], 1, _>(at),
+        );
     }
 }
 

@@ -950,7 +950,7 @@ pub(crate) const fn half(rows: usize) -> usize {
 }
 
 /// The row tile `(parts, kept, passes)` of `(input, output)` at `half` rows a cluster: a listed
-/// shape's entry, else [`derived`]'s; a tile that does not [`hold`] fails to compile.
+/// shape's entry, else [`derived`]'s; a tile that cannot fit fails to compile.
 pub(crate) const fn row_tile(input: usize, output: usize, half: usize) -> (usize, usize, usize) {
     let tile = 'listed: {
         let mut at = 0;
@@ -963,29 +963,19 @@ pub(crate) const fn row_tile(input: usize, output: usize, half: usize) -> (usize
         }
         derived(input, output, half)
     };
-    assert!(
-        hold(input, output, half, tile),
-        "the row tile does not fit the projection"
-    );
-    tile
-}
-
-/// Whether the row tile `(parts, kept, passes)` splits `input` by `output` over the slices at
-/// `half` rows a cluster, a K group's rows of a block in a TRF bank, a slice's outputs in its slab.
-const fn hold(
-    input: usize,
-    output: usize,
-    half: usize,
-    (parts, kept, passes): (usize, usize, usize),
-) -> bool {
+    let (parts, kept, passes) = tile;
     let chunk = input / parts;
     let outputs = parts / (half / 8) * kept;
-    input.is_multiple_of(parts)
-        && chunk.is_multiple_of(4)
-        && half * chunk * BF16 <= super::TRF / 2
-        && kept.is_multiple_of(8)
-        && outputs * chunk * BF16 <= SLAB
-        && super::SLICES / parts * outputs * passes == output
+    assert!(
+        input.is_multiple_of(parts)
+            && chunk.is_multiple_of(4)
+            && half * chunk * BF16 <= super::TRF / 2
+            && kept.is_multiple_of(8)
+            && outputs * chunk * BF16 <= SLAB
+            && super::SLICES / parts * outputs * passes == output,
+        "the row tile does not fit the projection",
+    );
+    tile
 }
 
 #[derive(Clone, Copy)]
