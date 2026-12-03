@@ -230,6 +230,10 @@ impl<Head: AxisName> TryFrom<Multimodal> for Interleaved<Head> {
     fn try_from(Multimodal { spectrum, sections }: Multimodal) -> Result<Self, Self::Error> {
         let Rotary(theta) = Rotary::try_from(spectrum)?;
         match sections {
+            None if spectrum.declaration().scaling => Err(refuse(
+                "a scaling object without interleaved sections",
+                "interleaved sections",
+            )),
             Some(Sections {
                 pairs,
                 interleaved: false,

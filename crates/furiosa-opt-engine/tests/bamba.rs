@@ -212,8 +212,7 @@ fn size_refuses_what_it_does_not_serve() {
             "rope_scaling",
             json!({"rope_type": "linear", "factor": 2.0}),
             Unsupported,
-            "found Linear { factor: 2.0 } rotating 0.5 of each head, compiled the unscaled \
-             spectrum over the first 64 of 128 coordinates",
+            "rope_scaling: Bamba rotates without scaling",
         ),
         (
             "rope_parameters",

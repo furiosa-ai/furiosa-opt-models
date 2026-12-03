@@ -158,6 +158,7 @@ pub struct Config {
 /// `LlamaConfig`'s: Transformers' default base.
 impl Defaults for Config {
     const THETA: Positive = Positive::new(10000.0);
+    const CONTEXT: Option<usize> = Some(2048);
 
     fn admit(field: &str, kind: &str) -> Result<(), String> {
         match kind {
@@ -262,7 +263,13 @@ impl Config {
                 "max_position_embeddings: past the decoder's 4096 positions",
             ));
         }
-        if config::compiled("rope_theta", self.rope.theta(), Self::THETA).is_err() {
+        if config::compiled(
+            "rope_theta",
+            self.rope.declaration().base.unwrap_or(10000.0),
+            10000.0,
+        )
+        .is_err()
+        {
             return Err(invalid(format!(
                 "rope_theta: {}, the decoder holds 10000",
                 self.rope.theta().get()

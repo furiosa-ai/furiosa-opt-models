@@ -10,7 +10,7 @@
 use crate::models::Family;
 use crate::models::config::{
     self, Positive,
-    scaling::{Kind, Spectrum, YarnParameters},
+    scaling::{Defaults, Kind, Spectrum, YarnParameters},
 };
 use crate::models::decoder::attention::Geometry;
 use crate::modules::feedforward::moe::Reduce;
@@ -320,8 +320,12 @@ pub struct Config {
     routed_scaling_factor: Option<f64>,
     #[serde(default)]
     moe_layer_freq: Option<usize>,
-    #[serde(flatten, deserialize_with = "config::flattened")]
+    #[serde(flatten, deserialize_with = "Config::spectrum")]
     rope: Spectrum,
+}
+
+impl Defaults for Config {
+    const THETA: Positive = Positive::new(10000.0);
 }
 
 /// A config is of a size when it declares the size's values, at most its compiled vocabulary rows
@@ -423,15 +427,23 @@ where
             )));
         }
         let declaration = config.rope.declaration();
-        if declaration.beta_fast.is_none_or(|value| value == 0.0)
-            || declaration.beta_slow.is_none_or(|value| value == 0.0)
-            || !declaration.original
+        if declaration.beta_fast != Some(32.0)
+            || declaration.beta_slow != Some(1.0)
+            || declaration.trained != Some(4096)
+            || declaration.factor != Some(40.0)
+            || declaration.mscale != Some(0.707)
+            || declaration.mscale_all_dim != Some(0.707)
+            || !matches!(config.rope.kind(), Kind::Yarn(_))
         {
             return Err(unsupported(
                 "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN",
             ));
         }
-        config::compiled("rope_parameters", config.rope, Yarn::spectrum())?;
+        if declaration.base != Some(10000.0) {
+            return Err(unsupported(
+                "rope_theta: DeepSeek-V2 rotates its compiled YaRN at 10000",
+            ));
+        }
         let not = |declared: Option<&str>, served: &str| declared.is_some_and(|it| it != served);
         let other = |declared: Option<usize>| declared.is_some_and(|it| it != 1);
         let features = [

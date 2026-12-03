@@ -52,8 +52,15 @@ pub struct Declaration {
     pub scaling: bool,
     pub parameters: bool,
     pub original: bool,
+    pub trained: Option<usize>,
     pub beta_fast: Option<f64>,
     pub beta_slow: Option<f64>,
+    pub base: Option<f64>,
+    pub factor: Option<f64>,
+    pub low: Option<f64>,
+    pub high: Option<f64>,
+    pub mscale: Option<f64>,
+    pub mscale_all_dim: Option<f64>,
 }
 
 impl PartialEq for Spectrum {
@@ -183,6 +190,8 @@ pub trait Defaults {
     const FRACTION: f64 = 1.0;
 
     const LEGACY_FRACTION: Option<f64> = None;
+    const CONTEXT: Option<usize> = None;
+    const SECTIONS: Option<[usize; 3]> = None;
 
     fn admit(_field: &str, _kind: &str) -> Result<(), String> {
         Ok(())
@@ -192,6 +201,7 @@ pub trait Defaults {
     fn spectrum<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Spectrum, D::Error> {
         let mut document: Document = super::flattened(deserializer)?;
         document.policy = Some(Self::admit);
+        document.max_position_embeddings = document.max_position_embeddings.or(Self::CONTEXT);
         if Self::LEGACY_FRACTION.is_some() {
             document.partial_rotary_factor = None;
         }
@@ -205,7 +215,18 @@ pub trait Defaults {
     }
 
     fn multimodal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Multimodal, D::Error> {
-        let document: Map<String, Value> = super::flattened(deserializer)?;
+        let mut document: Map<String, Value> = super::flattened(deserializer)?;
+        if let Some(sections) = Self::SECTIONS {
+            for field in ["rope_parameters", "rope_scaling"] {
+                if let Some(Value::Object(parameters)) = document.get_mut(field) {
+                    if parameters.get("mrope_interleaved").and_then(Value::as_bool) == Some(true) {
+                        parameters
+                            .entry("mrope_section")
+                            .or_insert_with(|| serde_json::json!(sections));
+                    }
+                }
+            }
+        }
         Multimodal::read(document, |document| {
             Self::spectrum(document).map_err(|error| error.to_string())
         })
@@ -248,7 +269,7 @@ impl Spectra {
 struct Document {
     #[serde(skip)]
     policy: Option<fn(&str, &str) -> Result<(), String>>,
-    rope_theta: Option<Positive>,
+    rope_theta: Option<f64>,
     rope_parameters: Option<Map<String, Value>>,
     rope_scaling: Option<Map<String, Value>>,
     partial_rotary_factor: Option<f64>,
@@ -270,7 +291,10 @@ impl Spectra {
     fn read(document: Document, theta: Option<Positive>, fraction: f64) -> Result<Self, Refusal> {
         let outer = Outer {
             policy: document.policy,
-            theta: document.rope_theta,
+            theta: document
+                .rope_theta
+                .map(|theta| Positive::try_from(theta as f32))
+                .transpose()?,
             fraction: document.partial_rotary_factor,
             original: document.original_max_position_embeddings,
             declared: document.max_position_embeddings,
@@ -278,6 +302,7 @@ impl Spectra {
             default_fraction: fraction,
             declaration: Declaration {
                 theta: document.rope_theta.is_some(),
+                base: document.rope_theta,
                 scaling: document.rope_scaling.is_some(),
                 parameters: document.rope_parameters.is_some(),
                 ..Declaration::default()
@@ -505,12 +530,16 @@ impl Outer {
             rope_type: Option<String>,
             #[serde(rename = "type")]
             alias: Option<String>,
-            rope_theta: Option<Positive>,
+            rope_theta: Option<f64>,
             partial_rotary_factor: Option<f64>,
             original_max_position_embeddings: Option<NonZeroUsize>,
-            factor: Option<Positive>,
+            factor: Option<f64>,
             beta_fast: Option<f64>,
             beta_slow: Option<f64>,
+            low_freq_factor: Option<f64>,
+            high_freq_factor: Option<f64>,
+            mscale: Option<f64>,
+            mscale_all_dim: Option<f64>,
         }
         let common = Common::deserialize(Value::Object(parameters.clone()))
             .map_err(|error| error.to_string())?;
@@ -540,9 +569,19 @@ impl Outer {
                 &kind,
             )
         });
-        let theta = agree("rope_theta", common.rope_theta, self.theta)?
-            .or(self.default_theta)
-            .ok_or("missing field `rope_theta`")?;
+        if let Some(Err(error)) = &admission {
+            return Err(error.clone());
+        }
+        let theta = agree(
+            "rope_theta",
+            common
+                .rope_theta
+                .map(|theta| Positive::try_from(theta as f32))
+                .transpose()?,
+            self.theta,
+        )?
+        .or(self.default_theta)
+        .ok_or("missing field `rope_theta`")?;
         let fraction = agree(
             "partial_rotary_factor",
             common.partial_rotary_factor,
@@ -575,7 +614,11 @@ impl Outer {
         let kind = match kind.as_str() {
             "default" => Kind::Default,
             "proportional" => Kind::Proportional {
-                factor: common.factor.unwrap_or(Positive(1.0)),
+                factor: common
+                    .factor
+                    .map(|factor| Positive::try_from(factor as f32))
+                    .transpose()?
+                    .unwrap_or(Positive(1.0)),
             },
             // Transformers requires the factor of a linear rescaling.
             "linear" => Kind::Linear {
@@ -624,8 +667,17 @@ impl Outer {
             declaration: Declaration {
                 theta: self.declaration.theta || common.rope_theta.is_some(),
                 original: common.original_max_position_embeddings.is_some(),
+                trained: common
+                    .original_max_position_embeddings
+                    .map(NonZeroUsize::get),
                 beta_fast: common.beta_fast,
                 beta_slow: common.beta_slow,
+                base: common.rope_theta.or(self.declaration.base),
+                factor: common.factor,
+                low: common.low_freq_factor,
+                high: common.high_freq_factor,
+                mscale: common.mscale,
+                mscale_all_dim: common.mscale_all_dim,
                 ..self.declaration
             },
         })
@@ -1483,6 +1535,7 @@ mod tests {
             theta: Positive(theta),
             fraction,
             kind,
+            declaration: Declaration::default(),
         };
         let linear = Kind::Linear { factor: 2.0 };
         for (document, expected) in [

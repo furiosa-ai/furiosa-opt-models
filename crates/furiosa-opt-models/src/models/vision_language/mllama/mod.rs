@@ -170,6 +170,7 @@ pub struct Text {
 /// `MllamaTextConfig`'s: its `default_theta`.
 impl Defaults for Text {
     const THETA: Positive = Positive::new(500000.0);
+    const CONTEXT: Option<usize> = Some(131072);
 
     fn admit(field: &str, kind: &str) -> Result<(), String> {
         match kind {
@@ -361,9 +362,13 @@ impl Text {
             }
         };
         for (name, found, held) in [
-            ("factor", scaling.factor.get(), 8.0),
-            ("high_freq_factor", scaling.high.get(), 4.0),
-            ("low_freq_factor", scaling.low.get(), 1.0),
+            ("factor", declaration.factor.unwrap_or(f64::NAN), 8.0),
+            (
+                "high_freq_factor",
+                declaration.high.unwrap_or(f64::NAN),
+                4.0,
+            ),
+            ("low_freq_factor", declaration.low.unwrap_or(f64::NAN), 1.0),
         ] {
             if config::compiled(name, found, held).is_err() {
                 return Err(invalid(format!(
@@ -381,7 +386,7 @@ impl Text {
                 }
             )));
         }
-        if !declaration.theta || self.rope.theta().get() != 500000.0 {
+        if declaration.base != Some(500000.0) {
             return Err(invalid(format!(
                 "rope_theta: {}, the size holds 500000",
                 if declaration.theta {

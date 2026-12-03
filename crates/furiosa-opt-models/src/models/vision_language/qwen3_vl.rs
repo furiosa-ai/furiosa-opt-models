@@ -74,6 +74,7 @@ struct Text {
 
 impl Defaults for Text {
     const THETA: Positive = Positive::new(500000.0);
+    const SECTIONS: Option<[usize; 3]> = Some([24, 20, 20]);
 }
 
 impl Text {

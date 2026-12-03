@@ -276,69 +276,53 @@ fn size_refuses_what_it_does_not_serve() {
             );
         }
     }
-    // The compiled YaRN's fields, which each rescaled case below changes one of.
-    let yarn = "factor: 40.0, fast: 32.0, slow: 1.0, original: 4096, truncate: true, \
-                amplitude: 1.0, mscale_all_dim: Some(0.707)";
-    let rescaled = |from: &str, to: &str| format!("Yarn(Yarn {{ {} }})", yarn.replace(from, to));
-    let spectrum = |theta: &str, kind: &str| {
-        format!("Spectrum {{ theta: Positive({theta}), fraction: 1.0, kind: {kind} }}")
-    };
-    let compiled = |theta: &str| spectrum(theta, &format!("Yarn(Yarn {{ {yarn} }})"));
-    let rotation = |found: String| {
-        let reason = format!(
-            "rope_parameters: found {found}, compiled {}",
-            compiled("10000.0")
-        );
-        (Unsupported, reason)
-    };
-    for (fields, found) in [
+    let rotation = (
+        Unsupported,
+        "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN".to_owned(),
+    );
+    for (fields, expected) in [
         (
             json!({"rope_scaling": {"type": "linear", "factor": 2.0}}),
-            spectrum("10000.0", "Linear { factor: 2.0 }"),
+            rotation.clone(),
         ),
-        (json!({"rope_theta": 50000}), compiled("50000.0")),
+        (
+            json!({"rope_theta": 50000}),
+            (
+                Unsupported,
+                "rope_theta: DeepSeek-V2 rotates its compiled YaRN at 10000".into(),
+            ),
+        ),
     ] {
         let mut document = published.clone();
         document
             .as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        assert_eq!(refused(&document), rotation(found), "{fields}");
+        assert_eq!(refused(&document), expected, "{fields}");
     }
-    for (fields, kind) in [
-        (json!({"type": "linear"}), "Linear { factor: 40.0 }".into()),
-        (
-            json!({"factor": 20.0}),
-            rescaled("factor: 40.0", "factor: 20.0"),
-        ),
-        (
-            json!({"beta_fast": 16}),
-            rescaled("fast: 32.0", "fast: 16.0"),
-        ),
-        (json!({"beta_slow": 2}), rescaled("slow: 1.0", "slow: 2.0")),
-        (
-            json!({"mscale": 1.0, "mscale_all_dim": 1.0}),
-            rescaled("Some(0.707)", "Some(1.0)"),
-        ),
-        (
-            json!({"original_max_position_embeddings": 2048}),
-            rescaled("original: 4096", "original: 2048"),
-        ),
+    for fields in [
+        json!({"type": "linear"}),
+        json!({"factor": 20.0}),
+        json!({"beta_fast": 16}),
+        json!({"beta_slow": 2}),
+        json!({"mscale": 1.0, "mscale_all_dim": 1.0}),
+        json!({"original_max_position_embeddings": 2048}),
     ] {
         let mut document = published.clone();
         document["rope_scaling"]
             .as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        let found = spectrum("10000.0", &kind);
-        assert_eq!(refused(&document), rotation(found), "{fields}");
+        assert_eq!(refused(&document), rotation, "{fields}");
     }
     let mut unrotated = published.clone();
     unrotated.as_object_mut().unwrap().remove("rope_scaling");
-    let found = spectrum("10000.0", "Default");
-    assert_eq!(refused(&unrotated), rotation(found));
+    assert_eq!(refused(&unrotated), rotation);
     let mut baseless = published.clone();
     baseless.as_object_mut().unwrap().remove("rope_theta");
-    let missing = (InvalidData, "missing field `rope_theta`".to_owned());
+    let missing = (
+        Unsupported,
+        "rope_theta: DeepSeek-V2 rotates its compiled YaRN at 10000".to_owned(),
+    );
     assert_eq!(refused(&baseless), missing);
 }
