@@ -1,16 +1,45 @@
-//! One served four-chip text layer with its causal positions and caller-owned KV cache.
+//! Four-chip text embedding and layer stages with caller-owned request data.
 
 use super::super::packing::DEFAULT_MAX_TEXT;
 use super::{self as text, Head, KvHeads};
-use crate::Module;
-use crate::ops::attention::gqa;
+use crate::ops::{attention::gqa, embedding::Ids, index::scatter::Store};
 use crate::tensor::{
     axis::{Rows, Single},
     cache::Blocks,
+    live::Live,
     memory::Hbm,
     parallel::{Parallel, Parallelism},
+    scalar::Value,
 };
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
+
+/// A prompt chunk with a checked number of live token IDs.
+#[derive(DeviceSend)]
+pub struct Tokens {
+    pub(crate) ids: Ids<ChunkRows, Chips>,
+    pub(crate) count: Value<Chips>,
+}
+
+/// Gather the chunk's embeddings and store its live rows in prompt order.
+#[derive(DeviceSend)]
+pub struct Embed<'a, 'w: 'a>(pub &'a text::Embedding<P, &'w Hbm>);
+
+impl Module<&Tokens, (), &mut ()> for Embed<'_, '_> {
+    type Output = HiddenChunk;
+
+    fn forward(&self, device: &mut Device, _: (), _: &mut (), tokens: &Tokens) -> HiddenChunk {
+        let live = Live::read(&tokens.count);
+        let vectors = Module::forward(self.0, device, (), &mut (), (&tokens.ids, live));
+        Op::forward(&Store, device, &vectors)
+    }
+}
+
+/// Rows in one embedding chunk, sized to match the decoder's prefill key panel.
+pub type ChunkRows = crate::ops::attention::full::paged::chunks::Cache;
+
+/// Contiguous hidden rows replicated across the four chips.
+pub type HiddenChunk = HbmTensor<bf16, Chips, m![ChunkRows, { Symbol<text::Hidden> }]>;
 
 /// One layer borrows its weights and the shared rotary position constants.
 #[derive(DeviceSend)]
@@ -50,15 +79,6 @@ pub struct Row {
     pub(crate) slot: HbmTensor<i32, Chips, m![1]>,
     /// The allocated cache blocks and causal visibility for this row.
     pub(crate) history: gqa::Read<Windows, Chips>,
-    /// The replicated vocabulary ID read by the embedding launch.
-    pub(crate) token: HbmTensor<i32, Chips, m![1]>,
-}
-
-impl Row {
-    /// Borrow the checked vocabulary ID for the separate embedding launch.
-    pub fn token(&self) -> &HbmTensor<i32, Chips, m![1]> {
-        &self.token
-    }
 }
 
 /// Paged BF16 KV storage partitioned over the four served chips.

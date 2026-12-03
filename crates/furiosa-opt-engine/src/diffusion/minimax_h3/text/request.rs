@@ -4,7 +4,10 @@ use super::{Cache, Hidden, text};
 use furiosa_opt_models::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_std::prelude::*;
 use std::io;
-use text::request::Layout;
+use text::{
+    launch::{ChunkRows, HiddenChunk, Tokens},
+    request::Layout,
+};
 
 pub(super) use text::launch::Row;
 pub(super) use text::request::Prepared;
@@ -24,6 +27,7 @@ impl Storage {
 
 pub(super) struct Request {
     rows: Vec<Row>,
+    tokens: Vec<Tokens>,
     storage: Storage,
 }
 
@@ -46,11 +50,20 @@ impl Request {
             .await
             .map_err(io::Error::other)?;
         let rows = layout.bind_rows(&storage.image)?;
-        Ok(Self { rows, storage })
+        let tokens = layout.bind_tokens(&storage.image)?;
+        Ok(Self {
+            rows,
+            tokens,
+            storage,
+        })
     }
 
     pub(super) fn rows(&self) -> &[Row] {
         &self.rows
+    }
+
+    pub(super) fn tokens(&self) -> &[Tokens] {
+        &self.tokens
     }
 
     pub(super) fn cache(&self) -> io::Result<Cache> {
@@ -60,18 +73,28 @@ impl Request {
 
 /// Reserve the same prompt image, cache, SDK table and hidden-row banks as execution.
 pub(super) fn workspace_bytes(device: &mut Device, capacity: usize) -> io::Result<usize> {
-    super::super::memory::measure(device, |device| {
+    use super::super::memory::measure;
+    let row_bank = |device: &mut Device| {
+        (0..capacity)
+            .map(|_| Hidden::alloc(device).map_err(io::Error::other))
+            .collect::<io::Result<Vec<_>>>()
+    };
+    let mut input = 0;
+    let common = measure(device, |device| {
         let request = Storage::allocate(device, &Layout::new(capacity, capacity)?)?;
         let table = HbmBuffer::alloc(device, CACHE_TABLE_BYTES).map_err(io::Error::other)?;
-        let rows = (0..2 * capacity)
-            .map(|_| {
-                <Hidden as furiosa_opt_std::runtime::DeviceOutput>::alloc(device)
-                    .map(Hidden::into_buffer)
-                    .map_err(io::Error::other)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        Ok((request, table, rows))
-    })
+        let output = row_bank(device)?;
+        // Embedding chunks coexist with the first layer's outputs. Later layers
+        // use the two individual-row banks.
+        let embedding = measure(device, |device| {
+            (0..capacity.div_ceil(ChunkRows::SIZE))
+                .map(|_| HiddenChunk::alloc(device).map_err(io::Error::other))
+                .collect::<io::Result<Vec<_>>>()
+        })?;
+        input = embedding.max(measure(device, row_bank)?);
+        Ok((request, table, output))
+    })?;
+    Ok(common + input)
 }
 
 // The strided Slice address-table header of the SDK revision pinned by Cargo.toml.
