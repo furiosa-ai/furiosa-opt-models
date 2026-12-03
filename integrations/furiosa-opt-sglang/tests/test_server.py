@@ -30,6 +30,11 @@ if TYPE_CHECKING:
 INVENTORY: dict[str, Any] = json.loads(
     (Path(__file__).resolve().parents[3] / ".github/benchmarks.json").read_text()
 )
+INVENTORY["models"] = [
+    row
+    for row in INVENTORY["models"]
+    if os.getenv("RUN") != "pull-request" or row["tier"] == "gate"
+]
 TEXT = [row for row in INVENTORY["models"] if row["task"] == "text"]
 EMBEDDING = [row for row in INVENTORY["models"] if row["task"] == "embedding"]
 RERANKING = [row for row in INVENTORY["models"] if row["task"] == "reranking"]
@@ -436,17 +441,21 @@ def test_speculative_parity(
 @pytest.mark.parametrize(
     ("row", "requirement"),
     [
-        (
+        pytest.param(
             DEFAULT | {"flags": [*STANDALONE, "mistralai/Mistral-7B-v0.1"]},
             "speculative_draft_model_path requires the target's token-to-id mapping",
+            id="draft-tokenizer",
         ),
-        (
-            next(row for row in EMBEDDING if row["id"] == "Qwen/Qwen3-Embedding-0.6B")
-            | {"flags": list(NGRAM)},
-            "speculative_algorithm requires a causal attention language model",
-        ),
+        *[
+            pytest.param(
+                row | {"flags": list(NGRAM)},
+                "speculative_algorithm requires a causal attention language model",
+                id="embedding-target",
+            )
+            for row in EMBEDDING
+            if row["id"] == "Qwen/Qwen3-Embedding-0.6B"
+        ],
     ],
-    ids=["draft-tokenizer", "embedding-target"],
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_refuses_checkpoints(
