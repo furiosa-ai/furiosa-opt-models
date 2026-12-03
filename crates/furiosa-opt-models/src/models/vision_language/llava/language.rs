@@ -145,7 +145,8 @@ pub struct Config {
     head_dim: Option<usize>,
     vocab_size: usize,
     rms_norm_eps: f64,
-    max_position_embeddings: usize,
+    #[serde(flatten, deserialize_with = "config::declared")]
+    max_position_embeddings: std::num::NonZeroUsize,
     #[serde(flatten, deserialize_with = "Config::spectrum")]
     rope: Spectrum,
     hidden_act: String,
@@ -172,7 +173,7 @@ impl Default for Config {
             head_dim: None,
             vocab_size: 32000,
             rms_norm_eps: 1e-6,
-            max_position_embeddings: 2048,
+            max_position_embeddings: std::num::NonZeroUsize::new(2048).unwrap(),
             rope: Self::spectrum(serde_json::Value::Object(Default::default()))
                 .expect("a configuration naming no rotary field rotates by its class's base"),
             hidden_act: "silu".into(),
@@ -242,7 +243,7 @@ impl Config {
                 "tie_word_embeddings: true, the decoder's head is its own".into(),
             ));
         }
-        if self.max_position_embeddings > POSITIONS {
+        if self.max_position_embeddings.get() > POSITIONS {
             return Err(unsupported(
                 "max_position_embeddings: past the decoder's 4096 positions",
             ));
@@ -273,5 +274,22 @@ impl Config {
                 "hidden_act: the decoder's feed-forward is SiLU",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The declared context supplies YaRN's trained context before family admission.
+    #[test]
+    fn shares_declared_context() {
+        let config: Config = config::parse(&json!({
+            "max_position_embeddings": 4096,
+            "rope_scaling": {"rope_type": "yarn", "factor": 2.0}
+        })).unwrap();
+        assert_eq!(config.rope.theta().get(), 10000.0);
+        assert!(matches!(config.rope.kind(), Kind::Yarn(_)));
     }
 }

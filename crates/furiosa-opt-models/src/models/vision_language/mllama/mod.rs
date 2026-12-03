@@ -161,7 +161,8 @@ pub struct Text {
     rms_norm_eps: f64,
     #[serde(flatten, deserialize_with = "Text::spectrum")]
     rope: Spectrum,
-    max_position_embeddings: usize,
+    #[serde(flatten, deserialize_with = "config::declared")]
+    max_position_embeddings: std::num::NonZeroUsize,
     hidden_act: String,
     tie_word_embeddings: bool,
 }
@@ -169,6 +170,23 @@ pub struct Text {
 /// `MllamaTextConfig`'s: its `default_theta`.
 impl Defaults for Text {
     const THETA: Positive = Positive::new(500000.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The declared context supplies YaRN's trained context before family admission.
+    #[test]
+    fn shares_declared_context() {
+        let text: Text = config::parse(&json!({
+            "max_position_embeddings": 8192,
+            "rope_scaling": {"rope_type": "yarn", "factor": 2.0}
+        })).unwrap();
+        assert_eq!(text.rope.theta().get(), 500000.0);
+        assert!(matches!(text.rope.kind(), Kind::Yarn(_)));
+    }
 }
 
 /// The image tower's `vision_config`; an absent key holds `MllamaVisionConfig`'s default.
@@ -208,7 +226,7 @@ impl Default for Text {
             rms_norm_eps: 1e-5,
             rope: Self::spectrum(serde_json::Value::Object(Default::default()))
                 .expect("a configuration naming no rotary field rotates by its class's base"),
-            max_position_embeddings: 131072,
+            max_position_embeddings: std::num::NonZeroUsize::new(131072).unwrap(),
             hidden_act: "silu".into(),
             tie_word_embeddings: false,
         }
@@ -291,7 +309,7 @@ impl Text {
                 "tie_word_embeddings: true, the text model's head is its own".into(),
             ));
         }
-        if self.max_position_embeddings > POSITIONS {
+        if self.max_position_embeddings.get() > POSITIONS {
             return Err(unsupported(
                 "max_position_embeddings: past the text model's 131072 positions",
             ));
