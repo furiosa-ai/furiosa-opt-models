@@ -219,20 +219,46 @@ def test_shutdown_finishes_cleanup_after_failures_and_reports_them() -> None:
 
     manager._pool = _Pool()
     manager.store = store
-    manager._registered_regions = [0x10]
+    manager._registered_regions = [0x10, 0x20, 0x30]
 
     def unregister(address: int) -> int:
         events.append(("unregister", address))
-        return -1
+        if address == 0x20:
+            raise RuntimeError("unregister raised")
+        return -1 if address == 0x10 else 0
 
     store.unregister_buffer = unregister  # type: ignore[method-assign]
-    store.close = lambda: events.append("close")  # type: ignore[method-assign]
+
+    def fail_close() -> None:
+        events.append("close")
+        raise RuntimeError("close failed")
+
+    store.close = fail_close  # type: ignore[method-assign]
 
     with pytest.raises(BaseExceptionGroup) as error:
         manager.shutdown()
 
-    assert len(error.value.exceptions) == 2
-    assert events == ["wait", ("pool", True), ("unregister", 0x10), "close"]
+    assert len(error.value.exceptions) == 4
+    assert events == [
+        "wait",
+        ("pool", True),
+        ("unregister", 0x30),
+        ("unregister", 0x20),
+        ("unregister", 0x10),
+        "close",
+    ]
+    assert manager.store is store
+    assert manager._registered_regions == [0x10, 0x20]
+
+    def unregister_retry(address: int) -> int:
+        events.append(("unregister", address))
+        return 0
+
+    store.unregister_buffer = unregister_retry  # type: ignore[method-assign]
+    store.close = lambda: events.append("close")  # type: ignore[method-assign]
+    manager.shutdown()
+
+    assert events[-3:] == [("unregister", 0x20), ("unregister", 0x10), "close"]
     assert manager.store is None
     assert manager._registered_regions == []
 

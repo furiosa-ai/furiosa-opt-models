@@ -17,6 +17,10 @@ use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, PoisonError};
 
+fn invalid_cache(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
 /// The cache a decoder's calls read: block formats, and the groups of layers that use them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheSpec {
@@ -53,19 +57,22 @@ pub struct PageFormat {
 impl PageFormat {
     /// A contiguous row-major page format.
     pub fn contiguous(shape: Vec<usize>, element_bytes: usize) -> io::Result<Self> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         if element_bytes == 0 || shape.is_empty() || shape.contains(&0) {
-            return Err(invalid(
-                "cache page format has empty dimensions or elements",
-            ));
+            return Err(invalid_cache(format!(
+                "contiguous cache page needs positive element_bytes and dimensions; got element_bytes={element_bytes}, shape={shape:?}"
+            )));
         }
         let mut stride = element_bytes;
         let mut strides = vec![0; shape.len()];
-        for (dim, item) in shape.iter().zip(strides.iter_mut()).rev() {
+        for (axis, (dim, item)) in shape.iter().zip(strides.iter_mut()).enumerate().rev() {
             *item = stride;
             stride = stride
                 .checked_mul(*dim)
-                .ok_or_else(|| invalid("cache page format byte span overflows"))?;
+                .ok_or_else(|| {
+                    invalid_cache(format!(
+                        "contiguous cache page span overflows at axis {axis}: dimension={dim}, stride={stride}"
+                    ))
+                })?;
         }
         Ok(Self {
             element_bytes,
@@ -75,15 +82,20 @@ impl PageFormat {
     }
 
     fn validate(&self, page_bytes: usize, block: usize) -> io::Result<()> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         if self.element_bytes == 0
             || self.shape.is_empty()
             || self.shape.len() != self.strides.len()
         {
-            return Err(invalid("cache page format has malformed dimensions"));
+            return Err(invalid_cache(format!(
+                "cache page format has invalid dimensions: element_bytes={}, shape={:?}, strides={:?}",
+                self.element_bytes, self.shape, self.strides
+            )));
         }
         if self.shape[0] != block || self.shape.iter().any(|&dim| dim == 0) {
-            return Err(invalid("cache page format does not match its token block"));
+            return Err(invalid_cache(format!(
+                "cache page format shape {:?} has token block {}, expected {block}, and all dimensions must be positive",
+                self.shape, self.shape[0]
+            )));
         }
         // Validate dimensions in physical stride order so axis permutations remain legal.
         let mut axes: Vec<_> = (0..self.shape.len()).collect();
@@ -93,18 +105,29 @@ impl PageFormat {
             let dim = self.shape[axis];
             let stride = self.strides[axis];
             if stride % self.element_bytes != 0 {
-                return Err(invalid("cache page strides do not align to element size"));
+                return Err(invalid_cache(format!(
+                    "cache page axis {axis} has stride {stride}, which is not divisible by element_bytes {}",
+                    self.element_bytes
+                )));
             }
             if stride < extent {
-                return Err(invalid("cache page strides overlap logical elements"));
+                return Err(invalid_cache(format!(
+                    "cache page axis {axis} overlaps earlier elements: stride={stride}, occupied_extent={extent}"
+                )));
             }
             extent = (dim - 1)
                 .checked_mul(stride)
                 .and_then(|span| span.checked_add(extent))
-                .ok_or_else(|| invalid("cache page format byte span overflows"))?;
+                .ok_or_else(|| {
+                    invalid_cache(format!(
+                        "cache page byte span overflows at axis {axis}: dimension={dim}, stride={stride}, prior_extent={extent}"
+                    ))
+                })?;
         }
         if extent != page_bytes {
-            return Err(invalid("cache page format span differs from its pool size"));
+            return Err(invalid_cache(format!(
+                "cache page format spans {extent} bytes, but its pool page has {page_bytes} bytes"
+            )));
         }
         Ok(())
     }
@@ -143,46 +166,73 @@ impl CacheSpec {
 
     /// Validate model-neutral layer, pool and logical-group metadata.
     pub fn validate(&self) -> io::Result<()> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         if self.layer_count == 0 || self.groups.is_empty() {
-            return Err(invalid("cache spec has no layers or groups"));
+            return Err(invalid_cache(format!(
+                "cache spec needs positive layer_count and at least one group; got layer_count={}, group_count={}",
+                self.layer_count,
+                self.groups.len()
+            )));
         }
-        for pool in &self.pools {
+        for (pool_index, pool) in self.pools.iter().enumerate() {
             if pool.block == 0 || pool.bytes == 0 {
-                return Err(invalid("cache pool has empty blocks"));
+                return Err(invalid_cache(format!(
+                    "cache pool {pool_index} needs positive block and page_bytes; got block={}, page_bytes={}",
+                    pool.block, pool.bytes
+                )));
             }
-            pool.format.validate(pool.bytes, pool.block)?;
+            pool.format
+                .validate(pool.bytes, pool.block)
+                .map_err(|error| invalid_cache(format!("cache pool {pool_index}: {error}")))?;
         }
         let mut layer_owners = vec![None; self.layer_count];
         let mut logical_groups = std::collections::BTreeMap::new();
-        for (index, group) in self.groups.iter().enumerate() {
-            let pool = self
-                .pools
-                .get(group.pool)
-                .ok_or_else(|| invalid("cache group names no pool"))?;
+        for (group_index, group) in self.groups.iter().enumerate() {
+            let pool = self.pools.get(group.pool).ok_or_else(|| {
+                invalid_cache(format!(
+                    "cache group {group_index} references pool {}, but pool_count is {}",
+                    group.pool,
+                    self.pools.len()
+                ))
+            })?;
             if group.layers.is_empty() {
-                return Err(invalid("cache group has no layers"));
+                return Err(invalid_cache(format!(
+                    "cache group {group_index} has no layers"
+                )));
             }
             for &layer in &group.layers {
-                let owner = layer_owners
-                    .get_mut(layer)
-                    .ok_or_else(|| invalid("cache group names an unknown layer"))?;
-                if owner.replace(index).is_some() {
-                    return Err(invalid("cache layer appears in more than one group"));
+                let owner = layer_owners.get_mut(layer).ok_or_else(|| {
+                    invalid_cache(format!(
+                        "cache group {group_index} references layer {layer}, but layer_count is {}",
+                        self.layer_count
+                    ))
+                })?;
+                if let Some(previous_group) = owner.replace(group_index) {
+                    return Err(invalid_cache(format!(
+                        "cache layer {layer} is assigned to groups {previous_group} and {group_index}"
+                    )));
                 }
             }
             let semantics = (pool.block, group.kind);
-            if logical_groups
-                .insert(group.logical_group, semantics)
-                .is_some_and(|previous| previous != semantics)
+            if let Some(((previous_block, previous_kind), previous_group)) =
+                logical_groups.insert(group.logical_group, (semantics, group_index))
             {
-                return Err(invalid(
-                    "logical cache groups disagree on block size, attention kind, or window",
-                ));
+                if (previous_block, previous_kind) != semantics {
+                    return Err(invalid_cache(format!(
+                        "logical cache group {} disagrees between groups {previous_group} and {group_index}: (block={previous_block}, kind={previous_kind:?}) vs (block={}, kind={:?})",
+                        group.logical_group, pool.block, group.kind
+                    )));
+                }
             }
         }
         if layer_owners.iter().any(Option::is_none) {
-            return Err(invalid("cache spec does not cover every model layer"));
+            let layer = layer_owners
+                .iter()
+                .position(Option::is_none)
+                .expect("an uncovered layer was found");
+            return Err(invalid_cache(format!(
+                "cache layer {layer} has no group; layer_count is {}",
+                self.layer_count
+            )));
         }
         if logical_groups
             .keys()
@@ -190,7 +240,15 @@ impl CacheSpec {
             .enumerate()
             .any(|(expected, actual)| expected != actual)
         {
-            return Err(invalid("logical cache group IDs are not contiguous"));
+            let (expected, actual) = logical_groups
+                .keys()
+                .copied()
+                .enumerate()
+                .find(|(expected, actual)| expected != actual)
+                .expect("a noncontiguous logical cache group ID was found");
+            return Err(invalid_cache(format!(
+                "logical cache group IDs must be contiguous from 0; expected {expected}, found {actual}"
+            )));
         }
         Ok(())
     }
@@ -198,14 +256,18 @@ impl CacheSpec {
     /// Validate metadata and reject cache kinds the decoder serving path cannot execute.
     pub fn validate_for_serving(&self) -> io::Result<()> {
         self.validate()?;
-        if self
+        if let Some((group_index, group)) = self
             .groups
             .iter()
-            .any(|group| !matches!(group.kind, Kind::Paged { .. }))
+            .enumerate()
+            .find(|(_, group)| !matches!(group.kind, Kind::Paged { .. }))
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "decoder serving supports paged cache groups only",
+                format!(
+                    "decoder serving supports paged cache groups only; group {group_index} (logical group {}) has kind {:?}",
+                    group.logical_group, group.kind
+                ),
             ));
         }
         Ok(())
@@ -219,19 +281,26 @@ impl CacheSpec {
     }
 
     fn layer_sizes_validated(&self, blocks: usize) -> io::Result<Vec<usize>> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         if blocks == 0 {
-            return Err(invalid("cache blocks must be positive"));
+            return Err(invalid_cache("cache block count must be positive; got 0"));
         }
+        const I32_OFFSET_ADDRESS_SPACE_BYTES: usize = 1 << 31;
         self.layer_page_bytes()
             .into_iter()
-            .map(|bytes| {
+            .enumerate()
+            .map(|(layer, bytes)| {
                 // A device table holds a page's byte offset within its layer as an I32.
-                const I32_OFFSET_ADDRESS_SPACE_BYTES: usize = 1 << 31;
-                blocks
-                    .checked_mul(bytes)
-                    .filter(|&size| size <= I32_OFFSET_ADDRESS_SPACE_BYTES)
-                    .ok_or_else(|| invalid("cache blocks pass I32 byte offsets"))
+                let size = blocks.checked_mul(bytes).ok_or_else(|| {
+                    invalid_cache(format!(
+                        "cache layer {layer} allocation overflows usize for {blocks} blocks of {bytes} bytes; I32 offsets allow at most {I32_OFFSET_ADDRESS_SPACE_BYTES} bytes"
+                    ))
+                })?;
+                if size > I32_OFFSET_ADDRESS_SPACE_BYTES {
+                    return Err(invalid_cache(format!(
+                        "cache layer {layer} allocation needs {size} bytes for {blocks} blocks of {bytes} bytes; I32 offsets allow at most {I32_OFFSET_ADDRESS_SPACE_BYTES} bytes"
+                    )));
+                }
+                Ok(size)
             })
             .collect()
     }
@@ -486,19 +555,35 @@ mod tests {
         let mut tokenless = paged(64, 0..1);
         tokenless.pools[0].block = 0;
         let cases = [
-            (paged(64, 0..1), 0, "cache blocks must be positive"),
-            (orphan, 1, "cache group names no pool"),
-            (empty_pool, 1, "cache pool has empty blocks"),
-            (tokenless, 1, "cache pool has empty blocks"),
+            (
+                paged(64, 0..1),
+                0,
+                "cache block count must be positive; got 0",
+            ),
+            (
+                orphan,
+                1,
+                "cache group 0 references pool 1, but pool_count is 1",
+            ),
+            (
+                empty_pool,
+                1,
+                "cache pool 0 needs positive block and page_bytes; got block=16, page_bytes=0",
+            ),
+            (
+                tokenless,
+                1,
+                "cache pool 0 needs positive block and page_bytes; got block=0, page_bytes=64",
+            ),
             (
                 paged(64, 0..1),
                 (1 << 25) + 1,
-                "cache blocks pass I32 byte offsets",
+                "cache layer 0 allocation needs 2147483712 bytes for 33554433 blocks of 64 bytes; I32 offsets allow at most 2147483648 bytes",
             ),
             (
                 paged(64, 0..1),
                 usize::MAX,
-                "cache blocks pass I32 byte offsets",
+                "cache layer 0 allocation overflows usize for 18446744073709551615 blocks of 64 bytes; I32 offsets allow at most 2147483648 bytes",
             ),
         ];
         for (spec, blocks, message) in cases {
@@ -513,21 +598,27 @@ mod tests {
     #[test]
     fn refuses_cache_specs_without_layers_or_groups() {
         let cases = [
-            CacheSpec {
-                layer_count: 0,
-                pools: Vec::new(),
-                groups: Vec::new(),
-            },
-            CacheSpec {
-                layer_count: 1,
-                pools: vec![pool(16, 64)],
-                groups: Vec::new(),
-            },
+            (
+                CacheSpec {
+                    layer_count: 0,
+                    pools: Vec::new(),
+                    groups: Vec::new(),
+                },
+                "cache spec needs positive layer_count and at least one group; got layer_count=0, group_count=0",
+            ),
+            (
+                CacheSpec {
+                    layer_count: 1,
+                    pools: vec![pool(16, 64)],
+                    groups: Vec::new(),
+                },
+                "cache spec needs positive layer_count and at least one group; got layer_count=1, group_count=0",
+            ),
         ];
-        for spec in cases {
+        for (spec, expected) in cases {
             let error = spec.validate().unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(error.to_string(), "cache spec has no layers or groups");
+            assert_eq!(error.to_string(), expected);
         }
     }
 
@@ -558,7 +649,7 @@ mod tests {
         spec.groups[1].layers = vec![2];
         assert_eq!(
             spec.validate().unwrap_err().to_string(),
-            "cache layer appears in more than one group"
+            "cache layer 2 is assigned to groups 0 and 1"
         );
         spec.groups[1].layers = vec![1];
         spec.groups[1].kind = Kind::Paged {
@@ -566,25 +657,25 @@ mod tests {
         };
         assert_eq!(
             spec.validate().unwrap_err().to_string(),
-            "logical cache groups disagree on block size, attention kind, or window"
+            "logical cache group 0 disagrees between groups 0 and 1: (block=16, kind=Paged { window: None }) vs (block=16, kind=Paged { window: Some(8) })"
         );
         spec.groups[1].kind = Kind::Paged { window: None };
         spec.groups[1].logical_group = 2;
         assert_eq!(
             spec.validate().unwrap_err().to_string(),
-            "logical cache group IDs are not contiguous"
+            "logical cache group IDs must be contiguous from 0; expected 1, found 2"
         );
         spec.groups[1].logical_group = 0;
         spec.groups[1].layers.clear();
         assert_eq!(
             spec.validate().unwrap_err().to_string(),
-            "cache group has no layers"
+            "cache group 1 has no layers"
         );
         spec.groups[1].layers = vec![1];
         spec.layer_count = 4;
         assert_eq!(
             spec.validate().unwrap_err().to_string(),
-            "cache spec does not cover every model layer"
+            "cache layer 3 has no group; layer_count is 4"
         );
     }
 
@@ -596,7 +687,7 @@ mod tests {
         spec.pools[0].format.strides = vec![1, 1];
         assert_eq!(
             spec.validate().unwrap_err().to_string(),
-            "cache page strides overlap logical elements"
+            "cache pool 0: cache page axis 1 overlaps earlier elements: stride=1, occupied_extent=16"
         );
         spec.pools[0].format = PageFormat {
             element_bytes: 2,
@@ -605,7 +696,7 @@ mod tests {
         };
         assert_eq!(
             spec.validate().unwrap_err().to_string(),
-            "cache page format span differs from its pool size"
+            "cache pool 0: cache page format spans 124 bytes, but its pool page has 64 bytes"
         );
         spec.pools[0].format = PageFormat {
             element_bytes: 2,
@@ -614,7 +705,7 @@ mod tests {
         };
         assert_eq!(
             spec.validate().unwrap_err().to_string(),
-            "cache page format does not match its token block"
+            "cache pool 0: cache page format shape [8, 8] has token block 8, expected 16, and all dimensions must be positive"
         );
     }
 
@@ -662,7 +753,9 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
             assert_eq!(
                 error.to_string(),
-                "decoder serving supports paged cache groups only"
+                format!(
+                    "decoder serving supports paged cache groups only; group 0 (logical group 0) has kind {kind:?}"
+                )
             );
         }
     }
