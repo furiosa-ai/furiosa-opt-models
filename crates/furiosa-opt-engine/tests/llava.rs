@@ -71,7 +71,7 @@ fn refuses_what_the_size_does_not_hold() {
             &["text_config", "rope_scaling"],
             json!({"rope_type": "linear", "factor": 2.0}),
             Unsupported,
-            "text_config.rope_scaling: the decoder rotates without scaling",
+            "text_config: rope_scaling: the decoder rotates without scaling",
         ),
         (
             &["model_type"],

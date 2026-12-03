@@ -293,7 +293,10 @@ impl Spectra {
             policy: document.policy,
             theta: document
                 .rope_theta
-                .map(|theta| Positive::try_from(theta as f32))
+                .map(|theta| {
+                    Positive::try_from(theta as f32)
+                        .map_err(|reason| format!("rope_theta: {reason}"))
+                })
                 .transpose()?,
             fraction: document.partial_rotary_factor,
             original: document.original_max_position_embeddings,
@@ -576,7 +579,10 @@ impl Outer {
             "rope_theta",
             common
                 .rope_theta
-                .map(|theta| Positive::try_from(theta as f32))
+                .map(|theta| {
+                    Positive::try_from(theta as f32)
+                        .map_err(|reason| format!("rope_theta: {reason}"))
+                })
                 .transpose()?,
             self.theta,
         )?
