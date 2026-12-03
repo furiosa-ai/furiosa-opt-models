@@ -3,7 +3,7 @@
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    CoefficientRows, Lines, OutputHalf, RotateTile, Rotation, Row, TileCoefficients, tiles,
+    CoefficientRows, Fetch, Lines, OutputHalf, RotateTile, Rotation, Row, tiles,
 };
 use crate::Op;
 use crate::tensor::live::Live;
@@ -61,20 +61,16 @@ pub(super) fn write_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
         table(device, &rotation.low, at, &mut landing.1.0);
         table(device, &rotation.high, at, &mut landing.1.1);
     };
-    let operand = |device: &mut Device,
-                   landed: &LandedTable<Width, Head, Chips>|
-     -> TileCoefficients<Width, Head, Chips> {
-        device.sub.begin(landed.view())
-            .fetch::<m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } / 16], m![{ Symbol<Row<Head>> } % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8], m![{ Symbol<Row<Head>> } % 8]>()
-            .to_vrf()
-    };
     let rotate =
         |device: &mut Device,
          landing: &Landing<Width, Head, Chips>,
          outputs: &mut (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>)| {
-            let coefficients = (operand(device, &landing.1.0), operand(device, &landing.1.1));
+            let coefficients = (
+                Fetch::<Lines<Width, Head>, Row<Head>>(core::marker::PhantomData)
+                    .forward(device, landing.1.0.view()),
+                Fetch::<Lines<Width, Head>, Row<Head>>(core::marker::PhantomData)
+                    .forward(device, landing.1.1.view()),
+            );
             RotateTile::<Head>(core::marker::PhantomData)
                 .forward(device, (&landing.0.0, &coefficients, &mut outputs.0));
             RotateTile::<Head>(core::marker::PhantomData)
