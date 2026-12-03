@@ -6,10 +6,7 @@ use crate::models::diffusion::minimax_h3::{
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},
     joint, transformer,
 };
-use crate::modules::{
-    attention,
-    diffusion::{PackedEmbedding, PackedHead},
-};
+use crate::modules::{attention, diffusion::PackedEmbedding, language::Pooler};
 use crate::ops::{
     attention::flash,
     index::{
@@ -224,12 +221,11 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
         (hidden, time): (&'i Hidden<R>, &'i EmbeddedTime),
     ) -> Self::Output {
         let rows = inputs.rows.read();
-        PackedHead {
-            split: SplitMedia,
-            materialize: (),
+        Pooler {
+            body: SplitMedia,
             head: self.model,
         }
-        .forward(device, (), &mut ((), ()), ((hidden, &rows), time))
+        .forward(device, (), &mut ((), ((), ())), ((hidden, &rows), time))
     }
 }
 
