@@ -238,7 +238,7 @@ mod tests {
     /// An update writes a built leaf's new value into the storage its load allocated, each chip
     /// its share.
     #[test]
-    fn update_copies_a_built_leaf_into_its_storage() {
+    fn updates_built_leaf() {
         let _lease = DEVICE.blocking_lock();
         let mut device = Device::new(Topology { chips: 2, pes: 8 }).unwrap();
         let split = |values: &[f32; 8]| {
@@ -261,5 +261,36 @@ mod tests {
             .map(|value| 2.0 * value)
             .collect();
         assert_eq!(held.into_vec(), doubled);
+    }
+
+    /// A failed source read leaves an independently writable destination unchanged.
+    #[test]
+    fn refuses_foreign_source() {
+        let _lease = DEVICE.blocking_lock();
+        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut other = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        type Leaf = HbmTensor<f32, m![1], m![O, I]>;
+        let source = Leaf::load(
+            &mut Context::new(&mut other),
+            HostTensor::<f32, m![O, I]>::from_vec([3.0; 8]),
+        )
+        .unwrap();
+        let mut destination = Leaf::load(
+            &mut Context::new(&mut device),
+            HostTensor::<f32, m![O, I]>::from_vec([7.0; 8]),
+        )
+        .unwrap();
+        let result = Context::new(&mut device).checkpoint(&Checkpoint::default(), |cx| {
+            cx.field("weight", "weight", |cx| {
+                <&mut Leaf as Load<_>>::load(cx, (&mut destination, source)).map(drop)
+            })
+        });
+        assert!(matches!(result, Err(LoadError::Device {
+            path, source: furiosa_opt_std::Error::ForeignBuffer,
+        }) if path == "weight"));
+        assert_eq!(
+            host::<f32, m![1], m![O, I], m![O, I]>(&destination, &mut device).into_vec(),
+            vec![7.0; 8]
+        );
     }
 }

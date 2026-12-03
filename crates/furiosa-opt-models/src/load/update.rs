@@ -391,6 +391,34 @@ mod tests {
         }
     }
 
+    /// Any poisoned copy ends an update, while its first failing leaf remains the diagnostic.
+    #[test]
+    fn poison_ends_update() {
+        for (query, key) in [(0xfe, 0xff), (0xff, 0xfe)] {
+            let mut tree: Parts<Values> = load(&chunk(&[
+                ("q_proj.weight", PART, 0.0),
+                ("k_proj.weight", PART, 0.0),
+            ]))
+            .unwrap();
+            let source = checkpoint(&[
+                ("q_proj.weight", Dtype::BF16, PART, vec![query; 16]),
+                ("k_proj.weight", Dtype::BF16, PART, vec![key; 16]),
+            ]);
+            match Update::new(&mut tree, None).load(&source) {
+                Err(Failed::Poisoned(LoadError::Device { path, source })) => {
+                    assert_eq!(path, "q_proj.weight");
+                    assert!(match query {
+                        0xfe => matches!(source, furiosa_opt_std::Error::Invalid("refused")),
+                        0xff => matches!(source, furiosa_opt_std::Error::Poisoned),
+                        _ => unreachable!(),
+                    });
+                }
+                Err(Failed::Poisoned(error) | Failed::Refused(_, error)) => panic!("{error}"),
+                Ok(_) => panic!("loaded"),
+            }
+        }
+    }
+
     /// An update writes an HBM leaf in its allocation, and the tied leaf, the same storage, reads
     /// the new value.
     #[test]

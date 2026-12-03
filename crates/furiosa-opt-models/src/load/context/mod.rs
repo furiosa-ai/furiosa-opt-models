@@ -27,6 +27,188 @@ pub struct Context<'d> {
     stack: Option<Stack>,
 }
 
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::future::{poll_fn, ready};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+    use std::task::Poll;
+
+    use super::*;
+    use furiosa_opt_std::Error;
+    use tokio::sync::oneshot;
+
+    /// A completed read failure stops its dependent write and preserves the failing leaf.
+    #[test]
+    fn refuses_dependent_write() {
+        let mut context = Context::new(None);
+        let mut destination = [7; 4];
+        let result = context.checkpoint(&Checkpoint::default(), |cx| {
+            cx.field("weight", "weight", |cx| {
+                cx.submitted(ready(Err(Error::Invalid("read refused"))))?;
+                destination.fill(0);
+                Ok(())
+            })
+        });
+        assert_eq!(destination, [7; 4]);
+        assert!(matches!(result, Err(LoadError::Device {
+            path, source: Error::Invalid("read refused"),
+        }) if path == "weight"));
+    }
+
+    /// A nested traversal leaves pending completion to its root, which observes it before return.
+    #[test]
+    fn waits_at_root() {
+        let mut context = Context::new(None);
+        let observed = Rc::new(Cell::new(false));
+        let completed = Rc::clone(&observed);
+        let mut pending = true;
+        let copy = poll_fn(move |cx| {
+            if std::mem::take(&mut pending) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            completed.set(true);
+            Poll::Ready(Ok(()))
+        });
+        context
+            .checkpoint(&Checkpoint::default(), |cx| {
+                cx.checkpoint(&Checkpoint::default(), |cx| cx.submitted(copy))?;
+                assert!(!observed.get());
+                Ok(())
+            })
+            .unwrap();
+        assert!(observed.get());
+    }
+
+    /// Pending completions all end, even after an earlier copy failure or a traversal error.
+    #[test]
+    fn drains_after_failure() {
+        for visit_fails in [false, true] {
+            let mut context = Context::new(None);
+            let observed = Rc::new(Cell::new(0));
+            let result = context.checkpoint(&Checkpoint::default(), |cx| {
+                for index in 0..3 {
+                    let completed = Rc::clone(&observed);
+                    let mut pending = true;
+                    cx.field(&index.to_string(), "", |cx| {
+                        cx.submitted(poll_fn(move |cx| {
+                            if std::mem::take(&mut pending) {
+                                cx.waker().wake_by_ref();
+                                return Poll::Pending;
+                            }
+                            completed.set(completed.get() + 1);
+                            Poll::Ready(match index {
+                                0 => Err(Error::Invalid("first")),
+                                _ => Ok(()),
+                            })
+                        }))
+                    })?;
+                }
+                match visit_fails {
+                    true => Err(LoadError::Missing(vec!["absent".into()])),
+                    false => Ok(()),
+                }
+            });
+            assert_eq!(observed.get(), 3);
+            assert!(matches!(result, Err(LoadError::Device {
+                path, source: Error::Invalid("first"),
+            }) if path == "0"));
+        }
+    }
+
+    /// Failure selection follows submission order, not the order in which copies complete.
+    #[test]
+    fn reports_first_leaf() {
+        let mut context = Context::new(None);
+        let (first, read_first) = oneshot::channel();
+        let (second, read_second) = oneshot::channel();
+        let observed = Rc::new(Cell::new(0));
+        let result = context.checkpoint(&Checkpoint::default(), |cx| {
+            for (name, mut read) in [("first", read_first), ("second", read_second)] {
+                let completed = Rc::clone(&observed);
+                cx.field(name, name, |cx| {
+                    cx.submitted(poll_fn(move |cx| match Pin::new(&mut read).poll(cx) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(result) => {
+                            completed.set(completed.get() + 1);
+                            Poll::Ready(result.unwrap())
+                        }
+                    }))
+                })?;
+            }
+            second.send(Err(Error::Poisoned)).unwrap();
+            first.send(Err(Error::Invalid("first"))).unwrap();
+            Ok(())
+        });
+        assert_eq!(observed.get(), 2);
+        assert!(matches!(result, Err(LoadError::Device {
+            path, source: Error::Invalid("first"),
+        }) if path == "first"));
+    }
+
+    /// A standalone submission observes a pending copy's failure before returning.
+    #[test]
+    fn waits_when_standalone() {
+        let mut context = Context::new(None);
+        let observed = Rc::new(Cell::new(false));
+        let completed = Rc::clone(&observed);
+        let mut pending = true;
+        let result = context.submitted(poll_fn(move |cx| {
+            if std::mem::take(&mut pending) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            completed.set(true);
+            Poll::Ready(Err(Error::Poisoned))
+        }));
+        assert!(observed.get());
+        assert!(matches!(
+            result,
+            Err(LoadError::Device {
+                source: Error::Poisoned,
+                ..
+            })
+        ));
+    }
+
+    /// Unwinding drains pending copies and leaves the context usable outside a traversal.
+    #[test]
+    fn drains_on_unwind() {
+        let mut context = Context::new(None);
+        let observed = Rc::new(Cell::new(false));
+        let completed = Rc::clone(&observed);
+        let mut pending = true;
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = context.checkpoint::<()>(&Checkpoint::default(), |cx| {
+                cx.submitted(poll_fn(move |cx| {
+                    if std::mem::take(&mut pending) {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    completed.set(true);
+                    Poll::Ready(Err(Error::Poisoned))
+                }))?;
+                std::panic::panic_any(17u32);
+            });
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<u32>(), Some(&17));
+        assert!(observed.get());
+        assert!(matches!(
+            context.submitted(ready(Err(Error::Invalid("next")))),
+            Err(LoadError::Device {
+                source: Error::Invalid("next"),
+                ..
+            })
+        ));
+        context
+            .checkpoint(&Checkpoint::default(), |cx| cx.submitted(ready(Ok(()))))
+            .unwrap();
+    }
+}
+
 /// The layers a traversal reads at once: each HBM leaf fills its layer of one backing, by tree path.
 struct Stack {
     count: usize,

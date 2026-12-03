@@ -548,7 +548,17 @@ pub(super) mod tests {
                 let first = from
                     .get(&cx.name())
                     .and_then(|view| view.data().first().copied());
-                let mut failed = |error| cx.submitted(std::future::ready(Err(error)));
+                let mut failed = |error| {
+                    let mut pending = true;
+                    let mut error = Some(error);
+                    cx.submitted(std::future::poll_fn(move |cx| {
+                        if std::mem::take(&mut pending) {
+                            cx.waker().wake_by_ref();
+                            return std::task::Poll::Pending;
+                        }
+                        std::task::Poll::Ready(Err(error.take().unwrap()))
+                    }))
+                };
                 match first {
                     Some(0xff) => failed(furiosa_opt_std::Error::Poisoned),
                     Some(0xfe) => failed(furiosa_opt_std::Error::Invalid("refused")),
