@@ -36,7 +36,9 @@ impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor
         device: &mut Device,
         (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
-        Window::<S>::binary(device, [left, right], FpBinaryOp::MulF(FpMulAlu::Mul0))
+        Window::<S>::map(device, [left, right], |device, [left, right]| {
+            Window::<S>::binary(device, [&left, &right], FpBinaryOp::MulF(FpMulAlu::Mul0))
+        })
     }
 }
 

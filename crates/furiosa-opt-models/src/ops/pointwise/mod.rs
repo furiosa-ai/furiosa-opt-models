@@ -177,27 +177,25 @@ impl<S: M + 'static> Window<S> {
     /// registers.
     pub(in crate::ops) fn binary<D: Float, Chips: M>(
         device: &mut Device,
-        inputs: [&HbmTensor<D, Chips, S>; 2],
+        [left, right]: [&Rows<D, S, Chips>; 2],
         op: FpBinaryOp,
-    ) -> HbmTensor<D, Chips, S> {
-        Self::map(device, inputs, |device, [left, right]| {
-            let right: Registers<S, Chips> = device
-                .sub
-                .begin(right.view())
-                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .to_vrf();
-            Self::stream(&mut device.main, &left)
-                .vector_fp_binary(op, &right)
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit()
-        })
+    ) -> Rows<f32, S, Chips> {
+        let right: Registers<S, Chips> = device
+            .sub
+            .begin(right.view())
+            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .to_vrf();
+        Self::stream(&mut device.main, left)
+            .vector_fp_binary(op, &right)
+            .vector_widen_concat::<
+                m![{ Width<S> } % ({ Segment<S> }) / 8],
+                m![{ Width<S> } % 8],
+            >()
+            .vector_final()
+            .commit_trim::<m![{ Width<S> } % 8]>()
+            .commit()
     }
 
     /// Each window's values in FP32, and the same values narrowed to four lanes, as the stream a
