@@ -1401,7 +1401,7 @@ mod tests {
             (
                 format!("{channel}/input_activations/group_size"),
                 json!(128),
-                "found 128, compiled none",
+                "found a value, compiled none",
             ),
             (
                 format!("{packed}/weights/num_bits"),
