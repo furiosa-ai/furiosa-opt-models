@@ -61,6 +61,7 @@ PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 CACHE_DTYPE = "--kv-cache-dtype"
 """The one row flag SGLang reads as vLLM does; the others select vLLM's own loading."""
 TOP = 5
+SERVER_LOG_TAIL_BYTES = 8 * 1024
 # What serving each inventory checkpoint without a listed decoder waits for.
 PENDING = {
     "mistralai/Mistral-7B-v0.3": "a Mistral line",
@@ -155,6 +156,23 @@ class Live(NamedTuple):
     send: Callable[..., HTTPResponse]
 
 
+def startup_failure(log: Path, returncode: int | None) -> str:
+    """Format a startup failure with a bounded tail of the child server's log."""
+    try:
+        with log.open("rb") as source:
+            size = source.seek(0, os.SEEK_END)
+            offset = max(0, size - SERVER_LOG_TAIL_BYTES)
+            source.seek(offset)
+            tail = source.read().decode("utf-8", errors="replace")
+    except OSError as error:
+        offset = 0
+        tail = f"(could not read server log: {error})"
+
+    status = f"exit code {returncode}" if returncode is not None else "startup timed out"
+    omitted = "[earlier output omitted]\n" if offset else ""
+    return f"SGLang did not start ({status}); see {log}\n{omitted}{tail}"
+
+
 @final
 class Chips:
     """The chips the tests serve on, held by one server at a time: starting a server stops the one
@@ -187,8 +205,11 @@ class Chips:
         try:
             deadline = time.monotonic() + 180
             while True:
-                if process.poll() is not None or time.monotonic() >= deadline:
-                    pytest.fail(f"SGLang did not start; see {log}")
+                returncode = process.poll()
+                if returncode is not None:
+                    pytest.fail(startup_failure(log, returncode))
+                if time.monotonic() >= deadline:
+                    pytest.fail(startup_failure(log, None))
                 try:
                     with urlopen(url + "/health", timeout=1) as response:
                         if response.status == 200:
@@ -327,6 +348,20 @@ def test_translates_shared_options(flags: list[str], kept: list[str]) -> None:
     assert shared(flags) == kept
 
 
+def test_startup_failure_includes_bounded_server_log_tail(tmp_path: Path) -> None:
+    log = tmp_path / "server.log"
+    log.write_bytes(
+        b"earlier startup output\n" + b"x" * SERVER_LOG_TAIL_BYTES + b"\nfinal startup error\n"
+    )
+
+    message = startup_failure(log, 1)
+
+    assert str(log) in message
+    assert "exit code 1" in message
+    assert "[earlier output omitted]" in message
+    assert "earlier startup output" not in message
+    assert "final startup error" in message
+    assert len(message.encode()) < SERVER_LOG_TAIL_BYTES + 512
 @pytest.mark.parametrize(
     "server",
     [DEFAULT | {"flags": ["--dp-size", "2", "--load-balance-method", "round_robin"]}],
