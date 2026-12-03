@@ -3,14 +3,14 @@
 use super::flight::Flight;
 use crate::residency::{Cells, Resident, SharedDevice, block_on};
 use furiosa_opt_models::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
-use furiosa_opt_models::tensor::memory::{Hbm, alias};
-use furiosa_opt_models::tensor::parallel::{Parallel, Parallelism};
+use furiosa_opt_models::tensor::memory::alias;
+use furiosa_opt_models::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};
 
 use budget::Fit;
 pub(crate) use budget::Limits;
-use text::launch::{Cache, Hidden};
+use text::launch::{Cache, ChunkRows, Hidden, Tokens};
 pub(crate) use weights::Weights;
 
 mod budget;
@@ -19,7 +19,6 @@ mod request;
 mod weights;
 
 type P = Parallel<4>;
-type Chips = <P as Parallelism>::Chip;
 
 /// The embedding, layers and position views retain their shared parameter cells. Construction
 /// measures actual allocation costs before selecting the prefix; no payload estimate decides fit.
@@ -55,13 +54,10 @@ impl Encoder {
         });
         owner.pin()?;
         device.with_device(|device| {
-            Loadable::<(
-                &mut Device,
-                &&text::Embedding<P, &Hbm>,
-                (),
-                &mut (),
-                &HbmTensor<i32, Chips, m![1]>,
-            )>::load(kernel::embedding, device)
+            Loadable::<(&mut Device, &kernel::Embed<'_, '_>, (), &mut (), &Tokens)>::load(
+                kernel::embedding,
+                device,
+            )
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
@@ -133,21 +129,31 @@ impl Encoder {
             self.device.upload(&self.layers[0])?;
         }
         let ready = self.device.admit(&self.embedding)?.landed().await?;
-        let mut flight = Flight::new(Arc::clone(&request), request.rows().len());
+        let mut flight = Flight::new(Arc::clone(&request), request.tokens().len());
         self.device.launch(ready, |launches, embedding| {
-            for row in request.rows() {
+            for tokens in request.tokens() {
                 let (output, work) = launches.forward_tracked(
-                    embedding,
+                    kernel::Embed(embedding),
                     kernel::embedding,
                     (),
                     &mut (),
-                    row.token(),
+                    tokens,
                 )?;
                 flight.accepted(output.into_buffer(), work);
             }
             Ok(())
         })?;
-        let mut rows = flight.finish().await?;
+        let embedded = flight.finish().await?;
+        let row_bytes = text::Hidden::SIZE * size_of::<bf16>();
+        let mut rows = (0..request.rows().len())
+            .map(|at| {
+                let start = (at % ChunkRows::SIZE) * row_bytes;
+                embedded[at / ChunkRows::SIZE]
+                    .alias(start..start + row_bytes)
+                    .map_err(io::Error::other)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        drop(embedded);
         for (at, layer) in self.layers.iter().enumerate() {
             // At most the preceding/current/next streamed layer is resident. Prefetch precedes
             // waiting for the current layer's own upload and the shared input's readiness.

@@ -3,7 +3,7 @@
 use super::super::packing::DEFAULT_MAX_TEXT;
 use super::{
     self as text,
-    launch::{Cache, Row, Windows},
+    launch::{Cache, ChunkRows, Row, Tokens, Windows},
 };
 use crate::models::decoder::attention::Head;
 use crate::ops::{attention::gqa, index::table::BlockIndex};
@@ -25,11 +25,13 @@ pub struct Layout {
     lengths: Range<usize>,
     bias: Range<usize>,
     rest: Range<usize>,
-    token: Range<usize>,
     stride: usize,
     rows: usize,
     cache_bytes: usize,
 }
+
+const TOKEN_IDS_OFFSET: usize = 8 * size_of::<i32>();
+const TOKEN_CHUNK_BYTES: usize = TOKEN_IDS_OFFSET + ChunkRows::SIZE * size_of::<i32>();
 
 impl Layout {
     pub fn new(rows: usize, capacity: usize) -> io::Result<Self> {
@@ -48,7 +50,6 @@ impl Layout {
         let lengths = take(Windows::SIZE);
         let bias = take(Windows::SIZE * gqa::Cache::SIZE);
         let rest = take(1);
-        let token = take(1);
         Ok(Self {
             position,
             slot,
@@ -56,7 +57,6 @@ impl Layout {
             lengths,
             bias,
             rest,
-            token,
             stride: end.next_multiple_of(8),
             rows,
             cache_bytes: rows.div_ceil(Block::SIZE) * Cache::BLOCK_STRIDE as usize,
@@ -65,7 +65,7 @@ impl Layout {
 
     /// Bytes per chip for the packed prompt metadata image.
     pub fn image_bytes(&self) -> usize {
-        self.rows * self.stride
+        self.rows * self.stride + self.rows.div_ceil(ChunkRows::SIZE) * TOKEN_CHUNK_BYTES
     }
 
     /// Bytes per chip for the KV backing storage.
@@ -89,7 +89,19 @@ impl Layout {
                         bias: alias(image, shifted(&self.bias))?,
                         rest: alias(image, shifted(&self.rest))?,
                     },
-                    token: alias(image, shifted(&self.token))?,
+                })
+            })
+            .collect()
+    }
+
+    /// Borrow the padded ID packets and live row counts in prompt order.
+    pub fn bind_tokens(&self, image: &HbmBuffer) -> io::Result<Vec<Tokens>> {
+        (self.rows * self.stride..self.image_bytes())
+            .step_by(TOKEN_CHUNK_BYTES)
+            .map(|at| {
+                Ok(Tokens {
+                    count: alias(image, at..at + size_of::<i32>())?,
+                    ids: alias(image, at + TOKEN_IDS_OFFSET..at + TOKEN_CHUNK_BYTES)?,
                 })
             })
             .collect()
@@ -109,12 +121,9 @@ impl Prepared {
         }
         let rows = tokens.len();
         let blocks = rows.div_ceil(Block::SIZE);
-        let mut image = vec![0; rows * layout.stride];
-        for (position, (&id, row)) in tokens
-            .iter()
-            .zip(image.chunks_exact_mut(layout.stride))
-            .enumerate()
-        {
+        let mut image = vec![0; layout.image_bytes()];
+        let (metadata, packets) = image.split_at_mut(rows * layout.stride);
+        for (position, row) in metadata.chunks_exact_mut(layout.stride).enumerate() {
             let write =
                 |row: &mut [u8], range: Range<usize>, values: &mut dyn Iterator<Item = [u8; 4]>| {
                     for (word, value) in row[range].chunks_exact_mut(4).zip(values) {
@@ -170,11 +179,18 @@ impl Prepared {
                 layout.rest.clone(),
                 &mut std::iter::once(((position / gqa::Cache::SIZE) as i32).to_le_bytes()),
             );
-            write(
-                row,
-                layout.token.clone(),
-                &mut std::iter::once(id.to_le_bytes()),
-            );
+        }
+        for (ids, packet) in tokens
+            .chunks(ChunkRows::SIZE)
+            .zip(packets.chunks_exact_mut(TOKEN_CHUNK_BYTES))
+        {
+            packet[..size_of::<i32>()].copy_from_slice(&(ids.len() as i32).to_le_bytes());
+            for (&id, word) in ids
+                .iter()
+                .zip(packet[TOKEN_IDS_OFFSET..].chunks_exact_mut(size_of::<i32>()))
+            {
+                word.copy_from_slice(&id.to_le_bytes());
+            }
         }
         Ok(Self { image, layout })
     }
