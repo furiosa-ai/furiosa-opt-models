@@ -12,7 +12,6 @@ use crate::tensor::form::Weight;
 use crate::tensor::memory::residency::Residency;
 use blocks::Block;
 use furiosa_opt_std::prelude::*;
-use rows::{Narrow, Wide};
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 use tiling::{Part, Tiling, row};
@@ -179,27 +178,10 @@ where
         let plan = const {
             Block::<Packed<T, A, V>>::plan(Join::spans::<T, A, V>(), Packed::<T, A, V>::STRIP)
         };
-        #[unroll]
-        for span in 0..3 {
-            #[unroll]
-            for region in 0..3 {
-                let (first, count, index) = plan[span][region];
-                if count > 0 {
-                    let rows = (input, &mut *output);
-                    if region == 1 {
-                        self.span::<Block<Packed<T, A, V>>, _>(
-                            device,
-                            rows,
-                            tables,
-                            (first, count, index),
-                        );
-                    } else if const { Packed::<T, A, V>::STRIP == 64 } {
-                        self.span::<Wide<Width>, _>(device, rows, tables, (first, count, index));
-                    } else {
-                        self.span::<Narrow<Width>, _>(device, rows, tables, (first, count, index));
-                    }
-                }
-            }
+        if const { Packed::<T, A, V>::STRIP == 64 } {
+            self.apply_spans::<Packed<T, A, V>, 64>(device, input, output, tables, plan);
+        } else {
+            self.apply_spans::<Packed<T, A, V>, 16>(device, input, output, tables, plan);
         }
     }
 }

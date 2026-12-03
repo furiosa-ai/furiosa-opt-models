@@ -256,81 +256,22 @@ where
         const {
             assert!(EDGE == 16 || EDGE == 64);
         }
-        let weight = self.weight.tensor();
         #[unroll]
         for span in 0..3 {
             #[unroll]
             for region in 0..3 {
                 let (first, count, index) = plan[span][region];
                 if count > 0 {
+                    let rows = (input, &mut *output);
                     if region == 1 {
-                        let (shift, scale) = tables;
-                        let gain = {
-                            let (weight, scale) = (weight.view(), Block::<R>::row(scale, index));
-                            let weight = Block::<R>::new().forward(&mut *device, weight);
-                            let scale: Feature<R, Width, Chips> = scale.to_dm(&mut device.tdma);
-                            device.main.begin(scale.view())
-                                .fetch::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                                .fetch_cast::<f32>()
-                                .collect::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                                .vector_init()
-                                .vector_intra_slice_tag(TagMode::Zero)
-                                .vector_narrow_split::<
-                                    m![Width % ({ E<Width> }) / 8, Width % 8 / 4 % 2],
-                                    m![Width % 4],
-                                >()
-                                .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
-                                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
-                                .vector_widen_concat::<
-                                    m![Width % ({ E<Width> }) / 8],
-                                    m![Width % 8],
-                                >()
-                                .vector_final()
-                                .to_vrf(&mut device.sub)
-                        };
-                        let shift =
-                            Block::<R>::new().forward(&mut *device, Block::<R>::row(shift, index));
-                        let last = first + count - 1;
-                        let (mut current, mut next): (
-                            Part<bf16, R, Width, Chips>,
-                            Part<bf16, R, Width, Chips>,
-                        ) = (DmTensor::new(), DmTensor::new());
-                        let (mut kept, mut held): (
-                            Part<bf16, R, Width, Chips>,
-                            Part<bf16, R, Width, Chips>,
-                        ) = (DmTensor::new(), DmTensor::new());
-                        Block::<R>::new().forward(&mut *device, (input, first, &mut current));
-                        Block::<R>::new()
-                            .forward(&mut *device, (input, (first + 1).min(last), &mut next));
-                        for pair in 0..(count + 1) / 2 {
-                            let at = first + 2 * pair;
-                            let inverse = Block::<R>::new().forward(&mut *device, (&current, self));
-                            let following = Block::<R>::new().forward(&mut *device, (&next, self));
-                            Block::<R>::new().forward(
-                                &mut *device,
-                                (&current, (&inverse, &gain, &shift), &mut kept),
-                            );
-                            Block::<R>::new()
-                                .forward(&mut *device, (input, (at + 2).min(last), &mut current));
-                            Block::<R>::new().forward(&mut *device, (&kept, &mut *output, at));
-                            Block::<R>::new().forward(
-                                &mut *device,
-                                (&next, (&following, &gain, &shift), &mut held),
-                            );
-                            Block::<R>::new()
-                                .forward(&mut *device, (input, (at + 3).min(last), &mut next));
-                            Block::<R>::new()
-                                .forward(&mut *device, (&held, &mut *output, (at + 1).min(last)));
-                        }
+                        self.span::<Block<R>, _>(device, rows, tables, (first, count, index));
                     } else if const { EDGE == 64 } {
-                        Wide::<Width>::new().forward(
-                            &mut *device,
-                            (input, &mut *output, self, tables, (first, count, index)),
+                        self.span::<super::rows::Wide<Width>, _>(
+                            device, rows, tables, (first, count, index),
                         );
                     } else {
-                        Narrow::<Width>::new().forward(
-                            &mut *device,
-                            (input, &mut *output, self, tables, (first, count, index)),
+                        self.span::<super::rows::Narrow<Width>, _>(
+                            device, rows, tables, (first, count, index),
                         );
                     }
                 }

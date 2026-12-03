@@ -11,7 +11,6 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::tiling::{self, Tiling, row};
-use crate::Op;
 use crate::ops::index::packed::{Rows, Table};
 use crate::ops::normalization::{Lanes, Squares};
 use crate::specialize::diffusion::{Run, Spread};
@@ -89,7 +88,7 @@ impl<E: AxisName, const ROWS: usize, const SLICES: usize> Lines<E, ROWS, SLICES>
             zero.view_mut()
                 .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
             for index in 0..count {
-                self.forward(device, (&zero, &mut *output, first + index));
+                Self::spill(device, &zero, &mut *output, first + index);
             }
         }
     }
