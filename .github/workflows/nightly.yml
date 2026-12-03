@@ -9,17 +9,6 @@ on:
 
 permissions: {contents: read, packages: read}
 
-# A job container runs a step with `sh` unless told otherwise, and the steps are bash.
-defaults:
-  run:
-    shell: bash
-
-env:
-  HF_HOME: /root/.cache/huggingface
-  FURIOSA_OPT_REFERENCES: /root/.cache/furiosa-opt-models/references
-  UV_PYTHON_INSTALL_DIR: /root/.cache/furiosa-opt-models/python
-  XDG_CACHE_HOME: /root/.cache
-
 jobs:
   build:
     uses: ./.github/workflows/build.yml
@@ -31,65 +20,11 @@ jobs:
     with:
       run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
 
-  # vLLM and SGLang pin different torch and transformers versions, so each framework's contract
-  # tests have an environment of their own.
   contracts:
-    name: contracts (${{ matrix.framework }})
     needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        framework: [vllm, sglang]
-    runs-on: furiosa-opt-models-rngd4-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
-    container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: '3.11'
-          activate-environment: true
-          enable-cache: false
-          cache-local-path: /root/.cache/furiosa-opt-models/uv
-      - uses: ./.github/actions/checkpoints
-        with:
-          run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-wheel
-          path: products
-      - run: tar xzf products/products.tar.gz -C products
-      - if: matrix.framework == 'vllm'
-        run: |
-          # The omni extra installs vLLM-Omni, whose diffusion pipelines the contract tests also run,
-          # and the suffix extra arctic-inference (built from source), which suffix decoding's tests
-          # use.
-          wheel=(products/furiosa_opt_vllm-*.whl)
-          uv pip install --torch-backend cpu products/furiosa_opt_engine-*.whl "${wheel[0]}[omni,suffix]" pytest
-          # OpenCV leaves its directory on sys.path when it cannot load, and every process vLLM
-          # spawns then imports its `typing` module instead of Python's.
-          python -c 'import cv2'
-      # SGLang pins a pre-release dependency, which uv resolves only when allowed.
-      - if: matrix.framework == 'sglang'
-        run: uv pip install --prerelease=allow products/furiosa_opt_{engine,sglang}-*.whl pytest
-      # Run outside the checkout so the installed wheel, not the source package, is imported.
-      - working-directory: ${{ runner.temp }}
-        run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-$FRAMEWORK/tests"
-        env:
-          FRAMEWORK: ${{ matrix.framework }}
-      # A contract test of a task that `vllm bench serve` cannot send records its request latency.
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: trace-contracts-${{ matrix.framework }}
-          path: trace/
-          if-no-files-found: ignore
-          retention-days: 7
+    uses: ./.github/workflows/contracts.yml
+    with:
+      run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
 
   report:
     needs: [bench, contracts]
