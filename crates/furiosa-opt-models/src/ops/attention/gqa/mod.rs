@@ -283,23 +283,6 @@ struct SingleKvPaged<'p, 'b, Rows: AxisName, KvHeads: AxisName, Head: AxisName, 
     source: &'p Paged<'b, Rows, KvHeads, Head, Windows>,
 }
 
-fn broadcast_single_kv<Rows: AxisName, KvHeads: AxisName, Count: M, Head: AxisName>(
-    device: &mut Device,
-    source: &Chunk<Rows, KvHeads, Head, Count>,
-) -> Chunk<Rows, VirtualKv, Head, Count> {
-    const { assert!(KvHeads::SIZE == 1) };
-    device
-        .sub
-        .begin(source.view())
-        .fetch::<m![{ Count }, KeyValue, Cache % 64, Head / 16], m![Head % 16]>()
-        .switch::<CacheSlices<Rows, VirtualKv>, m![{ Count }, KeyValue, Cache % 64, Head / 16]>(
-            SwitchConfig::CustomBroadcast { ring_size: 8 },
-        )
-        .collect::<m![{ Count }, KeyValue, Cache % 64, Head / 16], m![Head % 16]>()
-        .commit_trim::<m![Head % 16]>()
-        .commit()
-}
-
 impl<'p, 'b, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Op<usize>
     for SingleKvPaged<'p, 'b, Rows, KvHeads, Head, Windows>
 {
@@ -320,28 +303,6 @@ impl<'p, 'b, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisNam
         let source = self.source.forward(device, input);
         broadcast_single_kv(device, &source)
     }
-}
-
-/// Run the established eight-slot GQA kernel for one physical KV head and sixteen query groups.
-/// The cache gather remains one-head; only its already-gathered DM chunk is broadcast to slots.
-pub(crate) fn attend_single_kv<
-    Rows: AxisName,
-    KvHeads: AxisName,
-    Head: AxisName,
-    Windows: AxisName,
-    const SCALE: usize,
->(
-    device: &mut Device,
-    query: &Heads<Rows, VirtualKv, VirtualGroups, Head>,
-    history: &Paged<'_, Rows, KvHeads, Head, Windows>,
-    bias: &HbmTensor<f32, Chip, m![Rows, Windows, Cache]>,
-    rest: &Value,
-    live: Live<(), Rows>,
-) -> Attended<Rows, VirtualKv, VirtualGroups, Head> {
-    const { assert!(KvHeads::SIZE == 1) };
-    let source = SingleKvPaged { source: history };
-    Windowed::<VirtualKv, VirtualGroups, Head, SCALE>::default()
-        .forward(device, (query, &source, bias, rest, live))
 }
 
 /// The queries, the history they read, its mask, the windows after the first and the live rows.
@@ -531,6 +492,45 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             ]>(pass.0),
         );
     }
+}
+
+/// Run the established eight-slot GQA kernel for one physical KV head and sixteen query groups.
+/// The cache gather remains one-head; only its already-gathered DM chunk is broadcast to slots.
+pub(crate) fn attend_single_kv<
+    Rows: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    const SCALE: usize,
+>(
+    device: &mut Device,
+    query: &Heads<Rows, VirtualKv, VirtualGroups, Head>,
+    history: &Paged<'_, Rows, KvHeads, Head, Windows>,
+    bias: &HbmTensor<f32, Chip, m![Rows, Windows, Cache]>,
+    rest: &Value,
+    live: Live<(), Rows>,
+) -> Attended<Rows, VirtualKv, VirtualGroups, Head> {
+    const { assert!(KvHeads::SIZE == 1) };
+    let source = SingleKvPaged { source: history };
+    Windowed::<VirtualKv, VirtualGroups, Head, SCALE>::default()
+        .forward(device, (query, &source, bias, rest, live))
+}
+
+fn broadcast_single_kv<Rows: AxisName, KvHeads: AxisName, Count: M, Head: AxisName>(
+    device: &mut Device,
+    source: &Chunk<Rows, KvHeads, Head, Count>,
+) -> Chunk<Rows, VirtualKv, Head, Count> {
+    const { assert!(KvHeads::SIZE == 1) };
+    device
+        .sub
+        .begin(source.view())
+        .fetch::<m![{ Count }, KeyValue, Cache % 64, Head / 16], m![Head % 16]>()
+        .switch::<CacheSlices<Rows, VirtualKv>, m![{ Count }, KeyValue, Cache % 64, Head / 16]>(
+            SwitchConfig::CustomBroadcast { ring_size: 8 },
+        )
+        .collect::<m![{ Count }, KeyValue, Cache % 64, Head / 16], m![Head % 16]>()
+        .commit_trim::<m![Head % 16]>()
+        .commit()
 }
 
 /// Attention in the partition the chunk was gathered in: each shard scores its own 64 slots and

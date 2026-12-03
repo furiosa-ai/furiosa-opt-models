@@ -3,7 +3,7 @@
 //! projection's form begins the pairs, if any, and stages each period its own way.
 
 use super::Tile;
-use super::group::TilePair;
+use super::group::{TilePair, Tiles};
 use crate::Begin;
 use crate::Module;
 use crate::modules::generic::Either;

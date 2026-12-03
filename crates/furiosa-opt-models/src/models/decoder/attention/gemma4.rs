@@ -17,12 +17,11 @@ use crate::models::decoder::{
     self, Attention, Declaration, Forms, Requirement, Rotation, Shape, form,
 };
 use crate::modules::attention::{self, key_value};
-use crate::modules::generic::schedule::{IntoStream, Once, RowWise, Spill, Stream};
-use crate::modules::language::{Call, Cap};
+use crate::modules::language::Cap;
 use crate::modules::{language, multimodal, transformer};
 use crate::ops::attention::gqa::Cache;
 use crate::ops::embedding;
-use crate::ops::index::scatter::Scatter;
+use crate::ops::index::scatter::{self, Scatter};
 use crate::ops::index::table::History;
 use crate::ops::linear::stream::{self, Logits};
 use crate::ops::linear::{Affine, Groups};
@@ -31,8 +30,8 @@ use crate::ops::pointwise::activation::NewGelu;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply;
 use crate::tensor::axis::Single;
-use crate::tensor::cache::Blocks;
-use crate::tensor::live::Live;
+use crate::tensor::cache::{Blocks, Layer};
+use crate::tensor::live::{Live, Spill};
 use crate::tensor::mapping::Rows as Layout;
 use crate::tensor::memory::alias;
 use crate::tensor::scalar::{self, Value};
@@ -74,9 +73,9 @@ pub type Served = Gemma4ForCausalLM<
     decoder::Output<Quantized, <Sizes as Shape>::Hidden, <Sizes as Shape>::First>,
     Qkv<<Sizes as Shape>::Hidden, <Sizes as Shape>::Queries, <Sizes as Shape>::Second, Quantized>,
     decoder::Position<<Sizes as Shape>::Second>,
-    attention::SingleKvWindowed<UNSCALED>,
+    attention::SingleKvWindowed<UNSCALED, <<Sizes as Shape>::Second as Attention>::Groups>,
     decoder::Output<Quantized, <Sizes as Shape>::Hidden, <Sizes as Shape>::Second>,
-    Scatter,
+    CacheWrite,
     key_value::Windowed<<<Sizes as Shape>::First as Attention>::Groups>,
     key_value::Windowed<<<Sizes as Shape>::Second as Attention>::Groups>,
     decoder::FeedForward<
@@ -94,43 +93,55 @@ pub type Served = Gemma4ForCausalLM<
     ORDER,
 >;
 
-/// Streams QKV once per live tile, preserving each projection's live rows and shared tile extent.
-#[derive(DeviceSend, Load)]
-pub struct TilewiseProjection<M>(#[load(rename = "")] M);
+/// Materializes projected K/V rows, then writes only the live rows to this layer's cache slots.
+#[derive(DeviceSend, Load, crate::tensor::memory::residency::Residency)]
+pub struct CacheWrite;
 
-impl<'x, 's, Input, Rows: AxisName, Query, Key, Value, Env, State, M>
-    Module<&'x Live<Input, Rows>, Env, &'s mut State> for TilewiseProjection<M>
+impl<'s, 'b, 'k, 'w, Rows, Heads, Head, Key, Value, Env>
+    Module<
+        (
+            &'b mut Blocks<Heads, Head>,
+            &'w HbmTensor<i32, Chip, m![Rows]>,
+            (&'k Live<Key, Rows>, &'k Live<Value, Rows>),
+        ),
+        Env,
+        &'s mut (),
+    > for CacheWrite
 where
-    M: Module<
-            &'x Live<Input, Rows>,
-            Env,
-            &'s mut State,
-            Output = (Live<Query, Rows>, Live<Key, Rows>, Live<Value, Rows>),
-        >,
+    Rows: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    (
+        HbmTensor<bf16, Chip, m![Rows, Heads, Head]>,
+        HbmTensor<bf16, Chip, m![Rows, Heads, Head]>,
+    ): for<'r> Spill<Device, (&'r Live<Key, Rows>, &'r Live<Value, Rows>), usize>,
 {
-    type Output = Live<(Live<Query, Rows>, Live<Key, Rows>, Live<Value, Rows>), Rows>;
+    type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: &'s mut State,
-        input: &'x Live<Input, Rows>,
-    ) -> Self::Output {
-        let (query, key, value) = self.0.forward(device, env, state, input);
-        input.with((query, key, value))
-    }
-}
-
-impl<'m, 's, U: Stream, Env, State, M> IntoStream<U, Env, &'s mut State>
-    for &'m TilewiseProjection<M>
-where
-    RowWise<'s, &'m TilewiseProjection<M>, Env, State, U>: Stream,
-{
-    type Stream = RowWise<'s, &'m TilewiseProjection<M>, Env, State, U>;
-
-    fn into_stream(self, env: Env, state: &'s mut State, _upstream: U) -> Self::Stream {
-        RowWise::new(self, env, state, _upstream)
+        _: Env,
+        _: &'s mut (),
+        (blocks, slot, (key, value)): (
+            &'b mut Blocks<Heads, Head>,
+            &'w HbmTensor<i32, Chip, m![Rows]>,
+            (&'k Live<Key, Rows>, &'k Live<Value, Rows>),
+        ),
+    ) {
+        let mut pair = (HbmTensor::new(), HbmTensor::new());
+        pair.spill(&mut *device, (key, value), 0);
+        let (keys, values) = pair;
+        crate::Op::forward(
+            &Scatter,
+            device,
+            scatter::Rows {
+                pair: (&keys, &values),
+                slot,
+                rows: key.with(()),
+                pool: Layer { blocks, entry: 0 },
+            },
+        );
     }
 }
 
@@ -266,18 +277,6 @@ where
 
     fn forward(&self, device: &mut Device, input: I) -> Self::Output {
         crate::Op::forward(&self.0, device, input)
-    }
-}
-
-/// Apply the scale once to each embedding tile produced by the token lookup stream.
-impl<'m, 's, U: Stream, Env> IntoStream<U, Env, &'s mut ()> for &'m EmbeddingScale
-where
-    &'m Scale: IntoStream<U, Env, &'s mut ()>,
-{
-    type Stream = <&'m Scale as IntoStream<U, Env, &'s mut ()>>::Stream;
-
-    fn into_stream(self, env: Env, state: &'s mut (), upstream: U) -> Self::Stream {
-        (&self.0).into_stream(env, state, upstream)
     }
 }
 
@@ -457,19 +456,6 @@ impl<Rows: AxisName, Hidden: AxisName> furiosa_opt_std::runtime::DeviceSend
     }
 }
 
-/// Read one bounded replacement value from the HBM descriptor table as a device loop scalar.
-fn replacement_descriptor<Rows: AxisName>(
-    descriptors: &HbmTensor<i32, Chip, m![ReplacementWords]>,
-    word: usize,
-) -> usize {
-    let value = descriptors
-        .view()
-        .tile::<m![ReplacementWords], 1, m![ReplacementWords = 1 # ReplacementWords]>(word);
-    // SAFETY: the tile is one contiguous i32 in a read-only descriptor table; the alias writes
-    // nowhere and stays within its selected one-word view.
-    unsafe { value.alias::<Chip, m![Single]>() }.extent::<m![Rows]>()
-}
-
 impl<'a, Rows: AxisName, Hidden: AxisName> OverrideInput<'a, Rows, Hidden> {
     /// A call's token IDs, one shared packed media payload, and its staged span descriptors.
     ///
@@ -585,55 +571,6 @@ where
     }
 }
 
-/// The shared token embedding uses the first of a paired call's token and live operands; both
-/// attention collections keep their own context as the interleave advances the same tiles.
-impl<'m, 's, 'c, U, FirstContext, SecondContext, Rows, Hidden, Embedding>
-    IntoStream<
-        U,
-        (
-            Call<'c, FirstContext, OverrideInput<'c, Rows, Hidden>, Rows>,
-            Call<'c, SecondContext, OverrideInput<'c, Rows, Hidden>, Rows>,
-        ),
-        &'s mut (),
-    > for &'m OverrideEmbedding<Embedding>
-where
-    U: Stream,
-    Rows: AxisName,
-    Hidden: AxisName,
-    Once<
-        'm,
-        OverrideEmbedding<Embedding>,
-        (
-            Call<'c, FirstContext, OverrideInput<'c, Rows, Hidden>, Rows>,
-            Call<'c, SecondContext, OverrideInput<'c, Rows, Hidden>, Rows>,
-        ),
-        (&'c OverrideInput<'c, Rows, Hidden>, Live<(), Rows>),
-    >: Stream,
-{
-    type Stream = Once<
-        'm,
-        OverrideEmbedding<Embedding>,
-        (
-            Call<'c, FirstContext, OverrideInput<'c, Rows, Hidden>, Rows>,
-            Call<'c, SecondContext, OverrideInput<'c, Rows, Hidden>, Rows>,
-        ),
-        (&'c OverrideInput<'c, Rows, Hidden>, Live<(), Rows>),
-    >;
-
-    fn into_stream(
-        self,
-        calls: (
-            Call<'c, FirstContext, OverrideInput<'c, Rows, Hidden>, Rows>,
-            Call<'c, SecondContext, OverrideInput<'c, Rows, Hidden>, Rows>,
-        ),
-        _: &'s mut (),
-        _upstream: U,
-    ) -> Self::Stream {
-        let (tokens, live) = (calls.0.tokens, calls.0.live);
-        Once::new(self, calls, (tokens, live))
-    }
-}
-
 type Chip = m![1];
 type BindingDevice =
     <furiosa_opt_std::runtime::CurrentBackend as furiosa_opt_std::backend::Runtime>::Device;
@@ -643,32 +580,30 @@ const UNSCALED: usize = 1.0_f32.to_bits() as usize;
 
 /// Group `A`'s query, key and value projections into heads: queries and keys normalized by learned
 /// gains, values by unit gain.
-pub type Qkv<Hidden, Queries, A, P> = TilewiseProjection<
-    attention::Projection<
-        decoder::NormalizedHeads<
-            <P as Forms>::Query,
-            Hidden,
-            <A as Attention>::QueryWidth,
-            Queries,
-            <A as Attention>::Head,
-            RmsNorm<<A as Attention>::Head>,
-        >,
-        decoder::NormalizedHeads<
-            <P as Forms>::Key,
-            Hidden,
-            <A as Attention>::KvWidth,
-            <A as Attention>::Heads,
-            <A as Attention>::Head,
-            RmsNorm<<A as Attention>::Head>,
-        >,
-        decoder::NormalizedHeads<
-            <P as Forms>::Value,
-            Hidden,
-            <A as Attention>::KvWidth,
-            <A as Attention>::Heads,
-            <A as Attention>::Head,
-            UnitRmsNorm<<A as Attention>::Head>,
-        >,
+pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
+    decoder::NormalizedHeads<
+        <P as Forms>::Query,
+        Hidden,
+        <A as Attention>::QueryWidth,
+        Queries,
+        <A as Attention>::Head,
+        RmsNorm<<A as Attention>::Head>,
+    >,
+    decoder::NormalizedHeads<
+        <P as Forms>::Key,
+        Hidden,
+        <A as Attention>::KvWidth,
+        <A as Attention>::Heads,
+        <A as Attention>::Head,
+        RmsNorm<<A as Attention>::Head>,
+    >,
+    decoder::NormalizedHeads<
+        <P as Forms>::Value,
+        Hidden,
+        <A as Attention>::KvWidth,
+        <A as Attention>::Heads,
+        <A as Attention>::Head,
+        UnitRmsNorm<<A as Attention>::Head>,
     >,
 >;
 
@@ -1181,6 +1116,19 @@ pub fn config_load_error(error: io::Error) -> LoadError {
     }
 }
 
+/// Read one bounded replacement value from the HBM descriptor table as a device loop scalar.
+fn replacement_descriptor<Rows: AxisName>(
+    descriptors: &HbmTensor<i32, Chip, m![ReplacementWords]>,
+    word: usize,
+) -> usize {
+    let value = descriptors
+        .view()
+        .tile::<m![ReplacementWords], 1, m![ReplacementWords = 1 # ReplacementWords]>(word);
+    // SAFETY: the tile is one contiguous i32 in a read-only descriptor table; the alias writes
+    // nowhere and stays within its selected one-word view.
+    unsafe { value.alias::<Chip, m![Single]>() }.extent::<m![Rows]>()
+}
+
 fn validate_override_ranges(ranges: &mut [std::ops::Range<usize>]) -> io::Result<()> {
     ranges.sort_unstable_by_key(|range| range.start);
     if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
@@ -1298,14 +1246,12 @@ fn spill_head_rows<
 mod tests {
     use super::*;
     use crate::models::Family;
-    use crate::modules::generic::schedule::Scheduled;
     use crate::modules::language::Greedy;
     use crate::ops::attention::geometry::{QueryGroups, QueryWidth};
     use crate::ops::index::scatter::Store;
     use crate::ops::linear::Affine;
     use crate::ops::reduction::Argmax;
     use crate::ops::rotary::PairFrequencies;
-    use crate::tensor::axis;
     use crate::tests::DEVICE;
 
     axes![
@@ -1357,136 +1303,6 @@ mod tests {
     axes![Sixteen = 16];
 
     const ORDER: &[Branch] = &Branch::periodic::<6>(3);
-
-    type StreamRows = axis::Rows<64>;
-    type StreamFirstContext<'c> = (
-        crate::modules::attention::Context<
-            crate::ops::rotary::Rotation<<sliding::Group as Attention>::Rotated, Chip, StreamRows>,
-            &'c HbmTensor<i32, Chip, m![StreamRows]>,
-            crate::ops::attention::gqa::Pages<StreamRows, sliding::Windows>,
-        >,
-        (),
-    );
-    type StreamSecondContext<'c> = (
-        crate::modules::attention::Context<
-            crate::ops::rotary::Rotation<full::Rotated, Chip, StreamRows>,
-            &'c HbmTensor<i32, Chip, m![StreamRows]>,
-            crate::ops::attention::gqa::Pages<StreamRows, full::Windows>,
-        >,
-        (),
-    );
-    type StreamFirstCall<'c> =
-        Call<'c, StreamFirstContext<'c>, OverrideInput<'c, StreamRows, Hidden>, StreamRows>;
-    type StreamSecondCall<'c> =
-        Call<'c, StreamSecondContext<'c>, OverrideInput<'c, StreamRows, Hidden>, StreamRows>;
-    type StreamCalls<'c> = (StreamFirstCall<'c>, StreamSecondCall<'c>);
-    type StreamQkvState = ((((), ()), ()), (((), ()), ()), (((), ()), ()));
-    type StreamMlpState = ((((), ()), ()), ((), ()));
-    type StreamAttentionState<'a, B> = (StreamQkvState, &'a mut B, ());
-    type StreamLayerState<'a, B> = (
-        ((StreamAttentionState<'a, B>, ()), (StreamMlpState, ())),
-        (),
-    );
-    type StreamBodyState<'a> = (
-        (
-            (),
-            (
-                [StreamLayerState<'a, Blocks<sliding::Heads, sliding::Head>>; SLIDING],
-                [StreamLayerState<'a, Blocks<full::Heads, full::Head>>; FULL],
-            ),
-        ),
-        (),
-    );
-
-    type StreamMlp = decoder::FeedForward<Quantized, Hidden, Intermediate, NewGelu>;
-    type StreamNorm = RmsNorm<Hidden>;
-    type StreamFirstAttention = attention::Cached<
-        Qkv<Hidden, Queries, sliding::Group, Quantized>,
-        decoder::Position<sliding::Group>,
-        Scatter,
-        key_value::Windowed<sliding::Groups>,
-        decoder::Attend<sliding::Group, UNSCALED>,
-        decoder::Output<Quantized, Hidden, sliding::Group>,
-    >;
-    type StreamSecondAttention = attention::Cached<
-        Qkv<Hidden, Queries, full::Group, Quantized>,
-        decoder::Position<full::Group>,
-        Scatter,
-        key_value::Windowed<full::Groups>,
-        attention::SingleKvWindowed<UNSCALED>,
-        decoder::Output<Quantized, Hidden, full::Group>,
-    >;
-    type StreamFirstLayer = Then<
-        transformer::SandwichNorm<StreamFirstAttention, StreamMlp, StreamNorm, add::Add>,
-        Named<"layer_scalar", Scale>,
-    >;
-    type StreamSecondLayer = Then<
-        transformer::SandwichNorm<StreamSecondAttention, StreamMlp, StreamNorm, add::Add>,
-        Named<"layer_scalar", Scale>,
-    >;
-    type StreamInterleave =
-        crate::Interleave<([StreamFirstLayer; SLIDING], [StreamSecondLayer; FULL]), ORDER>;
-    type StreamBackbone = language::Backbone<
-        Named<
-            "embed_tokens",
-            OverrideEmbedding<Embedding<<super::Sizes as Shape>::Vocabulary, Hidden>>,
-        >,
-        StreamInterleave,
-    >;
-    type StreamModelBody = Then<StreamBackbone, Named<"norm", StreamNorm>>;
-
-    type FirstLayerState<'a> = StreamLayerState<'a, Blocks<sliding::Heads, sliding::Head>>;
-    type SecondLayerState<'a> = StreamLayerState<'a, Blocks<full::Heads, full::Head>>;
-
-    type ProbeCalls<'c> = (
-        Call<'c, usize, (), OverrideRows>,
-        Call<'c, usize, (), OverrideRows>,
-    );
-
-    struct ScheduledProbe<'a> {
-        observed: &'a std::sync::Mutex<Vec<((usize, usize), Vec<(usize, usize)>)>>,
-    }
-
-    impl<'c> Module<ProbeCalls<'c>, ProbeCalls<'c>, &mut ()> for ScheduledProbe<'_> {
-        type Output = ();
-
-        fn forward(&self, _: &mut Device, _: ProbeCalls<'c>, _: &mut (), calls: ProbeCalls<'c>) {
-            let mut tiles = Vec::new();
-            calls.0.live.cover::<axis::Lanes<OverrideRows>, _>(
-                &mut tiles,
-                (
-                    |tiles| tiles.push((0, OverrideRows::SIZE)),
-                    |tiles, tile| {
-                        tiles.push((
-                            tile * axis::Lanes::<OverrideRows>::SIZE,
-                            axis::Lanes::<OverrideRows>::SIZE,
-                        ))
-                    },
-                    |tiles, row| tiles.push((row, 1)),
-                ),
-            );
-            self.observed
-                .lock()
-                .unwrap()
-                .push(((*calls.0.context, *calls.1.context), tiles));
-        }
-    }
-
-    impl<'m, 'a, 's, 'c>
-        IntoStream<crate::modules::generic::schedule::Empty<()>, ProbeCalls<'c>, &'s mut ()>
-        for &'m ScheduledProbe<'a>
-    {
-        type Stream = Once<'m, ScheduledProbe<'a>, ProbeCalls<'c>, ProbeCalls<'c>>;
-
-        fn into_stream(
-            self,
-            calls: ProbeCalls<'c>,
-            _: &'s mut (),
-            _: crate::modules::generic::schedule::Empty<()>,
-        ) -> Self::Stream {
-            Once::new(self, calls, calls)
-        }
-    }
 
     #[test]
     fn preserves_unsupported_configuration_error() {
@@ -1555,116 +1371,6 @@ mod tests {
             error.to_string(),
             "embedding overrides are BF16 rows of the model width"
         );
-    }
-
-    /// The served layer scalar must accept the same live spread rows and stream one tile at a
-    /// time, without spilling the body to HBM.
-    #[test]
-    fn layer_scale_streams_served_live_rows() {
-        fn assert_scale_stream<Rows: AxisName, Env: Copy>()
-        where
-            for<'a, 's> Scale: Module<
-                    &'a Live<Spread<Hidden, Rows>, Rows>,
-                    Env,
-                    &'s mut (),
-                    Output = Live<Spread<Hidden, Rows>, Rows>,
-                >,
-            for<'m, 's> &'m Scale: IntoStream<
-                    crate::modules::generic::schedule::Empty<Live<Spread<Hidden, Rows>, Rows>>,
-                    Env,
-                    &'s mut (),
-                >,
-        {
-        }
-
-        assert_scale_stream::<axis::Rows<64>, ()>();
-    }
-
-    fn assert_first_attention_stream<'c, 'a, 's>()
-    where
-        'a: 's,
-        for<'m> &'m StreamFirstAttention: IntoStream<
-                crate::modules::generic::schedule::Slot<
-                    Live<Spread<Hidden, StreamRows>, StreamRows>,
-                >,
-                StreamFirstCall<'c>,
-                &'s mut StreamAttentionState<'a, Blocks<sliding::Heads, sliding::Head>>,
-            >,
-    {
-    }
-
-    fn assert_second_attention_stream<'c, 'a, 's>()
-    where
-        'a: 's,
-        for<'m> &'m StreamSecondAttention: IntoStream<
-                crate::modules::generic::schedule::Slot<
-                    Live<Spread<Hidden, StreamRows>, StreamRows>,
-                >,
-                StreamSecondCall<'c>,
-                &'s mut StreamAttentionState<'a, Blocks<full::Heads, full::Head>>,
-            >,
-    {
-    }
-
-    fn assert_first_layer_stream<'c, 'a, 's>()
-    where
-        'a: 's,
-        for<'m> &'m StreamFirstLayer: IntoStream<
-                crate::modules::generic::schedule::Slot<
-                    Live<Spread<Hidden, StreamRows>, StreamRows>,
-                >,
-                StreamFirstCall<'c>,
-                &'s mut FirstLayerState<'a>,
-            >,
-    {
-    }
-
-    fn assert_second_layer_stream<'c, 'a, 's>()
-    where
-        'a: 's,
-        for<'m> &'m StreamSecondLayer: IntoStream<
-                crate::modules::generic::schedule::Slot<
-                    Live<Spread<Hidden, StreamRows>, StreamRows>,
-                >,
-                StreamSecondCall<'c>,
-                &'s mut SecondLayerState<'a>,
-            >,
-    {
-    }
-
-    fn assert_interleave_stream<'c, 'a, 's>()
-    where
-        'a: 's,
-        for<'m> &'m StreamInterleave: IntoStream<
-                crate::modules::generic::schedule::Empty<
-                    Live<Spread<Hidden, StreamRows>, StreamRows>,
-                >,
-                StreamCalls<'c>,
-                &'s mut ([FirstLayerState<'a>; SLIDING], [SecondLayerState<'a>; FULL]),
-            >,
-    {
-    }
-
-    /// The model body must stream with the exact paired contexts and state used by its decoder.
-    #[test]
-    fn served_body_streams_with_decoder_contexts_and_state() {
-        fn assert_body_stream<'c, 'a, 's>()
-        where
-            'a: 's,
-            for<'m> &'m StreamModelBody: IntoStream<
-                    crate::modules::generic::schedule::Empty<()>,
-                    StreamCalls<'c>,
-                    &'s mut StreamBodyState<'a>,
-                >,
-        {
-        }
-
-        assert_body_stream::<'static, 'static, 'static>();
-        assert_first_attention_stream::<'static, 'static, 'static>();
-        assert_second_attention_stream::<'static, 'static, 'static>();
-        assert_first_layer_stream::<'static, 'static, 'static>();
-        assert_second_layer_stream::<'static, 'static, 'static>();
-        assert_interleave_stream::<'static, 'static, 'static>();
     }
 
     #[device(chip = 1)]
@@ -2169,30 +1875,5 @@ mod tests {
             })
             .collect();
         assert_eq!(actual, expected);
-    }
-
-    /// One scheduled body entry receives both paired contexts and tiles nine live rows as 8+1.
-    #[tokio::test]
-    #[ignore = "needs an RNGD device"]
-    async fn schedules_paired_contexts_once_over_eight_plus_one_rows() {
-        let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
-        let (first, second, tokens) = (11, 22, ());
-        let live = Live::<(), OverrideRows>::over(9);
-        let calls = (
-            Call::new(&first, &tokens, live),
-            Call::new(&second, &tokens, live),
-        );
-        let observed = std::sync::Mutex::new(Vec::new());
-        let body = ScheduledProbe {
-            observed: &observed,
-        };
-        let scheduled = Scheduled(&body);
-        Module::forward(&scheduled, &mut device, calls, &mut (), ());
-
-        assert_eq!(
-            *observed.lock().unwrap(),
-            [((11, 22), vec![(0, 8), (8, 1)])]
-        );
     }
 }
