@@ -1,6 +1,6 @@
 //! Affine maps of each element: a scale and a shift, and decoded image values into [0, 1].
 
-use super::{Float, Rows, Segment, Width, Window};
+use super::{Segment, Width, Window};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::pointwise::clamp::Clamp;
@@ -16,10 +16,18 @@ impl<S: M + 'static> Op<&HbmTensor<f32, m![1], S>> for Denormalize {
 
     /// Each window `x / 2 + 1 / 2`, then held in [0, 1], in two DM round trips.
     fn forward(&self, device: &mut Device, input: &HbmTensor<f32, m![1], S>) -> Self::Output {
-        type Half = F32<{ 0.5f32.to_bits() as usize }>;
         type Unit = Clamp<F32<{ 0.0f32.to_bits() as usize }>, F32<{ 1.0f32.to_bits() as usize }>>;
         Window::<S>::map(device, [input], |device, [input]| {
-            let scaled = Rescale::<Half, Half>::window(device, &input);
+            let scaled = Window::<S>::stream(&mut device.main, &input)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.5f32)
+                .vector_fp_binary(FpBinaryOp::AddF, 0.5f32)
+                .vector_widen_concat::<
+                    m![{ Width<S> } % ({ Segment<S> }) / 8],
+                    m![{ Width<S> } % 8],
+                >()
+                .vector_final()
+                .commit_trim::<m![{ Width<S> } % 8]>()
+                .commit();
             Unit::window(device, &scaled)
         })
     }
@@ -27,11 +35,11 @@ impl<S: M + 'static> Op<&HbmTensor<f32, m![1], S>> for Denormalize {
 
 /// Apply elementwise `input * scale + shift` with scalar broadcast.
 #[derive(DeviceSend)]
-pub struct Rescale<Scale = HbmTensor<f32, m![1], m![1]>, Shift = HbmTensor<f32, m![1], m![1]>> {
+pub struct Rescale {
     /// Multiplicative scalar.
-    pub scale: Scale,
+    pub scale: HbmTensor<f32, m![1], m![1]>,
     /// Additive scalar.
-    pub shift: Shift,
+    pub shift: HbmTensor<f32, m![1], m![1]>,
 }
 
 impl<S: M> Op<&HbmTensor<f32, m![1], S>> for Rescale {
@@ -39,23 +47,6 @@ impl<S: M> Op<&HbmTensor<f32, m![1], S>> for Rescale {
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], S>) -> Self::Output {
         todo!("NPU elementwise input * scale + shift with scalar broadcast")
-    }
-}
-
-/// [`F32`] scalars, fixed when the kernel compiles.
-impl<const SCALE: usize, const SHIFT: usize> Rescale<F32<SCALE>, F32<SHIFT>> {
-    /// A window scaled, then shifted, in one DM round trip.
-    fn window<D: Float, S: M + 'static, Chips: M>(
-        device: &mut Device,
-        input: &Rows<D, S, Chips>,
-    ) -> Rows<f32, S, Chips> {
-        Window::<S>::stream(&mut device.main, input)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), f32::from(F32::<SCALE>))
-            .vector_fp_binary(FpBinaryOp::AddF, f32::from(F32::<SHIFT>))
-            .vector_widen_concat::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_final()
-            .commit_trim::<m![{ Width<S> } % 8]>()
-            .commit()
     }
 }
 
