@@ -465,21 +465,42 @@ mod tests {
     ) -> Rows<Sequence, Hidden> {
         norm.forward(device, (input, modulation))
     }
-    /// Each row's RMS normalization rounds to BF16 before its timestep's modulation, which rounds
-    /// again: both roundings as the host computes them, within one BF16 step of a near tie.
+    /// RMS normalization rounds before modulation, including a value that differs from one rounding.
     #[tokio::test(flavor = "current_thread")]
     async fn rounds_the_norm_before_the_modulation() {
         let _lease = DEVICE.lock().await;
         let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
         let width = Hidden::SIZE;
-        let inputs: Vec<bf16> = random(Sequence::SIZE * width, 0x2545_f491_4f6c_dd1d)
+        let mut inputs: Vec<bf16> = random(Sequence::SIZE * width, 0x2545_f491_4f6c_dd1d)
             .iter()
             .enumerate()
             .map(|(index, v)| bf16::from_f32(v.to_f32() * (1 << (index / width % 4 * 3)) as f32))
             .collect();
-        let weight = random(width, 0x9e37_79b9_7f4a_7c15);
-        let shift = random(width, 0x0123_4567_89ab_cdef);
-        let scale = random(width, 0x7f4a_7c15_9e37_79b9);
+        let mut weight = random(width, 0x9e37_79b9_7f4a_7c15);
+        let mut shift = random(width, 0x0123_4567_89ab_cdef);
+        let mut scale = random(width, 0x7f4a_7c15_9e37_79b9);
+        for (column, value) in inputs[..width].iter_mut().enumerate() {
+            *value = bf16::from_f32(if column % 2 == 0 { 1.0 } else { 2.0 });
+        }
+        weight[0] = bf16::from_f32(1.0);
+        shift[0] = bf16::from_f32(0.0);
+        scale[0] = bf16::from_f32(1.0 / 64.0);
+        let raw = 1.0 / (2.5_f64 + 1e-5).sqrt();
+        let normalized = bf16::from_f32(raw as f32);
+        let twice = bf16::from_f32(normalized.to_f32() * (1.0 + scale[0].to_f32()));
+        let once = bf16::from_f32((raw * (1.0 + f64::from(scale[0].to_f32()))) as f32);
+        assert_ne!(
+            twice.to_bits(),
+            once.to_bits(),
+            "fixture must distinguish rounding"
+        );
+        // The intermediate and final values are away from BF16 rounding ties.
+        let below = bf16::from_bits(normalized.to_bits() - 1).to_f32();
+        let step = f64::from(normalized.to_f32() - below);
+        assert!((raw - f64::from(normalized.to_f32() + below) / 2.0).abs() > step / 32.0);
+        let midpoint = f64::from(twice.to_f32() + once.to_f32()) / 2.0;
+        let step = f64::from(twice.to_f32() - once.to_f32());
+        assert!((f64::from(normalized.to_f32()) * (65.0 / 64.0) - midpoint).abs() > step / 64.0,);
         let vector = async |device: &mut Device, values: &[bf16]| {
             HostTensor::<bf16, m![Hidden]>::from_vec(values.to_vec())
                 .to_hbm(&mut device.pdma)
@@ -502,6 +523,7 @@ mod tests {
             .await
             .unwrap()
             .into_vec();
+        assert_eq!(output[0].to_bits(), twice.to_bits());
         let rounded = |x: f64| f64::from(bf16::from_f32(x as f32).to_f32());
         for (row, values) in inputs.chunks_exact(width).enumerate() {
             let mean = values
