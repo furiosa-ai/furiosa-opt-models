@@ -408,25 +408,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every chip receives the adjacent-pair FP32 sum, narrowed only after the final round.
     #[tokio::test(flavor = "current_thread")]
     async fn rounds_after_sum() {
+        let _lease = DEVICE.lock().await;
         let mut device = Device::new(sum4.topology()).unwrap();
-        let input = HostTensor::<bf16, m![{ Symbol<Shard<4>> }, Hidden]>::from_vec(
-            [256.0_f32, 1.0, -256.0, 1.0]
-                .into_iter()
-                .flat_map(|value| iter::repeat_n(bf16::from_f32(value), Hidden::SIZE)),
-        )
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let output = launch(sum4, (&mut device, input))
+        for [a, b, c, d] in [
+            [256.0_f32, 1.0, -256.0, 1.0],
+            [2.0_f32.powi(30), 1.0, -2.0_f32.powi(30), 1.0],
+        ] {
+            let expected = bf16::from_f32((a + b) + (c + d));
+            let input = HostTensor::<bf16, m![{ Symbol<Shard<4>> }, Hidden]>::from_vec(
+                [a, b, c, d]
+                    .into_iter()
+                    .flat_map(|value| iter::repeat_n(bf16::from_f32(value), Hidden::SIZE)),
+            )
+            .to_hbm(&mut device.pdma)
             .await
-            .unwrap()
-            .to_host::<m![{ Symbol<Shard<4>> }, Hidden]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        assert!(output.iter().all(|value| *value == bf16::from_f32(2.0)));
+            .unwrap();
+            let output = launch(sum4, (&mut device, input))
+                .await
+                .unwrap()
+                .to_host::<m![{ Symbol<Shard<4>> }, Hidden]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            for chip in output.chunks_exact(Hidden::SIZE) {
+                assert!(
+                    chip.iter()
+                        .all(|value| value.to_bits() == expected.to_bits())
+                );
+            }
+        }
     }
 
     #[device(chip = 4)]
