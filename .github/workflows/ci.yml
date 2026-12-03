@@ -31,7 +31,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       build: ${{ github.event_name != 'merge_group' }}
-      wheel: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
+      wheel: ${{ github.event_name == 'pull_request' }}
     permissions: {actions: read, contents: write, packages: read}
 
   lint:
@@ -48,6 +48,16 @@ jobs:
       (github.event.action != 'labeled' || github.event.label.name == 'bench')
     uses: ./.github/workflows/test.yml
     permissions: {contents: read, packages: read}
+
+  contracts:
+    needs: build
+    if: >-
+      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
+      (github.event.action != 'labeled' || github.event.label.name == 'bench')
+    uses: ./.github/workflows/contracts.yml
+    permissions: {contents: read, packages: read}
+    with:
+      run: pull-request
 
   bench:
     if: >-
