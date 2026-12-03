@@ -22,6 +22,14 @@ jobs:
       - run: cargo fmt --all --check
       - run: uv run --only-group dev ruff check .
       - run: uv run --only-group dev ruff format --check .
+      - run: >-
+          uv run --only-group dev --with typing-extensions pytest --noconftest --import-mode=importlib
+          integrations/furiosa-opt-vllm/tests/test_batch.py
+          integrations/furiosa-opt-sglang/tests/test_batch.py
+        env:
+          PYTHONPATH: integrations/furiosa-opt-vllm:integrations/furiosa-opt-sglang
+      - run: >-
+          uv run --only-group dev pytest integrations/furiosa-opt-sglang/tests/test_features.py
       - run: uv run --only-group dev mkdocs build --strict
       # Flags are in lychee.toml; links to this repository's files resolve against the checkout.
       - uses: lycheeverse/lychee-action@v2
