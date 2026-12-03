@@ -417,16 +417,18 @@ where
         let slab: Weight<I, O, R, Chips> = self.0.weight.tile::<Chunked<I, O, R>>(device, pass);
         let offsets = self.0.bias.pass(device, pass);
         // Block b contracts while block b + 1 fills and block b + 2 arrives.
-        for pair in 0..blocks / 2 {
-            let block = 2 * pair;
-            let register = fill(device, &first);
-            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
-            let next = fill(device, &second);
-            rows.to_dm(device, (block + 2).min(blocks - 1), &mut first);
-            store(device, &kept, block);
-            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &next, &mut held);
-            rows.to_dm(device, (block + 3).min(blocks - 1), &mut second);
-            store(device, &held, block + 1);
+        if const { <Bs<R> as M>::SIZE >= 2 } {
+            for pair in 0..blocks / 2 {
+                let block = 2 * pair;
+                let register = fill(device, &first);
+                Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
+                let next = fill(device, &second);
+                rows.to_dm(device, (block + 2).min(blocks - 1), &mut first);
+                store(device, &kept, block);
+                Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &next, &mut held);
+                rows.to_dm(device, (block + 3).min(blocks - 1), &mut second);
+                store(device, &held, block + 1);
+            }
         }
         if const { <Bs<R> as M>::SIZE % 2 == 1 } {
             let register = fill(device, &first);

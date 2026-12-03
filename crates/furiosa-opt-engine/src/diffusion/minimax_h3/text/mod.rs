@@ -10,7 +10,7 @@ use std::{io, sync::Arc};
 
 use budget::Fit;
 pub(crate) use budget::Limits;
-use text::launch::{Cache, ChunkRows, Hidden, Tokens};
+use text::launch::{Cache, Causal, Chunk, ChunkRows, HiddenChunk, Tokens};
 pub(crate) use weights::Weights;
 
 mod budget;
@@ -25,6 +25,7 @@ type P = Parallel<4>;
 pub(crate) struct Encoder {
     embedding: Resident<text::Embedding>,
     positions: Resident<text::position::Positions>,
+    causal: Causal,
     layers: [Resident<text::Layer>; text::LAYERS],
     device: SharedDevice,
     capacity: usize,
@@ -62,13 +63,14 @@ impl Encoder {
             Loadable::<(
                 &mut Device,
                 &kernel::Layer<'_, '_>,
-                &request::Row,
+                &Chunk,
                 &mut Cache,
-                Hidden,
+                HiddenChunk,
             )>::load(kernel::layer, device)
             .map_err(io::Error::other)?;
             Ok(())
         })?;
+        let causal = device.with_device(|device| block_on(Causal::new(device)))?;
         let available = || device.with_device(|device| Ok(device.memory().usage().available));
         let start = available()?;
         device.upload(&embedding)?;
@@ -101,6 +103,7 @@ impl Encoder {
         Ok(Self {
             embedding,
             positions,
+            causal,
             layers,
             device,
             capacity,
@@ -129,31 +132,21 @@ impl Encoder {
             self.device.upload(&self.layers[0])?;
         }
         let ready = self.device.admit(&self.embedding)?.landed().await?;
-        let mut flight = Flight::new(Arc::clone(&request), request.tokens().len());
+        let mut flight = Flight::new(Arc::clone(&request), request.chunks().len());
         self.device.launch(ready, |launches, embedding| {
-            for tokens in request.tokens() {
+            for chunk in request.chunks() {
                 let (output, work) = launches.forward_tracked(
                     kernel::Embed(embedding),
                     kernel::embedding,
                     (),
                     &mut (),
-                    tokens,
+                    chunk.tokens(),
                 )?;
                 flight.accepted(output.into_buffer(), work);
             }
             Ok(())
         })?;
-        let embedded = flight.finish().await?;
-        let row_bytes = text::Hidden::SIZE * size_of::<bf16>();
-        let mut rows = (0..request.rows().len())
-            .map(|at| {
-                let start = (at % ChunkRows::SIZE) * row_bytes;
-                embedded[at / ChunkRows::SIZE]
-                    .alias(start..start + row_bytes)
-                    .map_err(io::Error::other)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        drop(embedded);
+        let mut rows = flight.finish().await?;
         for (at, layer) in self.layers.iter().enumerate() {
             // At most the preceding/current/next streamed layer is resident. Prefetch precedes
             // waiting for the current layer's own upload and the shared input's readiness.
@@ -163,21 +156,26 @@ impl Encoder {
             let pair = layer.pair(&self.positions);
             let ready = self.device.admit(&pair)?.landed().await?;
             for input in &rows {
-                let input: Hidden = alias(input, ..)?;
+                let input: HiddenChunk = alias(input, ..)?;
                 input.ready().await.map_err(io::Error::other)?;
             }
             // Retain original input owners and all metadata/cache owners through every accepted
             // launch, including an error after a partially submitted layer and cancellation.
             let cache = request.cache()?;
-            let mut flight = Flight::new((rows, Arc::clone(&request), cache), request.rows().len());
+            let mut flight =
+                Flight::new((rows, Arc::clone(&request), cache), request.chunks().len());
             self.device.launch(ready, |launches, (layer, positions)| {
-                for (at, row) in request.rows().iter().enumerate() {
+                for (at, chunk) in request.chunks().iter().enumerate() {
                     let (rows, _, cache) = flight.held_mut();
-                    let input: Hidden = alias(&rows[at], ..)?;
+                    let input: HiddenChunk = alias(&rows[at], ..)?;
                     let (output, work) = launches.forward_tracked(
-                        kernel::Layer { layer, positions },
+                        kernel::Layer {
+                            layer,
+                            positions,
+                            causal: &self.causal,
+                        },
                         kernel::layer,
-                        row,
+                        chunk,
                         cache,
                         input,
                     )?;
@@ -190,7 +188,11 @@ impl Encoder {
                 self.layers[at - 1].to_host()?;
             }
             if at + 1 == text::LAYERS {
-                return Ok(Output { flight, window });
+                return Ok(Output {
+                    flight,
+                    window,
+                    rows: request.rows(),
+                });
             }
             rows = flight.finish().await?;
         }
@@ -206,6 +208,7 @@ pub(crate) struct Prepared(Arc<request::Request>);
 pub(crate) struct Output {
     flight: Flight<(Vec<HbmBuffer>, Arc<request::Request>, Cache)>,
     window: Window,
+    rows: usize,
 }
 
 impl Output {
@@ -214,8 +217,21 @@ impl Output {
     }
 
     pub(crate) async fn finish(self) -> io::Result<Vec<HbmBuffer>> {
-        let Self { flight, mut window } = self;
-        let rows = flight.finish().await?;
+        let Self {
+            flight,
+            mut window,
+            rows,
+        } = self;
+        let chunks = flight.finish().await?;
+        let row_bytes = text::Hidden::SIZE * size_of::<bf16>();
+        let rows = (0..rows)
+            .map(|at| {
+                let start = (at % ChunkRows::SIZE) * row_bytes;
+                chunks[at / ChunkRows::SIZE]
+                    .alias(start..start + row_bytes)
+                    .map_err(io::Error::other)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         if window.owner.fit.resident < text::LAYERS {
             window.owner.layers[text::LAYERS - 1].to_host()?;
         }
