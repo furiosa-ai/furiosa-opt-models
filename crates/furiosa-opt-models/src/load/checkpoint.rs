@@ -505,9 +505,7 @@ pub(super) mod tests {
 
     axes![V = 8, H = 4];
 
-    /// A leaf on host: the value a checkpoint tensor converts to, which an HBM leaf uploads. The
-    /// write of a tensor stored from byte `0xff` submits a copy that fails as a device failing
-    /// after it took the copy, one from `0xfe` a copy that fails as a device refusing it before.
+    /// A host leaf whose writes from byte `0xff` poison the update and from `0xfe` refuse it.
     pub(in crate::load) struct Value<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         pub(in crate::load) HostTensor<D, m![{ C }, { S }]>,
     );

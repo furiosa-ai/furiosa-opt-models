@@ -55,12 +55,16 @@ where
         let mut context = Context::new(self.device.as_deref_mut());
         // `T` is named: an inferred tree type makes the solver try every `&mut _` impl of `Load`.
         let pass = <&mut T as Load<_>>::load(&mut context, (&mut *self.tree, &self.received));
+        let resumable = context.resumable();
         for rule in context.into_rules() {
             if !(rule.untouched() && self.rules.contains_key(&rule.tree)) {
                 self.rules.insert(rule.tree.clone(), rule);
             }
         }
-        let pass = pass.map(|_| ());
+        let pass = match pass.map(|_| ()) {
+            Err(error) if !resumable => return Err(Failed::Poisoned(error)),
+            pass => pass,
+        };
         match &pass {
             Ok(()) => {}
             Err(LoadError::Unexpected(names)) => self.unexpected.extend(names.iter().cloned()),

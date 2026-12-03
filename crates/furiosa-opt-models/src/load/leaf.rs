@@ -67,7 +67,7 @@ impl<'t, D: MaterializableScalar, C: M + 'static, S: M + 'static>
         context: &mut Context<'_>,
         (into, from): (&'t mut HbmTensor<D, C, S>, HbmTensor<D, C, S>),
     ) -> Result<Self, LoadError> {
-        // A read into ordinary memory ends inside `submit`, so the write copies what it read.
+        // Pageable reads complete during submission; a refused read must not reach the write.
         let mut host = HostBuffer::from_vec(vec![0; HbmTensor::<D, C, S>::size()]);
         let read = context.device().pdma.to_host([(&from, &mut host)]).submit();
         context.submitted(read)?;

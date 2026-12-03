@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::mem;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
+use std::task::{Poll, Waker};
 
 use furiosa_opt_std::prelude::{Device, HbmBuffer, HbmTensor, HostTensor, M, MaterializableScalar};
 use safetensors::Dtype;
@@ -23,6 +25,7 @@ pub struct Context<'d> {
     /// Every name read, in order: a rule read the names read since it started.
     read: Vec<String>,
     strict: Option<Strict>,
+    resumable: bool,
     rules: Vec<Rule>,
     stack: Option<Stack>,
 }
@@ -249,7 +252,7 @@ struct Stack {
 }
 
 /// Tree path, checkpoint name, and the scopes a traversal is in.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Cursor {
     tree: Vec<String>,
     path: Vec<String>,
@@ -284,6 +287,7 @@ impl<'d> Context<'d> {
             ties: Ties::default(),
             read: Vec::new(),
             strict: None,
+            resumable: true,
             rules: Vec::new(),
             stack: None,
         }
@@ -450,9 +454,8 @@ impl<'d> Context<'d> {
         }
     }
 
-    /// Every traversal of `source`: the outermost one runs `visit` and waits for every copy its
-    /// leaves submitted, then fails with the first copy that failed, else as `visit` failed, else
-    /// with each name below its root that nothing read or ignored; nested ones only run `visit`.
+    /// The outermost traversal drains its copies on return or unwind; nested ones only visit.
+    /// Copy failures precede traversal failures, which precede unread names.
     pub fn checkpoint<R>(
         &mut self,
         source: &Checkpoint,
@@ -461,20 +464,30 @@ impl<'d> Context<'d> {
         if self.strict.is_some() {
             return visit(self);
         }
+        self.resumable = true;
+        let cursor = self.cursor.clone();
         self.strict = Some(Strict {
             root: self.name(),
             start: self.read.len(),
             ignore: Vec::new(),
             copies: Vec::new(),
         });
-        let result = visit(self);
+        let result = catch_unwind(AssertUnwindSafe(|| visit(self)));
         let Strict {
             root,
             start,
             ignore,
             copies,
         } = self.strict.take().expect("set above");
-        Self::wait(copies)?;
+        let ended = self.wait(copies);
+        let result = match result {
+            Ok(result) => result,
+            Err(panic) => {
+                self.cursor = cursor;
+                resume_unwind(panic)
+            }
+        };
+        ended?;
         let value = result?;
         let read: BTreeSet<&String> = self.read[start..].iter().collect();
         let unexpected: Vec<String> = source
@@ -617,23 +630,39 @@ impl<'d> Context<'d> {
         Ok(leaf)
     }
 
-    /// Takes `copy`, submitted into the storage of the leaf at the current position: the outermost
-    /// checkpoint traversal waits for it, and fails with it as the leaf's failure; a leaf loaded
-    /// outside one waits for it here. The submitted copy holds the host bytes it reads.
+    /// Completed copies report their result now; only pending copies wait at the traversal root.
+    /// Outside a traversal, every submitted copy is observed before returning.
     pub(crate) fn submitted(
         &mut self,
         copy: impl Future<Output = Result<(), furiosa_opt_std::Error>> + 'static,
     ) -> Result<(), LoadError> {
         let path = self.path();
-        let copy = async move {
+        let mut copy = Box::pin(async move {
             copy.await
                 .map_err(|source| LoadError::Device { path, source })
-        };
+        });
+        match copy
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(result) => {
+                if let Err(error) = &result {
+                    self.resumable &= error.resumable();
+                }
+                return result;
+            }
+            Poll::Pending => {}
+        }
         let Some(strict) = &mut self.strict else {
-            return Self::wait([copy]);
+            return self.wait([copy]);
         };
-        strict.copies.push(Box::pin(copy));
+        strict.copies.push(copy);
         Ok(())
+    }
+
+    /// Whether every copy observed in this pass permits the update to continue.
+    pub(crate) fn resumable(&self) -> bool {
+        self.resumable
     }
 
     /// The reports of the rules this traversal ran.
@@ -655,12 +684,16 @@ impl<'d> Context<'d> {
 
     /// Waits for each of `copies` in turn: the first that failed, as the failure of its leaf.
     fn wait(
+        &mut self,
         copies: impl IntoIterator<Item: Future<Output = Result<(), LoadError>>>,
     ) -> Result<(), LoadError> {
         futures_executor::block_on(task::unconstrained(async move {
             let mut first = Ok(());
             for copy in copies {
                 let ended = copy.await;
+                if let Err(error) = &ended {
+                    self.resumable &= error.resumable();
+                }
                 first = first.and(ended);
             }
             first

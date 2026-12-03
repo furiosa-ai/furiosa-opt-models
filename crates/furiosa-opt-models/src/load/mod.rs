@@ -84,6 +84,21 @@ pub enum LoadError {
 }
 
 impl LoadError {
+    /// Whether this failure leaves an update available for another chunk.
+    pub(crate) fn resumable(&self) -> bool {
+        match self {
+            Self::Device {
+                source: furiosa_opt_std::Error::Invalid(_),
+                ..
+            }
+            | Self::Missing(_)
+            | Self::Unexpected(_)
+            | Self::InvalidData { .. }
+            | Self::Unsupported { .. } => true,
+            Self::Device { .. } => false,
+        }
+    }
+
     /// `Missing` of `names`, each once, in the order they were first missed.
     pub fn missing(names: impl IntoIterator<Item = String>) -> Self {
         let mut seen = BTreeSet::new();
