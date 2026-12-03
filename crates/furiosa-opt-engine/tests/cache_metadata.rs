@@ -51,10 +51,16 @@ fn layer_storage_sizes_keep_the_signed_i32_boundary() {
     );
     let error = cache.layer_sizes((1 << 25) + 1).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(error.to_string(), "cache blocks pass I32 byte offsets");
+    assert_eq!(
+        error.to_string(),
+        "cache layer 0 allocation needs 2147483712 bytes for 33554433 blocks of 64 bytes; I32 offsets allow at most 2147483648 bytes"
+    );
     let error = cache.layer_sizes(usize::MAX).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(error.to_string(), "cache blocks pass I32 byte offsets");
+    assert_eq!(
+        error.to_string(),
+        "cache layer 0 allocation overflows usize for 18446744073709551615 blocks of 64 bytes; I32 offsets allow at most 2147483648 bytes"
+    );
 }
 
 #[test]
@@ -63,14 +69,14 @@ fn rejects_duplicate_and_missing_layer_coverage() {
     cache.groups[1].layers = vec![2];
     assert_eq!(
         message(cache.validate().unwrap_err()),
-        "cache layer appears in more than one group"
+        "cache layer 2 is assigned to groups 0 and 1"
     );
 
     let mut cache = spec();
     cache.layer_count += 1;
     assert_eq!(
         message(cache.validate().unwrap_err()),
-        "cache spec does not cover every model layer"
+        "cache layer 3 has no group; layer_count is 4"
     );
 }
 
@@ -81,14 +87,14 @@ fn rejects_inconsistent_logical_group_metadata() {
     cache.pools[1].format = PageFormat::contiguous(vec![8, 4], 1).unwrap();
     assert_eq!(
         message(cache.validate().unwrap_err()),
-        "logical cache groups disagree on block size, attention kind, or window"
+        "logical cache group 0 disagrees between groups 0 and 1: (block=16, kind=Paged { window: None }) vs (block=8, kind=Paged { window: None })"
     );
 
     let mut cache = spec();
     cache.groups[1].logical_group = 2;
     assert_eq!(
         message(cache.validate().unwrap_err()),
-        "logical cache group IDs are not contiguous"
+        "logical cache group IDs must be contiguous from 0; expected 1, found 2"
     );
 }
 
@@ -100,7 +106,7 @@ fn sliding_window_is_part_of_logical_group_metadata() {
     };
     assert_eq!(
         message(cache.validate().unwrap_err()),
-        "logical cache groups disagree on block size, attention kind, or window"
+        "logical cache group 0 disagrees between groups 0 and 1: (block=16, kind=Paged { window: Some(16) }) vs (block=16, kind=Paged { window: None })"
     );
 }
 
@@ -110,14 +116,14 @@ fn rejects_overlapping_or_mis_sized_page_formats() {
     cache.pools[0].format.strides = vec![1, 1];
     assert_eq!(
         message(cache.validate().unwrap_err()),
-        "cache page strides overlap logical elements"
+        "cache pool 0: cache page axis 1 overlaps earlier elements: stride=1, occupied_extent=16"
     );
 
     let mut cache = spec();
     cache.pools[0].format.strides = vec![8, 1];
     assert_eq!(
         message(cache.validate().unwrap_err()),
-        "cache page format span differs from its pool size"
+        "cache pool 0: cache page format spans 124 bytes, but its pool page has 64 bytes"
     );
 }
 
@@ -132,7 +138,9 @@ fn refuses_recurrent_and_encoder_cache_kinds_for_serving() {
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert_eq!(
             error.to_string(),
-            "decoder serving supports paged cache groups only"
+            format!(
+                "decoder serving supports paged cache groups only; group 0 (logical group 0) has kind {kind:?}"
+            )
         );
     }
 }
