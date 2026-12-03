@@ -286,7 +286,7 @@ mod tests {
             })
         });
         assert!(matches!(result, Err(LoadError::Device {
-            path, source: furiosa_opt_std::Error::ForeignBuffer,
+            path, source: furiosa_opt_std::Error::Device(_),
         }) if path == "weight"));
         assert_eq!(
             host::<f32, m![1], m![O, I], m![O, I]>(&destination, &mut device).into_vec(),
