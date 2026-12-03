@@ -907,6 +907,94 @@ pub(crate) mod tests {
     ) -> HbmTensor<bf16, Chip, m![R, Out]> {
         linear.forward(device, input)
     }
+
+    #[device(chip = 1)]
+    fn biased_slab<In: AxisName, Out: AxisName, R: AxisName>(
+        device: &mut Device,
+        parameters: (
+            &HbmTensor<bf16, Chip, m![Out, In]>,
+            &HbmTensor<f32, Chip, m![Out, 1 # 8]>,
+        ),
+        input: &HbmTensor<bf16, Chip, m![R, In]>,
+    ) -> HbmTensor<bf16, Chip, m![R, Out]> {
+        let input: DmTensor<bf16, Chip, m![1], m![In / 16 # 256], m![R, In % 16]> =
+            input.to_dm(&mut device.tdma);
+        let projected = linear::kernel::Biased::<R>(PhantomData)
+            .forward(&mut *device, (parameters, input.view()));
+        let mut output = HbmTensor::new();
+        projected
+            .view()
+            .to_hbm_view(&mut device.tdma, output.view_mut());
+        output
+    }
+
+    /// Slab and row projections add the FP32 bias before the only BF16 rounding.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rounds_after_bias() {
+        type In = geometry::Hidden<2048>;
+        type Out = geometry::ProjectionWidth<3072>;
+        type R = axis::Rows<128>;
+        let _lease = DEVICE.lock().await;
+        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let weight = HostTensor::<bf16, m![Out, In]>::from_vec(
+            (0..Out::SIZE * In::SIZE)
+                .map(|at| {
+                    bf16::from_f32(match at % In::SIZE {
+                        0 => 1.0,
+                        1 => 1.0 / 512.0,
+                        _ => 0.0,
+                    })
+                })
+                .collect(),
+        )
+        .to_hbm::<Chip, _>(&mut device.pdma)
+        .await
+        .unwrap();
+        let bias = HostTensor::<f32, m![Out]>::from_vec(vec![1.0 / 256.0; Out::SIZE]);
+        let slab_bias = bias
+            .to_hbm::<Chip, m![Out, 1 # 8]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let linear = linear::Biased::new(
+            weight,
+            bias.to_hbm::<Chip, _>(&mut device.pdma).await.unwrap(),
+        );
+        let input = HostTensor::<bf16, m![R, In]>::from_vec(
+            (0..R::SIZE * In::SIZE)
+                .map(|at| bf16::from_f32(if at % In::SIZE < 2 { 1.0 } else { 0.0 }))
+                .collect(),
+        )
+        .to_hbm::<Chip, _>(&mut device.pdma)
+        .await
+        .unwrap();
+        let expected = bf16::from_f32(1.0 + 1.0 / 512.0 + 1.0 / 256.0).to_bits();
+        assert_eq!(expected, 0x3f81);
+        assert_ne!(
+            expected,
+            bf16::from_f32(bf16::from_f32(1.0 + 1.0 / 512.0).to_f32() + 1.0 / 256.0).to_bits(),
+        );
+        let rows = launch(project_biased, (&mut device, &linear, &input))
+            .await
+            .unwrap()
+            .to_host::<m![R, Out]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let slab = launch(
+            biased_slab,
+            (&mut device, (&linear.weight, &slab_bias), &input),
+        )
+        .await
+        .unwrap()
+        .to_host::<m![R, Out]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+        for output in [rows, slab] {
+            assert!(output.iter().all(|value| value.to_bits() == expected));
+        }
+    }
+
     #[device(chip = 1)]
     fn project_unrounded<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
