@@ -31,7 +31,7 @@ jobs:
     with:
       build: ${{ github.event_name != 'merge_group' }}
       wheel: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
-    permissions: {actions: read, contents: write}
+    permissions: {actions: read, contents: write, packages: read}
 
   lint:
     if: >-

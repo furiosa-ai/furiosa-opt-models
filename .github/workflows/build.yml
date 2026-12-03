@@ -12,7 +12,12 @@ on:
         type: boolean
         default: true
 
-permissions: {contents: read}
+permissions: {contents: read, packages: read}
+
+# A job container runs a step with `sh` unless told otherwise, and the steps are bash.
+defaults:
+  run:
+    shell: bash
 
 env:
   GH_TOKEN: ${{ github.token }}
@@ -26,9 +31,15 @@ jobs:
   # Building needs no RNGD, so every job here runs on a CPU runner and leaves the chips to the tests.
   compiler:
     if: inputs.build
-    runs-on: furiosa-opt-models-runner
+    runs-on: furiosa-opt-models-container
+    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
     timeout-minutes: 30
-    permissions: {actions: read, contents: write}
+    permissions: {actions: read, contents: write, packages: read}
     env:
       CARGO_INCREMENTAL: '1'
     steps:
@@ -43,7 +54,7 @@ jobs:
   package:
     name: ${{ matrix.package }}
     needs: compiler
-    permissions: {contents: read}
+    permissions: {contents: read, packages: read}
     strategy:
       fail-fast: false
       matrix:
@@ -51,7 +62,13 @@ jobs:
           - {package: models, packages: -p furiosa-opt-models}
           # The engine's job also builds its binding's tests, which reach the kernels it serves.
           - {package: engine, packages: -p furiosa-opt-engine -p furiosa-opt-python}
-    runs-on: furiosa-opt-models-runner
+    runs-on: furiosa-opt-models-container
+    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
     # A new compiler revision compiles every kernel once; later runs compile only changed kernels.
     timeout-minutes: 90
     steps:
@@ -135,8 +152,14 @@ jobs:
   wheel:
     if: inputs.build && inputs.wheel
     needs: compiler
-    permissions: {contents: read}
-    runs-on: furiosa-opt-models-runner
+    permissions: {contents: read, packages: read}
+    runs-on: furiosa-opt-models-container
+    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -185,7 +208,13 @@ jobs:
   # findings not fixed yet.
   clippy:
     needs: compiler
-    runs-on: furiosa-opt-models-runner
+    runs-on: furiosa-opt-models-container
+    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
     timeout-minutes: 30
     env:
       # cargo-furiosa-opt names the backend for its builds; a plain cargo build names it here.
