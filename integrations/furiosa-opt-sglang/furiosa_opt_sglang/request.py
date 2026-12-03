@@ -5,16 +5,33 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Final, Literal, assert_never, cast
 
+from fastapi import HTTPException, Request
 from jinja2.sandbox import ImmutableSandboxedEnvironment
-from pydantic import Field
+from pydantic import Field, JsonValue
 from sglang.srt.entrypoints.openai.protocol import RerankContent
-from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+from sglang.srt.managers.io_struct import (
+    BeginWeightUpdateReqInput,
+    CheckWeightsReqInput,
+    DestroyWeightsUpdateGroupReqInput,
+    EmbeddingReqInput,
+    EndWeightUpdateReqInput,
+    GenerateReqInput,
+    GetWeightsByNameReqInput,
+    InitWeightsSendGroupForRemoteInstanceReqInput,
+    InitWeightsUpdateGroupReqInput,
+    SendWeightsToRemoteInstanceReqInput,
+    UpdateWeightFromDiskReqInput,
+    UpdateWeightsFromDistributedReqInput,
+    UpdateWeightsFromIPCReqInput,
+    UpdateWeightsFromTensorReqInput,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 from furiosa_opt_sglang.batch import admit
-from furiosa_opt_sglang.platform import Served, Unset
+from furiosa_opt_sglang.platform import Refused, Served, Unset
 
 if TYPE_CHECKING:
+    from sglang.srt.entrypoints.engine import Engine
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from transformers import PretrainedConfig
 
@@ -23,6 +40,41 @@ if TYPE_CHECKING:
 GREEDY: Final = "serves only greedy decoding, without logprobs or logit changes"
 EMBEDS: Final = "takes token IDs, not input embeddings"
 OVERRIDES: Final = "takes token IDs, without embedding overrides"
+
+
+def refuse_weights(
+    manager: TokenizerManager,
+    obj: (
+        UpdateWeightFromDiskReqInput
+        | UpdateWeightsFromTensorReqInput
+        | UpdateWeightsFromDistributedReqInput
+        | UpdateWeightsFromIPCReqInput
+        | GetWeightsByNameReqInput
+        | CheckWeightsReqInput
+        | BeginWeightUpdateReqInput
+        | EndWeightUpdateReqInput
+        | InitWeightsUpdateGroupReqInput
+        | DestroyWeightsUpdateGroupReqInput
+        | InitWeightsSendGroupForRemoteInstanceReqInput
+        | SendWeightsToRemoteInstanceReqInput
+    ),
+    request: Request | None = None,
+) -> None:
+    """Refuse framework weight controls before they can inspect or mutate an empty torch model."""
+    _ = manager, obj, request
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            "furiosa-opt-sglang keeps weights in the engine; "
+            "framework weight controls are unsupported"
+        ),
+    )
+
+
+def validate_rpc(engine: Engine, method: str, **kwargs: JsonValue) -> None:
+    _ = engine, kwargs
+    if method in {"save_remote_model", "save_sharded_model"}:
+        raise Refused(method, "keeps weights in the engine; torch weight export is unsupported")
 
 
 class Generation(Served):
