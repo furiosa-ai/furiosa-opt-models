@@ -945,7 +945,7 @@ pub(crate) mod tests {
                         _ => 0.0,
                     })
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
         )
         .to_hbm::<Chip, _>(&mut device.pdma)
         .await
@@ -962,7 +962,7 @@ pub(crate) mod tests {
         let input = HostTensor::<bf16, m![R, In]>::from_vec(
             (0..R::SIZE * In::SIZE)
                 .map(|at| bf16::from_f32(if at % In::SIZE < 2 { 1.0 } else { 0.0 }))
-                .collect(),
+                .collect::<Vec<_>>(),
         )
         .to_hbm::<Chip, _>(&mut device.pdma)
         .await
