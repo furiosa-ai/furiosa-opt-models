@@ -4,7 +4,6 @@
 
 use crate::Module;
 use crate::load::Load;
-use crate::modules::generic::schedule::{IntoStream, RowWise, Stream};
 use crate::ops::collective::{AllGather, AllReduce, Exchange, InTiles, Whole};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::{Parallel, Parallelism as Placement, Replicated};
@@ -42,19 +41,6 @@ where
     fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Self::Output {
         let partial = self.operation.forward(&mut *device, env, &mut (), input);
         AllReduce::<P>::default().forward(device, env, &mut (), partial)
-    }
-}
-
-/// A row-parallel projection runs once for each upstream tile, preserving its batch extent.
-impl<'m, 's, U: Stream, E: Copy, L, P: Placement> IntoStream<U, E, &'s mut ()>
-    for &'m RowParallel<L, P>
-where
-    RowWise<'s, &'m RowParallel<L, P>, E, (), U>: Stream,
-{
-    type Stream = RowWise<'s, &'m RowParallel<L, P>, E, (), U>;
-
-    fn into_stream(self, env: E, state: &'s mut (), upstream: U) -> Self::Stream {
-        RowWise::new(self, env, state, upstream)
     }
 }
 

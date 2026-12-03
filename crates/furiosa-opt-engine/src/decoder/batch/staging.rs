@@ -644,16 +644,8 @@ mod tests {
                     .await)
                     .map_err(io::Error::other)?;
                 let overrides = match block {
-                    0 => vec![EmbeddingOverride::new(
-                        1,
-                        2,
-                        word_buffer(&mut device, &[101]).await?,
-                    )],
-                    _ => vec![EmbeddingOverride::new(
-                        0,
-                        2,
-                        word_buffer(&mut device, &[201, 202]).await?,
-                    )],
+                    0 => vec![(1, word_buffer(&mut device, &[101]).await?)],
+                    _ => vec![(0, word_buffer(&mut device, &[201, 202]).await?)],
                 };
                 requests.push(Request {
                     rows: vec![vec![u32::try_from(block).unwrap()]],
@@ -710,6 +702,7 @@ mod tests {
             let limits = Limits {
                 window: 64,
                 rows: Envelope::SIZE,
+                prompt_slots: None,
                 cache: CacheSpec {
                     pools: vec![
                         Pool {
@@ -769,8 +762,9 @@ mod tests {
                 axis::Rows<1>,
                 axis::Rows<1>,
                 axis::Rows<1>,
-                1,
-            >(0)?;
+                axis::Rows<1>,
+                axis::Rows<4>,
+            >(0, furiosa_opt_models::ops::attention::full::paged::Tiling::Adaptive)?;
             let second_attention = batch.operands::<
                 Envelope,
                 axis::Rows<16>,
@@ -778,8 +772,9 @@ mod tests {
                 axis::Rows<1>,
                 axis::Rows<1>,
                 axis::Rows<1>,
-                1,
-            >(1)?;
+                axis::Rows<1>,
+                axis::Rows<4>,
+            >(1, furiosa_opt_models::ops::attention::full::paged::Tiling::Adaptive)?;
             assert_ne!(first_attention, second_attention);
             let reads = [(vec![71, 72], 4)];
             let (staged, views) = batch

@@ -5,7 +5,6 @@ use super::{
 };
 use crate::Op;
 use crate::load::Load;
-use crate::modules::generic::schedule::{self, IntoStream, RowWise};
 use crate::ops::normalization::{Chunk, Cluster, FeatureSlices, Spread};
 use crate::ops::vector::Zip;
 use crate::tensor::memory::residency::Residency;
@@ -57,20 +56,6 @@ impl<'x, Width: AxisName, Rows: AxisName, Chips: M + 'static>
             .commit_trim::<m![Width % 8]>()
             .commit();
         input.with(value)
-    }
-}
-
-/// A padded scalar scale streams as one row-wise operation per incoming tile.
-impl<'m, 's, U: schedule::Stream, Env, Chips: M + 'static> IntoStream<U, Env, &'s mut ()>
-    for &'m Scale<HbmTensor<f32, Chips, m![1 # 8]>>
-where
-    U: schedule::Stream,
-    RowWise<'s, &'m Scale<HbmTensor<f32, Chips, m![1 # 8]>>, Env, (), U>: schedule::Stream,
-{
-    type Stream = RowWise<'s, &'m Scale<HbmTensor<f32, Chips, m![1 # 8]>>, Env, (), U>;
-
-    fn into_stream(self, env: Env, state: &'s mut (), upstream: U) -> Self::Stream {
-        RowWise::new(self, env, state, upstream)
     }
 }
 

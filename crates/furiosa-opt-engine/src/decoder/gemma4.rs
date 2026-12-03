@@ -3,14 +3,12 @@
 
 use super::{Batch, CacheSpec, Decoder, Group, Kind, Layers, Limits, Output, Pool, Rows, Table};
 use crate::{AsyncModule, Checkpoint, Function, Load, LoadError, forward};
-use furiosa_opt_models::Branch;
+use furiosa_opt_models::Then;
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::gemma4::{self, full, sliding};
 use furiosa_opt_models::models::decoder::{Attention as AttentionGroup, Shape};
 use furiosa_opt_models::models::{Family, Implements};
 use furiosa_opt_models::modules::attention::key_value;
-use furiosa_opt_models::modules::generic::schedule::Scheduled;
-use furiosa_opt_models::modules::language::Call;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_models::ops::index::gather;
 use furiosa_opt_models::ops::index::scatter::Store;
@@ -20,7 +18,7 @@ use furiosa_opt_models::tensor::cache::{Block, Blocks};
 use furiosa_opt_models::tensor::live::Live;
 use furiosa_opt_models::tensor::memory::{Hbm, alias};
 use furiosa_opt_models::tensor::parallel::Chip;
-use furiosa_opt_models::{Module, Sequential};
+use furiosa_opt_models::{Branch, Module};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::{convert::Infallible, io, marker::PhantomData};
@@ -129,11 +127,15 @@ impl Decoder for Gemma4 {
     type Layers = ([FirstBlocks; gemma4::SLIDING], [SecondBlocks; gemma4::FULL]);
     type Adapter = Infallible;
 
-    fn limits(&self, _: Tiling) -> Limits {
+    fn limits(&self, tiling: Tiling) -> Limits {
         let (first, second) = layer_groups();
         Limits {
             window: self.config.positions,
             rows: CallRows::SIZE,
+            prompt_slots: match tiling {
+                Tiling::Fixed => None,
+                Tiling::Adaptive => Some(CallRows::SIZE),
+            },
             cache: CacheSpec {
                 pools: vec![
                     Pool {
@@ -172,11 +174,11 @@ impl Decoder for Gemma4 {
         }
         let first = storage[..gemma4::SLIDING]
             .iter()
-            .map(|layer| FirstBlocks::from_buffer(layer.alias(..).map_err(io::Error::other)?))
+            .map(|layer| FirstBlocks::from_buffers([layer.alias(..).map_err(io::Error::other)?]))
             .collect::<io::Result<Vec<_>>>()?;
         let second = storage[gemma4::SLIDING..]
             .iter()
-            .map(|layer| SecondBlocks::from_buffer(layer.alias(..).map_err(io::Error::other)?))
+            .map(|layer| SecondBlocks::from_buffers([layer.alias(..).map_err(io::Error::other)?]))
             .collect::<io::Result<Vec<_>>>()?;
         Ok((
             first
@@ -247,40 +249,25 @@ impl Decoder for Gemma4 {
                 (((attention, ()), (mlp, ())), ())
             });
         let store = Store;
-        let body = Sequential(&self.model.model.0, &store);
+        let body = Then(&self.model.model.0, &store);
+        let first_call_context = furiosa_opt_models::modules::attention::Context {
+            positions: first_context.positions,
+            write: first_context.write,
+            read: first_context.read,
+        };
+        let second_call_context = furiosa_opt_models::modules::attention::Context {
+            positions: second_context.positions,
+            write: second_context.write,
+            read: second_context.read,
+        };
+        let first_env = (&first_call_context, &live);
+        let second_env = (&second_call_context, &live);
+        let calls = (first_env, second_env);
         let mut hidden: HbmTensor<bf16, Chip, m![CallRows, Hidden]> =
             DeviceOutput::alloc(device).map_err(io::Error::other)?;
-        let first_call_context: (
-            furiosa_opt_models::modules::attention::Context<
-                _,
-                _,
-                furiosa_opt_models::ops::attention::gqa::Pages<CallRows, FirstWindows>,
-            >,
-            (),
-        ) = (
-            furiosa_opt_models::modules::attention::Context {
-                positions: first_context.positions,
-                write: &first_context.write,
-                read: first_context.read,
-            },
-            (),
-        );
-        let second_call_context = (
-            furiosa_opt_models::modules::attention::Context {
-                positions: second_context.positions,
-                write: &second_context.write,
-                read: second_context.read,
-            },
-            (),
-        );
-        let calls = (
-            Call::new(&first_call_context, &override_input, live),
-            Call::new(&second_call_context, &override_input, live),
-        );
         let mut state = ((((), (first_slots, second_slots)), ()), hidden);
-        let scheduled = Scheduled(body);
-        Function::new(&scheduled, forward)
-            .forward(device, calls, &mut state, ())
+        Function::new(&body, forward)
+            .forward(device, calls, &mut state, (&override_input, live))
             .await?;
         let hidden = state.1.into_buffer();
         let kept = batch.kept();

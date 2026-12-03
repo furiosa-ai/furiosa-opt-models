@@ -201,7 +201,7 @@ impl<
             query,
             attended,
             self.shape,
-            (history.read, history.pool),
+            (&history.read, history.pool),
             boundary,
         )
     }
