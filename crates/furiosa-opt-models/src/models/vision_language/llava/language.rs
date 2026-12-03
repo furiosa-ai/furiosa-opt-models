@@ -158,6 +158,20 @@ pub struct Config {
 /// `LlamaConfig`'s: Transformers' default base.
 impl Defaults for Config {
     const THETA: Positive = Positive::new(10000.0);
+
+    fn admit(field: &str, kind: &str) -> Result<(), String> {
+        match kind {
+            "default" => Ok(()),
+            _ => Err(format!(
+                "unsupported: {field}{}: the decoder rotates without scaling",
+                if field == "rope_parameters" {
+                    ".rope_type"
+                } else {
+                    ""
+                }
+            )),
+        }
+    }
 }
 
 /// `LlamaConfig`'s defaults, the model type a LLaVA config's text half names when it names none.
@@ -292,13 +306,12 @@ mod tests {
     /// The declared context supplies YaRN's trained context before family admission.
     #[test]
     fn shares_declared_context() {
-        let config: Config = config::parse(&json!({
+        let error = Config::spectrum(json!({
             "max_position_embeddings": 4096,
             "rope_scaling": {"rope_type": "yarn", "factor": 2.0}
         }))
-        .unwrap();
-        assert_eq!(config.rope.theta().get(), 10000.0);
-        assert!(matches!(config.rope.kind(), Kind::Yarn(_)));
+        .unwrap_err();
+        assert!(error.to_string().contains("rotates without scaling"));
     }
 
     #[test]

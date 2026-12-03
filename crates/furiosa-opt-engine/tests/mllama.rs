@@ -198,8 +198,8 @@ fn refuses_what_the_size_does_not_hold() {
         (
             &["text_config", "rope_parameters"],
             json!({"rope_type": "linear"}),
-            InvalidData,
-            "text_config: missing field `factor`",
+            Unsupported,
+            "text_config: rope_parameters.rope_type: the text model rotates with Llama 3's frequencies",
         ),
         (
             &["text_config", "rope_theta"],

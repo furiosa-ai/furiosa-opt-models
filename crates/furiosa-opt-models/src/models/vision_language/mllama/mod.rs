@@ -170,6 +170,15 @@ pub struct Text {
 /// `MllamaTextConfig`'s: its `default_theta`.
 impl Defaults for Text {
     const THETA: Positive = Positive::new(500000.0);
+
+    fn admit(field: &str, kind: &str) -> Result<(), String> {
+        match kind {
+            "default" | "llama3" => Ok(()),
+            _ => Err(format!(
+                "unsupported: {field}.rope_type: the text model rotates with Llama 3's frequencies"
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -180,13 +189,16 @@ mod tests {
     /// The declared context supplies YaRN's trained context before family admission.
     #[test]
     fn shares_declared_context() {
-        let text: Text = config::parse(&json!({
+        let error = Text::spectrum(json!({
             "max_position_embeddings": 8192,
             "rope_scaling": {"rope_type": "yarn", "factor": 2.0}
         }))
-        .unwrap();
-        assert_eq!(text.rope.theta().get(), 500000.0);
-        assert!(matches!(text.rope.kind(), Kind::Yarn(_)));
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("rotates with Llama 3's frequencies")
+        );
     }
 
     #[test]

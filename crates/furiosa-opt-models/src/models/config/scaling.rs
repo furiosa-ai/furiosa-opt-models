@@ -184,9 +184,14 @@ pub trait Defaults {
 
     const LEGACY_FRACTION: Option<f64> = None;
 
+    fn admit(_field: &str, _kind: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Deserializes a flattened spectrum as the class reads it.
     fn spectrum<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Spectrum, D::Error> {
         let mut document: Document = super::flattened(deserializer)?;
+        document.policy = Some(Self::admit);
         if Self::LEGACY_FRACTION.is_some() {
             document.partial_rotary_factor = None;
         }
@@ -241,6 +246,8 @@ impl Spectra {
 /// The fields that spell a spectrum, flat or nested, with the defaults around them.
 #[derive(Deserialize)]
 struct Document {
+    #[serde(skip)]
+    policy: Option<fn(&str, &str) -> Result<(), String>>,
     rope_theta: Option<Positive>,
     rope_parameters: Option<Map<String, Value>>,
     rope_scaling: Option<Map<String, Value>>,
@@ -262,6 +269,7 @@ impl Spectra {
     /// that names no fraction rotating `fraction` of each head.
     fn read(document: Document, theta: Option<Positive>, fraction: f64) -> Result<Self, Refusal> {
         let outer = Outer {
+            policy: document.policy,
             theta: document.rope_theta,
             fraction: document.partial_rotary_factor,
             original: document.original_max_position_embeddings,
@@ -434,6 +442,7 @@ impl Multimodal {
 /// What one spectrum's description defaults from the document around it, then from the
 /// configuration's class.
 struct Outer {
+    policy: Option<fn(&str, &str) -> Result<(), String>>,
     theta: Option<Positive>,
     fraction: Option<f64>,
     original: Option<NonZeroUsize>,
@@ -521,6 +530,16 @@ impl Outer {
                 ));
             }
         };
+        let admission = self.policy.map(|policy| {
+            policy(
+                if self.declaration.parameters {
+                    "rope_parameters"
+                } else {
+                    "rope_scaling"
+                },
+                &kind,
+            )
+        });
         let theta = agree("rope_theta", common.rope_theta, self.theta)?
             .or(self.default_theta)
             .ok_or("missing field `rope_theta`")?;
@@ -563,7 +582,12 @@ impl Outer {
                 factor: match parameters.get("factor").and_then(Value::as_f64) {
                     Some(factor) if factor >= 1.0 && factor.is_finite() => factor,
                     Some(factor) => return Err(format!("factor: found {factor}, expected >= 1")),
-                    None => return Err("missing field `factor`".to_owned()),
+                    None => {
+                        if let Some(admission) = admission {
+                            admission?;
+                        }
+                        return Err("missing field `factor`".to_owned());
+                    }
                 },
             },
             "llama3" => Kind::Llama3(
@@ -587,6 +611,9 @@ impl Outer {
                 ));
             }
         };
+        if let Some(admission) = admission {
+            admission?;
+        }
         Ok(Spectrum {
             theta,
             fraction,
