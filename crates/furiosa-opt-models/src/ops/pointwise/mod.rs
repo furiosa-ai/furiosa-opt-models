@@ -236,6 +236,68 @@ mod tests {
     type Row = m![Features];
     axes![Features = 4096];
 
+    axes![Scalar = 1, Tail = 520, Windows = 344_064];
+
+    #[device(chip = 1)]
+    fn arithmetic<D: super::Float, S: M + 'static>(
+        device: &mut Device,
+        (left, right): (&HbmTensor<D, m![1], S>, &HbmTensor<D, m![1], S>),
+    ) -> (HbmTensor<D, m![1], S>, HbmTensor<D, m![1], S>) {
+        (
+            Add.forward(&mut *device, (left, right)),
+            Multiply.forward(device, (left, right)),
+        )
+    }
+
+    /// FP32 sums and products round once to the source type, including padded singletons.
+    #[tokio::test(flavor = "current_thread")]
+    async fn computes_both_operands() {
+        let _lease = DEVICE.lock().await;
+        async fn matches<D: super::Float, S: M + 'static>(
+            encode: impl Fn(f32) -> D,
+            decode: impl Fn(D) -> f32,
+        ) {
+            let mut device = Device::new(arithmetic.topology()).unwrap();
+            let left: Vec<D> = (0..S::SIZE)
+                .map(|at| encode(f32::from(u16::try_from(at % 257).unwrap()) / 32.0 - 4.0))
+                .collect();
+            let right: Vec<D> = (0..S::SIZE)
+                .map(|at| encode(f32::from(u16::try_from(at % 131).unwrap()) / 128.0 + 0.00390625))
+                .collect();
+            let expected: Vec<(f32, f32)> = left
+                .iter()
+                .zip(&right)
+                .map(|(&left, &right)| {
+                    let (left, right) = (decode(left), decode(right));
+                    (decode(encode(left + right)), decode(encode(left * right)))
+                })
+                .collect();
+            let left = HostTensor::<D, S>::from_vec(left)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let right = HostTensor::<D, S>::from_vec(right)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let (sum, product) = launch(arithmetic, (&mut device, (&left, &right)))
+                .await
+                .unwrap();
+            let sum = sum.to_host::<S>(&mut device.pdma).await.unwrap().into_vec();
+            let product = product.to_host::<S>(&mut device.pdma).await.unwrap().into_vec();
+            for ((sum, product), (added, multiplied)) in sum.into_iter().zip(product).zip(expected) {
+                assert_eq!(decode(sum).to_bits(), added.to_bits());
+                assert_eq!(decode(product).to_bits(), multiplied.to_bits());
+            }
+        }
+        matches::<f32, m![Scalar]>(|v| v, |v| v).await;
+        matches::<f32, m![Tail]>(|v| v, |v| v).await;
+        matches::<f32, m![Windows]>(|v| v, |v| v).await;
+        matches::<bf16, m![Scalar]>(bf16::from_f32, bf16::to_f32).await;
+        matches::<bf16, m![Tail]>(bf16::from_f32, bf16::to_f32).await;
+        matches::<bf16, m![Windows]>(bf16::from_f32, bf16::to_f32).await;
+    }
+
     #[device(chip = 1)]
     fn gated_rows(
         device: &mut Device,

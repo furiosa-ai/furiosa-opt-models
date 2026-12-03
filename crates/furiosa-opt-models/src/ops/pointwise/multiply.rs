@@ -189,8 +189,77 @@ impl<'x, 'y, W: AxisName, R: AxisName, Chips: M + 'static>
 
 #[cfg(test)]
 mod tests {
-    use super::Temperature;
+    use super::{QueryScale, Scale, Temperature};
+    use crate::Op;
+    use crate::tensor::axis::Single;
+    use furiosa_opt_std::{prelude::*, runtime::launch};
     use std::num::NonZeroUsize;
+
+    axes![Features = 520];
+    type Queries = HbmTensor<bf16, m![1], m![Features]>;
+    type Factor = HbmTensor<f32, m![1], m![1 # 8]>;
+
+    #[device(chip = 1)]
+    fn scaled(
+        device: &mut Device,
+        (query, key): (Queries, Queries),
+        factor: Factor,
+    ) -> (Queries, Queries, Queries) {
+        let owned = Scale(factor);
+        let scaled = owned.forward(&mut *device, &query);
+        // SAFETY: Single contributes one element, so the factor's eight cells retain their order.
+        let factor = unsafe { owned.0.reshape::<m![1], m![Single, 1 # 8]>() };
+        let (query, key) = QueryScale.forward(device, ((query, key), &factor));
+        (scaled, query, key)
+    }
+
+    /// Owned scaling and query scaling round the non-unit product once; keys retain every bit.
+    #[tokio::test(flavor = "current_thread")]
+    async fn scales_queries_only() {
+        let _lease = crate::tests::DEVICE.lock().await;
+        let mut device = Device::new(scaled.topology()).unwrap();
+        let queries: Vec<bf16> = (0..Features::SIZE)
+            .map(|at| bf16::from_f32(f32::from(u16::try_from(at).unwrap()) / 64.0 - 4.0))
+            .collect();
+        let keys: Vec<bf16> = queries
+            .iter()
+            .map(|v| bf16::from_f32(v.to_f32() + 2.0))
+            .collect();
+        let expected: Vec<u16> = queries
+            .iter()
+            .map(|v| bf16::from_f32(v.to_f32() * 1.3).to_bits())
+            .collect();
+        let original: Vec<u16> = keys.iter().map(|v| v.to_bits()).collect();
+        let query = HostTensor::<bf16, m![Features]>::from_vec(queries)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let key = HostTensor::<bf16, m![Features]>::from_vec(keys)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let factor = HostTensor::<f32, m![1 # 8]>::from_vec([1.3; 8])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let (owned, query, key) = launch(scaled, (&mut device, (query, key), factor))
+            .await
+            .unwrap();
+        for result in [owned, query] {
+            let result = result
+                .to_host::<m![Features]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            assert_eq!(result.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected);
+        }
+        let key = key
+            .to_host::<m![Features]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(key.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), original);
+    }
 
     /// The scale steps at multiples of the original context and is BF16 in between.
     #[test]
