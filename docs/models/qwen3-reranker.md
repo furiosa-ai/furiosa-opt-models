@@ -9,8 +9,8 @@ hide: [toc]
 
 ## Supported sequence score head
 
-The serving plugins support the one-label sequence-classification checkpoint [`{{ score_head.id }}`](https://huggingface.co/{{ score_head.id }}) at revision `{{ score_head.revision }}`. This community conversion of the official Qwen3 reranker exposes its score as a `Qwen3ForSequenceClassification` head. The original [`Qwen/Qwen3-Reranker-0.6B`](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) instead uses vocabulary-token scores, which the engine does not return. The supported head produces one raw score for the last non-padding row; the engine reuses its Qwen3 decoder and affine projection operations without a custom kernel.
+The serving plugins support the one-label sequence-classification checkpoint [`{{ score_head.id }}`](https://huggingface.co/{{ score_head.id }}) at revision `{{ score_head.revision }}`. This community conversion of the official Qwen3 reranker exposes its score as a `Qwen3ForSequenceClassification` head. The original [`Qwen/Qwen3-Reranker-0.6B`](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) uses vocabulary-token scores. Vocabulary-token reranking is outside this serving integration's scope; the engine supports its own classifier conversion for that checkpoint format.
 
-This support does not include vocabulary-token reranking or other sequence-classification architectures unless the engine can load their score heads.
+The serving plugins do not support other sequence-classification architectures unless the engine can load their score heads.
 
 The engine returns the raw checkpoint score. Framework APIs, response transforms and request restrictions are documented in [vLLM options](../serving/vllm.md#sequence-score-head) and [SGLang options](../serving/sglang.md#sequence-score-head).
