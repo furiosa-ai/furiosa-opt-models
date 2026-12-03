@@ -157,14 +157,17 @@ fn normalize<
     input: &DmTensor<bf16, Chip, Chips, S, m![Rows, Head % ({ Part })]>,
     norm: &RmsNorm<Head, EPSILON, m![1], Weight<m![Head], m![1], T>>,
 ) -> DmTensor<bf16, Chip, Chips, S, m![Rows, Head % ({ Part })]> {
-    let inverse: VrfTensor<f32, Chip, Chips, S, m![Rows, 1 # 8]> =
-        Squares::<
-            Norm<Head, Rows, Part, Reduced>,
-            Head,
-            m![Rows],
-            m![Head / ({ Part })],
-            EPSILON,
-        >::inverse(device, input.view(), |square| square);
+    let inverse: VrfTensor<f32, Chip, Chips, S, m![Rows, 1 # 8]> = Squares::<
+        Norm<Head, Rows, Part, Reduced>,
+        Head,
+        m![Rows],
+        m![Head / ({ Part })],
+        EPSILON,
+    >::inverse(
+        device,
+        input.view(),
+        |square| square,
+    );
     let weight: DmTensor<bf16, Chip, Chips, S, m![Head % ({ Part })]> =
         norm.weight().tensor().to_dm(&mut device.tdma);
     let weight: VrfTensor<f32, Chip, Chips, S, m![Rows, Head % ({ Part }) # 8]> = device

@@ -267,11 +267,17 @@ where
                         self.span::<Block<R>, _>(device, rows, tables, (first, count, index));
                     } else if const { EDGE == 64 } {
                         self.span::<super::rows::Wide<Width>, _>(
-                            device, rows, tables, (first, count, index),
+                            device,
+                            rows,
+                            tables,
+                            (first, count, index),
                         );
                     } else {
                         self.span::<super::rows::Narrow<Width>, _>(
-                            device, rows, tables, (first, count, index),
+                            device,
+                            rows,
+                            tables,
+                            (first, count, index),
                         );
                     }
                 }

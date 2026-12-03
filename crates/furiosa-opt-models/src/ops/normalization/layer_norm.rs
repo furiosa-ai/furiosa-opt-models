@@ -207,12 +207,11 @@ where
                 .commit_trim::<m![1 # 8]>()
                 .commit();
                 let spread = agree(spread);
-                let inverse = Root::<m![1], m![1 # 8]>::of(
-                    &mut device.sub,
-                    spread.view(),
-                    |square| square.vector_fp_binary(FpBinaryOp::AddF, &epsilon),
-                )
-                .to_vrf::<m![1 # 8]>();
+                let inverse =
+                    Root::<m![1], m![1 # 8]>::of(&mut device.sub, spread.view(), |square| {
+                        square.vector_fp_binary(FpBinaryOp::AddF, &epsilon)
+                    })
+                    .to_vrf::<m![1 # 8]>();
                 device
                     .main
                     .begin(rows.view())
