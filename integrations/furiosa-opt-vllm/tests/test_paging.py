@@ -4,8 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.core.kv_cache_utils import compute_layer_kv_cache_shape_bytes, compute_layout_strides
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.core.kv_cache_utils import compute_layout_strides
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    KVCacheTensor,
+    compute_layer_kv_cache_shape_bytes,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from furiosa_opt_vllm.cache import LAYOUTS
