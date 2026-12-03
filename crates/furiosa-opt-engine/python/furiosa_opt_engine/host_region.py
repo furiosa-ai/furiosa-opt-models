@@ -6,7 +6,7 @@ import ctypes
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import cast, final
+from typing import final
 
 from typing_extensions import Buffer
 
@@ -169,7 +169,7 @@ def host_buffer_region(buffer: Buffer, *, keepalive: object | None = None) -> Ho
 
 def _byte_view(buffer: Buffer) -> memoryview:
     """Export a byte view over a buffer-protocol object."""
-    return memoryview(cast(Buffer, buffer)).cast("B")
+    return memoryview(buffer).cast("B")
 
 
 # Intentional roots for foreign registrations or I/O with uncertain lifetimes.
