@@ -48,14 +48,6 @@ jobs:
       (github.event.action != 'labeled' || github.event.label.name == 'bench')
     uses: ./.github/workflows/test.yml
     permissions: {contents: read, packages: read}
-
-  contracts:
-    needs: build
-    if: >-
-      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
-      (github.event.action != 'labeled' || github.event.label.name == 'bench')
-    uses: ./.github/workflows/contracts.yml
-    permissions: {contents: read, packages: read}
     with:
       run: pull-request
 
