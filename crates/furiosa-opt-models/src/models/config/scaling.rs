@@ -24,7 +24,7 @@ use std::{f64::consts::TAU, io, num::NonZeroUsize};
 
 /// One rotary spectrum: every pair `i` of the rotated coordinates turns at a frequency derived
 /// from `theta^(-2i / head)` by `kind`.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(try_from = "Spectra")]
 pub struct Spectrum {
     theta: Positive,
@@ -32,6 +32,33 @@ pub struct Spectrum {
     /// (0, 1] as the parse establishes.
     fraction: f64,
     kind: Kind,
+    declaration: Declaration,
+}
+
+impl Debug for Spectrum {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Spectrum")
+            .field("theta", &self.theta)
+            .field("fraction", &self.fraction)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Declaration {
+    pub theta: bool,
+    pub scaling: bool,
+    pub parameters: bool,
+    pub original: bool,
+    pub beta_fast: Option<f64>,
+    pub beta_slow: Option<f64>,
+}
+
+impl PartialEq for Spectrum {
+    fn eq(&self, other: &Self) -> bool {
+        (self.theta, self.fraction, self.kind) == (other.theta, other.fraction, other.kind)
+    }
 }
 
 /// The rescaling of a spectrum's frequencies, as `rope_type` names it.
@@ -58,6 +85,7 @@ impl Spectrum {
             theta,
             fraction: 1.0,
             kind,
+            declaration: Declaration::default(),
         }
     }
 
@@ -67,6 +95,10 @@ impl Spectrum {
 
     pub fn kind(&self) -> Kind {
         self.kind
+    }
+
+    pub fn declaration(&self) -> Declaration {
+        self.declaration
     }
 
     pub(super) fn fraction(&self) -> f64 {
@@ -220,6 +252,12 @@ impl Spectra {
             declared: document.max_position_embeddings,
             default_theta: theta,
             default_fraction: fraction,
+            declaration: Declaration {
+                theta: document.rope_theta.is_some(),
+                scaling: document.rope_scaling.is_some(),
+                parameters: document.rope_parameters.is_some(),
+                ..Declaration::default()
+            },
         };
         // Transformers 5 nests the base among the rescaling's parameters; earlier releases keep
         // the base at the top and the rescaling under its own name.
@@ -382,6 +420,7 @@ struct Outer {
     default_theta: Option<Positive>,
     /// The class's fraction of each head, which a description naming none rotates.
     default_fraction: f64,
+    declaration: Declaration,
 }
 
 /// A refusal raised outside serde, which keeps the unsupported prefix of [`refuse`].
@@ -438,6 +477,8 @@ impl Outer {
             partial_rotary_factor: Option<f64>,
             original_max_position_embeddings: Option<NonZeroUsize>,
             factor: Option<Positive>,
+            beta_fast: Option<f64>,
+            beta_slow: Option<f64>,
         }
         let common = Common::deserialize(Value::Object(parameters.clone()))
             .map_err(|error| error.to_string())?;
@@ -527,6 +568,13 @@ impl Outer {
             theta,
             fraction,
             kind,
+            declaration: Declaration {
+                theta: self.declaration.theta || common.rope_theta.is_some(),
+                original: common.original_max_position_embeddings.is_some(),
+                beta_fast: common.beta_fast,
+                beta_slow: common.beta_slow,
+                ..self.declaration
+            },
         })
     }
 }
@@ -781,7 +829,8 @@ mod tests {
             Spectrum {
                 theta: Positive(1e4),
                 fraction: 1.0,
-                kind: Kind::Default
+                kind: Kind::Default,
+                declaration: Declaration::default(),
             }
         );
         let absent =
@@ -1031,6 +1080,7 @@ mod tests {
             theta: Positive(theta),
             fraction,
             kind,
+            declaration: Declaration::default(),
         };
         assert_eq!(
             spectra.of("sliding_attention").unwrap(),

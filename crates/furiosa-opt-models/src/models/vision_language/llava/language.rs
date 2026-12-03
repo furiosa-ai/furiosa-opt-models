@@ -1,8 +1,8 @@
 //! The language decoder uses the checkpoint's Llama namespace and dense projections.
 
 use crate::models::config::{
-    Positive,
-    scaling::{Defaults, Spectrum},
+    self, Positive,
+    scaling::{Defaults, Kind, Spectrum},
 };
 use crate::models::decoder::attention::Qwen2Layer;
 use crate::modules::{attention, feedforward::glu::Glu, language};
@@ -246,6 +246,19 @@ impl Config {
             return Err(unsupported(
                 "max_position_embeddings: past the decoder's 4096 positions",
             ));
+        }
+        if config::compiled("rope_theta", self.rope.theta(), Self::THETA).is_err() {
+            return Err(invalid(format!("rope_theta: {}, the decoder holds 10000", self.rope.theta().get())));
+        }
+        let declaration = self.rope.declaration();
+        if declaration.scaling {
+            return Err(unsupported("rope_scaling: the decoder rotates without scaling"));
+        }
+        match self.rope.kind() {
+            Kind::Default => {}
+            Kind::Linear { .. } | Kind::Proportional { .. } | Kind::Llama3(_) | Kind::Yarn(_) => {
+                return Err(unsupported("rope_parameters.rope_type: the decoder rotates without scaling"));
+            }
         }
         self.rope.bind::<Head, Head>()?;
         match (self.hidden_act.as_str(), self.attention_bias, self.mlp_bias) {

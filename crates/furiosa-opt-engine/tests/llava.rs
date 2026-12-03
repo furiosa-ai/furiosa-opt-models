@@ -36,8 +36,7 @@ fn llava_is_refused_until_its_root_exists() {
 
 // # The size by its published config
 
-/// The size parses its published checkpoint's config, whose text half names no rotary field, and
-/// any other spectrum its decoder binds: another base, or a rescaled one.
+/// The published rotation is admitted; another base or a rescaling is refused.
 #[test]
 fn size_reads_its_published_config() {
     let published = LLAVA_1_5_7B.config();
@@ -51,7 +50,7 @@ fn size_reads_its_published_config() {
     ] {
         let mut document = published.clone();
         document["text_config"][key] = value;
-        llava::Size::<"1.5-7b">::parse(&document).unwrap();
+        assert!(llava::Size::<"1.5-7b">::parse(&document).is_err());
     }
 }
 

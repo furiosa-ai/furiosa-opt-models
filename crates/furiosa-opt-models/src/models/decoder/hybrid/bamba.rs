@@ -380,6 +380,9 @@ where
             )));
         }
         Prefix::<AttentionHead, Rotated>::try_from(config.rope).map_err(config::refusal)?;
+        if config.rope.declaration().scaling {
+            return Err(unsupported("rope_scaling: Bamba rotates without scaling"));
+        }
         let context = Chunks::SIZE * gqa::Cache::SIZE;
         if config.max_position_embeddings.unwrap_or(262144) > context {
             return Err(unsupported(&format!(

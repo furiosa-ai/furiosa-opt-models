@@ -10,7 +10,7 @@
 use crate::models::Family;
 use crate::models::config::{
     self, Positive,
-    scaling::{Defaults, Spectrum},
+    scaling::{Defaults, Kind, Spectrum},
 };
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
@@ -301,7 +301,34 @@ impl Text {
                 "hidden_act: the text model's feed-forward is SiLU",
             ));
         }
-        // The text model's rotation holds each pair's frequency and no amplitude.
+        let declaration = self.rope.declaration();
+        if !declaration.scaling && !declaration.parameters {
+            return Err(invalid("rope_scaling: absent, the size rotates with Llama 3's frequencies".into()));
+        }
+        let key = if declaration.parameters { "rope_parameters" } else { "rope_scaling" };
+        let scaling = match self.rope.kind() {
+            Kind::Llama3(scaling) => scaling,
+            Kind::Default | Kind::Linear { .. } | Kind::Proportional { .. } | Kind::Yarn(_) => {
+                return Err(unsupported(&format!("{key}.rope_type: the text model rotates with Llama 3's frequencies")));
+            }
+        };
+        for (name, found, held) in [
+            ("factor", scaling.factor.get(), 8.0),
+            ("high_freq_factor", scaling.high.get(), 4.0),
+            ("low_freq_factor", scaling.low.get(), 1.0),
+        ] {
+            if config::compiled(name, found, held).is_err() {
+                return Err(invalid(format!("{key}.{name}: {found}, the size holds {held}")));
+            }
+        }
+        if !declaration.original || scaling.original.get() != 8192 {
+            return Err(invalid(format!("{key}.original_max_position_embeddings: {}, the size holds 8192",
+                if declaration.original { scaling.original.get().to_string() } else { "absent".into() })));
+        }
+        if !declaration.theta || self.rope.theta().get() != 500000.0 {
+            return Err(invalid(format!("rope_theta: {}, the size holds 500000",
+                if declaration.theta { self.rope.theta().get().to_string() } else { "absent".into() })));
+        }
         self.rope.bind::<Head, Head>()?;
         config::compiled("attention_factor", self.rope.amplitude(), 1.0).map(drop)
     }

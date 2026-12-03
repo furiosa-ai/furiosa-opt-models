@@ -36,9 +36,7 @@ fn mllama_is_refused_until_its_root_exists() {
 
 // # The size by its published config
 
-/// The size parses its published checkpoint's config, and any other spectrum its text model
-/// binds: another base, another Llama 3 rescaling, none, or no base, which reads as
-/// `MllamaTextConfig`'s.
+/// The published rotation is admitted; another base, rescaling or absent scaling is refused.
 #[test]
 fn size_reads_its_published_config() {
     let published = MLLAMA_11B.config();
@@ -56,14 +54,14 @@ fn size_reads_its_published_config() {
     ] {
         let mut document = published.clone();
         document["text_config"][key] = value;
-        mllama::Size::<"11B">::parse(&document).unwrap();
+        assert!(mllama::Size::<"11B">::parse(&document).is_err());
     }
     let mut baseless = published;
     baseless["text_config"]
         .as_object_mut()
         .unwrap()
         .remove("rope_theta");
-    mllama::Size::<"11B">::parse(&baseless).unwrap();
+    assert!(mllama::Size::<"11B">::parse(&baseless).is_err());
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason, which names a

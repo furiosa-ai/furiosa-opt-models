@@ -402,6 +402,13 @@ where
                 Tokens::SIZE
             )));
         }
+        let declaration = config.rope.declaration();
+        if config::compiled("beta_fast", declaration.beta_fast, YARN.beta_fast).is_err()
+            || config::compiled("beta_slow", declaration.beta_slow, YARN.beta_slow).is_err()
+            || !declaration.original
+        {
+            return Err(unsupported("rope_scaling: DeepSeek-V2 rotates with its compiled YaRN"));
+        }
         config::compiled("rope_parameters", config.rope, Yarn::spectrum())?;
         let not = |declared: Option<&str>, served: &str| declared.is_some_and(|it| it != served);
         let other = |declared: Option<usize>| declared.is_some_and(|it| it != 1);
