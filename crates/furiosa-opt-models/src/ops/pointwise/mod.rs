@@ -272,11 +272,11 @@ mod tests {
                     (decode(encode(left + right)), decode(encode(left * right)))
                 })
                 .collect();
-            let left = HostTensor::<D, S>::from_vec(left)
+            let left: HbmTensor<D, m![1], S> = HostTensor::<D, S>::from_vec(left)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
-            let right = HostTensor::<D, S>::from_vec(right)
+            let right: HbmTensor<D, m![1], S> = HostTensor::<D, S>::from_vec(right)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
