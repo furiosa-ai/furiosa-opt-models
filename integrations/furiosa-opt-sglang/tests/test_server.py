@@ -955,11 +955,9 @@ def test_reranks_with_score_head(row: dict[str, Any], server: Callable[..., HTTP
     with server("/v1/rerank", request) as response:
         actual = json.load(response)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
-    model = (
-        AutoModelForSequenceClassification.from_pretrained(checkpoint, revision=revision)
-        .float()
-        .eval()
-    )
+    model = AutoModelForSequenceClassification.from_pretrained(
+        checkpoint, revision=revision, dtype=torch.bfloat16
+    ).eval()
     encoded = tokenizer(
         [request["query"]] * len(request["documents"]),
         request["documents"],
@@ -970,8 +968,14 @@ def test_reranks_with_score_head(row: dict[str, Any], server: Callable[..., HTTP
         hidden = model.base_model(**encoded).last_hidden_state
         lengths = encoded["attention_mask"].sum(dim=1) - 1
         rows = hidden[torch.arange(len(lengths)), lengths]
-        expected = torch.nn.functional.linear(rows, model.score.weight, model.score.bias)[:, 0]
-        bound = torch.nn.functional.linear(rows.abs(), model.score.weight.abs())[:, 0] * 2**-8
+        # The server runs the backbone in BF16 too. Keep the score-head reference in FP32 so the
+        # bound covers its BF16 rounding, without comparing against an FP32 backbone.
+        rows = rows.float()
+        weight = model.score.weight.float()
+        bias = model.score.bias.float() if model.score.bias is not None else None
+        expected = torch.nn.functional.linear(rows, weight, bias)[:, 0]
+        bias_bound = bias.abs() if bias is not None else None
+        bound = torch.nn.functional.linear(rows.abs(), weight.abs(), bias_bound)[:, 0] * 2**-8
     scores = torch.empty_like(expected)
     indices = [result["index"] for result in actual]
     assert sorted(indices) == list(range(len(request["documents"])))
