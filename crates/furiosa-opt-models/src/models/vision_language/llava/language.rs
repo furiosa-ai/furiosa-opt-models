@@ -292,4 +292,12 @@ mod tests {
         assert_eq!(config.rope.theta().get(), 10000.0);
         assert!(matches!(config.rope.kind(), Kind::Yarn(_)));
     }
+
+    #[test]
+    fn defaults_missing_base() {
+        let config: Config = config::parse(&json!({"max_position_embeddings": 4096})).unwrap();
+        let pairs = config.rope.bind::<Head, Head>().unwrap();
+        assert_eq!(config.rope.theta().get(), 10000.0);
+        assert!((pairs.pairs()[1] - 10000.0f32.powf(-2.0 / 128.0)).abs() < 1e-7);
+    }
 }

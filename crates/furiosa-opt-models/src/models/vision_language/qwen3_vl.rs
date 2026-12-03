@@ -83,6 +83,21 @@ impl Text {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defaults_missing_base() {
+        for (document, expected) in [(json!({}), 500000.0), (json!({"rope_theta": 5000000.0}), 5000000.0)] {
+            let rotation = Text::multimodal(document).unwrap();
+            assert_eq!(rotation.spectrum.theta().get(), expected);
+            Interleaved::<Head>::try_from(rotation).unwrap();
+        }
+    }
+}
+
 /// A config is of a size when its text model declares the size's values and at most its compiled
 /// vocabulary rows, and none of the features the text model does not serve.
 impl<const N: &'static str> TryFrom<Config> for Size<N>

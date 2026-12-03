@@ -187,6 +187,15 @@ mod tests {
         assert_eq!(text.rope.theta().get(), 500000.0);
         assert!(matches!(text.rope.kind(), Kind::Yarn(_)));
     }
+
+    #[test]
+    fn defaults_missing_base() {
+        let text: Text = config::parse(&json!({"max_position_embeddings": 131072})).unwrap();
+        assert_eq!(text.rope.theta().get(), 500000.0);
+        let pairs = text.rope.bind::<Head, Head>().unwrap();
+        assert!((pairs.pairs()[1] - 500000.0f32.powf(-2.0 / 128.0)).abs() < 1e-7);
+        assert_eq!(text.check().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
 }
 
 /// The image tower's `vision_config`; an absent key holds `MllamaVisionConfig`'s default.

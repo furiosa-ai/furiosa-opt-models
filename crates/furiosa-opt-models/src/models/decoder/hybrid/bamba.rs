@@ -273,6 +273,20 @@ impl Defaults for Config {
     const LEGACY_FRACTION: Option<f64> = Some(0.5);
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn forces_half_rotation() {
+        let spectrum = Config::spectrum(json!({"partial_rotary_factor": 1.0})).unwrap();
+        assert_eq!(spectrum.theta().get(), 10000.0);
+        Prefix::<AttentionHead, Rotated>::try_from(spectrum).unwrap();
+        assert!(Prefix::<AttentionHead, AttentionHead>::try_from(spectrum).is_err());
+    }
+}
+
 /// A config is of a size when it declares the size's values and layer order, at most its compiled
 /// vocabulary rows and context, and none of the features Bamba does not serve.
 impl<const N: &'static str> TryFrom<Config> for Size<N>
