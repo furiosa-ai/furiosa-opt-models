@@ -25,7 +25,10 @@ fn size_reads_its_published_config() {
     let published = QWEN3_VL_32B.config();
     Size::<"32B">::parse(&published).unwrap();
     let mut baseless = published.clone();
-    baseless["text_config"].as_object_mut().unwrap().remove("rope_theta");
+    baseless["text_config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rope_theta");
     Size::<"32B">::parse(&baseless).unwrap();
     let mut respelled = published;
     let text = &mut respelled["text_config"];

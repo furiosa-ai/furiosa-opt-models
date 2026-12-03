@@ -181,11 +181,9 @@ impl TryFrom<Spectrum> for Rotary {
     }
 }
 
-/// A checkpoint's unscaled rotary base, for a family whose kernels rotate the leading `Rotated`
-/// coordinates of each `Head`-wide head as one rotation at that width's frequencies, pair `i` with
-/// pair `i + Rotated / 2`: any other spectrum is refused as unsupported.
+/// An unscaled rotation over the leading `Rotated` coordinates of a `Head`-wide head.
 #[derive(Clone, Copy, Debug)]
-pub struct Prefix<Head, Rotated>(pub Positive, PhantomData<fn() -> (Head, Rotated)>);
+pub struct Prefix<Head, Rotated>(Positive, PhantomData<fn() -> (Head, Rotated)>);
 
 impl<Head: AxisName, Rotated: AxisName> TryFrom<Spectrum> for Prefix<Head, Rotated> {
     type Error = String;
@@ -209,12 +207,10 @@ impl<Head: AxisName, Rotated: AxisName> TryFrom<Spectrum> for Prefix<Head, Rotat
     }
 }
 
-/// A checkpoint's unscaled rotary base over the whole head, for a family whose kernels hold a
-/// multimodal rotation's sections interleaved across each `Head`-wide head: sections in one block
-/// each are refused as unsupported, and sections that do not cover a head's pairs as malformed.
+/// An unscaled whole-head rotation whose interleaved sections cover the head's pairs.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(try_from = "Multimodal", bound = "Head: AxisName")]
-pub struct Interleaved<Head>(pub Positive, PhantomData<fn() -> Head>);
+pub struct Interleaved<Head>(Positive, PhantomData<fn() -> Head>);
 
 impl<Head: AxisName> TryFrom<Multimodal> for Interleaved<Head> {
     type Error = String;
@@ -230,8 +226,11 @@ impl<Head: AxisName> TryFrom<Multimodal> for Interleaved<Head> {
                 "interleaved sections",
             )),
             Some(Sections { pairs, .. })
-                if pairs.iter().try_fold(0usize, |sum, pair| sum.checked_add(*pair))
-                    != Some(Head::SIZE / 2) => {
+                if pairs
+                    .iter()
+                    .try_fold(0usize, |sum, pair| sum.checked_add(*pair))
+                    != Some(Head::SIZE / 2) =>
+            {
                 Err(format!(
                     "mrope_section: found {pairs:?}, expected sections of the {} pairs of a \
                      {}-wide head",
@@ -430,11 +429,9 @@ mod tests {
         }
     }
 
-    /// A family that rotates a head's prefix holds the unscaled spectrum whose rotated width is
-    /// the prefix; a spectrum over another width, or a rescaled one, is refused as unsupported,
-    /// naming the spectrum it found.
+    /// Only the compiled prefix's unscaled rotation is admitted.
     #[test]
-    fn refuses_spectra_off_the_rotated_prefix() {
+    fn refuses_wrong_prefix() {
         use furiosa_opt_std::prelude::*;
         axes![Whole = 128, Half = 64];
         let prefix = |document: serde_json::Value| {
@@ -476,11 +473,9 @@ mod tests {
         }
     }
 
-    /// A family that interleaves a multimodal rotation's sections holds the unscaled spectrum
-    /// with sections, or none, interleaved over a head's pairs; sections in one block each and a
-    /// rescaled spectrum are unsupported, sections over another count of pairs malformed.
+    /// Interleaved sections cover every pair; another coverage is malformed.
     #[test]
-    fn holds_interleaved_sections_of_the_head() {
+    fn holds_interleaved_sections() {
         use furiosa_opt_std::prelude::*;
         axes![Whole = 128];
         let sections = |section: serde_json::Value, interleaved: bool| {

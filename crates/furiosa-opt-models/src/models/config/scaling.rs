@@ -37,7 +37,8 @@ pub struct Spectrum {
 
 impl Debug for Spectrum {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("Spectrum")
+        formatter
+            .debug_struct("Spectrum")
             .field("theta", &self.theta)
             .field("fraction", &self.fraction)
             .field("kind", &self.kind)
@@ -173,9 +174,7 @@ impl Spectrum {
     }
 }
 
-/// The values a configuration class gives the rotary fields that a configuration leaves out, as
-/// Transformers' class attributes give them: its `default_theta`, and the part of each head it
-/// rotates.
+/// Configuration-class rotary defaults and forced legacy normalization.
 pub trait Defaults {
     /// The base of a configuration that names none.
     const THETA: Positive;
@@ -198,8 +197,10 @@ pub trait Defaults {
 
     fn multimodal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Multimodal, D::Error> {
         let document: Map<String, Value> = super::flattened(deserializer)?;
-        Multimodal::read(document, |document| Self::spectrum(document)
-            .map_err(|error| error.to_string())).map_err(de::Error::custom)
+        Multimodal::read(document, |document| {
+            Self::spectrum(document).map_err(|error| error.to_string())
+        })
+        .map_err(de::Error::custom)
     }
 }
 
@@ -370,9 +371,7 @@ impl TryFrom<Map<String, Value>> for Rope {
 /// rotation's sections; a [`Spectrum`] alone refuses them.
 const SECTIONS: [&str; 2] = ["mrope_section", "mrope_interleaved"];
 
-/// A multimodal rotation's sections: how many rotated pairs turn by each of a position's
-/// temporal, height and width components (`mrope_section`), the pairs of each interleaved across
-/// the head where `mrope_interleaved` holds and in one block each otherwise.
+/// Pair counts for temporal, height and width positions, interleaved or in contiguous blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 pub struct Sections {
     #[serde(rename = "mrope_section")]
@@ -381,9 +380,7 @@ pub struct Sections {
     pub interleaved: bool,
 }
 
-/// A spectrum, and the sections of a multimodal rotation where the spectrum's parameters declare
-/// them; a rotation by one position for every pair, as a text-only prompt gives, turns alike under
-/// any sections.
+/// A spectrum with its declared multimodal position sections.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(try_from = "Map<String, Value>")]
 pub struct Multimodal {
@@ -395,13 +392,17 @@ impl TryFrom<Map<String, Value>> for Multimodal {
     type Error = Refusal;
 
     fn try_from(document: Map<String, Value>) -> Result<Self, Self::Error> {
-        Self::read(document, |document| Spectrum::deserialize(document)
-            .map_err(|error| error.to_string()))
+        Self::read(document, |document| {
+            Spectrum::deserialize(document).map_err(|error| error.to_string())
+        })
     }
 }
 
 impl Multimodal {
-    fn read(mut document: Map<String, Value>, spectrum: impl FnOnce(Value) -> Result<Spectrum, Refusal>) -> Result<Self, Refusal> {
+    fn read(
+        mut document: Map<String, Value>,
+        spectrum: impl FnOnce(Value) -> Result<Spectrum, Refusal>,
+    ) -> Result<Self, Refusal> {
         // Both spellings of the parameters must agree, so each loses its sections, which must
         // agree with the other's.
         let malformed = |error: serde_json::Error| error.to_string();
@@ -1430,11 +1431,9 @@ mod tests {
         );
     }
 
-    /// A configuration class reads a spectrum's absent base and fraction as its own, under every
-    /// spelling the document gives none in; a base or fraction the document names wins over the
-    /// class's, at the top or nested.
+    /// Omitted fields use class defaults; explicit fields retain their values.
     #[test]
-    fn reads_absent_fields_as_the_class_defaults_them() {
+    fn defaults_missing_fields() {
         struct Class;
         impl Defaults for Class {
             const THETA: Positive = Positive(5e5);
@@ -1497,7 +1496,7 @@ mod tests {
     /// the parameters name none; a spectrum alone refuses them, and two spellings must declare
     /// the same.
     #[test]
-    fn reads_multimodal_sections_beside_spectra() {
+    fn reads_multimodal_sections() {
         let multimodal: Multimodal = parse(sectioned()).unwrap();
         assert_eq!(
             multimodal.spectrum,
@@ -1557,7 +1556,7 @@ mod tests {
     /// reads a checkpoint's YaRN converts; `deepseek_yarn` spells YaRN too, and parameters of one
     /// amplitude that scale an attention's scores differently are two YaRNs.
     #[test]
-    fn states_a_yarn_by_its_parameters() {
+    fn states_yarn_parameters() {
         let stated = Yarn::try_from(YarnParameters {
             factor: Positive(16.0),
             original_max_position_embeddings: NonZeroUsize::new(16384).unwrap(),
@@ -1587,11 +1586,10 @@ mod tests {
         let deepseek = read(deepseek);
         assert_eq!((deepseek.amplitude, stated.amplitude), (1.0, 1.0));
         assert_ne!(deepseek, stated);
-        let magnitude = |yarn: Yarn| yarn.magnitude();
-        assert!((magnitude(deepseek) - 1.196_022_023).abs() <= 1e-9);
-        assert!((magnitude(stated) - 1.277_258_872).abs() <= 1e-9);
+        assert!((deepseek.magnitude() - 1.196_022_023).abs() <= 1e-9);
+        assert!((stated.magnitude() - 1.277_258_872).abs() <= 1e-9);
         let mut unscaled = yarn();
         unscaled.as_object_mut().unwrap().remove("mscale_all_dim");
-        assert_eq!(magnitude(read(unscaled)), 1.0);
+        assert_eq!(read(unscaled).magnitude(), 1.0);
     }
 }

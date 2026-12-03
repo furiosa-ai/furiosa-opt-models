@@ -427,7 +427,9 @@ where
             || config::compiled("beta_slow", declaration.beta_slow, YARN.beta_slow).is_err()
             || !declaration.original
         {
-            return Err(unsupported("rope_scaling: DeepSeek-V2 rotates with its compiled YaRN"));
+            return Err(unsupported(
+                "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN",
+            ));
         }
         config::compiled("rope_parameters", config.rope, Yarn::spectrum())?;
         let not = |declared: Option<&str>, served: &str| declared.is_some_and(|it| it != served);

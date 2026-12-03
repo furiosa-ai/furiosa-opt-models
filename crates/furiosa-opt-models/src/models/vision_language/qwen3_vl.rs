@@ -77,7 +77,9 @@ impl Defaults for Text {
 }
 
 impl Text {
-    fn rotation<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Interleaved<Head>, D::Error> {
+    fn rotation<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Interleaved<Head>, D::Error> {
         Self::multimodal(deserializer)
             .and_then(|rotation| Interleaved::try_from(rotation).map_err(serde::de::Error::custom))
     }
@@ -90,7 +92,10 @@ mod tests {
 
     #[test]
     fn defaults_missing_base() {
-        for (document, expected) in [(json!({}), 500000.0), (json!({"rope_theta": 5000000.0}), 5000000.0)] {
+        for (document, expected) in [
+            (json!({}), 500000.0),
+            (json!({"rope_theta": 5000000.0}), 5000000.0),
+        ] {
             let rotation = Text::multimodal(document).unwrap();
             assert_eq!(rotation.spectrum.theta().get(), expected);
             Interleaved::<Head>::try_from(rotation).unwrap();

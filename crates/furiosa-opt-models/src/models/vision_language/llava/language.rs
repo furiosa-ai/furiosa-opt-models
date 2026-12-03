@@ -249,16 +249,23 @@ impl Config {
             ));
         }
         if config::compiled("rope_theta", self.rope.theta(), Self::THETA).is_err() {
-            return Err(invalid(format!("rope_theta: {}, the decoder holds 10000", self.rope.theta().get())));
+            return Err(invalid(format!(
+                "rope_theta: {}, the decoder holds 10000",
+                self.rope.theta().get()
+            )));
         }
         let declaration = self.rope.declaration();
         if declaration.scaling {
-            return Err(unsupported("rope_scaling: the decoder rotates without scaling"));
+            return Err(unsupported(
+                "rope_scaling: the decoder rotates without scaling",
+            ));
         }
         match self.rope.kind() {
             Kind::Default => {}
             Kind::Linear { .. } | Kind::Proportional { .. } | Kind::Llama3(_) | Kind::Yarn(_) => {
-                return Err(unsupported("rope_parameters.rope_type: the decoder rotates without scaling"));
+                return Err(unsupported(
+                    "rope_parameters.rope_type: the decoder rotates without scaling",
+                ));
             }
         }
         self.rope.bind::<Head, Head>()?;
@@ -288,7 +295,8 @@ mod tests {
         let config: Config = config::parse(&json!({
             "max_position_embeddings": 4096,
             "rope_scaling": {"rope_type": "yarn", "factor": 2.0}
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(config.rope.theta().get(), 10000.0);
         assert!(matches!(config.rope.kind(), Kind::Yarn(_)));
     }
