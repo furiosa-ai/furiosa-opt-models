@@ -9,7 +9,7 @@ use std::io;
 use serde::Deserialize;
 
 use crate::models::Family;
-use crate::models::config::{self, Positive, decoder::Interleaved, scaling::Defaults};
+use crate::models::config::{Positive, decoder::Interleaved, scaling::Defaults};
 use crate::models::decoder::attention::{Geometry, Head, KvHeads, PaddedVocabulary};
 use crate::modules::{attention, language, multimodal, transformer};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
@@ -98,7 +98,13 @@ mod tests {
         ] {
             let rotation = Text::multimodal(document).unwrap();
             assert_eq!(rotation.spectrum.theta().get(), expected);
-            Interleaved::<Head>::try_from(rotation).unwrap();
+            assert_eq!(
+                Interleaved::<Head>::try_from(rotation)
+                    .unwrap()
+                    .theta()
+                    .get(),
+                expected
+            );
         }
     }
 }

@@ -211,8 +211,7 @@ fn refuses_what_the_size_does_not_hold() {
             &["text_config", "rope_scaling"],
             json!({"rope_type": "dynamic", "factor": 2.0}),
             Unsupported,
-            "text_config: found rope_type \"dynamic\", compiled default, proportional, linear, \
-             llama3 or yarn",
+            "text_config: rope_scaling.rope_type: the text model rotates with Llama 3's frequencies",
         ),
         (
             &["text_config", "rope_scaling"],
@@ -221,7 +220,7 @@ fn refuses_what_the_size_does_not_hold() {
                 "original_max_position_embeddings": 8192,
             }),
             Unsupported,
-            "text_config.rope_scaling.rope_type: the text model rotates with Llama 3's frequencies",
+            "text_config: rope_scaling.rope_type: the text model rotates with Llama 3's frequencies",
         ),
         (
             &["text_config", "partial_rotary_factor"],

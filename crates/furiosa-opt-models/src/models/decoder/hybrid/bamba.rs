@@ -282,7 +282,13 @@ mod tests {
     fn forces_half_rotation() {
         let spectrum = Config::spectrum(json!({"partial_rotary_factor": 1.0})).unwrap();
         assert_eq!(spectrum.theta().get(), 10000.0);
-        Prefix::<AttentionHead, Rotated>::try_from(spectrum).unwrap();
+        assert_eq!(
+            Prefix::<AttentionHead, Rotated>::try_from(spectrum)
+                .unwrap()
+                .theta()
+                .get(),
+            10000.0
+        );
         assert!(Prefix::<AttentionHead, AttentionHead>::try_from(spectrum).is_err());
     }
 }

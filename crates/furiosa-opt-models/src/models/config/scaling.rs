@@ -605,6 +605,9 @@ impl Outer {
                 Kind::Yarn(Yarn::deserialize(yarn).map_err(|error| error.to_string())?)
             }
             other => {
+                if let Some(admission) = admission {
+                    admission?;
+                }
                 return Err(refuse(
                     format_args!("rope_type {other:?}"),
                     "default, proportional, linear, llama3 or yarn",

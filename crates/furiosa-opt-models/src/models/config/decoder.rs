@@ -185,6 +185,12 @@ impl TryFrom<Spectrum> for Rotary {
 #[derive(Clone, Copy, Debug)]
 pub struct Prefix<Head, Rotated>(Positive, PhantomData<fn() -> (Head, Rotated)>);
 
+impl<Head, Rotated> Prefix<Head, Rotated> {
+    pub fn theta(&self) -> Positive {
+        self.0
+    }
+}
+
 impl<Head: AxisName, Rotated: AxisName> TryFrom<Spectrum> for Prefix<Head, Rotated> {
     type Error = String;
 
@@ -211,6 +217,12 @@ impl<Head: AxisName, Rotated: AxisName> TryFrom<Spectrum> for Prefix<Head, Rotat
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(try_from = "Multimodal", bound = "Head: AxisName")]
 pub struct Interleaved<Head>(Positive, PhantomData<fn() -> Head>);
+
+impl<Head> Interleaved<Head> {
+    pub fn theta(&self) -> Positive {
+        self.0
+    }
+}
 
 impl<Head: AxisName> TryFrom<Multimodal> for Interleaved<Head> {
     type Error = String;
