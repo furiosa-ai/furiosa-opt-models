@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from furiosa_opt_engine.host_region import host_buffer_region
+import furiosa_opt_engine.mooncake as mooncake_module
 from furiosa_opt_engine.mooncake import MooncakeIOGuard, UnconfirmedMooncakeIO
 from furiosa_opt_vllm.mooncake_store import (
     FuriosaMooncakeStoreConnector,
@@ -326,11 +326,23 @@ def test_put_sequential_fallback_waits_for_copy_before_store(
     assert staging.max_active <= 1
 
 
-def test_put_unconfirmed_io_drains_prefetch_and_retains_uncertain_reservation() -> None:
+def _capture_retained_owners(monkeypatch) -> list[object]:
+    """Capture the lifetime root retained after uncertain pointer I/O."""
+    retained: list[object] = []
+    monkeypatch.setattr(
+        mooncake_module,
+        "retain_until_exit",
+        lambda owner, _regions=(): retained.append(owner),
+    )
+    return retained
+
+
+def test_put_unconfirmed_io_drains_prefetch_and_retains_uncertain_reservation(
+    monkeypatch,
+) -> None:
+    retained = _capture_retained_owners(monkeypatch)
     guard = MooncakeIOGuard()
     worker, staging, store = _pipeline_worker(2, pointer_io=guard)
-    region = host_buffer_region(bytearray(16))
-    worker._staging_region = region
     store.put_results["key-0"] = []
 
     with pytest.raises(UnconfirmedMooncakeIO):
@@ -339,15 +351,18 @@ def test_put_unconfirmed_io_drains_prefetch_and_retains_uncertain_reservation() 
     retained_id = next(iter(staging.transporting))
     assert set(staging.active) == {retained_id}
     assert staging.copying == {}
-    assert region._retained
+    # The worker owns HostStaging, which owns the registered host buffers.
+    assert retained == [worker]
+    assert worker._staging is staging
     assert ("copy_wait", 1, "d2h") in staging.events
 
 
-def test_get_unconfirmed_io_drains_prior_h2d_and_retains_uncertain_reservation() -> None:
+def test_get_unconfirmed_io_drains_prior_h2d_and_retains_uncertain_reservation(
+    monkeypatch,
+) -> None:
+    retained = _capture_retained_owners(monkeypatch)
     guard = MooncakeIOGuard()
     worker, staging, store = _pipeline_worker(2, pointer_io=guard)
-    region = host_buffer_region(bytearray(16))
-    worker._staging_region = region
     store.get_results["key-1"] = []
 
     with pytest.raises(UnconfirmedMooncakeIO):
@@ -356,7 +371,8 @@ def test_get_unconfirmed_io_drains_prior_h2d_and_retains_uncertain_reservation()
     retained_id = next(iter(staging.transporting))
     assert set(staging.active) == {retained_id}
     assert staging.copying == {}
-    assert region._retained
+    assert retained == [worker]
+    assert worker._staging is staging
     assert ("copy_wait", 0, "h2d") in staging.events
 
 
