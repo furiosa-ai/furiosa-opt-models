@@ -947,7 +947,7 @@ pub(crate) mod tests {
                 })
                 .collect::<Vec<_>>(),
         )
-        .to_hbm::<Chip, _>(&mut device.pdma)
+        .to_hbm::<Chip, m![Out, In]>(&mut device.pdma)
         .await
         .unwrap();
         let bias = HostTensor::<f32, m![Out]>::from_vec(vec![1.0 / 256.0; Out::SIZE]);
@@ -957,14 +957,16 @@ pub(crate) mod tests {
             .unwrap();
         let linear = linear::Biased::new(
             weight,
-            bias.to_hbm::<Chip, _>(&mut device.pdma).await.unwrap(),
+            bias.to_hbm::<Chip, m![Out]>(&mut device.pdma)
+                .await
+                .unwrap(),
         );
         let input = HostTensor::<bf16, m![R, In]>::from_vec(
             (0..R::SIZE * In::SIZE)
                 .map(|at| bf16::from_f32(if at % In::SIZE < 2 { 1.0 } else { 0.0 }))
                 .collect::<Vec<_>>(),
         )
-        .to_hbm::<Chip, _>(&mut device.pdma)
+        .to_hbm::<Chip, m![R, In]>(&mut device.pdma)
         .await
         .unwrap();
         let expected = bf16::from_f32(1.0 + 1.0 / 512.0 + 1.0 / 256.0).to_bits();
