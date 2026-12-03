@@ -18,7 +18,7 @@ env:
   HF_HOME: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
 
 jobs:
-  run:
+  rust:
     if: github.event_name == 'pull_request'
     runs-on: furiosa-opt-models-rngd4-container
     # The job runs in the image `runner.yml` builds, which holds every system package it needs.
@@ -159,16 +159,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # A skipped matrix has no expanded statuses, so each framework reports its status on the merge queue.
-  untested:
-    if: inputs.run == 'pull-request' && github.event_name == 'merge_group'
-    name: ${{ matrix.framework }}
-    strategy:
-      matrix:
-        framework: [vllm, sglang]
+  # The one status the branch requires of the tests: it passes when every test job passed or had
+  # nothing to test.
+  run:
+    needs: [rust, frameworks]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
-      - run: echo "$FRAMEWORK is not tested on a $EVENT run"
-        env:
-          FRAMEWORK: ${{ matrix.framework }}
-          EVENT: ${{ github.event_name }}
+      - run: |
+          echo '${{ toJSON(needs) }}' | jq -e 'all(.[]; .result == "success" or .result == "skipped")'
