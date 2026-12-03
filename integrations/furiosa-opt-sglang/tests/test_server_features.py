@@ -15,7 +15,7 @@ import pytest
 import torch
 from huggingface_hub import snapshot_download
 from safetensors.torch import load, save
-from test_server import DEFAULT, EMBEDDING, TEXT, TOP, Chips, assert_close
+from test_server import DEFAULT, EMBEDDING, TEXT, TOP, Chips, served
 from test_server import chips as chips
 from test_server import plugin as plugin
 from test_server import server as serving
@@ -33,12 +33,12 @@ class Row(TypedDict):
 @pytest.mark.feature("Long contexts, up to the compiled window")
 @pytest.mark.parametrize(
     "server",
-    [DEFAULT | {"flags": ["--context-length", "2048"]}],
+    [DEFAULT | {"flags": ["--context-length", "2048", "--enable-deterministic-inference"]}],
     indirect=True,
     ids=["long-context"],
 )
 def test_preserves_long_prompt(server: Callable[..., HTTPResponse]) -> None:
-    """A prompt spanning many prefill chunks answers top-five-close alone and in a batch."""
+    """Invariant attention preserves a long prompt's tokens alone and in a batch."""
     texts = ["Explain briefly. " * 180 + "The capital of France is", "What is a compiler?"]
     with server("/v1/tokenize", {"prompt": texts}) as response:
         prompts: list[list[int]] = json.load(response)["tokens"]
@@ -46,11 +46,13 @@ def test_preserves_long_prompt(server: Callable[..., HTTPResponse]) -> None:
     params = {"temperature": 0, "max_new_tokens": 8, "ignore_eos": True}
     expected = []
     for prompt in prompts:
+        flush(server)
         with server("/generate", {"input_ids": prompt, "sampling_params": params}) as response:
             expected.append(json.load(response)["output_ids"])
+    flush(server)
     with server("/generate", {"input_ids": prompts, "sampling_params": params}) as response:
         answers = [item["output_ids"] for item in json.load(response)]
-    assert_close(server, prompts, answers, expected)
+    assert answers == expected
 
 
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
@@ -99,9 +101,6 @@ DETERMINISTIC: Final = [
     "--max-running-requests",
     "16",
 ]
-GENERATING: Final = next(row for row in TEXT if row["id"] == "Qwen/Qwen3-0.6B") | {
-    "flags": DETERMINISTIC
-}
 # The context holds the 1,100-token prompt beside whose last rows the cached prefix prefills.
 POOLING: Final = next(row for row in EMBEDDING if row["id"] == "Qwen/Qwen3-Embedding-0.6B") | {
     "flags": [*DETERMINISTIC, "--context-length", "2048"]
@@ -149,19 +148,71 @@ def pooled(
 
 
 @pytest.mark.feature("Batch invariance")
-@pytest.mark.parametrize("server", [GENERATING], indirect=True, ids=["deterministic"])
-@COMPOSITIONS
-def test_tokens_keep_bits(server: Callable[..., HTTPResponse], before: str, after: str) -> None:
-    """The request alone, its prompt prefilled in one step, decodes the tokens it decodes between
-    other requests: its prompt then prefills over several steps, its rows sit at other offsets of
-    its calls, and the calls hold other requests' prefill and decode rows."""
+@pytest.mark.feature("Text generation")
+@pytest.mark.parametrize(
+    ("server", "workload", "tokens"),
+    [
+        pytest.param(
+            parameter.values[0]
+            | {
+                "flags": [
+                    *parameter.values[0].get("flags", []),
+                    *DETERMINISTIC,
+                    *flags,
+                ],
+            },
+            workload,
+            tokens,
+            marks=parameter.marks,
+            id=f"{parameter.id}-{name}",
+        )
+        for parameter in served(TEXT)
+        for name, workload, tokens, flags in [
+            *(
+                (f"{before}-{after}", ("input_ids", batch(before, after)[0]), 8, [])
+                for before, after in (
+                    ("long", "short"),
+                    ("short", "long"),
+                    ("long", "long"),
+                    ("short", "short"),
+                )
+            ),
+            (
+                "two-prompts",
+                (
+                    "text",
+                    [
+                        "The capital of France is",
+                        "You are a helpful assistant. Answer briefly. "
+                        + "The largest planet in our solar system is",
+                    ],
+                ),
+                16,
+                ["--chunked-prefill-size", "32", "--max-running-requests", "2"],
+            ),
+        ]
+    ],
+    indirect=["server"],
+)
+def test_tokens_keep_bits(
+    server: Callable[..., HTTPResponse],
+    workload: tuple[str, list[list[int]] | list[str]],
+    tokens: int,
+) -> None:
+    """Invariant attention preserves each prompt's greedy tokens across batch compositions."""
+    field, prompts = workload
+    if field == "text":
+        with server("/v1/tokenize", {"prompt": prompts}) as response:
+            prompts = json.load(response)["tokens"]
+    params = GREEDY | {"max_new_tokens": tokens}
+    alone = []
+    for prompt in prompts:
+        flush(server)
+        with server("/generate", {"input_ids": prompt, "sampling_params": params}) as response:
+            alone.append(json.load(response)["output_ids"])
     flush(server)
-    with server("/generate", {"input_ids": REQUEST, "sampling_params": GREEDY}) as response:
-        alone = json.load(response)["output_ids"]
-    prompts, at = batch(before, after)
-    flush(server)
-    with server("/generate", {"input_ids": prompts, "sampling_params": GREEDY}) as response:
-        assert json.load(response)[at]["output_ids"] == alone
+    with server("/generate", {"input_ids": prompts, "sampling_params": params}) as response:
+        assert [item["output_ids"] for item in json.load(response)] == alone
 
 
 @pytest.mark.feature("Batch invariance")
@@ -218,35 +269,19 @@ def swapped(files: Path, tokens: tuple[int, int]) -> Generator[None]:
         _ = shutil.copyfile(original, files / original.name)
 
 
-def greedy(directory: Path, prompts: list[list[int]], count: int) -> list[list[int]]:
-    """Each prompt's `count` greedy tokens by Transformers' scores of the checkpoint in
-    `directory`."""
-    from transformers import AutoModelForCausalLM
-
-    model = AutoModelForCausalLM.from_pretrained(directory, dtype=torch.float32).eval()
-    answers: list[list[int]] = []
-    with torch.inference_mode():
-        for prompt in prompts:
-            output, tokens = model(torch.tensor([prompt])), []
-            while len(tokens) < count:
-                tokens.append(int(output.logits[0, -1].argmax()))
-                cache = output.past_key_values
-                output = model(torch.tensor([tokens[-1:]]), past_key_values=cache)
-            answers.append(tokens)
-    return answers
-
-
 @pytest.mark.feature("Sleep mode")
 @pytest.mark.parametrize("backup", [False, True], ids=["files", "host-copy"])
 def test_resumes_the_served_weights(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips, files: Path, backup: bool
 ) -> None:
-    """Released memory resumes to the answers of before in any tag order; once the checkpoint's
-    files change under the served weights, released weights resume to the loaded ones with their
-    backup, else to the files' as Transformers answers with them, also for a prompt cached under the
-    old ones."""
-    flags = ["--enable-memory-saver", *(["--enable-weights-cpu-backup"] if backup else [])]
-    with chips.serve(tmp_path_factory, {"id": str(files), "task": "text", "flags": flags}) as send:
+    """Resume restores backed-up tokens or freshly loaded file tokens, clearing stale prefixes."""
+    flags = [
+        "--enable-deterministic-inference",
+        "--enable-memory-saver",
+        *(["--enable-weights-cpu-backup"] if backup else []),
+    ]
+    row = {"id": str(files), "task": "text", "flags": flags}
+    with chips.serve(tmp_path_factory, row) as send:
         # The first prompt names France within its first cache page, which a later request reuses.
         texts = [
             "The capital of France is a city that many people visit every year, and its name is",
@@ -285,9 +320,10 @@ def test_resumes_the_served_weights(
             if backup:
                 assert changed == expected
             else:
-                other = greedy(files, prompts, GENERATED)
+                with chips.serve(tmp_path_factory, row) as send:
+                    other = answers()
                 assert other[0] != expected[0]
-                assert_close(send, prompts, changed, other)
+                assert changed == other
 
 
 # A test-only SGLang plugin, which its distribution's entry point beside it loads into every SGLang
