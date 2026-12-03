@@ -50,6 +50,9 @@ fn size_reads_its_published_config() {
     respelled["rope_parameters"] =
         json!({"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5});
     Size::<"9B">::parse(&respelled).unwrap();
+    let mut forced = published.clone();
+    forced["partial_rotary_factor"] = json!(1.0);
+    Size::<"9B">::parse(&forced).unwrap();
     let mut rebased = published;
     rebased["rope_theta"] = json!(1000000.0);
     Size::<"9B">::parse(&rebased).unwrap();
@@ -208,11 +211,10 @@ fn size_refuses_what_it_does_not_serve() {
              spectrum over the first 64 of 128 coordinates",
         ),
         (
-            "partial_rotary_factor",
-            json!(1.0),
+            "rope_parameters",
+            json!({"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 1.0}),
             Unsupported,
-            "found Default rotating 1 of each head, compiled the unscaled spectrum over the first \
-             64 of 128 coordinates",
+            "partial_rotary_factor: found 1.0 and 0.5",
         ),
         (
             "rope_theta",

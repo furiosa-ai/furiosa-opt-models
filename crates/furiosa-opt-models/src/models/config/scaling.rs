@@ -183,9 +183,14 @@ pub trait Defaults {
     /// The fraction of each head that a configuration naming none rotates.
     const FRACTION: f64 = 1.0;
 
+    const LEGACY_FRACTION: Option<f64> = None;
+
     /// Deserializes a flattened spectrum as the class reads it.
     fn spectrum<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Spectrum, D::Error> {
-        let document: Document = super::flattened(deserializer)?;
+        let mut document: Document = super::flattened(deserializer)?;
+        if let Some(fraction) = Self::LEGACY_FRACTION {
+            document.partial_rotary_factor = Some(fraction);
+        }
         Spectra::read(document, Some(Self::THETA), Self::FRACTION)
             .and_then(Spectrum::try_from)
             .map_err(de::Error::custom)

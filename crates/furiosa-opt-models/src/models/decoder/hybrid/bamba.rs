@@ -270,6 +270,7 @@ pub struct Config {
 impl Defaults for Config {
     const THETA: Positive = Positive::new(10000.0);
     const FRACTION: f64 = 0.5;
+    const LEGACY_FRACTION: Option<f64> = Some(0.5);
 }
 
 /// A config is of a size when it declares the size's values and layer order, at most its compiled
