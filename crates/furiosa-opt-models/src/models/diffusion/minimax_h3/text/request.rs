@@ -1,107 +1,65 @@
-//! Checked prompt metadata format for the four-chip H3 text encoder.
+//! Checked prompt metadata shared by the streamed layers.
 
 use super::super::packing::DEFAULT_MAX_TEXT;
 use super::{
-    self as text,
-    launch::{Cache, ChunkRows, Row, Tokens, Windows},
+    self as text, Head,
+    launch::{Cache, Chunk, ChunkRows, Table, Tokens},
 };
-use crate::models::decoder::attention::Head;
-use crate::ops::{attention::gqa, index::table::BlockIndex};
 use crate::tensor::{cache::Block, memory::alias};
 use furiosa_opt_std::prelude::*;
 use std::{io, ops::Range};
 
-/// Checked host image. Alignment is shared by sizing and alias construction; no independent
-/// list of byte offsets can drift from the array dimensions.
 pub struct Prepared {
     image: Vec<u8>,
     layout: Layout,
 }
 
 pub struct Layout {
-    position: Range<usize>,
-    slot: Range<usize>,
-    blocks: Range<usize>,
-    lengths: Range<usize>,
-    bias: Range<usize>,
-    rest: Range<usize>,
-    stride: usize,
     rows: usize,
-    cache_bytes: usize,
 }
 
-const TOKEN_IDS_OFFSET: usize = 8 * size_of::<i32>();
-const TOKEN_CHUNK_BYTES: usize = TOKEN_IDS_OFFSET + ChunkRows::SIZE * size_of::<i32>();
+const COUNT: usize = 0;
+const HISTORY: usize = 8 * size_of::<i32>();
+const IDS: usize = HISTORY + 8 * size_of::<i32>();
+const POSITIONS: usize = IDS + ChunkRows::SIZE * size_of::<i32>();
+const SLOTS: usize = POSITIONS + ChunkRows::SIZE * Head::SIZE * size_of::<f32>();
+const CHUNK_BYTES: usize = SLOTS + ChunkRows::SIZE * size_of::<i32>();
+const TABLE_BYTES: usize = <Table as M>::SIZE * size_of::<i32>();
 
 impl Layout {
     pub fn new(rows: usize, capacity: usize) -> io::Result<Self> {
-        if !(1..=DEFAULT_MAX_TEXT).contains(&capacity) || rows == 0 || rows > capacity {
+        if !(1..=DEFAULT_MAX_TEXT).contains(&capacity) || !(1..=capacity).contains(&rows) {
             return Err(invalid_tokens());
         }
-        let mut end = 0_usize;
-        let mut take = |words: usize| {
-            let start = end.next_multiple_of(8);
-            end = start + words * size_of::<i32>();
-            start..end
-        };
-        let position = take(Head::SIZE);
-        let slot = take(1);
-        let blocks = take(Windows::SIZE * BlockIndex::SIZE);
-        let lengths = take(Windows::SIZE);
-        let bias = take(Windows::SIZE * gqa::Cache::SIZE);
-        let rest = take(1);
-        Ok(Self {
-            position,
-            slot,
-            blocks,
-            lengths,
-            bias,
-            rest,
-            stride: end.next_multiple_of(8),
-            rows,
-            cache_bytes: rows.div_ceil(Block::SIZE) * Cache::BLOCK_STRIDE as usize,
-        })
+        Ok(Self { rows })
     }
 
-    /// Bytes per chip for the packed prompt metadata image.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
     pub fn image_bytes(&self) -> usize {
-        self.rows * self.stride + self.rows.div_ceil(ChunkRows::SIZE) * TOKEN_CHUNK_BYTES
+        TABLE_BYTES + self.rows.div_ceil(ChunkRows::SIZE) * CHUNK_BYTES
     }
 
-    /// Bytes per chip for the KV backing storage.
     pub fn cache_bytes(&self) -> usize {
-        self.cache_bytes
+        self.rows.div_ceil(Block::SIZE) * Cache::BLOCK_STRIDE as usize
     }
 
-    /// Interpret uploaded metadata using the same layout used to encode it.
-    pub fn bind_rows(&self, image: &HbmBuffer) -> io::Result<Vec<Row>> {
-        (0..self.rows)
+    pub fn bind_chunks(&self, image: &HbmBuffer) -> io::Result<Vec<Chunk>> {
+        (TABLE_BYTES..self.image_bytes())
+            .step_by(CHUNK_BYTES)
             .map(|at| {
-                let shifted = |range: &Range<usize>| {
-                    at * self.stride + range.start..at * self.stride + range.end
-                };
-                Ok(Row {
-                    position: alias(image, shifted(&self.position))?,
-                    slot: alias(image, shifted(&self.slot))?,
-                    history: gqa::Read {
-                        blocks: alias(image, shifted(&self.blocks))?,
-                        lengths: alias(image, shifted(&self.lengths))?,
-                        bias: alias(image, shifted(&self.bias))?,
-                        rest: alias(image, shifted(&self.rest))?,
+                let field = |range: Range<usize>| at + range.start..at + range.end;
+                Ok(Chunk {
+                    tokens: Tokens {
+                        count: alias(image, field(COUNT..COUNT + 4))?,
+                        ids: alias(image, field(IDS..POSITIONS))?,
                     },
-                })
-            })
-            .collect()
-    }
-
-    /// Borrow the padded ID packets and live row counts in prompt order.
-    pub fn bind_tokens(&self, image: &HbmBuffer) -> io::Result<Vec<Tokens>> {
-        (self.rows * self.stride..self.image_bytes())
-            .step_by(TOKEN_CHUNK_BYTES)
-            .map(|at| {
-                Ok(Tokens {
-                    count: alias(image, at..at + size_of::<i32>())?,
-                    ids: alias(image, at + TOKEN_IDS_OFFSET..at + TOKEN_CHUNK_BYTES)?,
+                    history: alias(image, field(HISTORY..HISTORY + 4))?,
+                    positions: alias(image, field(POSITIONS..SLOTS))?,
+                    slots: alias(image, field(SLOTS..CHUNK_BYTES))?,
+                    table: alias(image, 0..TABLE_BYTES)?,
                 })
             })
             .collect()
@@ -109,93 +67,46 @@ impl Layout {
 }
 
 impl Prepared {
-    /// Count formatted tokens before padding; refuse over-capacity and invalid IDs before any
-    /// allocation on the device. Execution uses the actual count with the one maximum envelope.
     pub fn new(tokens: &[i32], capacity: usize) -> io::Result<Self> {
         let layout = Layout::new(tokens.len(), capacity)?;
         if tokens
             .iter()
-            .any(|&id| id < 0 || id as usize >= text::Vocabulary::SIZE)
+            .any(|&id| !(0..text::Vocabulary::SIZE as i32).contains(&id))
         {
             return Err(invalid_tokens());
         }
-        let rows = tokens.len();
-        let blocks = rows.div_ceil(Block::SIZE);
         let mut image = vec![0; layout.image_bytes()];
-        let (metadata, packets) = image.split_at_mut(rows * layout.stride);
-        for (position, row) in metadata.chunks_exact_mut(layout.stride).enumerate() {
-            let write =
-                |row: &mut [u8], range: Range<usize>, values: &mut dyn Iterator<Item = [u8; 4]>| {
-                    for (word, value) in row[range].chunks_exact_mut(4).zip(values) {
-                        word.copy_from_slice(&value);
-                    }
-                };
-            write(
-                row,
-                layout.position.clone(),
-                &mut std::iter::repeat((position as f32).to_le_bytes()),
-            );
-            write(
-                row,
-                layout.slot.clone(),
-                &mut std::iter::once((position as i32 * Cache::ROW_STRIDE).to_le_bytes()),
-            );
-            write(
-                row,
-                layout.blocks.clone(),
-                &mut (0..Windows::SIZE * BlockIndex::SIZE).map(|at| {
-                    let offset = if at < blocks {
-                        at as i32 * Cache::BLOCK_STRIDE
-                    } else {
-                        0
-                    };
-                    offset.to_le_bytes()
-                }),
-            );
-            write(
-                row,
-                layout.lengths.clone(),
-                &mut (0..Windows::SIZE).map(|window| {
-                    let count = (position + 1)
-                        .saturating_sub(window * gqa::Cache::SIZE)
-                        .min(gqa::Cache::SIZE);
-                    (count.div_ceil(Block::SIZE) as i32).to_le_bytes()
-                }),
-            );
-            write(
-                row,
-                layout.bias.clone(),
-                &mut (0..Windows::SIZE * gqa::Cache::SIZE).map(|at| {
-                    (if at <= position {
-                        0.0_f32
-                    } else {
-                        f32::NEG_INFINITY
-                    })
-                    .to_le_bytes()
-                }),
-            );
-            write(
-                row,
-                layout.rest.clone(),
-                &mut std::iter::once(((position / gqa::Cache::SIZE) as i32).to_le_bytes()),
-            );
-        }
-        for (ids, packet) in tokens
-            .chunks(ChunkRows::SIZE)
-            .zip(packets.chunks_exact_mut(TOKEN_CHUNK_BYTES))
+        let (table, chunks) = image.split_at_mut(TABLE_BYTES);
+        for (index, entry) in table
+            .chunks_exact_mut(4)
+            .take(tokens.len().div_ceil(Block::SIZE))
+            .enumerate()
         {
-            packet[..size_of::<i32>()].copy_from_slice(&(ids.len() as i32).to_le_bytes());
-            for (&id, word) in ids
-                .iter()
-                .zip(packet[TOKEN_IDS_OFFSET..].chunks_exact_mut(size_of::<i32>()))
-            {
-                word.copy_from_slice(&id.to_le_bytes());
+            entry.copy_from_slice(&(index as i32 * Cache::BLOCK_STRIDE).to_le_bytes());
+        }
+        for (at, (ids, chunk)) in tokens
+            .chunks(ChunkRows::SIZE)
+            .zip(chunks.chunks_exact_mut(CHUNK_BYTES))
+            .enumerate()
+        {
+            chunk[COUNT..COUNT + 4].copy_from_slice(&(ids.len() as i32).to_le_bytes());
+            chunk[HISTORY..HISTORY + 4].copy_from_slice(&(at as i32).to_le_bytes());
+            for (row, &id) in ids.iter().enumerate() {
+                let position = at * ChunkRows::SIZE + row;
+                let slot = position as i32 * Cache::ROW_STRIDE;
+                chunk[IDS + row * 4..IDS + (row + 1) * 4].copy_from_slice(&id.to_le_bytes());
+                chunk[SLOTS + row * 4..SLOTS + (row + 1) * 4].copy_from_slice(&slot.to_le_bytes());
+                for coordinate in chunk
+                    [POSITIONS + row * Head::SIZE * 4..POSITIONS + (row + 1) * Head::SIZE * 4]
+                    .chunks_exact_mut(4)
+                {
+                    coordinate.copy_from_slice(&(position as f32).to_le_bytes());
+                }
             }
         }
         Ok(Self { image, layout })
     }
 
-    /// Supply the checked transfer image and its layout to the request owner.
     pub fn into_parts(self) -> (Layout, Vec<u8>) {
         (self.layout, self.image)
     }

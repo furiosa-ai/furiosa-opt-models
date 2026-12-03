@@ -1558,6 +1558,52 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
 }
 
 impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
+    /// Rotate one row-major projection whose width is a whole number of heads.
+    pub(crate) fn rotate_rows<Width: AxisName, R: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![R, Width]>,
+        rotation: &Rotation<Head, Chips, R>,
+    ) -> HbmTensor<bf16, Chips, m![R, Width]>
+    where
+        Chips: 'static,
+    {
+        type HeadCount<W, H> = m![W / H];
+        type HeadsOf<R, W, H> = m![R, { HeadCount<W, H> }, H];
+        type InputRow<R, W, H> = m![R = 1 # R, { HeadCount<W, H> }, H];
+        type OutputRow<R, W, H> = m![R = 1 #{!} R, { HeadCount<W, H> }, H];
+        let mut output: HbmTensor<bf16, Chips, HeadsOf<R, Width, Head>> = HbmTensor::new();
+        // SAFETY: the complete packed feature dimension consists of consecutive heads.
+        let input = unsafe { input.view().reshape::<Chips, HeadsOf<R, Width, Head>>() };
+        for row in 0..R::SIZE {
+            let mut heads = HbmTensor::new();
+            input
+                .tile::<m![R], 1, InputRow<R, Width, Head>>(row)
+                .to_hbm_view(&mut device.tdma, heads.view_mut());
+            let coefficient = |device: &mut Device, table: &CoefficientRows<R, Head, Chips>| {
+                let mut result = HbmTensor::new();
+                table
+                    .view()
+                    .tile::<m![R], 1, m![R = 1 # R, Head]>(row)
+                    .to_hbm_view(&mut device.tdma, result.view_mut());
+                result
+            };
+            let rotation = Rotation {
+                low: coefficient(device, &rotation.low),
+                high: coefficient(device, &rotation.high),
+            };
+            let rotated = self.rotate::<HeadCount<Width, Head>, bf16>(device, heads, &rotation);
+            rotated.view().to_hbm_view(
+                &mut device.tdma,
+                output
+                    .view_mut()
+                    .tile::<m![R], 1, OutputRow<R, Width, Head>>(row),
+            );
+        }
+        // SAFETY: restoring the flat width preserves each row's contiguous heads.
+        unsafe { output.reshape() }
+    }
+
     /// Write rotated Q/K into caller-owned HBM storage. Only tiles intersecting the live
     /// interval are written; all other rows retain their bytes. The edge-padding contract
     /// is the same as the HBM Live `Op` implementation. Input tiles and their coefficient
