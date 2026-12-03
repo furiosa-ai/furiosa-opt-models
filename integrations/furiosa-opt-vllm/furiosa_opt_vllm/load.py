@@ -25,13 +25,13 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
     match runner.classifier:
         case Vocabulary():
             raise NotImplementedError(
-                "classifier_from_token reads vocabulary scores, which the engine does not return"
+                "vLLM does not expose classifier_from_token vocabulary scores"
             )
-        # The engine parser decides which sequence-classification architectures have score heads.
+        # Engine Output.SCORES also covers its vocabulary-token classifier conversion.
         case Labels():
             if config.model_config.hf_text_config.to_dict().get("classifier_from_token"):
                 raise NotImplementedError(
-                    "classifier_from_token reads vocabulary scores, not a sequence score head"
+                    "vLLM does not expose classifier_from_token vocabulary scores"
                 )
         case None:
             pass
@@ -53,7 +53,7 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
     if model is None:
         raise RuntimeError("a load returns its model")
     if isinstance(runner.classifier, Labels) and model.output is not engine.decoder.Output.SCORES:
-        raise ValueError("classification conversion requires a sequence score head")
+        raise ValueError(f"{config.model_config.architectures} has no score head to classify with")
     match model.output:
         case engine.decoder.Output.HIDDEN if runner.pooler is None:
             raise ValueError("the checkpoint has no output head")

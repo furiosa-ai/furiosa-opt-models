@@ -32,7 +32,7 @@
     "reranking": {
       "serve": [
         "--runner", "pooling", "--dtype", "bfloat16", "--hf-overrides",
-        "{\"architectures\":[\"Qwen3ForSequenceClassification\"],\"classifier_from_token\":[\"no\",\"yes\"]}",
+        "{\"architectures\":[\"Qwen3ForSequenceClassification\"],\"classifier_from_token\":[\"no\",\"yes\"],\"is_original_qwen3_reranker\":true}",
         "--chat-template", "{checkpoint}/chat_template.jinja"
       ],
       "bench": [
