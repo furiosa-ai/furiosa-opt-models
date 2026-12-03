@@ -205,12 +205,12 @@ impl Options {
             name: name.into(),
             reason: reason.into(),
         };
-        if self.chips.is_some_and(|chips| chips.get() != 1) {
-            return Err(unsupported(
-                "chips",
-                "every implementation runs on one chip",
-            ));
-        }
+        implementation.options(
+            self.chips.map(NonZeroUsize::get),
+            self.kv_cache,
+            self.quantization,
+            self.tiling,
+        )?;
         if self.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) {
             return Err(unsupported(
                 "kv_cache",
