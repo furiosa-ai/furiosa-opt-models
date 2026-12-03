@@ -130,7 +130,7 @@ impl PageFormat {
             )));
         }
         if self.encoding == Encoding::Fp8E4M3UnitScale && self.element_bytes != 1 {
-            return Err(invalid("FP8 cache pages must use one-byte elements"));
+            return Err(invalid_cache("FP8 cache pages must use one-byte elements"));
         }
         if self.shape[0] != block || self.shape.iter().any(|&dim| dim == 0) {
             return Err(invalid_cache(format!(
