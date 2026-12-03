@@ -13,8 +13,12 @@ loads or allocates it again.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final, assert_never, cast
+
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+from typing_extensions import override
 
 import furiosa_opt_engine as engine
 from furiosa_opt_sglang.cache import Cache
@@ -29,6 +33,49 @@ if TYPE_CHECKING:
 
 # The memory the memory saver moves, in the order resuming restores it, as SGLang resumes it.
 TAGS: Final[tuple[Tag, ...]] = ("weights", "kv_cache")
+
+
+class Adapter(TorchMemorySaverAdapter):
+    """SGLang controls admission and tag order; this adapter moves engine storage."""
+
+    def __init__(self) -> None:
+        self.binding: tuple[Module, Callable[[], bool]] | None = None
+
+    def bind(self, module: Module, flush: Callable[[], bool]) -> None:
+        self.binding = module, flush
+
+    @override
+    def pause(self, tag: str) -> None:
+        assert self.binding is not None, "the scheduler binds memory before releasing it"
+        module, flush = self.binding
+        release(module, (tag,), flush)
+
+    @override
+    def resume(self, tag: str) -> None:
+        assert self.binding is not None, "the scheduler binds memory before restoring it"
+        module, _ = self.binding
+        resume(module, (tag,))
+
+    @property
+    @override
+    def enabled(self) -> bool:
+        return True
+
+    @override
+    def configure_subprocess(self) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    @override
+    def region(self, tag: str, enable_cpu_backup: bool = False) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    @override
+    def cuda_graph(self, **kwargs: None) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    @override
+    def disable(self) -> AbstractContextManager[None]:
+        return nullcontext()
 
 
 def served(module: Module) -> tuple[Model, Decoder, Cache]:

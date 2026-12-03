@@ -14,13 +14,6 @@ def register() -> None:
         LinearAttnModelSpec,
         register_linear_attn_model,
     )
-    from sglang.srt.constants import GPU_MEMORY_ALL_TYPES, GPU_MEMORY_TYPE_KV_CACHE
-    from sglang.srt.managers.io_struct import (
-        ReleaseMemoryOccupationReqInput,
-        ReleaseMemoryOccupationReqOutput,
-        ResumeMemoryOccupationReqInput,
-        ResumeMemoryOccupationReqOutput,
-    )
     from sglang.srt.managers.scheduler_components.weight_updater import (
         SchedulerWeightUpdaterManager,
     )
@@ -39,9 +32,8 @@ def register() -> None:
     from furiosa_opt_sglang.offload import Strategy
     from furiosa_opt_sglang.paging import assign
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
-    from furiosa_opt_sglang.request import render, validate_request
-    from furiosa_opt_sglang.residency import release, resume
-    from furiosa_opt_sglang.runner import Module
+    from furiosa_opt_sglang.request import refuse_weights, render, validate_request, validate_rpc
+    from furiosa_opt_sglang.residency import Adapter
     from furiosa_opt_sglang.worker import Worker
 
     def unbound(*, device: str) -> None:
@@ -69,37 +61,14 @@ def register() -> None:
     def saver(
         create: Callable[[bool], TorchMemorySaverAdapter], enable: bool
     ) -> TorchMemorySaverAdapter:
-        _ = enable
-        return create(False)
+        return Adapter() if enable else create(False)
 
-    def module(updater: SchedulerWeightUpdaterManager) -> Module:
+    def bind(_result: None, updater: SchedulerWeightUpdaterManager) -> None:
         # SGLang leaves the updater's worker untyped; the plugin replaces SGLang's worker.
-        return cast("Worker", updater.tp_worker).runner.model
-
-    def released(
-        updater: SchedulerWeightUpdaterManager,
-        request: ReleaseMemoryOccupationReqInput,
-    ) -> ReleaseMemoryOccupationReqOutput:
-        scheduler = updater.scheduler
-        assert updater.is_fully_idle(
-            ignore_waiting=scheduler is not None and scheduler._engine_paused,
-        ), "release_memory_occupation should be called only when server is idle."
-        tags = request.tags or GPU_MEMORY_ALL_TYPES
-        updater.offload_tags.update(tags)
-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
-            _ = updater.flush_cache()
-        release(module(updater), tags, updater.flush_cache)
-        return ReleaseMemoryOccupationReqOutput()
-
-    def resumed(
-        updater: SchedulerWeightUpdaterManager,
-        request: ResumeMemoryOccupationReqInput,
-    ) -> ResumeMemoryOccupationReqOutput:
-        tags = request.tags or GPU_MEMORY_ALL_TYPES
-        resume(module(updater), tags)
-        for tag in tags:
-            updater.offload_tags.remove(tag)
-        return ResumeMemoryOccupationReqOutput()
+        if isinstance(updater.memory_saver_adapter, Adapter):
+            updater.memory_saver_adapter.bind(
+                cast("Worker", updater.tp_worker).runner.model, updater.flush_cache
+            )
 
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
     ENCODERS_BY_TYPE[torch.Tensor] = cast(
@@ -108,6 +77,27 @@ def register() -> None:
     # Transformers and SGLang leave their registries' entry parameters untyped.
     configure = cast("Callable[..., None]", AutoConfig.register)
     install = cast("Callable[..., None]", HookRegistry.register)
+    install("sglang.srt.entrypoints.engine.Engine.collective_rpc", validate_rpc, HookType.BEFORE)
+
+    for operation in (
+        "update_weights_from_disk",
+        "update_weights_from_tensor",
+        "update_weights_from_distributed",
+        "update_weights_from_ipc",
+        "get_weights_by_name",
+        "check_weights",
+        "begin_weight_update",
+        "end_weight_update",
+        "init_weights_update_group",
+        "destroy_weights_update_group",
+        "init_weights_send_group_for_remote_instance",
+        "send_weights_to_remote_instance",
+    ):
+        install(
+            f"sglang.srt.managers.tokenizer_manager.TokenizerManager.{operation}",
+            refuse_weights,
+            HookType.BEFORE,
+        )
 
     # SGLang schedules a recurrent model's cache only for configurations it knows as linear
     # attention.
@@ -173,9 +163,7 @@ def register() -> None:
             HookType.AROUND,
             saver,
         ),
-        # The engine owns the weights and cache; SGLang's handlers synchronize torch's accelerator.
-        (f"{manager}.release_memory_occupation", HookType.REPLACE, released),
-        (f"{manager}.resume_memory_occupation", HookType.REPLACE, resumed),
+        (f"{manager}.__post_init__", HookType.AFTER, bind),
         # Watermarking keeps every other check SGLang makes of its options.
         (
             "sglang.srt.arg_groups.validation_hook.check_watermark_server_args",
