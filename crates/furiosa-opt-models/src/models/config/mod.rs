@@ -333,6 +333,17 @@ pub fn declared<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NonZeroUsi
     flattened(deserializer).map(|declared: Declared| declared.max_position_embeddings)
 }
 
+pub fn context<'de, D: Deserializer<'de>, const DEFAULT: usize>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    #[derive(Deserialize)]
+    struct Declared {
+        max_position_embeddings: Option<usize>,
+    }
+    flattened(deserializer)
+        .map(|declared: Declared| declared.max_position_embeddings.unwrap_or(DEFAULT))
+}
+
 /// Deserializes a flattened language part: the `text_config` a multimodal checkpoint nests, else
 /// the document itself.
 pub fn text<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(

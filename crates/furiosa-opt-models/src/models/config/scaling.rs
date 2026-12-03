@@ -242,7 +242,7 @@ struct Document {
     rope_scaling: Option<Map<String, Value>>,
     partial_rotary_factor: Option<f64>,
     original_max_position_embeddings: Option<NonZeroUsize>,
-    max_position_embeddings: Option<NonZeroUsize>,
+    max_position_embeddings: Option<usize>,
 }
 
 impl TryFrom<Document> for Spectra {
@@ -434,7 +434,7 @@ struct Outer {
     fraction: Option<f64>,
     original: Option<NonZeroUsize>,
     /// `max_position_embeddings`: the context the checkpoint declares.
-    declared: Option<NonZeroUsize>,
+    declared: Option<usize>,
     /// The class's base, which a description naming none takes; without one it is refused.
     default_theta: Option<Positive>,
     /// The class's fraction of each head, which a description naming none rotates.
@@ -538,7 +538,7 @@ impl Outer {
             common.original_max_position_embeddings,
             self.original,
         )?
-        .or(self.declared);
+        .or(self.declared.and_then(NonZeroUsize::new));
         let mut typed = |kind: &str| {
             parameters.insert("rope_type".to_owned(), kind.into());
             if let Some(original) = original {
@@ -572,7 +572,7 @@ impl Outer {
                 // Transformers reads a null factor as the declared context over the trained one.
                 let null = yarn.get("factor").is_some_and(Value::is_null);
                 if let (true, Some(declared), Some(original)) = (null, self.declared, original) {
-                    yarn["factor"] = (declared.get() as f64 / original.get() as f64).into();
+                    yarn["factor"] = (declared as f64 / original.get() as f64).into();
                 }
                 Kind::Yarn(Yarn::deserialize(yarn).map_err(|error| error.to_string())?)
             }

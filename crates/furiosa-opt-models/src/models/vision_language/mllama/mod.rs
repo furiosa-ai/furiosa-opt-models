@@ -161,8 +161,8 @@ pub struct Text {
     rms_norm_eps: f64,
     #[serde(flatten, deserialize_with = "Text::spectrum")]
     rope: Spectrum,
-    #[serde(flatten, deserialize_with = "config::declared")]
-    max_position_embeddings: std::num::NonZeroUsize,
+    #[serde(flatten, deserialize_with = "config::context::<_, 131072>")]
+    max_position_embeddings: usize,
     hidden_act: String,
     tie_word_embeddings: bool,
 }
@@ -236,7 +236,7 @@ impl Default for Text {
             rms_norm_eps: 1e-5,
             rope: Self::spectrum(serde_json::Value::Object(Default::default()))
                 .expect("a configuration naming no rotary field rotates by its class's base"),
-            max_position_embeddings: std::num::NonZeroUsize::new(131072).unwrap(),
+            max_position_embeddings: 131072,
             hidden_act: "silu".into(),
             tie_word_embeddings: false,
         }
@@ -319,7 +319,7 @@ impl Text {
                 "tie_word_embeddings: true, the text model's head is its own".into(),
             ));
         }
-        if self.max_position_embeddings.get() > POSITIONS {
+        if self.max_position_embeddings > POSITIONS {
             return Err(unsupported(
                 "max_position_embeddings: past the text model's 131072 positions",
             ));

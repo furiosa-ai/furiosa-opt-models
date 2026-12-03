@@ -145,8 +145,8 @@ pub struct Config {
     head_dim: Option<usize>,
     vocab_size: usize,
     rms_norm_eps: f64,
-    #[serde(flatten, deserialize_with = "config::declared")]
-    max_position_embeddings: std::num::NonZeroUsize,
+    #[serde(flatten, deserialize_with = "config::context::<_, 2048>")]
+    max_position_embeddings: usize,
     #[serde(flatten, deserialize_with = "Config::spectrum")]
     rope: Spectrum,
     hidden_act: String,
@@ -173,7 +173,7 @@ impl Default for Config {
             head_dim: None,
             vocab_size: 32000,
             rms_norm_eps: 1e-6,
-            max_position_embeddings: std::num::NonZeroUsize::new(2048).unwrap(),
+            max_position_embeddings: 2048,
             rope: Self::spectrum(serde_json::Value::Object(Default::default()))
                 .expect("a configuration naming no rotary field rotates by its class's base"),
             hidden_act: "silu".into(),
@@ -243,7 +243,7 @@ impl Config {
                 "tie_word_embeddings: true, the decoder's head is its own".into(),
             ));
         }
-        if self.max_position_embeddings.get() > POSITIONS {
+        if self.max_position_embeddings > POSITIONS {
             return Err(unsupported(
                 "max_position_embeddings: past the decoder's 4096 positions",
             ));
