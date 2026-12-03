@@ -26,6 +26,7 @@ use furiosa_opt_models::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::{Placement, f8e4m3};
 use safetensors::Dtype;
 use std::any::TypeId;
+use std::collections::HashSet;
 
 /// Every upstream architecture name, by family level, with the decoders that implement it; a
 /// refused name has none.
@@ -1086,10 +1087,18 @@ impl Implementation {
                 })
             }
             [] if refused.len() == 1 => Err(refused.remove(0)),
-            [] => Err(invalid(format!(
-                "no implementation serves the checkpoint: {}",
-                joined(refused.iter().map(ToString::to_string).collect())
-            ))),
+            [] => {
+                let mut seen = HashSet::new();
+                let reasons = refused
+                    .into_iter()
+                    .map(|refusal| refusal.to_string())
+                    .filter(|reason| seen.insert(reason.clone()))
+                    .collect();
+                Err(invalid(format!(
+                    "no implementation serves the checkpoint: {}",
+                    joined(reasons)
+                )))
+            }
             _ => Err(invalid(format!(
                 "implementations of sizes {} all serve the checkpoint",
                 joined(matching.iter().map(|chosen| chosen.size.into()).collect())
