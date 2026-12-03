@@ -408,24 +408,7 @@ where
         let contract = |device: &mut Device,
                         register: &Register<I, O, R, Chips>,
                         kept: &mut Result<D, I, O, R, Chips, SinkOrder>| {
-            D::finish::<
-                Kept<I, O, R>,
-                m![O % ({ Nr<I, O, R> }) / 8, O % 8],
-                m![{ B<R> } % 8],
-                m![{ D::Packets<m![O % ({ Nr<I, O, R> })]> }, { B<R> } % 8],
-                D::Packet<O>,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-            >(
-                &offsets,
-                Chunked::<I, O, R>::packets(device, &slab, register),
-                kept.view_mut(),
-            );
+            Chunked::<I, O, R>::contract(device, (&slab, &offsets), (register, kept));
         };
         // Block b contracts while block b + 1 fills and block b + 2 arrives.
         for pair in 0..blocks / 2 {
@@ -529,6 +512,32 @@ type Folded<I, O, R> = m![
 ];
 
 impl<I: AxisName, O: AxisName, R: AxisName> Chunked<I, O, R> {
+    /// One block's FP32 products plus its bias, reduced and rounded into the caller's row layout.
+    fn contract<D: Rounding, Chips: M, E: M, F: Offset<Chips, Cluster<R>, Slices<I, O, R>>>(
+        device: &mut Device,
+        (weight, offset): (&Weight<I, O, R, Chips>, &F),
+        (register, kept): (&Register<I, O, R, Chips>, &mut Result<D, I, O, R, Chips, E>),
+    ) {
+        D::finish::<
+            Kept<I, O, R>,
+            m![O % ({ Nr<I, O, R> }) / 8, O % 8],
+            m![{ B<R> } % 8],
+            m![{ D::Packets<m![O % ({ Nr<I, O, R> })]> }, { B<R> } % 8],
+            D::Packet<O>,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(
+            offset,
+            Self::packets(device, weight, register),
+            kept.view_mut(),
+        );
+    }
+
     /// A pass's weight against one block's register: every output of each slice for the
     /// cluster's rows, eight outputs by four features a packet, before the K groups meet.
     fn packets<'l, Chips: M>(

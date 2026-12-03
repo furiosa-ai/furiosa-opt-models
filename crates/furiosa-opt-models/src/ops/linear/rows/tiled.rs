@@ -10,7 +10,7 @@ use core::marker::PhantomData;
 
 use super::live::{Projection, Slab};
 use super::{
-    B, Blocked, Bs, Cluster, Hr, InDm, Ks, Lines, Np, Offset, Parts, Passes, Register, Result,
+    B, Blocked, Bs, Chunked, Cluster, Hr, InDm, Ks, Lines, Np, Parts, Passes, Register, Result,
     Rounding, RowBlock, Rows, Sink, Source,
 };
 use crate::ops::collective::{Owners, Pieces, TileRows, Tiled};
@@ -25,7 +25,7 @@ type RowSlices<R> = m![{ B<R> } % 4, { B<R> } % ({ Hr<R> }) / 4 # 64];
 type Staged<D, I, O, R, Chips> =
     DmTensor<D, Chips, Cluster<R>, RowSlices<R>, m![O % ({ Np<I, O, R> })]>;
 
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chips>, Out, W>
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: super::Bias<I, O, R, Chips>, Out, W>
     Projection<'_, I, O, R, Chips, Bias, Out, W>
 where
     W: Slab<I, O, R, Chips>,
@@ -106,7 +106,9 @@ where
                 |device: &mut Device, b, landed: &mut InDm<I, O, R, Chips, Lines<I, O, R>>| {
                     following.to_dm(device, b, landed)
                 },
-                |device, register, kept| Bias::contract(device, (&slab, &offsets), register, kept),
+                |device, register, kept| {
+                    Chunked::<I, O, R>::contract(device, (&slab, &offsets), (register, kept))
+                },
                 &mut store,
             );
             #[unroll]
@@ -134,7 +136,7 @@ where
                         following.to_dm(device, b, landed)
                     },
                     |device, register, kept| {
-                        Bias::contract(device, (&slab, &offsets), register, kept)
+                        Chunked::<I, O, R>::contract(device, (&slab, &offsets), (register, kept))
                     },
                     &mut store,
                 );
@@ -153,7 +155,9 @@ where
                 landed,
                 pending,
                 |_: &mut Device, _, _: &mut InDm<I, O, R, Chips, Lines<I, O, R>>| {},
-                |device, register, kept| Bias::contract(device, (&slab, &offsets), register, kept),
+                |device, register, kept| {
+                    Chunked::<I, O, R>::contract(device, (&slab, &offsets), (register, kept))
+                },
                 &mut store,
             );
             store(device, &last, block);
