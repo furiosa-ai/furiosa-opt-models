@@ -145,7 +145,12 @@ def _validate_kv_cache_tensors(
         last = sum((dim - 1) * stride for dim, stride in zip(shape, expected_strides, strict=True))
         end = tensor.offset + last + shape[-1]
         if end > tensor.size:
-            raise ValueError("vLLM KVCacheTensor layer pages exceed their backing allocation")
+            raise ValueError(
+                "vLLM KVCacheTensor layer pages exceed their backing allocation: "
+                f"layout={layout.name}, layers={tensor.layers}, offset={tensor.offset}, "
+                f"required_end={end}, size={tensor.size}, shape={shape}, "
+                f"strides={expected_strides}"
+            )
 
 
 def _validate_groups(
