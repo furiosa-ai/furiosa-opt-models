@@ -168,6 +168,7 @@ impl Placement {
 /// bytes per chip.
 #[gen_stub_pyclass]
 #[pyclass(module = "engine")]
+#[derive(Clone)]
 pub(super) struct Device {
     pub(super) shared: Shared,
     placement: Placement,
