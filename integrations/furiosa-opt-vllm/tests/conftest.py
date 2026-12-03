@@ -253,7 +253,13 @@ def serving() -> list[str]:
 def server(row: Row, flags: list[str], serving: list[str]) -> Generator[str]:
     """`vllm serve` with the row's documented flags and the module's `serving` ones, on a chip of
     its own."""
-    with serve([row["id"], "--revision", row["revision"], *flags, *serving]) as url:
+    arguments = [
+        row["id"],
+        *( ["--revision", row["revision"]] if row.get("revision") else []),
+        *flags,
+        *serving,
+    ]
+    with serve(arguments) as url:
         yield url
 
 
