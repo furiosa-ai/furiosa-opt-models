@@ -2,9 +2,6 @@
 //! over the two clusters and the slices of each.
 //!
 //! - A tiling only names its mappings and its row statistic; the passes read nothing else.
-//! - A span's per-feature operands sit in the vector registers of every slice that holds their
-//!   features; the next tile arrives while the current one computes, and a tile's result is
-//!   stored while the next one computes.
 
 use furiosa_opt_std::prelude::*;
 

@@ -369,9 +369,8 @@ type Stream<'l, const U: Tu, Stage, X, C, S, T, P> =
 /// Each row's mean square at stage `Stage` of its root pass, one value in four lanes.
 type Row<'l, const U: Tu, Stage, X, C, S, Rows> = Stream<'l, U, Stage, X, C, S, Rows, m![1 # 4]>;
 
-/// How a norm's passes move rows: `FetchTime` packets of `FetchPacket` from DM, FP32 `Time` packets
-/// of `Packet`, four-lane `Narrow` packets of `Half` for arithmetic, `Stored` values back to DM; a
-/// row's sums over its slices reduce into `Reduced`, which leaves its statistic as `Statistic`.
+/// Fetch, FP32 arithmetic and store mappings of a norm's passes; `Reduced` names the slices
+/// holding each row's sum and `Statistic` its reduced values.
 pub(crate) struct Lanes<
     Time,
     Packet,
