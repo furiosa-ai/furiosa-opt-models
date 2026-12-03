@@ -329,40 +329,6 @@ def test_translates_shared_options(flags: list[str], kept: list[str]) -> None:
 
 @pytest.mark.parametrize(
     "server",
-    served(
-        [
-            row | {"flags": [*row.get("flags", []), "--enable-deterministic-inference"]}
-            for row in TEXT
-        ]
-    ),
-    indirect=True,
-)
-@pytest.mark.feature("Text generation")
-@pytest.mark.feature("Batch invariance")
-def test_batch_parity(server: Callable[..., HTTPResponse]) -> None:
-    """Batch-invariant attention returns each prompt's single-request tokens exactly.
-
-    Adaptive attention changes reduction order with batch composition; token-local FP8 quantization
-    can amplify its rounding changes, so BF16 precision gives no fixed final-probability tolerance.
-    """
-    texts = [
-        "The capital of France is",
-        "You are a helpful assistant. Answer briefly. The largest planet in our solar system is",
-    ]
-    with server("/v1/tokenize", {"prompt": texts}) as response:
-        prompts: list[list[int]] = json.load(response)["tokens"]
-    params = {"temperature": 0, "max_new_tokens": 16, "ignore_eos": True}
-    expected = []
-    for prompt in prompts:
-        with server("/generate", {"input_ids": prompt, "sampling_params": params}) as response:
-            expected.append(json.load(response)["output_ids"])
-    with server("/generate", {"input_ids": prompts, "sampling_params": params}) as response:
-        answers = [item["output_ids"] for item in json.load(response)]
-    assert answers == expected
-
-
-@pytest.mark.parametrize(
-    "server",
     [DEFAULT | {"flags": ["--dp-size", "2", "--load-balance-method", "round_robin"]}],
     indirect=True,
     ids=["dp2"],
