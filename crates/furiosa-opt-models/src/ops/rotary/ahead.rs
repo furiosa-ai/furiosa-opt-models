@@ -2,9 +2,7 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::{
-    CoefficientRows, Fetch, Lines, OutputHalf, RotateTile, Rotation, Row, tiles,
-};
+use super::{CoefficientRows, Fetch, Lines, OutputHalf, RotateTile, Rotation, Row, tiles};
 use crate::Op;
 use crate::tensor::live::Live;
 
