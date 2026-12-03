@@ -78,7 +78,8 @@ Oracles are Transformers on the same checkpoint, the same request through anothe
 Tolerances are chosen for each comparison, not fitted to past runs:
 
 - Log-probabilities are centered before cosine similarity.
-- A greedy token passes within 5% of the top probability, which allows for BF16 rounding tying the top two.
+- Require exact greedy tokens across batch compositions only under the invariant option.
+- Adaptive-path numerical comparisons need an independent, quantization-matched reference and a tolerance justified for that comparison.
 
 ### Pin each rejection
 
