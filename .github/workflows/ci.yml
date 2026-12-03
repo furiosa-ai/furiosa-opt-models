@@ -30,7 +30,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       build: ${{ github.event_name != 'merge_group' }}
-      wheel: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
+      wheel: ${{ github.event_name == 'pull_request' }}
     permissions: {actions: read, contents: write}
 
   lint:
@@ -48,6 +48,16 @@ jobs:
     uses: ./.github/workflows/test.yml
     permissions: {contents: read, packages: read}
 
+  contracts:
+    needs: build
+    if: >-
+      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
+      (github.event.action != 'labeled' || github.event.label.name == 'bench')
+    uses: ./.github/workflows/contracts.yml
+    permissions: {contents: read, packages: read}
+    with:
+      run: pull-request
+
   bench:
     if: >-
       !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
@@ -61,7 +71,7 @@ jobs:
       measure: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
 
   report:
-    needs: bench
+    needs: [bench, contracts]
     if: >-
       !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork &&
       contains(github.event.pull_request.labels.*.name, 'bench')
@@ -70,14 +80,16 @@ jobs:
     with:
       run: pull-request
       passed: ${{ needs.bench.result == 'success' }}
-    secrets: &datadog
+    secrets:
       DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
       DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
 
   publish:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/publish.yml
-    secrets: *datadog
+    secrets:
+      DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
+      DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
 
   deploy:
     if: github.event_name == 'push'
