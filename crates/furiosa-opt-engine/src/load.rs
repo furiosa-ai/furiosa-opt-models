@@ -232,12 +232,6 @@ impl LoadOptions {
         let (architecture, implementations) = Implementation::listed(&names)?;
         let bf16_implementation =
             Implementation::choose(architecture, implementations, checkpoint)?;
-        bf16_implementation.options(
-            self.chips.map(NonZeroUsize::get),
-            self.kv_cache,
-            self.quantization,
-            self.tiling,
-        )?;
         let unsupported = |name: &str, reason: &str| LoadError::Unsupported {
             name: name.into(),
             reason: reason.into(),
@@ -249,6 +243,12 @@ impl LoadOptions {
                 "a non-BF16 KV cache cannot be combined with online weight quantization",
             ));
         }
+        bf16_implementation.options(
+            self.chips.map(NonZeroUsize::get),
+            self.kv_cache,
+            self.quantization,
+            self.tiling,
+        )?;
         let implementation = if cache_dtype == Dtype::BF16 {
             bf16_implementation
         } else {
