@@ -4,6 +4,7 @@
 use crate::load::Load;
 use crate::ops::normalization::Chunk;
 use crate::specialize::pointwise;
+use self::sum::Windowed;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -161,24 +162,15 @@ impl<S: M + 'static> Window<S> {
             return unsafe { result.reshape() };
         }
 
-        let mut result = HbmTensor::<D, Chips, m![{ Symbol<Flat<S>> }]>::new();
-        for index in 0..S::SIZE / Window::<Width<S>>::SIZE {
-            let inputs = inputs.map(|input| {
-                // SAFETY: flattening preserves the contiguous element order.
-                unsafe { input.view().reshape::<Chips, m![{ Symbol<Flat<S>> }]>() }
-                    .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index)
-                    .to_dm(&mut device.tdma)
-            });
-            let output = formula(&mut *device, inputs);
-            D::narrow(device, output).view().to_hbm_view(
-                &mut device.tdma,
-                result
-                    .view_mut()
-                    .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, BatchMut<S>>(index),
-            );
-        }
-        // SAFETY: flattening preserves the contiguous element order.
-        unsafe { result.reshape() }
+        Windowed::<S>::map_windows(
+            inputs,
+            device,
+            S::SIZE / Window::<Width<S>>::SIZE,
+            |device, inputs| {
+                let output = formula(&mut *device, inputs);
+                D::narrow(device, output)
+            },
+        )
     }
 
     /// `op` of two tensors' FP32 values in the same layout, the right one read from the vector

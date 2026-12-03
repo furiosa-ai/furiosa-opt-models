@@ -1,7 +1,7 @@
 //! Elementwise differences, computed in FP32 and rounded once to the source element type.
 
 use super::sum::Windowed;
-use super::{Float, Registers, Rows, Segment, Width};
+use super::{Float, Registers, Rows, Segment, Width, Window};
 use crate::Op;
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
@@ -22,7 +22,12 @@ impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor
         device: &mut Device,
         operands: (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
-        Windowed::<S>::map(operands, device, self)
+        Windowed::<S>::map_windows(
+            operands,
+            device,
+            S::SIZE / Window::<S>::SIZE,
+            |device, tiles| self.forward(device, &tiles),
+        )
     }
 }
 
