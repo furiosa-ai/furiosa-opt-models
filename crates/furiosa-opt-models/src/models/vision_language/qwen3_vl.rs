@@ -9,7 +9,7 @@ use std::io;
 use serde::Deserialize;
 
 use crate::models::Family;
-use crate::models::config::{self, decoder::Interleaved};
+use crate::models::config::{self, Positive, decoder::Interleaved, scaling::Defaults};
 use crate::models::decoder::attention::{Geometry, Head, KvHeads, PaddedVocabulary};
 use crate::modules::{attention, language, multimodal, transformer};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
@@ -66,10 +66,21 @@ struct Text {
     head_dim: usize,
     vocab_size: usize,
     rms_norm_eps: f64,
-    #[serde(flatten, deserialize_with = "config::flattened")]
+    #[serde(flatten, deserialize_with = "Text::rotation")]
     _rotary: Interleaved<Head>,
     #[serde(default)]
     attention_bias: bool,
+}
+
+impl Defaults for Text {
+    const THETA: Positive = Positive::new(500000.0);
+}
+
+impl Text {
+    fn rotation<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Interleaved<Head>, D::Error> {
+        Self::multimodal(deserializer)
+            .and_then(|rotation| Interleaved::try_from(rotation).map_err(serde::de::Error::custom))
+    }
 }
 
 /// A config is of a size when its text model declares the size's values and at most its compiled

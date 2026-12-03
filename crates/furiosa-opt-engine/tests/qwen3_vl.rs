@@ -24,6 +24,9 @@ const QWEN3_VL_32B: Published = Published::new(
 fn size_reads_its_published_config() {
     let published = QWEN3_VL_32B.config();
     Size::<"32B">::parse(&published).unwrap();
+    let mut baseless = published.clone();
+    baseless["text_config"].as_object_mut().unwrap().remove("rope_theta");
+    Size::<"32B">::parse(&baseless).unwrap();
     let mut respelled = published;
     let text = &mut respelled["text_config"];
     let mut rope = text["rope_scaling"].take();
@@ -37,7 +40,7 @@ fn size_reads_its_published_config() {
 fn size_refuses_another_rotation() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = QWEN3_VL_32B.config();
-    let cases: [(&[&str], Value, io::ErrorKind, &str); 5] = [
+    let cases: [(&[&str], Value, io::ErrorKind, &str); 4] = [
         (
             &["rope_scaling", "mrope_interleaved"],
             json!(false),
@@ -68,12 +71,6 @@ fn size_refuses_another_rotation() {
             Unsupported,
             "text_config: found Default rotating 0.5 of each head, compiled the unscaled \
              spectrum over the whole head",
-        ),
-        (
-            &["rope_theta"],
-            json!(null),
-            InvalidData,
-            "text_config: missing field `rope_theta`",
         ),
     ];
     for (path, value, kind, reason) in cases {

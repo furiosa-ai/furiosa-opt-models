@@ -195,6 +195,12 @@ pub trait Defaults {
             .and_then(Spectrum::try_from)
             .map_err(de::Error::custom)
     }
+
+    fn multimodal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Multimodal, D::Error> {
+        let document: Map<String, Value> = super::flattened(deserializer)?;
+        Multimodal::read(document, |document| Self::spectrum(document)
+            .map_err(|error| error.to_string())).map_err(de::Error::custom)
+    }
 }
 
 /// The spectrum of every layer type: one for every layer, or one per layer type that a
@@ -388,7 +394,14 @@ pub struct Multimodal {
 impl TryFrom<Map<String, Value>> for Multimodal {
     type Error = Refusal;
 
-    fn try_from(mut document: Map<String, Value>) -> Result<Self, Self::Error> {
+    fn try_from(document: Map<String, Value>) -> Result<Self, Self::Error> {
+        Self::read(document, |document| Spectrum::deserialize(document)
+            .map_err(|error| error.to_string()))
+    }
+}
+
+impl Multimodal {
+    fn read(mut document: Map<String, Value>, spectrum: impl FnOnce(Value) -> Result<Spectrum, Refusal>) -> Result<Self, Refusal> {
         // Both spellings of the parameters must agree, so each loses its sections, which must
         // agree with the other's.
         let malformed = |error: serde_json::Error| error.to_string();
@@ -408,7 +421,7 @@ impl TryFrom<Map<String, Value>> for Multimodal {
             .try_fold(None, |held, sections| {
                 agree(SECTIONS[0], held, Some(sections))
             })?;
-        let spectrum = Spectrum::deserialize(Value::Object(document)).map_err(malformed)?;
+        let spectrum = spectrum(Value::Object(document))?;
         Ok(Self { spectrum, sections })
     }
 }
