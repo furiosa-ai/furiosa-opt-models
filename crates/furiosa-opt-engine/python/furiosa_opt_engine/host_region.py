@@ -130,6 +130,8 @@ class HostRegionGroup:
                     failed_regions.append((address, registered))
             for address, registered in reversed(failed_regions):
                 self._registered[address] = registered
+                del registered
+            failed_regions.clear()
             if failures:
                 self._retain_until_exit()
                 cleanup_error = RuntimeError(
@@ -137,13 +139,11 @@ class HostRegionGroup:
                 )
                 for failure in failures:
                     cleanup_error.add_note(repr(failure))
+                    del failure
                 failures.clear()
-                del failure
                 # The traceback of this error keeps this frame alive. Do not let its locals keep
                 # allocations registered above alive after a later close successfully unregisters
                 # them.
-                failed_regions.clear()
-                registered = None
                 # The raised traceback keeps this frame alive; drop the bound callback so a later
                 # successful close can release its owner even while the first error is retained.
                 unregister = None
