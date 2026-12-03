@@ -60,11 +60,12 @@ The plugin uses [vLLM's CPU build](https://docs.vllm.ai/en/stable/getting_starte
 
 <!-- --8<-- [start:sglang] -->
 ```bash
-CARGO=cargo-furiosa-opt uv pip install --prerelease=allow ./integrations/furiosa-opt-sglang
+CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu ./integrations/furiosa-opt-sglang
 ```
 <!-- --8<-- [end:sglang] -->
 
 Installation registers the platform and worker through SGLang's plugin entry points.
+The plugin requires CPU torch for framework operations; the engine owns RNGD execution and memory.
 
 `--prerelease=allow` is needed because SGLang pins a pre-release dependency (`cuda-tile`), which uv does not resolve by default.
 
