@@ -1095,7 +1095,13 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
                     { D::Packets<m![Out % ({ Block<In, Out> })]> },
                     { D::Packet<Out> }
                 ]>(slab)
-                .tile::<m![Rows / B], 1, _>(at),
+                .tile::<m![Rows / B], 1, m![
+                    { SlabSelected<In, Out> },
+                    Rows / B = 1 #{!} (Rows / B),
+                    Rows % B,
+                    { D::Packets<m![Out % ({ Block<In, Out> })]> },
+                    { D::Packet<Out> }
+                ]>(at),
         );
     }
 }
