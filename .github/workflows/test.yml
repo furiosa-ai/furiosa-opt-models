@@ -25,8 +25,8 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    # A runner without the checkpoints cached downloads the gate tier first, several minutes.
-    timeout-minutes: 60
+    # Ignored checkpoint tests also cover the nightly tier and may populate a cold hub cache.
+    timeout-minutes: 180
     steps:
       # The inventory and actions come from the tree the test binaries were built from.
       - uses: actions/checkout@v4
@@ -39,6 +39,8 @@ jobs:
           enable-cache: false
           cache-local-path: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
       - uses: ./.github/actions/checkpoints
+        with:
+          run: nightly
       - uses: actions/download-artifact@v4
         with:
           pattern: build-*
@@ -64,7 +66,7 @@ jobs:
               [ ${#mine[@]} -gt 0 ] || continue
               (
                 status=0
-                "$binary" --exact "${mine[@]}" --test-threads 1 > "shard-$shard.log" 2>&1 || status=$?
+                "$binary" --include-ignored --exact "${mine[@]}" --test-threads 1 > "shard-$shard.log" 2>&1 || status=$?
                 echo "$status" > "shard-$shard.status"
               ) &
             done
@@ -85,7 +87,7 @@ jobs:
             done
             rm -f shard-*.log shard-*.status
             if [ ${#refused[@]} -gt 0 ]; then
-              "$binary" --exact "${refused[@]}" --test-threads 1 || failed+=("$binary: ${refused[*]}")
+              "$binary" --include-ignored --exact "${refused[@]}" --test-threads 1 || failed+=("$binary: ${refused[*]}")
             fi
           done
           [ ${#failed[@]} -eq 0 ] || { printf 'failed: %s\n' "${failed[@]}"; exit 1; }
