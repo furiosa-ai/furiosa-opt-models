@@ -40,7 +40,7 @@ runs:
           def annotate:
             .tags += ["commit:\(env.COMMIT[:7])", "tree:\($tree)", "event:\(env.EVENT)",
               "run:\(env.RUN_ID)", "attempt:\(env.ATTEMPT)"] +
-              # A fork's code wrote these measurements, so no other run takes them as a baseline.
+              # Code from a fork wrote these measurements, so no other run takes them as a baseline.
               if env.FORK == "true" then ["fork:true"] else [] end;
           def encode:
             {metric, type: 0, tags, points: [{timestamp: (now | floor), value}]};
