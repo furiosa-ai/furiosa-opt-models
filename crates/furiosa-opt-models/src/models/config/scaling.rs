@@ -187,12 +187,16 @@ pub trait Defaults {
     /// Deserializes a flattened spectrum as the class reads it.
     fn spectrum<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Spectrum, D::Error> {
         let mut document: Document = super::flattened(deserializer)?;
-        if let Some(fraction) = Self::LEGACY_FRACTION {
-            document.partial_rotary_factor = Some(fraction);
+        if Self::LEGACY_FRACTION.is_some() {
+            document.partial_rotary_factor = None;
         }
-        Spectra::read(document, Some(Self::THETA), Self::FRACTION)
-            .and_then(Spectrum::try_from)
-            .map_err(de::Error::custom)
+        Spectra::read(
+            document,
+            Some(Self::THETA),
+            Self::LEGACY_FRACTION.unwrap_or(Self::FRACTION),
+        )
+        .and_then(Spectrum::try_from)
+        .map_err(de::Error::custom)
     }
 
     fn multimodal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Multimodal, D::Error> {

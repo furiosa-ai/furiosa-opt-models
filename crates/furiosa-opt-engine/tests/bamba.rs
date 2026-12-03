@@ -226,7 +226,8 @@ fn size_refuses_what_it_does_not_serve() {
             "rope_parameters",
             json!({"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 1.0}),
             Unsupported,
-            "partial_rotary_factor: found 1.0 and 0.5",
+            "found Default rotating 1 of each head, compiled the unscaled spectrum over the first \
+             64 of 128 coordinates",
         ),
         (
             "rope_theta",
