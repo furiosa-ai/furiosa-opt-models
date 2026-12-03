@@ -457,6 +457,7 @@ impl Root for llama::fp8::ForCausalLM {
     type Place = launch::Tokens<llama::fp8::Size>;
     type Row = m![1];
     type Adapting = Infallible;
+    type CacheScalar = bf16;
 }
 
 type Size8B = furiosa_opt_models::models::decoder::attention::qwen3::Size<"8B">;
