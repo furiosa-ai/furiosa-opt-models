@@ -65,6 +65,18 @@ fn size_refuses_what_it_does_not_serve() {
     let published = BAMBA_9B.config();
     let cases = [
         (
+            "rope_scaling",
+            json!({}),
+            Unsupported,
+            "rope_scaling: Bamba rotates without scaling",
+        ),
+        (
+            "rope_scaling",
+            json!({"rope_type": "default"}),
+            Unsupported,
+            "rope_scaling: Bamba rotates without scaling",
+        ),
+        (
             "hidden_size",
             json!(2048),
             InvalidData,

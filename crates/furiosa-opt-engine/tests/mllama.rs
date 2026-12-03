@@ -70,7 +70,47 @@ fn size_reads_its_published_config() {
 fn refuses_what_the_size_does_not_hold() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = MLLAMA_11B.config();
-    let cases: [(&[&str], Value, io::ErrorKind, &str); 34] = [
+    let cases: [(&[&str], Value, io::ErrorKind, &str); 40] = [
+        (
+            &["text_config", "rope_theta"],
+            json!(10000.0),
+            InvalidData,
+            "text_config.rope_theta: 10000, the size holds 500000",
+        ),
+        (
+            &["text_config", "rope_scaling", "factor"],
+            json!(16.0),
+            InvalidData,
+            "text_config.rope_scaling.factor: 16, the size holds 8",
+        ),
+        (
+            &["text_config", "rope_scaling", "high_freq_factor"],
+            json!(2.0),
+            InvalidData,
+            "text_config.rope_scaling.high_freq_factor: 2, the size holds 4",
+        ),
+        (
+            &["text_config", "rope_scaling", "low_freq_factor"],
+            json!(2.0),
+            InvalidData,
+            "text_config.rope_scaling.low_freq_factor: 2, the size holds 1",
+        ),
+        (
+            &[
+                "text_config",
+                "rope_scaling",
+                "original_max_position_embeddings",
+            ],
+            json!(4096),
+            InvalidData,
+            "text_config.rope_scaling.original_max_position_embeddings: 4096, the size holds 8192",
+        ),
+        (
+            &["text_config", "rope_scaling"],
+            json!(null),
+            InvalidData,
+            "text_config.rope_scaling: absent, the size rotates with Llama 3's frequencies",
+        ),
         (
             &["model_type"],
             json!("llava"),
@@ -181,7 +221,7 @@ fn refuses_what_the_size_does_not_hold() {
                 "original_max_position_embeddings": 8192,
             }),
             Unsupported,
-            "text_config.attention_factor: found 2.0, compiled 1.0",
+            "text_config.rope_scaling.rope_type: the text model rotates with Llama 3's frequencies",
         ),
         (
             &["text_config", "partial_rotary_factor"],

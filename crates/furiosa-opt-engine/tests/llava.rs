@@ -60,7 +60,19 @@ fn size_reads_its_published_config() {
 fn refuses_what_the_size_does_not_hold() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = LLAVA_1_5_7B.config();
-    let cases: [(&[&str], Value, io::ErrorKind, &str); 36] = [
+    let cases: [(&[&str], Value, io::ErrorKind, &str); 38] = [
+        (
+            &["text_config", "rope_theta"],
+            json!(1000000.0),
+            InvalidData,
+            "text_config.rope_theta: 1000000, the decoder holds 10000",
+        ),
+        (
+            &["text_config", "rope_scaling"],
+            json!({"rope_type": "linear", "factor": 2.0}),
+            Unsupported,
+            "text_config.rope_scaling: the decoder rotates without scaling",
+        ),
         (
             &["model_type"],
             json!("llava_next"),

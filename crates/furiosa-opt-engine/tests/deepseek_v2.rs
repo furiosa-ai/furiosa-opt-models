@@ -255,6 +255,27 @@ fn size_refuses_what_it_does_not_serve() {
         let error = Size::<"Lite">::parse(document).map(drop).unwrap_err();
         (error.kind(), error.to_string())
     };
+    for field in ["beta_fast", "beta_slow"] {
+        for value in [None, Some(json!(0))] {
+            let mut document = published.clone();
+            match value {
+                Some(value) => document["rope_scaling"][field] = value,
+                None => {
+                    document["rope_scaling"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(field);
+                }
+            }
+            assert_eq!(
+                refused(&document),
+                (
+                    Unsupported,
+                    "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN".into()
+                )
+            );
+        }
+    }
     // The compiled YaRN's fields, which each rescaled case below changes one of.
     let yarn = "factor: 40.0, fast: 32.0, slow: 1.0, original: 4096, truncate: true, \
                 amplitude: 1.0, mscale_all_dim: Some(0.707)";

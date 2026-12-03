@@ -423,8 +423,8 @@ where
             )));
         }
         let declaration = config.rope.declaration();
-        if config::compiled("beta_fast", declaration.beta_fast, YARN.beta_fast).is_err()
-            || config::compiled("beta_slow", declaration.beta_slow, YARN.beta_slow).is_err()
+        if declaration.beta_fast.is_none_or(|value| value == 0.0)
+            || declaration.beta_slow.is_none_or(|value| value == 0.0)
             || !declaration.original
         {
             return Err(unsupported(
