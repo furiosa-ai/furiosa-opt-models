@@ -2,7 +2,14 @@ name: report
 
 # Records the traces and sweep summaries a run uploaded. A pull request compares them with its base
 # commit and comments; the nightly run writes the summary the docs show once every job passed.
+#
+# A pull request's CI run measures and this workflow reports it once that run completes. It runs
+# main's code, so it holds the Datadog keys and a token that comments, which a fork's run does not
+# get, and it reads that run's artifacts as data only. The nightly run calls it for itself.
 on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
   workflow_call:
     inputs:
       run: {description: '`pull-request`, `nightly` or `weekly`.', type: string, required: true}
@@ -11,52 +18,93 @@ on:
       DATADOG_API_KEY: {required: true}
       DATADOG_APP_KEY: {required: true}
 
-permissions: {contents: read, pull-requests: write}
+permissions: {actions: read, contents: read, pull-requests: write}
 
 jobs:
-  run:
+  # The pull request a completed CI run measured, if it measured: the run's head finds it, as the
+  # event names no pull request of a fork. Only a `bench`-labeled pull request measures, and a
+  # label other than `bench` starts a run that skips every job.
+  pull-request:
+    if: >-
+      github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.find.outputs.number }}
+      base: ${{ steps.find.outputs.base }}
+      passed: ${{ steps.find.outputs.passed }}
     steps:
-      # The actions that hold the Datadog keys come from the base commit, not the pull request.
+      - id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          jobs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" --jq '.jobs[]' | jq -s .)"
+          jq -e 'any(.[]; .conclusion != "skipped")' <<< "$jobs" > /dev/null || exit 0
+          echo "passed=$(jq 'any(.[]; .name == "bench / run" and .conclusion == "success")' <<< "$jobs")" >> "$GITHUB_OUTPUT"
+          gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" --jq '
+            first(.[] | select(.head.sha == env.COMMIT and any(.labels[]; .name == "bench")))
+            | "number=\(.number)", "base=\(.base.sha)"' >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: pull-request
+    if: ${{ !cancelled() && (github.event_name != 'workflow_run' || needs.pull-request.outputs.number) }}
+    # A pull request's newer run replaces the report of an older one.
+    concurrency:
+      group: report-${{ needs.pull-request.outputs.number || github.run_id }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    env:
+      RUN: ${{ inputs.run || 'pull-request' }}
+      PASSED: ${{ inputs.passed || needs.pull-request.outputs.passed == 'true' }}
+    steps:
+      # The actions that hold the Datadog keys come from main, never from a pull request.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+      # Another run's artifacts are read with a token; this run's without one.
       - uses: actions/download-artifact@v4
         with:
           pattern: trace-*
           path: trace
           merge-multiple: true
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.event.workflow_run.id && github.token }}
       - uses: actions/download-artifact@v4
         with:
           pattern: sweep-*
           path: sweep
           merge-multiple: true
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.event.workflow_run.id && github.token }}
       - id: metrics
         uses: ./.github/actions/metrics
       - id: performance
         uses: ./.github/actions/datadog
         with:
           path: ${{ steps.metrics.outputs.path }}
-          baseline: ${{ github.event.pull_request.base.sha }}
+          baseline: ${{ needs.pull-request.outputs.base }}
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
       - id: budgets
-        if: ${{ !cancelled() && inputs.run == 'pull-request' }}
+        if: ${{ !cancelled() && env.RUN == 'pull-request' }}
         run: |
           echo "budgets=$(jq -r '.budgets | to_entries | map("\(.key) \(.value)%") | join(", ")' .github/benchmarks.json)" >> "$GITHUB_OUTPUT"
           # A pull request measures text generation only.
           echo "history=$(jq -r '.["text-generation"].share' .github/dashboard/dashboards.json)" >> "$GITHUB_OUTPUT"
       - uses: marocchino/sticky-pull-request-comment@v2
-        if: ${{ !cancelled() && inputs.run == 'pull-request' }}
+        if: ${{ !cancelled() && env.RUN == 'pull-request' }}
         with:
+          number: ${{ needs.pull-request.outputs.number }}
           message: |
-            **Performance: ${{ inputs.passed && job.status || 'failure' }}** · budgets: ${{ steps.budgets.outputs.budgets }} · baseline: ${{ steps.performance.outputs.baseline || 'none' }}
+            **Performance: ${{ env.PASSED == 'true' && job.status || 'failure' }}** · budgets: ${{ steps.budgets.outputs.budgets }} · baseline: ${{ steps.performance.outputs.baseline || 'none' }}
 
-            [CI](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [History](${{ steps.budgets.outputs.history }})
+            [CI](${{ github.event.workflow_run.html_url }}) · [Report](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [History](${{ steps.budgets.outputs.history }})
 
-            ${{ steps.performance.outputs.regressions || ((job.status != 'success' || !inputs.passed) && 'Measurements or comparison unavailable; see CI.' || '') }}
+            ${{ steps.performance.outputs.regressions || ((job.status != 'success' || env.PASSED != 'true') && 'Measurements or comparison unavailable; see CI and the report.' || '') }}
       # The docs show the latest serving numbers of a nightly run that passed every job.
-      - if: inputs.run != 'pull-request' && inputs.passed
+      - if: env.RUN != 'pull-request' && env.PASSED == 'true'
         run: |
           shopt -s nullglob
           for summary in sweep/*/*/*/summary.json; do
@@ -70,7 +118,7 @@ jobs:
           jq -n --slurpfile serving serving.json --arg date "$(date -u +%F)" --arg commit "$GITHUB_SHA" \
             --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             '{date: $date, commit: $commit, run: $run, serving: $serving[0]}' > nightly.json
-      - if: inputs.run != 'pull-request' && inputs.passed
+      - if: env.RUN != 'pull-request' && env.PASSED == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: nightly-summary

@@ -19,7 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Main is not measured again: its commit takes the pull-request measurement of its exact
-      # tree, which exists when the pull request was up to date with main at its last run.
+      # tree, which exists when a pull request of this repository was up to date with main at its
+      # last run; a fork's measurements are never taken.
       - id: main
         if: github.event_name == 'push'
         # Explicit bash adds pipefail, so a failed query fails the step instead of recording nothing.
@@ -31,7 +32,7 @@ jobs:
               -H "DD-API-KEY: $DATADOG_API_KEY" -H "DD-APPLICATION-KEY: $DATADOG_APP_KEY" \
               --data-urlencode "from=$(date -d '30 days ago' +%s)" \
               --data-urlencode "to=$(date +%s)" \
-              --data-urlencode "query=avg:furiosa_opt.$metric{tree:$tree AND event:pull_request AND NOT stage:sample} by {$dimensions,run,attempt}.fill(null)" |
+              --data-urlencode "query=avg:furiosa_opt.$metric{tree:$tree AND event:pull_request AND NOT fork:true AND NOT stage:sample} by {$dimensions,run,attempt}.fill(null)" |
               jq -c --arg dimensions "$dimensions" '
                 if (.errors // [] | length) > 0 then error("Datadog query failed") else . end |
                 .series[]? |

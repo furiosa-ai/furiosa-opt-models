@@ -85,7 +85,7 @@ jobs:
     needs: [bench, contracts]
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/report.yml
-    permissions: {contents: read, pull-requests: write}
+    permissions: {actions: read, contents: read, pull-requests: write}
     with:
       run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
       passed: ${{ needs.bench.result == 'success' && needs.contracts.result == 'success' }}
