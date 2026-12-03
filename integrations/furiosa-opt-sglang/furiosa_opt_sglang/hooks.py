@@ -14,6 +14,7 @@ def register() -> None:
         LinearAttnModelSpec,
         register_linear_attn_model,
     )
+    from sglang.srt.constants import GPU_MEMORY_ALL_TYPES, GPU_MEMORY_TYPE_KV_CACHE
     from sglang.srt.managers.io_struct import (
         ReleaseMemoryOccupationReqInput,
         ReleaseMemoryOccupationReqOutput,
@@ -76,18 +77,29 @@ def register() -> None:
         return cast("Worker", updater.tp_worker).runner.model
 
     def released(
-        _result: ReleaseMemoryOccupationReqOutput,
         updater: SchedulerWeightUpdaterManager,
         request: ReleaseMemoryOccupationReqInput,
-    ) -> None:
-        release(module(updater), request.tags, updater.flush_cache)
+    ) -> ReleaseMemoryOccupationReqOutput:
+        scheduler = updater.scheduler
+        assert updater.is_fully_idle(
+            ignore_waiting=scheduler is not None and scheduler._engine_paused,
+        ), "release_memory_occupation should be called only when server is idle."
+        tags = request.tags or GPU_MEMORY_ALL_TYPES
+        updater.offload_tags.update(tags)
+        if GPU_MEMORY_TYPE_KV_CACHE in tags:
+            _ = updater.flush_cache()
+        release(module(updater), tags, updater.flush_cache)
+        return ReleaseMemoryOccupationReqOutput()
 
     def resumed(
-        _result: ResumeMemoryOccupationReqOutput,
         updater: SchedulerWeightUpdaterManager,
         request: ResumeMemoryOccupationReqInput,
-    ) -> None:
-        resume(module(updater), request.tags)
+    ) -> ResumeMemoryOccupationReqOutput:
+        tags = request.tags or GPU_MEMORY_ALL_TYPES
+        resume(module(updater), tags)
+        for tag in tags:
+            updater.offload_tags.remove(tag)
+        return ResumeMemoryOccupationReqOutput()
 
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
     ENCODERS_BY_TYPE[torch.Tensor] = cast(
@@ -161,9 +173,9 @@ def register() -> None:
             HookType.AROUND,
             saver,
         ),
-        # Releasing and resuming memory by tag move the engine's weights and cache storage.
-        (f"{manager}.release_memory_occupation", HookType.AFTER, released),
-        (f"{manager}.resume_memory_occupation", HookType.AFTER, resumed),
+        # The engine owns the weights and cache; SGLang's handlers synchronize torch's accelerator.
+        (f"{manager}.release_memory_occupation", HookType.REPLACE, released),
+        (f"{manager}.resume_memory_occupation", HookType.REPLACE, resumed),
         # Watermarking keeps every other check SGLang makes of its options.
         (
             "sglang.srt.arg_groups.validation_hook.check_watermark_server_args",
