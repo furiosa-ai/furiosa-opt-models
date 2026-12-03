@@ -70,7 +70,7 @@ mod tests {
     /// Every value is `x / 2 + 1 / 2` held in [0, 1], bit for bit, inside the interval and past
     /// both ends.
     #[tokio::test(flavor = "current_thread")]
-    async fn holds_halved_values_in_the_unit_interval() {
+    async fn bounds_decoded_values() {
         let _lease = DEVICE.lock().await;
         let mut device = Device::new(denormalized.topology()).unwrap();
         let values: Vec<f32> = (0..Pixels::SIZE)
