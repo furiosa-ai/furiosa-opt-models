@@ -7,7 +7,7 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import Reference, post
+from conftest import Reference, post, serve
 
 if TYPE_CHECKING:
     import torch
@@ -26,6 +26,12 @@ DOCUMENTS: Final[list[ScoreInput]] = [
     "Tokyo is the capital of Japan.",
     "Paris is the capital of France.",
 ]
+
+
+@pytest.fixture(scope="module")
+def server(row: Row, flags: list[str], tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
+    with serve([row["id"], *flags], tmp_path_factory, chip_offset=1) as url:
+        yield url
 
 
 @pytest.fixture(scope="module")
@@ -123,6 +129,7 @@ def test_scores_pairs(llm: LLM, reference: Reference) -> None:
     torch.testing.assert_close(activated, torch.sigmoid(actual))
 
 
+@pytest.mark.chips2
 @pytest.mark.feature("Classification and rewards from a score head")
 def test_matches_offline(llm: LLM, server: str, row: Row) -> None:
     import torch

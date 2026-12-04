@@ -84,6 +84,7 @@ def standalone(config: VllmConfig) -> Decoder:
     return Decoder.load(config)
 
 
+@pytest.mark.chips2
 def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decoder) -> None:
     """Drafts proposed together match each request's standalone continuation after rejected and
     accepted suffixes, also when its known tokens take more than one call's rows."""
@@ -245,6 +246,7 @@ def counter(llm: LLM, name: str) -> float:
     )
 
 
+@pytest.mark.chips2
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_keeps_greedy(llm: LLM, _baseline: list[int]) -> None:
     """Drafts keep the target's greedy tokens, and on copied text the target accepts most."""
@@ -257,6 +259,7 @@ def test_keeps_greedy(llm: LLM, _baseline: list[int]) -> None:
     assert drafted > 0 and accepted >= drafted / 2
 
 
+@pytest.mark.chips2
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_sampling_finishes(llm: LLM) -> None:
     """Rejection sampling finishes seeded requests drafted together."""

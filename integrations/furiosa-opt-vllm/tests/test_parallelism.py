@@ -46,6 +46,7 @@ def test_runs_each_data_parallel_replica_in_one_process() -> None:
     assert config.parallel_config.distributed_executor_backend == "uni"
 
 
+@pytest.mark.chips2
 @pytest.mark.feature("Data parallelism")
 def test_replicas_preserve_tokens(row: "Row", options: "Options") -> None:
     """Two data-parallel replicas answer each prompt with the greedy tokens of one replica."""
@@ -85,6 +86,7 @@ def test_replicas_preserve_tokens(row: "Row", options: "Options") -> None:
     assert asyncio.run(generate()) == [list(tokens) for tokens in expected]
 
 
+@pytest.mark.chips2
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_preserves_tokens(row: "Row", options: "Options") -> None:

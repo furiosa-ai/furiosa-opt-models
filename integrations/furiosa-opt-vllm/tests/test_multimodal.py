@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
+from integrations.resources import chip_ordinal
 
 if TYPE_CHECKING:
     import torch
@@ -100,7 +101,7 @@ def test_encoder_embeds_each_item_as_transformers_does(
     ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """The rows of each of `images`, patches and their positions, from one call, and of each
         of `clips` from another, read before the device objects drop."""
-        device = engine.Device(engine.Placement.visible([0], range(8)))
+        device = engine.Device(engine.Placement.visible([chip_ordinal()], range(8)))
         encoder = engine.LoadOptions().encoder().load(engine.Checkpoint(directory), device)
         assert isinstance(encoder, engine.Encoder)
 
