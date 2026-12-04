@@ -1084,6 +1084,7 @@ mod tests {
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::attention::tests::{Blocks, Head, KvHeads};
     use crate::ops::normalization::tests::random;
+    use crate::ops::rotary::CoefficientSlices;
     use crate::tensor::axis::Single;
     use crate::tensor::axis::{Eight, Sixteen, SixtyFour};
     use crate::tensor::{live::tests::count, scalar::Value};
@@ -1176,21 +1177,11 @@ mod tests {
         input: &HbmTensor<bf16, Chip, m![R, Width]>,
     ) -> (HiddenRows<Chip, Width, R>, HiddenRows<Chip, Width, R>) {
         let projection: Spread<Width, R> = input.to_dm(&mut device.tdma);
-        let projected = Store.forward(device, (&projection, Live::<(), R>::read(rows)));
-        let coefficients: DmTensor<
-            bf16,
-            Chip,
-            crate::tensor::mapping::BroadcastClusters,
-            m![Width / 8 # 256],
-            m![R, Width % 8],
-        > = input.to_dm(&mut device.tdma);
+        let live = Live::<(), R>::read(rows);
+        let projected = Store.forward(device, (&projection, live));
+        let coefficients: CoefficientSlices<R, Width> = input.to_dm(&mut device.tdma);
         let mut stored = HbmTensor::new();
-        Store::live(
-            device,
-            &coefficients,
-            Live::<(), R>::read(rows),
-            &mut stored,
-        );
+        Store::live(device, &coefficients, live, &mut stored);
         (projected, stored)
     }
 

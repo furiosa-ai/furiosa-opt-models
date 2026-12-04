@@ -327,7 +327,7 @@ type Constants<Rotated, Chips = Chip> =
 
 type CoefficientRows<Rows, Rotated, Chips = Chip> = HbmTensor<bf16, Chips, m![Rows, Rotated]>;
 
-type CoefficientSlices<Rows, Rotated, Chips = Chip> =
+pub(super) type CoefficientSlices<Rows, Rotated, Chips = Chip> =
     DmTensor<bf16, Chips, Cluster, m![Rotated / 8 # 256], m![Rows, Rotated % 8]>;
 
 /// Produce each row's rotation from the frequency of each rotated coordinate and the row's token
