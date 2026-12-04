@@ -87,16 +87,21 @@ The nightly contract job runs the shared suite once against the installed engine
 
 ## Run host-only transfer adapter tests
 
-These focused tests mock NIXL and Mooncake transport calls and engine copies. Install the relevant CPU framework plugin, then run its adapter tests without an RNGD device:
+These tests need no serving process or RNGD device. The engine suite covers host-slot transfers. Adapter tests mock NIXL and Mooncake transport calls and engine copies; SGLang's `test_cache_transfer.py` exercises host file I/O with temporary files. Install the relevant CPU framework plugin before running its tests:
 
 ```bash
+python -m pytest integrations/furiosa-opt-engine/tests/test_cache_transfer.py
+
 python -m pytest \
   integrations/furiosa-opt-vllm/tests/test_staging.py \
   integrations/furiosa-opt-vllm/tests/test_nixl_staging.py \
   integrations/furiosa-opt-vllm/tests/test_mooncake.py
 
 python -m pytest \
+  integrations/furiosa-opt-sglang/tests/test_cache_transfer.py \
   integrations/furiosa-opt-sglang/tests/test_nixl.py \
+  integrations/furiosa-opt-sglang/tests/test_pages.py \
+  integrations/furiosa-opt-sglang/tests/test_registration.py \
   integrations/furiosa-opt-sglang/tests/test_staging.py \
   integrations/furiosa-opt-sglang/tests/test_mooncake_transfer.py
 ```
