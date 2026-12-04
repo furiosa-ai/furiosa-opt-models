@@ -28,6 +28,9 @@ impl Context<'_> {
     /// Runs `visit` with `targets` (relative to the current name) leaving their leaves for the
     /// tied fields `visit` reads after them; what no tied field took is dropped after it.
     pub fn ties<R>(&mut self, targets: &[&str], visit: impl FnOnce(&mut Self) -> R) -> R {
+        if targets.is_empty() {
+            return visit(self);
+        }
         let base = self.name();
         let count = self.ties.targets.len();
         self.ties.targets.extend(
@@ -35,12 +38,14 @@ impl Context<'_> {
                 .iter()
                 .map(|target| Self::join(&[base.clone(), (*target).into()])),
         );
-        let result = visit(self);
-        let added = self.ties.targets.split_off(count);
-        self.ties
-            .shared
-            .retain(|(name, _), _| !added.iter().any(|target| Self::under(name, target)));
-        result
+        self.scoped(visit, |cx| {
+            let (outer, added) = cx.ties.targets.split_at(count);
+            cx.ties.shared.retain(|(name, _), _| {
+                !added.iter().any(|target| Self::under(name, target))
+                    || outer.iter().any(|target| Self::under(name, target))
+            });
+            cx.ties.targets.truncate(count);
+        })
     }
 
     /// Refuses a config whose `key` says otherwise than `tied`, the tying the struct's type fixes.
@@ -178,5 +183,37 @@ impl Context<'_> {
                 .targets
                 .iter()
                 .any(|target| Self::under(&name, target))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// An unwound tie stops sharing its target, while an enclosing tie still shares its own.
+    #[test]
+    fn shares_only_live_targets() {
+        let mut context = Context::new(None);
+        let split = |_: &Context<'_>, value| Ok((value, value));
+        context.ties(&["outer"], |cx| {
+            cx.field("outer", "outer", |cx| cx.share(|_| Ok(17), split))
+                .unwrap();
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                cx.ties(&["inner", "outer"], |cx| -> () {
+                    cx.field("inner", "inner", |cx| cx.share(|_| Ok(19), split))
+                        .unwrap();
+                    std::panic::panic_any(23u32);
+                });
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<u32>(), Some(&23));
+            cx.field("inner", "inner", |cx| cx.share(|_| Ok(29), split))
+                .unwrap();
+            for (target, expected) in [("inner", 31), ("outer", 17)] {
+                let value = cx.tied("alias", "alias", target, |cx| cx.share(|_| Ok(31), split));
+                assert_eq!(value.unwrap(), expected);
+            }
+        });
     }
 }

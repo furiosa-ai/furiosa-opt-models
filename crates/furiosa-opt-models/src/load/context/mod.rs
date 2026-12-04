@@ -43,6 +43,32 @@ mod tests {
     use furiosa_opt_std::Error;
     use tokio::sync::oneshot;
 
+    /// Host-only checkpoints can return a value inside an existing executor.
+    #[test]
+    fn loads_inside_executor() {
+        let mut context = Context::new(None);
+        let value = futures_executor::block_on(async {
+            context.checkpoint(&Checkpoint::default(), |_| Ok(17))
+        });
+        assert_eq!(value.unwrap(), 17);
+    }
+
+    /// A caught layer panic releases the stack and restores the enclosing position.
+    #[test]
+    fn loads_layers_after_unwind() {
+        let mut context = Context::new(None);
+        let read = |cx: &mut Context<'_>| Ok(cx.name());
+        let stack = |[name]: [String; 1], _: &mut Context<'_>| name;
+        context.field("outer", "outer", |cx| {
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                let _ = cx.layers(|_| std::panic::panic_any(17u32), stack);
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<u32>(), Some(&17));
+            assert_eq!(cx.layers(read, stack).unwrap(), "outer.0");
+        });
+    }
+
     /// A nested traversal leaves pending completion to its root, which observes it before return.
     #[test]
     fn waits_at_root() {
@@ -516,21 +542,23 @@ impl<'d> Context<'d> {
             layer: 0,
             backings: BTreeMap::new(),
         });
-        let mut children = Children::default();
-        let built = (0..N)
-            .map(|layer| {
-                self.stack.as_mut().expect("set above").layer = layer;
-                self.cursor.path.push(layer.to_string());
-                let loaded = read(self);
-                self.cursor.path.pop();
-                children.ask(loaded)
-            })
-            .collect::<Result<Vec<_>, _>>();
-        let stacked = built
-            .and_then(|built| children.node(built.into_iter().collect::<Option<Vec<L>>>()))
-            .map(|built| stack(built.try_into().ok().expect("one layer per index"), self));
-        self.stack = None;
-        stacked
+        self.scoped(
+            |cx| {
+                let mut children = Children::default();
+                let built = (0..N)
+                    .map(|layer| {
+                        cx.stack.as_mut().expect("set above").layer = layer;
+                        cx.cursor.path.push(layer.to_string());
+                        let loaded = read(cx);
+                        cx.cursor.path.pop();
+                        children.ask(loaded)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let built = children.node(built.into_iter().collect::<Option<Vec<L>>>())?;
+                Ok(stack(built.try_into().ok().expect("one layer per index"), cx))
+            },
+            |cx| cx.stack = None,
+        )
     }
 
     /// The backing whose first layer `buffer` holds, as a stacking traversal filled it.
@@ -628,6 +656,19 @@ impl<'d> Context<'d> {
         self.rules
     }
 
+    fn scoped<R>(&mut self, visit: impl FnOnce(&mut Self) -> R, exit: impl FnOnce(&mut Self)) -> R {
+        let cursor = self.cursor.clone();
+        let result = catch_unwind(AssertUnwindSafe(|| visit(self)));
+        exit(self);
+        match result {
+            Ok(value) => value,
+            Err(panic) => {
+                self.cursor = cursor;
+                resume_unwind(panic)
+            }
+        }
+    }
+
     /// `visit` one level down, its config reads scoped by the key entered at the current position.
     fn below<R>(&mut self, visit: impl FnOnce(&mut Self) -> R) -> R {
         let entered = self.cursor.config.take();
@@ -645,6 +686,10 @@ impl<'d> Context<'d> {
         &mut self,
         copies: impl IntoIterator<Item: Future<Output = Result<(), LoadError>>>,
     ) -> Result<(), LoadError> {
+        let mut copies = copies.into_iter().peekable();
+        if copies.peek().is_none() {
+            return Ok(());
+        }
         futures_executor::block_on(task::unconstrained(async move {
             let mut first = Ok(());
             for copy in copies {
