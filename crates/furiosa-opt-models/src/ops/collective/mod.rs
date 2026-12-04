@@ -413,9 +413,11 @@ pub(crate) mod tests {
     async fn rounds_after_sum() {
         let _lease = DEVICE.lock().await;
         let mut device = Device::new(sum4.topology()).unwrap();
+        let large = 2.0_f32.powi(30);
         for [a, b, c, d] in [
             [256.0_f32, 1.0, -256.0, 1.0],
-            [2.0_f32.powi(30), 1.0, -2.0_f32.powi(30), 1.0],
+            [large, 1.0, -large, 1.0],
+            [large, 1.0, 1.0, -large],
         ] {
             let expected = bf16::from_f32((a + b) + (c + d));
             let input = HostTensor::<bf16, m![{ Symbol<Shard<4>> }, Hidden]>::from_vec(
