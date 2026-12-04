@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -76,37 +77,61 @@ def test_vllm_native_store_moves_engine_pages_between_instances(
 
     with ExitStack() as stack:
         device = open_device(PES)
-        writer_page = pinned_page(device)
-        reader_page = pinned_page(device)
+        writer_page = pinned_page(device, slots=2)
+        reader_page = pinned_page(device, slots=2)
         writer_store = open_store(mooncake_master)
         stack.callback(writer_store.close)
         reader_store = open_store(mooncake_master)
         stack.callback(reader_store.close)
 
         namespace = f"ci-vllm-store-{uuid4().hex}"
-        writer, write_operation = _worker(writer_page, writer_store, f"{namespace}@prompt")
+        writer, write_operation = _worker(writer_page, writer_store, f"{namespace}@prompt-0")
         stack.callback(writer._region_group.close)
-        reader, read_operation = _worker(reader_page, reader_store, f"{namespace}@prompt")
+        reader, read_operation = _worker(reader_page, reader_store, f"{namespace}@prompt-0")
         stack.callback(reader._region_group.close)
+        write_operations = [
+            write_operation,
+            replace(
+                write_operation,
+                block_id=1,
+                key=f"{namespace}@prompt-1",
+                block_hash=b"contract-1",
+            ),
+        ]
+        read_operations = [
+            read_operation,
+            replace(
+                read_operation,
+                block_id=1,
+                key=f"{namespace}@prompt-1",
+                block_hash=b"contract-1",
+            ),
+        ]
 
-        fill_slot(writer_page, 0, 37)
-        host_to_device(writer_page, 0)
-        fill_slot(writer_page, 0, 0)
-        device_to_host(writer_page, 0)
-        assert contents_slot(writer_page, 0) == bytes([37]) * PAGE_BYTES
+        for index, value in enumerate((37, 38)):
+            fill_slot(writer_page, index, value)
+            host_to_device(writer_page, index)
+            fill_slot(writer_page, index, 0)
+            device_to_host(writer_page, index)
+            assert contents_slot(writer_page, index) == bytes([value]) * PAGE_BYTES
 
-        writer_address = writer._page_addresses[0]
-        assert writer._put_batch([write_operation], [[writer_address]], [[PAGE_BYTES]])
+        writer_addresses = [[writer._page_addresses[index]] for index in range(2)]
+        assert writer._put_batch(
+            write_operations,
+            writer_addresses,
+            [[PAGE_BYTES], [PAGE_BYTES]],
+        )
 
-        reservation = SimpleNamespace(indices=(0,))
+        reservation = SimpleNamespace(indices=(0, 1))
         loaded, slots, succeeded = reader._get_batch(
-            "contract-request", [read_operation], reservation
+            "contract-request", read_operations, reservation
         )
         assert succeeded
-        assert loaded == [read_operation]
-        assert slots == [0]
+        assert loaded == read_operations
+        assert slots == [0, 1]
 
-        host_to_device(reader_page, 0)
-        fill_slot(reader_page, 0, 0)
-        device_to_host(reader_page, 0)
-        assert contents_slot(reader_page, 0) == bytes([37]) * PAGE_BYTES
+        for index, value in enumerate((37, 38)):
+            host_to_device(reader_page, index)
+            fill_slot(reader_page, index, 0)
+            device_to_host(reader_page, index)
+            assert contents_slot(reader_page, index) == bytes([value]) * PAGE_BYTES
