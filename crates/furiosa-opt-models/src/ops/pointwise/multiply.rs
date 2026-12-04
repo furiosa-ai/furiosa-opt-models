@@ -1,8 +1,6 @@
 //! Elementwise products: of two tensors, of a tensor and a scalar, and of rows and per-row scalars.
 
-use super::{
-    Batch, BatchMut, Extent, Float, Rows, Segment, Slices, SpreadPacket, SpreadTime, Width, Window,
-};
+use super::{Float, Segment, Slices, SpreadPacket, SpreadTime, Width, Window};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::normalization::{Chunk, Spread};
@@ -38,7 +36,9 @@ impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor
         device: &mut Device,
         (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
-        Window::<S>::combine::<_, true, Chips>(device, left, right)
+        Window::<S>::map(device, [left, right], |device, [left, right]| {
+            Window::<S>::binary(device, [&left, &right], FpBinaryOp::MulF(FpMulAlu::Mul0))
+        })
     }
 }
 
@@ -63,7 +63,7 @@ impl<'s, D: Float, S: M + 'static, K, Chips: M + 'static>
             &'s HbmTensor<f32, Chips, m![Single, 1 # 8]>,
         ),
     ) -> Self::Output {
-        (Scale::rows(device, &query, factor), key)
+        (Scale::rows(device, factor, &query), key)
     }
 }
 
@@ -116,49 +116,31 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>>
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Self::rows(device, input, &self.0)
+        Scale::rows(device, &self.0, input)
     }
 }
 
-/// `input` times the FP32 scalar in the first cell of `factor`, rounded to `D` once.
-impl<F: M, Chips: M + 'static> Scale<HbmTensor<f32, Chips, F>> {
-    pub(in crate::ops) fn rows<D: Float, S: M + 'static>(
+impl Scale {
+    /// `input` times the FP32 scalar in the first cell of `factor`, rounded to `D` once.
+    fn rows<D: Float, S: M + 'static, F: M, Chips: M + 'static>(
         device: &mut Device,
-        input: &HbmTensor<D, Chips, S>,
         factor: &HbmTensor<f32, Chips, F>,
+        input: &HbmTensor<D, Chips, S>,
     ) -> HbmTensor<D, Chips, S> {
-        let mut result = HbmTensor::<D, Chips, m![{ Width<S> }]>::new();
-        for index in 0..S::SIZE / Window::<S>::SIZE {
-            let input: Rows<D, S, Chips> =
-                unsafe { input.view().reshape::<Chips, m![{ Width<S> }]>() }
-                    .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index)
-                    .to_dm(&mut device.tdma);
+        Window::<S>::map(device, [input], |device, [input]| {
             let scale: DmTensor<f32, Chips, m![1 # 2], Slices<S>, m![1 # 8]> =
                 factor.to_dm(&mut device.tdma);
             let scale = scalar::register(device, &scale);
-            let output: Rows<f32, S, Chips> = device
-            .main
-            .begin(input.view())
-            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale)
-            .vector_widen_concat::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_final()
-            .commit_trim::<m![{ Width<S> } % 8]>()
-            .commit();
-            D::narrow(device, output).view().to_hbm_view(
-                &mut device.tdma,
-                result
-                    .view_mut()
-                    .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, BatchMut<S>>(index),
-            );
-        }
-        // SAFETY: flattening preserves the contiguous element order.
-        unsafe { result.reshape() }
+            Window::<S>::stream(&mut device.main, &input)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale)
+                .vector_widen_concat::<
+                    m![{ Width<S> } % ({ Segment<S> }) / 8],
+                    m![{ Width<S> } % 8],
+                >()
+                .vector_final()
+                .commit_trim::<m![{ Width<S> } % 8]>()
+                .commit()
+        })
     }
 }
 
@@ -207,8 +189,85 @@ impl<'x, 'y, W: AxisName, R: AxisName, Chips: M + 'static>
 
 #[cfg(test)]
 mod tests {
-    use super::Temperature;
+    use super::{QueryScale, Scale, Temperature};
+    use crate::Op;
+    use crate::tensor::axis::Single;
+    use furiosa_opt_std::{prelude::*, runtime::launch};
     use std::num::NonZeroUsize;
+
+    axes![Features = 520];
+    type Queries = HbmTensor<bf16, m![1], m![Features]>;
+    type Factor = HbmTensor<f32, m![1], m![1 # 8]>;
+
+    #[device(chip = 1)]
+    fn scaled(
+        device: &mut Device,
+        (query, key): (Queries, Queries),
+        factor: Factor,
+    ) -> (Queries, Queries, Queries) {
+        let owned = Scale(factor);
+        let product = owned.forward(&mut *device, &query);
+        // SAFETY: Single contributes one element, so the factor's eight cells retain their order.
+        let factor = unsafe { owned.0.reshape::<m![1], m![Single, 1 # 8]>() };
+        let (query, key) = QueryScale.forward(device, ((query, key), &factor));
+        // Materialize the returned key for readback without aliasing a launch input.
+        (product, query, key.to_hbm(&mut device.tdma))
+    }
+
+    /// Owned scaling and query scaling round the non-unit product once; keys retain every bit.
+    #[tokio::test(flavor = "current_thread")]
+    async fn scales_queries_only() {
+        let _lease = crate::tests::DEVICE.lock().await;
+        let mut device = Device::new(scaled.topology()).unwrap();
+        let queries: Vec<bf16> = (0..Features::SIZE)
+            .map(|at| bf16::from_f32(f32::from(u16::try_from(at).unwrap()) / 64.0 - 4.0))
+            .collect();
+        let keys: Vec<bf16> = queries
+            .iter()
+            .map(|v| bf16::from_f32(v.to_f32() + 2.0))
+            .collect();
+        let expected: Vec<u16> = queries
+            .iter()
+            .map(|v| bf16::from_f32(v.to_f32() * 1.3).to_bits())
+            .collect();
+        let original: Vec<u16> = keys.iter().map(|v| v.to_bits()).collect();
+        let query = HostTensor::<bf16, m![Features]>::from_vec(queries)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let key = HostTensor::<bf16, m![Features]>::from_vec(keys)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let factor =
+            HostTensor::<f32, m![1 # 8]>::from_vec([1.3, 0.5, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let (owned, query, key) = launch(scaled, (&mut device, (query, key), factor))
+            .await
+            .unwrap();
+        for result in [owned, query] {
+            let result = result
+                .to_host::<m![Features]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            assert_eq!(
+                result.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        let key = key
+            .to_host::<m![Features]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(
+            key.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            original
+        );
+    }
 
     /// The scale steps at multiples of the original context and is BF16 in between.
     #[test]

@@ -1,6 +1,6 @@
 //! Per-chip FP32 sums of a pointwise module's results, with its element-type rounding preserved.
 
-use super::{Extent, Flat, Float, Rows, Segment, Width, Window};
+use super::{Extent, Flat, Float, Packet, Rows, Segment, Slot, Width, Window};
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
 use crate::{Module, Op};
@@ -69,14 +69,6 @@ where
 
 /// A window's index in the flattened input.
 type Index<S, G = S> = m![{ Width<S> } / ({ Extent<G> })];
-type Packet<S, G> = m![
-    { Width<S> } / ({ Extent<G> }) = 1 # ({ Width<S> } / ({ Extent<G> })),
-    { Width<S> } % ({ Extent<G> })
-];
-type Slot<S, G> = m![
-    { Width<S> } / ({ Extent<G> }) = 1 #{!} ({ Width<S> } / ({ Extent<G> })),
-    { Width<S> } % ({ Extent<G> })
-];
 
 /// One FP32 value per chip, in an eight-element vector on one slice of one cluster.
 type LocalTotal<Chips> = DmTensor<f32, Chips, m![1 # 2], m![1 # 256], m![1 # 8]>;
@@ -84,33 +76,18 @@ type LocalTotal<Chips> = DmTensor<f32, Chips, m![1 # 2], m![1 # 256], m![1 # 8]>
 /// A tensor or a tuple of tensors whose corresponding windows land in DM together.
 /// `S` is the allocation shape; `G` determines numerical window geometry and defaults to `S`.
 /// Checked prefixes use their whole-block geometry so capacity cannot change their tiling.
-/// Kept private to pointwise operations; unary HBM mapping already uses `Window::map`.
 pub(super) trait Windowed<S: M + 'static, G: M + 'static = S>: Sized {
     type Tile;
 
     fn land(&self, device: &mut Device, index: usize) -> Self::Tile;
 
-    fn map<D, Chips, F>(self, device: &mut Device, op: &F) -> HbmTensor<D, Chips, S>
-    where
-        D: MaterializableScalar,
-        Chips: M,
-        F: for<'t> Op<&'t Self::Tile, Output = Rows<D, G, Chips>>,
-    {
-        self.map_windows(device, S::SIZE / Window::<G>::SIZE, op)
-    }
-
     /// Map initialized whole windows without reading or filling source allocation tails.
-    fn map_windows<D, Chips, F>(
+    fn map_windows<D: MaterializableScalar, Chips: M>(
         self,
         device: &mut Device,
         active: usize,
-        op: &F,
-    ) -> HbmTensor<D, Chips, S>
-    where
-        D: MaterializableScalar,
-        Chips: M,
-        F: for<'t> Op<&'t Self::Tile, Output = Rows<D, G, Chips>>,
-    {
+        mut formula: impl FnMut(&mut Device, Self::Tile) -> Rows<D, G, Chips>,
+    ) -> HbmTensor<D, Chips, S> {
         const {
             assert!(S::SIZE.is_multiple_of(Window::<G>::SIZE));
             assert!(
@@ -121,7 +98,7 @@ pub(super) trait Windowed<S: M + 'static, G: M + 'static = S>: Sized {
         let mut result = HbmTensor::<D, Chips, m![{ Width<S> }]>::new();
         for index in 0..active {
             let tiles = self.land(device, index);
-            op.forward(&mut *device, &tiles).view().to_hbm_view(
+            formula(&mut *device, tiles).view().to_hbm_view(
                 &mut device.tdma,
                 result.view_mut().tile::<Index<S, G>, 1, Slot<S, G>>(index),
             );
@@ -240,6 +217,16 @@ impl<S: M + 'static, G: M + 'static, A: Windowed<S, G>, B: Windowed<S, G>> Windo
 
     fn land(&self, device: &mut Device, index: usize) -> Self::Tile {
         (self.0.land(device, index), self.1.land(device, index))
+    }
+}
+
+impl<D: MaterializableScalar, S: M + 'static, G: M + 'static, Chips: M, const N: usize>
+    Windowed<S, G> for [&HbmTensor<D, Chips, S>; N]
+{
+    type Tile = [Rows<D, G, Chips>; N];
+
+    fn land(&self, device: &mut Device, index: usize) -> Self::Tile {
+        (*self).map(|input| Windowed::<S, G>::land(&input, device, index))
     }
 }
 

@@ -28,7 +28,7 @@ impl<D: super::Float, R: AxisName, W: AxisName, C: M, B: AxisName> Op<&Operands<
             *input.value(),
             device,
             windows::<R, W, B, _>(input),
-            self,
+            |device, tiles| self.forward(device, &tiles),
         );
         input.interval().with(result)
     }
@@ -44,7 +44,7 @@ impl<D: super::Float, R: AxisName, W: AxisName, C: M, B: AxisName> Op<&Operands<
             *input.value(),
             device,
             windows::<R, W, B, _>(input),
-            self,
+            |device, tiles| self.forward(device, &tiles),
         );
         input.interval().with(result)
     }
