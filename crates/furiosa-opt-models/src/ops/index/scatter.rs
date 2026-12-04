@@ -95,6 +95,48 @@ impl Store {
             .commit_view(stored.view_mut());
         stored
     }
+
+    /// The live rows of a DM row table, `Inner` of each row a slice: all in one transfer when all
+    /// are live, else a whole packet, then a partial packet's row, at a time; later rows unwritten.
+    pub(crate) fn live<D, C: M, S: M, Inner: M, Width: AxisName, Rows: AxisName, Chips: M>(
+        device: &mut Device,
+        rows: &DmTensor<D, Chips, C, S, m![Rows, { Inner }]>,
+        live: Live<(), Rows>,
+        output: &mut HbmTensor<D, Chips, m![Rows, Width]>,
+    ) where
+        D: MaterializableScalar,
+    {
+        live.cover::<Lanes<Rows>, _>(
+            &mut (device, output),
+            (
+                |(device, output)| {
+                    rows.view().to_hbm_view(&mut device.tdma, output.view_mut());
+                },
+                |(device, output), packet| {
+                    rows.view()
+                        .tile::<Layout<Rows>::Groups, 1, Layout<Rows>::Elements<Inner>>(packet)
+                        .to_hbm_view(
+                            &mut device.tdma,
+                            output
+                                .view_mut()
+                                .tile::<Layout<Rows>::Groups, 1, Layout<Rows>::GroupMut<m![Width]>>(
+                                    packet,
+                                ),
+                        );
+                },
+                |(device, output), row| {
+                    rows.view()
+                        .tile::<m![Rows], 1, m![Rows = 1 # Rows, { Inner }]>(row)
+                        .to_hbm_view(
+                            &mut device.tdma,
+                            output
+                                .view_mut()
+                                .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, Width]>(row),
+                        );
+                },
+            ),
+        );
+    }
 }
 
 impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Op<&Spread<Width, Rows, Chips>>
@@ -111,8 +153,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Op<&Spread<Width, Rows
     }
 }
 
-/// Only the live rows: every row in one transfer when all are live, else each whole packet in
-/// one, then each row of a partial last packet alone; a later row of the output is left unwritten.
+/// Only the live rows, through the slices a store transfers whole.
 impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
     Op<(
         (&Spread<Width, Rows, Chips>, Live<(), Rows>),
@@ -130,42 +171,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
         ),
     ) {
         let rows = Self::rows(device, input);
-        live.cover::<Lanes<Rows>, _>(
-            &mut (device, output),
-            (
-                |(device, output)| {
-                    rows.view().to_hbm_view(&mut device.tdma, output.view_mut());
-                },
-                |(device, output), packet| {
-                    rows.view()
-                        .tile::<
-                            Layout<Rows>::Groups,
-                            1,
-                            Layout<Rows>::Elements<m![Width % ({ Spanned<Width> })]>,
-                        >(
-                            packet,
-                        )
-                        .to_hbm_view(
-                            &mut device.tdma,
-                            output
-                                .view_mut()
-                                .tile::<Layout<Rows>::Groups, 1, Layout<Rows>::GroupMut<m![Width]>>(
-                                    packet,
-                                ),
-                        );
-                },
-                |(device, output), row| {
-                    rows.view()
-                        .tile::<m![Rows], 1, m![Rows = 1 # Rows, Width % ({ Spanned<Width> })]>(row)
-                        .to_hbm_view(
-                            &mut device.tdma,
-                            output
-                                .view_mut()
-                                .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, Width]>(row),
-                        );
-                },
-            ),
-        );
+        Self::live(device, &rows, live, output);
     }
 }
 
@@ -1078,6 +1084,7 @@ mod tests {
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::attention::tests::{Blocks, Head, KvHeads};
     use crate::ops::normalization::tests::random;
+    use crate::ops::rotary::CoefficientSlices;
     use crate::tensor::axis::Single;
     use crate::tensor::axis::{Eight, Sixteen, SixtyFour};
     use crate::tensor::{live::tests::count, scalar::Value};
@@ -1168,9 +1175,14 @@ mod tests {
         device: &mut Device,
         rows: &Value,
         input: &HbmTensor<bf16, Chip, m![R, Width]>,
-    ) -> HiddenRows<Chip, Width, R> {
-        let input: Spread<Width, R> = input.to_dm(&mut device.tdma);
-        Store.forward(device, (&input, Live::<(), R>::read(rows)))
+    ) -> (HiddenRows<Chip, Width, R>, HiddenRows<Chip, Width, R>) {
+        let projection: Spread<Width, R> = input.to_dm(&mut device.tdma);
+        let live = Live::<(), R>::read(rows);
+        let projected = Store.forward(device, (&projection, live));
+        let coefficients: CoefficientSlices<R, Width> = input.to_dm(&mut device.tdma);
+        let mut stored = HbmTensor::new();
+        Store::live(device, &coefficients, live, &mut stored);
+        (projected, stored)
     }
 
     /// A store of `live` of `R` rows writes each live row as it is and leaves every later row of
@@ -1182,31 +1194,38 @@ mod tests {
             .await
             .unwrap();
         let canary = bf16::from_f32(3.0);
-        let mut output =
+        let mut output = (
             HostTensor::<bf16, m![R, Width]>::from_vec(vec![canary; R::SIZE * Width::SIZE])
                 .to_hbm::<Chip, m![R, Width]>(&mut device.pdma)
                 .await
-                .unwrap();
+                .unwrap(),
+            HostTensor::<bf16, m![R, Width]>::from_vec(vec![canary; R::SIZE * Width::SIZE])
+                .to_hbm::<Chip, m![R, Width]>(&mut device.pdma)
+                .await
+                .unwrap(),
+        );
         let rows = count(live).to_hbm(&mut device.pdma).await.unwrap();
         launch(store_live, (&mut *device, &rows, &input))
             .output(&mut output)
             .await
             .unwrap();
-        let output = output
-            .to_host::<m![R, Width]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        for (at, got) in output.iter().enumerate() {
-            let row = at / Width::SIZE;
-            let want = if row < live { values[at] } else { canary };
-            assert_eq!(
-                got.to_bits(),
-                want.to_bits(),
-                "{live} of {} rows live: row {row} column {}",
-                R::SIZE,
-                at % Width::SIZE
-            );
+        for output in [output.0, output.1] {
+            let output = output
+                .to_host::<m![R, Width]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            for (at, got) in output.iter().enumerate() {
+                let row = at / Width::SIZE;
+                let want = if row < live { values[at] } else { canary };
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{live} of {} rows live: row {row} column {}",
+                    R::SIZE,
+                    at % Width::SIZE
+                );
+            }
         }
     }
 
@@ -1220,7 +1239,7 @@ mod tests {
             stores_only_live_rows::<Eight>(&mut device, live).await;
         }
         stores_only_live_rows::<Sixteen>(&mut device, 9).await;
-        for live in [63, 64] {
+        for live in [0, 1, 7, 8, 9, 63, 64] {
             stores_only_live_rows::<SixtyFour>(&mut device, live).await;
         }
     }
