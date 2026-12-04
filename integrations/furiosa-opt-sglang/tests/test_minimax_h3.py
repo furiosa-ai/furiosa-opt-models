@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import cast
 
 import numpy as np
 import pytest
@@ -75,7 +77,7 @@ def test_component_adapters_use_the_engine_component_as_the_owner() -> None:
     assert audio.sample_rate == 32_000
     assert audio_component.calls == [((ids,), {})]
     with pytest.raises(NotImplementedError, match="audio decoder options"):
-        audio.decode(ids, unsupported=True)
+        audio.forward(ids, unsupported=True)
 
 
 def test_transformer_adapter_maps_native_kwargs_and_rejects_sglang_attention(
@@ -127,8 +129,8 @@ def _engine_transformer_inputs() -> dict[str, object]:
         "img_pos_for_infer_output_info": {"position_ids": torch.tensor([1], dtype=torch.int64)},
         "packed_seq_params": {
             "num_requests": 1,
-            "cu_seqlens_q": torch.tensor([0, 4, 4], dtype=torch.int32),
-            "max_seqlen_q": 4,
+            "cu_seqlens_q": torch.tensor([0, 3, 4], dtype=torch.int32),
+            "max_seqlen_q": 3,
         },
         "refiner_packed_seq_params": {
             "cu_seqlens_q": torch.tensor([0, 1, 1], dtype=torch.int32),
@@ -154,10 +156,58 @@ def test_engine_transformer_normalizer_owns_shared_h3_semantics() -> None:
     assert inputs["video_mask"] == [True]
     assert inputs["audio_mask"] == [True]
 
+    without_request_count = _engine_transformer_inputs()
+    packed = cast(dict[str, object], without_request_count["packed_seq_params"])
+    packed.pop("num_requests")
+    assert transformer_inputs(**without_request_count)["bounds"] == [0, 3, 4]
+
     invalid = _engine_transformer_inputs()
     invalid["token_tags"] = torch.tensor([1, 0, 0, 0], dtype=torch.int64)
     with pytest.raises(ValueError, match="video/audio tags 0/2"):
         _ = transformer_inputs(**invalid)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda params: params.update(num_requests=2), "one request per call"),
+        (
+            lambda params: params.update(cu_seqlens_q=torch.tensor([0, 3], dtype=torch.int32)),
+            "packed bounds",
+        ),
+        (
+            lambda params: params.update(cu_seqlens_q=torch.tensor([0, 2, 4], dtype=torch.int32)),
+            "packed bounds",
+        ),
+        (lambda params: params.update(max_seqlen_q=4), "max_seqlen_q"),
+    ],
+)
+def test_engine_transformer_normalizer_checks_packed_request_metadata(
+    mutate: Callable[[dict[str, object]], None], message: str
+) -> None:
+    from furiosa_opt_engine.minimax_h3_inputs import transformer_inputs
+
+    invalid = _engine_transformer_inputs()
+    packed = cast(dict[str, object], invalid["packed_seq_params"])
+    invalid["packed_seq_params"] = packed
+    mutate(packed)
+    with pytest.raises(ValueError, match=message):
+        transformer_inputs(**invalid)
+
+
+def test_engine_transformer_normalizer_checks_mask_cardinality_before_override() -> None:
+    from furiosa_opt_engine.minimax_h3_inputs import transformer_inputs
+
+    invalid = _engine_transformer_inputs()
+    invalid["update_mask"] = torch.ones((2,), dtype=torch.bool)
+    invalid["skip_mask_out_condition"] = True
+    with pytest.raises(ValueError, match="update mask must cover selected rows"):
+        transformer_inputs(**invalid)
+
+    invalid = _engine_transformer_inputs()
+    invalid["update_audio_mask"] = torch.ones((2,), dtype=torch.bool)
+    with pytest.raises(ValueError, match="update mask must cover selected rows"):
+        transformer_inputs(**invalid)
 
 
 def test_t2va_profile_rejects_other_h3_tasks() -> None:
@@ -173,7 +223,8 @@ def test_t2va_profile_rejects_other_h3_tasks() -> None:
         )
     )
     with pytest.raises(NotImplementedError, match="only task=t2va"):
-        _ = _T2VAProfileStage().forward(batch, SimpleNamespace())
+        stage = object.__new__(_T2VAProfileStage)
+        _ = stage.forward(batch, SimpleNamespace())
 
 
 def _server_args(**updates: object) -> SimpleNamespace:
@@ -203,6 +254,8 @@ def _server_args(**updates: object) -> SimpleNamespace:
         "should_start_component_on_cpu": lambda _: False,
         "use_fsdp_inference": False,
         "enable_cfg_parallel": False,
+        "direct_gpu_weight_loading": False,
+        "enable_breakable_cuda_graph": False,
         "tp_size": None,
         "sp_degree": None,
         "ring_degree": None,
@@ -222,6 +275,10 @@ def test_profile_pins_revision_and_rejects_engine_weight_offload(
     options = _server_args()
     validate_options(options)
     assert options.revision == "42ed227ee7df40d41602854ae760620d6eb651fe"
+
+    options = _server_args(model_subfolder="fl2va")
+    validate_options(options)
+    assert options.model_subfolder == "FL2VA"
 
     options = _server_args(component_weights_paths={"transformer": "/tmp/override.safetensors"})
     with pytest.raises(NotImplementedError, match="weight overrides"):
@@ -291,9 +348,9 @@ def test_sglang_generates_t2va_on_four_rngd_chips() -> None:
     if len(chips) != 4 or len(set(chips)) != 4:
         pytest.fail("--h3 requires four distinct FURIOSA_VISIBLE_CHIPS")
 
+    os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "furiosa_opt_sglang.minimax_h3"
     from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import DiffGenerator
 
-    os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "furiosa_opt_sglang.minimax_h3"
     generator = DiffGenerator.from_pretrained(
         model_path=checkpoint,
         backend="sglang",
