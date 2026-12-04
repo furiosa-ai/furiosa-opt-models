@@ -502,6 +502,7 @@ pub(crate) mod tests {
     use crate::tensor::axis;
     use crate::tensor::axis::{Eight, Single, Sixteen};
     use crate::tensor::live::Live;
+    use crate::tensor::mapping::BroadcastClusters;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use crate::{Op, ops::linear::Linear, tensor::form::Weight};
@@ -917,7 +918,7 @@ pub(crate) mod tests {
         ),
         input: &HbmTensor<bf16, Chip, m![R, In]>,
     ) -> HbmTensor<bf16, Chip, m![R, Out]> {
-        let input: DmTensor<bf16, Chip, m![1], m![In / 16 # 256], m![R, In % 16]> =
+        let input: DmTensor<bf16, Chip, BroadcastClusters, m![In / 16 # 256], m![R, In % 16]> =
             input.to_dm(&mut device.tdma);
         let projected = linear::kernel::Biased::<R>(PhantomData)
             .forward(&mut *device, (parameters, input.view()));
@@ -993,6 +994,7 @@ pub(crate) mod tests {
         .unwrap()
         .into_vec();
         for output in [rows, slab] {
+            assert_eq!(output.len(), R::SIZE * Out::SIZE);
             assert!(output.iter().all(|value| value.to_bits() == expected));
         }
     }
