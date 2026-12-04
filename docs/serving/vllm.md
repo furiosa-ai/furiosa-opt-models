@@ -1,5 +1,6 @@
 # vLLM options
 
+{# Select the pinned Qwen3 reranker classification row for this command. #}
 {% set score_head = benchmarks.models | selectattr("doc", "equalto", "qwen3-reranker") | selectattr("task", "equalto", "classification") | first %}
 This page lists the vLLM options the plugin overrides or checks; other options keep vLLM's behavior.
 For H3's `--omni`, eager-mode requirements and option refusals, see [MiniMax H3](minimax-h3.md).
