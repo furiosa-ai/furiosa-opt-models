@@ -1,6 +1,6 @@
 """Tests run on the inventory's checkpoints, served with the flags their model pages document.
 
-A test that takes `row` runs once per `benchmarks.json` row whose task is its module's
+A test that takes `row` runs once per inventory row whose task is its module's
 `TASK`, so a new row is tested without editing a test. The chips a module's in-process models hold
 are free before the next module's tests start.
 """
@@ -14,12 +14,13 @@ import subprocess
 import time
 import urllib.request
 from contextlib import contextmanager, suppress
+from importlib import import_module
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
 
 import pytest
-from integrations.features import features
+from integrations.features import mark_unsupported
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -81,7 +82,7 @@ class Row(TypedDict):
     """A checkpoint of the inventory and the task its tests serve."""
 
     id: str
-    tier: Literal["pr", "nightly"]
+    scope: Literal["pr", "nightly"]
     task: str
     serve: NotRequired[list[str]]
     revision: NotRequired[str]
@@ -114,10 +115,10 @@ class Options(TypedDict, total=False):
 
 
 INVENTORY: Final = TypeAdapter(Inventory).validate_json(
-    (Path(__file__).resolve().parents[3] / "benchmarks.json").read_bytes()
+    (Path(__file__).resolve().parents[3] / "docs/models/inventory.json").read_bytes()
 )
 INVENTORY["models"] = [
-    row for row in INVENTORY["models"] if os.getenv("TIER") != "pr" or row["tier"] == "pr"
+    row for row in INVENTORY["models"] if os.getenv("SCOPE") != "pr" or row["scope"] == "pr"
 ]
 # A flag's value, where it is JSON.
 JSON: Final = TypeAdapter[JsonValue](JsonValue)
@@ -132,6 +133,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+def pytest_sessionstart() -> None:
+    # A broken OpenCV import can leave its directory shadowing Python's typing module.
+    import_module("cv2")
+
+
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     if "row" in metafunc.fixturenames:
         rows = [row for row in INVENTORY["models"] if row["task"] == metafunc.module.TASK]
@@ -139,13 +145,9 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    cells = features("vLLM")
+    mark_unsupported("vLLM", items)
     disabled = pytest.mark.skip(reason="H3 requires explicit --h3 and private local inputs")
     for item in items:
-        for mark in item.iter_markers("feature"):
-            support = cells[mark.args[0]]
-            if not support.supported:
-                item.add_marker(pytest.mark.skip(reason=support.reason))
         if item.get_closest_marker("h3") is not None and not item.config.getoption(
             "h3", default=False
         ):

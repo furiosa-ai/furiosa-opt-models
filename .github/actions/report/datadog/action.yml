@@ -133,7 +133,7 @@ runs:
       env:
         DIRECTORY: ${{ steps.publish.outputs.path }}
       run: |
-        jq -r --slurpfile inventory benchmarks.json '
+        jq -r --slurpfile inventory docs/models/inventory.json '
           # `furiosa_opt.<level>.<name>`: each level has its own percentage budget.
           def budget: $inventory[0].budgets[.metric | split(".")[1]];
           def rounded: . * 100 | round / 100;

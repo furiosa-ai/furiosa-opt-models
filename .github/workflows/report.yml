@@ -4,103 +4,93 @@ on:
   workflow_run:
     workflows: [CI]
     types: [completed]
-  workflow_call:
-    inputs:
-      record: {description: Record measurements of the landed tree., type: boolean}
-      summary: {description: Publish a summary of the verified nightly run., type: boolean}
-    secrets:
-      DATADOG_API_KEY: {required: true}
-      DATADOG_APP_KEY: {required: true}
 
 permissions: {actions: read, contents: read}
 
 jobs:
-  pull-request:
-    if: >-
-      github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion != 'cancelled'
+  cost:
     runs-on: ubuntu-latest
     outputs:
       number: ${{ steps.find.outputs.number }}
       base: ${{ steps.find.outputs.base }}
       passed: ${{ steps.find.outputs.passed }}
+      line: ${{ steps.cost.outputs.line }}
     steps:
-      - id: find
+      - name: Check out trusted report code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record CI cost
+        id: cost
+        continue-on-error: true
+        uses: ./.github/actions/report/cost
+        with:
+          api-key: ${{ secrets.DATADOG_API_KEY }}
+      - name: Find measured pull request
+        if: steps.cost.outputs.jobs && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+        id: find
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          JOBS: ${{ steps.cost.outputs.jobs }}
           HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
           COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |
-          jobs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --jq '.jobs[]' | jq -s .)"
-          jq -e 'any(.[]; .name == "bench / run" and .conclusion != "skipped")' <<< "$jobs" > /dev/null || exit 0
-          echo "passed=$(jq 'any(.[]; .name == "bench / run" and .conclusion == "success")' <<< "$jobs")" >> "$GITHUB_OUTPUT"
+          jq -e 'any(.[]; .name == "pr / bench / run" and .conclusion != "skipped")' "$JOBS" > /dev/null || exit 0
+          echo "passed=$(jq 'any(.[]; .name == "pr / bench / run" and .conclusion == "success")' "$JOBS")" >> "$GITHUB_OUTPUT"
           gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" --jq '
             first(.[] | select(.head.sha == env.COMMIT and any(.labels[]; .name == "bench")))
             | "number=\(.number)", "base=\(.base.sha)"' >> "$GITHUB_OUTPUT"
 
   comment:
-    needs: pull-request
-    if: needs.pull-request.outputs.number
+    needs: cost
+    if: needs.cost.outputs.number
     permissions: {actions: read, contents: read, pull-requests: write}
     concurrency:
-      group: report-${{ needs.pull-request.outputs.number }}
+      group: report-${{ needs.cost.outputs.number }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     steps:
       # A privileged report executes main's actions and reads PR artifacts only as data.
-      - uses: actions/checkout@v4
-      - id: performance
+      - name: Check out trusted report code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare PR measurements
+        id: performance
         uses: ./.github/actions/report/measurements
         with:
           run-id: ${{ github.event.workflow_run.id }}
-          baseline: ${{ needs.pull-request.outputs.base }}
+          baseline: ${{ needs.cost.outputs.base }}
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
-      - id: budgets
+      - name: Update performance comment
         if: ${{ !cancelled() }}
-        run: |
-          echo "budgets=$(jq -r '.budgets | to_entries | map("\(.key) \(.value)%") | join(", ")' benchmarks.json)" >> "$GITHUB_OUTPUT"
-          echo "history=$(jq -r '.["text-generation"].share' .github/actions/report/dashboard/dashboards.json)" >> "$GITHUB_OUTPUT"
-      - uses: marocchino/sticky-pull-request-comment@v2
-        if: ${{ !cancelled() }}
-        with:
-          number: ${{ needs.pull-request.outputs.number }}
-          message: |
-            **Performance: ${{ needs.pull-request.outputs.passed == 'true' && job.status || 'failure' }}** · budgets: ${{ steps.budgets.outputs.budgets }} · baseline: ${{ steps.performance.outputs.baseline || 'none' }}
-
-            [CI](${{ github.event.workflow_run.html_url }}) · [Report](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [History](${{ steps.budgets.outputs.history }})
-
-            ${{ steps.performance.outputs.regressions || ((job.status != 'success' || needs.pull-request.outputs.passed != 'true') && 'Measurements or comparison unavailable; see CI and the report.' || '') }}
-
-  run:
-    if: github.event_name != 'workflow_run'
-    runs-on: ubuntu-latest
-    permissions: {actions: read, contents: read}
-    steps:
-      - uses: actions/checkout@v4
-      - if: inputs.record
-        id: main
-        uses: ./.github/actions/report/landed
-        with:
-          api-key: ${{ secrets.DATADOG_API_KEY }}
-          app-key: ${{ secrets.DATADOG_APP_KEY }}
-      - if: steps.main.outputs.path
-        uses: ./.github/actions/report/datadog
-        with:
-          path: ${{ steps.main.outputs.path }}
-          api-key: ${{ secrets.DATADOG_API_KEY }}
-          app-key: ${{ secrets.DATADOG_APP_KEY }}
-      - if: inputs.record
-        uses: ./.github/actions/report/dashboard
         env:
-          DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
-          DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
-      - if: ${{ !inputs.record }}
-        uses: ./.github/actions/report/measurements
-        with:
-          summary: ${{ inputs.summary }}
-          api-key: ${{ secrets.DATADOG_API_KEY }}
-          app-key: ${{ secrets.DATADOG_APP_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ needs.cost.outputs.number }}
+          CI_URL: ${{ github.event.workflow_run.html_url }}
+          PERFORMANCE: ${{ needs.cost.outputs.passed == 'true' && job.status || 'failure' }}
+          COST: ${{ needs.cost.outputs.line }}
+          BASELINE: ${{ steps.performance.outputs.baseline || 'none' }}
+          REGRESSIONS: ${{ steps.performance.outputs.regressions }}
+        run: |
+          budgets=$(jq -r '.budgets | to_entries | map("\(.key) \(.value)%") | join(", ")' docs/models/inventory.json)
+          history=$(jq -r '.["text-generation"].share' .github/actions/report/dashboard/dashboards.json)
+          report="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [[ $PERFORMANCE != success && -z $REGRESSIONS ]]; then
+            REGRESSIONS='Measurements or comparison unavailable; see CI and the report.'
+          fi
+          body=$(mktemp)
+          printf '<!-- ci-performance -->\n**Performance: %s** · budgets: %s · baseline: %s\n\n%s\n\n[CI](%s) · [Report](%s) · [History](%s)\n\n%s\n' \
+            "$PERFORMANCE" "$budgets" "$BASELINE" "$COST" "$CI_URL" "$report" "$history" "$REGRESSIONS" > "$body"
+          comment=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" --jq '
+            .[] | select(.user.login == "github-actions[bot]")
+            | select(.body | startswith("<!-- ci-performance -->") or
+                (startswith("**Performance:") and endswith("<!-- Sticky Pull Request Comment -->")))
+            | .id' | sort -n | tail -n 1)
+          if [[ -n $comment ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment" -F "body=@$body" >/dev/null
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" -F "body=@$body" >/dev/null
+          fi

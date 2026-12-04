@@ -1,0 +1,47 @@
+name: pr
+
+on:
+  workflow_call:
+    secrets:
+      AWS_SECRET_ACCESS_KEY: {required: false}
+
+jobs:
+  lint:
+    uses: ./.github/workflows/lint.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions: {actions: read, contents: write, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      suites: true
+      cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+  test:
+    needs: build
+    uses: ./.github/workflows/test.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      fork: ${{ github.event.pull_request.head.repo.fork == true }}
+      scope: pr
+
+  cost:
+    needs: [lint, build, test]
+    uses: ./.github/workflows/cost.yml
+    permissions: {actions: read, contents: read}
+
+  bench:
+    needs: build
+    if: contains(github.event.pull_request.labels.*.name, 'bench')
+    uses: ./.github/workflows/bench.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      fork: ${{ github.event.pull_request.head.repo.fork == true }}
+      scope: pr

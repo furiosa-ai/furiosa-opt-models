@@ -11,7 +11,7 @@ on:
     - cron: '0 18 * * *'
   workflow_dispatch:
     inputs:
-      tier:
+      scope:
         description: How much of the test and measurement inventory to run.
         type: choice
         options: [pr, nightly]
@@ -24,86 +24,27 @@ concurrency:
 permissions: {contents: read}
 
 jobs:
-  tier:
-    runs-on: ubuntu-latest
-    outputs:
-      tier: ${{ steps.select.outputs.tier }}
-    steps:
-      - id: select
-        env:
-          TIER: ${{ github.event_name == 'schedule' && 'nightly' || inputs.tier || 'pr' }}
-        run: printf 'tier=%s\n' "$TIER" >> "$GITHUB_OUTPUT"
-
-  lint:
-    needs: tier
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'workflow_dispatch' && needs.tier.outputs.tier == 'pr')
-    uses: ./.github/workflows/lint.yml
-    with:
-      ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-  build:
-    needs: tier
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    uses: ./.github/workflows/build.yml
+  pr:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'pr')
+    uses: ./.github/workflows/pr.yml
     permissions: {actions: read, contents: write, packages: read}
-    with:
-      ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      suites: ${{ github.event_name != 'push' }}
-      wheel: ${{ github.ref_type == 'tag' || github.event_name != 'push' }}
-      reference: ${{ github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
-      cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
     secrets:
       AWS_SECRET_ACCESS_KEY: ${{ github.event.pull_request.head.repo.fork != true && secrets.AWS_SECRET_ACCESS_KEY || '' }}
 
-  test:
-    needs: [tier, build]
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    uses: ./.github/workflows/test.yml
-    permissions: {contents: read, packages: read}
-    with:
-      ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      fork: ${{ github.event.pull_request.head.repo.fork == true }}
-      tier: ${{ needs.tier.outputs.tier }}
+  main:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/main.yml
+    permissions: {actions: read, contents: write, packages: read, pages: write, id-token: write}
+    secrets: inherit
 
-  bench:
-    needs: [tier, build]
-    if: >-
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'bench')) ||
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    uses: ./.github/workflows/bench.yml
-    permissions: {contents: read, packages: read}
-    with:
-      ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      fork: ${{ github.event.pull_request.head.repo.fork == true }}
-      tier: ${{ needs.tier.outputs.tier }}
+  nightly:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'nightly')
+    uses: ./.github/workflows/nightly.yml
+    permissions: {actions: read, contents: write, packages: read, pages: write, id-token: write}
+    secrets: inherit
 
-  report:
-    needs: [tier, bench, test]
-    if: >-
-      !cancelled() && needs.tier.result == 'success' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-    uses: ./.github/workflows/report.yml
-    permissions: {actions: read, contents: read, pull-requests: write}
-    with:
-      record: ${{ github.event_name == 'push' }}
-      summary: ${{ needs.tier.outputs.tier == 'nightly' && needs.bench.result == 'success' && needs.test.result == 'success' }}
-    secrets:
-      DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
-      DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
-
-  deploy:
-    needs: [build, report]
-    if: >-
-      !cancelled() && needs.build.result == 'success' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule')
-    uses: ./.github/workflows/deploy.yml
-    permissions: {actions: read, contents: read, pages: write, id-token: write}
-    with:
-      current-summary: ${{ github.event_name == 'schedule' && needs.report.result == 'success' }}
-
-  publish:
-    needs: build
+  release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    uses: ./.github/workflows/publish.yml
-    permissions: {contents: write}
+    uses: ./.github/workflows/release.yml
+    permissions: {actions: read, contents: write, packages: read}
+    secrets: inherit

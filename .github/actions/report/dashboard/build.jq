@@ -1,6 +1,6 @@
 # A Datadog dashboard for each model family, from the layouts and chart specifications next to
 # this file, keyed as the layouts are:
-#   jq -s -f .github/actions/report/dashboard/build.jq benchmarks.json \
+#   jq -s -f .github/actions/report/dashboard/build.jq docs/models/inventory.json \
 #     .github/actions/report/dashboard/{dashboards,trend,capacity}.json
 . as [$inventory, $dashboards, $trend, $capacity]
 

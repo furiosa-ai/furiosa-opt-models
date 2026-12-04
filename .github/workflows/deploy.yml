@@ -9,6 +9,7 @@ permissions: {actions: read, contents: read, pages: write, id-token: write}
 
 jobs:
   run:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

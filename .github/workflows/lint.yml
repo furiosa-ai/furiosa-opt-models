@@ -5,38 +5,43 @@ on:
     inputs:
       ref: {type: string, required: true}
 
-permissions: {contents: read}
+permissions: {contents: read, packages: read}
 
 env:
   CARGO_TERM_COLOR: always
   TOOLCHAIN: nightly-2026-05-01
 
 jobs:
-  run:
+  source:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out sources
+        uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install rustfmt
+        uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.TOOLCHAIN }}
           components: rustfmt
-      - uses: astral-sh/setup-uv@v5
-      - run: cargo fmt --all --check
-      - run: uv run --only-group dev ruff check .
-      - run: uv run --only-group dev ruff format --check .
-      - run: >-
-          uv run --only-group dev --with typing-extensions pytest --noconftest --import-mode=importlib
-          integrations/furiosa-opt-vllm/tests/test_batch.py
-          integrations/furiosa-opt-sglang/tests/test_batch.py
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+      - name: Format Rust
+        run: cargo fmt --all --check
+      - name: Lint Python
+        run: uv run --only-group dev ruff check .
+      - name: Format Python
+        run: uv run --only-group dev ruff format --check .
+      - name: Run CPU tests
+        run: uv run --only-group dev --with typing-extensions pytest -m cpu integrations
         env:
           PYTHONPATH: integrations/furiosa-opt-vllm:integrations/furiosa-opt-sglang
-      - run: >-
-          uv run --only-group dev pytest integrations/furiosa-opt-sglang/tests/test_features.py
-      - run: uv run --only-group dev mkdocs build --strict
-      # Flags are in lychee.toml; links to this repository's files resolve against the checkout.
-      - uses: lycheeverse/lychee-action@v2
+      - name: Check gate timing on a rerun
+        run: bash .github/actions/report/cost/check.sh
+      - name: Build docs
+        run: uv run --only-group dev mkdocs build --strict
+      - name: Check links
+        uses: lycheeverse/lychee-action@v2
         with:
           fail: true
           args: >-
@@ -45,3 +50,40 @@ jobs:
             --remap 'https?://developer.furiosa.ai/furiosa-opt-models/(.*) file://${{ github.workspace }}/site/$1'
             --remap 'file://${{ github.workspace }}/site/furiosa-opt-models(.*) file://${{ github.workspace }}/site$1'
             'site/**/*.html' README.md 'crates/*/README.md' 'integrations/*/README.md'
+
+  clippy:
+    runs-on: furiosa-opt-models-container
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -Znext-solver=globally -Ztrim-diagnostic-paths=false --cfg backend="npu"
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Install compiler toolchain and Clippy
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+          components: clippy,rustc-dev,llvm-tools
+          targets: aarch64-unknown-none,aarch64-unknown-none-softfloat
+      - name: Lint Rust
+        run: >-
+          cargo clippy -p furiosa-opt-models -p furiosa-opt-models-macros --lib --tests --locked
+          -- --force-warn clippy::all
+
+  run:
+    needs: [source, clippy]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check lint results
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'all(.[]; . == "success")' <<< "$RESULTS"

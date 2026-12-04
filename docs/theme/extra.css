@@ -902,7 +902,7 @@ html .md-footer-meta.md-typeset a:hover {
 
 /* A cell's pills stack with a gap, and one longer than its column wraps inside it. */
 .md-typeset .catalog .pill,
-.md-typeset .catalog .tier {
+.md-typeset .catalog .scope {
   max-width: 100%;
   margin: .1rem 0;
   white-space: normal;
@@ -1026,8 +1026,7 @@ html .md-typeset details > :last-child {
    9. Marks. Tier pills, measurement chips and buttons share one height and one weight.
    --------------------------------------------------------------------------------------------- */
 
-/* A checkpoint's CI tier, and a precision it runs at, as one outlined pill. */
-.md-typeset .tier,
+.md-typeset .scope,
 .md-typeset .pill {
   display: inline-block;
   padding: .06rem .55rem;
@@ -1043,7 +1042,7 @@ html .md-typeset details > :last-child {
   white-space: nowrap;
 }
 
-.md-typeset .tier {
+.md-typeset .scope {
   text-transform: uppercase;
 }
 

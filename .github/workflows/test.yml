@@ -5,106 +5,24 @@ on:
     inputs:
       ref: {type: string, required: true}
       fork: {description: Isolate caches from trusted runs., type: boolean}
-      tier: {description: '`pr` or `nightly`.', type: string, required: true}
+      scope: {description: '`pr` or `nightly`.', type: string, required: true}
 
 permissions: {contents: read, packages: read}
 
-# A job container runs a step with `sh` unless told otherwise, and the steps are bash.
 defaults:
   run:
     shell: bash
 
 env:
+  GH_TOKEN: ${{ github.token }}
+  TOOLCHAIN: nightly-2026-05-01
   HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
   FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
+  XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
+  UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
 
 jobs:
   rust:
-    runs-on: furiosa-opt-models-rngd4-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
-    container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
-    # Ignored checkpoint tests also cover the nightly tier and may populate a cold hub cache.
-    timeout-minutes: 180
-    steps:
-      # The inventory and actions come from the tree the test binaries were built from.
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: '3.11'
-          activate-environment: true
-          enable-cache: false
-          cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - uses: ./.github/actions/test/checkpoints
-        with:
-          tier: nightly
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: build-{models,engine}
-          path: products
-      - run: |
-          for archive in products/*/products.tar.gz; do tar xzf "$archive" -C "$(dirname "$archive")"; done
-          # The engine's binding tests embed this interpreter, which links it and imports numpy.
-          uv pip install numpy
-          export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          export PYTHONHOME="$(python -c 'import sys; print(sys.base_prefix)')"
-          export PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-          # Forward tests run alone in the bench workflow, which measures them.
-          mapfile -t skip < <(jq -r '.models[].forward // empty | "--skip", .' benchmarks.json)
-          # A shard a chip; a test whose device failed to reserve its chips, which a sibling shard
-          # held, runs again alone. Every binary runs, so one run reports all of its failures.
-          reserved='Device[(]Reserved[(]|reserving npu[0-9]+:'
-          failed=()
-          for binary in products/*/tests/*; do
-            mapfile -t tests < <("$binary" "${skip[@]}" --list --format terse | sed -n 's/: test$//p')
-            [ ${#tests[@]} -gt 0 ] || continue
-            for shard in $(seq 0 $((SHARDS - 1))); do
-              mapfile -t mine < <(printf '%s\n' "${tests[@]}" | awk -v n="$SHARDS" -v s="$shard" 'NR % n == s')
-              [ ${#mine[@]} -gt 0 ] || continue
-              (
-                status=0
-                "$binary" --include-ignored --exact "${mine[@]}" --test-threads 1 > "shard-$shard.log" 2>&1 || status=$?
-                echo "$status" > "shard-$shard.status"
-              ) &
-            done
-            wait
-            refused=()
-            for log in shard-*.log; do
-              cat "$log"
-              mapfile -t named < <(awk -v r="$reserved" '
-                /^---- .* stdout ----$/ { name = $2 } $0 ~ r && name { print name; name = "" }' "$log")
-              mapfile -t broken < <(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log" |
-                grep -vxF -f <(printf '%s\n' "${named[@]}" | grep .) || true)
-              refused+=("${named[@]}")
-              [ ${#broken[@]} -eq 0 ] || failed+=("$binary: ${broken[*]}")
-              # A shard that exits failing but names no failed test crashed or timed out.
-              if [ "$(cat "${log%.log}.status")" -ne 0 ] && [ ${#broken[@]} -eq 0 ] && [ ${#named[@]} -eq 0 ]; then
-                failed+=("$binary: ${log%.log} exited without a test result")
-              fi
-            done
-            rm -f shard-*.log shard-*.status
-            if [ ${#refused[@]} -gt 0 ]; then
-              "$binary" --include-ignored --exact "${refused[@]}" --test-threads 1 || failed+=("$binary: ${refused[*]}")
-            fi
-          done
-          [ ${#failed[@]} -eq 0 ] || { printf 'failed: %s\n' "${failed[@]}"; exit 1; }
-        env:
-          FURIOSA_OPT_PROFILE: info
-          # The runner's chips.
-          SHARDS: '4'
-
-  # The frameworks pin different torch and transformers versions, so their environments are separate.
-  frameworks:
-    name: ${{ matrix.framework }}
-    strategy:
-      fail-fast: false
-      matrix:
-        framework: [vllm, sglang]
     runs-on: furiosa-opt-models-rngd4-container
     container:
       image: ghcr.io/${{ github.repository }}-runner:latest
@@ -113,47 +31,102 @@ jobs:
         password: ${{ github.token }}
     timeout-minutes: 180
     env:
-      UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
-      XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
-      TIER: ${{ inputs.tier }}
+      FURIOSA_OPT_PROFILE: info
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out sources
+        uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - uses: astral-sh/setup-uv@v7
+      - name: Install SDK
+        uses: ./.github/actions/build/toolchain
+      - name: Set up nextest
+        uses: ./.github/actions/build/nextest
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-          cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - uses: ./.github/actions/test/checkpoints
+      - name: Fetch Rust test checkpoints
+        uses: ./.github/actions/test/checkpoints
         with:
-          tier: ${{ inputs.tier }}
-      - uses: actions/download-artifact@v4
+          scope: nightly
+      - name: Download Rust test archive
+        uses: actions/download-artifact@v4
+        with:
+          name: build-rust
+      - name: Prepare the binding tests' embedded Python
+        id: python
+        run: |
+          uv pip install numpy
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import sys
+          import sysconfig
+
+          print(f'lib={sysconfig.get_config_var("LIBDIR")}:{os.environ["LD_LIBRARY_PATH"]}')
+          print(f'home={sys.base_prefix}')
+          print(f'packages={sysconfig.get_path("purelib")}')
+          PY
+      - name: Run Rust device tests
+        env:
+          LD_LIBRARY_PATH: ${{ steps.python.outputs.lib }}
+          PYTHONHOME: ${{ steps.python.outputs.home }}
+          PYTHONPATH: ${{ steps.python.outputs.packages }}
+        run: cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 4 --retries 2 --no-fail-fast -E 'not test(/_forward$/)'
+
+  frameworks:
+    name: ${{ matrix.framework }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {framework: vllm, torch-backend: cpu, prerelease: if-necessary-or-explicit}
+          - {framework: sglang, torch-backend: cpu, prerelease: allow}
+    runs-on: furiosa-opt-models-rngd4-container
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    timeout-minutes: 180
+    env:
+      SCOPE: ${{ inputs.scope }}
+      UV_TORCH_BACKEND: ${{ matrix.torch-backend }}
+      UV_PRERELEASE: ${{ matrix.prerelease }}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.11'
+          activate-environment: true
+          enable-cache: false
+      - name: Fetch framework test checkpoints
+        uses: ./.github/actions/test/checkpoints
+        with:
+          scope: ${{ inputs.scope }}
+      - name: Download wheels
+        uses: actions/download-artifact@v4
         with:
           name: build-wheel
           path: products
-      - run: tar xzf products/products.tar.gz -C products
-      - if: matrix.framework == 'vllm'
-        run: |
-          # The omni and suffix extras provide the diffusion and suffix decoding dependencies.
-          wheel=(products/furiosa_opt_vllm-*.whl)
-          uv pip install --torch-backend cpu products/furiosa_opt_engine-*.whl "${wheel[0]}[omni,suffix]" pytest
-          # OpenCV's directory shadows Python's typing module in child processes if it cannot load.
-          python -c 'import cv2'
-      # SGLang pins a pre-release dependency, which uv resolves only when allowed.
-      - if: matrix.framework == 'sglang'
-        run: uv pip install --prerelease=allow products/furiosa_opt_{engine,sglang}-*.whl pytest
-      # Run outside the checkout so the installed wheel, not the source package, is imported.
-      - working-directory: ${{ runner.temp }}
-        run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-$FRAMEWORK/tests"
-        env:
-          FRAMEWORK: ${{ matrix.framework }}
-      - uses: actions/upload-artifact@v4
+      - name: Unpack wheels
+        run: tar xzf products/products.tar.gz -C products
+      - name: Install test dependencies
+        run: uv pip install products/furiosa_opt_engine-*.whl "$(compgen -G 'products/furiosa_opt_${{ matrix.framework }}-*.whl')[test]"
+      - name: Run framework tests
+        run: pytest integrations/furiosa-opt-${{ matrix.framework }}/tests
+      - name: Upload framework traces
+        uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: trace-test-${{ matrix.framework }}
+          name: measure-test-${{ matrix.framework }}
           path: trace/
+          overwrite: true
           if-no-files-found: ignore
           retention-days: 7
 
@@ -163,6 +136,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - env:
+      - name: Check test results
+        env:
           RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq -e 'all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"
+        run: jq -e 'all(.[]; . == "success")' <<< "$RESULTS"

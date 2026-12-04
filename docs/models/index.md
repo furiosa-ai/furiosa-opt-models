@@ -14,7 +14,7 @@ A model is listed only while it runs in CI, so a listed model runs at its measur
 ## Available models
 
 {% for dashboard in dashboards.values() %}
-{%- set rows = benchmarks.models | selectattr("task", "in", dashboard.tasks) | list %}
+{%- set rows = inventory.models | selectattr("task", "in", dashboard.tasks) | list %}
 {%- set tasks = rows | map(attribute="task") | unique | list %}
 ### {{ dashboard.title }}
 
@@ -35,29 +35,29 @@ A model is listed only while it runs in CI, so a listed model runs at its measur
 |---|{% if tasks | length > 1 %}---|{% endif %}---|---|---|:-:|:-:|
 {%- set ns.last = model_type %}
 {%- endif %}
-{%- set measured = benchmarks.models | selectattr("id", "equalto", model.measured_as | default(model.id)) | first %}
+{%- set measured = inventory.models | selectattr("id", "equalto", model.measured_as | default(model.id)) | first %}
 {%- set served = measured.task != model.task or measured is sameas model %}
-| [{{ model.id }}]({{ anchor(model) }}) |{% if tasks | length > 1 %} {{ model.task | capitalize }} |{% endif %} <span class="tier tier-{{ model.tier }}">{{ model.tier | capitalize }}</span> | {{ precision(model, "weights") }} | {{ kv_cache(model) }} | {{ cell(model, measured, measured.forward is defined) }} | {{ cell(model, model if served else measured, benchmarks.tasks[model.task].serving is defined) }} |
+| [{{ model.id }}]({{ anchor(model) }}) |{% if tasks | length > 1 %} {{ model.task | capitalize }} |{% endif %} <span class="scope">{{ model.scope | capitalize }}</span> | {{ precision(model, "weights") }} | {{ kv_cache(model) }} | {{ cell(model, measured, measured.forward is defined) }} | {{ cell(model, model if served else measured, inventory.tasks[model.task].serving is defined) }} |
 {%- endfor %}
 
 </div>
 {% endfor %}
 
 A cell names the checkpoint a row takes a level from when the two share layers.
-The inventory [`benchmarks.json`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/benchmarks.json) feeds these tables, the checkpoints CI downloads and the tests it measures.
+The [model inventory](inventory.json) feeds these tables, the checkpoints CI downloads and the tests it measures.
 
 {% if nightly_run -%}
 ## Latest nightly
 
 From the [nightly run]({{ nightly_run.run }}) of {{ nightly_run.date }} at [`{{ nightly_run.commit[:9] }}`](https://github.com/furiosa-ai/furiosa-opt-models/commit/{{ nightly_run.commit }}):
-{% for w in benchmarks.tasks.text.serving.nightly %}
+{% for w in inventory.tasks.text.serving.nightly %}
 {%- set measured = nightly_run.serving | selectattr("scenario", "equalto", w.input ~ "-" ~ w.output) | list %}
 {%- if measured %}
 
 | {{ k(w.input) }} in, {{ k(w.output) }} out | Concurrency | TTFT (ms) | TPOT (ms) | Output tokens/s |
 | --- | --- | --- | --- | --- |
 {% for r in measured | sort(attribute="concurrency") | sort(attribute="model") -%}
-| {% for m in benchmarks.models if m.id | lower == r.model %}[{{ m.id }}]({{ m.doc }}.md){% endfor %} | {{ r.concurrency }} | {{ "%.0f" | format(r.ttft_ms) }} | {{ "%.1f" | format(r.tpot_ms) }} | {{ "%.0f" | format(r.output_tokens_per_s) if r.output_tokens_per_s is not none else "—" }} |
+| {% for m in inventory.models if m.id | lower == r.model %}[{{ m.id }}]({{ m.doc }}.md){% endfor %} | {{ r.concurrency }} | {{ "%.0f" | format(r.ttft_ms) }} | {{ "%.1f" | format(r.tpot_ms) }} | {{ "%.0f" | format(r.output_tokens_per_s) if r.output_tokens_per_s is not none else "—" }} |
 {% endfor %}
 {%- endif %}
 {%- endfor %}
@@ -65,8 +65,8 @@ From the [nightly run]({{ nightly_run.run }}) of {{ nightly_run.date }} at [`{{ 
 
 ## How availability is kept
 
-- <span class="tier tier-pr">PR</span> checkpoints run the framework contracts on pull requests. Add the `bench` label to measure their forward tests and a serving smoke test of {{ sweep(benchmarks.tasks.text.serving.pr[0]) }}.
-- <span class="tier tier-nightly">Nightly</span> runs test and measure both tiers on main, including the long text workloads.
+- <span class="scope">PR</span> checkpoints run the framework contracts on pull requests. Add the `bench` label to measure their forward tests and a serving smoke test of {{ sweep(inventory.tasks.text.serving.pr[0]) }}.
+- <span class="scope">Nightly</span> runs test and measure the whole inventory on main, including the long text workloads.
 - Each family's dashboard keeps the history of its checkpoints: {% for d in dashboards.values() %}[{{ d.title }}]({{ d.share }}){{ ", " if not loop.last }}{% endfor %}. A model page embeds its checkpoint's.
 
 ### Regression gate
@@ -75,11 +75,11 @@ The performance comparison fails when a measurement rises above the same measure
 
 | Level | Budget | Measured by |
 | --- | --- | --- |
-{%- for level, budget in benchmarks.budgets.items() %}
+{%- for level, budget in inventory.budgets.items() %}
 | {{ level | capitalize }} | {{ budget }}% | {{ {"kernel": "Cycle counters of the device, which host scheduling does not reach", "forward": "Host wall clock around one model call"}[level] }} |
 {%- endfor %}
 
-A kernel slowdown of more than {{ benchmarks.budgets.kernel }}% fails the comparison even when the forward time stays within its {{ benchmarks.budgets.forward }}% budget.
+A kernel slowdown of more than {{ inventory.budgets.kernel }}% fails the comparison even when the forward time stays within its {{ inventory.budgets.forward }}% budget.
 A measurement that neither the base commit nor a nightly run recorded has nothing to compare against; the comment names what each run was compared with.
 Serving measurements are recorded without a budget: each cell is one run compared with one run of the base commit, and a saturated cell's time to first token moves by about 15% between runs that leave the engine unchanged.
 The pull request's comment lists each measurement over its budget.
@@ -90,13 +90,13 @@ Three levels cover three layers of the stack, and a regression is attributed to 
 
 | Level | Measures | Unit |
 | --- | --- | --- |
-| Kernel | NPU kernel execution, by the profile counter at {{ benchmarks.cycles_per_ms // 1000000 }} GHz | Device cycles, shown in milliseconds |
+| Kernel | NPU kernel execution, by the profile counter at {{ inventory.cycles_per_ms // 1000000 }} GHz | Device cycles, shown in milliseconds |
 | Forward | Wall-clock time of one model call, the runtime between kernels included | Milliseconds |
 | Serving | Requests through vLLM, by the family's metrics | Milliseconds |
 
-- **Serving.** `vllm bench serve` sweeps each workload; a concurrency runs {{ benchmarks.sweep.warmup_waves }} warm-up wave and {{ benchmarks.sweep.waves }} measured waves of at least {{ benchmarks.sweep.minimum_prompts }} requests. Prompts are random tokens and outputs run to full length, so every run does the same work. CI records medians and skips a workload longer than the checkpoint's context.
-    - Text generation: {% for w in benchmarks.tasks.text.serving.nightly %}{{ sweep(w) }}{{ "; " if not loop.last }}{% endfor %}. Time to first token (TTFT) and time per output token (TPOT).
-    - Embedding: {{ sweep(benchmarks.tasks.embedding.serving.nightly[0]) }}, one input a request. Request latency.
+- **Serving.** `vllm bench serve` sweeps each workload; a concurrency runs {{ inventory.sweep.warmup_waves }} warm-up wave and {{ inventory.sweep.waves }} measured waves of at least {{ inventory.sweep.minimum_prompts }} requests. Prompts are random tokens and outputs run to full length, so every run does the same work. CI records medians and skips a workload longer than the checkpoint's context.
+  - Text generation: {% for w in inventory.tasks.text.serving.nightly %}{{ sweep(w) }}{{ "; " if not loop.last }}{% endfor %}. Time to first token (TTFT) and time per output token (TPOT).
+  - Embedding: {{ sweep(inventory.tasks.embedding.serving.nightly[0]) }}, one input a request. Request latency.
 - **Phase.** A text checkpoint's forward test times the prompt's last chunk and the decode step halfway through the output, at one request and at each nightly concurrency.
 - **Shared layers.** A checkpoint sharing another's layers takes that checkpoint's kernel and forward measurements, and within its task its serving ones too.
 

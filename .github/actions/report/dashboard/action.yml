@@ -5,7 +5,7 @@ runs:
   steps:
     - shell: bash
       run: |
-        jq -s -f .github/actions/report/dashboard/build.jq benchmarks.json \
+        jq -s -f .github/actions/report/dashboard/build.jq docs/models/inventory.json \
           .github/actions/report/dashboard/{dashboards,trend,capacity}.json > "$RUNNER_TEMP/dashboards.json"
         jq -c '.[]' "$RUNNER_TEMP/dashboards.json" | while read -r dashboard; do
           jq '.body' <<< "$dashboard" | curl --fail-with-body -sS -X PUT \

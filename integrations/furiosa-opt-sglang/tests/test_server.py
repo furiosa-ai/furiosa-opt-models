@@ -1,6 +1,6 @@
 """SGLang's HTTP server returns the checkpoint's answer with its scheduling and caching intact.
 
-Tests run on the checkpoints of `benchmarks.json`, so a new row is tested without editing
+Tests run on the checkpoints in the inventory, so a new row is tested without editing
 a test.
 """
 
@@ -28,10 +28,10 @@ if TYPE_CHECKING:
     import torch
 
 INVENTORY: dict[str, Any] = json.loads(
-    (Path(__file__).resolve().parents[3] / "benchmarks.json").read_text()
+    (Path(__file__).resolve().parents[3] / "docs/models/inventory.json").read_text()
 )
 INVENTORY["models"] = [
-    row for row in INVENTORY["models"] if os.getenv("TIER") != "pr" or row["tier"] == "pr"
+    row for row in INVENTORY["models"] if os.getenv("SCOPE") != "pr" or row["scope"] == "pr"
 ]
 TEXT = [row for row in INVENTORY["models"] if row["task"] == "text"]
 EMBEDDING = [row for row in INVENTORY["models"] if row["task"] == "embedding"]

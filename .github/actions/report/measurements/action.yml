@@ -16,30 +16,37 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: actions/download-artifact@v4
+    - name: Download measurement artifacts
+      uses: actions/download-artifact@v4
       with:
-        pattern: trace-*
-        path: trace
-        merge-multiple: true
+        pattern: measure-*
+        path: measurements
         run-id: ${{ inputs.run-id }}
         github-token: ${{ inputs.run-id != '' && github.token || '' }}
-    - uses: actions/download-artifact@v4
-      with:
-        pattern: sweep-*
-        path: sweep
-        merge-multiple: true
-        run-id: ${{ inputs.run-id }}
-        github-token: ${{ inputs.run-id != '' && github.token || '' }}
-    - id: metrics
+    - name: Separate traces from serving results
+      shell: bash
+      run: |
+        shopt -s nullglob
+        mkdir -p trace sweep
+        for artifact in measurements/measure-*; do
+          case ${artifact##*/} in
+            measure-serving-*) cp -R "$artifact/." sweep/ ;;
+            measure-forward|measure-test-*) cp -R "$artifact/." trace/ ;;
+          esac
+        done
+    - name: Convert measurements to metrics
+      id: metrics
       uses: ./.github/actions/report/metrics
-    - id: performance
+    - name: Publish and compare performance
+      id: performance
       uses: ./.github/actions/report/datadog
       with:
         path: ${{ steps.metrics.outputs.path }}
         baseline: ${{ inputs.baseline }}
         api-key: ${{ inputs.api-key }}
         app-key: ${{ inputs.app-key }}
-    - if: inputs.summary == 'true'
+    - name: Summarize nightly serving results
+      if: inputs.summary == 'true'
       shell: bash
       run: |
         shopt -s nullglob
@@ -53,10 +60,12 @@ runs:
         jq -n --slurpfile serving serving.json --arg date "$(date -u +%F)" --arg commit "$GITHUB_SHA" \
           --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
           '{date: $date, commit: $commit, run: $run, serving: $serving[0]}' > nightly.json
-    - if: inputs.summary == 'true'
+    - name: Upload nightly summary
+      if: inputs.summary == 'true'
       uses: actions/upload-artifact@v4
       with:
         name: nightly-summary
         path: nightly.json
+        overwrite: true
         if-no-files-found: error
         retention-days: 90

@@ -102,7 +102,7 @@ plugins:
   - search
   - macros:
       include_yaml:
-        - benchmarks: benchmarks.json
+        - inventory: docs/models/inventory.json
         - dashboards: .github/actions/report/dashboard/dashboards.json
       include_dir: docs/theme/partials
       module_name: docs/theme/macros

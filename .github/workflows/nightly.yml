@@ -1,0 +1,50 @@
+name: nightly
+
+on: workflow_call
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions: {actions: read, contents: write, packages: read}
+    with:
+      ref: ${{ github.sha }}
+      suites: true
+      reference: true
+      cache-write: true
+    secrets: inherit
+
+  test:
+    needs: build
+    uses: ./.github/workflows/test.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.sha }}
+      scope: nightly
+
+  bench:
+    needs: build
+    uses: ./.github/workflows/bench.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.sha }}
+      scope: nightly
+
+  report:
+    needs: [test, bench]
+    uses: ./.github/workflows/record.yml
+    permissions: {actions: read, contents: read}
+    with:
+      summary: true
+    secrets: inherit
+
+  deploy:
+    needs: report
+    uses: ./.github/workflows/deploy.yml
+    permissions: {actions: read, contents: read, pages: write, id-token: write}
+    with:
+      current-summary: true
+
+  cost:
+    needs: [build, test, bench, report, deploy]
+    uses: ./.github/workflows/cost.yml
+    permissions: {actions: read, contents: read}

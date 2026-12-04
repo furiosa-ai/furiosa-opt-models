@@ -56,43 +56,43 @@
   },
   "models": [
     {
-      "id": "Qwen/Qwen3-0.6B", "tier": "pr", "task": "text", "doc": "qwen3-0.6b",
+      "id": "Qwen/Qwen3-0.6B", "scope": "pr", "task": "text", "doc": "qwen3-0.6b",
       "forward": "qwen3_0_6b_forward"
     },
     {
-      "id": "Qwen/Qwen3-1.7B", "tier": "pr", "task": "text", "doc": "qwen3-1.7b",
+      "id": "Qwen/Qwen3-1.7B", "scope": "pr", "task": "text", "doc": "qwen3-1.7b",
       "forward": "qwen3_1_7b_forward"
     },
     {
-      "id": "Qwen/Qwen3-4B", "tier": "pr", "task": "text", "doc": "qwen3-4b",
+      "id": "Qwen/Qwen3-4B", "scope": "pr", "task": "text", "doc": "qwen3-4b",
       "forward": "qwen3_4b_forward"
     },
     {
-      "id": "Qwen/Qwen3-4B-Instruct-2507", "tier": "nightly", "task": "text", "doc": "qwen3-4b",
+      "id": "Qwen/Qwen3-4B-Instruct-2507", "scope": "nightly", "task": "text", "doc": "qwen3-4b",
       "serve": ["--max-model-len", "40960"], "measured_as": "Qwen/Qwen3-4B"
     },
     {
-      "id": "Qwen/Qwen3-4B-Thinking-2507", "tier": "nightly", "task": "text", "doc": "qwen3-4b",
+      "id": "Qwen/Qwen3-4B-Thinking-2507", "scope": "nightly", "task": "text", "doc": "qwen3-4b",
       "serve": ["--max-model-len", "40960"], "measured_as": "Qwen/Qwen3-4B"
     },
     {
-      "id": "Qwen/Qwen3-8B", "tier": "pr", "task": "text", "doc": "qwen3-8b",
+      "id": "Qwen/Qwen3-8B", "scope": "pr", "task": "text", "doc": "qwen3-8b",
       "forward": "qwen3_8b_forward"
     },
     {
-      "id": "Qwen/Qwen3-Embedding-0.6B", "tier": "nightly", "task": "embedding",
+      "id": "Qwen/Qwen3-Embedding-0.6B", "scope": "nightly", "task": "embedding",
       "doc": "qwen3-embedding", "measured_as": "Qwen/Qwen3-0.6B"
     },
     {
-      "id": "Qwen/Qwen3-Embedding-4B", "tier": "nightly", "task": "embedding",
+      "id": "Qwen/Qwen3-Embedding-4B", "scope": "nightly", "task": "embedding",
       "doc": "qwen3-embedding", "measured_as": "Qwen/Qwen3-4B"
     },
     {
-      "id": "Qwen/Qwen3-Embedding-8B", "tier": "nightly", "task": "embedding",
+      "id": "Qwen/Qwen3-Embedding-8B", "scope": "nightly", "task": "embedding",
       "doc": "qwen3-embedding", "measured_as": "Qwen/Qwen3-8B"
     },
     {
-      "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "tier": "nightly", "task": "text",
+      "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "scope": "nightly", "task": "text",
       "doc": "llama3.1-8b-nvfp4", "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
       "forward": "llama31_8b_nvfp4_forward",
       "quantization": {"weights": ["NVFP4"], "activations": ["BF16"]},
@@ -100,7 +100,7 @@
       "download": ["*.json", "*.safetensors"]
     },
     {
-      "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "tier": "nightly", "task": "text",
+      "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "scope": "nightly", "task": "text",
       "doc": "llama3.1-8b-fp8", "revision": "442e7f522277df12f53d63e8384087af31fbfc4b",
       "forward": "llama31_8b_fp8_forward",
       "disable_radix_cache": true,
@@ -109,14 +109,14 @@
       "download": ["*.json", "*.safetensors"]
     },
     {
-      "id": "NousResearch/Meta-Llama-3-8B", "tier": "nightly",
+      "id": "NousResearch/Meta-Llama-3-8B", "scope": "nightly",
       "task": "text",
       "doc": "llama3-8b",
       "forward": "llama3_8b_forward",
       "download": ["*.json", "*.safetensors", "*.model"]
     },
     {
-      "id": "mistralai/Mistral-7B-v0.3", "tier": "nightly",
+      "id": "mistralai/Mistral-7B-v0.3", "scope": "nightly",
       "task": "text",
       "doc": "mistral-7b",
       "forward": "mistral_7b_v0_3_forward",
