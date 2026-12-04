@@ -47,9 +47,10 @@ The cost is wall time, as an author sees it: until a pull request is green, from
   Each job's `timeout-minutes` is its hot-path budget, so a slower job fails and raising its budget is a reviewed change.
   The cold path is the one case a timeout allows for: a compiler revision whose kernel store is empty, which the `compiler` job detects and the build jobs' budgets follow.
   GitHub keeps every job's duration, so no run reports its own.
-- **The runner's chips bound test concurrency.**
-  A Rust test declares its chip count in a `chipsN` module path; a Python test declares it with a `chipsN` marker.
-  Tests without either declaration take one slot, and the concurrent total cannot exceed the chips visible to the pod.
+- **Tests run in passes by chip class.**
+  A test's chip count N, one of 1, 2, 4 or 8, is its `chipsN` Rust module or pytest marker, and an unmarked test takes one chip.
+  A step runs one pass per class N up to the pod's chip count, each with `chips / N` concurrent workers, and worker `k` sees `installed[k*N : (k+1)*N]` as `FURIOSA_VISIBLE_CHIPS`, where `installed` lists the indices of `/dev/rngd/npu<i>mgmt` in numeric order.
+  Rust gets its share from the `visible` nextest wrapper, and Python from `integrations/conftest.py` in each xdist worker.
 - **One store in S3, shared across pull requests and events.**
   GitHub's cache was rejected: a pull request's saves reach that pull request alone.
 - **Every trusted run writes, commit by commit.**

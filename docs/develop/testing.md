@@ -16,8 +16,7 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --test qwen3_bf16 \
 Some tests that open a device are marked `#[ignore]`. Use `--include-ignored` to run them with the others.
 The first build on a new compiler revision is slow.
 To test one numerical operation, run a models test such as `adds_elementwise` with `-p furiosa-opt-models`.
-For a multi-chip test, use its `chipsN` module path and make at least that many chips available.
-Keep `--test-threads 1` with the Rust test harness; it does not reserve multiple slots for a test as [CI does](../design/ci.md#2-cost).
+A test that opens several chips lives in a `chipsN` module, so run it by that path with at least N chips free; CI runs it in the [pass for its chip class](../design/ci.md#2-cost).
 
 The engine's tests of a published checkpoint's config and strict load fetch no weights: the first run reads each checkpoint's `config.json` and safetensors headers from the Hugging Face hub, at the revision the test names, into the hub's cache (`$HF_HOME`, else `~/.cache/huggingface`).
 Later runs read the cache and need no network.
