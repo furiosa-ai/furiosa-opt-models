@@ -5,8 +5,8 @@ runs:
   steps:
     - shell: bash
       run: |
-        jq -s -f .github/dashboard/build.jq .github/benchmarks.json \
-          .github/dashboard/{dashboards,trend,capacity}.json > "$RUNNER_TEMP/dashboards.json"
+        jq -s -f .github/actions/report/dashboard/build.jq benchmarks.json \
+          .github/actions/report/dashboard/{dashboards,trend,capacity}.json > "$RUNNER_TEMP/dashboards.json"
         jq -c '.[]' "$RUNNER_TEMP/dashboards.json" | while read -r dashboard; do
           jq '.body' <<< "$dashboard" | curl --fail-with-body -sS -X PUT \
             "https://api.us3.datadoghq.com/api/v1/dashboard/$(jq -r .id <<< "$dashboard")" \

@@ -5,7 +5,7 @@ name: runner
 on:
   push:
     branches: [main]
-    paths: [.github/runner/**, .github/workflows/runner.yml]
+    paths: [.github/actions/runner/**, .github/workflows/runner.yml]
   workflow_dispatch:
 
 permissions: {contents: read, packages: write}
@@ -16,15 +16,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .github/runner
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository }}-runner:latest
-            ghcr.io/${{ github.repository }}-runner:${{ github.sha }}
+      - uses: ./.github/actions/runner/image

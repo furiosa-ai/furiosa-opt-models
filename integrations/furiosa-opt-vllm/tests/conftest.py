@@ -1,6 +1,6 @@
 """Tests run on the inventory's checkpoints, served with the flags their model pages document.
 
-A test that takes `row` runs once per `.github/benchmarks.json` row whose task is its module's
+A test that takes `row` runs once per `benchmarks.json` row whose task is its module's
 `TASK`, so a new row is tested without editing a test. The chips a module's in-process models hold
 are free before the next module's tests start.
 """
@@ -114,7 +114,7 @@ class Options(TypedDict, total=False):
 
 
 INVENTORY: Final = TypeAdapter(Inventory).validate_json(
-    (Path(__file__).resolve().parents[3] / ".github/benchmarks.json").read_bytes()
+    (Path(__file__).resolve().parents[3] / "benchmarks.json").read_bytes()
 )
 INVENTORY["models"] = [
     row for row in INVENTORY["models"] if os.getenv("TIER") != "pr" or row["tier"] == "pr"

@@ -14,7 +14,7 @@ runs:
         # The engine core runs inside the server process, sparing a second import at startup.
         VLLM_ENABLE_V1_MULTIPROCESSING: '0'
       run: |
-        inventory=.github/benchmarks.json
+        inventory=benchmarks.json
         while read -r checkpoint; do
           [ -n "$checkpoint" ] || continue
           task="$(jq -er --arg id "$checkpoint" '.models[] | select(.id == $id) | .task' "$inventory")"

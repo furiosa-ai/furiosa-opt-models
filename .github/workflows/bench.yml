@@ -35,7 +35,7 @@ jobs:
           ref: ${{ inputs.ref }}
       - id: plan
         run: |
-          inventory=.github/benchmarks.json
+          inventory=benchmarks.json
           echo "forward=$(jq -c '[.models[] | select(env.TIER == "nightly" or .tier == env.TIER)
             | .forward // empty]' "$inventory")" >> "$GITHUB_OUTPUT"
           # Within a task, a checkpoint that shares kernels also shares serving measurements.

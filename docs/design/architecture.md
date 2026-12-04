@@ -95,4 +95,4 @@ A model that uses it still compiles and loads, and its first launch fails with t
 
 ## Measurement
 
-[`.github/benchmarks.json`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/benchmarks.json) feeds the [Models](../models/index.md) table and the checkpoints CI serves.
+[`benchmarks.json`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/benchmarks.json) feeds the [Models](../models/index.md) table and the checkpoints CI serves.

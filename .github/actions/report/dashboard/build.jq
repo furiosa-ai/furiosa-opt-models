@@ -1,7 +1,7 @@
 # A Datadog dashboard for each model family, from the layouts and chart specifications next to
 # this file, keyed as the layouts are:
-#   jq -s -f .github/dashboard/build.jq .github/benchmarks.json \
-#     .github/dashboard/{dashboards,trend,capacity}.json
+#   jq -s -f .github/actions/report/dashboard/build.jq benchmarks.json \
+#     .github/actions/report/dashboard/{dashboards,trend,capacity}.json
 . as [$inventory, $dashboards, $trend, $capacity]
 
 # A workload's sweep directory and `scenario` tag: its input length, then its output length if any.

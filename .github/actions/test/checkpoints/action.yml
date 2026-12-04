@@ -11,7 +11,7 @@ runs:
   steps:
     - shell: bash
       run: |
-        jq -c '.models[] | select(env.TIER == "nightly" or .tier == env.TIER)' .github/benchmarks.json |
+        jq -c '.models[] | select(env.TIER == "nightly" or .tier == env.TIER)' benchmarks.json |
           while IFS= read -r model; do
             mapfile -t revision < <(jq -r '.revision // empty | "--revision", .' <<< "$model")
             mapfile -t patterns < <(jq -r '.download // [] | .[] | "--include", .' <<< "$model")

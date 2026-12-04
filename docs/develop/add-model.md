@@ -10,7 +10,7 @@ The composition example is Mistral NeMo, and the later steps follow the Qwen3 fi
 | Load its weights | the same file |
 | Serve it from the engine | `crates/furiosa-opt-engine/src/decoder/mod.rs`, `crates/furiosa-opt-python/src/model/<model type>.rs` |
 | Add it to the registry | [`registry.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-engine/src/registry.rs) |
-| List the checkpoint | `.github/benchmarks.json` |
+| List the checkpoint | `benchmarks.json` |
 | Document it | `docs/models/<name>.md`, `nav` in `mkdocs.yml` |
 | Test it | `crates/furiosa-opt-engine/tests/<model type>.rs` |
 
@@ -69,7 +69,7 @@ A type is listed once it implements `Implements`, its size and the scope it read
 
 ## List the checkpoint
 
-Add a row to `models` in `.github/benchmarks.json`, copying a similar model's row:
+Add a row to `models` in `benchmarks.json`, copying a similar model's row:
 
 ```json
 {

@@ -102,8 +102,8 @@ plugins:
   - search
   - macros:
       include_yaml:
-        - benchmarks: .github/benchmarks.json
-        - dashboards: .github/dashboard/dashboards.json
+        - benchmarks: benchmarks.json
+        - dashboards: .github/actions/report/dashboard/dashboards.json
       include_dir: docs/theme/partials
       module_name: docs/theme/macros
       on_undefined: strict

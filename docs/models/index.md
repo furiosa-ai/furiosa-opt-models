@@ -44,7 +44,7 @@ A model is listed only while it runs in CI, so a listed model runs at its measur
 {% endfor %}
 
 A cell names the checkpoint a row takes a level from when the two share layers.
-The inventory [`.github/benchmarks.json`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/benchmarks.json) feeds these tables, the checkpoints CI downloads and the tests it measures.
+The inventory [`benchmarks.json`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/benchmarks.json) feeds these tables, the checkpoints CI downloads and the tests it measures.
 
 {% if nightly_run -%}
 ## Latest nightly

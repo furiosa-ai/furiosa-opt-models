@@ -62,8 +62,8 @@ jobs:
       - id: budgets
         if: ${{ !cancelled() }}
         run: |
-          echo "budgets=$(jq -r '.budgets | to_entries | map("\(.key) \(.value)%") | join(", ")' .github/benchmarks.json)" >> "$GITHUB_OUTPUT"
-          echo "history=$(jq -r '.["text-generation"].share' .github/dashboard/dashboards.json)" >> "$GITHUB_OUTPUT"
+          echo "budgets=$(jq -r '.budgets | to_entries | map("\(.key) \(.value)%") | join(", ")' benchmarks.json)" >> "$GITHUB_OUTPUT"
+          echo "history=$(jq -r '.["text-generation"].share' .github/actions/report/dashboard/dashboards.json)" >> "$GITHUB_OUTPUT"
       - uses: marocchino/sticky-pull-request-comment@v2
         if: ${{ !cancelled() }}
         with:
