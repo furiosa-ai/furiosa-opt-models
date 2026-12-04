@@ -75,6 +75,20 @@ The same test file covers callback failure, cache recovery, and queued reset.
 The tests compare media in memory and fail if the local checkpoint or reference files are missing or incompatible.
 Keep reference files and test logs in private storage.
 
+### SGLang H3 device test
+
+The SGLang contract suite has CPU-only tests for external-package routing and engine-adapter ownership.
+Its opt-in generation test runs the native SGLang Diffusion request through four RNGD chips and checks the delivered video and audio.
+Install the SGLang `diffusion` extra, select four chips, and provide a local FL2VA checkpoint:
+
+```bash
+FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
+FURIOSA_H3_CHECKPOINT=/path/to/MiniMax-H3/FL2VA \
+python -m pytest --h3 integrations/furiosa-opt-sglang/tests/test_minimax_h3.py
+```
+
+Like the vLLM H3 reference tests, this device test is opt-in in the nightly framework-contract lane because it requires the gated checkpoint and four free chips.
+
 ## Reference outputs
 
 A reference output is what the upstream framework returns for one fixed request, recorded on the hardware it runs on.

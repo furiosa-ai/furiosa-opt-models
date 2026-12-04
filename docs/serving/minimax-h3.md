@@ -32,12 +32,55 @@ Returned duration therefore extends beyond the requested five seconds.
 
 ### Serving
 
-Follow [Installation](../getting-started/installation.md) and install the `furiosa-opt-vllm` plugin with its `omni` extra.
-Point the command at the `FL2VA` directory from the checkpoint revision above.
-Select four free chips explicitly; replace the example IDs with your selected chips.
-The command runs without TeaCache.
+Install the serving plugin and point it at the `FL2VA` directory from the checkpoint revision above.
+Both frameworks use one control worker to drive four explicitly selected chips; replace the example chip IDs with yours.
+
+=== "SGLang Diffusion"
+
+    Follow [Installation](../getting-started/installation.md) and install `furiosa-opt-sglang[diffusion]`.
+    SGLang keeps its control tensors on CPU. The engine owns all four RNGD chips and all H3 compute.
+    Install the system `ffmpeg` and `ffprobe` tools required by SGLang's H3 output path.
+
+    ```bash
+    FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
+    SGLANG_EXTERNAL_MODEL_PACKAGE=furiosa_opt_sglang.minimax_h3 \
+    python - <<'PY'
+    from sglang.multimodal_gen import DiffGenerator
+
+    generator = DiffGenerator.from_pretrained(
+        model_path="/path/to/MiniMax-H3/FL2VA",
+        backend="sglang",
+        num_gpus=1,
+        batching_max_size=1,
+    )
+    try:
+        result = generator.generate(
+            {
+                "prompt": "A paper lantern floats over a quiet lake at dusk.",
+                "task": "t2va",
+                "conditions": [],
+                "target": {
+                    "short_edge": 768,
+                    "aspect_ratio": "16:9",
+                    "duration_seconds": 5.0,
+                },
+                "num_inference_steps": 50,
+                "seed": 424242424251,
+            }
+        )
+    finally:
+        generator.shutdown()
+    PY
+    ```
+
+    Set `SGLANG_EXTERNAL_MODEL_PACKAGE` so SGLang imports and registers the out-of-tree native pipeline.
+    This selects the Furiosa implementation for `MiniMaxAI/MiniMax-H3` in that process.
+    The custom pipeline retains SGLang's text, timestep, solver and media stages.
 
 === "vLLM-Omni"
+
+    Follow [Installation](../getting-started/installation.md) and install `furiosa-opt-vllm[omni]`.
+    The command runs without TeaCache.
 
     ```bash
     FURIOSA_VISIBLE_CHIPS=4,5,6,7 vllm serve /path/to/MiniMax-H3/FL2VA \
@@ -65,12 +108,12 @@ Each new generation resets the retained rows.
 
 ### Unsupported scope
 
-Additional resolutions or media shapes, batching or concurrent requests, image/video conditioning, LoRA, and FastH3 adapter fusion are outside this profile.
+Only FL2VA text-to-video-and-audio requests without conditioning media are supported. Ref2VA, other H3 tasks, additional resolutions or media shapes, batching or concurrent requests, LoRA, and FastH3 adapter fusion are outside this profile.
 Extra encoder chips and separate resident text stages are also outside scope.
 
-The H3 integration refuses sleep/wake, framework weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
+SGLang refuses multiple workers, request batching, framework compilation, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. The engine serializes active inference on its one H3 pipeline.
+vLLM-Omni refuses sleep/wake, framework weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
 The engine refuses KV-cache options, batch-invariant attention tiling, and partial-layer loading.
-Lifecycle support in other models does not establish H3 support.
 
 ### Weights
 

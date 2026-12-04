@@ -1,0 +1,448 @@
+"""SGLang native H3 stages over one engine-owned MiniMax H3 pipeline."""
+
+from __future__ import annotations
+
+import math
+import os
+from typing import TYPE_CHECKING, Any, cast
+
+import numpy as np
+import torch
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+    MiniMaxH3PipelineConfig,
+)
+from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
+from sglang.multimodal_gen.registry import register_pipeline
+from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
+    MiniMaxH3Pipeline,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages import PipelineStage
+from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from torch import nn
+from typing_extensions import override
+
+if TYPE_CHECKING:
+    import furiosa_opt_engine as engine
+
+_H3_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
+_ENGINE_COMPONENTS = frozenset(("text_encoder", "transformer", "video_vae", "audio_vae"))
+
+
+class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
+    """Keep SGLang attention metadata off the transformer served by the engine."""
+
+    def uses_subblock_attention(self, server_args: ServerArgs) -> bool:
+        del server_args
+        return False
+
+    def resolve_transformer_attention_backend(self, server_args: ServerArgs):
+        from sglang.multimodal_gen.runtime.layers.attention.selector import (
+            get_global_forced_attn_backend,
+        )
+
+        selected = get_global_forced_attn_backend() or server_args.attention_backend
+        component = server_args.component_attention_backends or {}
+        if isinstance(component, str):
+            component = {}
+        selected_component = component.get("transformer")
+        component_roles = server_args.component_attention_backend_roles or {}
+        selected_roles = component_roles.get("transformer", {})
+
+        def name(value: object) -> str | None:
+            enum_name = getattr(value, "name", None)
+            return str(enum_name or value).strip().lower() if value is not None else None
+
+        if name(selected) not in (None, "fa", "fa2"):
+            raise ValueError(
+                "Furiosa MiniMax H3 runs transformer attention in opt-engine; "
+                f"unsupported --attention-backend {selected!r}"
+            )
+        if name(selected_component) not in (None, "fa", "fa2"):
+            raise ValueError(
+                "Furiosa MiniMax H3 runs transformer attention in opt-engine; "
+                "unsupported transformer component attention backend "
+                f"{selected_component!r}"
+            )
+        incompatible_roles = {
+            role: backend
+            for role, backend in selected_roles.items()
+            if name(backend) not in (None, "fa", "fa2")
+        }
+        if incompatible_roles:
+            raise ValueError(
+                "Furiosa MiniMax H3 runs transformer attention in opt-engine; "
+                f"unsupported transformer role attention backends {incompatible_roles!r}"
+            )
+        return None
+
+
+class _T2VAProfileStage(PipelineStage):
+    """Admit only the FL2VA text-only request shape served by this profile."""
+
+    def forward(self, batch: Any, server_args: ServerArgs) -> Any:
+        del server_args
+        params = batch.sampling_params
+        if params.task != "t2va":
+            raise NotImplementedError(
+                f"Furiosa MiniMax H3 currently serves only task=t2va; got {params.task!r}"
+            )
+        if params.num_outputs_per_prompt != 1:
+            raise ValueError("Furiosa MiniMax H3 supports one output per prompt")
+        if params.quality == "high" or params.enable_cache_dit or params.enable_spectrum:
+            raise NotImplementedError(
+                "Furiosa MiniMax H3 does not support SGLang Cache-DiT or Spectrum"
+            )
+        if params.conditions:
+            raise NotImplementedError(
+                "Furiosa MiniMax H3 task=t2va does not accept conditioning media"
+            )
+        return batch
+
+
+class _EngineModule(nn.Module):
+    """Map SGLang's architecture calls onto one opt-engine component view."""
+
+    def __init__(
+        self,
+        component: object,
+        role: str,
+        *,
+        processor: object | None = None,
+        sample_rate: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.component = component
+        self.role = role
+        if processor is not None:
+            self.processor = processor
+        if sample_rate is not None:
+            self.sample_rate = sample_rate
+        self._resolved_attention_backend = None
+
+    @override
+    def forward(self, *args: object, **kwargs: object) -> object:
+        if self.role == "transformer":
+            if args:
+                raise TypeError("transformer requires keyword arguments")
+            return self._transformer(**kwargs)
+        if self.role == "text_encoder":
+            if len(args) != 1:
+                raise TypeError("text encoder requires one input_ids argument")
+            if kwargs:
+                raise NotImplementedError("Furiosa H3 text-to-video does not accept media inputs")
+            prepared = self.component.prepare(args[0])
+        elif self.role == "video_vae":
+            if len(args) != 1:
+                raise TypeError("video decoder requires one latents argument")
+            on_frames = kwargs.pop("on_frames", None)
+            if on_frames is not None:
+                raise NotImplementedError("Furiosa H3 video decoding does not stream frames")
+            unsupported = sorted(set(kwargs) - {"frame_num", "process_image"})
+            if unsupported:
+                raise NotImplementedError(f"Furiosa H3 video decoder options {unsupported}")
+            prepared = self.component.prepare(
+                args[0], kwargs.get("frame_num"), kwargs.get("process_image", False)
+            )
+        elif self.role == "audio_vae":
+            if len(args) != 1:
+                raise TypeError("audio decoder requires one latents argument")
+            if kwargs:
+                raise NotImplementedError(f"Furiosa H3 audio decoder options {sorted(kwargs)}")
+            prepared = self.component.prepare(args[0])
+        else:
+            raise AssertionError(f"unknown engine adapter role {self.role!r}")
+        return self._host(prepared.forward().to_host())
+
+    def encode_ids(self, input_ids: object, **media: object) -> object:
+        return self.forward(input_ids, **media)
+
+    def decode_base(
+        self, z: object, frame_num: int | None = None, process_image: bool = False, **kwargs: object
+    ) -> object:
+        return self.forward(z, frame_num=frame_num, process_image=process_image, **kwargs)
+
+    def decode(self, z: object) -> object:
+        return self.forward(z)
+
+    def _transformer(self, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
+        from furiosa_opt_engine.minimax_h3_inputs import prepare_transformer
+
+        for name in ("subblock_sparse_query_block_mask", "adaln_cache_slot"):
+            if kwargs.get(name) is not None:
+                raise NotImplementedError(f"Furiosa H3 does not accept SGLang {name}")
+        # SGLang keeps this row-local attention hint instead of the full model token_tags.
+        if "token_tags" not in kwargs and "block_token_tags" in kwargs:
+            kwargs["token_tags"] = kwargs.pop("block_token_tags")
+        else:
+            kwargs.pop("block_token_tags", None)
+        # SGLang's native path pre-casts positions for GPU kernels. The engine boundary restores
+        # the FP64 host representation used by the model's positional contract.
+        positions = kwargs.get("img_position_ids")
+        if isinstance(positions, torch.Tensor) and positions.dtype == torch.float32:
+            kwargs["img_position_ids"] = positions.to(torch.float64)
+        # These are SGLang-only attention/embedding schedules. On this single CPU control worker,
+        # opt-engine rebuilds its own packed layout, tags, times, and positional inputs.
+        kwargs.pop("block_combined_indices", None)
+        kwargs.pop("local_embedding_layout", None)
+        supported = {
+            "x",
+            "audio_x",
+            "img_position_ids",
+            "unique_timesteps",
+            "inverse_indices",
+            "update_mask",
+            "token_tags",
+            "prompt_embeds",
+            "img_pos_info",
+            "audio_pos_info",
+            "text_pos_info",
+            "img_pos_for_infer_output_info",
+            "packed_seq_params",
+            "refiner_packed_seq_params",
+            "update_audio_mask",
+            "skip_mask_out_condition",
+            "video_token_layout",
+            "rope_table",
+        }
+        unsupported = sorted(
+            name for name, value in kwargs.items() if name not in supported and value is not None
+        )
+        if unsupported:
+            raise NotImplementedError(
+                f"Furiosa MiniMax H3 does not accept SGLang transformer options {unsupported}"
+            )
+        call = {name: value for name, value in kwargs.items() if name in supported}
+        prepared = prepare_transformer(
+            cast("engine.minimax_h3.Transformer", self.component), **call
+        )
+        return cast(tuple[torch.Tensor, torch.Tensor], self._host(prepared.forward().to_host()))
+
+    @staticmethod
+    def _host(host: object) -> object:
+        def tensor(value: np.ndarray[Any, Any]) -> torch.Tensor:
+            result = torch.from_numpy(value)
+            return result.view(torch.bfloat16) if value.dtype == np.uint16 else result
+
+        if isinstance(host, tuple):
+            return tensor(host[0]), tensor(host[1])
+        return tensor(cast(np.ndarray[Any, Any], host))
+
+    def _resolve_attention_backend_once(self) -> None:
+        """Tell native H3 metadata builders the engine owns all attention work."""
+        self._resolved_attention_backend = None
+
+
+class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
+    """Native SGLang request stages with compute and device lifetime in opt-engine."""
+
+    pipeline_name = "MiniMaxH3Pipeline"
+    pipeline_config_cls = FuriosaMiniMaxH3PipelineConfig
+    _model_index: dict[str, Any] | None = None
+    _engine_pipeline: engine.minimax_h3.Pipeline | None = None
+
+    def __init__(self, model_path: str, server_args: ServerArgs) -> None:
+        self._model_index = None
+        self._engine_pipeline = None
+        validate_options(server_args)
+        super().__init__(model_path, server_args)
+
+    @override
+    def _load_config(self) -> dict[str, Any]:
+        if self._model_index is None:
+            model_index = super()._load_config()
+            self._model_index = model_index.copy()
+        return self._model_index.copy()
+
+    @override
+    def load_modules(
+        self, server_args: ServerArgs, loaded_modules: dict[str, nn.Module] | None = None
+    ) -> dict[str, Any]:
+        import furiosa_opt_engine as engine
+
+        self._load_config()
+        metadata = self.release_metadata
+        if metadata.partition != "fl2va":
+            raise ValueError(
+                "Furiosa MiniMax H3 loads only the FL2VA partition; "
+                f"checkpoint declares {metadata.partition!r}"
+            )
+        update_vae_configs(self, server_args)
+        if (
+            server_args.pipeline_config.output_audio_sample_rate != 32_000
+            or server_args.pipeline_config.output_audio_channels != 2
+            or server_args.pipeline_config.audio_vae_config.arch_config.sample_rate != 32_000
+        ):
+            raise ValueError("Furiosa MiniMax H3 requires stereo audio at 32 kHz")
+        profile = engine.minimax_h3.Pipeline
+        visible = os.environ.get("FURIOSA_VISIBLE_CHIPS", "")
+        try:
+            selected = [int(chip.strip()) for chip in visible.split(",") if chip.strip()]
+        except ValueError as error:
+            raise ValueError("FURIOSA_VISIBLE_CHIPS must list four RNGD chip IDs") from error
+        if (
+            len(selected) != profile.chips
+            or len(set(selected)) != profile.chips
+            or min(selected, default=-1) < 0
+        ):
+            raise ValueError(
+                f"Furiosa MiniMax H3 requires exactly {profile.chips} distinct "
+                "FURIOSA_VISIBLE_CHIPS"
+            )
+        placement = engine.Placement.visible(range(profile.chips), range(8))
+        owner = engine.LoadOptions().load(
+            engine.Checkpoint(self.model_path), engine.Device(placement)
+        )
+        if not isinstance(owner, profile):
+            raise TypeError(f"engine loaded {type(owner).__name__}, expected MiniMax H3 pipeline")
+        self._engine_pipeline = owner
+
+        modules = dict(loaded_modules or {})
+        modules.update(
+            {
+                "text_encoder": _EngineModule(owner.text_encoder, "text_encoder"),
+                "transformer": _EngineModule(owner.transformer, "transformer"),
+                "video_vae": _EngineModule(
+                    owner.video_vae,
+                    "video_vae",
+                    processor=video_processor(server_args),
+                ),
+                "audio_vae": _EngineModule(
+                    owner.audio_vae,
+                    "audio_vae",
+                    sample_rate=32_000,
+                ),
+            }
+        )
+        # The native loader still loads the small tokenizer and processor modules; the four
+        # compute modules above are already owned by the engine and are never weight-loaded twice.
+        return super().load_modules(server_args, modules)
+
+    @override
+    def create_pipeline_stages(self, server_args: ServerArgs) -> None:
+        super().create_pipeline_stages(server_args)
+        self.add_stage(_T2VAProfileStage())
+        self._stages.insert(1, self._stages.pop())
+
+
+def validate_options(server_args: ServerArgs) -> None:
+    """Refuse settings that would move compute or admit unsupported H3 requests."""
+    if not current_platform.is_cpu():
+        raise ValueError("Furiosa MiniMax H3 requires one SGLang CPU control worker")
+    if server_args.num_gpus != 1 or server_args.dp_size != 1 or server_args.nnodes != 1:
+        raise ValueError("Furiosa MiniMax H3 requires one SGLang control worker")
+    if server_args.batching_max_size != 1:
+        raise ValueError("Furiosa MiniMax H3 supports one active request")
+    if server_args.enable_torch_compile or server_args.cache_dit_config is not None:
+        raise NotImplementedError(
+            "Furiosa MiniMax H3 does not support SGLang compilation or Cache-DiT"
+        )
+    variant = (server_args.model_variant or "").strip().lower()
+    if variant not in ("", "fl2va"):
+        raise NotImplementedError("Furiosa MiniMax H3 supports only model_variant=fl2va")
+    subfolder = (server_args.model_subfolder or "").strip().lower()
+    if subfolder not in ("", "fl2va"):
+        raise NotImplementedError("Furiosa MiniMax H3 supports only the FL2VA model subfolder")
+    if server_args.revision not in (None, _H3_REVISION):
+        raise NotImplementedError(f"Furiosa MiniMax H3 requires revision={_H3_REVISION}")
+    server_args.revision = _H3_REVISION
+
+    overridden = (
+        set(server_args.component_paths)
+        | set(server_args.component_weights_paths)
+        | set(server_args.component_quantizations)
+        | set(server_args.component_precisions)
+        | {
+            name
+            for name, enabled in server_args.component_direct_gpu_weight_loading.items()
+            if enabled
+        }
+    ) & _ENGINE_COMPONENTS
+    if overridden or server_args.transformer_weights_path or server_args.quantization:
+        raise NotImplementedError(
+            "Furiosa MiniMax H3 loads its pinned FL2VA weights through opt-engine; "
+            f"unsupported SGLang weight overrides: {sorted(overridden)}"
+        )
+    if server_args.lora_path:
+        raise NotImplementedError("Furiosa MiniMax H3 does not support LoRA")
+    if server_args.minimax_h3_adaln_cache_path or server_args.minimax_h3_adaln_online:
+        raise NotImplementedError("Furiosa MiniMax H3 uses the engine's built-in AdaLN weights")
+    if any(
+        server_args.explicit_residency_mode(name) not in (None, "resident")
+        or server_args.is_explicit_layerwise_offload_component(name)
+        or server_args.should_cpu_offload_component(name)
+        or server_args.should_start_component_on_cpu(name)
+        for name in _ENGINE_COMPONENTS
+    ):
+        raise NotImplementedError("Furiosa MiniMax H3 does not support SGLang component offloading")
+    if (
+        server_args.use_fsdp_inference
+        or server_args.enable_cfg_parallel
+        or server_args.direct_gpu_weight_loading
+        or server_args.enable_breakable_cuda_graph
+    ):
+        raise NotImplementedError("Furiosa MiniMax H3 supports one unsharded SGLang worker")
+    for name in ("tp_size", "sp_degree", "ring_degree", "ulysses_degree"):
+        degree = getattr(server_args, name)
+        if degree not in (None, 1):
+            raise NotImplementedError(f"Furiosa MiniMax H3 does not support SGLang {name}={degree}")
+    _ = server_args.pipeline_config.resolve_transformer_attention_backend(server_args)
+
+
+def video_processor(server_args: ServerArgs) -> object:
+    """Build SGLang's tensor postprocessor from H3 config without loading VAE weights."""
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.processor import (
+        VAEProcessor,
+    )
+
+    arch = server_args.pipeline_config.vae_config.arch_config
+    ratio_t = arch.temporal_compression_ratio
+    clip_length = arch.vae_clip_length
+    token_drop = arch.vae_token_drop
+    tokens_chunk_size = math.ceil(clip_length / ratio_t)
+    token_overlap = (-token_drop) % tokens_chunk_size
+    frame_overlap = max(token_overlap * ratio_t - (-clip_length) % ratio_t, 0)
+    return VAEProcessor(
+        vae_ratio=arch.spatial_compression_ratio,
+        vae_ratio_t=ratio_t,
+        clip_length=clip_length,
+        frame_overlap=frame_overlap,
+        token_overlap=token_overlap,
+        tokens_chunk_size=tokens_chunk_size,
+        isolated_last_frame=False,
+        latent_patch_size=1,
+        crop_mode="top_left",
+        pixel_norm_type="imagenet",
+        use_3d_conv=True,
+    )
+
+
+def update_vae_configs(pipeline: FuriosaMiniMaxH3Pipeline, server_args: ServerArgs) -> None:
+    """Read only VAE config JSON for native postprocessing; engine loads their weights."""
+    from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+        get_diffusers_component_config,
+    )
+
+    for module_name, config_name in (
+        ("video_vae", "vae_config"),
+        ("audio_vae", "audio_vae_config"),
+    ):
+        component_path = pipeline._resolve_component_path(server_args, module_name, module_name)
+        model_config = get_diffusers_component_config(component_path=component_path)
+        component_config = getattr(server_args.pipeline_config, config_name)
+        component_config.update_model_arch(model_config)
+        component_config.post_init()
+
+
+def register() -> None:
+    """Register the model ID in the SGLang native Diffusion registry."""
+    register_pipeline(
+        FuriosaMiniMaxH3Pipeline,
+        sampling_param_cls=MiniMaxH3SamplingParams,
+        pipeline_config_cls=FuriosaMiniMaxH3PipelineConfig,
+        hf_model_paths=["MiniMaxAI/MiniMax-H3"],
+        overwrite=True,
+    )
+
+
+register()

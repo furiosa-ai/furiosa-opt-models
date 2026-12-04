@@ -58,7 +58,7 @@ addopts = ["-ra", "--strict-config", "--strict-markers"]
 testpaths = ["integrations"]
 markers = [
     "feature(name): covers the named row of the serving feature support table",
-    "h3: requires --h3, four selected chips, a local H3 checkpoint and private external references",
+    "h3: requires --h3 and local H3 inputs; device tests use four selected chips",
 ]
 pythonpath = ["."]
 filterwarnings = [
