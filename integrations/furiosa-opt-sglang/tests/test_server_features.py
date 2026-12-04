@@ -9,7 +9,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from http.client import HTTPResponse
 from pathlib import Path
-from typing import Final, NotRequired, TypedDict
+from typing import Any, Final, NotRequired, TypedDict
 
 import pytest
 import torch
@@ -99,13 +99,23 @@ DETERMINISTIC: Final = [
     "--max-running-requests",
     "16",
 ]
-GENERATING: Final = next(row for row in TEXT if row["id"] == "Qwen/Qwen3-0.6B") | {
-    "flags": DETERMINISTIC
-}
+
+
+def served(rows: list[dict[str, Any]], checkpoint: str, flags: list[str]) -> Any:
+    """The server parameter for `checkpoint` with `flags`, skipped when the scope serves it not."""
+    row = next((row for row in rows if row["id"] == checkpoint), None)
+    if row is None:
+        return pytest.param(
+            None, marks=pytest.mark.skip(reason=f"{checkpoint} is outside this scope")
+        )
+    return row | {"flags": flags}
+
+
+GENERATING: Final = served(TEXT, "Qwen/Qwen3-0.6B", DETERMINISTIC)
 # The context holds the 1,100-token prompt beside whose last rows the cached prefix prefills.
-POOLING: Final = next(row for row in EMBEDDING if row["id"] == "Qwen/Qwen3-Embedding-0.6B") | {
-    "flags": [*DETERMINISTIC, "--context-length", "2048"]
-}
+POOLING: Final = served(
+    EMBEDDING, "Qwen/Qwen3-Embedding-0.6B", [*DETERMINISTIC, "--context-length", "2048"]
+)
 REQUEST: Final = [100, 101, 102, 103] * 25
 LONGEST: Final = [200, 201, 202, 203] * 275
 GREEDY: Final = {"temperature": 0, "max_new_tokens": 8, "ignore_eos": True}

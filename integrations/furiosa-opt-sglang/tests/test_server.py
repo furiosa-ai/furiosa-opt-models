@@ -698,7 +698,9 @@ def test_reloads_evicted_prefix(
 ) -> None:
     """A prompt whose pages other prompts evicted from the device reloads them from host memory:
     the hierarchical cache answers it as a server without one answers from its device cache."""
-    row = next(row for row in TEXT if row["id"] == model)
+    row = next((row for row in TEXT if row["id"] == model), None)
+    if row is None:
+        pytest.skip(f"{model} is outside this scope")
     first, *others = (ask(model, people) for people in NOTES)
     cached = len(first) // PAGE * PAGE
     flags = [*parallel, *SMALL]
