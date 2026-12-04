@@ -56,11 +56,8 @@ def test_keeps_unmarked(request: pytest.FixtureRequest) -> None:
     assert item.get_closest_marker("skip") is None
 
 
-def test_covers_every_feature() -> None:
-    """Every documented cell has a marked test, and every feature mark names a documented row."""
-    directory = Path(__file__).resolve().parent
-    cells = features("vLLM")
-    assert cells, "Feature support table has no cells"
+def feature_marks(directory: Path) -> set[str]:
+    """Return literal feature marks attached to test functions and modules."""
     marks: set[str] = set()
     for path in sorted(directory.rglob("test_*.py")):
         tree = ast.parse(path.read_text(), filename=str(path))
@@ -90,6 +87,24 @@ def test_covers_every_feature() -> None:
                         path
                     )
                     marks.add(argument.value)
-    missing = [f"vLLM: {name}: {cells[name]}" for name in sorted(cells.keys() - marks)]
+    return marks
+
+
+def test_covers_every_feature() -> None:
+    """Every documented vLLM feature has a marked test."""
+    framework = "vLLM"
+    cells = features(framework)
+    assert cells, "Feature support table has no cells"
+    marks = feature_marks(Path(__file__).resolve().parent)
+    missing = [f"{framework}: {name}: {cells[name]}" for name in sorted(cells.keys() - marks)]
     unknown = [f"Unknown feature mark: {name}" for name in sorted(marks - cells.keys())]
     assert not missing + unknown, "\n".join(missing + unknown)
+
+
+def test_sglang_feature_marks_match_documented_rows() -> None:
+    """Every SGLang feature mark resolves during collection against the support table."""
+    framework = "SGLang"
+    cells = features(framework)
+    marks = feature_marks(Path(__file__).resolve().parents[2] / "furiosa-opt-sglang" / "tests")
+    unknown = [f"Unknown {framework} feature mark: {name}" for name in sorted(marks - cells.keys())]
+    assert not unknown, "\n".join(unknown)

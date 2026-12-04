@@ -728,7 +728,7 @@ def adapter(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return directory
 
 
-@pytest.mark.feature("Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)")
+@pytest.mark.feature("Disaggregated prefill and KV transfer")
 @pytest.mark.parametrize("case", CASES.values(), ids=CASES.keys())
 def test_decodes_a_remote_prefill(
     case: Case, tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
@@ -813,7 +813,7 @@ COMPOSED: Final = {
 }
 
 
-@pytest.mark.feature("Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)")
+@pytest.mark.feature("Disaggregated prefill and KV transfer")
 @pytest.mark.feature("KV cache offloading")
 @pytest.mark.parametrize("composed", COMPOSED.values(), ids=COMPOSED.keys())
 def test_offloads_a_remote_prefill(

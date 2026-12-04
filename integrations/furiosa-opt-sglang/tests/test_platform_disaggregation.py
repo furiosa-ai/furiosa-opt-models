@@ -25,7 +25,7 @@ def disaggregated(mode: str, flags: Sequence[str], monkeypatch: pytest.MonkeyPat
     )
 
 
-@pytest.mark.feature("Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)")
+@pytest.mark.feature("Disaggregated prefill and KV transfer")
 @pytest.mark.parametrize(
     ("mode", "flags"),
     [
@@ -70,7 +70,7 @@ def test_accepts_disaggregation(
     assert resolved["disaggregation_transfer_backend"] == "mooncake"
 
 
-@pytest.mark.feature("Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)")
+@pytest.mark.feature("Disaggregated prefill and KV transfer")
 @pytest.mark.parametrize(
     ("mode", "flags"),
     [("prefill", ()), ("decode", ("--enable-pd-role-switch",))],
@@ -94,7 +94,7 @@ MOONCAKE_TCP: Final = (
 )
 
 
-@pytest.mark.feature("Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)")
+@pytest.mark.feature("Disaggregated prefill and KV transfer")
 @pytest.mark.parametrize(
     ("mode", "flags", "option", "requirement"),
     [
