@@ -4,7 +4,7 @@ set -euo pipefail
 filter="$(dirname "$0")/measure.jq"
 jq -nce '
     def job($name; $attempt; $start; $finish):
-      {name: ("pr / " + $name), run_attempt: $attempt, conclusion: "success",
+      {name: $name, run_attempt: $attempt, conclusion: "success",
        started_at: ("2026-01-01T" + $start + "Z"), completed_at: ("2026-01-01T" + $finish + "Z")};
     [job("lint / run"; 1; "00:01:00"; "00:02:00"),
      job("build / rust"; 2; "00:11:00"; "00:12:00"),

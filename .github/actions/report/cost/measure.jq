@@ -5,18 +5,17 @@ def count($records; $field):
   then null else [$records[] | .[$field]] | add end;
 
 $run[0] as $run | ($attempt | tonumber) as $attempt
-| map(select(.name | startswith($group + " / "))
-    | select(.name != "\($group) / cost / run")
-    | . + {workflow: (.name | split(" / ")[1])}) as $jobs
+| map(select(.name | contains(" / ")) | select(.name != "cost / run")
+    | . + {workflow: (.name | split(" / ")[0])}) as $jobs
 | (if $group == "pr" then ["lint", "build", "test"]
    elif $group == "release" then ["build", "publish"]
    elif $group == "main" then ["build", "report", "deploy"]
    elif $run.event == "workflow_dispatch" then ["build", "test", "bench", "report"]
    else ["build", "test", "bench", "report", "deploy"] end) as $required
-| [$jobs[] | select(.name == "\($group) / \(.workflow) / run" and (.workflow | IN($required[])))] as $gates
+| [$jobs[] | select(.name == "\(.workflow) / run" and (.workflow | IN($required[])))] as $gates
 | [$jobs[] | select(.run_attempt == $attempt and .conclusion != "skipped" and .started_at != null)] as $started
 | [$started[] | select(.completed_at != null)] as $finished
-| [$started[] | select(.name | test(" / build / (rust|python)$"))
+| [$started[] | select(.name | test("^build / (rust|python)$"))
    | .name | split(" / ")[-1] | . as $job
    | first($counters[] | select(.job == $job)) // {}] as $builds
 | count($builds; "kernels") as $kernels | count($builds; "misses") as $misses

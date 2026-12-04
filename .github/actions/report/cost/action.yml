@@ -27,13 +27,7 @@ runs:
           jq -s --argjson attempt "$ATTEMPT" 'map(select(.run_attempt <= $attempt))
             | group_by(.name) | map(max_by(.run_attempt))' > "$directory/jobs.json"
         printf 'jobs=%s/jobs.json\n' "$directory" >> "$GITHUB_OUTPUT"
-        if ! group=$(jq -er '[.[] | .name | split(" / ") | select(length >= 3)
-            | first | select(IN("pr", "nightly", "main", "release"))] | first' "$directory/jobs.json"); then
-          group=$(jq -er 'if .event == "merge_group" or .event == "pull_request" then "pr"
-            elif .event == "schedule" then "nightly"
-            elif .event == "push" and .head_branch == "main" then "main"
-            elif .event == "push" then "release" else empty end' "$directory/run.json") || exit 0
-        fi
+        group=$(jq -er '.name | select(IN("pr", "main", "nightly", "release"))' "$directory/run.json") || exit 0
         gh api --paginate "$endpoint/artifacts?per_page=100" --jq '.artifacts[]' |
           jq -sr --argjson attempt "$ATTEMPT" 'map(select(.expired == false and .size_in_bytes < 8192)
             | . + (.name | capture("^cost-(?<job>rust|python)-(?<attempt>[0-9]+)$"))

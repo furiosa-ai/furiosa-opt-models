@@ -1,6 +1,13 @@
 name: main
 
-on: workflow_call
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+
+permissions: {contents: read}
 
 jobs:
   build:

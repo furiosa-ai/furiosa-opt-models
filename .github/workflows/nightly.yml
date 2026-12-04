@@ -1,6 +1,14 @@
 name: nightly
 
-on: workflow_call
+on:
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+
+permissions: {contents: read}
 
 jobs:
   build:

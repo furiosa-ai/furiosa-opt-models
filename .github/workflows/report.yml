@@ -2,7 +2,7 @@ name: report
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [pr, main, nightly, release]
     types: [completed]
 
 permissions: {actions: read, contents: read}
@@ -36,8 +36,8 @@ jobs:
           HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
           COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |
-          jq -e 'any(.[]; .name == "pr / bench / run" and .conclusion != "skipped")' "$JOBS" > /dev/null || exit 0
-          echo "passed=$(jq 'any(.[]; .name == "pr / bench / run" and .conclusion == "success")' "$JOBS")" >> "$GITHUB_OUTPUT"
+          jq -e 'any(.[]; .name == "bench / run" and .conclusion != "skipped")' "$JOBS" > /dev/null || exit 0
+          echo "passed=$(jq 'any(.[]; .name == "bench / run" and .conclusion == "success")' "$JOBS")" >> "$GITHUB_OUTPUT"
           gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" --jq '
             first(.[] | select(.head.sha == env.COMMIT and any(.labels[]; .name == "bench")))
             | "number=\(.number)", "base=\(.base.sha)"' >> "$GITHUB_OUTPUT"

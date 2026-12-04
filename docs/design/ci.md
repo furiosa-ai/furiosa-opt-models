@@ -13,7 +13,7 @@ To run the checks locally, see [Testing and benchmarking](../develop/testing.md)
 
 ## 1. Guarantee
 
-Each pipeline makes a promise about the tree it checks.
+Each entry workflow is one pipeline: it names its events and makes a promise about the tree it checks.
 A change lands only on the promise of the merge queue's tree.
 
 | Pipeline | Event | Promises | Scope |
@@ -35,7 +35,7 @@ A change lands only on the promise of the merge queue's tree.
 - **One required job per workflow.**
   A job that its `if:` skips reports success, so a required job the merge group skips proves nothing.
   The lint, build and test workflows each end in a `run` job that rejects failure and cancellation.
-  Require `pr / lint / run`, `pr / build / run` and `pr / test / run` for both entry events.
+  Require `lint / run`, `build / run` and `test / run`; the `pr` workflow reports them for pull requests and merge groups alike.
 
 ## 2. Efficiency
 
@@ -92,9 +92,8 @@ GitHub reads workflows only from `.github/workflows/` itself, so workflows stay 
 
 ```text
 .github/
-├── workflows/         jobs; ci.yml is the entry
-│   ├── ci.yml         events → pipelines
-│   ├── pr.yml  main.yml  nightly.yml  release.yml
+├── workflows/         jobs
+│   ├── pr.yml  main.yml  nightly.yml  release.yml   entries: one pipeline each
 │   ├── lint.yml  build.yml  test.yml  bench.yml
 │   ├── report.yml     trusted completion report
 │   ├── record.yml  cost.yml
@@ -117,4 +116,4 @@ A step's data sits beside it: the dashboard definitions in `report/dashboard/`, 
 | `nightly` | | ✅ | ✅ | ✅ | ✅ Measurements | ✅ Scheduled only | | ✅ |
 | `release` | | ✅ Wheels | | | | | ✅ | ✅ |
 
-The `report` workflow is separate: it runs after CI completes, publishes cost metrics, and compares measured PRs against their baseline.
+The `report` workflow is separate: it runs after a pipeline completes, publishes cost metrics, and compares measured PRs against their baseline.
