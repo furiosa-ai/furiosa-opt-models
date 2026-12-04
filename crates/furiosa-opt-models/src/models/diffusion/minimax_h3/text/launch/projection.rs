@@ -99,9 +99,22 @@ impl<I: AxisName, O: AxisName, H: AxisName> Sink<bf16, I, O, KeyPanel, Chips>
         projected: &Result<bf16, I, O, KeyPanel, Chips, Self::Order>,
         (panel, pass): (usize, usize),
     ) {
-        type Pass<I, O> = Symbol<PassOutputs<I, O, KeyPanel>>;
         const {
             assert!(KeptOutputs::<I, O, KeyPanel>::SIZE == H::SIZE);
+        }
+        self.store_features::<I, Self::Order>(device, projected, (panel, pass));
+    }
+}
+
+impl<O: AxisName, H: AxisName> FeaturePanels<O, H> {
+    fn store_features<I: AxisName, E: M>(
+        &mut self,
+        device: &mut Device,
+        projected: &Result<bf16, I, O, KeyPanel, Chips, E>,
+        (panel, pass): (usize, usize),
+    ) {
+        type Pass<I, O> = Symbol<PassOutputs<I, O, KeyPanel>>;
+        const {
             assert!(PassOutputs::<I, O, KeyPanel>::SIZE.is_multiple_of(H::SIZE));
         }
         // SAFETY: passes split the feature chunks in order; the per-panel row order is unchanged.
@@ -124,6 +137,49 @@ impl<I: AxisName, O: AxisName, H: AxisName> Sink<bf16, I, O, KeyPanel, Chips>
             ]>(pass);
         projected.view().to_hbm_view(&mut device.tdma, target);
     }
+}
+
+struct HeadOutput<'a, O: AxisName, H: AxisName>(&'a mut FeaturePanels<O, H>);
+
+impl<I: AxisName, O: AxisName, H: AxisName> Sink<bf16, I, O, KeyPanel, Chips>
+    for HeadOutput<'_, O, H>
+{
+    type Order = <BlockedPanel<O, H> as Sink<bf16, I, O, KeyPanel, Chips>>::Order;
+
+    fn store(
+        &mut self,
+        device: &mut Device,
+        projected: &Result<bf16, I, O, KeyPanel, Chips, Self::Order>,
+        at: (usize, usize),
+    ) {
+        const {
+            assert!(KeptOutputs::<I, O, KeyPanel>::SIZE.is_multiple_of(H::SIZE));
+        }
+        self.0
+            .store_features::<I, Self::Order>(device, projected, at);
+    }
+}
+
+pub(super) fn project_heads<I, O, H, X>(
+    device: &mut Device,
+    weight: &HbmTensor<bf16, Chips, m![O, I]>,
+    input: &X,
+    work: &Work,
+) -> FeaturePanels<O, H>
+where
+    I: AxisName,
+    O: AxisName,
+    H: AxisName,
+    X: Source<I, O, KeyPanel, Chips>,
+{
+    let mut output = FeaturePanels(HbmTensor::new());
+    LiveProjection::<I, O, KeyPanel, Chips, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
+        device,
+        input,
+        work.with(()),
+        &mut HeadOutput(&mut output),
+    );
+    output
 }
 
 pub(super) fn linear<I: AxisName, O: AxisName>(

@@ -26,7 +26,7 @@ mod packed_reduce;
 mod projection;
 
 pub use causal::Causal;
-use projection::{FeaturePanels, linear, linear_from, swiglu};
+use projection::{FeaturePanels, linear, linear_from, project_heads, swiglu};
 
 pub(super) type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
 
@@ -239,23 +239,44 @@ impl Module<&NormalizedRows, &Work, &mut ()> for Attention<'_, '_> {
         let work = blocks.interval();
         let qkv = &attention.qkv.projection;
         let project = &qkv.projection;
-        let query = linear_from(device, project.query.0.0.weight.tensor(), hidden, blocks);
+        type QueryHeads = Local<text::Queries>;
+        type HeadFeatures = crate::ops::normalization::Blocked<Head, KeyPanel>;
+        let query = project_heads::<_, _, NormChunk<Head>, _>(
+            device,
+            project.query.0.0.weight.tensor(),
+            hidden,
+            blocks,
+        );
+        // SAFETY: each head consists of whole norm feature chunks, in their stored order.
+        let query = unsafe {
+            query
+                .0
+                .reshape::<Chips, m![PanelCount, QueryHeads, { HeadFeatures }]>()
+        };
         let key = linear_from(device, project.key.0.0.weight.tensor(), hidden, blocks);
         let value = linear_from(device, project.value.0.0.weight.tensor(), hidden, blocks);
 
         let mut rotated_q = Features::<Local<QueryWidth>>::new();
         let mut rotated_k = Features::<Local<text::KvWidth>>::new();
         for panel in 0..work.count::<KeyPanel>() {
-            let query = normalize_heads::<Local<QueryWidth>, Local<text::Queries>>(
-                device,
-                &qkv.query_norm.0.0,
-                read_panel(&query, panel),
-            );
-            let key = normalize_heads::<Local<text::KvWidth>, LocalKv>(
-                device,
-                &qkv.key_norm.0.0,
-                read_panel(&key, panel),
-            );
+            let query_panel = query.view().tile::<Panels, 1, m![
+                PanelCount = 1 # PanelCount, QueryHeads, { HeadFeatures },
+            ]>(panel);
+            let query =
+                normalize_heads::<QueryHeads>(device, &qkv.query_norm.0.0, |device, head| {
+                    query_panel.clone().tile::<m![QueryHeads], 1, m![
+                    PanelCount = 1 # PanelCount, QueryHeads = 1 # QueryHeads, { HeadFeatures },
+                ]>(head).to_dm(&mut device.tdma)
+                });
+            // SAFETY: each row of the key projection contains consecutive whole heads.
+            let key_panel =
+                unsafe { read_panel(&key, panel).reshape::<Chips, m![KeyPanel, LocalKv, Head]>() };
+            let key = normalize_heads::<LocalKv>(device, &qkv.key_norm.0.0, |device, head| {
+                key_panel
+                    .view()
+                    .tile::<m![LocalKv], 1, m![KeyPanel, LocalKv = 1 # LocalKv, Head]>(head)
+                    .to_dm(&mut device.tdma)
+            });
             let rotation = Rotation {
                 low: read_panel(&self.rotation.0, panel),
                 high: read_panel(&self.rotation.1, panel),
@@ -365,21 +386,14 @@ fn map_panels<W: AxisName>(
     output
 }
 
-fn normalize_heads<W: AxisName, N: AxisName>(
+fn normalize_heads<N: AxisName>(
     device: &mut Device,
     norm: &text::Norm<Head, P, &Hbm>,
-    input: PanelFeatures<W>,
+    mut read: impl FnMut(&mut Device, usize) -> Spread<Head, KeyPanel, Chips>,
 ) -> NormalizedHeads<N, KeyPanel, Head, Chips> {
-    const { assert!(W::SIZE == Head::SIZE * N::SIZE) };
-    type Heads<N> = HbmTensor<bf16, Chips, m![KeyPanel, N, Head]>;
-    // SAFETY: each token's projected columns are in head order.
-    let heads: Heads<N> = unsafe { input.reshape() };
     let mut output = NormalizedHeads::<N, KeyPanel, Head, Chips>::new();
     for at in 0..N::SIZE {
-        let rows: Spread<Head, KeyPanel, Chips> = heads
-            .view()
-            .tile::<m![N], 1, m![KeyPanel, N = 1 # N, Head]>(at)
-            .to_dm(&mut device.tdma);
+        let rows = read(device, at);
         let normalized = Op::forward(norm, device, &rows);
         normalized.view().to_dm_view(
             &mut device.tdma,
