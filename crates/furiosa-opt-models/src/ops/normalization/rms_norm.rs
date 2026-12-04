@@ -263,17 +263,12 @@ where
 /// The FP32 vectors of the features the scaling pass keeps in its registers: the weight.
 const VECTORS: usize = 1;
 
-/// How a slice's part of a row of `R` moves through a norm's passes.
-type TileLanes<R, W> = Lanes<
+/// How a slice's part of a tiled row moves through a norm's passes.
+type TileLanes<W> = Lanes<
     m![{ TilePart<W, VECTORS> } / 8],
     m![W % 8],
     m![{ TilePart<W, VECTORS> } / 8, W % 8 / 4 % 2],
     m![W % 4],
-    m![{ TilePart<W, VECTORS> } / 8],
-    m![W % 8],
-    m![W % 8],
-    m![R % ({ Symbol<Lines<W, VECTORS>> }), { Symbol<TileParts<W, VECTORS>> }],
-    m![1 # 8],
 >;
 
 /// Rows of `D` normalized by their RMS and the learned weight, rounded once to BF16, a tile at a
@@ -298,13 +293,22 @@ where
         let weight = weight.widen::<Width, 16>(&mut device.sub);
         tiles(device, input, &mut output, |device, rows, normalized| {
             let inverse = Squares::<
-                TileLanes<R, Width>,
+                TileLanes<Width>,
                 Width,
                 m![1],
                 m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
                 EPSILON,
-            >::inverse(device, rows.view(), |square| square);
-            Scale::<TileLanes<R, Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
+            >::inverse::<
+                m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+                m![1 # 8],
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(device, rows.view(), |square| square);
+            Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
                 .commit_view(normalized.view_mut());
         });
         output
@@ -369,8 +373,7 @@ type Stream<'l, const U: Tu, Stage, X, C, S, T, P> =
 /// Each row's mean square at stage `Stage` of its root pass, one value in four lanes.
 type Row<'l, const U: Tu, Stage, X, C, S, Rows> = Stream<'l, U, Stage, X, C, S, Rows, m![1 # 4]>;
 
-/// Fetch, FP32 arithmetic and store mappings of a norm's passes; `Reduced` names the slices
-/// holding each row's sum and `Statistic` its reduced values.
+/// Fetch, FP32 arithmetic and store mappings of a norm's passes.
 pub(crate) struct Lanes<
     Time,
     Packet,
@@ -379,12 +382,9 @@ pub(crate) struct Lanes<
     FetchTime = Time,
     FetchPacket = Packet,
     Stored = Packet,
-    Reduced = (),
-    Statistic = (),
 >(
     PhantomData<(Time, Packet, Narrow, Half)>,
     PhantomData<(FetchTime, FetchPacket, Stored)>,
-    PhantomData<(Reduced, Statistic)>,
 );
 
 /// `mean(x²) + EPSILON` of each of the `Rows` rows over `Reduce`, the rows moved in `Lanes`;
@@ -401,15 +401,13 @@ impl<
     FetchTime: M,
     FetchPacket: M,
     Stored: M,
-    Reduced,
-    Statistic,
     Reduce: AxisName,
     Rows: M,
     Parts: M,
     const EPSILON: usize,
 >
     Squares<
-        Lanes<Time, Packet, Narrow, Half, FetchTime, FetchPacket, Stored, Reduced, Statistic>,
+        Lanes<Time, Packet, Narrow, Half, FetchTime, FetchPacket, Stored>,
         Reduce,
         Rows,
         Parts,
@@ -440,7 +438,7 @@ impl<
 
     /// `1 / sqrt(mean(x²) + epsilon)` of each row of `input`, in every slice that holds part of
     /// the row; `epsilon` adds a loaded epsilon, or passes on a square that holds `EPSILON`.
-    pub(crate) fn inverse<D, X: M, C: M, S: M, E: M, Added>(
+    pub(crate) fn inverse<Reduced: M, Statistic: M, D, X: M, C: M, S: M, E: M, Added>(
         device: &mut Device,
         input: DmTensorView<'_, D, X, C, S, E>,
         epsilon: impl for<'l> FnOnce(
@@ -449,8 +447,6 @@ impl<
     ) -> VrfTensor<f32, X, C, S, Statistic>
     where
         D: MaterializableScalar + FetchCast<f32>,
-        Reduced: M,
-        Statistic: M,
         Added: stage::Stage + stage::CanTransitionTo<stage::Fp>,
     {
         let squares: DmTensor<f32, X, C, Reduced, Statistic> = Self::of(&mut device.main, input)
@@ -565,17 +561,8 @@ impl<Rows: M, Fetched: M> Root<Rows, Fetched> {
 /// Rows moved in `Lanes`, times their inverse root mean square and the gain, rounded once to BF16.
 pub(crate) struct Scale<Lanes>(PhantomData<Lanes>);
 
-impl<
-    Time: M,
-    Packet: M,
-    Narrow: M,
-    Half: M,
-    FetchTime: M,
-    FetchPacket: M,
-    Stored: M,
-    Reduced,
-    Statistic,
-> Scale<Lanes<Time, Packet, Narrow, Half, FetchTime, FetchPacket, Stored, Reduced, Statistic>>
+impl<Time: M, Packet: M, Narrow: M, Half: M, FetchTime: M, FetchPacket: M, Stored: M>
+    Scale<Lanes<Time, Packet, Narrow, Half, FetchTime, FetchPacket, Stored>>
 {
     /// Each row of `input` times its `inverse` and the `gain`, as the stream its caller commits.
     pub(crate) fn of<'l, D, X: M, C: M, S: M, E: M, R: M, G>(
@@ -616,17 +603,8 @@ impl<
 }
 
 /// How a [`Spread`]'s rows move through a norm's passes.
-type SpreadLanes<Width, Rows> = Lanes<
-    Time<Width, Rows>,
-    m![Width % 8],
-    Narrow<Width, Rows>,
-    m![Width % 4],
-    Time<Width, Rows>,
-    m![Width % 8],
-    m![Width % 8],
-    Reduced,
-    m![{ Rows }, 1 # 8],
->;
+type SpreadLanes<Width, Rows> =
+    Lanes<Time<Width, Rows>, m![Width % 8], Narrow<Width, Rows>, m![Width % 4]>;
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Learned<Width, Chips>>
     RmsNorm<Width, EPSILON, Chips, Parameter>
@@ -639,11 +617,16 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Learned<Width, 
         input: DmTensorView<'l, bf16, Chips, Cluster, FeatureSlices<Width>, E>,
     ) -> Commit<'l, Width, Rows, Chips> {
         let inverse =
-            Squares::<SpreadLanes<Width, Rows>, Width, Rows, Part<Width>, EPSILON>::inverse(
-                device,
-                input.clone(),
-                |square| square,
-            );
+            Squares::<SpreadLanes<Width, Rows>, Width, Rows, Part<Width>, EPSILON>::inverse::<
+                Reduced,
+                m![{ Rows }, 1 # 8],
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(device, input.clone(), |square| square);
         // The learned scale is shared by every row.
         let scale = self.weight.lanes(device);
         Scale::<SpreadLanes<Width, Rows>>::of(&mut device.main, input, &inverse, &scale)
@@ -687,11 +670,18 @@ where
     let epsilon: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]> =
         epsilon.to_dm(&mut device.tdma);
     let epsilon = scalar::register(device, &epsilon);
-    let inverse = Squares::<SpreadLanes<Width, m![Rows]>, Width, m![Rows], Part<Width>, 0>::inverse(
-        device,
-        input.view(),
-        |square| square.vector_fp_binary(FpBinaryOp::AddF, &epsilon),
-    );
+    let inverse = Squares::<SpreadLanes<Width, m![Rows]>, Width, m![Rows], Part<Width>, 0>::inverse::<
+        Reduced,
+        m![Rows, 1 # 8],
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    >(device, input.view(), |square| {
+        square.vector_fp_binary(FpBinaryOp::AddF, &epsilon)
+    });
     Scale::<SpreadLanes<Width, m![Rows]>>::of(&mut device.main, input.view(), &inverse, gain)
         .commit()
 }

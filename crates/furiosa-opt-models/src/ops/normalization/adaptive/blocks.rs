@@ -76,11 +76,6 @@ type BlockLanes<R, W> = normalization::Lanes<
     m![W % 8],
     m![{ Bk<R> } % ({ Ln<R> }), W % ({ E<W> }) / 8, W % 8 / 4 % 2],
     m![W % 4],
-    m![{ Bk<R> } % ({ Ln<R> }), W % ({ E<W> }) / 8],
-    m![W % 8],
-    m![W % 8],
-    m![{ Bk<R> } % ({ Hb<R> }) / ({ Ln<R> }), 8],
-    m![{ Bk<R> } % ({ Ln<R> }), 1 # 8],
 >;
 
 /// A span `(first strip, strips, table row)` as its strips before the first whole block, the
@@ -183,7 +178,9 @@ impl<R: AxisName, W: AxisName> Tiling<R, W> for Block<R> {
             m![{ Bk<R> } % ({ Ln<R> })],
             m![W / ({ E<W> })],
             EPSILON,
-        >::inverse(device, part.view(), |square| square)
+        >::inverse::<m![{ Bk<R> } % ({ Hb<R> }) / ({ Ln<R> }), 8], _, _, _, _, _, _, _>(
+            device, part.view(), |square| square,
+        )
     }
 }
 

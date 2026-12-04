@@ -47,11 +47,6 @@ type StripLanes<W> = Lanes<
     m![W % 8],
     m![Strip % 8, W % 128 / 8, W % 8 / 4 % 2],
     m![W % 4],
-    m![Strip % 8, W % 128 / 8],
-    m![W % 8],
-    m![W % 8],
-    m![Strip % 32 / 8, 64],
-    m![Strip % 8, 1 # 8],
 >;
 
 impl<R: AxisName> Strips<R> {
@@ -75,11 +70,16 @@ impl<R: AxisName, W: AxisName> Tiling<R, W> for Strips<R> {
         device: &mut Device,
         part: &Tile<bf16, W, X>,
     ) -> RowOperand<W, X> {
-        Squares::<StripLanes<W>, W, m![Strip % 8], m![W / 128], EPSILON>::inverse(
-            device,
-            part.view(),
-            |square| square,
-        )
+        Squares::<StripLanes<W>, W, m![Strip % 8], m![W / 128], EPSILON>::inverse::<
+            m![Strip % 32 / 8, 64],
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(device, part.view(), |square| square)
     }
 }
 

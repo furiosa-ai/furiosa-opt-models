@@ -37,7 +37,7 @@ type KeyRotated<KvHeads, Head, Rows> =
 
 /// How a head's `Part` features a row move through its norm: one packet a row, padded to eight
 /// lanes, split to four or, when it holds four, trimmed.
-type Norm<Head, Rows, Part, Reduced = ()> = Lanes<
+type Norm<Head, Rows, Part> = Lanes<
     m![Rows],
     m![Head % ({ Part }) # 8],
     m![Rows, Head % ({ Part }) / 4],
@@ -45,8 +45,6 @@ type Norm<Head, Rows, Part, Reduced = ()> = Lanes<
     m![Rows],
     m![Head % ({ Part }) # 8],
     m![Head % ({ Part })],
-    Reduced,
-    m![Rows, 1 # 8],
 >;
 
 fn load_query<KvHeads: AxisName, Head: AxisName>(
@@ -158,12 +156,21 @@ fn normalize<
     norm: &RmsNorm<Head, EPSILON, m![1], Weight<m![Head], m![1], T>>,
 ) -> DmTensor<bf16, Chip, Chips, S, m![Rows, Head % ({ Part })]> {
     let inverse: VrfTensor<f32, Chip, Chips, S, m![Rows, 1 # 8]> = Squares::<
-        Norm<Head, Rows, Part, Reduced>,
+        Norm<Head, Rows, Part>,
         Head,
         m![Rows],
         m![Head / ({ Part })],
         EPSILON,
-    >::inverse(
+    >::inverse::<
+        Reduced,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    >(
         device,
         input.view(),
         |square| square,

@@ -59,16 +59,11 @@ type Part<D, W, X, E, const ROWS: usize, const SLICES: usize> =
 type Operand<W, X, E, const ROWS: usize, const SLICES: usize> =
     VrfTensor<f32, X, Half<E, ROWS, SLICES>, Slices<W, E, ROWS, SLICES>, m![W % ({ Symbol<E> })]>;
 /// How a slice's run of a row's features moves through a norm's statistic pass.
-type Quarters<W, E, const ROWS: usize, const SLICES: usize> = Lanes<
+type Quarters<W, E> = Lanes<
     m![W % ({ Symbol<E> }) / 8],
     m![W % 8],
     m![W % ({ Symbol<E> }) / 8, W % 8 / 4 % 2],
     m![W % 4],
-    m![W % ({ Symbol<E> }) / 8],
-    m![W % 8],
-    m![W % 8],
-    m![{ Symbol<Lines<E, ROWS, SLICES>> } % { ROWS }, { Broadcast<SLICES> }],
-    m![1 # 8],
 >;
 
 impl<E, const ROWS: usize, const SLICES: usize> Lines<E, ROWS, SLICES> {
@@ -115,11 +110,16 @@ impl<R: AxisName, W: AxisName, E: AxisName, const ROWS: usize, const SLICES: usi
         device: &mut Device,
         part: &Part<bf16, W, X, E, ROWS, SLICES>,
     ) -> tiling::RowOperand<Self, R, W, X> {
-        Squares::<Quarters<W, E, ROWS, SLICES>, W, m![1], m![W / ({ Symbol<E> })], EPSILON>::inverse(
-            device,
-            part.view(),
-            |square| square,
-        )
+        Squares::<Quarters<W, E>, W, m![1], m![W / ({ Symbol<E> })], EPSILON>::inverse::<
+            m![{ Symbol<Self> } % { ROWS }, { Broadcast<SLICES> }],
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(device, part.view(), |square| square)
     }
 }
 
