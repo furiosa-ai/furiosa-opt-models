@@ -2,14 +2,14 @@ name: serving
 description: Serve each checkpoint with its documented flags and sweep the concurrency widths of its
   task's workloads for a run.
 inputs:
-  run: {description: '`pull-request`, `nightly` or `weekly`.', required: true}
+  tier: {description: '`pr` or `nightly`.', required: true}
   checkpoints: {description: 'Checkpoint IDs, one per line.', required: true}
 runs:
   using: composite
   steps:
     - shell: bash
       env:
-        RUN: ${{ inputs.run }}
+        TIER: ${{ inputs.tier }}
         CHECKPOINTS: ${{ inputs.checkpoints }}
         # The engine core runs inside the server process, sparing a second import at startup.
         VLLM_ENABLE_V1_MULTIPROCESSING: '0'
@@ -20,7 +20,7 @@ runs:
           task="$(jq -er --arg id "$checkpoint" '.models[] | select(.id == $id) | .task' "$inventory")"
           # A task with no workloads for this run sweeps nothing.
           workloads="$(jq -L .github/actions/serving -c --arg task "$task" 'include "workloads";
-            .tasks[$task].serving[env.RUN | workload] // [] | .[]' "$inventory")"
+            .tasks[$task] | workloads(env.TIER)[]' "$inventory")"
           # The flags come from the inventory, so CI serves the command the model page documents.
           serve="$(jq -er --arg id "$checkpoint" --arg task "$task" '.tasks[$task].serve
             + (.models[] | select(.id == $id) | .serve // []) | @sh' "$inventory")"

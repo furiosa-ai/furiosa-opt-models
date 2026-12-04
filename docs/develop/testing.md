@@ -1,5 +1,5 @@
 {% from "commands.md" import vllm_serve, vllm_bench with context %}
-{%- set served = benchmarks.models | selectattr("tier", "equalto", "gate") | selectattr("task", "equalto", "text") | first -%}
+{%- set served = benchmarks.models | selectattr("tier", "equalto", "pr") | selectattr("task", "equalto", "text") | first -%}
 # Testing and benchmarking
 
 Test a model and run the framework tests. You need an RNGD device, `uv` (fixtures download checkpoints with it) and `cargo-furiosa-opt` on your `PATH`; see [Installation](../getting-started/installation.md).
@@ -135,7 +135,7 @@ VLLM_ENABLE_V1_MULTIPROCESSING=0 {{ vllm_serve(served) }}
 Once it logs `Application startup complete`, run one width of the pull-request workload from another shell:
 
 ```bash
-{{ vllm_bench(served.id, benchmarks.tasks.text.serving.gate[0], benchmarks.tasks.text.serving.gate[0].widths[0]) }}
+{{ vllm_bench(served.id, benchmarks.tasks.text.serving.pr[0], benchmarks.tasks.text.serving.pr[0].widths[0]) }}
 ```
 
 Stop the server with Ctrl+C after the measurement.

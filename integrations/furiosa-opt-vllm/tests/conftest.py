@@ -81,7 +81,7 @@ class Row(TypedDict):
     """A checkpoint of the inventory and the task its tests serve."""
 
     id: str
-    tier: Literal["gate", "nightly"]
+    tier: Literal["pr", "nightly"]
     task: str
     serve: NotRequired[list[str]]
     revision: NotRequired[str]
@@ -119,7 +119,7 @@ INVENTORY: Final = TypeAdapter(Inventory).validate_json(
 INVENTORY["models"] = [
     row
     for row in INVENTORY["models"]
-    if os.getenv("RUN") != "pull-request" or row["tier"] == "gate"
+    if os.getenv("TIER") != "pr" or row["tier"] == "pr"
 ]
 # A flag's value, where it is JSON.
 JSON: Final = TypeAdapter[JsonValue](JsonValue)

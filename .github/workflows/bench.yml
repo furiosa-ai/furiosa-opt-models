@@ -7,7 +7,7 @@ on:
     inputs:
       ref: {type: string, required: true}
       fork: {description: Isolate caches from trusted runs., type: boolean}
-      run: {description: '`pull-request`, `nightly` or `weekly`.', type: string, required: true}
+      tier: {description: '`pr` or `nightly`.', type: string, required: true}
 
 permissions: {contents: read, packages: read}
 
@@ -21,7 +21,7 @@ env:
   FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
   UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
   XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
-  RUN: ${{ inputs.run }}
+  TIER: ${{ inputs.tier }}
 
 jobs:
   plan:
@@ -36,16 +36,12 @@ jobs:
       - id: plan
         run: |
           inventory=.github/benchmarks.json
-          # A scheduled run measures the gate tier's checkpoints too, so one run holds every
-          # checkpoint's measurements.
-          echo "forward=$(jq -c '[.models[] | select(env.RUN != "pull-request" or .tier == "gate")
+          echo "forward=$(jq -c '[.models[] | select(env.TIER == "nightly" or .tier == env.TIER)
             | .forward // empty]' "$inventory")" >> "$GITHUB_OUTPUT"
-          # A pull request serves the gate tier's checkpoints of a task with gate workloads, a
-          # scheduled run every checkpoint of a task with workloads; a checkpoint measured
-          # as another of its task compiles to its kernels and serves the same numbers.
+          # Within a task, a checkpoint that shares kernels also shares serving measurements.
           echo "served=$(jq -L .github/actions/serving -c 'include "workloads";
-            . as $inventory | [.models[] | select(env.RUN != "pull-request" or .tier == "gate")
-            | select($inventory.tasks[.task].serving[env.RUN | workload]) | . as $row
+            . as $inventory | [.models[] | select(env.TIER == "nightly" or .tier == env.TIER)
+            | select($inventory.tasks[.task] | workloads(env.TIER) | length > 0) | . as $row
             | select(all($inventory.models[] | select(.id == $row.measured_as); .task != $row.task))
             | .id]' "$inventory")" >> "$GITHUB_OUTPUT"
 
@@ -72,7 +68,7 @@ jobs:
           cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
       - uses: ./.github/actions/checkpoints
         with:
-          run: ${{ inputs.run }}
+          tier: ${{ inputs.tier }}
       - uses: actions/download-artifact@v4
         with:
           name: build-engine
@@ -114,8 +110,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    # The longest daily sweep takes about 30 minutes and the longest weekly one about 90.
-    timeout-minutes: ${{ inputs.run == 'weekly' && 150 || 60 }}
+    timeout-minutes: ${{ inputs.tier == 'nightly' && 150 || 60 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -128,7 +123,7 @@ jobs:
           cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
       - uses: ./.github/actions/checkpoints
         with:
-          run: ${{ inputs.run }}
+          tier: ${{ inputs.tier }}
       - uses: actions/download-artifact@v4
         with:
           name: build-wheel
@@ -139,7 +134,7 @@ jobs:
           uv pip install --torch-backend cpu products/furiosa_opt_{engine,vllm}-*.whl pandas
       - uses: ./.github/actions/serving
         with:
-          run: ${{ inputs.run }}
+          tier: ${{ inputs.tier }}
           checkpoints: ${{ matrix.checkpoint }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

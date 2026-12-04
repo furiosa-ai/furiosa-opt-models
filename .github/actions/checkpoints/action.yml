@@ -3,15 +3,15 @@ description: >-
   Make a run's model checkpoints, and the reference outputs their tests compare with,
   available on a measurement or test runner.
 inputs:
-  run:
-    description: '`pull-request` downloads gate checkpoints; `nightly` and `weekly` download every checkpoint.'
-    default: pull-request
+  tier:
+    description: '`pr` downloads its subset; `nightly` downloads every checkpoint.'
+    required: true
 runs:
   using: composite
   steps:
     - shell: bash
       run: |
-        jq -c '.models[] | select(env.RUN != "pull-request" or .tier == "gate")' .github/benchmarks.json |
+        jq -c '.models[] | select(env.TIER == "nightly" or .tier == env.TIER)' .github/benchmarks.json |
           while IFS= read -r model; do
             mapfile -t revision < <(jq -r '.revision // empty | "--revision", .' <<< "$model")
             mapfile -t patterns < <(jq -r '.download // [] | .[] | "--include", .' <<< "$model")
@@ -37,5 +37,5 @@ runs:
             fi
           done
       env:
-        RUN: ${{ inputs.run }}
+        TIER: ${{ inputs.tier }}
         GH_TOKEN: ${{ github.token }}

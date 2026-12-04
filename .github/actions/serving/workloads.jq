@@ -1,1 +1,1 @@
-def workload: {"pull-request": "gate", nightly: "nightly", weekly: "weekly"}[.];
+def workloads($tier): .serving[$tier] // [];

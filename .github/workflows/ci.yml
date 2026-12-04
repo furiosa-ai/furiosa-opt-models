@@ -60,7 +60,7 @@ jobs:
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
-      run: ${{ needs.tier.outputs.tier == 'nightly' && 'nightly' || 'pull-request' }}
+      tier: ${{ needs.tier.outputs.tier }}
 
   bench:
     needs: [tier, build]
@@ -72,7 +72,7 @@ jobs:
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
-      run: ${{ needs.tier.outputs.tier == 'nightly' && 'nightly' || 'pull-request' }}
+      tier: ${{ needs.tier.outputs.tier }}
 
   report:
     needs: [tier, bench, test]
