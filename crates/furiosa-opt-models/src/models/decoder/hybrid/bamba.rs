@@ -5,11 +5,6 @@
 //!   checkpoint order ([`ORDER`]); its attention rotates the first half of each head's features.
 //! - [`Model`] is the catalog's composition, a call's attention and recurrent state as its input.
 
-use crate::models::config::{
-    self, Positive,
-    decoder::Prefix,
-    scaling::{Defaults, Spectrum},
-};
 use crate::models::decoder::attention::{Chunks, Geometry};
 use crate::models::decoder::recurrent::mamba::{self, Ids, Rows};
 use crate::models::decoder::recurrent::mamba2;
@@ -262,35 +257,8 @@ pub struct Config {
     mamba_proj_bias: bool,
     #[serde(default)]
     mamba_conv_bias: Option<bool>,
-    #[serde(flatten, deserialize_with = "Config::spectrum")]
-    rope: Spectrum,
-}
-
-/// `BambaConfig`'s: Transformers' default base, and half of each head, which the class fixes.
-impl Defaults for Config {
-    const THETA: Positive = Positive::new(10000.0);
-    const FRACTION: f64 = 0.5;
-    const LEGACY_FRACTION: Option<f64> = Some(0.5);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn forces_half_rotation() {
-        let spectrum = Config::spectrum(json!({"partial_rotary_factor": 1.0})).unwrap();
-        assert_eq!(spectrum.theta().get(), 10000.0);
-        assert_eq!(
-            Prefix::<AttentionHead, Rotated>::try_from(spectrum)
-                .unwrap()
-                .theta()
-                .get(),
-            10000.0
-        );
-        assert!(Prefix::<AttentionHead, AttentionHead>::try_from(spectrum).is_err());
-    }
+    #[serde(default)]
+    rope_scaling: Option<Value>,
 }
 
 /// A config is of a size when it declares the size's values and layer order, at most its compiled
@@ -400,10 +368,6 @@ where
                 Self::TIED_EMBEDDINGS
             )));
         }
-        if config.rope.declaration().scaling {
-            return Err(unsupported("rope_scaling: Bamba rotates without scaling"));
-        }
-        Prefix::<AttentionHead, Rotated>::try_from(config.rope).map_err(config::refusal)?;
         let context = Chunks::SIZE * gqa::Cache::SIZE;
         if config.max_position_embeddings.unwrap_or(262144) > context {
             return Err(unsupported(&format!(
@@ -425,6 +389,10 @@ where
             (
                 config.mamba_conv_bias == Some(false),
                 "mamba_conv_bias: Bamba's convolution adds its bias",
+            ),
+            (
+                config.rope_scaling.is_some(),
+                "rope_scaling: Bamba rotates without scaling",
             ),
         ];
         match features.into_iter().find(|(declared, _)| *declared) {

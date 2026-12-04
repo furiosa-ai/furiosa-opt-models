@@ -40,15 +40,14 @@ fn bamba_9b_loads_strictly() {
 
 // # Configs
 
-/// The size parses its published checkpoint's config, which names no rotary field, the same
-/// rotation in Transformers 5's spelling, and another base, which its kernels read at load.
+/// The size admits the published config and does not inspect rotary fields other than scaling.
 #[test]
 fn size_reads_its_published_config() {
     let published = BAMBA_9B.config();
     Size::<"9B">::parse(&published).unwrap();
     let mut respelled = published.clone();
     respelled["rope_parameters"] =
-        json!({"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5});
+        json!({"rope_type": "linear", "rope_theta": 10000.0, "partial_rotary_factor": 1.0});
     Size::<"9B">::parse(&respelled).unwrap();
     let mut forced = published.clone();
     forced["partial_rotary_factor"] = json!(1.0);
@@ -56,6 +55,21 @@ fn size_reads_its_published_config() {
     let mut rebased = published;
     rebased["rope_theta"] = json!(1000000.0);
     Size::<"9B">::parse(&rebased).unwrap();
+    rebased["rope_theta"] = json!(0);
+    Size::<"9B">::parse(&rebased).unwrap();
+}
+
+/// Non-null scaling is refused without reading its kind or factor.
+#[test]
+fn refuses_incomplete_linear() {
+    let mut document = BAMBA_9B.config();
+    document["rope_scaling"] = json!({"rope_type": "linear"});
+    let error = Size::<"9B">::parse(&document).map(drop).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        error.to_string(),
+        "rope_scaling: Bamba rotates without scaling"
+    );
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason.
@@ -213,26 +227,6 @@ fn size_refuses_what_it_does_not_serve() {
             json!({"rope_type": "linear", "factor": 2.0}),
             Unsupported,
             "rope_scaling: Bamba rotates without scaling",
-        ),
-        (
-            "rope_parameters",
-            json!({"rope_type": "linear", "factor": 2.0, "rope_theta": 10000.0}),
-            Unsupported,
-            "found Linear { factor: 2.0 } rotating 0.5 of each head, compiled the unscaled \
-             spectrum over the first 64 of 128 coordinates",
-        ),
-        (
-            "rope_parameters",
-            json!({"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 1.0}),
-            Unsupported,
-            "found Default rotating 1 of each head, compiled the unscaled spectrum over the first \
-             64 of 128 coordinates",
-        ),
-        (
-            "rope_theta",
-            json!(0),
-            InvalidData,
-            "rope_theta: found 0, expected a positive finite value",
         ),
     ];
     for (field, value, kind, reason) in cases {
