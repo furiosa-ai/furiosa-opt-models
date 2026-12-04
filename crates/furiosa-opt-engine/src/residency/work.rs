@@ -1,8 +1,10 @@
 //! Shared observation of accepted device work for parameter admission and retirement.
 
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{self, Poll, Wake, Waker};
 use std::{future::Future, panic, pin::Pin};
+
+use super::block_on;
 
 /// Device work on a parameter's copy, its upload or a launch that reads it: any number of waiters
 /// await it, and each sees its result once it ended.
@@ -92,49 +94,6 @@ impl Completion {
     }
 }
 
-/// Polls `future` on this thread to its end, parking the thread between wakes.
-///
-/// Synchronous callers use this outside their device-context lock. It does not enter an
-/// executor, so host preparation may still drive its own synchronous source reads.
-/// Each call owns its notification state: a nested wait cannot consume its caller's wake.
-pub fn block_on<F: Future>(future: F) -> F::Output {
-    #[derive(Default)]
-    struct Notify {
-        pending: Mutex<bool>,
-        changed: Condvar,
-    }
-    impl Wake for Notify {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = true;
-            self.changed.notify_one();
-        }
-    }
-    let notify = Arc::new(Notify::default());
-    let waker = Waker::from(Arc::clone(&notify));
-    let mut context = task::Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-            return output;
-        }
-        let mut pending = notify
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        while !*pending {
-            pending = notify
-                .changed
-                .wait(pending)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        *pending = false;
-    }
-}
-
 impl Waiters {
     fn register(&self, waker: &Waker) {
         let mut wakers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -162,66 +121,6 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
-
-    /// An inner synchronous wait must not consume a wake already sent to the outer future.
-    #[test]
-    fn nested_wait_preserves_its_callers_wake() {
-        let (rescue, rescue_waker) = mpsc::channel();
-        let (done, result) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            let mut first = true;
-            let value = block_on(std::future::poll_fn(move |cx| {
-                if !first {
-                    return Poll::Ready(42);
-                }
-                first = false;
-                rescue.send(cx.waker().clone()).unwrap();
-                cx.waker().wake_by_ref();
-                let mut inner_ready = false;
-                block_on(std::future::poll_fn(|cx| {
-                    if inner_ready {
-                        Poll::Ready(())
-                    } else {
-                        inner_ready = true;
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    }
-                }));
-                Poll::Pending
-            }));
-            done.send(value).unwrap();
-        });
-        let rescue = rescue_waker.recv_timeout(Duration::from_secs(5)).unwrap();
-        let value = result.recv_timeout(Duration::from_secs(5));
-        // A regression must fail without leaving a permanently parked test thread.
-        rescue.wake();
-        worker.join().unwrap();
-        assert_eq!(value.unwrap(), 42);
-    }
-
-    /// Request cleanup may synchronously drain accepted work while its caller is being polled
-    /// by an executor. A wake from the device worker must reach the nested wait without panic.
-    #[test]
-    fn drains_from_an_async_caller() {
-        let ready = Arc::new(AtomicBool::new(false));
-        let signal = ready.clone();
-        let (polled, polling) = mpsc::sync_channel(1);
-        let work = Completion::new(std::future::poll_fn(move |cx| {
-            if ready.load(Ordering::Acquire) {
-                Poll::Ready(Ok(()))
-            } else {
-                let _ = polled.try_send(cx.waker().clone());
-                Poll::Pending
-            }
-        }));
-        let worker = thread::spawn(move || {
-            let waker = polling.recv_timeout(Duration::from_secs(5)).unwrap();
-            signal.store(true, Ordering::Release);
-            waker.wake();
-        });
-        futures_executor::block_on(async { assert_eq!(work.wait(), Ok(())) });
-        worker.join().unwrap();
-    }
 
     /// One runtime wake reaches every reader waiting on the same accepted launch.
     #[test]

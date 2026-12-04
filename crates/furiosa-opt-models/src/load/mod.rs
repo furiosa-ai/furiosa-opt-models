@@ -38,6 +38,7 @@ pub use named::Named;
 #[cfg(any(test, feature = "test-support"))]
 pub use shapes::{Shape, Shapes};
 pub use update::{Failed, Update};
+pub use wait::block_on;
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -54,6 +55,7 @@ pub(crate) mod quantization;
 mod tensor;
 mod tuple;
 mod update;
+mod wait;
 
 /// `Self` built from `from`, or, when `Self` is `&mut T`, that `T` changed in place.
 pub trait Load<From>: Sized {

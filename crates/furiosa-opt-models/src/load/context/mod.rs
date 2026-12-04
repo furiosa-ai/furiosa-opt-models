@@ -6,15 +6,14 @@ use std::mem;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
-use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Poll, Wake, Waker};
+use std::task::{Poll, Waker};
 
 use furiosa_opt_std::Error;
 use furiosa_opt_std::prelude::{Device, HbmBuffer, HbmTensor, HostTensor, M, MaterializableScalar};
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 
-use super::{Checkpoint, Children, LoadError, Rule};
+use super::{Checkpoint, Children, LoadError, Rule, block_on};
 use ties::Ties;
 
 mod ties;
@@ -291,23 +290,6 @@ struct Strict {
 
 /// A copy into a leaf's storage, submitted and not yet seen to end; it fails as its leaf.
 type Pending = Pin<Box<dyn Future<Output = Result<(), LoadError>>>>;
-
-#[derive(Default)]
-struct Notify {
-    ready: Mutex<bool>,
-    changed: Condvar,
-}
-
-impl Wake for Notify {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        *self.ready.lock().expect("wake flag lock") = true;
-        self.changed.notify_one();
-    }
-}
 
 impl<'d> Context<'d> {
     /// A traversal at the root; leaves load into HBM of `device`, which a borrow does not need.
@@ -759,34 +741,18 @@ impl<'d> Context<'d> {
         if copies.peek().is_none() {
             return (Ok(()), Vec::new());
         }
-        let notify = Arc::new(Notify::default());
-        let waker = Waker::from(Arc::clone(&notify));
-        let mut context = std::task::Context::from_waker(&waker);
-        let mut first = Ok(());
-        let failed = copies
-            .map(|copy| {
-                let mut copy = std::pin::pin!(copy);
-                let ended = loop {
-                    if let Poll::Ready(ended) = copy.as_mut().poll(&mut context) {
-                        break ended;
-                    }
-                    let ready = notify.ready.lock().expect("wake flag lock");
-                    *notify
-                        .changed
-                        .wait_while(ready, |ready| !*ready)
-                        .expect("wake flag lock") = false;
-                };
-                if let Err(error) = &ended {
-                    self.observe(error);
-                }
-                let failed = ended.is_err();
+        block_on(async {
+            let mut first = Ok(());
+            let mut failed = Vec::new();
+            for copy in copies {
+                let ended = copy.await.inspect_err(|error| self.observe(error));
+                failed.push(ended.is_err());
                 if first.is_ok() {
                     first = ended;
                 }
-                failed
-            })
-            .collect();
-        (first, failed)
+            }
+            (first, failed)
+        })
     }
 
     fn observe(&mut self, error: &LoadError) {
