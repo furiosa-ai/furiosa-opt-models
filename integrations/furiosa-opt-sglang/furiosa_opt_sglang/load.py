@@ -51,7 +51,9 @@ def options(
     score_head = is_sequence_classifier(architectures)
     config = hf_config.to_dict()
     if score_head and config.get("classifier_from_token"):
-        raise NotImplementedError("vocabulary-token reranking is not a sequence score head")
+        raise NotImplementedError(
+            "the Furiosa SGLang adapter does not expose classifier_from_token scores"
+        )
     if not model_config.is_generation and is_generation_model(architectures) and not score_head:
         # SGLang pools the hidden rows of a causal checkpoint's base model.
         base = MODEL_MAPPING_NAMES.get(hf_config.model_type)

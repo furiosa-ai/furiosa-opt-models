@@ -25,13 +25,14 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
     match runner.classifier:
         case Vocabulary():
             raise NotImplementedError(
-                "vLLM does not expose classifier_from_token vocabulary scores"
+                "the Furiosa vLLM adapter does not expose classifier_from_token scores"
             )
-        # Engine Output.SCORES also covers its vocabulary-token classifier conversion.
+        # The engine can convert classifier_from_token to SCORES; this adapter does not route
+        # vLLM's vocabulary-classifier contract to that output.
         case Labels():
             if config.model_config.hf_text_config.to_dict().get("classifier_from_token"):
                 raise NotImplementedError(
-                    "vLLM does not expose classifier_from_token vocabulary scores"
+                    "the Furiosa vLLM adapter does not expose classifier_from_token scores"
                 )
         case None:
             pass
