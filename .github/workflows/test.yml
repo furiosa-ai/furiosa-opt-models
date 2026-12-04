@@ -113,7 +113,7 @@ jobs:
           SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: if-necessary-or-explicit
-        run: bash .github/actions/test/framework.sh vllm 2 4
+        run: bash .github/actions/test/framework.sh vllm
       - name: Run SGLang device tests
         if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
         timeout-minutes: 25
@@ -122,7 +122,7 @@ jobs:
           SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: allow
-        run: bash .github/actions/test/framework.sh sglang 2
+        run: bash .github/actions/test/framework.sh sglang
 
   run:
     needs: device
