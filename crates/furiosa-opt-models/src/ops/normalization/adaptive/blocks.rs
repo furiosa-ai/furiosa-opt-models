@@ -89,38 +89,6 @@ impl<R: AxisName> Block<R> {
         spans: [(usize, usize, usize); 3],
         edge: usize,
     ) -> [[(usize, usize, usize); 3]; 3] {
-        let mut plan = [[(0, 0, 0); 3]; 3];
-        let mut span = 0;
-        while span < 3 {
-            let regions = {
-                let (first, strips, _) = spans[span];
-                let each = Self::SIZE / edge;
-                let end = first + strips;
-                let (start, stop) = (first.div_ceil(each), end / each);
-                if stop <= start {
-                    [(first, strips), (0, 0), (end, 0)]
-                } else {
-                    [
-                        (first, each * start - first),
-                        (start, stop - start),
-                        (each * stop, end - each * stop),
-                    ]
-                }
-            };
-            let mut region = 0;
-            while region < 3 {
-                plan[span][region] = (regions[region].0, regions[region].1, spans[span].2);
-                region += 1;
-            }
-            span += 1;
-        }
-        plan
-    }
-
-    pub(crate) const fn plan_live(
-        spans: [(usize, usize, usize); 3],
-        edge: usize,
-    ) -> [[(usize, usize, usize); 3]; 3] {
         [
             Self::span(spans[0], edge),
             Self::span(spans[1], edge),
