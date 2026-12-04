@@ -140,7 +140,7 @@ Once it logs `Application startup complete`, run one width of the pull-request w
 
 Stop the server with Ctrl+C after the measurement.
 To reproduce the request latency of a task that no command serves, run its contract test, which writes `trace/<org>--<checkpoint>/request.json`.
-CI runs every width of each workload through the [`serving` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/bench/serving/action.yml); [Models](../models/index.md#what-is-measured) lists the workloads.
+The [bench workflow](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/workflows/bench.yml) sweeps the widths of each workload; [Models](../models/index.md#what-is-measured) lists the workloads.
 
 ## Measurement implementation
 

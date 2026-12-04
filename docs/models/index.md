@@ -31,7 +31,7 @@ A model is listed only while it runs in CI, so a listed model runs at its measur
 {% endif %}
 #### {{ model_type }}
 
-| Checkpoint |{% if tasks | length > 1 %} Task |{% endif %} Tier | Weights | KV cache | Kernel and forward | Serving |
+| Checkpoint |{% if tasks | length > 1 %} Task |{% endif %} Scope | Weights | KV cache | Kernel and forward | Serving |
 |---|{% if tasks | length > 1 %}---|{% endif %}---|---|---|:-:|:-:|
 {%- set ns.last = model_type %}
 {%- endif %}
