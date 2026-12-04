@@ -43,6 +43,11 @@ runs:
         COMPILER_SOURCE: ${{ inputs.compiler-source }}
         SDK_SOURCE: ${{ inputs.sdk-source }}
       run: |
+        # Container runners include gh; the host wheel runner may not.
+        if ! command -v gh >/dev/null; then
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -yqq gh
+        fi
         sdk="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/toolchains/ubuntu-24.04-cross-$TOOLCHAIN"
         mkdir -p "$(dirname "$sdk")"
 
