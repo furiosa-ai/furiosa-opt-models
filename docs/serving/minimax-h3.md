@@ -42,6 +42,7 @@ Both frameworks use one control worker to drive four explicitly selected chips; 
     Install the system `ffmpeg` and `ffprobe` tools required by SGLang's H3 output path.
 
     ```bash
+    SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
     FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
     SGLANG_EXTERNAL_MODEL_PACKAGE=furiosa_opt_sglang.minimax_h3 \
     python - <<'PY'
