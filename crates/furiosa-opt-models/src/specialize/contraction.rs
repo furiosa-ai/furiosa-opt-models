@@ -949,35 +949,6 @@ pub(crate) const fn half(rows: usize) -> usize {
     }
 }
 
-/// The row tile `(parts, kept, passes)` of `(input, output)` at `half` rows a cluster: a listed
-/// shape's entry, else [`derived`]'s; a tile that cannot fit fails to compile.
-pub(crate) const fn row_tile(input: usize, output: usize, half: usize) -> (usize, usize, usize) {
-    let tile = 'listed: {
-        let mut at = 0;
-        while at < ROW_TILES.len() {
-            let entry = &ROW_TILES[at];
-            if entry.input == input && entry.output == output && entry.half == half {
-                break 'listed (entry.parts, entry.kept, entry.passes);
-            }
-            at += 1;
-        }
-        derived(input, output, half)
-    };
-    let (parts, kept, passes) = tile;
-    let chunk = input / parts;
-    let outputs = parts / (half / 8) * kept;
-    assert!(
-        input.is_multiple_of(parts)
-            && chunk.is_multiple_of(4)
-            && half * chunk * BF16 <= super::TRF / 2
-            && kept.is_multiple_of(8)
-            && outputs * chunk * BF16 <= SLAB
-            && super::SLICES / parts * outputs * passes == output,
-        "the row tile does not fit the projection",
-    );
-    tile
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct RowConfig {
     /// K groups: the slices whose partials one inter-slice reduction sums.
@@ -991,12 +962,35 @@ pub(crate) struct RowConfig {
 /// slab and slice geometry so a tile that cannot hold fails to compile.
 impl RowConfig {
     pub(crate) const fn new(input: usize, output: usize, rows: usize) -> Self {
-        let (parts, kept, passes) = row_tile(input, output, half(rows));
-        RowConfig {
+        let half = half(rows);
+        let (parts, kept, passes) = 'listed: {
+            let mut at = 0;
+            while at < ROW_TILES.len() {
+                let entry = &ROW_TILES[at];
+                if entry.input == input && entry.output == output && entry.half == half {
+                    break 'listed (entry.parts, entry.kept, entry.passes);
+                }
+                at += 1;
+            }
+            derived(input, output, half)
+        };
+        let config = Self {
             parts,
             kept,
             passes,
-        }
+        };
+        let chunk = input / parts;
+        let outputs = config.outputs(rows);
+        assert!(
+            input.is_multiple_of(parts)
+                && chunk.is_multiple_of(4)
+                && half * chunk * BF16 <= super::TRF / 2
+                && kept.is_multiple_of(8)
+                && outputs * chunk * BF16 <= SLAB
+                && super::SLICES / parts * outputs * passes == output,
+            "the row tile does not fit the projection",
+        );
+        config
     }
 
     /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a
