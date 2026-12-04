@@ -1043,46 +1043,50 @@ mod tests {
             }
         }
 
-        #[tokio::test(flavor = "current_thread")]
-        async fn live_hbm_norm_and_rope_match_fp64_and_preserve_unwritten_rows() {
-            let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-            let module = module(&mut device).await;
-            let positions = positions(&mut device).await;
-            let oracle = Oracle::new();
-            // One compiled entry: empty, grow/shrink primary work, nonzero origin, and documented
-            // partial-edge behavior. Input NaNs start immediately outside initialized norm tiles.
-            for (start, count) in [
-                (41984, 0),
-                (0, 37888),
-                (0, 39936),
-                (0, 38912),
-                (1024, 1024),
-                (1025, 1),
-            ] {
-                let initialized = touched(start, count, 1024);
-                let query = input(&mut device, 0, initialized.clone()).await;
-                let key = input(&mut device, 1, initialized).await;
-                let origin = scalar(&mut device, start).await;
-                let length = scalar(&mut device, count).await;
-                let mut outputs = (
-                    output(&mut device).await,
-                    output(&mut device).await,
-                    output(&mut device).await,
-                    output(&mut device).await,
-                );
-                launch(
-                    live_qk,
-                    (
-                        &mut device,
-                        &module,
-                        (&query, &key, &positions, &origin, &length),
-                        &mut outputs,
-                    ),
-                )
-                .await
-                .unwrap();
-                check(&mut device, outputs, start, count, &oracle).await;
+        mod chips4 {
+            use super::*;
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn live_hbm_norm_and_rope_match_fp64_and_preserve_unwritten_rows() {
+                let _lease = DEVICE.lock().await;
+                let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+                let module = module(&mut device).await;
+                let positions = positions(&mut device).await;
+                let oracle = Oracle::new();
+                // One compiled entry: empty, grow/shrink primary work, nonzero origin, and documented
+                // partial-edge behavior. Input NaNs start immediately outside initialized norm tiles.
+                for (start, count) in [
+                    (41984, 0),
+                    (0, 37888),
+                    (0, 39936),
+                    (0, 38912),
+                    (1024, 1024),
+                    (1025, 1),
+                ] {
+                    let initialized = touched(start, count, 1024);
+                    let query = input(&mut device, 0, initialized.clone()).await;
+                    let key = input(&mut device, 1, initialized).await;
+                    let origin = scalar(&mut device, start).await;
+                    let length = scalar(&mut device, count).await;
+                    let mut outputs = (
+                        output(&mut device).await,
+                        output(&mut device).await,
+                        output(&mut device).await,
+                        output(&mut device).await,
+                    );
+                    launch(
+                        live_qk,
+                        (
+                            &mut device,
+                            &module,
+                            (&query, &key, &positions, &origin, &length),
+                            &mut outputs,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                    check(&mut device, outputs, start, count, &oracle).await;
+                }
             }
         }
     }

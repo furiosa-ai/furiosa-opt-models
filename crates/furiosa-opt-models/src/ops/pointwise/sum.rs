@@ -325,17 +325,21 @@ mod tests {
         }
     }
 
-    /// Every chip's rounded-difference L1 distance and L1 norm agree with independent FP64 sums
-    /// within the FP32 accumulation tolerance. Only lane zero is part of each total's
-    /// contract. Cover three full windows, a single vector, and a short vector-aligned tail.
-    #[tokio::test(flavor = "current_thread")]
-    async fn sums_each_chips_magnitudes() {
-        let _lease = crate::tests::DEVICE.lock().await;
-        matches::<ReferenceRows, ReferenceFeatures>(terms(
-            ReferenceRows::SIZE * ReferenceFeatures::SIZE,
-        ))
-        .await;
-        matches::<Single, Eight>(rounding_terms(Eight::SIZE)).await;
-        matches::<Single, Tail>(rounding_terms(Tail::SIZE)).await;
+    mod chips4 {
+        use super::*;
+
+        /// Every chip's rounded-difference L1 distance and L1 norm agree with independent FP64 sums
+        /// within the FP32 accumulation tolerance. Only lane zero is part of each total's
+        /// contract. Cover three full windows, a single vector, and a short vector-aligned tail.
+        #[tokio::test(flavor = "current_thread")]
+        async fn sums_each_chips_magnitudes() {
+            let _lease = crate::tests::DEVICE.lock().await;
+            matches::<ReferenceRows, ReferenceFeatures>(terms(
+                ReferenceRows::SIZE * ReferenceFeatures::SIZE,
+            ))
+            .await;
+            matches::<Single, Eight>(rounding_terms(Eight::SIZE)).await;
+            matches::<Single, Tail>(rounding_terms(Tail::SIZE)).await;
+        }
     }
 }

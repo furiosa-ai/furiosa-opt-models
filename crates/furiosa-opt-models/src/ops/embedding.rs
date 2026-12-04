@@ -737,59 +737,6 @@ mod tests {
             .to_hbm_view(&mut device.tdma, output.view_mut());
     }
 
-    /// On two chips each holding the table and the ids, each chip gathers the rows one chip does.
-    #[tokio::test]
-    async fn gathers_on_every_chip_of_a_placement() {
-        let mut device = Device::new(forward_two.topology()).unwrap();
-        let values = table::<Served>();
-        let rows = [23, 5, 61, 0, 40, 7, 63, 12];
-        let embedding = Embedding::<Table, Served, Two> {
-            features: PhantomData,
-            weight: Weight::new(
-                HostTensor::<bf16, m![{ Two }, Table, Served]>::from_vec(values.repeat(2))
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-            ),
-        };
-        let offsets =
-            HostTensor::<i32, m![{ Two }, { Packets<Eight> }]>::from_vec(ids(&rows).repeat(2))
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-        let mut output: HbmTensor<bf16, Two, RowMajor<Served, Eight>> =
-            HostTensor::<bf16, m![{ Two }, { RowMajor<Served, Eight> }]>::zero()
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-
-        launch(
-            forward_two,
-            (&mut device, &embedding, &offsets, &mut output),
-        )
-        .await
-        .unwrap();
-
-        let gathered = output
-            .to_host::<m![{ Two }, { RowMajor<Served, Eight> }]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        let bits = |values: &[bf16]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        for (chip, gathered) in gathered
-            .chunks_exact(Eight::SIZE * Served::SIZE)
-            .enumerate()
-        {
-            for (at, row) in rows.into_iter().enumerate() {
-                assert_eq!(
-                    bits(&gathered[at * Served::SIZE..][..Served::SIZE]),
-                    bits(&values[row * Served::SIZE..][..Served::SIZE]),
-                    "chip {chip} token {at} (row {row})"
-                );
-            }
-        }
-    }
-
     #[device(chip = 2)]
     fn launch_two<Vocabulary: AxisName, Hidden: AxisName>(
         device: &mut Device,
@@ -806,64 +753,122 @@ mod tests {
         );
     }
 
-    /// On two chips each holding the table and a launch's ids, the live rows hold their table rows
-    /// on each chip bit for bit: 645 rows of a model's width, a gather of a whole span, one of a
-    /// block and a short rest.
-    #[tokio::test]
-    async fn launches_on_every_chip_of_a_placement() {
-        let mut device = Device::new(launch_two.topology()).unwrap();
-        let values = table::<Model>();
-        let tokens: Vec<i32> = (0..Capacity::SIZE)
-            .map(|row| ((row * 37 + 11) % Table::SIZE) as i32)
-            .collect();
-        let live_rows = 512 + 128 + 5;
-        let embedding = Embedding::<Table, Model, Two> {
-            features: PhantomData,
-            weight: Weight::new(
-                HostTensor::<bf16, m![{ Two }, Table, Model]>::from_vec(values.repeat(2))
+    mod chips2 {
+        use super::*;
+
+        /// On two chips each holding the table and the ids, each chip gathers the rows one chip does.
+        #[tokio::test]
+        async fn gathers_on_every_chip_of_a_placement() {
+            let mut device = Device::new(forward_two.topology()).unwrap();
+            let values = table::<Served>();
+            let rows = [23, 5, 61, 0, 40, 7, 63, 12];
+            let embedding = Embedding::<Table, Served, Two> {
+                features: PhantomData,
+                weight: Weight::new(
+                    HostTensor::<bf16, m![{ Two }, Table, Served]>::from_vec(values.repeat(2))
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap(),
+                ),
+            };
+            let offsets =
+                HostTensor::<i32, m![{ Two }, { Packets<Eight> }]>::from_vec(ids(&rows).repeat(2))
                     .to_hbm(&mut device.pdma)
                     .await
-                    .unwrap(),
-            ),
-        };
-        let ids = HostTensor::<i32, m![{ Two }, { Packets<Capacity> }]>::from_vec(tokens.repeat(2))
-            .to_hbm(&mut device.pdma)
+                    .unwrap();
+            let mut output: HbmTensor<bf16, Two, RowMajor<Served, Eight>> =
+                HostTensor::<bf16, m![{ Two }, { RowMajor<Served, Eight> }]>::zero()
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap();
+
+            launch(
+                forward_two,
+                (&mut device, &embedding, &offsets, &mut output),
+            )
             .await
             .unwrap();
-        let rows = HostTensor::<i32, m![{ Two }, 1]>::from_vec([live_rows as i32; 2])
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let mut output: HbmTensor<bf16, Two, Blocked<Model, Capacity>> =
-            HostTensor::<bf16, m![{ Two }, { Blocked<Model, Capacity> }]>::zero()
+
+            let gathered = output
+                .to_host::<m![{ Two }, { RowMajor<Served, Eight> }]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let bits = |values: &[bf16]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            for (chip, gathered) in gathered
+                .chunks_exact(Eight::SIZE * Served::SIZE)
+                .enumerate()
+            {
+                for (at, row) in rows.into_iter().enumerate() {
+                    assert_eq!(
+                        bits(&gathered[at * Served::SIZE..][..Served::SIZE]),
+                        bits(&values[row * Served::SIZE..][..Served::SIZE]),
+                        "chip {chip} token {at} (row {row})"
+                    );
+                }
+            }
+        }
+
+        /// On two chips each holding the table and a launch's ids, the live rows hold their table rows
+        /// on each chip bit for bit: 645 rows of a model's width, a gather of a whole span, one of a
+        /// block and a short rest.
+        #[tokio::test]
+        async fn launches_on_every_chip_of_a_placement() {
+            let mut device = Device::new(launch_two.topology()).unwrap();
+            let values = table::<Model>();
+            let tokens: Vec<i32> = (0..Capacity::SIZE)
+                .map(|row| ((row * 37 + 11) % Table::SIZE) as i32)
+                .collect();
+            let live_rows = 512 + 128 + 5;
+            let embedding = Embedding::<Table, Model, Two> {
+                features: PhantomData,
+                weight: Weight::new(
+                    HostTensor::<bf16, m![{ Two }, Table, Model]>::from_vec(values.repeat(2))
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap(),
+                ),
+            };
+            let ids =
+                HostTensor::<i32, m![{ Two }, { Packets<Capacity> }]>::from_vec(tokens.repeat(2))
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap();
+            let rows = HostTensor::<i32, m![{ Two }, 1]>::from_vec([live_rows as i32; 2])
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
+            let mut output: HbmTensor<bf16, Two, Blocked<Model, Capacity>> =
+                HostTensor::<bf16, m![{ Two }, { Blocked<Model, Capacity> }]>::zero()
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap();
 
-        launch(
-            launch_two,
-            (&mut device, &embedding, &ids, &rows, &mut output),
-        )
-        .await
-        .unwrap();
-
-        let output = output
-            .to_host::<m![{ Two }, { RowMajor<Model, Capacity> }]>(&mut device.pdma)
+            launch(
+                launch_two,
+                (&mut device, &embedding, &ids, &rows, &mut output),
+            )
             .await
-            .unwrap()
-            .into_vec();
-        let bits = |values: &[bf16]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        for (chip, copy) in output
-            .chunks_exact(Capacity::SIZE * Model::SIZE)
-            .enumerate()
-        {
-            for (at, &token) in tokens.iter().take(live_rows).enumerate() {
-                let row = token as usize;
-                assert_eq!(
-                    bits(&copy[at * Model::SIZE..][..Model::SIZE]),
-                    bits(&values[row * Model::SIZE..][..Model::SIZE]),
-                    "chip {chip} token {at} (row {row})"
-                );
+            .unwrap();
+
+            let output = output
+                .to_host::<m![{ Two }, { RowMajor<Model, Capacity> }]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let bits = |values: &[bf16]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            for (chip, copy) in output
+                .chunks_exact(Capacity::SIZE * Model::SIZE)
+                .enumerate()
+            {
+                for (at, &token) in tokens.iter().take(live_rows).enumerate() {
+                    let row = token as usize;
+                    assert_eq!(
+                        bits(&copy[at * Model::SIZE..][..Model::SIZE]),
+                        bits(&values[row * Model::SIZE..][..Model::SIZE]),
+                        "chip {chip} token {at} (row {row})"
+                    );
+                }
             }
         }
     }
@@ -926,45 +931,49 @@ mod tests {
         .to_hbm(&mut device.tdma)
     }
 
-    /// The live tokens of a partial launch, one whole row group and part of the next, each copy
-    /// their table row bit for bit in the decoder's feature mapping.
-    #[tokio::test]
-    async fn writes_the_rows_of_live_tokens() {
-        let mut device = Device::new(live.topology()).unwrap();
-        let values = table::<Served>();
-        let tokens: Vec<usize> = (0..Sixteen::SIZE)
-            .map(|row| (row * 37 + 11) % Table::SIZE)
-            .collect();
-        let embedding =
-            embedding::<Table, Served>(&mut device, HostTensor::from_vec(values.clone()))
+    mod chips4 {
+        use super::*;
+
+        /// The live tokens of a partial launch, one whole row group and part of the next, each copy
+        /// their table row bit for bit in the decoder's feature mapping.
+        #[tokio::test]
+        async fn writes_the_rows_of_live_tokens() {
+            let mut device = Device::new(live.topology()).unwrap();
+            let values = table::<Served>();
+            let tokens: Vec<usize> = (0..Sixteen::SIZE)
+                .map(|row| (row * 37 + 11) % Table::SIZE)
+                .collect();
+            let embedding =
+                embedding::<Table, Served>(&mut device, HostTensor::from_vec(values.clone()))
+                    .await
+                    .unwrap();
+            let ids =
+                HostTensor::<i32, Packets<Sixteen>>::from_vec(tokens.iter().map(|&row| row as i32))
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap();
+            let live_rows = 11;
+            let rows = count(live_rows).to_hbm(&mut device.pdma).await.unwrap();
+            let output = launch(live, (&mut device, &embedding, &rows, &ids))
                 .await
-                .unwrap();
-        let ids =
-            HostTensor::<i32, Packets<Sixteen>>::from_vec(tokens.iter().map(|&row| row as i32))
-                .to_hbm(&mut device.pdma)
+                .unwrap()
+                .to_host::<RowMajor<Served, Sixteen>>(&mut device.pdma)
                 .await
-                .unwrap();
-        let live_rows = 11;
-        let rows = count(live_rows).to_hbm(&mut device.pdma).await.unwrap();
-        let output = launch(live, (&mut device, &embedding, &rows, &ids))
-            .await
-            .unwrap()
-            .to_host::<RowMajor<Served, Sixteen>>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        for (at, row) in tokens.into_iter().take(live_rows).enumerate() {
-            assert_eq!(
-                output[at * Served::SIZE..][..Served::SIZE]
-                    .iter()
-                    .map(|value| value.to_bits())
-                    .collect::<Vec<_>>(),
-                values[row * Served::SIZE..][..Served::SIZE]
-                    .iter()
-                    .map(|value| value.to_bits())
-                    .collect::<Vec<_>>(),
-                "token {at} (row {row})"
-            );
+                .unwrap()
+                .into_vec();
+            for (at, row) in tokens.into_iter().take(live_rows).enumerate() {
+                assert_eq!(
+                    output[at * Served::SIZE..][..Served::SIZE]
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    values[row * Served::SIZE..][..Served::SIZE]
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    "token {at} (row {row})"
+                );
+            }
         }
     }
 }

@@ -154,84 +154,88 @@ mod tests {
         distance.forward(device, (), &mut (((), ()), ()), (&operands, &norm))
     }
 
-    /// Each chip's prefix L1 norm and rounded-difference distance agree with independent FP64
-    /// sums at the ordinary 1e-5 tolerance. NaN suffix rows must never affect either sum, including
-    /// an empty prefix; each intermediate prefix and the full allocation use the same geometry.
-    #[tokio::test(flavor = "current_thread")]
-    async fn sums_only_initialized_prefixes() {
-        let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(magnitudes.topology()).unwrap();
-        let elements = Capacity::SIZE * ReferenceFeatures::SIZE;
-        let (left, right) = rounding_terms(elements);
-        let distance = (Sum(Then(Subtract, Abs)), Sum(Abs));
-        for rows in [0, 64, 128, 192, Capacity::SIZE] {
-            let prefix = BlockPrefix::<(), Capacity, Block>::try_over(rows).unwrap();
-            let active = prefix.rows() * ReferenceFeatures::SIZE;
-            let expected: Vec<(f64, f64)> = (0..4)
-                .map(|chip| {
-                    left.iter()
-                        .zip(&right)
-                        .skip(chip * elements)
-                        .take(active)
-                        .fold((0.0_f64, 0.0_f64), |(distance, norm), (left, right)| {
-                            let difference = bf16::from_f32(left.to_f32() - right.to_f32());
-                            (
-                                distance + f64::from(difference.to_f32().abs()),
-                                norm + f64::from(right.to_f32().abs()),
-                            )
-                        })
-                })
-                .collect();
-            let mut left = left.clone();
-            let mut right = right.clone();
-            for chip in 0..4 {
-                left[chip * elements + active..(chip + 1) * elements]
-                    .fill(bf16::from_f32(f32::NAN));
-                right[chip * elements + active..(chip + 1) * elements]
-                    .fill(bf16::from_f32(f32::NAN));
-            }
-            let left: Input = Host::<Capacity, ReferenceFeatures>::from_vec(left)
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-            let right: Input = Host::<Capacity, ReferenceFeatures>::from_vec(right)
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-            let blocks: Value<Chips> =
-                HostTensor::<i32, m![1]>::from_vec([i32::try_from(prefix.blocks()).unwrap()])
+    mod chips4 {
+        use super::*;
+
+        /// Each chip's prefix L1 norm and rounded-difference distance agree with independent FP64
+        /// sums at the ordinary 1e-5 tolerance. NaN suffix rows must never affect either sum, including
+        /// an empty prefix; each intermediate prefix and the full allocation use the same geometry.
+        #[tokio::test(flavor = "current_thread")]
+        async fn sums_only_initialized_prefixes() {
+            let _lease = crate::tests::DEVICE.lock().await;
+            let mut device = Device::new(magnitudes.topology()).unwrap();
+            let elements = Capacity::SIZE * ReferenceFeatures::SIZE;
+            let (left, right) = rounding_terms(elements);
+            let distance = (Sum(Then(Subtract, Abs)), Sum(Abs));
+            for rows in [0, 64, 128, 192, Capacity::SIZE] {
+                let prefix = BlockPrefix::<(), Capacity, Block>::try_over(rows).unwrap();
+                let active = prefix.rows() * ReferenceFeatures::SIZE;
+                let expected: Vec<(f64, f64)> = (0..4)
+                    .map(|chip| {
+                        left.iter()
+                            .zip(&right)
+                            .skip(chip * elements)
+                            .take(active)
+                            .fold((0.0_f64, 0.0_f64), |(distance, norm), (left, right)| {
+                                let difference = bf16::from_f32(left.to_f32() - right.to_f32());
+                                (
+                                    distance + f64::from(difference.to_f32().abs()),
+                                    norm + f64::from(right.to_f32().abs()),
+                                )
+                            })
+                    })
+                    .collect();
+                let mut left = left.clone();
+                let mut right = right.clone();
+                for chip in 0..4 {
+                    left[chip * elements + active..(chip + 1) * elements]
+                        .fill(bf16::from_f32(f32::NAN));
+                    right[chip * elements + active..(chip + 1) * elements]
+                        .fill(bf16::from_f32(f32::NAN));
+                }
+                let left: Input = Host::<Capacity, ReferenceFeatures>::from_vec(left)
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap();
-            let (distances, norms) = launch(
-                magnitudes,
-                (&mut device, &distance, (&left, &right), &blocks),
-            )
-            .await
-            .unwrap();
-            let read = async |device: &mut Device, total: Total<Chips>| {
-                total
-                    .to_host::<m![{ Symbol<Shard<4>> }, 1 # 8]>(&mut device.pdma)
+                let right: Input = Host::<Capacity, ReferenceFeatures>::from_vec(right)
+                    .to_hbm(&mut device.pdma)
                     .await
-                    .unwrap()
-                    .into_vec()
-                    .chunks_exact(8)
-                    .map(|chip| f64::from(chip[0]))
-                    .collect::<Vec<_>>()
-            };
-            let (distances, norms) = (
-                read(&mut device, distances).await,
-                read(&mut device, norms).await,
-            );
-            for chip in 0..4 {
-                let (distance, norm) = expected[chip];
-                let close = |got: f64, want: f64| (got - want).abs() <= want * 1e-5;
-                assert!(
-                    close(distances[chip], distance) && close(norms[chip], norm),
-                    "{rows} prefix rows, chip {chip}: ({}, {}) against ({distance}, {norm})",
-                    distances[chip],
-                    norms[chip]
+                    .unwrap();
+                let blocks: Value<Chips> =
+                    HostTensor::<i32, m![1]>::from_vec([i32::try_from(prefix.blocks()).unwrap()])
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap();
+                let (distances, norms) = launch(
+                    magnitudes,
+                    (&mut device, &distance, (&left, &right), &blocks),
+                )
+                .await
+                .unwrap();
+                let read = async |device: &mut Device, total: Total<Chips>| {
+                    total
+                        .to_host::<m![{ Symbol<Shard<4>> }, 1 # 8]>(&mut device.pdma)
+                        .await
+                        .unwrap()
+                        .into_vec()
+                        .chunks_exact(8)
+                        .map(|chip| f64::from(chip[0]))
+                        .collect::<Vec<_>>()
+                };
+                let (distances, norms) = (
+                    read(&mut device, distances).await,
+                    read(&mut device, norms).await,
                 );
+                for chip in 0..4 {
+                    let (distance, norm) = expected[chip];
+                    let close = |got: f64, want: f64| (got - want).abs() <= want * 1e-5;
+                    assert!(
+                        close(distances[chip], distance) && close(norms[chip], norm),
+                        "{rows} prefix rows, chip {chip}: ({}, {}) against ({distance}, {norm})",
+                        distances[chip],
+                        norms[chip]
+                    );
+                }
             }
         }
     }
