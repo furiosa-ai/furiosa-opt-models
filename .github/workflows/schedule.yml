@@ -35,8 +35,74 @@ jobs:
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
 
+  model-correctness:
+    needs: [build, test, bench]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: furiosa-opt-models-rngd8-container
+    container:
+      image: ${{ needs.build.outputs.image }}
+      credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TOOLCHAIN: nightly-2026-05-01
+      CACHE_URI: ${{ vars.CACHE_URI }}
+      AWS_REGION: ap-northeast-2
+      HF_HOME: /root/.cache/huggingface
+      XDG_CACHE_HOME: /root/.cache
+    timeout-minutes: 180
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with: {ref: '${{ github.sha }}'}
+
+      - name: Configure cache paths
+        uses: ./.github/actions/cache/paths
+        with: {fork: 'false'}
+
+      - name: Install SDK and nextest
+        uses: ./.github/actions/setup/toolchain
+        with: {sdk-source: '${{ needs.build.outputs.sdk-source }}', nextest: 'true'}
+
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
+        with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
+      - name: Fetch pinned Qwen checkpoints
+        uses: ./.github/actions/setup/checkpoints
+        with: {checkpoint: 'Qwen/Qwen3-8B'}
+
+      - name: Fetch pinned block-FP8 checkpoint
+        uses: ./.github/actions/setup/checkpoints
+        with: {checkpoint: 'furiosa-ai/Qwen3-8B-FP8'}
+
+      - name: Download Rust test archive from S3
+        if: needs.build.outputs.archive-source == 's3'
+        run: >-
+          uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION"
+          "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
+          rust.tar.zst --only-show-errors
+
+      - name: Download Rust test archive
+        if: needs.build.outputs.archive-source == 'artifact'
+        uses: actions/download-artifact@v4
+        with: {name: build-rust}
+
+      - name: Install numpy for Rust bindings
+        run: |
+          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" numpy
+
+      - name: Run answer-key model correctness tests
+        env:
+          FURIOSA_OPT_PROFILE: info
+        run: |
+          IFS='|' read -r libdir pyhome purelib < <(python -c 'import sys, sysconfig; print(sysconfig.get_config_var("LIBDIR"), sys.base_prefix, sysconfig.get_path("purelib"), sep="|")')
+          export LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
+          cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 1 \
+            -E 'test(/^(qwen3_8b_bf16_logits_match_the_answer_key|qwen3_8b_block_fp8_logits_match_the_answer_key|scores_the_prompt_and_continues_with_w4a16_logits)$/)'
+
   record:
-    needs: [test, bench]
+    needs: [test, bench, model-correctness]
     uses: ./.github/workflows/record.yml
     permissions: {actions: read, contents: read}
     with:
