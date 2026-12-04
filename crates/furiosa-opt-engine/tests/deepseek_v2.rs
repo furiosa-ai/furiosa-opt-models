@@ -40,6 +40,52 @@ fn deepseek_v2_lite_loads_strictly() {
 
 // # Configs
 
+/// Extra YaRN fields neither override the compiled rotation nor restrict admission.
+#[test]
+fn ignores_extra_yarn_fields() {
+    let mut document = DEEPSEEK_V2_LITE.config();
+    document["rope_scaling"]["attention_factor"] = json!(2.0);
+    document["rope_scaling"]["truncate"] = json!(false);
+    Size::<"Lite">::parse(&document).unwrap();
+    document["rope_scaling"]["attention_factor"] = json!("ignored");
+    Size::<"Lite">::parse(&document).unwrap();
+}
+
+/// The declared context is required, accepts zero, and refuses null.
+#[test]
+fn distinguishes_context_presence() {
+    let mut document = DEEPSEEK_V2_LITE.config();
+    document["max_position_embeddings"] = json!(0);
+    Size::<"Lite">::parse(&document).unwrap();
+    document["max_position_embeddings"] = serde_json::Value::Null;
+    let error = Size::<"Lite">::parse(&document).map(drop).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "max_position_embeddings: invalid type: null, expected usize"
+    );
+    document
+        .as_object_mut()
+        .unwrap()
+        .remove("max_position_embeddings");
+    let error = Size::<"Lite">::parse(&document).map(drop).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "missing field `max_position_embeddings`");
+}
+
+/// Unsupported scaling is refused by kind before asking for its parameters.
+#[test]
+fn refuses_incomplete_linear() {
+    let mut document = DEEPSEEK_V2_LITE.config();
+    document["rope_scaling"] = json!({"rope_type": "linear"});
+    let error = Size::<"Lite">::parse(&document).map(drop).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        error.to_string(),
+        "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN"
+    );
+}
+
 /// The size parses its published checkpoint's config, and the same rotation in Transformers 5's
 /// spelling and under vLLM's name for DeepSeek's YaRN.
 #[test]
