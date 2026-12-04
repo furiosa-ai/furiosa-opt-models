@@ -11,6 +11,7 @@ them as with its blocks in the device cache.
 from __future__ import annotations
 
 import urllib.request
+from collections.abc import Iterable
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, final
 
@@ -128,6 +129,40 @@ def jobs(*copies: Copies) -> worker.Jobs:
     for job_id, transfer in enumerate(copies):
         running.submit(job_id, [transfer], 64)
     return running
+
+
+def test_coalesced_loads_submit_once_in_order_and_record_requests() -> None:
+    from vllm.v1.kv_offload.base import GPULoadStoreSpec
+
+    class Host:
+        def __init__(self) -> None:
+            self.submissions: list[list[tuple[int, object, object]]] = []
+
+        def submit_loads(self, jobs: Iterable[tuple[int, object, object]]) -> None:
+            self.submissions.append(list(jobs))
+
+        def submit_load(self, *_args: object) -> None:
+            pytest.fail("coalescing should submit all step loads together")
+
+    host = Host()
+    offloader = worker.Worker(host, coalescing=True)
+    source_a, source_b = object(), object()
+    destination_a = GPULoadStoreSpec(block_ids=[1], group_sizes=[1], block_indices=[0])
+    destination_b = GPULoadStoreSpec(block_ids=[2], group_sizes=[1], block_indices=[0])
+    loads = {
+        7: SimpleNamespace(src_spec=source_a, dst_spec=destination_a, req_id="request-a"),
+        3: SimpleNamespace(src_spec=source_b, dst_spec=destination_b, req_id="request-b"),
+    }
+
+    offloader.start(SimpleNamespace(load_jobs=loads, store_jobs={}))
+
+    assert host.submissions == [
+        [
+            (7, source_a, destination_a),
+            (3, source_b, destination_b),
+        ]
+    ]
+    assert offloader.loads == {7: "request-a", 3: "request-b"}
 
 
 def test_reports_each_job_once_it_ends() -> None:
@@ -392,6 +427,90 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
     )
     with pytest.raises(ValueError, match="not the engine page byte-for-byte"):
         worker.Host(cache, 1, spec, SimpleNamespace(), cache_config, (0,))
+
+
+@pytest.mark.parametrize(
+    ("budget_bytes", "fits"),
+    [(4 * 8, True), (3 * 8, False)],
+    ids=["exact-page-capacity", "one-page-short"],
+)
+def test_vllm_host_requires_budget_for_every_offload_page(
+    monkeypatch, budget_bytes: int, fits: bool
+) -> None:
+    allocations: list[tuple[int, int, int | None]] = []
+    shutdowns: list[str] = []
+
+    class Copier:
+        def __init__(self, _cache: object, *, layout: object) -> None:
+            self.layout = layout
+
+        def shutdown(self) -> None:
+            shutdowns.append("copier")
+
+    class HostBufferPool:
+        MAX_PACKED_ALLOCATION_BYTES = 256 << 20
+
+        @staticmethod
+        def buffer_count_for_budget(buffer_bytes: int, budget: int) -> int:
+            return budget // buffer_bytes
+
+        def __init__(
+            self,
+            buffer_bytes: int,
+            buffer_count: int,
+            *,
+            max_packed_allocation_bytes: int,
+        ) -> None:
+            allocations.append((buffer_bytes, buffer_count, max_packed_allocation_bytes))
+
+    monkeypatch.setattr(worker.engine, "Copier", Copier, raising=False)
+    monkeypatch.setattr(worker.engine, "HostBufferPool", HostBufferPool, raising=False)
+    monkeypatch.setattr(worker.host_pool, "register", lambda *_args: None)
+    monkeypatch.setattr(worker.host_pool, "unregister", lambda *_args: None)
+
+    group = KVCacheGroupSpec(
+        layer_names=["layers.0"],
+        kv_cache_spec=FullAttentionSpec(
+            block_size=2,
+            num_kv_heads=1,
+            head_size=2,
+            dtype=torch.uint8,
+        ),
+    )
+    cache_config = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group])
+    cache_spec = SimpleNamespace(
+        pools=[SimpleNamespace(bytes=8)],
+        groups=[SimpleNamespace(pool=0, layers=[0], logical_group=0)],
+    )
+    layout = SimpleNamespace(buffer_bytes=8, layer_ranges=[[(0, 8)]])
+    cache = SimpleNamespace(
+        blocks=4,
+        layers=[bytearray(32)],
+        spec=cache_spec,
+        layout=lambda _groups: layout,
+    )
+    config = SimpleNamespace(
+        canonical_layout=False,
+        parallel=SimpleNamespace(is_parallelism_agnostic=False),
+        engine_id="host-budget-test",
+    )
+    spec = SimpleNamespace(
+        blocks_per_chunk=2,
+        num_chunks=2,
+        kv_bytes_per_chunk=16,
+        extra_config={"cpu_bytes_to_use": budget_bytes},
+        config=config,
+    )
+
+    if fits:
+        host = worker.Host(cache, 1, spec, SimpleNamespace(), cache_config, (0,))
+        assert allocations == [(8, 4, 256 << 20)]
+        host.shutdown()
+    else:
+        with pytest.raises(ValueError, match="exceed the host page budget"):
+            worker.Host(cache, 1, spec, SimpleNamespace(), cache_config, (0,))
+        assert allocations == []
+        assert shutdowns == ["copier"]
 
 
 def test_vllm_tiering_uses_engine_owned_primary_layout(tmp_path) -> None:
