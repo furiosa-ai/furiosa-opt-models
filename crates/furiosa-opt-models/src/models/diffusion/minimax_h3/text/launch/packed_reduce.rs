@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 axes![Two = 2];
-type Tile = Rows<16>;
+type Tile = Rows<32>;
 #[derive(Clone, Debug)]
 struct Passes<R>(PhantomData<R>);
 
@@ -17,10 +17,10 @@ impl<R: AxisName> AxisName for Passes<R> {
     const SIZE: usize = R::SIZE / Tile::SIZE;
 }
 
-type Clusters = m![Tile / 8];
-type Slices<W> = m![Tile % 8 / 2, W / 128 # 64];
-type Elements<W> = m![Tile % 2, W % 128];
-type Time<W> = m![Tile % 2, W % 128 / 8];
+type Clusters = m![Tile / 16];
+type Slices<W> = m![Tile % 16 / 4, W / 128 # 64];
+type Elements<W> = m![Tile % 4, W % 128];
+type Time<W> = m![Tile % 4, W % 128 / 8];
 type Lanes<W> = m![W % 8];
 type Packed<D, W, const N: usize> = DmTensor<D, ChipMap<N>, Clusters, Slices<W>, Elements<W>>;
 
@@ -62,7 +62,7 @@ pub(super) fn add_to<R: AxisName, W: AxisName, const N: usize>(
             .tile::<m![{ Symbol<Passes<R>> }], 1, RowTile<R, W>>(pass)
             .to_dm(&mut device.tdma);
         let added: Packed<bf16, W, N> =
-            Add::of::<m![Tile % 2], m![W % 128 / 8], Lanes<W>, Term, _, _, _, _>(
+            Add::of::<m![Tile % 4], m![W % 128 / 8], Lanes<W>, Term, _, _, _, _>(
                 device,
                 (&residual, &rounded),
             )
@@ -126,7 +126,7 @@ fn reduce<W: AxisName, const N: usize>(
         .collect::<Time<W>, Lanes<W>>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Tile % 2, W % 128 / 4], m![W % 4]>()
+        .vector_narrow_split::<m![Tile % 4, W % 128 / 4], m![W % 4]>()
         .vector_fp_binary(FpBinaryOp::AddF, &high)
         .vector_widen_concat::<Time<W>, Lanes<W>>()
         .vector_final()
