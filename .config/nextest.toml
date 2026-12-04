@@ -1,5 +1,14 @@
-# A test that wants chips another test holds fails with `Reserved`; it retries once they free.
 [profile.ci]
-test-threads = 4
 fail-fast = false
-retries = { backoff = "exponential", count = 6, delay = "2s", max-delay = "30s", jitter = true }
+
+[[profile.ci.overrides]]
+filter = 'test(/::chips2::/)'
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = 'test(/::chips4::/)'
+threads-required = 4
+
+[[profile.ci.overrides]]
+filter = 'test(/::chips8::/)'
+threads-required = 8

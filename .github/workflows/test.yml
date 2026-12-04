@@ -67,13 +67,33 @@ jobs:
           print(f'lib={sysconfig.get_config_var("LIBDIR")}:{os.environ["LD_LIBRARY_PATH"]}')
           print(f'home={sys.base_prefix}')
           print(f'packages={sysconfig.get_path("purelib")}')
-          PY
+           PY
+      - name: Count RNGD chips
+        id: chips
+        run: |
+          shopt -s nullglob
+          nodes=(/dev/rngd/npu*mgmt)
+          if ((${#nodes[@]} == 0)); then
+            echo 'No RNGD management devices found' >&2
+            exit 1
+          fi
+          echo "count=${#nodes[@]}" >> "$GITHUB_OUTPUT"
       - name: Run Rust device tests
+        timeout-minutes: 20
         env:
+          CHIPS: ${{ steps.chips.outputs.count }}
           LD_LIBRARY_PATH: ${{ steps.python.outputs.lib }}
           PYTHONHOME: ${{ steps.python.outputs.home }}
           PYTHONPATH: ${{ steps.python.outputs.packages }}
-        run: cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . --run-ignored all -E 'not test(/_forward$/)'
+        run: |
+          filter='not test(/_forward$/)'
+          for required in 2 4 8; do
+            if ((CHIPS < required)); then
+              filter+=" and not test(/::chips${required}::/)"
+            fi
+          done
+          cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . \
+            --run-ignored all --test-threads "$CHIPS" -E "$filter"
 
   frameworks:
     name: ${{ matrix.framework }}
