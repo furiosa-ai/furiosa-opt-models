@@ -88,6 +88,21 @@ def served(module: Module) -> tuple[Model, Decoder, Cache]:
             raise NotImplementedError("the memory saver moves the memory of a decoder only")
 
 
+def reload(module: Module) -> None:
+    """Load the checkpoint again, keeping the old host copy until the new weights load."""
+    if "weights" in module.asleep:
+        raise RuntimeError("resume the weights first")
+    model, decoder, _ = served(module)
+    mapped = decoder.checkpoint.mapped()
+    copy = mapped.read() if decoder.copy is not None else None
+    decoder.device.synchronize()
+    released = replace(decoder, model=None)
+    module.loaded = replace(model, core=released)
+    del model, decoder
+    loaded = replace(released, copy=copy).loaded(mapped if copy is None else copy)
+    module.loaded = replace(module.loaded, core=loaded)
+
+
 def release(module: Module, tags: Collection[str] | None, flush: Callable[[], bool]) -> None:
     """Release the memory of the awake `tags`, or of every tag when none are named, as SGLang
     names them; `flush` drops SGLang's cache."""
