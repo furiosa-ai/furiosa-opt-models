@@ -32,8 +32,9 @@ def register() -> None:
     from furiosa_opt_sglang.offload import Strategy
     from furiosa_opt_sglang.paging import assign
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
-    from furiosa_opt_sglang.request import refuse_weights, render, validate_request, validate_rpc
+    from furiosa_opt_sglang.request import render, validate_request
     from furiosa_opt_sglang.residency import Adapter
+    from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
 
     def unbound(*, device: str) -> None:
@@ -63,13 +64,6 @@ def register() -> None:
     ) -> TorchMemorySaverAdapter:
         return Adapter() if enable else create(False)
 
-    def bind(_result: None, updater: SchedulerWeightUpdaterManager) -> None:
-        # SGLang leaves the updater's worker untyped; the plugin replaces SGLang's worker.
-        if isinstance(updater.memory_saver_adapter, Adapter):
-            updater.memory_saver_adapter.bind(
-                cast("Worker", updater.tp_worker).runner.model, updater.flush_cache
-            )
-
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
     ENCODERS_BY_TYPE[torch.Tensor] = cast(
         "Callable[[torch.Tensor], list[float]]", torch.Tensor.tolist
@@ -77,27 +71,6 @@ def register() -> None:
     # Transformers and SGLang leave their registries' entry parameters untyped.
     configure = cast("Callable[..., None]", AutoConfig.register)
     install = cast("Callable[..., None]", HookRegistry.register)
-    install("sglang.srt.entrypoints.engine.Engine.collective_rpc", validate_rpc, HookType.BEFORE)
-
-    for operation in (
-        "update_weights_from_disk",
-        "update_weights_from_tensor",
-        "update_weights_from_distributed",
-        "update_weights_from_ipc",
-        "get_weights_by_name",
-        "check_weights",
-        "begin_weight_update",
-        "end_weight_update",
-        "init_weights_update_group",
-        "destroy_weights_update_group",
-        "init_weights_send_group_for_remote_instance",
-        "send_weights_to_remote_instance",
-    ):
-        install(
-            f"sglang.srt.managers.tokenizer_manager.TokenizerManager.{operation}",
-            refuse_weights,
-            HookType.BEFORE,
-        )
 
     # SGLang schedules a recurrent model's cache only for configurations it knows as linear
     # attention.
@@ -163,7 +136,7 @@ def register() -> None:
             HookType.AROUND,
             saver,
         ),
-        (f"{manager}.__post_init__", HookType.AFTER, bind),
+        (manager, HookType.REPLACE, Controls),
         # Watermarking keeps every other check SGLang makes of its options.
         (
             "sglang.srt.arg_groups.validation_hook.check_watermark_server_args",

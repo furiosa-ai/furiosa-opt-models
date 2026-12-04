@@ -33,6 +33,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Online quantization | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Quantize a BF16 checkpoint at load](#quantize-a-bf16-checkpoint-at-load) |
 | KV cache offloading | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Offload the KV cache to host memory](#offload-the-kv-cache-to-host-memory) |
 | Sleep mode | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> (without speculative decoding) | [Put the server to sleep](#put-the-server-to-sleep) |
+| Reload weights | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reload the served checkpoint](#put-the-server-to-sleep) |
 | Long contexts, up to the compiled window | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve long contexts](#serve-long-contexts) |
 | Context extension past the trained length | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Extend the context past the trained length](#extend-the-context-past-the-trained-length) |
 | Tensor parallelism over a compiled chip count | <span class="support support-yes">Supported</span> (Mistral NeMo FP8 on two chips) | <span class="support support-no">Not yet</span> | [MiniMax H3](minimax-h3.md#serving) uses four chips through one vLLM-Omni worker |
@@ -218,6 +219,11 @@ Without the copy, waking reads the checkpoint's files as they are then.
     Releasing the weights alone keeps what the cache held, unless the weights come back from the files, which may then hold weights other than those the cache rows were computed with.
     A resume that fails, such as from files that no longer hold the checkpoint, stops the server, as any scheduler error does in SGLang.
     Without `--enable-memory-saver`, releasing frees nothing, as in SGLang; with speculative decoding, the memory saver is refused.
+    `update_weights_from_disk` rereads only the served checkpoint's files with `load_format=auto`, the default.
+    Resume released weights before reloading.
+    Reload frees the old device weights before loading new ones and replaces the host copy, if enabled, only after the load succeeds.
+    If the device load fails, no weights remain on the device; retry the reload after fixing the cause.
+    The engine does not load weights from tensors, distributed updates, or IPC, and does not expose its device weights for inspection or export.
 
 ## Quantize a BF16 checkpoint at load
 
