@@ -22,16 +22,14 @@ env:
   UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
 
 jobs:
-  rust:
+  device:
     runs-on: furiosa-opt-models-rngd4-container
     container:
       image: ghcr.io/${{ github.repository }}-runner:latest
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    timeout-minutes: 20
-    env:
-      FURIOSA_OPT_PROFILE: info
+    timeout-minutes: 70
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -67,7 +65,7 @@ jobs:
           print(f'lib={sysconfig.get_config_var("LIBDIR")}:{os.environ["LD_LIBRARY_PATH"]}')
           print(f'home={sys.base_prefix}')
           print(f'packages={sysconfig.get_path("purelib")}')
-           PY
+          PY
       - name: Count RNGD chips
         id: chips
         run: |
@@ -78,10 +76,19 @@ jobs:
             exit 1
           fi
           echo "count=${#nodes[@]}" >> "$GITHUB_OUTPUT"
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          name: build-wheel
+          path: products
+      - name: Unpack wheels
+        id: wheels
+        run: tar xzf products/products.tar.gz -C products
       - name: Run Rust device tests
         timeout-minutes: 20
         env:
           CHIPS: ${{ steps.chips.outputs.count }}
+          FURIOSA_OPT_PROFILE: info
           LD_LIBRARY_PATH: ${{ steps.python.outputs.lib }}
           PYTHONHOME: ${{ steps.python.outputs.home }}
           PYTHONPATH: ${{ steps.python.outputs.packages }}
@@ -95,63 +102,27 @@ jobs:
           cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . \
             --run-ignored all --test-threads "$CHIPS" -E "$filter"
 
-  frameworks:
-    name: ${{ matrix.framework }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {framework: vllm, torch-backend: cpu, prerelease: if-necessary-or-explicit}
-          - {framework: sglang, torch-backend: cpu, prerelease: allow}
-    runs-on: furiosa-opt-models-rngd4-container
-    container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
-    timeout-minutes: 50
-    env:
-      SCOPE: ${{ inputs.scope }}
-      UV_TORCH_BACKEND: ${{ matrix.torch-backend }}
-      UV_PRERELEASE: ${{ matrix.prerelease }}
-    steps:
-      - name: Check out sources
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-      - name: Set up Python
-        uses: astral-sh/setup-uv@v7
-        with:
-          python-version: '3.11'
-          activate-environment: true
-          enable-cache: false
-      - name: Fetch framework test checkpoints
-        uses: ./.github/actions/test/checkpoints
-        with:
-          scope: ${{ inputs.scope }}
-      - name: Download wheels
-        uses: actions/download-artifact@v4
-        with:
-          name: build-wheel
-          path: products
-      - name: Unpack wheels
-        run: tar xzf products/products.tar.gz -C products
-      - name: Install test dependencies
-        run: uv pip install products/furiosa_opt_engine-*.whl "$(compgen -G 'products/furiosa_opt_${{ matrix.framework }}-*.whl')[test]"
-      - name: Run framework tests
-        run: pytest integrations/furiosa-opt-${{ matrix.framework }}/tests
-      - name: Upload framework traces
-        uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: measure-test-${{ matrix.framework }}
-          path: trace/
-          overwrite: true
-          if-no-files-found: ignore
-          retention-days: 7
+      - name: Run vLLM device tests
+        if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 25
+        env:
+          CHIPS: ${{ steps.chips.outputs.count }}
+          SCOPE: ${{ inputs.scope }}
+          UV_TORCH_BACKEND: cpu
+          UV_PRERELEASE: if-necessary-or-explicit
+        run: bash .github/actions/test/framework.sh vllm 2 4
+      - name: Run SGLang device tests
+        if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 25
+        env:
+          CHIPS: ${{ steps.chips.outputs.count }}
+          SCOPE: ${{ inputs.scope }}
+          UV_TORCH_BACKEND: cpu
+          UV_PRERELEASE: allow
+        run: bash .github/actions/test/framework.sh sglang 2
 
   run:
-    needs: [rust, frameworks]
+    needs: device
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions: {}
