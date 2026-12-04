@@ -496,4 +496,77 @@ mod tests {
             assert_eq!(refusal(config), (kind, name.to_owned()));
         }
     }
+
+    /// An unregistered type cannot prepare a selected pipeline by copying its class and size.
+    #[test]
+    fn refuses_a_different_pipeline_type_before_documents_and_weights() {
+        use crate::diffusion::minimax_h3;
+        use crate::registry::Pipeline;
+        use furiosa_opt_models::load::Part;
+        use furiosa_opt_models::models::{Class, Implements};
+        use furiosa_opt_models::ops::attention::full::paged::Tiling;
+        use furiosa_opt_std::prelude::Placement;
+        use safetensors::Dtype;
+
+        struct OtherPipeline;
+
+        impl Implements for OtherPipeline {
+            const SIZE: &'static str = <minimax_h3::Pipeline as Implements>::SIZE;
+            const CLASS: Class = minimax_h3::Pipeline::CLASS;
+
+            fn scope(_: &Checkpoint) -> Result<&'static str, LoadError> {
+                panic!("an unregistered pipeline must not be selected")
+            }
+        }
+
+        impl Pipeline for OtherPipeline {
+            const CHIPS: usize = minimax_h3::Pipeline::CHIPS;
+            type Inputs = ();
+            type Prepared = ();
+
+            fn reads(_: Part) -> Result<(), LoadError> {
+                panic!("an unregistered pipeline must not be selected")
+            }
+
+            fn options(
+                _: Option<usize>,
+                _: Option<Dtype>,
+                _: Option<crate::Quantization>,
+                _: Tiling,
+            ) -> Result<(), LoadError> {
+                panic!("an unregistered pipeline must not be selected")
+            }
+
+            fn inputs(_: &Checkpoint) -> Result<Self::Inputs, LoadError> {
+                panic!("type refusal must precede component documents")
+            }
+
+            fn prepare(_: &Checkpoint, _: Self::Inputs) -> Result<Self::Prepared, LoadError> {
+                panic!("type refusal must precede weight preparation")
+            }
+
+            fn check_placement(_: &Placement) -> Result<(), LoadError> {
+                panic!("type refusal must precede placement checking")
+            }
+        }
+
+        let empty = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(
+            empty.path(),
+            Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
+        )
+        .unwrap();
+        let placement = Placement {
+            chips: vec![4, 5, 6, 7],
+            pes: 0..8,
+        };
+        let refused =
+            DecoderLoadOptions::new().prepare_pipeline::<OtherPipeline>(&checkpoint, &placement);
+        assert!(
+            matches!(&refused, Err(LoadError::Unsupported { name, reason })
+                if name == "pipeline"
+                    && reason == "the selected implementation is not this pipeline type"),
+            "{refused:?}"
+        );
+    }
 }
