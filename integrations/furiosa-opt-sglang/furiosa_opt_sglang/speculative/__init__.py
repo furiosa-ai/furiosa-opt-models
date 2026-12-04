@@ -32,17 +32,15 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
     from furiosa_opt_sglang import worker
-    from furiosa_opt_sglang.decoder import Decoder
     from furiosa_opt_sglang.speculative.ngram import Corpus
     from furiosa_opt_sglang.speculative.standalone import Draft
 
 
 @dataclass(frozen=True, slots=True)
 class Speculative:
-    """A causal target, whose calls return each row's greedy token, and the proposer that drafts
-    for it."""
+    """A proposer and the dimensions of the target's verification calls."""
 
-    target: Decoder
+    block: int
     proposer: Corpus | Draft
     # How many tokens a verification holds a request: its last token and the drafts after it.
     width: int
@@ -135,7 +133,7 @@ class Worker(BaseSpecWorker):
             case ForwardMode.DECODE:
                 runner = self.target_worker.runner
                 context = self.target_worker.model_config.context_len
-                block = speculative.target.pool.block
+                block = speculative.block
                 cached = integers(batch.seq_lens)
 
                 def decoding(request: Req, start: int) -> Decoding:
