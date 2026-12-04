@@ -14,7 +14,7 @@ from vllm.v1.worker.gpu_input_batch import InputBatch
 
 from furiosa_opt_vllm.generation import draw, record, report
 from furiosa_opt_vllm.generation.sequence import prompt_prefix
-from furiosa_opt_vllm.request import update
+from furiosa_opt_vllm.request import retire, update
 from furiosa_opt_vllm.runner import Runner
 from furiosa_opt_vllm.selection import Sampling
 
@@ -333,6 +333,22 @@ def test_retires_cached_resume_before_replacing_its_block_table(runner: Runner) 
 
     assert retired == [("a", old_blocks)]
     assert runner.requests["a"].block_ids == ([1],)
+
+
+def test_keeps_prompt_scores_when_draft_retirement_fails() -> None:
+    scores = object()
+
+    def fail_retire(_req_id: str) -> None:
+        raise RuntimeError("failed to retire draft request")
+
+    runner = SimpleNamespace(
+        selection=SimpleNamespace(retire=fail_retire), prompt_scores={"a": scores}
+    )
+
+    with pytest.raises(RuntimeError, match="failed to retire draft request"):
+        retire(runner, "a")
+
+    assert runner.prompt_scores == {"a": scores}
 
 
 def test_continues_stream(runner: Runner) -> None:
