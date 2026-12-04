@@ -19,8 +19,3 @@ jobs:
     needs: build
     uses: ./.github/workflows/publish.yml
     permissions: {contents: write}
-
-  cost:
-    needs: [build, publish]
-    uses: ./.github/workflows/cost.yml
-    permissions: {actions: read, contents: read}

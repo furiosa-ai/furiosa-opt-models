@@ -51,8 +51,3 @@ jobs:
     permissions: {actions: read, contents: read, pages: write, id-token: write}
     with:
       current-summary: true
-
-  cost:
-    needs: [build, test, bench, report, deploy]
-    uses: ./.github/workflows/cost.yml
-    permissions: {actions: read, contents: read}

@@ -5,7 +5,7 @@ def count($records; $field):
   then null else [$records[] | .[$field]] | add end;
 
 $run[0] as $run | ($attempt | tonumber) as $attempt
-| map(select(.name | contains(" / ")) | select(.name != "cost / run")
+| map(select(.name | contains(" / "))
     | . + {workflow: (.name | split(" / ")[0])}) as $jobs
 | (if $group == "pr" then ["lint", "build", "test"]
    elif $group == "tag" then ["build", "publish"]

@@ -31,8 +31,3 @@ jobs:
     needs: build
     uses: ./.github/workflows/deploy.yml
     permissions: {actions: read, contents: read, pages: write, id-token: write}
-
-  cost:
-    needs: [build, report, deploy]
-    uses: ./.github/workflows/cost.yml
-    permissions: {actions: read, contents: read}

@@ -43,11 +43,6 @@ jobs:
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
 
-  cost:
-    needs: [lint, build, test]
-    uses: ./.github/workflows/cost.yml
-    permissions: {actions: read, contents: read}
-
   bench:
     needs: build
     if: contains(github.event.pull_request.labels.*.name, 'bench')
