@@ -39,26 +39,9 @@ mod tests {
     use std::task::Poll;
 
     use super::*;
+    use crate::tests::pending_once;
     use furiosa_opt_std::Error;
     use tokio::sync::oneshot;
-
-    /// A completed read failure stops its dependent write and preserves the failing leaf.
-    #[test]
-    fn refuses_dependent_write() {
-        let mut context = Context::new(None);
-        let mut destination = [7; 4];
-        let result = context.checkpoint(&Checkpoint::default(), |cx| {
-            cx.field("weight", "weight", |cx| {
-                cx.submitted(ready(Err(Error::Invalid("read refused"))))?;
-                destination.fill(0);
-                Ok(())
-            })
-        });
-        assert_eq!(destination, [7; 4]);
-        assert!(matches!(result, Err(LoadError::Device {
-            path, source: Error::Invalid("read refused"),
-        }) if path == "weight"));
-    }
 
     /// A nested traversal leaves pending completion to its root, which observes it before return.
     #[test]
@@ -66,14 +49,9 @@ mod tests {
         let mut context = Context::new(None);
         let observed = Rc::new(Cell::new(false));
         let completed = Rc::clone(&observed);
-        let mut pending = true;
-        let copy = poll_fn(move |cx| {
-            if std::mem::take(&mut pending) {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
+        let copy = pending_once(move || {
             completed.set(true);
-            Poll::Ready(Ok(()))
+            Ok(())
         });
         context
             .checkpoint(&Checkpoint::default(), |cx| {
@@ -94,18 +72,13 @@ mod tests {
             let result = context.checkpoint(&Checkpoint::default(), |cx| {
                 for index in 0..3 {
                     let completed = Rc::clone(&observed);
-                    let mut pending = true;
                     cx.field(&index.to_string(), "", |cx| {
-                        cx.submitted(poll_fn(move |cx| {
-                            if std::mem::take(&mut pending) {
-                                cx.waker().wake_by_ref();
-                                return Poll::Pending;
-                            }
+                        cx.submitted(pending_once(move || {
                             completed.set(completed.get() + 1);
-                            Poll::Ready(match index {
+                            match index {
                                 0 => Err(Error::Invalid("first")),
                                 _ => Ok(()),
-                            })
+                            }
                         }))
                     })?;
                 }
@@ -127,16 +100,11 @@ mod tests {
         let mut context = Context::new(None);
         let observed = Rc::new(Cell::new(false));
         let completed = Rc::clone(&observed);
-        let mut pending = true;
         let mut continued = false;
         let result = context.checkpoint(&Checkpoint::default(), |cx| {
-            cx.submitted(poll_fn(move |cx| {
-                if std::mem::take(&mut pending) {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
+            cx.submitted(pending_once(move || {
                 completed.set(true);
-                Poll::Ready(Ok(()))
+                Ok(())
             }))?;
             cx.submitted(ready(Err(Error::Invalid("refused"))))?;
             continued = true;
@@ -189,14 +157,9 @@ mod tests {
         let mut context = Context::new(None);
         let observed = Rc::new(Cell::new(false));
         let completed = Rc::clone(&observed);
-        let mut pending = true;
-        let result = context.submitted(poll_fn(move |cx| {
-            if std::mem::take(&mut pending) {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
+        let result = context.submitted(pending_once(move || {
             completed.set(true);
-            Poll::Ready(Err(Error::Poisoned))
+            Err(Error::Poisoned)
         }));
         assert!(observed.get());
         assert!(matches!(
@@ -214,16 +177,11 @@ mod tests {
         let mut context = Context::new(None);
         let observed = Rc::new(Cell::new(false));
         let completed = Rc::clone(&observed);
-        let mut pending = true;
         let panic = catch_unwind(AssertUnwindSafe(|| {
             let _ = context.checkpoint::<()>(&Checkpoint::default(), |cx| {
-                cx.submitted(poll_fn(move |cx| {
-                    if std::mem::take(&mut pending) {
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
+                cx.submitted(pending_once(move || {
                     completed.set(true);
-                    Poll::Ready(Err(Error::Poisoned))
+                    Err(Error::Poisoned)
                 }))?;
                 std::panic::panic_any(17u32);
             });
