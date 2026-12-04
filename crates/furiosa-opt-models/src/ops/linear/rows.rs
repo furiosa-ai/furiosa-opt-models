@@ -22,6 +22,7 @@ pub(crate) use live::Projection as LiveProjection;
 
 pub(crate) mod grouped;
 mod live;
+mod swiglu;
 mod tiled;
 
 /// Rows projected by `weight` plus `bias`, block by block, into `Out` rows.
@@ -207,9 +208,9 @@ type Weight<I, O, R, Chips> = DmTensor<
     m![O % ({ Ns<I, O, R> }), I % ({ Ks<I, O, R> })],
 >;
 /// A block's rows, a copy in every output group, in the order `E` the rows arrive in.
-type InDm<I, O, R, Chips, E> = DmTensor<bf16, Chips, Cluster<R>, Slices<I, O, R>, E>;
+pub(crate) type InDm<I, O, R, Chips, E> = DmTensor<bf16, Chips, Cluster<R>, Slices<I, O, R>, E>;
 /// A cluster's rows of a block, row-major.
-type Lines<I, O, R> = m![{ B<R> } % ({ Hr<R> }), I % ({ Ks<I, O, R> })];
+pub(crate) type Lines<I, O, R> = m![{ B<R> } % ({ Hr<R> }), I % ({ Ks<I, O, R> })];
 /// A cluster's rows of a block, head-major as heads of `H` features.
 type Columns<I, O, R, H> = m![
     I % ({ Ks<I, O, R> }) / ({ Symbol<H> }),
@@ -226,9 +227,9 @@ type Register<I, O, R, Chips> = TrfTensor<
     m![I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32, { B<R> } % 32 / 8, I % 4],
 >;
 /// Eight rows of a slice and their kept outputs, in the order `E` the rows leave in.
-type Result<D, I, O, R, Chips, E> = DmTensor<D, Chips, Cluster<R>, Kept<I, O, R>, E>;
+pub(crate) type Result<D, I, O, R, Chips, E> = DmTensor<D, Chips, Cluster<R>, Kept<I, O, R>, E>;
 /// Eight rows of a slice, each with its kept outputs in order.
-type Rows<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> })];
+pub(crate) type Rows<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> })];
 /// The kept outputs of eight rows head by head, each head's rows in order.
 type Heads<I, O, R, H> = m![
     O % ({ Nr<I, O, R> }) / ({ Symbol<H> }),
@@ -417,18 +418,16 @@ where
         let slab: Weight<I, O, R, Chips> = self.0.weight.tile::<Chunked<I, O, R>>(device, pass);
         let offsets = self.0.bias.pass(device, pass);
         // Block b contracts while block b + 1 fills and block b + 2 arrives.
-        if const { <Bs<R> as M>::SIZE >= 2 } {
-            for pair in 0..blocks / 2 {
-                let block = 2 * pair;
-                let register = fill(device, &first);
-                Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
-                let next = fill(device, &second);
-                rows.to_dm(device, (block + 2).min(blocks - 1), &mut first);
-                store(device, &kept, block);
-                Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &next, &mut held);
-                rows.to_dm(device, (block + 3).min(blocks - 1), &mut second);
-                store(device, &held, block + 1);
-            }
+        for pair in 0..blocks / 2 {
+            let block = 2 * pair;
+            let register = fill(device, &first);
+            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
+            let next = fill(device, &second);
+            rows.to_dm(device, (block + 2).min(blocks - 1), &mut first);
+            store(device, &kept, block);
+            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &next, &mut held);
+            rows.to_dm(device, (block + 3).min(blocks - 1), &mut second);
+            store(device, &held, block + 1);
         }
         if const { <Bs<R> as M>::SIZE % 2 == 1 } {
             let register = fill(device, &first);

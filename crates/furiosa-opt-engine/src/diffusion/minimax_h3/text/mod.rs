@@ -2,7 +2,10 @@
 
 use super::flight::Flight;
 use crate::residency::{Cells, Resident, SharedDevice, block_on};
-use furiosa_opt_models::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
+use furiosa_opt_models::models::decoder::attention::Head;
+use furiosa_opt_models::models::diffusion::minimax_h3::{
+    embeddings::Chips, packing::DEFAULT_MAX_TEXT, text,
+};
 use furiosa_opt_models::tensor::memory::alias;
 use furiosa_opt_models::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
@@ -10,7 +13,7 @@ use std::{io, sync::Arc};
 
 use budget::Fit;
 pub(crate) use budget::Limits;
-use text::launch::{Cache, Causal, Chunk, ChunkRows, HiddenChunk, Tokens};
+use text::launch::{Causal, Chunk, ChunkRows, Coordinates, HiddenChunk, RotationTable, Tokens};
 pub(crate) use weights::Weights;
 
 mod budget;
@@ -20,11 +23,11 @@ mod weights;
 
 type P = Parallel<4>;
 
-/// The embedding, layers and position views retain their shared parameter cells. Construction
+/// The embedding and layers retain their shared parameter cells. Construction
 /// measures actual allocation costs before selecting the prefix; no payload estimate decides fit.
 pub(crate) struct Encoder {
     embedding: Resident<text::Embedding>,
-    positions: Resident<text::position::Positions>,
+    rotation: RotationTable,
     causal: Causal,
     layers: [Resident<text::Layer>; text::LAYERS],
     device: SharedDevice,
@@ -62,22 +65,35 @@ impl Encoder {
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
+                &kernel::PrepareRotation<'_, '_>,
+                (),
+                &mut (),
+                &Coordinates,
+            )>::load(kernel::rotation, device)
+            .map_err(io::Error::other)?;
+            Loadable::<(
+                &mut Device,
                 &kernel::Layer<'_, '_>,
                 &Chunk,
-                &mut Cache,
+                &mut (),
                 HiddenChunk,
             )>::load(kernel::layer, device)
             .map_err(io::Error::other)?;
             Ok(())
         })?;
-        let causal = device.with_device(|device| block_on(Causal::new(device)))?;
         let available = || device.with_device(|device| Ok(device.memory().usage().available));
         let start = available()?;
+        let mask = Causal::mask();
+        let causal = device.with_device(|device| {
+            let diagonal =
+                block_on(mask.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
+            Ok(Causal::new(diagonal))
+        })?;
         device.upload(&embedding)?;
-        device.upload(&positions)?;
         // Each admission is awaited outside the shared device context lock.
         device.admit(&embedding)?.landed().await?;
-        device.admit(&positions)?.landed().await?;
+        let rotation = prepare_rotation(&device, &positions).await?;
+        positions.to_host()?;
         let embedded = available()?;
         device.upload(&layers[0])?;
         device.admit(&layers[0])?.landed().await?;
@@ -88,7 +104,7 @@ impl Encoder {
             device.with_device(|device| request::workspace_bytes(device, capacity))?;
         let fixed = start
             .checked_sub(embedded)
-            .ok_or_else(|| io::Error::other("encoder embedding allocation accounting changed"))?;
+            .ok_or_else(|| io::Error::other("encoder fixed allocation accounting changed"))?;
         let layer = embedded
             .checked_sub(layered)
             .ok_or_else(|| io::Error::other("encoder layer allocation accounting changed"))?;
@@ -102,7 +118,7 @@ impl Encoder {
         }
         Ok(Self {
             embedding,
-            positions,
+            rotation,
             causal,
             layers,
             device,
@@ -111,7 +127,7 @@ impl Encoder {
         })
     }
 
-    /// Check the actual formatted prompt and upload its metadata with the original KV backing.
+    /// Check the actual formatted prompt and upload its IDs and work bounds.
     /// Device execution consumes these operands without another prompt transfer.
     pub(crate) fn prepare(&self, tokens: &[i32]) -> io::Result<Prepared> {
         let prepared = request::Prepared::new(tokens, self.capacity)?;
@@ -132,18 +148,16 @@ impl Encoder {
             self.device.upload(&self.layers[0])?;
         }
         let ready = self.device.admit(&self.embedding)?.landed().await?;
-        let mut flight = Flight::new(Arc::clone(&request), request.chunks().len());
+        let mut flight = Flight::new(Arc::clone(&request), 1);
         self.device.launch(ready, |launches, embedding| {
-            for chunk in request.chunks() {
-                let (output, work) = launches.forward_tracked(
-                    kernel::Embed(embedding),
-                    kernel::embedding,
-                    (),
-                    &mut (),
-                    chunk.tokens(),
-                )?;
-                flight.accepted(output.into_buffer(), work);
-            }
+            let (output, work) = launches.forward_tracked(
+                kernel::Embed(embedding),
+                kernel::embedding,
+                (),
+                &mut (),
+                request.chunk().tokens(),
+            )?;
+            flight.accepted(output.into_buffer(), work);
             Ok(())
         })?;
         let mut rows = flight.finish().await?;
@@ -153,35 +167,23 @@ impl Encoder {
             if at + 1 >= self.fit.resident && at + 1 < text::LAYERS {
                 self.device.upload(&self.layers[at + 1])?;
             }
-            let pair = layer.pair(&self.positions);
-            let ready = self.device.admit(&pair)?.landed().await?;
-            for input in &rows {
-                let input: HiddenChunk = alias(input, ..)?;
-                input.ready().await.map_err(io::Error::other)?;
-            }
-            // Retain original input owners and all metadata/cache owners through every accepted
-            // launch, including an error after a partially submitted layer and cancellation.
-            let cache = request.cache()?;
-            let mut flight =
-                Flight::new((rows, Arc::clone(&request), cache), request.chunks().len());
-            self.device.launch(ready, |launches, (layer, positions)| {
-                for (at, chunk) in request.chunks().iter().enumerate() {
-                    let (rows, _, cache) = flight.held_mut();
-                    let input: HiddenChunk = alias(&rows[at], ..)?;
-                    let (output, work) = launches.forward_tracked(
-                        kernel::Layer {
-                            layer,
-                            positions,
-                            causal: &self.causal,
-                        },
-                        kernel::layer,
-                        chunk,
-                        cache,
-                        input,
-                    )?;
-                    // Store the output and completion before the next fallible submission.
-                    flight.accepted(output.into_buffer(), work);
-                }
+            let ready = self.device.admit(layer)?.landed().await?;
+            let input: HiddenChunk = alias(&rows[0], ..)?;
+            input.ready().await.map_err(io::Error::other)?;
+            let mut flight = Flight::new((rows, Arc::clone(&request)), 1);
+            self.device.launch(ready, |launches, layer| {
+                let (output, work) = launches.forward_tracked(
+                    kernel::Layer {
+                        layer,
+                        rotation: &self.rotation,
+                        causal: &self.causal,
+                    },
+                    kernel::layer,
+                    request.chunk(),
+                    &mut (),
+                    input,
+                )?;
+                flight.accepted(output.into_buffer(), work);
                 Ok(())
             })?;
             if at > self.fit.resident {
@@ -200,13 +202,52 @@ impl Encoder {
     }
 }
 
-/// Prompt metadata and cache backing storage uploaded at the explicit preparation boundary.
+async fn prepare_rotation(
+    device: &SharedDevice,
+    positions: &Resident<text::position::Positions>,
+) -> io::Result<RotationTable> {
+    device.upload(positions)?;
+    let ready = device.admit(positions)?.landed().await?;
+    let coordinates: Coordinates = device.with_device(|device| {
+        let rows = (0..Chips::SIZE).flat_map(|_| {
+            (0..ChunkRows::SIZE).flat_map(|row| std::iter::repeat_n(row as f32, Head::SIZE))
+        });
+        block_on(
+            HostTensor::<f32, m![{ Chips }, { m![ChunkRows, Head] }]>::from_vec(rows)
+                .to_hbm(&mut device.pdma)
+                .into_future(),
+        )
+        .map_err(io::Error::other)
+    })?;
+    let mut flight = Flight::new((coordinates, None), 1);
+    device.launch(ready, |launches, positions| {
+        let (coordinates, result) = flight.held_mut();
+        let (rotation, work) = launches.forward_tracked(
+            kernel::PrepareRotation(positions),
+            kernel::rotation,
+            (),
+            &mut (),
+            &*coordinates,
+        )?;
+        *result = Some(rotation);
+        flight.submitted(work);
+        Ok(())
+    })?;
+    flight.wait().await?;
+    Ok(flight
+        .held_mut()
+        .1
+        .take()
+        .expect("rotation launch submitted"))
+}
+
+/// Prompt metadata uploaded at the explicit preparation boundary.
 pub(crate) struct Prepared(Arc<request::Request>);
 
 /// Device rows plus their final readers and streamed-weight retirement. Field order drains
 /// readers before the eviction window is dropped, including a partially read result.
 pub(crate) struct Output {
-    flight: Flight<(Vec<HbmBuffer>, Arc<request::Request>, Cache)>,
+    flight: Flight<(Vec<HbmBuffer>, Arc<request::Request>)>,
     window: Window,
     rows: usize,
 }
@@ -226,8 +267,8 @@ impl Output {
         let row_bytes = text::Hidden::SIZE * size_of::<bf16>();
         let rows = (0..rows)
             .map(|at| {
-                let start = (at % ChunkRows::SIZE) * row_bytes;
-                chunks[at / ChunkRows::SIZE]
+                let start = at * row_bytes;
+                chunks[0]
                     .alias(start..start + row_bytes)
                     .map_err(io::Error::other)
             })
