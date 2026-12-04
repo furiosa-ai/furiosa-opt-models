@@ -10,7 +10,7 @@ use super::{
     B, Blocked, Bs, Chunked, Cluster, Hr, KeptOutputs, Ks, Np, PassOutputs, Result, Rows, Sink,
     Weight,
 };
-use super::{InDm, Offset, Parts, Pass, Passes, Rounding, Source, tiled};
+use super::{InDm, Parts, Pass, Passes, Rounding, Source, tiled};
 use crate::Op;
 use crate::tensor::form::grouped::Layout;
 use core::marker::PhantomData;
@@ -103,7 +103,7 @@ where
     O: AxisName,
     R: AxisName,
     Chips: M,
-    Bias: Offset<I, O, R, Chips>,
+    Bias: super::Bias<I, O, R, Chips>,
     Out: Rounding,
     SourceOrder: M,
     SinkOrder: M,
@@ -228,7 +228,7 @@ impl<
     O: AxisName,
     R: AxisName,
     Chips: M,
-    Bias: Offset<I, O, R, Chips>,
+    Bias: super::Bias<I, O, R, Chips>,
     Scalar,
     D,
     SourceOrder,
@@ -266,7 +266,9 @@ where
             (first, second),
             (),
             |_: &mut Device, _, _: &mut InDm<I, O, R, Chips, SourceOrder>| {},
-            |device, register, kept| Bias::contract(device, (&slab, &offsets), register, kept),
+            |device, register, kept| {
+                Chunked::<I, O, R>::contract(device, (&slab, &offsets), (register, kept))
+            },
             &mut store,
         );
         store(device, &last, block);

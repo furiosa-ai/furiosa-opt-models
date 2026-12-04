@@ -2,8 +2,8 @@
 
 use super::tiled::{Pending, Strided};
 use super::{
-    B, Bs, Chunked, Hr, InDm, Ks, Lines, Matrix, Offset, Passes, Register, Result, Rounding,
-    RowBlock, Sink, Source, Weight,
+    B, Bs, Chunked, Hr, InDm, Ks, Lines, Matrix, Passes, Register, Result, Rounding, RowBlock,
+    Sink, Source, Weight,
 };
 use crate::ops::collective::{Owners, Pieces, TileRows, Tiled};
 use crate::tensor::live::{BlockPrefix, Live};
@@ -51,7 +51,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
     }
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chips>, Out, W>
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: super::Bias<I, O, R, Chips>, Out, W>
     Projection<'_, I, O, R, Chips, Bias, Out, W>
 where
     W: Slab<I, O, R, Chips>,
@@ -100,7 +100,7 @@ where
             };
             let last = blocks - 1;
             let register = fill(device, &first);
-            Bias::contract(device, (&slab, &offsets), &register, &mut kept);
+            Chunked::<I, O, R>::contract(device, (&slab, &offsets), (&register, &mut kept));
             rows.to_dm(device, 2.min(last), &mut first);
             // Keep each buffer's role fixed through the loop, as in the static pipelined
             // contraction. Runtime parity chooses only the final store, not a destination
@@ -108,17 +108,17 @@ where
             for pair in 0..last / 2 {
                 let block = 2 * pair + 1;
                 let register = fill(device, &second);
-                Bias::contract(device, (&slab, &offsets), &register, &mut held);
+                Chunked::<I, O, R>::contract(device, (&slab, &offsets), (&register, &mut held));
                 rows.to_dm(device, (block + 2).min(last), &mut second);
                 output.store(device, &kept, (block - 1, pass));
                 let register = fill(device, &first);
-                Bias::contract(device, (&slab, &offsets), &register, &mut kept);
+                Chunked::<I, O, R>::contract(device, (&slab, &offsets), (&register, &mut kept));
                 rows.to_dm(device, (block + 3).min(last), &mut first);
                 output.store(device, &held, (block, pass));
             }
             if blocks % 2 == 0 {
                 let register = fill(device, &second);
-                Bias::contract(device, (&slab, &offsets), &register, &mut held);
+                Chunked::<I, O, R>::contract(device, (&slab, &offsets), (&register, &mut held));
                 output.store(device, &kept, (last - 1, pass));
                 output.store(device, &held, (last, pass));
             } else {
@@ -333,11 +333,10 @@ where
                                         },
                                         &mut next,
                                         |device, register, kept| {
-                                            Bias::contract(
+                                            Chunked::<I, O, R>::contract(
                                                 device,
                                                 (&slab, &offsets),
-                                                register,
-                                                kept,
+                                                (register, kept),
                                             )
                                         },
                                         &mut store,
@@ -446,11 +445,10 @@ where
                                             deferred,
                                             &mut next_part,
                                             |device, register, kept| {
-                                                Bias::contract(
+                                                Chunked::<I, O, R>::contract(
                                                     device,
                                                     (&slab, &offsets),
-                                                    register,
-                                                    kept,
+                                                    (register, kept),
                                                 )
                                             },
                                             &mut store,

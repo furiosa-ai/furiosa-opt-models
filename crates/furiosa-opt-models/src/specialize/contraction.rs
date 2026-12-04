@@ -36,7 +36,7 @@ const SCALED: usize = 16 * 8;
 pub(crate) const BAND: usize = 64;
 
 /// Data memory a slice gives a row tile's weight slab, in bytes.
-pub(crate) const SLAB: usize = 301_056;
+const SLAB: usize = 301_056;
 
 /// Bytes of a BF16 weight or row element, which a projection over rows stages.
 const BF16: usize = 2;
@@ -949,23 +949,6 @@ pub(crate) const fn half(rows: usize) -> usize {
     }
 }
 
-/// The row tile `(parts, kept, passes)` of `(input, output)` at `half` rows a cluster: a listed
-/// shape's entry, else [`derived`]'s.
-pub(crate) const fn row_tile(input: usize, output: usize, half: usize) -> (usize, usize, usize) {
-    let mut at = 0;
-    while at < ROW_TILES.len() {
-        let entry = &ROW_TILES[at];
-        if entry.input == input && entry.output == output && entry.half == half {
-            return (entry.parts, entry.kept, entry.passes);
-        }
-        at += 1;
-    }
-    derived(input, output, half)
-}
-
-/// BF16 elements one register fill holds a slice: one bank, so the next fill takes the other.
-const REGISTER: usize = 16_384;
-
 #[derive(Clone, Copy)]
 pub(crate) struct RowConfig {
     /// K groups: the slices whose partials one inter-slice reduction sums.
@@ -979,19 +962,35 @@ pub(crate) struct RowConfig {
 /// slab and slice geometry so a tile that cannot hold fails to compile.
 impl RowConfig {
     pub(crate) const fn new(input: usize, output: usize, rows: usize) -> Self {
-        let (parts, kept, passes) = row_tile(input, output, half(rows));
-        let tiling = RowConfig {
+        let half = half(rows);
+        let (parts, kept, passes) = 'listed: {
+            let mut at = 0;
+            while at < ROW_TILES.len() {
+                let entry = &ROW_TILES[at];
+                if entry.input == input && entry.output == output && entry.half == half {
+                    break 'listed (entry.parts, entry.kept, entry.passes);
+                }
+                at += 1;
+            }
+            derived(input, output, half)
+        };
+        let config = Self {
             parts,
             kept,
             passes,
         };
         let chunk = input / parts;
-        let outputs = tiling.outputs(rows);
-        assert!(input.is_multiple_of(parts) && chunk.is_multiple_of(4));
-        assert!(half(rows) * chunk <= REGISTER);
-        assert!(kept.is_multiple_of(8) && outputs * chunk * 2 <= SLAB);
-        assert!(256 / parts * outputs * passes == output);
-        tiling
+        let outputs = config.outputs(rows);
+        assert!(
+            input.is_multiple_of(parts)
+                && chunk.is_multiple_of(4)
+                && half * chunk * BF16 <= super::TRF / 2
+                && kept.is_multiple_of(8)
+                && outputs * chunk * BF16 <= SLAB
+                && super::SLICES / parts * outputs * passes == output,
+            "the row tile does not fit the projection",
+        );
+        config
     }
 
     /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a
