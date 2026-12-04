@@ -3,10 +3,9 @@ name: build
 on:
   workflow_call:
     inputs:
-      build:
-        description: Build at all; a skipped build still reports its required statuses.
-        type: boolean
-        default: true
+      ref: {type: string, required: true}
+      suites: {description: Build test binaries and check the source., type: boolean}
+      reference: {description: Upload the Rust reference for docs deploy., type: boolean}
       wheel:
         description: Build the engine and plugin wheels for serving measurements and contract tests.
         type: boolean
@@ -30,7 +29,6 @@ env:
 jobs:
   # Building needs no RNGD, so every job here runs on a CPU runner and leaves the chips to the tests.
   compiler:
-    if: inputs.build
     runs-on: furiosa-opt-models-container
     # The job runs in the image `runner.yml` builds, which holds every system package it needs.
     container:
@@ -45,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.ref }}
       - id: compiler
         uses: ./.github/actions/compiler
     outputs:
@@ -54,14 +52,12 @@ jobs:
   package:
     name: ${{ matrix.package }}
     needs: compiler
+    if: inputs.suites || inputs.reference
     permissions: {contents: read, packages: read}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {package: models, packages: -p furiosa-opt-models}
-          # The engine's job also builds its binding's tests, which reach the kernels it serves.
-          - {package: engine, packages: -p furiosa-opt-engine -p furiosa-opt-python}
+        package: ${{ fromJSON(inputs.suites && '["models", "engine"]' || '["engine"]') }}
     runs-on: furiosa-opt-models-container
     # The job runs in the image `runner.yml` builds, which holds every system package it needs.
     container:
@@ -74,7 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.ref }}
       - uses: ./.github/actions/kernels
         with:
           revision: ${{ needs.compiler.outputs.revision }}
@@ -90,36 +86,33 @@ jobs:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-      - run: |
+      - if: inputs.suites
+        run: |
           mkdir -p products/tests
           cargo furiosa-opt test $PACKAGES --release --no-run --message-format=json-render-diagnostics > tests.jsonl
           jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' tests.jsonl |
             while IFS= read -r binary; do cp "$binary" products/tests/; done
         env:
-          PACKAGES: ${{ matrix.packages }}
-      - if: matrix.package == 'engine'
+          PACKAGES: ${{ matrix.package == 'models' && '-p furiosa-opt-models' || '-p furiosa-opt-engine -p furiosa-opt-python' }}
+      - if: inputs.suites && matrix.package == 'engine'
         run: cargo furiosa-opt test -p furiosa-opt-engine --release --doc
       # Pull requests build the reference too, so one that breaks it fails before it merges.
       - if: matrix.package == 'engine'
         run: cargo furiosa-opt doc -p furiosa-opt-models --no-deps
-      # rustdoc takes RUSTDOCFLAGS, so it runs the old trait solver; on the next one its auto-trait
-      # synthesis aborts until https://github.com/rust-lang/rust/pull/149019. The old solver cannot
-      # prove the bounds of the models' BF16 launch impls the engine's reference reaches and then
-      # runs on, so this reference does not gate a pull request until the solver is fixed; only the
-      # runs that deploy the docs build it, as it takes ten minutes.
-      - if: matrix.package == 'engine' && (github.event_name == 'push' || github.event_name == 'schedule')
+      # Neither rustdoc trait solver can build the engine reference reliably, so it is optional.
+      - if: inputs.reference && matrix.package == 'engine'
         continue-on-error: true
         timeout-minutes: 10
         # The engine's interface is its Python module, so its Rust reference documents internal items.
         run: RUSTDOCFLAGS=--document-private-items cargo furiosa-opt doc -p furiosa-opt-engine --no-deps
-      # The docs deploy after a push to main and after the nightly run.
-      - if: matrix.package == 'engine' && (github.event_name == 'push' || github.event_name == 'schedule')
+      - if: inputs.reference && matrix.package == 'engine'
         uses: actions/upload-artifact@v4
         with:
           name: rust-reference
           path: target/doc
+          if-no-files-found: error
           retention-days: 1
-      - if: matrix.package == 'engine'
+      - if: inputs.suites && matrix.package == 'engine'
         name: Check generated Python stubs
         run: |
           export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):$LD_LIBRARY_PATH"
@@ -127,30 +120,20 @@ jobs:
           git diff --exit-code -- crates/furiosa-opt-engine/python
       - if: ${{ !cancelled() }}
         run: sccache --show-stats
-      - run: tar -I 'gzip -1' -cf products.tar.gz -C products .
-      - uses: actions/upload-artifact@v4
+      - if: inputs.suites
+        run: tar -I 'gzip -1' -cf products.tar.gz -C products .
+      - if: inputs.suites
+        uses: actions/upload-artifact@v4
         with:
           name: build-${{ matrix.package }}
           path: products.tar.gz
           compression-level: 0
           retention-days: 1
 
-  # A skipped matrix job reports one status under its unexpanded name, which no required status
-  # matches, so a run that builds nothing reports each package's status here.
-  unbuilt:
-    if: ${{ !inputs.build }}
-    name: ${{ matrix.package }}
-    strategy:
-      matrix:
-        package: [models, engine]
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "${{ matrix.package }} is not built on a ${{ github.event_name }} run"
-
   # The wheel builds the engine's extension module with features and flags of its own, so it reuses
   # little of the tests' build and runs beside it rather than after it.
   wheel:
-    if: inputs.build && inputs.wheel
+    if: inputs.wheel
     needs: compiler
     permissions: {contents: read, packages: read}
     runs-on: furiosa-opt-models-container
@@ -164,7 +147,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.ref }}
       - uses: ./.github/actions/kernels
         with:
           revision: ${{ needs.compiler.outputs.revision }}
@@ -208,6 +191,7 @@ jobs:
   # findings not fixed yet.
   clippy:
     needs: compiler
+    if: inputs.suites
     runs-on: furiosa-opt-models-container
     # The job runs in the image `runner.yml` builds, which holds every system package it needs.
     container:
@@ -222,7 +206,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.ref }}
       - uses: ./.github/actions/toolchain
         with:
           revision: ${{ needs.compiler.outputs.revision }}

@@ -2,8 +2,8 @@ name: deploy
 
 on:
   workflow_call:
-  # Publishes the docs alone, without the Rust reference that only a CI build produces.
-  workflow_dispatch:
+    inputs:
+      current-summary: {description: Use the current run's nightly summary if available., type: boolean}
 
 permissions: {actions: read, contents: read, pages: write, id-token: write}
 
@@ -16,21 +16,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      # Only a nightly run on main that passed every measurement and contract uploads a summary;
-      # the latest one supplies the verified date, and without one the docs build without it. A
-      # later job of that run, such as this deploy, may still fail, so any completed run qualifies.
-      # The summary is taken from this repository's nightly workflow only, which no pull request
-      # starts: a fork's run on a branch named main uploads artifacts here too.
-      - run: |
-          for run in $(gh run list --workflow nightly.yml --branch main --status completed \
-              --limit 10 --json databaseId --jq '.[].databaseId'); do
+      # Only trusted scheduled runs supply the docs' verification date.
+      - shell: bash
+        run: |
+          if [ "$CURRENT_SUMMARY" = true ] && gh run download "$GITHUB_RUN_ID" --name nightly-summary --dir docs/theme/data; then
+            exit 0
+          fi
+          runs="$(gh run list --workflow ci.yml --event schedule --branch main --status completed \
+              --limit 10 --json databaseId --jq '.[].databaseId')"
+          for run in $runs; do
             if gh run download "$run" --name nightly-summary --dir docs/theme/data; then break; fi
           done
         env:
+          CURRENT_SUMMARY: ${{ inputs.current-summary }}
           GH_TOKEN: ${{ github.token }}
       - run: uv run --only-group dev mkdocs build --strict
-      - if: github.event_name != 'workflow_dispatch'
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: rust-reference
           path: site/api/rust

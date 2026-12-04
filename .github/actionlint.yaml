@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - furiosa-opt-models-container
+    - furiosa-opt-models-rngd4-container

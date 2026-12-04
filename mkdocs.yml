@@ -162,6 +162,7 @@ nav:
       - engine/frameworks.md
       - develop/testing.md
       - design/testing.md
+      - design/ci.md
   - Reference:
       - reference/python.md
       - reference/rust.md

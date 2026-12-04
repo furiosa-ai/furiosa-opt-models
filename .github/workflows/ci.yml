@@ -1,77 +1,106 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
-    # `labeled` lets the `bench` label start the measurements on a pull request already built.
     types: [opened, synchronize, reopened, labeled]
   merge_group:
+  push:
+    branches: [main]
+    tags: ['v*']
+  schedule:
+    - cron: '0 18 * * *'
   workflow_dispatch:
+    inputs:
+      tier:
+        description: How much of the test and measurement inventory to run.
+        type: choice
+        options: [pr, nightly]
+        default: pr
 
 concurrency:
-  # A label other than `bench` starts a run of its own that does nothing, rather than cancel one.
-  group: >-
-    ${{ github.workflow }}-${{ github.ref }}${{ github.event.action == 'labeled' &&
-    github.event.label.name != 'bench' && format('-{0}', github.run_id) || '' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions: {contents: read}
 
-# The RNGD runners are shared, so a pull request runs its tests and only a `bench`-labeled one its
-# measurements, which the nightly run takes otherwise; `report.yml` reports them once this run
-# completes. The merge queue lints only, as a pull
-# request built and tested the tree before it queued; its skipped jobs still report the statuses
-# the branch requires.
 jobs:
-  build:
-    if: >-
-      github.event_name != 'workflow_dispatch' &&
-      (github.event.action != 'labeled' || github.event.label.name == 'bench')
-    uses: ./.github/workflows/build.yml
-    with:
-      build: ${{ github.event_name != 'merge_group' }}
-      wheel: ${{ github.event_name == 'pull_request' }}
-    permissions: {actions: read, contents: write, packages: read}
+  tier:
+    runs-on: ubuntu-latest
+    outputs:
+      tier: ${{ steps.select.outputs.tier }}
+    steps:
+      - id: select
+        env:
+          TIER: ${{ github.event_name == 'schedule' && 'nightly' || inputs.tier || 'pr' }}
+        run: printf 'tier=%s\n' "$TIER" >> "$GITHUB_OUTPUT"
 
   lint:
-    if: >-
-      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'bench')
+    needs: tier
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'workflow_dispatch' && needs.tier.outputs.tier == 'pr')
     uses: ./.github/workflows/lint.yml
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-  # A build the merge queue skips leaves its dependents to report their statuses.
+  build:
+    needs: tier
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/build.yml
+    permissions: {actions: read, contents: write, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      suites: ${{ github.event_name != 'push' }}
+      wheel: ${{ github.ref_type == 'tag' || github.event_name != 'push' }}
+      reference: ${{ github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+
   test:
-    needs: build
-    if: >-
-      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
-      (github.event.action != 'labeled' || github.event.label.name == 'bench')
+    needs: [tier, build]
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/test.yml
     permissions: {contents: read, packages: read}
     with:
-      run: pull-request
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      fork: ${{ github.event.pull_request.head.repo.fork == true }}
+      run: ${{ needs.tier.outputs.tier == 'nightly' && 'nightly' || 'pull-request' }}
 
   bench:
+    needs: [tier, build]
     if: >-
-      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
-      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'bench')
-    needs: build
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'bench')) ||
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/bench.yml
     permissions: {contents: read, packages: read}
     with:
-      run: pull-request
-      measure: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      fork: ${{ github.event.pull_request.head.repo.fork == true }}
+      run: ${{ needs.tier.outputs.tier == 'nightly' && 'nightly' || 'pull-request' }}
 
-  publish:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    uses: ./.github/workflows/publish.yml
+  report:
+    needs: [tier, bench, test]
+    if: >-
+      !cancelled() && needs.tier.result == 'success' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    uses: ./.github/workflows/report.yml
+    permissions: {actions: read, contents: read, pull-requests: write}
+    with:
+      record: ${{ github.event_name == 'push' }}
+      summary: ${{ needs.tier.outputs.tier == 'nightly' && needs.bench.result == 'success' && needs.test.result == 'success' }}
     secrets:
       DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
       DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
 
   deploy:
-    if: github.event_name == 'push'
-    needs: build
+    needs: [build, report]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule')
     uses: ./.github/workflows/deploy.yml
     permissions: {actions: read, contents: read, pages: write, id-token: write}
+    with:
+      current-summary: ${{ github.event_name == 'schedule' && needs.report.result == 'success' }}
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/publish.yml
+    permissions: {contents: write}

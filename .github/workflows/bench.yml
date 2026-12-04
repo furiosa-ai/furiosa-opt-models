@@ -5,8 +5,9 @@ name: bench
 on:
   workflow_call:
     inputs:
+      ref: {type: string, required: true}
+      fork: {description: Isolate caches from trusted runs., type: boolean}
       run: {description: '`pull-request`, `nightly` or `weekly`.', type: string, required: true}
-      measure: {description: 'Measure at all; a skipped bench still reports its required status.', type: boolean, default: true}
 
 permissions: {contents: read, packages: read}
 
@@ -16,16 +17,14 @@ defaults:
     shell: bash
 
 env:
-  # A fork's code, which a maintainer approved but nobody trusts, gets caches of its own, so it
-  # cannot change what later runs of this repository read.
-  HF_HOME: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
-  UV_PYTHON_INSTALL_DIR: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
-  XDG_CACHE_HOME: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache' || '/root/.cache' }}
+  HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
+  FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
+  UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
+  XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
   RUN: ${{ inputs.run }}
 
 jobs:
   plan:
-    if: inputs.measure
     runs-on: ubuntu-latest
     outputs:
       forward: ${{ steps.plan.outputs.forward }}
@@ -33,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.ref }}
       - id: plan
         run: |
           inventory=.github/benchmarks.json
@@ -64,13 +63,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.ref }}
       - uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-          cache-local-path: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
+          cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
       - uses: ./.github/actions/checkpoints
         with:
           run: ${{ inputs.run }}
@@ -120,13 +119,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.ref }}
       - uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-          cache-local-path: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
+          cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
       - uses: ./.github/actions/checkpoints
         with:
           run: ${{ inputs.run }}
