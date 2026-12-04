@@ -87,7 +87,7 @@ FURIOSA_H3_CHECKPOINT=/path/to/MiniMax-H3/FL2VA \
 python -m pytest --h3 integrations/furiosa-opt-sglang/tests/test_minimax_h3.py
 ```
 
-Like the vLLM H3 reference tests, this device test is opt-in in the nightly framework-contract lane because it requires the gated checkpoint and four free chips.
+The nightly SGLang H3 job downloads the pinned public FL2VA checkpoint and runs this test with `--h3`. Run it locally only when four RNGD chips are free.
 
 ## Reference outputs
 
