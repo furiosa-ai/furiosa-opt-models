@@ -51,6 +51,9 @@ jobs:
       suites: ${{ github.event_name != 'push' }}
       wheel: ${{ github.ref_type == 'tag' || github.event_name != 'push' }}
       reference: ${{ github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+      cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: ${{ github.event.pull_request.head.repo.fork != true && secrets.AWS_SECRET_ACCESS_KEY || '' }}
 
   test:
     needs: [tier, build]

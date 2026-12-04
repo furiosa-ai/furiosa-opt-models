@@ -1,30 +1,46 @@
 name: kernels
-description: Restore and save the kernel store, which keeps one compiled artifact per kernel.
+description: Restore compiler artifacts and make them available to both build packages.
 inputs:
-  revision:
-    description: The compiler revision, whose artifacts no other revision reads.
-    required: true
-  writer:
-    description: The job saving the store; jobs of one run save under keys of their own.
-    required: true
+  revision: {description: Compiler revision., required: true}
+  write: {description: Whether to use credentials for the shared store., required: true}
+  access-key: {description: AWS access key ID., required: false}
+  secret-key: {description: AWS secret access key., required: false}
 runs:
   using: composite
   steps:
+    - if: inputs.write == 'true' && env.CACHE_URI != ''
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ inputs.access-key }}
+        aws-secret-access-key: ${{ inputs.secret-key }}
+        aws-region: ${{ env.AWS_REGION }}
     - shell: bash
-      run: echo "FURIOSA_OPT_OUT_DIR=$RUNNER_TEMP/kernel" >> "$GITHUB_ENV"
-    # Every job restores the revision's latest store, whichever job saved it. A push or a scheduled
-    # run saves it back with the kernels it compiled, so one store gathers the kernels of every job;
-    # other runs only read it, as the sccache action does, so their stores fill no cache space that
-    # main's store needs.
-    - if: github.event_name == 'push' || github.event_name == 'schedule'
-      uses: actions/cache@v4
-      with:
-        path: ${{ runner.temp }}/kernel
-        key: kernels-${{ inputs.revision }}-${{ github.sha }}-${{ inputs.writer }}
-        restore-keys: kernels-${{ inputs.revision }}-
-    - if: github.event_name != 'push' && github.event_name != 'schedule'
-      uses: actions/cache/restore@v4
-      with:
-        path: ${{ runner.temp }}/kernel
-        key: kernels-${{ inputs.revision }}-${{ github.sha }}-${{ inputs.writer }}
-        restore-keys: kernels-${{ inputs.revision }}-
+      env:
+        REVISION: ${{ inputs.revision }}
+        WRITE: ${{ inputs.write }}
+      run: |
+        directory="$RUNNER_TEMP/kernel"
+        echo "FURIOSA_OPT_OUT_DIR=$directory" >> "$GITHUB_ENV"
+        mkdir -p "$directory"
+        [ -n "$CACHE_URI" ] || exit 0
+        uri="${CACHE_URI%/}/kernels/$REVISION/"
+        echo "KERNEL_CACHE_URI=$uri" >> "$GITHUB_ENV"
+        if [ "$WRITE" = true ]; then
+          uvx --from awscli aws s3 sync "$uri" "$directory/" --only-show-errors
+        elif ! uvx --from awscli aws s3 sync "$uri" "$directory/" --only-show-errors \
+            --no-sign-request > "$RUNNER_TEMP/kernel-sync.log" 2>&1; then
+          cat "$RUNNER_TEMP/kernel-sync.log" >&2
+          grep -qiE 'AccessDenied|Forbidden|\(403\)' "$RUNNER_TEMP/kernel-sync.log"
+        fi
+
+        # TODO: File kernels independently of the building package in the compiler.
+        engine="$directory/furiosa-opt-engine"
+        binding="$directory/furiosa-opt-python"
+        mkdir -p "$engine" "$binding"
+        shopt -s nullglob
+        for bin in "$engine"/*.bin; do
+          [ -e "$binding/${bin##*/}" ] || cp "$bin" "$binding/"
+        done
+        for bin in "$binding"/*.bin; do
+          [ -e "$engine/${bin##*/}" ] || cp "$bin" "$engine/"
+        done
