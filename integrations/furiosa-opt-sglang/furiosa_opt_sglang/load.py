@@ -54,7 +54,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     options the platform checked at startup: its causal model to generate with, or its base model
     when SGLang pools hidden rows."""
     from sglang.srt.environ import envs
-    from sglang.srt.runtime_context import get_exec, get_model, get_server_args
+    from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
     import furiosa_opt_engine as engine
     from furiosa_opt_sglang.checkpoint import checkout, text
@@ -76,9 +76,9 @@ def bind(model_config: ModelConfig, first: int) -> Model:
         (Path(directory) / "config.json").read_bytes()
     )
     config.update(overrides)
-    checkpoint = Location(directory, config)
+    checkpoint = Location(str(Path(directory).resolve()), config)
     # The operator's options keep the tensor degree the platform resolved to one scheduler.
-    tensor = cast("int", get_server_args().tp_size)
+    tensor = cast("int", get_parallel().tp_size)
     try:
         loads = options(model_config, tensor, dtype, deterministic=deterministic)
         loads.parse(checkpoint.mapped())

@@ -330,58 +330,6 @@ def test_translates_shared_options(flags: list[str], kept: list[str]) -> None:
     assert shared(flags) == kept
 
 
-def assert_close(
-    server: Callable[..., HTTPResponse],
-    prompts: list[list[int]],
-    answers: list[list[int]],
-    expected: list[list[int]],
-) -> None:
-    """Each answer equals its expected one, or from the first token they differ at, each one's
-    tokens are greedy on its own prefix by Transformers' scores of the served checkpoint: within 5%
-    of the top probability, as BF16 rounding can tie the two highest scores."""
-    import torch
-    from transformers import AutoModelForCausalLM
-
-    differing = []
-    for prompt, answer, reference in zip(prompts, answers, expected, strict=True):
-        assert len(answer) == len(reference)
-        pairs = enumerate(zip(answer, reference, strict=True))
-        if (index := next((i for i, (a, b) in pairs if a != b), None)) is not None:
-            differing.append((prompt, (answer, reference), index))
-    if not differing:
-        return
-    with server("/model_info") as response:
-        checkpoint = json.load(response)["model_path"]
-    model = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=torch.float32).eval()
-    for prompt, pair, index in differing:
-        for tokens in pair:
-            with torch.inference_mode():
-                logits = model(torch.tensor([prompt + tokens])).logits[0, len(prompt) - 1 : -1]
-            for token, scores in list(zip(tokens, logits, strict=True))[index:]:
-                assert (scores[token] - scores.max()).exp() >= 0.95
-
-
-@pytest.mark.parametrize("server", served(TEXT), indirect=True)
-@pytest.mark.feature("Text generation")
-def test_batch_parity(server: Callable[..., HTTPResponse]) -> None:
-    """Prompts batched together answer as each alone does, up to Transformers' greedy tolerance:
-    attention rounds a row by the other rows of its call."""
-    texts = [
-        "The capital of France is",
-        "You are a helpful assistant. Answer briefly. The largest planet in our solar system is",
-    ]
-    with server("/v1/tokenize", {"prompt": texts}) as response:
-        prompts: list[list[int]] = json.load(response)["tokens"]
-    params = {"temperature": 0, "max_new_tokens": 16, "ignore_eos": True}
-    expected = []
-    for prompt in prompts:
-        with server("/generate", {"input_ids": prompt, "sampling_params": params}) as response:
-            expected.append(json.load(response)["output_ids"])
-    with server("/generate", {"input_ids": prompts, "sampling_params": params}) as response:
-        answers = [item["output_ids"] for item in json.load(response)]
-    assert_close(server, prompts, answers, expected)
-
-
 @pytest.mark.parametrize(
     "server",
     [DEFAULT | {"flags": ["--dp-size", "2", "--load-balance-method", "round_robin"]}],

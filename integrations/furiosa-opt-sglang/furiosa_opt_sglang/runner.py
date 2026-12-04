@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, NoReturn, TypeAlias, assert_never, final
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, NoReturn, TypeAlias, assert_never, cast, final
 
 import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -10,7 +11,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     resolve_attention_backend_strs,
 )
-from sglang.srt.runtime_context import get_server_args, get_spec
+from sglang.srt.runtime_context import get_model, get_parallel, get_server_args, get_spec
 from typing_extensions import override
 
 import furiosa_opt_engine as engine
@@ -26,6 +27,8 @@ from furiosa_opt_sglang.speculative.standalone import Draft
 if TYPE_CHECKING:
     from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+    from sglang.srt.model_executor.model_runner_components.weight_exporter import WeightExporter
+    from sglang.srt.model_executor.model_runner_components.weight_updater import WeightUpdater
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.model_executor.runner.base_runner import BaseRunner
 
@@ -126,7 +129,7 @@ class Runner(ModelRunner):
                     proposer = Draft(options, target, self.model_config.context_len)
                 case _:
                     assert_never(options)
-            self.speculative = Speculative(target, proposer, width)
+            self.speculative = Speculative(target.pool.block, proposer, width)
         self.model = Module(initialize(self, loaded))
         from sglang.srt.layers.sampler import create_sampler
 
@@ -136,6 +139,50 @@ class Runner(ModelRunner):
         self.init_attention_backends()
         self.init_cuda_graphs()
         self.init_ngram_embedding_manager()
+
+    @override
+    def init_weight_updater(self) -> None:
+        from furiosa_opt_sglang.weights import Updater
+
+        path = cast("str", get_model().model_path)
+        self.weight_updater: WeightUpdater = Updater(
+            module=self.model,
+            repository=None if Path(path).is_dir() else path,
+            tp_rank=get_parallel().tp_rank,
+            device=self.device,
+            gpu_id=self.gpu_id,
+            model_config=self.model_config,
+            custom_weight_loaders=get_model().custom_weight_loader,
+            get_model=lambda: self.model,
+            update_model_fields=self.update_model_fields,
+            recapture_cuda_graph=self.recapture_decode_cuda_graph,
+            get_model_runner=lambda: self,
+        )
+
+    @override
+    def init_weight_exporter(self) -> None:
+        from furiosa_opt_sglang.weights import Exporter
+
+        self.weight_exporter: WeightExporter = Exporter(
+            tp_rank=get_parallel().tp_rank,
+            tp_size=get_parallel().tp_size,
+            gpu_id=self.gpu_id,
+            get_model_path=lambda: self.model_config.model_path,
+            get_model=lambda: self.model,
+        )
+
+    @override
+    def check_weights(
+        self,
+        action: str,
+        allow_quant_error: bool = False,
+        skip_tensor_list: list[str] | None = None,
+        *,
+        role: str,
+    ) -> NoReturn:
+        from furiosa_opt_sglang.weights import READ_UNSUPPORTED
+
+        raise NotImplementedError(READ_UNSUPPORTED)
 
     @override
     def alloc_memory_pool(self, memory_pool_config: MemoryPoolConfig | None = None) -> None:
