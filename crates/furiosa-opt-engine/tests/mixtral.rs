@@ -37,13 +37,26 @@ fn size_reads_its_published_config() {
     Size::<"8x7B">::parse(&MIXTRAL_8X7B.config()).unwrap();
 }
 
-/// A config declaring a context past the size's compiled one parses: the size serves it up to its
-/// own.
+/// Admission requires a positive context but does not cap its declaration.
 #[test]
-fn size_serves_a_longer_context_up_to_its_own() {
+fn accepts_longer_context() {
     let mut document = MIXTRAL_8X7B.config();
     document["max_position_embeddings"] = json!(65536);
     Size::<"8x7B">::parse(&document).unwrap();
+    let field = "max_position_embeddings";
+    for value in [None, Some(json!(null)), Some(json!(0))] {
+        match &value {
+            None => {
+                document.as_object_mut().unwrap().remove(field);
+            }
+            Some(value) => document[field] = value.clone(),
+        }
+        let error = Size::<"8x7B">::parse(&document)
+            .map(drop)
+            .expect_err(&format!("context {value:?}"));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains(field), "{error}");
+    }
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason.

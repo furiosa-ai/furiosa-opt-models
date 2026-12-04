@@ -32,7 +32,7 @@ use crate::tensor::{axis::Single, scalar::F32};
 use crate::{Identity, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
-use std::{io, marker::PhantomData};
+use std::{io, marker::PhantomData, num::NonZeroUsize};
 
 pub type Model = DbrxForCausalLM<
     embedding::Embedding<Vocabulary, Hidden>,
@@ -157,13 +157,14 @@ pub struct Config {
     hidden_act: Option<String>,
     #[serde(default)]
     sliding_window: Option<usize>,
+    #[serde(flatten, deserialize_with = "config::declared")]
+    _context: NonZeroUsize,
     #[serde(flatten, deserialize_with = "config::flattened")]
     _rotary: config::decoder::Rotary,
 }
 
 /// A config is of a size when it declares the size's values, at most its compiled vocabulary rows,
-/// and none of the features Mixtral does not serve. A longer declared context is served up to the
-/// compiled one.
+/// a positive context and none of the features Mixtral does not serve.
 impl<const N: &'static str> TryFrom<Config> for Size<N>
 where
     Self: Geometry,
