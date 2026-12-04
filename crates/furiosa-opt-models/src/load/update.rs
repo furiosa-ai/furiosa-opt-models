@@ -54,8 +54,8 @@ where
         self.received.tensors.extend(arrived);
         let mut context = Context::new(self.device.as_deref_mut());
         // `T` is named: an inferred tree type makes the solver try every `&mut _` impl of `Load`.
-        let pass =
-            <&mut T as Load<_>>::load(&mut context, (&mut *self.tree, &self.received)).map(|_| ());
+        let pass = context
+            .visit(|cx| <&mut T as Load<_>>::load(cx, (&mut *self.tree, &self.received)).map(drop));
         if let Some(fatal) = context.take_fatal() {
             return Err(Failed::Poisoned(pass.err().unwrap_or(fatal)));
         }
@@ -65,7 +65,6 @@ where
             }
         }
         let pass = match pass {
-            Err(error) if !error.resumable() => return Err(Failed::Poisoned(error)),
             Err(error) => {
                 match &error {
                     LoadError::Unexpected(names) => self.unexpected.extend(names.iter().cloned()),
@@ -593,6 +592,94 @@ mod tests {
                 ) => path == "fallback",
                 _ => false,
             });
+        }
+    }
+
+    /// A caught error at a loader boundary still ends the update with its original cause.
+    #[test]
+    fn rejects_caught_poison() {
+        #[derive(Clone, Copy, Debug)]
+        enum Boundary {
+            Checkpoint,
+            Build,
+            Write,
+            Convert,
+            Split,
+            Overwrite,
+            Ties,
+            EmptyTies,
+            Layers,
+            Ready,
+            Drain,
+        }
+
+        impl<'t> Load<(&'t mut Boundary, &Checkpoint)> for &'t mut Boundary {
+            fn load(
+                cx: &mut Context<'_>,
+                (into, from): (&'t mut Boundary, &Checkpoint),
+            ) -> Result<Self, LoadError> {
+                let poison = || LoadError::Device {
+                    path: "weight".into(),
+                    source: Error::Poisoned,
+                };
+                let failed = cx.checkpoint(from, |cx| {
+                    cx.field("weight", "weight", |cx| {
+                        let split = |_: &Context<'_>, value| Ok((value, value));
+                        let result = match *into {
+                            Boundary::Checkpoint => cx.checkpoint(from, |_| Err(poison())),
+                            Boundary::Build => cx.rule(|_| Err(poison()), |_, ()| Ok(())).map(drop),
+                            Boundary::Write => cx
+                                .rule(|_| Ok(()), |_, ()| Err::<(), _>(poison()))
+                                .map(drop),
+                            Boundary::Convert => cx.share(|_| Err(poison()), split),
+                            Boundary::Split => cx.ties(&[""], |cx| {
+                                let result = cx.share(|_| Ok(()), |_, ()| Err(poison()));
+                                assert!(result.is_err());
+                                Ok(())
+                            }),
+                            Boundary::Overwrite => cx.overwrite::<()>(from, |_| Err(poison())),
+                            Boundary::Ties => cx.ties(&["target"], |_| Err(poison())),
+                            Boundary::EmptyTies => cx.ties(&[], |_| Err(poison())),
+                            Boundary::Layers => cx.layers(|_| Err(poison()), |[()]: [(); 1], _| ()),
+                            Boundary::Ready => {
+                                cx.submitted(std::future::ready(Err(Error::Poisoned)))
+                            }
+                            Boundary::Drain => cx.submitted(pending_once(|| Err(Error::Poisoned))),
+                        };
+                        assert_eq!(
+                            result.is_ok(),
+                            matches!(*into, Boundary::Split | Boundary::Drain)
+                        );
+                        Ok(())
+                    })
+                });
+                assert_eq!(failed.is_err(), matches!(*into, Boundary::Drain));
+                cx.checkpoint(from, |_| Ok(into))
+            }
+        }
+
+        for boundary in [
+            Boundary::Checkpoint,
+            Boundary::Build,
+            Boundary::Write,
+            Boundary::Convert,
+            Boundary::Split,
+            Boundary::Overwrite,
+            Boundary::Ties,
+            Boundary::EmptyTies,
+            Boundary::Layers,
+            Boundary::Ready,
+            Boundary::Drain,
+        ] {
+            let mut tree = boundary;
+            assert!(
+                matches!(
+                    Update::new(&mut tree, None).load(&Checkpoint::default()),
+                    Err(Failed::Poisoned(LoadError::Device { path, source: Error::Poisoned }))
+                        if path == "weight"
+                ),
+                "{boundary:?}"
+            );
         }
     }
 

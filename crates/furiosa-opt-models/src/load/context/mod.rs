@@ -493,7 +493,7 @@ impl<'d> Context<'d> {
         visit: impl FnOnce(&mut Self) -> Result<R, LoadError>,
     ) -> Result<R, LoadError> {
         if self.strict.is_some() {
-            return visit(self).inspect_err(|error| self.observe(error));
+            return self.visit(visit);
         }
         let cursor = self.cursor.clone();
         self.strict = Some(Strict {
@@ -504,7 +504,7 @@ impl<'d> Context<'d> {
             dependencies: Vec::new(),
             rules: Vec::new(),
         });
-        let result = catch_unwind(AssertUnwindSafe(|| visit(self)));
+        let result = catch_unwind(AssertUnwindSafe(|| self.visit(visit)));
         let Strict {
             root,
             start,
@@ -513,9 +513,6 @@ impl<'d> Context<'d> {
             dependencies,
             rules,
         } = self.strict.take().expect("set above");
-        if let Ok(Err(error)) = &result {
-            self.observe(error);
-        }
         let (ended, failed) = self.wait(copies);
         let succeeded = |range: Range<usize>| !dependencies[range].iter().any(|&copy| failed[copy]);
         self.ties.settle(succeeded);
@@ -557,11 +554,8 @@ impl<'d> Context<'d> {
         write: impl FnOnce(&mut Self, V) -> Result<R, LoadError>,
     ) -> Result<Option<R>, LoadError> {
         let (tree, start) = (self.path(), self.read.len());
-        let first = self
-            .strict
-            .as_ref()
-            .map_or(0, |strict| strict.dependencies.len());
-        let built = build(self);
+        let first = self.dependency_count();
+        let built = self.visit(build);
         let required = self.read[start..]
             .iter()
             .fold(Vec::new(), |mut names, name| {
@@ -571,7 +565,7 @@ impl<'d> Context<'d> {
                 names
             });
         let (written, absent) = match built {
-            Ok(value) => (Some(write(self, value)?), Vec::new()),
+            Ok(value) => (Some(self.visit(|cx| write(cx, value))?), Vec::new()),
             Err(LoadError::Missing(absent)) => (None, absent),
             Err(other) => return Err(other),
         };
@@ -608,7 +602,7 @@ impl<'d> Context<'d> {
                     .map(|layer| {
                         cx.stack.as_mut().expect("set above").layer = layer;
                         cx.cursor.path.push(layer.to_string());
-                        let loaded = read(cx);
+                        let loaded = cx.visit(&mut read);
                         cx.cursor.path.pop();
                         children.ask(loaded)
                     })
@@ -713,9 +707,22 @@ impl<'d> Context<'d> {
         self.fatal.take()
     }
 
+    pub(super) fn visit<R>(
+        &mut self,
+        visit: impl FnOnce(&mut Self) -> Result<R, LoadError>,
+    ) -> Result<R, LoadError> {
+        visit(self).inspect_err(|error| self.observe(error))
+    }
+
     /// The reports of the rules this traversal ran.
     pub fn into_rules(self) -> Vec<Rule> {
         self.rules
+    }
+
+    fn dependency_count(&self) -> usize {
+        self.strict
+            .as_ref()
+            .map_or(0, |strict| strict.dependencies.len())
     }
 
     fn scoped<R>(&mut self, visit: impl FnOnce(&mut Self) -> R, exit: impl FnOnce(&mut Self)) -> R {
