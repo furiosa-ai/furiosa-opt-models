@@ -41,6 +41,8 @@ jobs:
     name: MiniMax H3 (SGLang)
     needs: [build, test]
     runs-on: furiosa-opt-models-rngd4-container
+    env:
+      SGLANG_DIFFUSION_PLATFORM_OVERRIDE: cpu
     container:
       image: ${{ needs.build.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
