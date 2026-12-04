@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use super::qwen3::{self, Front};
 use super::{Geometry, Head, KvHeads};
-use crate::models::{Family, config, vocabulary};
+use crate::models::{Family, config};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::swiglu;
@@ -166,7 +166,7 @@ where
                 "{key}: {declared}, the size {N} holds {held}"
             )));
         }
-        vocabulary::<<Self as Geometry>::Vocabulary>(config.vocab_size)?;
+        config::vocabulary::<<Self as Geometry>::Vocabulary>(config.vocab_size)?;
         if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
             return Err(unsupported(&format!(
                 "rms_norm_eps: {}, another than the size's",

@@ -404,6 +404,19 @@ pub fn compiled<T: Debug + PartialEq>(field: &str, found: T, expected: T) -> io:
     Ok(found)
 }
 
+/// Refuses an empty vocabulary as invalid and one beyond the compiled rows as unsupported.
+pub(super) fn vocabulary<V: AxisName>(tokens: usize) -> io::Result<()> {
+    let refused = |kind| {
+        let reason = format!("vocab_size: {tokens}, the size holds 1 to {}", V::SIZE);
+        Err(io::Error::new(kind, reason))
+    };
+    match tokens {
+        0 => refused(io::ErrorKind::InvalidData),
+        _ if tokens > V::SIZE => refused(io::ErrorKind::Unsupported),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

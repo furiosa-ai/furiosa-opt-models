@@ -8,8 +8,9 @@
 //! - Every size has heads of 64 features, 32 relative-position buckets reaching 128 positions
 //!   and a 1e-6 norm epsilon.
 
+use crate::models::Family;
+use crate::models::config::vocabulary;
 use crate::models::encoder::NormalizedEncoder;
-use crate::models::{Family, vocabulary};
 pub use crate::models::{Ids, Scalar};
 use crate::modules::attention::relative;
 use crate::modules::multimodal;

@@ -6,7 +6,7 @@
 //! - [`Model`] is the catalog's composition, over the [`DbrxForCausalLM`] template.
 
 use crate::models::decoder::attention::{Geometry, Qwen2ForCausalLM};
-use crate::models::{Family, config, vocabulary};
+use crate::models::{Family, config};
 use crate::modules::feedforward::moe::Normalize;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
@@ -213,7 +213,7 @@ where
                 "{key}: {declared}, the size {N} holds {held}"
             )));
         }
-        vocabulary::<<Self as Geometry>::Vocabulary>(config.vocab_size)?;
+        config::vocabulary::<<Self as Geometry>::Vocabulary>(config.vocab_size)?;
         if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
             return Err(unsupported(&format!(
                 "rms_norm_eps: {}, another than the size's",

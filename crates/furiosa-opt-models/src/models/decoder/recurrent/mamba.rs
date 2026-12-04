@@ -7,8 +7,9 @@
 //! - [`Model`] is the catalog's composition, over the [`MambaForCausalLM`] template.
 
 pub use crate::models::Ids;
+use crate::models::config::vocabulary;
 use crate::models::decoder::recurrent::Geometry;
-use crate::models::{Family, Scalar, vocabulary};
+use crate::models::{Family, Scalar};
 use crate::modules::recurrent::Gate;
 use crate::modules::recurrent::{Convolution, Projection};
 use crate::modules::{language, recurrent, residual};

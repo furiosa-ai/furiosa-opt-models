@@ -6,6 +6,7 @@
 //!   whose axes this module declares.
 
 use crate::Sequential;
+use crate::models::Family;
 use crate::models::config::decoder::Language;
 use crate::models::config::{
     self, Constant, Disabled, Enabled, Literal, Positive, Quantization, Scheme, Size, compiled,
@@ -14,7 +15,6 @@ use crate::models::config::{
 use crate::models::decoder::{
     self, Attention, Declaration, Forms, Requirement, Rotation, Shape, form,
 };
-use crate::models::{Family, vocabulary};
 use crate::modules::attention;
 use crate::modules::{language, multimodal, transformer};
 use crate::ops::attention::gqa::Cache;
@@ -346,7 +346,7 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
             num_attention_heads: Size { .. },
             ..
         } = text.extra;
-        vocabulary::<G::Vocabulary>(geometry.vocab_size.get())?;
+        config::vocabulary::<G::Vocabulary>(geometry.vocab_size.get())?;
         let [sliding, full] = LAYER_TYPES;
         let (own, global) = (text.group(sliding), text.group(full));
         for (field, found, expected) in [

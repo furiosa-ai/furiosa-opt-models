@@ -8,7 +8,8 @@
 //!   unscaled.
 
 use super::CrossDecoder;
-use crate::models::{Family, vocabulary};
+use crate::models::Family;
+use crate::models::config::vocabulary;
 pub use crate::models::{Ids, Scalar};
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::ops::attention::Attention;

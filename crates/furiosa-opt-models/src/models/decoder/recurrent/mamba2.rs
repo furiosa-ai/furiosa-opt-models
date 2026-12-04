@@ -8,8 +8,9 @@
 
 use super::mamba::{Body, Head};
 use crate::Then;
+use crate::models::config::vocabulary;
 use crate::models::decoder::recurrent::Geometry;
-use crate::models::{Family, Scalar, vocabulary};
+use crate::models::{Family, Scalar};
 use crate::modules::recurrent::{Channels, Convolution, History, Projected, Projection};
 use crate::modules::recurrent::{GateFirst, RmsNormGated};
 use crate::modules::{language, recurrent, residual};
