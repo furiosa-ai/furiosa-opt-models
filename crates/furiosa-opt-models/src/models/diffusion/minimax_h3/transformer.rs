@@ -699,85 +699,90 @@ mod tests {
                 .collect()
         }
 
-        #[tokio::test(flavor = "current_thread")]
-        async fn loaded_live_joint_block_matches_analytic_values_across_alternating_requests() {
-            let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-            let model: Model = checkpoint().load(&mut device).unwrap();
-            let view = Model::<&Hbm>::load(&mut Context::new(None), &model).unwrap();
-            let condition: Condition =
-                HostTensor::<f32, m![Timestep, Time]>::from_vec(TIMES.into_iter().flat_map(
-                    |time| (0..Time::SIZE).map(move |index| if index == 0 { time } else { 0. }),
-                ))
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-            for tokens in [77, 2048, 129, 77] {
-                let plan = Capacity::default().plan(tokens).unwrap();
-                let metadata = BlockPlan::<Local, Spans>::new(plan)
-                    .unwrap()
-                    .upload(&mut device)
+        mod chips4 {
+            use super::*;
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn loaded_live_joint_block_matches_analytic_values_across_alternating_requests() {
+                let _lease = DEVICE.lock().await;
+                let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+                let model: Model = checkpoint().load(&mut device).unwrap();
+                let view = Model::<&Hbm>::load(&mut Context::new(None), &model).unwrap();
+                let condition: Condition =
+                    HostTensor::<f32, m![Timestep, Time]>::from_vec(TIMES.into_iter().flat_map(
+                        |time| (0..Time::SIZE).map(move |index| if index == 0 { time } else { 0. }),
+                    ))
+                    .to_hbm(&mut device.pdma)
                     .await
                     .unwrap();
-                let source: Hidden = HostTensor::<bf16, m![{ Chips }, Local, Width]>::from_vec(
-                    (0..4).flat_map(|part| {
-                        (0..Local::SIZE).flat_map(move |row| {
-                            (0..Width::SIZE).map(move |column| {
-                                class(part, row, tokens)
-                                    .map(|key| bf16::from_f32(input(key, column) as f32))
-                                    .unwrap_or_else(|| bf16::from_bits(POISON))
+                for tokens in [77, 2048, 129, 77] {
+                    let plan = Capacity::default().plan(tokens).unwrap();
+                    let metadata = BlockPlan::<Local, Spans>::new(plan)
+                        .unwrap()
+                        .upload(&mut device)
+                        .await
+                        .unwrap();
+                    let source: Hidden = HostTensor::<bf16, m![{ Chips }, Local, Width]>::from_vec(
+                        (0..4).flat_map(|part| {
+                            (0..Local::SIZE).flat_map(move |row| {
+                                (0..Width::SIZE).map(move |column| {
+                                    class(part, row, tokens)
+                                        .map(|key| bf16::from_f32(input(key, column) as f32))
+                                        .unwrap_or_else(|| bf16::from_bits(POISON))
+                                })
                             })
-                        })
-                    }),
-                )
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-                let positions = Positions::new(plan, &positions(tokens), 10000.).unwrap();
-                let (_, [low, high], visible) = positions.into_parts();
-                let rotation = Rotation {
-                    low: HostTensor::<bf16, m![{ Symbol<Joined> }, Head]>::from_vec(
-                        low.into_iter().map(|x| bf16::from_bits(x.to_bits())),
+                        }),
                     )
                     .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-                    high: HostTensor::<bf16, m![{ Symbol<Joined> }, Head]>::from_vec(
-                        high.into_iter().map(|x| bf16::from_bits(x.to_bits())),
-                    )
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-                };
-                let visible: Visible<Spans, Chips> = HostTensor::<bf16, m![Spans, Span]>::from_vec(
-                    visible.into_iter().map(|x| bf16::from_bits(x.to_bits())),
-                )
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-                let result = launch(
-                    block,
-                    (
-                        &mut device,
-                        &view,
-                        source,
-                        &condition,
-                        &metadata,
-                        &rotation,
-                        &visible,
-                    ),
-                )
-                .await
-                .unwrap();
-                // The module owns its output; only the initialized work is downloaded.
-                let bytes = result
-                    .into_buffer()
-                    .slice(.., ..work_rows(tokens) * Width::SIZE * 2)
-                    .unwrap()
-                    .to_host(&mut device.pdma)
                     .await
                     .unwrap();
-                check(tokens, &bytes);
+                    let positions = Positions::new(plan, &positions(tokens), 10000.).unwrap();
+                    let (_, [low, high], visible) = positions.into_parts();
+                    let rotation = Rotation {
+                        low: HostTensor::<bf16, m![{ Symbol<Joined> }, Head]>::from_vec(
+                            low.into_iter().map(|x| bf16::from_bits(x.to_bits())),
+                        )
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap(),
+                        high: HostTensor::<bf16, m![{ Symbol<Joined> }, Head]>::from_vec(
+                            high.into_iter().map(|x| bf16::from_bits(x.to_bits())),
+                        )
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap(),
+                    };
+                    let visible: Visible<Spans, Chips> =
+                        HostTensor::<bf16, m![Spans, Span]>::from_vec(
+                            visible.into_iter().map(|x| bf16::from_bits(x.to_bits())),
+                        )
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap();
+                    let result = launch(
+                        block,
+                        (
+                            &mut device,
+                            &view,
+                            source,
+                            &condition,
+                            &metadata,
+                            &rotation,
+                            &visible,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                    // The module owns its output; only the initialized work is downloaded.
+                    let bytes = result
+                        .into_buffer()
+                        .slice(.., ..work_rows(tokens) * Width::SIZE * 2)
+                        .unwrap()
+                        .to_host(&mut device.pdma)
+                        .await
+                        .unwrap();
+                    check(tokens, &bytes);
+                }
             }
         }
 
