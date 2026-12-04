@@ -6,7 +6,9 @@ from typing import cast
 
 import pytest
 
-from furiosa_opt_sglang import batch
+from furiosa_opt_vllm import batch
+
+pytestmark = pytest.mark.cpu
 
 
 def test_call_preserves_chunks_and_kept_order() -> None:

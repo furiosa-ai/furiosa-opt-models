@@ -4,6 +4,8 @@ from pathlib import Path
 from typing import NamedTuple
 from xml.etree import ElementTree
 
+import pytest
+
 
 class Support(NamedTuple):
     supported: bool
@@ -29,3 +31,12 @@ def features(framework: str) -> dict[str, Support]:
         name: Support("support-yes" in cell.attrib["class"].split(), "".join(cell.itertext()))
         for name, cell in cells.items()
     }
+
+
+def mark_unsupported(framework: str, items: list[pytest.Item]) -> None:
+    cells = features(framework)
+    for item in items:
+        for mark in item.iter_markers("feature"):
+            support = cells[mark.args[0]]
+            if not support.supported:
+                item.add_marker(pytest.mark.skip(reason=support.reason))

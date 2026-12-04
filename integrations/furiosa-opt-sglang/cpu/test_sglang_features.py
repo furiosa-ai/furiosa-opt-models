@@ -4,8 +4,9 @@ import ast
 from pathlib import Path
 
 import pytest
-from conftest import pytest_collection_modifyitems
-from integrations.features import features
+from integrations.features import features, mark_unsupported
+
+pytestmark = pytest.mark.cpu
 
 
 @pytest.mark.parametrize("name", list(features("SGLang")))
@@ -13,7 +14,7 @@ def test_follows_table(name: str, request: pytest.FixtureRequest) -> None:
     module = pytest.Module.from_parent(request.session, path=Path(__file__))
     item = pytest.Function.from_parent(module, name="contract", callobj=lambda: None)
     item.add_marker(pytest.mark.feature(name))
-    pytest_collection_modifyitems([item])
+    mark_unsupported("SGLang", [item])
     support = features("SGLang")[name]
     skip = item.get_closest_marker("skip")
     assert (skip is None) == support.supported
@@ -23,7 +24,7 @@ def test_follows_table(name: str, request: pytest.FixtureRequest) -> None:
 
 def test_covers_every_feature() -> None:
     """Every documented cell has a marked test, and every feature mark names a documented row."""
-    directory = Path(__file__).resolve().parent
+    directory = Path(__file__).resolve().parents[1] / "tests"
     cells = features("SGLang")
     assert cells, "Feature support table has no cells"
     marks: set[str] = set()
