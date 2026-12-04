@@ -62,25 +62,22 @@ where
             }
         }
         let pass = match pass.map(|_| ()) {
-            Err(error) if !resumable => return Err(Failed::Poisoned(error)),
-            pass => pass,
-        };
-        match &pass {
-            Ok(()) => {}
-            Err(LoadError::Unexpected(names)) => self.unexpected.extend(names.iter().cloned()),
-            Err(LoadError::InvalidData { name, .. } | LoadError::Unsupported { name, .. }) => {
-                self.received.tensors.remove(name);
-                return Err(Failed::Refused(self, pass.unwrap_err()));
-            }
-            Err(
-                LoadError::Device {
-                    source: furiosa_opt_std::Error::Invalid(_),
-                    ..
+            Err(error) if !resumable || !error.resumable() => return Err(Failed::Poisoned(error)),
+            Err(error) => {
+                match &error {
+                    LoadError::Unexpected(names) => self.unexpected.extend(names.iter().cloned()),
+                    LoadError::InvalidData { name, .. } | LoadError::Unsupported { name, .. } => {
+                        self.received.tensors.remove(name);
+                        return Err(Failed::Refused(self, error));
+                    }
+                    LoadError::Device { .. } | LoadError::Missing(_) => {
+                        return Err(Failed::Refused(self, error));
+                    }
                 }
-                | LoadError::Missing(_),
-            ) => return Err(Failed::Refused(self, pass.unwrap_err())),
-            Err(LoadError::Device { .. }) => return Err(Failed::Poisoned(pass.unwrap_err())),
-        }
+                Err(error)
+            }
+            Ok(()) => Ok(()),
+        };
         let waiting: BTreeSet<&str> = self
             .rules
             .values()
@@ -129,7 +126,8 @@ mod tests {
         load, missing, unexpected,
     };
     use crate::tensor::memory::{Hbm, Memory};
-    use crate::tests::DEVICE;
+    use crate::tests::{DEVICE, pending_once};
+    use furiosa_opt_std::Error;
     use furiosa_opt_std::prelude::*;
     use safetensors::Dtype;
 
@@ -162,6 +160,51 @@ mod tests {
     }
 
     const PART: &[usize] = &[2, 4];
+
+    struct Deferred {
+        value: f32,
+        sibling: f32,
+        delay: bool,
+    }
+
+    impl<'t, 's> Load<(&'t mut Deferred, &'s Checkpoint)> for &'t mut Deferred {
+        fn load(
+            cx: &mut Context<'_>,
+            (into, from): (&'t mut Deferred, &'s Checkpoint),
+        ) -> Result<Self, LoadError> {
+            cx.checkpoint(from, |cx| {
+                cx.field("sibling", "", |cx| {
+                    cx.rule(
+                        |cx| {
+                            let a = cx.field("a", "a", |cx| cx.floats(from, &[1]));
+                            let b = cx.field("sibling", "sibling", |cx| cx.floats(from, &[1]));
+                            Ok(a?[0] + b?[0])
+                        },
+                        |_, value| Ok(into.sibling = value),
+                    )
+                })?;
+                cx.rule(
+                    |cx| {
+                        let a = cx.field("a", "a", |cx| cx.floats(from, &[1]));
+                        let b = cx.field("b", "b", |cx| cx.floats(from, &[1]));
+                        Ok(a?[0] + b?[0])
+                    },
+                    |cx, value| {
+                        if value == 0.0 {
+                            let refused = Err(Error::Invalid("refused"));
+                            return match into.delay {
+                                true => cx.submitted(pending_once(move || refused)),
+                                false => cx.submitted(std::future::ready(refused)),
+                            };
+                        }
+                        Ok(into.value = value)
+                    },
+                )?;
+                Ok(())
+            })?;
+            Ok(into)
+        }
+    }
 
     #[derive(crate::load::Load)]
     struct Twins<X: Memory>(
@@ -284,6 +327,40 @@ mod tests {
         let update = loaded(update.load(&chunk(&[("q_proj.weight", PART, 1.0)])));
         assert_eq!(missing(update.finish().err()), ["k_proj.weight"]);
         assert_eq!(tree.weight.values(), vec![bf16::from_f32(0.0); 16]);
+    }
+
+    /// A refused final write keeps the rule waiting, and a replacement can complete it.
+    #[test]
+    fn refused_rule_can_retry() {
+        for delay in [false, true] {
+            for retry in [false, true] {
+                let mut tree = Deferred {
+                    value: 17.0,
+                    sibling: 19.0,
+                    delay,
+                };
+                let update = loaded(Update::new(&mut tree, None).load(&chunk(&[("a", &[1], 1.0)])));
+                let (update, error) =
+                    refused(update.load(&chunk(&[("b", &[1], -1.0), ("sibling", &[1], 3.0)])));
+                assert!(matches!(
+                    error,
+                    LoadError::Device {
+                        source: Error::Invalid("refused"),
+                        ..
+                    }
+                ));
+                if retry {
+                    loaded(update.load(&chunk(&[("b", &[1], 2.0)])))
+                        .finish()
+                        .unwrap();
+                    assert_eq!(tree.value, 3.0);
+                } else {
+                    assert_eq!(missing(update.finish().err()), ["b"]);
+                    assert_eq!(tree.value, 17.0);
+                }
+                assert_eq!(tree.sibling, 4.0);
+            }
+        }
     }
 
     /// A tied rule nothing fed is no update at the end, and both leaves keep their values.
@@ -421,6 +498,35 @@ mod tests {
                 Ok(_) => panic!("loaded"),
             }
         }
+    }
+
+    /// A direct poisoned traversal ends the update even if a deferred refusal is reported first.
+    #[test]
+    fn direct_poison_ends_update() {
+        struct Weights;
+
+        impl<'t, 's> Load<(&'t mut Weights, &'s Checkpoint)> for &'t mut Weights {
+            fn load(
+                cx: &mut Context<'_>,
+                (_, from): (&'t mut Weights, &'s Checkpoint),
+            ) -> Result<Self, LoadError> {
+                cx.checkpoint(from, |cx| {
+                    cx.field("first", "first", |cx| {
+                        cx.submitted(pending_once(|| Err(Error::Invalid("refused"))))
+                    })?;
+                    Err(LoadError::Device {
+                        path: "second".into(),
+                        source: Error::Poisoned,
+                    })
+                })
+            }
+        }
+
+        let mut tree = Weights;
+        let result = Update::new(&mut tree, None).load(&Checkpoint::default());
+        assert!(matches!(result, Err(Failed::Poisoned(LoadError::Device {
+            path, source: Error::Invalid("refused"),
+        })) if path == "first"));
     }
 
     /// An update writes an HBM leaf in its allocation, and the tied leaf, the same storage, reads

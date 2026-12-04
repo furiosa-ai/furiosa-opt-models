@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::mem;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
 use std::task::{Poll, Waker};
@@ -257,6 +258,7 @@ struct Strict {
     ignore: Vec<String>,
     /// Each copy into a leaf's storage, in the order the leaves submitted them.
     copies: Vec<Pending>,
+    rules: Vec<(Rule, Range<usize>)>,
 }
 
 /// A copy into a leaf's storage, submitted and not yet seen to end; it fails as its leaf.
@@ -455,6 +457,7 @@ impl<'d> Context<'d> {
             start: self.read.len(),
             ignore: Vec::new(),
             copies: Vec::new(),
+            rules: Vec::new(),
         });
         let result = catch_unwind(AssertUnwindSafe(|| visit(self)));
         let Strict {
@@ -462,8 +465,9 @@ impl<'d> Context<'d> {
             start,
             ignore,
             copies,
+            rules,
         } = self.strict.take().expect("set above");
-        let ended = self.wait(copies);
+        let (ended, failed) = self.wait(copies);
         let result = match result {
             Ok(result) => result,
             Err(panic) => {
@@ -471,6 +475,17 @@ impl<'d> Context<'d> {
                 resume_unwind(panic)
             }
         };
+        if let Err(error) = &result {
+            self.resumable &= error.resumable();
+        }
+        self.rules
+            .extend(rules.into_iter().filter_map(|(rule, copies)| {
+                let first = failed.partition_point(|&failed| failed < copies.start);
+                (!failed
+                    .get(first)
+                    .is_some_and(|failed| copies.contains(failed)))
+                .then_some(rule)
+            }));
         ended?;
         let value = result?;
         let read: BTreeSet<&String> = self.read[start..].iter().collect();
@@ -497,6 +512,7 @@ impl<'d> Context<'d> {
         write: impl FnOnce(&mut Self, V) -> Result<R, LoadError>,
     ) -> Result<Option<R>, LoadError> {
         let (tree, start) = (self.path(), self.read.len());
+        let first = self.strict.as_ref().map_or(0, |strict| strict.copies.len());
         let built = build(self);
         let required = self.read[start..]
             .iter()
@@ -506,26 +522,21 @@ impl<'d> Context<'d> {
                 }
                 names
             });
-        match built {
-            Ok(value) => {
-                let written = write(self, value)?;
-                self.rules.push(Rule {
-                    tree,
-                    required,
-                    absent: Vec::new(),
-                });
-                Ok(Some(written))
-            }
-            Err(LoadError::Missing(absent)) => {
-                self.rules.push(Rule {
-                    tree,
-                    required,
-                    absent,
-                });
-                Ok(None)
-            }
-            Err(other) => Err(other),
+        let (written, absent) = match built {
+            Ok(value) => (Some(write(self, value)?), Vec::new()),
+            Err(LoadError::Missing(absent)) => (None, absent),
+            Err(other) => return Err(other),
+        };
+        let rule = Rule {
+            tree,
+            required,
+            absent,
+        };
+        match &mut self.strict {
+            Some(strict) => strict.rules.push((rule, first..strict.copies.len())),
+            None => self.rules.push(rule),
         }
+        Ok(written)
     }
 
     /// Runs `read` for each of `N` layers under its index, every HBM leaf it uploads filling its
@@ -555,7 +566,10 @@ impl<'d> Context<'d> {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let built = children.node(built.into_iter().collect::<Option<Vec<L>>>())?;
-                Ok(stack(built.try_into().ok().expect("one layer per index"), cx))
+                Ok(stack(
+                    built.try_into().ok().expect("one layer per index"),
+                    cx,
+                ))
             },
             |cx| cx.stack = None,
         )
@@ -640,13 +654,13 @@ impl<'d> Context<'d> {
             Poll::Pending => {}
         }
         let Some(strict) = &mut self.strict else {
-            return self.wait([copy]);
+            return self.wait([copy]).0;
         };
         strict.copies.push(copy);
         Ok(())
     }
 
-    /// Whether every copy observed in this pass permits the update to continue.
+    /// Whether every failure observed in this pass permits the update to continue.
     pub(crate) fn resumable(&self) -> bool {
         self.resumable
     }
@@ -681,25 +695,27 @@ impl<'d> Context<'d> {
         result
     }
 
-    /// Waits for each of `copies` in turn: the first that failed, as the failure of its leaf.
+    /// Drains in submission order, returning the first error and the indices of failed copies.
     fn wait(
         &mut self,
         copies: impl IntoIterator<Item: Future<Output = Result<(), LoadError>>>,
-    ) -> Result<(), LoadError> {
+    ) -> (Result<(), LoadError>, Vec<usize>) {
         let mut copies = copies.into_iter().peekable();
         if copies.peek().is_none() {
-            return Ok(());
+            return (Ok(()), Vec::new());
         }
         futures_executor::block_on(task::unconstrained(async move {
             let mut first = Ok(());
-            for copy in copies {
+            let mut failed = Vec::new();
+            for (index, copy) in copies.enumerate() {
                 let ended = copy.await;
                 if let Err(error) = &ended {
                     self.resumable &= error.resumable();
+                    failed.push(index);
                 }
                 first = first.and(ended);
             }
-            first
+            (first, failed)
         }))
     }
 
