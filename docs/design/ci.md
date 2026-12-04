@@ -6,7 +6,7 @@ To run the checks locally, see [Testing and benchmarking](../develop/testing.md)
 | Principle | Question | Decides |
 | --- | --- | --- |
 | 1. Guarantee | What does a green run promise? | Pipelines, scopes, required checks |
-| 2. Efficiency | What does a run spend? | Caches, result reuse |
+| 2. Cost | How long does a change wait? | Time to green, caches, result reuse |
 | 3. Trust | Whose code can change a result? | Forks, secrets, a step's own output |
 
 [Structure](#structure) lays out the files and which event runs which workflow.
@@ -37,15 +37,21 @@ A change lands only on the promise of the merge queue's tree.
   The lint, build and test workflows each end in a `run` job that rejects failure and cancellation.
   Require `lint / run`, `build / run` and `test / run`; the `pr` workflow reports them for pull requests and merge groups alike.
 
-## 2. Efficiency
+## 2. Cost
 
-Every run reads one store, and work whose inputs are unchanged is not redone.
+A change waits only for the work its inputs need, and every wait is measured.
 
-| Cache | Key |
+The cost is wall time, as an author sees it:
+
+| Wait | Measured as |
 | --- | --- |
-| Kernel artifacts | The compiler's: its driver, its knobs and the inputs the kernel read |
-| Rust objects | sccache's: the compiler, its arguments and its inputs |
+| Until a pull request is green | `pr` run, pull request event, from run creation to the last required check |
+| From the merge queue to main | `pr` run, merge-group event, the same span |
+| Until green again after one more commit | The same span for the next push, which is hot when no kernel compiles |
 
+- **Every wait is recorded as hot or cold.**
+  A run is cold when it compiles any kernel and hot otherwise, so a regression in either path shows on its own.
+  `report.yml` measures each finished pipeline from GitHub's job timestamps and the build jobs' cache counters, writes one line to its run summary and to the performance comment, and sends `furiosa_opt.ci.*` to Datadog.
 - **One store in S3, shared across pull requests and events.**
   GitHub's cache was rejected: a pull request's saves reach that pull request alone.
 - **Every trusted run writes, commit by commit.**
@@ -56,23 +62,21 @@ Every run reads one store, and work whose inputs are unchanged is not redone.
   The key digests every input by content: a source path by its git tree hash, a checkpoint by its commit, an image by its digest, plus the compiler revision and the driver and firmware versions.
   Inputs are hashed rather than outputs, which needs no byte-reproducible build, and only passes are recorded, so a transient failure never sticks.
 
-The job summary shows gate wall time, initial queue time, and cache activity.
-The trusted completion report records the same measures for unsuccessful attempts and includes the line in existing performance comments, not in a new comment on every push.
-For a PR and the merge queue, optional measurements never extend gate wall time.
-Merge queue wall time starts when GitHub creates the run, not when the author presses Merge.
+| Cache | Key |
+| --- | --- |
+| Kernel artifacts | The compiler's: its driver, its knobs and the inputs the kernel read |
+| Rust objects | sccache's: the compiler, its arguments and its inputs |
 
 | Datadog metric (`furiosa_opt.ci.*`) | Meaning |
 | --- | --- |
-| `wall_s` | From run creation to the last required check (`workflow:pipeline`), or from the first job start to the last job completion of a named workflow |
-| `attempt_wall_s` | Gate wall time from the start of this attempt, excluding time between attempts |
-| `queue_s` | Time to the first job start, from run creation for the initial attempt and from attempt start for a rerun |
-| `kernels_compiled` | Distinct kernel entries written in each build job after cache restore, including replacements and runs that cannot upload to the store |
-| `sccache_misses` | Rust and C compiler cache misses from the build jobs |
+| `wall_s` | From run creation to the last required check, or the span of one workflow (`workflow` tag) |
+| `attempt_wall_s` | The same, from the start of a rerun |
+| `queue_s` | Until the first job starts |
+| `kernels_compiled` | Kernel entries a build job wrote |
+| `sccache_misses` | Compiler cache misses of the build jobs |
 
-Group by `pipeline`, `event`, `attempt`, `temperature`, `workflow` and `conclusion`.
-Use `pipeline:merge_queue` for merge-group runs and filter on `conclusion:success` for time to green.
-A run is hot when it writes no kernel entries and cold when it writes any.
-Incomplete counters are unknown rather than zero.
+Tags: `pipeline` (`pr`, `merge_queue`, `push`, `schedule`, `tag`), `event`, `attempt`, `temperature`, `workflow`, `conclusion`.
+A counter a run could not read is unknown, not zero.
 
 ## 3. Trust
 
@@ -92,28 +96,28 @@ GitHub reads workflows only from `.github/workflows/` itself, so workflows stay 
 
 ```text
 .github/
-├── workflows/         jobs
-│   ├── pr.yml  push.yml  schedule.yml  tag.yml   entries, named by event
-│   ├── lint.yml  build.yml  test.yml  bench.yml
-│   ├── report.yml     trusted completion report
-│   ├── record.yml  cost.yml
-│   ├── deploy.yml  publish.yml
-│   └── runner.yml     entry for the job image
-└── actions/           steps, under the workflow that owns them
-    ├── build/         toolchain, compiler, kernels, sccache, nextest, cost
-    ├── test/          checkpoints
-    ├── report/        metrics, measurements, datadog, landed, dashboard, cost
-    └── runner/        image
-docs/models/inventory.json  checkpoints and workloads
+├── workflows/
+│   ├── pr.yml, push.yml, schedule.yml, tag.yml
+│   ├── report.yml, runner.yml
+│   ├── lint.yml, build.yml, test.yml, bench.yml
+│   └── record.yml, deploy.yml, publish.yml
+└── actions/
+    ├── build/     toolchain, compiler, kernels, sccache, nextest, cost
+    ├── test/      checkpoints
+    ├── report/    metrics, measurements, datadog, landed, dashboard, cost
+    └── runner/    image
 ```
+
+- The first two rows of `workflows/` are entries: each names its events. The others are called by them.
+- `docs/models/inventory.json` lists the checkpoints and workloads the entries cover.
 
 A step's data sits beside it: the dashboard definitions in `report/dashboard/`, the job image's Dockerfile in `runner/image/`.
 
-| Pipeline | `lint` | `build` | `test` | `bench` | `record` | `deploy` | `publish` | `cost` |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `pr` | ✅ | ✅ | ✅ | PR with `bench` | | | | ✅ |
-| `push` | | ✅ Rust reference | | | ✅ Landed tree | ✅ | | ✅ |
-| `schedule` | | ✅ | ✅ | ✅ | ✅ Measurements | ✅ Scheduled only | | ✅ |
-| `tag` | | ✅ Wheels | | | | | ✅ | ✅ |
+| Pipeline | `lint` | `build` | `test` | `bench` | `record` | `deploy` | `publish` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `pr` | ✅ | ✅ | ✅ | PR with `bench` | | | |
+| `push` | | ✅ Rust reference | | | ✅ Landed tree | ✅ | |
+| `schedule` | | ✅ | ✅ | ✅ | ✅ Measurements | ✅ Scheduled only | |
+| `tag` | | ✅ Wheels | | | | | ✅ |
 
-The `report` workflow is separate: it runs after a pipeline completes, publishes cost metrics, and compares measured PRs against their baseline.
+`report.yml` runs after every pipeline completes: it records the cost and compares a measured pull request with its baseline.
