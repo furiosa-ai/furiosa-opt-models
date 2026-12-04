@@ -45,7 +45,7 @@ The server speaks vLLM's OpenAI-compatible API; [Quickstart](https://developer.f
 - **Framework agnostic.** The models and the engine know no serving framework; a thin plugin adapts each one, which keeps its own APIs, scheduling and sampling. vLLM and SGLang work today, and FuriosaAI's own engine, Furiosa LLM, is next.
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](https://developer.furiosa.ai/furiosa-opt-models/models/) lists the ones that do.
 - **One engine underneath.** The same compiled functions are callable from Python without a framework.
-- **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request, and blocks regressions.
+- **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request, and reports regressions.
 
 ## How it fits together
 
