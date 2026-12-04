@@ -218,3 +218,13 @@ jobs:
       - run: >-
           cargo clippy -p furiosa-opt-models -p furiosa-opt-models-macros --lib --tests --locked
           -- --force-warn clippy::all
+
+  run:
+    needs: [compiler, package, wheel, clippy]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"

@@ -157,12 +157,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # The one status the branch requires of the tests: it passes when every test job passed or had
-  # nothing to test.
   run:
     needs: [rust, frameworks]
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
-      - run: |
-          echo '${{ toJSON(needs) }}' | jq -e 'all(.[]; .result == "success" or .result == "skipped")'
+      - env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"

@@ -144,12 +144,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # The one status the branch requires of a bench: it passes when every measuring job passed or had
-  # nothing to measure.
   run:
     needs: [plan, forward, serving]
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
-      - run: |
-          echo '${{ toJSON(needs) }}' | jq -e 'all(.[]; .result == "success" or .result == "skipped")'
+      - env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"
