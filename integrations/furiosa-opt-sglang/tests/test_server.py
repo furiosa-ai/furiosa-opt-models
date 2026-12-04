@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, NotRequired,
 from urllib.request import Request, urlopen
 
 import pytest
+from integrations.resources import chip_ordinal, ports, worker
 from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
@@ -224,13 +225,25 @@ class Chips:
         self.stop()
         embedding = row["task"] == "embedding"
         pooling = embedding or row["task"] == "classification"
-        port = get_free_port()
+        command = [sys.executable, "-m", "sglang.launch_server"]
+        if worker() is None:
+            port = get_free_port()
+        else:
+            reserved = ports()
+            port = reserved.start
+            command = [
+                sys.executable,
+                "-c",
+                "import runpy; "
+                "from sglang.srt import server_args; "
+                f"ports = iter(range({port + 1}, {reserved.stop})); "
+                "server_args.get_free_port_below_ephemeral = ports.__next__; "
+                "runpy.run_module('sglang.launch_server', run_name='__main__')",
+            ]
         with log.open("w") as output:
             process = subprocess.Popen(
                 [
-                    sys.executable,
-                    "-m",
-                    "sglang.launch_server",
+                    *command,
                     "--model-path",
                     row["id"],
                     *(["--is-embedding"] if pooling else []),
@@ -254,6 +267,8 @@ class Chips:
                     "127.0.0.1",
                     "--port",
                     str(port),
+                    "--base-gpu-id",
+                    str(chip_ordinal()),
                     *row.get("flags", []),
                 ],
                 stdout=output,
@@ -336,6 +351,7 @@ def test_translates_shared_options(flags: list[str], kept: list[str]) -> None:
     indirect=True,
     ids=["dp2"],
 )
+@pytest.mark.chips2
 @pytest.mark.feature("Data parallelism")
 def test_replicas_answer_alike(server: Callable[..., HTTPResponse]) -> None:
     """Two data-parallel replicas, each on its own chip and taking requests in turn, answer one
@@ -635,7 +651,7 @@ SPLIT: Final = "RedHatAI/Mistral-Nemo-Instruct-2407-FP8"
         pytest.param(
             SPLIT,
             ("--tp-size", "2"),
-            marks=pytest.mark.skip(reason=f"pending: {PENDING[SPLIT]}"),
+            marks=[pytest.mark.chips2, pytest.mark.skip(reason=f"pending: {PENDING[SPLIT]}")],
             id="two-chips-fp8",
         ),
     ],

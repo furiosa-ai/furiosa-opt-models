@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "pytest-xdist>=3"]
 diffusion = [
     "addict==2.4.0",
     "cache-dit==1.5.1",

@@ -55,6 +55,7 @@ def test_preserves_long_prompt(server: Callable[..., HTTPResponse]) -> None:
     assert answers == expected
 
 
+@pytest.mark.chips2
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
 @pytest.mark.skip(reason="pending: a line split over two chips, and the scores of its tokens")
 @pytest.mark.parametrize(
