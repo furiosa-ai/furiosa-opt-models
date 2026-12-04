@@ -1,4 +1,4 @@
-name: nightly
+name: schedule
 
 on:
   schedule:

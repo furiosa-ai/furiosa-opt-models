@@ -8,8 +8,8 @@ $run[0] as $run | ($attempt | tonumber) as $attempt
 | map(select(.name | contains(" / ")) | select(.name != "cost / run")
     | . + {workflow: (.name | split(" / ")[0])}) as $jobs
 | (if $group == "pr" then ["lint", "build", "test"]
-   elif $group == "release" then ["build", "publish"]
-   elif $group == "main" then ["build", "report", "deploy"]
+   elif $group == "tag" then ["build", "publish"]
+   elif $group == "push" then ["build", "report", "deploy"]
    elif $run.event == "workflow_dispatch" then ["build", "test", "bench", "report"]
    else ["build", "test", "bench", "report", "deploy"] end) as $required
 | [$jobs[] | select(.name == "\(.workflow) / run" and (.workflow | IN($required[])))] as $gates

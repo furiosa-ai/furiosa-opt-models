@@ -2,7 +2,7 @@ name: report
 
 on:
   workflow_run:
-    workflows: [pr, main, nightly, release]
+    workflows: [pr, push, schedule, tag]
     types: [completed]
 
 permissions: {actions: read, contents: read}

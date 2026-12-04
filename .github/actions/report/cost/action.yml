@@ -27,7 +27,7 @@ runs:
           jq -s --argjson attempt "$ATTEMPT" 'map(select(.run_attempt <= $attempt))
             | group_by(.name) | map(max_by(.run_attempt))' > "$directory/jobs.json"
         printf 'jobs=%s/jobs.json\n' "$directory" >> "$GITHUB_OUTPUT"
-        group=$(jq -er '.name | select(IN("pr", "main", "nightly", "release"))' "$directory/run.json") || exit 0
+        group=$(jq -er '.name | select(IN("pr", "push", "schedule", "tag"))' "$directory/run.json") || exit 0
         gh api --paginate "$endpoint/artifacts?per_page=100" --jq '.artifacts[]' |
           jq -sr --argjson attempt "$ATTEMPT" 'map(select(.expired == false and .size_in_bytes < 8192)
             | . + (.name | capture("^cost-(?<job>rust|python)-(?<attempt>[0-9]+)$"))
@@ -47,7 +47,7 @@ runs:
           "$directory/jobs.json" > "$directory/metrics.json"
         line=$(jq -r 'def elapsed: if . == null then "unavailable"
             else "\(. / 60 | floor)m \(. % 60)s" end;
-          ({pr: "PR", merge_queue: "Merge queue", main: "Main", nightly: "Nightly", release: "Release"}[.pipeline])
+          ({pr: "PR", merge_queue: "Merge queue", push: "Push", schedule: "Schedule", tag: "Tag"}[.pipeline])
           + " \(if .green then "green" else .conclusion end) · wall: \(.wall_s | elapsed) · queue: \(.queue_s | elapsed)"
           + " (\(.temperature): \(.kernels // "unknown") kernels compiled, \(.sccache_misses // "unknown") sccache misses)"' "$directory/metrics.json")
         printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"

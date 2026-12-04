@@ -20,10 +20,10 @@ A change lands only on the promise of the merge queue's tree.
 | --- | --- | --- | --- |
 | `pr` | `pull_request` | The change passes on its own | `pr` |
 | `pr` | `merge_group` | The change passes on main as it lands | `pr` |
-| `main` | Push to main | What landed is recorded: measurements and docs | none |
-| `nightly` | `schedule` | The whole inventory passes and is measured | `nightly` |
-| `release` | Push of a `v*` tag | The release is built from the tag | none |
-| `pr` or `nightly` | `workflow_dispatch` | Run the selected checks without deploying | chosen |
+| `push` | Push to main | What landed is recorded: measurements and docs | none |
+| `schedule` | `schedule` | The whole inventory passes and is measured | `nightly` |
+| `tag` | Push of a `v*` tag | The release is built from the tag | none |
+| `pr` or `schedule` | `workflow_dispatch` | Run the selected checks without deploying | chosen |
 
 - **The merge queue runs every required check.**
   A pull request is checked at its head, so a change that compiles alone can still break main against a caller another change added meanwhile; only the merge group checks the tree that lands.
@@ -93,7 +93,7 @@ GitHub reads workflows only from `.github/workflows/` itself, so workflows stay 
 ```text
 .github/
 ├── workflows/         jobs
-│   ├── pr.yml  main.yml  nightly.yml  release.yml   entries: one pipeline each
+│   ├── pr.yml  push.yml  schedule.yml  tag.yml   entries, named by event
 │   ├── lint.yml  build.yml  test.yml  bench.yml
 │   ├── report.yml     trusted completion report
 │   ├── record.yml  cost.yml
@@ -112,8 +112,8 @@ A step's data sits beside it: the dashboard definitions in `report/dashboard/`, 
 | Pipeline | `lint` | `build` | `test` | `bench` | `record` | `deploy` | `publish` | `cost` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `pr` | ✅ | ✅ | ✅ | PR with `bench` | | | | ✅ |
-| `main` | | ✅ Rust reference | | | ✅ Landed tree | ✅ | | ✅ |
-| `nightly` | | ✅ | ✅ | ✅ | ✅ Measurements | ✅ Scheduled only | | ✅ |
-| `release` | | ✅ Wheels | | | | | ✅ | ✅ |
+| `push` | | ✅ Rust reference | | | ✅ Landed tree | ✅ | | ✅ |
+| `schedule` | | ✅ | ✅ | ✅ | ✅ Measurements | ✅ Scheduled only | | ✅ |
+| `tag` | | ✅ Wheels | | | | | ✅ | ✅ |
 
 The `report` workflow is separate: it runs after a pipeline completes, publishes cost metrics, and compares measured PRs against their baseline.
