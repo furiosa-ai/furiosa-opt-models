@@ -133,78 +133,82 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires four explicitly selected RNGD chips and pinned host memory"]
-    fn residency_uses_and_retains_the_original_framework_context() {
-        let dropped = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Mutex::new(Framework {
-            device: Device::new(Topology { chips: 4, pes: 8 }).unwrap(),
-            dropped: Arc::clone(&dropped),
-        }));
-        let weak = Arc::downgrade(&shared);
-        let first = SharedDevice::bind(Arc::clone(&shared));
-        let second = SharedDevice::bind(Arc::clone(&shared));
-        assert!(first.owner.opened_on(&second.owner.device));
-        drop(shared);
-        assert!(weak.upgrade().is_some());
-        let expected: Vec<_> = (0..4 * 64).map(|at| at as f32 / 8.0 - 7.0).collect();
-        let cell: Cell<f32, Chips, m![64]> = Load::load(
-            &mut Context::new(None),
-            HostTensor::<f32, m![{ Chips }, 64]>::from_vec(expected.clone()),
-        )
-        .unwrap();
-        let resident = Resident::<Values>::new(cell);
-        resident.pin().unwrap();
-        for caller_output in [false, true] {
-            first.upload(&resident).unwrap();
-            let ready =
-                futures_executor::block_on(second.admit(&resident).unwrap().landed()).unwrap();
-            let other = Owner {
-                placement: first.placement().clone(),
-                device: Arc::new(()),
-            };
-            let error = ready.check_owner(&other).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            let output = second
-                .launch(ready, |launches, input| {
-                    if caller_output {
-                        let mut output =
-                            Values::alloc(launches.device()).map_err(io::Error::other)?;
-                        launches.forward_into_tracked(
-                            Copy,
-                            crate::forward_four,
-                            (),
-                            &mut (),
-                            *input,
-                            &mut output,
-                        )?;
-                        Ok(output)
-                    } else {
-                        launches.forward(Copy, crate::forward_four, (), &mut (), *input)
-                    }
-                })
-                .unwrap();
-            // Retire after accepted work with no context lock held, then read the independent result.
-            resident.to_host().unwrap();
-            futures_executor::block_on(output.ready()).unwrap();
-            let actual = first
-                .with_device(|device| {
-                    futures_executor::block_on(
-                        output
-                            .to_host::<m![{ Chips }, 64]>(&mut device.pdma)
-                            .into_future(),
-                    )
-                    .map(HostTensor::into_vec)
-                    .map_err(io::Error::other)
-                })
-                .unwrap();
-            assert_eq!(actual, expected);
-            drop(output);
+    mod chips4 {
+        use super::*;
+
+        #[test]
+        #[ignore = "requires four explicitly selected RNGD chips and pinned host memory"]
+        fn residency_uses_and_retains_the_original_framework_context() {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let shared = Arc::new(Mutex::new(Framework {
+                device: Device::new(Topology { chips: 4, pes: 8 }).unwrap(),
+                dropped: Arc::clone(&dropped),
+            }));
+            let weak = Arc::downgrade(&shared);
+            let first = SharedDevice::bind(Arc::clone(&shared));
+            let second = SharedDevice::bind(Arc::clone(&shared));
+            assert!(first.owner.opened_on(&second.owner.device));
+            drop(shared);
+            assert!(weak.upgrade().is_some());
+            let expected: Vec<_> = (0..4 * 64).map(|at| at as f32 / 8.0 - 7.0).collect();
+            let cell: Cell<f32, Chips, m![64]> = Load::load(
+                &mut Context::new(None),
+                HostTensor::<f32, m![{ Chips }, 64]>::from_vec(expected.clone()),
+            )
+            .unwrap();
+            let resident = Resident::<Values>::new(cell);
+            resident.pin().unwrap();
+            for caller_output in [false, true] {
+                first.upload(&resident).unwrap();
+                let ready =
+                    futures_executor::block_on(second.admit(&resident).unwrap().landed()).unwrap();
+                let other = Owner {
+                    placement: first.placement().clone(),
+                    device: Arc::new(()),
+                };
+                let error = ready.check_owner(&other).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                let output = second
+                    .launch(ready, |launches, input| {
+                        if caller_output {
+                            let mut output =
+                                Values::alloc(launches.device()).map_err(io::Error::other)?;
+                            launches.forward_into_tracked(
+                                Copy,
+                                crate::forward_four,
+                                (),
+                                &mut (),
+                                *input,
+                                &mut output,
+                            )?;
+                            Ok(output)
+                        } else {
+                            launches.forward(Copy, crate::forward_four, (), &mut (), *input)
+                        }
+                    })
+                    .unwrap();
+                // Retire after accepted work with no context lock held, then read the independent result.
+                resident.to_host().unwrap();
+                futures_executor::block_on(output.ready()).unwrap();
+                let actual = first
+                    .with_device(|device| {
+                        futures_executor::block_on(
+                            output
+                                .to_host::<m![{ Chips }, 64]>(&mut device.pdma)
+                                .into_future(),
+                        )
+                        .map(HostTensor::into_vec)
+                        .map_err(io::Error::other)
+                    })
+                    .unwrap();
+                assert_eq!(actual, expected);
+                drop(output);
+            }
+            drop((resident, first));
+            assert!(!dropped.load(Ordering::SeqCst));
+            drop(second);
+            assert!(dropped.load(Ordering::SeqCst));
+            assert!(weak.upgrade().is_none());
         }
-        drop((resident, first));
-        assert!(!dropped.load(Ordering::SeqCst));
-        drop(second);
-        assert!(dropped.load(Ordering::SeqCst));
-        assert!(weak.upgrade().is_none());
     }
 }

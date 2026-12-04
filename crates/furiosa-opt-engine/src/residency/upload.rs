@@ -63,49 +63,53 @@ mod tests {
     type Chips = m![Out / 2];
     type Shape = m![Out % 2, In];
 
-    /// Pageable and pinned paths preserve both distinct shards and identical chip images. The pinned transfer owns
-    /// its source after issue, so freeing the caller's source/image cannot cancel it.
-    #[test]
-    #[ignore = "requires four explicitly selected RNGD chips and page-locked host memory"]
-    fn preserves_prepared_shards_after_the_host_owner_is_dropped() {
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-        for replicated in [false, true] {
-            let values: Vec<f32> = (0..Out::SIZE * In::SIZE)
-                .map(|at| {
-                    let at = if replicated { at % Shape::SIZE } else { at };
-                    (at % 251) as f32 - 125.
-                })
-                .collect();
-            let expected: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let source = Source::from_host::<f32, Chips, Shape, m![Out, In]>(
-                HostTensor::from_vec(values),
-                "weight",
-            )
-            .unwrap();
-            let pageable = place(&mut device, &source).unwrap();
-            let image = source.pin().unwrap();
-            drop(source);
-            let (pinned, completion) = issue(&mut device, &image).unwrap();
-            drop(image);
-            let pending = completion.is_some();
-            if let Some(completion) = completion {
-                completion.wait().unwrap();
-            }
-            for buffer in [pageable, pinned] {
-                let bytes = futures_executor::block_on(
-                    buffer
-                        .slice(.., ..)
-                        .unwrap()
-                        .to_host(&mut device.pdma)
-                        .submit(),
+    mod chips4 {
+        use super::*;
+
+        /// Pageable and pinned paths preserve both distinct shards and identical chip images. The pinned transfer owns
+        /// its source after issue, so freeing the caller's source/image cannot cancel it.
+        #[test]
+        #[ignore = "requires four explicitly selected RNGD chips and page-locked host memory"]
+        fn preserves_prepared_shards_after_the_host_owner_is_dropped() {
+            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+            for replicated in [false, true] {
+                let values: Vec<f32> = (0..Out::SIZE * In::SIZE)
+                    .map(|at| {
+                        let at = if replicated { at % Shape::SIZE } else { at };
+                        (at % 251) as f32 - 125.
+                    })
+                    .collect();
+                let expected: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let source = Source::from_host::<f32, Chips, Shape, m![Out, In]>(
+                    HostTensor::from_vec(values),
+                    "weight",
                 )
                 .unwrap();
-                assert_eq!(&bytes[..], expected);
+                let pageable = place(&mut device, &source).unwrap();
+                let image = source.pin().unwrap();
+                drop(source);
+                let (pinned, completion) = issue(&mut device, &image).unwrap();
+                drop(image);
+                let pending = completion.is_some();
+                if let Some(completion) = completion {
+                    completion.wait().unwrap();
+                }
+                for buffer in [pageable, pinned] {
+                    let bytes = futures_executor::block_on(
+                        buffer
+                            .slice(.., ..)
+                            .unwrap()
+                            .to_host(&mut device.pdma)
+                            .submit(),
+                    )
+                    .unwrap();
+                    assert_eq!(&bytes[..], expected);
+                }
+                println!(
+                    "prepared upload (replicated={replicated}): {} bytes, async completion returned: {pending}",
+                    expected.len()
+                );
             }
-            println!(
-                "prepared upload (replicated={replicated}): {} bytes, async completion returned: {pending}",
-                expected.len()
-            );
         }
     }
 }
