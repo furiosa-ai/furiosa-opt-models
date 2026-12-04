@@ -133,7 +133,7 @@ def test_store_round_trips_registered_pages_while_holding_page_guards() -> None:
     keys = ["key-0", "key-1"]
     indices = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
     expected = [bytes(range(1, 9)), bytes(range(11, 19))]
-    for page, payload in zip(host_pool.host_cache.pages, expected, strict=True):
+    for page, payload in zip(host_pool.host_cache.pages[:2], expected, strict=True):
         page.bytes[:] = payload
 
     assert backend._transfer(keys, indices, writing=True) == [True, True]
@@ -155,6 +155,27 @@ def test_store_round_trips_registered_pages_while_holding_page_guards() -> None:
     assert [bytes(page.bytes) for page in host_pool.host_cache.pages[:2]] == expected
     assert store.get is not None
     assert store.get[1] == expected_addresses
+    assert all(page.active == 0 for page in host_pool.host_cache.pages)
+
+
+def test_failed_get_releases_page_guards() -> None:
+    import torch
+    from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+
+    backend, host_pool, store = _backend()
+
+    def short_get(_keys: list[str], addresses: list[int], _sizes: list[int]) -> list[int]:
+        store._check_guards(addresses)
+        return [0]
+
+    store.batch_get_into = short_get
+    transfer = PoolTransfer(
+        name=PoolName.KV,
+        keys=["key"],
+        host_indices=torch.tensor([0, 1], dtype=torch.int64),
+    )
+
+    assert backend.batch_get_v2([transfer]) == {PoolName.KV: [False]}
     assert all(page.active == 0 for page in host_pool.host_cache.pages)
 
 

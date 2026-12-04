@@ -267,11 +267,12 @@ def test_manager_registers_each_pool_region_and_keeps_configured_threads(monkeyp
     from furiosa_opt_vllm.offload import mooncake
 
     calls: list[object] = []
+    fail_registration: int | None = None
 
     class _Store:
         def register_buffer(self, address: int, size: int) -> int:
             calls.append(("register", address, size))
-            return 0
+            return -1 if address == fail_registration else 0
 
         def unregister_buffer(self, address: int) -> int:
             calls.append(("unregister", address))
@@ -347,6 +348,25 @@ def test_manager_registers_each_pool_region_and_keeps_configured_threads(monkeyp
         "wait",
         ("pool", True),
         ("unregister", 0x3000),
+        ("unregister", 0x1000),
+        "close",
+    ]
+
+    calls.clear()
+    fail_registration = 0x3000
+    with pytest.raises(RuntimeError, match="failed to register host region 0x3000"):
+        FuriosaMooncakeTierManager(
+            spec,
+            memoryview(bytearray(128)).cast("B", shape=(4, 32)),
+            "mooncake",
+            n_read_threads=3,
+            n_write_threads=5,
+            preferred_segment="segment",
+        )
+
+    assert calls == [
+        ("register", 0x1000, 16),
+        ("register", 0x3000, 16),
         ("unregister", 0x1000),
         "close",
     ]
