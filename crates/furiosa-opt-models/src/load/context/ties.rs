@@ -216,7 +216,7 @@ mod tests {
 
     /// An unwound tie stops sharing its target, while an enclosing tie still shares its own.
     #[test]
-    fn shares_only_live_targets() {
+    fn expires_inner_ties() {
         let mut context = Context::new(None);
         let split = |_: &Context<'_>, value| Ok((value, value));
         context.ties(&["outer"], |cx| {

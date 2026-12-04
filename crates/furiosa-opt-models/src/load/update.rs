@@ -334,7 +334,7 @@ mod tests {
 
     /// A refused final write keeps the rule waiting, and a replacement can complete it.
     #[test]
-    fn refused_rule_can_retry() {
+    fn retries_refused_rule() {
         for delay in [false, true] {
             for retry in [false, true] {
                 let mut tree = Deferred {
@@ -531,7 +531,7 @@ mod tests {
 
     /// A direct poisoned traversal ends the update even if a deferred refusal is reported first.
     #[test]
-    fn direct_poison_ends_update() {
+    fn rejects_poisoned_update() {
         #[derive(Clone, Copy)]
         enum Fallback {
             Never,

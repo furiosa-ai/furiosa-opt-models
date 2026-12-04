@@ -83,7 +83,7 @@ mod tests {
 
     /// A caught layer panic releases the stack and restores the enclosing position.
     #[test]
-    fn loads_layers_after_unwind() {
+    fn reuses_layers() {
         let mut context = Context::new(None);
         let read = |cx: &mut Context<'_>| Ok(cx.name());
         let stack = |[name]: [String; 1], _: &mut Context<'_>| name;
