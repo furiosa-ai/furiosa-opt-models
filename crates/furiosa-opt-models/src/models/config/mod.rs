@@ -134,7 +134,7 @@ impl Exclusions {
 }
 
 /// A flag the compiled composition holds on.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(try_from = "bool")]
 pub struct Enabled;
 

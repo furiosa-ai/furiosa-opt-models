@@ -310,7 +310,8 @@ struct Text<G: Shape> {
     hidden_size_per_layer_input: Constant<0>,
     attention_k_eq_v: Enabled,
     // Transformers' Gemma 4 configurations default to a tied head.
-    tie_word_embeddings: Option<Enabled>,
+    #[serde(default)]
+    tie_word_embeddings: Enabled,
     final_logit_softcapping: Positive,
     #[serde(flatten, deserialize_with = "config::declared")]
     max_position_embeddings: NonZeroUsize,
@@ -340,7 +341,7 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
             num_kv_shared_layers: Constant,
             hidden_size_per_layer_input: Constant,
             attention_k_eq_v: Enabled,
-            tie_word_embeddings: None | Some(Enabled),
+            tie_word_embeddings: Enabled,
             hidden_size: Size { .. },
             intermediate_size: Size { .. },
             num_attention_heads: Size { .. },
@@ -960,13 +961,14 @@ mod tests {
         }
     }
 
-    /// A config that omits the head's tying declares Gemma 4's tied head; an untied head is
-    /// unsupported.
+    /// Only omission defaults to tied; explicit declarations must be boolean and true.
     #[test]
-    fn reads_an_omitted_tying_as_tied() {
+    fn defaults_tying() {
         let mut document = document::<super::Sizes, { super::ORDER }>();
         let fields = document.as_object_mut().unwrap();
         fields.remove("tie_word_embeddings");
+        <Config>::parse(&document).unwrap();
+        document["tie_word_embeddings"] = serde_json::json!(true);
         <Config>::parse(&document).unwrap();
         document["tie_word_embeddings"] = serde_json::json!(false);
         let error = <Config>::parse(&document).err().unwrap();
@@ -977,6 +979,12 @@ mod tests {
                 "tie_word_embeddings: found false, compiled true".into()
             )
         );
+        for value in [serde_json::Value::Null, serde_json::json!("true")] {
+            document["tie_word_embeddings"] = value;
+            let error = <Config>::parse(&document).map(drop).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+            assert!(error.to_string().contains("tie_word_embeddings"), "{error}");
+        }
     }
 
     /// A vocabulary of at most the compiled rows is served; a larger one is unsupported.
