@@ -49,7 +49,7 @@ def test_pages_reject_a_directly_constructed_mismatched_layout() -> None:
     ("pool", "layers", "message"),
     [
         (SimpleNamespace(block=0, bytes=0), range(2), "positive block and byte sizes"),
-        (SimpleNamespace(block=16, bytes=512), range(0), "nonempty range"),
+        (SimpleNamespace(block=16, bytes=512), range(0), "nonempty contiguous range"),
         (SimpleNamespace(block=16, bytes=512), range(-1, 1), "nonnegative layers"),
         (SimpleNamespace(block=16, bytes=512), range(0, 4, 2), "contiguous range"),
     ],
