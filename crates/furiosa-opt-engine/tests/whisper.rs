@@ -46,19 +46,20 @@ const SIZES: [(Published, fn(&Value) -> io::Result<()>); 2] = [
     (WHISPER_TINY_EN, parse::<whisper::Size<"tiny.en">>),
 ];
 
-/// Each size parses its published checkpoint's config, and the other size refuses it by a field
-/// they differ in, with both values: one size serves each published checkpoint.
+/// Tiny parses both published configs; tiny.en refuses the larger vocabulary.
 #[test]
-fn each_size_reads_its_published_config_alone() {
+fn checks_vocabulary_capacity() {
     let configs: Vec<Value> = SIZES
         .iter()
         .map(|(published, _)| published.config())
         .collect();
     for (served, document) in configs.iter().enumerate() {
         for (size, (published, parse)) in SIZES.iter().enumerate() {
-            match (size == served, parse(document)) {
+            let accepts = document["vocab_size"].as_u64().unwrap()
+                <= configs[size]["vocab_size"].as_u64().unwrap();
+            match (accepts, parse(document)) {
                 (true, Ok(())) => {}
-                (false, Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
+                (false, Err(error)) if error.kind() == io::ErrorKind::Unsupported => {
                     refuses_by_difference(&error, document, &configs[size]);
                 }
                 (_, parsed) => panic!("{published:?}'s size on config {served}: {parsed:?}"),
@@ -76,79 +77,85 @@ fn refuses_what_the_size_does_not_hold() {
         (
             "model_type",
             json!("t5"),
-            InvalidData,
+            Unsupported,
             "model_type: t5, the size tiny is whisper",
         ),
         (
             "d_model",
             json!(512),
-            InvalidData,
+            Unsupported,
             "d_model: 512, the size tiny holds 384",
         ),
         (
             "encoder_layers",
             json!(6),
-            InvalidData,
+            Unsupported,
             "encoder_layers: 6, the size tiny holds 4",
         ),
         (
             "decoder_layers",
             json!(6),
-            InvalidData,
+            Unsupported,
             "decoder_layers: 6, the size tiny holds 4",
         ),
         (
             "encoder_attention_heads",
             json!(8),
-            InvalidData,
+            Unsupported,
             "encoder_attention_heads: 8, the size tiny holds 6",
         ),
         (
             "decoder_attention_heads",
             json!(8),
-            InvalidData,
+            Unsupported,
             "decoder_attention_heads: 8, the size tiny holds 6",
         ),
         (
             "encoder_ffn_dim",
             json!(2048),
-            InvalidData,
+            Unsupported,
             "encoder_ffn_dim: 2048, the size tiny holds 1536",
         ),
         (
             "decoder_ffn_dim",
             json!(2048),
-            InvalidData,
+            Unsupported,
             "decoder_ffn_dim: 2048, the size tiny holds 1536",
         ),
         (
             "num_mel_bins",
             json!(128),
-            InvalidData,
+            Unsupported,
             "num_mel_bins: 128, the size tiny holds 80",
         ),
         (
             "max_source_positions",
             json!(3000),
-            InvalidData,
+            Unsupported,
             "max_source_positions: 3000, the size tiny holds 1500",
         ),
         (
             "max_target_positions",
             json!(896),
-            InvalidData,
+            Unsupported,
             "max_target_positions: 896, the size tiny holds 448",
         ),
         (
             "vocab_size",
             json!(51866),
+            Unsupported,
+            "vocab_size: 51866, the size holds 1 to 51865",
+        ),
+        (
+            "vocab_size",
+            json!(0),
             InvalidData,
-            "vocab_size: 51866, the size tiny holds 51865",
+            "vocab_size: 0, the size holds 1 to 51865",
         ),
         (
             "tie_word_embeddings",
             json!(false),
-            InvalidData,
+            Unsupported,
             "tie_word_embeddings: false, the size ties: true",
         ),
         (
