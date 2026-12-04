@@ -291,6 +291,21 @@ jobs:
 
           uv build crates/furiosa-opt-engine --wheel --out-dir products
 
+      - name: Check engine wheel output
+        run: |
+          shopt -s nullglob
+          wheels=("$GITHUB_WORKSPACE"/products/furiosa_opt_engine-*.whl)
+          if ((${#wheels[@]} != 1)); then
+            echo "::error::Expected exactly one engine wheel in products/"
+            find "$GITHUB_WORKSPACE/products" -maxdepth 1 -type f -print
+            if [ -d target/wheels ]; then
+              find target/wheels -maxdepth 1 -type f -print
+            else
+              echo "Maturin target/wheels directory is missing"
+            fi
+            exit 1
+          fi
+
       - name: Build and verify framework wheels
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
