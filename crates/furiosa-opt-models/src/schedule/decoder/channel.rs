@@ -29,7 +29,7 @@ use furiosa_opt_std::prelude::*;
 
 type S = fp8::Size;
 type Width = super::Width<S>;
-type Queries = <S as Geometry>::Queries;
+type Queries = <S as crate::models::decoder::Attention>::QueryWidth;
 type Intermediate = <S as Geometry>::Intermediate;
 type Capacity = super::Capacity<S>;
 type Layer = super::Catalog<TokenScaled, S>;

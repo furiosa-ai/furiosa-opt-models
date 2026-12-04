@@ -108,10 +108,10 @@ pub type Group =
 type Language = qwen3_vl::Size<"32B">;
 pub type Hidden = <Language as Geometry>::Hidden;
 pub type Intermediate = <Language as Geometry>::Intermediate;
-pub type Groups = <Language as Geometry>::Groups;
-pub type QueryWidth = <Language as Geometry>::Queries;
-pub(crate) type Head = <Language as Geometry>::Head;
-pub(crate) type KvHeads = <Language as Geometry>::KvHeads;
+pub type Groups = <Language as decoder::Attention>::Groups;
+pub type QueryWidth = <Language as decoder::Attention>::QueryWidth;
+pub(crate) type Head = <Language as decoder::Attention>::Head;
+pub(crate) type KvHeads = <Language as decoder::Attention>::Heads;
 
 pub type Queries = decoder::attention::qwen3::QueryHeads<Language>;
 pub type KvWidth = crate::ops::attention::geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;

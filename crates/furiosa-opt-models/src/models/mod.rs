@@ -22,7 +22,7 @@
 use serde::de::DeserializeOwned;
 
 use crate::load::{Checkpoint, LoadError};
-use furiosa_opt_std::prelude::{Broadcast, HbmTensor, Symbol, m};
+use furiosa_opt_std::prelude::{AxisName, Broadcast, HbmTensor, Symbol, m};
 use std::io;
 
 // Declarations and configuration parsing.
@@ -45,6 +45,18 @@ pub type Ids<Count> = HbmTensor<i32, m![1], m![Count]>;
 pub trait Family: Sized {
     /// The checkpoint configuration's schema, which `try_into` narrows to this family.
     type Hf: DeserializeOwned + TryInto<Self, Error = io::Error>;
+
+    /// Where a checkpoint of a class with a head keeps the base model: Hugging Face's
+    /// `base_model_prefix`, or deeper, as a vision-language checkpoint keeps its language model.
+    const MODEL: &'static str = "model";
+
+    /// The config object that holds the fields of the base model and its head: the root, or a
+    /// vision-language checkpoint's `text_config`.
+    const CONFIG: &'static str = "";
+
+    /// The checkpoint prefixes beside the base model that its classes read none of, such as a
+    /// vision-language checkpoint's media encoders.
+    const IGNORE: &'static [&'static str] = &[];
 
     /// Parse a checkpoint configuration, refusing values the compiled composition cannot hold.
     fn parse(document: &serde_json::Value) -> io::Result<Self> {
@@ -70,4 +82,18 @@ pub trait Implements {
 
     /// The scope a checkpoint is read at, or why the type does not serve it.
     fn scope(source: &Checkpoint) -> Result<&'static str, LoadError>;
+}
+
+/// Refuses a `vocab_size` that a size of `V` rows does not serve: no token is invalid data, more
+/// tokens than its rows unsupported. A smaller vocabulary is served, the rows past it padded.
+pub fn vocabulary<V: AxisName>(tokens: usize) -> io::Result<()> {
+    let refused = |kind| {
+        let reason = format!("vocab_size: {tokens}, the size holds 1 to {}", V::SIZE);
+        Err(io::Error::new(kind, reason))
+    };
+    match tokens {
+        0 => refused(io::ErrorKind::InvalidData),
+        _ if tokens > V::SIZE => refused(io::ErrorKind::Unsupported),
+        _ => Ok(()),
+    }
 }

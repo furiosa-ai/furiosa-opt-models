@@ -20,7 +20,7 @@ impl<
                 &mut HeadRows<Rows, KvHeads, Groups, Head>,
             ),
             (
-                &Wide<KvHeads, Head, Waves>,
+                (&Wide<KvHeads, Head, Waves>, &Floor),
                 Shape,
                 (&Gather, Layer<&Blocks<KvHeads, Head>>),
             ),
@@ -39,13 +39,13 @@ where
         context: &mut Device,
         env: Env,
         _: &mut (),
-        ((query, attended), (items, shape, pool), ((boundary, state), guests)): (
+        ((query, attended), ((items, floor), shape, pool), ((boundary, state), guests)): (
             (
                 &HeadRows<Rows, KvHeads, Groups, Head>,
                 &mut HeadRows<Rows, KvHeads, Groups, Head>,
             ),
             (
-                &Wide<KvHeads, Head, Waves>,
+                (&Wide<KvHeads, Head, Waves>, &Floor),
                 Shape,
                 (&Gather, Layer<&Blocks<KvHeads, Head>>),
             ),
@@ -56,7 +56,7 @@ where
             context,
             env,
             (query, attended),
-            (items, shape, pool),
+            ((items, floor), shape, pool),
             (boundary, state, guests),
         );
     }
@@ -78,8 +78,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             &HeadRows<Rows, KvHeads, Groups, Head>,
             &mut HeadRows<Rows, KvHeads, Groups, Head>,
         ),
-        (items, shape, pool): (
-            &Wide<KvHeads, Head, Waves>,
+        ((items, floor), shape, pool): (
+            (&Wide<KvHeads, Head, Waves>, &Floor),
             Shape,
             (&Gather, Layer<&Blocks<KvHeads, Head>>),
         ),
@@ -90,19 +90,18 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
     {
         // Wave `wave`'s history, in flight.
         let history = |context: &mut Device, wave: usize| -> Self::WideInDm {
-            let tables = &items.tables;
-            let indices = &Tables::wave(&tables.entries, wave);
+            let indices = &Tables::wave(&items.entries, wave);
             let read = Read {
                 pool: pool.1,
                 indices,
                 output: PhantomData,
             };
-            let lengths = &Tables::wave(&tables.lengths, wave);
+            let lengths = &Tables::wave(&items.tables.lengths, wave);
             let prefix = Prefix {
                 read,
                 lengths,
                 offset: 0,
-                sparse: PhantomData::<m![Time]>,
+                sparse: PhantomData::<Self::WideTime>,
             };
             pool.0.forward(&mut *context, env, &mut (), prefix)
         };
@@ -213,7 +212,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         // rounded into their half of `rounded`; what a merge keeps of it returned.
         let attend =
             |context: &mut Device,
-             (shape, (keys, limits)): (Shape, (&Self::WideKeys, &Self::WideLimits<Waves>)),
+             (shape, (keys, (limits, floor))): (
+                Shape,
+                (&Self::WideKeys, &Self::WideBounds<Waves>),
+            ),
              ((queries, in_dm), wave): ((&Self::WideQueries<Waves>, &Self::WideInDm), usize),
              rounded: &mut Self::WideRounded<Waves>|
              -> Self::WideKept {
@@ -251,9 +253,15 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                     .fetch::<m![1], m![1 # 8]>()
                     .collect::<m![1], m![1 # 8]>()
                     .to_vrf();
-                self.attend::<m![Groups], m![Time / 8], _, _, _, _, _, _>(
+                let floor: Self::WideVrf<i32, m![1 # 8]> = context
+                    .sub
+                    .begin(floor.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                self.attend::<m![Groups], Self::WideUnits, _, _, _, _, _, _>(
                     context,
-                    ((&heads, &limit), (keys, in_dm)),
+                    ((&heads, (&limit, &floor)), (keys, in_dm)),
                     (shape.units, shape.depth),
                     (wave, rounded),
                 )
@@ -266,7 +274,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             // through every other module.
             let keys: Self::WideKeys = items.keys.to_dm(&mut context.tdma);
             // Every wave's at once: a transfer queued between two histories delays the second.
-            let limits: Self::WideLimits<Waves> = items.limits.to_dm(&mut context.tdma);
+            let bounds: Self::WideBounds<Waves> = (
+                items.limits.to_dm(&mut context.tdma),
+                floor.to_dm(&mut context.tdma),
+            );
             to_dm(context, (&mut queries, 0));
             let mut in_dm = history(context, 0);
             let chain =
@@ -276,7 +287,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                  (wave, rounded): (usize, &mut Self::WideRounded<Waves>)| {
                     attend(
                         context,
-                        (shape, (&keys, &limits)),
+                        (shape, (&keys, &bounds)),
                         ((queries, in_dm), wave),
                         rounded,
                     )
@@ -297,7 +308,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 // through every other module.
                 let keys: Self::WideKeys = items.keys.to_dm(&mut context.tdma);
                 // Every wave's at once: a transfer queued between two histories delays the second.
-                let limits: Self::WideLimits<Waves> = items.limits.to_dm(&mut context.tdma);
+                let bounds: Self::WideBounds<Waves> = (
+                    items.limits.to_dm(&mut context.tdma),
+                    floor.to_dm(&mut context.tdma),
+                );
                 to_dm(context, (&mut queries, 0));
                 let mut in_dm = history(context, 0);
                 let chain =
@@ -307,7 +321,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                      (wave, rounded): (usize, &mut Self::WideRounded<Waves>)| {
                         attend(
                             context,
-                            (shape, (&keys, &limits)),
+                            (shape, (&keys, &bounds)),
                             ((queries, in_dm), wave),
                             rounded,
                         )

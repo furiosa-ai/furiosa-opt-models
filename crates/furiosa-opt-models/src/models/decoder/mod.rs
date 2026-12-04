@@ -2,15 +2,17 @@
 //!
 //! - A decoder's sizes are type data: a [`Geometry`] holds the model axes and the [`Group`] of
 //!   each attention group, and [`Projections`] holds each projection's parameter [`Form`].
-//! - [`Model`] declares a decoder of one attention group, [`Interleaved`] one whose layers
-//!   interleave two; a family's configuration names the declaration its checkpoint compiles to.
+//! - [`Model`] declares a decoder of one attention group; a family's configuration names the
+//!   declaration its checkpoint compiles to.
 //! - A group's [`Rotation`] is the coordinates its positions turn: the leading `R` of each head
 //!   for an axis `R`.
 //! - [`attention`] holds the attention decoder families declared by their Hugging Face classes.
 
+use crate::Sequential;
 use crate::load::{Checkpoint, LoadError};
 use crate::models::Family;
 use crate::models::config::{self, scaling::Spectrum};
+use crate::modules::attention::key_value;
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::language::Greedy;
 use crate::modules::parallel::RowParallel;
@@ -30,7 +32,6 @@ use crate::tensor::{
     parallel::{Parallel, Parallelism as Placement},
     scalar::F32,
 };
-use crate::{Sequential, Then};
 use furiosa_opt_std::prelude::*;
 use std::fmt::Debug;
 use std::{io, marker::PhantomData};
@@ -230,60 +231,6 @@ pub trait Queries<Q: Query> {
 /// Unscaled queries read nothing.
 impl<S: Config> Queries<()> for S {
     fn query(&self) {}
-}
-
-/// Declares a decoder whose layers interleave `FIRST` layers of `G`'s first attention group and
-/// `SECOND` of its second, with cache scalar `Cache`; `Composition` is the loaded body/readout.
-pub struct Interleaved<G, const FIRST: usize, const SECOND: usize, Cache, Composition>(
-    PhantomData<(G, Cache, Composition)>,
-);
-
-/// A decoder of two interleaved attention groups, each with its own cache and rotary table.
-pub trait Paired: Family + Send + 'static {
-    /// Geometry and composition for the requested cache scalar.
-    type Model<CacheScalar: Scalar>;
-
-    /// The rotation of the first group's layers, then the second's.
-    type First: Rotation;
-    type Second: Rotation;
-
-    /// Maximum token positions.
-    fn positions(&self) -> usize;
-
-    /// The frequencies the first group's rotation binds and the window it attends in tokens,
-    /// then the second group's.
-    fn groups(
-        &self,
-    ) -> (
-        (<Self::First as Rotation>::Frequencies, usize),
-        (<Self::Second as Rotation>::Frequencies, usize),
-    );
-
-    /// The factors of the composition's constant scales.
-    fn constants(&self) -> Constants;
-}
-
-/// The factors of a composition's constant scale leaves and the epsilons of its norms that hold
-/// theirs as data, which its configuration fixes.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Constants {
-    /// Multiplier of every embedded token row.
-    pub embedding: Option<f32>,
-    /// Multiplier of every normalized query head.
-    pub query: Option<f32>,
-    /// Multiplier of every logit, before a softcap bounds it.
-    pub logits: Option<f32>,
-    /// The bound `c` of a head whose logits `z` become `c * tanh(z / c)`.
-    pub softcap: Option<f32>,
-    /// The epsilon of a norm whose type fixes none, by its side of a branch.
-    pub epsilon: Epsilons,
-}
-
-/// The epsilons of the norms before a branch, or outside every branch, and after a branch.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Epsilons {
-    pub before: Option<f32>,
-    pub after: Option<f32>,
 }
 
 /// One attention group: `Heads` key/value heads of `Head`, `Groups` query heads each, both
@@ -486,42 +433,94 @@ pub type Projection<F, In, Out, D = bf16, Chips = Chip, X = Hbm> = <F as Form>::
     <X as Memory>::Tensor<<F as Form>::Stored, Chips, m![Out, In]>,
 >;
 
-/// What a checkpoint declares about the weights its projections store.
+/// What a checkpoint declares about the weights a decoder layer's projections store: the
+/// declaration each role's projection reads, and whether a load may quantize BF16 weights for
+/// them instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Requirement {
-    /// BF16 weights, which no quantization declares.
-    Unquantized,
-    /// Quantized weights whose form reads its scales from their tensors alone.
-    Undeclared,
-    /// Quantized weights that the checkpoint's `quantization_config` declares this way.
-    Declared(Declaration),
+pub struct Requirement {
+    /// The declaration the projection of each role reads, in [`ROLES`] order; none for BF16.
+    declarations: [Option<Declaration>; ROLES.len()],
+    /// Whether every quantized projection also takes the E4M3 weights a load quantizes from BF16.
+    online: bool,
 }
 
+/// Where a decoder layer keeps the projection of each role, in [`Forms`] order, as Hugging Face
+/// names it.
+const ROLES: [&str; 7] = [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+];
+
 impl Requirement {
-    /// What a checkpoint declares for projections of requirements `self` and `other`: a
-    /// declaration covers the projections that read none, and two different ones cannot hold.
-    pub const fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Declared(first), Self::Declared(second)) => {
-                assert!(
-                    first.same(second),
-                    "projections declare different quantizations"
-                );
-                self
+    /// BF16 weights, which no quantization declares.
+    pub const UNQUANTIZED: Self = Self {
+        declarations: [None; ROLES.len()],
+        online: false,
+    };
+
+    /// Quantized weights whose form reads its scales from their tensors alone, which no
+    /// `quantization_config` declares and a load makes from BF16 ones.
+    pub const UNDECLARED: Self = Self {
+        declarations: [None; ROLES.len()],
+        online: true,
+    };
+
+    /// Quantized weights that the checkpoint's `quantization_config` declares as `declaration`.
+    pub const fn declared(declaration: Declaration) -> Self {
+        Self {
+            declarations: [Some(declaration); ROLES.len()],
+            online: false,
+        }
+    }
+
+    /// What a checkpoint declares for a layer whose projection of each role is in the form whose
+    /// requirement `forms` holds at the role's place: that form's declaration, and the weights a
+    /// load quantizes when every quantized role's form takes them.
+    pub const fn roles(forms: [Self; ROLES.len()]) -> Self {
+        let mut declarations = [None; ROLES.len()];
+        let (mut quantized, mut online) = (false, true);
+        let mut role = 0;
+        while role < ROLES.len() {
+            declarations[role] = forms[role].declarations[role];
+            if declarations[role].is_some() || forms[role].online {
+                quantized = true;
+                online &= forms[role].online;
             }
-            (Self::Declared(_), _) | (Self::Undeclared, Self::Unquantized) => self,
-            (Self::Unquantized, _) | (Self::Undeclared, _) => other,
+            role += 1;
+        }
+        Self {
+            declarations,
+            online: quantized && online,
         }
     }
 
     /// Whether the weights are quantized.
-    pub const fn quantized(self) -> bool {
-        !matches!(self, Self::Unquantized)
+    pub fn quantized(self) -> bool {
+        self.online || self.declarations.iter().any(Option::is_some)
     }
 
-    /// Refuses `source` unless it holds the weights these projections read: BF16 ones if it declares
-    /// no quantization, quantized ones only if a load quantizes them, else the ones it declares.
-    pub fn admits(self, source: &Checkpoint) -> Result<(), LoadError> {
+    /// Whether a load may quantize the BF16 weights of every quantized projection.
+    pub const fn online(self) -> bool {
+        self.online
+    }
+
+    /// The declaration the projections read, when they read one alone.
+    pub fn declaration(self) -> Option<Declaration> {
+        let mut read = self.declarations.into_iter().flatten();
+        let first = read.next()?;
+        read.all(|other| other == first).then_some(first)
+    }
+
+    /// Refuses `source` unless it holds the weights these projections read in the decoder layers
+    /// it keeps at `layers`: BF16 ones if it declares no quantization, quantized ones only if a
+    /// load quantizes them, else each projection in the scheme of its form by the targets naming
+    /// it, every target naming one.
+    pub fn admits(self, source: &Checkpoint, layers: &[String]) -> Result<(), LoadError> {
         const DECLARED: &str = "config.json:quantization_config";
         let declared = (source.declaration())
             .map(config::parse::<config::Quantization>)
@@ -539,33 +538,76 @@ impl Requirement {
                 reason,
             })
         };
-        let held = match self {
-            Self::Unquantized => "BF16 projections".to_owned(),
-            Self::Undeclared => "projections a load quantizes from BF16".to_owned(),
-            Self::Declared(declaration) => format!("{declaration:?} projections"),
+        let own = (self.declarations.iter().flatten()).fold(Vec::new(), |mut read, declaration| {
+            let name = format!("{declaration:?}");
+            if !read.contains(&name) {
+                read.push(name);
+            }
+            read
+        });
+        let own = own.join(" and ");
+        let held = match (self.quantized(), self.online, own.is_empty()) {
+            (false, ..) => "BF16 projections".to_owned(),
+            (true, true, true) => "projections a load quantizes from BF16".to_owned(),
+            (true, false, _) => format!("{own} projections"),
+            (true, true, false) => format!("{own} projections, or ones a load quantizes from BF16"),
         };
-        match (
-            self,
-            declared.map(|declared| declared.scheme),
-            source.quantization(),
-        ) {
-            (Self::Unquantized, None, None) | (Self::Undeclared, None, Some(_)) => Ok(()),
-            (Self::Declared(declaration), Some(scheme), None) if declaration.reads(scheme) => {
-                Ok(())
-            }
-            (Self::Declared(_), None, None) => {
-                refused(DECLARED, format!("missing, the line holds {held}"))
-            }
-            (_, Some(scheme), _) => refused(DECLARED, format!("{scheme:?}, the line holds {held}")),
-            (_, None, Some(_)) => refused(
-                "quantization",
-                format!("a load quantizes the checkpoint, the line holds {held}"),
-            ),
-            (Self::Undeclared, None, None) => refused(
+        match (declared, source.quantization()) {
+            (None, None) if !self.quantized() => Ok(()),
+            (None, Some(_)) if self.online => Ok(()),
+            (None, None) if self.online => refused(
                 "quantization",
                 format!("the checkpoint is read as stored, the line holds {held}"),
             ),
+            (None, None) => refused(DECLARED, format!("missing, the line holds {held}")),
+            (None, Some(_)) => refused(
+                "quantization",
+                format!("a load quantizes the checkpoint, the line holds {held}"),
+            ),
+            // A declared checkpoint loads its own weights: no load quantizes it.
+            (Some(declared), _) => match self.mismatch(&declared, layers) {
+                None => Ok(()),
+                Some(reason) => refused(DECLARED, reason),
+            },
         }
+    }
+
+    /// How `declared` departs from these projections in the decoder layers at `layers`: the first
+    /// projection it quantizes otherwise than its form reads, else a target quantizing none.
+    fn mismatch(self, declared: &config::Quantization, layers: &[String]) -> Option<String> {
+        let modules: Vec<_> = (layers.iter())
+            .flat_map(|layer| {
+                let modules = ROLES.map(|role| format!("{layer}.{role}"));
+                modules.into_iter().zip(self.declarations)
+            })
+            .collect();
+        let named = |scheme: &config::Scheme| format!("{scheme:?}");
+        let projection = modules.iter().find_map(|(module, declaration)| {
+            let found = declared.schemes(module);
+            let own = declaration.map(Declaration::scheme);
+            (found != own.as_slice()).then(|| {
+                let found = match found.as_slice() {
+                    [] => "unquantized".to_owned(),
+                    found => found.iter().map(named).collect::<Vec<_>>().join(" and "),
+                };
+                let own = own.as_ref().map_or_else(
+                    || match self.online {
+                        true => "BF16 a load quantizes".to_owned(),
+                        false => "BF16".to_owned(),
+                    },
+                    named,
+                );
+                format!("{module}: {found}, the line reads {own}")
+            })
+        });
+        let idle = || {
+            let quantizes = |target| modules.iter().any(|(at, _)| declared.quantizes(target, at));
+            let (target, _) = (declared.targets.iter()).find(|(target, _)| !quantizes(target))?;
+            Some(format!(
+                "target {target} quantizes no projection the line holds"
+            ))
+        };
+        projection.or_else(idle)
     }
 }
 
@@ -574,44 +616,24 @@ impl Requirement {
 pub enum Declaration {
     /// FP8 weights and activations scaled as the scheme says.
     Fp8(config::Scheme),
-    /// NVFP4 weights and inputs under static tensor scales, whose inputs the projections read in
-    /// the given form.
-    Nvfp4(Inputs),
-}
-
-/// The form a [`Late`](crate::tensor::form::nvfp4::Late) projection's inputs enter its contraction
-/// in, which decides the factors its tensor scales become.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Inputs {
-    /// Quantized at run time as the weights are, under the checkpoint's input scale.
-    Quantized,
-    /// BF16 as they are, so the checkpoint's input scale goes unread.
-    Bf16,
+    /// NVFP4 weights and inputs under static tensor scales; a projection's form type says whether
+    /// it reads its inputs quantized or as BF16.
+    Nvfp4,
 }
 
 impl Declaration {
-    const fn same(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Fp8(first), Self::Fp8(second)) => first as u8 == second as u8,
-            (Self::Nvfp4(first), Self::Nvfp4(second)) => first as u8 == second as u8,
-            _ => false,
-        }
-    }
-
-    /// Whether a checkpoint declaring `scheme` stores the weights this declaration reads.
-    fn reads(self, scheme: config::Scheme) -> bool {
+    /// The scheme a checkpoint declares for the weights this declaration reads.
+    const fn scheme(self) -> config::Scheme {
         match self {
-            Self::Fp8(own) => own == scheme,
-            Self::Nvfp4(_) => scheme == config::Scheme::Nvfp4,
+            Self::Fp8(scheme) => scheme,
+            Self::Nvfp4 => config::Scheme::Nvfp4,
         }
     }
 }
 
 /// The projection parameter forms a checkpoint can store.
 pub mod form {
-    use super::{
-        Declaration, Form, Inputs, Memory, PhantomData, Projection, Requirement, fp8, linear,
-    };
+    use super::{Declaration, Form, Memory, PhantomData, Projection, Requirement, fp8, linear};
     use crate::models::config::Scheme;
     use crate::ops::linear::{output, query};
     use crate::ops::swiglu;
@@ -645,12 +667,13 @@ pub mod form {
                 (),
             >;
 
-        const REQUIREMENT: Requirement = Requirement::Unquantized;
+        const REQUIREMENT: Requirement = Requirement::UNQUANTIZED;
 
         type Caches = (bf16,);
     }
 
-    /// FP8 weights with one FP32 scale per output channel.
+    /// FP8 weights with one FP32 scale per output channel, as a load quantizes BF16 ones; inputs
+    /// stay BF16.
     pub struct ChannelScaled;
 
     /// Native channel-scaled E4M3 weights and dynamically quantized complete-token activations.
@@ -664,7 +687,8 @@ pub mod form {
     /// inputs at run time.
     pub struct BlockScaled;
 
-    /// FP4 weights with per-16 FP8 block scales and one global scale.
+    /// FP4 weights with per-16 FP8 block scales and one global scale, as a compressed-tensors
+    /// checkpoint stores them; inputs stay BF16.
     pub struct Nvfp4;
 
     /// [`Nvfp4`]'s weights under the experimental summed contract: a row's FP32 sum divides by the
@@ -703,7 +727,7 @@ pub mod form {
             X::Tensor<bf16, Chip, m![Hidden, Intermediate]>,
         >;
 
-        const REQUIREMENT: Requirement = Requirement::Unquantized;
+        const REQUIREMENT: Requirement = Requirement::UNQUANTIZED;
 
         type Caches = (bf16,);
     }
@@ -735,7 +759,7 @@ pub mod form {
             Projection<Self, Intermediate, Hidden, bf16, Chip, X>,
         >;
 
-        const REQUIREMENT: Requirement = Requirement::Undeclared;
+        const REQUIREMENT: Requirement = Requirement::UNDECLARED;
 
         type Caches = (bf16,);
     }
@@ -766,7 +790,7 @@ pub mod form {
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
             swiglu::spans::fp8::channel::DownWeights<Hidden, Intermediate>;
         const REQUIREMENT: Requirement =
-            Requirement::Declared(Declaration::Fp8(Scheme::ChannelToken));
+            Requirement::declared(Declaration::Fp8(Scheme::ChannelToken));
         type Caches = (bf16,);
     }
 
@@ -776,7 +800,7 @@ pub mod form {
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             fp8::TensorScaled<In, Out, D, Chips, V, X::Tensor<f32, Chips, m![1 # 8]>>;
 
-        const REQUIREMENT: Requirement = Requirement::Declared(Declaration::Fp8(Scheme::Tensor));
+        const REQUIREMENT: Requirement = Requirement::declared(Declaration::Fp8(Scheme::Tensor));
 
         type Caches = (bf16, f8e4m3);
     }
@@ -814,7 +838,7 @@ pub mod form {
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
             swiglu::spans::fp8::DownWeights<Hidden, Intermediate>;
 
-        const REQUIREMENT: Requirement = Requirement::Declared(Declaration::Fp8(Scheme::Block));
+        const REQUIREMENT: Requirement = Requirement::declared(Declaration::Fp8(Scheme::Block));
 
         type Caches = (bf16,);
     }
@@ -823,22 +847,19 @@ pub mod form {
         type Stored = f4e2m1;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            linear::Affine<
-                tensor::form::BlockScaled<
-                    In,
-                    Out,
-                    f4e2m1,
-                    f8e4m3,
-                    nvfp4::Scales<In, Out>,
-                    Early<W4A16, X>,
-                    Chip,
-                    V,
-                    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
-                >,
-                (),
+            tensor::form::BlockScaled<
+                In,
+                Out,
+                f4e2m1,
+                f8e4m3,
+                nvfp4::Scales<In, Out>,
+                Early<W4A16, X>,
+                Chip,
+                V,
+                X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
             >;
 
-        const REQUIREMENT: Requirement = Requirement::Undeclared;
+        const REQUIREMENT: Requirement = Requirement::declared(Declaration::Nvfp4);
 
         type Caches = (bf16,);
     }
@@ -859,7 +880,7 @@ pub mod form {
                 X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
             >;
 
-        const REQUIREMENT: Requirement = Requirement::Undeclared;
+        const REQUIREMENT: Requirement = Requirement::declared(Declaration::Nvfp4);
 
         type Caches = (bf16,);
     }
@@ -880,8 +901,7 @@ pub mod form {
                 X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
             >;
 
-        const REQUIREMENT: Requirement =
-            Requirement::Declared(Declaration::Nvfp4(Inputs::Quantized));
+        const REQUIREMENT: Requirement = Requirement::declared(Declaration::Nvfp4);
 
         type Caches = (bf16,);
     }
@@ -902,7 +922,7 @@ pub mod form {
                 X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
             >;
 
-        const REQUIREMENT: Requirement = Requirement::Declared(Declaration::Nvfp4(Inputs::Bf16));
+        const REQUIREMENT: Requirement = Requirement::declared(Declaration::Nvfp4);
 
         type Caches = (bf16,);
     }
@@ -920,7 +940,8 @@ pub struct Projections<
     Down = Up,
 >(PhantomData<(Query, Key, Value, Output, Gate, Up, Down)>);
 
-/// A [`Projections`]' forms by role.
+/// The forms of a decoder layer's projections by role: a [`Projections`], or one [`Form`] for
+/// every role.
 pub trait Forms: 'static {
     type Query: Form;
     type Key: Form;
@@ -930,15 +951,17 @@ pub trait Forms: 'static {
     type Up: Form;
     type Down: Form;
 
-    /// What the checkpoint declares about every projection's weights; forms whose declarations
-    /// differ do not compile, since a checkpoint declares one quantization.
-    const REQUIREMENT: Requirement = Self::Query::REQUIREMENT
-        .and(Self::Key::REQUIREMENT)
-        .and(Self::Value::REQUIREMENT)
-        .and(Self::Output::REQUIREMENT)
-        .and(Self::Gate::REQUIREMENT)
-        .and(Self::Up::REQUIREMENT)
-        .and(Self::Down::REQUIREMENT);
+    /// What the checkpoint declares about every projection's weights: the declaration of each
+    /// role's form, as a mixed-precision checkpoint declares one for each module group.
+    const REQUIREMENT: Requirement = Requirement::roles([
+        <Self::Query as Form>::REQUIREMENT,
+        <Self::Key as Form>::REQUIREMENT,
+        <Self::Value as Form>::REQUIREMENT,
+        <Self::Output as Form>::REQUIREMENT,
+        <Self::Gate as Form>::REQUIREMENT,
+        <Self::Up as Form>::REQUIREMENT,
+        <Self::Down as Form>::REQUIREMENT,
+    ]);
 }
 
 impl<Query: Form, Key: Form, Value: Form, Output: Form, Gate: Form, U: Form, Down: Form> Forms
@@ -953,8 +976,19 @@ impl<Query: Form, Key: Form, Value: Form, Output: Form, Gate: Form, U: Form, Dow
     type Down = Down;
 }
 
+/// One form stores every projection.
+impl<F: Form> Forms for F {
+    type Query = F;
+    type Key = F;
+    type Value = F;
+    type Output = F;
+    type Gate = F;
+    type Up = F;
+    type Down = F;
+}
+
 /// `Hidden` rows projected in form `F` to `Width` features of scalar `D`, each chip of placement
-/// `P` holding its part of them, read as `View`.
+/// `P` holding its part of them, read as `View`; its leaves are in memory `X`.
 pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, X = Hbm> = Sequential<
     Projection<F, Hidden, <P as Placement>::Local<Width>, D, <P as Placement>::Chip, X>,
     Reshape<View>,
@@ -963,13 +997,29 @@ pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, X = Hbm> = Seq
 /// `Count` heads of `Head` coordinates, as the projection of [`Heads`] reads its features.
 pub type HeadView<Count, Head> = m![Count, Head];
 
-/// [`Heads`] of `Count` heads of `Head` coordinates followed by their norm.
-pub type NormalizedHeads<F, Hidden, Width, Count, Head, Norm> =
-    Then<Heads<F, Hidden, Width, HeadView<Count, Head>>, Norm>;
-
 /// The op that positions group `A`'s queries and keys of scalar `D` on chips `Chips`.
 pub type Position<A, D = bf16, Chips = Chip> =
     <<A as Attention>::Rotated as Rotation>::Position<<A as Attention>::Head, D, Chips>;
+
+/// Group `A`'s constants that prepare a call of `R` rows over a cache of `C`: the rows' rotations,
+/// write slots and paged history reads, bound to the group's rotary spectrum and window; in memory
+/// `X`.
+pub type Paging<A, R, C = bf16, X = Hbm> = key_value::Preparation<
+    R,
+    key_value::Paging<
+        <A as Attention>::Heads,
+        <A as Attention>::Head,
+        R,
+        <A as Attention>::Windows,
+        C,
+        X,
+        Chip,
+        <A as Attention>::Rotated,
+        A,
+    >,
+    Chip,
+    X,
+>;
 
 /// Grouped-query attention of group `A` over each chip's heads of placement `P`, its scores
 /// multiplied by `SCALE` (FP32 bits), over the windows of history a call pages.
@@ -984,7 +1034,7 @@ pub type Attend<A, const SCALE: usize, P = Parallel<1>> = ops::attention::Attent
 >;
 
 /// Group `A`'s attended heads projected back to `Hidden` rows in `F`'s output form, the chips of
-/// placement `P` summing their parts.
+/// placement `P` summing their parts; its leaves are in memory `X`.
 pub type Output<F, Hidden, A, P = Parallel<1>, X = Hbm> = RowParallel<
     Projection<
         <F as Forms>::Output,
@@ -998,7 +1048,7 @@ pub type Output<F, Hidden, A, P = Parallel<1>, X = Hbm> = RowParallel<
 >;
 
 /// The `Activation` of the gate projection times the up projection, projected back to `Hidden`;
-/// each chip of placement `P` holds its part of the intermediate features.
+/// each chip of placement `P` holds its part of the intermediate features, in memory `X`.
 pub type FeedForward<F, Hidden, Intermediate, Activation, P = Parallel<1>, X = Hbm> = Glu<
     Projection<
         <F as Forms>::Gate,
@@ -1056,38 +1106,65 @@ mod tests {
         );
     }
 
-    /// A layer requires the declaration its quantized projections read, which covers those that
-    /// read none, and no declaration where none reads one.
-    const _: () = {
+    /// A layer reads the declaration of each role's form, one alone only when every quantized role
+    /// reads it, and takes the weights a load quantizes only when each quantized projection does;
+    /// BF16 projections require none, and one form of every role requires what the form does.
+    #[test]
+    fn requires_each_declaration_its_forms_read() {
         use crate::tensor::form::nvfp4::W4A16;
-        use form::{Affine, BlockScaled, ChannelScaled, Nvfp4, Nvfp4BlockScaled, Nvfp4Summed};
-        assert!(matches!(
-            <Projections<Affine, Affine, Affine, Affine, Affine> as Forms>::REQUIREMENT,
-            Requirement::Unquantized
-        ));
-        assert!(matches!(
-            <Projections<ChannelScaled, ChannelScaled, ChannelScaled, ChannelScaled, Nvfp4> as Forms>::REQUIREMENT,
-            Requirement::Undeclared
-        ));
-        type Summed =
-            Projections<ChannelScaled, ChannelScaled, ChannelScaled, ChannelScaled, Nvfp4Summed>;
-        assert!(matches!(
-            <Summed as Forms>::REQUIREMENT,
-            Requirement::Undeclared
-        ));
-        assert!(matches!(
-            <Projections<Affine, Affine, Affine, Affine, Nvfp4BlockScaled> as Forms>::REQUIREMENT,
-            Requirement::Declared(Declaration::Nvfp4(Inputs::Quantized))
-        ));
-        assert!(matches!(
-            <Projections<Affine, Affine, Affine, Affine, Nvfp4BlockScaled<W4A16>> as Forms>::REQUIREMENT,
-            Requirement::Declared(Declaration::Nvfp4(Inputs::Bf16))
-        ));
-        assert!(matches!(
-            <Projections<ChannelScaled, BlockScaled, BlockScaled, Affine, Affine> as Forms>::REQUIREMENT,
-            Requirement::Declared(Declaration::Fp8(config::Scheme::Block))
-        ));
-    };
+        use form::{
+            Affine, BlockScaled, ChannelScaled, Nvfp4, Nvfp4BlockScaled, Nvfp4Summed, TokenScaled,
+        };
+        let channel = Declaration::Fp8(config::Scheme::ChannelToken);
+        let block = Declaration::Fp8(config::Scheme::Block);
+        let nvfp4 = Declaration::Nvfp4;
+        type Mixed<F> = Projections<ChannelScaled, ChannelScaled, ChannelScaled, ChannelScaled, F>;
+        type Tokens<F> = Projections<TokenScaled, TokenScaled, TokenScaled, TokenScaled, F>;
+        type Mlp<F> = Projections<Affine, Affine, Affine, Affine, F>;
+        type Blocks = Projections<ChannelScaled, BlockScaled, BlockScaled, Affine, Affine>;
+        let read = |found: Requirement| (found.quantized(), found.declaration(), found.online());
+        for (found, expected) in [
+            (<Affine as Forms>::REQUIREMENT, (false, None, false)),
+            (<ChannelScaled as Forms>::REQUIREMENT, (true, None, true)),
+            (<Mixed<Affine> as Forms>::REQUIREMENT, (true, None, true)),
+            (
+                <TokenScaled as Forms>::REQUIREMENT,
+                (true, Some(channel), false),
+            ),
+            (<Tokens<Nvfp4> as Forms>::REQUIREMENT, (true, None, false)),
+            (
+                <Mixed<Nvfp4> as Forms>::REQUIREMENT,
+                (true, Some(nvfp4), false),
+            ),
+            (
+                <Mixed<Nvfp4Summed> as Forms>::REQUIREMENT,
+                (true, Some(nvfp4), false),
+            ),
+            (
+                <Mlp<Nvfp4BlockScaled> as Forms>::REQUIREMENT,
+                (true, Some(nvfp4), false),
+            ),
+            (
+                <Mlp<Nvfp4BlockScaled<W4A16>> as Forms>::REQUIREMENT,
+                (true, Some(nvfp4), false),
+            ),
+            (
+                <Projections<Nvfp4BlockScaled, Nvfp4BlockScaled<W4A16>> as Forms>::REQUIREMENT,
+                (true, Some(nvfp4), false),
+            ),
+            (<Blocks as Forms>::REQUIREMENT, (true, Some(block), false)),
+        ] {
+            assert_eq!(read(found), expected);
+        }
+        assert_eq!(
+            <Projections<Affine> as Forms>::REQUIREMENT,
+            Requirement::UNQUANTIZED
+        );
+        assert_eq!(
+            <ChannelScaled as Forms>::REQUIREMENT,
+            Requirement::UNDECLARED
+        );
+    }
 
     /// An absent or null `quantization_config` declares BF16 weights, which BF16 projections read as
     /// stored and quantized ones only quantized at load; a declared one admits only its own forms.
@@ -1107,36 +1184,50 @@ mod tests {
             Err(LoadError::Unsupported { name, .. }) => name,
             other => panic!("{other:?} is not `Unsupported`"),
         };
+        let (bf16, channels) = (Requirement::UNQUANTIZED, Requirement::UNDECLARED);
+        let layers = ["model.layers.0".to_owned()];
         for stored in [source(None), source(Some(serde_json::Value::Null))] {
             let quantized = stored.quantized(Granularity::Channel).unwrap();
-            assert!(Requirement::Unquantized.admits(&stored).is_ok());
-            assert!(Requirement::Undeclared.admits(&quantized).is_ok());
-            assert_eq!(
-                refused(Requirement::Unquantized.admits(&quantized)),
-                "quantization"
-            );
-            assert_eq!(
-                refused(Requirement::Undeclared.admits(&stored)),
-                "quantization"
-            );
+            assert!(bf16.admits(&stored, &layers).is_ok());
+            assert!(channels.admits(&quantized, &layers).is_ok());
+            assert_eq!(refused(bf16.admits(&quantized, &layers)), "quantization");
+            assert_eq!(refused(channels.admits(&stored, &layers)), "quantization");
         }
         let blocks = source(Some(json!({
             "quant_method": "fp8", "activation_scheme": "dynamic",
             "weight_block_size": [128, 128], "ignored_layers": ["lm_head"],
         })));
         let declared = "config.json:quantization_config";
-        for requirement in [Requirement::Unquantized, Requirement::Undeclared] {
-            assert_eq!(refused(requirement.admits(&blocks)), declared);
+        for requirement in [bf16, channels] {
+            assert_eq!(refused(requirement.admits(&blocks, &layers)), declared);
         }
-        let block = Requirement::Declared(Declaration::Fp8(config::Scheme::Block));
-        assert!(block.admits(&blocks).is_ok());
+        let block = Requirement::declared(Declaration::Fp8(config::Scheme::Block));
+        assert!(block.admits(&blocks, &layers).is_ok());
         match blocks.quantized(Granularity::Channel).err() {
             Some(LoadError::InvalidData { name, .. }) => assert_eq!(name, declared),
             other => panic!("{other:?} is not `InvalidData`"),
         }
-        match Requirement::Unquantized.admits(&source(Some(json!(5)))) {
+        match bf16.admits(&source(Some(json!(5))), &layers) {
             Err(LoadError::InvalidData { name, .. }) => assert_eq!(name, declared),
             other => panic!("{other:?} is not `InvalidData`"),
+        }
+    }
+
+    /// An NVFP4 line refuses a checkpoint that declares no quantization, naming its scheme alone.
+    #[test]
+    fn refuses_an_undeclared_checkpoint_by_its_scheme() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = Checkpoint::new(directory.path(), Some(serde_json::json!({}))).unwrap();
+        let layers = ["model.layers.0".to_owned()];
+        match Requirement::declared(Declaration::Nvfp4).admits(&source, &layers) {
+            Err(LoadError::Unsupported { name, reason }) => assert_eq!(
+                (name.as_str(), reason.as_str()),
+                (
+                    "config.json:quantization_config",
+                    "missing, the line holds Nvfp4 projections"
+                )
+            ),
+            other => panic!("{other:?} is not `Unsupported`"),
         }
     }
 }

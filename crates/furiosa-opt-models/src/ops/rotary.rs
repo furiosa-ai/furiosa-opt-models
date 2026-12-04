@@ -24,6 +24,7 @@ use crate::tensor::{axis::Lanes, parallel::Chip};
 use crate::tensor::{live::Live, mapping::Rows as Layout};
 
 use crate::ops::pointwise::multiply::QueryScale;
+use crate::specialize::VRF;
 use crate::tensor::axis;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 
@@ -47,12 +48,25 @@ type Table<Slice, Count, Row, Chips = Chip> =
 type Coefficient<Slice, Count, Row> =
     VrfTensor<f32, Chip, Cluster, Slice, m![{ Count }, OutputHalf, Row]>;
 
-/// Row groups one pass rotates; each group's two coefficient tables take 1 KiB of the shared
-/// 8 KiB VRF.
-type TileRows<Rows> = m![{ Groups<Rows> } % ({ Symbol<TileGroups<Rows, 32>> })];
+/// Row groups one pass of `Head`-wide heads rotates: those of up to 32 rows whose two coefficient
+/// tables, `Head` FP32 a row group each, take at most half of a slice's VRF.
+#[derive(Clone, Debug)]
+struct Pass<Rows, Head>(PhantomData<(Rows, Head)>);
+
+impl<Rows: AxisName, Head: AxisName> AxisName for Pass<Rows, Head> {
+    const NAME: Ident = Ident::new("TileGroups");
+    const SIZE: usize = {
+        let held = VRF / 2 / (2 * Head::SIZE * size_of::<f32>());
+        let tile = <TileGroups<Rows, 32> as AxisName>::SIZE;
+        if held < tile { held } else { tile }
+    };
+}
+
+/// A pass's row groups.
+type TileRows<Rows, Head> = m![{ Groups<Rows> } % ({ Symbol<Pass<Rows, Head>> })];
 
 /// The pass a row group belongs to.
-type Tiles<Rows> = m![{ Groups<Rows> } / ({ Symbol<TileGroups<Rows, 32>> })];
+type Tiles<Rows, Head> = m![{ Groups<Rows> } / ({ Symbol<Pass<Rows, Head>> })];
 
 /// Rotates every live row's query and key by its position's coefficients.
 #[derive(DeviceSend)]
@@ -81,8 +95,8 @@ impl<'a, Slice: M, Query: AxisName, Key: AxisName, Rows: AxisName, Head: AxisNam
         DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Key> }, Head]>,
     );
 
-    /// Every row group in shared passes when every group holds a live row; otherwise each live
-    /// group alone, and a group past the live rows is not rotated.
+    /// Every row group in shared passes when every group holds a live row; otherwise each group
+    /// the live rows touch alone, and a group outside them is not rotated.
     fn forward(
         &self,
         device: &mut Device,
@@ -135,50 +149,49 @@ impl<'a, Slice: M, Query: AxisName, Key: AxisName, Rows: AxisName, Head: AxisNam
                     m![{ Groups<Rows> }, Key, Half, { Symbol<Row<Head>> }],
                 >()
         };
-        if live.count::<Lanes<Rows>>() == <Groups<Rows> as M>::SIZE {
+        let (first, count) = live.groups::<Lanes<Rows>>();
+        if count == <Groups<Rows> as M>::SIZE {
             #[unroll]
-            for tile in 0..<Tiles<Rows> as M>::SIZE {
-                let low = Fetch::<TileRows<Rows>, Row<Head>>(PhantomData).forward(
+            for tile in 0..<Tiles<Rows, Head> as M>::SIZE {
+                let low = Fetch::<TileRows<Rows, Head>, Row<Head>>(PhantomData).forward(
                     device,
-                    low.view().tile::<Tiles<Rows>, 1, m![
-                        { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, OutputHalf,
-                        { Symbol<Row<Head>> }
+                    low.view().tile::<Tiles<Rows, Head>, 1, m![
+                        { Tiles<Rows, Head> } = 1 # ({ Tiles<Rows, Head> }),
+                        { TileRows<Rows, Head> }, OutputHalf, { Symbol<Row<Head>> }
                     ]>(tile),
                 );
-                let high = Fetch::<TileRows<Rows>, Row<Head>>(PhantomData).forward(
+                let high = Fetch::<TileRows<Rows, Head>, Row<Head>>(PhantomData).forward(
                     device,
-                    high.view().tile::<Tiles<Rows>, 1, m![
-                        { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, OutputHalf,
-                        { Symbol<Row<Head>> }
+                    high.view().tile::<Tiles<Rows, Head>, 1, m![
+                        { Tiles<Rows, Head> } = 1 # ({ Tiles<Rows, Head> }),
+                        { TileRows<Rows, Head> }, OutputHalf, { Symbol<Row<Head>> }
                     ]>(tile),
                 );
-                RotateRows::<
-                    TileRows<Rows>,
-                    m![Query],
-                    Row<Head>,
-                >(PhantomData).forward(
-                    device, (
-                    query.clone().tile::<Tiles<Rows>, 1, m![
-                        { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Query, Half,
-                        { Symbol<Row<Head>> }
-                    ]>(tile),
-                    rotated_query.view_mut().tile::<Tiles<Rows>, 1, m![
-                        { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Query,
-                        OutputHalf, { Symbol<Row<Head>> }
-                    ]>(tile),
-                    &low,
-                    &high,
-                ));
-                RotateRows::<TileRows<Rows>, m![Key], Row<Head>>(PhantomData).forward(
+                RotateRows::<TileRows<Rows, Head>, m![Query], Row<Head>>(PhantomData).forward(
                     device,
                     (
-                        key.clone().tile::<Tiles<Rows>, 1, m![
-                            { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Key, Half,
-                            { Symbol<Row<Head>> }
+                        query.clone().tile::<Tiles<Rows, Head>, 1, m![
+                            { Tiles<Rows, Head> } = 1 # ({ Tiles<Rows, Head> }),
+                            { TileRows<Rows, Head> }, Query, Half, { Symbol<Row<Head>> }
                         ]>(tile),
-                        rotated_key.view_mut().tile::<Tiles<Rows>, 1, m![
-                            { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Key,
-                            OutputHalf, { Symbol<Row<Head>> }
+                        rotated_query.view_mut().tile::<Tiles<Rows, Head>, 1, m![
+                            { Tiles<Rows, Head> } = 1 #{!} ({ Tiles<Rows, Head> }),
+                            { TileRows<Rows, Head> }, Query, OutputHalf, { Symbol<Row<Head>> }
+                        ]>(tile),
+                        &low,
+                        &high,
+                    ),
+                );
+                RotateRows::<TileRows<Rows, Head>, m![Key], Row<Head>>(PhantomData).forward(
+                    device,
+                    (
+                        key.clone().tile::<Tiles<Rows, Head>, 1, m![
+                            { Tiles<Rows, Head> } = 1 # ({ Tiles<Rows, Head> }),
+                            { TileRows<Rows, Head> }, Key, Half, { Symbol<Row<Head>> }
+                        ]>(tile),
+                        rotated_key.view_mut().tile::<Tiles<Rows, Head>, 1, m![
+                            { Tiles<Rows, Head> } = 1 #{!} ({ Tiles<Rows, Head> }),
+                            { TileRows<Rows, Head> }, Key, OutputHalf, { Symbol<Row<Head>> }
                         ]>(tile),
                         &low,
                         &high,
@@ -186,7 +199,8 @@ impl<'a, Slice: M, Query: AxisName, Key: AxisName, Rows: AxisName, Head: AxisNam
                 );
             }
         } else {
-            for group in 0..live.count::<Lanes<Rows>>() {
+            for at in 0..count {
+                let group = first + at;
                 let low = Fetch::<m![1], Row<Head>>(PhantomData).forward(
                     device,
                     low.view().tile::<Groups<Rows>, 1, m![
@@ -1913,19 +1927,30 @@ where
     }
 }
 
-/// Query and key head rows as attention projects them, for `Group` heads per key/value head.
-type HeadRows<Rows, Slice, Group, Head> =
-    Live<DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Group> }, Head]>, Rows>;
+/// `Width` coordinates of each row's `Group` heads per key/value head, as attention projects them.
+type HeadValues<Rows, Slice, Group, Width> =
+    DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Group> }, Width]>;
 
-/// Each live row's query and key rotated by its own row of the rotation.
-impl<Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, Key: AxisName>
+/// Query and key head rows as attention projects them, for `Group` heads per key/value head.
+type HeadRows<Rows, Slice, Group, Head> = Live<HeadValues<Rows, Slice, Group, Head>, Rows>;
+
+/// Each live row's query and key rotated by its own row of the rotation, over the first
+/// `Rotated / 2` coordinates of each head half; the other coordinates keep their values.
+impl<Head, Rotated, Rows, Slice, Query, Key>
     crate::Op<(
         (
             HeadRows<Rows, Slice, Query, Head>,
             HeadRows<Rows, Slice, Key, Head>,
         ),
-        &Rotation<Head, Chip, Rows>,
-    )> for Rotary<Head, Head, bf16, Chip>
+        &Rotation<Rotated, Chip, Rows>,
+    )> for Rotary<Head, Rotated, bf16, Chip>
+where
+    Head: AxisName,
+    Rotated: AxisName,
+    Rows: AxisName,
+    Slice: M,
+    Query: AxisName,
+    Key: AxisName,
 {
     type Output = (
         HeadRows<Rows, Slice, Query, Head>,
@@ -1940,20 +1965,121 @@ impl<Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, Key: AxisName>
                 HeadRows<Rows, Slice, Query, Head>,
                 HeadRows<Rows, Slice, Key, Head>,
             ),
-            &Rotation<Head, Chip, Rows>,
+            &Rotation<Rotated, Chip, Rows>,
         ),
     ) -> Self::Output {
-        let (rotated_query, rotated_key) = RotaryEmbedding::<Query, Key, Rows>::new().forward(
-            device,
+        let live = query.with(());
+        let rotate = |device: &mut Device,
+                      query: &HeadValues<Rows, Slice, Query, Rotated>,
+                      key: &HeadValues<Rows, Slice, Key, Rotated>| {
+            RotaryEmbedding::<Query, Key, Rows>::new()
+                .forward(device, (query, key, &rotation.low, &rotation.high, live))
+        };
+        let (query, key) = (query.into_value(), key.into_value());
+        if const { Rotated::SIZE == Head::SIZE } {
+            // SAFETY: the rotated coordinates are the whole head, in the same order.
+            let (query, key) = rotate(device, &unsafe { query.reshape() }, &unsafe {
+                key.reshape()
+            });
+            // SAFETY: as above.
+            unsafe { (live.with(query.reshape()), live.with(key.reshape())) }
+        } else {
+            let prefix = Prefix::<Head, Rotated>(PhantomData);
+            let leading = (
+                prefix.forward(&mut *device, &query),
+                prefix.forward(&mut *device, &key),
+            );
+            let (rotated_query, rotated_key) = rotate(&mut *device, &leading.0, &leading.1);
             (
-                query.value(),
-                key.value(),
-                &rotation.low,
-                &rotation.high,
-                query.with(()),
-            ),
+                live.with(prefix.forward(&mut *device, (rotated_query, query))),
+                live.with(prefix.forward(device, (rotated_key, key))),
+            )
+        }
+    }
+}
+
+/// The first `Rotated / 2` coordinates of each half of every head, gathered in head order, and
+/// put back in place.
+struct Prefix<Head, Rotated>(PhantomData<(Head, Rotated)>);
+
+/// The halves of every head, each holding its leading `Rotated / 2` coordinates alone.
+type Leading<Rows, Group, Head, Rotated> =
+    m![{ RowGroups<Rows, Group> }, Half, { Symbol<Row<Head>> } = (Rotated / 2)];
+
+impl<Head: AxisName, Rotated: AxisName, Rows: AxisName, Slice: M, Group: AxisName>
+    crate::Op<&HeadValues<Rows, Slice, Group, Head>> for Prefix<Head, Rotated>
+{
+    type Output = HeadValues<Rows, Slice, Group, Rotated>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        heads: &HeadValues<Rows, Slice, Group, Head>,
+    ) -> Self::Output {
+        const { assert!(Rotated::SIZE % 2 == 0 && Head::SIZE % Rotated::SIZE == 0) };
+        let mut leading: DmTensor<bf16, Chip, Cluster, Slice, Leading<Rows, Group, Head, Rotated>> =
+            DmTensor::new();
+        // SAFETY: a head is its two halves in order.
+        unsafe {
+            heads.view().reshape::<
+                Chip,
+                Cluster,
+                Slice,
+                m![{ RowGroups<Rows, Group> }, Half, { Symbol<Row<Head>> }],
+            >()
+        }
+        .tile::<m![{ Symbol<Row<Head>> } / (Rotated / 2)], 1, m![
+            { RowGroups<Rows, Group> },
+            Half,
+            { Symbol<Row<Head>> } / (Rotated / 2) = 1 # (Head / Rotated),
+            { Symbol<Row<Head>> } % (Rotated / 2)
+        ]>(0)
+        .to_dm_view(&mut device.tdma, leading.view_mut());
+        // SAFETY: the leading coordinates of the two halves, in order, are the rotated ones.
+        unsafe { leading.reshape() }
+    }
+}
+
+impl<Head: AxisName, Rotated: AxisName, Rows: AxisName, Slice: M, Group: AxisName>
+    crate::Op<(
+        HeadValues<Rows, Slice, Group, Rotated>,
+        HeadValues<Rows, Slice, Group, Head>,
+    )> for Prefix<Head, Rotated>
+{
+    type Output = HeadValues<Rows, Slice, Group, Head>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (rotated, heads): (
+            HeadValues<Rows, Slice, Group, Rotated>,
+            HeadValues<Rows, Slice, Group, Head>,
+        ),
+    ) -> Self::Output {
+        // SAFETY: as the gather above, in reverse.
+        let rotated: DmTensor<bf16, Chip, Cluster, Slice, Leading<Rows, Group, Head, Rotated>> =
+            unsafe { rotated.reshape() };
+        // SAFETY: a head is its two halves in order.
+        let mut heads: DmTensor<
+            bf16,
+            Chip,
+            Cluster,
+            Slice,
+            m![{ RowGroups<Rows, Group> }, Half, { Symbol<Row<Head>> }],
+        > = unsafe { heads.reshape() };
+        rotated.view().to_dm_view(
+            &mut device.tdma,
+            heads
+                .view_mut()
+                .tile::<m![{ Symbol<Row<Head>> } / (Rotated / 2)], 1, m![
+                    { RowGroups<Rows, Group> },
+                    Half,
+                    { Symbol<Row<Head>> } / (Rotated / 2) = 1 #{!} (Head / Rotated),
+                    { Symbol<Row<Head>> } % (Rotated / 2)
+                ]>(0),
         );
-        (query.with(rotated_query), key.with(rotated_key))
+        // SAFETY: a head is its two halves in order.
+        unsafe { heads.reshape() }
     }
 }
 

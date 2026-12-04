@@ -17,7 +17,7 @@ use crate::tensor::memory::alias;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::runtime::HbmBuffer;
 
-pub use plan::{Plan, Tiling};
+pub use plan::{Options, Plan, Tiling};
 use std::io;
 
 mod attend;
@@ -50,6 +50,12 @@ pub(crate) const SINKS: usize = if packed::SINKS > wide::SINKS {
 /// A launch's rows of every (KV head, group): its query rows, and the rows attention returns.
 type HeadRows<R, KvHeads, G, Head> = HbmTensor<bf16, Chip, m![R, KvHeads, G, Head]>;
 
+/// The distance below its column's limit that a slot must exceed to be seen, the negated window
+/// one less, in the first of a flit's eight words.
+type Floor = HbmTensor<i32, Chip, m![1 # 8]>;
+/// The words of a [`Floor`].
+const FLOOR: usize = 8;
+
 /// The query groups of one tile of `G`, at most four: an item attends a tile of each KV head.
 #[derive(Clone, Debug)]
 pub(crate) struct GroupTile<G>(PhantomData<G>);
@@ -78,6 +84,7 @@ impl<R: AxisName, G: AxisName> AxisName for Tiled<R, G> {
 #[derive(DeviceSend)]
 pub struct Items<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName> {
     rows: Value,
+    floor: Floor,
     packed: packed::Packed<KvHeads, Head>,
     wide: wide::Wide<KvHeads, Head, Waves>,
     groups: PhantomData<G>,
@@ -97,6 +104,7 @@ impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
     pub fn bind(mut next: impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
         Ok(Self {
             rows: alias(&next()?, ..)?,
+            floor: alias(&next()?, ..)?,
             packed: packed::Packed::bind(&mut next)?,
             wide: wide::Wide::bind(&mut next)?,
             groups: PhantomData,
@@ -200,9 +208,13 @@ where
                 Q::SIZE == GroupTile::<Groups>::SIZE,
                 "an item row holds one group tile of every KV head"
             );
+            let local = LocalHeads::<KvHeads>::SIZE;
             assert!(
-                KvHeads::SIZE >= 4 && KvHeads::SIZE <= 8,
-                "a launch's KV heads fill the two clusters, two to four a cluster"
+                KvHeads::SIZE.is_multiple_of(local)
+                    && KvHeads::SIZE / local <= 2
+                    && 4usize.is_multiple_of(local),
+                "a launch's KV heads split evenly over one or two clusters, a cluster's evenly \
+                 over a column's four head slices"
             );
         };
         let tile: Attention<KvHeads, Q, Head> = attention::Attention {
@@ -210,7 +222,7 @@ where
             scale: self.scale,
         };
         let alone = 1 - shape.wide.waves.min(1);
-        let packed = (&items.packed, shape.packed, pool);
+        let packed = ((&items.packed, &items.floor), shape.packed, pool);
         tile.forward(
             &mut *context,
             env,
@@ -221,7 +233,7 @@ where
                 ((boundary, &mut *state), alone),
             ),
         );
-        let wide = (&items.wide, shape.wide, pool);
+        let wide = ((&items.wide, &items.floor), shape.wide, pool);
         tile.forward(
             context,
             env,
@@ -239,13 +251,15 @@ pub(crate) mod tests {
         Pairs as QueryPairs, Single as QuerySingle, Sixteens as QuerySixteens,
     };
     use super::*;
+    use crate::ops::attention::geometry;
     use crate::specialize::attention::{DECODES, HISTORY_WAVES, WAVES};
     use crate::tensor::axis::Rows;
     use crate::tensor::cache::{Block, Blocks};
-    use crate::tensor::{live::tests::count, scalar::Value};
+    use crate::tensor::live::tests::count;
+    use crate::tensor::scalar::{F32, Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::{HostBufferSlice, launch};
-    use std::f32::consts::FRAC_1_SQRT_2;
+    use std::ops::Range;
     use std::vec::IntoIter;
 
     axes![
@@ -262,12 +276,14 @@ pub(crate) mod tests {
 
     /// The attended rows: the decode rows, rows past them, and the columns' sinks last.
     type Reach = Rows<1280>;
-    type Layout<H, G> = m![{ Symbol<Tiled<Reach, G>> }, H, { Symbol<GroupTile<G>> }, Head];
-    type Queries<H, G> = HbmTensor<bf16, Chip, Layout<H, G>>;
-    pub(crate) type Pool<H = KvHeads> = Blocks<H, Head>;
+    type Layout<H, G, D> = m![{ Symbol<Tiled<Reach, G>> }, H, { Symbol<GroupTile<G>> }, D];
+    type Queries<H, G, D> = HbmTensor<bf16, Chip, Layout<H, G, D>>;
+    pub(crate) type Wide = geometry::Head<256>;
 
-    /// The score multiplier of 128-wide heads, `1 / sqrt(128)`.
-    pub(crate) const SCALE: f32 = FRAC_1_SQRT_2 / 8.0;
+    /// The score multiplier of 128-wide heads, `1 / sqrt(128)`, as FP32 bits.
+    pub(crate) const SCALE: usize = geometry::scale(Head::SIZE);
+    /// A unit score multiplier, as FP32 bits.
+    pub(crate) const UNIT: usize = 1.0_f32.to_bits() as usize;
     /// Keys of each of 32 short histories, 1,088 cached and the current one, and of the long one
     /// that rows past them read.
     pub(crate) const KEYS: usize = 1089;
@@ -278,25 +294,50 @@ pub(crate) mod tests {
         1, 17, 65, 257, 1089, 16, 255, 1024, 64, 2, 1088, 31, 512, 129, 700, 48,
     ];
 
+    /// Keys a row of the windowed cases attends, itself among them.
+    pub(crate) const WINDOW: usize = 1024;
+
+    /// Rows of the windowed cases: within the window, exactly it, and past it by one key, five
+    /// keys, a block and the window and 17 keys, whose windows open inside a block or on its edge,
+    /// and rows of long histories.
+    pub(crate) const WINDOWED: [usize; 9] = [
+        1,
+        25,
+        WINDOW,
+        WINDOW + 1,
+        WINDOW + 5,
+        WINDOW + 16,
+        2 * WINDOW + 17,
+        16385,
+        LONG,
+    ];
+
     const UNWRITTEN: f32 = 7.0;
 
-    /// Channels of a row of every (KV head, group) of `H` heads of `G` groups.
-    pub(crate) const fn stride<H: AxisName, G: AxisName>() -> usize {
-        <m![H, G, Head]>::SIZE
+    /// Channels of a row of every (KV head, group) of `H` heads of `G` groups of `D` channels.
+    pub(crate) const fn stride<H: AxisName, G: AxisName, D: AxisName>() -> usize {
+        <m![H, G, D]>::SIZE
     }
 
     #[device(chip = 1)]
-    fn attend_items<H: AxisName, G: AxisName, const WAVES: usize>(
+    fn attend_items<
+        H: AxisName,
+        G: AxisName,
+        D: AxisName,
+        const SCALE: usize,
+        const WAVES: usize,
+    >(
         device: &mut Device,
-        query: &Queries<H, G>,
-        items: &Items<H, G, Head, Waves<WAVES>>,
+        scale: &F32<SCALE>,
+        query: &Queries<H, G, D>,
+        items: &Items<H, G, D, Waves<WAVES>>,
         layers: &Value,
-        pool: &mut Pool<H>,
-        attended: &mut Queries<H, G>,
+        pool: &mut Blocks<H, D>,
+        attended: &mut Queries<H, G, D>,
     ) {
-        let attention: Attention<H, G, Head> = attention::Attention {
+        let attention: Attention<H, G, D> = attention::Attention {
             heads: PhantomData,
-            scale: SCALE,
+            scale: (*scale).into(),
         };
         let shape = items.shape();
         for _ in 0..layers.extent::<m![Layers]>() {
@@ -324,21 +365,23 @@ pub(crate) mod tests {
     }
 
     /// `rows` query rows of `H` KV heads of `G` groups each.
-    pub(crate) fn queries<H: AxisName, G: AxisName>(rows: usize) -> impl Iterator<Item = bf16> {
-        (0..rows * stride::<H, G>()).map(|at| {
-            let (row, at) = (at / stride::<H, G>(), at % stride::<H, G>() / Head::SIZE);
+    pub(crate) fn queries<H: AxisName, G: AxisName, D: AxisName>(
+        rows: usize,
+    ) -> impl Iterator<Item = bf16> {
+        (0..rows * stride::<H, G, D>()).map(|at| {
+            let (row, at) = (at / stride::<H, G, D>(), at % stride::<H, G, D>() / D::SIZE);
             bf16::from_f32(query(row, (at / G::SIZE, at % G::SIZE)))
         })
     }
 
     /// Where channel `at` of rows of `H` KV heads of `G` groups lies once each row is its group
     /// tiles: tile `t` of row `r` is item row `r T + t`, groups `4t..4t + 4` of every head.
-    fn tiled<H: AxisName, G: AxisName>(at: usize) -> usize {
+    fn tiled<H: AxisName, G: AxisName, D: AxisName>(at: usize) -> usize {
         let tile = GroupTile::<G>::SIZE;
-        let (row, head) = (at / stride::<H, G>(), at / (G::SIZE * Head::SIZE) % H::SIZE);
-        let (group, channel) = (at / Head::SIZE % G::SIZE, at % Head::SIZE);
+        let (row, head) = (at / stride::<H, G, D>(), at / (G::SIZE * D::SIZE) % H::SIZE);
+        let (group, channel) = (at / D::SIZE % G::SIZE, at % D::SIZE);
         let item = row * GroupTile::<G>::TILES + group / tile;
-        ((item * H::SIZE + head) * tile + group % tile) * Head::SIZE + channel
+        ((item * H::SIZE + head) * tile + group % tile) * D::SIZE + channel
     }
 
     /// Token `token`'s key or value of KV head `head` in history `history`; channel `c` of a value
@@ -378,15 +421,26 @@ pub(crate) mod tests {
         if length > KEYS { 32 } else { row % 32 }
     }
 
-    /// The f64 softmax of row `row` over its `length` keys, for KV head `head` and group `group`.
-    fn expected(row: usize, length: usize, (head, group): (usize, usize)) -> f64 {
-        let history = history(row, length);
+    /// What row `row` of `length` keys sees of the pool's histories: the one it reads, from its
+    /// first key.
+    pub(crate) fn prefix(row: usize, length: usize) -> (usize, Range<usize>) {
+        (history(row, length), 0..length)
+    }
+
+    /// The f64 softmax of row `row` over keys `keys` of history `history`, for KV head `head` and
+    /// group `group` of `D`-wide heads whose scores the FP32 of bits `SCALE` multiplies.
+    fn expected<D: AxisName, const SCALE: usize>(
+        row: usize,
+        (history, keys): (usize, Range<usize>),
+        (head, group): (usize, usize),
+    ) -> f64 {
+        let scale = f64::from(f32::from(F32::<SCALE>));
         let score = |token| {
             let key = f64::from(key_value(history, token, (0, head)));
-            f64::from(query(row, (head, group))) * key * 128.0 * f64::from(SCALE)
+            f64::from(query(row, (head, group))) * key * D::SIZE as f64 * scale
         };
-        let top = (0..length).map(score).fold(f64::NEG_INFINITY, f64::max);
-        let (total, mass) = (0..length).fold((0.0, 0.0), |(total, mass), token| {
+        let top = keys.clone().map(score).fold(f64::NEG_INFINITY, f64::max);
+        let (total, mass) = keys.fold((0.0, 0.0), |(total, mass), token| {
             let weight = (score(token) - top).exp();
             (
                 total + weight * f64::from(key_value(history, token, (1, head))),
@@ -399,17 +453,19 @@ pub(crate) mod tests {
     /// The pool of 33 histories of `H` KV heads: 32 short ones, then the long one, each one's
     /// blocks in reverse order and holding NaN or infinities past its keys; and each history's
     /// first block.
-    pub(crate) async fn pool<H: AxisName>(device: &mut Device) -> (Pool<H>, Vec<usize>) {
+    pub(crate) async fn pool<H: AxisName, D: AxisName>(
+        device: &mut Device,
+    ) -> (Blocks<H, D>, Vec<usize>) {
         let blocks = |history: usize| keys(history).div_ceil(Block::SIZE);
         let firsts: Vec<usize> = (0..33)
             .map(|history| (0..history).map(blocks).sum())
             .collect();
-        let width = KeyValue::SIZE * H::SIZE * Head::SIZE;
+        let width = KeyValue::SIZE * H::SIZE * D::SIZE;
         let rows = (0..33).flat_map(|history| {
             (0..blocks(history)).rev().flat_map(move |block| {
                 (0..Block::SIZE * width).map(move |at| {
                     let (token, kind) = (block * Block::SIZE + at / width, at / (width / 2) % 2);
-                    let (head, channel) = (at / Head::SIZE % H::SIZE, at % Head::SIZE);
+                    let (head, channel) = (at / D::SIZE % H::SIZE, at % D::SIZE);
                     let poison = [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
                     bf16::from_f32(match token < keys(history) {
                         true => {
@@ -421,64 +477,136 @@ pub(crate) mod tests {
                 })
             })
         });
-        (Pool::<H>::from_rows(device, rows.collect()).await, firsts)
+        (
+            Blocks::<H, D>::from_rows(device, rows.collect()).await,
+            firsts,
+        )
     }
 
     /// The items within `WAVES` wide waves of rows of `H` KV heads of `G` groups of `firsts`' pool,
     /// in `R`'s rows, tiled as `tiling` says: row `r` sees a prefix of `rows[r].1` keys of fixture
     /// row `rows[r].0`'s history, their block IDs padded to 16 with its last.
-    pub(crate) fn plan<H: AxisName, G: AxisName, const WAVES: usize, R: AxisName>(
+    pub(crate) fn plan<H: AxisName, G: AxisName, D: AxisName, const WAVES: usize, R: AxisName>(
         rows: impl IntoIterator<Item = (usize, usize)>,
         firsts: &[usize],
         tiling: Tiling,
     ) -> Plan {
         let blocks = |history: usize| keys(history).div_ceil(Block::SIZE);
-        let (mut segments, mut ids) = (Vec::new(), Vec::new());
-        for (row, (source, length)) in rows.into_iter().enumerate() {
-            let (history, used) = (history(source, length), length.div_ceil(Block::SIZE));
-            segments.push([row, 1, length - 1, ids.len(), used].map(|field| field as i32));
+        let tables = rows.into_iter().map(|(source, length)| {
+            let history = history(source, length);
             let last = firsts[history] + blocks(history) - 1;
-            ids.extend((0..used.next_multiple_of(16)).map(|b| (last - b.min(used - 1)) as i32));
+            let table = (0..length.div_ceil(Block::SIZE)).map(|b| (last - b) as i32);
+            (length, table.collect())
+        });
+        planned::<H, G, D, WAVES, R>(tables, tiling)
+    }
+
+    /// The items within `WAVES` wide waves of rows of `H` KV heads of `G` groups, in `R`'s rows,
+    /// planned as `options` says: row `r` sees `rows[r].0` keys over the block IDs `rows[r].1`
+    /// names from position 0, padded to 16 with its last.
+    fn planned<H: AxisName, G: AxisName, D: AxisName, const WAVES: usize, R: AxisName>(
+        rows: impl IntoIterator<Item = (usize, Vec<i32>)>,
+        options: impl Into<Options>,
+    ) -> Plan {
+        let (mut segments, mut ids) = (Vec::new(), Vec::new());
+        for (row, (length, table)) in rows.into_iter().enumerate() {
+            let used = length.div_ceil(Block::SIZE);
+            segments.push([row, 1, length - 1, ids.len(), used].map(|field| field as i32));
+            ids.extend((0..used.next_multiple_of(16)).map(|b| table[b.min(used - 1)]));
         }
-        Plan::new::<H, G, Head, Waves<WAVES>, R>(&segments, &ids, tiling)
+        Plan::new::<H, G, D, Waves<WAVES>, R>(&segments, &ids, options)
+    }
+
+    /// The first key a row of `length` keys attends in a window of `window` keys.
+    pub(crate) fn lowest(length: usize, window: usize) -> usize {
+        length.saturating_sub(window)
+    }
+
+    /// A pool of each row of `lengths` keys' own history as a window of `window` keys reads it, and
+    /// each row's block IDs from position 0: the blocks holding its window, in reverse order, poison
+    /// below the window and past its keys, and in place of every block wholly below the window
+    /// block 0, the null block a framework names there, all poison.
+    pub(crate) async fn windowed<H: AxisName, D: AxisName>(
+        device: &mut Device,
+        lengths: &[usize],
+        window: usize,
+    ) -> (Blocks<H, D>, Vec<Vec<i32>>) {
+        let width = KeyValue::SIZE * H::SIZE * D::SIZE;
+        let poison = |at: usize| {
+            let values = [
+                f32::NAN,
+                -f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                30000.0,
+            ];
+            bf16::from_f32(values[at % values.len()])
+        };
+        let mut rows: Vec<bf16> = (0..Block::SIZE * width).map(poison).collect();
+        let mut tables = Vec::new();
+        for (row, &length) in lengths.iter().enumerate() {
+            let seen = lowest(length, window)..length;
+            let (first, blocks) = (seen.start / Block::SIZE, length.div_ceil(Block::SIZE));
+            let next = rows.len() / (Block::SIZE * width);
+            let id = |block: usize| match block < first {
+                true => 0,
+                false => (next + blocks - 1 - block) as i32,
+            };
+            tables.push((0..blocks).map(id).collect());
+            for block in (first..blocks).rev() {
+                rows.extend((0..Block::SIZE * width).map(|at| {
+                    let (token, kind) = (block * Block::SIZE + at / width, at / (width / 2) % 2);
+                    let (head, channel) = (at / D::SIZE % H::SIZE, at % D::SIZE);
+                    match seen.contains(&token) {
+                        true => bf16::from_f32(
+                            key_value(row, token, (kind, head))
+                                / (1 << (kind * (channel % 4))) as f32,
+                        ),
+                        false => poison(token + channel + kind),
+                    }
+                }));
+            }
+        }
+        (Blocks::<H, D>::from_rows(device, rows).await, tables)
     }
 
     /// The largest distance of row `row`'s attention over its `length` keys for `H` KV heads of `G`
     /// groups from the f64 softmax.
-    pub(crate) fn error<H: AxisName, G: AxisName>(
+    pub(crate) fn error<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize>(
         row: usize,
         length: usize,
         output: &[bf16],
     ) -> f64 {
         let means: Vec<f64> = (0..H::SIZE * G::SIZE)
-            .map(|at| expected(row, length, (at / G::SIZE, at % G::SIZE)))
+            .map(|at| expected::<D, SCALE>(row, prefix(row, length), (at / G::SIZE, at % G::SIZE)))
             .collect();
         let distance = |(at, found): (usize, &bf16)| {
-            let want = means[at / Head::SIZE] / f64::from(1u32 << (at % Head::SIZE % 4));
+            let want = means[at / D::SIZE] / f64::from(1u32 << (at % D::SIZE % 4));
             (f64::from(found.to_f32()) - want).abs()
         };
         output.iter().enumerate().map(distance).fold(0.0, f64::max)
     }
 
-    /// Row `row`'s attention over its `length` keys for `H` KV heads of `G` groups, as a host
-    /// softmax gives it.
-    pub(crate) fn check<H: AxisName, G: AxisName>(
+    /// Row `row`'s attention over keys `seen.1` of history `seen.0` for `H` KV heads of `G`
+    /// groups, as a host softmax gives it.
+    pub(crate) fn check<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize>(
         row: usize,
-        length: usize,
+        seen: (usize, Range<usize>),
         output: &[bf16],
         live: usize,
     ) {
+        let keys = seen.1.clone();
         let means: Vec<f64> = (0..H::SIZE * G::SIZE)
-            .map(|at| expected(row, length, (at / G::SIZE, at % G::SIZE)))
+            .map(|at| expected::<D, SCALE>(row, seen.clone(), (at / G::SIZE, at % G::SIZE)))
             .collect();
         for (at, found) in output.iter().enumerate() {
-            let (head, group) = (at / Head::SIZE / G::SIZE, at / Head::SIZE % G::SIZE);
-            let channel = at % Head::SIZE;
-            let want = means[at / Head::SIZE] / f64::from(1u32 << (channel % 4));
+            let (head, group) = (at / D::SIZE / G::SIZE, at / D::SIZE % G::SIZE);
+            let channel = at % D::SIZE;
+            let want = means[at / D::SIZE] / f64::from(1u32 << (channel % 4));
             let found = found.to_f32();
             assert!(
                 (f64::from(found) - want).abs() <= 1.0 / 128.0,
-                "{live} live: row {row} ({length} keys) head {head} group {group} channel \
+                "{live} live: row {row} (keys {keys:?}) head {head} group {group} channel \
                  {channel}: {found} != {want}",
             );
         }
@@ -496,8 +624,8 @@ pub(crate) mod tests {
     async fn attends_each_live_row_once_derived() {
         let _lease = DEVICE.lock().await;
         let mut device = Device::new(attend_items.topology()).unwrap();
-        let (mut eight, firsts) = pool::<KvHeads>(&mut device).await;
-        let (mut four, _) = pool::<FourHeads>(&mut device).await;
+        let (mut eight, firsts) = pool::<KvHeads, Head>(&mut device).await;
+        let (mut four, _) = pool::<FourHeads, Head>(&mut device).await;
         let cases = cases();
         let device = &mut device;
         let whole = [
@@ -508,15 +636,27 @@ pub(crate) mod tests {
         ];
         for tiling in [Tiling::Adaptive, Tiling::Fixed] {
             let cases = (&cases[..], tiling);
-            attends::<KvHeads, Groups, WAVES>(device, (&mut eight, &firsts), cases).await;
-            attends::<KvHeads, Pairs, WAVES>(device, (&mut eight, &firsts), cases).await;
-            attends::<KvHeads, Single, WAVES>(device, (&mut eight, &firsts), cases).await;
-            attends::<KvHeads, Eights, WAVES>(device, (&mut eight, &firsts), cases).await;
-            attends::<FourHeads, Groups, WAVES>(device, (&mut four, &firsts), cases).await;
-            attends::<FourHeads, Eights, WAVES>(device, (&mut four, &firsts), cases).await;
-            attends::<FourHeads, Sixteens, WAVES>(device, (&mut four, &firsts), cases).await;
+            attends::<KvHeads, Groups, Head, SCALE, WAVES>(device, (&mut eight, &firsts), cases)
+                .await;
+            attends::<KvHeads, Pairs, Head, SCALE, WAVES>(device, (&mut eight, &firsts), cases)
+                .await;
+            attends::<KvHeads, Single, Head, SCALE, WAVES>(device, (&mut eight, &firsts), cases)
+                .await;
+            attends::<KvHeads, Eights, Head, SCALE, WAVES>(device, (&mut eight, &firsts), cases)
+                .await;
+            attends::<FourHeads, Groups, Head, SCALE, WAVES>(device, (&mut four, &firsts), cases)
+                .await;
+            attends::<FourHeads, Eights, Head, SCALE, WAVES>(device, (&mut four, &firsts), cases)
+                .await;
+            attends::<FourHeads, Sixteens, Head, SCALE, WAVES>(device, (&mut four, &firsts), cases)
+                .await;
             let whole = (&whole[..], tiling);
-            attends::<KvHeads, Groups, HISTORY_WAVES>(device, (&mut eight, &firsts), whole).await;
+            attends::<KvHeads, Groups, Head, SCALE, HISTORY_WAVES>(
+                device,
+                (&mut eight, &firsts),
+                whole,
+            )
+            .await;
         }
     }
 
@@ -529,11 +669,11 @@ pub(crate) mod tests {
     async fn keeps_row_bits_under_fixed_tiling() {
         let _lease = DEVICE.lock().await;
         let mut device = Device::new(attend_items.topology()).unwrap();
-        let (mut pool, firsts) = pool::<KvHeads>(&mut device).await;
+        let (mut pool, firsts) = pool::<KvHeads, Head>(&mut device).await;
         let device = &mut device;
         let beside = [25, LONG, 1, 4097, 2048, 300, 17, 16385];
-        let stride = stride::<KvHeads, Groups>();
-        let fixture: Vec<bf16> = queries::<KvHeads, Groups>(Reach::SIZE).collect();
+        let stride = stride::<KvHeads, Groups, Head>();
+        let fixture: Vec<bf16> = queries::<KvHeads, Groups, Head>(Reach::SIZE).collect();
         // Each launch row's query is the one of the fixture row whose history it sees.
         let carried = |rows: &[(usize, usize)]| {
             let mut queries = fixture.clone();
@@ -556,9 +696,14 @@ pub(crate) mod tests {
             let rows = [(0, length)];
             let histories = (&mut pool, &firsts[..]);
             let fixed = (&rows[..], Tiling::Fixed);
-            let alone =
-                attend::<KvHeads, Groups, WAVES>(device, histories, fixed, carried(&rows)).await;
-            check::<KvHeads, Groups>(0, length, &alone[..stride], 1);
+            let alone = attend::<KvHeads, Groups, Head, SCALE, WAVES>(
+                device,
+                histories,
+                fixed,
+                carried(&rows),
+            )
+            .await;
+            check::<KvHeads, Groups, Head, SCALE>(0, prefix(0, length), &alone[..stride], 1);
             for at in [0, 7, 15] {
                 let rows: Vec<_> = (0..16)
                     .map(|row| match row == at {
@@ -567,9 +712,13 @@ pub(crate) mod tests {
                     })
                     .collect();
                 let (histories, fixed) = ((&mut pool, &firsts[..]), (&rows[..], Tiling::Fixed));
-                let shared =
-                    attend::<KvHeads, Groups, WAVES>(device, histories, fixed, carried(&rows))
-                        .await;
+                let shared = attend::<KvHeads, Groups, Head, SCALE, WAVES>(
+                    device,
+                    histories,
+                    fixed,
+                    carried(&rows),
+                )
+                .await;
                 let row = format!("{length} keys at row {at} of 16");
                 assert_eq!(bits(&shared, at), bits(&alone, 0), "{row}");
             }
@@ -581,7 +730,7 @@ pub(crate) mod tests {
                     })
                     .collect();
                 let (histories, fixed) = ((&mut pool, &firsts[..]), (&rows[..], Tiling::Fixed));
-                let shared = attend::<KvHeads, Groups, HISTORY_WAVES>(
+                let shared = attend::<KvHeads, Groups, Head, SCALE, HISTORY_WAVES>(
                     device,
                     histories,
                     fixed,
@@ -623,25 +772,33 @@ pub(crate) mod tests {
     /// Every case of `cases` whose rows' group tiles a launch holds, rows of `H` KV heads of `G`
     /// groups tiled as `tiling` says: each live row attends as a host softmax does, and rows past
     /// them keep their bytes.
-    async fn attends<H: AxisName, G: AxisName, const WAVES: usize>(
+    async fn attends<
+        H: AxisName,
+        G: AxisName,
+        D: AxisName,
+        const SCALE: usize,
+        const WAVES: usize,
+    >(
         device: &mut Device,
-        (pool, firsts): (&mut Pool<H>, &[usize]),
+        (pool, firsts): (&mut Blocks<H, D>, &[usize]),
         (cases, tiling): (&[Vec<usize>], Tiling),
     ) {
         let unwritten = bf16::from_f32(UNWRITTEN);
         let held = |lengths: &&Vec<usize>| lengths.len() * GroupTile::<G>::TILES <= DECODES;
         for lengths in cases.iter().filter(held) {
             let rows: Vec<_> = lengths.iter().copied().enumerate().collect();
-            let fixture = queries::<H, G>(Reach::SIZE).collect();
-            let histories = (&mut *pool, firsts);
-            let output = attend::<H, G, WAVES>(device, histories, (&rows, tiling), fixture).await;
+            let fixture = queries::<H, G, D>(Reach::SIZE).collect();
+            let (histories, rows) = ((&mut *pool, firsts), (&rows[..], tiling));
+            let output = attend::<H, G, D, SCALE, WAVES>(device, histories, rows, fixture).await;
             for (row, got) in output
-                .chunks_exact(stride::<H, G>())
+                .chunks_exact(stride::<H, G, D>())
                 .enumerate()
                 .take(Reach::SIZE - SINKS)
             {
                 match lengths.get(row) {
-                    Some(&length) => check::<H, G>(row, length, got, lengths.len()),
+                    Some(&length) => {
+                        check::<H, G, D, SCALE>(row, prefix(row, length), got, lengths.len())
+                    }
                     None => assert!(
                         got.iter().all(|value| *value == unwritten),
                         "row {row} written"
@@ -653,33 +810,51 @@ pub(crate) mod tests {
 
     /// A launch's attended rows, twice over, tiled as `tiling` says: row `r` sees `rows[r].1` keys
     /// of fixture row `rows[r].0`'s history in `firsts`' pool; `queries` holds every row of `Reach`.
-    async fn attend<H: AxisName, G: AxisName, const WAVES: usize>(
+    async fn attend<
+        H: AxisName,
+        G: AxisName,
+        D: AxisName,
+        const SCALE: usize,
+        const WAVES: usize,
+    >(
         device: &mut Device,
-        (pool, firsts): (&mut Pool<H>, &[usize]),
+        (pool, firsts): (&mut Blocks<H, D>, &[usize]),
         (rows, tiling): (&[(usize, usize)], Tiling),
+        queries: Vec<bf16>,
+    ) -> Vec<bf16> {
+        let plan = plan::<H, G, D, WAVES, Reach>(rows.iter().copied(), firsts, tiling);
+        run::<H, G, D, SCALE, WAVES>(device, pool, &plan, queries).await
+    }
+
+    /// The attended rows of a launch of `plan`'s items over `pool`, twice over; `queries` holds
+    /// every row of `Reach`.
+    async fn run<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize, const WAVES: usize>(
+        device: &mut Device,
+        pool: &mut Blocks<H, D>,
+        plan: &Plan,
         queries: Vec<bf16>,
     ) -> Vec<bf16> {
         let mut tiles = queries.clone();
         for (at, value) in queries.into_iter().enumerate() {
-            tiles[tiled::<H, G>(at)] = value;
+            tiles[tiled::<H, G, D>(at)] = value;
         }
-        let queries: Queries<H, G> = HostTensor::<bf16, Layout<H, G>>::from_vec(tiles)
+        let queries: Queries<H, G, D> = HostTensor::<bf16, Layout<H, G, D>>::from_vec(tiles)
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
         let layers = count(2).to_hbm(&mut device.pdma).await.unwrap();
-        let plan = plan::<H, G, WAVES, Reach>(rows.iter().copied(), firsts, tiling);
         let mut buffers = place(device, plan.reads()).await;
-        let items: Items<H, G, Head, Waves<WAVES>> =
+        let items: Items<H, G, D, Waves<WAVES>> =
             Items::bind(|| Ok(buffers.next().expect("an array a buffer"))).unwrap();
-        let unwritten_rows = vec![bf16::from_f32(UNWRITTEN); Reach::SIZE * stride::<H, G>()];
-        let mut attended: Queries<H, G> =
-            HostTensor::<bf16, Layout<H, G>>::from_vec(unwritten_rows)
+        let unwritten_rows = vec![bf16::from_f32(UNWRITTEN); Reach::SIZE * stride::<H, G, D>()];
+        let mut attended: Queries<H, G, D> =
+            HostTensor::<bf16, Layout<H, G, D>>::from_vec(unwritten_rows)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
         let arguments = (
             &mut *device,
+            &F32::<SCALE>,
             &queries,
             &items,
             &layers,
@@ -688,12 +863,12 @@ pub(crate) mod tests {
         );
         launch(attend_items, arguments).await.unwrap();
         let tiles = attended
-            .to_host::<Layout<H, G>>(&mut device.pdma)
+            .to_host::<Layout<H, G, D>>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();
         (0..tiles.len())
-            .map(|at| tiles[tiled::<H, G>(at)])
+            .map(|at| tiles[tiled::<H, G, D>(at)])
             .collect()
     }
 
@@ -702,7 +877,7 @@ pub(crate) mod tests {
     async fn ignores_query_rows_past_the_live_ones() {
         let _lease = DEVICE.lock().await;
         let mut device = Device::new(attend_items.topology()).unwrap();
-        let (mut pool, firsts) = pool::<KvHeads>(&mut device).await;
+        let (mut pool, firsts) = pool::<KvHeads, Head>(&mut device).await;
         let cases: [Vec<usize>; 4] = [
             vec![KEYS; 1],
             vec![25; 65],
@@ -710,11 +885,11 @@ pub(crate) mod tests {
             vec![16385, 1, LONG],
         ];
         for lengths in cases {
-            let live = lengths.len() * stride::<KvHeads, Groups>();
+            let live = lengths.len() * stride::<KvHeads, Groups, Head>();
             let seen: Vec<_> = lengths.iter().copied().enumerate().collect();
             let adaptive = (&seen[..], Tiling::Adaptive);
             let rows = |past: f32| {
-                let query = queries::<KvHeads, Groups>(Reach::SIZE).enumerate();
+                let query = queries::<KvHeads, Groups, Head>(Reach::SIZE).enumerate();
                 let fill = |(at, query): (usize, bf16)| match at < live {
                     true => query,
                     false => bf16::from_f32(past),
@@ -722,22 +897,109 @@ pub(crate) mod tests {
                 query.map(fill).collect()
             };
             let history = (&mut pool, &firsts[..]);
-            let zeroed =
-                attend::<KvHeads, Groups, WAVES>(&mut device, history, adaptive, rows(0.0)).await;
+            let zeroed = attend::<KvHeads, Groups, Head, SCALE, WAVES>(
+                &mut device,
+                history,
+                adaptive,
+                rows(0.0),
+            )
+            .await;
             for past in [f32::NAN, f32::INFINITY] {
                 let history = (&mut pool, &firsts[..]);
-                let got =
-                    attend::<KvHeads, Groups, WAVES>(&mut device, history, adaptive, rows(past))
-                        .await;
+                let got = attend::<KvHeads, Groups, Head, SCALE, WAVES>(
+                    &mut device,
+                    history,
+                    adaptive,
+                    rows(past),
+                )
+                .await;
                 for (at, (got, zeroed)) in got[..live].iter().zip(&zeroed[..live]).enumerate() {
                     let (got, zeroed) = (got.to_f32(), zeroed.to_f32());
                     assert!(
                         got.is_finite() && got == zeroed,
                         "{lengths:?} past={past} row={}: {got} != {zeroed}",
-                        at / stride::<KvHeads, Groups>()
+                        at / stride::<KvHeads, Groups, Head>()
                     );
                 }
             }
+        }
+    }
+
+    /// Rows of 256-wide heads, two query groups to each of eight KV heads, under a unit score
+    /// multiplier attend as a host softmax does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn attends_each_live_row_of_wide_heads() {
+        let _lease = DEVICE.lock().await;
+        let mut device = Device::new(attend_items.topology()).unwrap();
+        let (mut eight, firsts) = pool::<KvHeads, Wide>(&mut device).await;
+        let device = &mut device;
+        let cases = [
+            Vec::new(),
+            vec![KEYS; 1],
+            (0..17).map(|row| MIXED[row % 16]).collect(),
+            vec![25; 32],
+            vec![16385, 1, LONG],
+        ];
+        for tiling in [Tiling::Adaptive, Tiling::Fixed] {
+            let cases = (&cases[..], tiling);
+            attends::<KvHeads, Pairs, Wide, UNIT, WAVES>(device, (&mut eight, &firsts), cases)
+                .await;
+        }
+    }
+
+    /// Rows past a window of [`WINDOW`] keys, alone, all of them, many and beside short rows, and
+    /// rows past a window narrower than a packed column, of 128-wide heads in four query groups
+    /// and of 256-wide heads in two, attend only their window as a host softmax does under either
+    /// tiling, though poison fills their keys below the window and the null block takes the place
+    /// of every block wholly below it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn attends_only_each_row_window() {
+        let _lease = DEVICE.lock().await;
+        let mut device = Device::new(attend_items.topology()).unwrap();
+        let device = &mut device;
+        let narrow = [1, 25, 100, 101, 117, 300, 1089, 2065];
+        let cases = [
+            (vec![2 * WINDOW + 17], WINDOW),
+            (WINDOWED.to_vec(), WINDOW),
+            (
+                (0..40).map(|row| WINDOWED[row % WINDOWED.len()]).collect(),
+                WINDOW,
+            ),
+            (
+                [25; 40].into_iter().chain([WINDOW + 1, LONG]).collect(),
+                WINDOW,
+            ),
+            (narrow.to_vec(), 100),
+        ];
+        for (lengths, window) in &cases {
+            for tiling in [Tiling::Adaptive, Tiling::Fixed] {
+                let rows = (&lengths[..], *window);
+                within::<KvHeads, Groups, Head, SCALE>(device, rows, tiling).await;
+                within::<KvHeads, Pairs, Wide, UNIT>(device, rows, tiling).await;
+            }
+        }
+    }
+
+    /// Rows of `lengths` keys of `H` KV heads of `G` groups of `D` channels, tiled as `tiling`
+    /// says, each attend their last `window` keys as a host softmax does.
+    async fn within<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize>(
+        device: &mut Device,
+        (lengths, window): (&[usize], usize),
+        tiling: Tiling,
+    ) {
+        let (mut pool, tables) = windowed::<H, D>(device, lengths, window).await;
+        let options = Options {
+            tiling,
+            window: Some(window),
+        };
+        let rows = lengths.iter().copied().zip(tables);
+        let plan = planned::<H, G, D, WAVES, Reach>(rows, options);
+        let fixture = queries::<H, G, D>(Reach::SIZE).collect();
+        let output = run::<H, G, D, SCALE, WAVES>(device, &mut pool, &plan, fixture).await;
+        let rows = output.chunks_exact(stride::<H, G, D>()).zip(lengths);
+        for (row, (got, &length)) in rows.enumerate() {
+            let seen = (row, lowest(length, window)..length);
+            check::<H, G, D, SCALE>(row, seen, got, lengths.len());
         }
     }
 }
@@ -771,7 +1033,7 @@ impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
             dev,
             env,
             (query, attended),
-            (&self.wide, plan.wide, pool),
+            ((&self.wide, &self.floor), plan.wide, pool),
             (boundary.0, boundary.1, 1),
         );
         // All physical slices keep their own column; row zero lives on physical slice zero.

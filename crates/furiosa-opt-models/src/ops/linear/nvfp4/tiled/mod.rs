@@ -54,6 +54,24 @@ impl<I: AxisName, O: AxisName, B: M> Blocks<I, O, B> {
     }
 }
 
+impl<I: AxisName, O: AxisName, B: M + 'static> Load<nvfp4::BlockScales<I, O>> for Blocks<I, O, B> {
+    fn load(cx: &mut Context<'_>, host: nvfp4::BlockScales<I, O>) -> Result<Self, LoadError> {
+        Load::load(cx, host).map(Self::new)
+    }
+}
+
+impl<'t, I: AxisName, O: AxisName, B: M + 'static>
+    Load<(&'t mut Blocks<I, O, B>, nvfp4::BlockScales<I, O>)> for &'t mut Blocks<I, O, B>
+{
+    fn load(
+        cx: &mut Context<'_>,
+        (into, host): (&'t mut Blocks<I, O, B>, nvfp4::BlockScales<I, O>),
+    ) -> Result<Self, LoadError> {
+        <&mut HbmTensor<f8e4m3, Chip, B> as Load<_>>::load(cx, (&mut into.tensor, host))?;
+        Ok(into)
+    }
+}
+
 impl<'a, I: AxisName, O: AxisName, W: M + 'static, B: M + 'static> Load<&'a Checkpoint>
     for Weights<I, O, W, B>
 {

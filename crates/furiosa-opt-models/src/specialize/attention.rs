@@ -6,7 +6,8 @@
 
 use std::marker::ConstParamTy;
 
-use furiosa_opt_std::prelude::AxisName;
+use crate::tensor::cache::KeyValue;
+use furiosa_opt_std::prelude::{AxisName, bf16};
 
 /// How a decode call of a model is compiled today, by the model's size: the rows of a call, the
 /// history each row attends, and the envelope one launch of the catalog model is compiled for.
@@ -61,3 +62,53 @@ pub const DECODES: usize = 1024;
 
 /// Items a merge combines into one row.
 pub const INPUTS: usize = 64;
+
+/// Rows of a row group, the lanes of a vector packet.
+const LANES: usize = 8;
+
+/// Slots each slice holds of a work item's landed history, a key and a value of `heads` KV heads
+/// of `head` BF16 channels a slot: 64, or fewer so a landing takes at most a quarter of the slice's
+/// data memory and the two a domain keeps in flight leave half of it to the rest of the layer.
+pub(crate) const fn landing(head: usize, heads: usize) -> usize {
+    let mut slots = 64;
+    while slots * KeyValue::SIZE * heads * head * size_of::<bf16>() > super::DM / 4 {
+        slots /= 2;
+    }
+    assert!(
+        slots >= 16,
+        "a landing holds whole 16-slot probability packets"
+    );
+    slots
+}
+
+/// Channels of a `head`-channel head one register fill of `keys` keys holds: all of them, or the
+/// widest halving whose fill takes half the tensor registers, so the next fill lands beside it.
+pub(crate) const fn channels(head: usize, keys: usize) -> usize {
+    let mut width = head;
+    while keys * width * size_of::<bf16>() > super::TRF / 2 {
+        width /= 2;
+    }
+    assert!(
+        width >= 32 && head.is_multiple_of(width),
+        "a part holds whole 32-channel packets of the head"
+    );
+    assert!(
+        LANES * width * size_of::<f32>() <= super::VRF / 2,
+        "a row group's FP32 part fits half the vector registers"
+    );
+    width
+}
+
+/// Rows one pass of windowed attention attends at most: 32, or fewer so a slice's tensor registers
+/// hold the `keys` keys of `head` BF16 channels it scores for each row group of the pass, and its
+/// vector registers the mask and the bias of those scores, `groups` query groups a row.
+pub(crate) const fn pass(head: usize, groups: usize, keys: usize) -> usize {
+    let mut rows = 32;
+    while rows / LANES * keys * head * size_of::<bf16>() > super::TRF
+        || 2 * (rows / LANES) * groups * keys * size_of::<f32>() > super::VRF
+    {
+        rows /= 2;
+    }
+    assert!(rows >= LANES, "a pass attends a whole row group");
+    rows
+}
