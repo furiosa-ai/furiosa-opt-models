@@ -187,6 +187,20 @@ jobs:
           # PyPI takes only manylinux-tagged Linux wheels, and maturin's PEP 517 build reads the
           # tag only from here; the extension needs glibc 2.34, which maturin checks.
           MATURIN_PEP517_ARGS: --compatibility manylinux_2_34
+      - name: Check engine wheel output
+        run: |
+          shopt -s nullglob
+          wheels=("$GITHUB_WORKSPACE"/products/furiosa_opt_engine-*.whl)
+          if ((${#wheels[@]} != 1)); then
+            echo "::error::Expected exactly one engine wheel in products/"
+            find "$GITHUB_WORKSPACE/products" -maxdepth 1 -type f -print
+            if [ -d target/wheels ]; then
+              find target/wheels -maxdepth 1 -type f -print
+            else
+              echo "Maturin target/wheels directory is missing"
+            fi
+            exit 1
+          fi
       - run: |
           uv build integrations/furiosa-opt-vllm --wheel --out-dir "$GITHUB_WORKSPACE/products"
           uv build integrations/furiosa-opt-sglang --wheel --out-dir "$GITHUB_WORKSPACE/products"
