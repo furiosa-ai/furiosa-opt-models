@@ -1,6 +1,7 @@
-//! Pairwise row reduction in the layout used for the final HBM write.
+//! Pairwise reduction and residual add in the layout used for the final HBM write.
 
 use crate::ops::collective::{AllReduce, ChipMap};
+use crate::ops::pointwise::add::{Add, Term};
 use crate::specialize::collective;
 use crate::tensor::{axis::Rows, live::Live, parallel::Parallel};
 use furiosa_opt_std::prelude::*;
@@ -23,9 +24,11 @@ type Time<W> = m![Tile % 2, W % 128 / 8];
 type Lanes<W> = m![W % 8];
 type Packed<D, W, const N: usize> = DmTensor<D, ChipMap<N>, Clusters, Slices<W>, Elements<W>>;
 
-pub(super) fn sum<R: AxisName, W: AxisName, const N: usize>(
+/// Reduce the projection, round to BF16, then add the residual before the HBM store.
+pub(super) fn add_to<R: AxisName, W: AxisName, const N: usize>(
     device: &mut Device,
-    input: HbmTensor<bf16, ChipMap<N>, m![R, W]>,
+    residual: &HbmTensor<bf16, ChipMap<N>, m![R, W]>,
+    partial: &HbmTensor<bf16, ChipMap<N>, m![R, W]>,
     live: Live<(), R>,
 ) -> HbmTensor<bf16, ChipMap<N>, m![R, W]> {
     const {
@@ -33,17 +36,21 @@ pub(super) fn sum<R: AxisName, W: AxisName, const N: usize>(
         assert!(W::SIZE.is_multiple_of(128) && W::SIZE / 128 * 4 <= 256);
     }
     // SAFETY: the two row axes split contiguous row-major storage into passes.
-    let rows = unsafe {
-        input
-            .view()
-            .reshape::<ChipMap<N>, m![{ Symbol<Passes<R>> }, Tile, W]>()
+    let (residual, rows) = unsafe {
+        (
+            residual
+                .view()
+                .reshape::<ChipMap<N>, m![{ Symbol<Passes<R>> }, Tile, W]>(),
+            partial
+                .view()
+                .reshape::<ChipMap<N>, m![{ Symbol<Passes<R>> }, Tile, W]>(),
+        )
     };
+    type RowTile<R, W> = m![{ Symbol<Passes<R>> } = 1 # ({ Symbol<Passes<R>> }), Tile, W];
     let mut output: HbmTensor<bf16, ChipMap<N>, m![R, W]> = HbmTensor::new();
     for pass in 0..live.count::<Tile>() {
         let tile: Packed<bf16, W, N> = rows
-            .tile::<m![{ Symbol<Passes<R>> }], 1, m![
-                { Symbol<Passes<R>> } = 1 # ({ Symbol<Passes<R>> }), Tile, W
-            ]>(pass)
+            .tile::<m![{ Symbol<Passes<R>> }], 1, RowTile<R, W>>(pass)
             .to_dm(&mut device.tdma);
         let mut sum = widen(device, &tile);
         #[unroll]
@@ -51,13 +58,22 @@ pub(super) fn sum<R: AxisName, W: AxisName, const N: usize>(
             sum = reduce::<W, N>(device, sum, round);
         }
         let rounded = narrow(device, &sum);
+        let residual: Packed<bf16, W, N> = residual
+            .tile::<m![{ Symbol<Passes<R>> }], 1, RowTile<R, W>>(pass)
+            .to_dm(&mut device.tdma);
+        let added: Packed<bf16, W, N> =
+            Add::of::<m![Tile % 2], m![W % 128 / 8], Lanes<W>, Term, _, _, _, _>(
+                device,
+                (&residual, &rounded),
+            )
+            .commit();
         // SAFETY: the output keeps the same row-major order as the input.
         let target = unsafe {
             output
                 .view_mut()
                 .reshape::<ChipMap<N>, m![{ Symbol<Passes<R>> }, Tile, W]>()
         };
-        rounded.view().to_hbm_view(
+        added.view().to_hbm_view(
             &mut device.tdma,
             target.tile::<m![{ Symbol<Passes<R>> }], 1, m![
                 { Symbol<Passes<R>> } = 1 #{!} ({ Symbol<Passes<R>> }), Tile, W
