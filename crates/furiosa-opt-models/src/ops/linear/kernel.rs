@@ -1134,7 +1134,7 @@ impl<X: M, C: M, S: M, E: M> Offset<X, C, S> for VrfTensor<f32, X, C, S, E> {
 }
 
 /// How a pass stores its FP32 sums once the parts meet: rounded once to BF16, or as they are.
-pub(crate) trait Rounding: MaterializableScalar {
+pub trait Rounding: MaterializableScalar {
     /// The eight-byte packets of `Outputs`.
     type Packets<Outputs: M>: M;
     /// The outputs of `A` one eight-byte packet holds.
