@@ -162,8 +162,8 @@ impl<R: AxisName> Block<R> {
     }
 }
 
-impl<R: AxisName, W: AxisName> Tiling<W> for Block<R> {
-    type Tiles<Q: AxisName> = Symbol<Blocks<Q>>;
+impl<R: AxisName, W: AxisName> Tiling<R, W> for Block<R> {
+    type Tiles = Symbol<Blocks<R>>;
     type Rows = Bk<R>;
     type Half = Half<R>;
     type Slices = Slices<R, W>;
@@ -176,7 +176,7 @@ impl<R: AxisName, W: AxisName> Tiling<W> for Block<R> {
     fn inverse<const EPSILON: usize, X: M>(
         device: &mut Device,
         part: &Part<bf16, R, W, X>,
-    ) -> tiling::RowOperand<Self, W, X> {
+    ) -> tiling::RowOperand<Self, R, W, X> {
         Squares::<
             BlockLanes<R, W>,
             W,

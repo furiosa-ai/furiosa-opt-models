@@ -60,8 +60,8 @@ impl<R: AxisName> Strips<R> {
     }
 }
 
-impl<R: AxisName, W: AxisName> Tiling<W> for Strips<R> {
-    type Tiles<Q: AxisName> = Symbol<Strips<Q>>;
+impl<R: AxisName, W: AxisName> Tiling<R, W> for Strips<R> {
+    type Tiles = Symbol<Strips<R>>;
     type Rows = m![Strip];
     type Half = Half;
     type Slices = Slices<W>;
@@ -192,41 +192,38 @@ where
 {
     /// `tiles` tiles of `T` from tile `first` of `input` into `output`, normalized and modulated by
     /// table row `index`.
-    fn span<T: Tiling<W>, R: AxisName>(
+    fn span<T: Tiling<R, W>, R: AxisName>(
         &self,
         device: &mut Device,
         (input, output): (&Rows<R, W, X>, &mut Rows<R, W, X>),
         (shift, scale): &(Table<W, X>, Table<W, X>),
         (first, tiles, index): (usize, usize, usize),
     ) {
-        let gain: tiling::Operand<T, W, X> = {
+        let gain: tiling::Operand<T, R, W, X> = {
             let (weight, scale) = (self.weight.tensor().view(), row(scale, index));
             let weight = T::operand(&mut *device, weight);
-            let scale: tiling::Feature<T, W, X> = scale.to_dm(&mut device.tdma);
+            let scale: tiling::Feature<T, R, W, X> = scale.to_dm(&mut device.tdma);
             device
                 .main
                 .begin(scale.view())
-                .fetch::<m![W % ({ <T as Tiling<W>>::Run }) / 8], m![W % 8]>()
+                .fetch::<m![W % ({ T::Run }) / 8], m![W % 8]>()
                 .fetch_cast::<f32>()
-                .collect::<m![W % ({ <T as Tiling<W>>::Run }) / 8], m![W % 8]>()
+                .collect::<m![W % ({ T::Run }) / 8], m![W % 8]>()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<
-                    m![W % ({ <T as Tiling<W>>::Run }) / 8, W % 8 / 4 % 2],
-                    m![W % 4],
-                >()
+                .vector_narrow_split::<m![W % ({ T::Run }) / 8, W % 8 / 4 % 2], m![W % 4]>()
                 .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
                 .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
-                .vector_widen_concat::<m![W % ({ <T as Tiling<W>>::Run }) / 8], m![W % 8]>()
+                .vector_widen_concat::<m![W % ({ T::Run }) / 8], m![W % 8]>()
                 .vector_final()
                 .to_vrf(&mut device.sub)
         };
         let shift = T::operand(&mut *device, row(shift, index));
         let last = first + tiles - 1;
-        let (mut current, mut next): (Part<T, W, X>, Part<T, W, X>) =
+        let (mut current, mut next): (Part<T, R, W, X>, Part<T, R, W, X>) =
             (DmTensor::new(), DmTensor::new());
         // Two results, so that a tile computes while the tile before it is stored.
-        let (mut kept, mut held): (Part<T, W, X>, Part<T, W, X>) =
+        let (mut kept, mut held): (Part<T, R, W, X>, Part<T, R, W, X>) =
             (DmTensor::new(), DmTensor::new());
         T::fill(&mut *device, input, first, &mut current);
         T::fill(&mut *device, input, (first + 1).min(last), &mut next);
@@ -311,7 +308,7 @@ where
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
             let rows: Tile<bf16, Width, X> = Strips::<R>::tile(input, tile).to_dm(&mut device.tdma);
-            let inverse = <Strips<R> as Tiling<Width>>::inverse::<EPSILON, X>(device, &rows);
+            let inverse = <Strips<R> as Tiling<R, Width>>::inverse::<EPSILON, X>(device, &rows);
             let normalized: Tile<bf16, Width, X> =
                 Scale::<StripLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
                     .commit();

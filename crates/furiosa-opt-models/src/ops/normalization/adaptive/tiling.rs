@@ -9,9 +9,9 @@ use crate::ops::index::packed::{Group, Rows, Table};
 use crate::ops::normalization::Widen;
 
 /// How a tile of packed rows of `W` features lies over the two clusters and the slices of each.
-pub(crate) trait Tiling<W: AxisName>: Sized {
+pub(super) trait Tiling<R: AxisName, W: AxisName>: Sized {
     /// The tiles of `R` rows, in row order.
-    type Tiles<R: AxisName>: Count;
+    type Tiles: Count;
     /// The rows of a tile.
     type Rows: M;
     /// A tile's rows over the clusters, then over a cluster's slices with their features.
@@ -30,49 +30,49 @@ pub(crate) trait Tiling<W: AxisName>: Sized {
     /// `1 / sqrt(mean(x²) + epsilon)` of each row of `part`; `EPSILON` holds epsilon's FP32 bits.
     fn inverse<const EPSILON: usize, X: M>(
         device: &mut Device,
-        part: &Part<Self, W, X>,
-    ) -> RowOperand<Self, W, X>;
+        part: &Part<Self, R, W, X>,
+    ) -> RowOperand<Self, R, W, X>;
 
     /// Tile `at` of `rows`.
-    fn tile<R: AxisName, X: M>(rows: &Rows<R, W, X>, at: usize) -> View<'_, Self, R, W, X> {
-        // SAFETY: the tiles split the row axis in row order; every cell keeps its address.
+    fn tile<X: M>(rows: &Rows<R, W, X>, at: usize) -> View<'_, Self, R, W, X> {
+        // SAFETY: the tiling for R splits its row axis in order and leaves features unchanged.
         unsafe {
             rows.view()
-                .reshape::<X, m![{ Self::Tiles<R> }, { Self::Rows }, W]>()
+                .reshape::<X, m![{ Self::Tiles }, { Self::Rows }, W]>()
         }
-        .tile::<m![{ Self::Tiles<R> }], 1, m![
-            { Self::Tiles<R> } = 1 # ({ Self::Tiles<R> }),
+        .tile::<m![{ Self::Tiles }], 1, m![
+            { Self::Tiles } = 1 # ({ Self::Tiles }),
             { Self::Rows },
             W
         ]>(at)
     }
 
     /// Tile `at` of `rows` into `part`.
-    fn fill<R: AxisName, X: M>(
+    fn fill<X: M>(
         device: &mut Device,
         rows: &Rows<R, W, X>,
         at: usize,
-        part: &mut Part<Self, W, X>,
+        part: &mut Part<Self, R, W, X>,
     ) {
         Self::tile(rows, at).to_dm_view(&mut device.tdma, part.view_mut());
     }
 
     /// `part` into tile `at` of `rows`.
-    fn spill<R: AxisName, X: M>(
+    fn spill<X: M>(
         device: &mut Device,
-        part: &Part<Self, W, X>,
+        part: &Part<Self, R, W, X>,
         rows: &mut Rows<R, W, X>,
         at: usize,
     ) {
         part.view().to_hbm_view(
             &mut device.tdma,
-            // SAFETY: the tiles split the row axis in row order; every cell keeps its address.
+            // SAFETY: the tiling for R splits its row axis in order and leaves features unchanged.
             unsafe {
                 rows.view_mut()
-                    .reshape::<X, m![{ Self::Tiles<R> }, { Self::Rows }, W]>()
+                    .reshape::<X, m![{ Self::Tiles }, { Self::Rows }, W]>()
             }
-            .tile::<m![{ Self::Tiles<R> }], 1, m![
-                { Self::Tiles<R> } = 1 #{!} ({ Self::Tiles<R> }),
+            .tile::<m![{ Self::Tiles }], 1, m![
+                { Self::Tiles } = 1 #{!} ({ Self::Tiles }),
                 { Self::Rows },
                 W
             ]>(at),
@@ -83,8 +83,8 @@ pub(crate) trait Tiling<W: AxisName>: Sized {
     fn operand<X: M>(
         device: &mut Device,
         vector: HbmTensorView<'_, bf16, X, m![W]>,
-    ) -> Operand<Self, W, X> {
-        let in_dm: Feature<Self, W, X> = vector.to_dm(&mut device.tdma);
+    ) -> Operand<Self, R, W, X> {
+        let in_dm: Feature<Self, R, W, X> = vector.to_dm(&mut device.tdma);
         in_dm.widen::<W, 8>(&mut device.sub)
     }
 
@@ -92,9 +92,9 @@ pub(crate) trait Tiling<W: AxisName>: Sized {
     /// part's rows, the gain and shift of its span.
     fn modulate<X: M>(
         device: &mut Device,
-        (part, inverse): (&Part<Self, W, X>, &RowOperand<Self, W, X>),
-        (gain, shift): (&Operand<Self, W, X>, &Operand<Self, W, X>),
-        output: &mut Part<Self, W, X>,
+        (part, inverse): (&Part<Self, R, W, X>, &RowOperand<Self, R, W, X>),
+        (gain, shift): (&Operand<Self, R, W, X>, &Operand<Self, R, W, X>),
+        output: &mut Part<Self, R, W, X>,
     ) {
         device
             .main
@@ -122,39 +122,44 @@ pub(crate) type View<'r, T, R, W, X> = HbmTensorView<
     bf16,
     X,
     m![
-        { <T as Tiling<W>>::Tiles<R> } = 1 # ({ <T as Tiling<W>>::Tiles<R> }),
-        { <T as Tiling<W>>::Rows },
+        { <T as Tiling<R, W>>::Tiles } = 1 # ({ <T as Tiling<R, W>>::Tiles }),
+        { <T as Tiling<R, W>>::Rows },
         W
     ],
 >;
 
 /// A slice's part of a tile.
-pub(crate) type Part<T, W, X, D = bf16> =
-    DmTensor<D, X, <T as Tiling<W>>::Half, <T as Tiling<W>>::Slices, <T as Tiling<W>>::Element>;
-
-/// A slice's part of a per-feature vector, in DM and in the vector registers.
-pub(crate) type Feature<T, W, X> = DmTensor<
+pub(crate) type Part<T, R, W, X> = DmTensor<
     bf16,
     X,
-    <T as Tiling<W>>::Half,
-    <T as Tiling<W>>::Slices,
-    m![W % ({ <T as Tiling<W>>::Run })],
+    <T as Tiling<R, W>>::Half,
+    <T as Tiling<R, W>>::Slices,
+    <T as Tiling<R, W>>::Element,
 >;
-pub(crate) type Operand<T, W, X> = VrfTensor<
+
+/// A slice's part of a per-feature vector, in DM and in the vector registers.
+pub(crate) type Feature<T, R, W, X> = DmTensor<
+    bf16,
+    X,
+    <T as Tiling<R, W>>::Half,
+    <T as Tiling<R, W>>::Slices,
+    m![W % ({ <T as Tiling<R, W>>::Run })],
+>;
+pub(crate) type Operand<T, R, W, X> = VrfTensor<
     f32,
     X,
-    <T as Tiling<W>>::Half,
-    <T as Tiling<W>>::Slices,
-    m![W % ({ <T as Tiling<W>>::Run })],
+    <T as Tiling<R, W>>::Half,
+    <T as Tiling<R, W>>::Slices,
+    m![W % ({ <T as Tiling<R, W>>::Run })],
 >;
 
 /// Each row's statistic of a tile, in the vector registers.
-pub(crate) type RowOperand<T, W, X> = VrfTensor<
+pub(crate) type RowOperand<T, R, W, X> = VrfTensor<
     f32,
     X,
-    <T as Tiling<W>>::Half,
-    <T as Tiling<W>>::Slices,
-    <T as Tiling<W>>::Statistic,
+    <T as Tiling<R, W>>::Half,
+    <T as Tiling<R, W>>::Slices,
+    <T as Tiling<R, W>>::Statistic,
 >;
 
 /// Table row `index`.

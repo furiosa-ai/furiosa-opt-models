@@ -49,11 +49,15 @@ impl<R: AxisName, L: AxisName> AxisName for Bands<R, L> {
     };
 }
 
+type Half<E, const ROWS: usize, const SLICES: usize> =
+    m![{ Symbol<Lines<E, ROWS, SLICES>> } / { ROWS }];
+type Slices<W, E, const ROWS: usize, const SLICES: usize> =
+    m![{ Symbol<Lines<E, ROWS, SLICES>> } % { ROWS }, W / ({ Symbol<E> }) # { SLICES }];
 /// A row's part, or a per-feature vector's part in every row's slices.
 type Part<D, W, X, E, const ROWS: usize, const SLICES: usize> =
-    tiling::Part<Lines<E, ROWS, SLICES>, W, X, D>;
+    DmTensor<D, X, Half<E, ROWS, SLICES>, Slices<W, E, ROWS, SLICES>, m![W % ({ Symbol<E> })]>;
 type Operand<W, X, E, const ROWS: usize, const SLICES: usize> =
-    tiling::Operand<Lines<E, ROWS, SLICES>, W, X>;
+    VrfTensor<f32, X, Half<E, ROWS, SLICES>, Slices<W, E, ROWS, SLICES>, m![W % ({ Symbol<E> })]>;
 /// How a slice's run of a row's features moves through a norm's statistic pass.
 type Quarters<W, E, const ROWS: usize, const SLICES: usize> = Lanes<
     m![W % ({ Symbol<E> }) / 8],
@@ -94,13 +98,13 @@ impl<E: AxisName, const ROWS: usize, const SLICES: usize> Lines<E, ROWS, SLICES>
     }
 }
 
-impl<W: AxisName, E: AxisName, const ROWS: usize, const SLICES: usize> Tiling<W>
+impl<R: AxisName, W: AxisName, E: AxisName, const ROWS: usize, const SLICES: usize> Tiling<R, W>
     for Lines<E, ROWS, SLICES>
 {
-    type Tiles<R: AxisName> = Symbol<Bands<R, Self>>;
+    type Tiles = Symbol<Bands<R, Self>>;
     type Rows = Symbol<Self>;
-    type Half = m![{ Symbol<Self> } / { ROWS }];
-    type Slices = m![{ Symbol<Self> } % { ROWS }, W / ({ Symbol<E> }) # { SLICES }];
+    type Half = Half<E, ROWS, SLICES>;
+    type Slices = Slices<W, E, ROWS, SLICES>;
     type Element = m![W % ({ Symbol<E> })];
     type Run = Symbol<E>;
     type Statistic = m![1 # 8];
@@ -110,7 +114,7 @@ impl<W: AxisName, E: AxisName, const ROWS: usize, const SLICES: usize> Tiling<W>
     fn inverse<const EPSILON: usize, X: M>(
         device: &mut Device,
         part: &Part<bf16, W, X, E, ROWS, SLICES>,
-    ) -> tiling::RowOperand<Self, W, X> {
+    ) -> tiling::RowOperand<Self, R, W, X> {
         Squares::<Quarters<W, E, ROWS, SLICES>, W, m![1], m![W / ({ Symbol<E> })], EPSILON>::inverse(
             device,
             part.view(),
@@ -202,7 +206,7 @@ impl<R: AxisName, W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICE
             Self::fill(&mut *device, input, at, rows);
             Self::fill(device, branch, at, update);
         };
-        let gate = Self::operand(&mut *device, row(gate, index));
+        let gate = <Self as Tiling<R, W>>::operand(&mut *device, row(gate, index));
         let last = first + tiles - 1;
         let mut current: (
             Part<bf16, W, X, E, ROWS, SLICES>,
