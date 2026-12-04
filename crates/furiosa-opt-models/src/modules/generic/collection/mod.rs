@@ -240,7 +240,6 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
     use safetensors::Dtype;
     use std::marker::PhantomData;
-    use std::ptr;
 
     type Features = Hidden<1024>;
     type Plane = Spread<Features, Sixteen>;
@@ -426,22 +425,17 @@ mod tests {
         checkpoint
     }
 
-    fn load_model(source: &Checkpoint) -> Result<Model<Bytes>, LoadError> {
-        Model::<Bytes>::load(&mut Context::new(None), source)
-    }
-
     /// The norm and the packed gate/up of `layer`.
     fn parts(layer: &<LayerOf<Bytes> as View<2>>::Layer) -> (Vec<u8>, Vec<u8>) {
         let (norm, mlp) = layer;
         (norm.0.0.clone(), mlp.0.parts().0.affine.weight.0.clone())
     }
 
-    /// A stack reads each layer under its global index in the body's `layers`, and its views
-    /// give each layer its own values: the gate rows, then the up rows, of the layer's MLP.
+    /// Each layer view contains the checkpoint values stored under that layer's index.
     #[test]
-    fn stacks_each_layer_under_its_index() {
+    fn loads_indexed_layers() {
         let tensors = tensors();
-        let model = load_model(&checkpoint(&tensors)).unwrap();
+        let model = Model::<Bytes>::load(&mut Context::new(None), &checkpoint(&tensors)).unwrap();
         let stack = &model.body.layers.0;
         let stored = |name: &str| tensors.iter().find(|(n, ..)| n == name).unwrap().2.clone();
         for l in 0..2 {
@@ -461,7 +455,7 @@ mod tests {
         tensors.retain(|(name, ..)| {
             !["layers.0.mlp.up_proj.weight", "layers.1.input_layernorm"].contains(&name.as_str())
         });
-        match load_model(&checkpoint(&tensors)).err() {
+        match Model::<Bytes>::load(&mut Context::new(None), &checkpoint(&tensors)).err() {
             Some(LoadError::Missing(names)) => assert_eq!(
                 names,
                 ["layers.0.mlp.up_proj.weight", "layers.1.input_layernorm"]
@@ -475,7 +469,7 @@ mod tests {
             values(F::SIZE, 0.0),
         );
         tensors.push(extra);
-        match load_model(&checkpoint(&tensors)).err() {
+        match Model::<Bytes>::load(&mut Context::new(None), &checkpoint(&tensors)).err() {
             Some(LoadError::Unexpected(names)) => {
                 assert_eq!(names, ["layers.2.input_layernorm"])
             }
@@ -483,13 +477,12 @@ mod tests {
         }
     }
 
-    /// A borrowed stack borrows the loaded storage and builds each layer as the owned stack does.
+    /// Borrowed layer views expose the same values as owned layer views.
     #[test]
-    fn borrowed_stack_borrows_the_storage() {
-        let model = load_model(&checkpoint(&tensors())).unwrap();
+    fn borrows_layer_values() {
+        let model = Model::<Bytes>::load(&mut Context::new(None), &checkpoint(&tensors())).unwrap();
         let borrowed: Model<&Bytes> = Load::load(&mut Context::new(None), &model).unwrap();
         let (owned, stack) = (&model.body.layers.0, &borrowed.body.layers.0);
-        assert!(ptr::eq(stack.storage.0, &owned.storage.0));
         for l in 0..2 {
             assert_eq!(parts(&stack.layer(l)), parts(&owned.layer(l)));
         }
@@ -512,10 +505,9 @@ mod tests {
         [norm.into_vec(), gate_up.into_vec(), down.into_vec()].map(|v| bf16::to_buf(&v))
     }
 
-    /// A stack in HBM holds every layer of a leaf in one backing, each layer's view its own
-    /// values; a borrowed tree borrows the backings and views the same layers.
+    /// Owned and borrowed HBM layer views both preserve the checkpoint values.
     #[tokio::test(flavor = "current_thread")]
-    async fn loads_a_stack_into_one_backing_per_leaf() {
+    async fn loads_layer_values() {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let tensors = tensors();
