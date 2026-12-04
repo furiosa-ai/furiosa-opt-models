@@ -22,15 +22,16 @@ runs:
         directory="$RUNNER_TEMP/kernel"
         echo "FURIOSA_OPT_OUT_DIR=$directory" >> "$GITHUB_ENV"
         mkdir -p "$directory"
-        [ -n "$CACHE_URI" ] || exit 0
-        uri="${CACHE_URI%/}/kernels/$REVISION/"
-        echo "KERNEL_CACHE_URI=$uri" >> "$GITHUB_ENV"
-        if [ "$WRITE" = true ]; then
-          uvx --from awscli aws s3 sync "$uri" "$directory/" --region "$AWS_REGION" --only-show-errors
-        elif ! uvx --from awscli aws s3 sync "$uri" "$directory/" --only-show-errors \
-            --region "$AWS_REGION" --no-sign-request > "$RUNNER_TEMP/kernel-sync.log" 2>&1; then
-          cat "$RUNNER_TEMP/kernel-sync.log" >&2
-          grep -qiE 'AccessDenied|Forbidden|\(403\)' "$RUNNER_TEMP/kernel-sync.log"
+        if [ -n "$CACHE_URI" ]; then
+          uri="${CACHE_URI%/}/kernels/$REVISION/"
+          echo "KERNEL_CACHE_URI=$uri" >> "$GITHUB_ENV"
+          if [ "$WRITE" = true ]; then
+            uvx --from awscli aws s3 sync "$uri" "$directory/" --region "$AWS_REGION" --only-show-errors
+          elif ! uvx --from awscli aws s3 sync "$uri" "$directory/" --only-show-errors \
+              --region "$AWS_REGION" --no-sign-request > "$RUNNER_TEMP/kernel-sync.log" 2>&1; then
+            cat "$RUNNER_TEMP/kernel-sync.log" >&2
+            grep -qiE 'AccessDenied|Forbidden|\(403\)' "$RUNNER_TEMP/kernel-sync.log"
+          fi
         fi
 
         # TODO: File kernels independently of the building package in the compiler.
@@ -44,3 +45,4 @@ runs:
         for bin in "$binding"/*.bin; do
           [ -e "$engine/${bin##*/}" ] || cp "$bin" "$engine/"
         done
+        touch "$RUNNER_TEMP/kernels-restored"

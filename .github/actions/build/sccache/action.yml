@@ -12,6 +12,7 @@ runs:
       run: |
         echo RUSTC_WRAPPER=sccache >> "$GITHUB_ENV"
         echo SCCACHE_IDLE_TIMEOUT=0 >> "$GITHUB_ENV"
+        echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/sccache.sock" >> "$GITHUB_ENV"
         [ -n "$CACHE_URI" ] || exit 0
         location="${CACHE_URI#s3://}"
         location="${location%/}"

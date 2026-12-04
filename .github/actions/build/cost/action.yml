@@ -1,0 +1,27 @@
+name: cost
+description: Record compiler cache activity for one build job.
+runs:
+  using: composite
+  steps:
+    - name: Count kernels and sccache misses
+      shell: bash
+      run: |
+        kernels=null
+        if [[ -f $RUNNER_TEMP/kernels-restored ]]; then
+          kernels=$(find "$FURIOSA_OPT_OUT_DIR" -type f -name '*.bin' \
+            -cnewer "$RUNNER_TEMP/kernels-restored" -printf '.' | wc -c)
+        fi
+        misses=null
+        if command -v sccache >/dev/null; then
+          misses=$(sccache --show-stats --stats-format json |
+            jq -e '.stats.cache_misses.counts | objects | ([.[]] | add // 0)') || misses=null
+        fi
+        jq -n --argjson kernels "$kernels" --argjson misses "$misses" \
+          '{kernels: $kernels, misses: $misses}' > "$RUNNER_TEMP/cost.json"
+    - name: Upload build cost
+      uses: actions/upload-artifact@v4
+      with:
+        name: cost-${{ github.job }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/cost.json
+        retention-days: 7
+        if-no-files-found: error
