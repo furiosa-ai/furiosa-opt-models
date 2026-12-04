@@ -6,12 +6,13 @@ use std::mem;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
-use std::task::{Poll, Waker};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Poll, Wake, Waker};
 
+use furiosa_opt_std::Error;
 use furiosa_opt_std::prelude::{Device, HbmBuffer, HbmTensor, HostTensor, M, MaterializableScalar};
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
-use tokio::task;
 
 use super::{Checkpoint, Children, LoadError, Rule};
 use ties::Ties;
@@ -26,7 +27,7 @@ pub struct Context<'d> {
     /// Every name read, in order: a rule read the names read since it started.
     read: Vec<String>,
     strict: Option<Strict>,
-    resumable: bool,
+    fatal: Option<LoadError>,
     rules: Vec<Rule>,
     stack: Option<Stack>,
 }
@@ -44,14 +45,40 @@ mod tests {
     use furiosa_opt_std::Error;
     use tokio::sync::oneshot;
 
-    /// Host-only checkpoints can return a value inside an existing executor.
+    /// Checkpoints drain submitted copies and preserve visitor results inside an executor.
     #[test]
     fn loads_inside_executor() {
         let mut context = Context::new(None);
-        let value = futures_executor::block_on(async {
-            context.checkpoint(&Checkpoint::default(), |_| Ok(17))
+        futures_executor::block_on(async {
+            assert_eq!(
+                context
+                    .checkpoint(&Checkpoint::default(), |_| Ok(17))
+                    .unwrap(),
+                17
+            );
+            for panics in [false, true] {
+                let observed = Rc::new(Cell::new(false));
+                let completed = Rc::clone(&observed);
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    context.checkpoint(&Checkpoint::default(), |cx| {
+                        cx.submitted(pending_once(move || {
+                            completed.set(true);
+                            Ok(())
+                        }))?;
+                        if panics {
+                            std::panic::panic_any(23u32);
+                        }
+                        Ok(19)
+                    })
+                }));
+                if panics {
+                    assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&23));
+                } else {
+                    assert_eq!(result.unwrap().unwrap(), 19);
+                }
+                assert!(observed.get());
+            }
         });
-        assert_eq!(value.unwrap(), 17);
     }
 
     /// A caught layer panic releases the stack and restores the enclosing position.
@@ -258,11 +285,29 @@ struct Strict {
     ignore: Vec<String>,
     /// Each copy into a leaf's storage, in the order the leaves submitted them.
     copies: Vec<Pending>,
+    dependencies: Vec<usize>,
     rules: Vec<(Rule, Range<usize>)>,
 }
 
 /// A copy into a leaf's storage, submitted and not yet seen to end; it fails as its leaf.
 type Pending = Pin<Box<dyn Future<Output = Result<(), LoadError>>>>;
+
+#[derive(Default)]
+struct Notify {
+    ready: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Wake for Notify {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        *self.ready.lock().expect("wake flag lock") = true;
+        self.changed.notify_one();
+    }
+}
 
 impl<'d> Context<'d> {
     /// A traversal at the root; leaves load into HBM of `device`, which a borrow does not need.
@@ -273,7 +318,7 @@ impl<'d> Context<'d> {
             ties: Ties::default(),
             read: Vec::new(),
             strict: None,
-            resumable: true,
+            fatal: None,
             rules: Vec::new(),
             stack: None,
         }
@@ -448,15 +493,15 @@ impl<'d> Context<'d> {
         visit: impl FnOnce(&mut Self) -> Result<R, LoadError>,
     ) -> Result<R, LoadError> {
         if self.strict.is_some() {
-            return visit(self);
+            return visit(self).inspect_err(|error| self.observe(error));
         }
-        self.resumable = true;
         let cursor = self.cursor.clone();
         self.strict = Some(Strict {
             root: self.name(),
             start: self.read.len(),
             ignore: Vec::new(),
             copies: Vec::new(),
+            dependencies: Vec::new(),
             rules: Vec::new(),
         });
         let result = catch_unwind(AssertUnwindSafe(|| visit(self)));
@@ -465,9 +510,15 @@ impl<'d> Context<'d> {
             start,
             ignore,
             copies,
+            dependencies,
             rules,
         } = self.strict.take().expect("set above");
+        if let Ok(Err(error)) = &result {
+            self.observe(error);
+        }
         let (ended, failed) = self.wait(copies);
+        let succeeded = |range: Range<usize>| !dependencies[range].iter().any(|&copy| failed[copy]);
+        self.ties.settle(succeeded);
         let result = match result {
             Ok(result) => result,
             Err(panic) => {
@@ -475,17 +526,11 @@ impl<'d> Context<'d> {
                 resume_unwind(panic)
             }
         };
-        if let Err(error) = &result {
-            self.resumable &= error.resumable();
-        }
-        self.rules
-            .extend(rules.into_iter().filter_map(|(rule, copies)| {
-                let first = failed.partition_point(|&failed| failed < copies.start);
-                (!failed
-                    .get(first)
-                    .is_some_and(|failed| copies.contains(failed)))
-                .then_some(rule)
-            }));
+        self.rules.extend(
+            rules
+                .into_iter()
+                .filter_map(|(rule, range)| succeeded(range).then_some(rule)),
+        );
         ended?;
         let value = result?;
         let read: BTreeSet<&String> = self.read[start..].iter().collect();
@@ -512,7 +557,10 @@ impl<'d> Context<'d> {
         write: impl FnOnce(&mut Self, V) -> Result<R, LoadError>,
     ) -> Result<Option<R>, LoadError> {
         let (tree, start) = (self.path(), self.read.len());
-        let first = self.strict.as_ref().map_or(0, |strict| strict.copies.len());
+        let first = self
+            .strict
+            .as_ref()
+            .map_or(0, |strict| strict.dependencies.len());
         let built = build(self);
         let required = self.read[start..]
             .iter()
@@ -533,7 +581,7 @@ impl<'d> Context<'d> {
             absent,
         };
         match &mut self.strict {
-            Some(strict) => strict.rules.push((rule, first..strict.copies.len())),
+            Some(strict) => strict.rules.push((rule, first..strict.dependencies.len())),
             None => self.rules.push(rule),
         }
         Ok(written)
@@ -647,7 +695,7 @@ impl<'d> Context<'d> {
         {
             Poll::Ready(result) => {
                 if let Err(error) = &result {
-                    self.resumable &= error.resumable();
+                    self.observe(error);
                 }
                 return result;
             }
@@ -656,13 +704,13 @@ impl<'d> Context<'d> {
         let Some(strict) = &mut self.strict else {
             return self.wait([copy]).0;
         };
+        strict.dependencies.push(strict.copies.len());
         strict.copies.push(copy);
         Ok(())
     }
 
-    /// Whether every failure observed in this pass permits the update to continue.
-    pub(crate) fn resumable(&self) -> bool {
-        self.resumable
+    pub(super) fn take_fatal(&mut self) -> Option<LoadError> {
+        self.fatal.take()
     }
 
     /// The reports of the rules this traversal ran.
@@ -695,28 +743,66 @@ impl<'d> Context<'d> {
         result
     }
 
-    /// Drains in submission order, returning the first error and the indices of failed copies.
+    /// Submitted copies wake independently of the caller's executor.
     fn wait(
         &mut self,
         copies: impl IntoIterator<Item: Future<Output = Result<(), LoadError>>>,
-    ) -> (Result<(), LoadError>, Vec<usize>) {
+    ) -> (Result<(), LoadError>, Vec<bool>) {
         let mut copies = copies.into_iter().peekable();
         if copies.peek().is_none() {
             return (Ok(()), Vec::new());
         }
-        futures_executor::block_on(task::unconstrained(async move {
-            let mut first = Ok(());
-            let mut failed = Vec::new();
-            for (index, copy) in copies.enumerate() {
-                let ended = copy.await;
+        let notify = Arc::new(Notify::default());
+        let waker = Waker::from(Arc::clone(&notify));
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut first = Ok(());
+        let failed = copies
+            .map(|copy| {
+                let mut copy = std::pin::pin!(copy);
+                let ended = loop {
+                    if let Poll::Ready(ended) = copy.as_mut().poll(&mut context) {
+                        break ended;
+                    }
+                    let ready = notify.ready.lock().expect("wake flag lock");
+                    *notify
+                        .changed
+                        .wait_while(ready, |ready| !*ready)
+                        .expect("wake flag lock") = false;
+                };
                 if let Err(error) = &ended {
-                    self.resumable &= error.resumable();
-                    failed.push(index);
+                    self.observe(error);
                 }
+                let failed = ended.is_err();
                 first = first.and(ended);
-            }
-            (first, failed)
-        }))
+                failed
+            })
+            .collect();
+        (first, failed)
+    }
+
+    fn observe(&mut self, error: &LoadError) {
+        if self.fatal.is_some() || error.resumable() {
+            return;
+        }
+        if let LoadError::Device { path, source } = error {
+            let source = match source {
+                Error::Device(source) => Error::Device(source.clone()),
+                Error::Unplaced => Error::Unplaced,
+                Error::Invalid(reason) => Error::Invalid(reason),
+                Error::Uncompiled { path, key } => Error::Uncompiled {
+                    path,
+                    key: key.clone(),
+                },
+                Error::UncompiledInstance { path, instance } => {
+                    Error::UncompiledInstance { path, instance }
+                }
+                Error::Poisoned => Error::Poisoned,
+            };
+            self.fatal = Some(LoadError::Device {
+                path: path.clone(),
+                source,
+            });
+        }
     }
 
     /// What `lookup` finds at the current name, and that name; recorded as read, `Missing` under

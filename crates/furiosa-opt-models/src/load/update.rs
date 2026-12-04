@@ -54,15 +54,18 @@ where
         self.received.tensors.extend(arrived);
         let mut context = Context::new(self.device.as_deref_mut());
         // `T` is named: an inferred tree type makes the solver try every `&mut _` impl of `Load`.
-        let pass = <&mut T as Load<_>>::load(&mut context, (&mut *self.tree, &self.received));
-        let resumable = context.resumable();
+        let pass =
+            <&mut T as Load<_>>::load(&mut context, (&mut *self.tree, &self.received)).map(|_| ());
+        if let Some(fatal) = context.take_fatal() {
+            return Err(Failed::Poisoned(pass.err().unwrap_or(fatal)));
+        }
         for rule in context.into_rules() {
             if !(rule.untouched() && self.rules.contains_key(&rule.tree)) {
                 self.rules.insert(rule.tree.clone(), rule);
             }
         }
-        let pass = match pass.map(|_| ()) {
-            Err(error) if !resumable || !error.resumable() => return Err(Failed::Poisoned(error)),
+        let pass = match pass {
+            Err(error) if !error.resumable() => return Err(Failed::Poisoned(error)),
             Err(error) => {
                 match &error {
                     LoadError::Unexpected(names) => self.unexpected.extend(names.iter().cloned()),
@@ -414,6 +417,32 @@ mod tests {
             missing(update.finish().err()),
             ["model.embed_tokens.weight"]
         );
+
+        let target = "model.embed_tokens.weight";
+        let alias = "lm_head.weight";
+        for retry in [false, true] {
+            let mut tree = tied(1.0);
+            let update = loaded(Update::new(&mut tree, None).load(&bytes(alias, EMBED, 0xfe)));
+            let (update, error) = refused(update.load(&bytes(target, EMBED, 0xfe)));
+            assert!(matches!(
+                error,
+                LoadError::Device {
+                    source: Error::Invalid("refused"),
+                    ..
+                }
+            ));
+            if retry {
+                loaded(update.load(&chunk(&[(target, EMBED, 3.0), (alias, EMBED, 3.0)])))
+                    .finish()
+                    .unwrap();
+                assert_eq!(
+                    tree.model.embed_tokens.weight.values(),
+                    vec![bf16::from_f32(3.0); 32]
+                );
+            } else {
+                assert_eq!(missing(update.finish().err()), [target]);
+            }
+        }
     }
 
     /// A config leaf is no update target: a chunk naming it is unexpected at once and at the end.
@@ -503,14 +532,19 @@ mod tests {
     /// A direct poisoned traversal ends the update even if a deferred refusal is reported first.
     #[test]
     fn direct_poison_ends_update() {
-        struct Weights;
+        #[derive(Clone, Copy)]
+        enum Fallback {
+            Never,
+            Succeeds,
+            Refuses,
+        }
 
-        impl<'t, 's> Load<(&'t mut Weights, &'s Checkpoint)> for &'t mut Weights {
+        impl<'t, 's> Load<(&'t mut Fallback, &'s Checkpoint)> for &'t mut Fallback {
             fn load(
                 cx: &mut Context<'_>,
-                (_, from): (&'t mut Weights, &'s Checkpoint),
+                (into, from): (&'t mut Fallback, &'s Checkpoint),
             ) -> Result<Self, LoadError> {
-                cx.checkpoint(from, |cx| {
+                let failed = cx.checkpoint(from, |cx| {
                     cx.field("first", "first", |cx| {
                         cx.submitted(pending_once(|| Err(Error::Invalid("refused"))))
                     })?;
@@ -518,15 +552,48 @@ mod tests {
                         path: "second".into(),
                         source: Error::Poisoned,
                     })
-                })
+                });
+                match *into {
+                    Fallback::Never => failed,
+                    Fallback::Succeeds => cx.checkpoint(from, |_| Ok(into)),
+                    Fallback::Refuses => cx.checkpoint(from, |cx| {
+                        cx.field("fallback", "fallback", |cx| {
+                            cx.submitted(pending_once(|| Err(Error::Invalid("refused"))))
+                        })?;
+                        Ok(into)
+                    }),
+                }
             }
         }
 
-        let mut tree = Weights;
-        let result = Update::new(&mut tree, None).load(&Checkpoint::default());
-        assert!(matches!(result, Err(Failed::Poisoned(LoadError::Device {
-            path, source: Error::Invalid("refused"),
-        })) if path == "first"));
+        for mut tree in [Fallback::Never, Fallback::Succeeds, Fallback::Refuses] {
+            let fallback = tree;
+            let result = Update::new(&mut tree, None).load(&Checkpoint::default());
+            assert!(match (fallback, result) {
+                (
+                    Fallback::Never,
+                    Err(Failed::Poisoned(LoadError::Device {
+                        path,
+                        source: Error::Invalid("refused"),
+                    })),
+                ) => path == "first",
+                (
+                    Fallback::Succeeds,
+                    Err(Failed::Poisoned(LoadError::Device {
+                        path,
+                        source: Error::Poisoned,
+                    })),
+                ) => path == "second",
+                (
+                    Fallback::Refuses,
+                    Err(Failed::Poisoned(LoadError::Device {
+                        path,
+                        source: Error::Invalid("refused"),
+                    })),
+                ) => path == "fallback",
+                _ => false,
+            });
+        }
     }
 
     /// An update writes an HBM leaf in its allocation, and the tied leaf, the same storage, reads

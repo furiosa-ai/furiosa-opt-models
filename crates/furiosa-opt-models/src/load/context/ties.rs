@@ -2,6 +2,7 @@
 
 use std::any::{Any, TypeId};
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use super::Context;
 use furiosa_opt_std::prelude::{HbmTensor, M, MaterializableScalar};
@@ -20,8 +21,17 @@ pub(super) struct Ties {
 enum Shared {
     /// A second owner of the leaf's storage, after a build.
     Owner(Box<dyn Any>),
-    /// An in-place write, which reached the tied leaf of the leaf's type: that leaf is its storage.
-    Written,
+    /// An in-place write and its pending dependencies in the current checkpoint.
+    Written(Range<usize>),
+}
+
+impl Ties {
+    pub(super) fn settle(&mut self, succeeded: impl Fn(Range<usize>) -> bool) {
+        self.shared.retain(|_, shared| match shared {
+            Shared::Owner(_) => true,
+            Shared::Written(range) => succeeded(std::mem::take(range)),
+        });
+    }
 }
 
 impl Context<'_> {
@@ -113,13 +123,26 @@ impl Context<'_> {
         let key = (self.name(), TypeId::of::<L>());
         if self.cursor.tied.is_some() {
             return match self.ties.shared.get(&key) {
-                Some(Shared::Written) => Ok(()),
+                Some(Shared::Written(range)) => {
+                    if let Some(strict) = &mut self.strict {
+                        strict.dependencies.extend_from_within(range.clone());
+                    }
+                    Ok(())
+                }
                 _ => write(self),
             };
         }
+        let start = self
+            .strict
+            .as_ref()
+            .map_or(0, |strict| strict.dependencies.len());
         write(self)?;
         if self.targets_here() {
-            self.ties.shared.insert(key, Shared::Written);
+            let end = self
+                .strict
+                .as_ref()
+                .map_or(0, |strict| strict.dependencies.len());
+            self.ties.shared.insert(key, Shared::Written(start..end));
         }
         Ok(())
     }
