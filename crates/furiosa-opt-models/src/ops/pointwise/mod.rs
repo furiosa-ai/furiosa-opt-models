@@ -67,13 +67,13 @@ impl<S: M + 'static> AxisName for Window<S> {
 type Width<S> = Symbol<Vector<S>>;
 type Extent<S> = Symbol<Window<Width<S>>>;
 type Segment<S> = Symbol<Part<Width<S>>>;
-type Batch<S> = m![
-    { Width<S> } / ({ Extent<S> }) = 1 # ({ Width<S> } / ({ Extent<S> })),
-    { Width<S> } % ({ Extent<S> })
+type Packet<S, G = S> = m![
+    { Width<S> } / ({ Extent<G> }) = 1 # ({ Width<S> } / ({ Extent<G> })),
+    { Width<S> } % ({ Extent<G> })
 ];
-type BatchMut<S> = m![
-    { Width<S> } / ({ Extent<S> }) = 1 #{!} ({ Width<S> } / ({ Extent<S> })),
-    { Width<S> } % ({ Extent<S> })
+type Slot<S, G = S> = m![
+    { Width<S> } / ({ Extent<G> }) = 1 #{!} ({ Width<S> } / ({ Extent<G> })),
+    { Width<S> } % ({ Extent<G> })
 ];
 type Slices<S> = m![{ Width<S> } % ({ Extent<S> }) / ({ Segment<S> }) # 256];
 type Elements<S> = m![{ Width<S> } % ({ Segment<S> })];
@@ -175,7 +175,7 @@ impl<S: M + 'static> Window<S> {
 
     /// `op` of two tensors' FP32 values in the same layout, the right one read from the vector
     /// registers.
-    pub(in crate::ops) fn binary<D: Float, Chips: M>(
+    fn binary<D: Float, Chips: M>(
         device: &mut Device,
         [left, right]: [&Rows<D, S, Chips>; 2],
         op: FpBinaryOp,

@@ -1,6 +1,6 @@
 //! Per-chip FP32 sums of a pointwise module's results, with its element-type rounding preserved.
 
-use super::{Extent, Flat, Float, Rows, Segment, Width, Window};
+use super::{Extent, Flat, Float, Packet, Rows, Segment, Slot, Width, Window};
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
 use crate::{Module, Op};
@@ -69,14 +69,6 @@ where
 
 /// A window's index in the flattened input.
 type Index<S, G = S> = m![{ Width<S> } / ({ Extent<G> })];
-type Packet<S, G> = m![
-    { Width<S> } / ({ Extent<G> }) = 1 # ({ Width<S> } / ({ Extent<G> })),
-    { Width<S> } % ({ Extent<G> })
-];
-type Slot<S, G> = m![
-    { Width<S> } / ({ Extent<G> }) = 1 #{!} ({ Width<S> } / ({ Extent<G> })),
-    { Width<S> } % ({ Extent<G> })
-];
 
 /// One FP32 value per chip, in an eight-element vector on one slice of one cluster.
 type LocalTotal<Chips> = DmTensor<f32, Chips, m![1 # 2], m![1 # 256], m![1 # 8]>;
@@ -228,11 +220,13 @@ impl<S: M + 'static, G: M + 'static, A: Windowed<S, G>, B: Windowed<S, G>> Windo
     }
 }
 
-impl<S: M + 'static, G: M + 'static, A: Windowed<S, G>, const N: usize> Windowed<S, G> for [A; N] {
-    type Tile = [A::Tile; N];
+impl<D: MaterializableScalar, S: M + 'static, G: M + 'static, Chips: M, const N: usize>
+    Windowed<S, G> for [&HbmTensor<D, Chips, S>; N]
+{
+    type Tile = [Rows<D, G, Chips>; N];
 
     fn land(&self, device: &mut Device, index: usize) -> Self::Tile {
-        self.each_ref().map(|input| input.land(device, index))
+        (*self).map(|input| Windowed::<S, G>::land(&input, device, index))
     }
 }
 

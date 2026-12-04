@@ -1,7 +1,7 @@
 //! Classifier-free guidance over complete predictions or the channels preceding learned
 //! variance.
 
-use super::{Batch, BatchMut, Extent, Registers, Rows, Segment, Slices, Width, Window};
+use super::{Extent, Packet, Registers, Rows, Segment, Slices, Slot, Width, Window};
 use crate::Op;
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
@@ -63,7 +63,7 @@ impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
                     ]>(0)
                     .tile::<m![{Width<Sample>} / ({Extent<Sample>})], 1, m![
                         {Plane<Prediction, Sample>} = 1 # ({Plane<Prediction, Sample>}),
-                        {Batch<Sample>}
+                        {Packet<Sample>}
                     ]>(index)
                     .to_dm(&mut device.tdma)
                 });
@@ -119,7 +119,7 @@ impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
                 &mut device.tdma,
                 result
                     .view_mut()
-                    .tile::<m![{Width<Sample>} / ({Extent<Sample>})], 1, BatchMut<Sample>>(index),
+                    .tile::<m![{Width<Sample>} / ({Extent<Sample>})], 1, Slot<Sample>>(index),
             );
         }
         // SAFETY: only the grouping changes; contiguous prediction element order is preserved.
