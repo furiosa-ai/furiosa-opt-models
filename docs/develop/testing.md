@@ -23,7 +23,7 @@ A gated checkpoint needs the token that `hf auth login` stores there.
 
 ## Run the framework tests
 
-Install a plugin as in [Installation](../getting-started/installation.md), the vLLM plugin with its `omni` extra, then run its tests on RNGD ([what they check](../design/testing.md)):
+Install each plugin as in [Installation](../getting-started/installation.md), with the vLLM `omni` extra and SGLang `diffusion` extra. The SGLang H3 contract tests import native Diffusion APIs. Run the tests on RNGD ([what they check](../design/testing.md)):
 
 ```bash
 python -m pytest integrations/furiosa-opt-vllm/tests    # vLLM
