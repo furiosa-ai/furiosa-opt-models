@@ -10,7 +10,7 @@
 
 use crate::load::{Checkpoint, LoadError};
 use crate::models::Family;
-use crate::models::config::{self, scaling::Spectrum};
+use crate::models::config::{self, Scheme, scaling::Spectrum};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::language::Greedy;
 use crate::modules::parallel::RowParallel;
@@ -494,7 +494,7 @@ pub enum Requirement {
     /// Quantized weights whose form reads its scales from their tensors alone.
     Undeclared,
     /// Quantized weights that the checkpoint's `quantization_config` declares this way.
-    Declared(Declaration),
+    Declared(Scheme),
 }
 
 impl Requirement {
@@ -504,7 +504,7 @@ impl Requirement {
         match (self, other) {
             (Self::Declared(first), Self::Declared(second)) => {
                 assert!(
-                    first.same(second),
+                    first as isize == second as isize,
                     "projections declare different quantizations"
                 );
                 self
@@ -542,7 +542,7 @@ impl Requirement {
         let held = match self {
             Self::Unquantized => "BF16 projections".to_owned(),
             Self::Undeclared => "projections a load quantizes from BF16".to_owned(),
-            Self::Declared(declaration) => format!("{declaration:?} projections"),
+            Self::Declared(scheme) => format!("{scheme:?} projections"),
         };
         match (
             self,
@@ -550,9 +550,7 @@ impl Requirement {
             source.quantization(),
         ) {
             (Self::Unquantized, None, None) | (Self::Undeclared, None, Some(_)) => Ok(()),
-            (Self::Declared(declaration), Some(scheme), None) if declaration.reads(scheme) => {
-                Ok(())
-            }
+            (Self::Declared(expected), Some(scheme), None) if expected == scheme => Ok(()),
             (Self::Declared(_), None, None) => {
                 refused(DECLARED, format!("missing, the line holds {held}"))
             }
@@ -569,37 +567,9 @@ impl Requirement {
     }
 }
 
-/// A checkpoint's `quantization_config`, by the projection forms that load it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Declaration {
-    /// FP8 weights and activations scaled as the scheme says.
-    Fp8(config::Scheme),
-    /// NVFP4 weights and inputs under static tensor scales; a projection's form type says whether
-    /// it reads its inputs quantized or as BF16.
-    Nvfp4,
-}
-
-impl Declaration {
-    const fn same(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Fp8(first), Self::Fp8(second)) => first as u8 == second as u8,
-            (Self::Nvfp4, Self::Nvfp4) => true,
-            _ => false,
-        }
-    }
-
-    /// Whether a checkpoint declaring `scheme` stores the weights this declaration reads.
-    fn reads(self, scheme: config::Scheme) -> bool {
-        match self {
-            Self::Fp8(own) => own == scheme,
-            Self::Nvfp4 => scheme == config::Scheme::Nvfp4,
-        }
-    }
-}
-
 /// The projection parameter forms a checkpoint can store.
 pub mod form {
-    use super::{Declaration, Form, Memory, PhantomData, Projection, Requirement, fp8, linear};
+    use super::{Form, Memory, PhantomData, Projection, Requirement, fp8, linear};
     use crate::models::config::Scheme;
     use crate::ops::linear::{output, query};
     use crate::ops::swiglu;
@@ -753,8 +723,7 @@ pub mod form {
             swiglu::spans::fp8::channel::GateUpWeights<Hidden, Intermediate>;
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
             swiglu::spans::fp8::channel::DownWeights<Hidden, Intermediate>;
-        const REQUIREMENT: Requirement =
-            Requirement::Declared(Declaration::Fp8(Scheme::ChannelToken));
+        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::ChannelToken);
         type Caches = (bf16,);
     }
 
@@ -764,7 +733,7 @@ pub mod form {
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             fp8::TensorScaled<In, Out, D, Chips, V, X::Tensor<f32, Chips, m![1 # 8]>>;
 
-        const REQUIREMENT: Requirement = Requirement::Declared(Declaration::Fp8(Scheme::Tensor));
+        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Tensor);
 
         type Caches = (bf16, f8e4m3);
     }
@@ -802,7 +771,7 @@ pub mod form {
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
             swiglu::spans::fp8::DownWeights<Hidden, Intermediate>;
 
-        const REQUIREMENT: Requirement = Requirement::Declared(Declaration::Fp8(Scheme::Block));
+        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Block);
 
         type Caches = (bf16,);
     }
@@ -868,7 +837,7 @@ pub mod form {
                 X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
             >;
 
-        const REQUIREMENT: Requirement = Requirement::Declared(Declaration::Nvfp4);
+        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Nvfp4);
 
         type Caches = (bf16,);
     }
@@ -889,7 +858,7 @@ pub mod form {
                 X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
             >;
 
-        const REQUIREMENT: Requirement = Requirement::Declared(Declaration::Nvfp4);
+        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Nvfp4);
 
         type Caches = (bf16,);
     }
@@ -1064,19 +1033,19 @@ mod tests {
         ));
         assert!(matches!(
             <Projections<Affine, Affine, Affine, Affine, Nvfp4BlockScaled> as Forms>::REQUIREMENT,
-            Requirement::Declared(Declaration::Nvfp4)
+            Requirement::Declared(Scheme::Nvfp4)
         ));
         assert!(matches!(
             <Projections<Affine, Affine, Affine, Affine, Nvfp4BlockScaled<W4A16>> as Forms>::REQUIREMENT,
-            Requirement::Declared(Declaration::Nvfp4)
+            Requirement::Declared(Scheme::Nvfp4)
         ));
         assert!(matches!(
             <Projections<Nvfp4BlockScaled, Nvfp4BlockScaled<W4A16>> as Forms>::REQUIREMENT,
-            Requirement::Declared(Declaration::Nvfp4)
+            Requirement::Declared(Scheme::Nvfp4)
         ));
         assert!(matches!(
             <Projections<ChannelScaled, BlockScaled, BlockScaled, Affine, Affine> as Forms>::REQUIREMENT,
-            Requirement::Declared(Declaration::Fp8(config::Scheme::Block))
+            Requirement::Declared(Scheme::Block)
         ));
     };
 
@@ -1119,7 +1088,7 @@ mod tests {
         for requirement in [Requirement::Unquantized, Requirement::Undeclared] {
             assert_eq!(refused(requirement.admits(&blocks)), declared);
         }
-        let block = Requirement::Declared(Declaration::Fp8(config::Scheme::Block));
+        let block = Requirement::Declared(Scheme::Block);
         assert!(block.admits(&blocks).is_ok());
         match blocks.quantized(Granularity::Channel).err() {
             Some(LoadError::InvalidData { name, .. }) => assert_eq!(name, declared),
@@ -1133,10 +1102,10 @@ mod tests {
 
     /// An NVFP4 line refuses a checkpoint that declares no quantization, naming its scheme alone.
     #[test]
-    fn refuses_an_undeclared_checkpoint_by_its_scheme() {
+    fn refuses_undeclared_nvfp4() {
         let directory = tempfile::tempdir().unwrap();
         let source = Checkpoint::new(directory.path(), Some(serde_json::json!({}))).unwrap();
-        match Requirement::Declared(Declaration::Nvfp4).admits(&source) {
+        match Requirement::Declared(Scheme::Nvfp4).admits(&source) {
             Err(LoadError::Unsupported { name, reason }) => assert_eq!(
                 (name.as_str(), reason.as_str()),
                 (
