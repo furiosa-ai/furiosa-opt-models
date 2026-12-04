@@ -31,9 +31,7 @@ INVENTORY: dict[str, Any] = json.loads(
     (Path(__file__).resolve().parents[3] / ".github/benchmarks.json").read_text()
 )
 INVENTORY["models"] = [
-    row
-    for row in INVENTORY["models"]
-    if os.getenv("TIER") != "pr" or row["tier"] == "pr"
+    row for row in INVENTORY["models"] if os.getenv("TIER") != "pr" or row["tier"] == "pr"
 ]
 TEXT = [row for row in INVENTORY["models"] if row["task"] == "text"]
 EMBEDDING = [row for row in INVENTORY["models"] if row["task"] == "embedding"]

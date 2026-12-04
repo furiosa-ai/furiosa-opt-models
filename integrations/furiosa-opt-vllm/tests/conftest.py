@@ -117,9 +117,7 @@ INVENTORY: Final = TypeAdapter(Inventory).validate_json(
     (Path(__file__).resolve().parents[3] / ".github/benchmarks.json").read_bytes()
 )
 INVENTORY["models"] = [
-    row
-    for row in INVENTORY["models"]
-    if os.getenv("TIER") != "pr" or row["tier"] == "pr"
+    row for row in INVENTORY["models"] if os.getenv("TIER") != "pr" or row["tier"] == "pr"
 ]
 # A flag's value, where it is JSON.
 JSON: Final = TypeAdapter[JsonValue](JsonValue)
