@@ -77,6 +77,10 @@ jobs:
       # SGLang pins a pre-release dependency, which uv resolves only when allowed.
       - if: matrix.framework == 'sglang'
         run: uv pip install --prerelease=allow --torch-backend cpu products/furiosa_opt_{engine,sglang}-*.whl pytest
+      # The engine's NumPy-only generation tests run once in an installed-wheel environment.
+      - if: matrix.framework == 'vllm'
+        working-directory: ${{ runner.temp }}
+        run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/crates/furiosa-opt-engine/python/tests"
       # Run outside the checkout so the installed wheel, not the source package, is imported.
       - working-directory: ${{ runner.temp }}
         run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-$FRAMEWORK/tests"
@@ -91,14 +95,57 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # The answer-key logits checks run after nightly NPU work, so their long checkpoint reads and
+  # device use do not overlap with serving measurements or framework contracts.
+  model_correctness:
+    needs: [build, bench, contracts]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: furiosa-opt-models-rngd4-container
+    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.11'
+          activate-environment: true
+          enable-cache: false
+          cache-local-path: /root/.cache/furiosa-opt-models/uv
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-engine
+          path: products
+      - run: tar xzf products/products.tar.gz -C products
+      - run: |
+          uv pip install numpy
+          export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export PYTHONHOME="$(python -c 'import sys; print(sys.base_prefix)')"
+          export PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          qwen=products/tests/qwen3_bf16
+          "$qwen" --include-ignored --exact \
+            qwen3_8b_bf16_logits_match_the_answer_key --test-threads 1
+          "$qwen" --include-ignored --exact \
+            qwen3_8b_block_fp8_logits_match_the_answer_key --test-threads 1
+          products/tests/llama31_nvfp4 --include-ignored --exact \
+            scores_the_prompt_and_continues_with_w4a16_logits --test-threads 1
+        env:
+          FURIOSA_OPT_PROFILE: info
+
   report:
-    needs: [bench, contracts]
+    needs: [bench, contracts, model_correctness]
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/report.yml
     permissions: {actions: read, contents: read, pull-requests: write}
     with:
       run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
-      passed: ${{ needs.bench.result == 'success' && needs.contracts.result == 'success' }}
+      passed: >-
+        ${{ needs.bench.result == 'success' && needs.contracts.result == 'success' &&
+        needs.model_correctness.result == 'success' }}
     secrets:
       DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
       DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
