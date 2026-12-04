@@ -26,9 +26,9 @@ runs:
         uri="${CACHE_URI%/}/kernels/$REVISION/"
         echo "KERNEL_CACHE_URI=$uri" >> "$GITHUB_ENV"
         if [ "$WRITE" = true ]; then
-          uvx --from awscli aws s3 sync "$uri" "$directory/" --only-show-errors
+          uvx --from awscli aws s3 sync "$uri" "$directory/" --region "$AWS_REGION" --only-show-errors
         elif ! uvx --from awscli aws s3 sync "$uri" "$directory/" --only-show-errors \
-            --no-sign-request > "$RUNNER_TEMP/kernel-sync.log" 2>&1; then
+            --region "$AWS_REGION" --no-sign-request > "$RUNNER_TEMP/kernel-sync.log" 2>&1; then
           cat "$RUNNER_TEMP/kernel-sync.log" >&2
           grep -qiE 'AccessDenied|Forbidden|\(403\)' "$RUNNER_TEMP/kernel-sync.log"
         fi
