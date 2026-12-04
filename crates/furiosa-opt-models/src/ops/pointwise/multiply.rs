@@ -210,7 +210,8 @@ mod tests {
         // SAFETY: Single contributes one element, so the factor's eight cells retain their order.
         let factor = unsafe { owned.0.reshape::<m![1], m![Single, 1 # 8]>() };
         let (query, key) = QueryScale.forward(device, ((query, key), &factor));
-        (product, query, key)
+        // Materialize the returned key for readback without aliasing a launch input.
+        (product, query, key.to_hbm(&mut device.tdma))
     }
 
     /// Owned scaling and query scaling round the non-unit product once; keys retain every bit.
