@@ -773,7 +773,9 @@ impl<'d> Context<'d> {
                     self.observe(error);
                 }
                 let failed = ended.is_err();
-                first = first.and(ended);
+                if first.is_ok() {
+                    first = ended;
+                }
                 failed
             })
             .collect();
