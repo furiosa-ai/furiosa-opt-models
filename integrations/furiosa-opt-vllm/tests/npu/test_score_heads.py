@@ -46,6 +46,7 @@ class Head(NamedTuple):
 
 
 HEADS = [
+    Head(1, None, bias=False),
     Head(3, None, bias=True, calibrated=True),
     Head(256, "multi_label_classification", bias=False),
     Head(2, "regression", bias=True),
@@ -98,11 +99,13 @@ def checkpoint(directory: Path, head: Head) -> tuple[torch.Tensor, torch.Tensor 
 
 @pytest.fixture(scope="module")
 def decoder() -> PreTrainedModel:
-    """The decoder in FP32, the reference precision for every head."""
+    """The pinned BF16 decoder backbone; synthetic score heads remain FP32."""
     import torch
     from transformers import AutoModel
 
-    return AutoModel.from_pretrained(DECODER, revision=DECODER_REVISION, dtype=torch.float32).eval()
+    return AutoModel.from_pretrained(
+        DECODER, revision=DECODER_REVISION, dtype=torch.bfloat16
+    ).eval()
 
 
 @pytest.fixture(scope="module")
@@ -148,6 +151,7 @@ def test_scores_last(served: Served, decoder: PreTrainedModel) -> None:
     import torch
 
     actual, ids = scores(served, use_activation=False)
+    assert actual.shape == (len(ids), served.head.labels)
     with torch.inference_mode():
         rows = [
             decoder(input_ids=torch.tensor([tokens])).last_hidden_state[0, -1] for tokens in ids
@@ -171,6 +175,8 @@ def test_activates(served: Served) -> None:
             expected = torch.sigmoid(raw)
         case "regression":
             expected = raw
+        case None if served.head.labels == 1:
+            expected = torch.sigmoid(raw)
         case None:
             expected = torch.softmax(raw, dim=-1)
         case _:
@@ -248,4 +254,9 @@ def test_scores_tokens(served: Served, decoder: PreTrainedModel) -> None:
         Reference(decoder, served.weight, served.bias).check(
             unactivated.outputs.data * SIGMA + MEAN, rows
         )
-        torch.testing.assert_close(scored.outputs.data, unactivated.outputs.data.softmax(-1))
+        expected = (
+            unactivated.outputs.data.sigmoid()
+            if served.head.labels == 1 and served.head.problem is None
+            else unactivated.outputs.data.softmax(-1)
+        )
+        torch.testing.assert_close(scored.outputs.data, expected)

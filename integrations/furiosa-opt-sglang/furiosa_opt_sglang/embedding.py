@@ -23,13 +23,21 @@ def pool(
     runner: Runner, model: Model, batch: ScheduleBatch, forward_batch: ForwardBatch
 ) -> EmbeddingPoolerOutput:
     """Pool hidden rows for embeddings and only the last score for each sequence."""
-    score_head = (
-        model.core.model is not None and model.core.model.output == engine.decoder.Output.SCORES
-    )
+    decoder = model.core.model
+    score_head = decoder is not None and decoder.output == engine.decoder.Output.SCORES
+    num_labels = decoder.num_labels if score_head else None
+    if score_head and num_labels is None:
+        raise RuntimeError("a score output has no label count")
     lengths = batch.extend_lens
     snapshot = Batch.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
     model_rows = sequence.forward(runner, batch, snapshot, every=not score_head, feed={})
-    rows = torch.cat([torch.as_tensor(block.to_host().numpy()) for _, block in model_rows])
+    parts = []
+    for _, block in model_rows:
+        part = torch.as_tensor(block.to_host().numpy())
+        if num_labels is not None:
+            part = part[:, :num_labels]
+        parts.append(part)
+    rows = torch.cat(parts)
     # Score-head calls already keep one score row per sequence. Pooling those rows again with
     # LAST would select from the score batch as though it contained every token's hidden state.
     output = (

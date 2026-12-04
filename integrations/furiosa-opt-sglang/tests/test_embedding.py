@@ -43,8 +43,9 @@ def forward_batch() -> SimpleNamespace:
 
 
 def test_score_rows_are_not_pooled_again(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The sequence call returns the selected score row for each request directly."""
-    scores = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    """Keep one-label scores and ignore the unspecified padded columns."""
+    scores = torch.full((2, 256), 1_000.0)
+    scores[:, 0] = torch.tensor([1.0, 3.0])
     calls: list[bool] = []
 
     def run(*args: object, every: bool, **kwargs: object) -> object:
@@ -57,14 +58,17 @@ def test_score_rows_are_not_pooled_again(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(embedding.sequence, "forward", run)
     model = SimpleNamespace(
-        core=SimpleNamespace(model=SimpleNamespace(output=engine.decoder.Output.SCORES)),
+        core=SimpleNamespace(
+            model=SimpleNamespace(output=engine.decoder.Output.SCORES, num_labels=1)
+        ),
         pooler=UnusedPooler(),
     )
 
     output = embedding.pool(object(), model, scheduled_batch(), forward_batch())
 
     assert calls == [False]
-    assert torch.equal(output.embeddings, scores)
+    assert output.embeddings.shape == (2, 1)
+    assert torch.equal(output.embeddings[:, 0], torch.tensor([1.0, 3.0]))
 
 
 def test_hidden_rows_keep_last_pooling(monkeypatch: pytest.MonkeyPatch) -> None:

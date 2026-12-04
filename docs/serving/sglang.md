@@ -62,7 +62,7 @@ python -m sglang.launch_server \
   --json-model-override-args '{"language_model_only":true}'
 ```
 
-`/encode` returns each raw score in `embedding`. With no Qwen3 token-logprob chat template, the native cross-encoder `/v1/rerank` route returns raw scores ordered by relevance. The plugin preserves SGLang's last-row pooling and disables embedding normalization for score outputs. Requests for `dimensions` and `return_pooled_hidden_states` are refused for scores.
+`/encode` returns the checkpoint's raw label scores in `embedding`. The engine selects the final score row for each sequence; the adapter returns those rows directly without SGLang pooling or embedding normalization. With no Qwen3 token-logprob chat template, the native cross-encoder `/v1/rerank` route orders documents by the raw score. Requests for `dimensions` and `return_pooled_hidden_states` are refused for scores.
 [Integrating frameworks](../engine/frameworks.md#sglang-specifics) explains the overlap schedule and mixed chunks.
 
 ## Speculative decoding

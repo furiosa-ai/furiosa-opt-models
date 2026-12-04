@@ -453,8 +453,7 @@ fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
 
 // # A smaller root and a subtree
 
-/// The base model, selected by name on a causal checkpoint, reads its names under `model` and
-/// returns the rows the causal model's body computes, byte for byte.
+/// The base model reads its names under `model` and returns the causal model's body rows.
 #[test]
 fn qwen3_model_returns_the_body_rows() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
@@ -465,6 +464,7 @@ fn qwen3_model_returns_the_body_rows() {
         .unwrap()
         .decoder()
         .unwrap();
+    assert_eq!(base.num_labels(), None);
     let causal: Causal<"0.6B"> = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
     let body = Instance::new(causal.model, Tiling::Adaptive);
     runtime().block_on(async {
@@ -488,6 +488,50 @@ fn qwen3_model_returns_the_body_rows() {
         assert_eq!(hidden[0].len(), 1024 * size_of::<bf16>());
         assert_eq!(hidden[0], hidden[1]);
     });
+}
+
+macro_rules! larger_body_rows {
+    ($($test:ident: $published:ident selects $size:literal of $hidden:literal;)*) => {$(
+        #[test]
+        #[ignore = "opens a device"]
+        fn $test() {
+            let checkpoint = checkpoint(($published.repo, $published.revision));
+            let mut device = device();
+            let options = LoadOptions::new().architecture("Qwen3Model").unwrap();
+            let base = options.load(&mut device, &checkpoint).unwrap().decoder().unwrap();
+            assert_eq!(base.num_labels(), None);
+            let causal: Causal<$size> =
+                Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
+            let body = Instance::new(causal.model, Tiling::Adaptive);
+            runtime().block_on(async {
+                let mut hidden = Vec::new();
+                let bodies: [&dyn Served; 2] = [&*base, &body];
+                for body in bodies {
+                    let cache = Cache::new(&mut device, &body.limits().cache, CACHED).unwrap();
+                    let request = request(&mut device, &BLOCKS, (0, &QWEN[..1]), Keep::Last).await;
+                    let rows = body
+                        .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
+                        .await
+                        .unwrap();
+                    let mut host = vec![0; rows.buffer.size()];
+                    rows.buffer
+                        .to_host(&mut device.pdma)
+                        .output(&mut host[..])
+                        .await
+                        .unwrap();
+                    hidden.push(host);
+                }
+                assert_eq!(hidden[0].len(), $hidden * size_of::<bf16>());
+                assert_eq!(hidden[0], hidden[1]);
+            });
+        }
+    )*};
+}
+
+larger_body_rows! {
+    qwen3_1_7b_model_returns_the_body_rows: QWEN3_1_7B selects "1.7B" of 2048;
+    qwen3_4b_model_returns_the_body_rows: QWEN3_4B selects "4B" of 2560;
+    qwen3_8b_model_returns_the_body_rows: QWEN3_8B selects "8B" of 4096;
 }
 
 /// A layer loads alone from the checkpoint under its own names, as a streamed layer does: strict
@@ -583,6 +627,7 @@ macro_rules! scores {
             let checkpoint = Checkpoint::new(directory, Some(config)).unwrap();
             let mut device = device();
             let model = LoadOptions::new().load(&mut device, &checkpoint).unwrap().decoder().unwrap();
+            assert_eq!(model.num_labels(), Some(1));
             let score = runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
                 let mut last = [0; 4];

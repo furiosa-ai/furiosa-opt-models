@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 from integrations.conftest import INVENTORY, Device, Session
+from integrations.score_reference import ScoreReference
 from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
@@ -632,7 +633,7 @@ def test_greedy_matches(server: Server, pytestconfig: pytest.Config) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
     checkpoint = server.row["id"]
-    revision = server.row.get("revision")
+    revision = INVENTORY.revisions.get(checkpoint)
     assert isinstance(checkpoint, str)
     assert revision is None or isinstance(revision, str)
     config = AutoConfig.from_pretrained(checkpoint, revision=revision)
@@ -977,8 +978,7 @@ def test_detects_watermark(server: Callable[..., HTTPResponse]) -> None:
 @pytest.mark.parametrize("server", CLASSIFICATION, indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Classification and rewards from a score head")
 def test_classifies(server: Callable[..., HTTPResponse]) -> None:
-    """Each prompt's label scores equal the checkpoint's score head on its last hidden row, up to
-    each BF16 hidden value's weighted relative precision."""
+    """Compare label scores to the BF16 backbone and FP32 checkpoint projection."""
     import torch
     from transformers import AutoModelForSequenceClassification
 
@@ -988,25 +988,17 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
         prompts: list[list[int]] = json.load(response)["tokens"]
     with server("/encode", {"input_ids": prompts}) as response:
         actual = torch.tensor([item["embedding"] for item in json.load(response)])
-    model = (
-        AutoModelForSequenceClassification.from_pretrained(
-            checkpoint, revision=INVENTORY.revisions.get(checkpoint)
-        )
-        .float()
-        .eval()
+    revision = INVENTORY.revisions.get(checkpoint)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        checkpoint, revision=revision, dtype=torch.float32
     )
-    weight = model.score.weight
+    model.base_model.to(dtype=torch.bfloat16)
+    model.eval()
+    reference = ScoreReference(model, model.score.weight, model.score.bias)
     with torch.inference_mode():
-        rows = torch.stack(
-            [
-                model.base_model(input_ids=torch.tensor([prompt])).last_hidden_state[0, -1]
-                for prompt in prompts
-            ]
-        )
-        expected = rows @ weight.T
-        bound = rows.abs() @ weight.abs().T * 2**-8
-    assert actual.shape == expected.shape
-    assert ((actual - expected).abs() <= bound).all(), (actual, expected, bound)
+        rows = torch.stack([tokens[-1] for tokens in reference.rows(prompts)])
+    assert actual.shape == (len(prompts), reference.weight.shape[0])
+    reference.check(actual, rows)
 
 
 @pytest.mark.parametrize(
@@ -1064,32 +1056,29 @@ def test_reranks_with_score_head(row: dict[str, Any], server: Callable[..., HTTP
         actual = json.load(response)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
     model = AutoModelForSequenceClassification.from_pretrained(
-        checkpoint, revision=revision, dtype=torch.bfloat16
+        checkpoint, revision=revision, dtype=torch.float32
     ).eval()
+    model.base_model.to(dtype=torch.bfloat16)
+    reference = ScoreReference(model, model.score.weight, model.score.bias)
     encoded = tokenizer(
         [request["query"]] * len(request["documents"]),
         request["documents"],
         padding=True,
         return_tensors="pt",
     )
+    sequences = [
+        ids[mask.bool()].tolist()
+        for ids, mask in zip(encoded["input_ids"], encoded["attention_mask"], strict=True)
+    ]
     with torch.inference_mode():
-        hidden = model.base_model(**encoded).last_hidden_state
-        lengths = encoded["attention_mask"].sum(dim=1) - 1
-        rows = hidden[torch.arange(len(lengths)), lengths]
-        # The server runs the backbone in BF16 too. Keep the score-head reference in FP32 so the
-        # bound covers its BF16 rounding, without comparing against an FP32 backbone.
-        rows = rows.float()
-        weight = model.score.weight.float()
-        bias = model.score.bias.float() if model.score.bias is not None else None
-        expected = torch.nn.functional.linear(rows, weight, bias)[:, 0]
-        bias_bound = bias.abs() if bias is not None else None
-        bound = torch.nn.functional.linear(rows.abs(), weight.abs(), bias_bound)[:, 0] * 2**-8
+        rows = torch.stack([tokens[-1] for tokens in reference.rows(sequences)])
+        expected = reference.scores(rows)[:, 0]
     scores = torch.empty_like(expected)
     indices = [result["index"] for result in actual]
     assert sorted(indices) == list(range(len(request["documents"])))
     for result in actual:
         scores[result["index"]] = result["score"]
-    assert ((scores - expected).abs() <= bound).all(), (scores, expected, bound)
+    reference.check(scores[:, None], rows)
     assert actual[0]["index"] == int(expected.argmax())
 
 

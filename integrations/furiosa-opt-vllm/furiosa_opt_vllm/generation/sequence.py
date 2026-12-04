@@ -167,7 +167,10 @@ def forward(
                         if runner.pooler is None:
                             raise RuntimeError("a sequence score head requires a pooling runner")
                         scores = paged.forward(runner, model.model.forward, call, feed)
-                        read = Scored(torch.as_tensor(scores.to_host().numpy()))
+                        num_labels = model.model.num_labels
+                        if num_labels is None:
+                            raise RuntimeError("a score output has no label count")
+                        read = Scored(torch.as_tensor(scores.to_host().numpy())[:, :num_labels])
             case _:
                 assert_never(model)
         pooling = runner.vllm_config.model_config.pooler_config
