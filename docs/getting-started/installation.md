@@ -67,6 +67,11 @@ CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu ./
 
 Installation registers the platform and worker through SGLang's plugin entry points.
 The plugin requires CPU torch for framework operations; the engine owns RNGD execution and memory.
+For [MiniMax H3](../serving/minimax-h3.md), install the plugin's `diffusion` extra as well:
+
+```bash
+CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu './integrations/furiosa-opt-sglang[diffusion]'
+```
 
 `--prerelease=allow` is needed because SGLang pins a pre-release dependency (`cuda-tile`), which uv does not resolve by default.
 
