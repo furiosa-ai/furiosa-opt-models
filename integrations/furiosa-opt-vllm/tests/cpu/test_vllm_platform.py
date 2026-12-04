@@ -112,6 +112,35 @@ def test_refuses_tensor_parallel_encoder_only() -> None:
     assert error.value.option == "tensor_parallel_size"
 
 
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+def test_refuses_encoder_only_without_a_registered_adapter(tmp_path: Path) -> None:
+    """Encoder-only startup refuses an architecture before checkpoint verification."""
+    from transformers import Qwen3Config
+
+    Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(tmp_path)
+    arguments = EngineArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector",
+            ec_role="ec_producer",
+        ),
+    )
+
+    with pytest.raises((NotImplementedError, ValidationError)) as error:
+        _ = arguments.create_engine_config()
+
+    refusal = (
+        error.value.errors()[0].get("ctx", {}).get("error")
+        if isinstance(error.value, ValidationError)
+        else error.value
+    )
+    assert isinstance(refusal, NotImplementedError)
+    assert "no vLLM media input adapter is registered" in str(refusal)
+
+
 @pytest.mark.parametrize("name", sorted(UPSTREAM - set(Method)))
 @pytest.mark.feature(
     "Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models)", when="unsupported"
