@@ -1,4 +1,4 @@
-name: publish
+name: dashboard
 description: Publish each model family's performance dashboard and its sharing settings.
 runs:
   using: composite

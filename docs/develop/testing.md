@@ -86,7 +86,7 @@ The following workflow applies to checkpoints with a published inventory referen
 
 Each reference is a release of this repository, tagged `references/<org>--<name>@<revision>` with the first seven characters of the checkpoint revision.
 An inventory row names it in `reference`.
-The [`checkpoints` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/checkpoints/action.yml) downloads the release into `$FURIOSA_OPT_REFERENCES/<tag>` and checks every file against the digests in its `manifest.json`; a test reads it through the `reference` fixture.
+The [`checkpoints` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/test/checkpoints/action.yml) downloads the release into `$FURIOSA_OPT_REFERENCES/<tag>` and checks every file against the digests in its `manifest.json`; a test reads it through the `reference` fixture.
 To run such a test locally, download the release the same way:
 
 ```bash
@@ -140,7 +140,7 @@ Once it logs `Application startup complete`, run one width of the pull-request w
 
 Stop the server with Ctrl+C after the measurement.
 To reproduce the request latency of a task that no command serves, run its contract test, which writes `trace/<org>--<checkpoint>/request.json`.
-CI runs every width of each workload through the [`serving` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/serving/action.yml); [Models](../models/index.md#what-is-measured) lists the workloads.
+CI runs every width of each workload through the [`serving` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/bench/serving/action.yml); [Models](../models/index.md#what-is-measured) lists the workloads.
 
 ## Measurement implementation
 
@@ -154,6 +154,6 @@ How CI records the three levels defined in [Models](../models/index.md#what-is-m
 
 - A contract test of a task that `vllm bench serve` cannot send writes one complete `request` event per measured request to `trace/<org>--<checkpoint>/request.json` in the repository; the event's duration is the request's latency.
 - Kernel time is `begin_cycle` to `end_cycle`, aggregated per kernel. Forward time is recorded in microseconds and published in milliseconds.
-- The [`metrics` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/action.yml) turns traces and serving summaries into records, taking the median across steps and across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
-- The [`datadog` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/datadog/action.yml) publishes them. For a pull request it compares against the baseline revision within each level's budget in [`.github/benchmarks.json`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/benchmarks.json).
-- Serving records median time to first token, time per output token and whole-request latency per concurrency width and workload, using `vllm.benchmarks.sweep.serve` in the [`serving` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/serving/action.yml).
+- The [`metrics` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/report/metrics/action.yml) turns traces and serving summaries into records, taking the median across steps and across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
+- The [`datadog` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/report/datadog/action.yml) publishes them. For a pull request it compares against the baseline revision within each level's budget in [`.github/benchmarks.json`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/benchmarks.json).
+- Serving records median time to first token, time per output token and whole-request latency per concurrency width and workload, using `vllm.benchmarks.sweep.serve` in the [`serving` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/bench/serving/action.yml).

@@ -88,13 +88,13 @@ jobs:
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
       - if: steps.main.outputs.path
-        uses: ./.github/actions/datadog
+        uses: ./.github/actions/report/datadog
         with:
           path: ${{ steps.main.outputs.path }}
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
       - if: inputs.record
-        uses: ./.github/actions/publish
+        uses: ./.github/actions/report/dashboard
         env:
           DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
           DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}

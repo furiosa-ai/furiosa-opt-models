@@ -40,7 +40,7 @@ jobs:
           activate-environment: true
           enable-cache: false
           cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - uses: ./.github/actions/checkpoints
+      - uses: ./.github/actions/test/checkpoints
         with:
           tier: nightly
       - uses: actions/download-artifact@v4
@@ -126,7 +126,7 @@ jobs:
           activate-environment: true
           enable-cache: false
           cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - uses: ./.github/actions/checkpoints
+      - uses: ./.github/actions/test/checkpoints
         with:
           tier: ${{ inputs.tier }}
       - uses: actions/download-artifact@v4

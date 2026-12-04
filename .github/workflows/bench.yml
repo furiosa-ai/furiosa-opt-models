@@ -39,7 +39,7 @@ jobs:
           echo "forward=$(jq -c '[.models[] | select(env.TIER == "nightly" or .tier == env.TIER)
             | .forward // empty]' "$inventory")" >> "$GITHUB_OUTPUT"
           # Within a task, a checkpoint that shares kernels also shares serving measurements.
-          echo "served=$(jq -L .github/actions/serving -c 'include "workloads";
+          echo "served=$(jq -L .github/actions/bench/serving -c 'include "workloads";
             . as $inventory | [.models[] | select(env.TIER == "nightly" or .tier == env.TIER)
             | select($inventory.tasks[.task] | workloads(env.TIER) | length > 0) | . as $row
             | select(all($inventory.models[] | select(.id == $row.measured_as); .task != $row.task))
@@ -66,7 +66,7 @@ jobs:
           activate-environment: true
           enable-cache: false
           cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - uses: ./.github/actions/checkpoints
+      - uses: ./.github/actions/test/checkpoints
         with:
           tier: ${{ inputs.tier }}
       - uses: actions/download-artifact@v4
@@ -121,7 +121,7 @@ jobs:
           activate-environment: true
           enable-cache: false
           cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - uses: ./.github/actions/checkpoints
+      - uses: ./.github/actions/test/checkpoints
         with:
           tier: ${{ inputs.tier }}
       - uses: actions/download-artifact@v4
@@ -132,7 +132,7 @@ jobs:
           tar xzf products/products.tar.gz -C products
           # The serving sweep writes its summary with pandas, which vLLM does not install.
           uv pip install --torch-backend cpu products/furiosa_opt_{engine,vllm}-*.whl pandas
-      - uses: ./.github/actions/serving
+      - uses: ./.github/actions/bench/serving
         with:
           tier: ${{ inputs.tier }}
           checkpoints: ${{ matrix.checkpoint }}

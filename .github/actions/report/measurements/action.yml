@@ -31,9 +31,9 @@ runs:
         run-id: ${{ inputs.run-id }}
         github-token: ${{ inputs.run-id != '' && github.token || '' }}
     - id: metrics
-      uses: ./.github/actions/metrics
+      uses: ./.github/actions/report/metrics
     - id: performance
-      uses: ./.github/actions/datadog
+      uses: ./.github/actions/report/datadog
       with:
         path: ${{ steps.metrics.outputs.path }}
         baseline: ${{ inputs.baseline }}

@@ -45,7 +45,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - id: compiler
-        uses: ./.github/actions/compiler
+        uses: ./.github/actions/build/compiler
     outputs:
       revision: ${{ steps.compiler.outputs.revision }}
 
@@ -71,14 +71,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - uses: ./.github/actions/kernels
+      - uses: ./.github/actions/build/kernels
         with:
           revision: ${{ needs.compiler.outputs.revision }}
           writer: ${{ matrix.package }}
-      - uses: ./.github/actions/toolchain
+      - uses: ./.github/actions/build/toolchain
         with:
           revision: ${{ needs.compiler.outputs.revision }}
-      - uses: ./.github/actions/sccache
+      - uses: ./.github/actions/build/sccache
         with:
           compilers: aarch64-linux-gnu-gcc
       - uses: astral-sh/setup-uv@v7
@@ -148,14 +148,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - uses: ./.github/actions/kernels
+      - uses: ./.github/actions/build/kernels
         with:
           revision: ${{ needs.compiler.outputs.revision }}
           writer: wheel
-      - uses: ./.github/actions/toolchain
+      - uses: ./.github/actions/build/toolchain
         with:
           revision: ${{ needs.compiler.outputs.revision }}
-      - uses: ./.github/actions/sccache
+      - uses: ./.github/actions/build/sccache
         with:
           compilers: aarch64-linux-gnu-gcc
       - uses: astral-sh/setup-uv@v7
@@ -207,7 +207,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - uses: ./.github/actions/toolchain
+      - uses: ./.github/actions/build/toolchain
         with:
           revision: ${{ needs.compiler.outputs.revision }}
       # The SDK carries no clippy.
