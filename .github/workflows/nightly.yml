@@ -99,6 +99,8 @@ jobs:
     name: MiniMax H3 (SGLang)
     needs: [build, contracts]
     runs-on: furiosa-opt-models-rngd4-container
+    env:
+      SGLANG_DIFFUSION_PLATFORM_OVERRIDE: cpu
     container:
       image: ghcr.io/${{ github.repository }}-runner:latest
       credentials:
