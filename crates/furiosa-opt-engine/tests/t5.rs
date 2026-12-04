@@ -116,8 +116,7 @@ const SIZES: [(Published, fn(&Value) -> io::Result<()>); 11] = [
     (MT5_LARGE, parse::<mt5::Size<"large">>),
 ];
 
-/// Each size parses its published checkpoint's config, and every other size refuses it by a field
-/// they differ in, with both values: one size serves each published checkpoint.
+/// Sizes refuse incompatible published configs but allow fewer tokens than their vocabulary rows.
 #[test]
 fn each_size_reads_its_published_config_alone() {
     let configs: Vec<Value> = SIZES
@@ -135,6 +134,9 @@ fn each_size_reads_its_published_config_alone() {
             }
         }
     }
+    let mut document = T5_SMALL.config();
+    document["vocab_size"] = json!(32127);
+    t5::Size::<"small">::parse(&document).unwrap();
 }
 
 /// A config the v1.0 small size does not serve is refused, each case by its kind and reason.

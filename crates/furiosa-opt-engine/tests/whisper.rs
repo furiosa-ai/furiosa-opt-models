@@ -46,20 +46,19 @@ const SIZES: [(Published, fn(&Value) -> io::Result<()>); 2] = [
     (WHISPER_TINY_EN, parse::<whisper::Size<"tiny.en">>),
 ];
 
-/// Each size parses its published checkpoint's config; the other size refuses it by a field they
-/// differ in, with both values, or serves it if its rows hold the checkpoint's smaller vocabulary.
+/// Tiny parses both published configs; tiny.en refuses the larger vocabulary.
 #[test]
-fn each_size_reads_its_published_config() {
+fn checks_vocabulary_capacity() {
     let configs: Vec<Value> = SIZES
         .iter()
         .map(|(published, _)| published.config())
         .collect();
-    let tokens = |config: &Value| config["vocab_size"].as_u64();
     for (served, document) in configs.iter().enumerate() {
         for (size, (published, parse)) in SIZES.iter().enumerate() {
-            match (size == served, parse(document)) {
+            let accepts = document["vocab_size"].as_u64().unwrap()
+                <= configs[size]["vocab_size"].as_u64().unwrap();
+            match (accepts, parse(document)) {
                 (true, Ok(())) => {}
-                (false, Ok(())) => assert!(tokens(document) < tokens(&configs[size])),
                 (false, Err(error)) if error.kind() == io::ErrorKind::Unsupported => {
                     refuses_by_difference(&error, document, &configs[size]);
                 }
