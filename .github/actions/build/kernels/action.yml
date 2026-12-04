@@ -45,4 +45,3 @@ runs:
         for bin in "$binding"/*.bin; do
           [ -e "$engine/${bin##*/}" ] || cp "$bin" "$engine/"
         done
-        touch "$RUNNER_TEMP/kernels-restored"

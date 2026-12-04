@@ -2,52 +2,47 @@ name: report
 
 on:
   workflow_run:
-    workflows: [pr, push, schedule, tag]
+    workflows: [CI]
     types: [completed]
 
 permissions: {actions: read, contents: read}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  cost:
+  find:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     outputs:
       number: ${{ steps.find.outputs.number }}
       base: ${{ steps.find.outputs.base }}
       passed: ${{ steps.find.outputs.passed }}
-      line: ${{ steps.cost.outputs.line }}
     steps:
-      - name: Check out trusted report code
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Record CI cost
-        id: cost
-        continue-on-error: true
-        uses: ./.github/actions/report/cost
-        with:
-          api-key: ${{ secrets.DATADOG_API_KEY }}
-      - name: Find measured pull request
-        if: steps.cost.outputs.jobs && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+      - name: Find the measured pull request
         id: find
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          JOBS: ${{ steps.cost.outputs.jobs }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
           COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |
-          jq -e 'any(.[]; .name == "bench / run" and .conclusion != "skipped")' "$JOBS" > /dev/null || exit 0
-          echo "passed=$(jq 'any(.[]; .name == "bench / run" and .conclusion == "success")' "$JOBS")" >> "$GITHUB_OUTPUT"
+          bench=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.name | endswith("bench / run"))][0].conclusion // "skipped"')
+          [[ $bench != skipped ]] || exit 0
+          echo "passed=$([[ $bench == success ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" --jq '
             first(.[] | select(.head.sha == env.COMMIT and any(.labels[]; .name == "bench")))
             | "number=\(.number)", "base=\(.base.sha)"' >> "$GITHUB_OUTPUT"
 
   comment:
-    needs: cost
-    if: needs.cost.outputs.number
+    needs: find
+    if: needs.find.outputs.number
     permissions: {actions: read, contents: read, pull-requests: write}
     concurrency:
-      group: report-${{ needs.cost.outputs.number }}
+      group: report-${{ needs.find.outputs.number }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     steps:
@@ -61,17 +56,16 @@ jobs:
         uses: ./.github/actions/report/measurements
         with:
           run-id: ${{ github.event.workflow_run.id }}
-          baseline: ${{ needs.cost.outputs.base }}
+          baseline: ${{ needs.find.outputs.base }}
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
       - name: Update performance comment
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ needs.cost.outputs.number }}
+          NUMBER: ${{ needs.find.outputs.number }}
           CI_URL: ${{ github.event.workflow_run.html_url }}
-          PERFORMANCE: ${{ needs.cost.outputs.passed == 'true' && job.status || 'failure' }}
-          COST: ${{ needs.cost.outputs.line }}
+          PERFORMANCE: ${{ needs.find.outputs.passed == 'true' && job.status || 'failure' }}
           BASELINE: ${{ steps.performance.outputs.baseline || 'none' }}
           REGRESSIONS: ${{ steps.performance.outputs.regressions }}
         run: |
@@ -82,8 +76,8 @@ jobs:
             REGRESSIONS='Measurements or comparison unavailable; see CI and the report.'
           fi
           body=$(mktemp)
-          printf '<!-- ci-performance -->\n**Performance: %s** · budgets: %s · baseline: %s\n\n%s\n\n[CI](%s) · [Report](%s) · [History](%s)\n\n%s\n' \
-            "$PERFORMANCE" "$budgets" "$BASELINE" "$COST" "$CI_URL" "$report" "$history" "$REGRESSIONS" > "$body"
+          printf '<!-- ci-performance -->\n**Performance: %s** · budgets: %s · baseline: %s\n\n[CI](%s) · [Report](%s) · [History](%s)\n\n%s\n' \
+            "$PERFORMANCE" "$budgets" "$BASELINE" "$CI_URL" "$report" "$history" "$REGRESSIONS" > "$body"
           comment=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" --jq '
             .[] | select(.user.login == "github-actions[bot]")
             | select(.body | startswith("<!-- ci-performance -->") or

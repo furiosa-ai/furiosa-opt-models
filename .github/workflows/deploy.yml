@@ -23,7 +23,7 @@ jobs:
           if [ "$CURRENT_SUMMARY" = true ] && gh run download "$GITHUB_RUN_ID" --name nightly-summary --dir docs/theme/data; then
             exit 0
           fi
-          runs="$(gh run list --workflow schedule.yml --event schedule --branch main --status completed \
+          runs="$(gh run list --workflow ci.yml --event schedule --branch main --status completed \
               --limit 10 --json databaseId --jq '.[].databaseId')"
           for run in $runs; do
             if gh run download "$run" --name nightly-summary --dir docs/theme/data; then break; fi

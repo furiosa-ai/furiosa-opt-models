@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/furiosa-ai/furiosa-opt-models/actions/workflows/pr.yml"><img src="https://github.com/furiosa-ai/furiosa-opt-models/actions/workflows/pr.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/furiosa-ai/furiosa-opt-models/actions/workflows/ci.yml"><img src="https://github.com/furiosa-ai/furiosa-opt-models/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://developer.furiosa.ai/furiosa-opt-models/"><img src="https://img.shields.io/badge/docs-read-blue" alt="Documentation"></a>
   <a href="https://p.us3.datadoghq.com/sb/50b6828c-954c-11f0-ab6d-e612f3089d3f-50fb7cc2d833995137d3178e5aeb4c13"><img src="https://img.shields.io/badge/benchmarks-nightly-0b0b0b" alt="Benchmarks"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>

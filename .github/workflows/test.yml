@@ -29,7 +29,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    timeout-minutes: 180
+    timeout-minutes: 20
     env:
       FURIOSA_OPT_PROFILE: info
     steps:
@@ -89,7 +89,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    timeout-minutes: 180
+    timeout-minutes: 50
     env:
       SCOPE: ${{ inputs.scope }}
       UV_TORCH_BACKEND: ${{ matrix.torch-backend }}

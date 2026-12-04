@@ -14,6 +14,7 @@ env:
 jobs:
   source:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -36,8 +37,6 @@ jobs:
         run: uv run --only-group dev --with typing-extensions pytest -m cpu integrations
         env:
           PYTHONPATH: integrations/furiosa-opt-vllm:integrations/furiosa-opt-sglang
-      - name: Check gate timing on a rerun
-        run: bash .github/actions/report/cost/check.sh
       - name: Build docs
         run: uv run --only-group dev mkdocs build --strict
       - name: Check links
@@ -58,7 +57,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    timeout-minutes: 30
+    timeout-minutes: 10
     env:
       RUSTFLAGS: -Znext-solver=globally -Ztrim-diagnostic-paths=false --cfg backend="npu"
     steps:

@@ -42,7 +42,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions: {actions: read, contents: write, packages: read}
     env:
       CARGO_INCREMENTAL: '1'
@@ -54,8 +54,25 @@ jobs:
       - name: Prepare compiler and SDK
         id: compiler
         uses: ./.github/actions/build/compiler
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      # A compiler revision whose kernel store is empty compiles every kernel: the cold path.
+      - name: Check whether the kernel store is cold
+        id: store
+        env:
+          REVISION: ${{ steps.compiler.outputs.revision }}
+        run: |
+          cold=true
+          if [ -n "$CACHE_URI" ] && uvx --from awscli aws s3 ls "${CACHE_URI%/}/kernels/$REVISION/" \
+              --recursive --no-sign-request --region "$AWS_REGION" | head -1 | grep -q .; then
+            cold=false
+          fi
+          echo "cold=$cold" >> "$GITHUB_OUTPUT"
     outputs:
       revision: ${{ steps.compiler.outputs.revision }}
+      cold: ${{ steps.store.outputs.cold }}
 
   rust:
     needs: compiler
@@ -68,8 +85,8 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    # A new compiler revision compiles every kernel once; later runs compile only changed kernels.
-    timeout-minutes: 90
+    # Budgets: the hot path, and the cold path where a new compiler revision compiles every kernel.
+    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 15 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -135,10 +152,6 @@ jobs:
           export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):$LD_LIBRARY_PATH"
           cargo furiosa-opt run -p furiosa-opt-python --release --bin stub --locked
           git diff --exit-code -- crates/furiosa-opt-engine/python
-      - name: Record Rust build cost
-        if: ${{ always() }}
-        continue-on-error: true
-        uses: ./.github/actions/build/cost
       - name: Save kernels
         if: inputs.cache-write && env.KERNEL_CACHE_URI != ''
         run: uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$KERNEL_CACHE_URI" --only-show-errors
@@ -166,7 +179,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 10 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -225,10 +238,6 @@ jobs:
           uv sync --only-group dev --locked
           uv pip install --no-deps products/*.whl
           uv run --only-group dev --no-sync python -m mypy.stubtest furiosa_opt_engine
-      - name: Record wheel build cost
-        if: ${{ always() }}
-        continue-on-error: true
-        uses: ./.github/actions/build/cost
       - name: Save kernels
         if: inputs.cache-write && env.KERNEL_CACHE_URI != ''
         run: uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$KERNEL_CACHE_URI" --only-show-errors

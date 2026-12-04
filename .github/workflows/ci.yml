@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  merge_group:
+  push:
+    branches: [main]
+    tags: ['v*']
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      pipeline: {type: choice, options: [pr, schedule], default: pr}
+
+# A label other than `bench` starts a run that does nothing; it must not cancel the running one.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ (github.event_name != 'pull_request' ||
+    (github.event.action == 'labeled' && github.event.label.name != 'bench')) && github.run_id || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {contents: read}
+
+jobs:
+  pr:
+    if: >-
+      (github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'bench')) ||
+      github.event_name == 'merge_group' || inputs.pipeline == 'pr'
+    uses: ./.github/workflows/pr.yml
+    permissions: {actions: read, contents: write, packages: read}
+    secrets: inherit
+
+  push:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/push.yml
+    permissions: {actions: read, contents: write, packages: read, pages: write, id-token: write}
+    secrets: inherit
+
+  schedule:
+    if: github.event_name == 'schedule' || inputs.pipeline == 'schedule'
+    uses: ./.github/workflows/schedule.yml
+    permissions: {actions: read, contents: write, packages: read, pages: write, id-token: write}
+    secrets: inherit
+
+  tag:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/tag.yml
+    permissions: {actions: read, contents: write, packages: read}
+    secrets: inherit

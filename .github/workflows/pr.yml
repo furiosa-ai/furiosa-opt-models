@@ -1,30 +1,15 @@
 name: pr
 
-on:
-  pull_request:
-    types: [opened, synchronize, reopened, labeled]
-  merge_group:
-  workflow_dispatch:
-
-# A label other than `bench` starts a run that does nothing; it must not cancel the running one.
-concurrency:
-  group: >-
-    ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ (github.event_name != 'pull_request' ||
-    (github.event.action == 'labeled' && github.event.label.name != 'bench')) && github.run_id || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-permissions: {contents: read}
+on: workflow_call
 
 jobs:
   lint:
-    if: github.event.action != 'labeled' || github.event.label.name == 'bench'
     uses: ./.github/workflows/lint.yml
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
   build:
-    if: github.event.action != 'labeled' || github.event.label.name == 'bench'
     uses: ./.github/workflows/build.yml
     permissions: {actions: read, contents: write, packages: read}
     with:
