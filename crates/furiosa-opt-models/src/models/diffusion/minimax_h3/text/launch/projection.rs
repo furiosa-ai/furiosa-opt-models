@@ -10,6 +10,33 @@ type Block = Symbol<RowBlock<KeyPanel>>;
 type Read = m![PanelCount = 1 # PanelCount, { Block }];
 type Write = m![PanelCount = 1 #{!} PanelCount, { Block }];
 
+type PanelFeatures<I, H> = m![I / ({ Symbol<H> }), KeyPanel, I % ({ Symbol<H> })];
+type BlockedPanels<I, H> = HbmTensor<bf16, Chips, m![PanelCount, { PanelFeatures<I, H> }]>;
+type BlockedPanel<I, H> = HbmTensor<bf16, Chips, PanelFeatures<I, H>>;
+
+/// Prompt panels with contiguous rows for each feature chunk.
+pub(super) struct FeaturePanels<I: AxisName, H: AxisName>(pub(super) BlockedPanels<I, H>);
+
+impl<I: AxisName, O: AxisName, H: AxisName> Source<I, O, KeyPanel, Chips> for FeaturePanels<I, H> {
+    type Order = <BlockedPanel<I, H> as Source<I, O, KeyPanel, Chips>>::Order;
+
+    fn to_dm(
+        &self,
+        device: &mut Device,
+        panel: usize,
+        landed: &mut InDm<I, O, KeyPanel, Chips, Self::Order>,
+    ) {
+        // SAFETY: a panel is contiguous in memory and holds whole feature chunks.
+        let input: BlockedPanel<I, H> = unsafe {
+            self.0
+                .view()
+                .tile::<Panels, 1, m![PanelCount = 1 # PanelCount, { PanelFeatures<I, H> }]>(panel)
+                .alias()
+        };
+        <BlockedPanel<I, H> as Source<I, O, KeyPanel, Chips>>::to_dm(&input, device, 0, landed);
+    }
+}
+
 struct Input<'a, I: AxisName>(&'a Features<I>);
 struct Output<'a, O: AxisName>(&'a mut Features<O>);
 
@@ -66,28 +93,37 @@ pub(super) fn linear<I: AxisName, O: AxisName>(
     input: &Features<I>,
     work: &Work,
 ) -> Features<O> {
+    linear_from(device, weight, &Input(input), work)
+}
+
+pub(super) fn linear_from<I: AxisName, O: AxisName, X: Source<I, O, KeyPanel, Chips>>(
+    device: &mut Device,
+    weight: &HbmTensor<bf16, Chips, m![O, I]>,
+    input: &X,
+    work: &Work,
+) -> Features<O> {
     let mut output = Features::<O>::new();
     LiveProjection::<I, O, KeyPanel, Chips, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
         device,
-        &Input(input),
+        input,
         work.with(()),
         &mut Output(&mut output),
     );
     output
 }
 
-pub(super) fn swiglu<I: AxisName, O: AxisName>(
+pub(super) fn swiglu<I: AxisName, O: AxisName, X: Source<I, O, KeyPanel, Chips>>(
     device: &mut Device,
     gate: &HbmTensor<bf16, Chips, m![O, I]>,
     up: &HbmTensor<bf16, Chips, m![O, I]>,
-    input: &Features<I>,
+    input: &X,
     work: &Work,
 ) -> Features<O> {
     let mut output = Features::<O>::new();
     LiveProjection::<I, O, KeyPanel, Chips, ()>::new(gate, &()).swiglu_prefix(
         device,
         up,
-        &Input(input),
+        input,
         work,
         &mut Output(&mut output),
     );

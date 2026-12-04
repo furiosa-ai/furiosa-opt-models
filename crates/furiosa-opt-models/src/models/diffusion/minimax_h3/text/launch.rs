@@ -7,7 +7,7 @@ use crate::modules::residual::{Residual, Sum};
 use crate::ops::{
     embedding::Ids,
     index::scatter::Store,
-    normalization::Spread,
+    normalization::{Chunk as NormChunk, Spread},
     pointwise::{activation::Silu, multiply::Multiply},
     rotary::{NormalizedHeads, Rotation},
 };
@@ -26,7 +26,7 @@ mod packed_reduce;
 mod projection;
 
 pub use causal::Causal;
-use projection::{linear, swiglu};
+use projection::{FeaturePanels, linear, linear_from, swiglu};
 
 pub(super) type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
 
@@ -169,10 +169,12 @@ impl Module<HiddenChunk, &Chunk, &mut ()> for Layer<'_, '_> {
     }
 }
 
+type NormalizedRows = FeaturePanels<Width, NormChunk<Width>>;
+
 struct PanelNorm<'a, 'w: 'a>(&'a text::Norm<Width, P, &'w Hbm>);
 
 impl Module<&HiddenChunk, &Work, &mut ()> for PanelNorm<'_, '_> {
-    type Output = HiddenChunk;
+    type Output = NormalizedRows;
 
     fn forward(
         &self,
@@ -180,10 +182,21 @@ impl Module<&HiddenChunk, &Work, &mut ()> for PanelNorm<'_, '_> {
         work: &Work,
         _: &mut (),
         input: &HiddenChunk,
-    ) -> HiddenChunk {
-        map_panels(device, &work.interval(), |device, panel| {
-            normalize_hidden(device, self.0, read_panel(input, panel))
-        })
+    ) -> NormalizedRows {
+        type Features = crate::ops::normalization::Blocked<Width, KeyPanel>;
+        let mut output = FeaturePanels(HbmTensor::new());
+        for panel in 0..work.interval().count::<KeyPanel>() {
+            let rows = read_panel(input, panel);
+            let rows: Spread<Width, KeyPanel, Chips> = rows.to_dm(&mut device.tdma);
+            let normalized = Op::forward(self.0, device, &rows);
+            normalized.view().to_hbm_view(
+                &mut device.tdma,
+                output.0.view_mut().tile::<Panels, 1, m![
+                    PanelCount = 1 #{!} PanelCount, { Features },
+                ]>(panel),
+            );
+        }
+        output
     }
 }
 
@@ -212,7 +225,7 @@ struct Attention<'a, 'w: 'a> {
     causal: &'a Causal,
 }
 
-impl Module<&HiddenChunk, &Work, &mut ()> for Attention<'_, '_> {
+impl Module<&NormalizedRows, &Work, &mut ()> for Attention<'_, '_> {
     type Output = PartialRows;
 
     fn forward(
@@ -220,15 +233,15 @@ impl Module<&HiddenChunk, &Work, &mut ()> for Attention<'_, '_> {
         device: &mut Device,
         blocks: &Work,
         _: &mut (),
-        hidden: &HiddenChunk,
+        hidden: &NormalizedRows,
     ) -> PartialRows {
         let attention = self.weights;
         let work = blocks.interval();
         let qkv = &attention.qkv.projection;
         let project = &qkv.projection;
-        let query = linear(device, project.query.0.0.weight.tensor(), hidden, blocks);
-        let key = linear(device, project.key.0.0.weight.tensor(), hidden, blocks);
-        let value = linear(device, project.value.0.0.weight.tensor(), hidden, blocks);
+        let query = linear_from(device, project.query.0.0.weight.tensor(), hidden, blocks);
+        let key = linear_from(device, project.key.0.0.weight.tensor(), hidden, blocks);
+        let value = linear_from(device, project.value.0.0.weight.tensor(), hidden, blocks);
 
         let mut rotated_q = Features::<Local<QueryWidth>>::new();
         let mut rotated_k = Features::<Local<text::KvWidth>>::new();
@@ -279,7 +292,7 @@ impl Module<&HiddenChunk, &Work, &mut ()> for Attention<'_, '_> {
 
 struct FeedForward<'a, 'w: 'a>(&'a text::Mlp<P, &'w Hbm>);
 
-impl Module<&HiddenChunk, &Work, &mut ()> for FeedForward<'_, '_> {
+impl Module<&NormalizedRows, &Work, &mut ()> for FeedForward<'_, '_> {
     type Output = PartialRows;
 
     fn forward(
@@ -287,7 +300,7 @@ impl Module<&HiddenChunk, &Work, &mut ()> for FeedForward<'_, '_> {
         device: &mut Device,
         blocks: &Work,
         _: &mut (),
-        hidden: &HiddenChunk,
+        hidden: &NormalizedRows,
     ) -> PartialRows {
         let mlp = self.0;
         let Sum(Fork((Then(Named(gate), Silu), Named(up))), Then(Multiply, Named(down))) = mlp;
@@ -350,19 +363,6 @@ fn map_panels<W: AxisName>(
         store_panel(device, &mut output, panel, &rows);
     }
     output
-}
-
-fn normalize_hidden(
-    device: &mut Device,
-    norm: &text::Norm<Width, P, &Hbm>,
-    input: PanelFeatures<Width>,
-) -> PanelFeatures<Width> {
-    let input: Spread<Width, KeyPanel, Chips> = input.to_dm(&mut device.tdma);
-    let normalized = Op::forward(norm, device, &input);
-    // Store row-major HBM in 128-feature runs rather than the norm's 32-feature chunks.
-    let packed: DmTensor<bf16, Chips, m![2], m![Width / 128 # 256], m![KeyPanel, Width % 128]> =
-        normalized.to_dm(&mut device.tdma);
-    packed.to_hbm(&mut device.tdma)
 }
 
 fn normalize_heads<W: AxisName, N: AxisName>(
