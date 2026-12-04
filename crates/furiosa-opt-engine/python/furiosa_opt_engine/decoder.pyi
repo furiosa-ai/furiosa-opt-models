@@ -24,36 +24,6 @@ __all__ = [
 ]
 
 @typing.final
-class EmbeddingOverride:
-    r"""
-    A named range of appended token positions replaced by BF16 encoder feature rows.
-    """
-    @property
-    def offset(self) -> builtins.int:
-        r"""
-        First appended position replaced by `rows`.
-        """
-    @property
-    def rows(self) -> engine.HbmTensor:
-        r"""
-        BF16 feature rows with one row for each replaced token.
-        """
-    def __new__(self, offset: builtins.int, rows: engine.HbmTensor) -> EmbeddingOverride:
-        r"""
-        `offset` is the first appended token replaced by the BF16 `rows` tensor.
-        """
-    @staticmethod
-    def packed(
-        offset: builtins.int,
-        base: engine.HbmTensor,
-        source_start: builtins.int,
-        row_count: builtins.int,
-    ) -> EmbeddingOverride:
-        r"""
-        A span of `row_count` rows beginning at `source_start` in one packed BF16 tensor.
-        """
-
-@typing.final
 class Adapter:
     r"""
     A PEFT LoRA checkpoint loaded onto a decoder's device as its adapter tree: each adapted
@@ -135,7 +105,37 @@ class CacheSpec:
     @property
     def groups(self) -> builtins.list[Group]:
         r"""
-        The cached layers, a kind and a pool each. Groups have disjoint layer membership.
+        The cached layers, a kind and a pool each; a request names its blocks of every group.
+        """
+
+@typing.final
+class EmbeddingOverride:
+    r"""
+    A named range of appended rows to replace with projected encoder features.
+    """
+    @property
+    def offset(self) -> builtins.int:
+        r"""
+        First appended position replaced by `rows`.
+        """
+    @property
+    def rows(self) -> engine.HbmTensor:
+        r"""
+        BF16 feature rows with one row for each replaced token.
+        """
+    def __new__(cls, offset: builtins.int, rows: engine.HbmTensor) -> EmbeddingOverride:
+        r"""
+        `offset` is the first appended token replaced by the BF16 `rows` tensor.
+        """
+    @staticmethod
+    def packed(
+        offset: builtins.int,
+        base: engine.HbmTensor,
+        source_start: builtins.int,
+        row_count: builtins.int,
+    ) -> EmbeddingOverride:
+        r"""
+        A span of `row_count` rows beginning at `source_start` in one packed BF16 tensor.
         """
 
 @typing.final
@@ -149,10 +149,9 @@ class Group:
         Index of the pool in `CacheSpec.pools`.
         """
     @property
-    def layers(self) -> range | builtins.list[builtins.int]:
+    def layers(self) -> range | list[int]:
         r"""
-        The model layers the group caches; a range when contiguous, else listed indices in storage
-        order.
+        The model layers the group caches.
         """
     @property
     def kind(self) -> Kind:
@@ -260,7 +259,7 @@ class Output(enum.Enum):
 class Request:
     r"""
     One sequence's `tokens` after the `cached` positions its blocks hold: row `i`, position
-    `p = cached + i`, writes slot `p % block` of block `rows[group][p // block]`.
+    `p = cached + i`, writes slot `p % block` of block `rows[0][p // block]` and attends `0..=p`.
     """
     @property
     def rows(self) -> builtins.list[builtins.list[builtins.int]]:
@@ -302,8 +301,8 @@ class Request:
     @property
     def overrides(self) -> builtins.list[EmbeddingOverride]:
         r"""
-        Named BF16 replacements; each offset names the first appended position, the rows' first
-        dimension gives the number of positions replaced, and the second dimension is the body's
+        Named BF16 replacements: each `offset` names the first appended position, and the rows'
+        first dimension gives the number of positions replaced; the second dimension is the body's
         width.
         """
     def __new__(
