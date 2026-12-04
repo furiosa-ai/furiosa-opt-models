@@ -2,7 +2,7 @@
 
 use super::{Chips, Features, KeyPanel, PanelCount, Panels, Work};
 use crate::ops::linear::rows::{
-    InDm, Lines, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source,
+    InDm, KeptOutputs, Lines, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source,
 };
 use furiosa_opt_std::prelude::*;
 
@@ -87,6 +87,45 @@ impl<I: AxisName, O: AxisName> Sink<bf16, I, O, KeyPanel, Chips> for Output<'_, 
     }
 }
 
+/// Store a pass's slice-local feature groups contiguously across the rows.
+impl<I: AxisName, O: AxisName, H: AxisName> Sink<bf16, I, O, KeyPanel, Chips>
+    for FeaturePanels<O, H>
+{
+    type Order = Rows<I, O, KeyPanel>;
+
+    fn store(
+        &mut self,
+        device: &mut Device,
+        projected: &Result<bf16, I, O, KeyPanel, Chips, Self::Order>,
+        (panel, pass): (usize, usize),
+    ) {
+        type Pass<I, O> = Symbol<PassOutputs<I, O, KeyPanel>>;
+        const {
+            assert!(KeptOutputs::<I, O, KeyPanel>::SIZE == H::SIZE);
+            assert!(PassOutputs::<I, O, KeyPanel>::SIZE.is_multiple_of(H::SIZE));
+        }
+        // SAFETY: passes split the feature chunks in order; the per-panel row order is unchanged.
+        let rows = unsafe {
+            self.0.view_mut().reshape::<Chips, m![
+                PanelCount, O / ({ Pass<I, O> }), O % ({ Pass<I, O> }) / ({ Symbol<H> }),
+                { Block }, O % ({ Symbol<H> }),
+            ]>()
+        };
+        let target = rows
+            .tile::<Panels, 1, m![
+                PanelCount = 1 #{!} PanelCount,
+                O / ({ Pass<I, O> }), O % ({ Pass<I, O> }) / ({ Symbol<H> }),
+                { Block }, O % ({ Symbol<H> }),
+            ]>(panel)
+            .tile::<m![O / ({ Pass<I, O> })], 1, m![
+                PanelCount = 1 #{!} PanelCount,
+                O / ({ Pass<I, O> }) = 1 #{!} (O / ({ Pass<I, O> })),
+                O % ({ Pass<I, O> }) / ({ Symbol<H> }), { Block }, O % ({ Symbol<H> }),
+            ]>(pass);
+        projected.view().to_hbm_view(&mut device.tdma, target);
+    }
+}
+
 pub(super) fn linear<I: AxisName, O: AxisName>(
     device: &mut Device,
     weight: &HbmTensor<bf16, Chips, m![O, I]>,
@@ -118,14 +157,14 @@ pub(super) fn swiglu<I: AxisName, O: AxisName, X: Source<I, O, KeyPanel, Chips>>
     up: &HbmTensor<bf16, Chips, m![O, I]>,
     input: &X,
     work: &Work,
-) -> Features<O> {
-    let mut output = Features::<O>::new();
+) -> FeaturePanels<O, KeptOutputs<I, O, KeyPanel>> {
+    let mut output = FeaturePanels(HbmTensor::new());
     LiveProjection::<I, O, KeyPanel, Chips, ()>::new(gate, &()).swiglu_prefix(
         device,
         up,
         input,
         work,
-        &mut Output(&mut output),
+        &mut output,
     );
     output
 }
