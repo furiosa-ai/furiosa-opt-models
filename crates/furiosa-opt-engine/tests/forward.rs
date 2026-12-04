@@ -140,7 +140,7 @@ fn measure((repo, revision): (&str, &str)) {
 fn workloads() -> (Vec<(usize, usize)>, Vec<usize>) {
     let inventory = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/models/inventory.json"
+        "/../../docs/models/inventory.json"
     ));
     let inventory: serde_json::Value = serde_json::from_str(inventory).unwrap();
     let nightly = inventory["tasks"]["text"]["serving"]["nightly"]
