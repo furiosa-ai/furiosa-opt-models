@@ -5,7 +5,6 @@ import sys
 from collections.abc import Sequence
 
 import pytest
-from integrations.resources import chip_ordinal
 
 
 def test_offload_hooks_copy_cache_rows() -> None:
@@ -185,7 +184,7 @@ def copy_blocks() -> None:
     download = cast("Callable[[str], str]", huggingface_hub.snapshot_download)
     directory = download("Qwen/Qwen3-1.7B")
     config = AutoConfig.from_pretrained(directory)
-    device = engine.Device(engine.Placement.visible([chip_ordinal()], PES))
+    device = engine.Device(engine.Placement.visible([0], PES))
     decoder = Decoder.load(
         Location(directory, None), engine.LoadOptions(), device, config.vocab_size
     )
@@ -225,7 +224,7 @@ def follow_layout() -> None:
     directory = download("Qwen/Qwen3-0.6B")
     config = AutoConfig.from_pretrained(directory)
     tokenizer = AutoTokenizer.from_pretrained(directory)
-    device = engine.Device(engine.Placement.visible([chip_ordinal()], PES))
+    device = engine.Device(engine.Placement.visible([0], PES))
     # The base model's hidden rows tell apart attention over any other cache rows.
     options = engine.LoadOptions().architecture("Qwen3Model")
     decoder = Decoder.load(Location(directory, None), options, device, config.vocab_size)

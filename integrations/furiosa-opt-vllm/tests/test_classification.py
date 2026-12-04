@@ -7,7 +7,7 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import Reference, post, serve
+from conftest import Reference, post
 
 if TYPE_CHECKING:
     import torch
@@ -29,9 +29,9 @@ DOCUMENTS: Final[list[ScoreInput]] = [
 
 
 @pytest.fixture(scope="module")
-def server(row: Row, flags: list[str], tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
-    with serve([row["id"], *flags], tmp_path_factory, chip_offset=1) as url:
-        yield url
+def serving() -> list[str]:
+    # The offline engine holds the first visible chip, so the server takes the second.
+    return ["--device-ids", "1"]
 
 
 @pytest.fixture(scope="module")

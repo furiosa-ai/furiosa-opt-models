@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, NotRequired,
 from urllib.request import Request, urlopen
 
 import pytest
-from integrations.resources import chip_ordinal, ports, worker
 from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
@@ -225,25 +224,13 @@ class Chips:
         self.stop()
         embedding = row["task"] == "embedding"
         pooling = embedding or row["task"] == "classification"
-        command = [sys.executable, "-m", "sglang.launch_server"]
-        if worker() is None:
-            port = get_free_port()
-        else:
-            reserved = ports()
-            port = reserved.start
-            command = [
-                sys.executable,
-                "-c",
-                "import runpy; "
-                "from sglang.srt import server_args; "
-                f"ports = iter(range({port + 1}, {reserved.stop})); "
-                "server_args.get_free_port_below_ephemeral = ports.__next__; "
-                "runpy.run_module('sglang.launch_server', run_name='__main__')",
-            ]
+        port = get_free_port()
         with log.open("w") as output:
             process = subprocess.Popen(
                 [
-                    *command,
+                    sys.executable,
+                    "-m",
+                    "sglang.launch_server",
                     "--model-path",
                     row["id"],
                     *(["--is-embedding"] if pooling else []),
@@ -267,8 +254,6 @@ class Chips:
                     "127.0.0.1",
                     "--port",
                     str(port),
-                    "--base-gpu-id",
-                    str(chip_ordinal()),
                     *row.get("flags", []),
                 ],
                 stdout=output,

@@ -1,6 +1,14 @@
+import os
 from pathlib import Path
 
 import pytest
+from integrations.visible import share
+
+# An xdist worker sees only its share of the chips, from before any framework loads.
+if (worker := os.environ.get("PYTEST_XDIST_WORKER")) and (
+    chips := share(worker, int(os.environ.get("FURIOSA_TEST_CHIPS", "1")))
+):
+    os.environ["FURIOSA_VISIBLE_CHIPS"] = ",".join(map(str, chips))
 
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:

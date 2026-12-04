@@ -17,12 +17,10 @@ from contextlib import contextmanager, suppress
 from importlib import import_module
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
 
 import pytest
 from integrations.features import mark_unsupported
-from integrations.resources import chip_ordinal, ports, worker
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -142,20 +140,6 @@ def pytest_configure(config: pytest.Config) -> None:
     )
 
 
-@pytest.fixture(scope="session", autouse=True)
-def worker_environment() -> Generator[None]:
-    if worker() is None:
-        yield
-        return
-    from vllm.plugins import load_general_plugins
-
-    with TemporaryDirectory(prefix="vllm-test-") as rpc, pytest.MonkeyPatch.context() as env:
-        env.setenv("VLLM_RPC_BASE_PATH", rpc)
-        env.setenv("VLLM_PORT", str(ports().start + 1))
-        load_general_plugins()
-        yield
-
-
 def pytest_sessionstart() -> None:
     # A broken OpenCV import can leave its directory shadowing Python's typing module.
     import_module("cv2")
@@ -247,35 +231,17 @@ def server(
 
 
 @contextmanager
-def serve(
-    arguments: list[str], tmp_path_factory: pytest.TempPathFactory, *, chip_offset: int = 0
-) -> Generator[str]:
+def serve(arguments: list[str], tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
     """The URL of `vllm serve` with `arguments`, until it and every process it started exited, so
     that a server started next finds the chips free."""
-    env = os.environ.copy()
-    if chip_offset:
-        import furiosa_opt_engine as engine
-
-        ordinal = chip_ordinal() + chip_offset
-        chip = (
-            ordinal
-            if os.getenv("FURIOSA_VISIBLE_CHIPS")
-            else engine.Placement.visible([ordinal], range(8)).chips[0]
-        )
-        arguments = [*arguments, "--device-ids", str(chip)]
-    if worker() is None:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port: int = probe.getsockname()[1]
-    else:
-        port = ports().start
-        env["VLLM_PORT"] = str(port + 128)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
     log = tmp_path_factory.mktemp("serve") / "serve.log"
     with log.open("wb") as output:
         # A group of its own reaches the engine core even when it outlives the server.
         process = subprocess.Popen(
             ["vllm", "serve", *arguments, "--port", str(port)],
-            env=env,
             stdout=output,
             stderr=subprocess.STDOUT,
             process_group=0,
