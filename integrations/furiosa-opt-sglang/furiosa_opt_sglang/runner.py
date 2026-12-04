@@ -76,6 +76,11 @@ class Module(torch.nn.Module):
 class Runner(ModelRunner):
     model: Module
     req_to_token_pool: ReqToTokenPool | None
+    # Each request row's next token while a greedy step holds it on the device, until SGLang
+    # releases the row; SGLang's own relay holds a placeholder for these rows.
+    selected: dict[int, Token]
+    # The steps issued since the last one SGLang has certainly processed, oldest first.
+    issued: deque[Sampled]
     canary_manager: CanaryManager | None = None
     prefill_aware_swa = False
     speculative: Speculative | None = None
@@ -98,10 +103,7 @@ class Runner(ModelRunner):
     def initialize(self) -> None:
         from furiosa_opt_sglang.paging import initialize
 
-        # The engine holds the next token for rows whose SGLang relay is a placeholder.
-        self.selected: dict[int, Token] = {}  # pyright: ignore[reportUninitializedInstanceVariable]
-        # Steps issued since the last one SGLang has processed, oldest first.
-        self.issued: deque[Sampled] = deque()  # pyright: ignore[reportUninitializedInstanceVariable]
+        self.selected, self.issued = {}, deque()
         loaded = load.bind(self.model_config, self.gpu_id)
         options = Speculations.parse(get_server_args())
         if options is not None:

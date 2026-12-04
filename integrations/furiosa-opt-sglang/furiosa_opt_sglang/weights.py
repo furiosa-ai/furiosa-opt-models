@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.runner import Module
 
 
-# ponytail: TODO: Support tensor updates when the engine can load weights from host tensors.
+# TODO: Support tensor updates once the engine can load weights from host tensors.
 LOAD_UNSUPPORTED: Final = "the engine has no API to load weights from host tensors"
 READ_UNSUPPORTED: Final = "the engine has no API to read device weights"
 
@@ -60,15 +60,15 @@ class Updater(WeightUpdater):
             return False, "checkpoint reload requires load_format=auto"
         if weight_name_filter is not None:
             return False, "the engine reloads the entire checkpoint"
+        _, decoder, _ = residency.served(self.module)
+        path = Path(model_path)
+        if path.is_dir():
+            served = path.resolve() == Path(decoder.checkpoint.directory)
+        else:
+            served = model_path == self.repository
+        if not served:
+            return False, "checkpoint reload reads only the served checkpoint"
         try:
-            _, decoder, _ = residency.served(self.module)
-            path = Path(model_path)
-            if not (
-                path.resolve() == Path(decoder.checkpoint.directory)
-                if path.is_dir()
-                else model_path == self.repository
-            ):
-                return False, "checkpoint reload reads only the served checkpoint"
             residency.reload(self.module)
         except (OSError, RuntimeError, ValueError) as error:
             return False, str(error)
@@ -209,8 +209,6 @@ class Controls(SchedulerWeightUpdaterManager):
 
     @override
     def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput) -> GetWeightsByNameReqOutput:
-        try:
-            return super().get_weights_by_name(recv_req)
-        except NotImplementedError as error:
-            logging.getLogger(__name__).warning("Weight lookup refused: %s", error)
-            return GetWeightsByNameReqOutput(parameter=None)
+        # The reply holds only the parameter, so the reason goes to the log.
+        logging.getLogger(__name__).warning("Weight lookup refused: %s", READ_UNSUPPORTED)
+        return GetWeightsByNameReqOutput(parameter=None)

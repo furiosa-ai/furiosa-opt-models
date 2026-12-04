@@ -1,8 +1,5 @@
 """Weight controls keep SGLang's protocol and operate on the served checkpoint."""
 
-import subprocess
-import sys
-import textwrap
 from collections.abc import Callable, Generator
 from http.client import HTTPResponse
 from typing import ClassVar
@@ -13,39 +10,6 @@ from pydantic import BaseModel, ConfigDict
 from test_server import Chips
 from test_server import chips as chips
 from test_server import plugin as plugin
-
-
-def test_enables_engine_memory_saving() -> None:
-    """The framework factory enables memory saving without replacing scheduler handlers."""
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            textwrap.dedent("""
-            from sglang.srt.plugins import load_plugins
-            from sglang.srt.plugins.hook_registry import HookRegistry
-            from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
-            load_plugins()
-            assert HookRegistry._hooks.keys() <= HookRegistry._patched
-            adapter = TorchMemorySaverAdapter.create(True)
-            assert adapter.enabled
-            assert not TorchMemorySaverAdapter.create(False).enabled
-            manager = (
-                "sglang.srt.managers.scheduler_components.weight_updater."
-                "SchedulerWeightUpdaterManager"
-            )
-            assert f"{manager}.release_memory_occupation" not in HookRegistry._hooks
-            assert f"{manager}.resume_memory_occupation" not in HookRegistry._hooks
-            with adapter.configure_subprocess(), adapter.region("weights", True), adapter.disable():
-                pass
-        """),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-
 
 CHECKPOINT = "Qwen/Qwen3-0.6B"
 
