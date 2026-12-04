@@ -24,6 +24,7 @@ A gated checkpoint needs the token that `hf auth login` stores there.
 ## Run the framework tests
 
 Install each plugin with its `test` extra as in [Installation](../getting-started/installation.md), in separate environments because their dependencies conflict.
+The vLLM and SGLang H3 tests additionally require their `omni` and `diffusion` extras, respectively; the SGLang H3 contract tests import native Diffusion APIs.
 Each plugin splits chip-free unit tests (`tests/cpu`) from device tests (`tests/npu`); see [what the tests check](../design/testing.md).
 
 ```bash
