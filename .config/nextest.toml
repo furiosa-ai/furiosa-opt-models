@@ -1,14 +1,11 @@
+experimental = ["wrapper-scripts"]
+
+[scripts.wrapper.visible]
+command = { command-line = ".config/visible", relative-to = "workspace-root" }
+
 [profile.ci]
 fail-fast = false
 
-[[profile.ci.overrides]]
-filter = 'test(/::chips2::/)'
-threads-required = 2
-
-[[profile.ci.overrides]]
-filter = 'test(/::chips4::/)'
-threads-required = 4
-
-[[profile.ci.overrides]]
-filter = 'test(/::chips8::/)'
-threads-required = 8
+[[profile.ci.scripts]]
+filter = 'all()'
+run-wrapper = 'visible'

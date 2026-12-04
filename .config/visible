@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Slot k of a pass of N-chip tests (FURIOSA_TEST_CHIPS, default 1) sees installed[k*N : (k+1)*N].
+# The installed chips are the indices of $RNGD_DEVICES/npu<i>mgmt, sorted; without any, nothing changes.
+size=${FURIOSA_TEST_CHIPS:-1}
+nodes=$(ls "${RNGD_DEVICES:-/dev/rngd}" 2>/dev/null | sed -n 's/^npu\([0-9]*\)mgmt$/\1/p' | sort -n)
+mapfile -t installed <<< "$nodes"
+if [[ -n $nodes ]]; then
+  share=("${installed[@]:NEXTEST_TEST_GLOBAL_SLOT*size:size}")
+  export FURIOSA_VISIBLE_CHIPS=$(IFS=,; echo "${share[*]}")
+fi
+exec "$@"
