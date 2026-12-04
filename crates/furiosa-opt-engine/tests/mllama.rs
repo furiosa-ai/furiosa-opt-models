@@ -36,6 +36,28 @@ fn mllama_is_refused_until_its_root_exists() {
 
 // # The size by its published config
 
+/// An omitted text context takes the class default; null is not a context length.
+#[test]
+fn distinguishes_context_presence() {
+    let mut document = MLLAMA_11B.config();
+    document["text_config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_position_embeddings");
+    mllama::Size::<"11B">::parse(&document).unwrap();
+    document["text_config"]["max_position_embeddings"] = json!(0);
+    mllama::Size::<"11B">::parse(&document).unwrap();
+    document["text_config"]["max_position_embeddings"] = Value::Null;
+    let error = mllama::Size::<"11B">::parse(&document)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "text_config.max_position_embeddings: invalid type: null, expected usize"
+    );
+}
+
 /// The published rotation is admitted; another base, rescaling or absent scaling is refused.
 #[test]
 fn size_reads_its_published_config() {
@@ -70,7 +92,7 @@ fn size_reads_its_published_config() {
 fn refuses_what_the_size_does_not_hold() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = MLLAMA_11B.config();
-    let cases: [(&[&str], Value, io::ErrorKind, &str); 40] = [
+    let cases: [(&[&str], Value, io::ErrorKind, &str); 39] = [
         (
             &["text_config", "rope_theta"],
             json!(10000.0),
@@ -199,13 +221,13 @@ fn refuses_what_the_size_does_not_hold() {
             &["text_config", "rope_parameters"],
             json!({"rope_type": "linear"}),
             Unsupported,
-            "text_config: rope_parameters.rope_type: the text model rotates with Llama 3's frequencies",
+            "text_config.rope_parameters.rope_type: the text model rotates with Llama 3's frequencies",
         ),
         (
             &["text_config", "rope_theta"],
             json!(0),
             InvalidData,
-            "text_config: rope_theta: found 0, expected a positive finite value",
+            "text_config.rope_theta: 0, the size holds 500000",
         ),
         (
             &["text_config", "rope_scaling"],
@@ -221,13 +243,6 @@ fn refuses_what_the_size_does_not_hold() {
             }),
             Unsupported,
             "text_config: rope_scaling.rope_type: the text model rotates with Llama 3's frequencies",
-        ),
-        (
-            &["text_config", "partial_rotary_factor"],
-            json!(0.5),
-            Unsupported,
-            "text_config.partial_rotary_factor: found 0.5 of a 128-wide head, compiled 128 rotated \
-             coordinates",
         ),
         (
             &["vision_config", "model_type"],

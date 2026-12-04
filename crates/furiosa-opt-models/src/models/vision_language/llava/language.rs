@@ -1,8 +1,8 @@
 //! The language decoder uses the checkpoint's Llama namespace and dense projections.
 
 use crate::models::config::{
-    self, Positive,
-    scaling::{Defaults, Kind, Spectrum},
+    Positive,
+    scaling::{Kind, Spectrum},
 };
 use crate::models::decoder::attention::Qwen2Layer;
 use crate::modules::{attention, feedforward::glu::Glu, language};
@@ -21,6 +21,7 @@ use crate::tensor::mapping::Reshape;
 use crate::{Module, Sequential};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
+use serde_json::Value;
 use std::io;
 
 /// Token lookup, causal decoder stack, final normalization, and vocabulary head.
@@ -128,6 +129,9 @@ axes![Queries = 32, Vocabulary = 32064, Windows = 8];
 /// The `rms_norm_eps` the decoder is compiled with.
 pub(super) const EPSILON: f32 = 1e-5;
 
+/// `rope_theta`: the base of the decoder's rotation.
+const THETA: Positive = Positive::new(10000.0);
+
 /// `max_position_embeddings`: the positions the decoder serves.
 const POSITIONS: usize = 4096;
 
@@ -145,34 +149,21 @@ pub struct Config {
     head_dim: Option<usize>,
     vocab_size: usize,
     rms_norm_eps: f64,
-    #[serde(flatten, deserialize_with = "config::context::<_, 2048>")]
     max_position_embeddings: usize,
-    #[serde(flatten, deserialize_with = "Config::spectrum")]
-    rope: Spectrum,
+    rope_theta: Option<f64>,
+    rope_scaling: Option<Value>,
+    rope_parameters: Option<Rope>,
     hidden_act: String,
     attention_bias: bool,
     mlp_bias: bool,
     tie_word_embeddings: bool,
 }
 
-/// `LlamaConfig`'s: Transformers' default base.
-impl Defaults for Config {
-    const THETA: Positive = Positive::new(10000.0);
-    const CONTEXT: Option<usize> = Some(2048);
-
-    fn admit(field: &str, kind: &str) -> Result<(), String> {
-        match kind {
-            "default" => Ok(()),
-            _ => Err(format!(
-                "unsupported: {field}{}: the decoder rotates without scaling",
-                if field == "rope_parameters" {
-                    ".rope_type"
-                } else {
-                    ""
-                }
-            )),
-        }
-    }
+/// A rotation as Transformers 5 writes it: its type and its base.
+#[derive(Deserialize)]
+pub struct Rope {
+    rope_type: String,
+    rope_theta: Option<f64>,
 }
 
 /// `LlamaConfig`'s defaults, the model type a LLaVA config's text half names when it names none.
@@ -189,8 +180,9 @@ impl Default for Config {
             vocab_size: 32000,
             rms_norm_eps: 1e-6,
             max_position_embeddings: 2048,
-            rope: Self::spectrum(serde_json::Value::Object(Default::default()))
-                .expect("a configuration naming no rotary field rotates by its class's base"),
+            rope_theta: None,
+            rope_scaling: None,
+            rope_parameters: None,
             hidden_act: "silu".into(),
             attention_bias: false,
             mlp_bias: false,
@@ -202,7 +194,7 @@ impl Default for Config {
 impl Config {
     /// Refuses a text config the decoder does not serve: a value it does not hold is invalid, a
     /// feature it does not have unsupported.
-    pub fn check(&self) -> io::Result<()> {
+    pub fn check(&self) -> io::Result<Spectrum> {
         let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
         let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
         if self.model_type != "llama" {
@@ -253,6 +245,17 @@ impl Config {
                 self.rms_norm_eps
             )));
         }
+        let rope = self.rope_parameters.as_ref();
+        let held = f64::from(THETA.get());
+        let theta = rope
+            .and_then(|rope| rope.rope_theta)
+            .or(self.rope_theta)
+            .unwrap_or(held);
+        if theta != held {
+            return Err(invalid(format!(
+                "rope_theta: {theta}, the decoder holds {held}"
+            )));
+        }
         if self.tie_word_embeddings {
             return Err(invalid(
                 "tie_word_embeddings: true, the decoder's head is its own".into(),
@@ -263,35 +266,24 @@ impl Config {
                 "max_position_embeddings: past the decoder's 4096 positions",
             ));
         }
-        if config::compiled(
-            "rope_theta",
-            self.rope.declaration().base.unwrap_or(10000.0),
-            10000.0,
-        )
-        .is_err()
-        {
-            return Err(invalid(format!(
-                "rope_theta: {}, the decoder holds 10000",
-                self.rope.theta().get()
-            )));
-        }
-        let declaration = self.rope.declaration();
-        if declaration.scaling {
-            return Err(unsupported(
-                "rope_scaling: the decoder rotates without scaling",
-            ));
-        }
-        match self.rope.kind() {
-            Kind::Default => {}
-            Kind::Linear { .. } | Kind::Proportional { .. } | Kind::Llama3(_) | Kind::Yarn(_) => {
+        match (
+            self.rope_scaling.as_ref(),
+            rope.map(|rope| rope.rope_type.as_str()),
+        ) {
+            (Some(Value::Null) | None, None | Some("default")) => {}
+            (Some(Value::Null) | None, Some(_)) => {
                 return Err(unsupported(
                     "rope_parameters.rope_type: the decoder rotates without scaling",
                 ));
             }
+            (Some(_), _) => {
+                return Err(unsupported(
+                    "rope_scaling: the decoder rotates without scaling",
+                ));
+            }
         }
-        self.rope.bind::<Head, Head>()?;
         match (self.hidden_act.as_str(), self.attention_bias, self.mlp_bias) {
-            ("silu", false, false) => Ok(()),
+            ("silu", false, false) => Ok(Spectrum::new(THETA, Kind::Default)),
             ("silu", true, _) => Err(unsupported(
                 "attention_bias: the decoder projects without biases",
             )),
@@ -302,30 +294,5 @@ impl Config {
                 "hidden_act: the decoder's feed-forward is SiLU",
             )),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    /// The declared context supplies YaRN's trained context before family admission.
-    #[test]
-    fn shares_declared_context() {
-        let error = Config::spectrum(json!({
-            "max_position_embeddings": 4096,
-            "rope_scaling": {"rope_type": "yarn", "factor": 2.0}
-        }))
-        .unwrap_err();
-        assert!(error.to_string().contains("rotates without scaling"));
-    }
-
-    #[test]
-    fn defaults_missing_base() {
-        let config: Config = config::parse(&json!({"max_position_embeddings": 4096})).unwrap();
-        let pairs = config.rope.bind::<Head, Head>().unwrap();
-        assert_eq!(config.rope.theta().get(), 10000.0);
-        assert!((pairs.pairs()[1] - 10000.0f32.powf(-2.0 / 128.0)).abs() < 1e-7);
     }
 }

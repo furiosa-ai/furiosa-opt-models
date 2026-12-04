@@ -164,10 +164,8 @@ impl TryFrom<Option<de::IgnoredAny>> for Absent {
 pub struct Positive(f32);
 
 impl Positive {
-    /// A value the code fixes, such as a compiled base; a constant that is not positive and
-    /// finite fails the build.
-    pub const fn new(value: f32) -> Self {
-        assert!(value.is_finite() && value > 0.0, "a positive finite value");
+    pub(crate) const fn new(value: f32) -> Self {
+        assert!(value.is_finite() && value > 0.0);
         Self(value)
     }
 
@@ -331,17 +329,6 @@ pub fn declared<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NonZeroUsi
         max_position_embeddings: NonZeroUsize,
     }
     flattened(deserializer).map(|declared: Declared| declared.max_position_embeddings)
-}
-
-pub fn context<'de, D: Deserializer<'de>, const DEFAULT: usize>(
-    deserializer: D,
-) -> Result<usize, D::Error> {
-    #[derive(Deserialize)]
-    struct Declared {
-        max_position_embeddings: Option<usize>,
-    }
-    flattened(deserializer)
-        .map(|declared: Declared| declared.max_position_embeddings.unwrap_or(DEFAULT))
 }
 
 /// Deserializes a flattened language part: the `text_config` a multimodal checkpoint nests, else

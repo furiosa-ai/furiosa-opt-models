@@ -9,12 +9,12 @@
 
 use crate::models::Family;
 use crate::models::config::{
-    self, Positive,
-    scaling::{Defaults, Kind, Spectrum},
+    Positive,
+    scaling::{self, Kind, Spectrum},
 };
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
-use std::io;
+use std::{io, num::NonZeroUsize};
 
 use crate::modules::{language, multimodal, residual, transformer};
 use crate::ops::pointwise::activation::Tanh;
@@ -121,6 +121,16 @@ const GLOBAL_LAYERS: usize = 8;
 /// `rms_norm_eps` of the text model and `norm_eps` of the image tower.
 const EPSILON: f32 = 1e-5;
 
+/// `rope_theta`: the base of the text model's rotation.
+const THETA: Positive = Positive::new(500000.0);
+
+const FACTOR: Positive = Positive::new(8.0);
+const HIGH_FACTOR: Positive = Positive::new(4.0);
+const LOW_FACTOR: Positive = Positive::new(1.0);
+
+/// `original_max_position_embeddings`: the context the frequencies were trained at.
+const ORIGINAL_POSITIONS: NonZeroUsize = NonZeroUsize::new(8192).unwrap();
+
 /// `max_position_embeddings`: the positions the text model serves.
 const POSITIONS: usize = 131072;
 
@@ -159,57 +169,24 @@ pub struct Text {
     vocab_size: usize,
     cross_attention_layers: Vec<usize>,
     rms_norm_eps: f64,
-    #[serde(flatten, deserialize_with = "Text::spectrum")]
-    rope: Spectrum,
-    #[serde(flatten, deserialize_with = "config::context::<_, 131072>")]
+    rope_theta: Option<f64>,
+    rope_scaling: Option<Rope>,
+    rope_parameters: Option<Rope>,
     max_position_embeddings: usize,
     hidden_act: String,
     tie_word_embeddings: bool,
 }
 
-/// `MllamaTextConfig`'s: its `default_theta`.
-impl Defaults for Text {
-    const THETA: Positive = Positive::new(500000.0);
-    const CONTEXT: Option<usize> = Some(131072);
-
-    fn admit(field: &str, kind: &str) -> Result<(), String> {
-        match kind {
-            "default" | "llama3" => Ok(()),
-            _ => Err(format!(
-                "unsupported: {field}.rope_type: the text model rotates with Llama 3's frequencies"
-            )),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    /// The declared context supplies YaRN's trained context before family admission.
-    #[test]
-    fn shares_declared_context() {
-        let error = Text::spectrum(json!({
-            "max_position_embeddings": 8192,
-            "rope_scaling": {"rope_type": "yarn", "factor": 2.0}
-        }))
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("rotates with Llama 3's frequencies")
-        );
-    }
-
-    #[test]
-    fn defaults_missing_base() {
-        let text: Text = config::parse(&json!({"max_position_embeddings": 131072})).unwrap();
-        assert_eq!(text.rope.theta().get(), 500000.0);
-        let pairs = text.rope.bind::<Head, Head>().unwrap();
-        assert!((pairs.pairs()[1] - 500000.0f32.powf(-2.0 / 128.0)).abs() < 1e-7);
-        assert_eq!(text.check().unwrap_err().kind(), io::ErrorKind::InvalidData);
-    }
+/// A rotation's frequencies: Llama 3's, which stretch the low frequencies by `factor`.
+#[derive(Deserialize)]
+pub struct Rope {
+    #[serde(alias = "type")]
+    rope_type: String,
+    rope_theta: Option<f64>,
+    factor: Option<f64>,
+    high_freq_factor: Option<f64>,
+    low_freq_factor: Option<f64>,
+    original_max_position_embeddings: Option<usize>,
 }
 
 /// The image tower's `vision_config`; an absent key holds `MllamaVisionConfig`'s default.
@@ -247,8 +224,9 @@ impl Default for Text {
             vocab_size: 128256,
             cross_attention_layers: text::CROSS.to_vec(),
             rms_norm_eps: 1e-5,
-            rope: Self::spectrum(serde_json::Value::Object(Default::default()))
-                .expect("a configuration naming no rotary field rotates by its class's base"),
+            rope_theta: None,
+            rope_scaling: None,
+            rope_parameters: None,
             max_position_embeddings: 131072,
             hidden_act: "silu".into(),
             tie_word_embeddings: false,
@@ -283,7 +261,7 @@ impl Default for Vision {
 impl Text {
     /// Refuses a text config the size does not serve: a value it does not hold is invalid, a
     /// feature it does not have unsupported.
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> io::Result<Spectrum> {
         let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
         let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
         if self.model_type != "mllama_text_model" {
@@ -342,62 +320,92 @@ impl Text {
                 "hidden_act: the text model's feed-forward is SiLU",
             ));
         }
-        let declaration = self.rope.declaration();
-        if !declaration.scaling && !declaration.parameters {
-            return Err(invalid(
-                "rope_scaling: absent, the size rotates with Llama 3's frequencies".into(),
-            ));
-        }
-        let key = if declaration.parameters {
-            "rope_parameters"
-        } else {
-            "rope_scaling"
-        };
-        let scaling = match self.rope.kind() {
-            Kind::Llama3(scaling) => scaling,
-            Kind::Default | Kind::Linear { .. } | Kind::Proportional { .. } | Kind::Yarn(_) => {
-                return Err(unsupported(&format!(
-                    "{key}.rope_type: the text model rotates with Llama 3's frequencies"
-                )));
+        let (key, rope) = match (&self.rope_parameters, &self.rope_scaling) {
+            (Some(rope), _) => ("rope_parameters", rope),
+            (None, Some(rope)) => ("rope_scaling", rope),
+            (None, None) => {
+                return Err(invalid(
+                    "rope_scaling: absent, the size rotates with Llama 3's frequencies".into(),
+                ));
             }
         };
-        for (name, found, held) in [
-            ("factor", declaration.factor.unwrap_or(f64::NAN), 8.0),
-            (
-                "high_freq_factor",
-                declaration.high.unwrap_or(f64::NAN),
-                4.0,
-            ),
-            ("low_freq_factor", declaration.low.unwrap_or(f64::NAN), 1.0),
-        ] {
-            if config::compiled(name, found, held).is_err() {
+        if rope.rope_type != "llama3" {
+            return Err(unsupported(&format!(
+                "{key}.rope_type: the text model rotates with Llama 3's frequencies"
+            )));
+        }
+        let shown = |value: Option<f64>| value.map_or("absent".into(), |value| value.to_string());
+        let factors = [
+            ("factor", rope.factor, FACTOR),
+            ("high_freq_factor", rope.high_freq_factor, HIGH_FACTOR),
+            ("low_freq_factor", rope.low_freq_factor, LOW_FACTOR),
+        ];
+        if let Some((name, declared, held)) = factors
+            .into_iter()
+            .find(|(_, declared, held)| *declared != Some(f64::from(held.get())))
+        {
+            return Err(invalid(format!(
+                "{key}.{name}: {}, the size holds {}",
+                shown(declared),
+                held.get()
+            )));
+        }
+        match rope.original_max_position_embeddings {
+            Some(original) if original == ORIGINAL_POSITIONS.get() => {}
+            original => {
                 return Err(invalid(format!(
-                    "{key}.{name}: {found}, the size holds {held}"
+                    "{key}.original_max_position_embeddings: {}, the size holds \
+                     {ORIGINAL_POSITIONS}",
+                    original.map_or("absent".into(), |original| original.to_string())
                 )));
             }
         }
-        if !declaration.original || scaling.original.get() != 8192 {
-            return Err(invalid(format!(
-                "{key}.original_max_position_embeddings: {}, the size holds 8192",
-                if declaration.original {
-                    scaling.original.get().to_string()
-                } else {
-                    "absent".into()
-                }
-            )));
+        let held = f64::from(THETA.get());
+        match rope.rope_theta.or(self.rope_theta) {
+            Some(theta) if theta == held => Ok(Spectrum::new(
+                THETA,
+                Kind::Llama3(scaling::Config {
+                    factor: FACTOR,
+                    low: LOW_FACTOR,
+                    high: HIGH_FACTOR,
+                    original: ORIGINAL_POSITIONS,
+                }),
+            )),
+            theta => Err(invalid(format!(
+                "rope_theta: {}, the size holds {held}",
+                shown(theta)
+            ))),
         }
-        if declaration.base != Some(500000.0) {
-            return Err(invalid(format!(
-                "rope_theta: {}, the size holds 500000",
-                if declaration.theta {
-                    self.rope.theta().get().to_string()
-                } else {
-                    "absent".into()
-                }
-            )));
-        }
-        self.rope.bind::<Head, Head>()?;
-        config::compiled("attention_factor", self.rope.amplitude(), 1.0).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Only an explicit trained context establishes the text model's Llama 3 rotation.
+    #[test]
+    fn requires_trained_context() {
+        let mut document = json!({
+            "rope_theta": 500000, "max_position_embeddings": 8192,
+            "rope_scaling": {"rope_type": "llama3", "factor": 8,
+                "high_freq_factor": 4, "low_freq_factor": 1},
+        });
+        let text: Text = crate::models::config::parse(&document).unwrap();
+        let error = text.check().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "rope_scaling.original_max_position_embeddings: absent, the size holds 8192"
+        );
+
+        document["max_position_embeddings"] = json!(32768);
+        document["rope_scaling"]["original_max_position_embeddings"] = json!(8192);
+        let text: Text = crate::models::config::parse(&document).unwrap();
+        let spectrum = text.check().unwrap();
+        let pairs = spectrum.bind::<Head, Head>().unwrap();
+        assert!((pairs.pairs()[63] - 500000.0f32.powf(-126.0 / 128.0) / 8.0).abs() < 1e-11);
     }
 }
 
