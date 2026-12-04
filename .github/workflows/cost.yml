@@ -1,0 +1,17 @@
+name: cost
+
+on: workflow_call
+
+permissions: {actions: read, contents: read}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out cost report
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Summarize gate time
+        continue-on-error: true
+        uses: ./.github/actions/report/cost

@@ -1,0 +1,80 @@
+name: cost
+description: Summarize the gate's wall time and cache activity for a CI attempt.
+inputs:
+  api-key: {description: Datadog API key for trusted reports., default: ''}
+outputs:
+  line:
+    description: Gate cost in one line.
+    value: ${{ steps.summarize.outputs.line }}
+  jobs:
+    description: Path to the source attempt's latest jobs.
+    value: ${{ steps.summarize.outputs.jobs }}
+runs:
+  using: composite
+  steps:
+    - name: Read CI jobs and summarize cost
+      id: summarize
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN_ID: ${{ github.event.workflow_run.id || github.run_id }}
+        ATTEMPT: ${{ github.event.workflow_run.run_attempt || github.run_attempt }}
+      run: |
+        directory=$(mktemp -d)
+        endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+        gh api "$endpoint/attempts/$ATTEMPT" > "$directory/run.json"
+        gh api --paginate "$endpoint/jobs?filter=all&per_page=100" --jq '.jobs[]' |
+          jq -s --argjson attempt "$ATTEMPT" 'map(select(.run_attempt <= $attempt))
+            | group_by(.name) | map(max_by(.run_attempt))' > "$directory/jobs.json"
+        printf 'jobs=%s/jobs.json\n' "$directory" >> "$GITHUB_OUTPUT"
+        if ! group=$(jq -er '[.[] | .name | split(" / ") | select(length >= 3)
+            | first | select(IN("pr", "nightly", "main", "release"))] | first' "$directory/jobs.json"); then
+          group=$(jq -er 'if .event == "merge_group" or .event == "pull_request" then "pr"
+            elif .event == "schedule" then "nightly"
+            elif .event == "push" and .head_branch == "main" then "main"
+            elif .event == "push" then "release" else empty end' "$directory/run.json") || exit 0
+        fi
+        gh api --paginate "$endpoint/artifacts?per_page=100" --jq '.artifacts[]' |
+          jq -sr --argjson attempt "$ATTEMPT" 'map(select(.expired == false and .size_in_bytes < 8192)
+            | . + (.name | capture("^cost-(?<job>rust|python)-(?<attempt>[0-9]+)$"))
+            | .attempt |= tonumber | select(.attempt == $attempt)) | unique_by(.job)[] | [.job, .id] | @tsv' |
+          while IFS=$'\t' read -r job id; do
+            if ! gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$directory/cost.zip" ||
+                ! unzip -p "$directory/cost.zip" cost.json | head -c 4096 |
+                jq -cse --arg job "$job" 'def counter: type == "number" and . >= 0 and . < 1000000000 and floor == .;
+                  if length != 1 then empty else .[0] | select(type == "object") |
+                    {job: $job, kernels: (.kernels | select(. == null or counter)),
+                     misses: (.misses | select(. == null or counter))} end'; then
+              echo "::warning::Ignoring malformed build cost for $job" >&2
+            fi
+          done > "$directory/counters.jsonl"
+        jq --slurpfile run "$directory/run.json" --slurpfile counters "$directory/counters.jsonl" \
+          --arg group "$group" --arg attempt "$ATTEMPT" -f "$GITHUB_ACTION_PATH/measure.jq" \
+          "$directory/jobs.json" > "$directory/metrics.json"
+        line=$(jq -r 'def elapsed: if . == null then "unavailable"
+            else "\(. / 60 | floor)m \(. % 60)s" end;
+          ({pr: "PR", merge_queue: "Merge queue", main: "Main", nightly: "Nightly", release: "Release"}[.pipeline])
+          + " \(if .green then "green" else .conclusion end) · wall: \(.wall_s | elapsed) · queue: \(.queue_s | elapsed)"
+          + " (\(.temperature): \(.kernels // "unknown") kernels compiled, \(.sccache_misses // "unknown") sccache misses)"' "$directory/metrics.json")
+        printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+        printf 'line=%s\nmetrics=%s/metrics.json\n' "$line" "$directory" >> "$GITHUB_OUTPUT"
+    - name: Publish CI cost to Datadog
+      if: inputs.api-key != '' && steps.summarize.outputs.metrics != ''
+      shell: bash
+      env:
+        DATADOG_API_KEY: ${{ inputs.api-key }}
+        METRICS: ${{ steps.summarize.outputs.metrics }}
+      run: |
+        jq '["pipeline:\(.pipeline)", "temperature:\(.temperature)", "event:\(.event)",
+           "attempt:\(.attempt)", "run:\(.run)", "conclusion:\(.conclusion)"] as $tags |
+          def metric($name; $workflow; $value): select($value != null) |
+            {metric: "furiosa_opt.ci.\($name)", type: 3, tags: ($tags + ["workflow:\($workflow)"]),
+             points: [{timestamp: (now | floor), value: $value}]};
+          {series: [metric("wall_s"; "pipeline"; .wall_s), metric("attempt_wall_s"; "pipeline"; .attempt_wall_s),
+            metric("queue_s"; "pipeline"; .queue_s), metric("kernels_compiled"; "build"; .kernels),
+            metric("sccache_misses"; "build"; .sccache_misses),
+            (.workflows[] | metric("wall_s"; .workflow; .wall_s))]}' "$METRICS" > "$METRICS.series"
+        if jq -e '.series | length > 0' "$METRICS.series" > /dev/null; then
+          curl --fail-with-body -sS https://api.us3.datadoghq.com/api/v2/series \
+            -H "DD-API-KEY: $DATADOG_API_KEY" -H 'Content-Type: application/json' --data-binary @"$METRICS.series"
+        fi
