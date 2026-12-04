@@ -238,10 +238,11 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let factor = HostTensor::<f32, m![1 # 8]>::from_vec([1.3; 8])
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
+        let factor =
+            HostTensor::<f32, m![1 # 8]>::from_vec([1.3, 0.5, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
         let (owned, query, key) = launch(scaled, (&mut device, (query, key), factor))
             .await
             .unwrap();
