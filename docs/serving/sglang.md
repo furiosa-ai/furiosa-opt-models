@@ -1,5 +1,6 @@
 # SGLang options
 
+{# Select the pinned Qwen3 reranker classification row for this command. #}
 {% set score_head = benchmarks.models | selectattr("doc", "equalto", "qwen3-reranker") | selectattr("task", "equalto", "classification") | first %}
 This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
 [Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
