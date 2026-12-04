@@ -247,6 +247,7 @@ def test_releases_the_cache_alone(llm: LLM) -> None:
     assert answers(llm) == expected
 
 
+@pytest.mark.feature("Reload weights")
 @pytest.mark.feature("Sleep mode")
 def test_keeps_the_weights_when_a_reload_cannot_read(llm: LLM, files: Path) -> None:
     """A reload whose checkpoint files cannot be read keeps the served weights."""
@@ -256,6 +257,7 @@ def test_keeps_the_weights_when_a_reload_cannot_read(llm: LLM, files: Path) -> N
     assert answers(llm) == expected
 
 
+@pytest.mark.feature("Reload weights")
 @pytest.mark.feature("Sleep mode")
 def test_reloads_without_room_for_a_second_copy(llm: LLM) -> None:
     """A reload frees the served weights' device memory before it loads the new ones, so it loads
@@ -272,6 +274,7 @@ def test_reloads_without_room_for_a_second_copy(llm: LLM) -> None:
     assert answers(llm) == expected
 
 
+@pytest.mark.feature("Reload weights")
 @pytest.mark.feature("Sleep mode")
 def test_reloads_again_after_a_failed_load(llm: LLM, files: Path) -> None:
     """A reload whose checkpoint lacks the model's tensors leaves the engine awake without
@@ -289,6 +292,7 @@ def test_reloads_again_after_a_failed_load(llm: LLM, files: Path) -> None:
     assert answers(llm) == expected
 
 
+@pytest.mark.feature("Reload weights")
 @pytest.mark.feature("Sleep mode")
 def test_restores_the_weights_a_failed_reload_dropped(llm: LLM, files: Path) -> None:
     """A failed reload keeps the copy of the weights it dropped, so level 1 wakes to them while
@@ -302,6 +306,7 @@ def test_restores_the_weights_a_failed_reload_dropped(llm: LLM, files: Path) -> 
     assert answers(llm) == expected
 
 
+@pytest.mark.feature("Reload weights")
 @pytest.mark.feature("Sleep mode")
 @pytest.mark.parametrize(
     ("option", "value"),

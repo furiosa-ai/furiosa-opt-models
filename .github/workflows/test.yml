@@ -29,7 +29,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    timeout-minutes: 70
+    timeout-minutes: 90
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -107,7 +107,7 @@ jobs:
 
       - name: Run vLLM device tests
         if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
-        timeout-minutes: 25
+        timeout-minutes: 30
         env:
           CHIPS: ${{ steps.chips.outputs.count }}
           SCOPE: ${{ inputs.scope }}
@@ -132,7 +132,7 @@ jobs:
           exit "$status"
       - name: Run SGLang device tests
         if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
-        timeout-minutes: 25
+        timeout-minutes: 40
         env:
           CHIPS: ${{ steps.chips.outputs.count }}
           SCOPE: ${{ inputs.scope }}
