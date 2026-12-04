@@ -113,7 +113,23 @@ jobs:
           SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: if-necessary-or-explicit
-        run: bash .github/actions/test/framework.sh vllm
+        run: |
+          uv venv --python 3.11 .venv-vllm
+          uv pip install --python .venv-vllm/bin/python products/furiosa_opt_engine-*.whl \
+            "$(compgen -G 'products/furiosa_opt_vllm-*.whl')[test]"
+          export PATH="$PWD/.venv-vllm/bin:$PATH"
+          status=0
+          for n in 1 2 4 8; do
+            ((n <= CHIPS)) || continue
+            marker="chips$n"
+            ((n > 1)) || marker='not (chips2 or chips4 or chips8)'
+            code=0
+            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((CHIPS / n))" --dist loadfile \
+              integrations/furiosa-opt-vllm/tests || code=$?
+            # A class above one chip may have no tests; an empty one-chip class is a failure.
+            ((n > 1 && code == 5)) || ((code == 0)) || status=$code
+          done
+          exit "$status"
       - name: Run SGLang device tests
         if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
         timeout-minutes: 25
@@ -122,7 +138,23 @@ jobs:
           SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: allow
-        run: bash .github/actions/test/framework.sh sglang
+        run: |
+          uv venv --python 3.11 .venv-sglang
+          uv pip install --python .venv-sglang/bin/python products/furiosa_opt_engine-*.whl \
+            "$(compgen -G 'products/furiosa_opt_sglang-*.whl')[test]"
+          export PATH="$PWD/.venv-sglang/bin:$PATH"
+          status=0
+          for n in 1 2 4 8; do
+            ((n <= CHIPS)) || continue
+            marker="chips$n"
+            ((n > 1)) || marker='not (chips2 or chips4 or chips8)'
+            code=0
+            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((CHIPS / n))" --dist loadfile \
+              integrations/furiosa-opt-sglang/tests || code=$?
+            # A class above one chip may have no tests; an empty one-chip class is a failure.
+            ((n > 1 && code == 5)) || ((code == 0)) || status=$code
+          done
+          exit "$status"
 
   run:
     needs: device
