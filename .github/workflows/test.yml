@@ -23,7 +23,7 @@ env:
 
 jobs:
   device:
-    runs-on: furiosa-opt-models-rngd4-container
+    runs-on: furiosa-opt-models-rngd8-container
     container:
       image: ghcr.io/${{ github.repository }}-runner:latest
       credentials:
