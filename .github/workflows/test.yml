@@ -73,7 +73,7 @@ jobs:
           LD_LIBRARY_PATH: ${{ steps.python.outputs.lib }}
           PYTHONHOME: ${{ steps.python.outputs.home }}
           PYTHONPATH: ${{ steps.python.outputs.packages }}
-        run: cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 4 --retries 2 --no-fail-fast -E 'not test(/_forward$/)'
+        run: cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . --run-ignored all -E 'not test(/_forward$/)'
 
   frameworks:
     name: ${{ matrix.framework }}
