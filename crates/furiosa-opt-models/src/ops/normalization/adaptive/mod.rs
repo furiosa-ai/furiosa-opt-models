@@ -7,7 +7,7 @@
 use crate::Op;
 use crate::load::Load;
 use crate::ops::index::packed::{Join, Packed, Rows, Table};
-use crate::ops::normalization::{Lanes, Scale, Squares, Widen};
+use crate::ops::normalization::{Lanes, Scale, Squares};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::residency::Residency;
 use blocks::Block;
@@ -294,8 +294,7 @@ where
         device: &mut Device,
         (input, (shift, scale)): (&'x Rows<R, Width, X>, &'s Shift<Width, X>),
     ) -> Self::Output {
-        let weight: Feature<bf16, Width, X> = self.weight.tensor().view().to_dm(&mut device.tdma);
-        let weight = weight.widen::<Width, 8>(&mut device.sub);
+        let weight = <Strips<R> as Tiling<R, Width>>::operand(device, self.weight.tensor().view());
         let scale: Feature<bf16, Width, X> = scale.view().to_dm(&mut device.tdma);
         let gain: Operand<Width, X> = device
             .main
@@ -310,8 +309,7 @@ where
             .vector_widen_concat::<m![Width % 128 / 8], m![Width % 8]>()
             .vector_final()
             .to_vrf(&mut device.sub);
-        let shift: Feature<bf16, Width, X> = shift.view().to_dm(&mut device.tdma);
-        let shift = shift.widen::<Width, 8>(&mut device.sub);
+        let shift = <Strips<R> as Tiling<R, Width>>::operand(device, shift.view());
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
             let rows: Tile<bf16, Width, X> = Strips::<R>::tile(input, tile).to_dm(&mut device.tdma);
