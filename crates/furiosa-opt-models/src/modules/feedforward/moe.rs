@@ -858,51 +858,57 @@ mod tests {
         (router, mlp, logits, input)
     }
 
-    /// A block whose experts split whole over two or four chips gives, on every chip, the BF16 rows
-    /// of the block of every expert on one chip, bit for bit: the chips' rows add exactly, then
-    /// every chip folds them as one chip does. On four chips a chip holds fewer experts than a row
-    /// selects, and on both a stand-in's projection overflows.
-    #[tokio::test(flavor = "current_thread")]
-    async fn splits_the_experts_over_chips_as_one_chip_sums_them() {
-        let _lease = DEVICE.lock().await;
-        let values = Values::new();
-        let unsplit = {
-            let mut device = Device::new(one.topology()).unwrap();
-            let (router, mlp, logits, input) = operands::<8, Chip>(&mut device, &values).await;
-            let rows = launch(one, (&mut device, &router, &mlp, &logits, &input)).await;
-            (rows
-                .unwrap()
-                .to_host::<m![Eight, Model]>(&mut device.pdma)
-                .await)
-                .unwrap()
-                .into_vec()
-        };
-        let bits = |values: &[bf16]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        assert!((unsplit.iter()).all(|v| v.to_f32().is_finite() && v.to_f32() != 0.0));
-        let split = {
-            let mut device = Device::new(two.topology()).unwrap();
-            let (router, mlp, logits, input) = operands::<4, Chips<2>>(&mut device, &values).await;
-            let rows = launch(two, (&mut device, &router, &mlp, &logits, &input)).await;
-            (rows
-                .unwrap()
-                .to_host::<m![{ Chips<2> }, Eight, Model]>(&mut device.pdma)
-                .await)
-                .unwrap()
-                .into_vec()
-        };
-        assert_eq!(bits(&split), bits(&unsplit.repeat(2)), "two chips");
-        let split = {
-            let mut device = Device::new(four.topology()).unwrap();
-            let (router, mlp, logits, input) = operands::<2, Chips<4>>(&mut device, &values).await;
-            let rows = launch(four, (&mut device, &router, &mlp, &logits, &input)).await;
-            (rows
-                .unwrap()
-                .to_host::<m![{ Chips<4> }, Eight, Model]>(&mut device.pdma)
-                .await)
-                .unwrap()
-                .into_vec()
-        };
-        assert_eq!(bits(&split), bits(&unsplit.repeat(4)), "four chips");
+    mod chips4 {
+        use super::*;
+
+        /// A block whose experts split whole over two or four chips gives, on every chip, the BF16 rows
+        /// of the block of every expert on one chip, bit for bit: the chips' rows add exactly, then
+        /// every chip folds them as one chip does. On four chips a chip holds fewer experts than a row
+        /// selects, and on both a stand-in's projection overflows.
+        #[tokio::test(flavor = "current_thread")]
+        async fn splits_the_experts_over_chips_as_one_chip_sums_them() {
+            let _lease = DEVICE.lock().await;
+            let values = Values::new();
+            let unsplit = {
+                let mut device = Device::new(one.topology()).unwrap();
+                let (router, mlp, logits, input) = operands::<8, Chip>(&mut device, &values).await;
+                let rows = launch(one, (&mut device, &router, &mlp, &logits, &input)).await;
+                (rows
+                    .unwrap()
+                    .to_host::<m![Eight, Model]>(&mut device.pdma)
+                    .await)
+                    .unwrap()
+                    .into_vec()
+            };
+            let bits = |values: &[bf16]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert!((unsplit.iter()).all(|v| v.to_f32().is_finite() && v.to_f32() != 0.0));
+            let split = {
+                let mut device = Device::new(two.topology()).unwrap();
+                let (router, mlp, logits, input) =
+                    operands::<4, Chips<2>>(&mut device, &values).await;
+                let rows = launch(two, (&mut device, &router, &mlp, &logits, &input)).await;
+                (rows
+                    .unwrap()
+                    .to_host::<m![{ Chips<2> }, Eight, Model]>(&mut device.pdma)
+                    .await)
+                    .unwrap()
+                    .into_vec()
+            };
+            assert_eq!(bits(&split), bits(&unsplit.repeat(2)), "two chips");
+            let split = {
+                let mut device = Device::new(four.topology()).unwrap();
+                let (router, mlp, logits, input) =
+                    operands::<2, Chips<4>>(&mut device, &values).await;
+                let rows = launch(four, (&mut device, &router, &mlp, &logits, &input)).await;
+                (rows
+                    .unwrap()
+                    .to_host::<m![{ Chips<4> }, Eight, Model]>(&mut device.pdma)
+                    .await)
+                    .unwrap()
+                    .into_vec()
+            };
+            assert_eq!(bits(&split), bits(&unsplit.repeat(4)), "four chips");
+        }
     }
 
     #[device(chip = 2)]
@@ -914,99 +920,105 @@ mod tests {
         Reduce::<Parallel<2>>::default().forward(device, (), &mut (), (rows, probabilities))
     }
 
-    /// A split set's weighted rows fold on every chip in choice order, as one chip folds them, where
-    /// the order decides the sum: selections alternate between two chips, and of the terms
-    /// `[2^24 s, s, -2^24 s, s]` the choice-order fold is `s`, the sum of the chips' folds `2 s`.
-    #[tokio::test(flavor = "current_thread")]
-    async fn folds_split_selections_in_choice_order() {
-        let _lease = DEVICE.lock().await;
-        let mut device = Device::new(reduce_two.topology()).unwrap();
-        let negative = bf16::from_f32(-0.0);
-        // Rows 0..4 cancel at every feature, at its own scale and sign; the others are random, a
-        // row of -0 at their first feature.
-        let random_rows = random(Eight::SIZE * Picked::SIZE * Model::SIZE, 0x3c6e);
-        let rows: Vec<bf16> = (0..Eight::SIZE * Picked::SIZE * Model::SIZE)
-            .map(|at| {
-                let (row, k, feature) = (
-                    at / (Picked::SIZE * Model::SIZE),
-                    at / Model::SIZE % Picked::SIZE,
-                    at % Model::SIZE,
-                );
-                let scale =
-                    2f32.powi(feature as i32 % 48 - 24) * if feature % 2 == 0 { 1.0 } else { -1.0 };
-                match (row, k) {
-                    (0..4, _) => {
-                        let [big, small] = [2f32.powi(24) * scale, scale];
-                        let terms = match row % 2 {
-                            0 => [big, small, -big, small],
-                            _ => [small, big, small, -big],
-                        };
-                        bf16::from_f32(terms[k])
+    mod chips2 {
+        use super::*;
+
+        /// A split set's weighted rows fold on every chip in choice order, as one chip folds them, where
+        /// the order decides the sum: selections alternate between two chips, and of the terms
+        /// `[2^24 s, s, -2^24 s, s]` the choice-order fold is `s`, the sum of the chips' folds `2 s`.
+        #[tokio::test(flavor = "current_thread")]
+        async fn folds_split_selections_in_choice_order() {
+            let _lease = DEVICE.lock().await;
+            let mut device = Device::new(reduce_two.topology()).unwrap();
+            let negative = bf16::from_f32(-0.0);
+            // Rows 0..4 cancel at every feature, at its own scale and sign; the others are random, a
+            // row of -0 at their first feature.
+            let random_rows = random(Eight::SIZE * Picked::SIZE * Model::SIZE, 0x3c6e);
+            let rows: Vec<bf16> = (0..Eight::SIZE * Picked::SIZE * Model::SIZE)
+                .map(|at| {
+                    let (row, k, feature) = (
+                        at / (Picked::SIZE * Model::SIZE),
+                        at / Model::SIZE % Picked::SIZE,
+                        at % Model::SIZE,
+                    );
+                    let scale = 2f32.powi(feature as i32 % 48 - 24)
+                        * if feature % 2 == 0 { 1.0 } else { -1.0 };
+                    match (row, k) {
+                        (0..4, _) => {
+                            let [big, small] = [2f32.powi(24) * scale, scale];
+                            let terms = match row % 2 {
+                                0 => [big, small, -big, small],
+                                _ => [small, big, small, -big],
+                            };
+                            bf16::from_f32(terms[k])
+                        }
+                        _ if feature == 0 => negative,
+                        _ => random_rows[at],
                     }
-                    _ if feature == 0 => negative,
-                    _ => random_rows[at],
-                }
-            })
-            .collect();
-        let probabilities: Vec<f32> = (random(Eight::SIZE * Picked::SIZE, 0x5a17).into_iter())
-            .enumerate()
-            .map(|(at, v)| {
-                if at < 4 * Picked::SIZE {
-                    1.0
-                } else {
-                    v.to_f32().abs() + 0.125
-                }
-            })
-            .collect();
-        let expected: Vec<u16> = (0..Eight::SIZE * Model::SIZE)
-            .map(|at| {
-                let (row, feature) = (at / Model::SIZE, at % Model::SIZE);
-                let term = |k: usize| {
-                    let selection = row * Picked::SIZE + k;
-                    probabilities[selection] * rows[selection * Model::SIZE + feature].to_f32()
-                };
-                bf16::from_f32((0..Picked::SIZE).fold(0.0, |sum, k| sum + term(k))).to_bits()
-            })
-            .collect();
-        // Chip `c` holds selection `k` when `k % 2 == c`, as an expert split makes it: -0 elsewhere.
-        let shares: Vec<bf16> = (0..2)
-            .flat_map(|chip| {
-                let rows = &rows;
-                (0..rows.len()).map(
-                    move |at| match at / Model::SIZE % Picked::SIZE % 2 == chip {
-                        true => rows[at],
-                        false => negative,
-                    },
-                )
-            })
-            .collect();
-        let input = HostTensor::<bf16, m![{ Chips<2> }, Eight, Picked, Model]>::from_vec(shares)
-            .to_hbm(&mut device.pdma)
+                })
+                .collect();
+            let probabilities: Vec<f32> = (random(Eight::SIZE * Picked::SIZE, 0x5a17).into_iter())
+                .enumerate()
+                .map(|(at, v)| {
+                    if at < 4 * Picked::SIZE {
+                        1.0
+                    } else {
+                        v.to_f32().abs() + 0.125
+                    }
+                })
+                .collect();
+            let expected: Vec<u16> = (0..Eight::SIZE * Model::SIZE)
+                .map(|at| {
+                    let (row, feature) = (at / Model::SIZE, at % Model::SIZE);
+                    let term = |k: usize| {
+                        let selection = row * Picked::SIZE + k;
+                        probabilities[selection] * rows[selection * Model::SIZE + feature].to_f32()
+                    };
+                    bf16::from_f32((0..Picked::SIZE).fold(0.0, |sum, k| sum + term(k))).to_bits()
+                })
+                .collect();
+            // Chip `c` holds selection `k` when `k % 2 == c`, as an expert split makes it: -0 elsewhere.
+            let shares: Vec<bf16> = (0..2)
+                .flat_map(|chip| {
+                    let rows = &rows;
+                    (0..rows.len()).map(move |at| {
+                        match at / Model::SIZE % Picked::SIZE % 2 == chip {
+                            true => rows[at],
+                            false => negative,
+                        }
+                    })
+                })
+                .collect();
+            let input =
+                HostTensor::<bf16, m![{ Chips<2> }, Eight, Picked, Model]>::from_vec(shares)
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap();
+            let weights = HostTensor::<f32, m![{ Chips<2> }, Eight, Picked]>::from_vec(
+                probabilities.repeat(2),
+            )
+            .to_hbm::<Chips<2>, m![Eight, Picked, 1 # 2]>(&mut device.pdma)
             .await
             .unwrap();
-        let weights =
-            HostTensor::<f32, m![{ Chips<2> }, Eight, Picked]>::from_vec(probabilities.repeat(2))
-                .to_hbm::<Chips<2>, m![Eight, Picked, 1 # 2]>(&mut device.pdma)
+            let sums = launch(reduce_two, (&mut device, &input, &weights))
                 .await
-                .unwrap();
-        let sums = launch(reduce_two, (&mut device, &input, &weights))
-            .await
-            .unwrap()
-            .to_host::<m![{ Chips<2> }, Eight, Model]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        let bits: Vec<u16> = sums.iter().map(|v| v.to_bits()).collect();
-        for (chip, bits) in bits.chunks_exact(expected.len()).enumerate() {
-            let differ: Vec<_> = (bits.iter().zip(&expected).enumerate())
-                .filter(|(_, (got, want))| got != want)
-                .collect();
-            let first = differ.first();
-            assert!(
-                differ.is_empty(),
-                "chip {chip}: {} sums differ, first {first:?}",
-                differ.len()
-            );
+                .unwrap()
+                .to_host::<m![{ Chips<2> }, Eight, Model]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let bits: Vec<u16> = sums.iter().map(|v| v.to_bits()).collect();
+            for (chip, bits) in bits.chunks_exact(expected.len()).enumerate() {
+                let differ: Vec<_> = (bits.iter().zip(&expected).enumerate())
+                    .filter(|(_, (got, want))| got != want)
+                    .collect();
+                let first = differ.first();
+                assert!(
+                    differ.is_empty(),
+                    "chip {chip}: {} sums differ, first {first:?}",
+                    differ.len()
+                );
+            }
         }
     }
 }
