@@ -51,11 +51,12 @@ def checkout(directory: str, revision: str | None) -> str:
 
 
 def text(core: Decoder) -> Model:
-    """A text model over `core`, pooling the last row and normalizing hidden states only."""
+    """A text model over `core`, whose hidden rows use a normalized LAST pooler.
+
+    Score rows bypass the pooler in the embedding adapter.
+    """
     from sglang.srt.layers.pooler import Pooler, PoolingType
 
-    import furiosa_opt_engine as engine
     from furiosa_opt_sglang.generation.model import Model
 
-    normalize = core.model is not None and core.model.output == engine.decoder.Output.HIDDEN
-    return Model(core, Pooler(PoolingType.LAST, normalize=normalize))
+    return Model(core, Pooler(PoolingType.LAST, normalize=True))

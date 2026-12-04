@@ -456,6 +456,11 @@ where
 pub struct Classifier<H: AxisName>(Affine<Weights<H>, Bias>);
 
 impl<H: AxisName> Classifier<H> {
+    /// The score head's label count, retained as the number of loaded weight rows.
+    pub fn num_labels(&self) -> usize {
+        self.0.weight.len()
+    }
+
     /// The scores of the rows `selected` names among a launch's normalized rows `hidden`, label
     /// columns first, into the first rows of `scores`; called once the rows' last effect is issued.
     pub(crate) fn read<Capacity: AxisName>(
