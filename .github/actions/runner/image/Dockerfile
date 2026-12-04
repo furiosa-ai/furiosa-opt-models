@@ -23,3 +23,6 @@ RUN apt-get -o Acquire::Retries=5 update \
         sudo \
         zstd \
     && rm -rf /var/lib/apt/lists/*
+
+COPY install-nextest.sh /tmp/install-nextest.sh
+RUN bash /tmp/install-nextest.sh /usr/local/bin && rm /tmp/install-nextest.sh

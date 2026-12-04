@@ -1,0 +1,11 @@
+name: nextest
+description: Make nextest available while the runner image rolls out.
+runs:
+  using: composite
+  steps:
+    - name: Install nextest if missing
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/nextest"
+        bash .github/actions/runner/image/install-nextest.sh "$RUNNER_TEMP/nextest"
+        echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
