@@ -343,6 +343,8 @@ def validate_options(server_args: ServerArgs) -> None:
     subfolder = (server_args.model_subfolder or "").strip().lower()
     if subfolder not in ("", "fl2va"):
         raise NotImplementedError("Furiosa MiniMax H3 supports only the FL2VA model subfolder")
+    if server_args.model_subfolder is not None:
+        server_args.model_subfolder = "FL2VA"
     if server_args.revision not in (None, _H3_REVISION):
         raise NotImplementedError(f"Furiosa MiniMax H3 requires revision={_H3_REVISION}")
     server_args.revision = _H3_REVISION

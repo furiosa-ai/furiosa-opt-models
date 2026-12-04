@@ -100,7 +100,18 @@ def transformer_inputs(
     if not video_rows or not audio_rows:
         raise ValueError("video and audio row lists must be nonempty")
 
+    try:
+        requests = _field(packed_seq_params, "num_requests")
+    except (AttributeError, TypeError):
+        requests = 1
+    if index(cast(SupportsIndex, requests)) != 1:
+        raise ValueError("transformer accepts one request per call")
     bounds = _indices(_field(packed_seq_params, "cu_seqlens_q"), torch.int32, "packed bounds")
+    live_rows = len(text_rows) + len(audio_rows) + len(video_rows)
+    if len(bounds) != 3 or bounds != [0, live_rows, sequence]:
+        raise ValueError("packed bounds must be [0, live rows, upstream sequence] for one request")
+    if index(cast(SupportsIndex, _field(packed_seq_params, "max_seqlen_q"))) != live_rows:
+        raise ValueError("packed max_seqlen_q must equal the live row count")
     text = len(text_rows)
     refiner = refiner_packed_seq_params
     if (
@@ -144,6 +155,8 @@ def transformer_inputs(
 
     def mask(value: object, count: int, name: str) -> list[bool]:
         flags = _tensor(value, torch.bool, name).flatten()
+        if flags.numel() != count:
+            raise ValueError("update mask must cover selected rows")
         if skip_mask_out_condition:
             return [True] * count
         return cast(list[bool], flags.tolist())
