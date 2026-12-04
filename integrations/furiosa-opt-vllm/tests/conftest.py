@@ -133,6 +133,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "h3: requires --h3, four selected chips, a local H3 checkpoint and private references",
+    )
+
+
 def pytest_sessionstart() -> None:
     # A broken OpenCV import can leave its directory shadowing Python's typing module.
     import_module("cv2")
