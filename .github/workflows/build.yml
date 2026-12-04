@@ -177,7 +177,14 @@ jobs:
         with:
           compilers: aarch64-linux-gnu-gcc
           write: ${{ inputs.cache-write }}
-      - run: uv build crates/furiosa-opt-engine --wheel --out-dir products
+      # The runner ends a step as passed when its stream to the job pod drops, which a long silent
+      # link triggers; a line a minute keeps the stream open.
+      - run: |
+          while sleep 60; do echo "building the engine wheel"; done &
+          status=0
+          uv build crates/furiosa-opt-engine --wheel --out-dir products || status=$?
+          kill %1
+          exit "$status"
         env:
           CARGO: cargo-furiosa-opt
           # PyPI takes only manylinux-tagged Linux wheels, and maturin's PEP 517 build reads the

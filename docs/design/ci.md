@@ -80,5 +80,6 @@ A job may skip only when a pass is recorded for a digest of every input it reads
 
 ## A step passes only with its output
 
-The container runner has reported a pod killed for memory as a passed step.
-A step that produces an artifact therefore checks the artifact exists, as the wheel job does for the engine wheel.
+The container runner ends a step as passed when its stream to the job pod drops, which a step silent for minutes triggers.
+- A long silent step prints a line a minute, as the engine wheel's build does.
+- A step that produces an artifact checks the artifact exists, so a dropped step fails on the next one.
