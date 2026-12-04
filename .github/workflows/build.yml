@@ -234,10 +234,8 @@ jobs:
   python:
     if: inputs.wheel
     needs: compiler
-    runs-on: furiosa-opt-models-container
-    container:
-      image: ${{ needs.compiler.outputs.image }}
-      credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
+    # The container run reports success without producing the engine wheel.
+    runs-on: furiosa-opt-models-runner
     env:
       UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/actions/setup/toolchain/constraints.txt
     timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 20 }}
