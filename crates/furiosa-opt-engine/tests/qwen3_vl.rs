@@ -1,8 +1,6 @@
 //! Qwen3-VL's size reads its published config, whose text model rotates by one multimodal rotation
 //! of interleaved sections, and refuses a rotation the text model does not hold.
 
-#![feature(adt_const_params, unsized_const_params)]
-
 mod common;
 
 use std::io;
