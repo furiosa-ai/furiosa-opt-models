@@ -728,11 +728,30 @@ def test_keeps_native_nvfp4(named: str | None, tmp_path: Path) -> None:
         dtype="bfloat16",
         kv_cache_dtype="bfloat16",
         skip_tokenizer_init=True,
+        enable_prefix_caching=False,
         quantization=named,
     )
     config = arguments.create_engine_config()
     assert config.model_config.quantization == "modelopt_fp4"
     assert config.cache_config.cache_dtype == "bfloat16"
+    assert config.cache_config.enable_prefix_caching is False
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.feature("Native quantized checkpoints")
+def test_vllm_rejects_native_nvfp4_option_on_bf16_checkpoint(served: Path) -> None:
+    """vLLM rejects its native ModelOpt method before it can leave a BF16 checkpoint unchanged."""
+    arguments = EngineArgs(
+        model=str(served),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        quantization="modelopt_fp4",
+    )
+    with pytest.raises(ValidationError) as error:
+        _ = arguments.create_engine_config()
+    cause = error.value.errors()[0].get("ctx", {}).get("error")
+    assert isinstance(cause, ValueError)
+    assert "Cannot find the config file for modelopt_fp4" in str(cause)
 
 
 @pytest.mark.usefixtures("platform_env")

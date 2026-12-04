@@ -145,6 +145,7 @@ def test_accepts_native_nvfp4_checkpoint(quantization: str | None) -> None:
         flags.extend(["--quantization", quantization])
     arguments = prepare_server_args(flags)
     arguments.resolve_once()
+    assert arguments.disable_radix_cache is True
 
 
 @pytest.mark.feature("FP8 KV cache")

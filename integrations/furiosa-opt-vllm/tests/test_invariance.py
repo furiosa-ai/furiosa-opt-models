@@ -7,6 +7,7 @@ from array import array
 from typing import TYPE_CHECKING, Final
 
 import pytest
+from conftest import INVENTORY, parse_options
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 
@@ -21,6 +22,9 @@ if TYPE_CHECKING:
 BUDGET: Final = 128
 REQUEST: Final = [100, 101, 102, 103] * 17
 GREEDY: Final = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+NVFP4_ROW: Final = next(
+    row for row in INVENTORY["models"] if row["id"] == "nvidia/Llama-3.1-8B-Instruct-NVFP4"
+)
 # Prompts beside it: long ones that push its prefill across steps, short ones that decode beside
 # its prefill.
 OTHERS: Final = {
@@ -57,6 +61,34 @@ def llm(request: pytest.FixtureRequest) -> Generator[LLM]:
         model.llm_engine.engine_core.shutdown()
 
 
+@pytest.fixture(scope="module")
+def nvfp4_llm() -> Generator[LLM]:
+    """Serve the inventory's NVFP4 row with the same deterministic scheduler settings."""
+    flags = [
+        *INVENTORY["tasks"][NVFP4_ROW["task"]].get("serve", []),
+        *NVFP4_ROW.get("serve", []),
+        "--revision",
+        NVFP4_ROW["revision"],
+    ]
+    options = parse_options(NVFP4_ROW, flags)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_BATCH_INVARIANT", "1")
+        from vllm import LLM
+
+        model = LLM(
+            **options
+            | {
+                "max_model_len": 256,
+                "max_num_seqs": 16,
+                "max_num_batched_tokens": BUDGET,
+                "enable_chunked_prefill": True,
+                "enable_prefix_caching": False,
+            }
+        )
+        yield model
+        model.llm_engine.engine_core.shutdown()
+
+
 def prompts(before: str, after: str) -> tuple[list[TokensPrompt], int]:
     """The request between three copies of the `before` prompts and the `after` ones, and its
     index."""
@@ -80,6 +112,21 @@ def test_tokens_keep_bits(llm: LLM, before: str, after: str) -> None:
     alone = llm.generate([TokensPrompt(prompt_token_ids=REQUEST)], GREEDY, use_tqdm=False)
     shared, at = prompts(before, after)
     outputs = llm.generate(shared, GREEDY, use_tqdm=False)
+    assert outputs[at].outputs[0].token_ids == alone[0].outputs[0].token_ids
+
+
+@pytest.mark.feature("Native quantized checkpoints")
+@pytest.mark.feature("Batch invariance")
+@pytest.mark.feature("Text generation")
+@pytest.mark.parametrize(
+    "before,after",
+    [("long", "short"), ("short", "long"), ("long", "long"), ("short", "short")],
+)
+def test_nvfp4_tokens_keep_bits(nvfp4_llm: LLM, before: str, after: str) -> None:
+    """The NVFP4 row keeps greedy tokens when other requests change its batch composition."""
+    alone = nvfp4_llm.generate([TokensPrompt(prompt_token_ids=REQUEST)], GREEDY, use_tqdm=False)
+    shared, at = prompts(before, after)
+    outputs = nvfp4_llm.generate(shared, GREEDY, use_tqdm=False)
     assert outputs[at].outputs[0].token_ids == alone[0].outputs[0].token_ids
 
 

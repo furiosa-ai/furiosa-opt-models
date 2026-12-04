@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from conftest import parse_options
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerBase
@@ -78,12 +77,6 @@ def render(tokenizer: "PreTrainedTokenizerBase", text: str) -> str:
         add_generation_prompt=True,
         enable_thinking=False,
     )
-
-
-def test_no_prefix_cache_flag_parses_as_false() -> None:
-    """The inventory's negative vLLM flag maps to a false engine argument."""
-    options = parse_options({"id": "model", "task": "text"}, ["--no-enable-prefix-caching"])
-    assert options["enable_prefix_caching"] is False
 
 
 def long_prompt(tokenizer: "PreTrainedTokenizerBase", window: int) -> str:
