@@ -144,7 +144,7 @@ impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
 impl<const N: usize> AllReduce<Parallel<N>> {
     /// Each chip's partner in each round: round `r` pairs the chips whose indices differ in bit
     /// `r`. The first `rounds(N)` of the `N` rows are the rounds.
-    const fn partners() -> [[usize; N]; N] {
+    pub(crate) const fn partners() -> [[usize; N]; N] {
         let mut partners = [[0; N]; N];
         let (mut round, mut mask) = (0, 1);
         while mask < N {
@@ -160,7 +160,7 @@ impl<const N: usize> AllReduce<Parallel<N>> {
 
     /// Where each chip finds, in each round, the partial of the pair's chip whose round bit is
     /// `high`: its own (0) or its partner's (1).
-    const fn selections(high: bool) -> [[usize; N]; N] {
+    pub(crate) const fn selections(high: bool) -> [[usize; N]; N] {
         let mut selections = [[0; N]; N];
         let (mut round, mut mask) = (0, 1);
         while mask < N {
@@ -366,7 +366,7 @@ impl<const N: usize> Exchange<Parallel<N>> {
 
 axes![Two = 2];
 
-type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
+pub(crate) type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
 type Rows<D, const N: usize, R, W> = HbmTensor<D, ChipMap<N>, m![R, W]>;
 type RowsView<'a, D, const N: usize, R, W> = HbmTensorView<'a, D, ChipMap<N>, m![R, W]>;
 type ReductionSlices<W> = m![W % 1024 / 128, W % 128 / 4];

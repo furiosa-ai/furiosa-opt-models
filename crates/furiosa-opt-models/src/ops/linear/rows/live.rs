@@ -63,7 +63,7 @@ where
         &self,
         device: &mut Device,
         rows: &X,
-        work: BlockPrefix<(), R, U>,
+        work: BlockPrefix<(), impl AxisName, U>,
         output: &mut Y,
     ) where
         D: Rounding,
