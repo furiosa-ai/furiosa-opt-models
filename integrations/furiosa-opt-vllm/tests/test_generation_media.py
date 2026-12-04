@@ -261,9 +261,19 @@ def test_unsupported_vllm_modality_is_rejected() -> None:
 
 
 @pytest.mark.parametrize("modality", ["image", "video", "audio"])
-@pytest.mark.parametrize("cache_mode", ["cache-hit", "cache-miss", "mixed"])
+@pytest.mark.parametrize(
+    ("cache_mode", "request_count"),
+    [
+        ("cache-hit", 1),
+        ("cache-hit", 2),
+        ("cache-miss", 1),
+        ("cache-miss", 2),
+        ("mixed", 2),
+    ],
+    ids=["hit-one", "hit-two", "miss-one", "miss-two", "mixed-two"],
+)
 def test_paged_request_consumes_framework_encoder_rows(
-    monkeypatch: pytest.MonkeyPatch, modality: str, cache_mode: str
+    monkeypatch: pytest.MonkeyPatch, modality: str, cache_mode: str, request_count: int
 ) -> None:
     @final
     class Request:
@@ -361,7 +371,7 @@ def test_paged_request_consumes_framework_encoder_rows(
     if cache_mode != "cache-miss":
         rows[first_id] = torch.arange(4, dtype=torch.bfloat16).reshape(1, 4)
     second_id = f"{modality}-second"
-    if cache_mode != "cache-miss":
+    if request_count == 2:
         requests["request-2"] = with_media(1, second_id, ([5], [20]))
         scheduled_rows.extend((Row("request-2", 0, False), Row("request-2", 1, True)))
         if cache_mode == "cache-hit":
@@ -408,23 +418,29 @@ def test_paged_request_consumes_framework_encoder_rows(
 
     paged.forward(cast(Runner, cast(object, runner)), entry, call, feed)
 
-    assert len(submitted) == 2
+    assert len(submitted) == request_count
     assert submitted[0].rows == ([4], [19])
-    assert submitted[1].rows == ([5], [20])
-    assert len(submitted[0].overrides) == len(submitted[1].overrides) == 1
+    if request_count == 2:
+        assert submitted[1].rows == ([5], [20])
+    assert all(len(item.overrides) == 1 for item in submitted)
     first_override = cast(DeviceOverride, cast(object, submitted[0].overrides[0]))
-    second_override = cast(DeviceOverride, cast(object, submitted[1].overrides[0]))
     assert first_override.offset == 0
-    assert second_override.offset == 1
     assert first_override.base is hbm_uploads[0]
-    assert second_override.base is first_override.base
     assert first_override.source_start == 0
-    assert second_override.source_start == 1
-    assert first_override.row_count == second_override.row_count == 1
+    assert first_override.row_count == 1
     assert torch.equal(first_override.rows.rows, rows[first_id])
-    assert torch.equal(second_override.rows.rows, rows[second_id])
+    if request_count == 2:
+        second_override = cast(DeviceOverride, cast(object, submitted[1].overrides[0]))
+        assert second_override.offset == 1
+        assert second_override.base is first_override.base
+        assert second_override.source_start == 1
+        assert second_override.row_count == 1
+        assert torch.equal(second_override.rows.rows, rows[second_id])
     assert len(uploaded) == len(hbm_uploads) == 1
-    assert torch.equal(uploaded[0], torch.cat((rows[first_id], rows[second_id])))
+    expected_upload = [rows[first_id]]
+    if request_count == 2:
+        expected_upload.append(rows[second_id])
+    assert torch.equal(uploaded[0], torch.cat(expected_upload))
     uploaded_rows = hbm_uploads[0].rows
     storage_pointer = uploaded_rows.untyped_storage().data_ptr()
     assert first_override.rows.rows.untyped_storage().data_ptr() == storage_pointer
