@@ -12,9 +12,11 @@
 //! - Strict: the outermost checkpoint traversal fails with every name no rule read and no `ignore`
 //!   prefix covers ([`LoadError::Unexpected`]); absent names are reported together
 //!   ([`LoadError::Missing`]).
-//! - Leaves are HBM tensors the checkpoint converts and uploads one at a time; a leaf computed or
-//!   joined on host converts its host value with `Load<HostTensor<..>>`. Dropping a tree frees its
-//!   storage. A tree's [`Footprint`] is the bytes its leaves take there.
+//! - Leaves are HBM tensors the checkpoint converts one at a time; a leaf computed or joined on
+//!   host converts its host value with `Load<HostTensor<..>>`. Each leaf submits its copy into
+//!   HBM, and the outermost checkpoint traversal returns once every copy ended, failing with the
+//!   first that failed ([`LoadError::Device`]). Dropping a tree frees its storage. A tree's
+//!   [`Footprint`] is the bytes its leaves take there.
 //!
 //! Attributes: `rename = "s"`; `config = "key"` (the field reads its config under `key`, a leaf
 //! the value there, a subtree every config value it reads, as `text_config.vocab_size`);
@@ -36,6 +38,7 @@ pub use named::Named;
 #[cfg(any(test, feature = "test-support"))]
 pub use shapes::{Shape, Shapes};
 pub use update::{Failed, Update};
+pub use wait::block_on;
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -52,6 +55,7 @@ pub(crate) mod quantization;
 mod tensor;
 mod tuple;
 mod update;
+mod wait;
 
 /// `Self` built from `from`, or, when `Self` is `&mut T`, that `T` changed in place.
 pub trait Load<From>: Sized {
@@ -82,6 +86,21 @@ pub enum LoadError {
 }
 
 impl LoadError {
+    /// Whether this failure leaves an update available for another chunk.
+    pub(crate) fn resumable(&self) -> bool {
+        match self {
+            Self::Device {
+                source: furiosa_opt_std::Error::Invalid(_),
+                ..
+            }
+            | Self::Missing(_)
+            | Self::Unexpected(_)
+            | Self::InvalidData { .. }
+            | Self::Unsupported { .. } => true,
+            Self::Device { .. } => false,
+        }
+    }
+
     /// `Missing` of `names`, each once, in the order they were first missed.
     pub fn missing(names: impl IntoIterator<Item = String>) -> Self {
         let mut seen = BTreeSet::new();

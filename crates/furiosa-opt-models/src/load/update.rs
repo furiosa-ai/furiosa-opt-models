@@ -54,29 +54,32 @@ where
         self.received.tensors.extend(arrived);
         let mut context = Context::new(self.device.as_deref_mut());
         // `T` is named: an inferred tree type makes the solver try every `&mut _` impl of `Load`.
-        let pass = <&mut T as Load<_>>::load(&mut context, (&mut *self.tree, &self.received));
+        let pass = context
+            .visit(|cx| <&mut T as Load<_>>::load(cx, (&mut *self.tree, &self.received)).map(drop));
+        if let Some(fatal) = context.take_fatal() {
+            return Err(Failed::Poisoned(pass.err().unwrap_or(fatal)));
+        }
         for rule in context.into_rules() {
             if !(rule.untouched() && self.rules.contains_key(&rule.tree)) {
                 self.rules.insert(rule.tree.clone(), rule);
             }
         }
-        let pass = pass.map(|_| ());
-        match &pass {
-            Ok(()) => {}
-            Err(LoadError::Unexpected(names)) => self.unexpected.extend(names.iter().cloned()),
-            Err(LoadError::InvalidData { name, .. } | LoadError::Unsupported { name, .. }) => {
-                self.received.tensors.remove(name);
-                return Err(Failed::Refused(self, pass.unwrap_err()));
-            }
-            Err(
-                LoadError::Device {
-                    source: furiosa_opt_std::Error::Invalid(_),
-                    ..
+        let pass = match pass {
+            Err(error) => {
+                match &error {
+                    LoadError::Unexpected(names) => self.unexpected.extend(names.iter().cloned()),
+                    LoadError::InvalidData { name, .. } | LoadError::Unsupported { name, .. } => {
+                        self.received.tensors.remove(name);
+                        return Err(Failed::Refused(self, error));
+                    }
+                    LoadError::Device { .. } | LoadError::Missing(_) => {
+                        return Err(Failed::Refused(self, error));
+                    }
                 }
-                | LoadError::Missing(_),
-            ) => return Err(Failed::Refused(self, pass.unwrap_err())),
-            Err(LoadError::Device { .. }) => return Err(Failed::Poisoned(pass.unwrap_err())),
-        }
+                Err(error)
+            }
+            Ok(()) => Ok(()),
+        };
         let waiting: BTreeSet<&str> = self
             .rules
             .values()
@@ -125,7 +128,8 @@ mod tests {
         load, missing, unexpected,
     };
     use crate::tensor::memory::{Hbm, Memory};
-    use crate::tests::DEVICE;
+    use crate::tests::{DEVICE, pending_once};
+    use furiosa_opt_std::Error;
     use furiosa_opt_std::prelude::*;
     use safetensors::Dtype;
 
@@ -158,6 +162,51 @@ mod tests {
     }
 
     const PART: &[usize] = &[2, 4];
+
+    struct Deferred {
+        value: f32,
+        sibling: f32,
+        delay: bool,
+    }
+
+    impl<'t, 's> Load<(&'t mut Deferred, &'s Checkpoint)> for &'t mut Deferred {
+        fn load(
+            cx: &mut Context<'_>,
+            (into, from): (&'t mut Deferred, &'s Checkpoint),
+        ) -> Result<Self, LoadError> {
+            cx.checkpoint(from, |cx| {
+                cx.field("sibling", "", |cx| {
+                    cx.rule(
+                        |cx| {
+                            let a = cx.field("a", "a", |cx| cx.floats(from, &[1]));
+                            let b = cx.field("sibling", "sibling", |cx| cx.floats(from, &[1]));
+                            Ok(a?[0] + b?[0])
+                        },
+                        |_, value| Ok(into.sibling = value),
+                    )
+                })?;
+                cx.rule(
+                    |cx| {
+                        let a = cx.field("a", "a", |cx| cx.floats(from, &[1]));
+                        let b = cx.field("b", "b", |cx| cx.floats(from, &[1]));
+                        Ok(a?[0] + b?[0])
+                    },
+                    |cx, value| {
+                        if value == 0.0 {
+                            let refused = Err(Error::Invalid("refused"));
+                            return match into.delay {
+                                true => cx.submitted(pending_once(move || refused)),
+                                false => cx.submitted(std::future::ready(refused)),
+                            };
+                        }
+                        Ok(into.value = value)
+                    },
+                )?;
+                Ok(())
+            })?;
+            Ok(into)
+        }
+    }
 
     #[derive(crate::load::Load)]
     struct Twins<X: Memory>(
@@ -282,6 +331,40 @@ mod tests {
         assert_eq!(tree.weight.values(), vec![bf16::from_f32(0.0); 16]);
     }
 
+    /// A refused final write keeps the rule waiting, and a replacement can complete it.
+    #[test]
+    fn retries_refused_rule() {
+        for delay in [false, true] {
+            for retry in [false, true] {
+                let mut tree = Deferred {
+                    value: 17.0,
+                    sibling: 19.0,
+                    delay,
+                };
+                let update = loaded(Update::new(&mut tree, None).load(&chunk(&[("a", &[1], 1.0)])));
+                let (update, error) =
+                    refused(update.load(&chunk(&[("b", &[1], -1.0), ("sibling", &[1], 3.0)])));
+                assert!(matches!(
+                    error,
+                    LoadError::Device {
+                        source: Error::Invalid("refused"),
+                        ..
+                    }
+                ));
+                if retry {
+                    loaded(update.load(&chunk(&[("b", &[1], 2.0)])))
+                        .finish()
+                        .unwrap();
+                    assert_eq!(tree.value, 3.0);
+                } else {
+                    assert_eq!(missing(update.finish().err()), ["b"]);
+                    assert_eq!(tree.value, 17.0);
+                }
+                assert_eq!(tree.sibling, 4.0);
+            }
+        }
+    }
+
     /// A tied rule nothing fed is no update at the end, and both leaves keep their values.
     #[test]
     fn untouched_tied_rule_is_a_no_op() {
@@ -333,6 +416,32 @@ mod tests {
             missing(update.finish().err()),
             ["model.embed_tokens.weight"]
         );
+
+        let target = "model.embed_tokens.weight";
+        let alias = "lm_head.weight";
+        for retry in [false, true] {
+            let mut tree = tied(1.0);
+            let update = loaded(Update::new(&mut tree, None).load(&bytes(alias, EMBED, 0xfe)));
+            let (update, error) = refused(update.load(&bytes(target, EMBED, 0xfe)));
+            assert!(matches!(
+                error,
+                LoadError::Device {
+                    source: Error::Invalid("refused"),
+                    ..
+                }
+            ));
+            if retry {
+                loaded(update.load(&chunk(&[(target, EMBED, 3.0), (alias, EMBED, 3.0)])))
+                    .finish()
+                    .unwrap();
+                assert_eq!(
+                    tree.model.embed_tokens.weight.values(),
+                    vec![bf16::from_f32(3.0); 32]
+                );
+            } else {
+                assert_eq!(missing(update.finish().err()), [target]);
+            }
+        }
     }
 
     /// A config leaf is no update target: a chunk naming it is unexpected at once and at the end.
@@ -388,6 +497,189 @@ mod tests {
             })) => assert_eq!(path, "weight"),
             Err(Failed::Poisoned(error) | Failed::Refused(_, error)) => panic!("{error}"),
             Ok(_) => panic!("loaded"),
+        }
+    }
+
+    /// Any poisoned copy ends an update, while its first failing leaf remains the diagnostic.
+    #[test]
+    fn poison_ends_update() {
+        for (query, key) in [(0xfe, 0xff), (0xff, 0xfe)] {
+            let mut tree: Parts<Values> = load(&chunk(&[
+                ("q_proj.weight", PART, 0.0),
+                ("k_proj.weight", PART, 0.0),
+            ]))
+            .unwrap();
+            let source = checkpoint(&[
+                ("q_proj.weight", Dtype::BF16, PART, vec![query; 16]),
+                ("k_proj.weight", Dtype::BF16, PART, vec![key; 16]),
+            ]);
+            match Update::new(&mut tree, None).load(&source) {
+                Err(Failed::Poisoned(LoadError::Device { path, source })) => {
+                    assert_eq!(path, "q_proj.weight");
+                    assert!(match query {
+                        0xfe => matches!(source, furiosa_opt_std::Error::Invalid("refused")),
+                        0xff => matches!(source, furiosa_opt_std::Error::Poisoned),
+                        _ => unreachable!(),
+                    });
+                }
+                Err(Failed::Poisoned(error) | Failed::Refused(_, error)) => panic!("{error}"),
+                Ok(_) => panic!("loaded"),
+            }
+        }
+    }
+
+    /// A direct poisoned traversal ends the update even if a deferred refusal is reported first.
+    #[test]
+    fn rejects_poisoned_update() {
+        #[derive(Clone, Copy)]
+        enum Fallback {
+            Never,
+            Succeeds,
+            Refuses,
+        }
+
+        impl<'t, 's> Load<(&'t mut Fallback, &'s Checkpoint)> for &'t mut Fallback {
+            fn load(
+                cx: &mut Context<'_>,
+                (into, from): (&'t mut Fallback, &'s Checkpoint),
+            ) -> Result<Self, LoadError> {
+                let failed = cx.checkpoint(from, |cx| {
+                    cx.field("first", "first", |cx| {
+                        cx.submitted(pending_once(|| Err(Error::Invalid("refused"))))
+                    })?;
+                    Err(LoadError::Device {
+                        path: "second".into(),
+                        source: Error::Poisoned,
+                    })
+                });
+                match *into {
+                    Fallback::Never => failed,
+                    Fallback::Succeeds => cx.checkpoint(from, |_| Ok(into)),
+                    Fallback::Refuses => cx.checkpoint(from, |cx| {
+                        cx.field("fallback", "fallback", |cx| {
+                            cx.submitted(pending_once(|| Err(Error::Invalid("refused"))))
+                        })?;
+                        Ok(into)
+                    }),
+                }
+            }
+        }
+
+        for mut tree in [Fallback::Never, Fallback::Succeeds, Fallback::Refuses] {
+            let fallback = tree;
+            let result = Update::new(&mut tree, None).load(&Checkpoint::default());
+            assert!(match (fallback, result) {
+                (
+                    Fallback::Never,
+                    Err(Failed::Poisoned(LoadError::Device {
+                        path,
+                        source: Error::Invalid("refused"),
+                    })),
+                ) => path == "first",
+                (
+                    Fallback::Succeeds,
+                    Err(Failed::Poisoned(LoadError::Device {
+                        path,
+                        source: Error::Poisoned,
+                    })),
+                ) => path == "second",
+                (
+                    Fallback::Refuses,
+                    Err(Failed::Poisoned(LoadError::Device {
+                        path,
+                        source: Error::Invalid("refused"),
+                    })),
+                ) => path == "fallback",
+                _ => false,
+            });
+        }
+    }
+
+    /// A caught error at a loader boundary still ends the update with its original cause.
+    #[test]
+    fn rejects_caught_poison() {
+        #[derive(Clone, Copy, Debug)]
+        enum Boundary {
+            Checkpoint,
+            Build,
+            Write,
+            Convert,
+            Split,
+            Overwrite,
+            Ties,
+            EmptyTies,
+            Layers,
+            Ready,
+            Drain,
+        }
+
+        impl<'t> Load<(&'t mut Boundary, &Checkpoint)> for &'t mut Boundary {
+            fn load(
+                cx: &mut Context<'_>,
+                (into, from): (&'t mut Boundary, &Checkpoint),
+            ) -> Result<Self, LoadError> {
+                let poison = || LoadError::Device {
+                    path: "weight".into(),
+                    source: Error::Poisoned,
+                };
+                let failed = cx.checkpoint(from, |cx| {
+                    cx.field("weight", "weight", |cx| {
+                        let split = |_: &Context<'_>, value| Ok((value, value));
+                        let result = match *into {
+                            Boundary::Checkpoint => cx.checkpoint(from, |_| Err(poison())),
+                            Boundary::Build => cx.rule(|_| Err(poison()), |_, ()| Ok(())).map(drop),
+                            Boundary::Write => cx
+                                .rule(|_| Ok(()), |_, ()| Err::<(), _>(poison()))
+                                .map(drop),
+                            Boundary::Convert => cx.share(|_| Err(poison()), split),
+                            Boundary::Split => cx.ties(&[""], |cx| {
+                                let result = cx.share(|_| Ok(()), |_, ()| Err(poison()));
+                                assert!(result.is_err());
+                                Ok(())
+                            }),
+                            Boundary::Overwrite => cx.overwrite::<()>(from, |_| Err(poison())),
+                            Boundary::Ties => cx.ties(&["target"], |_| Err(poison())),
+                            Boundary::EmptyTies => cx.ties(&[], |_| Err(poison())),
+                            Boundary::Layers => cx.layers(|_| Err(poison()), |[()]: [(); 1], _| ()),
+                            Boundary::Ready => {
+                                cx.submitted(std::future::ready(Err(Error::Poisoned)))
+                            }
+                            Boundary::Drain => cx.submitted(pending_once(|| Err(Error::Poisoned))),
+                        };
+                        assert_eq!(
+                            result.is_ok(),
+                            matches!(*into, Boundary::Split | Boundary::Drain)
+                        );
+                        Ok(())
+                    })
+                });
+                assert_eq!(failed.is_err(), matches!(*into, Boundary::Drain));
+                cx.checkpoint(from, |_| Ok(into))
+            }
+        }
+
+        for boundary in [
+            Boundary::Checkpoint,
+            Boundary::Build,
+            Boundary::Write,
+            Boundary::Convert,
+            Boundary::Split,
+            Boundary::Overwrite,
+            Boundary::Ties,
+            Boundary::EmptyTies,
+            Boundary::Layers,
+            Boundary::Ready,
+            Boundary::Drain,
+        ] {
+            let mut tree = boundary;
+            assert!(
+                matches!(
+                    Update::new(&mut tree, None).load(&Checkpoint::default()),
+                    Err(Failed::Poisoned(LoadError::Device { path, source: Error::Poisoned }))
+                        if path == "weight"
+                ),
+                "{boundary:?}"
+            );
         }
     }
 

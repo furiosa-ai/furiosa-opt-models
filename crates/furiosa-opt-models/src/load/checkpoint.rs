@@ -501,13 +501,12 @@ pub(super) mod tests {
     use super::*;
     use crate::load::Load;
     use crate::tensor::memory::Memory;
+    use crate::tests::pending_once;
     use furiosa_opt_std::prelude::*;
 
     axes![V = 8, H = 4];
 
-    /// A leaf on host: the value a checkpoint tensor converts to, which an HBM leaf uploads. The
-    /// write of a tensor stored from byte `0xff` fails as a device failing after it took the copy,
-    /// one from `0xfe` as a device refusing it before.
+    /// A host leaf whose writes from byte `0xff` poison the update and from `0xfe` refuse it.
     pub(in crate::load) struct Value<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         pub(in crate::load) HostTensor<D, m![{ C }, { S }]>,
     );
@@ -548,13 +547,10 @@ pub(super) mod tests {
                 let first = from
                     .get(&cx.name())
                     .and_then(|view| view.data().first().copied());
-                let device = |source| LoadError::Device {
-                    path: cx.path(),
-                    source,
-                };
+                let mut failed = |error| cx.submitted(pending_once(move || Err(error)));
                 match first {
-                    Some(0xff) => Err(device(furiosa_opt_std::Error::Poisoned)),
-                    Some(0xfe) => Err(device(furiosa_opt_std::Error::Invalid("refused"))),
+                    Some(0xff) => failed(furiosa_opt_std::Error::Poisoned),
+                    Some(0xfe) => failed(furiosa_opt_std::Error::Invalid("refused")),
                     _ => Ok(*into = new),
                 }
             };

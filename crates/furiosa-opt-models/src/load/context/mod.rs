@@ -1,15 +1,19 @@
 //! The position of a traversal, the scopes it is in, and what it read.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::IntoFuture;
+use std::future::Future;
 use std::mem;
+use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::pin::Pin;
+use std::task::{Poll, Waker};
 
+use furiosa_opt_std::Error;
 use furiosa_opt_std::prelude::{Device, HbmBuffer, HbmTensor, HostTensor, M, MaterializableScalar};
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
-use tokio::task;
 
-use super::{Checkpoint, Children, LoadError, Rule};
+use super::{Checkpoint, Children, LoadError, Rule, block_on};
 use ties::Ties;
 
 mod ties;
@@ -22,8 +26,233 @@ pub struct Context<'d> {
     /// Every name read, in order: a rule read the names read since it started.
     read: Vec<String>,
     strict: Option<Strict>,
+    fatal: Option<LoadError>,
     rules: Vec<Rule>,
     stack: Option<Stack>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::future::{poll_fn, ready};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+    use std::task::Poll;
+
+    use super::*;
+    use crate::tests::pending_once;
+    use furiosa_opt_std::Error;
+    use tokio::sync::oneshot;
+
+    /// Checkpoints drain submitted copies and preserve visitor results inside an executor.
+    #[test]
+    fn loads_inside_executor() {
+        let mut context = Context::new(None);
+        futures_executor::block_on(async {
+            assert_eq!(
+                context
+                    .checkpoint(&Checkpoint::default(), |_| Ok(17))
+                    .unwrap(),
+                17
+            );
+            for panics in [false, true] {
+                let observed = Rc::new(Cell::new(false));
+                let completed = Rc::clone(&observed);
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    context.checkpoint(&Checkpoint::default(), |cx| {
+                        cx.submitted(pending_once(move || {
+                            completed.set(true);
+                            Ok(())
+                        }))?;
+                        if panics {
+                            std::panic::panic_any(23u32);
+                        }
+                        Ok(19)
+                    })
+                }));
+                if panics {
+                    assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&23));
+                } else {
+                    assert_eq!(result.unwrap().unwrap(), 19);
+                }
+                assert!(observed.get());
+            }
+        });
+    }
+
+    /// A caught layer panic releases the stack and restores the enclosing position.
+    #[test]
+    fn reuses_layers() {
+        let mut context = Context::new(None);
+        let read = |cx: &mut Context<'_>| Ok(cx.name());
+        let stack = |[name]: [String; 1], _: &mut Context<'_>| name;
+        context.field("outer", "outer", |cx| {
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                let _ = cx.layers(|_| std::panic::panic_any(17u32), stack);
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<u32>(), Some(&17));
+            assert_eq!(cx.layers(read, stack).unwrap(), "outer.0");
+        });
+    }
+
+    /// A nested traversal leaves pending completion to its root, which observes it before return.
+    #[test]
+    fn waits_at_root() {
+        let mut context = Context::new(None);
+        let observed = Rc::new(Cell::new(false));
+        let completed = Rc::clone(&observed);
+        let copy = pending_once(move || {
+            completed.set(true);
+            Ok(())
+        });
+        context
+            .checkpoint(&Checkpoint::default(), |cx| {
+                cx.checkpoint(&Checkpoint::default(), |cx| cx.submitted(copy))?;
+                assert!(!observed.get());
+                Ok(())
+            })
+            .unwrap();
+        assert!(observed.get());
+    }
+
+    /// Pending completions all end, even after an earlier copy failure or a traversal error.
+    #[test]
+    fn drains_after_failure() {
+        for visit_fails in [false, true] {
+            let mut context = Context::new(None);
+            let observed = Rc::new(Cell::new(0));
+            let result = context.checkpoint(&Checkpoint::default(), |cx| {
+                for index in 0..3 {
+                    let completed = Rc::clone(&observed);
+                    cx.field(&index.to_string(), "", |cx| {
+                        cx.submitted(pending_once(move || {
+                            completed.set(completed.get() + 1);
+                            match index {
+                                0 => Err(Error::Invalid("first")),
+                                _ => Ok(()),
+                            }
+                        }))
+                    })?;
+                }
+                match visit_fails {
+                    true => Err(LoadError::Missing(vec!["absent".into()])),
+                    false => Ok(()),
+                }
+            });
+            assert_eq!(observed.get(), 3);
+            assert!(matches!(result, Err(LoadError::Device {
+                path, source: Error::Invalid("first"),
+            }) if path == "0"));
+        }
+    }
+
+    /// A completed refusal stops traversal while the root still observes earlier pending work.
+    #[test]
+    fn drains_before_refusal() {
+        let mut context = Context::new(None);
+        let observed = Rc::new(Cell::new(false));
+        let completed = Rc::clone(&observed);
+        let mut continued = false;
+        let result = context.checkpoint(&Checkpoint::default(), |cx| {
+            cx.submitted(pending_once(move || {
+                completed.set(true);
+                Ok(())
+            }))?;
+            cx.submitted(ready(Err(Error::Invalid("refused"))))?;
+            continued = true;
+            Ok(())
+        });
+        assert!(observed.get());
+        assert!(!continued);
+        assert!(matches!(
+            result,
+            Err(LoadError::Device {
+                source: Error::Invalid("refused"),
+                ..
+            })
+        ));
+    }
+
+    /// Failure selection follows submission order, not the order in which copies complete.
+    #[test]
+    fn reports_first_leaf() {
+        let mut context = Context::new(None);
+        let (first, read_first) = oneshot::channel();
+        let (second, read_second) = oneshot::channel();
+        let observed = Rc::new(Cell::new(0));
+        let result = context.checkpoint(&Checkpoint::default(), |cx| {
+            for (name, mut read) in [("first", read_first), ("second", read_second)] {
+                let completed = Rc::clone(&observed);
+                cx.field(name, name, |cx| {
+                    cx.submitted(poll_fn(move |cx| match Pin::new(&mut read).poll(cx) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(result) => {
+                            completed.set(completed.get() + 1);
+                            Poll::Ready(result.unwrap())
+                        }
+                    }))
+                })?;
+            }
+            second.send(Err(Error::Poisoned)).unwrap();
+            first.send(Err(Error::Invalid("first"))).unwrap();
+            Ok(())
+        });
+        assert_eq!(observed.get(), 2);
+        assert!(matches!(result, Err(LoadError::Device {
+            path, source: Error::Invalid("first"),
+        }) if path == "first"));
+    }
+
+    /// A standalone submission observes a pending copy's failure before returning.
+    #[test]
+    fn waits_when_standalone() {
+        let mut context = Context::new(None);
+        let observed = Rc::new(Cell::new(false));
+        let completed = Rc::clone(&observed);
+        let result = context.submitted(pending_once(move || {
+            completed.set(true);
+            Err(Error::Poisoned)
+        }));
+        assert!(observed.get());
+        assert!(matches!(
+            result,
+            Err(LoadError::Device {
+                source: Error::Poisoned,
+                ..
+            })
+        ));
+    }
+
+    /// Unwinding drains pending copies and leaves the context usable outside a traversal.
+    #[test]
+    fn drains_on_unwind() {
+        let mut context = Context::new(None);
+        let observed = Rc::new(Cell::new(false));
+        let completed = Rc::clone(&observed);
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = context.checkpoint::<()>(&Checkpoint::default(), |cx| {
+                cx.submitted(pending_once(move || {
+                    completed.set(true);
+                    Err(Error::Poisoned)
+                }))?;
+                std::panic::panic_any(17u32);
+            });
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<u32>(), Some(&17));
+        assert!(observed.get());
+        assert!(matches!(
+            context.submitted(ready(Err(Error::Invalid("next")))),
+            Err(LoadError::Device {
+                source: Error::Invalid("next"),
+                ..
+            })
+        ));
+        context
+            .checkpoint(&Checkpoint::default(), |cx| cx.submitted(ready(Ok(()))))
+            .unwrap();
+    }
 }
 
 /// The layers a traversal reads at once: each HBM leaf fills its layer of one backing, by tree path.
@@ -34,7 +263,7 @@ struct Stack {
 }
 
 /// Tree path, checkpoint name, and the scopes a traversal is in.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Cursor {
     tree: Vec<String>,
     path: Vec<String>,
@@ -48,12 +277,19 @@ struct Cursor {
 }
 
 /// The outermost checkpoint traversal: it fails with every name below `root` that it neither read
-/// (from `start` of the names read) nor ignored.
+/// (from `start` of the names read) nor ignored, and waits for the copies its leaves submitted.
 struct Strict {
     root: String,
     start: usize,
     ignore: Vec<String>,
+    /// Each copy into a leaf's storage, in the order the leaves submitted them.
+    copies: Vec<Pending>,
+    dependencies: Vec<usize>,
+    rules: Vec<(Rule, Range<usize>)>,
 }
+
+/// A copy into a leaf's storage, submitted and not yet seen to end; it fails as its leaf.
+type Pending = Pin<Box<dyn Future<Output = Result<(), LoadError>>>>;
 
 impl<'d> Context<'d> {
     /// A traversal at the root; leaves load into HBM of `device`, which a borrow does not need.
@@ -64,6 +300,7 @@ impl<'d> Context<'d> {
             ties: Ties::default(),
             read: Vec::new(),
             strict: None,
+            fatal: None,
             rules: Vec::new(),
             stack: None,
         }
@@ -230,27 +467,50 @@ impl<'d> Context<'d> {
         }
     }
 
-    /// Every traversal of `source`: the outermost one runs `visit`, then fails with each name below
-    /// its root that nothing read or ignored; nested ones only run `visit`.
+    /// The outermost traversal drains its copies on return or unwind; nested ones only visit.
+    /// Copy failures precede traversal failures, which precede unread names.
     pub fn checkpoint<R>(
         &mut self,
         source: &Checkpoint,
         visit: impl FnOnce(&mut Self) -> Result<R, LoadError>,
     ) -> Result<R, LoadError> {
         if self.strict.is_some() {
-            return visit(self);
+            return self.visit(visit);
         }
+        let cursor = self.cursor.clone();
         self.strict = Some(Strict {
             root: self.name(),
             start: self.read.len(),
             ignore: Vec::new(),
+            copies: Vec::new(),
+            dependencies: Vec::new(),
+            rules: Vec::new(),
         });
-        let result = visit(self);
+        let result = catch_unwind(AssertUnwindSafe(|| self.visit(visit)));
         let Strict {
             root,
             start,
             ignore,
+            copies,
+            dependencies,
+            rules,
         } = self.strict.take().expect("set above");
+        let (ended, failed) = self.wait(copies);
+        let succeeded = |range: Range<usize>| !dependencies[range].iter().any(|&copy| failed[copy]);
+        self.ties.settle(succeeded);
+        let result = match result {
+            Ok(result) => result,
+            Err(panic) => {
+                self.cursor = cursor;
+                resume_unwind(panic)
+            }
+        };
+        self.rules.extend(
+            rules
+                .into_iter()
+                .filter_map(|(rule, range)| succeeded(range).then_some(rule)),
+        );
+        ended?;
         let value = result?;
         let read: BTreeSet<&String> = self.read[start..].iter().collect();
         let unexpected: Vec<String> = source
@@ -276,7 +536,8 @@ impl<'d> Context<'d> {
         write: impl FnOnce(&mut Self, V) -> Result<R, LoadError>,
     ) -> Result<Option<R>, LoadError> {
         let (tree, start) = (self.path(), self.read.len());
-        let built = build(self);
+        let first = self.dependency_count();
+        let built = self.visit(build);
         let required = self.read[start..]
             .iter()
             .fold(Vec::new(), |mut names, name| {
@@ -285,26 +546,21 @@ impl<'d> Context<'d> {
                 }
                 names
             });
-        match built {
-            Ok(value) => {
-                let written = write(self, value)?;
-                self.rules.push(Rule {
-                    tree,
-                    required,
-                    absent: Vec::new(),
-                });
-                Ok(Some(written))
-            }
-            Err(LoadError::Missing(absent)) => {
-                self.rules.push(Rule {
-                    tree,
-                    required,
-                    absent,
-                });
-                Ok(None)
-            }
-            Err(other) => Err(other),
+        let (written, absent) = match built {
+            Ok(value) => (Some(self.visit(|cx| write(cx, value))?), Vec::new()),
+            Err(LoadError::Missing(absent)) => (None, absent),
+            Err(other) => return Err(other),
+        };
+        let rule = Rule {
+            tree,
+            required,
+            absent,
+        };
+        match &mut self.strict {
+            Some(strict) => strict.rules.push((rule, first..strict.dependencies.len())),
+            None => self.rules.push(rule),
         }
+        Ok(written)
     }
 
     /// Runs `read` for each of `N` layers under its index, every HBM leaf it uploads filling its
@@ -321,21 +577,26 @@ impl<'d> Context<'d> {
             layer: 0,
             backings: BTreeMap::new(),
         });
-        let mut children = Children::default();
-        let built = (0..N)
-            .map(|layer| {
-                self.stack.as_mut().expect("set above").layer = layer;
-                self.cursor.path.push(layer.to_string());
-                let loaded = read(self);
-                self.cursor.path.pop();
-                children.ask(loaded)
-            })
-            .collect::<Result<Vec<_>, _>>();
-        let stacked = built
-            .and_then(|built| children.node(built.into_iter().collect::<Option<Vec<L>>>()))
-            .map(|built| stack(built.try_into().ok().expect("one layer per index"), self));
-        self.stack = None;
-        stacked
+        self.scoped(
+            |cx| {
+                let mut children = Children::default();
+                let built = (0..N)
+                    .map(|layer| {
+                        cx.stack.as_mut().expect("set above").layer = layer;
+                        cx.cursor.path.push(layer.to_string());
+                        let loaded = cx.visit(&mut read);
+                        cx.cursor.path.pop();
+                        children.ask(loaded)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let built = children.node(built.into_iter().collect::<Option<Vec<L>>>())?;
+                Ok(stack(
+                    built.try_into().ok().expect("one layer per index"),
+                    cx,
+                ))
+            },
+            |cx| cx.stack = None,
+        )
     }
 
     /// The backing whose first layer `buffer` holds, as a stacking traversal filled it.
@@ -353,8 +614,8 @@ impl<'d> Context<'d> {
         backings.remove(&path).expect("found above")
     }
 
-    /// `host` in HBM as the leaf at the current position: a new allocation, or in a stack the
-    /// current layer of the leaf's backing, which the leaf's first layer allocates.
+    /// `host` copied into HBM as the leaf at the current position: a new allocation, or in a stack
+    /// the current layer of the leaf's backing, which the leaf's first layer allocates.
     pub(crate) fn upload<D: MaterializableScalar, C: M, S: M, E: M>(
         &mut self,
         host: &HostTensor<D, E>,
@@ -366,35 +627,97 @@ impl<'d> Context<'d> {
         };
         let device = self.device.as_deref_mut();
         let device = device.expect("an HBM leaf loads through a context with a device");
-        let Some(stack) = &mut self.stack else {
-            let upload = host.to_hbm::<C, S>(&mut device.pdma).into_future();
-            return futures_executor::block_on(task::unconstrained(upload)).map_err(failed);
-        };
-        // Each chip holds its share of every layer, layer after layer.
-        let bytes = HbmTensor::<D, C, S>::size() / C::SIZE;
-        let backing = match stack.backings.get(&path) {
-            Some(backing) => backing,
-            None => {
-                let backing = HbmBuffer::alloc(device, bytes * stack.count).map_err(failed)?;
-                stack.backings.entry(path.clone()).or_insert(backing)
+        let mut leaf = match &mut self.stack {
+            None => HbmTensor::alloc(device).map_err(failed)?,
+            Some(stack) => {
+                // Each chip holds its share of every layer, layer after layer.
+                let bytes = HbmTensor::<D, C, S>::size() / C::SIZE;
+                let backing = match stack.backings.get(&path) {
+                    Some(backing) => backing,
+                    None => {
+                        let backing =
+                            HbmBuffer::alloc(device, bytes * stack.count).map_err(failed)?;
+                        stack.backings.entry(path.clone()).or_insert(backing)
+                    }
+                };
+                let at = stack.layer * bytes;
+                (backing.alias(at..at + bytes))
+                    .and_then(HbmTensor::try_from)
+                    .map_err(failed)?
             }
         };
-        let at = stack.layer * bytes;
-        let mut layer: HbmTensor<D, C, S> = backing
-            .alias(at..at + bytes)
-            .and_then(HbmTensor::try_from)
-            .map_err(failed)?;
-        let write = host
+        let copy = host
             .to_hbm::<C, S>(&mut device.pdma)
-            .output(&mut layer)
-            .into_future();
-        futures_executor::block_on(task::unconstrained(write)).map_err(failed)?;
-        Ok(layer)
+            .output(&mut leaf)
+            .submit();
+        self.submitted(copy)?;
+        Ok(leaf)
+    }
+
+    /// Completed copies report their result now; only pending copies wait at the traversal root.
+    /// Outside a traversal, every submitted copy is observed before returning.
+    pub(crate) fn submitted(
+        &mut self,
+        copy: impl Future<Output = Result<(), furiosa_opt_std::Error>> + 'static,
+    ) -> Result<(), LoadError> {
+        let path = self.path();
+        let mut copy = Box::pin(async move {
+            copy.await
+                .map_err(|source| LoadError::Device { path, source })
+        });
+        match copy
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(result) => {
+                if let Err(error) = &result {
+                    self.observe(error);
+                }
+                return result;
+            }
+            Poll::Pending => {}
+        }
+        let Some(strict) = &mut self.strict else {
+            return self.wait([copy]).0;
+        };
+        strict.dependencies.push(strict.copies.len());
+        strict.copies.push(copy);
+        Ok(())
+    }
+
+    pub(super) fn take_fatal(&mut self) -> Option<LoadError> {
+        self.fatal.take()
+    }
+
+    pub(super) fn visit<R>(
+        &mut self,
+        visit: impl FnOnce(&mut Self) -> Result<R, LoadError>,
+    ) -> Result<R, LoadError> {
+        visit(self).inspect_err(|error| self.observe(error))
     }
 
     /// The reports of the rules this traversal ran.
     pub fn into_rules(self) -> Vec<Rule> {
         self.rules
+    }
+
+    fn dependency_count(&self) -> usize {
+        self.strict
+            .as_ref()
+            .map_or(0, |strict| strict.dependencies.len())
+    }
+
+    fn scoped<R>(&mut self, visit: impl FnOnce(&mut Self) -> R, exit: impl FnOnce(&mut Self)) -> R {
+        let cursor = self.cursor.clone();
+        let result = catch_unwind(AssertUnwindSafe(|| visit(self)));
+        exit(self);
+        match result {
+            Ok(value) => value,
+            Err(panic) => {
+                self.cursor = cursor;
+                resume_unwind(panic)
+            }
+        }
     }
 
     /// `visit` one level down, its config reads scoped by the key entered at the current position.
@@ -407,6 +730,54 @@ impl<'d> Context<'d> {
             self.cursor.config = self.cursor.scope.pop();
         }
         result
+    }
+
+    /// Submitted copies wake independently of the caller's executor.
+    fn wait(
+        &mut self,
+        copies: impl IntoIterator<Item: Future<Output = Result<(), LoadError>>>,
+    ) -> (Result<(), LoadError>, Vec<bool>) {
+        let mut copies = copies.into_iter().peekable();
+        if copies.peek().is_none() {
+            return (Ok(()), Vec::new());
+        }
+        block_on(async {
+            let mut first = Ok(());
+            let mut failed = Vec::new();
+            for copy in copies {
+                let ended = copy.await.inspect_err(|error| self.observe(error));
+                failed.push(ended.is_err());
+                if first.is_ok() {
+                    first = ended;
+                }
+            }
+            (first, failed)
+        })
+    }
+
+    fn observe(&mut self, error: &LoadError) {
+        if self.fatal.is_some() || error.resumable() {
+            return;
+        }
+        if let LoadError::Device { path, source } = error {
+            let source = match source {
+                Error::Device(source) => Error::Device(source.clone()),
+                Error::Unplaced => Error::Unplaced,
+                Error::Invalid(reason) => Error::Invalid(reason),
+                Error::Uncompiled { path, key } => Error::Uncompiled {
+                    path,
+                    key: key.clone(),
+                },
+                Error::UncompiledInstance { path, instance } => {
+                    Error::UncompiledInstance { path, instance }
+                }
+                Error::Poisoned => Error::Poisoned,
+            };
+            self.fatal = Some(LoadError::Device {
+                path: path.clone(),
+                source,
+            });
+        }
     }
 
     /// What `lookup` finds at the current name, and that name; recorded as read, `Missing` under

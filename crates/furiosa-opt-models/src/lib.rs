@@ -45,6 +45,19 @@ mod tests {
     // Device tests share one chip, so they run one at a time.
     pub(crate) static DEVICE: Mutex<()> = Mutex::const_new(());
 
+    pub(crate) async fn pending_once<T>(complete: impl FnOnce() -> T) -> T {
+        let mut pending = true;
+        std::future::poll_fn(|cx| {
+            if std::mem::take(&mut pending) {
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(())
+        })
+        .await;
+        complete()
+    }
+
     /// Runs a module on one chip, on the env, state and input a test launches it with.
     #[device(chip = 1)]
     pub(crate) fn forward<M, I, E, S, O>(
