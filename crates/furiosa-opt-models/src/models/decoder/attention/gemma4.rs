@@ -301,7 +301,6 @@ struct Text<G: Shape> {
     hidden_size: Size<G::Hidden>,
     intermediate_size: Size<G::Intermediate>,
     num_attention_heads: Size<G::Queries>,
-    vocab_size: usize,
     hidden_activation: Literal<"gelu_pytorch_tanh">,
     attention_bias: Disabled,
     enable_moe_block: Disabled,
@@ -347,7 +346,7 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
             num_attention_heads: Size { .. },
             ..
         } = text.extra;
-        vocabulary::<G::Vocabulary>(text.extra.vocab_size)?;
+        vocabulary::<G::Vocabulary>(geometry.vocab_size.get())?;
         let [sliding, full] = LAYER_TYPES;
         let (own, global) = (text.group(sliding), text.group(full));
         for (field, found, expected) in [
@@ -989,7 +988,7 @@ mod tests {
 
     /// A vocabulary of at most the compiled rows is served; a larger one is unsupported.
     #[test]
-    fn serves_a_vocabulary_up_to_its_rows() {
+    fn accepts_smaller_vocabulary() {
         let rows = <super::Sizes as Shape>::Vocabulary::SIZE;
         let mut document = document::<super::Sizes, { super::ORDER }>();
         document["vocab_size"] = serde_json::json!(rows - 1);
@@ -1006,7 +1005,7 @@ mod tests {
     /// A context past the compiled cache windows is served up to them; a sliding window past them
     /// is refused, keeping one window for an unaligned prefix.
     #[test]
-    fn serves_a_context_up_to_the_compiled_windows() {
+    fn bounds_context() {
         let positions = <Full<super::Sizes> as Attention>::Windows::SIZE * Cache::SIZE;
         let window = (<Sliding<super::Sizes> as Attention>::Windows::SIZE - 1) * Cache::SIZE;
         let mut document = document::<super::Sizes, { super::ORDER }>();
