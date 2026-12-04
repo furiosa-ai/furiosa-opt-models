@@ -49,6 +49,17 @@ def test_decodes_a_remote_prefill(
     assert answer["output_ids"] == generate(oracle, ids, greedy(TOKENS))["output_ids"]
 
 
+@pytest.mark.parametrize("prefill", [(None, "nixl")], indirect=True, ids=["nixl"])
+def test_decodes_a_remote_prefill_over_nixl(
+    oracle: str, prefill: Prefill, chips: list[str], tmp_path: Path
+) -> None:
+    """SGLang's native NIXL transfer moves the prefill cache through bounded host staging."""
+    ids = tokens(oracle, prompt("the color of a leaf"))
+    with decoding(chips, tmp_path, transfer_backend="nixl") as decode:
+        _, answer = prefill.decode(decode, ids)
+    assert answer["output_ids"] == generate(oracle, ids, greedy(TOKENS))["output_ids"]
+
+
 def test_decodes_a_cached_prefix(
     oracle: str, prefill: Prefill, chips: list[str], tmp_path: Path
 ) -> None:
