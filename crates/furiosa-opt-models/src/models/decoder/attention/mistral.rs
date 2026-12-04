@@ -575,7 +575,7 @@ mod tests {
 
     /// A vocabulary of at most the compiled rows is served; a larger one is unsupported.
     #[test]
-    fn serves_a_vocabulary_up_to_its_rows() {
+    fn accepts_smaller_vocabulary() {
         let mut document = checkpoint(json!({"rope_theta": 1e6}));
         document["vocab_size"] = json!(Vocabulary::SIZE - 1);
         assert_eq!(refusal(Unquantized::<()>::parse(&document)), None);

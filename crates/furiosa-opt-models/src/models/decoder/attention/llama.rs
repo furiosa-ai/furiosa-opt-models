@@ -234,7 +234,7 @@ mod tests {
 
     /// A config the 8B size does not serve is refused, each case by its kind and reason.
     #[test]
-    fn refuses_what_the_size_does_not_hold() {
+    fn rejects_incompatible_config() {
         use io::ErrorKind::{InvalidData, Unsupported};
         let cases = [
             (
