@@ -85,6 +85,22 @@ python -m pytest integrations/furiosa-opt-engine/tests
 
 The nightly contract job runs the shared suite once against the installed engine wheel and runs each framework suite in a separate RNGD environment.
 
+## Run host-only transfer adapter tests
+
+These focused tests mock NIXL and Mooncake transport calls and engine copies. Install the relevant CPU framework plugin, then run its adapter tests without an RNGD device:
+
+```bash
+python -m pytest \
+  integrations/furiosa-opt-vllm/tests/test_staging.py \
+  integrations/furiosa-opt-vllm/tests/test_nixl_staging.py \
+  integrations/furiosa-opt-vllm/tests/test_mooncake.py
+
+python -m pytest \
+  integrations/furiosa-opt-sglang/tests/test_nixl.py \
+  integrations/furiosa-opt-sglang/tests/test_staging.py \
+  integrations/furiosa-opt-sglang/tests/test_mooncake_transfer.py
+```
+
 ## Reference outputs
 
 A reference output is what the upstream framework returns for one fixed request, recorded on the hardware it runs on.
