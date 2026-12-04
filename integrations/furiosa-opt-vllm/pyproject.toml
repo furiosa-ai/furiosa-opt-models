@@ -27,6 +27,7 @@ dependencies = [
 diffusion = ["diffusers==0.40.0"]
 omni = ["vllm-omni==0.31.0rc1"]
 suffix = ["arctic-inference==0.3.0"]
+test = ["furiosa-opt-vllm[omni,suffix]", "pytest>=8"]
 
 # --8<-- [start:entry-points]
 [project.entry-points."vllm.platform_plugins"]
