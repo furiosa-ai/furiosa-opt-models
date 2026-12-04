@@ -36,13 +36,15 @@ jobs:
         with:
           filters: |
             transfer:
+              - 'crates/furiosa-opt-python/src/cache/{layout,queue,staging}.rs'
+              - 'crates/furiosa-opt-python/src/host_buffer_pool/{huge,mod}.rs'
               - 'crates/furiosa-opt-engine/python/furiosa_opt_engine/{cache_transfer,host_region}.py'
               - 'integrations/furiosa-opt-engine/tests/test_cache_transfer.py'
-              - 'integrations/furiosa-opt-vllm/furiosa_opt_vllm/{nixl,mooncake_transfer}.py'
+              - 'integrations/furiosa-opt-vllm/furiosa_opt_vllm/{_staging,admission,connector,model_runner,nixl,mooncake_transfer,transfer}.py'
               - 'integrations/furiosa-opt-vllm/tests/{test_nixl_staging,test_mooncake}.py'
-              - 'integrations/furiosa-opt-sglang/furiosa_opt_sglang/{nixl,mooncake_transfer,staging}.py'
+              - 'integrations/furiosa-opt-sglang/furiosa_opt_sglang/{nixl,mooncake_transfer,offload,platform,staging,transfer}.py'
               - 'integrations/furiosa-opt-sglang/furiosa_opt_sglang/cache/{__init__,pages,registration}.py'
-              - 'integrations/furiosa-opt-sglang/tests/{test_nixl,test_staging,test_mooncake_transfer}.py'
+              - 'integrations/furiosa-opt-sglang/tests/{test_cache_transfer,test_nixl,test_pages,test_registration,test_staging,test_mooncake_transfer}.py'
 
   build:
     if: >-

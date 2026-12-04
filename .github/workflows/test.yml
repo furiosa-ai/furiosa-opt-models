@@ -139,6 +139,9 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           "$RUNNER_TEMP/sglang-transfer/bin/python" -m pytest -p no:cacheprovider \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_cache_transfer.py" \
             "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_nixl.py" \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_pages.py" \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_registration.py" \
             "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_staging.py" \
             "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_mooncake_transfer.py"
