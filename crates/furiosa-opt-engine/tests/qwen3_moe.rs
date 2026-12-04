@@ -58,13 +58,26 @@ fn sizes_read_their_published_configs() {
     }
 }
 
-/// A config declaring a context past the size's compiled one parses: the size serves it up to its
-/// own.
+/// Admission requires a positive context but does not cap its declaration.
 #[test]
-fn size_serves_a_longer_context_up_to_its_own() {
+fn accepts_longer_context() {
     let mut document = QWEN3_30B_A3B.config();
     document["max_position_embeddings"] = json!(131072);
     Size::<"30B-A3B">::parse(&document).unwrap();
+    let field = "max_position_embeddings";
+    for value in [None, Some(json!(null)), Some(json!(0))] {
+        match &value {
+            None => {
+                document.as_object_mut().unwrap().remove(field);
+            }
+            Some(value) => document[field] = value.clone(),
+        }
+        let error = Size::<"30B-A3B">::parse(&document)
+            .map(drop)
+            .expect_err(&format!("context {value:?}"));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains(field), "{error}");
+    }
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason.

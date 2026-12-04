@@ -33,7 +33,7 @@ use crate::tensor::{axis::Single, scalar::F32};
 use crate::{Identity, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
-use std::{io, marker::PhantomData};
+use std::{io, marker::PhantomData, num::NonZeroUsize};
 
 pub type Model<
     H = Hidden,
@@ -251,6 +251,8 @@ pub struct Config {
     /// Transformers reads an absent one as 1.
     #[serde(default)]
     decoder_sparse_step: Option<usize>,
+    #[serde(flatten, deserialize_with = "config::declared")]
+    _context: NonZeroUsize,
     #[serde(flatten, deserialize_with = "config::flattened")]
     _rotary: config::decoder::Rotary,
     #[serde(default)]
@@ -260,8 +262,7 @@ pub struct Config {
 }
 
 /// A config is of a size when it declares the size's values, at most its compiled vocabulary rows,
-/// and none of the features Qwen3 MoE does not serve. A longer declared context is served up to the
-/// compiled one.
+/// a positive context and none of the features Qwen3 MoE does not serve.
 impl<const N: &'static str> TryFrom<Config> for Size<N>
 where
     Self: Geometry,
