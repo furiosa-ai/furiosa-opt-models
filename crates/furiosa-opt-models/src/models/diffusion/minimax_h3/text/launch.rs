@@ -304,14 +304,14 @@ impl Module<&NormalizedRows, &Work, &mut ()> for FeedForward<'_, '_> {
     ) -> PartialRows {
         let mlp = self.0;
         let Sum(Fork((Then(Named(gate), Silu), Named(up))), Then(Multiply, Named(down))) = mlp;
-        let gated: Features<Local<Intermediate>> = swiglu(
+        let gated = swiglu::<Width, Local<Intermediate>, _>(
             device,
             gate.weight.tensor(),
             up.weight.tensor(),
             hidden,
             blocks,
         );
-        PartialRows(linear(
+        PartialRows(linear_from(
             device,
             down.operation.weight.tensor(),
             &gated,
