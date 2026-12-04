@@ -131,9 +131,9 @@ jobs:
             echo "expected one engine and one SGLang wheel under products/build-wheel" >&2
             exit 1
           fi
-          # The mocked host tests need SGLang's connector contracts, not its optional NIXL SDK.
+          # The mocked tests need connector contracts; the final case exercises NIXL on RNGD.
           uv pip install --prerelease=allow --python "$RUNNER_TEMP/sglang-nixl/bin/python" \
-            "${engine_wheels[0]}" "${sglang_wheels[0]}" pytest
+            "${engine_wheels[0]}" "${sglang_wheels[0]}[nixl]" pytest
       - name: Test SGLang bounded NIXL staging
         if: inputs.nixl_adapter
         working-directory: ${{ runner.temp }}
@@ -141,3 +141,7 @@ jobs:
           "$RUNNER_TEMP/sglang-nixl/bin/python" -m pytest -p no:cacheprovider \
             "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_nixl.py" \
             "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_staging.py"
+          FURIOSA_VISIBLE_CHIPS=0,1,2,3 \
+            "$RUNNER_TEMP/sglang-nixl/bin/python" -m pytest -p no:cacheprovider \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_disaggregation.py" \
+            -k test_decodes_a_remote_prefill_over_nixl

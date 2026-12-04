@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 MODEL: Final = "Qwen/Qwen3-0.6B"
 TRANSFER: Final = ("--disaggregation-transfer-backend", "mooncake_tcp")
+NIXL_TRANSFER: Final = ("--disaggregation-transfer-backend", "nixl")
 TOKENS: Final = 16
 # Enough decode steps to retract a request before it ends.
 LONG: Final = 96
@@ -81,6 +82,22 @@ class Sampling(TypedDict):
 def greedy(tokens: int) -> Sampling:
     """Greedy sampling of `tokens` tokens, a payload of its own for each request."""
     return {"temperature": 0, "max_new_tokens": tokens, "ignore_eos": True}
+
+
+def transfer_args(backend: str) -> tuple[str, str]:
+    """The native SGLang option for the requested transfer backend."""
+    match backend:
+        case "mooncake_tcp":
+            return TRANSFER
+        case "nixl":
+            return NIXL_TRANSFER
+        case _:
+            raise ValueError(f"unsupported SGLang test transfer backend: {backend}")
+
+
+def transfer_env(backend: str) -> dict[str, str]:
+    """Enable SGLang's bounded host staging for the engine NIXL adapter."""
+    return {"SGLANG_DISAGG_STAGING_BUFFER": "1"} if backend == "nixl" else {}
 
 
 class Room(TypedDict):
@@ -260,10 +277,18 @@ def prefill(
     from sglang.srt.utils.network import get_free_port
 
     bootstrap = get_free_port()
-    flags = ["--disaggregation-mode", "prefill", *TRANSFER]
+    # Existing tests pass a prefill option name; a (name, backend) pair selects another native
+    # transfer engine for a focused end-to-end case.
+    parameter: object = getattr(request, "param", None)
+    backend = "mooncake_tcp"
+    name = parameter
+    if isinstance(parameter, tuple) and len(parameter) == 2:
+        name, backend = parameter
+        if not isinstance(backend, str):
+            raise TypeError(f"transfer backend must be a string, not {backend!r}")
+    flags = ["--disaggregation-mode", "prefill", *transfer_args(backend)]
     flags += ["--disaggregation-bootstrap-port", str(bootstrap)]
     # pytest sets the parameter of an indirectly parametrized fixture only on its request.
-    name: object = getattr(request, "param", None)
     match name:
         case None:
             pass
@@ -271,7 +296,12 @@ def prefill(
             flags += PREFILLS[name]
         case _:
             raise TypeError(f"the prefill servers are {sorted(PREFILLS)}, not {name!r}")
-    with serve(chips[1], flags, tmp_path_factory.mktemp("prefill") / "server.log") as url:
+    with serve(
+        chips[1],
+        flags,
+        tmp_path_factory.mktemp("prefill") / "server.log",
+        env=transfer_env(backend),
+    ) as url:
         yield Prefill(url, bootstrap)
 
 
@@ -280,13 +310,19 @@ def decoding(
     tmp_path: Path,
     flags: Sequence[str] = (),
     env: Mapping[str, str] | None = None,
+    transfer_backend: str = "mooncake_tcp",
 ) -> AbstractContextManager[str]:
     """A decode server with `flags` and environment `env`, on the chips after the prefill
     server's: one, or one a data-parallel replica."""
     replicas = int(flags[flags.index("--dp-size") + 1]) if "--dp-size" in flags else 1
     assert len(chips) >= 2 + replicas, f"{replicas} decode replicas need {2 + replicas} chips"
-    arguments = ["--disaggregation-mode", "decode", *TRANSFER, *flags]
-    return serve(",".join(chips[2 : 2 + replicas]), arguments, tmp_path / "decode.log", env)
+    arguments = ["--disaggregation-mode", "decode", *transfer_args(transfer_backend), *flags]
+    return serve(
+        ",".join(chips[2 : 2 + replicas]),
+        arguments,
+        tmp_path / "decode.log",
+        {**transfer_env(transfer_backend), **(env or {})},
+    )
 
 
 def ended(answer: Answer) -> bool:
