@@ -158,7 +158,7 @@ impl<R: AxisName> Block<R> {
 impl<R: AxisName> Block<R> {
     /// Each span of a packed sequence, in packing order, as regions `(first, count, table row)`
     /// into `output`: its whole blocks through `blocks`, its edge strips through `strips`.
-    pub(crate) fn spans<O>(
+    pub(in crate::ops) fn spans<O>(
         device: &mut Device,
         (output, plan): (&mut O, [[(usize, usize, usize); 3]; 3]),
         (mut blocks, mut strips): (

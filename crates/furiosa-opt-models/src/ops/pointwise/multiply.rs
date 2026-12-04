@@ -63,7 +63,7 @@ impl<'s, D: Float, S: M + 'static, K, Chips: M + 'static>
             &'s HbmTensor<f32, Chips, m![Single, 1 # 8]>,
         ),
     ) -> Self::Output {
-        (Scale(factor).forward(device, &query), key)
+        (Scale::rows(device, factor, &query), key)
     }
 }
 
@@ -116,20 +116,20 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>>
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Scale(&self.0).forward(device, input)
+        Scale::rows(device, &self.0, input)
     }
 }
 
-/// `input` times the FP32 scalar in the first cell of the factor, rounded to `D` once.
-impl<D: Float, S: M + 'static, F: M, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>>
-    for Scale<&HbmTensor<f32, Chips, F>>
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+impl Scale {
+    /// `input` times the FP32 scalar in the first cell of `factor`, rounded to `D` once.
+    fn rows<D: Float, S: M + 'static, F: M, Chips: M + 'static>(
+        device: &mut Device,
+        factor: &HbmTensor<f32, Chips, F>,
+        input: &HbmTensor<D, Chips, S>,
+    ) -> HbmTensor<D, Chips, S> {
         Window::<S>::map(device, [input], |device, [input]| {
             let scale: DmTensor<f32, Chips, m![1 # 2], Slices<S>, m![1 # 8]> =
-                self.0.to_dm(&mut device.tdma);
+                factor.to_dm(&mut device.tdma);
             let scale = scalar::register(device, &scale);
             Window::<S>::stream(&mut device.main, &input)
                 .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale)

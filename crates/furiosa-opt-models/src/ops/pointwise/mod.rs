@@ -129,7 +129,7 @@ impl Float for bf16 {
 impl<S: M + 'static> Window<S> {
     /// `formula` of the inputs window by window, computed in FP32 in DM and rounded once to `D`
     /// on its way back; a single element pads to a vector of eight.
-    pub(in crate::ops) fn map<D: Float, Chips: M, const N: usize>(
+    fn map<D: Float, Chips: M, const N: usize>(
         device: &mut Device,
         inputs: [&HbmTensor<D, Chips, S>; N],
         formula: impl Fn(&mut Device, [Rows<D, S, Chips>; N]) -> Rows<f32, S, Chips>,
