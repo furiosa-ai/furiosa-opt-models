@@ -174,25 +174,18 @@ pub(crate) type Reduced<In, Out> = m![
 type SlabIndex<In, Out> = m![Out / (Out / ({ Passes<In, Out> }))];
 type SlabSelected<In, Out> = m![{ SlabIndex<In, Out> } = 1 #{!} ({ SlabIndex<In, Out> })];
 
-pub(crate) type Element<In, Out, Rows> =
-    m![{ SlabIndex<In, Out> }, Rows, Out % ({ Block<In, Out> }) / 4, Out % 4];
+type Element<In, Out, Rows, D = bf16> = m![
+    { SlabIndex<In, Out> },
+    Rows,
+    { <D as Rounding>::Packets<m![Out % ({ Block<In, Out> })]> },
+    { <D as Rounding>::Packet<Out> }
+];
 
-pub(crate) type Result<In, Out, Rows, X = m![1]> =
-    DmTensor<bf16, X, Cluster<In, Out>, Reduced<In, Out>, Element<In, Out, Rows>>;
+pub(crate) type Result<In, Out, Rows, X = m![1]> = Table<bf16, In, Out, Rows, X>;
 
 /// The outputs as `D`: each slab's outputs of each row, in eight-byte packets.
-type Table<D, In, Out, Rows, X> = DmTensor<
-    D,
-    X,
-    Cluster<In, Out>,
-    Reduced<In, Out>,
-    m![
-        { SlabIndex<In, Out> },
-        Rows,
-        { <D as Rounding>::Packets<m![Out % ({ Block<In, Out> })]> },
-        { <D as Rounding>::Packet<Out> }
-    ],
->;
+type Table<D, In, Out, Rows, X> =
+    DmTensor<D, X, Cluster<In, Out>, Reduced<In, Out>, Element<In, Out, Rows, D>>;
 
 type Resident<In, Out, X = m![1]> = DmTensor<
     bf16,
