@@ -4,7 +4,7 @@ use crate::Op;
 use crate::load::Load;
 use crate::ops::index::packed::{self, Join, Packed, Table};
 use crate::ops::normalization::adaptive::blocks::{Block, Part};
-use crate::ops::normalization::adaptive::rows;
+use crate::ops::normalization::adaptive::{row, rows};
 use crate::tensor::image::{Rows, Vector};
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
@@ -104,8 +104,7 @@ impl<T: AxisName, A: AxisName, V: AxisName, W: AxisName, X: M>
                     if region == 1 {
                         type R<T, A, V> = Packed<T, A, V>;
                         type B<T, A, V> = Block<R<T, A, V>>;
-                        let gate = B::<T, A, V>::new()
-                            .forward(&mut *device, B::<T, A, V>::row(gate, index));
+                        let gate = B::<T, A, V>::new().forward(&mut *device, row(gate, index));
                         let last = first + count - 1;
                         let mut current: (
                             Part<bf16, R<T, A, V>, W, X>,
@@ -181,8 +180,7 @@ impl Add {
                 let (first, count, index) = plan[span][region];
                 if count > 0 {
                     if region == 1 {
-                        let gate =
-                            Block::<R>::new().forward(&mut *device, Block::<R>::row(gate, index));
+                        let gate = Block::<R>::new().forward(&mut *device, row(gate, index));
                         let last = first + count - 1;
                         let mut current: (Part<bf16, R, W, X>, Part<bf16, R, W, X>) =
                             (DmTensor::new(), DmTensor::new());

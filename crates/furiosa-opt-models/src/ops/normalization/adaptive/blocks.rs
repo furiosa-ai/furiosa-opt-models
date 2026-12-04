@@ -115,14 +115,6 @@ impl<R: AxisName> Block<R> {
             ]
         }
     }
-
-    /// Table row `index`.
-    pub(crate) fn row<W: AxisName, X: M>(
-        table: &Table<W, X>,
-        index: usize,
-    ) -> HbmTensorView<'_, bf16, X, m![W]> {
-        tiling::row(table, index)
-    }
 }
 
 impl<R: AxisName, W: AxisName> Tiling<R, W> for Block<R> {

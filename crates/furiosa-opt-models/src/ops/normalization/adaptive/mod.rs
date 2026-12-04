@@ -14,12 +14,13 @@ use blocks::Block;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
-use tiling::{Part, Tiling, row};
+use tiling::{Part, Tiling};
 
 pub(crate) mod blocks;
 pub(crate) mod live;
 pub(crate) mod rows;
 mod tiling;
+pub(crate) use tiling::row;
 
 axes![Strip = 64];
 
