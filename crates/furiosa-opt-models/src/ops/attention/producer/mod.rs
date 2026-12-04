@@ -1,5 +1,5 @@
 use crate::ops::linear;
-use crate::ops::normalization::{Lanes, RmsNorm, Root, Scale, Squares};
+use crate::ops::normalization::{Lanes, RmsNorm, Scale, Squares};
 use crate::tensor::form::Weight;
 use crate::tensor::mapping::Rows as Layout;
 use furiosa_opt_std::prelude::*;
@@ -155,19 +155,26 @@ fn normalize<
     input: &DmTensor<bf16, Chip, Chips, S, m![Rows, Head % ({ Part })]>,
     norm: &RmsNorm<Head, EPSILON, m![1], Weight<m![Head], m![1], T>>,
 ) -> DmTensor<bf16, Chip, Chips, S, m![Rows, Head % ({ Part })]> {
-    let mean: DmTensor<f32, Chip, Chips, Reduced, m![Rows, 1 # 8]> =
-        Squares::<Norm<Head, Rows, Part>, Head, m![Rows], m![Head / ({ Part })], EPSILON>::of(
-            &mut device.main,
-            input.view(),
-        )
-        .vector_inter_slice_reduce::<Reduced, m![Rows]>(InterSliceReduceOpF32::Add)
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit();
-    // SAFETY: the all-reduced statistic occupies every feature slice of its own head.
-    let mean: DmTensor<f32, Chip, Chips, S, m![Rows, 1 # 8]> = unsafe { mean.reshape() };
-    let inverse: VrfTensor<f32, Chip, Chips, S, m![Rows, 1 # 8]> =
-        Root::<m![Rows], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square).to_vrf();
+    let inverse: VrfTensor<f32, Chip, Chips, S, m![Rows, 1 # 8]> = Squares::<
+        Norm<Head, Rows, Part>,
+        Head,
+        m![Rows],
+        m![Head / ({ Part })],
+        EPSILON,
+    >::inverse::<
+        Reduced,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    >(
+        device,
+        input.view(),
+        |square| square,
+    );
     let weight: DmTensor<bf16, Chip, Chips, S, m![Head % ({ Part })]> =
         norm.weight().tensor().to_dm(&mut device.tdma);
     let weight: VrfTensor<f32, Chip, Chips, S, m![Rows, Head % ({ Part }) # 8]> = device

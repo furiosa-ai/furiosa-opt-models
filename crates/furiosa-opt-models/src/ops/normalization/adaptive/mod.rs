@@ -1,22 +1,26 @@
 //! RMS norms of packed rows whose gain and shift each row's modality and timestep select: the
-//! tiles they move rows in, beside one file per tiling.
+//! tiles they move rows in, beside one file per tiling and the passes over any of them.
 //!
 //! - A tile spreads its features over the slices and its two halves over the clusters; its row
 //!   statistics reduce across slices, and per-feature operands stay in the slices that use them.
 
 use crate::Op;
 use crate::load::Load;
-use crate::ops::index::packed::{Packed, Rows, Table};
-use crate::ops::normalization::{Lanes, Root, Scale, Squares};
+use crate::ops::index::packed::{Join, Packed, Rows, Table};
+use crate::ops::normalization::{Lanes, Scale, Squares};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::residency::Residency;
+use blocks::Block;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
+use tiling::{Part, Tiling};
 
 pub(crate) mod blocks;
 pub(crate) mod live;
 pub(crate) mod rows;
+mod tiling;
+pub(crate) use tiling::row;
 
 axes![Strip = 64];
 
@@ -26,7 +30,13 @@ pub(crate) struct Strips<R>(PhantomData<R>);
 
 impl<R: AxisName> AxisName for Strips<R> {
     const NAME: Ident = Ident::new("Strips");
-    const SIZE: usize = R::SIZE / Strip::SIZE;
+    const SIZE: usize = {
+        assert!(
+            R::SIZE.is_multiple_of(Strip::SIZE),
+            "packed rows must form whole strips"
+        );
+        R::SIZE / Strip::SIZE
+    };
 }
 
 pub(crate) type Banded<R, W> = m![{ Symbol<Strips<R>> }, Strip, W];
@@ -52,6 +62,35 @@ impl<R: AxisName> Strips<R> {
     }
 }
 
+impl<R: AxisName, W: AxisName> Tiling<R, W> for Strips<R> {
+    type Tiles = Symbol<Strips<R>>;
+    type Rows = m![Strip];
+    type Half = Half;
+    type Slices = Slices<W>;
+    type Element = m![Strip % 8, W % 128];
+    type Run = m![128];
+    type Statistic = m![Strip % 8, 1 # 8];
+    type Modulated = m![Strip % 8, W % 128 / 8];
+    type Split = m![Strip % 8, W % 128 / 8, W % 8 / 4 % 2];
+
+    fn inverse<const EPSILON: usize, X: M>(
+        device: &mut Device,
+        part: &Tile<bf16, W, X>,
+    ) -> RowOperand<W, X> {
+        Squares::<StripLanes<W>, W, m![Strip % 8], m![W / 128], EPSILON>::inverse::<
+            m![Strip % 32 / 8, 64],
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(device, part.view(), |square| square)
+    }
+}
+
+/// A tile into tile `at` of `rows`.
 impl<R: AxisName, W: AxisName, X: M> Op<(&Tile<bf16, W, X>, &mut Rows<R, W, X>, usize)>
     for Strips<R>
 {
@@ -62,34 +101,7 @@ impl<R: AxisName, W: AxisName, X: M> Op<(&Tile<bf16, W, X>, &mut Rows<R, W, X>, 
         device: &mut Device,
         (tile, rows, at): (&Tile<bf16, W, X>, &mut Rows<R, W, X>, usize),
     ) {
-        tile.view().to_hbm_view(
-            &mut device.tdma,
-            // SAFETY: the tiles split the row axis in row order; every cell keeps its address.
-            unsafe { rows.view_mut().reshape::<X, Banded<R, W>>() }.tile::<m![
-                { Symbol<Strips<R>> }
-            ], 1, m![
-                { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
-                Strip,
-                W
-            ]>(at),
-        );
-    }
-}
-
-/// A written per-feature vector, widened.
-impl<Width: AxisName, const EPSILON: usize, X: M, T> Op<&Feature<bf16, Width, X>>
-    for FinalNorm<Width, EPSILON, X, T>
-{
-    type Output = Operand<Width, X>;
-
-    fn forward(&self, device: &mut Device, in_dm: &Feature<bf16, Width, X>) -> Self::Output {
-        device
-            .sub
-            .begin(in_dm.view())
-            .fetch::<m![Width % 128 / 8], m![Width % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Width % 128 / 8], m![Width % 8]>()
-            .to_vrf()
+        Self::spill(device, tile, rows, at);
     }
 }
 
@@ -146,6 +158,108 @@ where
     }
 }
 
+/// Every span of a packed sequence, RMS-normalized with `weight` and modulated by its rows of
+/// `(shift, scale)`: its edge strips as strips, its whole blocks as blocks.
+impl<T: AxisName, A: AxisName, V: AxisName, Width: AxisName, Chips: M, const EPSILON: usize, G>
+    Op<(
+        &Rows<Packed<T, A, V>, Width, Chips>,
+        &mut Rows<Packed<T, A, V>, Width, Chips>,
+        &(Table<Width, Chips>, Table<Width, Chips>),
+    )> for AdaptiveRms<Width, EPSILON, Chips, G>
+where
+    G: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, output, tables): (
+            &Rows<Packed<T, A, V>, Width, Chips>,
+            &mut Rows<Packed<T, A, V>, Width, Chips>,
+            &(Table<Width, Chips>, Table<Width, Chips>),
+        ),
+    ) {
+        // Each span's strips before its first whole block, its whole blocks, then its strips after;
+        // strips are 64 rows when every span comes in them, else 16.
+        let plan = const {
+            Block::<Packed<T, A, V>>::plan(Join::spans::<T, A, V>(), Packed::<T, A, V>::STRIP)
+        };
+        if const { Packed::<T, A, V>::STRIP == 64 } {
+            self.apply_spans::<Packed<T, A, V>, 64>(device, input, output, tables, plan);
+        } else {
+            self.apply_spans::<Packed<T, A, V>, 16>(device, input, output, tables, plan);
+        }
+    }
+}
+
+impl<W: AxisName, const EPSILON: usize, X: M, G> AdaptiveRms<W, EPSILON, X, G>
+where
+    G: Borrow<HbmTensor<bf16, X, m![W]>>,
+{
+    /// `tiles` tiles of `T` from tile `first` of `input` into `output`, normalized and modulated by
+    /// table row `index`.
+    fn span<T: Tiling<R, W>, R: AxisName>(
+        &self,
+        device: &mut Device,
+        (input, output): (&Rows<R, W, X>, &mut Rows<R, W, X>),
+        (shift, scale): &(Table<W, X>, Table<W, X>),
+        (first, tiles, index): (usize, usize, usize),
+    ) {
+        let gain: tiling::Operand<T, R, W, X> = {
+            let (weight, scale) = (self.weight.tensor().view(), row(scale, index));
+            let weight = T::operand(&mut *device, weight);
+            let scale: tiling::Feature<T, R, W, X> = scale.to_dm(&mut device.tdma);
+            device
+                .main
+                .begin(scale.view())
+                .fetch::<m![W % ({ T::Run }) / 8], m![W % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![W % ({ T::Run }) / 8], m![W % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![W % ({ T::Run }) / 8, W % 8 / 4 % 2], m![W % 4]>()
+                .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
+                .vector_widen_concat::<m![W % ({ T::Run }) / 8], m![W % 8]>()
+                .vector_final()
+                .to_vrf(&mut device.sub)
+        };
+        let shift = T::operand(&mut *device, row(shift, index));
+        let last = first + tiles - 1;
+        let (mut current, mut next): (Part<T, R, W, X>, Part<T, R, W, X>) =
+            (DmTensor::new(), DmTensor::new());
+        // Two results, so that a tile computes while the tile before it is stored.
+        let (mut kept, mut held): (Part<T, R, W, X>, Part<T, R, W, X>) =
+            (DmTensor::new(), DmTensor::new());
+        T::fill(&mut *device, input, first, &mut current);
+        T::fill(&mut *device, input, (first + 1).min(last), &mut next);
+        // An odd span's last pair normalizes its last tile twice.
+        for pair in 0..(tiles + 1) / 2 {
+            let at = first + 2 * pair;
+            // Both statistics first, so Main computes the second while Sub inverts the first.
+            let inverse = T::inverse::<EPSILON, X>(&mut *device, &current);
+            let following = T::inverse::<EPSILON, X>(&mut *device, &next);
+            T::modulate(
+                &mut *device,
+                (&current, &inverse),
+                (&gain, &shift),
+                &mut kept,
+            );
+            T::fill(&mut *device, input, (at + 2).min(last), &mut current);
+            T::spill(&mut *device, &kept, &mut *output, at);
+            T::modulate(
+                &mut *device,
+                (&next, &following),
+                (&gain, &shift),
+                &mut held,
+            );
+            T::fill(&mut *device, input, (at + 3).min(last), &mut next);
+            T::spill(&mut *device, &held, &mut *output, (at + 1).min(last));
+        }
+    }
+}
+
 /// One modality's final norm: RMS normalization rounded to BF16, then `bf16(n * (1 + scale) +
 /// shift)` of its timestep row, `EPSILON` epsilon's FP32 bits and the gain `weight` held as `T`.
 #[derive(DeviceSend, Load, Residency)]
@@ -180,8 +294,7 @@ where
         device: &mut Device,
         (input, (shift, scale)): (&'x Rows<R, Width, X>, &'s Shift<Width, X>),
     ) -> Self::Output {
-        let weight: Feature<bf16, Width, X> = self.weight.tensor().view().to_dm(&mut device.tdma);
-        let weight = self.forward(&mut *device, &weight);
+        let weight = <Strips<R> as Tiling<R, Width>>::operand(device, self.weight.tensor().view());
         let scale: Feature<bf16, Width, X> = scale.view().to_dm(&mut device.tdma);
         let gain: Operand<Width, X> = device
             .main
@@ -196,44 +309,11 @@ where
             .vector_widen_concat::<m![Width % 128 / 8], m![Width % 8]>()
             .vector_final()
             .to_vrf(&mut device.sub);
-        let shift: Feature<bf16, Width, X> = shift.view().to_dm(&mut device.tdma);
-        let shift = self.forward(&mut *device, &shift);
+        let shift = <Strips<R> as Tiling<R, Width>>::operand(device, shift.view());
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
-            let rows: Tile<bf16, Width, X> = {
-                // SAFETY: the tiles split the row axis in row order; every cell keeps its address.
-                unsafe { input.view().reshape::<X, Banded<R, Width>>() }
-                    .tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                        { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }), Strip, Width
-                    ]>(tile)
-                    .to_dm(&mut device.tdma)
-            };
-            let inverse: RowOperand<Width, X> = {
-                let variance: DmTensor<f32, X, Half, m![Strip % 32 / 8, 64], m![Strip % 8, 1 # 8]> =
-                    Squares::<
-                        StripLanes<Width>,
-                        Width,
-                        m![Strip % 8],
-                        m![Width / 128],
-                        EPSILON,
-                    >::of(
-                        &mut device.main,
-                        rows.view(),
-                    )
-                    .vector_inter_slice_reduce::<m![Strip % 32 / 8, 64], m![Strip % 8]>(
-                        InterSliceReduceOpF32::Add,
-                    )
-                    .vector_final()
-                    .commit_trim::<m![1 # 8]>()
-                    .commit();
-                // SAFETY: every slice holds the same row statistic; each row keeps its address.
-                let variance: DmTensor<f32, X, Half, Slices<Width>, m![Strip % 8, 1 # 8]> =
-                    unsafe { variance.reshape() };
-                Root::<m![Strip % 8], m![1 # 8]>::of(&mut device.sub, variance.view(), |square| {
-                    square
-                })
-                .to_vrf()
-            };
+            let rows: Tile<bf16, Width, X> = Strips::<R>::tile(input, tile).to_dm(&mut device.tdma);
+            let inverse = <Strips<R> as Tiling<R, Width>>::inverse::<EPSILON, X>(device, &rows);
             let normalized: Tile<bf16, Width, X> =
                 Scale::<StripLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
                     .commit();
@@ -256,7 +336,7 @@ where
                 .cast::<bf16, m![Width % 8 # 16]>()
                 .commit_trim::<m![Width % 8]>()
                 .commit();
-            Strips::<R>::new().forward(&mut *device, (&modulated, &mut output, tile));
+            Strips::<R>::spill(&mut *device, &modulated, &mut output, tile);
         }
         output
     }
@@ -387,21 +467,42 @@ mod tests {
     ) -> Rows<Sequence, Hidden> {
         norm.forward(device, (input, modulation))
     }
-    /// Each row's RMS normalization rounds to BF16 before its timestep's modulation, which rounds
-    /// again: both roundings as the host computes them, within one BF16 step of a near tie.
+    /// RMS normalization rounds before modulation, including a value that differs from one rounding.
     #[tokio::test(flavor = "current_thread")]
     async fn rounds_the_norm_before_the_modulation() {
         let _lease = DEVICE.lock().await;
         let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
         let width = Hidden::SIZE;
-        let inputs: Vec<bf16> = random(Sequence::SIZE * width, 0x2545_f491_4f6c_dd1d)
+        let mut inputs: Vec<bf16> = random(Sequence::SIZE * width, 0x2545_f491_4f6c_dd1d)
             .iter()
             .enumerate()
             .map(|(index, v)| bf16::from_f32(v.to_f32() * (1 << (index / width % 4 * 3)) as f32))
             .collect();
-        let weight = random(width, 0x9e37_79b9_7f4a_7c15);
-        let shift = random(width, 0x0123_4567_89ab_cdef);
-        let scale = random(width, 0x7f4a_7c15_9e37_79b9);
+        let mut weight = random(width, 0x9e37_79b9_7f4a_7c15);
+        let mut shift = random(width, 0x0123_4567_89ab_cdef);
+        let mut scale = random(width, 0x7f4a_7c15_9e37_79b9);
+        for (column, value) in inputs[..width].iter_mut().enumerate() {
+            *value = bf16::from_f32(if column % 2 == 0 { 1.0 } else { 2.0 });
+        }
+        weight[0] = bf16::from_f32(1.0);
+        shift[0] = bf16::from_f32(0.0);
+        scale[0] = bf16::from_f32(1.0 / 64.0);
+        let raw = 1.0 / (2.5_f64 + 1e-5).sqrt();
+        let normalized = bf16::from_f32(raw as f32);
+        let twice = bf16::from_f32(normalized.to_f32() * (1.0 + scale[0].to_f32()));
+        let once = bf16::from_f32((raw * (1.0 + f64::from(scale[0].to_f32()))) as f32);
+        assert_ne!(
+            twice.to_bits(),
+            once.to_bits(),
+            "fixture must distinguish rounding"
+        );
+        // The intermediate and final values are away from BF16 rounding ties.
+        let below = bf16::from_bits(normalized.to_bits() - 1).to_f32();
+        let step = f64::from(normalized.to_f32() - below);
+        assert!((raw - f64::from(normalized.to_f32() + below) / 2.0).abs() > step / 32.0);
+        let midpoint = f64::from(twice.to_f32() + once.to_f32()) / 2.0;
+        let step = f64::from(twice.to_f32() - once.to_f32());
+        assert!((f64::from(normalized.to_f32()) * (65.0 / 64.0) - midpoint).abs() > step / 64.0,);
         let vector = async |device: &mut Device, values: &[bf16]| {
             HostTensor::<bf16, m![Hidden]>::from_vec(values.to_vec())
                 .to_hbm(&mut device.pdma)
@@ -424,6 +525,7 @@ mod tests {
             .await
             .unwrap()
             .into_vec();
+        assert_eq!(output[0].to_bits(), twice.to_bits());
         let rounded = |x: f64| f64::from(bf16::from_f32(x as f32).to_f32());
         for (row, values) in inputs.chunks_exact(width).enumerate() {
             let mean = values
