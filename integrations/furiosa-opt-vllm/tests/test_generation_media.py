@@ -444,8 +444,9 @@ def test_paged_request_consumes_framework_encoder_rows(
     uploaded_rows = hbm_uploads[0].rows
     storage_pointer = uploaded_rows.untyped_storage().data_ptr()
     assert first_override.rows.rows.untyped_storage().data_ptr() == storage_pointer
-    assert second_override.rows.rows.untyped_storage().data_ptr() == storage_pointer
     assert first_override.rows.rows.storage_offset() == uploaded_rows.storage_offset()
-    assert second_override.rows.rows.storage_offset() == (
-        uploaded_rows.storage_offset() + rows[first_id].numel()
-    )
+    if request_count == 2:
+        assert second_override.rows.rows.untyped_storage().data_ptr() == storage_pointer
+        assert second_override.rows.rows.storage_offset() == (
+            uploaded_rows.storage_offset() + rows[first_id].numel()
+        )
