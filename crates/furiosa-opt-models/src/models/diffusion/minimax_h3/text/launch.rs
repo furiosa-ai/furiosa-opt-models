@@ -145,8 +145,8 @@ impl Module<HiddenChunk, &Chunk, &mut ()> for Layer<'_, '_> {
         input: HiddenChunk,
     ) -> HiddenChunk {
         let Sequential(
-            Residual(Named(attention_norm), Named(attention), attention_add),
-            Residual(Named(mlp_norm), Named(mlp), mlp_add),
+            Residual(Named(attention_norm), Named(attention), _),
+            Residual(Named(mlp_norm), Named(mlp), _),
         ) = self.layer;
         let prefill = Sequential(
             Residual(
@@ -156,9 +156,9 @@ impl Module<HiddenChunk, &Chunk, &mut ()> for Layer<'_, '_> {
                     rotation: self.rotation,
                     causal: self.causal,
                 },
-                PanelAdd(attention_add),
+                ReduceAdd,
             ),
-            Residual(PanelNorm(mlp_norm), FeedForward(mlp), PanelAdd(mlp_add)),
+            Residual(PanelNorm(mlp_norm), FeedForward(mlp), ReduceAdd),
         );
         prefill.forward(
             device,
@@ -187,9 +187,12 @@ impl Module<&HiddenChunk, &Work, &mut ()> for PanelNorm<'_, '_> {
     }
 }
 
-struct PanelAdd<'a>(&'a text::Add);
+/// A row-parallel projection before its peer sum and residual addition.
+struct PartialRows(HiddenChunk);
 
-impl Module<(&HiddenChunk, &HiddenChunk), &Work, &mut ()> for PanelAdd<'_> {
+struct ReduceAdd;
+
+impl Module<(&HiddenChunk, &PartialRows), &Work, &mut ()> for ReduceAdd {
     type Output = HiddenChunk;
 
     fn forward(
@@ -197,15 +200,9 @@ impl Module<(&HiddenChunk, &HiddenChunk), &Work, &mut ()> for PanelAdd<'_> {
         device: &mut Device,
         work: &Work,
         _: &mut (),
-        (input, branch): (&HiddenChunk, &HiddenChunk),
+        (input, partial): (&HiddenChunk, &PartialRows),
     ) -> HiddenChunk {
-        map_panels(device, &work.interval(), |device, panel| {
-            Op::forward(
-                self.0,
-                device,
-                (&read_panel(input, panel), &read_panel(branch, panel)),
-            )
-        })
+        packed_reduce::add_to(device, input, &partial.0, work.interval())
     }
 }
 
@@ -216,7 +213,7 @@ struct Attention<'a, 'w: 'a> {
 }
 
 impl Module<&HiddenChunk, &Work, &mut ()> for Attention<'_, '_> {
-    type Output = HiddenChunk;
+    type Output = PartialRows;
 
     fn forward(
         &self,
@@ -224,7 +221,7 @@ impl Module<&HiddenChunk, &Work, &mut ()> for Attention<'_, '_> {
         blocks: &Work,
         _: &mut (),
         hidden: &HiddenChunk,
-    ) -> HiddenChunk {
+    ) -> PartialRows {
         let attention = self.weights;
         let work = blocks.interval();
         let qkv = &attention.qkv.projection;
@@ -276,14 +273,14 @@ impl Module<&HiddenChunk, &Work, &mut ()> for Attention<'_, '_> {
             &attended,
             blocks,
         );
-        packed_reduce::sum(device, partial, work)
+        PartialRows(partial)
     }
 }
 
 struct FeedForward<'a, 'w: 'a>(&'a text::Mlp<P, &'w Hbm>);
 
 impl Module<&HiddenChunk, &Work, &mut ()> for FeedForward<'_, '_> {
-    type Output = HiddenChunk;
+    type Output = PartialRows;
 
     fn forward(
         &self,
@@ -291,7 +288,7 @@ impl Module<&HiddenChunk, &Work, &mut ()> for FeedForward<'_, '_> {
         blocks: &Work,
         _: &mut (),
         hidden: &HiddenChunk,
-    ) -> HiddenChunk {
+    ) -> PartialRows {
         let mlp = self.0;
         let Sum(Fork((Then(Named(gate), Silu), Named(up))), Then(Multiply, Named(down))) = mlp;
         let gated: Features<Local<Intermediate>> = swiglu(
@@ -301,8 +298,12 @@ impl Module<&HiddenChunk, &Work, &mut ()> for FeedForward<'_, '_> {
             hidden,
             blocks,
         );
-        let partial = linear(device, down.operation.weight.tensor(), &gated, blocks);
-        packed_reduce::sum(device, partial, blocks.interval())
+        PartialRows(linear(
+            device,
+            down.operation.weight.tensor(),
+            &gated,
+            blocks,
+        ))
     }
 }
 
