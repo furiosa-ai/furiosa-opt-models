@@ -40,10 +40,36 @@ fn bamba_9b_loads_strictly() {
 
 // # Configs
 
-/// The size parses its published checkpoint's config.
+/// The size admits the published config and does not inspect rotary fields other than scaling.
 #[test]
 fn size_reads_its_published_config() {
-    Size::<"9B">::parse(&BAMBA_9B.config()).unwrap();
+    let published = BAMBA_9B.config();
+    Size::<"9B">::parse(&published).unwrap();
+    let mut respelled = published.clone();
+    respelled["rope_parameters"] =
+        json!({"rope_type": "linear", "rope_theta": 10000.0, "partial_rotary_factor": 1.0});
+    Size::<"9B">::parse(&respelled).unwrap();
+    let mut forced = published.clone();
+    forced["partial_rotary_factor"] = json!(1.0);
+    Size::<"9B">::parse(&forced).unwrap();
+    let mut rebased = published;
+    rebased["rope_theta"] = json!(1000000.0);
+    Size::<"9B">::parse(&rebased).unwrap();
+    rebased["rope_theta"] = json!(0);
+    Size::<"9B">::parse(&rebased).unwrap();
+}
+
+/// Non-null scaling is refused without reading its kind or factor.
+#[test]
+fn refuses_incomplete_linear() {
+    let mut document = BAMBA_9B.config();
+    document["rope_scaling"] = json!({"rope_type": "linear"});
+    let error = Size::<"9B">::parse(&document).map(drop).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        error.to_string(),
+        "rope_scaling: Bamba rotates without scaling"
+    );
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason.
@@ -52,6 +78,18 @@ fn size_refuses_what_it_does_not_serve() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = BAMBA_9B.config();
     let cases = [
+        (
+            "rope_scaling",
+            json!({}),
+            Unsupported,
+            "rope_scaling: Bamba rotates without scaling",
+        ),
+        (
+            "rope_scaling",
+            json!({"rope_type": "default"}),
+            Unsupported,
+            "rope_scaling: Bamba rotates without scaling",
+        ),
         (
             "hidden_size",
             json!(2048),

@@ -164,6 +164,11 @@ impl TryFrom<Option<de::IgnoredAny>> for Absent {
 pub struct Positive(f32);
 
 impl Positive {
+    pub(crate) const fn new(value: f32) -> Self {
+        assert!(value.is_finite() && value > 0.0);
+        Self(value)
+    }
+
     pub const fn get(self) -> f32 {
         self.0
     }

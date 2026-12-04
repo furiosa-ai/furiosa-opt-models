@@ -220,6 +220,27 @@ impl Yarn {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The compiled tables match the checkpoint reference across both ramp boundaries.
+    #[test]
+    fn matches_reference_tables() {
+        let [pairs, scale, amplitude] = Yarn::tables();
+        for (pair, expected) in [
+            (10, 0.05623412877321243),
+            (11, 0.039006926119327545),
+            (22, 0.00017782794020604342),
+            (23, 0.00003333803397254087),
+        ] {
+            assert!((f64::from(pairs[pair]) / expected - 1.0).abs() < 2e-6);
+        }
+        assert!((f64::from(scale[0]) / 0.11472138679292612 - 1.0).abs() < 2e-6);
+        assert_eq!(amplitude, [1.0]);
+    }
+}
+
 /// A published DeepSeek-V2 checkpoint size, by its hub spelling.
 pub struct Size<const N: &'static str>;
 

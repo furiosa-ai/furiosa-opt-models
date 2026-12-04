@@ -40,8 +40,54 @@ fn deepseek_v2_lite_loads_strictly() {
 
 // # Configs
 
+/// Extra YaRN fields neither override the compiled rotation nor restrict admission.
+#[test]
+fn ignores_extra_yarn_fields() {
+    let mut document = DEEPSEEK_V2_LITE.config();
+    document["rope_scaling"]["attention_factor"] = json!(2.0);
+    document["rope_scaling"]["truncate"] = json!(false);
+    Size::<"Lite">::parse(&document).unwrap();
+    document["rope_scaling"]["attention_factor"] = json!("ignored");
+    Size::<"Lite">::parse(&document).unwrap();
+}
+
+/// The declared context is required, accepts zero, and refuses null.
+#[test]
+fn distinguishes_context_presence() {
+    let mut document = DEEPSEEK_V2_LITE.config();
+    document["max_position_embeddings"] = json!(0);
+    Size::<"Lite">::parse(&document).unwrap();
+    document["max_position_embeddings"] = serde_json::Value::Null;
+    let error = Size::<"Lite">::parse(&document).map(drop).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "max_position_embeddings: invalid type: null, expected usize"
+    );
+    document
+        .as_object_mut()
+        .unwrap()
+        .remove("max_position_embeddings");
+    let error = Size::<"Lite">::parse(&document).map(drop).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "missing field `max_position_embeddings`");
+}
+
+/// Unsupported scaling is refused by kind before asking for its parameters.
+#[test]
+fn refuses_incomplete_linear() {
+    let mut document = DEEPSEEK_V2_LITE.config();
+    document["rope_scaling"] = json!({"rope_type": "linear"});
+    let error = Size::<"Lite">::parse(&document).map(drop).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        error.to_string(),
+        "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN"
+    );
+}
+
 /// The size parses its published checkpoint's config, and the same rotation in Transformers 5's
-/// spelling.
+/// spelling and under vLLM's name for DeepSeek's YaRN.
 #[test]
 fn size_reads_its_published_config() {
     let published = DEEPSEEK_V2_LITE.config();
@@ -52,6 +98,9 @@ fn size_reads_its_published_config() {
     rope["rope_theta"] = respelled["rope_theta"].take();
     respelled["rope_parameters"] = rope;
     Size::<"Lite">::parse(&respelled).unwrap();
+    let mut vllm = published;
+    vllm["rope_scaling"]["type"] = json!("deepseek_yarn");
+    Size::<"Lite">::parse(&vllm).unwrap();
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason.
@@ -175,18 +224,6 @@ fn size_refuses_what_it_does_not_serve() {
             "max_position_embeddings: past the compiled context of 163840",
         ),
         (
-            "rope_scaling",
-            json!({"type": "linear", "factor": 2.0}),
-            Unsupported,
-            "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN",
-        ),
-        (
-            "rope_theta",
-            json!(50000),
-            Unsupported,
-            "rope_theta: DeepSeek-V2 rotates its compiled YaRN at 10000",
-        ),
-        (
             "q_lora_rank",
             json!(1536),
             Unsupported,
@@ -264,25 +301,74 @@ fn size_refuses_what_it_does_not_serve() {
         let error = Size::<"Lite">::parse(document).map(drop).unwrap_err();
         (error.kind(), error.to_string())
     };
-    let yarn = "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN".to_owned();
-    for (key, value) in [
-        ("type", json!("linear")),
-        ("factor", json!(20.0)),
-        ("beta_fast", json!(16)),
-        ("beta_slow", json!(2)),
-        ("mscale", json!(1.0)),
-        ("mscale_all_dim", json!(1.0)),
-        ("original_max_position_embeddings", json!(2048)),
+    for field in ["beta_fast", "beta_slow"] {
+        for value in [None, Some(json!(0))] {
+            let mut document = published.clone();
+            match value {
+                Some(value) => document["rope_scaling"][field] = value,
+                None => {
+                    document["rope_scaling"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(field);
+                }
+            }
+            assert_eq!(
+                refused(&document),
+                (
+                    Unsupported,
+                    "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN".into()
+                )
+            );
+        }
+    }
+    let rotation = (
+        Unsupported,
+        "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN".to_owned(),
+    );
+    for (fields, expected) in [
+        (
+            json!({"rope_scaling": {"type": "linear", "factor": 2.0}}),
+            rotation.clone(),
+        ),
+        (
+            json!({"rope_theta": 50000}),
+            (
+                Unsupported,
+                "rope_theta: DeepSeek-V2 rotates its compiled YaRN at 10000".into(),
+            ),
+        ),
     ] {
         let mut document = published.clone();
-        document["rope_scaling"][key] = value;
-        assert_eq!(refused(&document), (Unsupported, yarn.clone()), "{key}");
+        document
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert_eq!(refused(&document), expected, "{fields}");
+    }
+    for fields in [
+        json!({"type": "linear"}),
+        json!({"factor": 20.0}),
+        json!({"beta_fast": 16}),
+        json!({"beta_slow": 2}),
+        json!({"mscale": 1.0, "mscale_all_dim": 1.0}),
+        json!({"original_max_position_embeddings": 2048}),
+    ] {
+        let mut document = published.clone();
+        document["rope_scaling"]
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert_eq!(refused(&document), rotation, "{fields}");
     }
     let mut unrotated = published.clone();
     unrotated.as_object_mut().unwrap().remove("rope_scaling");
-    assert_eq!(refused(&unrotated), (Unsupported, yarn));
+    assert_eq!(refused(&unrotated), rotation);
     let mut baseless = published.clone();
     baseless.as_object_mut().unwrap().remove("rope_theta");
-    let theta = "rope_theta: DeepSeek-V2 rotates its compiled YaRN at 10000".to_owned();
-    assert_eq!(refused(&baseless), (Unsupported, theta));
+    let missing = (
+        Unsupported,
+        "rope_theta: DeepSeek-V2 rotates its compiled YaRN at 10000".to_owned(),
+    );
+    assert_eq!(refused(&baseless), missing);
 }

@@ -36,7 +36,55 @@ fn llava_is_refused_until_its_root_exists() {
 
 // # The size by its published config
 
-/// The size parses its published checkpoint's config.
+/// Nested default rotation requires a kind.
+#[test]
+fn requires_nested_kind() {
+    let mut document = LLAVA_1_5_7B.config();
+    document["text_config"]["rope_parameters"] = json!({});
+    let error = llava::Size::<"1.5-7b">::parse(&document)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "text_config.rope_parameters: missing field `rope_type`"
+    );
+}
+
+/// The nested base takes precedence; an extra fraction does not narrow admission.
+#[test]
+fn prefers_nested_base() {
+    let mut document = LLAVA_1_5_7B.config();
+    document["text_config"]["rope_theta"] = json!(500000.0);
+    document["text_config"]["rope_parameters"] = json!({
+        "rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5,
+    });
+    llava::Size::<"1.5-7b">::parse(&document).unwrap();
+}
+
+/// An omitted text context takes the class default; null is not a context length.
+#[test]
+fn distinguishes_context_presence() {
+    let mut document = LLAVA_1_5_7B.config();
+    document["text_config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_position_embeddings");
+    llava::Size::<"1.5-7b">::parse(&document).unwrap();
+    document["text_config"]["max_position_embeddings"] = json!(0);
+    llava::Size::<"1.5-7b">::parse(&document).unwrap();
+    document["text_config"]["max_position_embeddings"] = Value::Null;
+    let error = llava::Size::<"1.5-7b">::parse(&document)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "text_config.max_position_embeddings: invalid type: null, expected usize"
+    );
+}
+
+/// The published rotation is admitted.
 #[test]
 fn size_reads_its_published_config() {
     llava::Size::<"1.5-7b">::parse(&LLAVA_1_5_7B.config()).unwrap();
@@ -48,7 +96,19 @@ fn size_reads_its_published_config() {
 fn refuses_what_the_size_does_not_hold() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = LLAVA_1_5_7B.config();
-    let cases: [(&[&str], Value, io::ErrorKind, &str); 35] = [
+    let cases: &[(&[&str], Value, io::ErrorKind, &str)] = &[
+        (
+            &["text_config", "rope_theta"],
+            json!(1000000.0),
+            InvalidData,
+            "text_config.rope_theta: 1000000, the decoder holds 10000",
+        ),
+        (
+            &["text_config", "rope_scaling"],
+            json!({"rope_type": "linear", "factor": 2.0}),
+            Unsupported,
+            "text_config.rope_scaling: the decoder rotates without scaling",
+        ),
         (
             &["model_type"],
             json!("llava_next"),
@@ -159,9 +219,9 @@ fn refuses_what_the_size_does_not_hold() {
         ),
         (
             &["text_config", "rope_theta"],
-            json!(1000000.0),
+            json!(0),
             InvalidData,
-            "text_config.rope_theta: 1000000, the decoder holds 10000",
+            "text_config.rope_theta: 0, the decoder holds 10000",
         ),
         (
             &["text_config", "tie_word_embeddings"],
@@ -177,7 +237,7 @@ fn refuses_what_the_size_does_not_hold() {
         ),
         (
             &["text_config", "rope_scaling"],
-            json!({"rope_type": "linear", "factor": 2.0}),
+            json!({"rope_type": "dynamic", "factor": 2.0}),
             Unsupported,
             "text_config.rope_scaling: the decoder rotates without scaling",
         ),
@@ -260,7 +320,7 @@ fn refuses_what_the_size_does_not_hold() {
             "vision_config.hidden_act: the tower's feed-forward is quick GELU",
         ),
     ];
-    for (path, value, kind, reason) in cases {
+    for (path, value, kind, reason) in cases.iter().cloned() {
         let mut document = published.clone();
         let (key, parents) = path.split_last().unwrap();
         let parent = parents

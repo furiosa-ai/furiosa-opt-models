@@ -8,9 +8,13 @@
 //! - The text model's token table has eight rows past its vocabulary, one an image token.
 
 use crate::models::Family;
+use crate::models::config::{
+    Positive,
+    scaling::{self, Kind, Spectrum},
+};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
-use std::io;
+use std::{io, num::NonZeroUsize};
 
 use crate::modules::{language, multimodal, residual, transformer};
 use crate::ops::pointwise::activation::Tanh;
@@ -118,16 +122,14 @@ const GLOBAL_LAYERS: usize = 8;
 const EPSILON: f32 = 1e-5;
 
 /// `rope_theta`: the base of the text model's rotation.
-const THETA: f64 = 500000.0;
+const THETA: Positive = Positive::new(500000.0);
 
-/// Llama 3's frequency stretch: low frequencies slow by `FACTOR`, high ones keep their speed, and
-/// the band between `LOW_FACTOR` and `HIGH_FACTOR` wavelengths of the original context blends.
-const FACTOR: f64 = 8.0;
-const HIGH_FACTOR: f64 = 4.0;
-const LOW_FACTOR: f64 = 1.0;
+const FACTOR: Positive = Positive::new(8.0);
+const HIGH_FACTOR: Positive = Positive::new(4.0);
+const LOW_FACTOR: Positive = Positive::new(1.0);
 
 /// `original_max_position_embeddings`: the context the frequencies were trained at.
-const ORIGINAL_POSITIONS: usize = 8192;
+const ORIGINAL_POSITIONS: NonZeroUsize = NonZeroUsize::new(8192).unwrap();
 
 /// `max_position_embeddings`: the positions the text model serves.
 const POSITIONS: usize = 131072;
@@ -259,7 +261,7 @@ impl Default for Vision {
 impl Text {
     /// Refuses a text config the size does not serve: a value it does not hold is invalid, a
     /// feature it does not have unsupported.
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> io::Result<Spectrum> {
         let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
         let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
         if self.model_type != "mllama_text_model" {
@@ -340,15 +342,16 @@ impl Text {
         ];
         if let Some((name, declared, held)) = factors
             .into_iter()
-            .find(|(_, declared, held)| *declared != Some(*held))
+            .find(|(_, declared, held)| *declared != Some(f64::from(held.get())))
         {
             return Err(invalid(format!(
-                "{key}.{name}: {}, the size holds {held}",
-                shown(declared)
+                "{key}.{name}: {}, the size holds {}",
+                shown(declared),
+                held.get()
             )));
         }
         match rope.original_max_position_embeddings {
-            Some(ORIGINAL_POSITIONS) => {}
+            Some(original) if original == ORIGINAL_POSITIONS.get() => {}
             original => {
                 return Err(invalid(format!(
                     "{key}.original_max_position_embeddings: {}, the size holds \
@@ -357,13 +360,52 @@ impl Text {
                 )));
             }
         }
+        let held = f64::from(THETA.get());
         match rope.rope_theta.or(self.rope_theta) {
-            Some(THETA) => Ok(()),
+            Some(theta) if theta == held => Ok(Spectrum::new(
+                THETA,
+                Kind::Llama3(scaling::Config {
+                    factor: FACTOR,
+                    low: LOW_FACTOR,
+                    high: HIGH_FACTOR,
+                    original: ORIGINAL_POSITIONS,
+                }),
+            )),
             theta => Err(invalid(format!(
-                "rope_theta: {}, the size holds {THETA}",
+                "rope_theta: {}, the size holds {held}",
                 shown(theta)
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Only an explicit trained context establishes the text model's Llama 3 rotation.
+    #[test]
+    fn requires_trained_context() {
+        let mut document = json!({
+            "rope_theta": 500000, "max_position_embeddings": 8192,
+            "rope_scaling": {"rope_type": "llama3", "factor": 8,
+                "high_freq_factor": 4, "low_freq_factor": 1},
+        });
+        let text: Text = crate::models::config::parse(&document).unwrap();
+        let error = text.check().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "rope_scaling.original_max_position_embeddings: absent, the size holds 8192"
+        );
+
+        document["max_position_embeddings"] = json!(32768);
+        document["rope_scaling"]["original_max_position_embeddings"] = json!(8192);
+        let text: Text = crate::models::config::parse(&document).unwrap();
+        let spectrum = text.check().unwrap();
+        let pairs = spectrum.bind::<Head, Head>().unwrap();
+        assert!((pairs.pairs()[63] - 500000.0f32.powf(-126.0 / 128.0) / 8.0).abs() < 1e-11);
     }
 }
 

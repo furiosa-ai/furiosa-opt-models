@@ -1,5 +1,9 @@
 //! The language decoder uses the checkpoint's Llama namespace and dense projections.
 
+use crate::models::config::{
+    Positive,
+    scaling::{Kind, Spectrum},
+};
 use crate::models::decoder::attention::Qwen2Layer;
 use crate::modules::{attention, feedforward::glu::Glu, language};
 use crate::ops::attention::gqa::Read;
@@ -126,7 +130,7 @@ axes![Queries = 32, Vocabulary = 32064, Windows = 8];
 pub(super) const EPSILON: f32 = 1e-5;
 
 /// `rope_theta`: the base of the decoder's rotation.
-const THETA: f64 = 10000.0;
+const THETA: Positive = Positive::new(10000.0);
 
 /// `max_position_embeddings`: the positions the decoder serves.
 const POSITIONS: usize = 4096;
@@ -190,7 +194,7 @@ impl Default for Config {
 impl Config {
     /// Refuses a text config the decoder does not serve: a value it does not hold is invalid, a
     /// feature it does not have unsupported.
-    pub fn check(&self) -> io::Result<()> {
+    pub fn check(&self) -> io::Result<Spectrum> {
         let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
         let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
         if self.model_type != "llama" {
@@ -242,13 +246,14 @@ impl Config {
             )));
         }
         let rope = self.rope_parameters.as_ref();
+        let held = f64::from(THETA.get());
         let theta = rope
             .and_then(|rope| rope.rope_theta)
             .or(self.rope_theta)
-            .unwrap_or(THETA);
-        if theta != THETA {
+            .unwrap_or(held);
+        if theta != held {
             return Err(invalid(format!(
-                "rope_theta: {theta}, the decoder holds {THETA}"
+                "rope_theta: {theta}, the decoder holds {held}"
             )));
         }
         if self.tie_word_embeddings {
@@ -278,7 +283,7 @@ impl Config {
             }
         }
         match (self.hidden_act.as_str(), self.attention_bias, self.mlp_bias) {
-            ("silu", false, false) => Ok(()),
+            ("silu", false, false) => Ok(Spectrum::new(THETA, Kind::Default)),
             ("silu", true, _) => Err(unsupported(
                 "attention_bias: the decoder projects without biases",
             )),

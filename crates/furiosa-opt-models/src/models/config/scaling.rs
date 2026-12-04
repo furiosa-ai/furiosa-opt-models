@@ -47,6 +47,14 @@ pub enum Kind {
 }
 
 impl Spectrum {
+    pub(crate) const fn new(theta: Positive, kind: Kind) -> Self {
+        Self {
+            theta,
+            fraction: 1.0,
+            kind,
+        }
+    }
+
     pub fn theta(&self) -> Positive {
         self.theta
     }
@@ -604,6 +612,44 @@ mod tests {
     use serde_json::json;
 
     axes![Head = 128, Wide = 512, Quarter = 128];
+
+    /// Classless spectra require a nonzero declared context even for an unscaled rotation.
+    #[test]
+    fn refuses_zero_context() {
+        let error = parse::<Spectrum>(json!({
+            "rope_theta": 1e4, "max_position_embeddings": 0,
+        }))
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "max_position_embeddings: invalid value: integer `0`, expected a nonzero usize"
+        );
+    }
+
+    /// A supplied classless factor is positive even when not used to rescale frequencies.
+    #[test]
+    fn refuses_negative_factor() {
+        let error = parse::<Spectrum>(nested(json!({"rope_type": "default", "factor": -1.0}), 1e4))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "found -1, expected a positive finite value"
+        );
+    }
+
+    /// An unscaled classless rotation does not inspect YaRN ramp declarations.
+    #[test]
+    fn ignores_unused_ramp() {
+        let spectrum: Spectrum = parse(nested(
+            json!({"rope_type": "default", "beta_fast": "unused"}),
+            1e4,
+        ))
+        .unwrap();
+        assert_eq!(spectrum.kind(), Kind::Default);
+        assert_eq!(spectrum.theta().get(), 1e4);
+    }
 
     fn parse<T: de::DeserializeOwned>(document: Value) -> io::Result<T> {
         super::super::parse(&document)

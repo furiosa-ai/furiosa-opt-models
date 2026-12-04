@@ -36,10 +36,54 @@ fn mllama_is_refused_until_its_root_exists() {
 
 // # The size by its published config
 
-/// The size parses its published checkpoint's config.
+/// An omitted text context takes the class default; null is not a context length.
+#[test]
+fn distinguishes_context_presence() {
+    let mut document = MLLAMA_11B.config();
+    document["text_config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_position_embeddings");
+    mllama::Size::<"11B">::parse(&document).unwrap();
+    document["text_config"]["max_position_embeddings"] = json!(0);
+    mllama::Size::<"11B">::parse(&document).unwrap();
+    document["text_config"]["max_position_embeddings"] = Value::Null;
+    let error = mllama::Size::<"11B">::parse(&document)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "text_config.max_position_embeddings: invalid type: null, expected usize"
+    );
+}
+
+/// The published rotation is admitted; another base, rescaling or absent scaling is refused.
 #[test]
 fn size_reads_its_published_config() {
-    mllama::Size::<"11B">::parse(&MLLAMA_11B.config()).unwrap();
+    let published = MLLAMA_11B.config();
+    mllama::Size::<"11B">::parse(&published).unwrap();
+    for (key, value) in [
+        ("rope_theta", json!(10000.0)),
+        ("rope_scaling", json!(null)),
+        (
+            "rope_scaling",
+            json!({
+                "rope_type": "llama3", "factor": 16.0, "low_freq_factor": 1.0,
+                "high_freq_factor": 4.0, "original_max_position_embeddings": 8192,
+            }),
+        ),
+    ] {
+        let mut document = published.clone();
+        document["text_config"][key] = value;
+        assert!(mllama::Size::<"11B">::parse(&document).is_err());
+    }
+    let mut baseless = published;
+    baseless["text_config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rope_theta");
+    assert!(mllama::Size::<"11B">::parse(&baseless).is_err());
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason, which names a
@@ -48,7 +92,47 @@ fn size_reads_its_published_config() {
 fn refuses_what_the_size_does_not_hold() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = MLLAMA_11B.config();
-    let cases: [(&[&str], Value, io::ErrorKind, &str); 37] = [
+    let cases: [(&[&str], Value, io::ErrorKind, &str); 39] = [
+        (
+            &["text_config", "rope_theta"],
+            json!(10000.0),
+            InvalidData,
+            "text_config.rope_theta: 10000, the size holds 500000",
+        ),
+        (
+            &["text_config", "rope_scaling", "factor"],
+            json!(16.0),
+            InvalidData,
+            "text_config.rope_scaling.factor: 16, the size holds 8",
+        ),
+        (
+            &["text_config", "rope_scaling", "high_freq_factor"],
+            json!(2.0),
+            InvalidData,
+            "text_config.rope_scaling.high_freq_factor: 2, the size holds 4",
+        ),
+        (
+            &["text_config", "rope_scaling", "low_freq_factor"],
+            json!(2.0),
+            InvalidData,
+            "text_config.rope_scaling.low_freq_factor: 2, the size holds 1",
+        ),
+        (
+            &[
+                "text_config",
+                "rope_scaling",
+                "original_max_position_embeddings",
+            ],
+            json!(4096),
+            InvalidData,
+            "text_config.rope_scaling.original_max_position_embeddings: 4096, the size holds 8192",
+        ),
+        (
+            &["text_config", "rope_scaling"],
+            json!(null),
+            InvalidData,
+            "text_config.rope_scaling: absent, the size rotates with Llama 3's frequencies",
+        ),
         (
             &["model_type"],
             json!("llava"),
@@ -116,24 +200,6 @@ fn refuses_what_the_size_does_not_hold() {
             "text_config.rms_norm_eps: 0.000001, the size holds 0.00001",
         ),
         (
-            &["text_config", "rope_theta"],
-            json!(10000.0),
-            InvalidData,
-            "text_config.rope_theta: 10000, the size holds 500000",
-        ),
-        (
-            &["text_config", "rope_scaling", "factor"],
-            json!(16.0),
-            InvalidData,
-            "text_config.rope_scaling.factor: 16, the size holds 8",
-        ),
-        (
-            &["text_config", "rope_scaling", "rope_type"],
-            json!("linear"),
-            Unsupported,
-            "text_config.rope_scaling.rope_type: the text model rotates with Llama 3's frequencies",
-        ),
-        (
             &["text_config", "tie_word_embeddings"],
             json!(true),
             InvalidData,
@@ -152,38 +218,31 @@ fn refuses_what_the_size_does_not_hold() {
             "text_config.hidden_act: the text model's feed-forward is SiLU",
         ),
         (
-            &["text_config", "rope_scaling", "high_freq_factor"],
-            json!(2.0),
-            InvalidData,
-            "text_config.rope_scaling.high_freq_factor: 2, the size holds 4",
-        ),
-        (
-            &["text_config", "rope_scaling", "low_freq_factor"],
-            json!(2.0),
-            InvalidData,
-            "text_config.rope_scaling.low_freq_factor: 2, the size holds 1",
-        ),
-        (
-            &[
-                "text_config",
-                "rope_scaling",
-                "original_max_position_embeddings",
-            ],
-            json!(4096),
-            InvalidData,
-            "text_config.rope_scaling.original_max_position_embeddings: 4096, the size holds 8192",
-        ),
-        (
-            &["text_config", "rope_scaling"],
-            json!(null),
-            InvalidData,
-            "text_config.rope_scaling: absent, the size rotates with Llama 3's frequencies",
-        ),
-        (
             &["text_config", "rope_parameters"],
             json!({"rope_type": "linear"}),
             Unsupported,
             "text_config.rope_parameters.rope_type: the text model rotates with Llama 3's frequencies",
+        ),
+        (
+            &["text_config", "rope_theta"],
+            json!(0),
+            InvalidData,
+            "text_config.rope_theta: 0, the size holds 500000",
+        ),
+        (
+            &["text_config", "rope_scaling"],
+            json!({"rope_type": "dynamic", "factor": 2.0}),
+            Unsupported,
+            "text_config.rope_scaling.rope_type: the text model rotates with Llama 3's frequencies",
+        ),
+        (
+            &["text_config", "rope_scaling"],
+            json!({
+                "rope_type": "yarn", "factor": 4.0, "attention_factor": 2.0,
+                "original_max_position_embeddings": 8192,
+            }),
+            Unsupported,
+            "text_config.rope_scaling.rope_type: the text model rotates with Llama 3's frequencies",
         ),
         (
             &["vision_config", "model_type"],
