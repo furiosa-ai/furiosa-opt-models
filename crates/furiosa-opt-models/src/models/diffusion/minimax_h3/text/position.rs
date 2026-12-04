@@ -1,6 +1,6 @@
 //! One-dimensional text positions through the shared rotary coefficient calculation.
 
-use super::{Chips, Head, launch::ChunkRows};
+use super::{Chips, Head, launch::KeyPanel};
 use crate::Module;
 use crate::load::{Context, Load, LoadError};
 use crate::ops::rotary::{Coefficients, PairFrequencies, Rotation};
@@ -15,7 +15,7 @@ use furiosa_opt_std::prelude::*;
 pub type Positions<X = Hbm> = Positioning<
     Chips<Parallel<4>>,
     <X as Memory>::Tensor<f32, Chips<Parallel<4>>, m![Head]>,
-    <X as Memory>::Tensor<f32, Chips<Parallel<4>>, m![ChunkRows, Head]>,
+    <X as Memory>::Tensor<f32, Chips<Parallel<4>>, m![KeyPanel, Head]>,
 >;
 
 /// The same coefficient generator used by the shared decoder, with its frequency row.
@@ -32,7 +32,7 @@ impl<I, C: M, T, F> !crate::Op<I> for Positioning<C, T, F> {}
 impl<'a, C: M + 'static, T, F> Load<&'a PairFrequencies<Head>> for Positioning<C, T, F>
 where
     T: Load<HostTensor<f32, m![{ C }, { m![Head] }]>>,
-    F: Load<HostTensor<f32, m![{ C }, { m![ChunkRows, Head] }]>>,
+    F: Load<HostTensor<f32, m![{ C }, { m![KeyPanel, Head] }]>>,
 {
     fn load(
         context: &mut Context<'_>,
@@ -43,7 +43,7 @@ where
         let frequency = context.field("frequency", "", |cx| {
             F::load(
                 cx,
-                HostTensor::from_vec(frequencies.coordinates().repeat(ChunkRows::SIZE * C::SIZE)),
+                HostTensor::from_vec(frequencies.coordinates().repeat(KeyPanel::SIZE * C::SIZE)),
             )
         })?;
         Ok(Self {
@@ -53,20 +53,20 @@ where
     }
 }
 
-impl<C: M, T, F, E> Module<&HbmTensor<f32, C, m![ChunkRows, Head]>, E, &mut ()>
+impl<C: M, T, F, E> Module<&HbmTensor<f32, C, m![KeyPanel, Head]>, E, &mut ()>
     for Positioning<C, T, F>
 where
     T: Borrow<HbmTensor<f32, C, m![Head]>>,
-    F: Borrow<HbmTensor<f32, C, m![ChunkRows, Head]>>,
+    F: Borrow<HbmTensor<f32, C, m![KeyPanel, Head]>>,
 {
-    type Output = Rotation<Head, C, ChunkRows>;
+    type Output = Rotation<Head, C, KeyPanel>;
 
     fn forward(
         &self,
         device: &mut Device,
         _: E,
         _: &mut (),
-        position: &HbmTensor<f32, C, m![ChunkRows, Head]>,
+        position: &HbmTensor<f32, C, m![KeyPanel, Head]>,
     ) -> Self::Output {
         crate::Op::forward(
             &self.coefficients,

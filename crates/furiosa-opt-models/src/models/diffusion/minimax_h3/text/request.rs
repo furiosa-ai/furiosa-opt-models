@@ -2,12 +2,12 @@
 
 use super::super::packing::DEFAULT_MAX_TEXT;
 use super::{
-    self as text, Head,
-    launch::{Cache, Chunk, ChunkRows, Table, Tokens},
+    self as text,
+    launch::{Chunk, ChunkRows, KeyPanel, Tokens},
 };
-use crate::tensor::{cache::Block, memory::alias};
+use crate::tensor::memory::alias;
 use furiosa_opt_std::prelude::*;
-use std::{io, ops::Range};
+use std::io;
 
 pub struct Prepared {
     image: Vec<u8>,
@@ -18,13 +18,8 @@ pub struct Layout {
     rows: usize,
 }
 
-const COUNT: usize = 0;
-const HISTORY: usize = 8 * size_of::<i32>();
-const IDS: usize = HISTORY + 8 * size_of::<i32>();
-const POSITIONS: usize = IDS + ChunkRows::SIZE * size_of::<i32>();
-const SLOTS: usize = POSITIONS + ChunkRows::SIZE * Head::SIZE * size_of::<f32>();
-const CHUNK_BYTES: usize = SLOTS + ChunkRows::SIZE * size_of::<i32>();
-const TABLE_BYTES: usize = <Table as M>::SIZE * size_of::<i32>();
+const IDS: usize = 8 * size_of::<i32>();
+const BYTES: usize = IDS + ChunkRows::SIZE * size_of::<i32>();
 
 impl Layout {
     pub fn new(rows: usize, capacity: usize) -> io::Result<Self> {
@@ -39,30 +34,16 @@ impl Layout {
     }
 
     pub fn image_bytes(&self) -> usize {
-        TABLE_BYTES + self.rows.div_ceil(ChunkRows::SIZE) * CHUNK_BYTES
+        BYTES
     }
 
-    pub fn cache_bytes(&self) -> usize {
-        self.rows.div_ceil(Block::SIZE) * Cache::BLOCK_STRIDE as usize
-    }
-
-    pub fn bind_chunks(&self, image: &HbmBuffer) -> io::Result<Vec<Chunk>> {
-        (TABLE_BYTES..self.image_bytes())
-            .step_by(CHUNK_BYTES)
-            .map(|at| {
-                let field = |range: Range<usize>| at + range.start..at + range.end;
-                Ok(Chunk {
-                    tokens: Tokens {
-                        count: alias(image, field(COUNT..COUNT + 4))?,
-                        ids: alias(image, field(IDS..POSITIONS))?,
-                    },
-                    history: alias(image, field(HISTORY..HISTORY + 4))?,
-                    positions: alias(image, field(POSITIONS..SLOTS))?,
-                    slots: alias(image, field(SLOTS..CHUNK_BYTES))?,
-                    table: alias(image, 0..TABLE_BYTES)?,
-                })
-            })
-            .collect()
+    pub fn bind(&self, image: &HbmBuffer) -> io::Result<Chunk> {
+        Ok(Chunk {
+            tokens: Tokens {
+                blocks: alias(image, 0..4)?,
+                ids: alias(image, IDS..BYTES)?,
+            },
+        })
     }
 }
 
@@ -76,33 +57,10 @@ impl Prepared {
             return Err(invalid_tokens());
         }
         let mut image = vec![0; layout.image_bytes()];
-        let (table, chunks) = image.split_at_mut(TABLE_BYTES);
-        for (index, entry) in table
-            .chunks_exact_mut(4)
-            .take(tokens.len().div_ceil(Block::SIZE))
-            .enumerate()
-        {
-            entry.copy_from_slice(&(index as i32 * Cache::BLOCK_STRIDE).to_le_bytes());
-        }
-        for (at, (ids, chunk)) in tokens
-            .chunks(ChunkRows::SIZE)
-            .zip(chunks.chunks_exact_mut(CHUNK_BYTES))
-            .enumerate()
-        {
-            chunk[COUNT..COUNT + 4].copy_from_slice(&(ids.len() as i32).to_le_bytes());
-            chunk[HISTORY..HISTORY + 4].copy_from_slice(&(at as i32).to_le_bytes());
-            for (row, &id) in ids.iter().enumerate() {
-                let position = at * ChunkRows::SIZE + row;
-                let slot = position as i32 * Cache::ROW_STRIDE;
-                chunk[IDS + row * 4..IDS + (row + 1) * 4].copy_from_slice(&id.to_le_bytes());
-                chunk[SLOTS + row * 4..SLOTS + (row + 1) * 4].copy_from_slice(&slot.to_le_bytes());
-                for coordinate in chunk
-                    [POSITIONS + row * Head::SIZE * 4..POSITIONS + (row + 1) * Head::SIZE * 4]
-                    .chunks_exact_mut(4)
-                {
-                    coordinate.copy_from_slice(&(position as f32).to_le_bytes());
-                }
-            }
+        let blocks = tokens.len().div_ceil(KeyPanel::SIZE) as i32;
+        image[..4].copy_from_slice(&blocks.to_le_bytes());
+        for (row, &id) in tokens.iter().enumerate() {
+            image[IDS + row * 4..IDS + (row + 1) * 4].copy_from_slice(&id.to_le_bytes());
         }
         Ok(Self { image, layout })
     }
