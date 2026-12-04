@@ -362,6 +362,8 @@ def test_startup_failure_includes_bounded_server_log_tail(tmp_path: Path) -> Non
     assert "earlier startup output" not in message
     assert "final startup error" in message
     assert len(message.encode()) < SERVER_LOG_TAIL_BYTES + 512
+
+
 @pytest.mark.parametrize(
     "server",
     [DEFAULT | {"flags": ["--dp-size", "2", "--load-balance-method", "round_robin"]}],
