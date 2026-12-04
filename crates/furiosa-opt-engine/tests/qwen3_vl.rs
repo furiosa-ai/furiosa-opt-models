@@ -18,8 +18,7 @@ const QWEN3_VL_32B: Published = Published::new(
     "0cfaf48183f594c314753d30a4c4974bc75f3ccb",
 );
 
-/// The size parses its published checkpoint's config, and the same rotation in Transformers 5's
-/// spelling.
+/// Admission does not inspect the base or the section counts.
 #[test]
 fn size_reads_its_published_config() {
     let published = QWEN3_VL_32B.config();
@@ -29,6 +28,9 @@ fn size_reads_its_published_config() {
         .as_object_mut()
         .unwrap()
         .remove("rope_theta");
+    Size::<"32B">::parse(&baseless).unwrap();
+    baseless["text_config"]["rope_scaling"]["mrope_section"] = json!([24, 20, 16]);
+    baseless["text_config"]["partial_rotary_factor"] = json!(0.5);
     Size::<"32B">::parse(&baseless).unwrap();
     let mut respelled = published;
     let text = &mut respelled["text_config"];
@@ -41,42 +43,19 @@ fn size_reads_its_published_config() {
 /// A rotation the text model does not hold is refused, each case by its kind and reason.
 #[test]
 fn size_refuses_another_rotation() {
-    use io::ErrorKind::{InvalidData, Unsupported};
+    use io::ErrorKind::Unsupported;
     let published = QWEN3_VL_32B.config();
-    let cases: [(&[&str], Value, io::ErrorKind, &str); 4] = [
-        (
-            &["rope_scaling", "mrope_interleaved"],
-            json!(false),
-            Unsupported,
-            "text_config: found sections [24, 20, 20] in one block each, compiled interleaved \
-             sections",
-        ),
-        (
-            &["rope_scaling", "mrope_section"],
-            json!([24, 20, 16]),
-            InvalidData,
-            "text_config: mrope_section: found [24, 20, 16], expected sections of the 64 pairs \
-             of a 128-wide head",
-        ),
+    let cases: [(&[&str], Value); 2] = [
+        (&["rope_scaling", "mrope_interleaved"], json!(false)),
         (
             &["rope_scaling"],
             json!({
                 "rope_type": "linear", "factor": 2.0, "mrope_section": [24, 20, 20],
                 "mrope_interleaved": true,
             }),
-            Unsupported,
-            "text_config: found Linear { factor: 2.0 } rotating 1 of each head, compiled the \
-             unscaled spectrum over the whole head",
-        ),
-        (
-            &["partial_rotary_factor"],
-            json!(0.5),
-            Unsupported,
-            "text_config: found Default rotating 0.5 of each head, compiled the unscaled \
-             spectrum over the whole head",
         ),
     ];
-    for (path, value, kind, reason) in cases {
+    for (path, value) in cases {
         let mut document = published.clone();
         let (key, parents) = path.split_last().unwrap();
         let parent = parents
@@ -85,6 +64,15 @@ fn size_refuses_another_rotation() {
         parent[*key] = value;
         let error = Size::<"32B">::parse(&document).map(drop).unwrap_err();
         let refusal = (error.kind(), error.to_string());
-        assert_eq!(refusal, (kind, reason.to_string()), "{}", path.join("."));
+        assert_eq!(
+            refusal,
+            (
+                Unsupported,
+                "text_config.rope_scaling: the text model rotates its interleaved sections alone"
+                    .into()
+            ),
+            "{}",
+            path.join(".")
+        );
     }
 }

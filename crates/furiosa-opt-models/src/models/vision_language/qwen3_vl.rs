@@ -9,7 +9,6 @@ use std::io;
 use serde::Deserialize;
 
 use crate::models::Family;
-use crate::models::config::{Positive, decoder::Interleaved, scaling::Defaults};
 use crate::models::decoder::attention::{Geometry, Head, KvHeads, PaddedVocabulary};
 use crate::modules::{attention, language, multimodal, transformer};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
@@ -66,48 +65,19 @@ struct Text {
     head_dim: usize,
     vocab_size: usize,
     rms_norm_eps: f64,
-    #[serde(flatten, deserialize_with = "Text::rotation")]
-    _rotary: Interleaved<Head>,
+    #[serde(default)]
+    rope_scaling: Option<RopeScaling>,
     #[serde(default)]
     attention_bias: bool,
 }
 
-impl Defaults for Text {
-    const THETA: Positive = Positive::new(500000.0);
-    const SECTIONS: Option<[usize; 3]> = Some([24, 20, 20]);
-}
-
-impl Text {
-    fn rotation<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Interleaved<Head>, D::Error> {
-        Self::multimodal(deserializer)
-            .and_then(|rotation| Interleaved::try_from(rotation).map_err(serde::de::Error::custom))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn defaults_missing_base() {
-        for (document, expected) in [
-            (json!({}), 500000.0),
-            (json!({"rope_theta": 5000000.0}), 5000000.0),
-        ] {
-            let rotation = Text::multimodal(document).unwrap();
-            assert_eq!(rotation.spectrum.theta().get(), expected);
-            assert_eq!(
-                Interleaved::<Head>::try_from(rotation)
-                    .unwrap()
-                    .theta()
-                    .get(),
-                expected
-            );
-        }
-    }
+/// The rotation's sections, interleaved across the head.
+#[derive(Deserialize)]
+struct RopeScaling {
+    #[serde(default)]
+    mrope_interleaved: bool,
+    #[serde(default)]
+    rope_type: Option<String>,
 }
 
 /// A config is of a size when its text model declares the size's values and at most its compiled
@@ -171,11 +141,18 @@ where
                 Self::TIED_EMBEDDINGS
             )));
         }
-        match text.attention_bias {
-            true => Err(unsupported(
+        let interleaved = |rotation: &RopeScaling| {
+            rotation.mrope_interleaved
+                && rotation.rope_type.as_deref().is_none_or(|t| t == "default")
+        };
+        match (text.rope_scaling, text.attention_bias) {
+            (Some(rotation), _) if !interleaved(&rotation) => Err(unsupported(
+                "text_config.rope_scaling: the text model rotates its interleaved sections alone",
+            )),
+            (_, true) => Err(unsupported(
                 "text_config.attention_bias: the text model projects without biases",
             )),
-            false => Ok(Size),
+            _ => Ok(Size),
         }
     }
 }
