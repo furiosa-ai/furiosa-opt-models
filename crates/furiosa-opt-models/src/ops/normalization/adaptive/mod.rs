@@ -29,7 +29,13 @@ pub(crate) struct Strips<R>(PhantomData<R>);
 
 impl<R: AxisName> AxisName for Strips<R> {
     const NAME: Ident = Ident::new("Strips");
-    const SIZE: usize = R::SIZE / Strip::SIZE;
+    const SIZE: usize = {
+        assert!(
+            R::SIZE.is_multiple_of(Strip::SIZE),
+            "packed rows must form whole strips"
+        );
+        R::SIZE / Strip::SIZE
+    };
 }
 
 pub(crate) type Banded<R, W> = m![{ Symbol<Strips<R>> }, Strip, W];
