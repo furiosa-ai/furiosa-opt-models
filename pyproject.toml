@@ -63,6 +63,7 @@ testpaths = ["integrations"]
 markers = [
     "cpu: runs without a framework installation or device",
     "feature(name, when='supported'): covers the named row of the serving feature support table",
+    "h3: requires --h3 and local H3 inputs; device tests use four selected chips",
 ]
 pythonpath = ["."]
 filterwarnings = [
