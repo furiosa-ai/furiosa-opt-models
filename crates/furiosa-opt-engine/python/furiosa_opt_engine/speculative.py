@@ -989,6 +989,8 @@ def cache_memory_budget(
         raise ValueError("available memory, device capacity and workspace must be nonnegative")
     headroom = capacity - int(capacity * utilization)
     return max(0, min(available, capacity) - workspace - headroom)
+
+
 def _raise_drain_failures(failures: tuple[BaseException, ...]) -> None:
     if not failures:
         return

@@ -294,15 +294,18 @@ def test_worker_serializes_colocated_drafts_after_target_completion(
     target_completed = Event()
 
     class Session:
-        proposals = 0
+        def __init__(self) -> None:
+            self.proposals = 0
+            self.requests: list[tuple[DraftRequest[str], ...]] = []
 
         def retain(self, _sequences: set[str]) -> None:
             pass
 
-        def propose(self, _requests: tuple[DraftRequest[str], ...]) -> tuple[tuple[int, ...], ...]:
+        def propose(self, requests: tuple[DraftRequest[str], ...]) -> tuple[tuple[int, ...], ...]:
             self.proposals += 1
             if self.proposals > 1:
                 assert target_completed.is_set()
+            self.requests.append(requests)
             events.append("draft")
             return ((0,), (0,))
 
@@ -327,11 +330,7 @@ def test_worker_serializes_colocated_drafts_after_target_completion(
     proposer._decoder = SimpleNamespace(device=target_device)
     proposer._target_device = target_device
     proposer._session = Session()
-    speculative = Speculative(
-        SimpleNamespace(pool=SimpleNamespace(block=16), device=target_device, rows=1),
-        proposer,
-        width=2,
-    )
+    speculative = Speculative(16, 1, proposer, width=2)
     pool = SimpleNamespace(
         req_to_token_pool=SimpleNamespace(
             req_to_token=torch.tensor([[48] * 16, [80] * 16], dtype=torch.int64)
@@ -373,6 +372,10 @@ def test_worker_serializes_colocated_drafts_after_target_completion(
     first = worker.forward_batch_generation(batch)
     assert first.next_token_ids.tolist() == [5, 0, 9, 0]
     assert events == ["draft", "target", "target", "target", "target"]
+    assert tuple(
+        tuple(tuple(group) for group in request.blocks)
+        for request in proposer._session.requests[-1]
+    ) == (((3,),), ((5,),))
 
     events.clear()
     second = worker.forward_batch_generation(batch)
@@ -680,7 +683,7 @@ def test_worker_overlaps_ready_draft_with_later_target_calls(
     target = SimpleNamespace(
         pool=SimpleNamespace(block=16), device=target_device, rows=target_model.rows
     )
-    speculative = Speculative(target, proposer, width=2)
+    speculative = Speculative(target.pool.block, target.rows, proposer, width=2)
     pool = SimpleNamespace(
         req_to_token=torch.tensor([[3 * 16] * 16, [5 * 16] * 16], dtype=torch.int64)
     )
