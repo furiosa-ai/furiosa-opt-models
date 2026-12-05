@@ -2,7 +2,7 @@
 
 This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
 [Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
-For SGLang Diffusion, see [Diffusion serving](diffusion.md) and the [MiniMax H3 profile](minimax-h3.md).
+For SGLang Diffusion, see [Diffusion serving](diffusion.md).
 
 ## Options
 

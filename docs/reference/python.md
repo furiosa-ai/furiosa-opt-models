@@ -54,7 +54,7 @@ On the thread that prepares a call or receives its result, consume or drop the h
 
 The synchronous callback passed to `PreparedStep.forward_cached` runs while the pipeline holds admission. A call into the same pipeline from the callback thread raises `RuntimeError`. Return from the callback before waiting for a call on another thread, since that call waits for the callback to finish.
 
-See the [H3 profile](../serving/minimax-h3.md) for supported inputs and serving.
+See [Diffusion serving](../serving/diffusion.md) for the supported serving profile.
 
 ::: furiosa_opt_engine.minimax_h3.Component
 
