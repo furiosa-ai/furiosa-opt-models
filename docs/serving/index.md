@@ -378,7 +378,7 @@ Both plugins serve Gemma 4 image, video-frame and audio requests by replacing ma
 
 The batching, cache and transfer paths are model-neutral. Each framework maps its media fields and placeholder positions to the encoder API and associates the rows with the language request. Gemma 4 is the supported multimodal architecture.
 
-The encoder can run in the same server or on a disaggregated encoder-only instance. vLLM transfers rows through its encoder connector; SGLang can use its EPD encoder-only producer and language-only receiver. Both paths feed the same Gemma 4 decoder. See the [vLLM encoder-only producer](vllm.md#gemma-4-encoder-only-producer) and [SGLang encoder-only server](sglang.md#gemma-4-encoder-only-server) instructions for framework-specific setup.
+The encoder can run in the same server or on a disaggregated encoder-only instance. vLLM transfers rows through its encoder connector; SGLang can use its EPD encoder-only producer and language-only receiver. Both paths feed the same Gemma 4 decoder. See the [vLLM encoder-only producer](vllm.md#gemma-4-encoder-only-producer) and [SGLang encoder and language-only servers](sglang.md#gemma-4-encoder-and-language-only-servers) instructions for framework-specific setup.
 
 With vLLM, the producer uses `ECExampleConnector`:
 
