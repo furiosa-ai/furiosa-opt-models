@@ -331,7 +331,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
                 block::scalar::<Selected<I>, Reduced<O>>(device, &self.weights.contract.output);
             // Round coverage to 32 rows, then pack four such groups into a
             // 128-row pass, matching Qwen's granularity without extra launches.
-            let groups = live.rows().div_ceil(32);
+            let groups = live.rows().div_ceil(32).min(R::SIZE / 32);
             let full = if fixed { 0 } else { groups / 4 };
             let next = if full > 0 {
                 self.compact_pass::<R, All, 128, _>(
@@ -370,7 +370,8 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
                     (),
                 );
             }
-            for tail in 0..groups - full * 4 {
+            let tails = if fixed { groups } else { groups % 4 };
+            for tail in 0..tails {
                 // The first 32-row pass already ran when there was no full wave.
                 if full > 0 || tail > 0 {
                     self.compact_pass::<R, All, 32, _>(

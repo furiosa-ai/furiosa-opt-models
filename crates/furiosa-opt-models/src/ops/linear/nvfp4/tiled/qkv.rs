@@ -400,7 +400,7 @@ pub(crate) fn consume<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
         stage_rows::<H, R, 256>(device, input)
     };
     if fixed {
-        for wave in 0..rows.div_ceil(128) {
+        for wave in 0..rows.div_ceil(128).min(R::SIZE / 128) {
             let live = (rows - (wave * 128).min(rows)).min(128);
             let input = load_rows::<H, R, 128, 128>(device, &stored, wave);
             let lanes = fill(device, &input, live.div_ceil(8));
