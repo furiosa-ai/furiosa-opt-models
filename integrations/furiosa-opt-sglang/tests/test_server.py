@@ -71,18 +71,16 @@ PENDING = {
 
 
 def served(rows: list[dict[str, Any]]) -> list[Any]:
-    """`rows` as server parameters, those without a listed decoder pending with what they wait
-    for."""
-    return [
-        pytest.param(
-            row,
-            id=row["id"],
-            marks=[pytest.mark.skip(reason=f"pending: {PENDING[row['id']]}")]
-            if row["id"] in PENDING
-            else [],
-        )
-        for row in rows
-    ]
+    """Build row parameters with pending and feature marks from the inventory."""
+    params = []
+    for row in rows:
+        marks = []
+        if row["id"] in PENDING:
+            marks.append(pytest.mark.skip(reason=f"pending: {PENDING[row['id']]}"))
+        if "NVFP4" in row.get("quantization", {}).get("weights", []):
+            marks.append(pytest.mark.feature("Native quantized checkpoints"))
+        params.append(pytest.param(row, id=row["id"], marks=marks))
+    return params
 
 
 class Shared(BaseModel):
@@ -230,6 +228,7 @@ class Chips:
                     "sglang.launch_server",
                     "--model-path",
                     row["id"],
+                    *(["--revision", row["revision"]] if row.get("revision") else []),
                     *(["--is-embedding"] if pooling else []),
                     # SGLang serves `dimensions` only for Matryoshka embeddings, and its
                     # `--language-model-only` refuses most multimodal architectures, so a checkpoint
@@ -239,6 +238,9 @@ class Chips:
                         {"is_matryoshka": True} if embedding else {"language_model_only": True}
                     ),
                     *shared(row.get("serve", [])),
+                    # Native quantization options are framework-specific; the inventory keeps the
+                    # SGLang spelling beside, not in, the vLLM serve arguments.
+                    *row.get("sglang", []),
                     *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
                     # Small budgets prefill every prompt in several chunks and batch two requests.
                     "--context-length",
@@ -951,7 +953,6 @@ def test_abort_releases(server: Callable[..., HTTPResponse]) -> None:
         assert "Paris" in json.load(response)["text"]
 
 
-@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_sampling_and_logprobs(server: Callable[..., HTTPResponse]) -> None:
     with server(

@@ -82,7 +82,9 @@ class Row(TypedDict):
 
     id: str
     task: str
+    quantization: NotRequired[dict[str, list[str]]]
     serve: NotRequired[list[str]]
+    sglang: NotRequired[list[str]]
     revision: NotRequired[str]
     download: NotRequired[list[str]]
     reference: NotRequired[str]
@@ -109,6 +111,8 @@ class Options(TypedDict, total=False):
     kv_cache_dtype: CacheDType
     language_model_only: bool
     max_model_len: int
+    quantization: str
+    revision: str
     tensor_parallel_size: int
 
 
@@ -131,7 +135,19 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     if "row" in metafunc.fixturenames:
         rows = [row for row in INVENTORY["models"] if row["task"] == metafunc.module.TASK]
-        metafunc.parametrize("row", rows, ids=[row["id"] for row in rows], scope="module")
+        params = [
+            pytest.param(
+                row,
+                id=row["id"],
+                marks=(
+                    pytest.mark.feature("Native quantized checkpoints")
+                    if "NVFP4" in row.get("quantization", {}).get("weights", [])
+                    else ()
+                ),
+            )
+            for row in rows
+        ]
+        metafunc.parametrize("row", params, scope="module")
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -163,8 +179,9 @@ def pytest_runtest_protocol(
 
 @pytest.fixture(scope="module")
 def flags(row: Row) -> list[str]:
-    """The row's documented `vllm serve` flags: its task's, then its own."""
-    return [*INVENTORY["tasks"][row["task"]].get("serve", []), *row.get("serve", [])]
+    """The row's `vllm serve` flags: task defaults, its own, then its pinned revision."""
+    revision = ["--revision", row["revision"]] if "revision" in row else []
+    return [*INVENTORY["tasks"][row["task"]].get("serve", []), *row.get("serve", []), *revision]
 
 
 @pytest.fixture(scope="module")

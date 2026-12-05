@@ -66,6 +66,8 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
             marks=pytest.mark.feature("Online quantization"),
             id="fp8",
         ),
+        (["--quantization", "modelopt_fp8"], "quantization"),
+        (["--quantization-param-path", "/tmp/quantization.json"], "quantization_param_path"),
         (["--device", "cuda"], "device"),
         (["--dtype", "float32"], "dtype"),
         (["--kv-cache-dtype", "fp8_e5m2"], "kv_cache_dtype"),
@@ -110,6 +112,39 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert error.value.option == option
+
+
+@pytest.mark.parametrize("quantization", ["modelopt_fp4", "modelopt"])
+def test_refuses_native_nvfp4_option_on_bf16_checkpoint(quantization: str) -> None:
+    """An explicit native NVFP4 method must not leave a BF16 checkpoint unquantized."""
+    arguments = prepare_server_args(
+        ["--model-path", "Qwen/Qwen3-1.7B", "--quantization", quantization]
+    )
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "quantization"
+    assert "NVFP4" in error.value.requirement
+
+
+@pytest.mark.parametrize(
+    "quantization", [None, "modelopt", "modelopt_fp4"], ids=["auto", "modelopt", "native-option"]
+)
+@pytest.mark.feature("Native quantized checkpoints")
+def test_accepts_native_nvfp4_checkpoint(quantization: str | None) -> None:
+    """The checkpoint loads with SGLang's native method and default radix cache enabled."""
+    flags = [
+        "--model-path",
+        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+        "--revision",
+        "bdb54e24298451af785c0ac63c1b485e9b7400a2",
+        "--kv-cache-dtype",
+        "bf16",
+    ]
+    if quantization is not None:
+        flags.extend(["--quantization", quantization])
+    arguments = prepare_server_args(flags)
+    arguments.resolve_once()
+    assert arguments.disable_radix_cache is False
 
 
 @pytest.mark.feature("FP8 KV cache")
