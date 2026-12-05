@@ -72,7 +72,7 @@ transfer.wait()
 
 ## Copy cache pages to host memory
 
-`Cache.layout()` derives a packed host-buffer layout from the cache's logical groups. `Copier` binds the cache's device storage and transfer queue to that layout. `HostBufferPool.buffer_count_for_budget(page_bytes, budget_bytes)` sizes the page pool to a framework budget; `HostBufferPool(buffer_bytes, buffer_count)` allocates those pinned pages. `regions()` reports exact allocation addresses and sizes for framework transports that register pinned memory. See [Copier and host pools](frameworks.md#copier-and-host-pools) for page packing, allocation limits and registration lifetime.
+`Cache.layout()` derives a packed host-buffer layout from the cache's logical groups. `Copier` binds the cache's device storage and transfer queue to that layout. `HostBufferPool.buffer_count_for_budget(page_bytes, budget_bytes)` sizes the page pool to a framework budget; `HostBufferPool(buffer_bytes, buffer_count)` allocates those pinned pages, with one allocation per page and a 64 MiB maximum per page. `regions()` reports each page allocation's address and size for framework transports that register pinned memory. See [Copier and host pools](frameworks.md#copier-and-host-pools) for page layout, allocation behavior and registration lifetime.
 
 ```python
 layout = cache.layout()  # All cache groups, in ascending logical-group ID order.
