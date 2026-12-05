@@ -224,15 +224,13 @@ def transfer_concurrency() -> None:
     assert isinstance(operation._failure, RuntimeError)
 
 
-def test_host_pages_share_pinned_allocations_up_to_256_mib(monkeypatch) -> None:
+def test_host_pages_use_one_pinned_allocation_each(monkeypatch) -> None:
     from furiosa_opt_sglang import offload
     from furiosa_opt_sglang.offload import Host
 
     class HostBufferPool:
-        MAX_PACKED_ALLOCATION_BYTES = 256 << 20
-
-        def __init__(self, buffer_bytes, buffer_count, *, max_packed_allocation_bytes=None):
-            self.args = (buffer_bytes, buffer_count, max_packed_allocation_bytes)
+        def __init__(self, buffer_bytes, buffer_count):
+            self.args = (buffer_bytes, buffer_count)
 
     monkeypatch.setattr(offload.engine, "HostBufferPool", HostBufferPool, raising=False)
     host = Host.__new__(Host)
@@ -240,12 +238,12 @@ def test_host_pages_share_pinned_allocations_up_to_256_mib(monkeypatch) -> None:
     host.page_num = 9
 
     assert host.init_kv_buffer() == [host.host_cache]
-    assert host.host_cache.args == (64, 9, 256 << 20)
+    assert host.host_cache.args == (64, 9)
 
 
 @pytest.mark.parametrize(
-    ("budget_mib", "page_mib", "expected_pages", "expected_allocations"),
-    [(257, 20, 12, 1), (260, 20, 13, 2), (600, 300, 2, 2)],
+    ("budget_mib", "page_mib", "expected_pages"),
+    [(257, 20, 12), (260, 20, 13), (600, 60, 10)],
 )
 def test_sglang_host_capacity_uses_whole_pages_within_budget(
     monkeypatch,
@@ -253,14 +251,11 @@ def test_sglang_host_capacity_uses_whole_pages_within_budget(
     budget_mib: int,
     page_mib: int,
     expected_pages: int,
-    expected_allocations: int,
 ) -> None:
     from furiosa_opt_sglang import offload
     from furiosa_opt_sglang.offload import Host
 
     class HostBufferPool:
-        MAX_PACKED_ALLOCATION_BYTES = 256 << 20
-
         @staticmethod
         def buffer_count_for_budget(buffer_bytes: int, budget_bytes: int) -> int:
             return budget_bytes // buffer_bytes
@@ -277,7 +272,7 @@ def test_sglang_host_capacity_uses_whole_pages_within_budget(
 
     assert host.page_num == expected_pages
     assert host.size == expected_pages * host.page_size
-    assert f"{expected_allocations} allocations" in caplog.text
+    assert f"{expected_pages} pages" in caplog.text
 
 
 def test_sglang_coalescing_option_leaves_storage_config_unchanged() -> None:

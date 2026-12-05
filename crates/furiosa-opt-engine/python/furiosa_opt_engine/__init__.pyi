@@ -436,36 +436,19 @@ class HostBuffer:
 @typing.final
 class HostBufferPool:
     r"""
-    Fixed-size pinned host buffers, packed as whole pages into bounded allocations.
-    """
-
-    MAX_PACKED_ALLOCATION_BYTES: builtins.int = 268435456
-    r"""
-    Maximum size of a packed allocation; one larger page is allocated on its own.
+    Fixed-size pinned host buffers, one runtime allocation per logical buffer.
     """
     @property
     def buffer_bytes(self) -> builtins.int:
         r"""
         Bytes in each logical host buffer.
         """
-    def __new__(
-        cls,
-        buffer_bytes: builtins.int,
-        buffer_count: builtins.int,
-        *,
-        max_packed_allocation_bytes: builtins.int | None = None,
-    ) -> HostBufferPool:
+    def __new__(cls, buffer_bytes: builtins.int, buffer_count: builtins.int) -> HostBufferPool:
         r"""
-        Allocate equal-sized pinned buffers, packing whole pages into backing allocations.
-
-        Args:
-            max_packed_allocation_bytes: Maximum size of an allocation containing multiple buffers.
-                Each allocation uses an exact whole-page size. Buffers larger than this limit get
-                their own allocation at `buffer_bytes`.
+        Allocate equal-sized pinned buffers, each backed by its own allocation.
 
         Raises:
-            ValueError: A size or count is zero, the packed allocation limit exceeds 256 MiB, or
-                total size overflows.
+            ValueError: A size or count is zero, one buffer exceeds 64 MiB, or total size overflows.
             MemoryError: The pool metadata cannot be allocated.
             RuntimeError: Host memory could not be allocated or page-locked.
         """
@@ -487,9 +470,6 @@ class HostBufferPool:
     def regions(self) -> builtins.list[tuple[builtins.int, builtins.int]]:
         r"""
         Address and exact size of each pinned allocation; valid while this pool is alive.
-
-        The first logical view in each allocation shares the whole runtime allocation, so this
-        derives allocation regions without a second owner list.
         """
 
 @typing.final

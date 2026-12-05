@@ -352,7 +352,6 @@ impl PyCopier {
             if page_has_selected_layer {
                 transfer_pages.push(queue::TransferPage {
                     buffer_index: *buffer_index,
-                    allocation_index: host.allocation_index(*buffer_index),
                     buffer: host.buffer(*buffer_index)?,
                     routes: std::mem::take(routes),
                 });
@@ -502,7 +501,7 @@ assert layout.layer_ranges == [[(0, 8)]]
                 .extract::<PyRef<'_, PyCopier>>()
                 .unwrap();
             let pinned = HostBuffer::zero(8).is_pinned();
-            let (host, coalescing) = match PyHostBufferPool::new(py, 8, 2, Some(16)) {
+            let (host, coalescing) = match PyHostBufferPool::new(py, 8, 2) {
                 Ok(host) => {
                     assert!(
                         pinned,
@@ -516,10 +515,9 @@ assert layout.layer_ranges == [[(0, 8)]]
                         "HostBufferPool failed despite available pinned memory: {error}"
                     );
                     assert!(error.to_string().contains("page-locked"), "{error}");
-                    (PyHostBufferPool::unpinned_grouped_for_test(8, 2, 2), false)
+                    (PyHostBufferPool::unpinned_for_test(8, 2), false)
                 }
             };
-            assert_eq!(host.allocation_index(0), host.allocation_index(1));
             scope.set_item("pool", Py::new(py, host).unwrap()).unwrap();
             scope.set_item("coalescing_supported", coalescing).unwrap();
             drop(copier);
