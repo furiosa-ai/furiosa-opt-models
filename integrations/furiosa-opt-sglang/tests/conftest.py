@@ -7,7 +7,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--h3",
         action="store_true",
         default=False,
-        help="run SGLang H3 tests with a local checkpoint and selected RNGD chips",
+        help="run opt-in SGLang H3 tests; device tests require local weights and four RNGD chips",
     )
 
 
@@ -17,4 +17,4 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         if item.get_closest_marker("h3") is not None and not item.config.getoption(
             "h3", default=False
         ):
-            item.add_marker(pytest.mark.skip(reason="H3 requires explicit --h3 and local inputs"))
+            item.add_marker(pytest.mark.skip(reason="H3 tests require explicit --h3"))
