@@ -108,6 +108,11 @@ jobs:
             exit 1
           fi
       - if: matrix.package == 'engine'
+        name: Build engine wheel for Python tests
+        run: uv build crates/furiosa-opt-engine --wheel --out-dir products/wheels
+        env:
+          CARGO: cargo-furiosa-opt
+      - if: matrix.package == 'engine'
         run: cargo furiosa-opt test -p furiosa-opt-engine --release --doc
       # Pull requests build the reference too, so one that breaks it fails before it merges.
       - if: matrix.package == 'engine'
