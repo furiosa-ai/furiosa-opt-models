@@ -159,8 +159,12 @@ jobs:
             marker="chips$n"
             (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
             code=0
-            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((10#$CHIPS / n))" --max-worker-restart=0 \
-              --dist loadgroup --durations=15 integrations/furiosa-opt-vllm/tests || code=$?
+            workers=$((10#$CHIPS / n))
+            omp=$(($(nproc) / workers))
+            (( omp >= 1 )) || omp=1
+            FURIOSA_TEST_CHIPS=$n OMP_NUM_THREADS=$omp pytest -m "$marker" -n "$workers" \
+              --max-worker-restart=0 --dist loadgroup --durations=15 \
+              integrations/furiosa-opt-vllm/tests || code=$?
             # A class above one chip may have no tests; an empty one-chip class is a failure.
             (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
           done
@@ -188,8 +192,12 @@ jobs:
             marker="chips$n"
             (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
             code=0
-            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((10#$CHIPS / n))" --max-worker-restart=0 \
-              --dist loadgroup --durations=15 integrations/furiosa-opt-sglang/tests || code=$?
+            workers=$((10#$CHIPS / n))
+            omp=$(($(nproc) / workers))
+            (( omp >= 1 )) || omp=1
+            FURIOSA_TEST_CHIPS=$n OMP_NUM_THREADS=$omp pytest -m "$marker" -n "$workers" \
+              --max-worker-restart=0 --dist loadgroup --durations=15 \
+              integrations/furiosa-opt-sglang/tests || code=$?
             # A class above one chip may have no tests; an empty one-chip class is a failure.
             (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
           done

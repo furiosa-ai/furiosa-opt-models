@@ -7,6 +7,7 @@ from typing import Final, Literal, NotRequired
 import pytest
 import torch
 from huggingface_hub import snapshot_download
+from integrations.reference import assert_greedy_matches
 from pydantic import JsonValue, TypeAdapter
 from test_server import Chips, revision_of
 from test_server import chips as chips
@@ -154,12 +155,4 @@ def test_extended_context_matches_transformers(
     reference = AutoModelForCausalLM.from_pretrained(
         served, revision=served_revision, config=config, dtype=torch.bfloat16
     )
-    tokens, cache = torch.tensor([ids]), None
-    with torch.inference_mode():
-        # Each token extends the cache, as Transformers generates.
-        for token in generated:
-            step = reference(tokens, past_key_values=cache, use_cache=True, logits_to_keep=1)
-            expected, cache = step.logits[0, -1].float().log_softmax(0), step.past_key_values
-            # BF16 rounding can tie the two highest scores.
-            assert (expected[token] - expected.max()).exp() >= 0.95
-            tokens = torch.tensor([[token]])
+    assert_greedy_matches(reference, ids, generated)

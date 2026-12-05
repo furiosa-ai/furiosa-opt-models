@@ -1,18 +1,23 @@
 """vLLM generation returns the checkpoint's answer under chunked prefill, caching and sampling."""
 
 from collections.abc import Generator
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from conftest import prefix_caching_enabled, row_param, task_rows
+from integrations.reference import (
+    QUESTION,
+    assert_greedy_matches,
+    quantize_nvfp4,
+    reference_model,
+    render,
+)
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerBase
     from vllm import LLM, RequestOutput
 
 TASK = "text"
-QUESTION = "What is the capital of France? Answer with only the city name."
 BUDGET = 32
 """Tokens per scheduler step; a prompt longer than this is prefilled in chunks."""
 
@@ -68,18 +73,6 @@ def reference(row: dict[str, Any], config: "PretrainedConfig") -> "PreTrainedMod
     return reference_model(row["id"], config, revision=row.get("revision"))
 
 
-def render(tokenizer: "PreTrainedTokenizerBase", text: str) -> str:
-    """The chat prompt for one user message; checkpoints without a chat template take it as is."""
-    if not tokenizer.chat_template:
-        return text
-    return tokenizer.apply_chat_template(
-        [{"role": "user", "content": text}],
-        tokenize=False,
-        add_generation_prompt=True,
-        enable_thinking=False,
-    )
-
-
 def long_prompt(tokenizer: "PreTrainedTokenizerBase", window: int) -> str:
     """A question after a context spanning many prefill chunks and cache blocks, and the window."""
     context = "Explain briefly. " * 180
@@ -93,17 +86,12 @@ def test_greedy_matches(
     llm: "LLM", reference: "PreTrainedModel", tokenizer: "PreTrainedTokenizerBase"
 ) -> None:
     """Greedy token output agrees with the reference within BF16 top-score rounding."""
-    import torch
     from vllm import SamplingParams
 
     prompt = render(tokenizer, QUESTION)
     actual = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=4))[0]
-    tokens = tokenizer(prompt, return_tensors="pt").input_ids
-    with torch.inference_mode():
-        for token in actual.outputs[0].token_ids:
-            expected = reference(tokens).logits[0, -1].float()
-            assert (expected[token] - expected.max()).exp() >= 0.95
-            tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
+    prompt_ids = tokenizer(prompt).input_ids
+    assert_greedy_matches(reference, prompt_ids, actual.outputs[0].token_ids)
 
 
 @pytest.mark.feature("FP8 KV cache")
@@ -467,157 +455,148 @@ def test_repetition_penalty_applies_to_its_request_alone(
     assert beside.outputs[0].token_ids == llm.generate(other, free)[0].outputs[0].token_ids
 
 
-def reference_model(
-    checkpoint: str, config: "PretrainedConfig", revision: str | None = None
-) -> "PreTrainedModel":
-    """Evaluate checkpoint quantization with independent Torch operations."""
-    from contextlib import ExitStack
+def test_quantize_nvfp4_matches_vllm() -> None:
+    """Shared NVFP4 quantization matches vLLM's reference quantizer bit-for-bit."""
+    import torch
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import ref_nvfp4_quant
+
+    # Peak 6.0 with global_scale 1.0 sets block scale to 1.0 so inputs hit exact E2M1 thresholds.
+    edge_rows = torch.tensor(
+        [
+            [
+                0.0,
+                0.25,
+                0.5,
+                0.75,
+                1.0,
+                1.25,
+                1.5,
+                1.75,
+                2.0,
+                2.5,
+                3.0,
+                3.5,
+                4.0,
+                5.0,
+                5.5,
+                6.0,
+                -0.0,
+                -0.25,
+                -0.5,
+                -0.75,
+                -1.0,
+                -1.25,
+                -1.5,
+                -1.75,
+                -2.0,
+                -2.5,
+                -3.0,
+                -3.5,
+                -4.0,
+                -5.0,
+                -5.5,
+                -6.0,
+            ],
+            [
+                0.24,
+                0.26,
+                0.74,
+                0.76,
+                1.24,
+                1.26,
+                1.74,
+                1.76,
+                2.49,
+                2.51,
+                3.49,
+                3.51,
+                4.99,
+                5.01,
+                -6.0,
+                6.0,
+                *([0.0] * 16),
+            ],
+            [
+                *([0.0] * 16),
+                -1000.0,
+                -500.0,
+                -12.5,
+                -0.1,
+                0.0,
+                0.1,
+                12.5,
+                500.0,
+                -900.0,
+                -250.0,
+                -3.3,
+                -0.25,
+                0.25,
+                3.3,
+                250.0,
+                900.0,
+            ],
+        ],
+        dtype=torch.float32,
+    )
+    generator = torch.Generator().manual_seed(0)
+    cases = [
+        (edge_rows, torch.tensor(1.0, dtype=torch.float32)),
+        (edge_rows.to(torch.bfloat16), torch.tensor(1.0, dtype=torch.float32)),
+        (edge_rows, torch.tensor(0.0, dtype=torch.float32)),
+        (
+            torch.randn((8, 64), generator=generator, dtype=torch.bfloat16) * 10.0,
+            torch.tensor(3.5, dtype=torch.float32),
+        ),
+        (
+            torch.randn((4, 32), generator=generator, dtype=torch.float32) * 1000.0,
+            torch.tensor(10.0, dtype=torch.float32),
+        ),
+    ]
+    for rows, global_scale in cases:
+        actual_codes, actual_scales = quantize_nvfp4(rows, global_scale, 16)
+        expected_codes, expected_scales = ref_nvfp4_quant(rows, global_scale, 16)
+        assert torch.equal(actual_codes.view(torch.int32), expected_codes.view(torch.int32))
+        assert torch.equal(actual_scales.view(torch.int32), expected_scales.view(torch.int32))
+
+
+def test_assert_greedy_matches_threads_cache_and_checks_ratio() -> None:
+    """`assert_greedy_matches` threads `past_key_values` and enforces the ratio floor."""
+    from typing import NamedTuple, final
 
     import torch
-    from huggingface_hub import snapshot_download
-    from safetensors import safe_open
-    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
-    from transformers.initialization import no_init_weights
-    from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 
-    class Linear(torch.nn.Module):
-        def __init__(self, weight, input_scale, weight_scale, bias):
-            super().__init__()
-            self.register_buffer("weight", weight)
-            self.register_buffer("input_scale", input_scale)
-            self.register_buffer("weight_scale", weight_scale)
-            self.register_buffer("bias", bias)
+    class Step(NamedTuple):
+        logits: torch.Tensor
+        past_key_values: object
 
-        def forward(self, value):
-            limit = torch.finfo(torch.float8_e4m3fn).max
-            quantized = (value.float() / self.input_scale).clamp(-limit, limit)
-            quantized = quantized.to(torch.float8_e4m3fn).float()
-            result = torch.nn.functional.linear(quantized, self.weight.float())
-            result = result * self.input_scale * self.weight_scale
-            if self.bias is not None:
-                result = result + self.bias.float()
-            return result.to(value.dtype)
+    @final
+    class FakeReference:
+        def __init__(self, rows: list[list[float]]) -> None:
+            self._rows = rows
+            self.calls: list[tuple[list[int], object, bool, int]] = []
 
-    class Nvfp4(torch.nn.Module):
-        """Inputs quantized as the weights are, by vLLM's reference NVFP4 quantizer; the FP32
-        sum takes both tensor scales once."""
-
-        def __init__(self, weight, input_scale, weight_scale_2, bias):
-            super().__init__()
-            self.register_buffer("weight", weight)
-            self.register_buffer("input_scale", input_scale)
-            self.register_buffer("weight_scale_2", weight_scale_2)
-            self.register_buffer("bias", bias)
-
-        def forward(self, value):
-            from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
-                ref_nvfp4_quant,
+        def __call__(
+            self,
+            input_ids: torch.Tensor,
+            *,
+            past_key_values: object = None,
+            use_cache: bool = False,
+            logits_to_keep: int = 0,
+        ) -> Step:
+            index = len(self.calls)
+            self.calls.append((input_ids[0].tolist(), past_key_values, use_cache, logits_to_keep))
+            return Step(
+                logits=torch.tensor([[self._rows[index]]], dtype=torch.float32),
+                past_key_values=f"cache-{index}",
             )
 
-            rows = value.reshape(-1, value.shape[-1])
-            codes, scales = ref_nvfp4_quant(rows, 1 / self.input_scale, group)
-            quantized = codes.view(len(rows), -1, group) * scales.view(len(rows), -1, 1)
-            result = torch.nn.functional.linear(quantized.view(rows.shape), self.weight.float())
-            result = result * (self.input_scale * self.weight_scale_2)
-            if self.bias is not None:
-                result = result + self.bias.float()
-            return result.to(value.dtype).view(*value.shape[:-1], -1)
+    passing = FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
+    assert_greedy_matches(passing, [10, 11], [1, 1])
+    assert passing.calls == [
+        ([10, 11], None, True, 1),
+        ([1], "cache-0", True, 1),
+    ]
 
-    if not getattr(config, "quantization_config", None):
-        # A multimodal checkpoint's language model answers text alone through its image-text class.
-        auto = (
-            AutoModelForImageTextToText if hasattr(config, "text_config") else AutoModelForCausalLM
-        )
-        return auto.from_pretrained(checkpoint, revision=revision, dtype=torch.bfloat16).eval()
-    directory = (
-        Path(checkpoint)
-        if Path(checkpoint).is_dir()
-        else Path(snapshot_download(checkpoint, revision=revision))
-    )
-    language = config.get_text_config()
-    # A language model without a causal LM class of its own runs in its multimodal class, whose
-    # parameters keep the checkpoint's names.
-    standalone = language.model_type in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
-    with no_init_weights():
-        model = (
-            AutoModelForCausalLM.from_config(language, dtype=torch.bfloat16)
-            if standalone
-            else AutoModelForImageTextToText.from_config(config, dtype=torch.bfloat16)
-        )
-    # NVFP4 stores FP4 E2M1 codes (sign bit, then magnitude) with one FP8 scale per 16 elements.
-    e2m1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6])
-    group = 16
-    state = {}
-    with ExitStack() as stack:
-        sources = {
-            name: source
-            for path in sorted(directory.glob("model*.safetensors"))
-            for source in [stack.enter_context(safe_open(path, framework="pt", device="cpu"))]
-            for name in source.keys()
-        }
-
-        def read(name: str) -> "torch.Tensor":
-            return sources[name].get_tensor(name)
-
-        for name in model.state_dict():
-            if name == "lm_head.weight" and config.get_text_config().tie_word_embeddings:
-                state[name] = state["model.embed_tokens.weight"]
-                continue
-            key = (
-                name.replace("model.", "model.language_model.", 1)
-                if standalone and hasattr(config, "text_config")
-                else name
-            )
-            prefix = key.removesuffix(".weight")
-            if prefix + ".weight_scale_2" in sources:
-                packed = read(f"{prefix}.weight")
-                codes = torch.stack((packed & 15, packed >> 4), dim=-1).reshape(packed.shape[0], -1)
-                scale = read(f"{prefix}.weight_scale").float().repeat_interleave(group, -1)
-                # Codes times E4M3 scales hold at most six significant bits, exact in BF16.
-                weight = (e2m1[codes.long()] * scale).to(torch.bfloat16)
-                module = name.removesuffix(".weight")
-                scales = {
-                    part: read(f"{prefix}.{part}").float()
-                    for part in ("input_scale", "weight_scale_2")
-                }
-                model.set_submodule(
-                    module, Nvfp4(weight, *scales.values(), model.get_submodule(module).bias)
-                )
-                state[name] = weight
-                state |= {f"{module}.{part}": scale for part, scale in scales.items()}
-                continue
-            if prefix + ".weight_packed" in sources:
-                packed = sources[prefix + ".weight_packed"].get_tensor(prefix + ".weight_packed")
-                codes = torch.stack((packed & 15, packed >> 4), dim=-1).reshape(packed.shape[0], -1)
-                scale = sources[prefix + ".weight_scale"].get_tensor(prefix + ".weight_scale")
-                global_scale = sources[prefix + ".weight_global_scale"].get_tensor(
-                    prefix + ".weight_global_scale"
-                )
-                value = (
-                    e2m1[codes.long()] * scale.float().repeat_interleave(group, -1) / global_scale
-                )
-            else:
-                value = sources[key].get_tensor(key)
-                if value.dtype == torch.float8_e4m3fn:
-                    scale = sources[prefix + ".weight_scale"].get_tensor(prefix + ".weight_scale")
-                    if prefix + ".input_scale" in sources:
-                        input_scale = sources[prefix + ".input_scale"].get_tensor(
-                            prefix + ".input_scale"
-                        )
-                        module = name.removesuffix(".weight")
-                        model.set_submodule(
-                            module,
-                            Linear(value, input_scale, scale, model.get_submodule(module).bias),
-                        )
-                        state[name] = value
-                        state[module + ".input_scale"] = input_scale
-                        state[module + ".weight_scale"] = scale
-                        continue
-                    if scale.dim() == value.dim():
-                        # Each scale covers an equal block of the weight's rows and columns.
-                        for axis, count in enumerate(scale.shape):
-                            scale = scale.repeat_interleave(value.shape[axis] // count, axis)
-                    value = value.float() * scale.float()
-            state[name] = value.to(torch.bfloat16)
-    model.load_state_dict(state, strict=True, assign=True)
-    return model.eval()
+    failing = FakeReference([[0.0, 4.8, 5.0]])
+    with pytest.raises(AssertionError, match="probability ratio"):
+        assert_greedy_matches(failing, [10, 11], [1])

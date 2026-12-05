@@ -11,7 +11,7 @@ import sys
 import textwrap
 import time
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from http.client import HTTPResponse
 from pathlib import Path
@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, NotRequired,
 from urllib.request import Request, urlopen
 
 import pytest
+from integrations.reference import QUESTION, assert_greedy_matches, reference_model, render
 from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
@@ -291,11 +292,27 @@ def chips() -> Generator[Chips, None, None]:
     held.stop()
 
 
+@final
+class Server:
+    """A served inventory row and the callable that sends it JSON requests."""
+
+    def __init__(
+        self,
+        row: Mapping[str, object],
+        send: Callable[[str, dict[str, object] | None], HTTPResponse],
+    ) -> None:
+        self.row: Mapping[str, object] = row
+        self._send = send
+
+    def __call__(self, path: str, body: Mapping[str, object] | None = None) -> HTTPResponse:
+        return self._send(path, dict(body) if body is not None else None)
+
+
 @pytest.fixture(scope="module")
 def server(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips, request: pytest.FixtureRequest
-) -> Generator[Callable[..., HTTPResponse], None, None]:
-    """Serve one inventory row and yield a function that sends a JSON request to a path.
+) -> Generator[Server, None, None]:
+    """Serve one inventory row and yield a handle exposing its row and JSON request callable.
 
     `request.param` is the row, optionally with `disable_radix_cache` and SGLang `flags` that
     override the defaults; tests that pass none share a Qwen3-1.7B server. The row's flags that
@@ -312,7 +329,7 @@ def server(
                 live = stack.enter_context(chips.serve(tmp_path_factory, row))
             return live(path, body)
 
-        yield send
+        yield Server(row, send)
 
 
 @pytest.mark.parametrize(
@@ -591,6 +608,30 @@ def test_prefix_cache(server: Callable[..., HTTPResponse]) -> None:
         second = json.load(response)
     assert second["output_ids"] == first["output_ids"]
     assert second["meta_info"]["cached_tokens"] > 0
+
+
+@pytest.mark.parametrize("server", served(TEXT), indirect=True)
+@pytest.mark.feature("Text generation")
+def test_greedy_matches(server: Server) -> None:
+    """Greedy token output agrees with the reference within BF16 top-score rounding."""
+    from transformers import AutoConfig, AutoTokenizer
+
+    checkpoint = server.row["id"]
+    revision = server.row.get("revision")
+    assert isinstance(checkpoint, str)
+    assert revision is None or isinstance(revision, str)
+    config = AutoConfig.from_pretrained(checkpoint, revision=revision)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
+    prompt_ids: list[int] = tokenizer(render(tokenizer, QUESTION)).input_ids
+    body = {
+        "input_ids": prompt_ids,
+        "sampling_params": {"temperature": 0, "max_new_tokens": 4, "ignore_eos": True},
+    }
+    with server("/generate", body) as response:
+        generated: list[int] = json.load(response)["output_ids"]
+    assert len(generated) == 4
+    reference = reference_model(checkpoint, config, revision=revision)
+    assert_greedy_matches(reference, prompt_ids, generated)
 
 
 # A device pool that one request and its answer mostly fill.

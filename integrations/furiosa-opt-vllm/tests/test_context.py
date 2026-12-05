@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from conftest import revision_of
+from integrations.reference import assert_greedy_matches
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -50,18 +51,17 @@ def prompt(tokenizer: "PreTrainedTokenizerBase") -> list[int]:
         ),
     ],
 )
-def test_extended_context_matches_transformers(
-    overrides: dict[str, object], tokenizer: "PreTrainedTokenizerBase"
-) -> None:
+def test_extended_context_matches_transformers(overrides: dict[str, object]) -> None:
     """Each greedy token after a prompt past the declared context is within 5% of the top
     probability in Transformers with the same configuration, and vLLM serves the context the
     overrides extend to."""
     import torch
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
     from vllm import LLM, SamplingParams
 
-    ids = prompt(tokenizer)
     revision = revision_of(CHECKPOINT)
+    tokenizer = AutoTokenizer.from_pretrained(CHECKPOINT, revision=revision)
+    ids = prompt(tokenizer)
     llm = LLM(
         model=CHECKPOINT,
         revision=revision,
@@ -80,12 +80,4 @@ def test_extended_context_matches_transformers(
     reference = AutoModelForCausalLM.from_pretrained(
         CHECKPOINT, revision=revision, config=config, dtype=torch.bfloat16
     )
-    tokens, cache = torch.tensor([ids]), None
-    with torch.inference_mode():
-        # Each token extends the cache, as Transformers generates.
-        for token in output.token_ids:
-            step = reference(tokens, past_key_values=cache, use_cache=True, logits_to_keep=1)
-            expected, cache = step.logits[0, -1].float().log_softmax(0), step.past_key_values
-            # BF16 rounding can tie the two highest scores.
-            assert (expected[token] - expected.max()).exp() >= 0.95
-            tokens = torch.tensor([[token]])
+    assert_greedy_matches(reference, ids, output.token_ids)
