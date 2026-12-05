@@ -21,15 +21,17 @@ use crate::tensor::scalar;
 use crate::{Module, Op, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 
+use std::borrow::Borrow;
+
 mod prefetch;
 type Capacity = launch::Capacity<Size>;
 type Reach = <Size as crate::specialize::attention::Decode>::Reach;
 type Slots = <Size as crate::specialize::attention::Decode>::Slots;
 
-impl<'i, 'a, 'e, 's, 'b>
+impl<'i, 'a, 's, 'b, Env: Borrow<scalar::Value>>
     Module<
         &'i mut launch::Input<'a, Size>,
-        &'e scalar::Value,
+        Env,
         launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
     > for ForCausalLM
 {
@@ -37,12 +39,12 @@ impl<'i, 'a, 'e, 's, 'b>
     fn forward(
         &self,
         device: &mut Device,
-        fixed: &'e scalar::Value,
+        fixed: Env,
         state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
         input: &'i mut launch::Input<'a, Size>,
     ) {
         let causal = &self.model;
-        let fixed = fixed.extent::<m![1]>() != 0;
+        let fixed = fixed.borrow().extent::<m![1]>() != 0;
         let live = Live::<(), Capacity>::read(&input.count);
         let (context, selected) = Op::forward(
             &causal.model.rotary_emb,
