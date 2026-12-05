@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import threading
-from collections.abc import Iterable
 from typing import cast, final
 
 from typing_extensions import Buffer
@@ -14,7 +13,7 @@ from typing_extensions import Buffer
 class HostRegionView:
     """A borrowed host byte view that keeps its allocation owner alive."""
 
-    __slots__ = ("_address", "_size", "_view", "_keepalive", "_retained", "_released")
+    __slots__ = ("_address", "_size", "_view", "_keepalive", "_released")
 
     def __init__(self, view: memoryview, *, keepalive: object) -> None:
         if keepalive is None:
@@ -30,7 +29,6 @@ class HostRegionView:
         self._size = view.nbytes
         self._view = view
         self._keepalive = keepalive
-        self._retained = False
         self._released = False
 
     @property
@@ -48,14 +46,8 @@ class HostRegionView:
             raise RuntimeError("cannot view a released host region")
         return self._view[:]
 
-    def _retain(self) -> None:
-        """Keep the view alive when an external operation's completion is unknown."""
-        if self._released:
-            raise RuntimeError("cannot retain a released host region")
-        self._retained = True
-
     def release(self) -> None:
-        if not self._retained and not self._released:
+        if not self._released:
             self._view.release()
             self._keepalive = None
             self._released = True
@@ -77,14 +69,11 @@ def _byte_view(buffer: Buffer) -> memoryview:
 
 
 # Intentional roots for foreign registrations or I/O with uncertain lifetimes.
-_UNSAFE_POINTER_OWNERS: list[tuple[object, tuple[HostRegionView, ...]]] = []
+_UNSAFE_POINTER_OWNERS: list[object] = []
 _UNSAFE_POINTER_OWNERS_LOCK = threading.Lock()
 
 
-def retain_until_exit(owner: object, regions: Iterable[HostRegionView] = ()) -> None:
-    """Keep an owner and optional host regions alive while foreign access is unsafe."""
-    retained_regions = tuple(regions)
-    for region in retained_regions:
-        region._retain()
+def retain_until_exit(owner: object) -> None:
+    """Keep an owner alive while foreign access is unsafe."""
     with _UNSAFE_POINTER_OWNERS_LOCK:
-        _UNSAFE_POINTER_OWNERS.append((owner, retained_regions))
+        _UNSAFE_POINTER_OWNERS.append(owner)

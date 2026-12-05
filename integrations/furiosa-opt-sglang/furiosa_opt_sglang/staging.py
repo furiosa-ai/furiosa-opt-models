@@ -59,11 +59,8 @@ class StagingSegments:
                 or region[0] <= 0
                 or region[1] <= 0
                 or region[0] + region[1] > (1 << 64) - 1
-                or region[1] > engine.HostBufferPool.MAX_ALLOCATION_BYTES
             ):
-                raise ValueError(
-                    "staging segments require valid addresses within the host allocation limit"
-                )
+                raise ValueError("staging segments require valid address ranges")
         by_address = sorted(regions)
         if any(
             previous[0] + previous[1] > following[0]

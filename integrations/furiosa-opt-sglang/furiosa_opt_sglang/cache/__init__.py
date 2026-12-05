@@ -202,7 +202,6 @@ def copy(
     host_pool = engine.HostBufferPool(
         pages.pool.bytes * pages.chips,
         len(block_ids),
-        max_allocation_bytes=engine.HostBufferPool.MAX_ALLOCATION_BYTES,
     )
     host_buffers = [host_pool.buffer(index) for index in range(len(block_ids))]
     layer_buffer = storage.layers[layer]
