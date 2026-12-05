@@ -59,9 +59,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {package: models, packages: -p furiosa-opt-models}
-          # The engine's job also builds its binding's tests, which reach the kernels it serves.
-          - {package: engine, packages: -p furiosa-opt-engine -p furiosa-opt-python}
+          - {package: models}
+          - {package: engine}
     runs-on: furiosa-opt-models-container
     # The job runs in the image `runner.yml` builds, which holds every system package it needs.
     container:
@@ -90,36 +89,54 @@ jobs:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-      - run: |
+      - if: matrix.package == 'models'
+        run: |
           mkdir -p products/tests
-          cargo furiosa-opt test $PACKAGES --release --no-run --message-format=json-render-diagnostics > tests.jsonl
+          cargo furiosa-opt test -p furiosa-opt-models --release --no-run --message-format=json-render-diagnostics > tests.jsonl
           jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' tests.jsonl |
             while IFS= read -r binary; do cp "$binary" products/tests/; done
-          find products/tests -maxdepth 1 -type f -printf '%f\n'
-          git status --short --ignored -- products
-          git check-ignore -v products/tests || true
-        env:
-          PACKAGES: ${{ matrix.packages }}
+      # Keep test builds below the runner's per-step limit and fail if a build is interrupted.
+      - if: matrix.package == 'engine'
+        name: Build engine test binaries
+        run: |
+          set -euo pipefail
+          mkdir -p products/tests
+          timeout --kill-after=30s 40m cargo furiosa-opt test -p furiosa-opt-engine --release --no-run --message-format=json-render-diagnostics > tests-engine.jsonl
+          artifact_count=$(jq -s '[.[] | select(.reason == "compiler-artifact" and .profile.test and .executable != null)] | length' tests-engine.jsonl)
+          if ((artifact_count == 0)); then
+            echo "::error::cargo furiosa-opt emitted no engine test executables"
+            exit 1
+          fi
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' tests-engine.jsonl |
+            while IFS= read -r binary; do cp "$binary" products/tests/; done
+      - if: matrix.package == 'engine'
+        name: Build Python binding test binaries
+        run: |
+          set -euo pipefail
+          mkdir -p products/tests
+          timeout --kill-after=30s 40m cargo furiosa-opt test -p furiosa-opt-python --release --no-run --message-format=json-render-diagnostics > tests-python.jsonl
+          artifact_count=$(jq -s '[.[] | select(.reason == "compiler-artifact" and .profile.test and .executable != null)] | length' tests-python.jsonl)
+          if ((artifact_count == 0)); then
+            echo "::error::cargo furiosa-opt emitted no Python binding test executables"
+            exit 1
+          fi
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' tests-python.jsonl |
+            while IFS= read -r binary; do cp "$binary" products/tests/; done
       - if: matrix.package == 'engine'
         name: Check engine test binaries
         run: |
-          find products/tests -maxdepth 1 -type f -printf '%f\n'
-          git status --short --ignored -- products
-          git check-ignore -v products/tests || true
           shopt -s nullglob
           binaries=(products/tests/*)
           if ((${#binaries[@]} == 0)); then
             echo "::error::cargo furiosa-opt produced no engine test binary"
-            jq -r 'select(.reason == "compiler-artifact") | [.target.name, .profile.test, (.executable // "-")] | @tsv' tests.jsonl
+            jq -r 'select(.reason == "compiler-artifact") | [.target.name, .profile.test, (.executable // "-")] | @tsv' tests-engine.jsonl tests-python.jsonl
             exit 1
           fi
       - if: matrix.package == 'engine'
-        name: Build engine wheel for Python tests
-        run: uv build crates/furiosa-opt-engine --wheel --out-dir products/wheels
-        env:
-          CARGO: cargo-furiosa-opt
-      - if: matrix.package == 'engine'
-        run: cargo furiosa-opt test -p furiosa-opt-engine --release --doc
+        name: Build engine wheel and run doctests
+        run: |
+          CARGO=cargo-furiosa-opt uv build crates/furiosa-opt-engine --wheel --out-dir products/wheels
+          cargo furiosa-opt test -p furiosa-opt-engine --release --doc
       # Pull requests build the reference too, so one that breaks it fails before it merges.
       - if: matrix.package == 'engine'
         run: cargo furiosa-opt doc -p furiosa-opt-models --no-deps
