@@ -101,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p products/tests
-          timeout --kill-after=30s 40m cargo furiosa-opt test -p furiosa-opt-engine --release --no-run --message-format=json-render-diagnostics > tests-engine.jsonl
+          timeout --kill-after=30s 42m cargo furiosa-opt test -p furiosa-opt-engine --release --no-run --message-format=json-render-diagnostics > tests-engine.jsonl
           artifact_count=$(jq -s '[.[] | select(.reason == "compiler-artifact" and .profile.test and .executable != null)] | length' tests-engine.jsonl)
           if ((artifact_count == 0)); then
             echo "::error::cargo furiosa-opt emitted no engine test executables"
