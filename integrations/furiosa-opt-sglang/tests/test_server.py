@@ -66,6 +66,14 @@ CACHE_DTYPE = "--kv-cache-dtype"
 TOP = 5
 
 
+def _revision(checkpoint: str) -> str | None:
+    for row in INVENTORY["models"]:
+        if row["id"] == checkpoint:
+            revision = row.get("revision")
+            return revision if isinstance(revision, str) else None
+    return None
+
+
 def served(rows: list[dict[str, Any]]) -> list[Any]:
     """`rows` as server parameters keyed by checkpoint ID."""
     return [pytest.param(row, id=row["id"]) for row in rows]
@@ -216,6 +224,7 @@ class Chips:
                     "sglang.launch_server",
                     "--model-path",
                     row["id"],
+                    *(["--revision", row["revision"]] if "revision" in row else []),
                     *(["--is-embedding"] if pooling else []),
                     # SGLang serves `dimensions` only for Matryoshka embeddings, and its
                     # `--language-model-only` refuses most multimodal architectures, so a checkpoint
@@ -603,7 +612,7 @@ def ask(checkpoint: str, people: tuple[tuple[str, str, str], ...]) -> list[int]:
     """A chat question whose answer only the notes at its start hold."""
     from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=_revision(checkpoint))
     assert isinstance(tokenizer, PreTrainedTokenizerBase)
     facts = " ".join(
         f"{name} lives in {city} and spends every weekend on {hobby}."
@@ -632,27 +641,21 @@ def generate(
         return GENERATED.validate_json(response.read())
 
 
-@pytest.mark.parametrize(
-    ("row", "parallel"),
-    [pytest.param(DEFAULT, (), id="one-chip")],
-)
 @pytest.mark.feature("KV cache offloading")
 def test_reloads_evicted_prefix(
-    row: dict[str, Any],
-    parallel: tuple[str, ...],
     chips: Chips,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
     """A prompt whose pages other prompts evicted from the device reloads them from host memory:
     the hierarchical cache answers it as a server without one answers from its device cache."""
-    first, *others = (ask(row["id"], people) for people in NOTES)
+    first, *others = (ask(DEFAULT["id"], people) for people in NOTES)
     cached = len(first) // PAGE * PAGE
-    flags = [*parallel, *SMALL]
-    with chips.serve(tmp_path_factory, row | {"flags": flags}) as server:
+    flags = list(SMALL)
+    with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as server:
         _ = generate(server, first)
         resident = generate(server, first)
     assert resident["meta_info"]["cached_tokens"] == cached
-    with chips.serve(tmp_path_factory, row | {"flags": [*flags, *HIERARCHICAL]}) as server:
+    with chips.serve(tmp_path_factory, DEFAULT | {"flags": [*flags, *HIERARCHICAL]}) as server:
         _ = generate(server, first)
         for prompt in others:
             _ = generate(server, prompt)
@@ -726,7 +729,9 @@ def test_embedding_inputs(server: Callable[..., HTTPResponse]) -> None:
     with server("/model_info") as response:
         checkpoint = json.load(response)["model_path"]
     directory = (
-        Path(checkpoint) if Path(checkpoint).is_dir() else Path(snapshot_download(checkpoint))
+        Path(checkpoint)
+        if Path(checkpoint).is_dir()
+        else Path(snapshot_download(checkpoint, revision=_revision(checkpoint)))
     )
     index = directory / "model.safetensors.index.json"
     shard = (
@@ -889,7 +894,13 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
         prompts: list[list[int]] = json.load(response)["tokens"]
     with server("/encode", {"input_ids": prompts}) as response:
         actual = torch.tensor([item["embedding"] for item in json.load(response)])
-    model = AutoModelForSequenceClassification.from_pretrained(checkpoint).float().eval()
+    model = (
+        AutoModelForSequenceClassification.from_pretrained(
+            checkpoint, revision=_revision(checkpoint)
+        )
+        .float()
+        .eval()
+    )
     weight = model.score.weight
     with torch.inference_mode():
         rows = torch.stack(
@@ -983,9 +994,10 @@ def reference(server: Callable[..., HTTPResponse]) -> "torch.Tensor":
 
     with server("/model_info") as response:
         checkpoint = json.load(response)["model_path"]
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint, padding_side="left")
+    revision = _revision(checkpoint)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision, padding_side="left")
     inputs = tokenizer(PROMPTS, padding=True, return_tensors="pt")
-    model = AutoModel.from_pretrained(checkpoint, dtype=torch.bfloat16).eval()
+    model = AutoModel.from_pretrained(checkpoint, revision=revision, dtype=torch.bfloat16).eval()
     with torch.inference_mode():
         return model(**inputs).last_hidden_state[:, -1].float()
 

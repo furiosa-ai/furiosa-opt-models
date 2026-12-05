@@ -21,7 +21,7 @@ BUDGET = 32
 def config(row: dict[str, Any]) -> "PretrainedConfig":
     from transformers import AutoConfig
 
-    return AutoConfig.from_pretrained(row["id"])
+    return AutoConfig.from_pretrained(row["id"], revision=row.get("revision"))
 
 
 @pytest.fixture(scope="module")
@@ -34,7 +34,7 @@ def window(config: "PretrainedConfig") -> int:
 def tokenizer(row: dict[str, Any]) -> "PreTrainedTokenizerBase":
     from transformers import AutoTokenizer
 
-    return AutoTokenizer.from_pretrained(row["id"])
+    return AutoTokenizer.from_pretrained(row["id"], revision=row.get("revision"))
 
 
 @pytest.fixture(scope="module")
@@ -65,7 +65,7 @@ def llm(options: dict[str, Any], window: int) -> Generator["LLM"]:
 def reference(row: dict[str, Any], config: "PretrainedConfig") -> "PreTrainedModel":
     # Loading a checkpoint, vLLM registers its own configuration class for some architectures;
     # the reference builds from the one Transformers parsed.
-    return reference_model(row["id"], config)
+    return reference_model(row["id"], config, revision=row.get("revision"))
 
 
 def render(tokenizer: "PreTrainedTokenizerBase", text: str) -> str:
@@ -89,6 +89,7 @@ def long_prompt(tokenizer: "PreTrainedTokenizerBase", window: int) -> str:
 
 
 @pytest.mark.feature("Text generation")
+@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
 def test_greedy_matches(
     llm: "LLM", reference: "PreTrainedModel", tokenizer: "PreTrainedTokenizerBase"
 ) -> None:
@@ -469,7 +470,9 @@ def test_repetition_penalty_applies_to_its_request_alone(
     assert beside.outputs[0].token_ids == llm.generate(other, free)[0].outputs[0].token_ids
 
 
-def reference_model(checkpoint: str, config: "PretrainedConfig") -> "PreTrainedModel":
+def reference_model(
+    checkpoint: str, config: "PretrainedConfig", revision: str | None = None
+) -> "PreTrainedModel":
     """Evaluate checkpoint quantization with independent Torch operations."""
     from contextlib import ExitStack
 
@@ -528,9 +531,11 @@ def reference_model(checkpoint: str, config: "PretrainedConfig") -> "PreTrainedM
         auto = (
             AutoModelForImageTextToText if hasattr(config, "text_config") else AutoModelForCausalLM
         )
-        return auto.from_pretrained(checkpoint, dtype=torch.bfloat16).eval()
+        return auto.from_pretrained(checkpoint, revision=revision, dtype=torch.bfloat16).eval()
     directory = (
-        Path(checkpoint) if Path(checkpoint).is_dir() else Path(snapshot_download(checkpoint))
+        Path(checkpoint)
+        if Path(checkpoint).is_dir()
+        else Path(snapshot_download(checkpoint, revision=revision))
     )
     language = config.get_text_config()
     # A language model without a causal LM class of its own runs in its multimodal class, whose

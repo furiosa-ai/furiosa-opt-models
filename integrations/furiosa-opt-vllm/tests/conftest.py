@@ -88,6 +88,9 @@ class Row(TypedDict):
     revision: NotRequired[str]
     download: NotRequired[list[str]]
     reference: NotRequired[str]
+    chat: NotRequired[bool]
+    thinking: NotRequired[bool]
+    tools: NotRequired[str]
 
 
 class Inventory(TypedDict):
@@ -101,6 +104,7 @@ class Options(TypedDict, total=False):
     """`LLM` keyword arguments of the flags the inventory documents."""
 
     model: Required[str]
+    revision: str
     runner: RunnerOption
     convert: ConvertOption
     dtype: ModelDType
@@ -155,15 +159,26 @@ def row_flags(row: Row) -> list[str]:
     return [*INVENTORY["tasks"][row["task"]].get("serve", []), *row.get("serve", [])]
 
 
+def parse_flags(flags: list[str]) -> dict[str, JsonValue]:
+    """Parse CLI flags into option values, preserving `--no-X` polarity and last-flag precedence."""
+    arguments: dict[str, JsonValue] = {}
+    name = ""
+    for flag in flags:
+        if flag.startswith("--"):
+            positive = not flag.startswith("--no-")
+            name = flag.removeprefix("--").removeprefix("no-").replace("-", "_")
+            arguments[name] = positive
+            continue
+        try:
+            arguments[name] = JSON.validate_json(flag)
+        except ValidationError:
+            arguments[name] = flag
+    return arguments
+
+
 def prefix_caching_enabled(row: Row) -> bool:
     """Whether `row`'s effective serve flags leave prefix caching enabled."""
-    enabled = True
-    for flag in row_flags(row):
-        if flag == "--enable-prefix-caching":
-            enabled = True
-        elif flag == "--no-enable-prefix-caching":
-            enabled = False
-    return enabled
+    return bool(parse_flags(row_flags(row)).get("enable_prefix_caching", True))
 
 
 def _explicitly_parametrized(metafunc: pytest.Metafunc, name: str) -> bool:
@@ -231,20 +246,16 @@ def parse_options(row: Row, flags: list[str]) -> Options:
     """
     from huggingface_hub import hf_hub_download
 
-    arguments: dict[str, JsonValue] = {"model": row["id"]}
-    name = ""
-    for flag in flags:
-        if flag.startswith("--"):
-            positive = not flag.startswith("--no-")
-            name = flag.removeprefix("--").removeprefix("no-").replace("-", "_")
-            arguments[name] = positive
-            continue
-        if flag.startswith("{checkpoint}/"):
-            flag = hf_hub_download(row["id"], flag.removeprefix("{checkpoint}/"))
-        try:
-            arguments[name] = JSON.validate_json(flag)
-        except ValidationError:
-            arguments[name] = flag
+    revision = row.get("revision")
+    resolved = [
+        hf_hub_download(row["id"], flag.removeprefix("{checkpoint}/"), revision=revision)
+        if flag.startswith("{checkpoint}/")
+        else flag
+        for flag in flags
+    ]
+    arguments: dict[str, JsonValue] = {"model": row["id"], **parse_flags(resolved)}
+    if revision is not None:
+        arguments["revision"] = revision
     return TypeAdapter(Options).validate_python(arguments)
 
 
@@ -263,7 +274,8 @@ def server(
 ) -> Generator[str]:
     """`vllm serve` with the row's documented flags and the module's `serving` ones, on a chip of
     its own."""
-    with serve([row["id"], *flags, *serving], tmp_path_factory) as url:
+    revision = ["--revision", row["revision"]] if "revision" in row else []
+    with serve([row["id"], *revision, *flags, *serving], tmp_path_factory) as url:
         yield url
 
 

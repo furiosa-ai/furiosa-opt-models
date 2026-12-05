@@ -40,8 +40,15 @@ def reference(row: Row) -> Reference:
     from safetensors import safe_open
     from transformers import AutoModelForSequenceClassification
 
-    model = AutoModelForSequenceClassification.from_pretrained(row["id"]).float().eval()
-    with safe_open(hf_hub_download(row["id"], "model.safetensors"), "pt") as tensors:
+    revision = row.get("revision")
+    model = (
+        AutoModelForSequenceClassification.from_pretrained(row["id"], revision=revision)
+        .float()
+        .eval()
+    )
+    with safe_open(
+        hf_hub_download(row["id"], "model.safetensors", revision=revision), "pt"
+    ) as tensors:
         weight = tensors.get_tensor("score.weight").float()
     return Reference(model, weight)
 

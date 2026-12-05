@@ -178,7 +178,6 @@ def test_refuses_shorter_window(draft: Draft, standalone: Decoder) -> None:
     assert refusal(lambda: Drafter.load(shorter, standalone)) == "speculative_config.model"
 
 
-@pytest.mark.chips2
 def test_loads_its_cache_dtype(draft: Draft, standalone: Decoder) -> None:
     """A draft model loads with its admitted cache dtype: the engine compiles Qwen3-0.6B without an
     FP8 cache and refuses one before it reads any weights."""
@@ -187,7 +186,6 @@ def test_loads_its_cache_dtype(draft: Draft, standalone: Decoder) -> None:
         _ = Drafter.load(fp8, standalone)
 
 
-@pytest.mark.chips2
 def test_refuses_another_vocabulary(draft: Draft) -> None:
     """A draft model must take the target's token IDs: Qwen3-Embedding-0.6B's 151669-token
     vocabulary is not Qwen3-0.6B's."""

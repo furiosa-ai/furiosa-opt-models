@@ -162,63 +162,21 @@ def pooled(
     return [(bits(item["pooled_hidden_state"]), bits(item["embedding"])) for item in items]
 
 
-@pytest.mark.feature("Batch invariance")
-@pytest.mark.feature("Text generation")
-@pytest.mark.parametrize(
-    ("server", "workload", "tokens"),
-    [
+def _deterministic_servers(extra: tuple[str, ...] = ()) -> list[Any]:
+    return [
         pytest.param(
             parameter.values[0]
-            | {
-                "flags": [
-                    *parameter.values[0].get("flags", []),
-                    *DETERMINISTIC,
-                    *flags,
-                ],
-            },
-            workload,
-            tokens,
+            | {"flags": [*parameter.values[0].get("flags", []), *DETERMINISTIC, *extra]},
             marks=parameter.marks,
-            id=f"{parameter.id}-{name}",
+            id=parameter.id,
         )
         for parameter in served(TEXT)
-        for name, workload, tokens, flags in [
-            *(
-                (f"{before}-{after}", ("input_ids", batch(before, after)[0]), 8, [])
-                for before, after in (
-                    ("long", "short"),
-                    ("short", "long"),
-                    ("long", "long"),
-                    ("short", "short"),
-                )
-            ),
-            (
-                "two-prompts",
-                (
-                    "text",
-                    [
-                        "The capital of France is",
-                        "You are a helpful assistant. Answer briefly. "
-                        + "The largest planet in our solar system is",
-                    ],
-                ),
-                16,
-                ["--chunked-prefill-size", "32", "--max-running-requests", "2"],
-            ),
-        ]
-    ],
-    indirect=["server"],
-)
-def test_tokens_keep_bits(
-    server: Callable[..., HTTPResponse],
-    workload: tuple[str, list[list[int]] | list[str]],
-    tokens: int,
+    ]
+
+
+def _assert_tokens_keep_bits(
+    server: Callable[..., HTTPResponse], prompts: list[list[int]], tokens: int
 ) -> None:
-    """Invariant attention preserves each prompt's greedy tokens across batch compositions."""
-    field, prompts = workload
-    if field == "text":
-        with server("/v1/tokenize", {"prompt": prompts}) as response:
-            prompts = json.load(response)["tokens"]
     params = GREEDY | {"max_new_tokens": tokens}
     alone = []
     for prompt in prompts:
@@ -228,6 +186,34 @@ def test_tokens_keep_bits(
     flush(server)
     with server("/generate", {"input_ids": prompts, "sampling_params": params}) as response:
         assert [item["output_ids"] for item in json.load(response)] == alone
+
+
+@pytest.mark.feature("Batch invariance")
+@pytest.mark.feature("Text generation")
+@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
+@pytest.mark.parametrize("server", _deterministic_servers(), indirect=True)
+@COMPOSITIONS
+def test_tokens_keep_bits(server: Callable[..., HTTPResponse], before: str, after: str) -> None:
+    """Invariant attention preserves each prompt's greedy tokens across batch compositions."""
+    _assert_tokens_keep_bits(server, batch(before, after)[0], tokens=8)
+
+
+@pytest.mark.feature("Batch invariance")
+@pytest.mark.feature("Text generation")
+@pytest.mark.parametrize(
+    "server",
+    _deterministic_servers(("--chunked-prefill-size", "32", "--max-running-requests", "2")),
+    indirect=True,
+)
+def test_two_prompts_keep_bits(server: Callable[..., HTTPResponse]) -> None:
+    """Invariant attention preserves greedy tokens for two text prompts under chunked prefill."""
+    texts = [
+        "The capital of France is",
+        "You are a helpful assistant. Answer briefly. The largest planet in our solar system is",
+    ]
+    with server("/v1/tokenize", {"prompt": texts}) as response:
+        prompts: list[list[int]] = json.load(response)["tokens"]
+    _assert_tokens_keep_bits(server, prompts, tokens=16)
 
 
 @pytest.mark.feature("Batch invariance")

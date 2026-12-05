@@ -15,17 +15,10 @@ START, END = "<think>", "</think>"
 BUDGET = 4
 
 
-def _has_thinking_markers(row: "Row") -> bool:
-    from transformers import AutoTokenizer
-
-    vocab = AutoTokenizer.from_pretrained(row["id"], revision=row.get("revision")).get_vocab()
-    return START in vocab and END in vocab
-
-
 def rows_for(name: str, rows: list["Row"]) -> list["Row"]:
-    """Select checkpoints whose tokenizer defines both thinking delimiters before engine setup."""
+    """Select thinking-capable checkpoints from inventory metadata without loading tokenizers."""
     del name
-    return [row for row in rows if _has_thinking_markers(row)]
+    return [row for row in rows if row.get("thinking")]
 
 
 @pytest.fixture(scope="module")

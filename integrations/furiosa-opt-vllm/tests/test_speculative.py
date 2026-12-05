@@ -38,7 +38,7 @@ SUFFIX: Final = Suffix(method="suffix", num_speculative_tokens=3)
 
 # The tests of one drafter share the engine `llm` starts for it.
 drafters = pytest.mark.parametrize(
-    "drafter", [NGRAM, SUFFIX], ids=["ngram", "suffix"], scope="module"
+    "drafter", [SUFFIX, NGRAM], ids=["suffix", "ngram"], scope="module"
 )
 
 
@@ -46,7 +46,7 @@ drafters = pytest.mark.parametrize(
 def tokenizer(row: "Row") -> "PreTrainedTokenizerBase":
     from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-    match AutoTokenizer.from_pretrained(row["id"]):
+    match AutoTokenizer.from_pretrained(row["id"], revision=row.get("revision")):
         case PreTrainedTokenizerBase() as tokenizer:
             return tokenizer
         case _:
@@ -134,6 +134,7 @@ def test_sampling_finishes(llm: LLM, prompt: str) -> None:
 
 
 @pytest.mark.parametrize("drafter", [SUFFIX], ids=["suffix"], scope="module")
+@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_suffix_reuses_responses(llm: LLM, tokenizer: "PreTrainedTokenizerBase") -> None:
     """A repeated request drafts from the response cached for the first while it follows it."""
     # Its answer is not in the question, so the prompt cannot draft the repeat.

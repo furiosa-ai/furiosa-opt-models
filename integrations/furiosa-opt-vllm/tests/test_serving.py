@@ -3,7 +3,6 @@ generation steps feed its frontend; a test's server ends with every process it s
 
 from __future__ import annotations
 
-import functools
 import json
 import subprocess
 import sys
@@ -39,21 +38,12 @@ TOOL: Final = {
 }
 
 
-@functools.cache
-def _chat_template(model: str, revision: str | None) -> str:
-    from transformers import AutoTokenizer
-
-    return AutoTokenizer.from_pretrained(model, revision=revision).chat_template or ""
-
-
 def rows_for(name: str, rows: list[Row]) -> list[Row]:
-    """Select chat rows for metrics and Hermes-template rows for tool calling before startup."""
+    """Select chat and Hermes-tool rows from inventory metadata without loading tokenizers."""
     if name == "test_calls_tool":
-        return [
-            row for row in rows if "<tool_call>" in _chat_template(row["id"], row.get("revision"))
-        ]
+        return [row for row in rows if row.get("tools") == "hermes"]
     if name == "test_reports_metrics":
-        return [row for row in rows if _chat_template(row["id"], row.get("revision"))]
+        return [row for row in rows if row.get("chat")]
     return rows
 
 
