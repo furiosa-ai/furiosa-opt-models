@@ -1467,6 +1467,10 @@ mod tests {
         Wide = 6144
     ];
 
+    type RowMajor<W> = HbmTensor<bf16, m![1], m![Envelope, W]>;
+    type Grouped<W> = HbmTensor<bf16, m![1], m![Envelope / 8, W / 16, Envelope % 8, W % 16]>;
+    type Weight<In, Out> = Affine<HbmTensor<bf16, m![1], m![Out, In]>, ()>;
+
     /// The final 32-feature step for 240 BF16 inputs carries 16 live features and 16 top pads.
     #[test]
     fn pads_240_features_to_steps_and_trims_the_dead_tail() {
@@ -1496,10 +1500,6 @@ mod tests {
             <Features as M>::to_value().normalize()
         );
     }
-
-    type RowMajor<W> = HbmTensor<bf16, m![1], m![Envelope, W]>;
-    type Grouped<W> = HbmTensor<bf16, m![1], m![Envelope / 8, W / 16, Envelope % 8, W % 16]>;
-    type Weight<In, Out> = Affine<HbmTensor<bf16, m![1], m![Out, In]>, ()>;
 
     /// The live rows from row `first` of `rows` projected over `before`'s rows.
     #[device(chip = 1)]

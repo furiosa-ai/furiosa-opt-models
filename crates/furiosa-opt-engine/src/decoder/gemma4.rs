@@ -301,13 +301,13 @@ fn layer_groups() -> (Vec<usize>, Vec<usize>) {
     (first, second)
 }
 
-type QkvState = ((((), ()), ()), (((), ()), ()), (((), ()), ()));
+type QkvState = (((), ()), (((), ()), ()), (((), ()), ()));
 type MlpState = ((((), ()), ()), ((), ()));
 type AttentionState<'a, B> = (QkvState, &'a mut B, ());
 type LayerState<'a, B> = (((AttentionState<'a, B>, ()), (MlpState, ())), ());
 
 fn qkv_state() -> QkvState {
-    ((((), ()), ()), (((), ()), ()), (((), ()), ()))
+    (((), ()), (((), ()), ()), (((), ()), ()))
 }
 
 fn mlp_state() -> MlpState {

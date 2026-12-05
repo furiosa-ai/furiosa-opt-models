@@ -48,7 +48,7 @@ type HeadRowElements<Rows> = m![{ Groups<Rows> }, Single];
 type HeadElements<Rows, Head> = m![{ HeadRowElements<Rows> }, Head];
 
 /// The query projection's cluster, slice and element ownership, selected at its output landing.
-struct QueryProjectionMap<Queries, Head>(PhantomData<fn() -> (Queries, Head)>);
+pub struct QueryProjectionMap<Queries, Head>(PhantomData<fn() -> (Queries, Head)>);
 
 impl<Rows: AxisName, Queries: AxisName, Head: AxisName, Out: AxisName> OutputMapping<Rows, Out>
     for QueryProjectionMap<Queries, Head>
@@ -1318,6 +1318,24 @@ mod tests {
         Windows = 16
     ];
 
+    /// The key or value projection width of `H` heads.
+    #[derive(Clone, Debug)]
+    struct KvWidth<H>(PhantomData<H>);
+
+    impl<H: AxisName> AxisName for KvWidth<H> {
+        const NAME: Ident = Ident::new("KvWidth");
+        const SIZE: usize = H::SIZE * Head::SIZE;
+    }
+
+    type Group<Heads, Groups> =
+        decoder::Group<Heads, Head, Groups, QueryWidth<2048>, KvWidth<Heads>, Head, Windows>;
+
+    type Sizes<First, Second> = decoder::Geometry<Width, Width, Width, Sixteen, First, Second>;
+
+    axes![Sixteen = 16];
+
+    const ORDER: &[Branch] = &Branch::periodic::<6>(3);
+
     /// Query heads are split between clusters and slices, retaining their flat HBM order.
     #[test]
     fn maps_sixteen_query_heads_across_two_clusters() {
@@ -1394,24 +1412,6 @@ mod tests {
             }
         }
     }
-
-    /// The key or value projection width of `H` heads.
-    #[derive(Clone, Debug)]
-    struct KvWidth<H>(PhantomData<H>);
-
-    impl<H: AxisName> AxisName for KvWidth<H> {
-        const NAME: Ident = Ident::new("KvWidth");
-        const SIZE: usize = H::SIZE * Head::SIZE;
-    }
-
-    type Group<Heads, Groups> =
-        decoder::Group<Heads, Head, Groups, QueryWidth<2048>, KvWidth<Heads>, Head, Windows>;
-
-    type Sizes<First, Second> = decoder::Geometry<Width, Width, Width, Sixteen, First, Second>;
-
-    axes![Sixteen = 16];
-
-    const ORDER: &[Branch] = &Branch::periodic::<6>(3);
 
     #[test]
     fn preserves_unsupported_configuration_error() {
