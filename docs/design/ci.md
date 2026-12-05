@@ -45,7 +45,7 @@ The cost is wall time, as an author sees it: until a pull request is green, from
 
 - **A timeout is the budget, not a safety net.**
   Each job's `timeout-minutes` is its hot-path budget, so a slower job fails and raising its budget is a reviewed change.
-  The cold path is the one case a timeout allows for: a compiler revision whose kernel store is empty, which the `compiler` job detects and the build jobs' budgets follow.
+  The cold path is the one case a timeout allows for: a compiler revision whose kernel store lacks completion markers for both Rust and Python builds, which the `compiler` job checks and the build jobs' budgets follow.
   GitHub keeps every job's duration, so no run reports its own.
 - **Tests run in passes by chip class.**
   A test's chip count N, one of 1, 2, 4 or 8, is its `chipsN` Rust module or pytest marker, and an unmarked test takes one chip.
@@ -59,9 +59,10 @@ The cost is wall time, as an author sees it: until a pull request is green, from
 - **The engine's tests and the wheel share kernels.**
   The compiler files a kernel under the package being built, so the build copies entries between the two package directories; the compiler verifies each entry's driver and inputs on lookup, so a copy is never used wrongly.
 - **A result is reused only for the same inputs.**
-  Each build and pass key digests every participating input: source, test and workflow/action git trees, the observed running container packages and tool versions, the resolved Python environment (`uv pip freeze`), immutable checkpoint snapshot SHAs, compiler revision, chip count, driver `srcversion` and per-chip firmware versions.
-  If hardware or checkpoint identity cannot be observed and verified, pass reuse and pass recording are disabled for that suite.
-  `build.yml` hands consumers the exact transport URI (`s3://...` or `gha:...`) it produced, and consumers fetch only that location.
+  `build / compiler` resolves the runner image tag to one immutable OCI digest once per run, verifies the compiler release tarball for the pinned `furiosa-opt-std` commit against `SHA256SUMS`, and passes that image digest and SDK locator downstream.
+  Each build and pass key digests every participating input: checked git tree hashes of source, tests, workflow/actions, nextest installer, and wheel build-backend constraints (`maturin`, `uv-build`); the immutable runner image digest; pinned 40-hex checkpoint revisions from `docs/models/inventory.json`; compiler revision; resolved Python environment (`python --version` and `uv pip freeze`); chip count; driver `srcversion`; and per-chip firmware versions.
+  If hardware identity cannot be observed, pass reuse and pass recording are disabled for that suite.
+  `build.yml` hands consumers the exact transport URI (`s3://...` or `gha:...`) it produced; `test.yml` validates every required input at entry and requires all four suites to either hit a verified receipt or execute and succeed.
   Inputs are hashed rather than outputs, which needs no byte-reproducible build, and only passes are recorded, so a transient failure never sticks.
   Pull-request and merge-group runs skip suites whose pass record exists in S3; nightly and manual runs always execute fresh and refresh the records.
 
@@ -69,8 +70,8 @@ The cost is wall time, as an author sees it: until a pull request is green, from
 | --- | --- |
 | Kernel artifacts | The compiler's: its driver, its knobs and the inputs the kernel read |
 | Rust objects | sccache's: the compiler, its arguments and its inputs |
-| Test archives and wheels | Git tree hashes of the crate or plugin inputs (including READMEs and inventory), Cargo/uv configuration and lockfiles, toolchain, build workflow/actions, compiler revision and observed container digest |
-| Device test passes | The build archive or wheel key, test/workflow/action/config tree hashes, resolved Python environment, immutable checkpoint SHAs, scope, chip count, observed container digest, driver `srcversion` and per-chip firmware versions |
+| Test archives and wheels | Checked git tree hashes of the crate or plugin inputs (including READMEs and inventory), Cargo/uv configuration and lockfiles, toolchain, build workflow/actions, build-backend constraints, nextest installer, compiler revision and immutable runner image digest |
+| Device test passes | The build archive or wheel key, checked test/workflow/action/config/nextest-installer tree hashes, pinned checkpoint revisions (`inventory.json`), resolved Python environment (`python --version` and `uv pip freeze`), scope, chip count, immutable runner image digest, driver `srcversion` and per-chip firmware versions |
 
 ## 3. Trust
 
