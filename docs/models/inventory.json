@@ -110,7 +110,8 @@
       "id": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
       "architecture": "Qwen3ForSequenceClassification", "task": "classification",
       "doc": "qwen3-reranker", "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7",
-      "measured_as": "Qwen/Qwen3-0.6B"
+      "measured_as": "Qwen/Qwen3-0.6B",
+      "forward": "qwen3_reranker_seq_cls_scores_the_document"
     },
     {
       "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "architecture": "LlamaForCausalLM", "task": "text",
