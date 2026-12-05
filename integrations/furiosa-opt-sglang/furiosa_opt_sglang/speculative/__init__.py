@@ -45,6 +45,7 @@ class Speculative:
     """A proposer and the dimensions of the target's verification calls."""
 
     block: int
+    rows: int
     proposer: Corpus | Draft
     # How many tokens a verification holds a request: its last token and the drafts after it.
     width: int
@@ -233,9 +234,7 @@ class Worker(BaseSpecWorker):
                 # one.
                 runner.selected.clear()
                 ready: list[DraftRequest[str]] = []
-                planned_calls = sequence.call_starts(
-                    tuple(map(len, chains)), speculative.target.rows
-                )
+                planned_calls = sequence.call_starts(tuple(map(len, chains)), speculative.rows)
                 for call_index, (rows, output) in enumerate(
                     sequence.forward(
                         runner, batch, Batch(chains, tuple(cached)), every=True, feed={}
