@@ -95,7 +95,7 @@ fn measure((repo, revision): (&str, &str)) {
         .map(|&(_, cached, tokens, _)| used(cached, tokens))
         .max()
         .unwrap();
-    let lora_rows = [1, 16, 64]
+    let lora_rows = [1, 4, 16, 64]
         .into_iter()
         .filter(|&rows| rows <= chunk)
         .collect::<Vec<_>>();
@@ -173,8 +173,8 @@ fn measure((repo, revision): (&str, &str)) {
 
 /// Measures the adapter projection path on the NPU alongside the Qwen3-0.6B forward cases.
 /// Rank-8 and rank-32 adapters exercise fixed-rank padding; mixed cases exercise base/adapted row
-/// shares and both adapter slots. The nightly bench workflow records these spans without a pass
-/// threshold until there is a stable device baseline.
+/// shares and both adapter slots. Base-only cases at the same row counts and cache length provide
+/// a control. The bench workflow records these spans without a new pass threshold.
 async fn measure_lora(
     model: &dyn Served,
     device: &mut Device,
@@ -186,19 +186,20 @@ async fn measure_lora(
     adapters: &[Adapter; 2],
 ) {
     let held = [Some(&adapters[0]), Some(&adapters[1])];
-    let patterns: [(&str, fn(usize, usize) -> Option<usize>); 4] = [
-        ("rank8-all", |_, _| Some(0)),
-        ("rank32-all", |_, _| Some(1)),
-        ("rank8-half-base", |row: usize, _: usize| {
+    let patterns: [(&str, bool, fn(usize, usize) -> Option<usize>); 5] = [
+        ("base-only", false, |_, _| None),
+        ("rank8-all", true, |_, _| Some(0)),
+        ("rank32-all", true, |_, _| Some(1)),
+        ("rank8-half-base", true, |row: usize, _: usize| {
             (row % 2 == 0).then_some(0)
         }),
-        ("rank8-rank32-split", |row: usize, rows: usize| {
+        ("rank8-rank32-split", true, |row: usize, rows: usize| {
             Some(row * 2 / rows)
         }),
     ];
     let cached: usize = 128;
     let block_count = (cached + 1).div_ceil(cache_block);
-    for (pattern, select) in patterns {
+    for (pattern, bind_adapters, select) in patterns {
         for &width in widths {
             if width == 1 && (pattern.ends_with("half-base") || pattern.ends_with("split")) {
                 continue;
@@ -220,13 +221,14 @@ async fn measure_lora(
                     overrides: Vec::new(),
                 })
                 .collect::<Vec<_>>();
+            let bound = if bind_adapters { &held[..] } else { &[] };
             for sample in 0..WARMUPS + REPETITIONS {
                 let span = match sample.checked_sub(WARMUPS) {
                     Some(step) => tracing::info_span!("forward", case, step = step + 1),
                     None => tracing::Span::none(),
                 };
                 async {
-                    model.forward(device, cache, &requests, &held).await?;
+                    model.forward(device, cache, &requests, bound).await?;
                     device.synchronize().await.map_err(io::Error::other)
                 }
                 .instrument(span)
