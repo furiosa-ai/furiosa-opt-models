@@ -84,11 +84,6 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         (["--enable-unified-cache-external-linker"], "enable_unified_cache_external_linker"),
         (["--ple-offload-embedding"], "ple_offload_embedding"),
         (["--return-hidden-states-mode", "last"], "enable_return_hidden_states"),
-        pytest.param(
-            ["--encoder-only"],
-            "encoder_only",
-            marks=pytest.mark.feature("Disaggregated encoder and encoder caches"),
-        ),
         (["--language-only"], "language_only"),
         pytest.param(
             ["--enable-watermark"],
@@ -121,6 +116,25 @@ def test_refuses_unserved_cache(dtype: str) -> None:
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert error.value.option == "model_path"
+
+
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+def test_refuses_encoder_only_for_models_without_a_registered_adapter() -> None:
+    """The producer accepts models with both an engine encoder and processor adapter."""
+    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", "--encoder-only"])
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "model_path"
+
+
+def test_refuses_tensor_parallel_encoder_only() -> None:
+    """The encoder-only adapter loads one chip and refuses a requested multi-chip TP layout."""
+    arguments = prepare_server_args(
+        ["--model-path", "Qwen/Qwen3-1.7B", "--encoder-only", "--tp-size", "2"]
+    )
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "tp_size"
 
 
 def test_reads_only_options_sglang_declares() -> None:
