@@ -145,10 +145,47 @@ def pytest_sessionstart() -> None:
     import_module("cv2")
 
 
+def task_rows(task: str) -> list[Row]:
+    """Scoped inventory rows for `task`."""
+    return [row for row in INVENTORY["models"] if row["task"] == task]
+
+
+def row_flags(row: Row) -> list[str]:
+    """The row's documented `vllm serve` flags: its task's, then its own."""
+    return [*INVENTORY["tasks"][row["task"]].get("serve", []), *row.get("serve", [])]
+
+
+def prefix_caching_enabled(row: Row) -> bool:
+    """Whether `row`'s effective serve flags leave prefix caching enabled."""
+    enabled = True
+    for flag in row_flags(row):
+        if flag == "--enable-prefix-caching":
+            enabled = True
+        elif flag == "--no-enable-prefix-caching":
+            enabled = False
+    return enabled
+
+
+def _explicitly_parametrized(metafunc: pytest.Metafunc, name: str) -> bool:
+    for mark in metafunc.definition.iter_markers("parametrize"):
+        argnames = mark.args[0]
+        names = (
+            [part.strip() for part in argnames.split(",")]
+            if isinstance(argnames, str)
+            else list(argnames)
+        )
+        if name in names:
+            return True
+    return False
+
+
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
-    if "row" in metafunc.fixturenames:
-        rows = [row for row in INVENTORY["models"] if row["task"] == metafunc.module.TASK]
-        metafunc.parametrize("row", rows, ids=[row["id"] for row in rows], scope="module")
+    if "row" not in metafunc.fixturenames or _explicitly_parametrized(metafunc, "row"):
+        return
+    rows = task_rows(metafunc.module.TASK)
+    if (select := getattr(metafunc.module, "rows_for", None)) is not None:
+        rows = select(metafunc.function.__name__, rows)
+    metafunc.parametrize("row", rows, ids=[row["id"] for row in rows], scope="module")
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -177,7 +214,7 @@ def pytest_runtest_protocol(
 @pytest.fixture(scope="module")
 def flags(row: Row) -> list[str]:
     """The row's documented `vllm serve` flags: its task's, then its own."""
-    return [*INVENTORY["tasks"][row["task"]].get("serve", []), *row.get("serve", [])]
+    return row_flags(row)
 
 
 @pytest.fixture(scope="module")

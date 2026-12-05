@@ -64,28 +64,11 @@ PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 CACHE_DTYPE = "--kv-cache-dtype"
 """The one row flag SGLang reads as vLLM does; the others select vLLM's own loading."""
 TOP = 5
-# What serving each inventory checkpoint without a listed decoder waits for.
-PENDING = {
-    "mistralai/Mistral-7B-v0.3": "a Mistral line",
-    "mistralai/Mistral-7B-v0.1": "a Mistral line",
-    "RedHatAI/Mistral-Nemo-Instruct-2407-FP8": "a Mistral line of FP8 weights and an FP8 cache",
-    "unsloth/gemma-4-12b-it-NVFP4": "a Gemma 4 line of NVFP4 weights",
-}
 
 
 def served(rows: list[dict[str, Any]]) -> list[Any]:
-    """`rows` as server parameters, those without a listed decoder pending with what they wait
-    for."""
-    return [
-        pytest.param(
-            row,
-            id=row["id"],
-            marks=[pytest.mark.skip(reason=f"pending: {PENDING[row['id']]}")]
-            if row["id"] in PENDING
-            else [],
-        )
-        for row in rows
-    ]
+    """`rows` as server parameters keyed by checkpoint ID."""
+    return [pytest.param(row, id=row["id"]) for row in rows]
 
 
 class Shared(BaseModel):
@@ -649,32 +632,20 @@ def generate(
         return GENERATED.validate_json(response.read())
 
 
-# A checkpoint whose cache splits over two chips, each holding its part of every host page.
-SPLIT: Final = "RedHatAI/Mistral-Nemo-Instruct-2407-FP8"
-
-
 @pytest.mark.parametrize(
-    ("model", "parallel"),
-    [
-        pytest.param(DEFAULT["id"], (), id="one-chip"),
-        pytest.param(
-            SPLIT,
-            ("--tp-size", "2"),
-            marks=[pytest.mark.chips2, pytest.mark.skip(reason=f"pending: {PENDING[SPLIT]}")],
-            id="two-chips-fp8",
-        ),
-    ],
+    ("row", "parallel"),
+    [pytest.param(DEFAULT, (), id="one-chip")],
 )
 @pytest.mark.feature("KV cache offloading")
 def test_reloads_evicted_prefix(
-    model: str, parallel: tuple[str, ...], chips: Chips, tmp_path_factory: pytest.TempPathFactory
+    row: dict[str, Any],
+    parallel: tuple[str, ...],
+    chips: Chips,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
     """A prompt whose pages other prompts evicted from the device reloads them from host memory:
     the hierarchical cache answers it as a server without one answers from its device cache."""
-    row = next((row for row in TEXT if row["id"] == model), None)
-    if row is None:
-        pytest.skip(f"{model} is outside this scope")
-    first, *others = (ask(model, people) for people in NOTES)
+    first, *others = (ask(row["id"], people) for people in NOTES)
     cached = len(first) // PAGE * PAGE
     flags = [*parallel, *SMALL]
     with chips.serve(tmp_path_factory, row | {"flags": flags}) as server:

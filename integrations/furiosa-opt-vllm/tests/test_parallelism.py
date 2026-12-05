@@ -7,9 +7,10 @@ The engine refuses tensor degrees it has no build for when it loads the model.
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from conftest import task_rows
 
 if TYPE_CHECKING:
-    from conftest import Options, Row
+    from conftest import Options
 
 TASK = "text"
 
@@ -48,10 +49,14 @@ def test_runs_each_data_parallel_replica_in_one_process() -> None:
 
 @pytest.mark.chips2
 @pytest.mark.feature("Data parallelism")
-def test_replicas_preserve_tokens(row: "Row", options: "Options") -> None:
+@pytest.mark.parametrize(
+    "row",
+    [next(row for row in task_rows(TASK) if row["id"] == "Qwen/Qwen3-0.6B")],
+    ids=["Qwen/Qwen3-0.6B"],
+    scope="module",
+)
+def test_replicas_preserve_tokens(options: "Options") -> None:
     """Two data-parallel replicas answer each prompt with the greedy tokens of one replica."""
-    if row["id"] != "Qwen/Qwen3-0.6B":
-        pytest.skip("the inventory checkpoint for this contract runs on one chip a replica")
     import asyncio
 
     from vllm import LLM, SamplingParams
@@ -89,18 +94,21 @@ def test_replicas_preserve_tokens(row: "Row", options: "Options") -> None:
 @pytest.mark.chips2
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
 @pytest.mark.feature("Sampling, logprobs and logit controls")
-def test_preserves_tokens(row: "Row", options: "Options") -> None:
+@pytest.mark.parametrize(
+    "row",
+    [row for row in task_rows(TASK) if row["id"] == "RedHatAI/Mistral-Nemo-Instruct-2407-FP8"],
+    ids=lambda row: row["id"],
+    scope="module",
+)
+def test_preserves_tokens(options: "Options") -> None:
     """TP2 and TP1 greedy answers are mutually top-five-close from their first differing token."""
-    if row["id"] != "RedHatAI/Mistral-Nemo-Instruct-2407-FP8":
-        pytest.skip("the inventory checkpoint for this contract is compiled for two chips")
     from vllm import LLM, SamplingParams
 
     prompt = "The capital of France is"
     outputs = []
     for tensor in (1, 2):
         llm = LLM(
-            **options | {"max_model_len": 1024},
-            tensor_parallel_size=tensor,
+            **options | {"max_model_len": 1024, "tensor_parallel_size": tensor},
             max_num_seqs=1,
             max_num_batched_tokens=32,
         )

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from conftest import prefix_caching_enabled, task_rows
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerBase
@@ -180,14 +181,16 @@ def test_long_context_matches_transformers(
     assert (expected[actual.outputs[0].token_ids[0]] - expected.max()).exp() >= 0.95
 
 
+@pytest.mark.parametrize(
+    "row",
+    [row for row in task_rows(TASK) if prefix_caching_enabled(row)],
+    ids=lambda row: row["id"],
+    scope="module",
+)
 @pytest.mark.feature("Automatic prefix caching")
-def test_prefix_cache(
-    llm: "LLM", tokenizer: "PreTrainedTokenizerBase", window: int, options: dict[str, Any]
-) -> None:
+def test_prefix_cache(llm: "LLM", tokenizer: "PreTrainedTokenizerBase", window: int) -> None:
     from vllm import SamplingParams
 
-    if options.get("enable_prefix_caching") is False:
-        pytest.skip("the documented configuration disables prefix caching")
     prompt = long_prompt(tokenizer, window)
     greedy = SamplingParams(temperature=0, max_tokens=4)
     # Earlier tests may have cached this prompt; the first request below must miss.

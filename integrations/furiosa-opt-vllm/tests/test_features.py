@@ -4,9 +4,25 @@ import ast
 from pathlib import Path
 
 import pytest
-from conftest import parse_options, pytest_collection_modifyitems
+from conftest import parse_options, prefix_caching_enabled, pytest_collection_modifyitems
 from integrations.features import WHEN, When, features
 from pydantic import ValidationError
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], True),
+        (["--no-enable-prefix-caching"], False),
+        (["--no-enable-prefix-caching", "--enable-prefix-caching"], True),
+    ],
+)
+def test_prefix_caching_flag_last_wins(flags: list[str], expected: bool) -> None:
+    """Row prefix-cache filtering respects polarity and last-flag-wins semantics."""
+    assert (
+        prefix_caching_enabled({"id": "checkpoint", "scope": "pr", "task": "text", "serve": flags})
+        is expected
+    )
 
 
 @pytest.mark.parametrize(

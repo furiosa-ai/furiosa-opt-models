@@ -57,7 +57,7 @@ def test_preserves_long_prompt(server: Callable[..., HTTPResponse]) -> None:
 
 @pytest.mark.chips2
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
-@pytest.mark.skip(reason="pending: a line split over two chips, and the scores of its tokens")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 @pytest.mark.parametrize(
     "row",
     [row for row in TEXT if row["id"] == "RedHatAI/Mistral-Nemo-Instruct-2407-FP8"],
@@ -105,12 +105,14 @@ DETERMINISTIC: Final = [
 
 
 def scoped(rows: list[dict[str, Any]], checkpoint: str, flags: list[str]) -> Any:
-    """The server parameter for `checkpoint` with `flags`, skipped when the scope serves it not."""
+    """The server parameter for `checkpoint` with `flags`, skipped only in PR scope if absent."""
     row = next((row for row in rows if row["id"] == checkpoint), None)
     if row is None:
-        return pytest.param(
-            None, marks=pytest.mark.skip(reason=f"{checkpoint} is outside this scope")
-        )
+        if os.getenv("SCOPE") == "pr":
+            return pytest.param(
+                None, marks=pytest.mark.skip(reason=f"{checkpoint} is outside PR scope")
+            )
+        raise LookupError(f"{checkpoint} is missing from the nightly inventory")
     return row | {"flags": flags}
 
 
