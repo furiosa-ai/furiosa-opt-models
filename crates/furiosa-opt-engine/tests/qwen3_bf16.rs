@@ -268,6 +268,19 @@ async fn scores(device: &mut Device, scores: HbmTensor) -> Vec<Vec<f32>> {
     values.chunks(width).map(<[f32]>::to_vec).collect()
 }
 
+fn argmax(row: &[f32]) -> usize {
+    row.iter()
+        .enumerate()
+        .fold((0, f32::NEG_INFINITY), |best, current| {
+            if *current.1 > best.1 {
+                (current.0, *current.1)
+            } else {
+                best
+            }
+        })
+        .0
+}
+
 /// Selected rows' target-token and token-zero logits from the independent CPU reference.
 ///
 /// Transformers 5.19.0 with Torch 2.14.1+cpu, eager attention, checkpoint
@@ -298,6 +311,39 @@ const QWEN3_8B_BLOCK_FP8_LOGIT_PROBES: [(usize, f32, f32); 7] = [
     (3146, 29.5, 6.75),
 ];
 const QWEN3_8B_BLOCK_FP8_LOGIT_TOLERANCE: f32 = 1.0;
+
+/// The small BF16 case checks the shared score path on the gate-sized Qwen checkpoint.
+#[test]
+#[ignore = "opens a device and reads the published checkpoint"]
+fn qwen3_0_6b_logits_match_the_answer_key() {
+    let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
+    let mut device = device();
+    let model = causal(&checkpoint, &mut device);
+    let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
+    runtime().block_on(async {
+        let prompt = request(&mut device, &BLOCKS, (0, &QWEN), Keep::Last).await;
+        let output = model
+            .logits(&mut device, &cache, std::slice::from_ref(&prompt), &[])
+            .await
+            .unwrap();
+        assert_eq!(output.shape, [1, 151_936]);
+        let output = scores(&mut device, output).await;
+        assert!(output[0].iter().all(|score| score.is_finite()));
+        assert_eq!(argmax(&output[0]), QWEN3_0_6B.continuation[0] as usize);
+
+        let token = [QWEN3_0_6B.continuation[0]];
+        let decode = request(&mut device, &BLOCKS, (QWEN.len(), &token), Keep::Last).await;
+        let output = model
+            .logits(&mut device, &cache, std::slice::from_ref(&decode), &[])
+            .await
+            .unwrap();
+        assert_eq!(output.shape, [1, 151_936]);
+        assert_eq!(
+            argmax(&scores(&mut device, output).await[0]),
+            QWEN3_0_6B.continuation[1] as usize
+        );
+    });
+}
 
 /// A complete-score call matches published next-token IDs and sparse CPU score probes.
 async fn logits_match_qwen3_8b_answer_key(

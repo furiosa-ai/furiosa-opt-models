@@ -60,7 +60,8 @@ jobs:
           # Run the engine's CPU-only shared generation tests against the built public package.
           (cd "$RUNNER_TEMP" && pytest -p no:cacheprovider "$GITHUB_WORKSPACE/crates/furiosa-opt-engine/python/tests")
           # Forward tests run alone in the bench workflow, which measures them.
-          mapfile -t skip < <(jq -r '.models[].forward // empty | "--skip", .' .github/benchmarks.json)
+          mapfile -t skip < <(jq -L .github -r 'include "forward-tests";
+            .models[].forward // empty | forward_tests | "--skip", .' .github/benchmarks.json)
           # A shard a chip; a test whose device failed to reserve its chips, which a sibling shard
           # held, runs again alone. Every binary runs, so one run reports all of its failures.
           reserved='Device[(]Reserved[(]|reserving npu[0-9]+:'
