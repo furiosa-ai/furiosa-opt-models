@@ -12,9 +12,12 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{Cache, Keep, Request, Rows};
+use furiosa_opt_engine::decoder::{Adapter, Cache, Keep, Request, Rows, Served};
 use furiosa_opt_engine::{Checkpoint, LoadOptions};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
+use safetensors::Dtype;
+use safetensors::tensor::TensorView;
+use serde_json::{Value, json};
 use tracing::Instrument;
 
 /// Unmeasured calls before a case's samples, while the device and the host's caches settle.
@@ -50,7 +53,14 @@ forward! {
 fn measure((repo, revision): (&str, &str)) {
     let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
-    let model = LoadOptions::new()
+    let options = LoadOptions::new();
+    // The gate forward benchmark for Qwen3-0.6B also records the adapter path below.
+    let options = if repo == "Qwen/Qwen3-0.6B" {
+        options.adapters()
+    } else {
+        options
+    };
+    let model = options
         .load(&mut device, &checkpoint)
         .unwrap()
         .decoder()
@@ -81,11 +91,24 @@ fn measure((repo, revision): (&str, &str)) {
     cases.sort();
     cases.dedup();
     let used = |cached: usize, tokens: usize| (cached + tokens).div_ceil(block);
-    let blocks = (cases.iter())
+    let mut blocks = (cases.iter())
         .map(|&(_, cached, tokens, _)| used(cached, tokens))
         .max()
         .unwrap();
-    let rows = cases.iter().map(|&(.., rows)| rows).max().unwrap();
+    let lora_rows = [1, 16, 64]
+        .into_iter()
+        .filter(|&rows| rows <= chunk)
+        .collect::<Vec<_>>();
+    if repo == "Qwen/Qwen3-0.6B" {
+        blocks = blocks.max(used(128, 1));
+    }
+    let rows = cases
+        .iter()
+        .map(|&(.., rows)| rows)
+        .chain(lora_rows.iter().copied())
+        .max()
+        .unwrap();
+    let adapters = (repo == "Qwen/Qwen3-0.6B").then(|| lora_slots(&*model, &mut device));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -132,7 +155,148 @@ fn measure((repo, revision): (&str, &str)) {
                 .unwrap();
             }
         }
+        if let Some(adapters) = &adapters {
+            measure_lora(
+                &*model,
+                &mut device,
+                &cache,
+                &ids,
+                blocks,
+                block,
+                &lora_rows,
+                adapters,
+            )
+            .await;
+        }
     });
+}
+
+/// Measures the adapter projection path on the NPU alongside the Qwen3-0.6B forward cases.
+/// Rank-8 and rank-32 adapters exercise fixed-rank padding; mixed cases exercise base/adapted row
+/// shares and both adapter slots. The nightly bench workflow records these spans without a pass
+/// threshold until there is a stable device baseline.
+async fn measure_lora(
+    model: &dyn Served,
+    device: &mut Device,
+    cache: &Cache,
+    ids: &furiosa_opt_std::prelude::HbmBuffer,
+    blocks: usize,
+    cache_block: usize,
+    widths: &[usize],
+    adapters: &[Adapter; 2],
+) {
+    let held = [Some(&adapters[0]), Some(&adapters[1])];
+    let patterns: [(&str, fn(usize, usize) -> Option<usize>); 4] = [
+        ("rank8-all", |_, _| Some(0)),
+        ("rank32-all", |_, _| Some(1)),
+        ("rank8-half-base", |row: usize, _: usize| {
+            (row % 2 == 0).then_some(0)
+        }),
+        ("rank8-rank32-split", |row: usize, rows: usize| {
+            Some(row * 2 / rows)
+        }),
+    ];
+    let cached: usize = 128;
+    let block_count = (cached + 1).div_ceil(cache_block);
+    for (pattern, select) in patterns {
+        for &width in widths {
+            if width == 1 && (pattern.ends_with("half-base") || pattern.ends_with("split")) {
+                continue;
+            }
+            let case = format!("lora-{pattern}-rows-{width}");
+            let requests = (0..width)
+                .map(|row| Request {
+                    rows: vec![
+                        (0..block_count)
+                            .map(|block| (row * blocks + block) as u32)
+                            .collect(),
+                    ],
+                    cached,
+                    tokens: Rows::new(ids, row..row + 1).unwrap(),
+                    keep: Keep::Last,
+                    adapter: select(row, width),
+                    positions: None,
+                    mask: None,
+                    overrides: Vec::new(),
+                })
+                .collect::<Vec<_>>();
+            for sample in 0..WARMUPS + REPETITIONS {
+                let span = match sample.checked_sub(WARMUPS) {
+                    Some(step) => tracing::info_span!("forward", case, step = step + 1),
+                    None => tracing::Span::none(),
+                };
+                async {
+                    model.forward(device, cache, &requests, &held).await?;
+                    device.synchronize().await.map_err(io::Error::other)
+                }
+                .instrument(span)
+                .await
+                .unwrap();
+            }
+        }
+    }
+}
+
+/// Loads rank-8 and rank-32 synthetic PEFT adapters into the two reusable HBM slots. Zero factors
+/// keep the benchmark focused on the adapter flag and row-selection path rather than LoRA values.
+fn lora_slots(model: &dyn Served, device: &mut Device) -> [Adapter; 2] {
+    let loader = model
+        .adapters()
+        .expect("the Qwen3 benchmark loads adapters");
+    let directories = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let hosts = [8, 32].map(|rank| {
+        let directory = &directories[usize::from(rank == 32)];
+        let checkpoint = lora_checkpoint(directory.path(), rank);
+        loader.stage(&checkpoint).unwrap()
+    });
+    let mut slots = [(); 2].map(|()| loader.alloc(device).unwrap());
+    for (slot, host) in slots.iter_mut().zip(&hosts) {
+        loader.load(slot, host, device).unwrap();
+    }
+    slots
+}
+
+/// Writes a minimal zero-valued PEFT checkpoint targeting every projection in all Qwen3-0.6B
+/// layers. It still takes the normal staging and rank-padding path used by serving.
+fn lora_checkpoint(directory: &std::path::Path, rank: usize) -> Checkpoint {
+    const MODULES: [(&str, usize, usize); 7] = [
+        ("self_attn.q_proj", 2048, 1024),
+        ("self_attn.k_proj", 1024, 1024),
+        ("self_attn.v_proj", 1024, 1024),
+        ("self_attn.o_proj", 1024, 2048),
+        ("mlp.gate_proj", 3072, 1024),
+        ("mlp.up_proj", 3072, 1024),
+        ("mlp.down_proj", 1024, 3072),
+    ];
+    let config: Value = json!({"peft_type": "LORA", "r": rank, "lora_alpha": rank});
+    let mut tensors = Vec::new();
+    for layer in 0..28 {
+        for (module, outputs, inputs) in MODULES {
+            for (factor, shape, count) in [
+                ("lora_A", vec![rank, inputs], rank * inputs),
+                ("lora_B", vec![outputs, rank], outputs * rank),
+            ] {
+                let name =
+                    format!("base_model.model.model.layers.{layer}.{module}.{factor}.weight");
+                let data = std::iter::repeat_n(0.0f32, count)
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>();
+                tensors.push((name, shape, data));
+            }
+        }
+    }
+    let views = tensors
+        .iter()
+        .map(|(name, shape, data)| {
+            (
+                name.as_str(),
+                TensorView::new(Dtype::F32, shape.clone(), data).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let file = directory.join("adapter_model.safetensors");
+    std::fs::write(file, safetensors::serialize(views, &None).unwrap()).unwrap();
+    Checkpoint::new(directory, Some(config)).unwrap()
 }
 
 /// The nightly serving workloads of the inventory as input and output tokens, and the
