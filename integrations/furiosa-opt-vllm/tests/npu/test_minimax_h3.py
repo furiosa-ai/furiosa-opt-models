@@ -28,7 +28,7 @@ import torch
 from integrations.conftest import Device
 from torch import nn
 
-from furiosa_opt_vllm.omni.transformer import prepare_transformer
+from furiosa_opt_engine.minimax_h3_inputs import prepare_transformer
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
