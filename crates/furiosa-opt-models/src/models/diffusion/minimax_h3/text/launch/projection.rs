@@ -173,12 +173,7 @@ where
     X: Source<I, O, KeyPanel, Chips>,
 {
     let mut output = FeaturePanels(HbmTensor::new());
-    LiveProjection::<I, O, KeyPanel, Chips, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
-        device,
-        input,
-        work.with(()),
-        &mut HeadOutput(&mut output),
-    );
+    project(device, weight, input, work, &mut HeadOutput(&mut output));
     output
 }
 
@@ -198,13 +193,28 @@ pub(super) fn linear_from<I: AxisName, O: AxisName, X: Source<I, O, KeyPanel, Ch
     work: &Work,
 ) -> Features<O> {
     let mut output = Features::<O>::new();
+    project(device, weight, input, work, &mut Output(&mut output));
+    output
+}
+
+fn project<I, O, X, Y>(
+    device: &mut Device,
+    weight: &HbmTensor<bf16, Chips, m![O, I]>,
+    input: &X,
+    work: &Work,
+    output: &mut Y,
+) where
+    I: AxisName,
+    O: AxisName,
+    X: Source<I, O, KeyPanel, Chips>,
+    Y: Sink<bf16, I, O, KeyPanel, Chips>,
+{
     LiveProjection::<I, O, KeyPanel, Chips, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
         device,
         input,
         work.with(()),
-        &mut Output(&mut output),
+        output,
     );
-    output
 }
 
 pub(super) fn swiglu<I: AxisName, O: AxisName, X: Source<I, O, KeyPanel, Chips>>(
