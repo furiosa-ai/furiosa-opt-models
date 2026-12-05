@@ -152,9 +152,13 @@ jobs:
   wheel:
     if: inputs.build && inputs.wheel
     needs: compiler
-    permissions: {contents: read}
-    # Build the extension on the host runner, where maturin produces the engine wheel.
-    runs-on: furiosa-opt-models-runner
+    permissions: {contents: read, packages: read}
+    runs-on: furiosa-opt-models-container
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -164,19 +168,6 @@ jobs:
         with:
           revision: ${{ needs.compiler.outputs.revision }}
           writer: wheel
-      - name: Install host wheel prerequisites
-        run: |
-          packages=()
-          command -v gh >/dev/null 2>&1 || packages+=(gh)
-          command -v cc >/dev/null 2>&1 || packages+=(gcc)
-          test -f /usr/include/stdlib.h || packages+=(libc6-dev)
-          if (( ${#packages[@]} > 0 )); then
-            sudo apt-get -o Acquire::Retries=5 update -qq
-            sudo apt-get -o Acquire::Retries=5 install -yqq --no-install-recommends "${packages[@]}"
-          fi
-          command -v gh
-          command -v cc
-          test -f /usr/include/stdlib.h
       - uses: ./.github/actions/toolchain
         with:
           revision: ${{ needs.compiler.outputs.revision }}
