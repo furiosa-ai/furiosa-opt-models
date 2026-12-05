@@ -34,6 +34,72 @@ pub(crate) mod rows;
 pub(crate) mod split;
 pub(crate) mod stream;
 
+/// The output mapping a live projection writes its rows into.
+pub(crate) trait OutputMapping<Rows: AxisName, Out: AxisName> {
+    const VALIDATE: ();
+
+    type Clusters: M;
+    type Slices: M;
+    type Elements: M;
+}
+
+/// A live projection whose existing output landing targets a caller-selected device mapping.
+///
+/// The affine result is copied directly into this mapping; this wrapper does not add a second
+/// relayout after the projection.
+#[derive(DeviceSend, Load, Residency)]
+#[load(tree)]
+#[residency(children(Weight))]
+pub(crate) struct MappedOutput<Weight, Mapping>(
+    #[load(rename = "")]
+    #[residency(transparent)]
+    Weight,
+    PhantomData<fn() -> Mapping>,
+);
+
+impl<Weight, Mapping> MappedOutput<Weight, Mapping> {
+    pub(crate) const fn new(weight: Weight) -> Self {
+        Self(weight, PhantomData)
+    }
+}
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, W, Mapping>
+    Op<&Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>> for MappedOutput<W, Mapping>
+where
+    W: Matrix<In = In, Out = Out>,
+    Mapping: OutputMapping<Rows, Out>,
+{
+    type Output =
+        Live<DmTensor<bf16, m![1], Mapping::Clusters, Mapping::Slices, Mapping::Elements>, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>,
+    ) -> Self::Output {
+        const { Mapping::VALIDATE };
+        let projected = Affine::new(&self.0, ()).forward(
+            &mut *device,
+            (
+                input.with(PhantomData::<Rows>),
+                input.value().view(),
+                |at| mapping::Rows::<Rows>::group(input.value().view(), at),
+            ),
+        );
+        let mut output: DmTensor<
+            bf16,
+            m![1],
+            Mapping::Clusters,
+            Mapping::Slices,
+            Mapping::Elements,
+        > = DmTensor::new();
+        projected
+            .view()
+            .to_dm_view(&mut device.tdma, output.view_mut());
+        input.with(output)
+    }
+}
+
 /// Multiply BF16 input rows by retained [Out, In] coefficients transposed: its checkpoint's
 /// `weight`, held as `T`, a weight form or the ordinary HBM tensor, owned or borrowed.
 #[derive(DeviceSend, Load, Residency)]

@@ -123,14 +123,24 @@ def allow_registered_encoder_disaggregation(
         return original(server_args)
     except ValueError as error:
         # SGLang 0.5.22 exposes its EPD architecture allowlist as this ValueError; no structured
-        # allowlist hook exists, so suppress only this exact refusal for a registered adapter.
-        refused_architectures = (
-            f"Model type {architecture} is not supported for encoder disaggregation."
-            for architecture in adapter.architectures
-        )
-        if any(str(error) == message for message in refused_architectures):
-            # All other role, transfer and backend checks ran before SGLang's architecture list.
-            return None
+        # allowlist hook exists. Its refusal appends the supported architectures after this prefix.
+        refusal = str(error)
+        for architecture in adapter.architectures:
+            expected_prefix = (
+                f"Model type {architecture} is not supported for encoder disaggregation. "
+                "Supported architectures: "
+            )
+            allowed_architectures = refusal.removeprefix(expected_prefix)
+            if (
+                allowed_architectures != refusal
+                and allowed_architectures.endswith(".")
+                and all(
+                    name.replace("_", "a").replace("-", "a").replace(".", "a").isalnum()
+                    for name in allowed_architectures[:-1].split(", ")
+                )
+            ):
+                # Role, transfer and backend checks run before SGLang's architecture allowlist.
+                return None
         raise
 
 

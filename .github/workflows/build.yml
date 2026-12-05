@@ -92,14 +92,10 @@ jobs:
           enable-cache: false
       - run: |
           mkdir -p products/tests
-          # The engine package must include every test-enabled target, including its library tests.
-          test_targets=()
-          if [[ "$PACKAGE" == engine ]]; then test_targets=(--tests); fi
-          cargo furiosa-opt test $PACKAGES "${test_targets[@]}" --release --no-run --message-format=json-render-diagnostics > tests.jsonl
+          cargo furiosa-opt test $PACKAGES --release --no-run --message-format=json-render-diagnostics > tests.jsonl
           jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' tests.jsonl |
             while IFS= read -r binary; do cp "$binary" products/tests/; done
         env:
-          PACKAGE: ${{ matrix.package }}
           PACKAGES: ${{ matrix.packages }}
       - if: matrix.package == 'engine'
         name: Check engine test binaries

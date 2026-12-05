@@ -24,7 +24,7 @@ use crate::ops::embedding;
 use crate::ops::index::scatter::{self, Scatter};
 use crate::ops::index::table::History;
 use crate::ops::linear::stream::{self, Logits};
-use crate::ops::linear::{Affine, Groups};
+use crate::ops::linear::{Affine, Groups, MappedOutput, OutputMapping};
 use crate::ops::normalization::{Chunk, RmsNorm, Spread, UnitRmsNorm};
 use crate::ops::pointwise::activation::NewGelu;
 use crate::ops::pointwise::add;
@@ -42,8 +42,23 @@ use std::{io, marker::PhantomData, num::NonZeroUsize};
 
 type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 type HeadSlices<Rows, Heads> = m![{ Layout<Rows>::Lanes } # 8, Heads # 8, 1 # 4];
+type QueryClusters<Queries> = m![Queries / 8];
+type QueryHeadSlices<Rows, Queries> = m![{ Layout<Rows>::Lanes } # 8, Queries % 8, 1 # 4];
 type HeadRowElements<Rows> = m![{ Groups<Rows> }, Single];
 type HeadElements<Rows, Head> = m![{ HeadRowElements<Rows> }, Head];
+
+/// The query projection's cluster, slice and element ownership, selected at its output landing.
+struct QueryProjectionMap<Queries, Head>(PhantomData<fn() -> (Queries, Head)>);
+
+impl<Rows: AxisName, Queries: AxisName, Head: AxisName, Out: AxisName> OutputMapping<Rows, Out>
+    for QueryProjectionMap<Queries, Head>
+{
+    const VALIDATE: () = assert!(Out::SIZE == Queries::SIZE * Head::SIZE);
+
+    type Clusters = QueryClusters<Queries>;
+    type Slices = QueryHeadSlices<Rows, Queries>;
+    type Elements = HeadElements<Rows, Head>;
+}
 
 /// Gemma 4's greedy language head, applying the checkpoint softcap before argmax.
 /// Served embedding and interleaved decoder layers followed by final RMS normalization.
@@ -157,7 +172,13 @@ impl<
     Spill<
         furiosa_opt_std::prelude::Device,
         &'r Live<
-            DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Queries>, HeadElements<Rows, Head>>,
+            DmTensor<
+                bf16,
+                Chip,
+                QueryClusters<Queries>,
+                QueryHeadSlices<Rows, Queries>,
+                HeadElements<Rows, Head>,
+            >,
             Rows,
         >,
         usize,
@@ -167,7 +188,13 @@ impl<
         &mut self,
         device: &mut furiosa_opt_std::prelude::Device,
         rows: &'r Live<
-            DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Queries>, HeadElements<Rows, Head>>,
+            DmTensor<
+                bf16,
+                Chip,
+                QueryClusters<Queries>,
+                QueryHeadSlices<Rows, Queries>,
+                HeadElements<Rows, Head>,
+            >,
             Rows,
         >,
         _: usize,
@@ -581,13 +608,12 @@ const UNSCALED: usize = 1.0_f32.to_bits() as usize;
 /// Group `A`'s query, key and value projections into heads: queries and keys normalized by learned
 /// gains, values by unit gain.
 pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
-    decoder::NormalizedHeads<
+    QueryHeads<
         <P as Forms>::Query,
         Hidden,
         <A as Attention>::QueryWidth,
         Queries,
         <A as Attention>::Head,
-        RmsNorm<<A as Attention>::Head>,
     >,
     decoder::NormalizedHeads<
         <P as Forms>::Key,
@@ -605,6 +631,12 @@ pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
         <A as Attention>::Head,
         UnitRmsNorm<<A as Attention>::Head>,
     >,
+>;
+
+/// Queries land directly in their cluster and head-slice layout before per-head normalization.
+type QueryHeads<F, Hidden, Width, Queries, Head> = Then<
+    MappedOutput<decoder::Projection<F, Hidden, Width>, QueryProjectionMap<Queries, Head>>,
+    RmsNorm<Head>,
 >;
 
 /// Token id, semantic attention context and writable sliding/full layer-cache arrays.
@@ -1285,6 +1317,78 @@ mod tests {
         Width = 1024,
         Windows = 16
     ];
+
+    /// Query heads are split between clusters and slices, retaining their flat HBM order.
+    #[test]
+    fn maps_sixteen_query_heads_across_two_clusters() {
+        type Queries = Heads16;
+        type QueryProjection = MappedOutput<
+            decoder::Projection<form::ChannelScaled, OracleHidden, QueryWidth<2048>>,
+            QueryProjectionMap<Queries, Head>,
+        >;
+        type ProjectionInput =
+            Live<DmTensor<bf16, Chip, m![1], m![1], m![OracleRows, OracleHidden]>, OracleRows>;
+        type QueryRows = Live<
+            DmTensor<
+                bf16,
+                Chip,
+                QueryClusters<Queries>,
+                QueryHeadSlices<OracleRows, Queries>,
+                HeadElements<OracleRows, Head>,
+            >,
+            OracleRows,
+        >;
+        type KeyRows = Live<
+            DmTensor<
+                bf16,
+                Chip,
+                m![1 # 2],
+                HeadSlices<OracleRows, Heads8>,
+                HeadElements<OracleRows, Head>,
+            >,
+            OracleRows,
+        >;
+        type RotaryInput<'a> = (
+            (QueryRows, KeyRows),
+            &'a crate::ops::rotary::Rotation<Head, Chip, OracleRows>,
+        );
+
+        fn assert_rotary_type<Op, Input, Output>()
+        where
+            Op: crate::Op<Input, Output = Output>,
+        {
+        }
+
+        assert_rotary_type::<QueryProjection, &ProjectionInput, QueryRows>();
+        assert_rotary_type::<RmsNorm<Head>, &QueryRows, QueryRows>();
+
+        assert_rotary_type::<
+            crate::ops::rotary::Rotary<Head, Head, bf16, Chip>,
+            RotaryInput<'static>,
+            (QueryRows, KeyRows),
+        >();
+
+        assert_eq!(<QueryClusters<Queries> as M>::SIZE, 2);
+        for row in 0..OracleRows::SIZE {
+            for query in 0..Queries::SIZE {
+                let cluster = <QueryClusters<Queries> as M>::map(query / 8);
+                let slice = <QueryHeadSlices<OracleRows, Queries> as M>::map(
+                    ((row % 8) * 8 + query % 8) * 4,
+                );
+                for feature in 0..Head::SIZE {
+                    let element = <HeadElements<OracleRows, Head> as M>::map(
+                        (row / 8) * Head::SIZE + feature,
+                    );
+                    assert_eq!(
+                        cluster.clone().combine(slice.clone()).combine(element),
+                        <m![OracleRows, Queries, Head] as M>::map(
+                            (row * Queries::SIZE + query) * Head::SIZE + feature,
+                        )
+                    );
+                }
+            }
+        }
+    }
 
     /// The key or value projection width of `H` heads.
     #[derive(Clone, Debug)]
