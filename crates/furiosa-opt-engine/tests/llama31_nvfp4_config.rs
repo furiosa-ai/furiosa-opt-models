@@ -51,7 +51,7 @@ fn refuses_unsupported_cache_and_adapter_choices() {
         (
             LoadOptions::new().kv_cache(Dtype::F8_E4M3),
             "kv_cache",
-            "every implementation caches keys and values in BF16",
+            "LlamaForCausalLM checkpoint supports KV cache dtype(s) [BF16], not F8_E4M3",
         ),
         (
             LoadOptions::new().adapters(),
