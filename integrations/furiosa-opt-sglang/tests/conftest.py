@@ -3,11 +3,17 @@ from integrations.features import FeatureTable
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.getgroup("h3").addoption(
+    group = parser.getgroup("h3")
+    group.addoption(
         "--h3",
         action="store_true",
         default=False,
         help="run opt-in SGLang H3 tests; device tests require local weights and four RNGD chips",
+    )
+    group.addoption(
+        "--h3-checkpoint",
+        metavar="PATH",
+        help="local MiniMax H3 FL2VA checkpoint directory for --h3 device tests",
     )
 
 

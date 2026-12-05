@@ -103,11 +103,17 @@ JSON: Final = TypeAdapter[JsonValue](JsonValue)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.getgroup("h3").addoption(
+    group = parser.getgroup("h3")
+    group.addoption(
         "--h3",
         action="store_true",
         default=False,
         help="run H3 tests with a local checkpoint and private reference outputs",
+    )
+    group.addoption(
+        "--h3-checkpoint",
+        metavar="PATH",
+        help="local MiniMax H3 FL2VA checkpoint directory for --h3 tests",
     )
 
 

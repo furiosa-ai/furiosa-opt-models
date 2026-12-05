@@ -1,6 +1,6 @@
 """Opt-in H3 external-reference and native callback contracts.
 
-Run this module with --h3, FURIOSA_H3_CHECKPOINT (local FL2VA directory or repository root),
+Run this module with --h3, --h3-checkpoint (local FL2VA directory or repository root),
 --references (the parent of the private reference tag directory, defaulting to the XDG cache), and
 four explicitly selected FURIOSA_VISIBLE_CHIPS. All inputs are local and comparisons stay in memory.
 """
@@ -102,10 +102,10 @@ def reference_tag() -> str:
 
 
 @pytest.fixture(scope="module")
-def h3_reference(reference: Path) -> H3Reference:
-    value = os.environ.get("FURIOSA_H3_CHECKPOINT")
+def h3_reference(reference: Path, pytestconfig: pytest.Config) -> H3Reference:
+    value = pytestconfig.getoption("h3_checkpoint")
     if not value or not Path(value).is_dir():
-        pytest.fail("--h3 requires FURIOSA_H3_CHECKPOINT to name a local directory", pytrace=False)
+        pytest.fail("--h3 requires --h3-checkpoint to name a local directory", pytrace=False)
     checkpoint = Path(value).resolve()
     # Check an available Hub snapshot identity; copied local directories still undergo the
     # engine's full component-schema and strict weight validation when loaded below.

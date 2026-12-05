@@ -10,10 +10,10 @@ import pytest
 pytestmark = pytest.mark.h3
 
 
-def test_sglang_generates_t2va_on_four_rngd_chips() -> None:
-    checkpoint = os.environ.get("FURIOSA_H3_CHECKPOINT")
+def test_sglang_generates_t2va_on_four_rngd_chips(pytestconfig: pytest.Config) -> None:
+    checkpoint = pytestconfig.getoption("h3_checkpoint")
     if not checkpoint or not os.path.isdir(checkpoint):
-        pytest.fail("--h3 requires FURIOSA_H3_CHECKPOINT to name the local FL2VA directory")
+        pytest.fail("--h3 requires --h3-checkpoint to name the local FL2VA directory")
     chips = [chip.strip() for chip in os.environ.get("FURIOSA_VISIBLE_CHIPS", "").split(",")]
     if len(chips) != 4 or len(set(chips)) != 4:
         pytest.fail("--h3 requires four distinct FURIOSA_VISIBLE_CHIPS")
