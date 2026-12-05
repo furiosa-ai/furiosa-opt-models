@@ -14,7 +14,7 @@ from vllm.v1.worker.gpu_input_batch import InputBatch
 
 from furiosa_opt_vllm.generation import draw, record, report
 from furiosa_opt_vllm.generation.sequence import prompt_prefix
-from furiosa_opt_vllm.request import update
+from furiosa_opt_vllm.request import retire, update
 from furiosa_opt_vllm.runner import Runner
 from furiosa_opt_vllm.selection import Sampling
 
@@ -123,6 +123,22 @@ def test_keeps_tokens(runner: Runner) -> None:
         for req_id, index in batch.req_id_to_index.items()
     }
     assert rows == {"a": [1, 2, 3, 6, 8, 10], "b": [4, 5, 7, 11]}
+
+
+def test_invalidates_draft_snapshot_before_cached_output_rollback(runner: Runner) -> None:
+    update(runner, schedule(runner, {"a": [1, 2]}, {}, {}))
+    runner.extend(runner.requests["a"], [7, 9])
+    invalidated: list[tuple[str, tuple[int, ...]]] = []
+    runner.selection = SimpleNamespace(
+        invalidate_tokens=lambda req_id: invalidated.append(
+            (req_id, tuple(runner.requests[req_id].output_token_ids))
+        )
+    )
+
+    update(runner, schedule(runner, {}, {"a": 1}, {}))
+
+    assert invalidated == [("a", (7, 9))]
+    assert runner.requests["a"].output_token_ids == [7]
 
 
 def resent(
@@ -283,6 +299,56 @@ def test_retires_draft_prefix_when_vllm_replaces_blocks(
 
     assert request.block_ids == expected_blocks
     assert cast(Selection, cast(object, runner.selection)).retired == expected_retired
+
+
+def test_retires_resumed_request_before_replacing_its_block_table(runner: Runner) -> None:
+    update(runner, schedule(runner, {"a": [1, 2]}, {}, {}))
+    old_blocks = runner.requests["a"].block_ids
+    retired: list[tuple[str, object]] = []
+    runner.selection = SimpleNamespace(
+        retire=lambda req_id: retired.append((req_id, runner.requests[req_id].block_ids))
+    )
+
+    update(runner, resent({"a": ([1, 2], [7])}, SamplingParams(temperature=0)))
+
+    assert retired == [("a", old_blocks)]
+    assert runner.requests["a"].block_ids == ([1],)
+
+
+def test_retires_cached_resume_before_replacing_its_block_table(runner: Runner) -> None:
+    update(runner, schedule(runner, {"a": [1, 2]}, {}, {}))
+    old_blocks = runner.requests["a"].block_ids
+    retired: list[tuple[str, object]] = []
+    runner.selection = SimpleNamespace(
+        retire=lambda req_id: retired.append((req_id, runner.requests[req_id].block_ids))
+    )
+    step = schedule(runner, {}, {"a": 0}, {})
+    cached = replace(
+        step.scheduled_cached_reqs,
+        resumed_req_ids={"a"},
+        new_block_ids=[([1],)],
+    )
+
+    update(runner, replace(step, scheduled_cached_reqs=cached))
+
+    assert retired == [("a", old_blocks)]
+    assert runner.requests["a"].block_ids == ([1],)
+
+
+def test_keeps_prompt_scores_when_draft_retirement_fails() -> None:
+    scores = object()
+
+    def fail_retire(_req_id: str) -> None:
+        raise RuntimeError("failed to retire draft request")
+
+    runner = SimpleNamespace(
+        selection=SimpleNamespace(retire=fail_retire), prompt_scores={"a": scores}
+    )
+
+    with pytest.raises(RuntimeError, match="failed to retire draft request"):
+        retire(runner, "a")
+
+    assert runner.prompt_scores == {"a": scores}
 
 
 def test_continues_stream(runner: Runner) -> None:

@@ -76,6 +76,8 @@ FURIOSA_DRAFT_PLACEMENT='{"chips":[2],"pes":[0,8]}' \
 
 The chips are ordered physical chip IDs, with one chip per draft tensor-parallel rank. Omit the variable to share the target placement. An explicit placement may match the target's full chip and PE placement or use disjoint chips; partial chip overlap is refused. A colocated target and draft share the `mem_fraction_static` cache budget; disjoint placement applies the same configured fraction to the separate draft cache. That margin is not a measured bound on peak decoder scratch memory. The plugin checks the complete tokenizer mapping and configured vocabulary size before opening the draft device or loading its weights. The draft must share the target's token-to-id mapping, vocabulary and cache block size, and its window must hold the context. If the draft config names a mask token (`dflash_config.mask_token_id`, `mask_token_id`, `dspark_noise_token_id`, `pard_token` or `ptd_token_id`), the plugin uses parallel mask drafting; otherwise it generates each position from the previous draft. It batches active requests' rows in decoder calls up to the engine's compiled row capacity.
 
+With disjoint placement, the worker submits a next-draft batch for requests accepted by one target call only when more calls remain in that verification schedule. Requests completed by one call share a batch; colocation keeps drafting synchronous. The worker reads target tokens to the host during each verification call and drains draft writes before returning to SGLang's scheduler, where request blocks may be released or reused. It does not retain a separate early-accepted-row cache.
+
 ## Requests
 
 A decoder call takes token IDs and returns each row's greedy token, without the scores of the vocabulary.

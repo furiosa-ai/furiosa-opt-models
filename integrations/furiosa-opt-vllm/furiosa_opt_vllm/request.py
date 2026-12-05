@@ -29,7 +29,8 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
         raise RuntimeError("startup refuses every configuration that copies cache blocks")
     cached = scheduler.scheduled_cached_reqs
     # Requests vLLM sends in full; Model Runner V2's scheduler sends a resumed one as new.
-    resent = {new.req_id for new in scheduler.scheduled_new_reqs} | cached.resumed_req_ids
+    new_ids = {new.req_id for new in scheduler.scheduled_new_reqs}
+    resent = new_ids | cached.resumed_req_ids
     # A step in flight for a request vLLM resends carries tokens vLLM drops: read it now, so that
     # they extend the request's earlier state and not the tokens vLLM sends.
     if any(req_id in step.tokens.values for step in runner.issued for req_id in resent):
@@ -55,6 +56,7 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
     for new in scheduler.scheduled_new_reqs:
         if (earlier := runner.requests.get(new.req_id)) is not None:
             runner.acknowledge(earlier, len((new.prefill_token_ids or [])[new.prompt_len :]))
+        # New and resent request data can replace both token and block-table prefixes.
         retire(runner, new.req_id)
         if new.mm_features and not media:
             raise ValueError("media features require a multimodal model")
@@ -67,13 +69,19 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
             runner.prompt_scores[new.req_id] = asked
     for index, req_id in enumerate(cached.req_ids):
         request = runner.requests[req_id]
-        runner.acknowledge(request, cached.num_output_tokens[index])
+        output_count = cached.num_output_tokens[index]
+        if output_count < len(request.output_token_ids):
+            # Rollback can replay a same-size token prefix before its next async snapshot.
+            runner.selection.invalidate_tokens(req_id)
+        runner.acknowledge(request, output_count)
         request.num_computed_tokens = cached.num_computed_tokens[index]
-        del request.output_token_ids[cached.num_output_tokens[index] :]
+        del request.output_token_ids[output_count:]
         if (blocks := cached.new_block_ids[index]) is not None:
             if req_id in cached.resumed_req_ids:
+                # Reset draft history before replacing the resumed block table.
+                if req_id not in new_ids:
+                    retire(runner, req_id)
                 request.block_ids = tuple(list(group) for group in blocks)
-                retire(runner, req_id)
             else:
                 for existing, added in zip(request.block_ids, blocks, strict=True):
                     existing.extend(added)
