@@ -155,4 +155,4 @@ def test_extended_context_matches_transformers(
     reference = AutoModelForCausalLM.from_pretrained(
         served, revision=served_revision, config=config, dtype=torch.bfloat16
     )
-    assert_greedy_matches(reference, ids, generated)
+    assert_greedy_matches(reference, ids, generated, use_cache=True)

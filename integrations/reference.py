@@ -280,6 +280,7 @@ def assert_greedy_matches(
     generated_ids: Sequence[int],
     *,
     min_ratio: float = 0.95,
+    use_cache: bool = False,
 ) -> None:
     """Assert each greedy token stays within `min_ratio` of the reference's top probability."""
     assert generated_ids, "expected at least one generated token"
@@ -289,13 +290,18 @@ def assert_greedy_matches(
     cache: object = None
     with torch.inference_mode():
         for token in generated_ids:
-            step = reference(tokens, past_key_values=cache, use_cache=True, logits_to_keep=1)
-            expected = step.logits[0, -1].float()
-            cache = step.past_key_values
+            if use_cache:
+                step = reference(tokens, past_key_values=cache, use_cache=True, logits_to_keep=1)
+                expected = step.logits[0, -1].float()
+                cache = step.past_key_values
+                next_tokens = torch.tensor([[token]])
+            else:
+                expected = reference(tokens).logits[0, -1].float()
+                next_tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
             # BF16 rounding can tie the two highest scores; compare the probability ratio.
             ratio = float((expected[token] - expected.max()).exp())
             assert ratio >= min_ratio, (
                 f"token {token} probability ratio {ratio:.4f} < {min_ratio} "
                 f"(expected {int(expected.argmax())})"
             )
-            tokens = torch.tensor([[token]])
+            tokens = next_tokens

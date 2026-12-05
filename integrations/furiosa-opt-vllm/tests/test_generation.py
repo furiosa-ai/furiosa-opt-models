@@ -590,9 +590,16 @@ def test_assert_greedy_matches_threads_cache_and_checks_ratio() -> None:
                 past_key_values=f"cache-{index}",
             )
 
-    passing = FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
-    assert_greedy_matches(passing, [10, 11], [1, 1])
-    assert passing.calls == [
+    passing_full = FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
+    assert_greedy_matches(passing_full, [10, 11], [1, 1])
+    assert passing_full.calls == [
+        ([10, 11], None, False, 0),
+        ([10, 11, 1], None, False, 0),
+    ]
+
+    passing_cached = FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
+    assert_greedy_matches(passing_cached, [10, 11], [1, 1], use_cache=True)
+    assert passing_cached.calls == [
         ([10, 11], None, True, 1),
         ([1], "cache-0", True, 1),
     ]

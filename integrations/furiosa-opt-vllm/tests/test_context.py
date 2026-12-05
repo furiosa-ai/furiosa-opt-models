@@ -80,4 +80,4 @@ def test_extended_context_matches_transformers(overrides: dict[str, object]) -> 
     reference = AutoModelForCausalLM.from_pretrained(
         CHECKPOINT, revision=revision, config=config, dtype=torch.bfloat16
     )
-    assert_greedy_matches(reference, ids, output.token_ids)
+    assert_greedy_matches(reference, ids, output.token_ids, use_cache=True)
