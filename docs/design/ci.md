@@ -51,6 +51,7 @@ The cost is wall time, as an author sees it: until a pull request is green, from
   A test's chip count N, one of 1, 2, 4 or 8, is its `chipsN` Rust module or pytest marker, and an unmarked test takes one chip.
   A step runs one pass per class N up to the pod's chip count, each with `chips / N` concurrent workers, and worker `k` sees `installed[k*N : (k+1)*N]` as `FURIOSA_VISIBLE_CHIPS`, where `installed` lists the indices of `/dev/rngd/npu<i>mgmt` in numeric order.
   Rust gets its share from the `visible` nextest wrapper, and Python from `integrations/conftest.py` in each xdist worker.
+  The same hook groups Python tests by module and module-scoped fixture parameters for xdist's `loadgroup` scheduler, so tests sharing a module-scoped server or model stay on one worker while distinct configurations and standalone tests run in parallel.
 - **One store in S3, shared across pull requests and events.**
   GitHub's cache was rejected: a pull request's saves reach that pull request alone.
 - **Every trusted run writes, commit by commit.**
@@ -58,13 +59,16 @@ The cost is wall time, as an author sees it: until a pull request is green, from
 - **The engine's tests and the wheel share kernels.**
   The compiler files a kernel under the package being built, so the build copies entries between the two package directories; the compiler verifies each entry's driver and inputs on lookup, so a copy is never used wrongly.
 - **A result is reused only for the same inputs.**
-  The key digests every input by content: a source path by its git tree hash, a checkpoint by its commit, an image by its digest, plus the compiler revision and the driver and firmware versions.
+  The key digests every input by content: source and test paths by git tree hash, checkpoints by the inventory file, the runner image by its source tree, plus the compiler revision, chip count, and driver and firmware versions.
   Inputs are hashed rather than outputs, which needs no byte-reproducible build, and only passes are recorded, so a transient failure never sticks.
+  Pull-request and merge-group runs skip suites whose pass record exists in S3; nightly and manual runs always execute fresh and refresh the records.
 
 | Cache | Key |
 | --- | --- |
 | Kernel artifacts | The compiler's: its driver, its knobs and the inputs the kernel read |
 | Rust objects | sccache's: the compiler, its arguments and its inputs |
+| Test archives and wheels | Git tree hashes of the crate or plugin inputs, Cargo configuration, lockfile, toolchain and compiler revision |
+| Device test passes | The build archive or wheel key, test and inventory tree hashes, scope, chip count, runner image tree, and driver and firmware versions |
 
 ## 3. Trust
 
@@ -98,7 +102,7 @@ GitHub reads workflows only from `.github/workflows/` itself, so workflows stay 
 
 - The first row of `workflows/` holds the only files with events; `ci.yml` calls the pipelines on the second row, and they call the rest.
 - `docs/models/inventory.json` lists the checkpoints and workloads the entries cover.
-- `test.yml` has one RNGD job, with Rust, vLLM and SGLang test steps in that order, followed by the aggregate `run` job.
+- `test.yml` has one RNGD job, with models Rust, engine Rust, vLLM and SGLang test steps in that order, followed by the aggregate `run` job.
 
 A step's data sits beside it: the dashboard definitions in `report/dashboard/`, the job image's Dockerfile in `runner/image/`.
 
