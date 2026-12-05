@@ -8,6 +8,9 @@ jobs:
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
   build:
     uses: ./.github/workflows/build.yml

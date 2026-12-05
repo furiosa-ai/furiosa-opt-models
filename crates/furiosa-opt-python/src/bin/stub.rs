@@ -80,12 +80,21 @@ fn main() -> pyo3_stub_gen::Result<()> {
     }
     let root = manifest.join("../..");
     for args in [&["format"][..], &["check", "--fix"][..], &["format"][..]] {
-        let status = Command::new("uv")
+        let status = match Command::new("ruff")
             .current_dir(&root)
-            .args(["run", "--only-group", "dev", "ruff"])
             .args(args)
             .args(&paths)
-            .status()?;
+            .status()
+        {
+            Ok(status) => status,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Command::new("uv")
+                .current_dir(&root)
+                .args(["run", "--only-group", "dev", "ruff"])
+                .args(args)
+                .args(&paths)
+                .status()?,
+            Err(error) => return Err(error.into()),
+        };
         if !status.success() {
             return Err(io::Error::other(format!("ruff {} failed", args[0])).into());
         }

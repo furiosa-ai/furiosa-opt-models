@@ -4,12 +4,17 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
+      cache-write: {description: Allow writes to shared build caches., type: boolean}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: {required: false}
 
 permissions: {contents: read, packages: read}
 
 env:
   CARGO_TERM_COLOR: always
   TOOLCHAIN: nightly-2026-05-01
+  CACHE_URI: ${{ vars.CACHE_URI }}
+  AWS_REGION: ap-northeast-2
 
 jobs:
   source:
@@ -71,6 +76,17 @@ jobs:
           toolchain: ${{ env.TOOLCHAIN }}
           components: clippy,rustc-dev,llvm-tools
           targets: aarch64-unknown-none,aarch64-unknown-none-softfloat
+      - name: Configure AWS credentials
+        if: inputs.cache-write && env.CACHE_URI != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Configure sccache
+        uses: ./.github/actions/build/sccache
+        with:
+          write: ${{ inputs.cache-write }}
       - name: Lint Rust
         run: >-
           cargo clippy -p furiosa-opt-models -p furiosa-opt-models-macros --lib --tests --locked
