@@ -25,12 +25,12 @@ if TYPE_CHECKING:
 class DualKey:
     """The shared dual-key strategy and the framework's per-request key-choice stream."""
 
-    strategy: engine.DualKeyGumbelWatermark
+    strategy: engine.generation.DualKeyGumbelWatermark
     alpha: float
     fp64: bool
 
     def __post_init__(self) -> None:
-        if not isinstance(self.strategy, engine.DualKeyGumbelWatermark):
+        if not isinstance(self.strategy, engine.generation.DualKeyGumbelWatermark):
             raise ValueError("dual-key watermark requires a shared dual-key strategy")
         if (
             not isinstance(self.alpha, Real)
@@ -74,11 +74,11 @@ class Marked:
 class Watermark:
     """Translate vLLM's context search and key routing into shared Gumbel strategies."""
 
-    keys: engine.GumbelWatermark | DualKey
+    keys: engine.generation.GumbelWatermark | DualKey
     search: Search | None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.keys, (DualKey, engine.GumbelWatermark)):
+        if not isinstance(self.keys, (DualKey, engine.generation.GumbelWatermark)):
             raise ValueError("watermark requires a supported shared Gumbel strategy")
         if self.search is not None and not isinstance(self.search, Search):
             raise ValueError("watermark context search must be a Search value or None")
@@ -95,12 +95,12 @@ class Watermark:
         noise if `fp64`, as vLLM's does under --use-fp64-gumbel."""
         match config.algorithm:
             case "gumbel":
-                keys: engine.GumbelWatermark | DualKey = engine.GumbelWatermark(
-                    config.key, config.context_width
+                keys: engine.generation.GumbelWatermark | DualKey = (
+                    engine.generation.GumbelWatermark(config.key, config.context_width)
                 )
             case "dual_key_gumbel" if 0 < config.alpha < 1:
                 keys = DualKey(
-                    engine.DualKeyGumbelWatermark(
+                    engine.generation.DualKeyGumbelWatermark(
                         derive_watermark_key(config.key, b"key_a"),
                         derive_watermark_key(config.key, b"key_b"),
                         config.context_width,
@@ -109,11 +109,11 @@ class Watermark:
                     fp64,
                 )
             case "dual_key_gumbel" if config.alpha == 0:
-                keys = engine.GumbelWatermark(
+                keys = engine.generation.GumbelWatermark(
                     derive_watermark_key(config.key, b"key_a"), config.context_width
                 )
             case "dual_key_gumbel" if config.alpha == 1:
-                keys = engine.GumbelWatermark(
+                keys = engine.generation.GumbelWatermark(
                     derive_watermark_key(config.key, b"key_b"), config.context_width
                 )
             case _:
@@ -194,7 +194,7 @@ class Watermark:
                 choices = random_sample(odds, marked.streams, fp64).tolist()
                 selected = strategy.apply(logits, contexts, [choice == 1 for choice in choices])
                 tokens = torch.from_numpy(selected)
-            case engine.GumbelWatermark() as watermarker:
+            case engine.generation.GumbelWatermark() as watermarker:
                 selected = watermarker.apply(logits, contexts)
                 tokens = torch.from_numpy(selected)
             case _:
