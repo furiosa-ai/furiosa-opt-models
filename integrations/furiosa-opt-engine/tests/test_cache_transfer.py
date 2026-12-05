@@ -220,11 +220,13 @@ def _fake_engine_cache(
     )
 
 
-def _patch_bounded_staging_engine(monkeypatch, *, max_allocation_bytes=8):
+def _patch_bounded_staging_engine(monkeypatch, *, max_packed_allocation_bytes=8):
     allocations = []
     copiers = []
     _FakeHostBufferPool.allocations = allocations
-    monkeypatch.setattr(_FakeHostBufferPool, "MAX_ALLOCATION_BYTES", max_allocation_bytes)
+    monkeypatch.setattr(
+        _FakeHostBufferPool, "MAX_PACKED_ALLOCATION_BYTES", max_packed_allocation_bytes
+    )
 
     def create_copier(cache, *, layout):
         assert layout is cache.layout()
@@ -391,7 +393,9 @@ def test_bounded_staging_waits_for_its_page_reservation_to_release(monkeypatch) 
 
 
 def test_staging_uses_engine_logical_group_order_and_routes_whole_groups(monkeypatch) -> None:
-    _allocations, copiers = _patch_bounded_staging_engine(monkeypatch, max_allocation_bytes=16)
+    _allocations, copiers = _patch_bounded_staging_engine(
+        monkeypatch, max_packed_allocation_bytes=16
+    )
     cache = _fake_engine_cache(
         page_bytes=(4, 8, 4),
         groups=((9, (0,)), (2, (2,)), (2, (1,))),
@@ -415,7 +419,9 @@ def test_staging_uses_engine_logical_group_order_and_routes_whole_groups(monkeyp
 
 
 def test_staging_rejects_partial_logical_group_routes(monkeypatch) -> None:
-    _allocations, _copiers = _patch_bounded_staging_engine(monkeypatch, max_allocation_bytes=16)
+    _allocations, _copiers = _patch_bounded_staging_engine(
+        monkeypatch, max_packed_allocation_bytes=16
+    )
     cache = _fake_engine_cache(page_bytes=(4, 8), groups=((0, (0, 1)),))
     staging = HostStaging(cache, chips=1, capacity_pages=1)
     reservation = staging.try_acquire(1)
