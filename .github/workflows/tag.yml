@@ -9,6 +9,7 @@ jobs:
     with:
       ref: ${{ github.sha }}
       cache-write: true
+      wheel-artifact: true
     secrets: inherit
 
   publish:

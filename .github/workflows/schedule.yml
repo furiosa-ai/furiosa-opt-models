@@ -20,6 +20,12 @@ jobs:
     with:
       ref: ${{ github.sha }}
       scope: nightly
+      reuse: false
+      cache-write: true
+      models-key: ${{ needs.build.outputs.models-key }}
+      engine-key: ${{ needs.build.outputs.engine-key }}
+      wheels-key: ${{ needs.build.outputs.wheels-key }}
+    secrets: inherit
 
   bench:
     needs: build
@@ -28,6 +34,9 @@ jobs:
     with:
       ref: ${{ github.sha }}
       scope: nightly
+      engine-key: ${{ needs.build.outputs.engine-key }}
+      wheels-key: ${{ needs.build.outputs.wheels-key }}
+    secrets: inherit
 
   report:
     needs: [test, bench]

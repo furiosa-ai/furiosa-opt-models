@@ -30,6 +30,13 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
+      reuse: ${{ github.event_name != 'workflow_dispatch' }}
+      cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
+      models-key: ${{ needs.build.outputs.models-key }}
+      engine-key: ${{ needs.build.outputs.engine-key }}
+      wheels-key: ${{ needs.build.outputs.wheels-key }}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
   bench:
     needs: build
@@ -40,3 +47,7 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
+      engine-key: ${{ needs.build.outputs.engine-key }}
+      wheels-key: ${{ needs.build.outputs.wheels-key }}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

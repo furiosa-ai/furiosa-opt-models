@@ -8,6 +8,10 @@ on:
       ref: {type: string, required: true}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
+      engine-key: {description: Content key of the engine Rust test archive., type: string, default: ''}
+      wheels-key: {description: Content key of the built Python wheels., type: string, default: ''}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: {required: false}
 
 permissions: {contents: read, packages: read}
 
@@ -19,6 +23,8 @@ defaults:
 env:
   GH_TOKEN: ${{ github.token }}
   TOOLCHAIN: nightly-2026-05-01
+  CACHE_URI: ${{ vars.CACHE_URI }}
+  AWS_REGION: ap-northeast-2
   HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
   FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
   UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
@@ -70,14 +76,40 @@ jobs:
           activate-environment: true
           enable-cache: false
           cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
+      - name: Configure AWS credentials
+        if: ${{ !inputs.fork && env.CACHE_URI != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
       - name: Fetch forward checkpoints
         uses: ./.github/actions/test/checkpoints
         with:
           scope: ${{ inputs.scope }}
-      - name: Download Rust test archive
+      - name: Fetch engine test archive from S3
+        id: archive
+        env:
+          FORK: ${{ inputs.fork }}
+          ENGINE_KEY: ${{ inputs.engine-key }}
+        run: |
+          hit=false
+          if [ -n "$CACHE_URI" ] && [ -n "$ENGINE_KEY" ]; then
+            args=(--region "$AWS_REGION" --only-show-errors)
+            [ "$FORK" != true ] || args+=(--no-sign-request)
+            if uvx --from awscli aws s3 cp \
+                "${CACHE_URI%/}/builds/engine/$ENGINE_KEY.tar.zst" engine.tar.zst "${args[@]}" 2>/dev/null; then
+              hit=true
+            else
+              rm -f engine.tar.zst
+            fi
+          fi
+          echo "hit=$hit" >> "$GITHUB_OUTPUT"
+      - name: Download engine test archive
+        if: steps.archive.outputs.hit != 'true'
         uses: actions/download-artifact@v4
         with:
-          name: build-rust
+          name: build-engine
       - name: Select forward tests and locate libpython
         id: forward
         run: |
@@ -90,7 +122,7 @@ jobs:
           CASES: ${{ steps.forward.outputs.cases }}
           LD_LIBRARY_PATH: ${{ steps.forward.outputs.lib }}
           FURIOSA_OPT_PROFILE: info
-        run: cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 1 -E "test(/_forward$/) & ($CASES)"
+        run: cargo nextest run --archive-file engine.tar.zst --workspace-remap . --run-ignored all --test-threads 1 -E "test(/_forward$/) & ($CASES)"
       - name: Upload forward traces
         uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -130,12 +162,39 @@ jobs:
           activate-environment: true
           enable-cache: false
           cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
+      - name: Configure AWS credentials
+        if: ${{ !inputs.fork && env.CACHE_URI != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
       - name: Fetch serving checkpoint
         uses: ./.github/actions/test/checkpoints
         with:
           scope: ${{ inputs.scope }}
           checkpoint: ${{ matrix.checkpoint }}
+      - name: Fetch wheels from S3
+        id: wheels
+        env:
+          FORK: ${{ inputs.fork }}
+          WHEELS_KEY: ${{ inputs.wheels-key }}
+        run: |
+          hit=false
+          if [ -n "$CACHE_URI" ] && [ -n "$WHEELS_KEY" ]; then
+            mkdir -p products
+            args=(--region "$AWS_REGION" --only-show-errors)
+            [ "$FORK" != true ] || args+=(--no-sign-request)
+            if uvx --from awscli aws s3 cp \
+                "${CACHE_URI%/}/builds/wheels/$WHEELS_KEY.tar.gz" products/products.tar.gz "${args[@]}" 2>/dev/null; then
+              hit=true
+            else
+              rm -f products/products.tar.gz
+            fi
+          fi
+          echo "hit=$hit" >> "$GITHUB_OUTPUT"
       - name: Download wheels
+        if: steps.wheels.outputs.hit != 'true'
         uses: actions/download-artifact@v4
         with:
           name: build-wheel

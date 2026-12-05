@@ -6,6 +6,13 @@ on:
       ref: {type: string, required: true}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
+      reuse: {description: Skip suites whose inputs already passed in S3., type: boolean}
+      cache-write: {description: Allow writes to shared result records., type: boolean}
+      models-key: {description: Content key of the models Rust test archive., type: string, default: ''}
+      engine-key: {description: Content key of the engine Rust test archive., type: string, default: ''}
+      wheels-key: {description: Content key of the built Python wheels., type: string, default: ''}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: {required: false}
 
 permissions: {contents: read, packages: read}
 
@@ -16,6 +23,8 @@ defaults:
 env:
   GH_TOKEN: ${{ github.token }}
   TOOLCHAIN: nightly-2026-05-01
+  CACHE_URI: ${{ vars.CACHE_URI }}
+  AWS_REGION: ap-northeast-2
   HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
   FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
   XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
@@ -29,43 +38,25 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    timeout-minutes: 90
+    timeout-minutes: 80
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - name: Install SDK
-        uses: ./.github/actions/build/toolchain
-      - name: Set up nextest
-        uses: ./.github/actions/build/nextest
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-      - name: Fetch Rust test checkpoints
-        uses: ./.github/actions/test/checkpoints
+      - name: Configure AWS credentials
+        if: inputs.cache-write && env.CACHE_URI != ''
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          scope: nightly
-      - name: Download Rust test archive
-        uses: actions/download-artifact@v4
-        with:
-          name: build-rust
-      - name: Prepare the binding tests' embedded Python
-        id: python
-        run: |
-          uv pip install numpy
-          python - <<'PY' >> "$GITHUB_OUTPUT"
-          import os
-          import sys
-          import sysconfig
-
-          print(f'lib={sysconfig.get_config_var("LIBDIR")}:{os.environ["LD_LIBRARY_PATH"]}')
-          print(f'home={sys.base_prefix}')
-          print(f'packages={sysconfig.get_path("purelib")}')
-          PY
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
       - name: Count RNGD chips
         id: chips
         run: |
@@ -76,43 +67,237 @@ jobs:
             exit 1
           fi
           echo "count=${#nodes[@]}" >> "$GITHUB_OUTPUT"
-      - name: Download wheels
+      - name: Plan cached suites
+        id: plan
+        env:
+          CHIPS: ${{ steps.chips.outputs.count }}
+          SCOPE: ${{ inputs.scope }}
+          REUSE: ${{ inputs.reuse }}
+          WRITE: ${{ inputs.cache-write }}
+          MODELS_KEY: ${{ inputs.models-key }}
+          ENGINE_KEY: ${{ inputs.engine-key }}
+          WHEELS_KEY: ${{ inputs.wheels-key }}
+        run: |
+          digest() { printf '%s\n' "$@" | sha256sum | cut -d' ' -f1; }
+          s3_exists() {
+            local args=(--region "$AWS_REGION")
+            [ "$WRITE" = true ] || args+=(--no-sign-request)
+            local out
+            out=$(uvx --from awscli aws s3 ls "$1" "${args[@]}" 2>/dev/null || true)
+            grep -qE "[[:space:]]${1##*/}$" <<< "$out"
+          }
+
+          driver=$(cat /sys/module/furiosa_rngd/srcversion 2>/dev/null || echo unknown)
+          fw=$({ cat /sys/class/rngd_mgmt/rngd\!npu*mgmt/fw_version 2>/dev/null || echo unknown; } | LC_ALL=C sort -u | tr '\n' ';')
+          image=$(git rev-parse HEAD:.github/actions/runner/image)
+
+          models_uri='' engine_uri='' vllm_uri='' sglang_uri=''
+          models_skip=false engine_skip=false vllm_skip=false sglang_skip=false
+          models_s3=false engine_s3=false wheels_s3=false
+
+          if [ -n "$CACHE_URI" ]; then
+            base="${CACHE_URI%/}"
+            if [ -n "$MODELS_KEY" ]; then
+              key=$(digest "$MODELS_KEY" "$(git rev-parse HEAD:.config/nextest.toml HEAD:.config/visible)" \
+                "$driver" "$fw" "$image" "$CHIPS")
+              models_uri="$base/results/rust-models/$key.json"
+              if [ "$REUSE" = true ] && s3_exists "$models_uri"; then models_skip=true; fi
+              if [ "$models_skip" = false ] && s3_exists "$base/builds/models/$MODELS_KEY.tar.zst"; then
+                models_s3=true
+              fi
+            fi
+            if [ -n "$ENGINE_KEY" ]; then
+              key=$(digest "$ENGINE_KEY" \
+                "$(git rev-parse HEAD:docs/models/inventory.json HEAD:.config/nextest.toml HEAD:.config/visible)" \
+                "$driver" "$fw" "$image" "$CHIPS")
+              engine_uri="$base/results/rust-engine/$key.json"
+              if [ "$REUSE" = true ] && s3_exists "$engine_uri"; then engine_skip=true; fi
+              if [ "$engine_skip" = false ] && s3_exists "$base/builds/engine/$ENGINE_KEY.tar.zst"; then
+                engine_s3=true
+              fi
+            fi
+            if [ -n "$WHEELS_KEY" ]; then
+              common=$(git rev-parse \
+                HEAD:integrations/conftest.py \
+                HEAD:integrations/visible.py \
+                HEAD:integrations/features.py \
+                HEAD:pyproject.toml \
+                HEAD:docs/models/inventory.json \
+                HEAD:docs/serving/index.md)
+              key=$(digest "$WHEELS_KEY" "$common" \
+                "$(git rev-parse HEAD:integrations/furiosa-opt-vllm/tests)" \
+                "$SCOPE" "$driver" "$fw" "$image" "$CHIPS")
+              vllm_uri="$base/results/vllm/$key.json"
+              if [ "$REUSE" = true ] && s3_exists "$vllm_uri"; then vllm_skip=true; fi
+
+              key=$(digest "$WHEELS_KEY" "$common" \
+                "$(git rev-parse HEAD:integrations/furiosa-opt-sglang/tests)" \
+                "$SCOPE" "$driver" "$fw" "$image" "$CHIPS")
+              sglang_uri="$base/results/sglang/$key.json"
+              if [ "$REUSE" = true ] && s3_exists "$sglang_uri"; then sglang_skip=true; fi
+
+              if { [ "$vllm_skip" = false ] || [ "$sglang_skip" = false ]; } && \
+                  s3_exists "$base/builds/wheels/$WHEELS_KEY.tar.gz"; then
+                wheels_s3=true
+              fi
+            fi
+          fi
+
+          any_run=false
+          if [ "$models_skip" = false ] || [ "$engine_skip" = false ] || \
+              [ "$vllm_skip" = false ] || [ "$sglang_skip" = false ]; then
+            any_run=true
+          fi
+          echo "hardware: chips=$CHIPS driver=$driver fw=$fw image=$image"
+          echo "plan: models(skip=$models_skip s3=$models_s3) engine(skip=$engine_skip s3=$engine_s3) vllm(skip=$vllm_skip) sglang(skip=$sglang_skip) wheels_s3=$wheels_s3"
+          {
+            echo "any_run=$any_run"
+            echo "models_skip=$models_skip"
+            echo "engine_skip=$engine_skip"
+            echo "vllm_skip=$vllm_skip"
+            echo "sglang_skip=$sglang_skip"
+            echo "models_s3=$models_s3"
+            echo "engine_s3=$engine_s3"
+            echo "wheels_s3=$wheels_s3"
+            echo "models_uri=$models_uri"
+            echo "engine_uri=$engine_uri"
+            echo "vllm_uri=$vllm_uri"
+            echo "sglang_uri=$sglang_uri"
+          } >> "$GITHUB_OUTPUT"
+      - name: Install SDK
+        if: steps.plan.outputs.models_skip != 'true' || steps.plan.outputs.engine_skip != 'true'
+        uses: ./.github/actions/build/toolchain
+      - name: Set up nextest
+        if: steps.plan.outputs.models_skip != 'true' || steps.plan.outputs.engine_skip != 'true'
+        uses: ./.github/actions/build/nextest
+      - name: Fetch Rust test checkpoints
+        id: checkpoints
+        if: steps.plan.outputs.any_run == 'true'
+        uses: ./.github/actions/test/checkpoints
+        with:
+          scope: nightly
+
+      - name: Download models test archive
+        id: models_artifact
+        if: steps.checkpoints.outcome == 'success' && steps.plan.outputs.models_skip != 'true' && steps.plan.outputs.models_s3 != 'true'
         uses: actions/download-artifact@v4
         with:
-          name: build-wheel
-          path: products
-      - name: Unpack wheels
-        id: wheels
-        run: tar xzf products/products.tar.gz -C products
-      - name: Run Rust device tests
+          name: build-models
+      - name: Run models Rust device tests
+        if: steps.checkpoints.outcome == 'success' && steps.plan.outputs.models_skip != 'true' && steps.models_artifact.outcome != 'failure'
         timeout-minutes: 15
         env:
           CHIPS: ${{ steps.chips.outputs.count }}
           FURIOSA_OPT_PROFILE: info
-          LD_LIBRARY_PATH: ${{ steps.python.outputs.lib }}
-          PYTHONHOME: ${{ steps.python.outputs.home }}
-          PYTHONPATH: ${{ steps.python.outputs.packages }}
+          MODELS_S3: ${{ steps.plan.outputs.models_s3 }}
+          MODELS_KEY: ${{ inputs.models-key }}
+          CACHE_WRITE: ${{ inputs.cache-write }}
+          PASS_URI: ${{ steps.plan.outputs.models_uri }}
+          TEST_REF: ${{ inputs.ref }}
         run: |
+          if [ "$MODELS_S3" = true ]; then
+            args=(--region "$AWS_REGION" --only-show-errors)
+            [ "$CACHE_WRITE" = true ] || args+=(--no-sign-request)
+            uvx --from awscli aws s3 cp "${CACHE_URI%/}/builds/models/$MODELS_KEY.tar.zst" models.tar.zst "${args[@]}"
+          fi
           status=0
           for n in 1 2 4 8; do
             ((n <= CHIPS)) || continue
             class="test(/::chips$n::/)"
             empty=()
             if ((n == 1)); then class='not test(/::chips(2|4|8)::/)'; else empty=(--no-tests=pass); fi
-            FURIOSA_TEST_CHIPS=$n cargo nextest run --profile ci --archive-file rust.tar.zst \
+            FURIOSA_TEST_CHIPS=$n cargo nextest run --profile ci --archive-file models.tar.zst \
+              --workspace-remap . --run-ignored all --test-threads "$((CHIPS / n))" "${empty[@]}" \
+              -E "$class" || status=$?
+          done
+          if ((status == 0)) && [ "$CACHE_WRITE" = true ] && [ -n "$PASS_URI" ]; then
+            jq -nc --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              --arg commit "$TEST_REF" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{run: $run, commit: $commit, at: $at}' \
+              | uvx --from awscli aws s3 cp - "$PASS_URI" --region "$AWS_REGION" --only-show-errors
+          fi
+          exit "$status"
+
+      - name: Download engine test archive
+        id: engine_artifact
+        if: ${{ !cancelled() && steps.checkpoints.outcome == 'success' && steps.plan.outputs.engine_skip != 'true' && steps.plan.outputs.engine_s3 != 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: build-engine
+      - name: Run engine Rust device tests
+        if: ${{ !cancelled() && steps.checkpoints.outcome == 'success' && steps.plan.outputs.engine_skip != 'true' && steps.engine_artifact.outcome != 'failure' }}
+        timeout-minutes: 10
+        env:
+          CHIPS: ${{ steps.chips.outputs.count }}
+          FURIOSA_OPT_PROFILE: info
+          ENGINE_S3: ${{ steps.plan.outputs.engine_s3 }}
+          ENGINE_KEY: ${{ inputs.engine-key }}
+          CACHE_WRITE: ${{ inputs.cache-write }}
+          PASS_URI: ${{ steps.plan.outputs.engine_uri }}
+          TEST_REF: ${{ inputs.ref }}
+        run: |
+          if [ "$ENGINE_S3" = true ]; then
+            args=(--region "$AWS_REGION" --only-show-errors)
+            [ "$CACHE_WRITE" = true ] || args+=(--no-sign-request)
+            uvx --from awscli aws s3 cp "${CACHE_URI%/}/builds/engine/$ENGINE_KEY.tar.zst" engine.tar.zst "${args[@]}"
+          fi
+          uv pip install numpy
+          py_lib="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}"
+          py_home="$(python -c 'import sys; print(sys.base_prefix)')"
+          py_packages="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+          status=0
+          for n in 1 2 4 8; do
+            ((n <= CHIPS)) || continue
+            class="test(/::chips$n::/)"
+            empty=()
+            if ((n == 1)); then class='not test(/::chips(2|4|8)::/)'; else empty=(--no-tests=pass); fi
+            FURIOSA_TEST_CHIPS=$n LD_LIBRARY_PATH="$py_lib" PYTHONHOME="$py_home" PYTHONPATH="$py_packages" \
+              cargo nextest run --profile ci --archive-file engine.tar.zst \
               --workspace-remap . --run-ignored all --test-threads "$((CHIPS / n))" "${empty[@]}" \
               -E "($class) & not test(/_forward\$/)" || status=$?
           done
+          if ((status == 0)) && [ "$CACHE_WRITE" = true ] && [ -n "$PASS_URI" ]; then
+            jq -nc --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              --arg commit "$TEST_REF" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{run: $run, commit: $commit, at: $at}' \
+              | uvx --from awscli aws s3 cp - "$PASS_URI" --region "$AWS_REGION" --only-show-errors
+          fi
           exit "$status"
 
+      - name: Download wheels
+        id: wheels_artifact
+        if: ${{ !cancelled() && steps.checkpoints.outcome == 'success' && (steps.plan.outputs.vllm_skip != 'true' || steps.plan.outputs.sglang_skip != 'true') && steps.plan.outputs.wheels_s3 != 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: build-wheel
+          path: products
+      - name: Prepare wheels
+        id: wheels
+        if: ${{ !cancelled() && steps.checkpoints.outcome == 'success' && (steps.plan.outputs.vllm_skip != 'true' || steps.plan.outputs.sglang_skip != 'true') && steps.wheels_artifact.outcome != 'failure' }}
+        env:
+          WHEELS_S3: ${{ steps.plan.outputs.wheels_s3 }}
+          WHEELS_KEY: ${{ inputs.wheels-key }}
+          CACHE_WRITE: ${{ inputs.cache-write }}
+        run: |
+          mkdir -p products
+          if [ "$WHEELS_S3" = true ]; then
+            args=(--region "$AWS_REGION" --only-show-errors)
+            [ "$CACHE_WRITE" = true ] || args+=(--no-sign-request)
+            uvx --from awscli aws s3 cp "${CACHE_URI%/}/builds/wheels/$WHEELS_KEY.tar.gz" products/products.tar.gz "${args[@]}"
+          fi
+          tar xzf products/products.tar.gz -C products
+
       - name: Run vLLM device tests
-        if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
-        timeout-minutes: 25
+        if: ${{ !cancelled() && steps.wheels.outcome == 'success' && steps.plan.outputs.vllm_skip != 'true' }}
+        timeout-minutes: 20
         env:
           CHIPS: ${{ steps.chips.outputs.count }}
           SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: if-necessary-or-explicit
+          CACHE_WRITE: ${{ inputs.cache-write }}
+          PASS_URI: ${{ steps.plan.outputs.vllm_uri }}
+          TEST_REF: ${{ inputs.ref }}
         run: |
           uv venv --python 3.11 .venv-vllm
           uv pip install --python .venv-vllm/bin/python products/furiosa_opt_engine-*.whl \
@@ -129,15 +314,24 @@ jobs:
             # A class above one chip may have no tests; an empty one-chip class is a failure.
             ((n > 1 && code == 5)) || ((code == 0)) || status=$code
           done
+          if ((status == 0)) && [ "$CACHE_WRITE" = true ] && [ -n "$PASS_URI" ]; then
+            jq -nc --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              --arg commit "$TEST_REF" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{run: $run, commit: $commit, at: $at}' \
+              | uvx --from awscli aws s3 cp - "$PASS_URI" --region "$AWS_REGION" --only-show-errors
+          fi
           exit "$status"
       - name: Run SGLang device tests
-        if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
-        timeout-minutes: 45
+        if: ${{ !cancelled() && steps.wheels.outcome == 'success' && steps.plan.outputs.sglang_skip != 'true' }}
+        timeout-minutes: 30
         env:
           CHIPS: ${{ steps.chips.outputs.count }}
           SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: allow
+          CACHE_WRITE: ${{ inputs.cache-write }}
+          PASS_URI: ${{ steps.plan.outputs.sglang_uri }}
+          TEST_REF: ${{ inputs.ref }}
         run: |
           uv venv --python 3.11 .venv-sglang
           uv pip install --python .venv-sglang/bin/python products/furiosa_opt_engine-*.whl \
@@ -154,6 +348,12 @@ jobs:
             # A class above one chip may have no tests; an empty one-chip class is a failure.
             ((n > 1 && code == 5)) || ((code == 0)) || status=$code
           done
+          if ((status == 0)) && [ "$CACHE_WRITE" = true ] && [ -n "$PASS_URI" ]; then
+            jq -nc --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              --arg commit "$TEST_REF" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{run: $run, commit: $commit, at: $at}' \
+              | uvx --from awscli aws s3 cp - "$PASS_URI" --region "$AWS_REGION" --only-show-errors
+          fi
           exit "$status"
 
   run:
