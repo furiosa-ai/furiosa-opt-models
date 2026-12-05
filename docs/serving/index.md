@@ -374,26 +374,11 @@ Measured on Qwen3-0.6B and Qwen3-8B, a call takes within 5% of the default time 
 
 ## Embed media on an encoder-only instance
 
-An encoder-only instance embeds images, video and audio on the device, then sends each item's rows to a language-only instance. Both plugins support Gemma 4 unified as the producer; neither plugin serves the consumer role.
+An encoder-only instance embeds image, video and audio features on the device, then sends each item's rows to a language-only instance. Both plugins support Gemma 4 unified as the producer; neither plugin serves the consumer.
 
-The producer's batching, cache and transfer paths are model-neutral. Each framework selects a processor adapter by architecture to map its input fields and any model-specific placeholder counts into the engine's media API. Adding a model requires its engine encoder plus one processor adapter in each framework plugin; Gemma 4 is the only registered adapter today.
+The batching, cache and transfer paths are model-neutral. A framework-specific processor adapter maps each model's inputs and placeholder counts to the engine's media API. Adding a model requires an engine encoder and one adapter in each framework plugin; Gemma 4 is the only registered adapter today.
 
-With vLLM, the producer uses `ECExampleConnector`:
-
-```bash
-vllm serve unsloth/gemma-4-12b-it-NVFP4 \
-  --ec-transfer-config '{"ec_connector": "ECExampleConnector", "ec_role": "ec_producer", "ec_connector_extra_config": {"shared_storage_path": "/tmp/encoder-cache"}}'
-```
-
-Each item's rows, one for each of its placeholder tokens, are written to `<shared_storage_path>/<item hash>/encoder_cache.safetensors`.
-
-With SGLang, start its EPD encoder server:
-
-```bash
-python -m sglang.launch_server --model-path unsloth/gemma-4-12b-it-NVFP4 --encoder-only
-```
-
-Pair the producer with a compatible language-only SGLang instance using SGLang's encoder-disaggregation settings. This plugin refuses `--language-only`; it serves the Gemma 4 producer only.
+See the [vLLM encoder-only producer](vllm.md#gemma-4-encoder-only-producer) and [SGLang encoder-only server](sglang.md#gemma-4-encoder-only-server) instructions for framework-specific setup.
 
 ## Choose the chips
 
