@@ -29,7 +29,7 @@ A change lands only on the promise of the merge queue's tree.
   A pull request is checked at its head, so a change that compiles alone can still break main against a caller another change added meanwhile; only the merge group checks the tree that lands.
 - **A scope selects inventory coverage, not an event.**
   `pr` covers the [model inventory](../models/inventory.json) rows that every pull request can afford; `nightly` covers all of them.
-  The long workloads run nightly rather than weekly: reused results keep them affordable, and a weekly run leaves a regression unseen for up to a week.
+  The long workloads run nightly rather than weekly so regressions are caught daily instead of up to a week later.
 - **Measurements do not gate.**
   The merge queue does not measure, and the `bench` label only decides whether a pull request is measured.
 - **One required job per workflow.**
@@ -59,7 +59,9 @@ The cost is wall time, as an author sees it: until a pull request is green, from
 - **The engine's tests and the wheel share kernels.**
   The compiler files a kernel under the package being built, so the build copies entries between the two package directories; the compiler verifies each entry's driver and inputs on lookup, so a copy is never used wrongly.
 - **A result is reused only for the same inputs.**
-  The key digests every input by content: source and test paths by git tree hash, checkpoints by the inventory file, the runner image by its source tree, plus the compiler revision, chip count, and driver and firmware versions.
+  Each build and pass key digests every participating input: source, test and workflow/action git trees, the observed running container packages and tool versions, the resolved Python environment (`uv pip freeze`), immutable checkpoint snapshot SHAs, compiler revision, chip count, driver `srcversion` and per-chip firmware versions.
+  If hardware or checkpoint identity cannot be observed and verified, pass reuse and pass recording are disabled for that suite.
+  `build.yml` hands consumers the exact transport URI (`s3://...` or `gha:...`) it produced, and consumers fetch only that location.
   Inputs are hashed rather than outputs, which needs no byte-reproducible build, and only passes are recorded, so a transient failure never sticks.
   Pull-request and merge-group runs skip suites whose pass record exists in S3; nightly and manual runs always execute fresh and refresh the records.
 
@@ -67,8 +69,8 @@ The cost is wall time, as an author sees it: until a pull request is green, from
 | --- | --- |
 | Kernel artifacts | The compiler's: its driver, its knobs and the inputs the kernel read |
 | Rust objects | sccache's: the compiler, its arguments and its inputs |
-| Test archives and wheels | Git tree hashes of the crate or plugin inputs, Cargo configuration, lockfile, toolchain and compiler revision |
-| Device test passes | The build archive or wheel key, test and inventory tree hashes, scope, chip count, runner image tree, and driver and firmware versions |
+| Test archives and wheels | Git tree hashes of the crate or plugin inputs (including READMEs and inventory), Cargo/uv configuration and lockfiles, toolchain, build workflow/actions, compiler revision and observed container digest |
+| Device test passes | The build archive or wheel key, test/workflow/action/config tree hashes, resolved Python environment, immutable checkpoint SHAs, scope, chip count, observed container digest, driver `srcversion` and per-chip firmware versions |
 
 ## 3. Trust
 
@@ -84,7 +86,8 @@ A result counts only if code we trust produced it from a step that finished.
 
 ## Structure
 
-GitHub reads workflows only from `.github/workflows/` itself, so workflows stay flat, steps carry the hierarchy, and `.github/` holds nothing else.
+GitHub reads workflows only from `.github/workflows/` itself, so workflows stay flat, steps carry the hierarchy, and `workflows/` and `actions/` are the only top-level directories under `.github/`.
+This index lists each workflow file and action directory (supporting scripts and data sit beside each action's `action.yml`):
 
 ```text
 .github/
@@ -94,8 +97,8 @@ GitHub reads workflows only from `.github/workflows/` itself, so workflows stay 
 │   ├── lint.yml, build.yml, test.yml, bench.yml
 │   └── record.yml, deploy.yml, publish.yml
 └── actions/
-    ├── build/     toolchain, compiler, kernels, sccache, nextest
-    ├── test/      checkpoints
+    ├── build/     artifact, toolchain, compiler, kernels, sccache, nextest
+    ├── test/      checkpoints, pass
     ├── report/    metrics, measurements, datadog, landed, dashboard
     └── runner/    image
 ```

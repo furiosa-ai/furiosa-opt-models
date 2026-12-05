@@ -97,7 +97,7 @@ Three levels cover three layers of the stack, and a regression is attributed to 
 - **Serving.** `vllm bench serve` sweeps each workload; a concurrency runs {{ inventory.sweep.warmup_waves }} warm-up wave and {{ inventory.sweep.waves }} measured waves of at least {{ inventory.sweep.minimum_prompts }} requests. Prompts are random tokens and outputs run to full length, so every run does the same work. CI records medians and skips a workload longer than the checkpoint's context.
   - Text generation: {% for w in inventory.tasks.text.serving.nightly %}{{ sweep(w) }}{{ "; " if not loop.last }}{% endfor %}. Time to first token (TTFT) and time per output token (TPOT).
   - Embedding: {{ sweep(inventory.tasks.embedding.serving.nightly[0]) }}, one input a request. Request latency.
-- **Phase.** A text checkpoint's forward test times the prompt's last chunk and the decode step halfway through the output, at one request and at each nightly concurrency.
+- **Phase.** A text checkpoint's forward test times the prompt's last chunk and the decode step halfway through the output, at one request and at the concurrencies shared by every nightly text workload.
 - **Shared layers.** A checkpoint sharing another's layers takes that checkpoint's kernel and forward measurements, and within its task its serving ones too.
 
 [Measurement implementation](../develop/testing.md#measurement-implementation) describes how each level is recorded, and [Reproduce a benchmark](../develop/testing.md#reproduce-a-benchmark) how to run one.
