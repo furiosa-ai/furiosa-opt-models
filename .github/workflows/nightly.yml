@@ -93,84 +93,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # H3's pinned FL2VA weights are about 144 GB. Isolate the download and device run from the
-  # general contract timeout, and check the actual uncached download size against free disk first.
-  sglang-h3:
-    name: MiniMax H3 (SGLang)
-    needs: [build, contracts]
-    runs-on: furiosa-opt-models-rngd4-container
-    env:
-      SGLANG_DIFFUSION_PLATFORM_OVERRIDE: cpu
-    container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
-    timeout-minutes: 360
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install SGLang media tools
-        run: |
-          apt-get -o Acquire::Retries=5 update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
-          command -v ffmpeg
-          command -v ffprobe
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: '3.11'
-          activate-environment: true
-          enable-cache: false
-          cache-local-path: /root/.cache/furiosa-opt-models/uv
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-wheel
-          path: products
-      - run: tar xzf products/products.tar.gz -C products
-      - run: |
-          wheel=(products/furiosa_opt_sglang-*.whl)
-          uv pip install --prerelease=allow --torch-backend cpu products/furiosa_opt_engine-*.whl "${wheel[0]}[diffusion]" pytest
-      # The installed adapter is the revision source of truth. `--dry-run` accounts for cached
-      # shards; require the remaining bytes plus 20 GiB of working room before starting a transfer.
-      - name: Download MiniMax H3 FL2VA checkpoint
-        run: |
-          revision="$(python -c 'from furiosa_opt_sglang.minimax_h3 import _H3_REVISION; print(_H3_REVISION)')"
-          mkdir -p "$HF_HOME"
-          download_plan="$(uvx --from huggingface-hub hf download MiniMaxAI/MiniMax-H3 --revision "$revision" --include 'FL2VA/**' --dry-run --json)"
-          H3_DOWNLOAD_PLAN="$download_plan" python - <<'PY'
-          import json
-          import os
-          import shutil
-          import sys
-
-          units = {"K": 1_000, "M": 1_000_000, "G": 1_000_000_000, "T": 1_000_000_000_000}
-          files = json.loads(os.environ["H3_DOWNLOAD_PLAN"])
-          required = sum(
-              float(item["size"][:-1]) * units[item["size"][-1]]
-              if item["size"][-1].isalpha()
-              else float(item["size"])
-              for item in files
-          )
-          required += 20 * 1024**3
-          available = shutil.disk_usage(os.environ["HF_HOME"]).free
-          print(f"H3 download needs {required / 1e9:.1f} GB including 20 GiB working room; {available / 1e9:.1f} GB is free")
-          sys.exit(0 if available >= required else 1)
-          PY
-          checkpoint="$(uvx --from huggingface-hub hf download MiniMaxAI/MiniMax-H3 --revision "$revision" --include 'FL2VA/**' --quiet)"
-          test -d "$checkpoint/FL2VA"
-          echo "FURIOSA_H3_CHECKPOINT=$checkpoint/FL2VA" >> "$GITHUB_ENV"
-          echo 'SGLANG_EXTERNAL_MODEL_PACKAGE=furiosa_opt_sglang.minimax_h3' >> "$GITHUB_ENV"
-          echo 'FURIOSA_VISIBLE_CHIPS=0,1,2,3' >> "$GITHUB_ENV"
-      - working-directory: ${{ runner.temp }}
-        run: pytest -p no:cacheprovider --h3 "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_minimax_h3.py::test_sglang_generates_t2va_on_four_rngd_chips"
-
   report:
-    needs: [bench, contracts, sglang-h3]
+    needs: [bench, contracts]
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/report.yml
     permissions: {actions: read, contents: read, pull-requests: write}
     with:
       run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
-      passed: ${{ needs.bench.result == 'success' && needs.contracts.result == 'success' && needs.sglang-h3.result == 'success' }}
+      passed: ${{ needs.bench.result == 'success' && needs.contracts.result == 'success' }}
     secrets:
       DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
       DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}

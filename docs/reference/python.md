@@ -47,7 +47,7 @@ A load of a vision-language model's media encoder alone (`LoadOptions.encoder()`
 
 ## Diffusion pipelines
 
-A MiniMax H3 load returns one four-chip `Pipeline` whose component views retain the same pipeline and device.
+The current diffusion pipeline API supports MiniMax H3. A load returns one four-chip `Pipeline` whose component views retain the same pipeline and device.
 A component's `prepare` checks and uploads host operands, and its prepared call's `forward` submits device work and returns an owned result.
 `Transformer.prepare` takes explicit prompt and media tensors, row indices, positions, timesteps and update masks.
 Use `wait` to wait without converting, or `to_host` to consume the result into NumPy arrays; the framework adapter converts those arrays into framework tensors.

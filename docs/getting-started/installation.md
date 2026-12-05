@@ -53,7 +53,7 @@ CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu ./integrations/furios
 <!-- --8<-- [end:vllm] -->
 
 Installation registers the platform plugin with vLLM.
-The `omni` extra, `./integrations/furiosa-opt-vllm[omni]`, also installs vLLM-Omni for [MiniMax H3 video with stereo audio](../serving/minimax-h3.md), currently the plugin's only supported diffusion pipeline.
+The `omni` extra, `./integrations/furiosa-opt-vllm[omni]`, installs vLLM-Omni for [diffusion serving](../serving/diffusion.md).
 The plugin uses [vLLM's CPU build](https://docs.vllm.ai/en/stable/getting_started/installation/cpu/), whose torch comes from PyTorch's CPU index.
 
 ### SGLang
@@ -66,7 +66,7 @@ CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu ./
 
 Installation registers the platform and worker through SGLang's plugin entry points.
 The plugin requires CPU torch for framework operations; the engine owns RNGD execution and memory.
-For [MiniMax H3](../serving/minimax-h3.md), install the plugin's `diffusion` extra as well:
+The `diffusion` extra installs SGLang's native [diffusion serving](../serving/diffusion.md) APIs:
 
 ```bash
 CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu './integrations/furiosa-opt-sglang[diffusion]'

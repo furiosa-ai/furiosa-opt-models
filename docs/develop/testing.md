@@ -23,7 +23,7 @@ A gated checkpoint needs the token that `hf auth login` stores there.
 
 ## Run the framework tests
 
-Install each plugin as in [Installation](../getting-started/installation.md), with the vLLM `omni` extra and SGLang `diffusion` extra. The SGLang H3 contract tests import native Diffusion APIs. Run the tests on RNGD ([what they check](../design/testing.md)):
+Install each plugin as in [Installation](../getting-started/installation.md). The vLLM Omni and SGLang Diffusion tests need their corresponding optional extras. Run the plugin tests on RNGD ([what they check](../design/testing.md)):
 
 ```bash
 python -m pytest integrations/furiosa-opt-vllm/tests    # vLLM
@@ -54,12 +54,13 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
   -- --include-ignored --test-threads 1
 ```
 
-### H3 reference tests
+### H3 framework tests
 
-Install the vLLM plugin with its `omni` extra.
-Supply a local FL2VA checkpoint and place the private GPU reference files in `MiniMaxAI--MiniMax-H3@42ed227/` under [`FURIOSA_OPT_REFERENCES`](../reference/environment.md#tests).
+H3 framework tests are opt-in through `--h3` and use a local FL2VA checkpoint on four explicitly selected chips.
+The vLLM-Omni reference test also needs private GPU captures; the SGLang test checks generated media structure and does not read those captures.
+
+For vLLM-Omni, install the `omni` extra and place the private reference files in `MiniMaxAI--MiniMax-H3@42ed227/` under [`FURIOSA_OPT_REFERENCES`](../reference/environment.md#tests).
 The tag directory contains `manifest.json`, `inputs.safetensors`, and `outputs.safetensors`.
-Select four free chips and pass `--h3` to enable the tests.
 
 ```bash
 FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
@@ -75,19 +76,17 @@ The same test file covers callback failure, cache recovery, and queued reset.
 The tests compare media in memory and fail if the local checkpoint or reference files are missing or incompatible.
 Keep reference files and test logs in private storage.
 
-### SGLang H3 device test
-
-The SGLang contract suite has CPU-only tests for external-package routing and engine-adapter ownership.
-Its opt-in generation test runs the native SGLang Diffusion request through four RNGD chips and checks the delivered video and audio.
-Install the SGLang `diffusion` extra, select four chips, and provide a local FL2VA checkpoint:
+For SGLang Diffusion, install the `diffusion` extra and the system `ffmpeg` and `ffprobe` tools.
+The opt-in request uses the same local checkpoint and four-chip selection:
 
 ```bash
+SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
 FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
 FURIOSA_H3_CHECKPOINT=/path/to/MiniMax-H3/FL2VA \
 python -m pytest --h3 integrations/furiosa-opt-sglang/tests/test_minimax_h3.py
 ```
 
-The nightly SGLang H3 job downloads the pinned public FL2VA checkpoint and runs this test with `--h3`. Run it locally only when four RNGD chips are free.
+The ordinary plugin test command does not pass `--h3`; the H3 device test therefore remains opt-in, like the vLLM-Omni H3 tests.
 
 ## Reference outputs
 
@@ -95,7 +94,7 @@ A reference output is what the upstream framework returns for one fixed request,
 A test compares with it when that framework cannot run beside the test, as vLLM-Omni's GPU pipeline cannot run beside an RNGD test.
 It is never our own output, which would only pin today's behavior ([Assert against an oracle](../design/testing.md#assert-against-an-oracle)).
 
-The [H3 reference tests](#h3-reference-tests) use the same tag layout with private files supplied locally.
+The [vLLM-Omni H3 reference test](#test-minimax-h3) uses the same tag layout with private files supplied locally.
 The following workflow applies to checkpoints with a published inventory reference.
 
 Each reference is a release of this repository, tagged `references/<org>--<name>@<revision>` with the first seven characters of the checkpoint revision.

@@ -4,8 +4,8 @@ hide: [toc]
 
 # MiniMax H3
 
-MiniMax H3 generates video with stereo audio from text on four RNGD chips.
-See [Test MiniMax H3](../develop/testing.md#test-minimax-h3) for the Rust tests and opt-in GPU reference comparison.
+This profile documents MiniMax H3 FL2VA through vLLM-Omni and SGLang Diffusion; shared framework setup is in [Diffusion serving](diffusion.md).
+See [Test MiniMax H3](../develop/testing.md#test-minimax-h3) for the engine tests and opt-in framework tests.
 
 ## MiniMaxAI/MiniMax-H3
 
@@ -32,14 +32,25 @@ Returned duration therefore extends beyond the requested five seconds.
 
 ### Serving
 
-Install the serving plugin and point it at the `FL2VA` directory from the checkpoint revision above.
-Both frameworks use one control worker to drive four explicitly selected chips; replace the example chip IDs with yours.
+Install the framework extra from [Installation](../getting-started/installation.md), then point the command at the `FL2VA` directory for the revision above.
+Each framework uses one control worker to drive four selected chips; replace the example chip IDs with yours.
+
+=== "vLLM-Omni"
+
+    Install `furiosa-opt-vllm[omni]` and use eager mode:
+
+    ```bash
+    FURIOSA_VISIBLE_CHIPS=4,5,6,7 vllm serve /path/to/MiniMax-H3/FL2VA \
+      --omni --trust-remote-code --task-type t2va --enforce-eager \
+      --stage-init-timeout 900 --init-timeout 900 \
+      --host 127.0.0.1 --port 8000
+    ```
+
+    The command runs without TeaCache.
 
 === "SGLang Diffusion"
 
-    Follow [Installation](../getting-started/installation.md) and install `furiosa-opt-sglang[diffusion]`.
-    SGLang keeps its control tensors on CPU. The engine owns all four RNGD chips and all H3 compute.
-    Install the system `ffmpeg` and `ffprobe` tools required by SGLang's H3 output path.
+    Install `furiosa-opt-sglang[diffusion]` and the system `ffmpeg` and `ffprobe` tools required by SGLang's output path.
 
     ```bash
     SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
@@ -74,26 +85,12 @@ Both frameworks use one control worker to drive four explicitly selected chips; 
     PY
     ```
 
-    Set `SGLANG_EXTERNAL_MODEL_PACKAGE` so SGLang imports and registers the out-of-tree native pipeline.
-    This selects the Furiosa implementation for `MiniMaxAI/MiniMax-H3` in that process.
-    The custom pipeline retains SGLang's text, timestep, solver and media stages.
+    Set `SGLANG_EXTERNAL_MODEL_PACKAGE` so SGLang registers the out-of-tree pipeline for `MiniMaxAI/MiniMax-H3`.
+    The custom pipeline keeps SGLang's text, timestep, solver, and media orchestration; engine components own the model computations.
 
-=== "vLLM-Omni"
-
-    Follow [Installation](../getting-started/installation.md) and install `furiosa-opt-vllm[omni]`.
-    The command runs without TeaCache.
-
-    ```bash
-    FURIOSA_VISIBLE_CHIPS=4,5,6,7 vllm serve /path/to/MiniMax-H3/FL2VA \
-      --omni --trust-remote-code --task-type t2va --enforce-eager \
-      --stage-init-timeout 900 --init-timeout 900 \
-      --host 127.0.0.1 --port 8000
-    ```
-
-One Omni worker drives all four chips.
-Eager execution is required.
-The framework loads checkpoint code to construct component skeletons, so `--trust-remote-code` is required for this checkpoint.
-The explicit startup timeouts accommodate the observed loading time; they are startup limits, not request latency targets.
+The engine owns H3 computation and all four RNGD chips in both examples.
+vLLM-Omni requires eager execution and `--trust-remote-code` to construct component skeletons from this checkpoint.
+Its startup timeouts accommodate observed loading time; they are startup limits, not request latency targets.
 
 ### TeaCache
 
