@@ -1,4 +1,5 @@
 import asyncio
+import ctypes
 import threading
 from types import SimpleNamespace
 
@@ -34,90 +35,102 @@ class _Transfer:
         self._complete()
 
 
-class _HostStaging:
-    def __init__(self, cache, chips: int, capacity_pages: int) -> None:
-        layer_bytes = [pool.bytes * chips for pool in cache.spec.pools]
-        offsets = []
-        offset = 0
-        for group in cache.spec.groups:
-            for layer in group.layers:
-                offsets.append((layer, offset, layer_bytes[group.pool]))
-                offset += layer_bytes[group.pool]
-        self.device_page_bytes = {
-            layer: cache.spec.pools[group.pool].bytes
-            for group in cache.spec.groups
-            for layer in group.layers
-        }
-        self.layout = SimpleNamespace(
-            page_bytes=offset,
-            capacity_pages=capacity_pages,
-            layers=tuple(
-                SimpleNamespace(byte_offset=byte_offset, page_bytes=page_bytes)
-                for _layer, byte_offset, page_bytes in sorted(offsets)
-            ),
+class _HostBuffer:
+    def __init__(self, allocation: bytearray, start: int, size: int) -> None:
+        self._view = memoryview(allocation)[start : start + size]
+
+    def access(self):
+        return self._view
+
+
+class _EngineLayer:
+    def __init__(self, size: int) -> None:
+        self.size = size
+
+    def __len__(self) -> int:
+        return self.size
+
+
+class _HostBufferPool:
+    MAX_PACKED_ALLOCATION_BYTES = 0
+
+    def __init__(self, buffer_bytes: int, buffer_count: int, *, max_packed_allocation_bytes: int):
+        self.buffer_bytes = buffer_bytes
+        pages_per_region = max(1, max_packed_allocation_bytes // buffer_bytes)
+        self._allocations = []
+        self._buffers = []
+        for first_page in range(0, buffer_count, pages_per_region):
+            page_count = min(pages_per_region, buffer_count - first_page)
+            allocation = bytearray(page_count * buffer_bytes)
+            self._allocations.append(allocation)
+            self._buffers.extend(
+                _HostBuffer(allocation, page * buffer_bytes, buffer_bytes)
+                for page in range(page_count)
+            )
+
+    def regions(self):
+        return tuple(
+            (ctypes.addressof(ctypes.c_ubyte.from_buffer(allocation)), len(allocation))
+            for allocation in self._allocations
         )
-        self._buffer = bytearray(self.layout.page_bytes * capacity_pages)
-        self._available = list(range(capacity_pages))
-        self._next_identifier = 0
+
+    def buffer(self, index: int):
+        return self._buffers[index]
+
+
+class _RecordingCopier:
+    def __init__(self, cache, chips: int) -> None:
+        self.cache = cache
+        self.chips = chips
         self.events: list[tuple[object, ...]] = []
 
-    def host_region_view(self):
-        return SimpleNamespace(view=memoryview(self._buffer))
-
-    def try_acquire(self, count: int):
-        if len(self._available) < count:
-            return None
-        indices = tuple(self._available[:count])
-        del self._available[:count]
-        self._next_identifier += 1
-        return SimpleNamespace(indices=indices, identifier=self._next_identifier)
-
-    def copy_pages(self, _cache, pages_by_layer, reservation, *, to_host: bool):
-        for page_index, host_page in enumerate(reservation.indices):
-            for layer, device_pages in pages_by_layer.items():
-                if page_index >= len(device_pages):
-                    continue
-                layer_layout = self.layout.layers[layer]
-                device_page = device_pages[page_index]
-                host_offset = host_page * self.layout.page_bytes + layer_layout.byte_offset
-                device_offset = device_page * self.device_page_bytes[layer]
-                direction = "hbm-to-host" if to_host else "host-to-hbm"
-                offsets = (device_offset, host_offset) if to_host else (host_offset, device_offset)
-                self.events.append((direction, layer, *offsets))
+    def _copy(self, routes, host_pool, *, to_host: bool):
+        layer_offsets = self.cache.layout().layer_ranges[0]
+        host_page_bytes = host_pool.buffer_bytes
+        for host_page, group_routes in routes:
+            for group_index, device_page in group_routes:
+                group = next(
+                    group for group in self.cache.spec.groups if group.logical_group == group_index
+                )
+                for layer in group.layers:
+                    device_page_bytes = self.cache.spec.pools[
+                        next(
+                            group.pool for group in self.cache.spec.groups if layer in group.layers
+                        )
+                    ].bytes
+                    host_offset = host_page * host_page_bytes + layer_offsets[layer][0]
+                    device_offset = device_page * device_page_bytes
+                    direction = "hbm-to-host" if to_host else "host-to-hbm"
+                    offsets = (
+                        (device_offset, host_offset) if to_host else (host_offset, device_offset)
+                    )
+                    self.events.append((direction, layer, *offsets))
         return _Transfer(lambda: None)
 
-    def begin_transport(self, _reservation) -> None:
+    def copy_out(self, routes, host_pool):
+        return self._copy(routes, host_pool, to_host=True)
+
+    def copy_in(self, routes, host_pool):
+        return self._copy(routes, host_pool, to_host=False)
+
+    def shutdown(self):
         pass
-
-    def complete_transport(self, _reservation) -> None:
-        pass
-
-    def release(self, reservation) -> None:
-        self._available.extend(reservation.indices)
-        self._available.sort()
-
-
-class _TensorView:
-    def as_strided(self, shape, _strides, *, storage_offset=0):
-        result = _TensorView()
-        result.shape = shape
-        result.storage_offset = storage_offset
-        return result
-
-    def view(self, *shape):
-        self.shape = shape
-        return self
 
 
 def _runner(chips: int = 2, page_bytes: int = 24):
     blocks = 100_000
     cache = SimpleNamespace(
         blocks=blocks,
-        layers=[object(), object()],
+        layers=[_EngineLayer(blocks * page_bytes) for _ in range(2)],
         spec=SimpleNamespace(
-            groups=[SimpleNamespace(pool=0, layers=[0, 1])],
+            groups=[SimpleNamespace(pool=0, layers=[0, 1], logical_group=0)],
             pools=[SimpleNamespace(bytes=page_bytes)],
         ),
+    )
+    layer_bytes = page_bytes * chips
+    cache.layout = lambda: SimpleNamespace(
+        buffer_bytes=layer_bytes * len(cache.layers),
+        layer_ranges=[[(0, layer_bytes), (layer_bytes, layer_bytes)]],
     )
 
     class Decoder:
@@ -154,14 +167,25 @@ def test_mooncake_uses_bounded_staging_for_selected_pages(
     import torch
     from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
+    import furiosa_opt_engine as engine
+    import furiosa_opt_engine.cache_transfer as engine_cache_transfer
     import furiosa_opt_vllm.mooncake_transfer as mooncake
 
     page_spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     page_bytes = page_spec.page_size_bytes
     runner, _, blocks = _runner(page_bytes=page_bytes)
-    monkeypatch.setattr(mooncake, "HostStaging", _HostStaging)
-    monkeypatch.setattr(mooncake, "cache_staging_capacity", lambda *_args: 2)
-    monkeypatch.setattr(torch, "frombuffer", lambda *_args, **_kwargs: _TensorView())
+    staging_page_bytes = runner.cache.layout().buffer_bytes
+    _HostBufferPool.MAX_PACKED_ALLOCATION_BYTES = 2 * staging_page_bytes
+    monkeypatch.setattr(engine, "HostBufferPool", _HostBufferPool)
+    copiers = []
+
+    def cache_copier(cache, chips):
+        copier = _RecordingCopier(cache, chips)
+        copiers.append(copier)
+        return copier
+
+    monkeypatch.setattr(engine_cache_transfer, "cache_copier", cache_copier)
+    monkeypatch.setattr(mooncake, "cache_staging_capacity", lambda *_args: 5)
     monkeypatch.setattr(mooncake, "Decoder", runner.model.__class__)
     group = KVCacheGroupSpec(layer_names=["layers.0", "layers.1"], kv_cache_spec=page_spec)
     config = SimpleNamespace(
@@ -174,6 +198,43 @@ def test_mooncake_uses_bounded_staging_for_selected_pages(
     layout = staging.pool.layout
 
     assert staging.pool.layout.capacity_pages < blocks
+    assert [(region.first_page, region.page_count) for region in staging.regions] == [
+        (0, 2),
+        (2, 2),
+        (4, 1),
+    ]
+    registered = SimpleNamespace()
+    registrations = []
+    registration_engine = mooncake._SegmentRegistrationEngine(
+        SimpleNamespace(
+            batch_register_memory=lambda addresses, sizes: (
+                registrations.append((addresses, sizes)) or 0
+            )
+        ),
+        staging,
+        registered,
+    )
+    assert registration_engine.batch_register_memory([], []) == 0
+    assert registrations == [
+        (
+            [region.address for region in staging.regions],
+            [region.size for region in staging.regions],
+        )
+    ]
+    parsed_regions = mooncake._parse_segment_regions(
+        registered.kv_caches_base_addr,
+        registered.block_len_per_layer,
+        registered.kv_block_len_per_layer,
+        registered.registered_layer_names,
+        registered.registered_layer_indices,
+        registered.registered_group_indices,
+    )
+    assert len(parsed_regions) == 2
+    assert [(segment.first_page, segment.page_count) for segment in parsed_regions[0].segments] == [
+        (0, 2),
+        (2, 2),
+        (4, 1),
+    ]
     assert [tuple(layer.view.shape) for layer in staging.layers.values()] == [
         (staging.pool.layout.capacity_pages, page_bytes * 2)
     ] * 2
@@ -181,7 +242,8 @@ def test_mooncake_uses_bounded_staging_for_selected_pages(
     send = staging.try_stage([[1, 2]])
     assert send is not None
     staging.begin_send(send)
-    assert staging.pool.events == [
+    assert len(staging.pool._transport_access[send.reservation.identifier]) == 2
+    assert copiers[0].events == [
         (
             "hbm-to-host",
             layer,
@@ -192,11 +254,14 @@ def test_mooncake_uses_bounded_staging_for_selected_pages(
         for layer in range(2)
     ]
     staging.finish_send(send)
+    assert staging.pool._transport_access == {}
 
     receive = staging.try_receive([[3]])
     assert receive is not None
+    assert len(staging.pool._transport_access[receive.reservation.identifier]) == 1
     assert staging.finish_receive(receive, success=True) is None
-    assert staging.pool.events[-2:] == [
+    assert staging.pool._transport_access == {}
+    assert copiers[0].events[-2:] == [
         (
             "host-to-hbm",
             layer,
@@ -205,6 +270,153 @@ def test_mooncake_uses_bounded_staging_for_selected_pages(
         )
         for layer in range(2)
     ]
+
+
+def _segmented_registration(mooncake, segments):
+    fields = {
+        "kv_caches_base_addr": [],
+        "block_lens": [],
+        "kv_block_lens": [],
+        "registered_layer_names": [],
+        "registered_layer_indices": [],
+        "registered_group_indices": [],
+    }
+    for address, first_page, page_count in segments:
+        pool_region = mooncake._PoolRegion(address, page_count * 8, first_page, page_count)
+        fields["kv_caches_base_addr"].append(address)
+        fields["block_lens"].append(8)
+        fields["kv_block_lens"].append(4)
+        fields["registered_layer_names"].append(
+            mooncake._encode_segment_layer_name("layers.0", pool_region)
+        )
+        fields["registered_layer_indices"].append(0)
+        fields["registered_group_indices"].append(0)
+    return fields
+
+
+def _segmented_builder_inputs(mooncake, source_blocks, destination_blocks):
+    local = _segmented_registration(mooncake, [(0x100000, 0, 2), (0x200000, 2, 2)])
+    remote = _segmented_registration(mooncake, [(0x300000, 0, 1), (0x400000, 1, 3)])
+    worker = SimpleNamespace(
+        kv_caches_base_addr=local["kv_caches_base_addr"],
+        block_len_per_layer=local["block_lens"],
+        kv_block_len_per_layer=local["kv_block_lens"],
+        registered_layer_names=local["registered_layer_names"],
+        registered_layer_indices=local["registered_layer_indices"],
+        registered_group_indices=local["registered_group_indices"],
+        kv_cache_config=SimpleNamespace(transfer_groups=[SimpleNamespace(kv_cache_spec=object())]),
+        _logical_to_kernel_block_ids=lambda groups: groups,
+        _get_sender_transfer_plan=lambda **_kwargs: (True, 0, 0, 4),
+    )
+    metadata = SimpleNamespace(
+        **remote,
+        req_blocks={"request": ("transfer", [destination_blocks])},
+        remote_tp_rank=0,
+        remote_tp_size=1,
+    )
+    local_region = SimpleNamespace(
+        layer_name="layers.0",
+        layer_index=0,
+        group_index=0,
+        base_addr=0x100000,
+        block_len=8,
+        kv_block_len=4,
+    )
+    remote_region = SimpleNamespace(
+        layer_name="layers.0",
+        layer_index=0,
+        group_index=0,
+        base_addr=0x300000,
+        block_len=8,
+        kv_block_len=4,
+    )
+    ready = [("request", SimpleNamespace(local_block_ids=[source_blocks]))]
+    return worker, metadata, ready, [local_region], [remote_region]
+
+
+def test_mooncake_segment_registration_requires_aligned_complete_page_ranges() -> None:
+    import furiosa_opt_vllm.mooncake_transfer as mooncake
+
+    registration = _segmented_registration(mooncake, [(0x100000, 0, 2), (0x200000, 2, 1)])
+    layers = mooncake._parse_segment_regions(
+        registration["kv_caches_base_addr"],
+        registration["block_lens"],
+        registration["kv_block_lens"],
+        registration["registered_layer_names"],
+        registration["registered_layer_indices"],
+        registration["registered_group_indices"],
+    )
+    assert [(segment.first_page, segment.page_count) for segment in layers[0].segments] == [
+        (0, 2),
+        (2, 1),
+    ]
+
+    registration["registered_layer_names"][1] = mooncake._encode_segment_layer_name(
+        "layers.0", mooncake._PoolRegion(0x200000, 8, 3, 1)
+    )
+    with pytest.raises(ValueError, match="gap or overlap"):
+        mooncake._parse_segment_regions(
+            registration["kv_caches_base_addr"],
+            registration["block_lens"],
+            registration["kv_block_lens"],
+            registration["registered_layer_names"],
+            registration["registered_layer_indices"],
+            registration["registered_group_indices"],
+        )
+
+
+def test_mooncake_segmented_builder_intersects_source_and_destination_ranges() -> None:
+    import furiosa_opt_vllm.mooncake_transfer as mooncake
+
+    connector = object.__new__(mooncake.FuriosaMooncakeConnector)
+    inputs = _segmented_builder_inputs(mooncake, [0, 1, 2, 3], [0, 1, 2, 3])
+    source, destination, lengths, errors, error = asyncio.run(
+        connector._build_segmented_transfer_params(*inputs)
+    )
+
+    assert source == [0x100000, 0x100008, 0x200000, 0x200008]
+    assert destination == [0x300000, 0x400000, 0x400008, 0x400010]
+    assert lengths == [4, 4, 4, 4]
+    assert errors == []
+    assert error is None
+
+
+def test_mooncake_segmented_builder_accepts_empty_block_intersection() -> None:
+    import furiosa_opt_vllm.mooncake_transfer as mooncake
+
+    connector = object.__new__(mooncake.FuriosaMooncakeConnector)
+    inputs = _segmented_builder_inputs(mooncake, [], [])
+
+    assert asyncio.run(connector._build_segmented_transfer_params(*inputs)) == (
+        [],
+        [],
+        [],
+        [],
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("source_blocks", "destination_blocks"),
+    [([4], [0]), ([0], [4])],
+)
+def test_mooncake_segmented_builder_rejects_blocks_outside_registered_regions(
+    source_blocks: list[int], destination_blocks: list[int]
+) -> None:
+    import furiosa_opt_vllm.mooncake_transfer as mooncake
+
+    connector = object.__new__(mooncake.FuriosaMooncakeConnector)
+    inputs = _segmented_builder_inputs(mooncake, source_blocks, destination_blocks)
+
+    source, destination, lengths, errors, error = asyncio.run(
+        connector._build_segmented_transfer_params(*inputs)
+    )
+
+    assert source == []
+    assert destination == []
+    assert lengths == []
+    assert errors == ["request"]
+    assert "outside registered HostBufferPool regions" in error
 
 
 def test_connector_rewrites_native_send_and_receive_metadata(
