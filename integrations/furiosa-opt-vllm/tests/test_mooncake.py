@@ -52,21 +52,14 @@ class _EngineLayer:
 
 
 class _HostBufferPool:
-    MAX_PACKED_ALLOCATION_BYTES = 0
-
-    def __init__(self, buffer_bytes: int, buffer_count: int, *, max_packed_allocation_bytes: int):
+    def __init__(self, buffer_bytes: int, buffer_count: int):
         self.buffer_bytes = buffer_bytes
-        pages_per_region = max(1, max_packed_allocation_bytes // buffer_bytes)
         self._allocations = []
         self._buffers = []
-        for first_page in range(0, buffer_count, pages_per_region):
-            page_count = min(pages_per_region, buffer_count - first_page)
-            allocation = bytearray(page_count * buffer_bytes)
+        for _ in range(buffer_count):
+            allocation = bytearray(buffer_bytes)
             self._allocations.append(allocation)
-            self._buffers.extend(
-                _HostBuffer(allocation, page * buffer_bytes, buffer_bytes)
-                for page in range(page_count)
-            )
+            self._buffers.append(_HostBuffer(allocation, 0, buffer_bytes))
 
     def regions(self):
         return tuple(
@@ -174,8 +167,6 @@ def test_mooncake_uses_bounded_staging_for_selected_pages(
     page_spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     page_bytes = page_spec.page_size_bytes
     runner, _, blocks = _runner(page_bytes=page_bytes)
-    staging_page_bytes = runner.cache.layout().buffer_bytes
-    _HostBufferPool.MAX_PACKED_ALLOCATION_BYTES = 2 * staging_page_bytes
     monkeypatch.setattr(engine, "HostBufferPool", _HostBufferPool)
     copiers = []
 
@@ -199,9 +190,7 @@ def test_mooncake_uses_bounded_staging_for_selected_pages(
 
     assert staging.pool.layout.capacity_pages < blocks
     assert [(region.first_page, region.page_count) for region in staging.regions] == [
-        (0, 2),
-        (2, 2),
-        (4, 1),
+        (page, 1) for page in range(5)
     ]
     registered = SimpleNamespace()
     registrations = []
@@ -231,12 +220,10 @@ def test_mooncake_uses_bounded_staging_for_selected_pages(
     )
     assert len(parsed_regions) == 2
     assert [(segment.first_page, segment.page_count) for segment in parsed_regions[0].segments] == [
-        (0, 2),
-        (2, 2),
-        (4, 1),
+        (page, 1) for page in range(5)
     ]
     assert [tuple(layer.view.shape) for layer in staging.layers.values()] == [
-        (staging.pool.layout.capacity_pages, page_bytes * 2)
+        (1, page_bytes * 2)
     ] * 2
 
     send = staging.try_stage([[1, 2]])
