@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io;
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -51,16 +50,8 @@ pub(super) struct Chunk {
 
 pub(super) struct TransferPage {
     pub(super) buffer_index: usize,
-    pub(super) allocation_index: usize,
     pub(super) buffer: PyHostBuffer,
     pub(super) routes: Vec<(usize, u32)>,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct AllocationTransfer {
-    layer: usize,
-    host: Range<usize>,
-    device: Range<usize>,
 }
 
 struct Job {
@@ -239,54 +230,28 @@ impl Chunk {
                 vec![pages]
             };
         }
-        let mut allocations = HashSet::with_capacity(pages.len());
-        let shared_allocation = pages
-            .iter()
-            .any(|page| !allocations.insert(page.allocation_index));
-        if shared_allocation {
-            let mut by_allocation = BTreeMap::<usize, Vec<TransferPage>>::new();
-            for page in pages {
-                by_allocation
-                    .entry(page.allocation_index)
-                    .or_default()
-                    .push(page);
-            }
-            let mut chunks = Vec::new();
-            for mut pages in by_allocation.into_values() {
-                pages.sort_unstable_by_key(|page| page.buffer_index);
-                let mut chunk = Vec::with_capacity(COPY_CHUNK_BLOCKS);
-                let mut buffer_indices = HashSet::with_capacity(COPY_CHUNK_BLOCKS);
-                for page in pages {
-                    if chunk.len() == COPY_CHUNK_BLOCKS
-                        || buffer_indices.contains(&page.buffer_index)
-                    {
-                        chunks.push(std::mem::replace(
-                            &mut chunk,
-                            Vec::with_capacity(COPY_CHUNK_BLOCKS),
-                        ));
-                        buffer_indices.clear();
-                    }
-                    buffer_indices.insert(page.buffer_index);
-                    chunk.push(page);
-                }
-                if !chunk.is_empty() {
-                    chunks.push(chunk);
-                }
-            }
-            return chunks;
-        }
         let mut chunks = Vec::<Vec<TransferPage>>::new();
+        let mut buffer_indices = HashSet::with_capacity(COPY_CHUNK_BLOCKS);
         for page in pages {
-            match chunks.last_mut() {
-                Some(last) if last.len() < COPY_CHUNK_BLOCKS => {
-                    last.push(page);
-                }
-                _ => chunks.push(vec![page]),
+            let duplicate_buffer = buffer_indices.contains(&page.buffer_index);
+            if chunks
+                .last()
+                .is_some_and(|chunk| chunk.len() == COPY_CHUNK_BLOCKS || duplicate_buffer)
+            {
+                buffer_indices.clear();
             }
+            if chunks
+                .last()
+                .is_none_or(|chunk| chunk.len() == COPY_CHUNK_BLOCKS || duplicate_buffer)
+            {
+                chunks.push(Vec::with_capacity(COPY_CHUNK_BLOCKS));
+            }
+            buffer_indices.insert(page.buffer_index);
+            chunks.last_mut().expect("a page starts a chunk").push(page);
         }
-        // Lock multiple host allocations by index to prevent lock cycles.
+        // Consecutive pages in each two-page batch lock by slot index to prevent cycles.
         for chunk in &mut chunks {
-            chunk.sort_unstable_by_key(|page| page.allocation_index);
+            chunk.sort_unstable_by_key(|page| page.buffer_index);
         }
         chunks
     }
@@ -315,15 +280,6 @@ impl Chunk {
     fn transfer(&self, executor: &tokio::runtime::Runtime, core: &Core) -> io::Result<()> {
         if self.coalesced {
             return self.transfer_coalesced(executor, core);
-        }
-        // Use the shared-allocation path even for one page so its allocation mutex is released
-        // after DMA submission; another page in the same allocation can then submit concurrently.
-        if self.pages.first().is_some_and(|first| {
-            self.pages
-                .iter()
-                .all(|page| page.allocation_index == first.allocation_index)
-        }) {
-            return self.transfer_shared_allocation(executor, core);
         }
         let _accesses = self
             .pages
@@ -430,88 +386,6 @@ impl Chunk {
         }
     }
 
-    /// Submit every disjoint page range in one pinned allocation as one scatter transfer.
-    fn transfer_shared_allocation(
-        &self,
-        executor: &tokio::runtime::Runtime,
-        core: &Core,
-    ) -> io::Result<()> {
-        let transfers = allocation_transfers(
-            &self.pages,
-            &core.layout.groups,
-            &core.layout.layers,
-            self.layer_id,
-        )?;
-        let mut buffer_indices = HashSet::with_capacity(self.pages.len());
-        let _accesses = self
-            .pages
-            .iter()
-            .filter(|page| buffer_indices.insert(page.buffer_index))
-            .map(|page| page.buffer.acquire_dma())
-            .collect::<io::Result<Vec<_>>>()?;
-
-        // Keep the allocation mutex only through descriptor submission. These per-page DMA
-        // guards remain live through `block_on`, so the same pages stay protected while disjoint
-        // page ranges in this allocation can submit and complete concurrently.
-        if self.loading {
-            let submitted = {
-                let host = self.pages[0]
-                    .buffer
-                    .memory
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let mut pairs = Vec::with_capacity(transfers.len());
-                let mut aliases = transfers
-                    .iter()
-                    .map(|transfer| {
-                        core.layers[transfer.layer]
-                            .alias(..)
-                            .map_err(io::Error::other)
-                    })
-                    .collect::<io::Result<Vec<_>>>()?;
-                for (transfer, alias) in transfers.iter().zip(&mut aliases) {
-                    let source = host
-                        .slice(transfer.host.clone())
-                        .map_err(io::Error::other)?;
-                    let destination = alias
-                        .slice_mut(.., transfer.device.clone())
-                        .map_err(io::Error::other)?;
-                    pairs.push((source, destination));
-                }
-                let mut context = core.lock_context();
-                context.device.pdma.to_hbm(pairs).submit()
-            };
-            executor.block_on(submitted).map_err(io::Error::other)
-        } else {
-            let submitted = {
-                let mut host = self.pages[0]
-                    .buffer
-                    .memory
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let mut pairs = Vec::with_capacity(transfers.len());
-                let mut rest = host.slice_mut(..).map_err(io::Error::other)?;
-                let mut allocation_cursor = 0;
-                for transfer in &transfers {
-                    let (destination, tail) = take_host_range(
-                        rest,
-                        &mut allocation_cursor,
-                        &transfer.host,
-                        |rest, bytes| rest.split_at(bytes).map_err(io::Error::other),
-                    )?;
-                    let source = core.layers[transfer.layer]
-                        .slice(.., transfer.device.clone())
-                        .map_err(io::Error::other)?;
-                    pairs.push((source, destination));
-                    rest = tail;
-                }
-                let mut context = core.lock_context();
-                context.device.pdma.to_host(pairs).submit()
-            };
-            executor.block_on(submitted).map_err(io::Error::other)
-        }
-    }
-
     fn transfer_coalesced(
         &self,
         executor: &tokio::runtime::Runtime,
@@ -528,15 +402,8 @@ impl Chunk {
         if layout.bytes == 0 {
             return Ok(());
         }
-        let windows =
-            layout.window_ranges(crate::host_buffer_pool::MAX_PACKED_ALLOCATION_LIMIT_BYTES)?;
-        let stage_bytes = windows
-            .iter()
-            .map(|range| range.end - range.start)
-            .max()
-            .ok_or_else(|| io::Error::other("cache staging layout has no windows"))?;
         let mut stages = (0..core.layout.chips)
-            .map(|_| HostBuffer::zero(stage_bytes))
+            .map(|_| HostBuffer::zero(layout.bytes))
             .collect::<Vec<_>>();
         if stages.iter().any(|stage| !stage.is_pinned()) {
             return Err(io::Error::other(
@@ -544,108 +411,104 @@ impl Chunk {
             ));
         }
 
-        for range in windows {
-            let window = layout.window(range)?;
-            if self.loading {
-                Self::for_each_buffer_group(pages, &window.items, |page, items| {
-                    let _access = page.buffer.acquire_dma()?;
-                    let memory = page
-                        .buffer
-                        .memory
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    let source_view = memory
-                        .slice(page.buffer.bytes.clone())
-                        .map_err(io::Error::other)?;
-                    let source = source_view.bytes().map_err(io::Error::other)?;
-                    for item in items {
-                        item.place(&mut stages, &source)?;
-                    }
-                    // Staging now owns the load snapshot; release the host buffer before DMA.
-                    Ok(())
-                })?;
-            }
+        if self.loading {
+            Self::for_each_buffer_group(pages, &layout.items, |page, items| {
+                let _access = page.buffer.acquire_dma()?;
+                let memory = page
+                    .buffer
+                    .memory
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let source_view = memory
+                    .slice(page.buffer.bytes.clone())
+                    .map_err(io::Error::other)?;
+                let source = source_view.bytes().map_err(io::Error::other)?;
+                for item in items {
+                    item.place(&mut stages, &source)?;
+                }
+                // Staging now owns the load snapshot; release the host buffer before DMA.
+                Ok(())
+            })?;
 
-            if self.loading {
-                let mut pairs = Vec::with_capacity(window.segments.len() * core.layout.chips);
-                // Keep each HBM alias alive for the mutable slice submitted in its pair.
-                let mut aliases = Vec::with_capacity(window.segments.len() * core.layout.chips);
-                for _ in 0..core.layout.chips {
-                    for segment in &window.segments {
-                        aliases.push(
-                            core.layers[segment.layer]
-                                .alias(..)
-                                .map_err(io::Error::other)?,
-                        );
-                    }
+            let mut pairs = Vec::with_capacity(layout.segments.len() * core.layout.chips);
+            // Keep each HBM alias alive for the mutable slice submitted in its pair.
+            let mut aliases = Vec::with_capacity(layout.segments.len() * core.layout.chips);
+            for _ in 0..core.layout.chips {
+                for segment in &layout.segments {
+                    aliases.push(
+                        core.layers[segment.layer]
+                            .alias(..)
+                            .map_err(io::Error::other)?,
+                    );
                 }
-                let mut aliases = aliases.iter_mut();
-                for (chip, stage) in stages.iter().enumerate() {
-                    for segment in &window.segments {
-                        let source = stage
-                            .slice(segment.stage.clone())
-                            .map_err(io::Error::other)?;
-                        let destination = aliases
-                            .next()
-                            .expect("one alias per segment and chip")
-                            .slice_mut(chip, segment.device.clone())
-                            .map_err(io::Error::other)?;
-                        pairs.push((source, destination));
-                    }
-                }
-                let submitted = {
-                    let mut context = core.lock_context();
-                    context.device.pdma.to_hbm(pairs).submit()
-                };
-                executor.block_on(submitted).map_err(io::Error::other)?;
-            } else {
-                let mut pairs = Vec::with_capacity(window.segments.len() * core.layout.chips);
-                for (chip, stage) in stages.iter_mut().enumerate() {
-                    let mut rest = stage.slice_mut(..).map_err(io::Error::other)?;
-                    let mut cursor = 0;
-                    for segment in &window.segments {
-                        let source = core.layers[segment.layer]
-                            .slice(chip, segment.device.clone())
-                            .map_err(io::Error::other)?;
-                        let gap =
-                            segment.stage.start.checked_sub(cursor).ok_or_else(|| {
-                                io::Error::other("cache staging segments overlap")
-                            })?;
-                        let (before, tail) = rest.split_at(gap).map_err(io::Error::other)?;
-                        drop(before);
-                        let size = segment.stage.len();
-                        let (destination, tail) = tail.split_at(size).map_err(io::Error::other)?;
-                        rest = tail;
-                        cursor = segment.stage.end;
-                        pairs.push((source, destination));
-                    }
-                    if cursor != window.bytes {
-                        return Err(io::Error::other("cache staging has unrouted bytes"));
-                    }
-                }
-                let submitted = {
-                    let mut context = core.lock_context();
-                    context.device.pdma.to_host(pairs).submit()
-                };
-                executor.block_on(submitted).map_err(io::Error::other)?;
-
-                Self::for_each_buffer_group(pages, &window.items, |page, items| {
-                    let _access = page.buffer.acquire_dma()?;
-                    let mut memory = page
-                        .buffer
-                        .memory
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    let destination = memory
-                        .slice_mut(page.buffer.bytes.clone())
-                        .map_err(io::Error::other)?;
-                    let mut destination = destination.into_bytes().map_err(io::Error::other)?;
-                    for item in items {
-                        item.take(&stages, &mut destination)?;
-                    }
-                    Ok(())
-                })?;
             }
+            let mut aliases = aliases.iter_mut();
+            for (chip, stage) in stages.iter().enumerate() {
+                for segment in &layout.segments {
+                    let source = stage
+                        .slice(segment.stage.clone())
+                        .map_err(io::Error::other)?;
+                    let destination = aliases
+                        .next()
+                        .expect("one alias per segment and chip")
+                        .slice_mut(chip, segment.device.clone())
+                        .map_err(io::Error::other)?;
+                    pairs.push((source, destination));
+                }
+            }
+            let submitted = {
+                let mut context = core.lock_context();
+                context.device.pdma.to_hbm(pairs).submit()
+            };
+            executor.block_on(submitted).map_err(io::Error::other)?;
+        } else {
+            let mut pairs = Vec::with_capacity(layout.segments.len() * core.layout.chips);
+            for (chip, stage) in stages.iter_mut().enumerate() {
+                let mut rest = stage.slice_mut(..).map_err(io::Error::other)?;
+                let mut cursor = 0;
+                for segment in &layout.segments {
+                    let source = core.layers[segment.layer]
+                        .slice(chip, segment.device.clone())
+                        .map_err(io::Error::other)?;
+                    let gap = segment
+                        .stage
+                        .start
+                        .checked_sub(cursor)
+                        .ok_or_else(|| io::Error::other("cache staging segments overlap"))?;
+                    let (before, tail) = rest.split_at(gap).map_err(io::Error::other)?;
+                    drop(before);
+                    let size = segment.stage.len();
+                    let (destination, tail) = tail.split_at(size).map_err(io::Error::other)?;
+                    rest = tail;
+                    cursor = segment.stage.end;
+                    pairs.push((source, destination));
+                }
+                if cursor != layout.bytes {
+                    return Err(io::Error::other("cache staging has unrouted bytes"));
+                }
+            }
+            let submitted = {
+                let mut context = core.lock_context();
+                context.device.pdma.to_host(pairs).submit()
+            };
+            executor.block_on(submitted).map_err(io::Error::other)?;
+
+            Self::for_each_buffer_group(pages, &layout.items, |page, items| {
+                let _access = page.buffer.acquire_dma()?;
+                let mut memory = page
+                    .buffer
+                    .memory
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let destination = memory
+                    .slice_mut(page.buffer.bytes.clone())
+                    .map_err(io::Error::other)?;
+                let mut destination = destination.into_bytes().map_err(io::Error::other)?;
+                for item in items {
+                    item.take(&stages, &mut destination)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -694,69 +557,6 @@ fn transfer_ranges(
         layer.host_range.clone(),
         layer_range(layer.page_bytes, block)?,
     ))
-}
-
-fn allocation_transfers(
-    pages: &[TransferPage],
-    groups: &[Range<usize>],
-    layers: &[LayerLayout],
-    layer_id: Option<usize>,
-) -> io::Result<Vec<AllocationTransfer>> {
-    let mut transfers = Vec::new();
-    for page in pages {
-        for &(group, block) in &page.routes {
-            let group_layers = groups
-                .get(group)
-                .ok_or_else(|| io::Error::other("cache copy names an unknown group"))?;
-            for layer_index in group_layers.clone() {
-                let layer = layers
-                    .get(layer_index)
-                    .ok_or_else(|| io::Error::other("cache copy names an unknown layer"))?;
-                if layer_id.is_some_and(|selected| selected != layer.id) {
-                    continue;
-                }
-                let (relative_host, device) = transfer_ranges(layer, block)?;
-                transfers.push(AllocationTransfer {
-                    layer: layer_index,
-                    host: buffer_range(page, relative_host)?,
-                    device,
-                });
-            }
-        }
-    }
-    transfers.sort_unstable_by_key(|transfer| transfer.host.start);
-    if transfers
-        .windows(2)
-        .any(|pair| pair[0].host.end > pair[1].host.start)
-    {
-        return Err(io::Error::other("host allocation ranges overlap"));
-    }
-    Ok(transfers)
-}
-
-fn next_host_range(cursor: &mut usize, host: &Range<usize>) -> io::Result<(usize, usize)> {
-    let gap = host
-        .start
-        .checked_sub(*cursor)
-        .ok_or_else(|| io::Error::other("host allocation ranges overlap"))?;
-    let bytes = host
-        .end
-        .checked_sub(host.start)
-        .ok_or_else(|| io::Error::other("host allocation range is reversed"))?;
-    *cursor = host.end;
-    Ok((gap, bytes))
-}
-
-fn take_host_range<T>(
-    rest: T,
-    cursor: &mut usize,
-    range: &Range<usize>,
-    mut split_at: impl FnMut(T, usize) -> io::Result<(T, T)>,
-) -> io::Result<(T, T)> {
-    let (gap, bytes) = next_host_range(cursor, range)?;
-    let (before, tail) = split_at(rest, gap)?;
-    drop(before);
-    split_at(tail, bytes)
 }
 
 fn layer_range(page_bytes: usize, block: u32) -> io::Result<std::ops::Range<usize>> {
@@ -968,19 +768,10 @@ mod tests {
     use super::*;
 
     fn page(buffer_index: usize, routes: Vec<(usize, u32)>) -> TransferPage {
-        page_in_allocation(buffer_index, buffer_index, routes)
-    }
-
-    fn page_in_allocation(
-        buffer_index: usize,
-        allocation_index: usize,
-        routes: Vec<(usize, u32)>,
-    ) -> TransferPage {
         use crate::tensor::BufferAccess;
 
         TransferPage {
             buffer_index,
-            allocation_index,
             buffer: PyHostBuffer::from_shared(
                 Arc::new(Mutex::new(HostBuffer::from_vec(vec![0; 16]))),
                 0..16,
@@ -1068,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn page_batches_keep_distinct_allocations_together() {
+    fn consecutive_page_batches_are_sorted_by_slot_for_locking() {
         let pages = vec![
             page(9, vec![(0, 9)]),
             page(3, vec![(0, 3)]),
@@ -1096,189 +887,51 @@ mod tests {
     }
 
     #[test]
-    fn pages_in_one_allocation_share_bounded_scatter_chunks() {
+    fn ordinary_batches_contain_at_most_two_pages() {
         let chunks = Chunk::partition_pages(
             vec![
-                page_in_allocation(0, 0, vec![(0, 0)]),
-                page_in_allocation(1, 0, vec![(0, 1)]),
-                page_in_allocation(2, 0, vec![(0, 2)]),
-                page_in_allocation(3, 0, vec![(0, 3)]),
-                page_in_allocation(4, 0, vec![(0, 4)]),
-                page_in_allocation(5, 1, vec![(0, 5)]),
+                page(0, vec![(0, 0)]),
+                page(1, vec![(0, 1)]),
+                page(2, vec![(0, 2)]),
+                page(3, vec![(0, 3)]),
+                page(4, vec![(0, 4)]),
+                page(5, vec![(0, 5)]),
             ],
             false,
         );
 
-        assert_eq!(chunks.len(), 4);
-        assert_eq!(
-            chunks.iter().map(Vec::len).collect::<Vec<_>>(),
-            [2, 2, 1, 1]
-        );
-        for chunk in &chunks[..3] {
-            assert!(chunk.iter().all(|page| page.allocation_index == 0));
-        }
-        assert_eq!(chunks[3][0].allocation_index, 1);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2, 2]);
         assert_eq!(chunks[0][0].buffer_index, 0);
         assert_eq!(chunks[0][1].buffer_index, 1);
         assert_eq!(chunks[1][0].buffer_index, 2);
         assert_eq!(chunks[1][1].buffer_index, 3);
         assert_eq!(chunks[2][0].buffer_index, 4);
+        assert_eq!(chunks[2][1].buffer_index, 5);
     }
 
     #[test]
-    fn shared_allocation_chunks_never_repeat_a_buffer() {
+    fn repeated_buffer_ends_a_batch_to_avoid_double_locking() {
         let chunks = Chunk::partition_pages(
             vec![
-                page_in_allocation(1, 0, vec![(0, 1)]),
-                page_in_allocation(1, 0, vec![(0, 10)]),
-                page_in_allocation(2, 0, vec![(0, 2)]),
+                page(1, vec![(0, 1)]),
+                page(1, vec![(0, 10)]),
+                page(2, vec![(0, 2)]),
             ],
             false,
         );
 
         assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 1);
+        assert_eq!(chunks[1].len(), 2);
         for chunk in chunks {
             assert!(chunk.len() <= COPY_CHUNK_BLOCKS);
-            assert!(chunk.iter().all(|page| page.allocation_index == 0));
             let indices = chunk
                 .iter()
                 .map(|page| page.buffer_index)
                 .collect::<HashSet<_>>();
             assert_eq!(indices.len(), chunk.len());
         }
-    }
-
-    #[test]
-    fn shared_allocation_pages_map_to_disjoint_host_ranges() {
-        use crate::tensor::BufferAccess;
-
-        let memory = Arc::new(Mutex::new(HostBuffer::from_vec(vec![0; 32])));
-        let pages = [0, 1].map(|index| TransferPage {
-            buffer_index: index,
-            allocation_index: 0,
-            buffer: PyHostBuffer::from_shared(
-                Arc::clone(&memory),
-                index * 16..(index + 1) * 16,
-                Some(Arc::new(BufferAccess::default())),
-            ),
-            routes: vec![(0, index as u32)],
-        });
-        assert!(Arc::ptr_eq(
-            &pages[0].buffer.memory,
-            &pages[1].buffer.memory
-        ));
-
-        let layer = LayerLayout {
-            id: 0,
-            page_bytes: 4,
-            host_range: 4..8,
-        };
-        let (host_range, device_range) = transfer_ranges(&layer, 3).unwrap();
-
-        assert_eq!(buffer_range(&pages[0], host_range.clone()).unwrap(), 4..8);
-        assert_eq!(buffer_range(&pages[1], host_range).unwrap(), 20..24);
-        assert_eq!(device_range, 12..16);
-    }
-
-    #[test]
-    fn shared_allocation_routes_map_each_page_and_layer_once() {
-        use crate::tensor::BufferAccess;
-
-        let memory = Arc::new(Mutex::new(HostBuffer::from_vec(vec![0; 16])));
-        let page = |buffer_index, block| TransferPage {
-            buffer_index,
-            allocation_index: 0,
-            buffer: PyHostBuffer::from_shared(
-                Arc::clone(&memory),
-                buffer_index * 8..(buffer_index + 1) * 8,
-                Some(Arc::new(BufferAccess::default())),
-            ),
-            routes: vec![(0, block)],
-        };
-        let pages = [page(0, 1), page(1, 3)];
-        let groups = [0..2];
-        let layers = [
-            LayerLayout {
-                id: 0,
-                page_bytes: 4,
-                host_range: 0..4,
-            },
-            LayerLayout {
-                id: 1,
-                page_bytes: 4,
-                host_range: 4..8,
-            },
-        ];
-
-        let transfers = allocation_transfers(&pages, &groups, &layers, None).unwrap();
-
-        assert_eq!(
-            transfers,
-            [
-                AllocationTransfer {
-                    layer: 0,
-                    host: 0..4,
-                    device: 4..8,
-                },
-                AllocationTransfer {
-                    layer: 1,
-                    host: 4..8,
-                    device: 4..8,
-                },
-                AllocationTransfer {
-                    layer: 0,
-                    host: 8..12,
-                    device: 12..16,
-                },
-                AllocationTransfer {
-                    layer: 1,
-                    host: 12..16,
-                    device: 12..16,
-                },
-            ]
-        );
-
-        let layer_transfers = allocation_transfers(&pages, &groups, &layers, Some(1)).unwrap();
-        assert_eq!(
-            layer_transfers,
-            [
-                AllocationTransfer {
-                    layer: 1,
-                    host: 4..8,
-                    device: 4..8,
-                },
-                AllocationTransfer {
-                    layer: 1,
-                    host: 12..16,
-                    device: 12..16,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn shared_allocation_ranges_consume_gaps_before_each_page() {
-        use std::collections::VecDeque;
-
-        let mut cursor = 0;
-        let mut rest = VecDeque::from_iter(0..32);
-        let mut destinations = Vec::new();
-        for range in [4..8, 20..24] {
-            let (destination, tail) =
-                take_host_range(rest, &mut cursor, &range, |mut rest, bytes| {
-                    if bytes > rest.len() {
-                        return Err(io::Error::other("range exceeds test buffer"));
-                    }
-                    let tail = rest.split_off(bytes);
-                    Ok((rest, tail))
-                })
-                .unwrap();
-            destinations.push(destination.into_iter().collect::<Vec<_>>());
-            rest = tail;
-        }
-        assert_eq!(destinations, [vec![4, 5, 6, 7], vec![20, 21, 22, 23]]);
-        assert_eq!(cursor, 24);
-        assert!(next_host_range(&mut cursor, &(16..20)).is_err());
     }
 
     #[test]

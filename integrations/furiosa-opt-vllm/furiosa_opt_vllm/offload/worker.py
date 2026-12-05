@@ -331,7 +331,6 @@ class Host(OffloadingWorker):
             self.host_cache = engine.HostBufferPool(
                 self.layout.buffer_bytes,
                 self.chunks * self.blocks,
-                max_packed_allocation_bytes=engine.HostBufferPool.MAX_PACKED_ALLOCATION_BYTES,
             )
             self.engine_id = spec.config.engine_id
             self.jobs = Jobs()

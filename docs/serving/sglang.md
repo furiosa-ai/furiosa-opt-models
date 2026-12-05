@@ -75,9 +75,9 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
   --hicache-mem-layout page_first --hicache-storage-backend mooncake
 ```
 
-SGLang keeps its HiCache page selection, worker pool and keys. The adapter passes page addresses directly to Mooncake; RNGD HBM↔host movement uses engine PDMA. Each page stays contiguous within one allocation, while the full pool may span several allocations. See [Copier and host pools](../engine/frameworks.md#copier-and-host-pools) for allocation details and [Mooncake Store copy behavior](index.md#share-kv-pages-with-mooncake-store) for TCP and SSD copy limits.
+SGLang keeps its HiCache page selection, worker pool and keys. The adapter passes page addresses directly to Mooncake; RNGD HBM↔host movement uses engine PDMA. Each host page has its own pinned allocation. See [Copier and host pools](../engine/frameworks.md#copier-and-host-pools) for allocation details and [Mooncake Store copy behavior](index.md#share-kv-pages-with-mooncake-store) for TCP and SSD copy limits.
 
-The adapter supports one rank-local engine KV host pool with causal full-attention or sliding-window pages. Reuse requires matching model, cache format and parallel layout. SGLang's cross-TP `should_split_heads` path and sidecar pools are unsupported because the engine adapter exposes only its current KV page layout. Standalone storage is unsupported because the engine owns the registered host memory. SGLang is pinned to 0.5.22; the optional Mooncake dependency is `>=0.3.12,<0.4.0`. SSD offload requires a Mooncake build that supports `enable_ssd_offload`.
+The adapter supports one rank-local engine KV host pool registered as SGLang's FULL HiCache component. Windowed engine groups can be routed when they are part of that pool. The adapter does not provide SGLang's separate native SWA HiCache component. Reuse requires matching model, cache format and parallel layout. SGLang's cross-TP `should_split_heads` path and sidecar pools are unsupported because the engine adapter exposes only its current KV page layout. Standalone storage is unsupported because the engine owns the registered host memory. SGLang is pinned to 0.5.22; the optional Mooncake dependency is `>=0.3.12,<0.4.0`. SSD offload requires a Mooncake build that supports `enable_ssd_offload`.
 
 ### Coalesce page restores
 

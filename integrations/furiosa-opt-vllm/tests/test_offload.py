@@ -334,20 +334,11 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
             pass
 
     class FakeHostBufferPool:
-        MAX_PACKED_ALLOCATION_BYTES = 256 << 20
-
         @staticmethod
         def buffer_count_for_budget(buffer_bytes: int, budget_bytes: int) -> int:
             return budget_bytes // buffer_bytes
 
-        def __init__(
-            self,
-            _buffer_bytes: int,
-            _buffer_count: int,
-            *,
-            max_packed_allocation_bytes: int | None = None,
-        ) -> None:
-            assert max_packed_allocation_bytes in (None, self.MAX_PACKED_ALLOCATION_BYTES)
+        def __init__(self, _buffer_bytes: int, _buffer_count: int) -> None:
             pass
 
     monkeypatch.setattr(worker.engine, "Copier", FakeCopier)
@@ -437,7 +428,7 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
 def test_vllm_host_requires_budget_for_every_offload_page(
     monkeypatch, budget_bytes: int, fits: bool
 ) -> None:
-    allocations: list[tuple[int, int, int | None]] = []
+    allocations: list[tuple[int, int]] = []
     shutdowns: list[str] = []
 
     class Copier:
@@ -448,20 +439,12 @@ def test_vllm_host_requires_budget_for_every_offload_page(
             shutdowns.append("copier")
 
     class HostBufferPool:
-        MAX_PACKED_ALLOCATION_BYTES = 256 << 20
-
         @staticmethod
         def buffer_count_for_budget(buffer_bytes: int, budget: int) -> int:
             return budget // buffer_bytes
 
-        def __init__(
-            self,
-            buffer_bytes: int,
-            buffer_count: int,
-            *,
-            max_packed_allocation_bytes: int,
-        ) -> None:
-            allocations.append((buffer_bytes, buffer_count, max_packed_allocation_bytes))
+        def __init__(self, buffer_bytes: int, buffer_count: int) -> None:
+            allocations.append((buffer_bytes, buffer_count))
 
     monkeypatch.setattr(worker.engine, "Copier", Copier, raising=False)
     monkeypatch.setattr(worker.engine, "HostBufferPool", HostBufferPool, raising=False)
@@ -504,7 +487,7 @@ def test_vllm_host_requires_budget_for_every_offload_page(
 
     if fits:
         host = worker.Host(cache, 1, spec, SimpleNamespace(), cache_config, (0,))
-        assert allocations == [(8, 4, 256 << 20)]
+        assert allocations == [(8, 4)]
         host.shutdown()
     else:
         with pytest.raises(ValueError, match="exceed the host page budget"):

@@ -50,6 +50,7 @@ The complete conditions are in each plugin: [`greedy` in vLLM](https://github.co
 
 The framework owns request lifetimes and block assignments; the engine owns the cache's device storage.
 Evicting a request releases its block assignments, not the cache allocation, and SGLang's offload and relocation copy token rows without moving the allocation.
+Within each layer's allocation, block `b` starts at byte offset `b * page_bytes`; the device block table stores signed 32-bit byte offsets, so cache validation limits each layer span to 2 GiB.
 
 ## Offload cache pages
 
@@ -57,13 +58,13 @@ Framework adapters own cache selection, keys, eviction and tier lifecycle. They 
 
 ### Copier and host pools
 
-`Cache.layout()` derives a `TransferLayout` from the cache's logical groups, per-layer page sizes and chip count. Pass an ordered subset of logical group IDs to select groups or set their transfer order; groups sharing one block table are packed together. `Copier(cache)` uses all groups in ascending logical-group ID order; pass a selected layout as `Copier(cache, layout=layout)`. `copy_in` and `copy_out` copy every layer in each route by default; set `layer_id` when a framework restores or stores layers independently. `HostBufferPool(layout.buffer_bytes, count)` owns equal-sized logical pinned buffers. `HostBufferPool.buffer_count_for_budget(page_bytes, budget_bytes)` returns `budget_bytes // page_bytes`, so exposed cache pages never exceed the framework budget. Set `max_packed_allocation_bytes=256 MiB` to pack the largest whole number of pages that fits in each allocation. The final allocation contains only its remaining pages, with no unused tail. A page larger than 256 MiB gets one contiguous allocation at its exact size. Such large pages may exceed runtime or driver allocation limits. THP prefaulting is best-effort and does not guarantee physically contiguous DMA memory. The pool checks byte size at copy submission but does not retain the transfer layout. One copier can serve multiple pools with independent capacities and lifetimes.
+`Cache.layout()` derives a `TransferLayout` from the cache's logical groups, per-layer page sizes and chip count. Pass an ordered subset of logical group IDs to select groups or set their transfer order; groups sharing one block table are packed together. `Copier(cache)` uses all groups in ascending logical-group ID order; pass a selected layout as `Copier(cache, layout=layout)`. `copy_in` and `copy_out` copy every layer in each route by default; set `layer_id` when a framework restores or stores layers independently. `HostBufferPool(layout.buffer_bytes, count)` owns equal-sized pinned buffers, each in its own allocation, with a 64 MiB maximum per buffer. `HostBufferPool.buffer_count_for_budget(page_bytes, budget_bytes)` returns `budget_bytes // page_bytes`, so exposed cache pages never exceed the framework budget. The allocator prefaults 256 MiB groups before allocating individual page buffers, using eight allocator threads. THP prefaulting is best-effort and does not guarantee physically contiguous DMA memory. The pool checks byte size at copy submission but does not retain the transfer layout. One copier can serve multiple pools with independent capacities and lifetimes.
 
 Layouts are immutable descriptors. A copier rejects a layout whose selected groups or page geometry do not match its cache. At submission it checks that the pool's buffer size matches the copier layout; the pool does not retain a layout or cache identity. Matching layouts guarantee the same byte packing and page routes; they do not prove that two decoder caches contain the same model state or that a host page belongs to a particular cache generation. The framework adapter owns those identities and page assignments.
 
 Device-page reservations are local to a `Copier` instance. Two copiers over the same decoder cache have independent queues and reservations, so the engine does not coordinate their logical page ownership. The caller, or the framework adapter that owns the copiers, must serialize operations that write the same `(layer, device_block)` with any other transfer touching that page. Concurrent `copy_out` reads are safe while the page remains assigned and unchanged. Keep each page assigned until every submitted copy that uses it completes. Runtime range tracking orders physical memory accesses; it does not establish the intended order between independent cache transfers.
 
-`HostBufferPool.buffer(index).access()` returns a writable memoryview. It holds that logical buffer against cache DMA until the view and derived views are released. Packed logical buffers occupy disjoint ranges of one allocation. The allocation mutex is held while PDMA descriptors are built and submitted, then released before DMA completion; per-buffer DMA guards remain until completion, so disjoint pages in one allocation can transfer concurrently. `HostBufferPool.regions()` returns each pinned allocation's address and exact size for framework transports that register memory ranges; keep the pool alive while those ranges are registered. The framework remains responsible for coordinating its other host-side users.
+`HostBufferPool.buffer(index).access()` returns a writable memoryview. It holds that buffer against cache DMA until the view and derived views are released. Each logical page has a separate pinned allocation, and `HostBufferPool.regions()` returns one address and exact size per page for framework transports that register memory ranges; keep the pool alive while those ranges are registered. Ordinary DMA batches acquire buffer locks in index order and hold them through transfer completion. The framework remains responsible for coordinating its other host-side users.
 
 ### Buffered filesystem I/O
 
@@ -73,7 +74,7 @@ The vLLM adapter preserves its layer-major chunk format and trailing chunk paddi
 
 ### DMA batches and ownership
 
-Each `Copier` owns a six-worker queue, with ordinary DMA batches of up to two distinct host buffers. A batch carries all requested layer routes for its pages, or only the selected model layer when a framework restores layers independently. It acquires buffer gates in index order, and a later batch can reuse a buffer.
+Each `Copier` owns a six-worker queue, with ordinary DMA batches of up to two distinct host buffers. A batch carries all requested layer routes for its pages, or only the selected model layer when a framework restores layers independently. It locks buffers in index order through completion, and a later batch can reuse a buffer.
 
 The queue has no job-count cap. Submission builds each request's chunks and routes eagerly, so queued work retains metadata proportional to its outstanding pages.
 
@@ -87,7 +88,7 @@ This tracking is a general runtime rule, not a vLLM-specific replacement for `af
 
 ### Optional coalescing
 
-Coalescing reduces the number of DMA commands by gathering or scattering a copy through temporary pinned memory per chip. The engine merges contiguous device ranges and holds each buffer gate only while reading or writing its bytes. A load gathers before DMA, and a store scatters after DMA. Each scratch allocation is at most 256 MiB; larger packed layouts run in page-aligned windows that reuse the scratch buffer. A windowed request submits more DMA batches than a request that fits in one allocation. Each coalesced request still runs on its own helper thread and runtime outside the six-worker queue, so concurrent requests each reserve up to 256 MiB per chip.
+Coalescing reduces the number of DMA commands by gathering or scattering a copy through temporary pinned memory per chip. The engine merges contiguous device ranges and holds each buffer gate only while reading or writing its bytes. A load gathers before DMA, and a store scatters after DMA. Each request allocates one full-request scratch buffer per chip, sized to the routed payload for that request. This adds host-to-host copies and pinned scratch capacity proportional to the request; concurrent requests each allocate their own scratch buffers. Each coalesced request runs on its own helper thread and runtime outside the six-worker queue.
 
 ### Runtime command batching
 

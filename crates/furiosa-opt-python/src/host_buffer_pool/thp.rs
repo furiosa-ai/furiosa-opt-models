@@ -60,16 +60,18 @@ impl Drop for RestoreMode {
     }
 }
 
-/// Prefault and release huge-page-advised memory before allocating pinned host buffers.
-/// This is a best-effort workaround for the runtime's large DMA-BUF `ENOMEM` failure; it does not
-/// guarantee DMA-BUF backing or physical contiguity. Remove it after the driver issue is fixed.
+/// Prefault a temporary region, restore the inherited THP policy, then release the region.
+/// This is best-effort and does not guarantee DMA-BUF backing or physical contiguity.
 pub(super) fn prefault(bytes: usize) -> io::Result<()> {
     let mode = RestoreMode::enable()?;
     let touched = touch(bytes);
     let restore = mode.restore();
     match (touched, restore) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Ok(region), Ok(())) => {
+            drop(region);
+            Ok(())
+        }
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
         (Err(error), Err(restore)) => Err(io::Error::new(
             error.kind(),
             format!("{error}; restoring the inherited THP setting also failed: {restore}"),
@@ -77,7 +79,7 @@ pub(super) fn prefault(bytes: usize) -> io::Result<()> {
     }
 }
 
-fn touch(bytes: usize) -> io::Result<()> {
+fn touch(bytes: usize) -> io::Result<MmapMut> {
     let mut region = MmapMut::map_anon(bytes + SIZE)?;
     region.advise(Advice::HugePage)?;
     let start = region.as_ptr().addr().next_multiple_of(SIZE) - region.as_ptr().addr();
@@ -92,7 +94,8 @@ fn touch(bytes: usize) -> io::Result<()> {
             })?;
         }
         Ok::<_, io::Error>(())
-    })
+    })?;
+    Ok(region)
 }
 
 fn get_mode() -> io::Result<ThpMode> {
