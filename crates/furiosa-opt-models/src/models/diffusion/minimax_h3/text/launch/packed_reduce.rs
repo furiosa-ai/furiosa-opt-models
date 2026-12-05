@@ -1,7 +1,11 @@
 //! Pairwise reduction and residual add in the layout used for the final HBM write.
 
+use crate::Op;
 use crate::ops::collective::{AllReduce, ChipMap};
-use crate::ops::pointwise::add::{Add, Term};
+use crate::ops::pointwise::{
+    add::{Add, Term},
+    cast::convert,
+};
 use crate::specialize::collective;
 use crate::tensor::{axis::Rows, live::Live, parallel::Parallel};
 use furiosa_opt_std::prelude::*;
@@ -57,7 +61,7 @@ pub(super) fn add_to<R: AxisName, W: AxisName, const N: usize>(
         for round in 0..const { collective::rounds(N) } {
             sum = reduce::<W, N>(device, sum, round);
         }
-        let rounded = narrow(device, &sum);
+        let rounded: Packed<bf16, W, N> = convert(device, sum);
         let residual: Packed<bf16, W, N> = residual
             .tile::<m![{ Symbol<Passes<R>> }], 1, RowTile<R, W>>(pass)
             .to_dm(&mut device.tdma);
@@ -113,25 +117,7 @@ fn reduce<W: AxisName, const N: usize>(
             const { AllReduce::<Parallel<N>>::selections(true) }[round],
         )
         .to_dm::<Elements<W>>(&mut device.tdma);
-    let high = device
-        .sub
-        .begin(high.view())
-        .fetch::<Time<W>, Lanes<W>>()
-        .collect::<Time<W>, Lanes<W>>()
-        .to_vrf::<Elements<W>>();
-    device
-        .main
-        .begin(low.view())
-        .fetch::<Time<W>, Lanes<W>>()
-        .collect::<Time<W>, Lanes<W>>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Tile % 4, W % 128 / 4], m![W % 4]>()
-        .vector_fp_binary(FpBinaryOp::AddF, &high)
-        .vector_widen_concat::<Time<W>, Lanes<W>>()
-        .vector_final()
-        .commit_trim::<Lanes<W>>()
-        .commit()
+    Add.forward(device, (low.view(), high.view()))
 }
 
 fn widen<W: AxisName, const N: usize>(
@@ -144,20 +130,6 @@ fn widen<W: AxisName, const N: usize>(
         .fetch::<Time<W>, Lanes<W>>()
         .fetch_cast::<f32>()
         .collect::<Time<W>, Lanes<W>>()
-        .commit_trim::<Lanes<W>>()
-        .commit()
-}
-
-fn narrow<W: AxisName, const N: usize>(
-    device: &mut Device,
-    input: &Packed<f32, W, N>,
-) -> Packed<bf16, W, N> {
-    device
-        .main
-        .begin(input.view())
-        .fetch::<Time<W>, Lanes<W>>()
-        .collect::<Time<W>, Lanes<W>>()
-        .cast::<bf16, m![W % 8 # 16]>()
         .commit_trim::<Lanes<W>>()
         .commit()
 }
