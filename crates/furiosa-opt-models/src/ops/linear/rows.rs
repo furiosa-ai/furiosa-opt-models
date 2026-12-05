@@ -210,7 +210,7 @@ type Weight<I, O, R, Chips> = DmTensor<
 /// A block's rows, a copy in every output group, in the order `E` the rows arrive in.
 pub(crate) type InDm<I, O, R, Chips, E> = DmTensor<bf16, Chips, Cluster<R>, Slices<I, O, R>, E>;
 /// A cluster's rows of a block, row-major.
-pub(crate) type Lines<I, O, R> = m![{ B<R> } % ({ Hr<R> }), I % ({ Ks<I, O, R> })];
+type Lines<I, O, R> = m![{ B<R> } % ({ Hr<R> }), I % ({ Ks<I, O, R> })];
 /// A cluster's rows of a block, head-major as heads of `H` features.
 type Columns<I, O, R, H> = m![
     I % ({ Ks<I, O, R> }) / ({ Symbol<H> }),

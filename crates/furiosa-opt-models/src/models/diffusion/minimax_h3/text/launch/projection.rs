@@ -1,13 +1,14 @@
 //! Apply the existing projection tile to a prompt-sized row buffer.
 
-use super::{Chips, Features, KeyPanel, PanelCount, Panels, Work};
+use super::{
+    Chips, Features, KeyPanel, PanelCount, PanelFeatures as RowPanel, Panels, Work, read_panel,
+};
 use crate::ops::linear::rows::{
-    InDm, KeptOutputs, Lines, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source,
+    InDm, KeptOutputs, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source,
 };
 use furiosa_opt_std::prelude::*;
 
 type Block = Symbol<RowBlock<KeyPanel>>;
-type Read = m![PanelCount = 1 # PanelCount, { Block }];
 type Write = m![PanelCount = 1 #{!} PanelCount, { Block }];
 
 type PanelFeatures<I, H> = m![I / ({ Symbol<H> }), KeyPanel, I % ({ Symbol<H> })];
@@ -41,7 +42,7 @@ struct Input<'a, I: AxisName>(&'a Features<I>);
 struct Output<'a, O: AxisName>(&'a mut Features<O>);
 
 impl<I: AxisName, O: AxisName> Source<I, O, KeyPanel, Chips> for Input<'_, I> {
-    type Order = Lines<I, O, KeyPanel>;
+    type Order = <RowPanel<I> as Source<I, O, KeyPanel, Chips>>::Order;
 
     fn to_dm(
         &self,
@@ -49,14 +50,12 @@ impl<I: AxisName, O: AxisName> Source<I, O, KeyPanel, Chips> for Input<'_, I> {
         panel: usize,
         landed: &mut InDm<I, O, KeyPanel, Chips, Self::Order>,
     ) {
-        // SAFETY: the panel and row axes split contiguous row-major storage.
-        let rows = unsafe {
-            self.0
-                .view()
-                .reshape::<Chips, m![PanelCount, { Block }, I]>()
-        };
-        rows.tile::<Panels, 1, m![{ Read }, I]>(panel)
-            .to_dm_view(&mut device.tdma, landed.view_mut());
+        <RowPanel<I> as Source<I, O, KeyPanel, Chips>>::to_dm(
+            &read_panel(self.0, panel),
+            device,
+            0,
+            landed,
+        );
     }
 }
 
