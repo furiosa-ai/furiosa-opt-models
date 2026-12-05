@@ -9,76 +9,53 @@ inputs:
   checkpoint:
     description: Limit the download to this checkpoint when set.
     default: ''
-  manifest:
-    description: Optional JSON map of expected checkpoint commit SHAs to verify on disk.
-    default: ''
-outputs:
-  verified:
-    description: '`true` when every downloaded checkpoint snapshot matches its immutable SHA on disk.'
-    value: ${{ steps.fetch.outputs.verified }}
 runs:
   using: composite
   steps:
-    - name: Download checkpoints and verify snapshots
-      id: fetch
+    - name: Download pinned checkpoints and references
       shell: bash
       env:
         SCOPE: ${{ inputs.scope }}
         CHECKPOINT: ${{ inputs.checkpoint }}
-        MANIFEST: ${{ inputs.manifest }}
         GH_TOKEN: ${{ github.token }}
       run: |
-        jq -c '.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
-          | select(env.CHECKPOINT == "" or .id == env.CHECKPOINT)' docs/models/inventory.json |
-          while IFS= read -r model; do
-            mapfile -t revision < <(jq -r '.revision // empty | "--revision", .' <<< "$model")
-            mapfile -t patterns < <(jq -r '.download // [] | .[] | "--include", .' <<< "$model")
-            uvx --from huggingface-hub hf download "$(jq -r .id <<< "$model")" "${revision[@]}" "${patterns[@]}"
-            reference="$(jq -r '.reference // empty' <<< "$model")"
-            if [ -n "$reference" ]; then
-              directory="${FURIOSA_OPT_REFERENCES:?}/$reference"
-              mkdir -p "$(dirname "$directory")"
-              (
-                flock 9
-                if [ ! -d "$directory" ]; then
-                  temporary="$(mktemp -d "$directory.XXXXXX")"
-                  trap 'rm -rf "$temporary"' EXIT
-                  gh release download "$reference" --dir "$temporary"
-                  # A release is immutable, so a file that differs from its manifest's digest is a
-                  # broken download and never enters the cache.
-                  (cd "$temporary" && jq -r '.sha256 | to_entries[] | "\(.value)  \(.key)"' manifest.json |
-                    sha256sum --check --strict --quiet)
-                  mv "$temporary" "$directory"
-                fi
-              ) 9> "$directory.lock"
-            fi
-          done
-
-        verified=true
+        selected=$(jq -c '.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
+          | select(env.CHECKPOINT == "" or .id == env.CHECKPOINT)' docs/models/inventory.json)
+        if [ -z "$selected" ]; then
+          echo "::error::No inventory checkpoints matched scope='$SCOPE' checkpoint='$CHECKPOINT'." >&2
+          exit 1
+        fi
         hub="${HF_HOME:?}/hub"
         while IFS= read -r model; do
-          id=$(jq -r .id <<< "$model")
-          pinned=$(jq -r '.revision // empty' <<< "$model")
-          repo_dir="$hub/models--${id/\//--}"
-          if [ -n "$pinned" ]; then
-            local_sha="$pinned"
-          elif [ -f "$repo_dir/refs/main" ]; then
-            local_sha=$(tr -d '[:space:]' < "$repo_dir/refs/main")
-          else
-            verified=false
-            break
+          id=$(jq -er '.id' <<< "$model")
+          rev=$(jq -r '.revision // empty' <<< "$model")
+          if [[ ! $rev =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Inventory model '$id' must pin a 40-hex revision, got '$rev'." >&2
+            exit 1
           fi
-          if [[ ! $local_sha =~ ^[0-9a-f]{40}$ ]] || [ ! -d "$repo_dir/snapshots/$local_sha" ]; then
-            verified=false
-            break
+          mapfile -t patterns < <(jq -r '.download // [] | .[] | "--include", .' <<< "$model")
+          uvx --from huggingface-hub hf download "$id" --revision "$rev" "${patterns[@]}"
+          snapshot="$hub/models--${id/\//--}/snapshots/$rev"
+          if [ ! -d "$snapshot" ]; then
+            echo "::error::Expected downloaded snapshot directory missing: $snapshot" >&2
+            exit 1
           fi
-          if [ -n "$MANIFEST" ] && [ -f "$MANIFEST" ]; then
-            expected=$(jq -r --arg id "$id" '.[$id] // empty' "$MANIFEST")
-            if [ "$local_sha" != "$expected" ]; then
-              verified=false
-              break
-            fi
+          reference="$(jq -r '.reference // empty' <<< "$model")"
+          if [ -n "$reference" ]; then
+            directory="${FURIOSA_OPT_REFERENCES:?}/$reference"
+            mkdir -p "$(dirname "$directory")"
+            (
+              flock 9
+              if [ ! -d "$directory" ]; then
+                temporary="$(mktemp -d "$directory.XXXXXX")"
+                trap 'rm -rf "$temporary"' EXIT
+                gh release download "$reference" --dir "$temporary"
+                # A release is immutable, so a file that differs from its manifest's digest is a
+                # broken download and never enters the cache.
+                (cd "$temporary" && jq -r '.sha256 | to_entries[] | "\(.value)  \(.key)"' manifest.json |
+                  sha256sum --check --strict --quiet)
+                mv "$temporary" "$directory"
+              fi
+            ) 9> "$directory.lock"
           fi
-        done < <(jq -c '.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
-          | select(env.CHECKPOINT == "" or .id == env.CHECKPOINT)' docs/models/inventory.json)
-        echo "verified=$verified" >> "$GITHUB_OUTPUT"
+        done <<< "$selected"

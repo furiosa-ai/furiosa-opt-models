@@ -22,6 +22,8 @@ jobs:
       scope: nightly
       reuse: false
       cache-write: true
+      image: ${{ needs.build.outputs.image }}
+      sdk-source: ${{ needs.build.outputs.sdk-source }}
       models-key: ${{ needs.build.outputs.models-key }}
       engine-key: ${{ needs.build.outputs.engine-key }}
       wheels-key: ${{ needs.build.outputs.wheels-key }}
@@ -37,6 +39,8 @@ jobs:
     with:
       ref: ${{ github.sha }}
       scope: nightly
+      image: ${{ needs.build.outputs.image }}
+      sdk-source: ${{ needs.build.outputs.sdk-source }}
       engine-artifact: ${{ needs.build.outputs.engine-artifact }}
       wheels-artifact: ${{ needs.build.outputs.wheels-artifact }}
     secrets: inherit

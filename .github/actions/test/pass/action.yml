@@ -51,16 +51,12 @@ runs:
         if [ "$CACHEABLE" = true ] && [ -n "${CACHE_URI:-}" ] && [ -n "$SUITE" ] && [ -n "$KEY" ]; then
           uri="${CACHE_URI%/}/results/$SUITE/$KEY.json"
           if [ "$REUSE" = true ]; then
-            location="${uri#s3://}"
-            bucket="${location%%/*}"
-            object="${location#*/}"
-            args=(--bucket "$bucket" --key "$object" --region "$AWS_REGION")
-            [ "$WRITE" = true ] || args+=(--no-sign-request)
-            if out=$(uvx --from awscli aws s3api head-object "${args[@]}" 2>&1); then
+            rc=0
+            bash .github/actions/build/s3-exists.sh "$uri" "$WRITE" || rc=$?
+            if (( rc == 0 )); then
               skip=true
-            elif ! grep -qiE '404|Not Found|NoSuchKey|403|Forbidden|AccessDenied' <<< "$out"; then
-              echo "$out" >&2
-              exit 1
+            elif (( rc != 1 )); then
+              exit "$rc"
             fi
           fi
         fi

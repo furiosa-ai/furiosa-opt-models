@@ -21,7 +21,12 @@ runs:
       id: pin
       shell: bash
       run: |
-        python3 -c 'import tomllib; std = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["dependencies"]["furiosa-opt-std"]; print("revision=" + std["rev"])' >> "$GITHUB_OUTPUT"
+        revision=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["dependencies"]["furiosa-opt-std"]["rev"])')
+        if [[ ! $revision =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::Expected 40-hex furiosa-opt-std revision in Cargo.toml, got '$revision'." >&2
+          exit 1
+        fi
+        echo "revision=$revision" >> "$GITHUB_OUTPUT"
     - name: Check compiler release assets
       id: assets
       shell: bash
@@ -50,30 +55,58 @@ runs:
         toolchain: ${{ env.TOOLCHAIN }}
         components: rustc-dev, llvm-tools
         targets: aarch64-unknown-none,aarch64-unknown-none-softfloat
-    - name: Install cached Rust SDK for compiler install
-      if: steps.assets.outputs.compiler != 'true' && steps.assets.outputs.sdk == 'true'
-      uses: ./.github/actions/build/toolchain
-    # `cargo binstall --git` installs only the preview tip, so verify HEAD equals the workspace pin.
-    - name: Verify preview tip and package compiler
+    - name: Fetch verified compiler release and package archive
       if: steps.assets.outputs.compiler != 'true'
       shell: bash
       env:
         REVISION: ${{ steps.pin.outputs.revision }}
         PUBLISH: ${{ inputs.publish }}
       run: |
-        tip=$(git ls-remote https://github.com/furiosa-ai/furiosa-opt-preview HEAD | awk '{print $1}')
-        if [ "$tip" != "$REVISION" ]; then
-          echo "::error::furiosa-opt-preview HEAD ($tip) moved past pinned revision $REVISION; refusing to install mismatched compiler." >&2
+        case "$RUNNER_ARCH" in
+          X64) target="x86_64-unknown-linux-gnu" ;;
+          ARM64) target="aarch64-unknown-linux-gnu" ;;
+          *)
+            echo "::error::Unsupported runner architecture '$RUNNER_ARCH' for compiler release." >&2
+            exit 1
+            ;;
+        esac
+        tags=$(gh api --paginate repos/furiosa-ai/furiosa-opt-preview/tags \
+          --jq '.[] | select(.commit.sha == env.REVISION) | .name')
+        IFS= read -r tag <<< "$tags" || true
+        if [ -z "$tag" ]; then
+          echo "::error::No release tag in furiosa-ai/furiosa-opt-preview points to revision $REVISION." >&2
           exit 1
         fi
-        binstall="${CARGO_HOME:-$HOME/.cargo}/bin/cargo-binstall"
-        [ -x "$binstall" ] || curl -L --proto '=https' --tlsv1.2 -sSf \
-          https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
-        "$binstall" --no-confirm --root "$RUNNER_TEMP/compiler" \
-          --git https://github.com/furiosa-ai/furiosa-opt-preview cargo-furiosa-opt
+        tarball="cargo-furiosa-opt-${tag}-${target}.tgz"
+        staging="$RUNNER_TEMP/preview"
+        rm -rf "$staging" "$RUNNER_TEMP/compiler"
+        mkdir -p "$staging" "$RUNNER_TEMP/compiler/bin"
+        gh release download "$tag" --repo furiosa-ai/furiosa-opt-preview \
+          --pattern "$tarball" --pattern SHA256SUMS --dir "$staging"
+        (
+          cd "$staging"
+          awk -v f="$tarball" '$2 == f || $2 == "*" f' SHA256SUMS > tarball.sha256
+          if [ ! -s tarball.sha256 ]; then
+            echo "::error::$tarball is missing from SHA256SUMS in release $tag." >&2
+            exit 1
+          fi
+          sha256sum --check --strict tarball.sha256
+        )
+        tar -xzf "$staging/$tarball" -C "$staging"
+        for binary in cargo-furiosa-opt furiosa-opt-driver; do
+          mapfile -t found < <(find "$staging" -type f -name "$binary")
+          if (( ${#found[@]} != 1 )); then
+            echo "::error::Expected one $binary inside $tarball, found ${#found[@]}." >&2
+            exit 1
+          fi
+          install -m 0755 "${found[0]}" "$RUNNER_TEMP/compiler/bin/$binary"
+        done
         tar -I 'gzip -1' -cf "$RUNNER_TEMP/$REVISION.tar.gz" -C "$RUNNER_TEMP/compiler" bin
         if [ "$PUBLISH" = true ]; then
-          gh release upload compiler "$RUNNER_TEMP/$REVISION.tar.gz" --clobber
+          if ! gh release upload compiler "$RUNNER_TEMP/$REVISION.tar.gz"; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/compiler" \
+              | jq -e --arg name "$REVISION.tar.gz" 'any(.assets[]; .name == $name and .state == "uploaded")' > /dev/null
+          fi
         fi
     - name: Upload local compiler archive for same-run jobs
       if: steps.assets.outputs.compiler != 'true' && inputs.publish != 'true'
@@ -95,7 +128,10 @@ runs:
         name="toolchain-ubuntu-24.04-cross-$RUNNER_ARCH-$TOOLCHAIN.tar.gz"
         tar --exclude='./share/doc' -I 'gzip -1' -cf "$RUNNER_TEMP/$name" -C "$(rustc --print sysroot)" .
         if [ "$PUBLISH" = true ]; then
-          gh release upload compiler "$RUNNER_TEMP/$name" --clobber
+          if ! gh release upload compiler "$RUNNER_TEMP/$name"; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/compiler" \
+              | jq -e --arg name "$name" 'any(.assets[]; .name == $name and .state == "uploaded")' > /dev/null
+          fi
         fi
     - name: Upload local Rust SDK archive for same-run jobs
       if: steps.assets.outputs.sdk != 'true' && inputs.publish != 'true'

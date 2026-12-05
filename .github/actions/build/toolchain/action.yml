@@ -32,6 +32,14 @@ runs:
         COMPILER_SOURCE: ${{ inputs.compiler-source }}
         SDK_SOURCE: ${{ inputs.sdk-source }}
       run: |
+        case "$SDK_SOURCE" in
+          release|artifact) ;;
+          *) echo "::error::Invalid sdk-source '$SDK_SOURCE' (expected release or artifact)." >&2; exit 1 ;;
+        esac
+        case "$COMPILER_SOURCE" in
+          release|artifact) ;;
+          *) echo "::error::Invalid compiler-source '$COMPILER_SOURCE' (expected release or artifact)." >&2; exit 1 ;;
+        esac
         sdk="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/toolchains/ubuntu-24.04-cross-$TOOLCHAIN"
         mkdir -p "$(dirname "$sdk")"
         (

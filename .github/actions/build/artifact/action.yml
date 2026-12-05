@@ -50,17 +50,13 @@ runs:
         artifact=''
         if [ -n "${CACHE_URI:-}" ] && [ -n "$S3_PATH" ]; then
           uri="${CACHE_URI%/}/${S3_PATH#/}"
-          location="${uri#s3://}"
-          bucket="${location%%/*}"
-          key="${location#*/}"
-          args=(--bucket "$bucket" --key "$key" --region "$AWS_REGION")
-          [ "$WRITE" = true ] || args+=(--no-sign-request)
-          if out=$(uvx --from awscli aws s3api head-object "${args[@]}" 2>&1); then
+          rc=0
+          bash .github/actions/build/s3-exists.sh "$uri" "$WRITE" || rc=$?
+          if (( rc == 0 )); then
             hit=true
             artifact="$uri"
-          elif ! grep -qiE '404|Not Found|NoSuchKey|403|Forbidden|AccessDenied' <<< "$out"; then
-            echo "$out" >&2
-            exit 1
+          elif (( rc != 1 )); then
+            exit "$rc"
           fi
         fi
         {

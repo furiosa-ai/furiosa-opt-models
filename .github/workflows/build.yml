@@ -17,6 +17,12 @@ on:
     secrets:
       AWS_SECRET_ACCESS_KEY: {required: false}
     outputs:
+      image:
+        description: Immutable OCI digest reference of the runner image selected for this run.
+        value: ${{ jobs.compiler.outputs.image }}
+      sdk-source:
+        description: Where downstream jobs fetch the Rust SDK archive (`release` or `artifact`).
+        value: ${{ jobs.compiler.outputs.sdk-source }}
       models-key:
         description: Content key of the models Rust test archive.
         value: ${{ jobs.compiler.outputs.models-key }}
@@ -52,28 +58,43 @@ env:
   TOOLCHAIN: nightly-2026-05-01
   CACHE_URI: ${{ vars.CACHE_URI }}
   AWS_REGION: ap-northeast-2
-  XDG_CACHE_HOME: ${{ !inputs.cache-write && '/tmp/fork-cache' || '/root/.cache' }}
-  UV_PYTHON_INSTALL_DIR: ${{ !inputs.cache-write && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
 
 jobs:
   # Building needs no RNGD, so every job here runs on a CPU runner and leaves the chips to the tests.
   compiler:
-    runs-on: furiosa-opt-models-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
-    container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {actions: read, contents: write, packages: read}
-    env:
-      CARGO_INCREMENTAL: '1'
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+      - name: Resolve runner image digest
+        id: image
+        env:
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          repo="${GITHUB_REPOSITORY,,}-runner"
+          bearer=$(curl -fsSL -u "${GH_ACTOR}:${GH_TOKEN}" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull" \
+            | jq -er '.token')
+          digest=$(curl -fsSI \
+            -H "Authorization: Bearer ${bearer}" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "https://ghcr.io/v2/${repo}/manifests/latest" \
+            | awk 'tolower($1) == "docker-content-digest:" {print $2}' \
+            | tr -d '\r\n ')
+          if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to resolve immutable digest for ghcr.io/${repo}:latest (got '$digest')." >&2
+            exit 1
+          fi
+          ref="ghcr.io/${repo}@${digest}"
+          echo "Resolved runner image: $ref"
+          {
+            echo "ref=$ref"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
       - name: Prepare compiler and SDK
         id: compiler
         uses: ./.github/actions/build/compiler
@@ -96,39 +117,53 @@ jobs:
         id: keys
         env:
           REVISION: ${{ steps.compiler.outputs.revision }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           digest() { printf '%s\n' "$@" | sha256sum | cut -d' ' -f1; }
-          image_id=$({
-            dpkg-query -W -f='${Package}=${Version}\n'
-            cargo-nextest --version 2>/dev/null || true
-            python3 --version 2>/dev/null || true
-            uv --version 2>/dev/null || true
-          } | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
-          build_recipe=$(git rev-parse HEAD:.github/workflows/build.yml HEAD:.github/actions/build)
-          models=$(digest \
-            "$(git rev-parse HEAD:crates/furiosa-opt-models HEAD:Cargo.toml HEAD:Cargo.lock \
-              HEAD:rust-toolchain.toml HEAD:.cargo/config.toml)" \
-            "$build_recipe" "$REVISION" "$image_id")
-          engine=$(digest \
-            "$(git rev-parse HEAD:crates HEAD:docs/models/inventory.json HEAD:Cargo.toml \
-              HEAD:Cargo.lock HEAD:rust-toolchain.toml HEAD:.cargo/config.toml \
-              HEAD:uv.lock HEAD:pyproject.toml)" \
-            "$build_recipe" "$REVISION" "$image_id")
-          wheels=$(digest "$engine" \
-            "$(git rev-parse \
-              HEAD:integrations/furiosa-opt-vllm/pyproject.toml \
-              HEAD:integrations/furiosa-opt-vllm/README.md \
-              HEAD:integrations/furiosa-opt-vllm/furiosa_opt_vllm \
-              HEAD:integrations/furiosa-opt-sglang/pyproject.toml \
-              HEAD:integrations/furiosa-opt-sglang/README.md \
-              HEAD:integrations/furiosa-opt-sglang/furiosa_opt_sglang)")
-          echo "build image_id=$image_id"
+          hash_trees() {
+            local out="" spec hash
+            for spec in "$@"; do
+              hash=$(git rev-parse --verify "$spec") || return 1
+              out+="$spec=$hash"$'\n'
+            done
+            printf '%s' "$out" | sha256sum | cut -d' ' -f1
+          }
+          build_recipe=$(hash_trees \
+            HEAD:.github/workflows/build.yml \
+            HEAD:.github/actions/build \
+            HEAD:.github/actions/runner/image/install-nextest.sh)
+          models_tree=$(hash_trees \
+            HEAD:crates/furiosa-opt-models \
+            HEAD:Cargo.toml \
+            HEAD:Cargo.lock \
+            HEAD:rust-toolchain.toml \
+            HEAD:.cargo/config.toml)
+          engine_tree=$(hash_trees \
+            HEAD:crates \
+            HEAD:docs/models/inventory.json \
+            HEAD:Cargo.toml \
+            HEAD:Cargo.lock \
+            HEAD:rust-toolchain.toml \
+            HEAD:.cargo/config.toml \
+            HEAD:uv.lock \
+            HEAD:pyproject.toml)
+          plugins_tree=$(hash_trees \
+            HEAD:integrations/furiosa-opt-vllm/pyproject.toml \
+            HEAD:integrations/furiosa-opt-vllm/README.md \
+            HEAD:integrations/furiosa-opt-vllm/furiosa_opt_vllm \
+            HEAD:integrations/furiosa-opt-sglang/pyproject.toml \
+            HEAD:integrations/furiosa-opt-sglang/README.md \
+            HEAD:integrations/furiosa-opt-sglang/furiosa_opt_sglang)
+          models=$(digest "$models_tree" "$build_recipe" "$REVISION" "$IMAGE_DIGEST")
+          engine=$(digest "$engine_tree" "$build_recipe" "$REVISION" "$IMAGE_DIGEST")
+          wheels=$(digest "$engine" "$plugins_tree")
+          echo "build image=$IMAGE_DIGEST models=$models engine=$engine wheels=$wheels"
           {
             echo "models=$models"
             echo "engine=$engine"
             echo "wheels=$wheels"
           } >> "$GITHUB_OUTPUT"
-      # A compiler revision whose kernel store is empty compiles every kernel: the cold path.
+      # A compiler revision whose kernel store lacks both completion markers takes the cold budget.
       - name: Check whether the kernel store is cold
         id: store
         env:
@@ -137,21 +172,18 @@ jobs:
         run: |
           cold=true
           if [ -n "$CACHE_URI" ]; then
-            location="${CACHE_URI#s3://}"
-            location="${location%/}"
-            bucket="${location%%/*}"
-            prefix="kernels/$REVISION/"
-            if [[ $location == */* ]]; then prefix="${location#*/}/$prefix"; fi
-            args=(--bucket "$bucket" --prefix "$prefix" --max-items 1 --region "$AWS_REGION"
-              --query 'length(Contents || `[]`)' --output text)
-            [ "$WRITE" = true ] || args+=(--no-sign-request)
-            count=$(uvx --from awscli aws s3api list-objects-v2 "${args[@]}" 2>/dev/null || echo 0)
-            if [[ $count =~ ^[1-9][0-9]*$ ]]; then
+            base="${CACHE_URI%/}/kernels/$REVISION"
+            rc_rust=0
+            rc_py=0
+            bash .github/actions/build/s3-exists.sh "$base/_complete-rust" "$WRITE" || rc_rust=$?
+            bash .github/actions/build/s3-exists.sh "$base/_complete-python" "$WRITE" || rc_py=$?
+            if (( rc_rust == 0 && rc_py == 0 )); then
               cold=false
             fi
           fi
           echo "cold=$cold" >> "$GITHUB_OUTPUT"
     outputs:
+      image: ${{ steps.image.outputs.ref }}
       revision: ${{ steps.compiler.outputs.revision }}
       compiler-source: ${{ steps.compiler.outputs.compiler-source }}
       sdk-source: ${{ steps.compiler.outputs.sdk-source }}
@@ -165,12 +197,15 @@ jobs:
     if: inputs.suites || inputs.reference
     permissions: {contents: read, packages: read}
     runs-on: furiosa-opt-models-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    # The job runs in the immutable runner image digest resolved by `compiler`.
     container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
+      image: ${{ needs.compiler.outputs.image }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
+    env:
+      XDG_CACHE_HOME: ${{ !inputs.cache-write && '/tmp/fork-cache' || '/root/.cache' }}
+      UV_PYTHON_INSTALL_DIR: ${{ !inputs.cache-write && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
     # Budgets: the hot path, and the cold path where a new compiler revision compiles every kernel.
     timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 15 }}
     outputs:
@@ -306,7 +341,15 @@ jobs:
           retention-days: 1
       - name: Save kernels
         if: ((inputs.suites && (steps.models_check.outputs.hit != 'true' || steps.engine_check.outputs.hit != 'true')) || inputs.reference) && inputs.cache-write && env.KERNEL_CACHE_URI != ''
-        run: uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$KERNEL_CACHE_URI" --only-show-errors
+        env:
+          SUITES: ${{ inputs.suites }}
+        run: |
+          uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$KERNEL_CACHE_URI" --only-show-errors
+          if [ "$SUITES" = true ]; then
+            printf '%s\n' "$GITHUB_RUN_ID" \
+              | uvx --from awscli aws s3 cp - "${KERNEL_CACHE_URI}_complete-rust" \
+                --region "$AWS_REGION" --only-show-errors
+          fi
 
   # The wheel builds the engine's extension module with features and flags of its own, so it reuses
   # little of the tests' build and runs beside it rather than after it.
@@ -315,12 +358,16 @@ jobs:
     needs: compiler
     permissions: {contents: read, packages: read}
     runs-on: furiosa-opt-models-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    # The job runs in the immutable runner image digest resolved by `compiler`.
     container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
+      image: ${{ needs.compiler.outputs.image }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
+    env:
+      XDG_CACHE_HOME: ${{ !inputs.cache-write && '/tmp/fork-cache' || '/root/.cache' }}
+      UV_PYTHON_INSTALL_DIR: ${{ !inputs.cache-write && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
+      UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/actions/build/constraints.txt
     timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 8 }}
     outputs:
       wheels-artifact: ${{ steps.wheels_upload.outputs.artifact || steps.wheels_check.outputs.artifact }}
@@ -406,7 +453,11 @@ jobs:
           python -m mypy.stubtest furiosa_opt_engine
       - name: Save kernels
         if: steps.wheels_check.outputs.hit != 'true' && inputs.cache-write && env.KERNEL_CACHE_URI != ''
-        run: uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$KERNEL_CACHE_URI" --only-show-errors
+        run: |
+          uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$KERNEL_CACHE_URI" --only-show-errors
+          printf '%s\n' "$GITHUB_RUN_ID" \
+            | uvx --from awscli aws s3 cp - "${KERNEL_CACHE_URI}_complete-python" \
+              --region "$AWS_REGION" --only-show-errors
       - name: Package wheels
         if: steps.wheels_check.outputs.hit != 'true'
         run: tar -I 'gzip -1' -cf products.tar.gz -C products .

@@ -8,8 +8,10 @@ on:
       ref: {type: string, required: true}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
-      engine-artifact: {description: Producer-selected transport URI for the engine archive., type: string, default: ''}
-      wheels-artifact: {description: Producer-selected transport URI for the built wheels., type: string, default: ''}
+      image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
+      sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
+      engine-artifact: {description: Producer-selected transport URI for the engine archive., type: string, required: true}
+      wheels-artifact: {description: Producer-selected transport URI for the built wheels., type: string, required: true}
     secrets:
       AWS_SECRET_ACCESS_KEY: {required: false}
 
@@ -53,9 +55,9 @@ jobs:
 
   kernel-forward:
     runs-on: furiosa-opt-models-rngd4-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    # The job runs in the immutable runner image digest resolved by `build`.
     container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
+      image: ${{ inputs.image }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
@@ -67,6 +69,8 @@ jobs:
           ref: ${{ inputs.ref }}
       - name: Install SDK
         uses: ./.github/actions/build/toolchain
+        with:
+          sdk-source: ${{ inputs.sdk-source }}
       - name: Set up nextest
         uses: ./.github/actions/build/nextest
       - name: Set up Python
@@ -127,9 +131,9 @@ jobs:
       matrix:
         checkpoint: ${{ fromJSON(needs.plan.outputs.served) }}
     runs-on: furiosa-opt-models-rngd4-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+    # The job runs in the immutable runner image digest resolved by `build`.
     container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
+      image: ${{ inputs.image }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
@@ -180,9 +184,13 @@ jobs:
           row=$(jq -cer --arg id "$CHECKPOINT" '.models[] | select(.id == $id)' "$inventory")
           task=$(jq -cer --argjson row "$row" '.tasks[$row.task]' "$inventory")
           workloads=$(jq -c '.serving[env.SCOPE][]' <<< "$task")
-          serve=$(jq -c --argjson row "$row" '.serve + ($row.serve // []) + (if $row.revision then ["--revision", $row.revision] else [] end)' <<< "$task")
-          mapfile -t revision < <(jq -r '.revision // empty | "--revision", .' <<< "$row")
-          config=$(uvx --from huggingface-hub hf download "$CHECKPOINT" config.json "${revision[@]}" --quiet)
+          rev=$(jq -er '.revision' <<< "$row")
+          if [[ ! $rev =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected 40-hex revision for $CHECKPOINT in $inventory, got '$rev'." >&2
+            exit 1
+          fi
+          serve=$(jq -c --argjson row "$row" --arg rev "$rev" '.serve + ($row.serve // []) + ["--revision", $rev]' <<< "$task")
+          config=$(uvx --from huggingface-hub hf download "$CHECKPOINT" config.json --revision "$rev" --quiet)
           snapshot=$(dirname "$config")
           if [[ $serve == *'{checkpoint}'* ]]; then
             serve=$(jq -c --arg snapshot "$snapshot" 'map(split("{checkpoint}") | join($snapshot))' <<< "$serve")
