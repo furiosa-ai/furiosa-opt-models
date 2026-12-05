@@ -219,6 +219,10 @@ impl Module<(&HiddenChunk, &PartialRows), &Work, &mut ()> for ReduceAdd {
     }
 }
 
+type QueryHeads = Local<text::Queries>;
+type HeadFeatures = crate::ops::normalization::Blocked<Head, KeyPanel>;
+type ProjectedQueries = HbmTensor<bf16, Chips, m![PanelCount, QueryHeads, { HeadFeatures }]>;
+
 struct Attention<'a, 'w: 'a> {
     weights: &'a text::Attention<P, &'w Hbm>,
     rotation: &'a RotationTable,
@@ -239,8 +243,6 @@ impl Module<&NormalizedRows, &Work, &mut ()> for Attention<'_, '_> {
         let work = blocks.interval();
         let qkv = &attention.qkv.projection;
         let project = &qkv.projection;
-        type QueryHeads = Local<text::Queries>;
-        type HeadFeatures = crate::ops::normalization::Blocked<Head, KeyPanel>;
         let query = project_heads::<_, _, NormChunk<Head>, _>(
             device,
             project.query.0.0.weight.tensor(),
@@ -248,14 +250,38 @@ impl Module<&NormalizedRows, &Work, &mut ()> for Attention<'_, '_> {
             blocks,
         );
         // SAFETY: each head consists of whole norm feature chunks, in their stored order.
-        let query = unsafe {
-            query
-                .0
-                .reshape::<Chips, m![PanelCount, QueryHeads, { HeadFeatures }]>()
-        };
+        let query: ProjectedQueries = unsafe { query.0.reshape() };
         let key = linear_from(device, project.key.0.0.weight.tensor(), hidden, blocks);
         let value = linear_from(device, project.value.0.0.weight.tensor(), hidden, blocks);
 
+        let (rotated_q, rotated_k) = self.rotate_heads(device, work, &query, &key);
+        // SAFETY: grouping contiguous channels into heads preserves token order.
+        let (query, key, value) =
+            unsafe { (rotated_q.reshape(), rotated_k.reshape(), value.reshape()) };
+        let attended = self.causal.forward(device, &work, (&query, &key, &value));
+        // SAFETY: the output projection reads the same query heads flattened into columns.
+        let attended: Features<Local<QueryWidth>> = unsafe { attended.reshape() };
+        let partial = linear(
+            device,
+            attention.output.0.operation.weight.tensor(),
+            &attended,
+            blocks,
+        );
+        PartialRows(partial)
+    }
+}
+
+impl Attention<'_, '_> {
+    /// Normalize and rotate each Q/K panel in the layout produced by its projection.
+    fn rotate_heads(
+        &self,
+        device: &mut Device,
+        work: Live<(), ChunkRows>,
+        query: &ProjectedQueries,
+        key: &Features<Local<text::KvWidth>>,
+    ) -> (Features<Local<QueryWidth>>, Features<Local<text::KvWidth>>) {
+        let qkv = &self.weights.qkv.projection;
+        let positions = &self.weights.qkv.positions;
         let mut rotated_q = Features::<Local<QueryWidth>>::new();
         let mut rotated_k = Features::<Local<text::KvWidth>>::new();
         for panel in 0..work.count::<KeyPanel>() {
@@ -270,7 +296,7 @@ impl Module<&NormalizedRows, &Work, &mut ()> for Attention<'_, '_> {
                 });
             // SAFETY: each row of the key projection contains consecutive whole heads.
             let key_panel =
-                unsafe { read_panel(&key, panel).reshape::<Chips, m![KeyPanel, LocalKv, Head]>() };
+                unsafe { read_panel(key, panel).reshape::<Chips, m![KeyPanel, LocalKv, Head]>() };
             let key = normalize_heads::<LocalKv>(device, &qkv.key_norm.0.0, |device, head| {
                 key_panel
                     .view()
@@ -281,33 +307,15 @@ impl Module<&NormalizedRows, &Work, &mut ()> for Attention<'_, '_> {
                 low: read_panel(&self.rotation.0, panel),
                 high: read_panel(&self.rotation.1, panel),
             };
-            let query = attention
-                .qkv
-                .positions
-                .rotate_normalized_heads(device, &query, &rotation);
-            let key = attention
-                .qkv
-                .positions
-                .rotate_normalized_heads(device, &key, &rotation);
+            let query = positions.rotate_normalized_heads(device, &query, &rotation);
+            let key = positions.rotate_normalized_heads(device, &key, &rotation);
             // SAFETY: flattening the contiguous heads preserves every projected row.
             let query = unsafe { query.reshape() };
             let key = unsafe { key.reshape() };
             store_panel(device, &mut rotated_q, panel, &query);
             store_panel(device, &mut rotated_k, panel, &key);
         }
-        // SAFETY: grouping contiguous channels into heads preserves token order.
-        let (query, key, value) =
-            unsafe { (rotated_q.reshape(), rotated_k.reshape(), value.reshape()) };
-        let attended = self.causal.forward(device, &work, (&query, &key, &value));
-        // SAFETY: the output projection reads the same query heads flattened into columns.
-        let attended: Features<Local<QueryWidth>> = unsafe { attended.reshape() };
-        let partial = linear(
-            device,
-            attention.output.0.operation.weight.tensor(),
-            &attended,
-            blocks,
-        );
-        PartialRows(partial)
+        (rotated_q, rotated_k)
     }
 }
 
