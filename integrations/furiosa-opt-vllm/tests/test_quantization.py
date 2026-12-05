@@ -36,6 +36,7 @@ def llm(checkpoint: str) -> Generator[LLM]:
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=256,
+        max_logprobs=-1,
         quantization="fp8_per_tensor",
     )
     yield llm
@@ -95,14 +96,86 @@ def test_generates_as_the_checkpoint_quantized_by_vllm(
         )
         assert isinstance(prompt, str)
         prompts.append(prompt)
-    greedy = SamplingParams(temperature=0, max_tokens=TOKENS)
+    greedy = SamplingParams(temperature=0, max_tokens=TOKENS, logprobs=-1)
     for prompt, actual in zip(prompts, llm.generate(prompts, greedy), strict=True):
         tokens = tokenizer(prompt, return_tensors="pt").input_ids
         generated = actual.outputs[0].token_ids
         assert len(generated) > 0
+        assert actual.outputs[0].logprobs is not None
         with torch.inference_mode():
             logits = reference(torch.cat([tokens, torch.tensor([generated])], dim=-1)).logits[0]
         expected = logits[tokens.shape[1] - 1 : -1].float().log_softmax(-1)
+        measured = torch.tensor(
+            [
+                [step[token].logprob for token in range(expected.shape[1])]
+                for step in actual.outputs[0].logprobs
+            ]
+        )
+        assert (measured.exp() - expected.exp()).abs().sum(-1).max() / 2 < 0.02, (prompt, generated)
         # BF16 rounding can tie the two highest scores; compare each chosen probability.
         chosen = expected[torch.arange(len(generated)), torch.tensor(generated)]
         assert ((chosen - expected.max(-1).values).exp() >= 0.95).all(), (prompt, generated)
+
+
+@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
+def test_channel_scaled_logits_match_transformers_reference() -> None:
+    """The channel-scaled Qwen3 head returns numerical logits for 32 rows and a partial tile."""
+    import os
+
+    import torch
+    from huggingface_hub import snapshot_download
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    import furiosa_opt_engine as engine
+
+    checkpoint = snapshot_download("Qwen/Qwen3-0.6B")
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+    tokens = tokenizer(
+        "The quick brown fox jumps over the lazy dog. " * 8, return_tensors="pt"
+    ).input_ids[:, :33]
+    assert tokens.shape[1] == 33
+    reference = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=torch.bfloat16).eval()
+    with torch.inference_mode():
+        for layer in reference.model.layers:
+            for module in layer.modules():
+                if not isinstance(module, torch.nn.Linear):
+                    continue
+                weight = module.weight
+                magnitude = weight.float().abs().amax(dim=1, keepdim=True)
+                scale = torch.where(magnitude == 0, 1.0, magnitude / 448.0)
+                codes = (weight.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                weight.copy_((codes.float() * scale).to(weight.dtype))
+
+    chip = int(os.environ.get("FURIOSA_VISIBLE_CHIPS", "0").split(",")[0])
+    device = engine.Device(engine.Placement([chip], range(8)))
+    decoder = (
+        engine.LoadOptions()
+        .quantization("fp8_per_channel")
+        .load(engine.Checkpoint(checkpoint), device)
+    )
+    assert isinstance(decoder, engine.Decoder)
+    block_tokens = decoder.cache.pools[0].block
+    block_count = (tokens.shape[1] + block_tokens - 1) // block_tokens
+    cache = engine.decoder.Cache(decoder.cache, block_count)
+    request = engine.decoder.Request(
+        [list(range(block_count))],
+        0,
+        engine.HostTensor(tokens[0].tolist(), dtype="int32").to_hbm(device),
+        engine.decoder.Keep.ALL,
+    )
+    logits = decoder.logits([request], cache)
+    assert logits.shape[0] == 33
+    assert logits.dtype == "bfloat16"
+    host_logits = logits.to_host().numpy()
+    assert str(host_logits.dtype) == "float32"
+    actual = torch.from_numpy(host_logits)
+    with torch.inference_mode():
+        expected = reference(tokens).logits[0].float()
+    assert actual.shape == expected.shape
+    total_variation = (actual.softmax(-1) - expected.softmax(-1)).abs().sum(-1).max() / 2
+    assert total_variation < 0.02
+    actual_centered = actual - actual.mean(dim=-1, keepdim=True)
+    expected_centered = expected - expected.mean(dim=-1, keepdim=True)
+    # FP8-restored weights and BF16 hidden rows allow a quarter-logit maximum centered error.
+    centered_error = (actual_centered - expected_centered).abs().max()
+    assert centered_error < 0.25

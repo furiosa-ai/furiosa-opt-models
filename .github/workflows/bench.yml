@@ -39,8 +39,9 @@ jobs:
           inventory=.github/benchmarks.json
           # A scheduled run measures the gate tier's checkpoints too, so one run holds every
           # checkpoint's measurements.
-          echo "forward=$(jq -c '[.models[] | select(env.RUN != "pull-request" or .tier == "gate")
-            | .forward // empty]' "$inventory")" >> "$GITHUB_OUTPUT"
+          echo "forward=$(jq -L .github -c 'include "forward-tests";
+            [.models[] | select(env.RUN != "pull-request" or .tier == "gate")
+            | .forward // empty | forward_tests]' "$inventory")" >> "$GITHUB_OUTPUT"
           # A pull request serves the gate tier's checkpoints of a task with gate workloads, a
           # scheduled run every checkpoint of a task with workloads; a checkpoint measured
           # as another of its task compiles to its kernels and serves the same numbers.

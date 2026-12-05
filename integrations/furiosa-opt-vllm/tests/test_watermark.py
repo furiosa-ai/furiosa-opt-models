@@ -15,12 +15,17 @@ from vllm.config import VllmConfig
 from vllm.config.model import LogprobsMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.outputs import LogprobsLists
+from vllm.v1.sample.ops.topk_topp_sampler import random_sample
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.watermarking import DualKeyGumbelWatermarker, create_watermarker
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+import furiosa_opt_engine as engine
 from furiosa_opt_vllm.replay import Replay
 from furiosa_opt_vllm.selection import Sampling, choose
+from furiosa_opt_vllm.watermark import DualKey as DualKeyStrategy
+from furiosa_opt_vllm.watermark import Search
+from furiosa_opt_vllm.watermark import Watermark as WatermarkStrategy
 
 VOCAB: Final = 32
 WIDTH: Final = 2
@@ -37,6 +42,37 @@ class Watermark(TypedDict, total=False):
 
 
 GUMBEL: Final = Watermark(key=7, context_width=WIDTH)
+
+
+@pytest.mark.parametrize("alpha", [0.0, 1.0, -0.1, 1.1, math.nan, math.inf, True])
+def test_dual_key_carrier_rejects_invalid_configuration(alpha: float) -> None:
+    with pytest.raises(ValueError, match="alpha"):
+        DualKeyStrategy(engine.generation.DualKeyGumbelWatermark(1, 2), alpha, False)
+
+
+@pytest.mark.parametrize("fp64", [0, 1, "true"])
+def test_dual_key_carrier_requires_a_boolean_precision_flag(fp64: object) -> None:
+    with pytest.raises(ValueError, match="fp64 must be a boolean"):
+        DualKeyStrategy(engine.generation.DualKeyGumbelWatermark(1, 2), 0.5, fp64)  # type: ignore[arg-type]
+
+
+def test_watermark_carrier_derives_width_from_its_shared_strategy() -> None:
+    strategy = engine.generation.GumbelWatermark(7, WIDTH)
+    watermark = WatermarkStrategy(strategy, None)
+    assert watermark.width == strategy.context_width
+
+    dual = DualKeyStrategy(engine.generation.DualKeyGumbelWatermark(1, 2, WIDTH), 0.5, False)
+    watermark = WatermarkStrategy(dual, None)
+    assert watermark.width == dual.strategy.context_width
+
+    with pytest.raises(ValueError, match="supported shared Gumbel"):
+        WatermarkStrategy(engine.generation.TextSealWatermark(7), None)
+
+    with pytest.raises(ValueError, match="Search value or None"):
+        WatermarkStrategy(strategy, object())  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="history must be nonnegative"):
+        WatermarkStrategy(strategy, Search(prompt=False, history=-1))
 
 
 def configured(
@@ -258,25 +294,35 @@ def test_skips_context(
 
 @pytest.mark.usefixtures("platform_env")
 def test_draws_keys(served: Path) -> None:
-    """Dual-key draws select both upstream watermark keys and repeat under the same seed."""
-    watermark = Watermark(key=7, context_width=WIDTH, algorithm="dual_key_gumbel", alpha=0.5)
+    """Dual-key draws match vLLM's seeded alpha routing and repeat under the same seed."""
+    alpha = 0.25
+    watermark = Watermark(key=7, context_width=WIDTH, algorithm="dual_key_gumbel", alpha=alpha)
     config = configured(served, watermark)
+
+    seeds = [0, 1, 2, 11, 12, 13, 19, 21]
 
     def requests() -> list[CachedRequestState]:
         return [
             admitted(
-                f"r{index}", [1, 2], SamplingParams(temperature=1.0, seed=index), generated=[index]
+                f"r{index}", [1, 2], SamplingParams(temperature=1.0, seed=seed), generated=[index]
             )
-            for index in range(8)
+            for index, seed in enumerate(seeds)
         ]
 
     logits = scores(8)
     tokens = torch.tensor(drawn(config, requests(), logits)[0])
-    keys = DualKeyGumbelWatermarker(7, WIDTH, alpha=0.5)
+    keys = DualKeyGumbelWatermarker(7, WIDTH, alpha=alpha)
     contexts = torch.tensor([[-1, index] for index in range(8)])
-    first = keys.draft_watermarker.sample(logits, contexts).token_ids
-    second = keys.target_watermarker.sample(logits, contexts).token_ids
-    assert ((tokens == first) | (tokens == second)).all()
-    assert ((tokens == first) & (first != second)).any()
-    assert ((tokens == second) & (first != second)).any()
+    reference_batch = batch(requests(), vocabulary=VOCAB)
+    # The ordinary sample uses each request's first stream draw before the adapter routes keys.
+    _ = random_sample(logits.softmax(-1), reference_batch.generators)
+    choices = random_sample(
+        torch.tensor([1 - alpha, alpha]).repeat(8, 1), reference_batch.generators
+    )
+    key_a = keys.draft_watermarker.sample(logits, contexts).token_ids
+    key_b = keys.target_watermarker.sample(logits, contexts).token_ids
+    expected = torch.where(choices == 0, key_a, key_b)
+    assert torch.equal(tokens, expected)
+    assert ((choices == 0) & (key_a != key_b)).any()
+    assert ((choices == 1) & (key_a != key_b)).any()
     assert torch.equal(torch.tensor(drawn(config, requests(), logits)[0]), tokens)

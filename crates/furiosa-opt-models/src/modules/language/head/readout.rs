@@ -1,8 +1,9 @@
 //! A greedy head over a body's normalized rows: it reads the tokens of the rows a launch selects.
 
-use super::{InDm, Tree};
+use super::{InDm, InDmProjection, Tree};
 use crate::Module;
 use crate::ops::index::scatter::Store;
+use crate::ops::linear::stream::ScoreTile;
 use crate::ops::normalization::span::{Selection, Span};
 use crate::ops::normalization::{Blocked, RmsNorm, Spread};
 use crate::ops::reduction;
@@ -10,13 +11,130 @@ use crate::tensor::live::{Fill, Live, OnTile, Spill};
 use crate::tensor::scalar::Value;
 use crate::tensor::{axis::Rows, parallel::Chip};
 use furiosa_opt_std::prelude::*;
-use std::borrow::Borrow;
+use std::{borrow::Borrow, io, marker::PhantomData};
 
 /// The rows a launch returns tokens of: their count and each one's blocked hidden-row offset.
 #[derive(DeviceSend)]
 pub struct Selected<Capacity: AxisName> {
     pub live: Value,
     pub rows: HbmTensor<i32, Chip, m![Capacity]>,
+}
+
+/// A compact BF16 score buffer validated for the selected projection tiles before launch.
+pub struct LogitsOutput<Capacity: AxisName, Vocabulary: AxisName> {
+    buffer: HbmBuffer,
+    rows: usize,
+    capacity_rows: usize,
+    _shape: PhantomData<fn() -> (Capacity, Vocabulary)>,
+}
+
+impl<Capacity: AxisName, Vocabulary: AxisName> DeviceSend for LogitsOutput<Capacity, Vocabulary> {
+    fn prepare(
+        &self,
+        device: &<CurrentBackend as furiosa_opt_std::backend::Runtime>::Device,
+    ) -> Result<(), furiosa_opt_std::Error> {
+        DeviceSend::prepare(&self.buffer, device)
+    }
+
+    fn arguments<'a>(
+        &'a self,
+        access: Access,
+        bind: &mut Bind<'a, '_>,
+    ) -> Result<(), furiosa_opt_std::Error> {
+        DeviceSend::arguments(&self.buffer, access, bind)
+    }
+}
+
+impl<Capacity: AxisName, Vocabulary: AxisName> LogitsOutput<Capacity, Vocabulary> {
+    /// Bind a dynamic score buffer to its host-known live rows and padded projection capacity.
+    pub fn new(buffer: HbmBuffer, rows: usize) -> io::Result<Self> {
+        if rows == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty selections use the token launch's no-readout path",
+            ));
+        }
+        let capacity_rows = Self::capacity_rows(rows)?;
+        let row_bytes = Vocabulary::SIZE
+            .checked_mul(std::mem::size_of::<bf16>())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "logits size overflows"))?;
+        let required = capacity_rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "logits size overflows"))?;
+        if buffer.size() < required || !buffer.size().is_multiple_of(row_bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "logits output has {} bytes, expected at least {required}",
+                    buffer.size()
+                ),
+            ));
+        }
+        Ok(Self {
+            buffer,
+            rows,
+            capacity_rows,
+            _shape: PhantomData,
+        })
+    }
+
+    /// The padded score-row capacity required by the selected-row projection schedule.
+    pub fn capacity_rows(rows: usize) -> io::Result<usize> {
+        if rows > Capacity::SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "selected rows exceed capacity",
+            ));
+        }
+        let selected = Live::<(), Capacity>::over(rows);
+        let mut capacity = 0usize;
+        for index in 0..selected.count::<Span>() {
+            let tile = selected.tile::<Span>(index);
+            capacity = capacity
+                .checked_add(LogitsTilePlan::new::<Capacity>(tile.rows()).capacity())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "logits size overflows")
+                })?;
+        }
+        Ok(capacity)
+    }
+
+    /// Return only live scores after the launch containing this buffer was accepted.
+    pub fn finish_after_launch(self) -> io::Result<(HbmBuffer, usize)> {
+        let row_bytes = Vocabulary::SIZE
+            .checked_mul(std::mem::size_of::<bf16>())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "logits size overflows"))?;
+        let bytes = self
+            .rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "logits size overflows"))?;
+        let reserved = self
+            .capacity_rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "logits size overflows"))?;
+        if bytes > reserved {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "live logits exceed padded capacity",
+            ));
+        }
+        Ok((
+            self.buffer.alias(..bytes).map_err(io::Error::other)?,
+            self.rows,
+        ))
+    }
+}
+
+/// Reads selected rows into either their greedy tokens or a validated vocabulary score buffer.
+pub(crate) trait ReadoutInto<Width: AxisName, Vocabulary: AxisName, Capacity: AxisName, Output, P> {
+    fn read_into(
+        &self,
+        device: &mut Device,
+        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+        selected: &Selected<Capacity>,
+        output: &mut Output,
+        prepare: P,
+    );
 }
 
 impl<Capacity: AxisName> Selected<Capacity> {
@@ -76,35 +194,6 @@ where
         self.read_with(context, hidden, selected, tokens, ());
     }
 
-    /// Gather each selected tile directly into its head operand. The channel-scaled Llama
-    /// decoder has already applied final RMSNorm to its hidden rows.
-    pub(crate) fn read_gathered<Capacity: AxisName>(
-        &self,
-        device: &mut Device,
-        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
-        selected: &Selected<Capacity>,
-        tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
-    ) {
-        let chosen = Live::<(), Capacity>::read(&selected.live);
-        let selection = Selection {
-            hidden,
-            rows: &selected.rows,
-        };
-        for index in 0..chosen.count::<Span>() {
-            let tile = chosen.tile::<Span>(index);
-            let head = self.to_dm(device);
-            tile.tiles::<_, Rows<128>, Rows<64>, Rows<8>>(
-                device,
-                &mut Gathered {
-                    selection: &selection,
-                    head: &head,
-                    tokens: &mut *tokens,
-                    tile,
-                },
-            );
-        }
-    }
-
     /// Gather only the requested rows, normalizing each 8/64/128-row head tile. Limiting
     /// the norm to a tile also keeps its row inverses within the vector register file.
     pub(crate) fn read_normalized<Capacity: AxisName, const EPSILON: usize>(
@@ -150,20 +239,118 @@ where
     }
 }
 
-struct Gathered<'a, Width: AxisName, V: AxisName, Capacity: AxisName> {
+const LARGE: usize = 32;
+const MEDIUM: usize = 16;
+const SMALL: usize = 8;
+
+#[derive(Clone, Copy)]
+struct LogitsTilePlan {
+    large: usize,
+    medium: usize,
+    small: usize,
+}
+
+impl LogitsTilePlan {
+    fn new<Envelope: AxisName>(rows: usize) -> Self {
+        let selected = Live::<(), Envelope>::over(rows);
+        let (large, medium, small) =
+            selected.tile_counts::<Rows<LARGE>, Rows<MEDIUM>, Rows<SMALL>>();
+        Self {
+            large,
+            medium,
+            small,
+        }
+    }
+
+    fn capacity(self) -> usize {
+        self.large * LARGE + self.medium * MEDIUM + self.small * SMALL
+    }
+}
+
+/// The rows a vocabulary projection gathers and writes into the live score tile.
+struct ScoreRows<'a, Width: AxisName, V: AxisName, Capacity: AxisName, P> {
     selection: &'a Selection<'a, Width, Capacity>,
-    head: &'a InDm<'a, Width, V>,
-    tokens: &'a mut HbmTensor<i32, Chip, m![Capacity]>,
+    prepare: &'a P,
+    head: &'a InDmProjection<'a, Width, V>,
+    output: &'a mut HbmBuffer,
     tile: Live<(), Capacity>,
 }
 
-impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName> OnTile<Device, R>
-    for Gathered<'_, Width, V, Capacity>
+impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<Width>>
+    OnTile<Device, R> for ScoreRows<'_, Width, V, Capacity, P>
 {
     fn run(&mut self, device: &mut Device, index: usize) {
-        let rows = self.selection.gather::<R>(device, self.tile, index);
-        let selected = self.head.forward(device, (), &mut (), &rows);
-        self.tokens.spill(device, &selected, (self.tile, index));
+        let rows: Spread<Width, R> = self.selection.gather(&mut *device, self.tile, index);
+        let rows = self.prepare.apply(device, rows);
+        let row_bytes = V::SIZE * std::mem::size_of::<bf16>();
+        let offset = (self.tile.start() + index * R::SIZE) * row_bytes;
+        let mut scores = ScoreTile::<R, V>::new(&mut *self.output, offset);
+        crate::Op::forward(self.head, device, (&rows, &mut scores));
+    }
+}
+
+impl<Width, V, Capacity, W, B, I, P> ReadoutInto<Width, V, Capacity, LogitsOutput<Capacity, V>, P>
+    for Tree<Width, V, W, B, I>
+where
+    Width: AxisName,
+    V: AxisName,
+    Capacity: AxisName,
+    W: Borrow<HbmTensor<bf16, Chip, m![V, Width]>>,
+    B: Borrow<HbmTensor<f32, Chip, m![V]>>,
+    I: Borrow<HbmTensor<i32, Chip, m![V]>>,
+    P: Prepare<Width> + Copy,
+{
+    fn read_into(
+        &self,
+        context: &mut Device,
+        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+        selected: &Selected<Capacity>,
+        output: &mut LogitsOutput<Capacity, V>,
+        prepare: P,
+    ) {
+        let chosen = Live::<(), Capacity>::read(&selected.live);
+        let selection = Selection {
+            hidden,
+            rows: &selected.rows,
+        };
+        let head = self.to_dm_projection(context);
+        for span in 0..chosen.count::<Span>() {
+            let tile = chosen.tile::<Span>(span);
+            tile.tiles::<_, Rows<32>, Rows<16>, Rows<8>>(
+                &mut *context,
+                &mut ScoreRows {
+                    selection: &selection,
+                    prepare: &prepare,
+                    head: &head,
+                    output: &mut output.buffer,
+                    tile,
+                },
+            );
+        }
+    }
+}
+
+impl<Width, V, Capacity, W, B, I, P>
+    ReadoutInto<Width, V, Capacity, HbmTensor<i32, Chip, m![Capacity]>, P>
+    for Tree<Width, V, W, B, I>
+where
+    Width: AxisName,
+    V: AxisName,
+    Capacity: AxisName,
+    W: Borrow<HbmTensor<bf16, Chip, m![V, Width]>>,
+    B: Borrow<HbmTensor<f32, Chip, m![V]>>,
+    I: Borrow<HbmTensor<i32, Chip, m![V]>>,
+    P: Prepare<Width>,
+{
+    fn read_into(
+        &self,
+        context: &mut Device,
+        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+        selected: &Selected<Capacity>,
+        output: &mut HbmTensor<i32, Chip, m![Capacity]>,
+        prepare: P,
+    ) {
+        self.read_with(context, hidden, selected, output, prepare);
     }
 }
 
@@ -239,6 +426,7 @@ mod tests {
     type Capacity = Rows<1024>;
     type Place = HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>;
     type Tokens = HbmTensor<i32, Chip, m![Capacity]>;
+    type Scores = LogitsOutput<Capacity, Padded>;
     /// A greedy head over borrowed forms of its projection and its ranks.
     type Head<'w> = Greedy<
         Hidden,
@@ -255,6 +443,32 @@ mod tests {
     const TIED: usize = 77;
     const LATER: usize = 100;
 
+    #[test]
+    fn logits_capacity_matches_projection_tiles() {
+        for (live, capacity) in [
+            (0, 0),
+            (8, 8),
+            (9, 16),
+            (16, 16),
+            (17, 32),
+            (32, 32),
+            (33, 40),
+            (Capacity::SIZE, Capacity::SIZE),
+        ] {
+            assert_eq!(
+                Scores::capacity_rows(live).unwrap(),
+                capacity,
+                "live={live}"
+            );
+        }
+        assert_eq!(
+            Scores::capacity_rows(Capacity::SIZE + 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
     /// The tokens the head reads of the selected rows among a launch's rows.
     #[device(chip = 1)]
     fn read_out(
@@ -264,7 +478,7 @@ mod tests {
         input: &Place,
     ) -> Tokens {
         let mut tokens = Tokens::new();
-        head.read(device, input, selected, &mut tokens);
+        head.read_into(device, input, selected, &mut tokens, ());
         tokens
     }
 
@@ -384,7 +598,7 @@ mod tests {
         input: &Place,
     ) -> Tokens {
         let mut tokens = Tokens::new();
-        head.read_normalized(device, input, selected, &mut tokens, norm);
+        head.read_into(device, input, selected, &mut tokens, norm);
         tokens
     }
 

@@ -14,7 +14,7 @@ from furiosa_opt_vllm.generation import draw, record, report
 from furiosa_opt_vllm.generation.sequence import prompt_prefix
 from furiosa_opt_vllm.request import update
 from furiosa_opt_vllm.runner import Runner
-from furiosa_opt_vllm.selection import Sampling
+from furiosa_opt_vllm.selection import Sampling, Speculation
 
 
 @pytest.fixture
@@ -180,12 +180,13 @@ def test_keeps_resent(runner: Runner, later: bool) -> None:
 def test_continues_stream(runner: Runner) -> None:
     """A seeded request draws the same token after preemption as an equal request that ran on."""
     params = SamplingParams(temperature=1, seed=7)
+    vocab = runner.vllm_config.model_config.get_vocab_size()
 
     def sampled(step: SchedulerOutput) -> dict[str, int]:
         """Each scheduled request's token, drawn from even scores, so that it is the random
         stream's alone."""
         update(runner, step)
-        even = {req_id: [torch.zeros(32)] for req_id in step.num_scheduled_tokens}
+        even = {req_id: [torch.zeros(vocab)] for req_id in step.num_scheduled_tokens}
         drawn, _, _ = draw(runner, even, step, None)
         return {req_id: tokens[0] for req_id, tokens in drawn.items()}
 
@@ -198,6 +199,153 @@ def test_continues_stream(runner: Runner) -> None:
 
     assert first["a"] != ran_on
     assert resumed == ran_on
+
+
+def test_draw_zeroes_only_missing_score_rows(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one unsampled request gets a zero row while the scored row is copied unchanged."""
+    step = resent(
+        {"a": ([1, 2], []), "b": ([3, 4], [])},
+        SamplingParams(temperature=1),
+    )
+    update(runner, step)
+    seen: list[torch.Tensor] = []
+    vocab = runner.vllm_config.model_config.get_vocab_size()
+
+    def sample(
+        _self: Sampling,
+        logits: torch.Tensor,
+        batch: InputBatch,
+        _replay: object,
+    ) -> tuple[list[list[int]], None, None]:
+        seen.append(logits.clone())
+        return ([[0] for _ in batch.req_ids], None, None)
+
+    monkeypatch.setattr(Sampling, "sample", sample)
+    draw(runner, {"a": [torch.full((vocab,), 3.0)]}, step, None)
+
+    torch.testing.assert_close(
+        seen[0],
+        torch.stack((torch.full((vocab,), 3.0), torch.zeros(vocab))),
+        atol=0,
+        rtol=0,
+    )
+
+
+def test_draw_stacks_dense_single_token_rows(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fully scored batch reaches the sampler as one dense stack."""
+    step = resent(
+        {"a": ([1, 2], []), "b": ([3, 4], [])},
+        SamplingParams(temperature=1),
+    )
+    update(runner, step)
+    seen: list[torch.Tensor] = []
+    vocab = runner.vllm_config.model_config.get_vocab_size()
+
+    def sample(
+        _self: Sampling,
+        logits: torch.Tensor,
+        batch: InputBatch,
+        _replay: object,
+    ) -> tuple[list[list[int]], None, None]:
+        seen.append(logits.clone())
+        return ([[0] for _ in batch.req_ids], None, None)
+
+    monkeypatch.setattr(Sampling, "sample", sample)
+    draw(
+        runner,
+        {
+            "a": [torch.full((vocab,), 3.0)],
+            "b": [torch.full((vocab,), 5.0)],
+        },
+        step,
+        None,
+    )
+
+    torch.testing.assert_close(
+        seen[0],
+        torch.stack((torch.full((vocab,), 3.0), torch.full((vocab,), 5.0))),
+        atol=0,
+        rtol=0,
+    )
+
+
+def test_draw_all_missing_score_rows_keeps_one_row_per_request(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unscored speculative requests keep the sampler's one zero row and its row count."""
+    step = resent(
+        {"a": ([1, 2], []), "b": ([3, 4], [])},
+        SamplingParams(temperature=1),
+    )
+    update(runner, step)
+    seen: list[tuple[torch.Tensor, list[int]]] = []
+    vocab = runner.vllm_config.model_config.get_vocab_size()
+
+    def sample(
+        _self: Speculation,
+        logits: torch.Tensor,
+        rows: list[int],
+        _batch: InputBatch,
+    ) -> tuple[list[list[int]], None]:
+        seen.append((logits.clone(), rows))
+        return ([[0] for _ in rows], None)
+
+    runner.selection = object.__new__(Speculation)
+    monkeypatch.setattr(Speculation, "sample", sample)
+    drawn, _, _ = draw(runner, {"a": []}, step, None)
+
+    logits, rows = seen[0]
+    assert logits.shape == (2, vocab)
+    assert logits.dtype == torch.float32
+    assert logits.device == torch.device("cpu")
+    torch.testing.assert_close(logits, torch.zeros((2, vocab)), atol=0, rtol=0)
+    assert rows == [1, 1]
+    assert drawn == {"a": [0]}
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["missing-request", "complete-batch"])
+def test_draw_speculative_rows_flattens_and_zeros_only_missing_requests(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, missing: bool
+) -> None:
+    """Present speculative rows keep order; a missing request gets one zero row."""
+    step = resent(
+        {"a": ([1, 2], []), "b": ([3, 4], [])},
+        SamplingParams(temperature=1),
+    )
+    update(runner, step)
+    seen: list[tuple[torch.Tensor, list[int]]] = []
+    vocab = runner.vllm_config.model_config.get_vocab_size()
+
+    def sample(
+        _self: Speculation,
+        logits: torch.Tensor,
+        rows: list[int],
+        _batch: InputBatch,
+    ) -> tuple[list[list[int]], None]:
+        seen.append((logits.clone(), rows))
+        return ([[0] for _ in rows], None)
+
+    runner.selection = object.__new__(Speculation)
+    monkeypatch.setattr(Speculation, "sample", sample)
+    first = torch.full((vocab,), 3.0)
+    second = torch.full((vocab,), 5.0)
+    values = {"a": [first, second]}
+    if not missing:
+        values["b"] = [torch.full((vocab,), 7.0)]
+    drawn, _, _ = draw(runner, values, step, None)
+
+    logits, rows = seen[0]
+    expected = torch.stack(
+        (first, second, torch.zeros(vocab) if missing else torch.full((vocab,), 7.0))
+    )
+    assert logits.shape == (3, vocab)
+    torch.testing.assert_close(logits, expected, atol=0, rtol=0)
+    assert rows == [2, 1]
+    assert drawn == ({"a": [0]} if missing else {"a": [0], "b": [0]})
 
 
 def test_scores_prompt(runner: Runner) -> None:
@@ -236,14 +384,15 @@ def test_omits_cached(runner: Runner) -> None:
 def test_restores_draw(runner: Runner, resend: bool) -> None:
     """A scheduler rollback repeats the random draw at the dropped logical position."""
     params = SamplingParams(temperature=1, seed=7)
+    vocab = runner.vllm_config.model_config.get_vocab_size()
     step = resent({"a": ([1, 2], [])}, params)
     update(runner, step)
-    first, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
+    first, _, _ = draw(runner, {"a": [torch.zeros(vocab)]}, step, None)
     _ = report(runner, first, None, None)
     step = resent({"a": ([1, 2], [])}, params) if resend else schedule(runner, {}, {"a": 0}, {})
 
     update(runner, step)
-    resumed, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
+    resumed, _, _ = draw(runner, {"a": [torch.zeros(vocab)]}, step, None)
 
     assert resumed == first
 
@@ -251,18 +400,19 @@ def test_restores_draw(runner: Runner, resend: bool) -> None:
 def test_restores_pending(runner: Runner) -> None:
     """Rollback repeats outstanding draws; scheduler confirmation and completion release them."""
     params = SamplingParams(temperature=1, seed=7)
+    vocab = runner.vllm_config.model_config.get_vocab_size()
     step = resent({"a": ([1, 2], [])}, params)
     update(runner, step)
     expected = []
     for _ in range(3):
-        drawn, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
+        drawn, _, _ = draw(runner, {"a": [torch.zeros(vocab)]}, step, None)
         report(runner, drawn, None, None)
         expected.extend(drawn["a"])
 
     update(runner, resent({"a": ([1, 2], expected[:1])}, params))
     resumed = []
     for _ in range(2):
-        drawn, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
+        drawn, _, _ = draw(runner, {"a": [torch.zeros(vocab)]}, step, None)
         report(runner, drawn, None, None)
         resumed.extend(drawn["a"])
     assert resumed == expected[1:]

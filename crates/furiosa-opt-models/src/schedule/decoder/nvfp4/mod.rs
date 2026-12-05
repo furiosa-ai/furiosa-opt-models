@@ -2,9 +2,10 @@
 //! overlapped with the preceding MLP, O weights with attention's last history transfer,
 //! and the first MLP operands with O. The native cache stage writes fresh BF16 K/V
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
-use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::*};
+use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::*, qwen3};
 use crate::models::decoder::launch;
 use crate::modules::language::Backbone;
+use crate::modules::language::ReadoutInto;
 use crate::modules::residual::Residual;
 use crate::ops::attention::full::paged::Retained;
 use crate::ops::embedding;
@@ -16,7 +17,7 @@ use crate::ops::normalization::{
 use crate::ops::pointwise::add::Add;
 use crate::tensor::cache;
 use crate::tensor::live::{Fill, Live, Spill};
-use crate::tensor::parallel::Chip;
+use crate::tensor::{memory::Hbm, parallel::Chip};
 use crate::{Module, Op, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 
@@ -25,19 +26,21 @@ type Capacity = launch::Capacity<Size>;
 type Reach = <Size as crate::specialize::attention::Decode>::Reach;
 type Slots = <Size as crate::specialize::attention::Decode>::Slots;
 
-impl<'i, 'a, 's, 'b, Env>
+impl<'i, 'a, 's, 'b, Env, O: DeviceSend>
     Module<
         &'i mut launch::Input<'a, Size>,
         Env,
-        launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+        launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>, O>,
     > for ForCausalLM
+where
+    for<'n> qwen3::LmHead<Size, Hbm>: ReadoutInto<Hidden, Vocabulary, Capacity, O, &'n Norm>,
 {
     type Output = ();
     fn forward(
         &self,
         device: &mut Device,
         _: Env,
-        state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+        state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>, O>,
         input: &'i mut launch::Input<'a, Size>,
     ) {
         let causal = &self.model;
@@ -47,7 +50,7 @@ impl<'i, 'a, 's, 'b, Env>
             &mut *device,
             (live, &mut input.cache),
         );
-        let (((hidden, (blocks, _)), ()), tokens) = state;
+        let (((hidden, (blocks, _)), ()), output) = state;
         let range = blocks.tokens.len() / DEPTH;
         let Then(Backbone { embedding, body }, norm) = &causal.model.body;
         Op::forward(
@@ -214,7 +217,7 @@ impl<'i, 'a, 's, 'b, Env>
         }
         causal
             .lm_head
-            .read_normalized(device, hidden, selected, tokens, &norm.0);
+            .read_into(device, hidden, selected, output, &norm.0);
     }
 }
 

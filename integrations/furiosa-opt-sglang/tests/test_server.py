@@ -407,43 +407,6 @@ def test_refuses_checkpoints(
     assert f"furiosa-opt-sglang {requirement}" in chips.refusal(tmp_path_factory, row)
 
 
-GREEDY = "serves only greedy decoding, without logprobs or logit changes"
-
-
-@pytest.mark.parametrize(
-    ("body", "requirement"),
-    [
-        (
-            {"sampling_params": {"temperature": 0.8}},
-            f"requires temperature 0 or top_k 1: {GREEDY}",
-        ),
-        ({"sampling_params": {"temperature": 0, "frequency_penalty": 0.2}}, GREEDY),
-        # SGLang biases the scores of a request given any logit bias, even an empty one.
-        ({"sampling_params": {"temperature": 0, "logit_bias": {}}}, GREEDY),
-        ({"sampling_params": {"temperature": 0, "regex": " (Paris|Rome)"}}, GREEDY),
-        ({"sampling_params": {"temperature": 0}, "return_logprob": True}, GREEDY),
-    ],
-    ids=["sampling", "penalty", "empty-bias", "grammar", "logprobs"],
-)
-@pytest.mark.feature("Text generation")
-@pytest.mark.feature("Structured outputs")
-def test_refuses_scored_requests(
-    server: Callable[..., HTTPResponse], body: dict[str, object], requirement: str
-) -> None:
-    """A request that reads scores, which the engine's calls do not return, fails alone with the
-    reason, and the server goes on answering greedy requests."""
-    from urllib.error import HTTPError
-
-    prompt = {"text": "The capital of France is"}
-    with pytest.raises(HTTPError) as error:
-        server("/generate", prompt | body)
-    assert error.value.code == 400
-    assert json.load(error.value)["error"]["message"] == f"furiosa-opt-sglang {requirement}"
-    greedy = {"sampling_params": {"temperature": 0, "max_new_tokens": 1}}
-    with server("/generate", prompt | greedy) as response:
-        assert "Paris" in json.load(response)["text"]
-
-
 @pytest.mark.parametrize(
     ("row", "requirement"),
     [
@@ -919,6 +882,90 @@ def test_applies_logit_processor(server: Callable[..., HTTPResponse]) -> None:
         assert json.load(response)["output_ids"] != [greedy]
     with server("/generate", body) as response:
         assert json.load(response)["output_ids"] == [greedy]
+
+
+@pytest.mark.feature("Sampling, logprobs and logit controls")
+def test_logit_bias_forces_the_first_token(server: Callable[..., HTTPResponse]) -> None:
+    """SGLang's native additive bias reaches the generated token through the served adapter."""
+    from transformers import AutoTokenizer
+
+    with server("/model_info") as response:
+        checkpoint = json.load(response)["model_path"]
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+    token = tokenizer.encode(" Paris", add_special_tokens=False)[0]
+    with server(
+        "/generate",
+        {
+            "text": "The capital of France is",
+            "sampling_params": {
+                "temperature": 0,
+                "max_new_tokens": 1,
+                "logit_bias": {str(token): 100.0},
+            },
+        },
+    ) as response:
+        result = json.load(response)
+
+    assert result["output_ids"] == [token]
+
+
+@pytest.mark.feature("Sampling, logprobs and logit controls")
+def test_min_new_tokens_holds_back_the_stop(server: Callable[..., HTTPResponse]) -> None:
+    """The native minimum length prevents an otherwise early stop on the same prompt."""
+    prompt = "The capital of France is"
+    params = {"temperature": 0, "max_new_tokens": 32}
+    body = {"text": prompt, "sampling_params": params}
+    with server("/generate", body) as response:
+        free = json.load(response)
+    finish = free["meta_info"]["finish_reason"]["type"]
+    if finish != "stop" or len(free["output_ids"]) + 4 > 32:
+        pytest.skip("the checkpoint does not stop early enough on this prompt")
+
+    minimum = len(free["output_ids"]) + 4
+    held_body = {"text": prompt, "sampling_params": params | {"min_new_tokens": minimum}}
+    with server("/generate", held_body) as response:
+        held = json.load(response)
+
+    assert len(held["output_ids"]) >= minimum
+
+
+@pytest.mark.feature("Sampling, logprobs and logit controls")
+def test_presence_and_frequency_penalties_change_the_choice(
+    server: Callable[..., HTTPResponse],
+) -> None:
+    """Strong native additive penalties alter a fixed greedy continuation."""
+    prompt = "Write a short poem about the sea."
+    params = {"temperature": 0, "max_new_tokens": 64, "ignore_eos": True}
+    with server("/generate", {"text": prompt, "sampling_params": params}) as response:
+        free = json.load(response)["output_ids"]
+    with server(
+        "/generate",
+        {
+            "text": prompt,
+            "sampling_params": params | {"presence_penalty": 2.0, "frequency_penalty": 2.0},
+        },
+    ) as response:
+        penalized = json.load(response)["output_ids"]
+
+    assert penalized != free
+
+
+@pytest.mark.feature("Sampling, logprobs and logit controls")
+def test_repetition_penalty_changes_greedy_continuation(
+    server: Callable[..., HTTPResponse],
+) -> None:
+    """The native repetition penalty changes the greedy continuation of a repeated-word prompt."""
+    prompt = "Repeat the word hello ten times."
+    params = {"temperature": 0, "max_new_tokens": 8, "ignore_eos": True}
+    with server("/generate", {"text": prompt, "sampling_params": params}) as response:
+        free = json.load(response)["output_ids"]
+    with server(
+        "/generate",
+        {"text": prompt, "sampling_params": params | {"repetition_penalty": 100.0}},
+    ) as response:
+        penalized = json.load(response)["output_ids"]
+
+    assert penalized != free
 
 
 def test_abort_releases(server: Callable[..., HTTPResponse]) -> None:
