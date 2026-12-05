@@ -1,6 +1,6 @@
-//! Native W8A8 scores and continuation through the engine's checkpoint and request boundaries.
+//! A short native W8A8 continuation through the engine's checkpoint and request boundaries.
 use furiosa_opt_engine::decoder::{
-    Cache, HbmTensor, Instance, Keep, LogitsPlace, Request, Root, Rows, Served,
+    Cache, Instance, Keep, LogitsPlace, Request, Root, Rows, Served,
 };
 use furiosa_opt_engine::{Checkpoint, Tiling};
 use furiosa_opt_models::models::decoder::attention::llama::fp8::ForCausalLM;
@@ -19,8 +19,6 @@ const PROMPT: [i32; 27] = [
 /// Independent PyTorch W8A8 reference using the frozen vLLM v0.8.4 token quantizer,
 /// FP32 attention scores through softmax, and BF16 O/MLP partial-storage boundaries.
 const CONTINUATION: [i32; 8] = [720, 12465, 425, 220, 16, 25, 27647, 374];
-/// The pinned PyTorch W8A8 continuation of the long repeated-passage prompt below.
-const LONG_CONTINUATION: [i32; 8] = [12366, 13, 578, 6864, 315, 9822, 374, 12366];
 
 #[test]
 fn channel_fp8_root_supports_vocabulary_scores() {
@@ -104,6 +102,68 @@ fn checkpoint() -> Checkpoint {
         .expect("hf downloads the pinned checkpoint");
     assert!(output.status.success());
     Checkpoint::new(String::from_utf8(output.stdout).unwrap().trim(), None).unwrap()
+}
+
+#[test]
+fn continues_the_prompt_with_token_dynamic_fp8() {
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
+    let model = Instance::new(
+        checkpoint().load::<ForCausalLM>(&mut device).unwrap(),
+        Tiling::Adaptive,
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            // "The capital of France is Paris. " repeated 80 times, then
+            // "Question: What is the capital of France? Answer:". This crosses a span boundary.
+            let mut long = vec![128000, 791, 6864, 315, 9822, 374, 12366, 13];
+            long.extend([578, 6864, 315, 9822, 374, 12366, 13].repeat(79));
+            long.extend([16225, 25, 3639, 374, 279, 6864, 315, 9822, 30, 22559, 25]);
+            for (prompt, expected) in [
+                (PROMPT.to_vec(), CONTINUATION),
+                (long, [12366, 13, 578, 6864, 315, 9822, 374, 12366]),
+            ] {
+                let count = (prompt.len() + expected.len()).div_ceil(16);
+                let blocks: Vec<u32> = (0..count as u32).rev().collect();
+                let cache = Cache::new(&device, &model.limits().cache, count).unwrap();
+                let (mut ids, mut cached, mut generated) = (prompt, 0, Vec::new());
+                for _ in expected {
+                    let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+                    let tokens = HostBufferSlice::from(&bytes[..])
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap();
+                    let request = Request {
+                        rows: vec![blocks.clone()],
+                        cached,
+                        tokens: Rows::new(&tokens, 0..ids.len()).unwrap(),
+                        keep: Keep::Last,
+                        adapter: None,
+                        positions: None,
+                        mask: None,
+                        overrides: Vec::new(),
+                    };
+                    let output = model
+                        .forward(&mut device, &cache, &[request], &[])
+                        .await
+                        .unwrap();
+                    let mut bytes = [0; 4];
+                    output
+                        .buffer
+                        .to_host(&mut device.pdma)
+                        .output(&mut bytes[..])
+                        .await
+                        .unwrap();
+                    let selected = i32::from_le_bytes(bytes);
+                    cached += ids.len();
+                    generated.push(selected);
+                    ids = vec![selected];
+                }
+                assert_eq!(generated, expected);
+            }
+        });
 }
 
 #[test]
