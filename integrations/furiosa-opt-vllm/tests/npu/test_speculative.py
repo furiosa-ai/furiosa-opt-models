@@ -14,6 +14,8 @@ from vllm.v1.metrics.reader import Counter
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
+    from conftest import Options, Row
+
 TASK = "text"
 WITNESS: Final = "Qwen/Qwen3-0.6B"
 TEXT = "The quick brown fox jumps over the lazy dog. " * 8

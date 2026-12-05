@@ -6,10 +6,13 @@ import urllib.request
 from typing import TYPE_CHECKING, Final
 
 import pytest
+
 from conftest import post, serve
 from integrations.conftest import INVENTORY
 from pydantic import TypeAdapter
 from test_sleep import CHECKPOINT, PROMPTS
+
+from conftest import post, serve
 
 if TYPE_CHECKING:
     from collections.abc import Generator
