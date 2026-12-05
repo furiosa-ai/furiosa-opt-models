@@ -44,7 +44,7 @@ runs:
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
           uv pip install --python "$venv/bin/python" -c "$RUNNER_TEMP/dev-constraints.txt" \
             products/furiosa_opt_engine-*.whl numpy pytest
-          target="crates/furiosa-opt-engine/python/tests"
+          target=(crates/furiosa-opt-engine/python/tests integrations/furiosa-opt-engine/tests)
           packages=(furiosa_opt_engine)
         else
           wheel=$(compgen -G "products/furiosa_opt_${FRAMEWORK}-*.whl")
@@ -78,5 +78,5 @@ runs:
           fi
         fi
 
-        pytest "${flags[@]}" "$target"
+        pytest "${flags[@]}" "${target[@]}"
         echo "completed=true" >> "$GITHUB_OUTPUT"
