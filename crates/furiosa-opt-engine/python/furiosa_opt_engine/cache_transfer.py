@@ -504,8 +504,6 @@ class HostStaging:
         if type(capacity_pages) is not int or capacity_pages <= 0:
             raise ValueError("cache staging requires at least one page")
         transfer_layout, layer_layouts, logical_groups = _cache_transfer_geometry(cache, chips)
-        if transfer_layout.buffer_bytes > engine.HostBufferPool.MAX_PACKED_ALLOCATION_BYTES:
-            raise ValueError("one cache staging page exceeds the HostBufferPool allocation limit")
         self._cache: engine.decoder.Cache | None = cache
         self._blocks = cache.blocks
         self._chips = chips
@@ -520,11 +518,7 @@ class HostStaging:
         self._owns_copier = copier is None
         self._copier: engine.Copier | None = active_copier
         try:
-            self._host_pool = engine.HostBufferPool(
-                transfer_layout.buffer_bytes,
-                capacity_pages,
-                max_packed_allocation_bytes=engine.HostBufferPool.MAX_PACKED_ALLOCATION_BYTES,
-            )
+            self._host_pool = engine.HostBufferPool(transfer_layout.buffer_bytes, capacity_pages)
         except BaseException as operation_error:
             if self._owns_copier:
                 _shutdown_copier_after_failure(active_copier, operation_error)

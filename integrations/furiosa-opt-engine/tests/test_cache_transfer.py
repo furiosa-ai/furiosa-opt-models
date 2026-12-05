@@ -9,6 +9,7 @@ from typing import cast
 import pytest
 
 from furiosa_opt_engine import cache_transfer as cache_transfer_module
+from furiosa_opt_engine import host_region
 from furiosa_opt_engine.cache_transfer import (
     HostStaging,
     HostStagingCopy,
@@ -47,6 +48,16 @@ def test_host_region_view_rejects_read_only_memory() -> None:
             HostRegionView(view, keepalive=object())
     finally:
         view.release()
+
+
+def test_retain_until_exit_keeps_the_foreign_owner_alive(monkeypatch) -> None:
+    roots = []
+    monkeypatch.setattr(host_region, "_UNSAFE_POINTER_OWNERS", roots)
+    owner = object()
+
+    host_region.retain_until_exit(owner)
+
+    assert roots == [owner]
 
 
 @pytest.mark.parametrize(
@@ -158,22 +169,19 @@ class _FakeHostBuffer:
 
 class _FakeHostBufferPool:
     allocations: list[bytearray] = []
-    MAX_PACKED_ALLOCATION_BYTES = 8
+    MAX_BUFFER_BYTES = 64 << 20
 
-    def __init__(self, buffer_bytes, buffer_count, *, max_packed_allocation_bytes) -> None:
+    def __init__(self, buffer_bytes, buffer_count) -> None:
+        if buffer_bytes > self.MAX_BUFFER_BYTES:
+            raise ValueError(f"each host buffer must be at most {self.MAX_BUFFER_BYTES} bytes")
         self.buffer_bytes = buffer_bytes
         self._allocations: list[bytearray] = []
         self._buffers: list[_FakeHostBuffer] = []
-        buffers_per_allocation = max_packed_allocation_bytes // buffer_bytes
-        for first in range(0, buffer_count, buffers_per_allocation):
-            count = min(buffers_per_allocation, buffer_count - first)
-            allocation = bytearray(count * buffer_bytes)
+        for _ in range(buffer_count):
+            allocation = bytearray(buffer_bytes)
             self._allocations.append(allocation)
             self.allocations.append(allocation)
-            self._buffers.extend(
-                _FakeHostBuffer(allocation, index * buffer_bytes, buffer_bytes)
-                for index in range(count)
-            )
+            self._buffers.append(_FakeHostBuffer(allocation, 0, buffer_bytes))
 
     def __len__(self) -> int:
         return len(self._buffers)
@@ -220,13 +228,11 @@ def _fake_engine_cache(
     )
 
 
-def _patch_bounded_staging_engine(monkeypatch, *, max_packed_allocation_bytes=8):
+def _patch_bounded_staging_engine(monkeypatch, *, max_buffer_bytes=64 << 20):
     allocations = []
     copiers = []
     _FakeHostBufferPool.allocations = allocations
-    monkeypatch.setattr(
-        _FakeHostBufferPool, "MAX_PACKED_ALLOCATION_BYTES", max_packed_allocation_bytes
-    )
+    monkeypatch.setattr(_FakeHostBufferPool, "MAX_BUFFER_BYTES", max_buffer_bytes)
 
     def create_copier(cache, *, layout):
         assert layout is cache.layout()
@@ -248,9 +254,9 @@ def test_host_buffer_pool_owns_allocations_across_cache_rebind(monkeypatch) -> N
     old_host_pool = staging._host_pool
     regions = staging.regions()
 
-    assert len(allocations) == 1
-    assert len(regions) == 1
-    assert regions[0][1] == staging.layout.capacity_pages * staging.layout.page_bytes
+    assert len(allocations) == staging.layout.capacity_pages == 2
+    assert len(regions) == staging.layout.capacity_pages
+    assert [size for _address, size in regions] == [staging.layout.page_bytes] * 2
     assert old_host_pool.buffer_bytes == staging.layout.page_bytes
 
     staging.release_engine_cache(first_cache)
@@ -259,28 +265,29 @@ def test_host_buffer_pool_owns_allocations_across_cache_rebind(monkeypatch) -> N
     staging.restore_engine_cache(_fake_engine_cache())
     assert staging._host_pool is old_host_pool
     assert staging.regions() == regions
-    assert len(allocations) == 1
+    assert len(allocations) == 2
 
 
 def test_staging_maps_reserved_pages_across_bounded_allocations(monkeypatch) -> None:
     _allocations, _copiers = _patch_bounded_staging_engine(monkeypatch)
     staging = HostStaging(_fake_engine_cache(), chips=1, capacity_pages=3)
     regions = staging.regions()
-    assert [size for _address, size in regions] == [8, 4]
+    assert [size for _address, size in regions] == [4, 4, 4]
 
     reservation = staging.reserve_pages([0, 2])
     addresses = staging.begin_transport(reservation)
-    assert addresses == (regions[0][0], regions[1][0])
+    assert addresses == (regions[0][0], regions[2][0])
 
     staging.complete_transport(reservation)
     staging.release(reservation)
 
 
 def test_staging_rejects_a_page_larger_than_one_dma_allocation(monkeypatch) -> None:
-    _allocations, copiers = _patch_bounded_staging_engine(monkeypatch)
-    with pytest.raises(ValueError, match="one cache staging page.*allocation limit"):
+    _allocations, copiers = _patch_bounded_staging_engine(monkeypatch, max_buffer_bytes=8)
+    with pytest.raises(ValueError, match="at most 8 bytes"):
         HostStaging(_fake_engine_cache(page_bytes=(9,)), chips=1, capacity_pages=1)
-    assert copiers == []
+    assert len(copiers) == 1
+    assert copiers[0].shutdown_calls == 1
 
 
 def test_staging_group_shares_copier_and_rejects_teardown_with_active_pool(monkeypatch) -> None:
@@ -393,9 +400,7 @@ def test_bounded_staging_waits_for_its_page_reservation_to_release(monkeypatch) 
 
 
 def test_staging_uses_engine_logical_group_order_and_routes_whole_groups(monkeypatch) -> None:
-    _allocations, copiers = _patch_bounded_staging_engine(
-        monkeypatch, max_packed_allocation_bytes=16
-    )
+    _allocations, copiers = _patch_bounded_staging_engine(monkeypatch)
     cache = _fake_engine_cache(
         page_bytes=(4, 8, 4),
         groups=((9, (0,)), (2, (2,)), (2, (1,))),
@@ -419,9 +424,7 @@ def test_staging_uses_engine_logical_group_order_and_routes_whole_groups(monkeyp
 
 
 def test_staging_rejects_partial_logical_group_routes(monkeypatch) -> None:
-    _allocations, _copiers = _patch_bounded_staging_engine(
-        monkeypatch, max_packed_allocation_bytes=16
-    )
+    _allocations, _copiers = _patch_bounded_staging_engine(monkeypatch)
     cache = _fake_engine_cache(page_bytes=(4, 8), groups=((0, (0, 1)),))
     staging = HostStaging(cache, chips=1, capacity_pages=1)
     reservation = staging.try_acquire(1)

@@ -53,15 +53,40 @@ def test_staging_buffer_registers_its_allocation_once_across_cache_rebind(
 def test_staging_segments_map_page_offsets_across_allocations() -> None:
     from furiosa_opt_sglang.staging import StagingSegments
 
-    segments = StagingSegments(((0x1000, 32), (0x8000, 48)))
-    decoded = StagingSegments.decode(segments.encode(), base_ptr=0x1000, total_bytes=80)
-
-    assert decoded.page_addresses(offset=16, page_count=4, page_bytes=16) == (
-        0x1010,
-        0x8000,
-        0x8010,
-        0x8020,
+    first_segment_bytes = (64 << 20) + 16
+    segments = StagingSegments(((0x1000, first_segment_bytes), (0x8000000, 32)))
+    decoded = StagingSegments.decode(
+        segments.encode(), base_ptr=0x1000, total_bytes=first_segment_bytes + 32
     )
+
+    assert decoded.page_addresses(offset=64 << 20, page_count=2, page_bytes=16) == (
+        0x4001000,
+        0x8000000,
+    )
+
+
+@pytest.mark.parametrize(
+    ("regions", "message"),
+    [
+        (((0x1000, 32), (0x1010, 48)), "must not overlap"),
+        (((1 << 64, 1),), "valid address ranges"),
+    ],
+)
+def test_staging_segments_reject_invalid_ranges(
+    regions: tuple[tuple[int, int], ...], message: str
+) -> None:
+    from furiosa_opt_sglang.staging import StagingSegments
+
+    with pytest.raises(ValueError, match=message):
+        StagingSegments(regions)
+
+
+def test_staging_segments_reject_page_ranges_past_registered_capacity() -> None:
+    from furiosa_opt_sglang.staging import StagingSegments
+
+    segments = StagingSegments(((0x1000, 32), (0x8000, 16)))
+    with pytest.raises(ValueError, match="exceeds the registered segment map"):
+        segments.page_addresses(offset=32, page_count=2, page_bytes=16)
 
 
 def test_staging_buffer_retries_only_unregistered_regions_after_partial_failure(
