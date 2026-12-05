@@ -11,6 +11,15 @@ pytestmark = pytest.mark.cpu
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[1]
 VISIBLE_SCRIPT: Final = REPO_ROOT / ".config/visible"
+_SCHEDULER_ENV: Final = frozenset(
+    {
+        "NEXTEST_TEST_GLOBAL_SLOT",
+        "PYTEST_XDIST_WORKER",
+        "FURIOSA_TEST_CHIPS",
+        "FURIOSA_VISIBLE_CHIPS",
+        "RNGD_DEVICES",
+    }
+)
 
 
 def _populate_devices(directory: Path, indices: tuple[int, ...] = (10, 4, 5, 6, 7, 2)) -> None:
@@ -44,7 +53,7 @@ def test_share_refuses_invalid_worker_or_size(tmp_path: Path, worker: str, size:
 
 
 def _run_visible(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    clean = {k: v for k, v in os.environ.items() if k != "FURIOSA_VISIBLE_CHIPS"}
+    clean = {k: v for k, v in os.environ.items() if k not in _SCHEDULER_ENV}
     clean.update(env)
     return subprocess.run(
         [
@@ -86,6 +95,8 @@ def test_nextest_wrapper_sets_exact_chip_slice(
     [
         ({"FURIOSA_TEST_CHIPS": "2"}, "missing-slot"),
         ({"FURIOSA_TEST_CHIPS": "2", "NEXTEST_TEST_GLOBAL_SLOT": "abc"}, "non-numeric-slot"),
+        ({"FURIOSA_TEST_CHIPS": "1", "NEXTEST_TEST_GLOBAL_SLOT": "08"}, "octal-slot"),
+        ({"FURIOSA_TEST_CHIPS": "1", "NEXTEST_TEST_GLOBAL_SLOT": "00"}, "leading-zero-slot"),
         ({"FURIOSA_TEST_CHIPS": "0", "NEXTEST_TEST_GLOBAL_SLOT": "0"}, "zero-size"),
         ({"FURIOSA_TEST_CHIPS": "4", "NEXTEST_TEST_GLOBAL_SLOT": "1"}, "short-slice"),
         ({"FURIOSA_TEST_CHIPS": "2", "NEXTEST_TEST_GLOBAL_SLOT": "3"}, "empty-slice"),
@@ -94,10 +105,26 @@ def test_nextest_wrapper_sets_exact_chip_slice(
 def test_nextest_wrapper_refuses_invalid_slot_or_short_slice(
     tmp_path: Path, extra_env: dict[str, str], label: str
 ) -> None:
-    """`.config/visible` fails loudly instead of falling back to slot 0 or an empty chip mask."""
+    """`.config/visible` fails loudly without executing the child on invalid slots or slices."""
     _populate_devices(tmp_path)
     result = _run_visible({"RNGD_DEVICES": str(tmp_path), **extra_env})
     assert result.returncode != 0, f"{label} unexpectedly succeeded: {result.stdout!r}"
+    assert result.stdout == "", f"{label} executed child process: {result.stdout!r}"
+    assert result.stderr.strip()
+
+
+def test_nextest_wrapper_rejects_octal_slot_even_with_ten_devices(tmp_path: Path) -> None:
+    """A leading-zero slot like `08` fails before arithmetic instead of running unmasked."""
+    _populate_devices(tmp_path, tuple(range(10)))
+    result = _run_visible(
+        {
+            "RNGD_DEVICES": str(tmp_path),
+            "FURIOSA_TEST_CHIPS": "1",
+            "NEXTEST_TEST_GLOBAL_SLOT": "08",
+        }
+    )
+    assert result.returncode != 0
+    assert result.stdout == ""
     assert result.stderr.strip()
 
 
@@ -110,11 +137,7 @@ def test_nextest_wrapper_passes_through_without_devices(tmp_path: Path) -> None:
 
 
 def _import_conftest(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    clean = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in {"FURIOSA_VISIBLE_CHIPS", "PYTEST_XDIST_WORKER", "FURIOSA_TEST_CHIPS"}
-    }
+    clean = {k: v for k, v in os.environ.items() if k not in _SCHEDULER_ENV}
     clean["PYTHONPATH"] = str(REPO_ROOT)
     clean.update(env)
     script = (

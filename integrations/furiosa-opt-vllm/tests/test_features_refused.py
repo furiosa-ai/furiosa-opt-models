@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from conftest import revision_of
 from test_vllm_platform import refusal
 from transformers import AutoConfig
 from vllm.engine.arg_utils import EngineArgs
@@ -30,7 +31,10 @@ def test_refuses_extension(served: Path) -> None:
 def test_refuses_multimodal(tmp_path: Path) -> None:
     """A load of a vision-language checkpoint whole is refused before any weight is read, since the
     engine lists only its media encoder; a load of the media encoder alone is admitted."""
-    AutoConfig.from_pretrained("unsloth/gemma-4-12b-it-NVFP4").save_pretrained(tmp_path)
+    AutoConfig.from_pretrained(
+        "unsloth/gemma-4-12b-it-NVFP4",
+        revision="b1f649734b34aa5575b03d186abd1b9be3d0d5c4",
+    ).save_pretrained(tmp_path)
     checkpoint = engine.Checkpoint(tmp_path)
     with pytest.raises(NotImplementedError, match="a media encoder loads alone"):
         engine.LoadOptions().parse(checkpoint)
@@ -45,7 +49,13 @@ def test_bounds_context_by_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm import LLM, SamplingParams
 
     def start(context: int) -> LLM:
-        return LLM(model="Qwen/Qwen3-0.6B", dtype="bfloat16", max_model_len=context, max_num_seqs=1)
+        return LLM(
+            model="Qwen/Qwen3-0.6B",
+            revision=revision_of("Qwen/Qwen3-0.6B"),
+            dtype="bfloat16",
+            max_model_len=context,
+            max_num_seqs=1,
+        )
 
     # The checkpoint declares 40960 positions; its decoder is compiled for 131072.
     monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")

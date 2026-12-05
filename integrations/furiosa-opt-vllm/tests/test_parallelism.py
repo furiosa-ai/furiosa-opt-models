@@ -7,7 +7,7 @@ The engine refuses tensor degrees it has no build for when it loads the model.
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from conftest import task_rows
+from conftest import revision_of, task_rows
 
 if TYPE_CHECKING:
     from conftest import Options
@@ -30,7 +30,12 @@ TASK = "text"
 def test_refuses_parallelism_at_startup(options: dict[str, Any], refused: str) -> None:
     from vllm.engine.arg_utils import EngineArgs
 
-    arguments = EngineArgs(model="Qwen/Qwen3-0.6B", dtype="bfloat16", **options)
+    arguments = EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        revision=revision_of("Qwen/Qwen3-0.6B"),
+        dtype="bfloat16",
+        **options,
+    )
     # `vllm serve` and `LLM` build this configuration, with the platform's checks, before starting.
     with pytest.raises(ValueError, match=refused):
         arguments.create_engine_config()
@@ -42,7 +47,12 @@ def test_runs_each_data_parallel_replica_in_one_process() -> None:
     """A dense model's data-parallel replicas each run one engine process over its own chips."""
     from vllm.engine.arg_utils import EngineArgs
 
-    arguments = EngineArgs(model="Qwen/Qwen3-0.6B", dtype="bfloat16", data_parallel_size=2)
+    arguments = EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        revision=revision_of("Qwen/Qwen3-0.6B"),
+        dtype="bfloat16",
+        data_parallel_size=2,
+    )
     config = arguments.create_engine_config()
     assert config.parallel_config.distributed_executor_backend == "uni"
 

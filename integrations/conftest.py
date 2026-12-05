@@ -23,6 +23,15 @@ if worker := os.environ.get("PYTEST_XDIST_WORKER"):
         os.environ["FURIOSA_VISIBLE_CHIPS"] = ",".join(map(str, chips))
 
 
+def _effective_group(item: pytest.Item) -> str | None:
+    # Match xdist loadgroup's effective group key across positional, keyword, and stacked marks.
+    names = {
+        str(mark.args[0] if mark.args else mark.kwargs.get("name", "default"))
+        for mark in item.iter_markers("xdist_group")
+    }
+    return "_".join(sorted(names)) if names else None
+
+
 class _GroupOrder:
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
@@ -30,8 +39,7 @@ class _GroupOrder:
         positions: dict[str, int] = {}
         buckets: list[list[pytest.Item]] = []
         for item in items:
-            mark = item.get_closest_marker("xdist_group")
-            key = None if mark is None else str(mark.args[0])
+            key = _effective_group(item)
             if key is None:
                 buckets.append([item])
             elif key in positions:

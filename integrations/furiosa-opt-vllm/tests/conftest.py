@@ -17,7 +17,7 @@ from contextlib import contextmanager, suppress
 from importlib import import_module
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
 
 import pytest
 from integrations.features import mark_unsupported
@@ -84,13 +84,14 @@ class Row(TypedDict):
     id: str
     scope: Literal["pr", "nightly"]
     task: str
+    revision: str
     serve: NotRequired[list[str]]
-    revision: NotRequired[str]
     download: NotRequired[list[str]]
     reference: NotRequired[str]
     chat: NotRequired[bool]
     thinking: NotRequired[bool]
     tools: NotRequired[str]
+    quantization: NotRequired[dict[str, list[str]]]
 
 
 class Inventory(TypedDict):
@@ -121,11 +122,17 @@ class Options(TypedDict, total=False):
 INVENTORY: Final = TypeAdapter(Inventory).validate_json(
     (Path(__file__).resolve().parents[3] / "docs/models/inventory.json").read_bytes()
 )
+REVISIONS: Final[dict[str, str]] = {row["id"]: row["revision"] for row in INVENTORY["models"]}
 INVENTORY["models"] = [
     row for row in INVENTORY["models"] if os.getenv("SCOPE") != "pr" or row["scope"] == "pr"
 ]
 # A flag's value, where it is JSON.
 JSON: Final = TypeAdapter[JsonValue](JsonValue)
+
+
+def revision_of(checkpoint: str) -> str:
+    """The immutable commit SHA pinned in the inventory for `checkpoint`."""
+    return REVISIONS[checkpoint]
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -194,13 +201,24 @@ def _explicitly_parametrized(metafunc: pytest.Metafunc, name: str) -> bool:
     return False
 
 
+def row_param(row: Row) -> Any:
+    """Inventory `row` as a pytest parameter, marking quantized checkpoints on that row alone."""
+    return pytest.param(
+        row,
+        marks=[pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")]
+        if row.get("quantization")
+        else [],
+        id=row["id"],
+    )
+
+
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     if "row" not in metafunc.fixturenames or _explicitly_parametrized(metafunc, "row"):
         return
     rows = task_rows(metafunc.module.TASK)
     if (select := getattr(metafunc.module, "rows_for", None)) is not None:
         rows = select(metafunc.function.__name__, rows)
-    metafunc.parametrize("row", rows, ids=[row["id"] for row in rows], scope="module")
+    metafunc.parametrize("row", [row_param(row) for row in rows], scope="module")
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -246,16 +264,18 @@ def parse_options(row: Row, flags: list[str]) -> Options:
     """
     from huggingface_hub import hf_hub_download
 
-    revision = row.get("revision")
+    revision = row["revision"]
     resolved = [
         hf_hub_download(row["id"], flag.removeprefix("{checkpoint}/"), revision=revision)
         if flag.startswith("{checkpoint}/")
         else flag
         for flag in flags
     ]
-    arguments: dict[str, JsonValue] = {"model": row["id"], **parse_flags(resolved)}
-    if revision is not None:
-        arguments["revision"] = revision
+    arguments: dict[str, JsonValue] = {
+        "model": row["id"],
+        "revision": revision,
+        **parse_flags(resolved),
+    }
     return TypeAdapter(Options).validate_python(arguments)
 
 
@@ -274,8 +294,9 @@ def server(
 ) -> Generator[str]:
     """`vllm serve` with the row's documented flags and the module's `serving` ones, on a chip of
     its own."""
-    revision = ["--revision", row["revision"]] if "revision" in row else []
-    with serve([row["id"], *revision, *flags, *serving], tmp_path_factory) as url:
+    with serve(
+        [row["id"], "--revision", row["revision"], *flags, *serving], tmp_path_factory
+    ) as url:
         yield url
 
 
@@ -375,13 +396,17 @@ def served(tmp_path: Path) -> Path:
     """The configuration of a checkpoint the engine serves, without its weights, in `tmp_path`."""
     from transformers import AutoConfig
 
-    AutoConfig.from_pretrained("Qwen/Qwen3-0.6B").save_pretrained(tmp_path)
+    AutoConfig.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B")
+    ).save_pretrained(tmp_path)
     return tmp_path
 
 
 @pytest.fixture(scope="module")
 def tokenizer() -> PreTrainedTokenizerBase:
-    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+    tokenizer = AutoTokenizer.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B")
+    )
     assert isinstance(tokenizer, PreTrainedTokenizerBase)
     return tokenizer
 

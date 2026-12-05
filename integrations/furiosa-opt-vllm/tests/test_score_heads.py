@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
 import pytest
-from conftest import Reference
+from conftest import Reference, revision_of
 from pydantic import JsonValue, TypeAdapter
 
 if TYPE_CHECKING:
@@ -23,8 +23,10 @@ if TYPE_CHECKING:
     from vllm.config import PoolerConfig
 
 FRAME = "tomaarsen/Qwen3-Reranker-0.6B-seq-cls"
+FRAME_REVISION = "6a5829f5079c66e78d911e06fe21931cc00232f7"
 """A converted reranker: its configuration and tokenizer frame each synthetic classifier."""
 DECODER = "Qwen/Qwen3-Reranker-0.6B"
+DECODER_REVISION = "e61197ed45024b0ed8a2d74b80b4d909f1255473"
 """The same decoder in BF16 without a score head, whose weights each classifier reads in place."""
 PROMPTS = ["Paris is the capital of France.", "What is a compiler? " * 6]
 MEAN, SIGMA = 0.5, 2.0
@@ -68,7 +70,7 @@ def checkpoint(directory: Path, head: Head) -> tuple[torch.Tensor, torch.Tensor 
     from safetensors import safe_open
     from safetensors.torch import save_file
 
-    frame = Path(hf_hub_download(FRAME, "config.json")).read_bytes()
+    frame = Path(hf_hub_download(FRAME, "config.json", revision=FRAME_REVISION)).read_bytes()
     config = TypeAdapter(dict[str, JsonValue]).validate_json(frame)
     config["id2label"] = {str(label): f"LABEL_{label}" for label in range(head.labels)}
     config["label2id"] = {f"LABEL_{label}": label for label in range(head.labels)}
@@ -77,14 +79,14 @@ def checkpoint(directory: Path, head: Head) -> tuple[torch.Tensor, torch.Tensor 
         config["problem_type"] = head.problem
     _ = (directory / "config.json").write_text(json.dumps(config))
     for name in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"):
-        (directory / name).symlink_to(hf_hub_download(FRAME, name))
+        (directory / name).symlink_to(hf_hub_download(FRAME, name, revision=FRAME_REVISION))
     hidden = TypeAdapter(int).validate_python(config["hidden_size"])
     generator = torch.Generator().manual_seed(head.labels)
     weight = torch.randn(head.labels, hidden, generator=generator) * 0.02
     bias = torch.randn(head.labels, generator=generator) if head.bias else None
     tensors = {"score.weight": weight} | ({} if bias is None else {"score.bias": bias})
     save_file(tensors, directory / "head.safetensors")
-    decoder = hf_hub_download(DECODER, "model.safetensors")
+    decoder = hf_hub_download(DECODER, "model.safetensors", revision=DECODER_REVISION)
     (directory / "decoder.safetensors").symlink_to(decoder)
     with safe_open(decoder, "pt") as weights:
         names = list(weights.keys())
@@ -99,7 +101,7 @@ def decoder() -> PreTrainedModel:
     import torch
     from transformers import AutoModel
 
-    return AutoModel.from_pretrained(DECODER, dtype=torch.float32).eval()
+    return AutoModel.from_pretrained(DECODER, revision=DECODER_REVISION, dtype=torch.float32).eval()
 
 
 @pytest.fixture(scope="module")
@@ -180,14 +182,18 @@ def test_activates(served: Served) -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "overrides", "refusal"),
+    ("model", "revision", "overrides", "refusal"),
     [
-        (FRAME, {"head_dtype": "model"}, "computes in float32"),
+        (FRAME, FRAME_REVISION, {"head_dtype": "model"}, "computes in float32"),
     ],
     ids=["head-dtype"],
 )
 def test_refuses_head(
-    model: str, overrides: dict[str, str], refusal: str, monkeypatch: pytest.MonkeyPatch
+    model: str,
+    revision: str,
+    overrides: dict[str, str],
+    refusal: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm import LLM
 
@@ -196,6 +202,7 @@ def test_refuses_head(
     with pytest.raises(ValueError, match=refusal):
         _ = LLM(
             model=model,
+            revision=revision,
             runner="pooling",
             convert="classify",
             dtype="bfloat16",
@@ -209,7 +216,13 @@ def test_refuses_classifier(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     with pytest.raises(ValueError, match="has no score head to classify with"):
-        _ = LLM("Qwen/Qwen3-0.6B", runner="pooling", convert="classify", dtype="bfloat16")
+        _ = LLM(
+            "Qwen/Qwen3-0.6B",
+            revision=revision_of("Qwen/Qwen3-0.6B"),
+            runner="pooling",
+            convert="classify",
+            dtype="bfloat16",
+        )
 
 
 @pytest.mark.parametrize(

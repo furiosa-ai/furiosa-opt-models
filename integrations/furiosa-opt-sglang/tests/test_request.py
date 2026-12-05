@@ -10,6 +10,7 @@ from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.server_args import prepare_server_args
+from test_server import revision_of
 from transformers import PretrainedConfig
 
 from furiosa_opt_sglang.platform import Refused
@@ -25,7 +26,9 @@ def manager() -> TokenizerManager:
     config.hf_config, config.is_encoder_decoder, config.vocab_size = PretrainedConfig(), False, 32
     manager = TokenizerManager.__new__(TokenizerManager)
     manager.model_config = config
-    manager.server_args = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B"])
+    manager.server_args = prepare_server_args(
+        ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B")]
+    )
     manager.preferred_sampling_params = None
     return manager
 

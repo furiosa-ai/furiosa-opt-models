@@ -28,8 +28,7 @@ def _collect_groups(tmp_path: Path, source: str) -> dict[str, str | None]:
         def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
             conftest.pytest_collection_modifyitems(items)
             for item in items:
-                mark = item.get_closest_marker("xdist_group")
-                groups[item.nodeid.split("::", 1)[1]] = None if mark is None else str(mark.args[0])
+                groups[item.nodeid.split("::", 1)[1]] = conftest._effective_group(item)  # pyright: ignore[reportPrivateUsage]
 
     exit_code = pytest.main(
         [
@@ -247,3 +246,81 @@ def test_xdist_two_workers_group_matching_parameters_with_shared_display_id(tmp_
     setups = log_file.read_text().splitlines()
     # Each distinct parameter dict starts its module fixture exactly once across the two workers.
     assert sorted(line.split(":")[-1] for line in setups) == ["a", "b"]
+
+
+def test_orders_keyword_and_stacked_xdist_group_marks_contiguously(tmp_path: Path) -> None:
+    """Keyword, bare, and stacked `xdist_group` marks collect cleanly into contiguous groups."""
+    target = tmp_path / "test_keyword_groups.py"
+    _ = target.write_text(
+        dedent(
+            """
+            import pytest
+
+            @pytest.mark.xdist_group(name="shared")
+            def test_kw_first():
+                pass
+
+            @pytest.mark.xdist_group("alpha")
+            @pytest.mark.xdist_group(name="beta")
+            def test_multi_ab():
+                pass
+
+            def test_ungrouped():
+                pass
+
+            @pytest.mark.xdist_group()
+            def test_bare_first():
+                pass
+
+            @pytest.mark.xdist_group(name="shared")
+            def test_kw_second():
+                pass
+
+            @pytest.mark.xdist_group(name="beta")
+            @pytest.mark.xdist_group("alpha")
+            def test_multi_ba():
+                pass
+
+            @pytest.mark.xdist_group
+            def test_bare_second():
+                pass
+            """
+        )
+    )
+    order: list[str] = []
+
+    class Collector:
+        def pytest_configure(self, config: pytest.Config) -> None:
+            conftest.pytest_configure(config)
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
+            conftest.pytest_collection_modifyitems(items)
+
+        def pytest_collection_finish(self, session: pytest.Session) -> None:
+            order[:] = [item.name for item in session.items]
+
+    exit_code = pytest.main(
+        [
+            str(target),
+            "--collect-only",
+            "-q",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:xdist",
+        ],
+        plugins=[Collector()],
+    )
+    assert exit_code == 0
+    assert order == [
+        "test_kw_first",
+        "test_kw_second",
+        "test_multi_ab",
+        "test_multi_ba",
+        "test_ungrouped",
+        "test_bare_first",
+        "test_bare_second",
+    ]

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
+from conftest import revision_of
 from huggingface_hub import snapshot_download
 from pydantic import JsonValue, TypeAdapter
 from safetensors.torch import load, save
@@ -44,7 +45,7 @@ ENTRIES: Final = TypeAdapter(dict[str, Entry])
 def files(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A copy of the checkpoint, whose files the tests rewrite."""
     copy = tmp_path_factory.mktemp("checkpoint") / "Qwen3-0.6B"
-    _ = shutil.copytree(snapshot_download(CHECKPOINT), copy)
+    _ = shutil.copytree(snapshot_download(CHECKPOINT, revision=revision_of(CHECKPOINT)), copy)
     return copy
 
 
@@ -93,7 +94,7 @@ def cache(llm: LLM) -> int:
 def weights() -> int:
     """Bytes of the checkpoint's distinct weights: its tensors, less a head tied to the token
     table, which the model reads once."""
-    directory = Path(snapshot_download(CHECKPOINT))
+    directory = Path(snapshot_download(CHECKPOINT, revision=revision_of(CHECKPOINT)))
     tied = HEADER.validate_json((directory / "config.json").read_bytes())["tie_word_embeddings"]
     total = 0
     for file in directory.glob("*.safetensors"):
@@ -113,7 +114,7 @@ def weights() -> int:
 def rewritten(files: Path, content: bytes) -> Generator[None]:
     """The checkpoint's weight files holding `content` in place of their own, until the block
     ends."""
-    original = Path(snapshot_download(CHECKPOINT))
+    original = Path(snapshot_download(CHECKPOINT, revision=revision_of(CHECKPOINT)))
     tensors = sorted(files.glob("*.safetensors"))
     try:
         for file in tensors:
@@ -169,7 +170,9 @@ def test_wakes_to_the_loaded_weights_at_level_1(llm: LLM, files: Path) -> None:
     """Level 1 wakes to the weights the server loaded: checkpoint files that hold other weights
     from before the sleep to after the wake leave the answers as before."""
     expected = answers(llm)
-    [file] = Path(snapshot_download(CHECKPOINT)).glob("*.safetensors")
+    [file] = Path(snapshot_download(CHECKPOINT, revision=revision_of(CHECKPOINT))).glob(
+        "*.safetensors"
+    )
     tensors = load(file.read_bytes())
     # Other weights of the same names and shapes, which answer otherwise.
     tensors["model.norm.weight"] = -tensors["model.norm.weight"]

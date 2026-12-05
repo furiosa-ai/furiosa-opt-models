@@ -20,19 +20,20 @@ from pydantic import ValidationError
 def test_parses_booleans(flags: list[str], expected: dict[str, bool]) -> None:
     """Documented boolean flags preserve their polarity and last occurrence."""
     assert parse_flags(flags) == expected
-    parsed = parse_options({"id": "checkpoint", "scope": "pr", "task": "text"}, flags)
-    assert parsed == {"model": "checkpoint", **expected}
+    parsed = parse_options(
+        {"id": "checkpoint", "scope": "pr", "task": "text", "revision": "a" * 40}, flags
+    )
+    assert parsed == {"model": "checkpoint", "revision": "a" * 40, **expected}
 
 
 def test_prefix_caching_follows_flag_parser() -> None:
     """Row prefix-cache filtering delegates to the shared flag parser."""
-    assert prefix_caching_enabled({"id": "checkpoint", "scope": "pr", "task": "text"}) is True
+    base = {"id": "checkpoint", "scope": "pr", "task": "text", "revision": "a" * 40}
+    assert prefix_caching_enabled(base) is True
     assert (
         prefix_caching_enabled(
             {
-                "id": "checkpoint",
-                "scope": "pr",
-                "task": "text",
+                **base,
                 "serve": ["--no-enable-prefix-caching"],
             }
         )
@@ -51,4 +52,7 @@ def test_preserves_pinned_revision() -> None:
 def test_refuses_unknown() -> None:
     """Unknown documented flags fail at the options boundary."""
     with pytest.raises(ValidationError):
-        _ = parse_options({"id": "checkpoint", "scope": "pr", "task": "text"}, ["--no-unknown"])
+        _ = parse_options(
+            {"id": "checkpoint", "scope": "pr", "task": "text", "revision": "a" * 40},
+            ["--no-unknown"],
+        )

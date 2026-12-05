@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from conftest import prefix_caching_enabled, task_rows
+from conftest import prefix_caching_enabled, row_param, task_rows
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerBase
@@ -89,7 +89,6 @@ def long_prompt(tokenizer: "PreTrainedTokenizerBase", window: int) -> str:
 
 
 @pytest.mark.feature("Text generation")
-@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
 def test_greedy_matches(
     llm: "LLM", reference: "PreTrainedModel", tokenizer: "PreTrainedTokenizerBase"
 ) -> None:
@@ -108,7 +107,6 @@ def test_greedy_matches(
 
 
 @pytest.mark.feature("FP8 KV cache")
-@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_next_token_matches_transformers(
     llm: "LLM",
@@ -184,8 +182,7 @@ def test_long_context_matches_transformers(
 
 @pytest.mark.parametrize(
     "row",
-    [row for row in task_rows(TASK) if prefix_caching_enabled(row)],
-    ids=lambda row: row["id"],
+    [row_param(row) for row in task_rows(TASK) if prefix_caching_enabled(row)],
     scope="module",
 )
 @pytest.mark.feature("Automatic prefix caching")

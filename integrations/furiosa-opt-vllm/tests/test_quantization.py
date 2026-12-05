@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Final
 
 import pytest
+from conftest import revision_of
 from transformers import PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 
@@ -33,6 +34,7 @@ def checkpoint(request: pytest.FixtureRequest) -> str:
 def llm(checkpoint: str) -> Generator[LLM]:
     llm = LLM(
         checkpoint,
+        revision=revision_of(checkpoint),
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=256,
@@ -63,7 +65,9 @@ def reference(checkpoint: str) -> PreTrainedModel:
     from vllm.model_executor.layers.quantization.utils.quant_utils import weight_amax
     from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 
-    model = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=torch.bfloat16)
+    model = AutoModelForCausalLM.from_pretrained(
+        checkpoint, revision=revision_of(checkpoint), dtype=torch.bfloat16
+    )
     # vLLM's layers: each group of projections it fuses, and each projection it leaves alone.
     groups = [*Qwen3ForCausalLM.packed_modules_mapping.values(), ["o_proj"], ["down_proj"]]
     with torch.inference_mode():

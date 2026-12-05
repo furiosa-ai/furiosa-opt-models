@@ -15,7 +15,7 @@ import pytest
 import torch
 from huggingface_hub import snapshot_download
 from safetensors.torch import load, save
-from test_server import DEFAULT, EMBEDDING, TEXT, TOP, Chips, served
+from test_server import DEFAULT, EMBEDDING, TEXT, TOP, Chips, revision_of, served
 from test_server import chips as chips
 from test_server import plugin as plugin
 from test_server import server as serving
@@ -190,7 +190,6 @@ def _assert_tokens_keep_bits(
 
 @pytest.mark.feature("Batch invariance")
 @pytest.mark.feature("Text generation")
-@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
 @pytest.mark.parametrize("server", _deterministic_servers(), indirect=True)
 @COMPOSITIONS
 def test_tokens_keep_bits(server: Callable[..., HTTPResponse], before: str, after: str) -> None:
@@ -250,7 +249,7 @@ GENERATED: Final = 16
 def files(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A copy of the checkpoint, whose files the tests rewrite."""
     copy = tmp_path_factory.mktemp("checkpoint") / "Qwen3-0.6B"
-    _ = shutil.copytree(snapshot_download(SLEEPING), copy)
+    _ = shutil.copytree(snapshot_download(SLEEPING, revision=revision_of(SLEEPING)), copy)
     return copy
 
 
@@ -258,7 +257,9 @@ def files(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def swapped(files: Path, tokens: tuple[int, int]) -> Generator[None]:
     """The checkpoint's weight file with the token table rows of `tokens` swapped, until the block
     ends: weights of the same names and shapes that read each token as the other."""
-    [original] = Path(snapshot_download(SLEEPING)).glob("*.safetensors")
+    [original] = Path(snapshot_download(SLEEPING, revision=revision_of(SLEEPING))).glob(
+        "*.safetensors"
+    )
     tensors = load(original.read_bytes())
     for name in ("model.embed_tokens.weight", "lm_head.weight"):
         rows = tensors[name]
@@ -342,7 +343,7 @@ def test_releases_the_memory_of_each_tag(
     weights then load into theirs, taking no more than they freed."""
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    config = AutoConfig.from_pretrained(SLEEPING)
+    config = AutoConfig.from_pretrained(SLEEPING, revision=revision_of(SLEEPING))
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
     # The distinct weights in BF16, a head tied to the token table once.
@@ -352,7 +353,12 @@ def test_releases_the_memory_of_each_tag(
     monkeypatch.setenv(
         "PYTHONPATH", os.pathsep.join([str(PROBE), os.environ.get("PYTHONPATH", "")])
     )
-    row = {"id": SLEEPING, "task": "text", "flags": ["--enable-memory-saver"]}
+    row = {
+        "id": SLEEPING,
+        "revision": revision_of(SLEEPING),
+        "task": "text",
+        "flags": ["--enable-memory-saver"],
+    }
     with chips.serve(tmp_path_factory, row) as send:
 
         def available() -> int:

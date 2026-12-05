@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 INVENTORY: dict[str, Any] = json.loads(
     (Path(__file__).resolve().parents[3] / "docs/models/inventory.json").read_text()
 )
+REVISIONS: Final[dict[str, str]] = {row["id"]: row["revision"] for row in INVENTORY["models"]}
 INVENTORY["models"] = [
     row for row in INVENTORY["models"] if os.getenv("SCOPE") != "pr" or row["scope"] == "pr"
 ]
@@ -66,17 +67,27 @@ CACHE_DTYPE = "--kv-cache-dtype"
 TOP = 5
 
 
+def revision_of(checkpoint: str) -> str:
+    """The immutable commit SHA pinned in the inventory for `checkpoint`."""
+    return REVISIONS[checkpoint]
+
+
 def _revision(checkpoint: str) -> str | None:
-    for row in INVENTORY["models"]:
-        if row["id"] == checkpoint:
-            revision = row.get("revision")
-            return revision if isinstance(revision, str) else None
-    return None
+    return REVISIONS.get(checkpoint)
 
 
 def served(rows: list[dict[str, Any]]) -> list[Any]:
-    """`rows` as server parameters keyed by checkpoint ID."""
-    return [pytest.param(row, id=row["id"]) for row in rows]
+    """`rows` as server parameters keyed by checkpoint ID, marking quantized rows alone."""
+    return [
+        pytest.param(
+            row,
+            marks=[pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")]
+            if row.get("quantization")
+            else [],
+            id=row["id"],
+        )
+        for row in rows
+    ]
 
 
 class Shared(BaseModel):
@@ -348,7 +359,15 @@ STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-mode
 
 @pytest.mark.parametrize(
     "flags",
-    [(*NGRAM, "--speculative-num-draft-tokens", "4"), (*STANDALONE, "Qwen/Qwen3-0.6B")],
+    [
+        (*NGRAM, "--speculative-num-draft-tokens", "4"),
+        (
+            *STANDALONE,
+            "Qwen/Qwen3-0.6B",
+            "--speculative-draft-model-revision",
+            revision_of("Qwen/Qwen3-0.6B"),
+        ),
+    ],
     ids=["ngram", "standalone"],
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
@@ -381,7 +400,15 @@ def test_speculative_parity(
     ("row", "requirement"),
     [
         pytest.param(
-            DEFAULT | {"flags": [*STANDALONE, "mistralai/Mistral-7B-v0.1"]},
+            DEFAULT
+            | {
+                "flags": [
+                    *STANDALONE,
+                    "mistralai/Mistral-7B-v0.1",
+                    "--speculative-draft-model-revision",
+                    "27d67f1b5f57dc0953326b2601d68371d40ea8da",
+                ]
+            },
             "speculative_draft_model_path requires the target's token-to-id mapping",
             id="draft-tokenizer",
         ),
@@ -500,7 +527,11 @@ def test_refuses_scored_requests(
         ),
         # A checkpoint of a family the engine lists no model of, refused with the engine's reason.
         pytest.param(
-            {"id": "hf-internal-testing/tiny-random-MambaForCausalLM", "task": "text"},
+            {
+                "id": "hf-internal-testing/tiny-random-MambaForCausalLM",
+                "revision": "37d9497313482d89fc4fdd3f5f12163a1f12be7a",
+                "task": "text",
+            },
             "MambaForCausalLM: unsupported, no model type is implemented",
             id="recurrent",
         ),
@@ -967,7 +998,6 @@ def test_abort_releases(server: Callable[..., HTTPResponse]) -> None:
         assert "Paris" in json.load(response)["text"]
 
 
-@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_sampling_and_logprobs(server: Callable[..., HTTPResponse]) -> None:
     with server(

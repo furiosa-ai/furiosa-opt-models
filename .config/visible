@@ -11,13 +11,15 @@ if [[ -n $nodes ]]; then
     exit 1
   fi
   slot=${NEXTEST_TEST_GLOBAL_SLOT:-}
-  if [[ ! $slot =~ ^[0-9]+$ ]]; then
-    echo "NEXTEST_TEST_GLOBAL_SLOT must be a non-negative integer, got '$slot'" >&2
+  if [[ ! $slot =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "NEXTEST_TEST_GLOBAL_SLOT must be a canonical non-negative integer, got '$slot'" >&2
     exit 1
   fi
   mapfile -t installed <<< "$nodes"
-  share=("${installed[@]:slot*size:size}")
-  if (( ${#share[@]} != size )); then
+  offset=$((10#$slot * 10#$size))
+  count=$((10#$size))
+  share=("${installed[@]:offset:count}")
+  if (( ${#share[@]} != count )); then
     echo "Slot $slot needs $size chips from ${#installed[@]} installed under $devices, got ${#share[@]}" >&2
     exit 1
   fi
