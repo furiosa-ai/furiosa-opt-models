@@ -31,8 +31,8 @@ class EncoderResult:
     token_counts: list[int]
 
 
-class PositionedMediaAdapter:
-    """Adapt position-based processor features to SGLang EPD and engine inputs."""
+class PositionedEncoderAdapter:
+    """Adapt position-based processor features to SGLang EPD and engine encoder inputs."""
 
     architectures = ("Gemma4UnifiedForConditionalGeneration",)
     model_types = ("gemma4_unified",)

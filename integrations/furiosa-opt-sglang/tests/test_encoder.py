@@ -11,7 +11,7 @@ from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 from furiosa_opt_sglang.decoder import PES
 from furiosa_opt_sglang.encoder import EncoderModel
 from furiosa_opt_sglang.encoder_adapter import require_adapter
-from furiosa_opt_sglang.encoder_adapters.positioned_media import PositionedMediaAdapter
+from furiosa_opt_sglang.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
 MODEL = "unsloth/gemma-4-12b-it-NVFP4"
 REVISION = "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"
@@ -26,7 +26,7 @@ def test_gemma4_audio_token_counts_follow_valid_frames() -> None:
         grid_thw=torch.tensor([3, 3]),
         token_counts=[1, 1],
     )
-    PositionedMediaAdapter().update_token_counts(result, Modality.AUDIO)
+    PositionedEncoderAdapter().update_token_counts(result, Modality.AUDIO)
     assert result.token_counts == [2, 1]
 
 
