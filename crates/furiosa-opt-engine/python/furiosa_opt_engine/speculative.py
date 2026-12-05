@@ -71,10 +71,9 @@ class _Plan(Generic[SequenceId]):
 
 @dataclass(frozen=True, slots=True)
 class _Held:
-    """A sequence prefix written into the cache blocks it last named."""
+    """A sequence prefix written into the blocks its framework still retains."""
 
     positions: int
-    blocks: tuple[tuple[int, ...], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,12 +86,13 @@ class _OutputRow:
 class DraftSession(Generic[SequenceId]):
     """A draft decoder cache and the known-token prefix each sequence has written into it.
 
-    Adapters translate framework requests into `DraftRequest`, then retire sequence IDs when
-    their blocks are released. The session requires paged attention cache groups; it does not
-    manage recurrent-state snapshots across speculative acceptance and rejection. With no mask,
-    each proposed token feeds the next decoder call; with a mask, proposals follow known tokens
-    and masks in the same calls. Proposals and lifecycle changes mutate shared state and must be
-    serialized; token sources must remain stable until `propose` returns.
+    Adapters translate framework requests into `DraftRequest` and retire IDs before replacing a
+    retained token or block prefix, or reusing its identity. Active decode may only append tokens
+    and blocks. The session requires paged attention cache groups; it does not manage recurrent-
+    state snapshots across speculative acceptance and rejection. With no mask, each proposed token
+    feeds the next decoder call; with a mask, proposals follow known tokens and masks in the same
+    calls. Proposals and lifecycle changes mutate shared state and must be serialized; token sources
+    must remain stable until `propose` returns.
     """
 
     def __init__(
@@ -153,7 +153,7 @@ class DraftSession(Generic[SequenceId]):
             self._cache = engine.decoder.Cache(self._cache_spec, self._blocks)
 
     def retire(self, sequence: SequenceId) -> None:
-        """Forget the cached prefix of a sequence whose blocks the framework released."""
+        """Forget a prefix before its request identity, tokens or block mapping are reused."""
         _ = self._held.pop(sequence, None)
 
     def retain(self, sequences: Sequence[SequenceId]) -> None:
@@ -216,21 +216,7 @@ class DraftSession(Generic[SequenceId]):
             # Framework cache state bounds reuse but does not populate this session's draft cache.
             start = 0
             if held is not None:
-                start = min(request.reusable, len(request.tokens) - 1)
-                reusable = min(held.positions, start)
-                # Blocks after this prefix cannot affect which cached tokens are reusable.
-                common = min(
-                    block_size
-                    * _common_blocks(
-                        previous,
-                        current,
-                        (reusable + block_size - 1) // block_size,
-                    )
-                    for block_size, previous, current in zip(
-                        self._block_sizes, held.blocks, request.blocks, strict=True
-                    )
-                )
-                start = min(reusable, common)
+                start = min(held.positions, request.reusable, len(request.tokens) - 1)
             plans[index] = _Plan(request, start, count)
         return plans
 
@@ -346,7 +332,7 @@ class DraftSession(Generic[SequenceId]):
         for plan in plans.values():
             # Mask rows occupy the speculative suffix; only known tokens survive the next step.
             positions = plan.end + plan.count - 1 if self._mask is None else plan.end
-            self._held[plan.request.sequence] = _Held(positions, plan.request.blocks)
+            self._held[plan.request.sequence] = _Held(positions)
         return tuple(proposed.get(index, ()) for index in range(len(requests)))
 
 
@@ -489,11 +475,3 @@ def cache_memory_budget(
         raise ValueError("available memory, device capacity and workspace must be nonnegative")
     headroom = capacity - int(capacity * utilization)
     return max(0, min(available, capacity) - workspace - headroom)
-
-
-def _common_blocks(left: Sequence[int], right: Sequence[int], limit: int) -> int:
-    """Count leading block IDs shared, up to `limit`."""
-    for index in range(min(len(left), len(right), limit)):
-        if left[index] != right[index]:
-            return index
-    return min(len(left), len(right), limit)

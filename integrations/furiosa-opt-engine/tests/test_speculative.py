@@ -197,18 +197,64 @@ def test_session_rebuilds_prefix_after_block_table_change(model: Model) -> None:
         cast(engine.Decoder, cast(object, model)),
         cast(engine.Device, cast(object, None)),
         8,
-        4,
+        5,
     )
     first = DraftRequest("sequence", (1, 2, 3), 0, ((3, 4),), 1)
     changed = DraftRequest("sequence", (1, 2, 3, 4), 3, ((8, 9),), 1)
 
     _ = session.propose((first,))
     model.calls.clear()
+    session.retire("sequence")
     _ = session.propose((changed,))
 
     request = model.calls[0][0]
     assert request.cached == 0
     assert request.rows == ((8, 9),)
+
+
+def test_session_reuses_prefix_when_decode_appends_blocks(model: Model) -> None:
+    """An append-only block-table extension preserves the already written draft prefix."""
+    model.cache = cache_layout((2,))
+    session = engine_speculative.DraftSession[str](
+        cast(engine.Decoder, cast(object, model)),
+        cast(engine.Device, cast(object, None)),
+        8,
+        4,
+        mask=3,
+    )
+    first = DraftRequest("sequence", (1, 2), 1, ((3,),), 1)
+    appended = DraftRequest("sequence", (1, 2, 0), 2, ((3, 4),), 1)
+
+    _ = session.propose((first,))
+    model.calls.clear()
+    _ = session.propose((appended,))
+
+    assert model.calls[0][0].cached == 2
+    assert model.calls[0][0].rows == ((3, 4),)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["retire", "reset"])
+def test_session_retires_reused_sequence_and_cache_block(model: Model, reset: bool) -> None:
+    """A recycled request ID and block ID cannot reuse the previous owner's draft prefix."""
+    session = engine_speculative.DraftSession[str](
+        cast(engine.Decoder, cast(object, model)),
+        cast(engine.Device, cast(object, None)),
+        8,
+        4,
+    )
+    first = DraftRequest("reused", (1, 2, 3), 2, ((7, 8),), 1)
+    replacement = DraftRequest("reused", (3, 2, 1, 0), 3, ((7, 8),), 1)
+
+    _ = session.propose((first,))
+    if reset:
+        session.reset()
+    else:
+        session.retire("reused")
+    model.calls.clear()
+    _ = session.propose((replacement,))
+
+    assert model.calls[0][0].cached == 0
+    assert model.calls[0][0].rows == ((7, 8),)
 
 
 def test_session_prefills_cold_cache_and_reuses_known_prefix(model: Model) -> None:
