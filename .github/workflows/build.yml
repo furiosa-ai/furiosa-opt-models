@@ -95,6 +95,15 @@ jobs:
           cargo furiosa-opt test $PACKAGES --release --no-run --message-format=json-render-diagnostics > tests.jsonl
           jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' tests.jsonl |
             while IFS= read -r binary; do cp "$binary" products/tests/; done
+          if [[ "${{ matrix.package }}" == "engine" ]]; then
+            shopt -s nullglob
+            binaries=(products/tests/*)
+            if ((${#binaries[@]} == 0)); then
+              echo "::error::cargo furiosa-opt produced no engine test binary"
+              jq -r 'select(.reason == "compiler-artifact") | [.target.name, .profile.test, (.executable // "-")] | @tsv' tests.jsonl
+              exit 1
+            fi
+          fi
         env:
           PACKAGES: ${{ matrix.packages }}
       - if: matrix.package == 'engine'

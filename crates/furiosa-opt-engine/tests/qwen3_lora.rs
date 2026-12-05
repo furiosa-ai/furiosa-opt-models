@@ -4,15 +4,18 @@
 
 #![feature(adt_const_params, unsized_const_params)]
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{Cache, Decoder, Instance, Keep, Request, Rows};
-use furiosa_opt_engine::{AsyncModule, Checkpoint, Hbm, Load, LoadError, LoadOptions, Tiling};
+use furiosa_opt_engine::decoder::{
+    self, Cache, Decoder, Instance, Keep, Limits, Output, Request, Rows, Served,
+};
+use furiosa_opt_engine::{Checkpoint, Hbm, Load, LoadError, LoadOptions, Tiling};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::qwen3;
 use furiosa_opt_models::models::decoder::{form, launch};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, M, Topology, bf16};
+use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, HostBufferSlice, Topology, bf16, m};
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 use serde_json::{Value, json};
@@ -21,8 +24,8 @@ use serde_json::{Value, json};
 const REVISION: &str = "c1899de289a04d12100db370d81485cdf75e47ca";
 const BLOCK_SCALED: &str = "6124ba90c39c8e2299ddd57f4b4f0df5845480c8";
 
-/// Qwen3-0.6B's adapter tree.
-type Adapter = launch::Adapter<qwen3::Size<"0.6B">, Hbm>;
+/// A Qwen3-0.6B adapter tree, type-erased for the framework API.
+type Adapter = decoder::Adapter;
 
 /// Qwen3-0.6B's base model, which returns the kept rows' hidden values.
 type Base = launch::Base<qwen3::Size<"0.6B">, form::Affine>;
@@ -31,6 +34,166 @@ type Base = launch::Base<qwen3::Size<"0.6B">, form::Affine>;
 type Causal = launch::Model<qwen3::Size<"0.6B">, form::Affine>;
 
 const HIDDEN: usize = 1024;
+
+/// A downstream decoder can build its loader from the public typed factory.
+struct ExternalAdapterDecoder;
+
+impl Decoder for ExternalAdapterDecoder {
+    const OUTPUT: Output = Output::Tokens;
+    const ADAPTERS: usize = decoder::SLOTS;
+    type Output = Rows<i32, m![1]>;
+    type Layers = ();
+    type Adapter = launch::Adapter<qwen3::Size<"0.6B">, Hbm>;
+
+    fn limits(&self, _: Tiling) -> Limits {
+        unreachable!("the downstream decoder is a compile-time API oracle")
+    }
+
+    fn layers(_: &[furiosa_opt_std::prelude::HbmBuffer]) -> std::io::Result<Self::Layers> {
+        unreachable!("the downstream decoder is a compile-time API oracle")
+    }
+
+    fn adapters() -> Option<decoder::Loader<Self::Adapter>> {
+        Some(decoder::Loader::<Self::Adapter>::of_with::<
+            launch::Adapter<qwen3::Size<"0.6B">, furiosa_opt_models::modules::lora::Staged>,
+        >(furiosa_opt_models::modules::lora::prepare))
+    }
+
+    async fn call(
+        &self,
+        _: &mut Device,
+        _: &mut Self::Layers,
+        _: decoder::Batch<'_, Self::Adapter>,
+        _: Tiling,
+    ) -> std::io::Result<Self::Output> {
+        unreachable!("the downstream decoder is a compile-time API oracle")
+    }
+}
+
+/// A decoder that exposes a larger Qwen3 loader through the erased serving boundary.
+struct LargerAdapterDecoder;
+
+impl Decoder for LargerAdapterDecoder {
+    const OUTPUT: Output = Output::Tokens;
+    const ADAPTERS: usize = decoder::SLOTS;
+    type Output = Rows<i32, m![1]>;
+    type Layers = ();
+    type Adapter = launch::Adapter<qwen3::Size<"1.7B">, Hbm>;
+
+    fn limits(&self, _: Tiling) -> Limits {
+        unreachable!("the foreign decoder is used only to stage a host adapter")
+    }
+
+    fn layers(_: &[HbmBuffer]) -> std::io::Result<Self::Layers> {
+        unreachable!("the foreign decoder does not run calls")
+    }
+
+    fn adapters() -> Option<decoder::Loader<Self::Adapter>> {
+        Some(decoder::Loader::<Self::Adapter>::of::<
+            launch::Adapter<qwen3::Size<"1.7B">, furiosa_opt_models::modules::lora::Staged>,
+        >())
+    }
+
+    async fn call(
+        &self,
+        _: &mut Device,
+        _: &mut Self::Layers,
+        _: decoder::Batch<'_, Self::Adapter>,
+        _: Tiling,
+    ) -> std::io::Result<Self::Output> {
+        unreachable!("the foreign decoder does not run calls")
+    }
+}
+
+#[test]
+fn downstream_decoder_can_build_its_adapter_loader() {
+    assert!(ExternalAdapterDecoder::adapters().is_some());
+}
+
+/// Host staging reports every missing factor across the packed Q, K and V modules.
+#[test]
+fn refuses_incomplete_packed_qkv_factors_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8});
+    std::fs::write(
+        directory.path().join("adapter_config.json"),
+        config.to_string(),
+    )
+    .unwrap();
+    let modules = [
+        ("q_proj", "lora_A", vec![4, HIDDEN], 4 * HIDDEN),
+        ("k_proj", "lora_B", vec![1024, 4], 1024 * 4),
+        ("v_proj", "lora_A", vec![4, HIDDEN], 4 * HIDDEN),
+    ];
+    let tensors: Vec<_> = modules
+        .iter()
+        .map(|(module, factor, shape, count)| {
+            let name =
+                format!("base_model.model.model.layers.24.self_attn.{module}.{factor}.weight");
+            let bytes = std::iter::repeat_n(0.0_f32, *count)
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>();
+            (name, shape.clone(), bytes)
+        })
+        .collect();
+    let views = tensors
+        .iter()
+        .map(|(name, shape, bytes)| {
+            (
+                name.as_str(),
+                TensorView::new(Dtype::F32, shape.clone(), bytes).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    safetensors::serialize_to_file(
+        views,
+        &None,
+        &directory.path().join("adapter_model.safetensors"),
+    )
+    .unwrap();
+    let checkpoint = Checkpoint::new(directory.path(), Some(config)).unwrap();
+    let loader = ExternalAdapterDecoder::adapters().unwrap();
+
+    let error = match loader.stage(&checkpoint) {
+        Err(error) => error,
+        Ok(_) => panic!("incomplete packed factors must be refused during staging"),
+    };
+    match error {
+        LoadError::Missing(mut names) => {
+            names.sort_unstable();
+            let mut expected = [
+                "base_model.model.model.layers.24.self_attn.k_proj.lora_A.weight",
+                "base_model.model.model.layers.24.self_attn.q_proj.lora_B.weight",
+                "base_model.model.model.layers.24.self_attn.v_proj.lora_B.weight",
+            ]
+            .map(str::to_owned);
+            expected.sort_unstable();
+            assert_eq!(names, expected);
+        }
+        other => panic!("incomplete packed factors: {other:?}"),
+    }
+}
+
+/// Model-owned host preparation refuses unsupported PEFT features without opening a device.
+#[test]
+fn refuses_dora_during_host_staging() {
+    let loader = ExternalAdapterDecoder::adapters().unwrap();
+    let [mut refused, _] = pefts();
+    refused.config["use_dora"] = json!(true);
+    let directory = tempfile::tempdir().unwrap();
+
+    let error = match loader.stage(&refused.save(directory.path())) {
+        Err(error) => error,
+        Ok(_) => panic!("DoRA must be refused during host staging"),
+    };
+    assert!(
+        matches!(
+            &error,
+            LoadError::Unsupported { name, .. } if name == "adapter_config.json:use_dora"
+        ),
+        "{error:?}"
+    );
+}
 
 /// The layers the test adapters update: the last four. BF16 rounding of the merged weights and
 /// of the update differ, and 28 layers amplify that at a prompt's first position to the size of
@@ -47,6 +210,17 @@ const MODULES: [(&str, usize, usize); 7] = [
     ("mlp.gate_proj", 3072, HIDDEN),
     ("mlp.up_proj", 3072, HIDDEN),
     ("mlp.down_proj", HIDDEN, 3072),
+];
+
+/// The adapted projection dimensions of Qwen3-1.7B, whose host adapter is another erased type.
+const LARGE_MODULES: [(&str, usize, usize); 7] = [
+    ("self_attn.q_proj", 2048, 2048),
+    ("self_attn.k_proj", 1024, 2048),
+    ("self_attn.v_proj", 1024, 2048),
+    ("self_attn.o_proj", 2048, 2048),
+    ("mlp.gate_proj", 6144, 2048),
+    ("mlp.up_proj", 6144, 2048),
+    ("mlp.down_proj", 2048, 6144),
 ];
 
 /// Three prompts: two of five tokens, the first of which runs with no adapter, and one of one
@@ -97,9 +271,24 @@ struct Peft {
 
 impl Peft {
     fn new(seed: u64, rank: usize, alpha: f32, rslora: bool, targets: &[&str]) -> Self {
-        let factors = ADAPTED
+        Self::for_model(seed, rank, alpha, rslora, targets, &MODULES, ADAPTED)
+    }
+
+    /// Build factors for a model with projection dimensions `modules` and adapted layers `layers`.
+    fn for_model(
+        seed: u64,
+        rank: usize,
+        alpha: f32,
+        rslora: bool,
+        targets: &[&str],
+        modules: &[(&str, usize, usize)],
+        layers: std::ops::Range<usize>,
+    ) -> Self {
+        let factors = layers
             .flat_map(|layer| {
-                (MODULES.iter().enumerate())
+                modules
+                    .iter()
+                    .enumerate()
                     .filter(|(_, (path, ..))| {
                         path.split_once('.')
                             .is_some_and(|(_, module)| targets.contains(&module))
@@ -195,6 +384,15 @@ impl Peft {
     }
 }
 
+/// The two adapter forms exercised by the engine: all projections, and a subset under rsLoRA.
+fn pefts() -> [Peft; 2] {
+    let every = MODULES.map(|(path, ..)| path.split_once('.').unwrap().1);
+    [
+        Peft::new(11, 16, 32.0, false, &every),
+        Peft::new(23, 8, 16.0, true, &["q_proj", "v_proj", "up_proj"]),
+    ]
+}
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -231,9 +429,10 @@ async fn request(device: &mut Device, index: usize, adapter: Option<usize>) -> R
 }
 
 /// The BF16 values of a call's hidden rows, read once the call completed.
-async fn hidden<R: M>(device: &mut Device, rows: Rows<bf16, R>) -> Vec<f32> {
-    let mut host = vec![0; rows.buffer().size()];
-    (rows.into_buffer().to_host(&mut device.pdma))
+async fn hidden(device: &mut Device, rows: decoder::HbmTensor) -> Vec<f32> {
+    let mut host = vec![0; rows.buffer.size()];
+    rows.buffer
+        .to_host(&mut device.pdma)
         .output(&mut host[..])
         .await
         .unwrap();
@@ -250,43 +449,56 @@ fn distance(left: &[f32], right: &[f32]) -> f32 {
         .sqrt()
 }
 
-/// One call of three prompts, the first without an adapter and the others with one each of two
-/// adapters, one of every projection and one of three, returns for each prompt, wherever the call
-/// lays out its rows, the rows it returns alone with its adapter, bit for bit, and for the prompt
-/// without one the base model's rows.
+/// The call refuses a request naming slot `SLOTS`; a mixed call of three prompts, the first without
+/// an adapter and the others with one each of two adapters, one of every projection and one of
+/// three, returns for each prompt, wherever it lays out its rows, the rows it returns alone with
+/// its adapter, bit for bit, and for the prompt without one the base model's rows.
 /// Alone, a prompt's rows lie at most a quarter as far from the rows of the base model with its
 /// adapter merged into the weights as those lie from the base model's.
 #[test]
-#[ignore = "opens a device"]
 fn adapted_rows_match_merged_weights() {
     let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
-    let every = MODULES.map(|(path, ..)| path.split_once('.').unwrap().1);
-    let pefts = [
-        Peft::new(11, 16, 32.0, false, &every),
-        Peft::new(23, 8, 16.0, true, &["q_proj", "v_proj", "up_proj"]),
-    ];
+    let model = base(&checkpoint, &mut device);
+    let served: &dyn Served = &model;
+    let loader = served.adapters().unwrap();
+    let pefts = pefts();
     let directories = [(); 4].map(|()| tempfile::tempdir().unwrap());
     let adapters: Vec<Adapter> = (pefts.iter().zip(&directories))
         .map(|(peft, directory)| {
             let saved = peft.save(directory.path());
-            Base::adapter(&saved, &mut device).unwrap()
+            let host = loader.stage(&saved).unwrap();
+            let mut adapter = loader.alloc(&mut device).unwrap();
+            loader.load(&mut adapter, &host, &mut device).unwrap();
+            adapter
         })
         .collect();
-    let model = base(&checkpoint, &mut device);
     let merged: Vec<Instance<Base>> = (pefts.iter().zip(&directories[2..]))
         .map(|(peft, directory)| base(&peft.merged(&checkpoint, directory.path()), &mut device))
         .collect();
     runtime().block_on(async {
         let cache = Cache::new(&mut device, &model.decoder().limits(Tiling::Adaptive).cache, 4).unwrap();
+        let invalid = request(&mut device, 0, Some(decoder::SLOTS)).await;
+        let error = match Served::forward(&model, &mut device, &cache, &[invalid], &[]).await {
+            Err(error) => error,
+            Ok(_) => panic!("the call accepted an adapter slot the engine cannot bind"),
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "request names adapter slot {}, but decoder supports {} slots",
+                decoder::SLOTS,
+                decoder::SLOTS
+            )
+        );
         let mut requests = Vec::new();
         for (index, adapter) in [None, Some(0), Some(1)].into_iter().enumerate() {
             requests.push(request(&mut device, index, adapter).await);
         }
         let slots = [Some(&adapters[0]), Some(&adapters[1])];
-        let rows = model
-            .forward(&mut device, (), (&cache, &slots[..]), &requests[..])
+        let rows = Served::forward(&model, &mut device, &cache, &requests, &slots)
             .await
             .unwrap();
         let mixed = hidden(&mut device, rows).await;
@@ -298,8 +510,7 @@ fn adapted_rows_match_merged_weights() {
             let cache = Cache::new(device, &model.decoder().limits(Tiling::Adaptive).cache, 4).unwrap();
             let request = request(device, index, adapter.map(|_| 0)).await;
             let slots = [adapter];
-            let rows = model
-                .forward(device, (), (&cache, &slots[..adapter.iter().len()]), &[request][..])
+            let rows = Served::forward(model, device, &cache, &[request], &slots)
                 .await
                 .unwrap();
             hidden(device, rows).await
@@ -326,6 +537,224 @@ fn adapted_rows_match_merged_weights() {
             }
         }
     });
+}
+
+/// A call accepted before replacement reflects the old adapter, and later calls reflect the new
+/// one: pinned `furiosa-opt-std` orders H2D writes after earlier device work. The separate memory
+/// assertion measures replacement's reuse of allocated HBM storage.
+#[test]
+fn replacement_preserves_submitted_output_and_updates_later_calls() {
+    let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
+    let checkpoint = Checkpoint::new(directory, None).unwrap();
+    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let model = base(&checkpoint, &mut device);
+    let served: &dyn Served = &model;
+    let loader = served.adapters().unwrap();
+    let directories = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let hosts = pefts()
+        .iter()
+        .zip(&directories)
+        .map(|(peft, directory)| loader.stage(&peft.save(directory.path())).unwrap())
+        .collect::<Vec<_>>();
+    let mut reused = loader.alloc(&mut device).unwrap();
+    let mut fresh = [(); 2].map(|()| loader.alloc(&mut device).unwrap());
+    for (adapter, host) in fresh.iter_mut().zip(&hosts) {
+        loader.load(adapter, host, &mut device).unwrap();
+    }
+    let runtime = runtime();
+
+    let available = device.memory().usage().available;
+    loader.load(&mut reused, &hosts[0], &mut device).unwrap();
+    assert_eq!(
+        device.memory().usage().available,
+        available,
+        "reuse allocates no HBM"
+    );
+    // Retain the accepted output without reading it while the adapter is replaced.
+    let (before_cache, before_rows) = call(&runtime, served, &mut device, &reused);
+    loader.load(&mut reused, &hosts[1], &mut device).unwrap();
+    synchronize(&runtime, &device, "the old call and replacement write");
+    // Keep the old result for comparison, but release its per-layer cache buffers before another
+    // call allocates a cache. This isolates adapter slot behavior from accumulated cache state.
+    let before = bytes(&runtime, &mut device, before_rows);
+    drop(before_cache);
+
+    let (after_cache, after_rows) = call(&runtime, served, &mut device, &reused);
+    synchronize(&runtime, &device, "the replacement in slot zero");
+    let after = bytes(&runtime, &mut device, after_rows);
+    drop(after_cache);
+
+    let fresh_slot_zero = call_at_slot(&runtime, served, &mut device, &fresh[0], 0);
+    synchronize(&runtime, &device, "a fresh adapter in slot zero");
+    drop(fresh_slot_zero);
+    let fresh_slot_one = call_at_slot(&runtime, served, &mut device, &fresh[0], 1);
+    synchronize(&runtime, &device, "a fresh adapter in slot one");
+    drop(fresh_slot_one);
+    let (slot_one_cache, slot_one_rows) = call_at_slot(&runtime, served, &mut device, &reused, 1);
+    synchronize(&runtime, &device, "the adapter in slot one");
+    let slot_one = bytes(&runtime, &mut device, slot_one_rows);
+    drop(slot_one_cache);
+    let (first_cache, first_rows) = call(&runtime, served, &mut device, &fresh[0]);
+    synchronize(&runtime, &device, "the first fresh adapter in slot zero");
+    let first = bytes(&runtime, &mut device, first_rows);
+    drop(first_cache);
+    let (second_cache, second_rows) = call(&runtime, served, &mut device, &fresh[1]);
+    synchronize(&runtime, &device, "the second fresh adapter in slot zero");
+    let second = bytes(&runtime, &mut device, second_rows);
+    drop(second_cache);
+    assert_eq!(
+        before, first,
+        "the submitted call reads the previous adapter"
+    );
+    assert_eq!(after, second, "the later call reads the replacement");
+    assert_ne!(first, second, "the two adapters must exercise replacement");
+    assert_eq!(
+        after, slot_one,
+        "a single adapter in slot one reads the same update"
+    );
+
+    // Keep the no-allocation assertion independent from the calls that were in flight above.
+    let available = device.memory().usage().available;
+    loader.load(&mut reused, &hosts[0], &mut device).unwrap();
+    assert_eq!(
+        device.memory().usage().available,
+        available,
+        "replacement allocates no HBM"
+    );
+}
+
+/// A rejected host adapter leaves the existing device adapter intact.
+#[test]
+fn refuses_unsupported_host_replacements_without_changing_the_held_adapter() {
+    let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
+    let checkpoint = Checkpoint::new(directory, None).unwrap();
+    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let model = base(&checkpoint, &mut device);
+    let served: &dyn Served = &model;
+    let loader = served.adapters().unwrap();
+    let [mut refused, _] = pefts();
+    let directory = tempfile::tempdir().unwrap();
+    let host = loader.stage(&refused.save(directory.path())).unwrap();
+    let mut held = loader.alloc(&mut device).unwrap();
+    loader.load(&mut held, &host, &mut device).unwrap();
+    let runtime = runtime();
+    let before = call(&runtime, served, &mut device, &held);
+
+    refused.config["use_dora"] = json!(true);
+    let invalid = tempfile::tempdir().unwrap();
+    let error = match loader.stage(&refused.save(invalid.path())) {
+        Err(error) => error,
+        Ok(_) => panic!("DoRA must be refused during host staging"),
+    };
+    assert!(
+        matches!(
+            &error,
+            LoadError::Unsupported { name, .. } if name == "adapter_config.json:use_dora"
+        ),
+        "{error:?}"
+    );
+    let after = call(&runtime, served, &mut device, &held);
+    let [before, after] = [before, after].map(|(_cache, rows)| bytes(&runtime, &mut device, rows));
+    assert_eq!(
+        before, after,
+        "a rejected replacement leaves the adapter intact"
+    );
+}
+
+/// A host adapter staged through another served model is refused before transfer and leaves held
+/// output intact. `Served` erases both loader markers, exercising the runtime refusal boundary.
+#[test]
+fn refuses_host_adapters_from_another_model_before_writing() {
+    let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
+    let checkpoint = Checkpoint::new(directory, None).unwrap();
+    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let model = base(&checkpoint, &mut device);
+    let served: &dyn Served = &model;
+    let loader = served.adapters().unwrap();
+
+    let own = tempfile::tempdir().unwrap();
+    let pefts = pefts();
+    let own_host = loader.stage(&pefts[0].save(own.path())).unwrap();
+    let mut held = loader.alloc(&mut device).unwrap();
+    loader.load(&mut held, &own_host, &mut device).unwrap();
+
+    let foreign_served: &dyn Served = &Instance::new(LargerAdapterDecoder, Tiling::Adaptive);
+    let foreign_loader = foreign_served.adapters().unwrap();
+    let foreign = Peft::for_model(71, 8, 16.0, false, &["q_proj"], &LARGE_MODULES, ADAPTED);
+    let foreign_directory = tempfile::tempdir().unwrap();
+    let foreign_host = foreign_loader
+        .stage(&foreign.save(foreign_directory.path()))
+        .unwrap();
+    let runtime = runtime();
+    let before = call(&runtime, served, &mut device, &held);
+    let available = device.memory().usage().available;
+
+    let error = loader
+        .load(&mut held, &foreign_host, &mut device)
+        .unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+    assert_eq!(error.to_string(), "adapter is of another model");
+    assert_eq!(device.memory().usage().available, available);
+    let after = call(&runtime, served, &mut device, &held);
+    let [before, after] = [before, after].map(|(_cache, rows)| bytes(&runtime, &mut device, rows));
+    assert_eq!(
+        before, after,
+        "a refused model mismatch leaves the adapter intact"
+    );
+}
+
+/// One call through `served` with adapter slot zero, and its cache, once the device accepted it.
+fn call(
+    runtime: &tokio::runtime::Runtime,
+    served: &dyn Served,
+    device: &mut Device,
+    adapter: &Adapter,
+) -> (Cache, decoder::HbmTensor) {
+    call_at_slot(runtime, served, device, adapter, 0)
+}
+
+/// One call through `served` with `adapter` at `slot`, and its cache, once the device accepted it.
+fn call_at_slot(
+    runtime: &tokio::runtime::Runtime,
+    served: &dyn Served,
+    device: &mut Device,
+    adapter: &Adapter,
+    slot: usize,
+) -> (Cache, decoder::HbmTensor) {
+    let cache = Cache::new(device, &served.limits().cache, 4).unwrap();
+    let request = runtime.block_on(request(device, 0, Some(slot)));
+    let slots: [Option<&Adapter>; decoder::SLOTS] =
+        std::array::from_fn(|index| (index == slot).then_some(adapter));
+    let output = runtime
+        .block_on(served.forward(device, &cache, &[request], &slots))
+        .unwrap();
+    (cache, output)
+}
+
+/// The bytes of `rows`, read after the call accepted its launches.
+fn bytes(
+    runtime: &tokio::runtime::Runtime,
+    device: &mut Device,
+    rows: decoder::HbmTensor,
+) -> Vec<u8> {
+    let mut host = vec![0; rows.buffer.size()];
+    runtime.block_on(async {
+        rows.buffer
+            .to_host(&mut device.pdma)
+            .output(&mut host[..])
+            .await
+            .unwrap();
+    });
+    host
+}
+
+/// Synchronizes accepted work with a stage label to localize firmware failures in the replacement
+/// sequence. This is diagnostic instrumentation, not a replacement-ordering mechanism.
+fn synchronize(runtime: &tokio::runtime::Runtime, device: &Device, stage: &str) {
+    runtime
+        .block_on(device.synchronize())
+        .unwrap_or_else(|error| panic!("synchronizing {stage}: {error:?}"));
 }
 
 /// A load for calls that run adapters parses a line whose projections take them, and refuses

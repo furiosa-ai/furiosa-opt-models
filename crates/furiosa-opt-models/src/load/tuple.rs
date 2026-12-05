@@ -53,6 +53,18 @@ macro_rules! tuples {
             }
         }
 
+        impl<$($T: Load<$U>, $U),+> Load<($($U,)+)> for ($($T,)+) {
+            fn load(
+                context: &mut Context<'_>,
+                from: ($($U,)+),
+            ) -> Result<Self, LoadError> {
+                let ($($t,)+) = from;
+                Ok(($(
+                    context.field(stringify!($i), "", |cx| $T::load(cx, $t))?,
+                )+))
+            }
+        }
+
         impl<'t, $($T),+> Load<(&'t mut ($($T,)+), ($($T,)+))> for &'t mut ($($T,)+)
         where
             $(for<'u> &'u mut $T: Load<(&'u mut $T, $T)>,)+
@@ -64,6 +76,22 @@ macro_rules! tuples {
                 let ($($t,)+) = from;
                 $(context.field(stringify!($i), "", |cx| {
                     <&mut $T as Load<_>>::load(cx, (&mut into.$i, $t))
+                })?;)+
+                Ok(into)
+            }
+        }
+
+        impl<'t, 'h, $($T, $U),+> Load<(&'t mut ($($T,)+), &'h ($($U,)+))>
+            for &'t mut ($($T,)+)
+        where
+            $(for<'u> &'u mut $T: Load<(&'u mut $T, &'u $U)>,)+
+        {
+            fn load(
+                context: &mut Context<'_>,
+                (into, from): (&'t mut ($($T,)+), &'h ($($U,)+)),
+            ) -> Result<Self, LoadError> {
+                $(context.field(stringify!($i), "", |cx| {
+                    <&mut $T as Load<(&mut $T, &$U)>>::load(cx, (&mut into.$i, &from.$i))
                 })?;)+
                 Ok(into)
             }
