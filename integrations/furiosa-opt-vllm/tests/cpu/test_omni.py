@@ -286,7 +286,7 @@ def test_transformer_converts_omni_metadata_to_typed_operands(
 ) -> None:
     import torch
 
-    from furiosa_opt_vllm.omni.transformer import transformer_inputs
+    from furiosa_opt_engine.minimax_h3_inputs import transformer_inputs
 
     inputs = transformer_inputs(**transformer_kwargs)
     assert inputs["times"] == (0.75, 0.25)
@@ -314,7 +314,7 @@ def test_transformer_converts_omni_metadata_to_typed_operands(
 def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str, object]) -> None:
     import torch
 
-    from furiosa_opt_vllm.omni.transformer import transformer_inputs
+    from furiosa_opt_engine.minimax_h3_inputs import transformer_inputs
 
     for change, message in [
         ({"inverse_indices": torch.tensor([2, 0, 0, 1])}, "inverse_indices must select finite"),

@@ -6,6 +6,10 @@ from collections.abc import Iterable
 from operator import index
 from typing import TYPE_CHECKING, SupportsIndex, TypedDict, cast
 
+from ._inputs import field as _field
+from ._inputs import indices as _indices
+from ._inputs import tensor as _tensor
+
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
@@ -23,30 +27,6 @@ class TransformerInputs(TypedDict):
     bounds: list[int]
     video_mask: list[bool]
     audio_mask: list[bool]
-
-
-def _field(value: object, name: str) -> object:
-    if isinstance(value, dict):
-        if name not in value:
-            raise TypeError(f"missing {name}")
-        return value[name]
-    return getattr(value, name)
-
-
-def _tensor(value: object, dtype: object, name: str):
-    import torch
-
-    value = value if isinstance(value, torch.Tensor) else torch.from_dlpack(value)
-    if value.device.type != "cpu" or value.dtype != dtype:
-        raise ValueError(f"{name} must be a host {dtype} tensor")
-    return value
-
-
-def _indices(value: object, dtype: object, name: str) -> list[int]:
-    data = cast(list[int], _tensor(value, dtype, name).flatten().tolist())
-    if any(row < 0 for row in data):
-        raise ValueError(f"{name} row indices must be nonnegative")
-    return data
 
 
 def transformer_inputs(
