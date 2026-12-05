@@ -45,6 +45,13 @@ jobs:
           path: products
       - run: |
           for archive in products/*/products.tar.gz; do tar xzf "$archive" -C "$(dirname "$archive")"; done
+          shopt -s nullglob
+          engine_binaries=(products/build-engine/tests/*)
+          binaries=(products/*/tests/*)
+          if ((${#engine_binaries[@]} == 0)); then
+            echo "::error::build-engine artifact contains no Rust test binaries"
+            exit 1
+          fi
           # The engine's binding tests embed this interpreter, which links it and imports numpy.
           uv pip install numpy
           export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
@@ -56,9 +63,11 @@ jobs:
           # held, runs again alone. Every binary runs, so one run reports all of its failures.
           reserved='Device[(]Reserved[(]|reserving npu[0-9]+:'
           failed=()
-          for binary in products/*/tests/*; do
+          listed=0
+          for binary in "${binaries[@]}"; do
             mapfile -t tests < <("$binary" "${skip[@]}" --list --format terse | sed -n 's/: test$//p')
             [ ${#tests[@]} -gt 0 ] || continue
+            listed=$((listed + 1))
             for shard in $(seq 0 $((SHARDS - 1))); do
               mapfile -t mine < <(printf '%s\n' "${tests[@]}" | awk -v n="$SHARDS" -v s="$shard" 'NR % n == s')
               [ ${#mine[@]} -gt 0 ] || continue
@@ -88,6 +97,10 @@ jobs:
               "$binary" --exact "${refused[@]}" --test-threads 1 || failed+=("$binary: ${refused[*]}")
             fi
           done
+          if ((listed == 0)); then
+            echo "::error::no Rust test binary listed any runnable tests"
+            exit 1
+          fi
           [ ${#failed[@]} -eq 0 ] || { printf 'failed: %s\n' "${failed[@]}"; exit 1; }
         env:
           FURIOSA_OPT_PROFILE: info
