@@ -14,10 +14,13 @@ RUN apt-get -o Acquire::Retries=5 update \
         gcc-aarch64-linux-gnu \
         gh \
         git \
+        ibverbs-providers \
         jq \
         libc6-dev-arm64-cross \
+        libcurl4 \
         libgl1 \
         libglib2.0-0t64 \
+        libibverbs1 \
         libnuma1 \
         python3-dev \
         sudo \
