@@ -27,15 +27,18 @@ A change lands only on the promise of the merge queue's tree.
 
 - **The merge queue runs every required check.**
   A pull request is checked at its head, so a change that compiles alone can still break main against a caller another change added meanwhile; only the merge group checks the tree that lands.
-- **A scope selects inventory coverage, not an event.**
-  `pr` selects models dynamically from the git diff against the [model inventory](../models/inventory.json)'s per-model `paths`: a model-only diff runs only the touched models across both `test` and `bench`, a shared diff runs the `pr` defaults (`Qwen/Qwen3-0.6B` and `Qwen/Qwen3-8B`) union any touched models, and a docs-only diff skips `bench` while keeping the `pr` defaults for `test`.
-  Unselected models' Rust integration tests (`rust_tests`) are excluded on `pr`, while all unit and shared tests still run; `nightly` covers every inventory row and every Rust test.
-  The long workloads run nightly rather than weekly so regressions are caught daily instead of up to a week later.
+- **Change-surface gating and static Rust impact selection.**
+  `pr` begins with a `plan` job running `integrations/selection.py`, which classifies every changed file and traces static Rust reverse-dependencies across `crates/furiosa-opt-models/src/` into the [model inventory](../models/inventory.json)'s `rust_module`, `paths`, and `rust_tests`.
+  Docs-only diffs run `lint / source` alone and skip `clippy`, `build`, `test / device`, and `bench`.
+  vLLM-only or SGLang-only diffs build wheels and run only that framework's suite without Rust builds or `clippy`.
+  A Rust diff reaching a strict subset of served models runs only those checkpoints across Rust, vLLM, SGLang, and `bench`, excluding unselected models' `rust_tests`.
+  A diff confined to non-served Rust models runs `clippy` and Rust tests (excluding served integration tests) and enables only targeted vLLM suites when H3 or Gemma4 code changes.
+  Shared core diffs and `nightly` runs enable every surface and every inventory checkpoint, with `nightly` adding the long serving workloads so regressions are caught daily.
 - **Measurements do not gate.**
   The merge queue does not measure, and the `bench` label only decides whether a pull request is measured.
 - **One required job per workflow.**
   A job that its `if:` skips reports success, so a required job the merge group skips proves nothing.
-  The lint, build and test workflows each end in a `run` job that rejects failure and cancellation.
+  The lint, build and test workflows each end in a `run` job that checks every upstream job matched its planned `success` or `skipped` outcome and rejects failure, cancellation, and unexpected skips.
   Require `pr / lint / run`, `pr / build / run` and `pr / test / run`; the `pr` pipeline reports them for pull requests and merge groups alike.
 
 ## 2. Cost
@@ -79,7 +82,7 @@ A result counts only if code we trust produced it from a step that finished.
   `report.yml` runs on `workflow_run` with main's code, holds the keys, and reads the fork's artifacts as data.
 - **A step passes only with its output.**
   The container runner ends a step as passed when its stream to the job pod drops, which minutes of silence trigger.
-  A long silent build step prints a line a minute and checks its produced archive exists; each of the three device test steps (Rust, vLLM, SGLang) emits `completed=true` only after its chip passes exit cleanly (optional multi-chip pytest classes may be empty and exit with code 5), and a final verifier rejects any suite without `outcome == 'success'` and `completed == 'true'`.
+  A long silent build step prints a line a minute and checks its produced archive exists; each enabled device test step (Rust, vLLM, SGLang) emits `completed=true` only after its chip passes exit cleanly (optional multi-chip pytest classes may be empty and exit with code 5), and a final verifier rejects any enabled suite without `outcome == 'success'` and `completed == 'true'` or any disabled suite whose outcome is not `skipped`.
 
 ## Structure
 
@@ -101,7 +104,7 @@ This index lists each workflow file and action directory (supporting data sits b
 ```
 
 - The first row of `workflows/` holds the only files with events; `ci.yml` calls the pipelines on the second row, and they call the rest.
-- `docs/models/inventory.json` lists the checkpoints, workloads, owned `paths`, and `rust_tests` that `integrations/selection.py` uses to select models and filters.
+- `docs/models/inventory.json` lists the checkpoints, workloads, `rust_module` roots, owned `paths`, and `rust_tests` that `integrations/selection.py` uses in `pr / plan` to select surfaces, models, and filters.
 - `test.yml` has one RNGD job, with Rust, vLLM and SGLang test steps in that order, followed by the aggregate `run` job.
 
 A step's data sits beside it: wheel build constraints in `build/toolchain/`, the dashboard definitions in `report/dashboard/`, the job image's Dockerfile in `runner/image/`.

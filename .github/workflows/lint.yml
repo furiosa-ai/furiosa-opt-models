@@ -4,6 +4,7 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
+      clippy: {description: Run Rust clippy., type: boolean, default: true}
       cache-write: {description: Allow writes to shared build caches., type: boolean}
     secrets:
       AWS_SECRET_ACCESS_KEY: {required: false}
@@ -56,6 +57,7 @@ jobs:
             'site/**/*.html' README.md 'crates/*/README.md' 'integrations/*/README.md'
 
   clippy:
+    if: inputs.clippy
     runs-on: furiosa-opt-models-container
     container:
       image: ghcr.io/${{ github.repository }}-runner:latest
@@ -100,5 +102,7 @@ jobs:
     steps:
       - name: Check lint results
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq -e 'all(.[]; . == "success")' <<< "$RESULTS"
+          SOURCE: ${{ needs.source.result }}
+          CLIPPY: ${{ needs.clippy.result }}
+          EXPECT_CLIPPY: ${{ inputs.clippy && 'success' || 'skipped' }}
+        run: test "$SOURCE" = success && test "$CLIPPY" = "$EXPECT_CLIPPY"

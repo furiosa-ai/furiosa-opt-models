@@ -31,13 +31,13 @@ A model is listed only while it runs in CI, so a listed model runs at its measur
 {% endif %}
 #### {{ model_type }}
 
-| Checkpoint |{% if tasks | length > 1 %} Task |{% endif %} Scope | Weights | KV cache | Kernel and forward | Serving |
-|---|{% if tasks | length > 1 %}---|{% endif %}---|---|---|:-:|:-:|
+| Checkpoint |{% if tasks | length > 1 %} Task |{% endif %} Weights | KV cache | Kernel and forward | Serving |
+|---|{% if tasks | length > 1 %}---|{% endif %}---|---|:-:|:-:|
 {%- set ns.last = model_type %}
 {%- endif %}
 {%- set measured = inventory.models | selectattr("id", "equalto", model.measured_as | default(model.id)) | first %}
 {%- set served = measured.task != model.task or measured is sameas model %}
-| [{{ model.id }}]({{ anchor(model) }}) |{% if tasks | length > 1 %} {{ model.task | capitalize }} |{% endif %} <span class="scope">{{ model.scope | capitalize }}</span> | {{ precision(model, "weights") }} | {{ kv_cache(model) }} | {{ cell(model, measured, measured.forward is defined) }} | {{ cell(model, model if served else measured, inventory.tasks[model.task].serving is defined) }} |
+| [{{ model.id }}]({{ anchor(model) }}) |{% if tasks | length > 1 %} {{ model.task | capitalize }} |{% endif %} {{ precision(model, "weights") }} | {{ kv_cache(model) }} | {{ cell(model, measured, measured.forward is defined) }} | {{ cell(model, model if served else measured, inventory.tasks[model.task].serving is defined) }} |
 {%- endfor %}
 
 </div>
@@ -65,7 +65,7 @@ From the [nightly run]({{ nightly_run.run }}) of {{ nightly_run.date }} at [`{{ 
 
 ## How availability is kept
 
-- <span class="scope">PR</span> checkpoints run the framework contracts on pull requests. Add the `bench` label to measure their forward tests and a serving smoke test of {{ sweep(inventory.tasks.text.serving.pr[0]) }}.
+- <span class="scope">PR</span> runs select affected build, test, and benchmark surfaces and checkpoints from the diff via static Rust module reverse-dependency analysis and the inventory's ownership metadata. Add the `bench` label to measure affected forward tests and a serving smoke test of {{ sweep(inventory.tasks.text.serving.pr[0]) }}.
 - <span class="scope">Nightly</span> runs test and measure the whole inventory on main, including the long text workloads.
 - Each family's dashboard keeps the history of its checkpoints: {% for d in dashboards.values() %}[{{ d.title }}]({{ d.share }}){{ ", " if not loop.last }}{% endfor %}. A model page embeds its checkpoint's.
 

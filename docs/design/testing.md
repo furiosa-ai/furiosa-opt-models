@@ -67,7 +67,7 @@ Use real hardware and the pinned framework version, because a mock shares the co
 
 A Rust unit test sits inline, in a `#[cfg(test)] mod tests { ... }` of the file that owns the behavior.
 Do not add a `tests.rs`, a `tests/` directory or a `#[path]` module for it; a test file of its own is for an integration test that exercises a public boundary across modules or crates.
-Model-specific Rust integration tests are linked to their checkpoints via `paths` and `rust_tests` in `docs/models/inventory.json`, so pull requests run unit tests, shared tests, and affected models while nightly runs every test.
+Model-specific Rust integration tests are linked to their checkpoints via `rust_module`, `paths`, and `rust_tests` in `docs/models/inventory.json`, so pull requests run only affected surfaces and models while nightly runs every test.
 
 ### Assert against an oracle
 

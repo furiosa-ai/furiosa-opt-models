@@ -9,9 +9,12 @@ on:
       base: {description: Base commit SHA for changed-file model selection., type: string, default: ''}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
+      served: {description: Precomputed JSON array of serving checkpoints., type: string, default: ''}
+      forward-models: {description: Precomputed CSV of forward benchmark checkpoints., type: string, default: ''}
+      forward-filter: {description: Precomputed nextest filter for forward benchmarks., type: string, default: ''}
       image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
-      archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, required: true}
+      archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, default: ''}
 
 permissions: {contents: read, packages: read}
 
@@ -42,44 +45,50 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: ${{ inputs.base != '' && 0 || 1 }}
+          fetch-depth: ${{ inputs.served == '' && inputs.base != '' && 0 || 1 }}
       - name: Validate inputs and checked-out commit
         env:
           REF: ${{ inputs.ref }}
+          BASE: ${{ inputs.base }}
         run: |
           scope='${{ inputs.scope }}'
-          base='${{ inputs.base }}'
-          archive_source='${{ inputs.archive-source }}'
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
             exit 1
           fi
-          if [[ -n $base && ! $base =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid base commit '$base' (expected empty or 40-hex SHA)." >&2
+          if [[ -n $BASE && ! $BASE =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid base commit '$BASE' (expected empty or 40-hex SHA)." >&2
             exit 1
           fi
           if [[ ! $scope =~ ^(pr|nightly)$ ]]; then
             echo "::error::Invalid scope '$scope' (expected pr or nightly)." >&2
             exit 1
           fi
-          if [[ ! $archive_source =~ ^(s3|artifact)$ ]]; then
-            echo "::error::Invalid archive-source '$archive_source'." >&2
-            exit 1
-          fi
-          if [[ $archive_source == s3 && -z $CACHE_URI ]]; then
-            echo "::error::archive-source is 's3' but CACHE_URI is empty." >&2
-            exit 1
-          fi
       - name: Select benchmark checkpoints
         id: plan
+        env:
+          REF: ${{ inputs.ref }}
+          BASE: ${{ inputs.base }}
+          SERVED_IN: ${{ inputs.served }}
+          FORWARD_MODELS_IN: ${{ inputs.forward-models }}
+          FORWARD_FILTER_IN: ${{ inputs.forward-filter }}
         run: |
+          if [[ -n $SERVED_IN || -n $FORWARD_FILTER_IN ]]; then
+            served="${SERVED_IN:-[]}"
+            if ! jq -e 'type == "array"' <<< "$served" >/dev/null; then
+              echo "::error::Invalid precomputed served list '$served'." >&2
+              exit 1
+            fi
+            echo "served=$(jq -c '.' <<< "$served")" >> "$GITHUB_OUTPUT"
+            echo "forward-models=$FORWARD_MODELS_IN" >> "$GITHUB_OUTPUT"
+            echo "forward-filter=$FORWARD_FILTER_IN" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           scope='${{ inputs.scope }}'
-          base='${{ inputs.base }}'
-          ref='${{ inputs.ref }}'
           args=(--scope "$scope")
-          if [[ -n $base ]]; then
-            git cat-file -e "$base^{commit}" 2>/dev/null || git fetch --no-tags origin "$base"
-            args+=(--base "$base" --head "$ref")
+          if [[ -n $BASE ]]; then
+            git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE"
+            args+=(--base "$BASE" --head "$REF")
           fi
           plan=$(python3 -m integrations.selection "${args[@]}")
           echo "served=$(jq -c '.served' <<< "$plan")" >> "$GITHUB_OUTPUT"
@@ -106,9 +115,9 @@ jobs:
           REF: ${{ inputs.ref }}
           IMAGE: ${{ inputs.image }}
           SDK_SOURCE: ${{ inputs.sdk-source }}
+          ARCHIVE_SOURCE: ${{ inputs.archive-source }}
         run: |
           scope='${{ inputs.scope }}'
-          archive_source='${{ inputs.archive-source }}'
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
             exit 1
@@ -125,11 +134,11 @@ jobs:
             echo "::error::Invalid sdk-source '$SDK_SOURCE'." >&2
             exit 1
           fi
-          if [[ ! $archive_source =~ ^(s3|artifact)$ ]]; then
-            echo "::error::Invalid archive-source '$archive_source'." >&2
+          if [[ ! $ARCHIVE_SOURCE =~ ^(s3|artifact)$ ]]; then
+            echo "::error::Invalid archive-source '$ARCHIVE_SOURCE'." >&2
             exit 1
           fi
-          if [[ $archive_source == s3 && -z $CACHE_URI ]]; then
+          if [[ $ARCHIVE_SOURCE == s3 && -z $CACHE_URI ]]; then
             echo "::error::archive-source is 's3' but CACHE_URI is empty." >&2
             exit 1
           fi
@@ -311,5 +320,12 @@ jobs:
     steps:
       - name: Check measurement results
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq -e 'all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"
+          PLAN: ${{ needs.plan.result }}
+          FORWARD: ${{ needs.kernel-forward.result }}
+          SERVING: ${{ needs.serving.result }}
+          EXPECT_FORWARD: ${{ needs.plan.outputs.forward-filter != '' && 'success' || 'skipped' }}
+          EXPECT_SERVING: ${{ needs.plan.outputs.served != '[]' && 'success' || 'skipped' }}
+        run: >-
+          test "$PLAN" = success &&
+          test "$FORWARD" = "$EXPECT_FORWARD" &&
+          test "$SERVING" = "$EXPECT_SERVING"

@@ -380,9 +380,9 @@ def test_cli_options_configure_scope_models_and_chips(tmp_path: Path) -> None:
     _ = (tmp_path / "rows.json").write_text(
         json.dumps(
             [
-                {"id": "Qwen/Qwen3-0.6B", "scope": "pr"},
-                {"id": "Qwen/Qwen3-8B", "scope": "pr"},
-                {"id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "scope": "nightly"},
+                {"id": "Qwen/Qwen3-0.6B"},
+                {"id": "Qwen/Qwen3-8B"},
+                {"id": "nvidia/Llama-3.1-8B-Instruct-NVFP4"},
             ]
         )
     )
@@ -412,11 +412,11 @@ def test_cli_options_configure_scope_models_and_chips(tmp_path: Path) -> None:
             check=False,
         )
 
-    pr_run = run("--scope=pr", "--chips=2")
-    assert pr_run.returncode == 0, pr_run.stdout + pr_run.stderr
-    assert "test_selected[Qwen/Qwen3-0.6B]" in pr_run.stdout
-    assert "test_selected[Qwen/Qwen3-8B]" in pr_run.stdout
-    assert "nvidia/Llama-3.1-8B-Instruct-NVFP4" not in pr_run.stdout
+    all_run = run("--scope=pr", "--chips=2")
+    assert all_run.returncode == 0, all_run.stdout + all_run.stderr
+    assert "test_selected[Qwen/Qwen3-0.6B]" in all_run.stdout
+    assert "test_selected[Qwen/Qwen3-8B]" in all_run.stdout
+    assert "test_selected[nvidia/Llama-3.1-8B-Instruct-NVFP4]" in all_run.stdout
 
     models_run = run("--scope=pr", "--models=nvidia/Llama-3.1-8B-Instruct-NVFP4")
     assert models_run.returncode == 0, models_run.stdout + models_run.stderr

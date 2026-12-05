@@ -58,7 +58,7 @@ WATERMARKED = DEFAULT | {
 }
 PROCESSING = DEFAULT | {"flags": ["--enable-custom-logit-processor"]}
 # Parsers split a chat answer into tool calls and reasoning; a chat with tools exceeds 128 tokens.
-PARSING = DEFAULT | {
+PARSING = next(row for row in INVENTORY["models"] if row["id"] == "Qwen/Qwen3-1.7B") | {
     "flags": [
         "--tool-call-parser",
         "qwen25",
@@ -903,7 +903,7 @@ def test_calls_tools(server: Callable[..., HTTPResponse]) -> None:
         },
     }
     body = {
-        "model": DEFAULT["id"],
+        "model": PARSING["id"],
         "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
         "tools": [tool],
         "tool_choice": "auto",
@@ -922,7 +922,7 @@ def test_calls_tools(server: Callable[..., HTTPResponse]) -> None:
 def test_separates_reasoning(server: Callable[..., HTTPResponse]) -> None:
     """The reasoning parser returns the thinking apart from the answer."""
     body = {
-        "model": DEFAULT["id"],
+        "model": PARSING["id"],
         "messages": [{"role": "user", "content": "What is 2+2? Answer with the number."}],
         "temperature": 0,
         "max_tokens": 768,

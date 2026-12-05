@@ -1,5 +1,5 @@
 {% from "commands.md" import vllm_serve, vllm_bench with context %}
-{%- set served = inventory.models | selectattr("scope", "equalto", "pr") | selectattr("task", "equalto", "text") | first -%}
+{%- set served = inventory.models | selectattr("task", "equalto", "text") | first -%}
 # Testing and benchmarking
 
 Test a model and run the framework tests. You need an RNGD device, `uv` (fixtures download checkpoints with it) and `cargo-furiosa-opt` on your `PATH`; see [Installation](../getting-started/installation.md).
@@ -34,7 +34,7 @@ python -m pytest integrations/furiosa-opt-sglang/tests -m 'not (chips2 or chips4
 ```
 
 To run a multi-chip class locally, select its marker, such as `-m chips2`, with enough free chips (and pass `--chips 2` when using pytest-xdist).
-Pass `--scope pr` or `--models <id,...>` to narrow inventory-parametrized tests to a scope or explicit checkpoints.
+Pass `--models <id,...>` to narrow inventory-parametrized tests to explicit checkpoints, and `--scope pr` or `--scope nightly` to select the CI scope.
 A test that compares with [reference outputs](#reference-outputs) reads them from [`FURIOSA_OPT_REFERENCES`](../reference/environment.md#tests).
 
 ## Test MiniMax H3

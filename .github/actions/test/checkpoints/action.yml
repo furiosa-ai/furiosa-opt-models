@@ -4,10 +4,10 @@ description: >-
   available on a measurement or test runner.
 inputs:
   scope:
-    description: '`pr` downloads its subset; `nightly` downloads every checkpoint.'
+    description: '`pr` or `nightly`.'
     required: true
   models:
-    description: Comma-separated model IDs to download; overrides `scope` when set.
+    description: Comma-separated model IDs to download; downloads every inventory checkpoint when empty.
     default: ''
   checkpoint:
     description: Limit the download to this checkpoint when set.
@@ -42,7 +42,7 @@ runs:
             ($models | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | unique) as $wanted
             | .models[] | select(.id as $id | ($wanted | index($id)) != null)' docs/models/inventory.json)
         else
-          selected=$(jq -c --arg scope "$scope" '.models[] | select($scope == "nightly" or .scope == $scope)' docs/models/inventory.json)
+          selected=$(jq -c '.models[]' docs/models/inventory.json)
         fi
         if [ -z "$selected" ]; then
           echo "::error::No inventory checkpoints matched scope='$scope' models='$models' checkpoint='$checkpoint'." >&2

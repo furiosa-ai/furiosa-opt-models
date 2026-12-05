@@ -74,23 +74,21 @@ Add a row to `models` in `docs/models/inventory.json`, copying a similar model's
 ```json
 {
   "id": "org/Model-Name",
-  "scope": "nightly",
   "task": "text",
   "doc": "model-name",
   "serve": ["--max-model-len", "40960"],
-  "download": ["*.json", "*.safetensors"]
+  "download": ["*.json", "*.safetensors"],
+  "rust_module": "models::decoder::attention::model_name"
 }
 ```
 
 - `doc` names the model's page.
 - `serve` adds server flags to the task's defaults.
 - `quantization` lists a quantized checkpoint's `weights` and `activations` precisions, each naming the layers it applies to when they differ; a row without it runs BF16.
-- `scope` selects the smallest CI scope that runs the row.
-- `forward` names the row's device test, which CI runs alone when measuring that scope.
-- `serving: true` marks the one row the serving benchmark serves.
+- `forward` names the row's device test, which CI runs when measuring that checkpoint.
 - `download` lists the files CI downloads as `hf download --include` patterns; without it, CI downloads every file.
 - `revision` pins the checkpoint commit that CI downloads.
-- `paths` lists the repo-relative files and directories owned by the model, and `rust_tests` lists nextest filter expressions for its `furiosa-opt-engine` integration tests, so pull requests run changed models dynamically.
+- `rust_module` names the model's root module under `crates/furiosa-opt-models/src/`, `paths` lists the repo-relative files and directories owned by the model, and `rust_tests` lists nextest filter expressions for its `furiosa-opt-engine` integration tests, so pull requests run only affected models and surfaces.
 - `reference` names the [reference outputs](testing.md#reference-outputs) that the row's tests compare with.
 
 ## Document the model

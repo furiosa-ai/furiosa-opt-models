@@ -895,7 +895,7 @@ html .md-footer-meta.md-typeset a:hover {
   }
 
   /* Weights holds the widest pills, such as `FP8 attention`. */
-  .md-typeset .catalog.aligned table:not([class]) th:nth-child(3) {
+  .md-typeset .catalog.aligned table:not([class]) th:nth-child(2) {
     width: 20%;
   }
 }

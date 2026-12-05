@@ -4,12 +4,17 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
-      base: {description: Base commit SHA for changed-file model selection., type: string, default: ''}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
-      image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
-      sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
-      archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, required: true}
+      run-rust: {description: Run Rust device tests., type: boolean, default: true}
+      run-vllm: {description: Run vLLM device tests., type: boolean, default: true}
+      run-sglang: {description: Run SGLang device tests., type: boolean, default: true}
+      models: {description: Comma-separated inventory model IDs to run., type: string, default: ''}
+      rust-exclude: {description: Nextest filter excluding unselected model tests., type: string, default: ''}
+      vllm-targets: {description: JSON array of pytest targets for vLLM tests., type: string, default: '["integrations/furiosa-opt-vllm/tests"]'}
+      image: {description: Immutable OCI digest reference of the runner image., type: string, default: ''}
+      sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, default: ''}
+      archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, default: ''}
 
 permissions: {contents: read, packages: read}
 
@@ -29,6 +34,7 @@ env:
 
 jobs:
   device:
+    if: inputs.run-rust || inputs.run-vllm || inputs.run-sglang
     runs-on: furiosa-opt-models-rngd8-container
     container:
       image: ${{ inputs.image }}
@@ -41,23 +47,20 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: ${{ inputs.base != '' && 0 || 1 }}
       - name: Validate inputs and count RNGD chips
         id: env
         env:
           REF: ${{ inputs.ref }}
           IMAGE: ${{ inputs.image }}
           SDK_SOURCE: ${{ inputs.sdk-source }}
+          ARCHIVE_SOURCE: ${{ inputs.archive-source }}
+          VLLM_TARGETS: ${{ inputs.vllm-targets }}
         run: |
           scope='${{ inputs.scope }}'
-          base='${{ inputs.base }}'
-          archive_source='${{ inputs.archive-source }}'
+          run_rust='${{ inputs.run-rust }}'
+          run_vllm='${{ inputs.run-vllm }}'
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
-            exit 1
-          fi
-          if [[ -n $base && ! $base =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid base commit '$base' (expected empty or 40-hex SHA)." >&2
             exit 1
           fi
           if [[ ! $scope =~ ^(pr|nightly)$ ]]; then
@@ -72,13 +75,21 @@ jobs:
             echo "::error::Invalid sdk-source '$SDK_SOURCE'." >&2
             exit 1
           fi
-          if [[ ! $archive_source =~ ^(s3|artifact)$ ]]; then
-            echo "::error::Invalid archive-source '$archive_source'." >&2
-            exit 1
+          if [[ $run_rust == true ]]; then
+            if [[ ! $ARCHIVE_SOURCE =~ ^(s3|artifact)$ ]]; then
+              echo "::error::Invalid archive-source '$ARCHIVE_SOURCE'." >&2
+              exit 1
+            fi
+            if [[ $ARCHIVE_SOURCE == s3 && -z $CACHE_URI ]]; then
+              echo "::error::archive-source is 's3' but CACHE_URI is empty." >&2
+              exit 1
+            fi
           fi
-          if [[ $archive_source == s3 && -z $CACHE_URI ]]; then
-            echo "::error::archive-source is 's3' but CACHE_URI is empty." >&2
-            exit 1
+          if [[ $run_vllm == true ]]; then
+            if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0)' <<< "$VLLM_TARGETS" >/dev/null; then
+              echo "::error::Invalid vllm-targets '$VLLM_TARGETS'." >&2
+              exit 1
+            fi
           fi
           shopt -s nullglob
           chips=0
@@ -95,6 +106,7 @@ jobs:
         with:
           sdk-source: ${{ inputs.sdk-source }}
       - name: Set up nextest
+        if: inputs.run-rust
         uses: ./.github/actions/build/nextest
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
@@ -102,27 +114,16 @@ jobs:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-      - name: Select models
-        id: select
-        run: |
-          scope='${{ inputs.scope }}'
-          base='${{ inputs.base }}'
-          ref='${{ inputs.ref }}'
-          args=(--scope "$scope")
-          if [[ -n $base ]]; then
-            git cat-file -e "$base^{commit}" 2>/dev/null || git fetch --no-tags origin "$base"
-            args+=(--base "$base" --head "$ref")
-          fi
-          python3 -m integrations.selection "${args[@]}" > "$RUNNER_TEMP/selection.json"
-          models=$(jq -r '.models_csv' "$RUNNER_TEMP/selection.json")
-          echo "Selected models ($scope): ${models:-<none>}"
-          echo "models=$models" >> "$GITHUB_OUTPUT"
       - name: Fetch checkpoints
+        if: >-
+          inputs.scope == 'nightly' || inputs.models != '' || inputs.run-sglang ||
+          (inputs.run-vllm && inputs.vllm-targets == '["integrations/furiosa-opt-vllm/tests"]')
         uses: ./.github/actions/test/checkpoints
         with:
           scope: ${{ inputs.scope }}
-          models: ${{ inputs.scope == 'pr' && format('{0},Qwen/Qwen3-0.6B,Qwen/Qwen3-1.7B,Qwen/Qwen3-4B,Qwen/Qwen3-Embedding-0.6B', steps.select.outputs.models) || '' }}
+          models: ${{ inputs.scope == 'pr' && format('{0},Qwen/Qwen3-0.6B,Qwen/Qwen3-1.7B,Qwen/Qwen3-4B,Qwen/Qwen3-Embedding-0.6B', inputs.models) || '' }}
       - name: Fetch ancillary framework test checkpoints
+        if: inputs.run-vllm || inputs.run-sglang
         run: |
           # Prefetch hardcoded framework test pins so parallel pytest workers can run with HF_HUB_OFFLINE=1.
           uvx --from huggingface-hub hf download unsloth/gemma-4-12b-it-NVFP4 \
@@ -140,55 +141,60 @@ jobs:
           uvx --from huggingface-hub hf download RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic \
             --revision 442e7f522277df12f53d63e8384087af31fbfc4b --include 'config.json'
       - name: Download Rust test archive from S3
-        if: inputs.archive-source == 's3'
+        if: inputs.run-rust && inputs.archive-source == 's3'
         run: >-
           uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION"
           "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
           rust.tar.zst --only-show-errors
       - name: Download Rust test archive
-        if: inputs.archive-source == 'artifact'
+        if: inputs.run-rust && inputs.archive-source == 'artifact'
         uses: actions/download-artifact@v4
         with:
           name: build-rust
       - name: Verify Rust test archive exists
+        if: inputs.run-rust
         run: |
           if [[ ! -s rust.tar.zst ]]; then
             echo '::error::Downloaded Rust test archive is missing or empty.' >&2
             exit 1
           fi
+      - name: Install numpy for Rust binding tests
+        if: inputs.run-rust
+        run: |
+          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" numpy
       - name: Download wheels
+        if: inputs.run-vllm || inputs.run-sglang
         uses: actions/download-artifact@v4
         with:
           name: build-wheel
           path: products
-      - name: Install numpy for Rust binding tests
-        run: |
-          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
-          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" numpy
       - name: Unpack wheels
         id: wheels
+        if: inputs.run-vllm || inputs.run-sglang
         run: tar xzf products/products.tar.gz -C products
 
       - name: Run Rust device tests
         id: rust
+        if: inputs.run-rust
         timeout-minutes: 20
         env:
           CHIPS: ${{ steps.env.outputs.chips }}
           FURIOSA_OPT_PROFILE: info
+          RUST_EXCLUDE: ${{ inputs.rust-exclude }}
         run: |
           libdir=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
           pyhome=$(python -c 'import sys; print(sys.base_prefix)')
           purelib=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
           export LD_LIBRARY_PATH="${libdir}:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
           [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
-          rust_exclude=$(jq -r '.rust_exclude' "$RUNNER_TEMP/selection.json")
           status=0
           for n in 1 2 4 8; do
             class="test(/::chips$n::/)"
             empty=()
             if (( n == 1 )); then class='not test(/::chips(2|4|8)::/)'; else empty=(--no-tests=pass); fi
             filter="$class"
-            if [[ -n $rust_exclude ]]; then filter="($class) & ($rust_exclude)"; fi
+            if [[ -n $RUST_EXCLUDE ]]; then filter="($class) & ($RUST_EXCLUDE)"; fi
             cargo nextest run --profile ci --archive-file rust.tar.zst \
               --workspace-remap . --test-threads "$((10#$CHIPS / n))" "${empty[@]}" -E "$filter" || status=$?
           done
@@ -197,19 +203,21 @@ jobs:
 
       - name: Run vLLM device tests
         id: vllm
-        if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
+        if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
         timeout-minutes: 35
         env:
           CHIPS: ${{ steps.env.outputs.chips }}
+          CHECKPOINTS: ${{ inputs.models }}
+          VLLM_TARGETS: ${{ inputs.vllm-targets }}
           HF_HUB_OFFLINE: '1'
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: if-necessary-or-explicit
         run: |
           [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
           scope='${{ inputs.scope }}'
-          models=$(jq -r '.models_csv' "$RUNNER_TEMP/selection.json")
+          mapfile -t targets < <(jq -er '.[]' <<< "$VLLM_TARGETS")
           selection_args=(--scope "$scope")
-          if [[ $scope == pr && -n $models ]]; then selection_args+=(--models "$models"); fi
+          if [[ $scope == pr && -n $CHECKPOINTS ]]; then selection_args+=(--models "$CHECKPOINTS"); fi
           uv venv --python 3.11 .venv-vllm
           uv pip install --python .venv-vllm/bin/python products/furiosa_opt_engine-*.whl \
             "$(compgen -G 'products/furiosa_opt_vllm-*.whl')[test]"
@@ -220,7 +228,7 @@ jobs:
             (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
             code=0
             pytest --chips "$n" "${selection_args[@]}" -m "$marker" -n "$((10#$CHIPS / n))" \
-              --max-worker-restart=0 --dist loadgroup --durations=15 integrations/furiosa-opt-vllm/tests || code=$?
+              --max-worker-restart=0 --dist loadgroup --durations=15 "${targets[@]}" || code=$?
             # A class above one chip may have no tests; an empty one-chip class is a failure.
             (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
           done
@@ -229,19 +237,19 @@ jobs:
 
       - name: Run SGLang device tests
         id: sglang
-        if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
+        if: ${{ !cancelled() && inputs.run-sglang && steps.wheels.outcome == 'success' }}
         timeout-minutes: 35
         env:
           CHIPS: ${{ steps.env.outputs.chips }}
+          CHECKPOINTS: ${{ inputs.models }}
           HF_HUB_OFFLINE: '1'
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: allow
         run: |
           [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
           scope='${{ inputs.scope }}'
-          models=$(jq -r '.models_csv' "$RUNNER_TEMP/selection.json")
           selection_args=(--scope "$scope")
-          if [[ $scope == pr && -n $models ]]; then selection_args+=(--models "$models"); fi
+          if [[ $scope == pr && -n $CHECKPOINTS ]]; then selection_args+=(--models "$CHECKPOINTS"); fi
           uv venv --python 3.11 .venv-sglang
           uv pip install --python .venv-sglang/bin/python products/furiosa_opt_engine-*.whl \
             "$(compgen -G 'products/furiosa_opt_sglang-*.whl')[test]"
@@ -259,7 +267,7 @@ jobs:
           if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
           exit "$status"
 
-      - name: Verify all three suites completed
+      - name: Verify enabled suites completed
         if: ${{ !cancelled() }}
         env:
           RUST_OUTCOME: ${{ steps.rust.outcome }}
@@ -270,15 +278,22 @@ jobs:
           SGLANG_COMPLETED: ${{ steps.sglang.outputs.completed }}
         run: |
           verify() {
-            local suite=$1 outcome=$2 completed=$3
+            local suite=$1 enabled=$2 outcome=$3 completed=$4
+            if [[ $enabled != true ]]; then
+              if [[ $outcome != skipped ]]; then
+                echo "::error::Disabled suite $suite had unexpected outcome '$outcome'." >&2
+                exit 1
+              fi
+              return 0
+            fi
             if [[ $outcome != success || $completed != true ]]; then
               echo "::error::$suite did not complete cleanly (outcome='$outcome', completed='$completed')." >&2
               exit 1
             fi
           }
-          verify rust "$RUST_OUTCOME" "$RUST_COMPLETED"
-          verify vllm "$VLLM_OUTCOME" "$VLLM_COMPLETED"
-          verify sglang "$SGLANG_OUTCOME" "$SGLANG_COMPLETED"
+          verify rust '${{ inputs.run-rust }}' "$RUST_OUTCOME" "$RUST_COMPLETED"
+          verify vllm '${{ inputs.run-vllm }}' "$VLLM_OUTCOME" "$VLLM_COMPLETED"
+          verify sglang '${{ inputs.run-sglang }}' "$SGLANG_OUTCOME" "$SGLANG_COMPLETED"
 
   run:
     needs: device
@@ -288,5 +303,6 @@ jobs:
     steps:
       - name: Check test results
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq -e 'all(.[]; . == "success")' <<< "$RESULTS"
+          DEVICE: ${{ needs.device.result }}
+          EXPECT: ${{ (inputs.run-rust || inputs.run-vllm || inputs.run-sglang) && 'success' || 'skipped' }}
+        run: test "$DEVICE" = "$EXPECT"

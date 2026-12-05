@@ -12,7 +12,7 @@
 {%- set dashboard = dashboards.get(family(row)) %}
 {%- set url = dashboard.share ~ "?tpl_var_model%5B0%5D=" ~ shown.id | lower | urlencode | replace("/", "%2F") if dashboard else none %}
 
-## {{ row.id }} <span class="scope">{{ row.scope | capitalize }}</span> { #{{ row.id | lower | replace("/", "--") | replace(".", "-") }} data-toc-label="{{ row.id }}" }
+## {{ row.id }} { #{{ row.id | lower | replace("/", "--") | replace(".", "-") }} data-toc-label="{{ row.id }}" }
 
 {{ ("Text generation" if row.task == "text" else row.task | replace("-", " ")) | capitalize }} · Weights {{ precision(row, "weights") }} · Activations {{ precision(row, "activations") }}
 {%- if "serve" in inventory.tasks[row.task] %} · KV cache {{ kv_cache(row) }}{% endif %}

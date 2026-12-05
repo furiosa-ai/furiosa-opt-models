@@ -3,48 +3,120 @@ name: pr
 on: workflow_call
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {contents: read}
+    outputs:
+      clippy: ${{ steps.plan.outputs.clippy }}
+      build-rust: ${{ steps.plan.outputs.build-rust }}
+      build-python: ${{ steps.plan.outputs.build-python }}
+      run-rust: ${{ steps.plan.outputs.run-rust }}
+      run-vllm: ${{ steps.plan.outputs.run-vllm }}
+      run-sglang: ${{ steps.plan.outputs.run-sglang }}
+      models: ${{ steps.plan.outputs.models }}
+      served: ${{ steps.plan.outputs.served }}
+      forward-models: ${{ steps.plan.outputs.forward-models }}
+      forward-filter: ${{ steps.plan.outputs.forward-filter }}
+      rust-exclude: ${{ steps.plan.outputs.rust-exclude }}
+      vllm-targets: ${{ steps.plan.outputs.vllm-targets }}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: ${{ (github.event.pull_request.base.sha || github.event.merge_group.base_sha) != '' && 0 || 1 }}
+      - name: Plan changed surfaces
+        id: plan
+        env:
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
+        run: |
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+          if [[ -n $BASE && ! $BASE =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid base commit '$BASE' (expected empty or 40-hex SHA)." >&2
+            exit 1
+          fi
+          args=(--scope pr)
+          if [[ -n $BASE ]]; then
+            git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE"
+            args+=(--base "$BASE" --head "$REF")
+          fi
+          plan=$(python3 -m integrations.selection "${args[@]}")
+          jq . <<< "$plan"
+          {
+            echo "clippy=$(jq -r '.clippy' <<< "$plan")"
+            echo "build-rust=$(jq -r '.build_rust' <<< "$plan")"
+            echo "build-python=$(jq -r '.build_python' <<< "$plan")"
+            echo "run-rust=$(jq -r '.run_rust' <<< "$plan")"
+            echo "run-vllm=$(jq -r '.run_vllm' <<< "$plan")"
+            echo "run-sglang=$(jq -r '.run_sglang' <<< "$plan")"
+            echo "models=$(jq -r '.models_csv' <<< "$plan")"
+            echo "served=$(jq -c '.served' <<< "$plan")"
+            echo "forward-models=$(jq -r '.forward_models_csv' <<< "$plan")"
+            echo "forward-filter=$(jq -r '.forward_filter' <<< "$plan")"
+            echo "rust-exclude=$(jq -r '.rust_exclude' <<< "$plan")"
+            echo "vllm-targets=$(jq -c '.vllm_targets' <<< "$plan")"
+          } >> "$GITHUB_OUTPUT"
+
   lint:
+    needs: plan
     uses: ./.github/workflows/lint.yml
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      clippy: ${{ needs.plan.outputs.clippy == 'true' }}
       cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
     secrets:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
   build:
+    needs: plan
     uses: ./.github/workflows/build.yml
     permissions: {actions: read, contents: write, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      suites: true
+      suites: ${{ needs.plan.outputs.build-rust == 'true' }}
+      wheel: ${{ needs.plan.outputs.build-python == 'true' }}
       cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
     secrets:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
   test:
-    needs: build
+    needs: [plan, build]
     uses: ./.github/workflows/test.yml
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
+      run-rust: ${{ needs.plan.outputs.run-rust == 'true' }}
+      run-vllm: ${{ needs.plan.outputs.run-vllm == 'true' }}
+      run-sglang: ${{ needs.plan.outputs.run-sglang == 'true' }}
+      models: ${{ needs.plan.outputs.models }}
+      rust-exclude: ${{ needs.plan.outputs.rust-exclude }}
+      vllm-targets: ${{ needs.plan.outputs.vllm-targets }}
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
 
   bench:
-    needs: build
-    if: contains(github.event.pull_request.labels.*.name, 'bench')
+    needs: [plan, build]
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'bench') &&
+      (needs.plan.outputs.served != '[]' || needs.plan.outputs.forward-filter != '')
     uses: ./.github/workflows/bench.yml
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
+      served: ${{ needs.plan.outputs.served }}
+      forward-models: ${{ needs.plan.outputs.forward-models }}
+      forward-filter: ${{ needs.plan.outputs.forward-filter }}
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}

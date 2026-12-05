@@ -44,6 +44,7 @@ env:
 jobs:
   # Building needs no RNGD, so every job here runs on a CPU runner and leaves the chips to the tests.
   compiler:
+    if: inputs.suites || inputs.reference || inputs.wheel
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {actions: read, contents: write, packages: read}
@@ -380,6 +381,10 @@ jobs:
           COMPILER: ${{ needs.compiler.result }}
           RUST: ${{ needs.rust.result }}
           PYTHON: ${{ needs.python.result }}
+          EXPECT_COMPILER: ${{ (inputs.suites || inputs.reference || inputs.wheel) && 'success' || 'skipped' }}
           EXPECT_RUST: ${{ (inputs.suites || inputs.reference) && 'success' || 'skipped' }}
           EXPECT_PYTHON: ${{ inputs.wheel && 'success' || 'skipped' }}
-        run: test "$COMPILER" = success && test "$RUST" = "$EXPECT_RUST" && test "$PYTHON" = "$EXPECT_PYTHON"
+        run: >-
+          test "$COMPILER" = "$EXPECT_COMPILER" &&
+          test "$RUST" = "$EXPECT_RUST" &&
+          test "$PYTHON" = "$EXPECT_PYTHON"
