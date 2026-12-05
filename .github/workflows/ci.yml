@@ -24,51 +24,14 @@ permissions: {contents: read}
 # request built and tested the tree before it queued; its skipped jobs still report the statuses
 # the branch requires.
 jobs:
-  mooncake-scope:
-    runs-on: ubuntu-latest
-    permissions: {contents: read, pull-requests: read}
-    outputs:
-      changed: ${{ steps.filter.outputs.mooncake || 'false' }}
-    steps:
-      - uses: dorny/paths-filter@v3
-        id: filter
-        if: github.event_name == 'pull_request'
-        with:
-          filters: |
-            mooncake:
-              - '.github/workflows/{ci,build,test}.yml'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'crates/furiosa-opt-engine/python/furiosa_opt_engine/**'
-              - 'crates/furiosa-opt-engine/src/decoder/**'
-              - 'crates/furiosa-opt-models/src/tensor/cache.rs'
-              - 'crates/furiosa-opt-python/src/cache/**'
-              - 'crates/furiosa-opt-python/src/decoder.rs'
-              - 'crates/furiosa-opt-python/src/lib.rs'
-              - 'crates/furiosa-opt-python/src/tensor.rs'
-              - 'integrations/furiosa-opt-sglang/furiosa_opt_sglang/{__init__.py,cache.py,hooks.py,mooncake_store.py,mooncake_transfer.py,offload.py,platform.py}'
-              - 'integrations/furiosa-opt-sglang/pyproject.toml'
-              - 'integrations/furiosa-opt-sglang/tests/test_{mooncake,cache_transfer,platform}.py'
-              - 'integrations/furiosa-opt-engine/tests/test_{cache_transfer,host_region}.py'
-              - 'integrations/furiosa-opt-vllm/furiosa_opt_vllm/{__init__.py,admission.py,cache.py,decoder.py,model_runner.py,mooncake_store.py,mooncake_transfer.py,offloading.py,platform.py,transfer.py}'
-              - 'integrations/furiosa-opt-vllm/furiosa_opt_vllm/_staging.py'
-              - 'integrations/furiosa-opt-vllm/furiosa_opt_vllm/offload/spec.py'
-              - 'integrations/furiosa-opt-vllm/pyproject.toml'
-              - 'integrations/furiosa-opt-vllm/tests/test_mooncake*.py'
-              - 'integrations/furiosa-opt-vllm/tests/test_staging.py'
-              - 'integrations/furiosa-opt-vllm/tests/test_vllm_platform.py'
-              - 'integrations/mooncake-contract-tests/**'
-              - 'scripts/install_mooncake_runtime_dependencies.sh'
-
   build:
     if: >-
       github.event_name != 'workflow_dispatch' &&
       (github.event.action != 'labeled' || github.event.label.name == 'bench')
-    needs: mooncake-scope
     uses: ./.github/workflows/build.yml
     with:
       build: ${{ github.event_name != 'merge_group' }}
-      wheel: ${{ contains(github.event.pull_request.labels.*.name, 'bench') || needs.mooncake-scope.outputs.changed == 'true' }}
+      wheel: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
     permissions: {actions: read, contents: write, packages: read}
 
   lint:
@@ -79,13 +42,11 @@ jobs:
 
   # A build the merge queue skips leaves its dependents to report their statuses.
   test:
-    needs: [build, mooncake-scope]
+    needs: build
     if: >-
       !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
       (github.event.action != 'labeled' || github.event.label.name == 'bench')
     uses: ./.github/workflows/test.yml
-    with:
-      mooncake_contract: ${{ needs.mooncake-scope.outputs.changed == 'true' }}
     permissions: {contents: read, packages: read}
 
   bench:

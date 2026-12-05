@@ -64,22 +64,128 @@ jobs:
           name: build-wheel
           path: products
       - run: tar xzf products/products.tar.gz -C products
+      - name: Resolve supported Mooncake versions
+        id: mooncake_versions
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+          from urllib.request import urlopen
+
+          requirement_pattern = re.compile(
+              r"mooncake-transfer-engine-non-cuda>=(0\.3\.\d+),<0\.4\.0"
+          )
+          minimums = []
+          for path in (
+              Path("integrations/furiosa-opt-vllm/pyproject.toml"),
+              Path("integrations/furiosa-opt-sglang/pyproject.toml"),
+          ):
+              with path.open("rb") as project_file:
+                  project = tomllib.load(project_file)
+              requirements = [
+                  requirement
+                  for requirement in project["project"]["optional-dependencies"]["mooncake"]
+                  if requirement.startswith("mooncake-transfer-engine-non-cuda")
+              ]
+              if len(requirements) != 1:
+                  raise SystemExit(f"{path} must declare one Mooncake Transfer Engine requirement")
+              match = requirement_pattern.fullmatch(requirements[0])
+              if match is None:
+                  raise SystemExit(f"unsupported Mooncake version range in {path}: {requirements[0]}")
+              minimums.append(match.group(1))
+          if len(set(minimums)) != 1:
+              raise SystemExit(f"vLLM and SGLang Mooncake minimums differ: {minimums}")
+          minimum = minimums[0]
+          minimum_patch = int(minimum.rsplit(".", 1)[1])
+
+          with urlopen(
+              "https://pypi.org/pypi/mooncake-transfer-engine-non-cuda/json", timeout=30
+          ) as response:
+              data = json.load(response)
+          candidates = []
+          for release, files in data["releases"].items():
+              match = re.fullmatch(r"0\.3\.(\d+)", release)
+              if match is None or int(match.group(1)) < minimum_patch:
+                  continue
+              if any(
+                  "cp311-cp311-" in file["filename"]
+                  and "manylinux" in file["filename"]
+                  and file["filename"].endswith("x86_64.whl")
+                  and not file["yanked"]
+                  for file in files
+              ):
+                  candidates.append((int(match.group(1)), release))
+          if not candidates:
+              raise SystemExit("PyPI has no stable Mooncake 0.3.x wheel for this CI runner")
+          latest = max(candidates)[1]
+          with open(os.environ["GITHUB_ENV"], "a") as env_file:
+              env_file.write(f"MOONCAKE_MINIMUM={minimum}\nMOONCAKE_LATEST={latest}\n")
+          print(f"Minimum stable Mooncake in range: {minimum}", file=sys.stderr)
+          print(f"Latest stable Mooncake in range: {latest}", file=sys.stderr)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"minimum_is_latest={str(latest == minimum).lower()}\n")
+          PY
+      - name: Install Mooncake native runtime dependencies
+        run: sudo ./scripts/install_mooncake_runtime_dependencies.sh
       - if: matrix.framework == 'vllm'
         run: |
           # The omni extra installs vLLM-Omni, whose diffusion pipelines the contract tests also run,
           # and the suffix extra arctic-inference (built from source), which suffix decoding's tests
           # use.
           wheel=(products/furiosa_opt_vllm-*.whl)
-          uv pip install --torch-backend cpu products/furiosa_opt_engine-*.whl "${wheel[0]}[omni,suffix]" pytest
+          uv pip install --torch-backend cpu products/furiosa_opt_engine-*.whl \
+            "${wheel[0]}[omni,suffix,mooncake]" \
+            "mooncake-transfer-engine-non-cuda==$MOONCAKE_LATEST" pytest
           # OpenCV leaves its directory on sys.path when it cannot load, and every process vLLM
           # spawns then imports its `typing` module instead of Python's.
           python -c 'import cv2'
       # SGLang pins a pre-release dependency, which uv resolves only when allowed.
       - if: matrix.framework == 'sglang'
-        run: uv pip install --prerelease=allow --torch-backend cpu products/furiosa_opt_{engine,sglang}-*.whl pytest
+        run: |
+          engine_wheel=(products/furiosa_opt_engine-*.whl)
+          sglang_wheel=(products/furiosa_opt_sglang-*.whl)
+          uv pip install --prerelease=allow --torch-backend cpu \
+            "${engine_wheel[0]}" "${sglang_wheel[0]}[mooncake]" \
+            "mooncake-transfer-engine-non-cuda==$MOONCAKE_LATEST" pytest
+      - if: matrix.framework == 'vllm'
+        name: Test shared engine cache Python contracts
+        working-directory: ${{ runner.temp }}
+        run: |
+          pytest -p no:cacheprovider \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-engine/tests/test_cache_transfer.py" \
+            "$GITHUB_WORKSPACE/integrations/furiosa-opt-engine/tests/test_host_region.py"
       # Run outside the checkout so the installed wheel, not the source package, is imported.
       - working-directory: ${{ runner.temp }}
         run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-$FRAMEWORK/tests"
+        env:
+          FRAMEWORK: ${{ matrix.framework }}
+      - name: Test latest Mooncake Store contract
+        working-directory: ${{ runner.temp }}
+        run: >-
+          pytest -p no:cacheprovider
+          "$GITHUB_WORKSPACE/integrations/mooncake-contract-tests/test_${FRAMEWORK}.py"
+        env:
+          FRAMEWORK: ${{ matrix.framework }}
+      - name: Test minimum Mooncake version
+        if: steps.mooncake_versions.outputs.minimum_is_latest != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          uv pip install --reinstall \
+            "mooncake-transfer-engine-non-cuda==$MOONCAKE_MINIMUM"
+          if [[ "$FRAMEWORK" == vllm ]]; then
+            pytest -p no:cacheprovider \
+              "$GITHUB_WORKSPACE/integrations/furiosa-opt-vllm/tests/test_mooncake_store.py"
+            contract="$GITHUB_WORKSPACE/integrations/mooncake-contract-tests/test_vllm.py"
+          else
+            pytest -p no:cacheprovider \
+              "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_mooncake.py"
+            contract="$GITHUB_WORKSPACE/integrations/mooncake-contract-tests/test_sglang.py"
+          fi
+          pytest -p no:cacheprovider "$contract"
         env:
           FRAMEWORK: ${{ matrix.framework }}
       # A contract test of a task that `vllm bench serve` cannot send records its request latency.
