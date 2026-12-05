@@ -8,7 +8,6 @@ jobs:
     permissions: {actions: read, contents: write, packages: read}
     with:
       ref: ${{ github.sha }}
-      workflow-ref: ${{ github.sha }}
       suites: true
       reference: true
       cache-write: true
@@ -20,19 +19,9 @@ jobs:
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.sha }}
-      workflow-ref: ${{ github.sha }}
       scope: nightly
-      reuse: false
-      cache-write: true
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
-      models-key: ${{ needs.build.outputs.models-key }}
-      engine-key: ${{ needs.build.outputs.engine-key }}
-      wheels-key: ${{ needs.build.outputs.wheels-key }}
-      models-artifact: ${{ needs.build.outputs.models-artifact }}
-      engine-artifact: ${{ needs.build.outputs.engine-artifact }}
-      wheels-artifact: ${{ needs.build.outputs.wheels-artifact }}
-    secrets: inherit
 
   bench:
     needs: build
@@ -43,11 +32,6 @@ jobs:
       scope: nightly
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
-      engine-key: ${{ needs.build.outputs.engine-key }}
-      wheels-key: ${{ needs.build.outputs.wheels-key }}
-      engine-artifact: ${{ needs.build.outputs.engine-artifact }}
-      wheels-artifact: ${{ needs.build.outputs.wheels-artifact }}
-    secrets: inherit
 
   report:
     needs: [test, bench]

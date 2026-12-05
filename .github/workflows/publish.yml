@@ -4,16 +4,8 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
-      wheels-key: {description: Content key of the built Python wheels., type: string, required: true}
-      wheels-artifact: {description: Producer-selected transport URI for the built wheels., type: string, required: true}
-    secrets:
-      AWS_SECRET_ACCESS_KEY: {required: false}
 
 permissions: {actions: read, contents: write}
-
-env:
-  CACHE_URI: ${{ vars.CACHE_URI }}
-  AWS_REGION: ap-northeast-2
 
 jobs:
   run:
@@ -23,39 +15,19 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - name: Validate inputs and checked-out commit
+      - name: Verify checked-out commit
         shell: bash
         env:
           REF: ${{ inputs.ref }}
-          WHEELS_KEY: ${{ inputs.wheels-key }}
-          WHEELS_ARTIFACT: ${{ inputs.wheels-artifact }}
         run: |
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
             exit 1
           fi
-          bash .github/actions/build/artifact/check-locator.sh wheels "$WHEELS_KEY" "$WHEELS_ARTIFACT" "${CACHE_URI:-}"
-      - name: Set up Python
-        if: startsWith(inputs.wheels-artifact, 's3://')
-        uses: astral-sh/setup-uv@v7
+      - name: Download built wheels
+        uses: actions/download-artifact@v4
         with:
-          python-version: '3.11'
-          activate-environment: true
-          enable-cache: false
-      - name: Configure AWS credentials
-        if: startsWith(inputs.wheels-artifact, 's3://') && env.CACHE_URI != ''
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
-      - name: Fetch built wheels
-        uses: ./.github/actions/build/artifact
-        with:
-          action: fetch
-          artifact: ${{ inputs.wheels-artifact }}
-          filename: products.tar.gz
-          write: ${{ startsWith(inputs.wheels-artifact, 's3://') && env.CACHE_URI != '' }}
+          name: build-wheel
       - name: Publish GitHub release
         shell: bash
         run: |

@@ -4,21 +4,10 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
-      workflow-ref: {description: Commit SHA of the executing workflow revision., type: string, required: true}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
-      reuse: {description: Skip suites whose inputs already passed in S3., type: boolean}
-      cache-write: {description: Allow writes to shared result records., type: boolean}
       image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
-      models-key: {description: Content key of the models Rust test archive., type: string, required: true}
-      engine-key: {description: Content key of the engine Rust test archive., type: string, required: true}
-      wheels-key: {description: Content key of the built Python wheels., type: string, required: true}
-      models-artifact: {description: Producer-selected transport URI for the models archive., type: string, required: true}
-      engine-artifact: {description: Producer-selected transport URI for the engine archive., type: string, required: true}
-      wheels-artifact: {description: Producer-selected transport URI for the built wheels., type: string, required: true}
-    secrets:
-      AWS_SECRET_ACCESS_KEY: {required: false}
 
 permissions: {contents: read, packages: read}
 
@@ -29,8 +18,6 @@ defaults:
 env:
   GH_TOKEN: ${{ github.token }}
   TOOLCHAIN: nightly-2026-05-01
-  CACHE_URI: ${{ vars.CACHE_URI }}
-  AWS_REGION: ap-northeast-2
   HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
   FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
   XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
@@ -50,412 +37,172 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - name: Validate inputs and inspect runner environment
+      - name: Validate inputs and count RNGD chips
         id: env
         env:
           REF: ${{ inputs.ref }}
-          WORKFLOW_REF: ${{ inputs.workflow-ref }}
           SCOPE: ${{ inputs.scope }}
           IMAGE: ${{ inputs.image }}
           SDK_SOURCE: ${{ inputs.sdk-source }}
-          MODELS_KEY: ${{ inputs.models-key }}
-          ENGINE_KEY: ${{ inputs.engine-key }}
-          WHEELS_KEY: ${{ inputs.wheels-key }}
-          MODELS_ARTIFACT: ${{ inputs.models-artifact }}
-          ENGINE_ARTIFACT: ${{ inputs.engine-artifact }}
-          WHEELS_ARTIFACT: ${{ inputs.wheels-artifact }}
         run: |
-          require_match() {
-            local name=$1 value=$2 pattern=$3
-            if [[ ! $value =~ $pattern ]]; then
-              echo "::error::Invalid required input $name='$value' (expected $pattern)" >&2
-              exit 1
-            fi
-          }
-          require_match ref "$REF" '^[0-9a-f]{40}$'
-          require_match workflow-ref "$WORKFLOW_REF" '^[0-9a-f]{40}$'
-          head_sha=$(git rev-parse HEAD)
-          if [[ $head_sha != "$REF" ]]; then
-            echo "::error::Checked-out HEAD '$head_sha' does not match requested ref '$REF'." >&2
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
             exit 1
           fi
-          if [[ $WORKFLOW_REF != "$head_sha" ]]; then
-            if ! git cat-file -e "${WORKFLOW_REF}^{commit}" 2>/dev/null; then
-              git fetch --no-tags --depth=1 origin "$WORKFLOW_REF"
-            fi
-            git cat-file -e "${WORKFLOW_REF}^{commit}"
-          fi
-          require_match scope "$SCOPE" '^(pr|nightly)$'
-          require_match image "$IMAGE" '^ghcr\.io/.+@sha256:[0-9a-f]{64}$'
-          require_match sdk-source "$SDK_SOURCE" '^(release|artifact)$'
-          bash .github/actions/build/artifact/check-locator.sh models "$MODELS_KEY" "$MODELS_ARTIFACT" "${CACHE_URI:-}"
-          bash .github/actions/build/artifact/check-locator.sh engine "$ENGINE_KEY" "$ENGINE_ARTIFACT" "${CACHE_URI:-}"
-          bash .github/actions/build/artifact/check-locator.sh wheels "$WHEELS_KEY" "$WHEELS_ARTIFACT" "${CACHE_URI:-}"
-
-          jq -e '(.models | length > 0) and all(.models[]; (.revision // "") | test("^[0-9a-f]{40}$"))' \
-            docs/models/inventory.json > /dev/null || {
-              echo "::error::Every model in docs/models/inventory.json must pin a 40-hex revision." >&2
-              exit 1
-            }
-
-          digest() { printf '%s\n' "$@" | sha256sum | cut -d' ' -f1; }
-
-          nodes=$(if [[ -d /dev/rngd ]]; then ls /dev/rngd | sed -En 's/^npu([0-9]+)mgmt$/\1/p' | sort -n; fi)
-          chips=()
-          if [[ -n $nodes ]]; then mapfile -t chips <<< "$nodes"; fi
-          count=${#chips[@]}
-          if (( count < 8 )); then
-            echo "::error::Expected at least 8 RNGD management devices under /dev/rngd, found $count" >&2
+          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
             exit 1
           fi
-
-          hw_cacheable=true
-          driver=$(cat /sys/module/furiosa_rngd/srcversion 2>/dev/null | tr -d '[:space:]' || true)
-          if [ -z "$driver" ]; then hw_cacheable=false; fi
-          fw=''
-          for idx in "${chips[@]}"; do
-            base="npu${idx}mgmt"
-            ver=$(cat "/sys/class/rngd_mgmt/rngd!${base}/fw_version" 2>/dev/null | tr -d '\r\n' || true)
-            if [ -z "$ver" ]; then hw_cacheable=false; fi
-            fw+="${base}=${ver};"
+          if [[ ! $IMAGE =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid runner image '$IMAGE'." >&2
+            exit 1
+          fi
+          if [[ ! $SDK_SOURCE =~ ^(release|artifact)$ ]]; then
+            echo "::error::Invalid sdk-source '$SDK_SOURCE'." >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          chips=0
+          for dev in /dev/rngd/*; do
+            if [[ ${dev##*/} =~ ^npu([0-9]+)mgmt$ ]]; then chips=$((chips + 1)); fi
           done
-          hw_id=$(digest "$count" "$driver" "$fw")
-          image_digest="${IMAGE##*@}"
-
-          test_recipe=$(bash .github/actions/build/artifact/hash-trees.sh \
-            "${WORKFLOW_REF}:.github/workflows/test.yml" \
-            HEAD:.github/actions/test \
-            HEAD:.github/actions/build/artifact \
-            HEAD:.github/actions/build/nextest \
-            HEAD:.github/actions/build/toolchain)
-          rust_cfg=$(bash .github/actions/build/artifact/hash-trees.sh \
-            HEAD:.config/nextest.toml \
-            HEAD:.config/visible \
-            HEAD:.github/actions/runner/image/install-nextest.sh)
-          py_common=$(bash .github/actions/build/artifact/hash-trees.sh \
-            HEAD:integrations/conftest.py \
-            HEAD:integrations/visible.py \
-            HEAD:integrations/features.py \
-            HEAD:pyproject.toml \
-            HEAD:docs/models/inventory.json \
-            HEAD:docs/serving/index.md)
-          vllm_tests=$(bash .github/actions/build/artifact/hash-trees.sh HEAD:integrations/furiosa-opt-vllm/tests)
-          sglang_tests=$(bash .github/actions/build/artifact/hash-trees.sh HEAD:integrations/furiosa-opt-sglang/tests)
-          models_pass_key=$(digest "$MODELS_KEY" "$test_recipe" "$rust_cfg" "$image_digest" "$hw_id")
-
-          echo "hardware: chips=$count hw_cacheable=$hw_cacheable image=$image_digest driver=$driver fw=$fw"
-          {
-            echo "chips=$count"
-            echo "hw_cacheable=$hw_cacheable"
-            echo "hw_id=$hw_id"
-            echo "image_digest=$image_digest"
-            echo "test_recipe=$test_recipe"
-            echo "rust_cfg=$rust_cfg"
-            echo "py_common=$py_common"
-            echo "vllm_tests=$vllm_tests"
-            echo "sglang_tests=$sglang_tests"
-            echo "models_pass_key=$models_pass_key"
-          } >> "$GITHUB_OUTPUT"
+          if (( chips < 8 )); then
+            echo "::error::Expected at least 8 RNGD management devices under /dev/rngd, found $chips." >&2
+            exit 1
+          fi
+          echo "chips=$chips" >> "$GITHUB_OUTPUT"
+      - name: Install SDK
+        uses: ./.github/actions/build/toolchain
+        with:
+          sdk-source: ${{ inputs.sdk-source }}
+      - name: Set up nextest
+        uses: ./.github/actions/build/nextest
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-      - name: Configure AWS credentials
-        if: inputs.cache-write && env.CACHE_URI != ''
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Check models Rust pass cache
-        id: models_pass
-        uses: ./.github/actions/test/pass
-        with:
-          action: check
-          suite: rust-models
-          key: ${{ steps.env.outputs.models_pass_key }}
-          reuse: ${{ inputs.reuse }}
-          write: ${{ inputs.cache-write }}
-          cacheable: ${{ steps.env.outputs.hw_cacheable }}
-
-      - name: Install Rust engine Python dependency and compute pass key
-        id: engine_env
-        env:
-          ENGINE_KEY: ${{ inputs.engine-key }}
-          TEST_RECIPE: ${{ steps.env.outputs.test_recipe }}
-          RUST_CFG: ${{ steps.env.outputs.rust_cfg }}
-          IMAGE_DIGEST: ${{ steps.env.outputs.image_digest }}
-          HW_ID: ${{ steps.env.outputs.hw_id }}
-        run: |
-          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
-          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" numpy
-          py_env=$({ python --version; uv pip freeze | LC_ALL=C sort; } | sha256sum | cut -d' ' -f1)
-          key=$(printf '%s\n' "$ENGINE_KEY" "$TEST_RECIPE" "$RUST_CFG" "$py_env" \
-            "$IMAGE_DIGEST" "$HW_ID" | sha256sum | cut -d' ' -f1)
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-
-      - name: Check engine Rust pass cache
-        id: engine_pass
-        if: steps.engine_env.outcome == 'success'
-        uses: ./.github/actions/test/pass
-        with:
-          action: check
-          suite: rust-engine
-          key: ${{ steps.engine_env.outputs.key }}
-          reuse: ${{ inputs.reuse }}
-          write: ${{ inputs.cache-write }}
-          cacheable: ${{ steps.env.outputs.hw_cacheable }}
-
-      - name: Install SDK
-        if: steps.models_pass.outputs.skip == 'false' || steps.engine_pass.outputs.skip == 'false'
-        uses: ./.github/actions/build/toolchain
-        with:
-          sdk-source: ${{ inputs.sdk-source }}
-      - name: Set up nextest
-        if: steps.models_pass.outputs.skip == 'false' || steps.engine_pass.outputs.skip == 'false'
-        uses: ./.github/actions/build/nextest
-
-      - name: Fetch models test archive
-        id: models_fetch
-        if: steps.models_pass.outputs.skip == 'false'
-        uses: ./.github/actions/build/artifact
-        with:
-          action: fetch
-          artifact: ${{ inputs.models-artifact }}
-          filename: models.tar.zst
-          write: ${{ inputs.cache-write }}
-      - name: Run models Rust device tests
-        id: models_run
-        if: steps.models_pass.outputs.skip == 'false' && steps.models_fetch.outcome == 'success'
-        timeout-minutes: 12
-        env:
-          CHIPS: ${{ steps.env.outputs.chips }}
-          FURIOSA_OPT_PROFILE: info
-        run: |
-          bash .github/actions/test/pass/chip-passes.sh rust \
-            cargo nextest run --profile ci --archive-file models.tar.zst --workspace-remap .
-          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
-      - name: Record models Rust pass
-        if: ${{ !cancelled() && steps.models_run.outcome == 'success' && steps.models_run.outputs.completed == 'true' }}
-        uses: ./.github/actions/test/pass
-        with:
-          action: record
-          uri: ${{ steps.models_pass.outputs.uri }}
-          write: ${{ inputs.cache-write }}
-          cacheable: ${{ steps.env.outputs.hw_cacheable }}
-          ref: ${{ inputs.ref }}
-
-      - name: Fetch nightly checkpoints for Rust engine
-        id: nightly_checkpoints
-        if: ${{ !cancelled() && steps.env.outcome == 'success' && steps.engine_pass.outputs.skip == 'false' }}
+      - name: Fetch checkpoints
         uses: ./.github/actions/test/checkpoints
         with:
           scope: nightly
-      - name: Fetch engine test archive
-        id: engine_fetch
-        if: ${{ !cancelled() && steps.env.outcome == 'success' && steps.engine_pass.outputs.skip == 'false' && steps.nightly_checkpoints.outcome == 'success' }}
-        uses: ./.github/actions/build/artifact
+      - name: Download Rust test archive
+        uses: actions/download-artifact@v4
         with:
-          action: fetch
-          artifact: ${{ inputs.engine-artifact }}
-          filename: engine.tar.zst
-          write: ${{ inputs.cache-write }}
-      - name: Run engine Rust device tests
-        id: engine_run
-        if: ${{ !cancelled() && steps.env.outcome == 'success' && steps.engine_pass.outputs.skip == 'false' && steps.engine_fetch.outcome == 'success' }}
-        timeout-minutes: 8
+          name: build-rust
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          name: build-wheel
+          path: products
+      - name: Install numpy for Rust binding tests
+        run: |
+          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" numpy
+      - name: Unpack wheels
+        id: wheels
+        run: tar xzf products/products.tar.gz -C products
+
+      - name: Run Rust device tests
+        id: rust
+        timeout-minutes: 20
         env:
           CHIPS: ${{ steps.env.outputs.chips }}
           FURIOSA_OPT_PROFILE: info
         run: |
-          LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}" \
-          PYTHONHOME="$(python -c 'import sys; print(sys.base_prefix)')" \
-          PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
-            bash .github/actions/test/pass/chip-passes.sh rust \
-              cargo nextest run --profile ci --archive-file engine.tar.zst --workspace-remap .
-          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
-      - name: Record engine Rust pass
-        if: ${{ !cancelled() && steps.engine_run.outcome == 'success' && steps.engine_run.outputs.completed == 'true' }}
-        uses: ./.github/actions/test/pass
-        with:
-          action: record
-          uri: ${{ steps.engine_pass.outputs.uri }}
-          write: ${{ inputs.cache-write }}
-          cacheable: ${{ steps.env.outputs.hw_cacheable }}
-          ref: ${{ inputs.ref }}
+          libdir=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+          pyhome=$(python -c 'import sys; print(sys.base_prefix)')
+          purelib=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          export LD_LIBRARY_PATH="${libdir}:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
+          status=0
+          for n in 1 2 4 8; do
+            (( n <= CHIPS )) || continue
+            class="test(/::chips$n::/)"
+            empty=()
+            if (( n == 1 )); then class='not test(/::chips(2|4|8)::/)'; else empty=(--no-tests=pass); fi
+            FURIOSA_TEST_CHIPS=$n cargo nextest run --profile ci --archive-file rust.tar.zst \
+              --workspace-remap . --test-threads "$((CHIPS / n))" "${empty[@]}" -E "$class" || status=$?
+          done
+          if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
+          exit "$status"
 
-      - name: Fetch wheels
-        id: wheels_fetch
-        if: ${{ !cancelled() && steps.env.outcome == 'success' }}
-        uses: ./.github/actions/build/artifact
-        with:
-          action: fetch
-          artifact: ${{ inputs.wheels-artifact }}
-          dest-dir: products
-          filename: products.tar.gz
-          write: ${{ inputs.cache-write }}
-      - name: Extract wheels
-        id: wheels
-        if: ${{ !cancelled() && steps.wheels_fetch.outcome == 'success' }}
-        run: tar xzf products/products.tar.gz -C products
-
-      - name: Install vLLM test environment and compute pass key
-        id: vllm_env
+      - name: Run vLLM device tests
+        id: vllm
         if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 20
         env:
+          CHIPS: ${{ steps.env.outputs.chips }}
+          SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: if-necessary-or-explicit
-          WHEELS_KEY: ${{ inputs.wheels-key }}
-          TEST_RECIPE: ${{ steps.env.outputs.test_recipe }}
-          PY_COMMON: ${{ steps.env.outputs.py_common }}
-          VLLM_TESTS: ${{ steps.env.outputs.vllm_tests }}
-          SCOPE: ${{ inputs.scope }}
-          IMAGE_DIGEST: ${{ steps.env.outputs.image_digest }}
-          HW_ID: ${{ steps.env.outputs.hw_id }}
         run: |
           uv venv --python 3.11 .venv-vllm
           uv pip install --python .venv-vllm/bin/python products/furiosa_opt_engine-*.whl \
             "$(compgen -G 'products/furiosa_opt_vllm-*.whl')[test]"
-          py_env=$({ .venv-vllm/bin/python --version; uv pip freeze --python .venv-vllm/bin/python | LC_ALL=C sort; } | sha256sum | cut -d' ' -f1)
-          key=$(printf '%s\n' "$WHEELS_KEY" "$TEST_RECIPE" "$PY_COMMON" "$VLLM_TESTS" \
-            "$SCOPE" "$py_env" "$IMAGE_DIGEST" "$HW_ID" | sha256sum | cut -d' ' -f1)
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-      - name: Check vLLM pass cache
-        id: vllm_pass
-        if: ${{ !cancelled() && steps.vllm_env.outcome == 'success' }}
-        uses: ./.github/actions/test/pass
-        with:
-          action: check
-          suite: vllm
-          key: ${{ steps.vllm_env.outputs.key }}
-          reuse: ${{ inputs.reuse }}
-          write: ${{ inputs.cache-write }}
-          cacheable: ${{ steps.env.outputs.hw_cacheable }}
+          export PATH="$PWD/.venv-vllm/bin:$PATH"
+          status=0
+          for n in 1 2 4 8; do
+            (( n <= CHIPS )) || continue
+            marker="chips$n"
+            (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
+            code=0
+            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((CHIPS / n))" --max-worker-restart=0 \
+              --dist loadgroup --durations=15 integrations/furiosa-opt-vllm/tests || code=$?
+            # A class above one chip may have no tests; an empty one-chip class is a failure.
+            (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
+          done
+          if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
+          exit "$status"
 
-      - name: Install SGLang test environment and compute pass key
-        id: sglang_env
+      - name: Run SGLang device tests
+        id: sglang
         if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 20
         env:
+          CHIPS: ${{ steps.env.outputs.chips }}
+          SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: allow
-          WHEELS_KEY: ${{ inputs.wheels-key }}
-          TEST_RECIPE: ${{ steps.env.outputs.test_recipe }}
-          PY_COMMON: ${{ steps.env.outputs.py_common }}
-          SGLANG_TESTS: ${{ steps.env.outputs.sglang_tests }}
-          SCOPE: ${{ inputs.scope }}
-          IMAGE_DIGEST: ${{ steps.env.outputs.image_digest }}
-          HW_ID: ${{ steps.env.outputs.hw_id }}
         run: |
           uv venv --python 3.11 .venv-sglang
           uv pip install --python .venv-sglang/bin/python products/furiosa_opt_engine-*.whl \
             "$(compgen -G 'products/furiosa_opt_sglang-*.whl')[test]"
-          py_env=$({ .venv-sglang/bin/python --version; uv pip freeze --python .venv-sglang/bin/python | LC_ALL=C sort; } | sha256sum | cut -d' ' -f1)
-          key=$(printf '%s\n' "$WHEELS_KEY" "$TEST_RECIPE" "$PY_COMMON" "$SGLANG_TESTS" \
-            "$SCOPE" "$py_env" "$IMAGE_DIGEST" "$HW_ID" | sha256sum | cut -d' ' -f1)
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-      - name: Check SGLang pass cache
-        id: sglang_pass
-        if: ${{ !cancelled() && steps.sglang_env.outcome == 'success' }}
-        uses: ./.github/actions/test/pass
-        with:
-          action: check
-          suite: sglang
-          key: ${{ steps.sglang_env.outputs.key }}
-          reuse: ${{ inputs.reuse }}
-          write: ${{ inputs.cache-write }}
-          cacheable: ${{ steps.env.outputs.hw_cacheable }}
-
-      - name: Fetch scoped checkpoints for Python suites
-        id: py_checkpoints
-        if: ${{ !cancelled() && steps.env.outcome == 'success' && (steps.vllm_pass.outputs.skip == 'false' || steps.sglang_pass.outputs.skip == 'false') && steps.nightly_checkpoints.outcome == 'skipped' }}
-        uses: ./.github/actions/test/checkpoints
-        with:
-          scope: ${{ inputs.scope }}
-
-      - name: Run vLLM device tests
-        id: vllm_run
-        if: ${{ !cancelled() && steps.vllm_pass.outputs.skip == 'false' && (steps.nightly_checkpoints.outcome == 'success' || steps.py_checkpoints.outcome == 'success') }}
-        timeout-minutes: 20
-        env:
-          CHIPS: ${{ steps.env.outputs.chips }}
-          SCOPE: ${{ inputs.scope }}
-        run: |
-          export PATH="$PWD/.venv-vllm/bin:$PATH"
-          bash .github/actions/test/pass/chip-passes.sh python \
-            pytest --max-worker-restart=0 --dist loadgroup --durations=15 integrations/furiosa-opt-vllm/tests
-          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
-      - name: Record vLLM pass
-        if: ${{ !cancelled() && steps.vllm_run.outcome == 'success' && steps.vllm_run.outputs.completed == 'true' }}
-        uses: ./.github/actions/test/pass
-        with:
-          action: record
-          uri: ${{ steps.vllm_pass.outputs.uri }}
-          write: ${{ inputs.cache-write }}
-          cacheable: ${{ steps.env.outputs.hw_cacheable }}
-          ref: ${{ inputs.ref }}
-
-      - name: Run SGLang device tests
-        id: sglang_run
-        if: ${{ !cancelled() && steps.sglang_pass.outputs.skip == 'false' && (steps.nightly_checkpoints.outcome == 'success' || steps.py_checkpoints.outcome == 'success') }}
-        timeout-minutes: 20
-        env:
-          CHIPS: ${{ steps.env.outputs.chips }}
-          SCOPE: ${{ inputs.scope }}
-        run: |
           export PATH="$PWD/.venv-sglang/bin:$PATH"
-          bash .github/actions/test/pass/chip-passes.sh python \
-            pytest --max-worker-restart=0 --dist loadgroup --durations=15 integrations/furiosa-opt-sglang/tests
-          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
-      - name: Record SGLang pass
-        if: ${{ !cancelled() && steps.sglang_run.outcome == 'success' && steps.sglang_run.outputs.completed == 'true' }}
-        uses: ./.github/actions/test/pass
-        with:
-          action: record
-          uri: ${{ steps.sglang_pass.outputs.uri }}
-          write: ${{ inputs.cache-write }}
-          cacheable: ${{ steps.env.outputs.hw_cacheable }}
-          ref: ${{ inputs.ref }}
+          status=0
+          for n in 1 2 4 8; do
+            (( n <= CHIPS )) || continue
+            marker="chips$n"
+            (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
+            code=0
+            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((CHIPS / n))" --max-worker-restart=0 \
+              --dist loadgroup --durations=15 integrations/furiosa-opt-sglang/tests || code=$?
+            # A class above one chip may have no tests; an empty one-chip class is a failure.
+            (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
+          done
+          if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
+          exit "$status"
 
-      - name: Verify all four suites passed or hit verified receipts
-        if: ${{ !cancelled() && steps.env.outcome == 'success' }}
+      - name: Verify all three suites completed
+        if: ${{ !cancelled() }}
         env:
-          MODELS_SKIP: ${{ steps.models_pass.outputs.skip }}
-          MODELS_OUTCOME: ${{ steps.models_run.outcome }}
-          MODELS_COMPLETED: ${{ steps.models_run.outputs.completed }}
-          ENGINE_SKIP: ${{ steps.engine_pass.outputs.skip }}
-          ENGINE_OUTCOME: ${{ steps.engine_run.outcome }}
-          ENGINE_COMPLETED: ${{ steps.engine_run.outputs.completed }}
-          VLLM_SKIP: ${{ steps.vllm_pass.outputs.skip }}
-          VLLM_OUTCOME: ${{ steps.vllm_run.outcome }}
-          VLLM_COMPLETED: ${{ steps.vllm_run.outputs.completed }}
-          SGLANG_SKIP: ${{ steps.sglang_pass.outputs.skip }}
-          SGLANG_OUTCOME: ${{ steps.sglang_run.outcome }}
-          SGLANG_COMPLETED: ${{ steps.sglang_run.outputs.completed }}
+          RUST_OUTCOME: ${{ steps.rust.outcome }}
+          RUST_COMPLETED: ${{ steps.rust.outputs.completed }}
+          VLLM_OUTCOME: ${{ steps.vllm.outcome }}
+          VLLM_COMPLETED: ${{ steps.vllm.outputs.completed }}
+          SGLANG_OUTCOME: ${{ steps.sglang.outcome }}
+          SGLANG_COMPLETED: ${{ steps.sglang.outputs.completed }}
         run: |
           verify() {
-            local suite=$1 skip=$2 outcome=$3 completed=$4
-            if [[ $skip == true ]]; then
-              [[ $outcome == skipped && -z $completed ]] || {
-                echo "::error::$suite: unexpected run state on hit (outcome='$outcome', completed='$completed')" >&2
-                exit 1
-              }
-            elif [[ $skip == false ]]; then
-              [[ $outcome == success && $completed == true ]] || {
-                echo "::error::$suite: did not finish cleanly (outcome='$outcome', completed='$completed')" >&2
-                exit 1
-              }
-            else
-              echo "::error::$suite: pass check did not produce valid skip state ('$skip')" >&2
+            local suite=$1 outcome=$2 completed=$3
+            if [[ $outcome != success || $completed != true ]]; then
+              echo "::error::$suite did not complete cleanly (outcome='$outcome', completed='$completed')." >&2
               exit 1
             fi
           }
-          verify rust-models "$MODELS_SKIP" "$MODELS_OUTCOME" "$MODELS_COMPLETED"
-          verify rust-engine "$ENGINE_SKIP" "$ENGINE_OUTCOME" "$ENGINE_COMPLETED"
-          verify vllm "$VLLM_SKIP" "$VLLM_OUTCOME" "$VLLM_COMPLETED"
-          verify sglang "$SGLANG_SKIP" "$SGLANG_OUTCOME" "$SGLANG_COMPLETED"
+          verify rust "$RUST_OUTCOME" "$RUST_COMPLETED"
+          verify vllm "$VLLM_OUTCOME" "$VLLM_COMPLETED"
+          verify sglang "$SGLANG_OUTCOME" "$SGLANG_COMPLETED"
 
   run:
     needs: device

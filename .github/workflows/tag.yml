@@ -8,7 +8,6 @@ jobs:
     permissions: {actions: read, contents: write, packages: read}
     with:
       ref: ${{ github.sha }}
-      workflow-ref: ${{ github.sha }}
       cache-write: true
     secrets: inherit
 
@@ -18,6 +17,3 @@ jobs:
     permissions: {actions: read, contents: write}
     with:
       ref: ${{ github.sha }}
-      wheels-key: ${{ needs.build.outputs.wheels-key }}
-      wheels-artifact: ${{ needs.build.outputs.wheels-artifact }}
-    secrets: inherit

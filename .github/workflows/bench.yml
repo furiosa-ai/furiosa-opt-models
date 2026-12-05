@@ -10,12 +10,6 @@ on:
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
       image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
-      engine-key: {description: Content key of the engine Rust test archive., type: string, required: true}
-      wheels-key: {description: Content key of the built Python wheels., type: string, required: true}
-      engine-artifact: {description: Producer-selected transport URI for the engine archive., type: string, required: true}
-      wheels-artifact: {description: Producer-selected transport URI for the built wheels., type: string, required: true}
-    secrets:
-      AWS_SECRET_ACCESS_KEY: {required: false}
 
 permissions: {contents: read, packages: read}
 
@@ -27,8 +21,6 @@ defaults:
 env:
   GH_TOKEN: ${{ github.token }}
   TOOLCHAIN: nightly-2026-05-01
-  CACHE_URI: ${{ vars.CACHE_URI }}
-  AWS_REGION: ap-northeast-2
   HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
   FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
   UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
@@ -69,7 +61,6 @@ jobs:
 
   kernel-forward:
     runs-on: furiosa-opt-models-rngd4-container
-    # The job runs in the immutable runner image digest resolved by `build`.
     container:
       image: ${{ inputs.image }}
       credentials:
@@ -86,8 +77,6 @@ jobs:
           REF: ${{ inputs.ref }}
           IMAGE: ${{ inputs.image }}
           SDK_SOURCE: ${{ inputs.sdk-source }}
-          ENGINE_KEY: ${{ inputs.engine-key }}
-          ENGINE_ARTIFACT: ${{ inputs.engine-artifact }}
         run: |
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
@@ -105,7 +94,6 @@ jobs:
             echo "::error::Invalid sdk-source '$SDK_SOURCE'." >&2
             exit 1
           fi
-          bash .github/actions/build/artifact/check-locator.sh engine "$ENGINE_KEY" "$ENGINE_ARTIFACT" "${CACHE_URI:-}"
       - name: Install SDK
         uses: ./.github/actions/build/toolchain
         with:
@@ -119,37 +107,27 @@ jobs:
           activate-environment: true
           enable-cache: false
           cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - name: Configure AWS credentials
-        if: ${{ !inputs.fork && env.CACHE_URI != '' }}
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
       - name: Fetch forward checkpoints
         uses: ./.github/actions/test/checkpoints
         with:
           scope: ${{ inputs.scope }}
-      - name: Fetch engine test archive
-        uses: ./.github/actions/build/artifact
+      - name: Download Rust test archive
+        uses: actions/download-artifact@v4
         with:
-          action: fetch
-          artifact: ${{ inputs.engine-artifact }}
-          filename: engine.tar.zst
-          write: ${{ !inputs.fork }}
+          name: build-rust
       - name: Select forward tests and locate libpython
         id: forward
         run: |
           cases=$(jq -er '[.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
             | .forward // empty | "test(=\(.))"] | select(length > 0) | join(" | ")' docs/models/inventory.json)
           echo "cases=$cases" >> "$GITHUB_OUTPUT"
-          echo "lib=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):$LD_LIBRARY_PATH" >> "$GITHUB_OUTPUT"
+          echo "lib=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}" >> "$GITHUB_OUTPUT"
       - name: Measure forward tests
         env:
           CASES: ${{ steps.forward.outputs.cases }}
           LD_LIBRARY_PATH: ${{ steps.forward.outputs.lib }}
           FURIOSA_OPT_PROFILE: info
-        run: cargo nextest run --archive-file engine.tar.zst --workspace-remap . --run-ignored all --test-threads 1 -E "test(/_forward$/) & ($CASES)"
+        run: cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 1 -E "test(/_forward$/) & ($CASES)"
       - name: Upload forward traces
         uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -170,7 +148,6 @@ jobs:
       matrix:
         checkpoint: ${{ fromJSON(needs.plan.outputs.served) }}
     runs-on: furiosa-opt-models-rngd4-container
-    # The job runs in the immutable runner image digest resolved by `build`.
     container:
       image: ${{ inputs.image }}
       credentials:
@@ -186,8 +163,6 @@ jobs:
         env:
           REF: ${{ inputs.ref }}
           IMAGE: ${{ inputs.image }}
-          WHEELS_KEY: ${{ inputs.wheels-key }}
-          WHEELS_ARTIFACT: ${{ inputs.wheels-artifact }}
         run: |
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
@@ -201,7 +176,6 @@ jobs:
             echo "::error::Invalid runner image '$IMAGE'." >&2
             exit 1
           fi
-          bash .github/actions/build/artifact/check-locator.sh wheels "$WHEELS_KEY" "$WHEELS_ARTIFACT" "${CACHE_URI:-}"
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
         with:
@@ -209,26 +183,16 @@ jobs:
           activate-environment: true
           enable-cache: false
           cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - name: Configure AWS credentials
-        if: ${{ !inputs.fork && env.CACHE_URI != '' }}
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
       - name: Fetch serving checkpoint
         uses: ./.github/actions/test/checkpoints
         with:
           scope: ${{ inputs.scope }}
           checkpoint: ${{ matrix.checkpoint }}
-      - name: Fetch wheels
-        uses: ./.github/actions/build/artifact
+      - name: Download wheels
+        uses: actions/download-artifact@v4
         with:
-          action: fetch
-          artifact: ${{ inputs.wheels-artifact }}
-          dest-dir: products
-          filename: products.tar.gz
-          write: ${{ !inputs.fork }}
+          name: build-wheel
+          path: products
       - name: Install serving dependencies
         run: |
           tar xzf products/products.tar.gz -C products

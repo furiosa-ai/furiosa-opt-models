@@ -24,5 +24,6 @@ RUN apt-get -o Acquire::Retries=5 update \
         zstd \
     && rm -rf /var/lib/apt/lists/*
 
-COPY install-nextest.sh /tmp/install-nextest.sh
-RUN bash /tmp/install-nextest.sh /usr/local/bin && rm /tmp/install-nextest.sh
+RUN curl --fail --silent --show-error --location --retry 3 \
+        "https://get.nexte.st/0.9.108/linux" \
+    | tar xzf - -C /usr/local/bin cargo-nextest
