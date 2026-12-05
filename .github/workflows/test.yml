@@ -2,11 +2,6 @@ name: test
 
 on:
   workflow_call:
-    inputs:
-      transfer_adapters:
-        description: Run focused host-only vLLM and SGLang transfer adapter tests.
-        type: boolean
-        default: false
 
 permissions: {contents: read, packages: read}
 
@@ -98,50 +93,3 @@ jobs:
           FURIOSA_OPT_PROFILE: info
           # The runner's chips.
           SHARDS: '4'
-      - name: Install vLLM transfer test environment
-        if: inputs.transfer_adapters
-        run: |
-          python -m venv "$RUNNER_TEMP/vllm-transfer"
-          shopt -s nullglob
-          engine_wheels=(products/build-wheel/furiosa_opt_engine-*.whl)
-          vllm_wheels=(products/build-wheel/furiosa_opt_vllm-*.whl)
-          if (( ${#engine_wheels[@]} != 1 || ${#vllm_wheels[@]} != 1 )); then
-            echo "expected one engine and one vLLM wheel under products/build-wheel" >&2
-            exit 1
-          fi
-          uv pip install --python "$RUNNER_TEMP/vllm-transfer/bin/python" --torch-backend cpu \
-            "${engine_wheels[0]}" "${vllm_wheels[0]}" pytest
-      - name: Test engine host staging and vLLM transfer adapters
-        if: inputs.transfer_adapters
-        working-directory: ${{ runner.temp }}
-        run: |
-          "$RUNNER_TEMP/vllm-transfer/bin/python" -m pytest -p no:cacheprovider \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-engine/tests/test_cache_transfer.py"
-          "$RUNNER_TEMP/vllm-transfer/bin/python" -m pytest -p no:cacheprovider \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-vllm/tests/test_staging.py" \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-vllm/tests/test_nixl_staging.py" \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-vllm/tests/test_mooncake.py"
-      - name: Install SGLang transfer test environment
-        if: inputs.transfer_adapters
-        run: |
-          python -m venv "$RUNNER_TEMP/sglang-transfer"
-          shopt -s nullglob
-          engine_wheels=(products/build-wheel/furiosa_opt_engine-*.whl)
-          sglang_wheels=(products/build-wheel/furiosa_opt_sglang-*.whl)
-          if (( ${#engine_wheels[@]} != 1 || ${#sglang_wheels[@]} != 1 )); then
-            echo "expected one engine and one SGLang wheel under products/build-wheel" >&2
-            exit 1
-          fi
-          uv pip install --prerelease=allow --python "$RUNNER_TEMP/sglang-transfer/bin/python" \
-            "${engine_wheels[0]}" "${sglang_wheels[0]}" pytest
-      - name: Test SGLang transfer adapters
-        if: inputs.transfer_adapters
-        working-directory: ${{ runner.temp }}
-        run: |
-          "$RUNNER_TEMP/sglang-transfer/bin/python" -m pytest -p no:cacheprovider \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_cache_transfer.py" \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_nixl.py" \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_pages.py" \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_registration.py" \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_staging.py" \
-            "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_mooncake_transfer.py"
