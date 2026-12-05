@@ -267,7 +267,7 @@ def draw(
         processors.append(grammar)
     try:
         if processors:
-            engine.apply_logits_controls_in_place(logits.numpy(), processors=processors)
+            engine.generation.apply_logits_controls_in_place(logits.numpy(), processors=processors)
             # The common control path has already run user processors; retain vLLM's built-ins.
             if custom_processors:
                 metadata.logitsprocs = LogitsProcessors(
