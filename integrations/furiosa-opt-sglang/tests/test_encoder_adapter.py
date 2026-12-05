@@ -12,7 +12,7 @@ from sglang.srt.multimodal.encoder_preprocessing import get_encoder_preprocessed
 
 from furiosa_opt_sglang.encoder import update_media_token_counts
 from furiosa_opt_sglang.encoder_adapter import PreprocessResult
-from furiosa_opt_sglang.encoder_adapters.positioned_media import _audio_rows, _vision_rows
+from furiosa_opt_sglang.encoder_adapters.positioned_encoder import _audio_rows, _vision_rows
 
 
 class Processor:
@@ -163,13 +163,13 @@ def test_video_rejects_positions_that_do_not_match_patches(processor: Processor)
         preprocess(processor, Modality.VIDEO)
 
 
-def test_video_decoder_sampling_matches_sglang_gemma_policy(
+def test_encoder_adapter_preprocesses_video_with_sglang_gemma_sampling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SGLang video decoders use Gemma's configured uniform frame sampling."""
+    """Encoder preprocessing samples SGLang video decoders by Gemma's frame policy."""
     from sglang.srt.utils import video_decoder
 
-    from furiosa_opt_sglang.encoder_adapters.positioned_media import PositionedMediaAdapter
+    from furiosa_opt_sglang.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
     class VideoDecoder:
         def __init__(self) -> None:
@@ -215,7 +215,7 @@ def test_video_decoder_sampling_matches_sglang_gemma_policy(
             return [decoder]
 
     result = asyncio.run(
-        PositionedMediaAdapter().preprocess_encoder_items(Preprocessor(), [], Modality.VIDEO)
+        PositionedEncoderAdapter().preprocess_encoder_items(Preprocessor(), [], Modality.VIDEO)
     )
 
     assert result is not None

@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence, Sized
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, runtime_checkable
 
 import furiosa_opt_engine as engine
-from furiosa_opt_sglang.encoder_adapters.positioned_media import PositionedMediaAdapter
+from furiosa_opt_sglang.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -83,10 +83,11 @@ class AudioAdapter(Protocol):
 
 
 _BY_ARCHITECTURE: dict[str, type[Adapter]] = {
-    architecture: PositionedMediaAdapter for architecture in PositionedMediaAdapter.architectures
+    architecture: PositionedEncoderAdapter
+    for architecture in PositionedEncoderAdapter.architectures
 }
 _BY_MODEL_TYPE: dict[str, type[PreprocessorAdapter]] = {
-    model_type: PositionedMediaAdapter for model_type in PositionedMediaAdapter.model_types
+    model_type: PositionedEncoderAdapter for model_type in PositionedEncoderAdapter.model_types
 }
 
 
