@@ -4,7 +4,8 @@ use furiosa_opt_engine::decoder::{
 };
 use furiosa_opt_engine::{Checkpoint, Tiling};
 use furiosa_opt_models::models::decoder::attention::llama::fp8::ForCausalLM;
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
+use furiosa_opt_models::models::decoder::attention::{Geometry, llama::fp8};
+use furiosa_opt_std::prelude::{AxisName, Device, HostBufferSlice, Topology, bf16};
 use safetensors::Dtype;
 use std::process::{Command, Stdio};
 
@@ -21,6 +22,7 @@ const PROMPT: [i32; 27] = [
 const CONTINUATION: [i32; 8] = [720, 12465, 425, 220, 16, 25, 27647, 374];
 /// The pinned PyTorch W8A8 continuation of the long repeated-passage prompt below.
 const LONG_CONTINUATION: [i32; 8] = [12366, 13, 578, 6864, 315, 9822, 374, 12366];
+type PaddedVocabulary = <fp8::Size as Geometry>::Vocabulary;
 
 #[test]
 fn channel_fp8_root_supports_vocabulary_scores() {
@@ -151,7 +153,7 @@ fn scores_prefill_rows_and_continues_with_token_dynamic_fp8() {
                             )
                             .await
                             .unwrap();
-                        assert_eq!(output.shape, [33, 128256]);
+                        assert_eq!(output.shape, [33, PaddedVocabulary::SIZE]);
                         let scores = score_rows(&mut device, output).await;
                         assert!(scores.iter().flatten().all(|score| score.is_finite()));
                         let token = argmax(scores.last().unwrap());

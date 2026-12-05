@@ -16,7 +16,7 @@ use furiosa_opt_engine::{Checkpoint, Hbm, Load, LoadError, LoadOptions, Tiling};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
 use furiosa_opt_models::models::decoder::{form, launch};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Symbol, Topology, bf16, m};
+use furiosa_opt_std::prelude::{AxisName, Device, HostBufferSlice, Symbol, Topology, bf16, m};
 use safetensors::Dtype;
 
 /// "Instruct: Given a web search query, retrieve relevant passages that answer the query
@@ -25,6 +25,8 @@ const QWEN: [i32; 25] = [
     641, 1235, 25, 16246, 264, 3482, 2711, 3239, 11, 17179, 9760, 46769, 429, 4226, 279, 3239,
     11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
 ];
+
+type PaddedVocabulary = <qwen3::Size<"8B"> as Geometry>::Vocabulary;
 
 /// A published Qwen3 checkpoint at the hub revision these tests read, and its greedy continuation
 /// of `QWEN` in BF16: Transformers' `generate(max_new_tokens=8, do_sample=False)` on the CPU of
@@ -326,7 +328,7 @@ fn qwen3_0_6b_logits_match_the_answer_key() {
             .logits(&mut device, &cache, std::slice::from_ref(&prompt), &[])
             .await
             .unwrap();
-        assert_eq!(output.shape, [1, 151_936]);
+        assert_eq!(output.shape, [1, PaddedVocabulary::SIZE]);
         let output = scores(&mut device, output).await;
         assert!(output[0].iter().all(|score| score.is_finite()));
         assert_eq!(argmax(&output[0]), QWEN3_0_6B.continuation[0] as usize);
@@ -337,7 +339,7 @@ fn qwen3_0_6b_logits_match_the_answer_key() {
             .logits(&mut device, &cache, std::slice::from_ref(&decode), &[])
             .await
             .unwrap();
-        assert_eq!(output.shape, [1, 151_936]);
+        assert_eq!(output.shape, [1, PaddedVocabulary::SIZE]);
         assert_eq!(
             argmax(&scores(&mut device, output).await[0]),
             QWEN3_0_6B.continuation[1] as usize
@@ -352,7 +354,7 @@ async fn logits_match_qwen3_8b_answer_key(
     probes: &[(usize, f32, f32)],
     tolerance: f32,
 ) {
-    let vocab = 151_936;
+    let vocab = PaddedVocabulary::SIZE;
     let cache = Cache::new(device, &model.limits().cache, CACHED).unwrap();
     let prompt = request(device, &BLOCKS, (0, &QWEN), Keep::None).await;
     let empty = model
