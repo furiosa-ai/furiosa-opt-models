@@ -1,16 +1,22 @@
 # Diffusion serving
 
-The plugins expose diffusion pipelines through each framework's native API, while the engine runs supported model computations on RNGD.
-Install the plugin extra listed below before following a model profile.
+Diffusion support uses each framework's native API, and the engine runs supported model computation on RNGD.
+The plugin adapts component calls; the serving framework keeps its Python and HTTP request/response APIs.
+
+## Framework integrations
+
+Each integration has an optional package extra. Install it from the linked guide, then use the framework API shown in a supported model profile.
 
 | Framework API | Plugin extra | Install guide |
 | --- | --- | --- |
 | vLLM-Omni | `furiosa-opt-vllm[omni]` | [Install vLLM](../getting-started/installation.md#vllm) |
 | SGLang Diffusion | `furiosa-opt-sglang[diffusion]` | [Install SGLang](../getting-started/installation.md#sglang) |
 
-## MiniMax H3 FL2VA profile
+The profile defines the supported checkpoint, task, input shape, and resource limits. Support for one profile does not imply support for every diffusion model or task that a framework can load.
 
-MiniMax H3 FL2VA is the currently validated diffusion profile. It specifies the checkpoint revision, request shape, serving commands, and framework-specific limits.
+## Example: MiniMax H3 FL2VA
+
+MiniMax H3 FL2VA is the currently validated diffusion profile. It uses the framework integrations above and specifies the supported checkpoint revision, request shape, serving commands, and framework-specific limits.
 See [Test MiniMax H3](../develop/testing.md#test-minimax-h3) for engine tests and opt-in framework tests.
 
 ### Selected profile
