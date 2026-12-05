@@ -1,6 +1,6 @@
 """Opt-in H3 external-reference and native callback contracts.
 
-Run this module with --h3, FURIOSA_H3_CHECKPOINT (local FL2VA directory or repository root),
+Run this module with --h3, --h3-checkpoint (local FL2VA directory or repository root),
 FURIOSA_OPT_REFERENCES (the parent of the private reference tag directory), and four explicitly
 selected FURIOSA_VISIBLE_CHIPS. All inputs are local and comparisons stay in memory.
 """
@@ -26,7 +26,7 @@ import pytest
 import torch
 from torch import nn
 
-from furiosa_opt_vllm.omni.transformer import prepare_transformer
+from furiosa_opt_engine.minimax_h3_inputs import prepare_transformer
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
@@ -103,10 +103,10 @@ def reference_tag(pytestconfig: pytest.Config) -> str:
 
 
 @pytest.fixture(scope="module")
-def h3_reference(reference: Path) -> H3Reference:
-    value = os.environ.get("FURIOSA_H3_CHECKPOINT")
+def h3_reference(reference: Path, pytestconfig: pytest.Config) -> H3Reference:
+    value = pytestconfig.getoption("h3_checkpoint")
     if not value or not Path(value).is_dir():
-        pytest.fail("--h3 requires FURIOSA_H3_CHECKPOINT to name a local directory", pytrace=False)
+        pytest.fail("--h3 requires --h3-checkpoint to name a local directory", pytrace=False)
     checkpoint = Path(value).resolve()
     # Check an available Hub snapshot identity; copied local directories still undergo the
     # engine's full component-schema and strict weight validation when loaded below.

@@ -22,5 +22,4 @@ Framework variables, such as vLLM's, keep their framework's meaning.
 
 | Variable | Effect |
 | --- | --- |
-| `FURIOSA_OPT_REFERENCES` | Local directory of [reference outputs](../develop/testing.md#reference-outputs), each in `<directory>/<tag>`. Inventory tests use their row's tag. The opt-in [H3 reference tests](../develop/testing.md#h3-reference-tests) use the private tag `MiniMaxAI--MiniMax-H3@42ed227` and validate the captured checkpoint identity, workload, and file hashes. |
-| `FURIOSA_H3_CHECKPOINT` | Local MiniMax H3 checkpoint root or `FL2VA` directory for the opt-in [H3 reference tests](../develop/testing.md#h3-reference-tests). |
+| `FURIOSA_OPT_REFERENCES` | Local directory of [reference outputs](../develop/testing.md#reference-outputs), each in `<directory>/<tag>`. Inventory tests use their row's tag. The opt-in [vLLM-Omni H3 test](../develop/testing.md#h3-framework-tests) also reads a private reference tag and validates its checkpoint identity, workload, and file hashes. |

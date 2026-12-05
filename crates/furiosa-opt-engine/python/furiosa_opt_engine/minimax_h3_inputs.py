@@ -1,4 +1,4 @@
-"""Translate a MiniMax H3 Omni call to the engine's typed transformer operands."""
+"""Prepare framework H3 transformer calls at the engine boundary."""
 
 from __future__ import annotations
 
@@ -6,13 +6,15 @@ from collections.abc import Iterable
 from operator import index
 from typing import TYPE_CHECKING, SupportsIndex, TypedDict, cast
 
-import torch
+from ._inputs import field as _field
+from ._inputs import indices as _indices
+from ._inputs import tensor as _tensor
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
 
-class Inputs(TypedDict):
+class TransformerInputs(TypedDict):
     prompt: engine.HostTensor
     video: engine.HostTensor
     audio: engine.HostTensor
@@ -25,28 +27,6 @@ class Inputs(TypedDict):
     bounds: list[int]
     video_mask: list[bool]
     audio_mask: list[bool]
-
-
-def field(value: object, name: str) -> object:
-    if isinstance(value, dict):
-        if name not in value:
-            raise TypeError(f"missing {name}")
-        return value[name]
-    return getattr(value, name)
-
-
-def tensor(value: object, dtype: torch.dtype, name: str) -> torch.Tensor:
-    value = value if isinstance(value, torch.Tensor) else torch.from_dlpack(value)
-    if value.device.type != "cpu" or value.dtype != dtype:
-        raise ValueError(f"{name} must be a host {dtype} tensor")
-    return value
-
-
-def indices(value: object, dtype: torch.dtype, name: str) -> list[int]:
-    data = cast(list[int], tensor(value, dtype, name).flatten().tolist())
-    if any(row < 0 for row in data):
-        raise ValueError(f"{name} row indices must be nonnegative")
-    return data
 
 
 def transformer_inputs(
@@ -69,12 +49,14 @@ def transformer_inputs(
     skip_mask_out_condition: object = False,
     video_token_layout: object | None = None,
     rope_table: object | None = None,
-) -> Inputs:
-    """Validate Omni metadata and supply explicit operands for one T2VA request."""
-    from furiosa_opt_engine import HostTensor
+) -> TransformerInputs:
+    """Normalize H3 denoising metadata shared by serving frameworks."""
+    import torch
 
-    video = tensor(x, torch.float32, "x")
-    audio = tensor(audio_x, torch.float32, "audio_x")
+    import furiosa_opt_engine as engine
+
+    video = _tensor(x, torch.float32, "x")
+    audio = _tensor(audio_x, torch.float32, "audio_x")
     if (
         video.ndim != 3
         or audio.ndim != 3
@@ -83,13 +65,13 @@ def transformer_inputs(
     ):
         raise ValueError("x and audio_x must be [1, S, 96] and [1, S, 32] FP32")
     sequence = video.shape[1]
-    positions = tensor(img_position_ids, torch.float64, "img_position_ids")
+    positions = _tensor(img_position_ids, torch.float64, "img_position_ids")
     if positions.shape != (1, sequence, 3):
         raise ValueError("img_position_ids must be [1, S, 3] FP64")
-    prompt = tensor(prompt_embeds, torch.bfloat16, "prompt_embeds")
+    prompt = _tensor(prompt_embeds, torch.bfloat16, "prompt_embeds")
 
     def rows(info: object, name: str) -> list[int]:
-        return indices(field(info, "position_ids"), torch.int64, name)
+        return _indices(_field(info, "position_ids"), torch.int64, name)
 
     text_rows = rows(text_pos_info, "text_pos_info")
     audio_rows = rows(audio_pos_info, "audio_pos_info")
@@ -99,30 +81,30 @@ def transformer_inputs(
         raise ValueError("video and audio row lists must be nonempty")
 
     try:
-        requests = field(packed_seq_params, "num_requests")
+        requests = _field(packed_seq_params, "num_requests")
     except (AttributeError, TypeError):
         requests = 1
     if index(cast(SupportsIndex, requests)) != 1:
         raise ValueError("transformer accepts one request per call")
-    bounds = indices(field(packed_seq_params, "cu_seqlens_q"), torch.int32, "packed bounds")
-    if (
-        len(bounds) != 3
-        or index(cast(SupportsIndex, field(packed_seq_params, "max_seqlen_q"))) != bounds[1]
-    ):
+    bounds = _indices(_field(packed_seq_params, "cu_seqlens_q"), torch.int32, "packed bounds")
+    live_rows = len(text_rows) + len(audio_rows) + len(video_rows)
+    if len(bounds) != 3 or bounds != [0, live_rows, sequence]:
+        raise ValueError("packed bounds must be [0, live rows, upstream sequence] for one request")
+    if index(cast(SupportsIndex, _field(packed_seq_params, "max_seqlen_q"))) != live_rows:
         raise ValueError("packed max_seqlen_q must equal the live row count")
     text = len(text_rows)
     refiner = refiner_packed_seq_params
     if (
-        indices(field(refiner, "cu_seqlens_q"), torch.int32, "refiner bounds") != [0, text, text]
-        or index(cast(SupportsIndex, field(refiner, "max_seqlen_q"))) != text
+        _indices(_field(refiner, "cu_seqlens_q"), torch.int32, "refiner bounds") != [0, text, text]
+        or index(cast(SupportsIndex, _field(refiner, "max_seqlen_q"))) != text
     ):
         raise ValueError("refiner bounds must describe the single prompt")
 
-    inverse = indices(inverse_indices, torch.int64, "inverse_indices")
-    tags = cast(list[int], tensor(token_tags, torch.int64, "token_tags").flatten().tolist())
+    inverse = _indices(inverse_indices, torch.int64, "inverse_indices")
+    tags = cast(list[int], _tensor(token_tags, torch.int64, "token_tags").flatten().tolist())
     if len(inverse) != sequence or len(tags) != sequence:
         raise ValueError("inverse_indices and token_tags must cover S rows")
-    steps = tensor(unique_timesteps, torch.float32, "unique_timesteps").flatten()
+    steps = _tensor(unique_timesteps, torch.float32, "unique_timesteps").flatten()
     if not bool(steps.isfinite().all()) or any(at >= steps.numel() for at in inverse):
         raise ValueError("inverse_indices must select finite unique_timesteps")
     if any(row >= sequence for rows in (video_rows, audio_rows, text_rows) for row in rows):
@@ -143,7 +125,7 @@ def transformer_inputs(
             if not valid:
                 raise ValueError(
                     "compiled transformer requires video/audio tags 0/2, encoder text tags "
-                    + "0 or 1, and one timestep per media modality"
+                    "0 or 1, and one timestep per media modality"
                 )
 
     if rope_table is not None:
@@ -152,7 +134,7 @@ def transformer_inputs(
         raise TypeError("skip_mask_out_condition must be bool")
 
     def mask(value: object, count: int, name: str) -> list[bool]:
-        flags = tensor(value, torch.bool, name).flatten()
+        flags = _tensor(value, torch.bool, name).flatten()
         if flags.numel() != count:
             raise ValueError("update mask must cover selected rows")
         if skip_mask_out_condition:
@@ -167,13 +149,15 @@ def transformer_inputs(
     )
 
     if video_token_layout is not None:
-        spans = list(cast(Iterable[object], field(video_token_layout, "video_spans")))
+        # Rust checks the fixed row count; only the framework metadata distinguishes grids
+        # that could have the same product, and that grid does not cross the Rust boundary.
+        spans = list(cast(Iterable[object], _field(video_token_layout, "video_spans")))
         if not spans:
-            grid = field(video_token_layout, "latent_grid")
-            start = field(video_token_layout, "prefix_len")
+            grid = _field(video_token_layout, "latent_grid")
+            start = _field(video_token_layout, "prefix_len")
         elif len(spans) == 1:
-            grid = field(spans[0], "latent_grid")
-            start = field(spans[0], "start")
+            grid = _field(spans[0], "latent_grid")
+            start = _field(spans[0], "start")
         else:
             raise ValueError("reference video spans are unsupported")
         if (
@@ -184,11 +168,11 @@ def transformer_inputs(
                 "video layout must describe 1344x768, 124 frames with no reference spans"
             )
 
-    return Inputs(
-        prompt=HostTensor.from_dlpack(prompt),
-        video=HostTensor.from_dlpack(video[0]),
-        audio=HostTensor.from_dlpack(audio[0]),
-        positions=HostTensor.from_dlpack(positions[0]),
+    return TransformerInputs(
+        prompt=engine.HostTensor.from_dlpack(prompt),
+        video=engine.HostTensor.from_dlpack(video[0]),
+        audio=engine.HostTensor.from_dlpack(audio[0]),
+        positions=engine.HostTensor.from_dlpack(positions[0]),
         times=times,
         text_rows=text_rows,
         audio_rows=audio_rows,
@@ -203,6 +187,7 @@ def transformer_inputs(
 def prepare_transformer(
     component: engine.minimax_h3.Transformer, *args: object, **kwargs: object
 ) -> engine.minimax_h3.PreparedStep:
+    """Normalize a framework's native H3 call and prepare the engine-owned step."""
     if args:
         raise TypeError("transformer takes forward keyword arguments")
     return component.prepare(**transformer_inputs(**kwargs))
