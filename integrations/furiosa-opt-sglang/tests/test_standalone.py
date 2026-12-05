@@ -7,13 +7,17 @@ import pytest
 
 # Plugin entry points load after SGLang startup; mirror that order for standalone test runs.
 import sglang  # noqa: F401
+import torch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
 
 from furiosa_opt_engine.speculative import DraftRequest, DraftSession
 from furiosa_opt_sglang.platform import Refused
-from furiosa_opt_sglang.speculative import Decoding
+from furiosa_opt_sglang.speculative import Decoding, Speculative
+from furiosa_opt_sglang.speculative import Worker as SpeculativeWorker
 from furiosa_opt_sglang.speculative.standalone import Config, Draft, mask_token
 
 
@@ -159,3 +163,51 @@ def test_translates_decodings_to_shared_draft_requests() -> None:
     draft.reset()
     assert session.retired == {"first"}
     assert session.resets == 1
+
+
+def test_speculative_worker_invalidates_draft_state_on_extend_and_reset() -> None:
+    """SGLang extend and cache reset invalidate the proposer before request or row reuse."""
+
+    class Proposer:
+        forgotten: list[set[str]]
+        resets: int
+
+        def __init__(self) -> None:
+            self.forgotten = []
+            self.resets = 0
+
+        def forget(self, requests: set[str]) -> None:
+            self.forgotten.append(requests)
+
+        def reset(self) -> None:
+            self.resets += 1
+
+    proposer = Proposer()
+    worker = SpeculativeWorker.__new__(SpeculativeWorker)
+    worker.speculative = cast(
+        Speculative, cast(object, SimpleNamespace(width=1, proposer=proposer))
+    )
+    result = SimpleNamespace(next_token_ids=torch.tensor([5, 7], dtype=torch.int64))
+
+    class TargetWorker:
+        def forward_batch_generation(self, _batch: object) -> SimpleNamespace:
+            return result
+
+    object.__setattr__(worker, "_target_worker", TargetWorker())
+    batch = cast(
+        ScheduleBatch,
+        cast(
+            object,
+            SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                reqs=[SimpleNamespace(rid="reused"), SimpleNamespace(rid="other")],
+                seq_lens=torch.tensor([4, 6]),
+            ),
+        ),
+    )
+
+    _ = worker.forward_batch_generation(batch)
+    worker.clear_cache_pool()
+
+    assert proposer.forgotten == [{"reused", "other"}]
+    assert proposer.resets == 1
