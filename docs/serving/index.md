@@ -14,29 +14,29 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
-| Text generation | <span class="support support-yes">Supported</span> (greedy decoding) | <span class="support support-yes">Supported</span> (greedy decoding) | [Quickstart](../getting-started/quickstart.md#serve-over-http) |
+| Text generation | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | Greedy decoding. [Quickstart](../getting-started/quickstart.md#serve-over-http) |
 | Sampling, logprobs and logit controls | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Classification and rewards from a score head | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Multimodal inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Structured outputs | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Tool calling and reasoning outputs | <span class="support support-no">Not yet</span> | <span class="support support-yes">Supported</span> (`tool_choice` `auto`) | [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
+| Tool calling and reasoning outputs | <span class="support support-no">Not yet</span> | <span class="support support-yes">Supported</span> | SGLang supports `tool_choice=auto`. [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
 | Prompt embeddings | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Custom logits processors | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Watermarking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Speculative decoding (ngram, suffix, draft model) | <span class="support support-yes">Supported</span> (ngram and suffix; no draft model yet) | <span class="support support-yes">Supported</span> (ngram and draft model; no suffix decoding in SGLang) | [ngram or suffix](#speculate-with-ngram-or-suffix-decoding), [draft model](#speculate-with-a-draft-model) |
+| Speculative decoding (ngram, suffix, draft model) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | vLLM supports ngram and suffix. SGLang supports ngram and draft-model decoding. [ngram or suffix](#speculate-with-ngram-or-suffix-decoding), [draft model](#speculate-with-a-draft-model) |
 | Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Automatic prefix caching | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reuse cached prefixes](#reuse-cached-prefixes) |
 | FP8 KV cache | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Native quantized checkpoints | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | Currently validated with [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) |
 | Online quantization | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Quantize a BF16 checkpoint at load](#quantize-a-bf16-checkpoint-at-load) |
 | KV cache offloading | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Offload the KV cache to host memory](#offload-the-kv-cache-to-host-memory) |
-| Sleep mode | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> (without speculative decoding) | [Put the server to sleep](#put-the-server-to-sleep) |
+| Sleep mode | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | SGLang does not combine sleep mode with speculative decoding. [Put the server to sleep](#put-the-server-to-sleep) |
 | Reload weights | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reload the served checkpoint](#put-the-server-to-sleep) |
 | Long contexts, up to the compiled window | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve long contexts](#serve-long-contexts) |
 | Context extension past the trained length | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Extend the context past the trained length](#extend-the-context-past-the-trained-length) |
-| Tensor parallelism over a compiled chip count | <span class="support support-yes">Supported</span> (Mistral NeMo FP8 on two chips) | <span class="support support-no">Not yet</span> | [MiniMax H3](minimax-h3.md#serving) uses four chips through one vLLM-Omni worker |
+| Tensor parallelism over a compiled chip count | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | vLLM serves Mistral NeMo FP8 on two chips. [MiniMax H3](minimax-h3.md#serving) uses four chips through one vLLM-Omni worker |
 | Data parallelism | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Run data-parallel replicas](#run-data-parallel-replicas) |
 | Pipeline, expert and context parallelism | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | LoRA | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Serve LoRA adapters](#serve-lora-adapters) |
