@@ -31,15 +31,15 @@ jobs:
     with:
       run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
 
-  # vLLM and SGLang pin different torch and transformers versions, so each framework's contract
-  # tests have an environment of their own.
+  # Engine tests run with only the engine wheel; vLLM and SGLang tests use separate dependency
+  # environments because they pin different torch and transformers versions.
   contracts:
-    name: contracts (${{ matrix.framework }})
+    name: contracts (${{ matrix.suite }})
     needs: build
     strategy:
       fail-fast: false
       matrix:
-        framework: [vllm, sglang]
+        suite: [engine, vllm, sglang]
     runs-on: furiosa-opt-models-rngd4-container
     # The job runs in the image `runner.yml` builds, which holds every system package it needs.
     container:
@@ -57,6 +57,7 @@ jobs:
           enable-cache: false
           cache-local-path: /root/.cache/furiosa-opt-models/uv
       - uses: ./.github/actions/checkpoints
+        if: matrix.suite != 'engine'
         with:
           run: ${{ github.event.schedule == '0 18 * * 6' && 'weekly' || 'nightly' }}
       - uses: actions/download-artifact@v4
@@ -64,7 +65,9 @@ jobs:
           name: build-wheel
           path: products
       - run: tar xzf products/products.tar.gz -C products
-      - if: matrix.framework == 'vllm'
+      - if: matrix.suite == 'engine'
+        run: uv pip install products/furiosa_opt_engine-*.whl pytest
+      - if: matrix.suite == 'vllm'
         run: |
           # The omni extra installs vLLM-Omni, whose diffusion pipelines the contract tests also run,
           # and the suffix extra arctic-inference (built from source), which suffix decoding's tests
@@ -75,22 +78,23 @@ jobs:
           # spawns then imports its `typing` module instead of Python's.
           python -c 'import cv2'
       # SGLang pins a pre-release dependency, which uv resolves only when allowed.
-      - if: matrix.framework == 'sglang'
+      - if: matrix.suite == 'sglang'
         run: uv pip install --prerelease=allow --torch-backend cpu products/furiosa_opt_{engine,sglang}-*.whl pytest
-      # The engine suite is framework-neutral; run it once in the vLLM matrix job.
-      - if: matrix.framework == 'vllm'
+      # Run the engine contract suite without installing a serving framework.
+      - if: matrix.suite == 'engine'
         working-directory: ${{ runner.temp }}
         run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-engine/tests"
-      # Run outside the checkout so the installed wheel, not the source package, is imported.
-      - working-directory: ${{ runner.temp }}
+      # Run each plugin suite outside the checkout to import its installed wheel.
+      - if: matrix.suite != 'engine'
+        working-directory: ${{ runner.temp }}
         run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-$FRAMEWORK/tests"
         env:
-          FRAMEWORK: ${{ matrix.framework }}
+          FRAMEWORK: ${{ matrix.suite }}
       # A contract test of a task that `vllm bench serve` cannot send records its request latency.
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite != 'engine' }}
         with:
-          name: trace-contracts-${{ matrix.framework }}
+          name: trace-contracts-${{ matrix.suite }}
           path: trace/
           if-no-files-found: ignore
           retention-days: 7
