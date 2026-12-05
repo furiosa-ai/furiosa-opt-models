@@ -59,10 +59,10 @@ The cost is wall time, as an author sees it: until a pull request is green, from
 - **The engine's tests and the wheel share kernels.**
   The compiler files a kernel under the package being built, so the build copies entries between the two package directories; the compiler verifies each entry's driver and inputs on lookup, so a copy is never used wrongly.
 - **A result is reused only for the same inputs.**
-  `build / compiler` resolves the runner image tag to one immutable OCI digest once per run, verifies the compiler release tarball for the pinned `furiosa-opt-std` commit against `SHA256SUMS`, and passes that image digest and SDK locator downstream.
-  Each build and pass key digests every participating input: checked git tree hashes of source, tests, workflow/actions, nextest installer, and wheel build-backend constraints (`maturin`, `uv-build`); the immutable runner image digest; pinned 40-hex checkpoint revisions from `docs/models/inventory.json`; compiler revision; resolved Python environment (`python --version` and `uv pip freeze`); chip count; driver `srcversion`; and per-chip firmware versions.
+  `build / compiler` resolves the runner image tag to one immutable OCI digest once per run, reads the expected SHA-256 digest of the verbatim upstream compiler tarball for the pinned `furiosa-opt-std` commit from `SHA256SUMS` on every run, verifies any cached mirror or fresh download against that digest (with `build/toolchain` verifying the downloaded tarball again before extraction), and passes the image digest, compiler digest, and SDK locator downstream.
+  Each build and pass key digests every participating input: checked git tree hashes of source, tests, workflow/actions, nextest installer, and PEP 517 wheel build-backend constraints (`maturin`, `uv-build`, enforced for plugins with `--force-pep517`); the immutable runner image digest; pinned 40-hex checkpoint revisions from `docs/models/inventory.json`; compiler revision and tarball digest; resolved Python environment (`python --version` and `uv pip freeze`); chip count; driver `srcversion`; and per-chip firmware versions.
   If hardware identity cannot be observed, pass reuse and pass recording are disabled for that suite.
-  `build.yml` hands consumers the exact transport URI (`s3://...` or `gha:...`) it produced; `test.yml` validates every required input at entry and requires all four suites to either hit a verified receipt or execute and succeed.
+  `build.yml` hands consumers keyed transport URIs (`s3://.../builds/<suite>/<key>...` or `gha:build-<suite>-<key>`); `test.yml` verifies that the requested 40-hex commit matches `HEAD` and that every artifact URI matches its suite and key, and requires all four suites to either hit a verified receipt or finish cleanly with a completion output.
   Inputs are hashed rather than outputs, which needs no byte-reproducible build, and only passes are recorded, so a transient failure never sticks.
   Pull-request and merge-group runs skip suites whose pass record exists in S3; nightly and manual runs always execute fresh and refresh the records.
 
@@ -70,7 +70,7 @@ The cost is wall time, as an author sees it: until a pull request is green, from
 | --- | --- |
 | Kernel artifacts | The compiler's: its driver, its knobs and the inputs the kernel read |
 | Rust objects | sccache's: the compiler, its arguments and its inputs |
-| Test archives and wheels | Checked git tree hashes of the crate or plugin inputs (including READMEs and inventory), Cargo/uv configuration and lockfiles, toolchain, build workflow/actions, build-backend constraints, nextest installer, compiler revision and immutable runner image digest |
+| Test archives and wheels | Checked git tree hashes of the crate or plugin inputs (including READMEs and inventory), Cargo/uv configuration and lockfiles, toolchain, build workflow/actions, build-backend constraints, nextest installer, compiler revision and tarball digest, and immutable runner image digest |
 | Device test passes | The build archive or wheel key, checked test/workflow/action/config/nextest-installer tree hashes, pinned checkpoint revisions (`inventory.json`), resolved Python environment (`python --version` and `uv pip freeze`), scope, chip count, immutable runner image digest, driver `srcversion` and per-chip firmware versions |
 
 ## 3. Trust
@@ -83,7 +83,7 @@ A result counts only if code we trust produced it from a step that finished.
   `report.yml` runs on `workflow_run` with main's code, holds the keys, and reads the fork's artifacts as data.
 - **A step passes only with its output.**
   The container runner ends a step as passed when its stream to the job pod drops, which minutes of silence trigger.
-  A long silent step prints a line a minute, and a step that produces an artifact checks the artifact exists.
+  A long silent build step prints a line a minute and checks its produced archive exists; each device test suite emits a `completed=true` output only after every chip class exits zero, and both pass recording and the final four-suite verifier reject any miss lacking that output.
 
 ## Structure
 
