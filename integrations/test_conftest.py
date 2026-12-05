@@ -1,8 +1,19 @@
+import os
+import subprocess
+import sys
 from pathlib import Path
 from textwrap import dedent
+from typing import NamedTuple
 
 import pytest
 from integrations import conftest
+
+pytestmark = pytest.mark.cpu
+
+
+class _SampleTuple(NamedTuple):
+    name: str
+    size: int
 
 
 def _collect_groups(tmp_path: Path, source: str) -> dict[str, str | None]:
@@ -38,7 +49,6 @@ def _collect_groups(tmp_path: Path, source: str) -> dict[str, str | None]:
     return groups
 
 
-@pytest.mark.cpu
 def test_groups_items_by_module_fixture_parameters(tmp_path: Path) -> None:
     """Module-scoped fixture parameters group matching setups and leave standalone tests apart."""
     groups = _collect_groups(
@@ -133,3 +143,107 @@ def test_groups_items_by_module_fixture_parameters(tmp_path: Path) -> None:
     for name in groups.values():
         if name is not None:
             assert "@" not in name and "]" not in name
+
+
+def test_encode_is_canonical_and_refuses_unknown_objects() -> None:
+    """Canonical parameter encoding distinguishes types and rejects custom objects."""
+    encode = conftest._encode  # pyright: ignore[reportPrivateUsage]
+    assert encode(True) != encode(1)
+    assert encode((1, 2)) != encode([1, 2])
+    assert encode({"b": 2, "a": 1}) == encode({"a": 1, "b": 2})
+    assert encode(Path("a/b")) == encode(Path("a") / "b")
+    assert encode(_SampleTuple("x", 3)) == encode(_SampleTuple("x", 3))
+    assert encode(None) != encode("None")
+
+    class Opaque:
+        pass
+
+    with pytest.raises(TypeError, match="Opaque"):
+        _ = encode(Opaque())
+
+
+def test_rejects_conflicting_chip_class_marks(request: pytest.FixtureRequest) -> None:
+    """An item carrying two chip-class marks fails collection with `UsageError`."""
+    module = pytest.Module.from_parent(request.session, path=Path(__file__))
+    item = pytest.Function.from_parent(module, name="conflict", callobj=lambda: None)
+    item.add_marker(pytest.mark.chips2)
+    item.add_marker(pytest.mark.chips4)
+    with pytest.raises(pytest.UsageError, match="conflicting chip-class marks"):
+        conftest.pytest_collection_modifyitems([item])
+
+
+def test_xdist_two_workers_group_matching_parameters_with_shared_display_id(tmp_path: Path) -> None:
+    """Two real xdist workers isolate distinct setups sharing a display ID and share matches."""
+    if not pytest.Config.fromdictargs({}, []).pluginmanager.hasplugin("xdist"):
+        pytest.skip("pytest-xdist is not installed in this environment")
+    repo_root = Path(__file__).resolve().parents[1]
+    log_file = tmp_path / "events.log"
+    _ = (tmp_path / "conftest.py").write_text(
+        "from integrations.conftest import pytest_configure, pytest_collection_modifyitems\n"
+    )
+    _ = (tmp_path / "test_xdist_groups.py").write_text(
+        dedent(
+            f"""
+            import os
+            from pathlib import Path
+            import pytest
+
+            LOG = Path({str(log_file)!r})
+            FIRST = {{"id": "Qwen/Qwen3-1.7B", "flags": ["--mode", "a"]}}
+            SECOND = {{"id": "Qwen/Qwen3-1.7B", "flags": ["--mode", "b"]}}
+
+            @pytest.fixture(scope="module")
+            def server(request):
+                worker = os.environ["PYTEST_XDIST_WORKER"]
+                mode = request.param["flags"][1]
+                with LOG.open("a") as out:
+                    out.write(f"setup:{{worker}}:{{mode}}\\n")
+                return mode
+
+            @pytest.mark.parametrize("server", [FIRST], indirect=True, ids=lambda r: r["id"])
+            def test_first_one(server):
+                assert server == "a"
+
+            @pytest.mark.parametrize("server", [FIRST], indirect=True, ids=lambda r: r["id"])
+            def test_first_two(server):
+                assert server == "a"
+
+            @pytest.mark.parametrize("server", [SECOND], indirect=True, ids=lambda r: r["id"])
+            def test_second_one(server):
+                assert server == "b"
+
+            @pytest.mark.parametrize("server", [SECOND], indirect=True, ids=lambda r: r["id"])
+            def test_second_two(server):
+                assert server == "b"
+            """
+        )
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root)
+    env["RNGD_DEVICES"] = str(tmp_path / "absent")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(tmp_path / "test_xdist_groups.py"),
+            "-q",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-n",
+            "2",
+            "--max-worker-restart=0",
+            "--dist",
+            "loadgroup",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    setups = log_file.read_text().splitlines()
+    # Each distinct parameter dict starts its module fixture exactly once across the two workers.
+    assert sorted(line.split(":")[-1] for line in setups) == ["a", "b"]

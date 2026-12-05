@@ -1,16 +1,45 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from collections.abc import Mapping
+from pathlib import Path, PurePath
+from typing import Final, cast
 
 import pytest
-from integrations.visible import share
+from integrations.visible import installed, share
+
+_CHIP_MARKS: Final = ("chips2", "chips4", "chips8")
+_ORDER_PLUGIN: Final = "furiosa-group-order"
 
 # An xdist worker sees only its share of the chips, from before any framework loads.
-if (worker := os.environ.get("PYTEST_XDIST_WORKER")) and (
-    chips := share(worker, int(os.environ.get("FURIOSA_TEST_CHIPS", "1")))
-):
-    os.environ["FURIOSA_VISIBLE_CHIPS"] = ",".join(map(str, chips))
+if worker := os.environ.get("PYTEST_XDIST_WORKER"):
+    if devices := installed():
+        size = int(os.environ.get("FURIOSA_TEST_CHIPS", "1"))
+        chips = share(worker, size)
+        if len(chips) != size:
+            raise RuntimeError(
+                f"xdist worker {worker} requires {size} chips from {devices}, got {chips}"
+            )
+        os.environ["FURIOSA_VISIBLE_CHIPS"] = ",".join(map(str, chips))
+
+
+class _GroupOrder:
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
+        # Keep items sharing a module-fixture group contiguous after pytest's fixture reordering.
+        positions: dict[str, int] = {}
+        buckets: list[list[pytest.Item]] = []
+        for item in items:
+            mark = item.get_closest_marker("xdist_group")
+            key = None if mark is None else str(mark.args[0])
+            if key is None:
+                buckets.append([item])
+            elif key in positions:
+                buckets[positions[key]].append(item)
+            else:
+                positions[key] = len(buckets)
+                buckets.append([item])
+        items[:] = [item for bucket in buckets for item in bucket]
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -18,6 +47,8 @@ def pytest_configure(config: pytest.Config) -> None:
         config.addinivalue_line(
             "markers", "xdist_group(name): run marked tests on one xdist worker"
         )
+    if not config.pluginmanager.has_plugin(_ORDER_PLUGIN):
+        _ = config.pluginmanager.register(_GroupOrder(), name=_ORDER_PLUGIN)
 
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
@@ -27,11 +58,44 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
     return None
 
 
+def _canonical(value: object) -> object:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, (int, float, str)):
+        return [type(value).__qualname__, value]
+    if isinstance(value, PurePath):
+        return ["Path", value.as_posix()]
+    if type(value).__name__ == "NotSetType":
+        return ["NotSetType"]
+    if isinstance(value, tuple):
+        elements = cast("tuple[object, ...]", value)
+        asdict = getattr(elements, "_asdict", None)
+        if hasattr(elements, "_fields") and callable(asdict):
+            fields = cast("Mapping[str, object]", asdict())
+            return [
+                type(elements).__qualname__,
+                [[k, _canonical(v)] for k, v in fields.items()],
+            ]
+        return ["tuple", [_canonical(item) for item in elements]]
+    if isinstance(value, list):
+        elements = cast("list[object]", value)
+        return ["list", [_canonical(item) for item in elements]]
+    if isinstance(value, dict):
+        entries = cast("dict[object, object]", value)
+        pairs: list[list[object]] = []
+        for k, v in entries.items():
+            if not isinstance(k, str):
+                raise TypeError(f"unsupported module fixture dict key type: {type(k).__qualname__}")
+            pairs.append([k, _canonical(v)])
+        pairs.sort(key=lambda pair: cast("str", pair[0]))
+        return ["dict", pairs]
+    raise TypeError(f"unsupported module fixture parameter type: {type(value).__qualname__}")
+
+
 def _encode(value: object) -> str:
-    try:
-        return json.dumps([type(value).__qualname__, value], sort_keys=True, default=repr)
-    except TypeError:
-        return f"{type(value).__qualname__}:{value!r}"
+    return json.dumps(_canonical(value), sort_keys=True, allow_nan=False)
 
 
 def _group(item: pytest.Item) -> str | None:
@@ -54,6 +118,11 @@ def _group(item: pytest.Item) -> str | None:
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     # Share each module-scoped fixture instance on one worker while parallelizing distinct setups.
     for item in items:
+        chip_marks = [name for name in _CHIP_MARKS if item.get_closest_marker(name) is not None]
+        if len(chip_marks) > 1:
+            raise pytest.UsageError(
+                f"{item.nodeid} carries conflicting chip-class marks: {', '.join(chip_marks)}"
+            )
         if item.get_closest_marker("xdist_group") is not None:
             continue
         if (name := _group(item)) is not None:

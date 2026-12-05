@@ -2,13 +2,13 @@
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Final, Literal, NamedTuple
+from typing import Final, Literal, NamedTuple, get_args
 from xml.etree import ElementTree
 
 import pytest
 
 When = Literal["supported", "unsupported", "always"]
-WHEN: Final[frozenset[When]] = frozenset({"supported", "unsupported", "always"})
+WHEN: Final[frozenset[When]] = frozenset(get_args(When))
 
 
 class Support(NamedTuple):
@@ -18,15 +18,9 @@ class Support(NamedTuple):
 
 def parse_when(value: object) -> When:
     """Parse a feature mark's `when` mode."""
-    match value:
-        case "supported":
-            return "supported"
-        case "unsupported":
-            return "unsupported"
-        case "always":
-            return "always"
-        case _:
-            raise ValueError(f"feature mark `when` must be one of {sorted(WHEN)}, got {value!r}")
+    if isinstance(value, str) and value in WHEN:
+        return value
+    raise ValueError(f"feature mark `when` must be one of {sorted(WHEN)}, got {value!r}")
 
 
 def features(framework: str) -> dict[str, Support]:
