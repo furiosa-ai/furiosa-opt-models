@@ -35,7 +35,7 @@ pub(crate) mod split;
 pub(crate) mod stream;
 
 /// The output mapping a live projection writes its rows into.
-pub(crate) trait OutputMapping<Rows: AxisName, Out: AxisName> {
+pub trait OutputMapping<Rows: AxisName, Out: AxisName> {
     const VALIDATE: ();
 
     type Clusters: M;
@@ -48,9 +48,8 @@ pub(crate) trait OutputMapping<Rows: AxisName, Out: AxisName> {
 /// The affine result is copied directly into this mapping; this wrapper does not add a second
 /// relayout after the projection.
 #[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
 #[residency(children(Weight))]
-pub(crate) struct MappedOutput<Weight, Mapping>(
+pub struct MappedOutput<Weight, Mapping>(
     #[load(rename = "")]
     #[residency(transparent)]
     Weight,
