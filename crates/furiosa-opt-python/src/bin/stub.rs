@@ -54,6 +54,17 @@ fn main() -> pyo3_stub_gen::Result<()> {
                     "def __getitem__(self, rows: slice)",
                     "def __getitem__(self, rows: slice, /)",
                 );
+                // The package facade exposes its annotated pure-Python generation module.
+                text = patch(
+                    text,
+                    "\n__all__ = [\n",
+                    "\nfrom . import generation\n\n__all__ = [\n",
+                );
+                text = patch(
+                    text,
+                    "    \"Transfer\",\n",
+                    "    \"Transfer\",\n    \"generation\",\n",
+                );
                 "__init__.pyi".to_string()
             }
             Some(submodule) => {

@@ -11,6 +11,9 @@
 //!   the kept rows as an `HbmTensor` of their dtype.
 //! - A decoder serves requests as an `Instance`, with the tiling its load chose for its rows'
 //!   attention: under `Tiling::Fixed` a row's values do not depend on the other rows of its calls.
+//! - A logits call returns BF16-transported vocabulary scores (FP32 accumulations rounded once to
+//!   BF16); host NumPy represents those values as FP32. A token call keeps device argmax and
+//!   returns only IDs unless controls request scores.
 //! - A call may run its requests with LoRA adapters: the caller's list of them, which a request
 //!   names an adapter of by its index (`adapter`); the batch keeps the list it checked.
 //! - A `Root` of the decoder family's catalog is a decoder of one launch a call: the host plans
@@ -34,7 +37,7 @@ use furiosa_opt_models::models::decoder::attention::{
 use furiosa_opt_models::models::decoder::form;
 use furiosa_opt_models::models::decoder::launch;
 use furiosa_opt_models::modules::attention::key_value;
-use furiosa_opt_models::modules::language::{Classifier, Input, Selected};
+use furiosa_opt_models::modules::language::{Classifier, Input, LogitsOutput, Selected};
 use furiosa_opt_models::modules::lora::{self, Rank, States};
 use furiosa_opt_models::ops::attention::full::paged::{Tiling, chunks::Masks};
 use furiosa_opt_models::ops::index::table::BlockIndex;
@@ -199,6 +202,25 @@ pub trait Decoder: Send + Sync {
         batch: Batch<'_, Self::Adapter>,
         tiling: Tiling,
     ) -> impl Future<Output = io::Result<Self::Output>> + Send;
+
+    /// Returns vocabulary scores for each kept row in request and token order.
+    /// Decoders without a supported vocabulary projection refuse this path by default because
+    /// `call` may return tokens, classifier scores, or hidden rows without a causal head. A
+    /// decoder with a supported causal vocabulary projection overrides this method.
+    fn logits(
+        &self,
+        _device: &mut Device,
+        _layers: &mut Self::Layers,
+        _batch: Batch<'_, Self::Adapter>,
+        _tiling: Tiling,
+    ) -> impl Future<Output = io::Result<HbmTensor>> + Send {
+        async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the decoder returns no vocabulary logits",
+            ))
+        }
+    }
 }
 
 /// A decoder and the tiling its load chose for its calls: the instance serves requests as that
@@ -281,6 +303,16 @@ pub trait Served: Send + Sync {
         requests: &'a [Request],
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>>;
+
+    /// Returns vocabulary scores for `requests` on `cache`; a model without a causal vocabulary
+    /// head refuses the call.
+    fn logits<'a>(
+        &'a self,
+        device: &'a mut Device,
+        cache: &'a Cache,
+        requests: &'a [Request],
+        adapters: &'a [Option<&'a Adapter>],
+    ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>>;
 }
 
 /// An instance serves as itself, its call's rows erased to their dtype and its adapters to
@@ -315,6 +347,30 @@ impl<D: Decoder> Served for Instance<D> {
             rows.try_into()
         })
     }
+
+    fn logits<'a>(
+        &'a self,
+        device: &'a mut Device,
+        cache: &'a Cache,
+        requests: &'a [Request],
+        adapters: &'a [Option<&'a Adapter>],
+    ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>> {
+        Box::pin(async move {
+            let adapters = (adapters.iter())
+                .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
+                .collect::<io::Result<Vec<_>>>()?;
+            let batch = Batch::new(
+                requests,
+                &Decoder::limits(&self.decoder, self.tiling),
+                cache,
+                &adapters,
+            )?;
+            let mut layers = cache.lend(D::layers)?;
+            self.decoder
+                .logits(device, &mut layers, batch, self.tiling)
+                .await
+        })
+    }
 }
 
 /// A root of the decoder family's catalog, which a call launches once: of the size `Size`, writing
@@ -323,6 +379,8 @@ impl<D: Decoder> Served for Instance<D> {
 pub trait Root {
     type Size: Geometry + Decode + 'static;
     type Place: Place;
+    /// State-place specialization used only for vocabulary score requests.
+    type LogitsPlace: LogitsPlace;
     type Row: M;
     type Adapting: Adapting<Self::Size>;
 }
@@ -333,6 +391,7 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
 {
     type Size = S;
     type Place = launch::Tokens<S>;
+    type LogitsPlace = LogitsOutput<launch::Capacity<S>, <S as Geometry>::Vocabulary>;
     type Row = m![1];
     type Adapting = P;
 }
@@ -342,6 +401,7 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for launch::Over<S, B, P> {
     type Size = S;
     type Place = launch::Values<S>;
+    type LogitsPlace = Self::Place;
     type Row = m![{ Symbol<<S as Geometry>::Hidden> }];
     type Adapting = P;
 }
@@ -353,6 +413,7 @@ impl<S: Geometry + Decode + 'static, B, P> Root
 {
     type Size = S;
     type Place = launch::Scores<S>;
+    type LogitsPlace = Self::Place;
     type Row = m![{ Symbol<Columns> }];
     type Adapting = Infallible;
 }
@@ -361,6 +422,7 @@ impl<S: Geometry + Decode + 'static, B, P> Root
 impl Root for fp8::ForCausalLM {
     type Size = Size8B;
     type Place = launch::Tokens<Size8B>;
+    type LogitsPlace = LogitsOutput<launch::Capacity<Size8B>, <Size8B as Geometry>::Vocabulary>;
     type Row = m![1];
     type Adapting = Infallible;
 }
@@ -369,6 +431,10 @@ impl Root for fp8::ForCausalLM {
 impl Root for llama::nvfp4::ForCausalLM {
     type Size = llama::nvfp4::Size;
     type Place = launch::Tokens<llama::nvfp4::Size>;
+    type LogitsPlace = LogitsOutput<
+        launch::Capacity<llama::nvfp4::Size>,
+        <llama::nvfp4::Size as Geometry>::Vocabulary,
+    >;
     type Row = m![1];
     type Adapting = Infallible;
 }
@@ -376,6 +442,10 @@ impl Root for llama::nvfp4::ForCausalLM {
 impl Root for llama::fp8::ForCausalLM {
     type Size = llama::fp8::Size;
     type Place = launch::Tokens<llama::fp8::Size>;
+    type LogitsPlace = LogitsOutput<
+        launch::Capacity<llama::fp8::Size>,
+        <llama::fp8::Size as Geometry>::Vocabulary,
+    >;
     type Row = m![1];
     type Adapting = Infallible;
 }
@@ -481,6 +551,73 @@ pub trait Place: DeviceOutput {
     fn into_buffer(self) -> HbmBuffer;
 }
 
+/// A launch-state value that may carry vocabulary scores instead of the root's normal output.
+pub trait LogitsPlace: DeviceSend {
+    /// Whether this root has a causal vocabulary projection.
+    const SUPPORTED: bool = false;
+
+    /// Allocate the dynamic score buffer before the cache-writing launch.
+    fn allocate(_: &mut Device, _: usize) -> io::Result<Self>
+    where
+        Self: Sized,
+    {
+        Err(unsupported_logits())
+    }
+
+    /// Finish a score buffer after its launch was accepted.
+    fn into_logits(self) -> io::Result<HbmTensor>
+    where
+        Self: Sized,
+    {
+        Err(unsupported_logits())
+    }
+
+    /// Allocate an empty score result for a call that keeps no rows.
+    fn empty(_: &Device) -> io::Result<HbmTensor> {
+        Err(unsupported_logits())
+    }
+}
+
+fn unsupported_logits() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the decoder returns no vocabulary logits",
+    )
+}
+
+impl<P: Place> LogitsPlace for P {}
+
+impl<Capacity: AxisName, Vocabulary: AxisName> LogitsPlace for LogitsOutput<Capacity, Vocabulary> {
+    const SUPPORTED: bool = true;
+
+    fn allocate(device: &mut Device, rows: usize) -> io::Result<Self> {
+        let capacity = LogitsOutput::<Capacity, Vocabulary>::capacity_rows(rows)?;
+        let bytes = capacity
+            .checked_mul(Vocabulary::SIZE)
+            .and_then(|size| size.checked_mul(std::mem::size_of::<bf16>()))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "logits size overflows"))?;
+        let buffer = HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?;
+        LogitsOutput::new(buffer, rows)
+    }
+
+    fn into_logits(self) -> io::Result<HbmTensor> {
+        let (buffer, rows) = self.finish_after_launch()?;
+        Ok(HbmTensor {
+            buffer,
+            shape: vec![rows, Vocabulary::SIZE],
+            dtype: dtype::<bf16>()?,
+        })
+    }
+
+    fn empty(device: &Device) -> io::Result<HbmTensor> {
+        Ok(HbmTensor {
+            buffer: HbmBuffer::alloc(device, 0).map_err(io::Error::other)?,
+            shape: vec![0, Vocabulary::SIZE],
+            dtype: dtype::<bf16>()?,
+        })
+    }
+}
+
 impl<E: M> Place for furiosa_opt_std::prelude::HbmTensor<i32, Chip, E> {
     type Scalar = i32;
     const OUTPUT: Output = Output::Tokens;
@@ -518,6 +655,68 @@ impl<R: AxisName, W: AxisName> AxisName for Tables<R, W> {
     const SIZE: usize = R::SIZE * W::SIZE * BlockIndex::SIZE;
 }
 
+/// A call's staged input, its typed operands, and any adapter selections left in the read array.
+struct PreparedCall<S: Geometry + Decode + 'static> {
+    staged: Staged<launch::Capacity<S>, Tables<launch::Capacity<S>, <S as Decode>::Windows>, Chip>,
+    operands: launch::Operands<S>,
+    adapter_views: Vec<HbmBuffer>,
+}
+
+/// Stages the request once for either token or score output; output allocation stays with caller.
+async fn prepare_call<S: Geometry + Decode + 'static, A>(
+    device: &mut Device,
+    batch: &Batch<'_, A>,
+    tiling: Tiling,
+) -> io::Result<PreparedCall<S>> {
+    let mut reads = batch.operands::<
+        launch::Capacity<S>,
+        <S as Decode>::Reach,
+        <S as Decode>::Sequences,
+        KvHeads,
+        <S as Geometry>::Groups,
+        Head,
+        launch::Waves<S>,
+        <S as Decode>::Windows,
+    >(0, tiling)?;
+    if let Some(binding) = batch.adapters() {
+        reads.extend(binding.selections::<launch::Capacity<S>, Rank<1>>());
+        reads.extend(binding.selections::<launch::Capacity<S>, Rank<2>>());
+    }
+    let masks = Masks::<<S as Decode>::Windows>::new(device).await?;
+    let (staged, views) = batch
+        .stage::<launch::Capacity<S>, Tables<launch::Capacity<S>, <S as Decode>::Windows>, Chip>(
+            device,
+            &reads,
+            (0, Table::Blocks),
+        )
+        .await?;
+    let mut views = views.into_iter();
+    let operands: launch::Operands<S> = {
+        let mut next = || {
+            views
+                .next()
+                .ok_or_else(|| io::Error::other("a read array is missing"))
+        };
+        key_value::Operands {
+            batch: key_value::Batch {
+                positions: alias(&next()?, ..)?,
+                slot: alias(&next()?, ..)?,
+            },
+            work: launch::Work::<S>::bind(&mut next, &masks)?,
+            selected: Selected {
+                live: alias(&next()?, ..)?,
+                rows: alias(&next()?, ..)?,
+            },
+            slots: PhantomData,
+        }
+    };
+    Ok(PreparedCall {
+        staged,
+        operands,
+        adapter_views: views.collect(),
+    })
+}
+
 /// A catalog root as a decoder: a call plans its rows' positions, cache slots, attention work and
 /// selected rows on the host, then launches the root once over one view of every layer's blocks,
 /// each layer's an equal range in layer order, which writes the selected rows' outputs in kept
@@ -548,6 +747,28 @@ where
                 R::Size,
                 launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>>,
                 R::Place,
+            >,
+            Output = (),
+        >,
+    for<'i, 'a, 's, 'b> R: Module<
+            &'i mut launch::Input<'a, R::Size>,
+            (),
+            launch::State<
+                's,
+                R::Size,
+                launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer>>,
+                R::LogitsPlace,
+            >,
+            Output = (),
+        >,
+    for<'i, 'a, 's, 'b, 't> R: Module<
+            &'i mut launch::Input<'a, R::Size>,
+            (),
+            launch::State<
+                's,
+                R::Size,
+                launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>>,
+                R::LogitsPlace,
             >,
             Output = (),
         >,
@@ -584,49 +805,14 @@ where
     ) -> impl Future<Output = io::Result<Self::Output>> + Send {
         let root = self;
         async move {
-            let mut reads = batch.operands::<
-                launch::Capacity<R::Size>,
-                <R::Size as Decode>::Reach,
-                <R::Size as Decode>::Sequences,
-                KvHeads,
-                <R::Size as Geometry>::Groups,
-                Head,
-                launch::Waves<R::Size>,
-                <R::Size as Decode>::Windows,
-            >(0, tiling)?;
-            if let Some(binding) = batch.adapters() {
-                reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
-                reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
-            }
-            // ponytail: placed each call; a load-lifetime place would spare two small uploads a
-            // call.
-            let masks = Masks::<<R::Size as Decode>::Windows>::new(device).await?;
-            // Staged last, so nothing of the size's axes is held across an await.
-            let (staged, views) = batch
-                .stage::<
-                    launch::Capacity<R::Size>,
-                    Tables<launch::Capacity<R::Size>, <R::Size as Decode>::Windows>,
-                    Chip,
-                >(device, &reads, (0, Table::Blocks))
-                .await?;
-            let mut views = views.into_iter();
-            let mut next =
-                || (views.next()).ok_or_else(|| io::Error::other("a read array is missing"));
-            let operands: launch::Operands<R::Size> = key_value::Operands {
-                batch: key_value::Batch {
-                    positions: alias(&next()?, ..)?,
-                    slot: alias(&next()?, ..)?,
-                },
-                work: launch::Work::<R::Size>::bind(&mut next, &masks)?,
-                selected: Selected {
-                    live: alias(&next()?, ..)?,
-                    rows: alias(&next()?, ..)?,
-                },
-                slots: PhantomData,
-            };
+            let PreparedCall {
+                staged,
+                operands,
+                adapter_views,
+            } = prepare_call::<R::Size, _>(device, &batch, tiling).await?;
             let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
             let mut input: launch::Input<'_, R::Size> = Input::new(tokens, staged.count, &operands);
-            let place = DeviceOutput::alloc(device).map_err(io::Error::other)?;
+            let place: R::Place = DeviceOutput::alloc(device).map_err(io::Error::other)?;
             let place = match batch.adapters() {
                 None => {
                     let slots = (0..<R::Size as Geometry>::LAYERS)
@@ -635,6 +821,12 @@ where
                     submit(device, root, &mut input, (layers, slots), place)?
                 }
                 Some(binding) => {
+                    let mut views = adapter_views.into_iter();
+                    let mut next = || {
+                        views
+                            .next()
+                            .ok_or_else(|| io::Error::other("a read array is missing"))
+                    };
                     let selections = (
                         adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
                         adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
@@ -651,6 +843,65 @@ where
                 }
             };
             Rows::new(&place.into_buffer(), 0..batch.kept().len())
+        }
+    }
+
+    fn logits(
+        &self,
+        device: &mut Device,
+        layers: &mut Self::Layers,
+        batch: Batch<'_, Self::Adapter>,
+        tiling: Tiling,
+    ) -> impl Future<Output = io::Result<HbmTensor>> + Send {
+        let root = self;
+        async move {
+            if !<R::LogitsPlace as LogitsPlace>::SUPPORTED {
+                return Err(unsupported_logits());
+            }
+            if batch.kept().is_empty() {
+                let empty = R::LogitsPlace::empty(device)?;
+                let _ = root.call(device, layers, batch, tiling).await?;
+                return Ok(empty);
+            }
+            let PreparedCall {
+                staged,
+                operands,
+                adapter_views,
+            } = prepare_call::<R::Size, _>(device, &batch, tiling).await?;
+            let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
+            let mut input: launch::Input<'_, R::Size> = Input::new(tokens, staged.count, &operands);
+            let kept = batch.kept().len();
+            let place = R::LogitsPlace::allocate(device, kept)?;
+            let place = match batch.adapters() {
+                None => {
+                    let slots = (0..<R::Size as Geometry>::LAYERS)
+                        .map(|_| <launch::Layer>::default())
+                        .collect();
+                    submit(device, root, &mut input, (layers, slots), place)?
+                }
+                Some(binding) => {
+                    let mut views = adapter_views.into_iter();
+                    let mut next = || {
+                        views
+                            .next()
+                            .ok_or_else(|| io::Error::other("a read array is missing"))
+                    };
+                    let selections = (
+                        adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
+                        adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
+                    );
+                    let held = binding.held();
+                    let slots = (0..<R::Size as Geometry>::LAYERS)
+                        .map(|at| -> launch::Layer<Held<'_, R>> {
+                            let states =
+                                <R::Adapting as Adapting<R::Size>>::states(held, at, &selections);
+                            (Default::default(), states)
+                        })
+                        .collect();
+                    submit(device, root, &mut input, (layers, slots), place)?
+                }
+            };
+            place.into_logits()
         }
     }
 }
@@ -690,28 +941,22 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
     }
 }
 
-/// One launch of `root` over a call's `input`, its layers' cache `blocks` and their `slots`,
-/// writing the selected rows' outputs into `place`, which it returns once the device accepted the
-/// launch.
-fn submit<'i, 'a, 'b, R, L>(
+/// One launch of `root`, writing its selected output to `place` once the device accepts it.
+fn submit<'i, 'a, 'b, R, L, O>(
     device: &mut Device,
     root: &R,
     input: &'i mut launch::Input<'a, R::Size>,
     (blocks, slots): (&'b mut Blocks<KvHeads, Head>, Vec<L>),
-    place: R::Place,
-) -> io::Result<R::Place>
+    place: O,
+) -> io::Result<O>
 where
     R: Root + DeviceSend,
+    O: DeviceSend,
     <R::Size as Geometry>::Layers<L>: TryFrom<Vec<L>> + DeviceSend,
     for<'s> R: Module<
             &'i mut launch::Input<'a, R::Size>,
             (),
-            launch::State<
-                's,
-                R::Size,
-                launch::Stack<'b, <R::Size as Geometry>::Layers<L>>,
-                R::Place,
-            >,
+            launch::State<'s, R::Size, launch::Stack<'b, <R::Size as Geometry>::Layers<L>>, O>,
             Output = (),
         >,
 {
@@ -719,7 +964,7 @@ where
         (slots.try_into()).unwrap_or_else(|_| unreachable!("a launch holds a slot for each layer"));
     let hidden = DeviceOutput::alloc(device).map_err(io::Error::other)?;
     let mut places = (((hidden, (blocks, slots)), ()), place);
-    let state: launch::State<'_, R::Size, _, R::Place> = &mut places;
+    let state: launch::State<'_, R::Size, _, O> = &mut places;
     launch(forward, (&mut *device, root, (), state, input))
         .output(&mut ())
         .submit()

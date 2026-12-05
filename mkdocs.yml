@@ -167,4 +167,5 @@ nav:
       - reference/rust.md
       - serving/vllm.md
       - serving/sglang.md
+      - serving/generation-controls.md
       - reference/environment.md
