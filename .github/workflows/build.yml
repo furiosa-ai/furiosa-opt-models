@@ -104,9 +104,13 @@ jobs:
             if [[ $loc == */* ]]; then prefix="${loc#*/}/$prefix"; fi
             auth=()
             if [[ $WRITE != true ]]; then auth=(--no-sign-request); fi
-            key=$(aws s3api list-objects-v2 --bucket "${loc%%/*}" --prefix "$prefix" --max-items 1 \
-              --region "$AWS_REGION" "${auth[@]}" --query 'Contents[0].Key' --output text 2>/dev/null || true)
-            if [[ -n $key && $key != None ]]; then cold=false; fi
+            if key=$(aws s3api list-objects-v2 --bucket "${loc%%/*}" --prefix "$prefix" --max-items 10 \
+              --region "$AWS_REGION" "${auth[@]}" --query "Contents[?ends_with(Key, '.bin')].Key | [0]" \
+              --output text 2>&1); then
+              if [[ -n $key && $key != None ]]; then cold=false; fi
+            else
+              echo "::warning::Kernel store probe failed; keeping the cold budget: $key"
+            fi
           fi
           echo "cold=$cold" >> "$GITHUB_OUTPUT"
     outputs:

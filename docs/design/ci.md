@@ -71,7 +71,7 @@ A result counts only if code we trust produced it from a step that finished.
 
 - **Runs pin their inputs and verify provenance.**
   `build / compiler` resolves the runner image tag to one immutable OCI digest once per run, reads the expected SHA-256 digest of the verbatim upstream compiler tarball for the pinned `furiosa-opt-std` commit from `SHA256SUMS` on every run, and verifies any cached mirror or fresh download against that digest (`build/toolchain` verifies the downloaded tarball again before extraction).
-  Plugin wheel builds constrain their PEP 517 build backends with `--force-pep517`, every downstream job verifies its checked-out commit matches the requested 40-hex `ref`, and checkpoint downloads require pinned 40-hex revisions from `docs/models/inventory.json`.
+  Plugin wheel builds constrain their PEP 517 build backends with `--force-pep517`, every build, test, bench and publish job verifies its checked-out commit matches the requested 40-hex `ref`, and checkpoint downloads require pinned 40-hex revisions from `docs/models/inventory.json`.
 - **Forks read, never write.**
   A fork's run gets no secrets and its code produced whatever it would store, so it reads the S3 store anonymously, carries any unpublished compiler or SDK archive only as a same-run GitHub artifact, and compiles on a miss.
 - **A fork is reported by main's code.**

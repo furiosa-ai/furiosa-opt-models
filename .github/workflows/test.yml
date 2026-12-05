@@ -115,14 +115,14 @@ jobs:
           pyhome=$(python -c 'import sys; print(sys.base_prefix)')
           purelib=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
           export LD_LIBRARY_PATH="${libdir}:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
+          [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
           status=0
           for n in 1 2 4 8; do
-            (( n <= CHIPS )) || continue
             class="test(/::chips$n::/)"
             empty=()
             if (( n == 1 )); then class='not test(/::chips(2|4|8)::/)'; else empty=(--no-tests=pass); fi
             FURIOSA_TEST_CHIPS=$n cargo nextest run --profile ci --archive-file rust.tar.zst \
-              --workspace-remap . --test-threads "$((CHIPS / n))" "${empty[@]}" -E "$class" || status=$?
+              --workspace-remap . --test-threads "$((10#$CHIPS / n))" "${empty[@]}" -E "$class" || status=$?
           done
           if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
           exit "$status"
@@ -137,17 +137,17 @@ jobs:
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: if-necessary-or-explicit
         run: |
+          [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
           uv venv --python 3.11 .venv-vllm
           uv pip install --python .venv-vllm/bin/python products/furiosa_opt_engine-*.whl \
             "$(compgen -G 'products/furiosa_opt_vllm-*.whl')[test]"
           export PATH="$PWD/.venv-vllm/bin:$PATH"
           status=0
           for n in 1 2 4 8; do
-            (( n <= CHIPS )) || continue
             marker="chips$n"
             (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
             code=0
-            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((CHIPS / n))" --max-worker-restart=0 \
+            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((10#$CHIPS / n))" --max-worker-restart=0 \
               --dist loadgroup --durations=15 integrations/furiosa-opt-vllm/tests || code=$?
             # A class above one chip may have no tests; an empty one-chip class is a failure.
             (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
@@ -165,17 +165,17 @@ jobs:
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: allow
         run: |
+          [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
           uv venv --python 3.11 .venv-sglang
           uv pip install --python .venv-sglang/bin/python products/furiosa_opt_engine-*.whl \
             "$(compgen -G 'products/furiosa_opt_sglang-*.whl')[test]"
           export PATH="$PWD/.venv-sglang/bin:$PATH"
           status=0
           for n in 1 2 4 8; do
-            (( n <= CHIPS )) || continue
             marker="chips$n"
             (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
             code=0
-            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((CHIPS / n))" --max-worker-restart=0 \
+            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((10#$CHIPS / n))" --max-worker-restart=0 \
               --dist loadgroup --durations=15 integrations/furiosa-opt-sglang/tests || code=$?
             # A class above one chip may have no tests; an empty one-chip class is a failure.
             (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
