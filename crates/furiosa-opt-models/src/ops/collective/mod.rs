@@ -513,59 +513,42 @@ pub(crate) mod tests {
         AllReduce::<Parallel<4>>::default().forward(device, input)
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn sums_two_chips() {
-        let mut device = Device::new(sum2.topology()).unwrap();
-        let values: Vec<_> = (0_u16..2)
-            .flat_map(|chip| {
-                (0..Hidden::SIZE).map(move |i| {
-                    f32::from(u16::try_from(i % 101).unwrap()) / 8.0 + f32::from(chip)
-                })
-            })
-            .collect();
-        let expected: Vec<_> = values[..Hidden::SIZE]
-            .iter()
-            .zip(&values[Hidden::SIZE..])
-            .map(|(low, high)| (low + high).to_bits())
-            .collect();
-        let input = HostTensor::<f32, m![{ Symbol<Shard<2>> }, Hidden]>::from_vec(values)
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let output = launch(sum2, (&mut device, input))
-            .await
-            .unwrap()
-            .to_host::<m![{ Symbol<Shard<2>> }, Hidden]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        for chip in output.chunks_exact(Hidden::SIZE) {
-            assert_eq!(
-                chip.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-                expected
-            );
-        }
-    }
+    mod chips2 {
+        use super::*;
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn rounds_after_sum() {
-        let mut device = Device::new(sum4.topology()).unwrap();
-        let input = HostTensor::<bf16, m![{ Symbol<Shard<4>> }, Hidden]>::from_vec(
-            [256.0_f32, 1.0, -256.0, 1.0]
-                .into_iter()
-                .flat_map(|value| iter::repeat_n(bf16::from_f32(value), Hidden::SIZE)),
-        )
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let output = launch(sum4, (&mut device, input))
-            .await
-            .unwrap()
-            .to_host::<m![{ Symbol<Shard<4>> }, Hidden]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        assert!(output.iter().all(|value| *value == bf16::from_f32(2.0)));
+        #[tokio::test(flavor = "current_thread")]
+        async fn sums_two_chips() {
+            let mut device = Device::new(sum2.topology()).unwrap();
+            let values: Vec<_> = (0_u16..2)
+                .flat_map(|chip| {
+                    (0..Hidden::SIZE).map(move |i| {
+                        f32::from(u16::try_from(i % 101).unwrap()) / 8.0 + f32::from(chip)
+                    })
+                })
+                .collect();
+            let expected: Vec<_> = values[..Hidden::SIZE]
+                .iter()
+                .zip(&values[Hidden::SIZE..])
+                .map(|(low, high)| (low + high).to_bits())
+                .collect();
+            let input = HostTensor::<f32, m![{ Symbol<Shard<2>> }, Hidden]>::from_vec(values)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let output = launch(sum2, (&mut device, input))
+                .await
+                .unwrap()
+                .to_host::<m![{ Symbol<Shard<2>> }, Hidden]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            for chip in output.chunks_exact(Hidden::SIZE) {
+                assert_eq!(
+                    chip.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
     }
 
     #[device(chip = 4)]
@@ -574,47 +557,6 @@ pub(crate) mod tests {
         input: &Rows<bf16, 4, Pieces<Small, 4>, Local>,
     ) -> Rows<bf16, 4, Small, Attended> {
         Exchange::<Parallel<4>>::default().forward(device, input)
-    }
-
-    /// The exchanged rows are the chip's part of the rows with every chip's columns in chip
-    /// order.
-    #[tokio::test(flavor = "current_thread")]
-    async fn exchanges_the_parts() {
-        let _lease = DEVICE.lock().await;
-        let mut device = Device::new(exchange_small.topology()).unwrap();
-        let rows = Small::SIZE;
-        let (local, attended) = (Attended::SIZE / 4, Attended::SIZE);
-        let columns: Vec<bf16> = (0..4)
-            .flat_map(|chip| {
-                (0..4 * rows).flat_map(move |row| {
-                    (0..local).map(move |column| value(row, chip * local + column))
-                })
-            })
-            .collect();
-        let input = HostTensor::<
-            bf16,
-            m![
-                { Symbol<Shard<4>> },
-                { Symbol<Pieces<Small, 4>> },
-                Local
-            ],
-        >::from_vec(columns)
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let exchanged = launch(exchange_small, (&mut device, &input))
-            .await
-            .unwrap()
-            .to_host::<m![{ Symbol<Shard<4>> }, Small, Attended]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        for (chip, part) in exchanged.chunks_exact(rows * attended).enumerate() {
-            for (at, got) in part.iter().enumerate() {
-                let (row, column) = (chip * rows + at / attended, at % attended);
-                assert_eq!(*got, value(row, column), "chip {chip} element {at}");
-            }
-        }
     }
 
     #[device(chip = 4)]
@@ -777,25 +719,91 @@ pub(crate) mod tests {
         }
     }
 
-    /// Root windows must describe compact parts rather than retain capacity-strided coordinates.
-    #[tokio::test(flavor = "current_thread")]
-    async fn compact_whole_exchange_preserves_prefix_and_capacity_tail() {
-        let _lease = crate::tests::DEVICE.lock().await;
-        check_root_windows::<
-            axis::Rows<1280>,
-            Narrow,
-            axis::Rows<256>,
-            axis::Rows<768>,
-            axis::Rows<1280>,
-        >()
-        .await;
-        check_root_windows::<
-            axis::Rows<10496>,
-            Width,
-            axis::Rows<9472>,
-            axis::Rows<9728>,
-            axis::Rows<9984>,
-        >()
-        .await;
+    mod chips4 {
+        use super::*;
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn rounds_after_sum() {
+            let mut device = Device::new(sum4.topology()).unwrap();
+            let input = HostTensor::<bf16, m![{ Symbol<Shard<4>> }, Hidden]>::from_vec(
+                [256.0_f32, 1.0, -256.0, 1.0]
+                    .into_iter()
+                    .flat_map(|value| iter::repeat_n(bf16::from_f32(value), Hidden::SIZE)),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+            let output = launch(sum4, (&mut device, input))
+                .await
+                .unwrap()
+                .to_host::<m![{ Symbol<Shard<4>> }, Hidden]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            assert!(output.iter().all(|value| *value == bf16::from_f32(2.0)));
+        }
+
+        /// The exchanged rows are the chip's part of the rows with every chip's columns in chip
+        /// order.
+        #[tokio::test(flavor = "current_thread")]
+        async fn exchanges_the_parts() {
+            let _lease = DEVICE.lock().await;
+            let mut device = Device::new(exchange_small.topology()).unwrap();
+            let rows = Small::SIZE;
+            let (local, attended) = (Attended::SIZE / 4, Attended::SIZE);
+            let columns: Vec<bf16> = (0..4)
+                .flat_map(|chip| {
+                    (0..4 * rows).flat_map(move |row| {
+                        (0..local).map(move |column| value(row, chip * local + column))
+                    })
+                })
+                .collect();
+            let input = HostTensor::<
+                bf16,
+                m![
+                    { Symbol<Shard<4>> },
+                    { Symbol<Pieces<Small, 4>> },
+                    Local
+                ],
+            >::from_vec(columns)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+            let exchanged = launch(exchange_small, (&mut device, &input))
+                .await
+                .unwrap()
+                .to_host::<m![{ Symbol<Shard<4>> }, Small, Attended]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            for (chip, part) in exchanged.chunks_exact(rows * attended).enumerate() {
+                for (at, got) in part.iter().enumerate() {
+                    let (row, column) = (chip * rows + at / attended, at % attended);
+                    assert_eq!(*got, value(row, column), "chip {chip} element {at}");
+                }
+            }
+        }
+
+        /// Root windows must describe compact parts rather than retain capacity-strided coordinates.
+        #[tokio::test(flavor = "current_thread")]
+        async fn compact_whole_exchange_preserves_prefix_and_capacity_tail() {
+            let _lease = crate::tests::DEVICE.lock().await;
+            check_root_windows::<
+                axis::Rows<1280>,
+                Narrow,
+                axis::Rows<256>,
+                axis::Rows<768>,
+                axis::Rows<1280>,
+            >()
+            .await;
+            check_root_windows::<
+                axis::Rows<10496>,
+                Width,
+                axis::Rows<9472>,
+                axis::Rows<9728>,
+                axis::Rows<9984>,
+            >()
+            .await;
+        }
     }
 }

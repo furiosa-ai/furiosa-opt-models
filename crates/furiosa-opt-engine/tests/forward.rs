@@ -1,5 +1,5 @@
 //! The forward calls the bench workflow measures: for each text checkpoint it lists, one call of
-//! each nightly serving workload of `.github/benchmarks.json`, repeated, in a Chrome trace that CI
+//! each nightly serving workload of the model inventory, repeated, in a Chrome trace that CI
 //! reads forward and kernel metrics from.
 //!
 //! - A workload's calls are the histories its steps reach: the prompt's last chunk, and a decode
@@ -26,7 +26,7 @@ const REPETITIONS: usize = 20;
 macro_rules! forward {
     ($($test:ident: $hub:expr;)*) => {$(
         #[test]
-        #[ignore = "opens a device"]
+        #[ignore = "measures forward latency; run alone"]
         fn $test() {
             measure($hub);
         }
@@ -140,7 +140,7 @@ fn measure((repo, revision): (&str, &str)) {
 fn workloads() -> (Vec<(usize, usize)>, Vec<usize>) {
     let inventory = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../.github/benchmarks.json"
+        "/../../docs/models/inventory.json"
     ));
     let inventory: serde_json::Value = serde_json::from_str(inventory).unwrap();
     let nightly = inventory["tasks"]["text"]["serving"]["nightly"]

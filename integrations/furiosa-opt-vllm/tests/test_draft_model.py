@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from conftest import revision_of
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
@@ -61,11 +62,13 @@ def config() -> VllmConfig:
     """A Qwen3-0.6B target that Qwen3-0.6B drafts for from the chips the target leaves free."""
     return EngineArgs(
         model="Qwen/Qwen3-0.6B",
+        revision=revision_of("Qwen/Qwen3-0.6B"),
         dtype="bfloat16",
         max_model_len=2048,
         speculative_config={
             "method": "draft_model",
             "model": "Qwen/Qwen3-0.6B",
+            "revision": revision_of("Qwen/Qwen3-0.6B"),
             "num_speculative_tokens": 3,
         },
     ).create_engine_config()
@@ -84,6 +87,7 @@ def standalone(config: VllmConfig) -> Decoder:
     return Decoder.load(config)
 
 
+@pytest.mark.chips2
 def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decoder) -> None:
     """Drafts proposed together match each request's standalone continuation after rejected and
     accepted suffixes, also when its known tokens take more than one call's rows."""
@@ -103,7 +107,7 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
         max_num_blocks_per_req=[128],
     )
     drafting = Drafting(Drafter.load(draft, standalone), 256, runner.requests)
-    match AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B"):
+    match AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B")):
         case PreTrainedTokenizerBase() as tokenizer:
             text = tokenizer.encode(
                 "Repeat this exactly: The quick brown fox jumps over the lazy dog.\n"
@@ -169,6 +173,7 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
             assert proposed[req_id] == continuation(known), (rejected, req_id)
 
 
+@pytest.mark.chips2
 def test_refuses_shorter_window(draft: Draft, standalone: Decoder) -> None:
     """A draft model must hold as long a context as the target serves."""
     assert standalone.model is not None
@@ -188,7 +193,11 @@ def test_refuses_another_vocabulary(draft: Draft) -> None:
     """A draft model must take the target's token IDs: Qwen3-Embedding-0.6B's 151669-token
     vocabulary is not Qwen3-0.6B's."""
     config = EngineArgs(
-        model="Qwen/Qwen3-Embedding-0.6B", runner="pooling", convert="embed", dtype="bfloat16"
+        model="Qwen/Qwen3-Embedding-0.6B",
+        revision=revision_of("Qwen/Qwen3-Embedding-0.6B"),
+        runner="pooling",
+        convert="embed",
+        dtype="bfloat16",
     ).create_engine_config()
     target = Decoder.load(config)
     assert refusal(lambda: Drafter.load(draft, target)) == "speculative_config.model"
@@ -200,6 +209,7 @@ def baseline() -> list[int]:
     starts on the same chips."""
     llm = LLM(
         model="Qwen/Qwen3-1.7B",
+        revision=revision_of("Qwen/Qwen3-1.7B"),
         dtype="bfloat16",
         max_model_len=2048,
         max_num_seqs=2,
@@ -220,6 +230,7 @@ def baseline() -> list[int]:
 def llm(_baseline: list[int]) -> Generator[LLM]:
     llm = LLM(
         model="Qwen/Qwen3-1.7B",
+        revision=revision_of("Qwen/Qwen3-1.7B"),
         dtype="bfloat16",
         max_model_len=2048,
         max_num_seqs=2,
@@ -229,6 +240,7 @@ def llm(_baseline: list[int]) -> Generator[LLM]:
         speculative_config={
             "method": "draft_model",
             "model": "Qwen/Qwen3-0.6B",
+            "revision": revision_of("Qwen/Qwen3-0.6B"),
             "num_speculative_tokens": 3,
         },
     )
@@ -245,6 +257,7 @@ def counter(llm: LLM, name: str) -> float:
     )
 
 
+@pytest.mark.chips2
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_keeps_greedy(llm: LLM, _baseline: list[int]) -> None:
     """Drafts keep the target's greedy tokens, and on copied text the target accepts most."""
@@ -257,6 +270,7 @@ def test_keeps_greedy(llm: LLM, _baseline: list[int]) -> None:
     assert drafted > 0 and accepted >= drafted / 2
 
 
+@pytest.mark.chips2
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_sampling_finishes(llm: LLM) -> None:
     """Rejection sampling finishes seeded requests drafted together."""

@@ -272,7 +272,6 @@ pub(super) mod tests {
 
     /// The image owns pinned copies in chip order, independent of the pageable source.
     #[test]
-    #[ignore = "requires page-locked host memory from /dev/dma_heap/system"]
     fn pins_prepared_bytes_in_chip_order() {
         let source = Source::from_host::<f32, Chips, Shape, m![Out, In]>(
             HostTensor::from_vec((0..16).map(|at| at as f32)),
@@ -291,51 +290,55 @@ pub(super) mod tests {
         assert!(image.pieces(4).is_err());
     }
 
-    /// A submitted image may span several runtime queue slots. Dropping its caller-owned
-    /// pieces must not cancel the later slots or release their pinned memory prematurely.
-    #[test]
-    #[ignore = "requires four explicitly selected RNGD chips and page-locked host memory"]
-    fn uploads_every_piece_when_an_image_exceeds_one_runtime_slot() {
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-        let parts = 70;
-        let len = parts * 8;
-        let expected: Vec<u8> = (0..4 * parts * 2)
-            .flat_map(|at| ((at * 17 % 251) as u32).to_le_bytes())
-            .collect();
-        let mut pieces = Vec::new();
-        for chip in 0..4 {
-            for part in 0..parts {
-                let mut bytes = HostBuffer::zero(8);
-                assert!(bytes.is_pinned());
-                let begin = chip * len + part * 8;
-                bytes.copy_from_slice(&expected[begin..begin + 8]);
-                pieces.push(Pinned {
-                    bytes,
-                    chip: Some(chip),
-                    at: part * 8,
-                });
+    mod chips4 {
+        use super::*;
+
+        /// A submitted image may span several runtime queue slots. Dropping its caller-owned
+        /// pieces must not cancel the later slots or release their pinned memory prematurely.
+        #[test]
+        fn uploads_every_piece_when_an_image_exceeds_one_runtime_slot() {
+            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+            let parts = 70;
+            let len = parts * 8;
+            let expected: Vec<u8> = (0..4 * parts * 2)
+                .flat_map(|at| ((at * 17 % 251) as u32).to_le_bytes())
+                .collect();
+            let mut pieces = Vec::new();
+            for chip in 0..4 {
+                for part in 0..parts {
+                    let mut bytes = HostBuffer::zero(8);
+                    assert!(bytes.is_pinned());
+                    let begin = chip * len + part * 8;
+                    bytes.copy_from_slice(&expected[begin..begin + 8]);
+                    pieces.push(Pinned {
+                        bytes,
+                        chip: Some(chip),
+                        at: part * 8,
+                    });
+                }
             }
+            let image = Image {
+                pieces,
+                len,
+                shards: Some(4),
+            };
+            let (buffer, completion) =
+                super::super::super::upload::issue(&mut device, &image).unwrap();
+            drop(image);
+            let pending = completion.is_some();
+            if let Some(completion) = completion {
+                completion.wait().unwrap();
+            }
+            let bytes = futures_executor::block_on(
+                buffer
+                    .slice(.., ..)
+                    .unwrap()
+                    .to_host(&mut device.pdma)
+                    .submit(),
+            )
+            .unwrap();
+            assert_eq!(&bytes[..], expected);
+            println!("280-piece pinned upload: async completion returned: {pending}");
         }
-        let image = Image {
-            pieces,
-            len,
-            shards: Some(4),
-        };
-        let (buffer, completion) = super::super::upload::issue(&mut device, &image).unwrap();
-        drop(image);
-        let pending = completion.is_some();
-        if let Some(completion) = completion {
-            completion.wait().unwrap();
-        }
-        let bytes = futures_executor::block_on(
-            buffer
-                .slice(.., ..)
-                .unwrap()
-                .to_host(&mut device.pdma)
-                .submit(),
-        )
-        .unwrap();
-        assert_eq!(&bytes[..], expected);
-        println!("280-piece pinned upload: async completion returned: {pending}");
     }
 }

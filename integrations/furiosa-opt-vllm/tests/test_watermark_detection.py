@@ -5,6 +5,7 @@ from collections.abc import Generator
 from typing import Final
 
 import pytest
+from conftest import revision_of
 from vllm import LLM, SamplingParams
 from vllm.v1.watermarking import GumbelWatermarkDetector
 
@@ -23,6 +24,7 @@ def llm() -> Generator[LLM]:
     # Without prefix caching, a rerun computes its prompts' logits as the first run did.
     llm = LLM(
         model="Qwen/Qwen3-0.6B",
+        revision=revision_of("Qwen/Qwen3-0.6B"),
         max_model_len=2048,
         max_num_seqs=2,
         enable_prefix_caching=False,

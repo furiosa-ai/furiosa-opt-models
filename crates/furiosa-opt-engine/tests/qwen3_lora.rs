@@ -257,7 +257,6 @@ fn distance(left: &[f32], right: &[f32]) -> f32 {
 /// Alone, a prompt's rows lie at most a quarter as far from the rows of the base model with its
 /// adapter merged into the weights as those lie from the base model's.
 #[test]
-#[ignore = "opens a device"]
 fn adapted_rows_match_merged_weights() {
     let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();

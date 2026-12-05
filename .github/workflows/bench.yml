@@ -5,8 +5,11 @@ name: bench
 on:
   workflow_call:
     inputs:
-      run: {description: '`pull-request`, `nightly` or `weekly`.', type: string, required: true}
-      measure: {description: 'Measure at all; a skipped bench still reports its required status.', type: boolean, default: true}
+      ref: {type: string, required: true}
+      fork: {description: Isolate caches from trusted runs., type: boolean}
+      scope: {description: '`pr` or `nightly`.', type: string, required: true}
+      image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
+      sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
 
 permissions: {contents: read, packages: read}
 
@@ -16,86 +19,122 @@ defaults:
     shell: bash
 
 env:
-  # A fork's code, which a maintainer approved but nobody trusts, gets caches of its own, so it
-  # cannot change what later runs of this repository read.
-  HF_HOME: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
-  UV_PYTHON_INSTALL_DIR: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
-  XDG_CACHE_HOME: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache' || '/root/.cache' }}
-  RUN: ${{ inputs.run }}
+  GH_TOKEN: ${{ github.token }}
+  TOOLCHAIN: nightly-2026-05-01
+  HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
+  FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
+  UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
+  XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
+  SCOPE: ${{ inputs.scope }}
 
 jobs:
   plan:
-    if: inputs.measure
     runs-on: ubuntu-latest
     outputs:
-      forward: ${{ steps.plan.outputs.forward }}
       served: ${{ steps.plan.outputs.served }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out inventory
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - id: plan
+          ref: ${{ inputs.ref }}
+      - name: Validate inputs and checked-out commit
+        env:
+          REF: ${{ inputs.ref }}
         run: |
-          inventory=.github/benchmarks.json
-          # A scheduled run measures the gate tier's checkpoints too, so one run holds every
-          # checkpoint's measurements.
-          echo "forward=$(jq -c '[.models[] | select(env.RUN != "pull-request" or .tier == "gate")
-            | .forward // empty]' "$inventory")" >> "$GITHUB_OUTPUT"
-          # A pull request serves the gate tier's checkpoints of a task with gate workloads, a
-          # scheduled run every checkpoint of a task with workloads; a checkpoint measured
-          # as another of its task compiles to its kernels and serves the same numbers.
-          echo "served=$(jq -L .github/actions/serving -c 'include "workloads";
-            . as $inventory | [.models[] | select(env.RUN != "pull-request" or .tier == "gate")
-            | select($inventory.tasks[.task].serving[env.RUN | workload]) | . as $row
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
+            exit 1
+          fi
+      - name: Select serving checkpoints
+        id: plan
+        run: |
+          # Within a task, a checkpoint that shares kernels also shares serving measurements.
+          echo "served=$(jq -c '
+            . as $inventory | [.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
+            | select($inventory.tasks[.task].serving[env.SCOPE] | length > 0) | . as $row
             | select(all($inventory.models[] | select(.id == $row.measured_as); .task != $row.task))
-            | .id]' "$inventory")" >> "$GITHUB_OUTPUT"
+            | .id]' docs/models/inventory.json)" >> "$GITHUB_OUTPUT"
 
-  forward:
-    needs: plan
-    if: needs.plan.outputs.forward != '[]'
+  kernel-forward:
     runs-on: furiosa-opt-models-rngd4-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
     container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
+      image: ${{ inputs.image }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out sources
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: astral-sh/setup-uv@v7
+          ref: ${{ inputs.ref }}
+      - name: Validate inputs and checked-out commit
+        env:
+          REF: ${{ inputs.ref }}
+          IMAGE: ${{ inputs.image }}
+          SDK_SOURCE: ${{ inputs.sdk-source }}
+        run: |
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
+            exit 1
+          fi
+          if [[ ! $IMAGE =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid runner image '$IMAGE'." >&2
+            exit 1
+          fi
+          if [[ ! $SDK_SOURCE =~ ^(release|artifact)$ ]]; then
+            echo "::error::Invalid sdk-source '$SDK_SOURCE'." >&2
+            exit 1
+          fi
+      - name: Install SDK
+        uses: ./.github/actions/build/toolchain
+        with:
+          sdk-source: ${{ inputs.sdk-source }}
+      - name: Set up nextest
+        uses: ./.github/actions/build/nextest
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-          cache-local-path: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - uses: ./.github/actions/checkpoints
+          cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
+      - name: Fetch forward checkpoints
+        uses: ./.github/actions/test/checkpoints
         with:
-          run: ${{ inputs.run }}
-      - uses: actions/download-artifact@v4
+          scope: ${{ inputs.scope }}
+      - name: Download Rust test archive
+        uses: actions/download-artifact@v4
         with:
-          name: build-engine
-          path: products
-      - run: |
-          tar xzf products/products.tar.gz -C products
-          mapfile -t cases < <(jq -r '.[]' <<< "$CASES")
-          # The binding's test binaries load the Python library; the forward tests start no interpreter.
-          export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          # Measured tests run alone so that no other test disturbs their timing; they open a
-          # device, so they run only when asked for.
-          for binary in products/tests/*; do
-            "$binary" "${cases[@]}" --include-ignored --test-threads 1
-          done
+          name: build-rust
+      - name: Select forward tests and locate libpython
+        id: forward
+        run: |
+          cases=$(jq -er '[.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
+            | .forward // empty | "test(=\(.))"] | select(length > 0) | join(" | ")' docs/models/inventory.json)
+          echo "cases=$cases" >> "$GITHUB_OUTPUT"
+          echo "lib=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}" >> "$GITHUB_OUTPUT"
+      - name: Measure forward tests
         env:
-          CASES: ${{ needs.plan.outputs.forward }}
+          CASES: ${{ steps.forward.outputs.cases }}
+          LD_LIBRARY_PATH: ${{ steps.forward.outputs.lib }}
           FURIOSA_OPT_PROFILE: info
-      - uses: actions/upload-artifact@v4
+        run: cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 1 -E "test(/_forward$/) & ($CASES)"
+      - name: Upload forward traces
+        uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: trace-forward
+          name: measure-forward
           path: trace/
+          overwrite: true
           if-no-files-found: ignore
           retention-days: 7
 
@@ -109,53 +148,117 @@ jobs:
       matrix:
         checkpoint: ${{ fromJSON(needs.plan.outputs.served) }}
     runs-on: furiosa-opt-models-rngd4-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
     container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
+      image: ${{ inputs.image }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    # The longest daily sweep takes about 30 minutes and the longest weekly one about 90.
-    timeout-minutes: ${{ inputs.run == 'weekly' && 150 || 60 }}
+    timeout-minutes: ${{ inputs.scope == 'nightly' && 150 || 60 }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out inventory
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: astral-sh/setup-uv@v7
+          ref: ${{ inputs.ref }}
+      - name: Validate inputs and checked-out commit
+        env:
+          REF: ${{ inputs.ref }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
+            exit 1
+          fi
+          if [[ ! $IMAGE =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid runner image '$IMAGE'." >&2
+            exit 1
+          fi
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-          cache-local-path: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - uses: ./.github/actions/checkpoints
+          cache-local-path: ${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
+      - name: Fetch serving checkpoint
+        uses: ./.github/actions/test/checkpoints
         with:
-          run: ${{ inputs.run }}
-      - uses: actions/download-artifact@v4
+          scope: ${{ inputs.scope }}
+          checkpoint: ${{ matrix.checkpoint }}
+      - name: Download wheels
+        uses: actions/download-artifact@v4
         with:
           name: build-wheel
           path: products
-      - run: |
+      - name: Install serving dependencies
+        run: |
           tar xzf products/products.tar.gz -C products
           # The serving sweep writes its summary with pandas, which vLLM does not install.
           uv pip install --torch-backend cpu products/furiosa_opt_{engine,vllm}-*.whl pandas
-      - uses: ./.github/actions/serving
-        with:
-          run: ${{ inputs.run }}
-          checkpoints: ${{ matrix.checkpoint }}
-      - uses: actions/upload-artifact@v4
+      - name: Sweep serving concurrency
+        env:
+          CHECKPOINT: ${{ matrix.checkpoint }}
+          VLLM_ENABLE_V1_MULTIPROCESSING: '0'
+        run: |
+          inventory=docs/models/inventory.json
+          row=$(jq -cer --arg id "$CHECKPOINT" '.models[] | select(.id == $id)' "$inventory")
+          task=$(jq -cer --argjson row "$row" '.tasks[$row.task]' "$inventory")
+          workloads=$(jq -c '.serving[env.SCOPE][]' <<< "$task")
+          rev=$(jq -er '.revision' <<< "$row")
+          if [[ ! $rev =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected 40-hex revision for $CHECKPOINT in $inventory, got '$rev'." >&2
+            exit 1
+          fi
+          serve=$(jq -c --argjson row "$row" --arg rev "$rev" '.serve + ($row.serve // []) + ["--revision", $rev]' <<< "$task")
+          config=$(uvx --from huggingface-hub hf download "$CHECKPOINT" config.json --revision "$rev" --quiet)
+          snapshot=$(dirname "$config")
+          if [[ $serve == *'{checkpoint}'* ]]; then
+            serve=$(jq -c --arg snapshot "$snapshot" 'map(split("{checkpoint}") | join($snapshot))' <<< "$serve")
+          fi
+          context=$(jq -er --argjson serve "$serve" '
+            [.max_position_embeddings // .text_config.max_position_embeddings | numbers]
+            + [$serve | index("--max-model-len") // empty | $serve[. + 1] | tonumber | select(. > 0)]
+            | min | numbers' "$config")
+          serve=$(jq -r '@sh' <<< "$serve")
+          model="${CHECKPOINT,,}"
+          directory="sweep/${model/\//--}"
+          while IFS= read -r workload; do
+            lengths=$(jq -r '[.input, .output | values] | map(tostring) | join("-")' <<< "$workload")
+            if (( $(jq '.input + (.output // 0)' <<< "$workload") > context )); then
+              echo "::notice::$CHECKPOINT serves $context tokens, short of the $lengths workload."
+              continue
+            fi
+            jq --slurpfile inventory "$inventory" '$inventory[0].sweep as $w | .widths | map({max_concurrency: .,
+              num_prompts: ([$w.minimum_prompts, $w.waves * .] | max), num_warmups: ($w.warmup_waves * .)})' <<< "$workload" > widths.json
+            bench=$(jq -r --argjson w "$workload" --arg tokenizer "$snapshot" '.bench
+              + ["--tokenizer", $tokenizer, "--random-input-len", "\($w.input)"]
+              + if $w.output then ["--random-output-len", "\($w.output)"] else [] end
+              | @sh' <<< "$task")
+            python3 -m vllm.benchmarks.sweep.serve --output-dir "$directory" --experiment-name "$lengths" --num-runs 1 \
+              --bench-params widths.json \
+              --serve-cmd "vllm serve $CHECKPOINT $serve" \
+              --bench-cmd "vllm bench serve --model $CHECKPOINT $bench"
+          done <<< "$workloads"
+      - name: Upload serving sweeps
+        uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: sweep-${{ strategy.job-index }}
+          name: measure-serving-${{ strategy.job-index }}
           path: sweep/
+          overwrite: true
           if-no-files-found: ignore
           retention-days: 7
 
-  # The one status the branch requires of a bench: it passes when every measuring job passed or had
-  # nothing to measure.
   run:
-    needs: [plan, forward, serving]
+    needs: [plan, kernel-forward, serving]
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
-      - run: |
-          echo '${{ toJSON(needs) }}' | jq -e 'all(.[]; .result == "success" or .result == "skipped")'
+      - name: Check measurement results
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"

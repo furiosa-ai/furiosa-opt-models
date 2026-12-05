@@ -16,6 +16,14 @@ if TYPE_CHECKING:
     from conftest import Row
 
 TASK = "text"
+METRICS_FLAGS: Final = ["--enable-per-request-metrics", "--max-model-len", "1024"]
+HERMES_FLAGS: Final = [
+    "--enable-auto-tool-choice",
+    "--tool-call-parser",
+    "hermes",
+    "--max-model-len",
+    "1024",
+]
 TOOL: Final = {
     "type": "function",
     "function": {
@@ -30,23 +38,21 @@ TOOL: Final = {
 }
 
 
+def rows_for(name: str, rows: list[Row]) -> list[Row]:
+    """Select chat and Hermes-tool rows from inventory metadata without loading tokenizers."""
+    if name == "test_calls_tool":
+        return [row for row in rows if row.get("tools") == "hermes"]
+    if name == "test_reports_metrics":
+        return [row for row in rows if row.get("chat")]
+    return rows
+
+
 @pytest.fixture(scope="module")
-def serving(row: Row) -> list[str]:
-    """Hermes tool calls, which a checkpoint's chat template writes as `<tool_call>` blocks."""
-    from transformers import AutoTokenizer
-
-    if "<tool_call>" not in (AutoTokenizer.from_pretrained(row["id"]).chat_template or ""):
-        pytest.skip("the checkpoint's chat template writes no Hermes tool calls")
-    return [
-        "--enable-auto-tool-choice",
-        "--tool-call-parser",
-        "hermes",
-        "--enable-per-request-metrics",
-        "--max-model-len",
-        "1024",
-    ]
+def serving(request: pytest.FixtureRequest) -> list[str]:
+    return list(request.param)
 
 
+@pytest.mark.parametrize("serving", [HERMES_FLAGS], ids=["hermes"], indirect=True, scope="module")
 @pytest.mark.parametrize(
     "choice", ["required", {"type": "function", "function": {"name": "weather"}}]
 )
@@ -76,6 +82,7 @@ def test_calls_tool(server: str, row: Row, choice: object) -> None:
     assert "city" in json.loads(call.function.arguments)
 
 
+@pytest.mark.parametrize("serving", [METRICS_FLAGS], ids=["metrics"], indirect=True, scope="module")
 @pytest.mark.feature("Per-request metrics")
 def test_reports_metrics(server: str, row: Row) -> None:
     """Each response carries its own first-token time and decode rate."""

@@ -556,34 +556,41 @@ mod device_tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn prepared_request_metadata_drives_all_three_consumers() {
-        let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-        let weight = HostTensor::<bf16, m![Width]>::from_vec(vec![bf16::from_f32(1.); Width::SIZE])
+    mod chips4 {
+        use super::*;
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn prepared_request_metadata_drives_all_three_consumers() {
+            let _lease = DEVICE.lock().await;
+            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+            let weight =
+                HostTensor::<bf16, m![Width]>::from_vec(vec![bf16::from_f32(1.); Width::SIZE])
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap();
+            let norm = Norm::new(Weight::new(weight));
+            // Scale -1 makes the norm output exactly the shift. Select a different up
+            // operand for each stream so an incorrect modulation table row is observable.
+            let shift = HostTensor::<bf16, m![Group, Width]>::from_vec(
+                [4., 1., 8., 8., 8., 2.].into_iter().flat_map(|up| {
+                    (0..Width::SIZE)
+                        .map(move |lane| bf16::from_f32(if lane < 128 { 1. } else { up }))
+                }),
+            )
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let norm = Norm::new(Weight::new(weight));
-        // Scale -1 makes the norm output exactly the shift. Select a different up
-        // operand for each stream so an incorrect modulation table row is observable.
-        let shift = HostTensor::<bf16, m![Group, Width]>::from_vec(
-            [4., 1., 8., 8., 8., 2.].into_iter().flat_map(|up| {
-                (0..Width::SIZE).map(move |lane| bf16::from_f32(if lane < 128 { 1. } else { up }))
-            }),
-        )
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let scale = HostTensor::<bf16, m![Group, Width]>::from_vec(vec![
-            bf16::from_f32(-1.);
-            Group::SIZE * Width::SIZE
-        ])
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let tables: Modulation = (shift, scale);
-        run::<Twenty>(&mut device, &norm, &tables, 2048, &[77, 2048, 129, 77]).await;
-        run::<Nineteen>(&mut device, &norm, &tables, 1202, &[1202]).await;
+            let scale = HostTensor::<bf16, m![Group, Width]>::from_vec(vec![
+                bf16::from_f32(-1.);
+                Group::SIZE
+                    * Width::SIZE
+            ])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+            let tables: Modulation = (shift, scale);
+            run::<Twenty>(&mut device, &norm, &tables, 2048, &[77, 2048, 129, 77]).await;
+            run::<Nineteen>(&mut device, &norm, &tables, 1202, &[1202]).await;
+        }
     }
 }

@@ -2,94 +2,228 @@ name: test
 
 on:
   workflow_call:
+    inputs:
+      ref: {type: string, required: true}
+      fork: {description: Isolate caches from trusted runs., type: boolean}
+      scope: {description: '`pr` or `nightly`.', type: string, required: true}
+      image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
+      sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
 
 permissions: {contents: read, packages: read}
 
-# A job container runs a step with `sh` unless told otherwise, and the steps are bash.
 defaults:
   run:
     shell: bash
 
 env:
-  # A fork's code, which a maintainer approved but nobody trusts, gets caches of its own, so it
-  # cannot change what later runs of this repository read.
-  HF_HOME: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
+  GH_TOKEN: ${{ github.token }}
+  TOOLCHAIN: nightly-2026-05-01
+  HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
+  FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
+  XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
+  UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
 
 jobs:
-  run:
-    if: github.event_name == 'pull_request'
-    runs-on: furiosa-opt-models-rngd4-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+  device:
+    runs-on: furiosa-opt-models-rngd8-container
     container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
+      image: ${{ inputs.image }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    # A runner without the checkpoints cached downloads the gate tier first, several minutes.
-    timeout-minutes: 60
+    timeout-minutes: 65
     steps:
-      # The inventory and actions come from the tree the test binaries were built from.
-      - uses: actions/checkout@v4
+      - name: Check out sources
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-      - uses: astral-sh/setup-uv@v7
+          ref: ${{ inputs.ref }}
+      - name: Validate inputs and count RNGD chips
+        id: env
+        env:
+          REF: ${{ inputs.ref }}
+          SCOPE: ${{ inputs.scope }}
+          IMAGE: ${{ inputs.image }}
+          SDK_SOURCE: ${{ inputs.sdk-source }}
+        run: |
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
+            exit 1
+          fi
+          if [[ ! $IMAGE =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid runner image '$IMAGE'." >&2
+            exit 1
+          fi
+          if [[ ! $SDK_SOURCE =~ ^(release|artifact)$ ]]; then
+            echo "::error::Invalid sdk-source '$SDK_SOURCE'." >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          chips=0
+          for dev in /dev/rngd/*; do
+            if [[ ${dev##*/} =~ ^npu([0-9]+)mgmt$ ]]; then chips=$((chips + 1)); fi
+          done
+          if (( chips < 8 )); then
+            echo "::error::Expected at least 8 RNGD management devices under /dev/rngd, found $chips." >&2
+            exit 1
+          fi
+          echo "chips=$chips" >> "$GITHUB_OUTPUT"
+      - name: Install SDK
+        uses: ./.github/actions/build/toolchain
+        with:
+          sdk-source: ${{ inputs.sdk-source }}
+      - name: Set up nextest
+        uses: ./.github/actions/build/nextest
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-          cache-local-path: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - uses: ./.github/actions/checkpoints
-      - uses: actions/download-artifact@v4
+      - name: Fetch checkpoints
+        uses: ./.github/actions/test/checkpoints
         with:
-          pattern: build-*
+          scope: nightly
+      - name: Fetch ancillary framework test checkpoints
+        run: |
+          # Prefetch non-inventory test pins so parallel pytest workers can run with HF_HUB_OFFLINE=1.
+          uvx --from huggingface-hub hf download unsloth/gemma-4-12b-it-NVFP4 \
+            --revision b1f649734b34aa5575b03d186abd1b9be3d0d5c4
+          uvx --from huggingface-hub hf download furiosa-ai/Qwen3-8B-FP8 \
+            --revision 7219d1f03ad971c5bff7d3310c6b16a5882809f9 --include 'config.json'
+          uvx --from huggingface-hub hf download mistralai/Mistral-7B-v0.1 \
+            --revision 27d67f1b5f57dc0953326b2601d68371d40ea8da --include 'config.json' --include 'tokenizer*'
+          uvx --from huggingface-hub hf download hf-internal-testing/tiny-random-MambaForCausalLM \
+            --revision 37d9497313482d89fc4fdd3f5f12163a1f12be7a --include 'config.json'
+      - name: Download Rust test archive
+        uses: actions/download-artifact@v4
+        with:
+          name: build-rust
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          name: build-wheel
           path: products
-      - run: |
-          for archive in products/*/products.tar.gz; do tar xzf "$archive" -C "$(dirname "$archive")"; done
-          # The engine's binding tests embed this interpreter, which links it and imports numpy.
-          uv pip install numpy
-          export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          export PYTHONHOME="$(python -c 'import sys; print(sys.base_prefix)')"
-          export PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-          # Forward tests run alone in the bench workflow, which measures them.
-          mapfile -t skip < <(jq -r '.models[].forward // empty | "--skip", .' .github/benchmarks.json)
-          # A shard a chip; a test whose device failed to reserve its chips, which a sibling shard
-          # held, runs again alone. Every binary runs, so one run reports all of its failures.
-          reserved='Device[(]Reserved[(]|reserving npu[0-9]+:'
-          failed=()
-          for binary in products/*/tests/*; do
-            mapfile -t tests < <("$binary" "${skip[@]}" --list --format terse | sed -n 's/: test$//p')
-            [ ${#tests[@]} -gt 0 ] || continue
-            for shard in $(seq 0 $((SHARDS - 1))); do
-              mapfile -t mine < <(printf '%s\n' "${tests[@]}" | awk -v n="$SHARDS" -v s="$shard" 'NR % n == s')
-              [ ${#mine[@]} -gt 0 ] || continue
-              (
-                status=0
-                "$binary" --exact "${mine[@]}" --test-threads 1 > "shard-$shard.log" 2>&1 || status=$?
-                echo "$status" > "shard-$shard.status"
-              ) &
-            done
-            wait
-            refused=()
-            for log in shard-*.log; do
-              cat "$log"
-              mapfile -t named < <(awk -v r="$reserved" '
-                /^---- .* stdout ----$/ { name = $2 } $0 ~ r && name { print name; name = "" }' "$log")
-              mapfile -t broken < <(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log" |
-                grep -vxF -f <(printf '%s\n' "${named[@]}" | grep .) || true)
-              refused+=("${named[@]}")
-              [ ${#broken[@]} -eq 0 ] || failed+=("$binary: ${broken[*]}")
-              # A shard that exits failing but names no failed test crashed or timed out.
-              if [ "$(cat "${log%.log}.status")" -ne 0 ] && [ ${#broken[@]} -eq 0 ] && [ ${#named[@]} -eq 0 ]; then
-                failed+=("$binary: ${log%.log} exited without a test result")
-              fi
-            done
-            rm -f shard-*.log shard-*.status
-            if [ ${#refused[@]} -gt 0 ]; then
-              "$binary" --exact "${refused[@]}" --test-threads 1 || failed+=("$binary: ${refused[*]}")
-            fi
-          done
-          [ ${#failed[@]} -eq 0 ] || { printf 'failed: %s\n' "${failed[@]}"; exit 1; }
+      - name: Install numpy for Rust binding tests
+        run: |
+          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" numpy
+      - name: Unpack wheels
+        id: wheels
+        run: tar xzf products/products.tar.gz -C products
+
+      - name: Run Rust device tests
+        id: rust
+        timeout-minutes: 20
         env:
+          CHIPS: ${{ steps.env.outputs.chips }}
           FURIOSA_OPT_PROFILE: info
-          # The runner's chips.
-          SHARDS: '4'
+        run: |
+          libdir=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+          pyhome=$(python -c 'import sys; print(sys.base_prefix)')
+          purelib=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          export LD_LIBRARY_PATH="${libdir}:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
+          [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
+          status=0
+          for n in 1 2 4 8; do
+            class="test(/::chips$n::/)"
+            empty=()
+            if (( n == 1 )); then class='not test(/::chips(2|4|8)::/)'; else empty=(--no-tests=pass); fi
+            FURIOSA_TEST_CHIPS=$n cargo nextest run --profile ci --archive-file rust.tar.zst \
+              --workspace-remap . --test-threads "$((10#$CHIPS / n))" "${empty[@]}" -E "$class" || status=$?
+          done
+          if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
+          exit "$status"
+
+      - name: Run vLLM device tests
+        id: vllm
+        if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 20
+        env:
+          CHIPS: ${{ steps.env.outputs.chips }}
+          HF_HUB_OFFLINE: '1'
+          SCOPE: ${{ inputs.scope }}
+          UV_TORCH_BACKEND: cpu
+          UV_PRERELEASE: if-necessary-or-explicit
+        run: |
+          [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
+          uv venv --python 3.11 .venv-vllm
+          uv pip install --python .venv-vllm/bin/python products/furiosa_opt_engine-*.whl \
+            "$(compgen -G 'products/furiosa_opt_vllm-*.whl')[test]"
+          export PATH="$PWD/.venv-vllm/bin:$PATH"
+          status=0
+          for n in 1 2 4 8; do
+            marker="chips$n"
+            (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
+            code=0
+            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((10#$CHIPS / n))" --max-worker-restart=0 \
+              --dist loadgroup --durations=15 integrations/furiosa-opt-vllm/tests || code=$?
+            # A class above one chip may have no tests; an empty one-chip class is a failure.
+            (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
+          done
+          if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
+          exit "$status"
+
+      - name: Run SGLang device tests
+        id: sglang
+        if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 20
+        env:
+          CHIPS: ${{ steps.env.outputs.chips }}
+          HF_HUB_OFFLINE: '1'
+          SCOPE: ${{ inputs.scope }}
+          UV_TORCH_BACKEND: cpu
+          UV_PRERELEASE: allow
+        run: |
+          [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
+          uv venv --python 3.11 .venv-sglang
+          uv pip install --python .venv-sglang/bin/python products/furiosa_opt_engine-*.whl \
+            "$(compgen -G 'products/furiosa_opt_sglang-*.whl')[test]"
+          export PATH="$PWD/.venv-sglang/bin:$PATH"
+          status=0
+          for n in 1 2 4 8; do
+            marker="chips$n"
+            (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
+            code=0
+            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((10#$CHIPS / n))" --max-worker-restart=0 \
+              --dist loadgroup --durations=15 integrations/furiosa-opt-sglang/tests || code=$?
+            # A class above one chip may have no tests; an empty one-chip class is a failure.
+            (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
+          done
+          if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
+          exit "$status"
+
+      - name: Verify all three suites completed
+        if: ${{ !cancelled() }}
+        env:
+          RUST_OUTCOME: ${{ steps.rust.outcome }}
+          RUST_COMPLETED: ${{ steps.rust.outputs.completed }}
+          VLLM_OUTCOME: ${{ steps.vllm.outcome }}
+          VLLM_COMPLETED: ${{ steps.vllm.outputs.completed }}
+          SGLANG_OUTCOME: ${{ steps.sglang.outcome }}
+          SGLANG_COMPLETED: ${{ steps.sglang.outputs.completed }}
+        run: |
+          verify() {
+            local suite=$1 outcome=$2 completed=$3
+            if [[ $outcome != success || $completed != true ]]; then
+              echo "::error::$suite did not complete cleanly (outcome='$outcome', completed='$completed')." >&2
+              exit 1
+            fi
+          }
+          verify rust "$RUST_OUTCOME" "$RUST_COMPLETED"
+          verify vllm "$VLLM_OUTCOME" "$VLLM_COMPLETED"
+          verify sglang "$SGLANG_OUTCOME" "$SGLANG_COMPLETED"
+
+  run:
+    needs: device
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check test results
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'all(.[]; . == "success")' <<< "$RESULTS"

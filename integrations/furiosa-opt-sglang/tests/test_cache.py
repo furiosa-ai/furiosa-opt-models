@@ -174,6 +174,7 @@ def copy_blocks() -> None:
 
     import huggingface_hub
     import torch
+    from test_server import revision_of
     from transformers import AutoConfig
 
     import furiosa_opt_engine as engine
@@ -181,8 +182,8 @@ def copy_blocks() -> None:
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 
     # Hub overloads include untyped progress and user-agent parameters.
-    download = cast("Callable[[str], str]", huggingface_hub.snapshot_download)
-    directory = download("Qwen/Qwen3-1.7B")
+    download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
+    directory = download("Qwen/Qwen3-1.7B", revision=revision_of("Qwen/Qwen3-1.7B"))
     config = AutoConfig.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))
     decoder = Decoder.load(
@@ -213,6 +214,7 @@ def follow_layout() -> None:
     import huggingface_hub
     import numpy as np
     import torch
+    from test_server import revision_of
     from transformers import AutoConfig, AutoTokenizer
 
     import furiosa_opt_engine as engine
@@ -220,8 +222,8 @@ def follow_layout() -> None:
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 
     # Hub overloads include untyped progress and user-agent parameters.
-    download = cast("Callable[[str], str]", huggingface_hub.snapshot_download)
-    directory = download("Qwen/Qwen3-0.6B")
+    download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
+    directory = download("Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B"))
     config = AutoConfig.from_pretrained(directory)
     tokenizer = AutoTokenizer.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))

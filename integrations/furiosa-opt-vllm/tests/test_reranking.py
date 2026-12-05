@@ -43,8 +43,10 @@ def test_reranking_matches_transformers(row: dict[str, Any], llm: "LLM") -> None
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(row["id"])
-    reference = AutoModelForCausalLM.from_pretrained(row["id"], dtype=torch.bfloat16).eval()
+    tokenizer = AutoTokenizer.from_pretrained(row["id"], revision=row.get("revision"))
+    reference = AutoModelForCausalLM.from_pretrained(
+        row["id"], revision=row.get("revision"), dtype=torch.bfloat16
+    ).eval()
     expected = []
     with torch.inference_mode():
         for document in DOCUMENTS:

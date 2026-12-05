@@ -9,13 +9,13 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from http.client import HTTPResponse
 from pathlib import Path
-from typing import Final, NotRequired, TypedDict
+from typing import Any, Final, NotRequired, TypedDict
 
 import pytest
 import torch
 from huggingface_hub import snapshot_download
 from safetensors.torch import load, save
-from test_server import DEFAULT, EMBEDDING, TEXT, TOP, Chips, served
+from test_server import DEFAULT, EMBEDDING, TEXT, TOP, Chips, revision_of, served
 from test_server import chips as chips
 from test_server import plugin as plugin
 from test_server import server as serving
@@ -55,8 +55,9 @@ def test_preserves_long_prompt(server: Callable[..., HTTPResponse]) -> None:
     assert answers == expected
 
 
+@pytest.mark.chips2
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
-@pytest.mark.skip(reason="pending: a line split over two chips, and the scores of its tokens")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 @pytest.mark.parametrize(
     "row",
     [row for row in TEXT if row["id"] == "RedHatAI/Mistral-Nemo-Instruct-2407-FP8"],
@@ -101,10 +102,24 @@ DETERMINISTIC: Final = [
     "--max-running-requests",
     "16",
 ]
+
+
+def scoped(rows: list[dict[str, Any]], checkpoint: str, flags: list[str]) -> Any:
+    """The server parameter for `checkpoint` with `flags`, skipped only in PR scope if absent."""
+    row = next((row for row in rows if row["id"] == checkpoint), None)
+    if row is None:
+        if os.getenv("SCOPE") == "pr":
+            return pytest.param(
+                None, marks=pytest.mark.skip(reason=f"{checkpoint} is outside PR scope")
+            )
+        raise LookupError(f"{checkpoint} is missing from the nightly inventory")
+    return row | {"flags": flags}
+
+
 # The context holds the 1,100-token prompt beside whose last rows the cached prefix prefills.
-POOLING: Final = next(row for row in EMBEDDING if row["id"] == "Qwen/Qwen3-Embedding-0.6B") | {
-    "flags": [*DETERMINISTIC, "--context-length", "2048"]
-}
+POOLING: Final = scoped(
+    EMBEDDING, "Qwen/Qwen3-Embedding-0.6B", [*DETERMINISTIC, "--context-length", "2048"]
+)
 REQUEST: Final = [100, 101, 102, 103] * 25
 LONGEST: Final = [200, 201, 202, 203] * 275
 GREEDY: Final = {"temperature": 0, "max_new_tokens": 8, "ignore_eos": True}
@@ -147,63 +162,21 @@ def pooled(
     return [(bits(item["pooled_hidden_state"]), bits(item["embedding"])) for item in items]
 
 
-@pytest.mark.feature("Batch invariance")
-@pytest.mark.feature("Text generation")
-@pytest.mark.parametrize(
-    ("server", "workload", "tokens"),
-    [
+def _deterministic_servers(extra: tuple[str, ...] = ()) -> list[Any]:
+    return [
         pytest.param(
             parameter.values[0]
-            | {
-                "flags": [
-                    *parameter.values[0].get("flags", []),
-                    *DETERMINISTIC,
-                    *flags,
-                ],
-            },
-            workload,
-            tokens,
+            | {"flags": [*parameter.values[0].get("flags", []), *DETERMINISTIC, *extra]},
             marks=parameter.marks,
-            id=f"{parameter.id}-{name}",
+            id=parameter.id,
         )
         for parameter in served(TEXT)
-        for name, workload, tokens, flags in [
-            *(
-                (f"{before}-{after}", ("input_ids", batch(before, after)[0]), 8, [])
-                for before, after in (
-                    ("long", "short"),
-                    ("short", "long"),
-                    ("long", "long"),
-                    ("short", "short"),
-                )
-            ),
-            (
-                "two-prompts",
-                (
-                    "text",
-                    [
-                        "The capital of France is",
-                        "You are a helpful assistant. Answer briefly. "
-                        + "The largest planet in our solar system is",
-                    ],
-                ),
-                16,
-                ["--chunked-prefill-size", "32", "--max-running-requests", "2"],
-            ),
-        ]
-    ],
-    indirect=["server"],
-)
-def test_tokens_keep_bits(
-    server: Callable[..., HTTPResponse],
-    workload: tuple[str, list[list[int]] | list[str]],
-    tokens: int,
+    ]
+
+
+def _assert_tokens_keep_bits(
+    server: Callable[..., HTTPResponse], prompts: list[list[int]], tokens: int
 ) -> None:
-    """Invariant attention preserves each prompt's greedy tokens across batch compositions."""
-    field, prompts = workload
-    if field == "text":
-        with server("/v1/tokenize", {"prompt": prompts}) as response:
-            prompts = json.load(response)["tokens"]
     params = GREEDY | {"max_new_tokens": tokens}
     alone = []
     for prompt in prompts:
@@ -213,6 +186,33 @@ def test_tokens_keep_bits(
     flush(server)
     with server("/generate", {"input_ids": prompts, "sampling_params": params}) as response:
         assert [item["output_ids"] for item in json.load(response)] == alone
+
+
+@pytest.mark.feature("Batch invariance")
+@pytest.mark.feature("Text generation")
+@pytest.mark.parametrize("server", _deterministic_servers(), indirect=True)
+@COMPOSITIONS
+def test_tokens_keep_bits(server: Callable[..., HTTPResponse], before: str, after: str) -> None:
+    """Invariant attention preserves each prompt's greedy tokens across batch compositions."""
+    _assert_tokens_keep_bits(server, batch(before, after)[0], tokens=8)
+
+
+@pytest.mark.feature("Batch invariance")
+@pytest.mark.feature("Text generation")
+@pytest.mark.parametrize(
+    "server",
+    _deterministic_servers(("--chunked-prefill-size", "32", "--max-running-requests", "2")),
+    indirect=True,
+)
+def test_two_prompts_keep_bits(server: Callable[..., HTTPResponse]) -> None:
+    """Invariant attention preserves greedy tokens for two text prompts under chunked prefill."""
+    texts = [
+        "The capital of France is",
+        "You are a helpful assistant. Answer briefly. The largest planet in our solar system is",
+    ]
+    with server("/v1/tokenize", {"prompt": texts}) as response:
+        prompts: list[list[int]] = json.load(response)["tokens"]
+    _assert_tokens_keep_bits(server, prompts, tokens=16)
 
 
 @pytest.mark.feature("Batch invariance")
@@ -249,7 +249,7 @@ GENERATED: Final = 16
 def files(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A copy of the checkpoint, whose files the tests rewrite."""
     copy = tmp_path_factory.mktemp("checkpoint") / "Qwen3-0.6B"
-    _ = shutil.copytree(snapshot_download(SLEEPING), copy)
+    _ = shutil.copytree(snapshot_download(SLEEPING, revision=revision_of(SLEEPING)), copy)
     return copy
 
 
@@ -257,7 +257,9 @@ def files(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def swapped(files: Path, tokens: tuple[int, int]) -> Generator[None]:
     """The checkpoint's weight file with the token table rows of `tokens` swapped, until the block
     ends: weights of the same names and shapes that read each token as the other."""
-    [original] = Path(snapshot_download(SLEEPING)).glob("*.safetensors")
+    [original] = Path(snapshot_download(SLEEPING, revision=revision_of(SLEEPING))).glob(
+        "*.safetensors"
+    )
     tensors = load(original.read_bytes())
     for name in ("model.embed_tokens.weight", "lm_head.weight"):
         rows = tensors[name]
@@ -341,7 +343,7 @@ def test_releases_the_memory_of_each_tag(
     weights then load into theirs, taking no more than they freed."""
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    config = AutoConfig.from_pretrained(SLEEPING)
+    config = AutoConfig.from_pretrained(SLEEPING, revision=revision_of(SLEEPING))
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
     # The distinct weights in BF16, a head tied to the token table once.
@@ -351,7 +353,12 @@ def test_releases_the_memory_of_each_tag(
     monkeypatch.setenv(
         "PYTHONPATH", os.pathsep.join([str(PROBE), os.environ.get("PYTHONPATH", "")])
     )
-    row = {"id": SLEEPING, "task": "text", "flags": ["--enable-memory-saver"]}
+    row = {
+        "id": SLEEPING,
+        "revision": revision_of(SLEEPING),
+        "task": "text",
+        "flags": ["--enable-memory-saver"],
+    }
     with chips.serve(tmp_path_factory, row) as send:
 
         def available() -> int:

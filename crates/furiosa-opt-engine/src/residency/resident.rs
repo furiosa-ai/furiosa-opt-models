@@ -531,299 +531,302 @@ mod tests {
         assert_eq!(parameters[0].1, "second.weight");
     }
 
-    /// The exact typed tree is lent to real four-chip work; eviction through another view then
-    /// frees the shared copy, and the same host source can run another request after reloading.
-    #[test]
-    #[ignore = "requires four explicitly selected RNGD chips and page-locked host memory"]
-    fn lends_a_typed_tree_to_tracked_device_work_and_reloads() {
-        let (device, owner) = hardware();
-        let resident = Resident::<Weight<Hbm>>::new(weight(3.5));
-        let view = resident.clone();
-        resident.pin().unwrap();
-        let place = |source: &super::super::source::Source| {
-            super::super::upload::place(&mut device.lock().unwrap(), source)
-        };
-        let issue = |image: &super::super::source::Image| {
-            super::super::upload::issue(&mut device.lock().unwrap(), image)
-        };
-        let destination = Destination {
-            owner: owner.clone(),
-            place: &place,
-            issue: &issue,
-        };
-        for _ in 0..2 {
-            resident.to_hbm(&destination).unwrap();
-            let ready =
-                futures_executor::block_on(resident.admit(&owner).unwrap().landed()).unwrap();
-            let output = ready
-                .launch(&mut device.lock().unwrap(), |launches, tree| {
-                    launches.forward(tree, crate::forward_four, (), &mut (), ())
-                })
-                .unwrap();
-            view.to_host().unwrap();
-            assert!(resident.tree.weight.parameter().owner().is_none());
-            let values = futures_executor::block_on(
-                output
-                    .to_host::<m![{ Chips }, Features]>(&mut device.lock().unwrap().pdma)
-                    .submit(),
-            )
-            .unwrap()
-            .into_vec();
-            assert_eq!(values, vec![3.5; 4 * Features::SIZE]);
-        }
-    }
+    mod chips4 {
+        use super::*;
 
-    #[test]
-    #[ignore = "requires four explicitly selected RNGD chips and page-locked host memory"]
-    fn cancelling_an_upload_wait_releases_admission_without_holding_the_device() {
-        let (device, owner) = hardware();
-        let resident = Resident::<Weight<Hbm>>::new(weight(1.));
-        resident.pin().unwrap();
-        let (upload, finish) = finish_channel();
-        let place = |_: &super::super::source::Source| panic!("the source was pinned");
-        let issue = |image: &super::super::source::Image| {
-            let buffer =
-                HbmBuffer::alloc(&device.lock().unwrap(), image.len()).map_err(io::Error::other)?;
-            Ok((buffer, Some(upload.clone())))
-        };
-        resident
-            .to_hbm(&Destination {
+        /// The exact typed tree is lent to real four-chip work; eviction through another view then
+        /// frees the shared copy, and the same host source can run another request after reloading.
+        #[test]
+        fn lends_a_typed_tree_to_tracked_device_work_and_reloads() {
+            let (device, owner) = hardware();
+            let resident = Resident::<Weight<Hbm>>::new(weight(3.5));
+            let view = resident.clone();
+            resident.pin().unwrap();
+            let place = |source: &super::super::super::source::Source| {
+                super::super::super::upload::place(&mut device.lock().unwrap(), source)
+            };
+            let issue = |image: &super::super::super::source::Image| {
+                super::super::super::upload::issue(&mut device.lock().unwrap(), image)
+            };
+            let destination = Destination {
                 owner: owner.clone(),
                 place: &place,
                 issue: &issue,
-            })
-            .unwrap();
-        let mut waiting = Box::pin(resident.admit(&owner).unwrap().landed());
-        assert!(matches!(
-            waiting
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(Waker::noop())),
-            Poll::Pending
-        ));
-        assert!(
-            device.try_lock().is_ok(),
-            "upload waits borrow no device lock"
-        );
-        drop(waiting);
-        finish.send(()).unwrap();
-        resident.to_host().unwrap();
-        assert!(resident.tree.weight.parameter().owner().is_none());
-    }
+            };
+            for _ in 0..2 {
+                resident.to_hbm(&destination).unwrap();
+                let ready =
+                    futures_executor::block_on(resident.admit(&owner).unwrap().landed()).unwrap();
+                let output = ready
+                    .launch(&mut device.lock().unwrap(), |launches, tree| {
+                        launches.forward(tree, crate::forward_four, (), &mut (), ())
+                    })
+                    .unwrap();
+                view.to_host().unwrap();
+                assert!(resident.tree.weight.parameter().owner().is_none());
+                let values = futures_executor::block_on(
+                    output
+                        .to_host::<m![{ Chips }, Features]>(&mut device.lock().unwrap().pdma)
+                        .submit(),
+                )
+                .unwrap()
+                .into_vec();
+                assert_eq!(values, vec![3.5; 4 * Features::SIZE]);
+            }
+        }
 
-    #[test]
-    #[ignore = "requires four explicitly selected RNGD chips"]
-    fn a_later_call_failure_or_panic_keeps_accepted_work_registered() {
-        let (device, owner) = hardware();
-        let resident = Resident::<Weight<Hbm>>::new(weight(1.));
-        let place = |source: &super::super::source::Source| {
-            super::super::upload::place(&mut device.lock().unwrap(), source)
-        };
-        let issue = |_: &super::super::source::Image| panic!("the source was not pinned");
-        let destination = Destination {
-            owner: owner.clone(),
-            place: &place,
-            issue: &issue,
-        };
-        for unwind in [false, true] {
-            resident.to_hbm(&destination).unwrap();
-            let (accepted, finish) = finish_channel();
+        #[test]
+        fn cancelling_an_upload_wait_releases_admission_without_holding_the_device() {
+            let (device, owner) = hardware();
+            let resident = Resident::<Weight<Hbm>>::new(weight(1.));
+            resident.pin().unwrap();
+            let (upload, finish) = finish_channel();
+            let place = |_: &super::super::super::source::Source| panic!("the source was pinned");
+            let issue = |image: &super::super::super::source::Image| {
+                let buffer = HbmBuffer::alloc(&device.lock().unwrap(), image.len())
+                    .map_err(io::Error::other)?;
+                Ok((buffer, Some(upload.clone())))
+            };
+            resident
+                .to_hbm(&Destination {
+                    owner: owner.clone(),
+                    place: &place,
+                    issue: &issue,
+                })
+                .unwrap();
+            let mut waiting = Box::pin(resident.admit(&owner).unwrap().landed());
+            assert!(matches!(
+                waiting
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(Waker::noop())),
+                Poll::Pending
+            ));
+            assert!(
+                device.try_lock().is_ok(),
+                "upload waits borrow no device lock"
+            );
+            drop(waiting);
+            finish.send(()).unwrap();
+            resident.to_host().unwrap();
+            assert!(resident.tree.weight.parameter().owner().is_none());
+        }
+
+        #[test]
+        fn a_later_call_failure_or_panic_keeps_accepted_work_registered() {
+            let (device, owner) = hardware();
+            let resident = Resident::<Weight<Hbm>>::new(weight(1.));
+            let place = |source: &super::super::super::source::Source| {
+                super::super::super::upload::place(&mut device.lock().unwrap(), source)
+            };
+            let issue =
+                |_: &super::super::super::source::Image| panic!("the source was not pinned");
+            let destination = Destination {
+                owner: owner.clone(),
+                place: &place,
+                issue: &issue,
+            };
+            for unwind in [false, true] {
+                resident.to_hbm(&destination).unwrap();
+                let (accepted, finish) = finish_channel();
+                let ready =
+                    futures_executor::block_on(resident.admit(&owner).unwrap().landed()).unwrap();
+                let mut guard = device.lock().unwrap();
+                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ready.launch(&mut guard, |launches, _| {
+                        launches.accepted(accepted);
+                        if unwind {
+                            panic!("a later callback panicked");
+                        }
+                        Err::<(), _>(io::Error::other("a later submission was refused"))
+                    })
+                }));
+                drop(guard);
+                if unwind {
+                    assert!(failed.is_err());
+                } else {
+                    assert!(failed.unwrap().is_err());
+                }
+                let moved = resident.clone();
+                let (done, ended) = mpsc::channel();
+                let waiter = thread::spawn(move || {
+                    done.send(moved.to_host()).unwrap();
+                });
+                assert!(matches!(
+                    ended.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                finish.send(()).unwrap();
+                ended.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                waiter.join().unwrap();
+                assert!(resident.tree.weight.parameter().owner().is_none());
+            }
+        }
+
+        #[test]
+        fn partial_admission_refusal_releases_prior_holds() {
+            type Tree = Branches<Weight<Hbm>, Weight<Hbm>>;
+            let (device, owner) = hardware();
+            let resident = Resident::<Tree>::new(Branches {
+                first: weight(1.),
+                second: weight(2.),
+            });
+            let first = resident.part::<Weight<Hbm>>("first", |tree| &tree.first);
+            let place = |source: &super::super::super::source::Source| {
+                super::super::super::upload::place(&mut device.lock().unwrap(), source)
+            };
+            let issue =
+                |_: &super::super::super::source::Image| panic!("the source was not pinned");
+            first
+                .to_hbm(&Destination {
+                    owner: owner.clone(),
+                    place: &place,
+                    issue: &issue,
+                })
+                .unwrap();
+            assert!(
+                resident.admit(&owner).is_err(),
+                "the second parameter is still on the host"
+            );
+            let parameter = first.tree.weight.parameter();
+            assert!(matches!(parameter.close(), Closing::Drain));
+            assert!(
+                parameter.lend(&owner, "first.weight").is_err(),
+                "no prior admission remains to lend under closed admission"
+            );
+            let drained = parameter.drain();
+            drop(drained);
+            parameter.open();
+        }
+
+        /// Every selected copy retires before a cached reader failure is returned; retry starts
+        /// with new copies and no failure carried over from the retired ones.
+        #[test]
+        fn a_reader_failure_cleans_every_selected_copy_before_retry() {
+            type Tree = Branches<Weight<Hbm>, Weight<Hbm>>;
+            let (device, owner) = hardware();
+            let resident = Resident::<Tree>::new(Branches {
+                first: weight(1.),
+                second: weight(2.),
+            });
+            let place = |source: &super::super::super::source::Source| {
+                super::super::super::upload::place(&mut device.lock().unwrap(), source)
+            };
+            let issue =
+                |_: &super::super::super::source::Image| panic!("the source was not pinned");
+            let destination = Destination {
+                owner: owner.clone(),
+                place: &place,
+                issue: &issue,
+            };
+            for unwind in [false, true] {
+                resident.to_hbm(&destination).unwrap();
+                let ready =
+                    futures_executor::block_on(resident.admit(&owner).unwrap().landed()).unwrap();
+                ready
+                    .launch(&mut device.lock().unwrap(), |launches, _| {
+                        launches.accepted(Arc::new(Completion::new(async move {
+                            if unwind {
+                                panic!("controlled accepted-reader failure");
+                            }
+                            Err(furiosa_opt_std::Error::Invalid(
+                                "controlled accepted-reader failure",
+                            ))
+                        })));
+                        Ok(())
+                    })
+                    .unwrap();
+                let error = resident.to_host().unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("controlled accepted-reader failure")
+                );
+                assert!(
+                    resident
+                        .parameters()
+                        .iter()
+                        .all(|(parameter, _)| parameter.owner().is_none())
+                );
+                resident.to_hbm(&destination).unwrap();
+                drop(futures_executor::block_on(resident.admit(&owner).unwrap().landed()).unwrap());
+                resident.to_host().unwrap();
+            }
+        }
+
+        /// Opposite tree orders and shared parameter cells still permit concurrent eviction.
+        #[test]
+        fn concurrent_eviction_through_reordered_shared_views_finishes() {
+            type Tree = Branches<Weight<Hbm>, Weight<Hbm>>;
+            let (device, owner) = hardware();
+            let resident = Resident::<Tree>::new(Branches {
+                first: weight(1.),
+                second: weight(2.),
+            });
+            let reversed = Resident::<Tree>::new(Branches {
+                first: Weight {
+                    weight: resident.tree.second.weight.clone(),
+                },
+                second: Weight {
+                    weight: resident.tree.first.weight.clone(),
+                },
+            });
+            let place = |source: &super::super::super::source::Source| {
+                super::super::super::upload::place(&mut device.lock().unwrap(), source)
+            };
+            let issue =
+                |_: &super::super::super::source::Image| panic!("the source was not pinned");
+            resident
+                .to_hbm(&Destination {
+                    owner: owner.clone(),
+                    place: &place,
+                    issue: &issue,
+                })
+                .unwrap();
+            let (work, finish) = finish_channel();
             let ready =
                 futures_executor::block_on(resident.admit(&owner).unwrap().landed()).unwrap();
-            let mut guard = device.lock().unwrap();
-            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ready.launch(&mut guard, |launches, _| {
-                    launches.accepted(accepted);
-                    if unwind {
-                        panic!("a later callback panicked");
-                    }
-                    Err::<(), _>(io::Error::other("a later submission was refused"))
+            ready
+                .launch(&mut device.lock().unwrap(), |launches, _| {
+                    launches.accepted(work);
+                    Ok(())
                 })
-            }));
-            drop(guard);
-            if unwind {
-                assert!(failed.is_err());
-            } else {
-                assert!(failed.unwrap().is_err());
-            }
-            let moved = resident.clone();
+                .unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let (started, starting) = mpsc::channel();
             let (done, ended) = mpsc::channel();
-            let waiter = thread::spawn(move || {
-                done.send(moved.to_host()).unwrap();
-            });
+            let threads: Vec<_> = [resident.clone(), reversed]
+                .into_iter()
+                .map(|view| {
+                    let barrier = barrier.clone();
+                    let started = started.clone();
+                    let done = done.clone();
+                    thread::spawn(move || {
+                        barrier.wait();
+                        started.send(()).unwrap();
+                        done.send(view.to_host()).unwrap();
+                    })
+                })
+                .collect();
+            for _ in 0..2 {
+                starting.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
             assert!(matches!(
                 ended.recv_timeout(Duration::from_millis(100)),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ));
             finish.send(()).unwrap();
-            ended.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-            waiter.join().unwrap();
-            assert!(resident.tree.weight.parameter().owner().is_none());
-        }
-    }
-
-    #[test]
-    #[ignore = "requires four explicitly selected RNGD chips"]
-    fn partial_admission_refusal_releases_prior_holds() {
-        type Tree = Branches<Weight<Hbm>, Weight<Hbm>>;
-        let (device, owner) = hardware();
-        let resident = Resident::<Tree>::new(Branches {
-            first: weight(1.),
-            second: weight(2.),
-        });
-        let first = resident.part::<Weight<Hbm>>("first", |tree| &tree.first);
-        let place = |source: &super::super::source::Source| {
-            super::super::upload::place(&mut device.lock().unwrap(), source)
-        };
-        let issue = |_: &super::super::source::Image| panic!("the source was not pinned");
-        first
-            .to_hbm(&Destination {
-                owner: owner.clone(),
-                place: &place,
-                issue: &issue,
-            })
-            .unwrap();
-        assert!(
-            resident.admit(&owner).is_err(),
-            "the second parameter is still on the host"
-        );
-        let parameter = first.tree.weight.parameter();
-        assert!(matches!(parameter.close(), Closing::Drain));
-        assert!(
-            parameter.lend(&owner, "first.weight").is_err(),
-            "no prior admission remains to lend under closed admission"
-        );
-        let drained = parameter.drain();
-        drop(drained);
-        parameter.open();
-    }
-
-    /// Every selected copy retires before a cached reader failure is returned; retry starts
-    /// with new copies and no failure carried over from the retired ones.
-    #[test]
-    #[ignore = "requires four explicitly selected RNGD chips"]
-    fn a_reader_failure_cleans_every_selected_copy_before_retry() {
-        type Tree = Branches<Weight<Hbm>, Weight<Hbm>>;
-        let (device, owner) = hardware();
-        let resident = Resident::<Tree>::new(Branches {
-            first: weight(1.),
-            second: weight(2.),
-        });
-        let place = |source: &super::super::source::Source| {
-            super::super::upload::place(&mut device.lock().unwrap(), source)
-        };
-        let issue = |_: &super::super::source::Image| panic!("the source was not pinned");
-        let destination = Destination {
-            owner: owner.clone(),
-            place: &place,
-            issue: &issue,
-        };
-        for unwind in [false, true] {
-            resident.to_hbm(&destination).unwrap();
-            let ready =
-                futures_executor::block_on(resident.admit(&owner).unwrap().landed()).unwrap();
-            ready
-                .launch(&mut device.lock().unwrap(), |launches, _| {
-                    launches.accepted(Arc::new(Completion::new(async move {
-                        if unwind {
-                            panic!("controlled accepted-reader failure");
-                        }
-                        Err(furiosa_opt_std::Error::Invalid(
-                            "controlled accepted-reader failure",
-                        ))
-                    })));
-                    Ok(())
-                })
-                .unwrap();
-            let error = resident.to_host().unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("controlled accepted-reader failure")
-            );
+            for _ in 0..2 {
+                ended.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            }
+            for thread in threads {
+                thread.join().unwrap();
+            }
             assert!(
                 resident
                     .parameters()
                     .iter()
                     .all(|(parameter, _)| parameter.owner().is_none())
             );
-            resident.to_hbm(&destination).unwrap();
-            drop(futures_executor::block_on(resident.admit(&owner).unwrap().landed()).unwrap());
-            resident.to_host().unwrap();
         }
-    }
-
-    /// Opposite tree orders and shared parameter cells still permit concurrent eviction.
-    #[test]
-    #[ignore = "requires four explicitly selected RNGD chips"]
-    fn concurrent_eviction_through_reordered_shared_views_finishes() {
-        type Tree = Branches<Weight<Hbm>, Weight<Hbm>>;
-        let (device, owner) = hardware();
-        let resident = Resident::<Tree>::new(Branches {
-            first: weight(1.),
-            second: weight(2.),
-        });
-        let reversed = Resident::<Tree>::new(Branches {
-            first: Weight {
-                weight: resident.tree.second.weight.clone(),
-            },
-            second: Weight {
-                weight: resident.tree.first.weight.clone(),
-            },
-        });
-        let place = |source: &super::super::source::Source| {
-            super::super::upload::place(&mut device.lock().unwrap(), source)
-        };
-        let issue = |_: &super::super::source::Image| panic!("the source was not pinned");
-        resident
-            .to_hbm(&Destination {
-                owner: owner.clone(),
-                place: &place,
-                issue: &issue,
-            })
-            .unwrap();
-        let (work, finish) = finish_channel();
-        let ready = futures_executor::block_on(resident.admit(&owner).unwrap().landed()).unwrap();
-        ready
-            .launch(&mut device.lock().unwrap(), |launches, _| {
-                launches.accepted(work);
-                Ok(())
-            })
-            .unwrap();
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let (started, starting) = mpsc::channel();
-        let (done, ended) = mpsc::channel();
-        let threads: Vec<_> = [resident.clone(), reversed]
-            .into_iter()
-            .map(|view| {
-                let barrier = barrier.clone();
-                let started = started.clone();
-                let done = done.clone();
-                thread::spawn(move || {
-                    barrier.wait();
-                    started.send(()).unwrap();
-                    done.send(view.to_host()).unwrap();
-                })
-            })
-            .collect();
-        for _ in 0..2 {
-            starting.recv_timeout(Duration::from_secs(5)).unwrap();
-        }
-        assert!(matches!(
-            ended.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-        finish.send(()).unwrap();
-        for _ in 0..2 {
-            ended.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        }
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        assert!(
-            resident
-                .parameters()
-                .iter()
-                .all(|(parameter, _)| parameter.owner().is_none())
-        );
     }
 }

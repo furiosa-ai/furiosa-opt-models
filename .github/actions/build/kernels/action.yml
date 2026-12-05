@@ -1,0 +1,40 @@
+name: kernels
+description: Restore compiler artifacts and make them available to both build packages.
+inputs:
+  revision: {description: Compiler revision., required: true}
+  write: {description: Whether AWS credentials are active for the shared store., required: true}
+runs:
+  using: composite
+  steps:
+    - name: Restore kernels and share across packages
+      shell: bash
+      env:
+        REVISION: ${{ inputs.revision }}
+        WRITE: ${{ inputs.write }}
+      run: |
+        directory="$RUNNER_TEMP/kernel"
+        echo "FURIOSA_OPT_OUT_DIR=$directory" >> "$GITHUB_ENV"
+        mkdir -p "$directory"
+        if [ -n "$CACHE_URI" ]; then
+          uri="${CACHE_URI%/}/kernels/$REVISION/"
+          echo "KERNEL_CACHE_URI=$uri" >> "$GITHUB_ENV"
+          if [ "$WRITE" = true ]; then
+            uvx --from awscli aws s3 sync "$uri" "$directory/" --region "$AWS_REGION" --only-show-errors
+          elif ! uvx --from awscli aws s3 sync "$uri" "$directory/" --only-show-errors \
+              --region "$AWS_REGION" --no-sign-request > "$RUNNER_TEMP/kernel-sync.log" 2>&1; then
+            cat "$RUNNER_TEMP/kernel-sync.log" >&2
+            grep -qiE 'AccessDenied|Forbidden|\(403\)' "$RUNNER_TEMP/kernel-sync.log"
+          fi
+        fi
+
+        # TODO: File kernels independently of the building package in the compiler.
+        engine="$directory/furiosa-opt-engine"
+        binding="$directory/furiosa-opt-python"
+        mkdir -p "$engine" "$binding"
+        shopt -s nullglob
+        for bin in "$engine"/*.bin; do
+          [ -e "$binding/${bin##*/}" ] || cp "$bin" "$binding/"
+        done
+        for bin in "$binding"/*.bin; do
+          [ -e "$engine/${bin##*/}" ] || cp "$bin" "$engine/"
+        done

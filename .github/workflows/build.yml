@@ -3,14 +3,23 @@ name: build
 on:
   workflow_call:
     inputs:
-      build:
-        description: Build at all; a skipped build still reports its required statuses.
-        type: boolean
-        default: true
+      ref: {type: string, required: true}
+      suites: {description: Archive device tests and check the source., type: boolean}
+      reference: {description: Upload the Rust reference for docs deploy., type: boolean}
+      cache-write: {description: Allow writes to shared build caches., type: boolean}
       wheel:
-        description: Build the engine and plugin wheels, which only serving measurements install.
+        description: Build the engine and plugin wheels.
         type: boolean
         default: true
+    secrets:
+      AWS_SECRET_ACCESS_KEY: {required: false}
+    outputs:
+      image:
+        description: Immutable OCI digest reference of the runner image selected for this run.
+        value: ${{ jobs.compiler.outputs.image }}
+      sdk-source:
+        description: Where downstream jobs fetch the Rust SDK archive (`release` or `artifact`).
+        value: ${{ jobs.compiler.outputs.sdk-source }}
 
 permissions: {contents: read, packages: read}
 
@@ -26,211 +35,334 @@ env:
   CARGO_UNSTABLE_CHECKSUM_FRESHNESS: 'true'
   CARGO_BUILD_FINGERPRINT: content
   TOOLCHAIN: nightly-2026-05-01
+  CACHE_URI: ${{ vars.CACHE_URI }}
+  AWS_REGION: ap-northeast-2
 
 jobs:
   # Building needs no RNGD, so every job here runs on a CPU runner and leaves the chips to the tests.
   compiler:
-    if: inputs.build
-    runs-on: furiosa-opt-models-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
-    container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions: {actions: read, contents: write, packages: read}
-    env:
-      CARGO_INCREMENTAL: '1'
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out sources
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - id: compiler
-        uses: ./.github/actions/compiler
+          ref: ${{ inputs.ref }}
+      - name: Verify checked-out commit
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+      - name: Resolve runner image digest
+        id: image
+        env:
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          repo="${GITHUB_REPOSITORY,,}-runner"
+          bearer=$(curl -fsSL -u "${GH_ACTOR}:${GH_TOKEN}" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull" \
+            | jq -er '.token')
+          digest=$(curl -fsSI \
+            -H "Authorization: Bearer ${bearer}" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "https://ghcr.io/v2/${repo}/manifests/latest" \
+            | awk 'tolower($1) == "docker-content-digest:" {print $2}' \
+            | tr -d '\r\n ')
+          if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to resolve immutable digest for ghcr.io/${repo}:latest (got '$digest')." >&2
+            exit 1
+          fi
+          echo "ref=ghcr.io/${repo}@${digest}" >> "$GITHUB_OUTPUT"
+      - name: Prepare compiler and SDK
+        id: compiler
+        uses: ./.github/actions/build/compiler
+        with:
+          publish: ${{ inputs.cache-write }}
+      - name: Configure AWS credentials
+        if: inputs.cache-write && env.CACHE_URI != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      # A compiler revision whose kernel store is empty compiles every kernel: the cold path.
+      - name: Check whether the kernel store is cold
+        id: store
+        env:
+          REVISION: ${{ steps.compiler.outputs.revision }}
+          WRITE: ${{ inputs.cache-write }}
+        run: |
+          cold=true
+          if [[ -n $CACHE_URI ]]; then
+            loc="${CACHE_URI#s3://}"
+            loc="${loc%/}"
+            prefix="kernels/$REVISION/"
+            if [[ $loc == */* ]]; then prefix="${loc#*/}/$prefix"; fi
+            auth=()
+            if [[ $WRITE != true ]]; then auth=(--no-sign-request); fi
+            if key=$(aws s3api list-objects-v2 --bucket "${loc%%/*}" --prefix "$prefix" --max-items 10 \
+              --region "$AWS_REGION" "${auth[@]}" --query "Contents[?ends_with(Key, '.bin')].Key | [0]" \
+              --output text); then
+              if [[ $key == *.bin ]]; then cold=false; fi
+            else
+              echo "::warning::Kernel store probe failed; keeping the cold budget."
+            fi
+          fi
+          echo "cold=$cold" >> "$GITHUB_OUTPUT"
     outputs:
+      image: ${{ steps.image.outputs.ref }}
       revision: ${{ steps.compiler.outputs.revision }}
+      compiler-sha256: ${{ steps.compiler.outputs.compiler-sha256 }}
+      compiler-source: ${{ steps.compiler.outputs.compiler-source }}
+      sdk-source: ${{ steps.compiler.outputs.sdk-source }}
+      cold: ${{ steps.store.outputs.cold }}
 
-  package:
-    name: ${{ matrix.package }}
+  rust:
     needs: compiler
+    if: inputs.suites || inputs.reference
     permissions: {contents: read, packages: read}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {package: models, packages: -p furiosa-opt-models}
-          # The engine's job also builds its binding's tests, which reach the kernels it serves.
-          - {package: engine, packages: -p furiosa-opt-engine -p furiosa-opt-python}
     runs-on: furiosa-opt-models-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
     container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
+      image: ${{ needs.compiler.outputs.image }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    # A new compiler revision compiles every kernel once; later runs compile only changed kernels.
-    timeout-minutes: 90
+    env:
+      XDG_CACHE_HOME: ${{ !inputs.cache-write && '/tmp/fork-cache' || '/root/.cache' }}
+      UV_PYTHON_INSTALL_DIR: ${{ !inputs.cache-write && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
+    # Budgets: the hot path, and the cold path where a new compiler revision compiles every kernel.
+    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 15 }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out sources
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: ./.github/actions/kernels
+          ref: ${{ inputs.ref }}
+      - name: Verify checked-out commit
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+      - name: Install compiler and SDK
+        uses: ./.github/actions/build/toolchain
         with:
           revision: ${{ needs.compiler.outputs.revision }}
-          writer: ${{ matrix.package }}
-      - uses: ./.github/actions/toolchain
-        with:
-          revision: ${{ needs.compiler.outputs.revision }}
-      - uses: ./.github/actions/sccache
-        with:
-          compilers: aarch64-linux-gnu-gcc
-      - uses: astral-sh/setup-uv@v7
+          compiler-sha256: ${{ needs.compiler.outputs.compiler-sha256 }}
+          compiler-source: ${{ needs.compiler.outputs.compiler-source }}
+          sdk-source: ${{ needs.compiler.outputs.sdk-source }}
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-      - run: |
-          mkdir -p products/tests
-          cargo furiosa-opt test $PACKAGES --release --no-run --message-format=json-render-diagnostics > tests.jsonl
-          jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' tests.jsonl |
-            while IFS= read -r binary; do cp "$binary" products/tests/; done
-        env:
-          PACKAGES: ${{ matrix.packages }}
-      - if: matrix.package == 'engine'
+      - name: Configure AWS credentials
+        if: inputs.cache-write && env.CACHE_URI != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Restore kernels
+        uses: ./.github/actions/build/kernels
+        with:
+          revision: ${{ needs.compiler.outputs.revision }}
+          write: ${{ inputs.cache-write }}
+      - name: Configure sccache
+        uses: ./.github/actions/build/sccache
+        with:
+          compilers: aarch64-linux-gnu-gcc
+          write: ${{ inputs.cache-write }}
+      - name: Set up nextest
+        if: inputs.suites
+        uses: ./.github/actions/build/nextest
+      - name: Archive Rust device tests
+        if: inputs.suites
+        run: |
+          while sleep 30 >/dev/null 2>&1; do echo "building the Rust test archive"; done &
+          heartbeat=$!
+          trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
+          cargo furiosa-opt nextest archive -p furiosa-opt-models -p furiosa-opt-engine \
+            -p furiosa-opt-python --release --locked --archive-file rust.tar.zst
+      - name: Verify the Rust test archive exists
+        if: inputs.suites
+        run: |
+          if [[ ! -s rust.tar.zst ]]; then
+            echo '::error::The build did not produce a nonempty Rust test archive.'
+            exit 1
+          fi
+      - name: Run Rust doc tests
+        if: inputs.suites
         run: cargo furiosa-opt test -p furiosa-opt-engine --release --doc
-      # Pull requests build the reference too, so one that breaks it fails before it merges.
-      - if: matrix.package == 'engine'
+      - name: Build models rustdoc
         run: cargo furiosa-opt doc -p furiosa-opt-models --no-deps
-      # rustdoc takes RUSTDOCFLAGS, so it runs the old trait solver; on the next one its auto-trait
-      # synthesis aborts until https://github.com/rust-lang/rust/pull/149019. The old solver cannot
-      # prove the bounds of the models' BF16 launch impls the engine's reference reaches and then
-      # runs on, so this reference does not gate a pull request until the solver is fixed; only the
-      # runs that deploy the docs build it, as it takes ten minutes.
-      - if: matrix.package == 'engine' && (github.event_name == 'push' || github.event_name == 'schedule')
+      # The engine reference is optional because neither rustdoc solver builds it reliably.
+      - name: Build engine rustdoc
+        if: inputs.reference
         continue-on-error: true
         timeout-minutes: 10
         # The engine's interface is its Python module, so its Rust reference documents internal items.
         run: RUSTDOCFLAGS=--document-private-items cargo furiosa-opt doc -p furiosa-opt-engine --no-deps
-      # The docs deploy after a push to main and after the nightly run.
-      - if: matrix.package == 'engine' && (github.event_name == 'push' || github.event_name == 'schedule')
+      - name: Upload Rust reference
+        if: inputs.reference
         uses: actions/upload-artifact@v4
         with:
           name: rust-reference
           path: target/doc
+          overwrite: true
+          if-no-files-found: error
           retention-days: 1
-      - if: matrix.package == 'engine'
-        name: Check generated Python stubs
+      - name: Check generated Python stubs
+        if: inputs.suites
         run: |
-          export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):$LD_LIBRARY_PATH"
+          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" ruff
+          export RUFF=ruff
+          libdir=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+          export LD_LIBRARY_PATH="${libdir}:${LD_LIBRARY_PATH:-}"
           cargo furiosa-opt run -p furiosa-opt-python --release --bin stub --locked
-          git diff --exit-code -- crates/furiosa-opt-engine/python
-      - if: ${{ !cancelled() }}
-        run: sccache --show-stats
-      - run: tar -I 'gzip -1' -cf products.tar.gz -C products .
-      - uses: actions/upload-artifact@v4
+          if [ -n "$(git status --porcelain -- crates/furiosa-opt-engine/python)" ]; then
+            git status --short -- crates/furiosa-opt-engine/python
+            git diff -- crates/furiosa-opt-engine/python
+            exit 1
+          fi
+      - name: Save kernels
+        if: inputs.cache-write && env.KERNEL_CACHE_URI != ''
+        run: uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$KERNEL_CACHE_URI" --only-show-errors
+      - name: Upload Rust test archive
+        if: inputs.suites
+        uses: actions/upload-artifact@v4
         with:
-          name: build-${{ matrix.package }}
-          path: products.tar.gz
+          name: build-rust
+          path: rust.tar.zst
+          overwrite: true
+          if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
-  # A skipped matrix job reports one status under its unexpanded name, which no required status
-  # matches, so a run that builds nothing reports each package's status here.
-  unbuilt:
-    if: ${{ !inputs.build }}
-    name: ${{ matrix.package }}
-    strategy:
-      matrix:
-        package: [models, engine]
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "${{ matrix.package }} is not built on a ${{ github.event_name }} run"
-
   # The wheel builds the engine's extension module with features and flags of its own, so it reuses
   # little of the tests' build and runs beside it rather than after it.
-  wheel:
-    if: inputs.build && inputs.wheel
+  python:
+    if: inputs.wheel
     needs: compiler
     permissions: {contents: read, packages: read}
     runs-on: furiosa-opt-models-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
     container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
+      image: ${{ needs.compiler.outputs.image }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    timeout-minutes: 90
+    env:
+      XDG_CACHE_HOME: ${{ !inputs.cache-write && '/tmp/fork-cache' || '/root/.cache' }}
+      UV_PYTHON_INSTALL_DIR: ${{ !inputs.cache-write && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
+      UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/actions/build/toolchain/constraints.txt
+    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 10 }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out sources
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: ./.github/actions/kernels
+          ref: ${{ inputs.ref }}
+      - name: Verify checked-out commit
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+      - name: Install compiler and SDK
+        uses: ./.github/actions/build/toolchain
         with:
           revision: ${{ needs.compiler.outputs.revision }}
-          writer: wheel
-      - uses: ./.github/actions/toolchain
-        with:
-          revision: ${{ needs.compiler.outputs.revision }}
-      - uses: ./.github/actions/sccache
-        with:
-          compilers: aarch64-linux-gnu-gcc
-      - uses: astral-sh/setup-uv@v7
+          compiler-sha256: ${{ needs.compiler.outputs.compiler-sha256 }}
+          compiler-source: ${{ needs.compiler.outputs.compiler-source }}
+          sdk-source: ${{ needs.compiler.outputs.sdk-source }}
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-      - run: uv build crates/furiosa-opt-engine --wheel --out-dir products
+      - name: Configure AWS credentials
+        if: inputs.cache-write && env.CACHE_URI != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Restore kernels
+        uses: ./.github/actions/build/kernels
+        with:
+          revision: ${{ needs.compiler.outputs.revision }}
+          write: ${{ inputs.cache-write }}
+      - name: Configure sccache
+        uses: ./.github/actions/build/sccache
+        with:
+          compilers: aarch64-linux-gnu-gcc
+          write: ${{ inputs.cache-write }}
+      # The runner ends a step as passed when its stream to the job pod drops, which a long silent
+      # link triggers; a line a minute keeps the stream open.
+      - name: Build engine wheel
+        run: |
+          while sleep 30 >/dev/null 2>&1; do echo "building the engine wheel"; done &
+          heartbeat=$!
+          trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
+          uv build crates/furiosa-opt-engine --wheel --out-dir products
         env:
           CARGO: cargo-furiosa-opt
           # PyPI takes only manylinux-tagged Linux wheels, and maturin's PEP 517 build reads the
           # tag only from here; the extension needs glibc 2.34, which maturin checks.
           MATURIN_PEP517_ARGS: --compatibility manylinux_2_34
-      - run: |
-          uv build integrations/furiosa-opt-vllm --wheel --out-dir products
-          uv build integrations/furiosa-opt-sglang --wheel --out-dir products
+      - name: Verify the engine wheel exists
+        run: |
+          shopt -s nullglob
+          wheels=(products/furiosa_opt_engine-*.whl)
+          if (( ${#wheels[@]} != 1 )) || [[ ! -s ${wheels[0]} ]]; then
+            echo '::error::The build did not produce one nonempty engine wheel.'
+            exit 1
+          fi
+      - name: Build framework wheels
+        run: |
+          uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
+          uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
       - name: Check Python stubs against the wheel
         run: |
-          uv sync --only-group dev --locked
+          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy
           uv pip install --no-deps products/*.whl
-          uv run --only-group dev --no-sync python -m mypy.stubtest furiosa_opt_engine
-      - if: ${{ !cancelled() }}
-        run: sccache --show-stats
-      - run: tar -I 'gzip -1' -cf products.tar.gz -C products .
-      - uses: actions/upload-artifact@v4
+          python -m mypy.stubtest furiosa_opt_engine
+      - name: Save kernels
+        if: inputs.cache-write && env.KERNEL_CACHE_URI != ''
+        run: uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$KERNEL_CACHE_URI" --only-show-errors
+      - name: Package wheels
+        run: tar -I 'gzip -1' -cf products.tar.gz -C products .
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
         with:
           name: build-wheel
           path: products.tar.gz
+          overwrite: true
+          if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
-  # The source order that ordered modules deny. clippy::all only warns: modules/ denies it over
-  # findings not fixed yet.
-  clippy:
-    needs: compiler
-    runs-on: furiosa-opt-models-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
-    container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
-    timeout-minutes: 30
-    env:
-      # cargo-furiosa-opt names the backend for its builds; a plain cargo build names it here.
-      RUSTFLAGS: -Znext-solver=globally -Ztrim-diagnostic-paths=false --cfg backend="npu"
+  run:
+    needs: [compiler, rust, python]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: ./.github/actions/toolchain
-        with:
-          revision: ${{ needs.compiler.outputs.revision }}
-      # The SDK carries no clippy.
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.TOOLCHAIN }}
-          components: clippy
-      - run: >-
-          cargo clippy -p furiosa-opt-models -p furiosa-opt-models-macros --lib --tests --locked
-          -- --force-warn clippy::all
+      - name: Check build results
+        env:
+          COMPILER: ${{ needs.compiler.result }}
+          RUST: ${{ needs.rust.result }}
+          PYTHON: ${{ needs.python.result }}
+          EXPECT_RUST: ${{ (inputs.suites || inputs.reference) && 'success' || 'skipped' }}
+          EXPECT_PYTHON: ${{ inputs.wheel && 'success' || 'skipped' }}
+        run: test "$COMPILER" = success && test "$RUST" = "$EXPECT_RUST" && test "$PYTHON" = "$EXPECT_PYTHON"

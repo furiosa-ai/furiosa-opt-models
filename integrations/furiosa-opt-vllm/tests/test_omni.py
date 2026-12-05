@@ -15,7 +15,10 @@ def remote_checkpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Path, list[str]]:
     """Replace only Hub transfer; keep framework configuration, resolution and engine parsing."""
+    import huggingface_hub.constants
     from vllm_omni.model_executor.model_loader import weight_utils
+
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", False)
 
     repository = tmp_path / "repository"
     snapshot = tmp_path / "hub" / "snapshots" / "test-revision"
@@ -154,7 +157,10 @@ def test_refuses_pipelines(tmp_path: Path) -> None:
 @pytest.fixture
 def moving_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     """The remote ref moves from A to B after metadata resolves; pinned commits stay fixed."""
+    import huggingface_hub.constants
     from vllm_omni.model_executor.model_loader import weight_utils
+
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", False)
 
     snapshots = {commit: tmp_path / "snapshots" / commit for commit in ("a" * 40, "b" * 40)}
     for snapshot in snapshots.values():

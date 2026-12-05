@@ -7,6 +7,7 @@ from array import array
 from typing import TYPE_CHECKING, Final
 
 import pytest
+from conftest import revision_of
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 
@@ -44,6 +45,7 @@ def llm(request: pytest.FixtureRequest) -> Generator[LLM]:
 
         model = LLM(
             model="Qwen/Qwen3-0.6B",
+            revision=revision_of("Qwen/Qwen3-0.6B"),
             runner=runner,
             convert=convert,
             dtype="bfloat16",

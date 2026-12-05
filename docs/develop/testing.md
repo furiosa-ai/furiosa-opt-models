@@ -1,5 +1,5 @@
 {% from "commands.md" import vllm_serve, vllm_bench with context %}
-{%- set served = benchmarks.models | selectattr("tier", "equalto", "gate") | selectattr("task", "equalto", "text") | first -%}
+{%- set served = inventory.models | selectattr("scope", "equalto", "pr") | selectattr("task", "equalto", "text") | first -%}
 # Testing and benchmarking
 
 Test a model and run the framework tests. You need an RNGD device, `uv` (fixtures download checkpoints with it) and `cargo-furiosa-opt` on your `PATH`; see [Installation](../getting-started/installation.md).
@@ -10,12 +10,12 @@ Run the model type's tests on a chip. They load the checkpoint, decode on the de
 
 ```bash
 cargo furiosa-opt test -p furiosa-opt-engine --release --test qwen3_bf16 \
-  -- --include-ignored --test-threads 1
+  -- --test-threads 1
 ```
 
-Some tests that open a device are marked `#[ignore]`. Use `--include-ignored` to run them with the others.
 The first build on a new compiler revision is slow.
 To test one numerical operation, run a models test such as `adds_elementwise` with `-p furiosa-opt-models`.
+A test that opens several chips lives in a `chipsN` module, so run it by that path with at least N chips free; CI runs it in the [pass for its chip class](../design/ci.md#2-cost).
 
 The engine's tests of a published checkpoint's config and strict load fetch no weights: the first run reads each checkpoint's `config.json` and safetensors headers from the Hugging Face hub, at the revision the test names, into the hub's cache (`$HF_HOME`, else `~/.cache/huggingface`).
 Later runs read the cache and need no network.
@@ -23,35 +23,35 @@ A gated checkpoint needs the token that `hf auth login` stores there.
 
 ## Run the framework tests
 
-Install a plugin as in [Installation](../getting-started/installation.md), the vLLM plugin with its `omni` extra, then run its tests on RNGD ([what they check](../design/testing.md)):
+Install each plugin with its `test` extra as in [Installation](../getting-started/installation.md), in separate environments because their dependencies conflict.
+On one chip, exclude the multi-chip markers ([what the tests check](../design/testing.md)):
 
 ```bash
-python -m pytest integrations/furiosa-opt-vllm/tests    # vLLM
-python -m pytest integrations/furiosa-opt-sglang/tests  # SGLang
+# In the vLLM environment:
+python -m pytest integrations/furiosa-opt-vllm/tests -m 'not (chips2 or chips4 or chips8)'
+# In the SGLang environment:
+python -m pytest integrations/furiosa-opt-sglang/tests -m 'not (chips2 or chips4 or chips8)'
 ```
 
+To run a multi-chip class locally, select its marker, such as `-m chips2`, with enough free chips.
 A test that compares with [reference outputs](#reference-outputs) reads them from [`FURIOSA_OPT_REFERENCES`](../reference/environment.md#tests).
 
 ## Test MiniMax H3
 
 The H3 kernel and composition tests use synthetic inputs and run in the normal models test suite on up to four RNGD chips.
-To run the four-chip attention and exchange case, select four free chips before starting.
+To run the four-chip attention and exchange case, make four free chips available before starting.
 
 ```bash
-FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
 cargo furiosa-opt test -p furiosa-opt-models --release --lib \
-  ops::collective::prefix::tests::attention::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
+  ops::collective::prefix::tests::attention::chips4::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
   -- --exact --test-threads 1
 ```
 
-The normal engine suite skips residency tests marked `#[ignore]`.
-Depending on the case, these tests require explicitly selected chips, page-locked host memory from `/dev/dma_heap/system`, or both.
-Select four free chips and use a host that provides page-locked memory to run the full residency group.
+Use a host with four free chips and page-locked memory from `/dev/dma_heap/system` to run the full residency group.
 
 ```bash
-FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
 cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
-  -- --include-ignored --test-threads 1
+  -- --test-threads 1
 ```
 
 ### H3 reference tests
@@ -86,7 +86,7 @@ The following workflow applies to checkpoints with a published inventory referen
 
 Each reference is a release of this repository, tagged `references/<org>--<name>@<revision>` with the first seven characters of the checkpoint revision.
 An inventory row names it in `reference`.
-The [`checkpoints` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/checkpoints/action.yml) downloads the release into `$FURIOSA_OPT_REFERENCES/<tag>` and checks every file against the digests in its `manifest.json`; a test reads it through the `reference` fixture.
+The [`checkpoints` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/test/checkpoints/action.yml) downloads the release into `$FURIOSA_OPT_REFERENCES/<tag>` and checks every file against the digests in its `manifest.json`; a test reads it through the `reference` fixture.
 To run such a test locally, download the release the same way:
 
 ```bash
@@ -135,12 +135,11 @@ VLLM_ENABLE_V1_MULTIPROCESSING=0 {{ vllm_serve(served) }}
 Once it logs `Application startup complete`, run one width of the pull-request workload from another shell:
 
 ```bash
-{{ vllm_bench(served.id, benchmarks.tasks.text.serving.gate[0], benchmarks.tasks.text.serving.gate[0].widths[0]) }}
+{{ vllm_bench(served.id, inventory.tasks.text.serving.pr[0], inventory.tasks.text.serving.pr[0].widths[0]) }}
 ```
 
 Stop the server with Ctrl+C after the measurement.
-To reproduce the request latency of a task that no command serves, run its contract test, which writes `trace/<org>--<checkpoint>/request.json`.
-CI runs every width of each workload through the [`serving` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/serving/action.yml); [Models](../models/index.md#what-is-measured) lists the workloads.
+The [bench workflow](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/workflows/bench.yml) sweeps the widths of each workload; [Models](../models/index.md#what-is-measured) lists the workloads.
 
 ## Measurement implementation
 
@@ -150,10 +149,9 @@ How CI records the three levels defined in [Models](../models/index.md#what-is-m
 | --- | --- | --- |
 | Kernel | `NPU` span in a `forward` span | Chrome trace |
 | Forward | `forward` span | Chrome trace |
-| Serving | Client-observed request, or a whole request of another task | `vllm bench serve`, or the contract test's Chrome trace |
+| Serving | Client-observed request | `vllm bench serve` |
 
-- A contract test of a task that `vllm bench serve` cannot send writes one complete `request` event per measured request to `trace/<org>--<checkpoint>/request.json` in the repository; the event's duration is the request's latency.
 - Kernel time is `begin_cycle` to `end_cycle`, aggregated per kernel. Forward time is recorded in microseconds and published in milliseconds.
-- The [`metrics` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/action.yml) turns traces and serving summaries into records, taking the median across steps and across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
-- The [`datadog` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/datadog/action.yml) publishes them. For a pull request it compares against the baseline revision within each level's budget in [`.github/benchmarks.json`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/benchmarks.json).
-- Serving records median time to first token, time per output token and whole-request latency per concurrency width and workload, using `vllm.benchmarks.sweep.serve` in the [`serving` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/serving/action.yml).
+- The [`metrics` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/report/metrics/action.yml) turns traces and serving summaries into records, taking the median across steps and across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
+- The [`datadog` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/report/datadog/action.yml) publishes them. For a pull request it compares against the baseline revision within each level's budget in the [model inventory](../models/inventory.json).
+- Serving records median time to first token, time per output token and whole-request latency per concurrency width and workload, using vLLM's sweep tool in the [bench workflow](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/workflows/bench.yml).

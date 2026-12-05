@@ -6,6 +6,7 @@ from typing import Final
 
 import numpy as np
 import pytest
+from conftest import revision_of
 from transformers import PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
@@ -34,6 +35,7 @@ def test_scores_prompt(tokenizer: PreTrainedTokenizerBase, cached: bool) -> None
     asked = [tokenizer.encode(word, add_special_tokens=False)[0] for word in (" Paris", " Tokyo")]
     llm = LLM(
         CHECKPOINT,
+        revision=revision_of(CHECKPOINT),
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=1024,

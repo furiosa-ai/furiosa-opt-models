@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 if TYPE_CHECKING:
+    from conftest import Row
     from transformers import PreTrainedTokenizerBase
     from vllm import LLM
 
@@ -14,21 +15,28 @@ START, END = "<think>", "</think>"
 BUDGET = 4
 
 
+def rows_for(name: str, rows: list["Row"]) -> list["Row"]:
+    """Select thinking-capable checkpoints from inventory metadata without loading tokenizers."""
+    del name
+    return [row for row in rows if row.get("thinking")]
+
+
 @pytest.fixture(scope="module")
-def tokenizer(row: dict[str, Any]) -> "PreTrainedTokenizerBase":
+def tokenizer(row: "Row") -> "PreTrainedTokenizerBase":
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(row["id"])
-    if START not in tokenizer.get_vocab():
-        pytest.skip("the checkpoint has no thinking markers")
+    tokenizer = AutoTokenizer.from_pretrained(row["id"], revision=row.get("revision"))
+    vocab = tokenizer.get_vocab()
+    assert START in vocab and END in vocab
     return tokenizer
 
 
 @pytest.fixture(scope="module")
 def llm(options: dict[str, Any], tokenizer: "PreTrainedTokenizerBase") -> Generator["LLM"]:
-    """The engine with the reasoning parser; `tokenizer` skips a checkpoint that cannot think."""
+    """The engine with the reasoning parser for a thinking-capable checkpoint."""
     from vllm import LLM
 
+    del tokenizer
     llm = LLM(**options | {"max_num_seqs": 2, "reasoning_parser": "qwen3"})
     yield llm
     llm.llm_engine.engine_core.shutdown()

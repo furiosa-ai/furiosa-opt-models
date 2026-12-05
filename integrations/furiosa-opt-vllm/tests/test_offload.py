@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final, final
 
 import pytest
 import torch
-from conftest import post, serve
+from conftest import post, revision_of, serve
 from test_preemption import CHECKPOINT, CONTEXT, PREEMPTED, counter, greedy
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
@@ -57,6 +57,8 @@ LOADED: Final = "vllm:kv_offload_load_bytes"
 # mostly fill, and which reports each prompt's cached tokens.
 SERVED: Final = [
     CHECKPOINT,
+    "--revision",
+    revision_of(CHECKPOINT),
     "--dtype",
     "bfloat16",
     "--generation-config",
@@ -305,6 +307,7 @@ def test_reloads_part_of_a_chunk(
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     llm = LLM(
         CHECKPOINT,
+        revision=revision_of(CHECKPOINT),
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=160,
@@ -338,6 +341,7 @@ def sequential(offloading: float | None = None) -> LLM:
     a finished request's blocks before the next step schedules another request."""
     return LLM(
         CHECKPOINT,
+        revision=revision_of(CHECKPOINT),
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=12 * BLOCK,
@@ -417,6 +421,7 @@ def test_keeps_preempted_requests(
         `offloading` GiB of host memory if set."""
         return LLM(
             CHECKPOINT,
+            revision=revision_of(CHECKPOINT),
             dtype="bfloat16",
             generation_config="vllm",
             max_model_len=CONTEXT,

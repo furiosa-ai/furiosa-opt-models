@@ -34,10 +34,9 @@ if TYPE_CHECKING:
 
     import furiosa_opt_engine as engine
 
-pytestmark = [
-    pytest.mark.h3,
-    pytest.mark.filterwarnings("ignore:`torch.jit.script` is deprecated:DeprecationWarning"),
-]
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:`torch.jit.script` is deprecated:DeprecationWarning"
+)
 
 REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
 CHECKPOINT = f"MiniMaxAI/MiniMax-H3@{REVISION} (FL2VA/)"
@@ -95,10 +94,8 @@ def tensor(value: object, shape: tuple[int, ...], dtype: torch.dtype, name: str)
 
 
 @pytest.fixture(scope="module")
-def reference_tag(pytestconfig: pytest.Config) -> str:
+def reference_tag() -> str:
     """Use the private capture's fixed tag independently of the public inventory."""
-    if not pytestconfig.getoption("h3", default=False):
-        pytest.skip("H3 requires --h3")
     return REFERENCE_TAG
 
 
@@ -335,6 +332,8 @@ def compare(
         pytest.fail(f"{name}: cosine={cosine:.9f}, relative L2={relative:.9f}", pytrace=False)
 
 
+@pytest.mark.h3
+@pytest.mark.chips4
 def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference) -> None:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
 
@@ -407,6 +406,8 @@ def callback_deadline(h3_forward: Forward) -> Iterator[None]:
 
 
 @pytest.mark.usefixtures("callback_deadline")
+@pytest.mark.h3
+@pytest.mark.chips4
 def test_refuses_same_thread_calls_while_handle_is_live(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:
@@ -428,6 +429,8 @@ def test_refuses_same_thread_calls_while_handle_is_live(
 
 
 @pytest.mark.usefixtures("callback_deadline")
+@pytest.mark.h3
+@pytest.mark.chips4
 def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward: Forward) -> None:
     native, kwargs = h3_pipeline.transformer, h3_forward.kwargs
     ids = torch.tensor([1], dtype=torch.int64)
@@ -471,6 +474,8 @@ def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward:
 
 @pytest.mark.parametrize("failure_kind", ["python", "reentry"])
 @pytest.mark.usefixtures("callback_deadline")
+@pytest.mark.h3
+@pytest.mark.chips4
 def test_callback_exception_invalidates_cache(
     h3_pipeline: Loaded, h3_forward: Forward, failure_kind: str
 ) -> None:
@@ -508,6 +513,8 @@ def test_callback_exception_invalidates_cache(
 
 
 @pytest.mark.usefixtures("callback_deadline")
+@pytest.mark.h3
+@pytest.mark.chips4
 def test_callback_allows_queued_other_thread_reset(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:

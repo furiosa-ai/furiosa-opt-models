@@ -166,13 +166,17 @@ pub(super) mod tests {
         }
     }
 
-    /// Every element on every chip is its FP32 difference rounded to BF16 once, including a
-    /// single vector, a short window ending eight elements past 512, and three full windows.
-    #[tokio::test(flavor = "current_thread")]
-    async fn rounds_each_difference_once() {
-        let _lease = crate::tests::DEVICE.lock().await;
-        matches::<Rows, Features>(terms(Rows::SIZE * Features::SIZE)).await;
-        matches::<Single, Eight>(rounding_terms(Eight::SIZE)).await;
-        matches::<Single, Tail>(rounding_terms(Tail::SIZE)).await;
+    mod chips4 {
+        use super::*;
+
+        /// Every element on every chip is its FP32 difference rounded to BF16 once, including a
+        /// single vector, a short window ending eight elements past 512, and three full windows.
+        #[tokio::test(flavor = "current_thread")]
+        async fn rounds_each_difference_once() {
+            let _lease = crate::tests::DEVICE.lock().await;
+            matches::<Rows, Features>(terms(Rows::SIZE * Features::SIZE)).await;
+            matches::<Single, Eight>(rounding_terms(Eight::SIZE)).await;
+            matches::<Single, Tail>(rounding_terms(Tail::SIZE)).await;
+        }
     }
 }

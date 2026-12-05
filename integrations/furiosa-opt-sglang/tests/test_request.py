@@ -10,6 +10,7 @@ from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.server_args import prepare_server_args
+from test_server import revision_of
 from transformers import PretrainedConfig
 
 from furiosa_opt_sglang.platform import Refused
@@ -25,7 +26,9 @@ def manager() -> TokenizerManager:
     config.hf_config, config.is_encoder_decoder, config.vocab_size = PretrainedConfig(), False, 32
     manager = TokenizerManager.__new__(TokenizerManager)
     manager.model_config = config
-    manager.server_args = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B"])
+    manager.server_args = prepare_server_args(
+        ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B")]
+    )
     manager.preferred_sampling_params = None
     return manager
 
@@ -88,7 +91,7 @@ def test_refuses_token_ids_outside_the_vocabulary(
         validate_request(manager, request, ids)
 
 
-@pytest.mark.feature("Multimodal inputs (images, video, audio)")
+@pytest.mark.feature("Multimodal inputs (images, video, audio)", when="unsupported")
 @pytest.mark.parametrize(
     ("request_input", "option"),
     [
@@ -114,9 +117,23 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
 @pytest.mark.parametrize(
     ("sampling", "option", "requirement"),
     [
-        ({"temperature": 0.8}, "top_k", f"requires temperature 0 or top_k 1: {REFUSED}"),
+        pytest.param(
+            {"temperature": 0.8},
+            "top_k",
+            f"requires temperature 0 or top_k 1: {REFUSED}",
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="top_k",
+        ),
         *(
-            ({field: value}, field, REFUSED)
+            pytest.param(
+                {field: value},
+                field,
+                REFUSED,
+                marks=pytest.mark.feature(
+                    "Sampling, logprobs and logit controls", when="unsupported"
+                ),
+                id=field,
+            )
             for field, value in (
                 ("repetition_penalty", 1.2),
                 ("logit_bias", {"1": 2.0}),
@@ -124,21 +141,41 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
                 ("presence_penalty", 0.2),
                 ("min_new_tokens", 2),
                 ("beam_width", 2),
+            )
+        ),
+        *(
+            pytest.param(
+                {field: value},
+                field,
+                REFUSED,
+                marks=pytest.mark.feature("Structured outputs", when="unsupported"),
+                id=field,
+            )
+            for field, value in (
                 ("regex", "a"),
                 ("json_schema", "{}"),
                 ("ebnf", 'root ::= "a"'),
                 ("structural_tag", "{}"),
-                ("watermark", {"enabled": True}),
             )
         ),
+        pytest.param(
+            {"watermark": {"enabled": True}},
+            "watermark",
+            REFUSED,
+            marks=pytest.mark.feature("Watermarking", when="unsupported"),
+            id="watermark",
+        ),
         # SGLang biases the scores of a request given any logit bias, even an empty one.
-        pytest.param({"logit_bias": {}}, "logit_bias", REFUSED, id="logit_bias-empty"),
+        pytest.param(
+            {"logit_bias": {}},
+            "logit_bias",
+            REFUSED,
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="logit_bias-empty",
+        ),
     ],
-    ids=lambda value: value if isinstance(value, str) and " " not in value else None,
 )
 @pytest.mark.feature("Text generation")
-@pytest.mark.feature("Structured outputs")
-@pytest.mark.feature("Watermarking")
 def test_refuses_sampling(
     manager: TokenizerManager, sampling: dict[str, Value], option: str, requirement: str
 ) -> None:
@@ -151,6 +188,7 @@ def test_refuses_sampling(
 
 
 @pytest.mark.feature("Text generation")
+@pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported")
 def test_refuses_preferred_sampling(manager: TokenizerManager) -> None:
     """The server's preferred sampling counts where a request leaves a parameter out."""
     manager.preferred_sampling_params = {"temperature": 0.7}
@@ -166,10 +204,24 @@ def test_refuses_preferred_sampling(manager: TokenizerManager) -> None:
         pytest.param(
             "custom_logit_processor",
             "processor",
-            marks=pytest.mark.feature("Custom logits processors"),
+            marks=pytest.mark.feature("Custom logits processors", when="unsupported"),
         ),
-        pytest.param("return_logprob", True, marks=pytest.mark.feature("Text generation")),
-        pytest.param("return_sampling_mask", True, marks=pytest.mark.feature("Text generation")),
+        pytest.param(
+            "return_logprob",
+            True,
+            marks=[
+                pytest.mark.feature("Text generation"),
+                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            ],
+        ),
+        pytest.param(
+            "return_sampling_mask",
+            True,
+            marks=[
+                pytest.mark.feature("Text generation"),
+                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            ],
+        ),
     ],
 )
 def test_refuses_readout(manager: TokenizerManager, option: str, value: str | bool) -> None:
@@ -190,7 +242,7 @@ def test_refuses_readout(manager: TokenizerManager, option: str, value: str | bo
     ],
     ids=["generation", "embedding"],
 )
-@pytest.mark.feature("Prompt embeddings")
+@pytest.mark.feature("Prompt embeddings", when="unsupported")
 def test_refuses_input_embeddings(
     manager: TokenizerManager, request_input: GenerateReqInput | EmbeddingReqInput
 ) -> None:
@@ -228,7 +280,7 @@ OVERRIDE = PositionalEmbeds(embeds=torch.zeros((1, 8)), positions=[0])
     ],
     ids=["generation", "embedding", "embedding-unresolved"],
 )
-@pytest.mark.feature("Prompt embeddings")
+@pytest.mark.feature("Prompt embeddings", when="unsupported")
 def test_refuses_embedding_overrides(
     manager: TokenizerManager, request_input: GenerateReqInput | EmbeddingReqInput, option: str
 ) -> None:

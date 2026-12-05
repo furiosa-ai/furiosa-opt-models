@@ -1,25 +1,25 @@
 {% from "levels.md" import levels, family with context %}
 {% from "commands.md" import vllm_serve, sglang_serve, request, kv_cache, precision with context %}
 {#- Inventory rows whose `doc` names the including page; a page with none fails the build. -#}
-{%- set rows = benchmarks.models | selectattr("doc", "equalto", page.file.name) | list -%}
+{%- set rows = inventory.models | selectattr("doc", "equalto", page.file.name) | list -%}
 {%- if not rows %}{{ no_inventory_row_names_this_page }}{% endif %}
 {% for row in rows %}
 {#- A row measured as another compiles to that row's kernels; one of its task also serves that row's
     numbers, so its page shows that row's charts. -#}
-{%- set measured = benchmarks.models | selectattr("id", "equalto", row.measured_as | default(row.id)) | first %}
+{%- set measured = inventory.models | selectattr("id", "equalto", row.measured_as | default(row.id)) | first %}
 {%- set shown = measured if measured.task == row.task else row %}
 {#- A task whose family has no dashboard shows no charts. -#}
 {%- set dashboard = dashboards.get(family(row)) %}
 {%- set url = dashboard.share ~ "?tpl_var_model%5B0%5D=" ~ shown.id | lower | urlencode | replace("/", "%2F") if dashboard else none %}
 
-## {{ row.id }} <span class="tier tier-{{ row.tier }}">{{ row.tier | capitalize }}</span> { #{{ row.id | lower | replace("/", "--") | replace(".", "-") }} data-toc-label="{{ row.id }}" }
+## {{ row.id }} <span class="scope">{{ row.scope | capitalize }}</span> { #{{ row.id | lower | replace("/", "--") | replace(".", "-") }} data-toc-label="{{ row.id }}" }
 
 {{ ("Text generation" if row.task == "text" else row.task | replace("-", " ")) | capitalize }} · Weights {{ precision(row, "weights") }} · Activations {{ precision(row, "activations") }}
-{%- if "serve" in benchmarks.tasks[row.task] %} · KV cache {{ kv_cache(row) }}{% endif %}
+{%- if "serve" in inventory.tasks[row.task] %} · KV cache {{ kv_cache(row) }}{% endif %}
 {%- if nightly_run %} · Verified by the [nightly run]({{ nightly_run.run }}) of {{ nightly_run.date }}{% endif %}
 {: .facts }
 
-{% if "serve" in benchmarks.tasks[row.task] -%}
+{% if "serve" in inventory.tasks[row.task] -%}
 === "vLLM"
 
     ```bash
@@ -40,7 +40,7 @@
     ```bash
     {{ request(row, 30000) | indent(4) }}
     ```
-{% elif "serve" in benchmarks.tasks[row.task] %}
+{% elif "serve" in inventory.tasks[row.task] %}
 No SGLang command serves this checkpoint yet.
 {% endif %}
 

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from sglang.srt.server_args import ServerArgs, prepare_server_args
+from test_server import revision_of
 from transformers import AutoConfig
 
 from furiosa_opt_sglang.platform import (
@@ -46,24 +47,29 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
 @pytest.mark.parametrize(
     ("flags", "option"),
     [
-        pytest.param(["--enable-lora"], "enable_lora", marks=pytest.mark.feature("LoRA")),
+        pytest.param(
+            ["--enable-lora"],
+            "enable_lora",
+            marks=pytest.mark.feature("LoRA", when="unsupported"),
+        ),
         (["--lora-paths", "adapter=/nonexistent"], "lora_paths"),
         pytest.param(
             ["--speculative-algorithm", "EAGLE"],
             "speculative_algorithm",
             marks=pytest.mark.feature(
-                "Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models)"
+                "Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models)",
+                when="unsupported",
             ),
         ),
         pytest.param(
             ["--quantization", "awq"],
             "quantization",
-            marks=pytest.mark.feature("Online quantization"),
+            marks=pytest.mark.feature("Online quantization", when="unsupported"),
         ),
         pytest.param(
             ["--quantization", "fp8"],
             "quantization",
-            marks=pytest.mark.feature("Online quantization"),
+            marks=pytest.mark.feature("Online quantization", when="unsupported"),
             id="fp8",
         ),
         (["--device", "cuda"], "device"),
@@ -77,7 +83,8 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
             ["--disaggregation-mode", "prefill"],
             "disaggregation_mode",
             marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)"
+                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
+                when="unsupported",
             ),
         ),
         (["--load-format", "dummy"], "load_format"),
@@ -87,13 +94,15 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         pytest.param(
             ["--encoder-only"],
             "encoder_only",
-            marks=pytest.mark.feature("Disaggregated encoder and encoder caches"),
+            marks=pytest.mark.feature(
+                "Disaggregated encoder and encoder caches", when="unsupported"
+            ),
         ),
         (["--language-only"], "language_only"),
         pytest.param(
             ["--enable-watermark"],
             "enable_watermark",
-            marks=pytest.mark.feature("Watermarking"),
+            marks=pytest.mark.feature("Watermarking", when="unsupported"),
             id="watermark",
         ),
         pytest.param(
@@ -106,18 +115,29 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
 )
 def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     """Startup names the refused option, also when SGLang derives it from another flag."""
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *flags])
+    arguments = prepare_server_args(
+        ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B"), *flags]
+    )
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert error.value.option == option
 
 
-@pytest.mark.feature("FP8 KV cache")
+@pytest.mark.feature("FP8 KV cache", when="unsupported")
 @pytest.mark.parametrize("dtype", ["fp8_e4m3"])
 def test_refuses_unserved_cache(dtype: str) -> None:
     """Startup refuses a cache dtype the engine does not cache the model in, with the engine's
     reason, before a scheduler starts."""
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", "--kv-cache-dtype", dtype])
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            revision_of("Qwen/Qwen3-1.7B"),
+            "--kv-cache-dtype",
+            dtype,
+        ]
+    )
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert error.value.option == "model_path"
@@ -136,13 +156,17 @@ STANDALONE = (
     "STANDALONE",
     "--speculative-draft-model-path",
     "Qwen/Qwen3-0.6B",
+    "--speculative-draft-model-revision",
+    revision_of("Qwen/Qwen3-0.6B"),
 )
 
 
 def test_accepts_embedding_offload_options_without_the_offload() -> None:
     """The per-layer embedding offload's storage options take no effect while it is off."""
     flags = ["--ple-offload-backend", "file", "--ple-offload-dir", "/tmp/ple"]
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *flags])
+    arguments = prepare_server_args(
+        ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B"), *flags]
+    )
     arguments.resolve_once()
     assert arguments.resolved_dict()["ple_offload_dir"] == "/tmp/ple"
 
@@ -196,7 +220,16 @@ HIERARCHICAL = ("--enable-hierarchical-cache", "--hicache-ratio", "2")
 def test_refuses_hierarchical_cache(flags: tuple[str, ...], option: str, requirement: str) -> None:
     """Hierarchical cache options the engine's host pool would ignore are refused by name and
     reason."""
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *HIERARCHICAL, *flags])
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            revision_of("Qwen/Qwen3-1.7B"),
+            *HIERARCHICAL,
+            *flags,
+        ]
+    )
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert (error.value.option, error.value.requirement) == (option, requirement)
@@ -207,7 +240,13 @@ def test_refuses_sizing_hierarchical_cache_by_host_memory() -> None:
     """SGLang sizes a host pool by the host memory only for the device pools it builds itself, so
     the engine's needs a ratio or a size."""
     arguments = prepare_server_args(
-        ["--model-path", "Qwen/Qwen3-1.7B", "--enable-hierarchical-cache"]
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            revision_of("Qwen/Qwen3-1.7B"),
+            "--enable-hierarchical-cache",
+        ]
     )
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
@@ -220,7 +259,15 @@ def test_refuses_sizing_hierarchical_cache_by_host_memory() -> None:
 @pytest.mark.feature("KV cache offloading")
 def test_refuses_recurrent_offloading() -> None:
     """The recurrent policy refuses a host tier that stores attention pages, not state."""
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *HIERARCHICAL])
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            revision_of("Qwen/Qwen3-1.7B"),
+            *HIERARCHICAL,
+        ]
+    )
     with pytest.raises(Refused) as error:
         Recurrent.parse(arguments)
     assert error.value.option == "enable_hierarchical_cache"
@@ -233,7 +280,14 @@ def test_refuses_recurrent_offloading() -> None:
 def test_accepts_hierarchical_cache_of_given_size(size: tuple[str, str]) -> None:
     """A hierarchical cache sized by a ratio or a size starts."""
     arguments = prepare_server_args(
-        ["--model-path", "Qwen/Qwen3-1.7B", "--enable-hierarchical-cache", *size]
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            revision_of("Qwen/Qwen3-1.7B"),
+            "--enable-hierarchical-cache",
+            *size,
+        ]
     )
     arguments.resolve_once()
     assert arguments.resolved_dict()["enable_hierarchical_cache"]
@@ -283,7 +337,9 @@ def test_accepts_hierarchical_cache_of_given_size(size: tuple[str, str]) -> None
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_refuses_speculation(flags: tuple[str, ...], option: str, requirement: str) -> None:
     """Speculative options outside one chain a request are refused by name and reason."""
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *flags])
+    arguments = prepare_server_args(
+        ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B"), *flags]
+    )
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert (error.value.option, error.value.requirement) == (option, requirement)

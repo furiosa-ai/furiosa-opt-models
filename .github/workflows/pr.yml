@@ -1,0 +1,46 @@
+name: pr
+
+on: workflow_call
+
+jobs:
+  lint:
+    uses: ./.github/workflows/lint.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions: {actions: read, contents: write, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      suites: true
+      cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+  test:
+    needs: build
+    uses: ./.github/workflows/test.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      fork: ${{ github.event.pull_request.head.repo.fork == true }}
+      scope: pr
+      image: ${{ needs.build.outputs.image }}
+      sdk-source: ${{ needs.build.outputs.sdk-source }}
+
+  bench:
+    needs: build
+    if: contains(github.event.pull_request.labels.*.name, 'bench')
+    uses: ./.github/workflows/bench.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      fork: ${{ github.event.pull_request.head.repo.fork == true }}
+      scope: pr
+      image: ${{ needs.build.outputs.image }}
+      sdk-source: ${{ needs.build.outputs.sdk-source }}

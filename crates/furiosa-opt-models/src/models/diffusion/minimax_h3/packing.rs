@@ -826,51 +826,55 @@ mod device_tests {
         run::<axis::Rows<41984>, S, axis::Rows<1792>>(device, plans).await;
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn h3_valid_runs_pack_exactly_and_clear_stale_keys() {
-        let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-        run_keys::<axis::Rows<20>>(&mut device, &[77, 2048, 129, 77], 2048).await;
-        run_keys::<axis::Rows<19>>(&mut device, &[1202], 1202).await;
-    }
+    mod chips4 {
+        use super::*;
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn checked_join_split_preserve_addresses_and_work_guards() {
-        let _lease = crate::tests::DEVICE.lock().await;
-        type Transfers =
-            RowPlan<axis::Rows<10496>, axis::Rows<512>, axis::Rows<112>, axis::Rows<9328>>;
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-        let requests: Vec<_> = [77usize, 129, 2048, 1, 77]
-            .into_iter()
-            .map(|tokens| {
-                let text = tokens.div_ceil(64) * 16;
-                let work = (text + 112 + 9328).div_ceil(256) * 256;
-                let expected = Case {
-                    initialized: [0..text, 0..112, 0..9328],
-                    copies: [(0..text, 0), (0..112, text), (0..9328, text + 112)],
-                    work,
-                };
-                let plan = Capacity::default()
-                    .plan(tokens)
-                    .unwrap()
-                    .row_plan()
-                    .unwrap();
-                (expected, plan)
-            })
-            .chain([(
-                Case {
-                    initialized: [0..0, 0..0, 0..0],
-                    copies: [(0..0, 0), (0..0, 0), (0..0, 0)],
-                    work: 0,
-                },
-                Transfers::try_new([0..0, 0..0, 0..0], [(0..0, 0), (0..0, 0), (0..0, 0)], 0)
-                    .unwrap(),
-            )])
-            .collect();
-        cases::<axis::Rows<10496>, axis::Rows<512>, axis::Rows<112>, axis::Rows<9328>>(
-            &mut device,
-            &requests,
-        )
-        .await;
+        #[tokio::test(flavor = "current_thread")]
+        async fn h3_valid_runs_pack_exactly_and_clear_stale_keys() {
+            let _lease = crate::tests::DEVICE.lock().await;
+            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+            run_keys::<axis::Rows<20>>(&mut device, &[77, 2048, 129, 77], 2048).await;
+            run_keys::<axis::Rows<19>>(&mut device, &[1202], 1202).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn checked_join_split_preserve_addresses_and_work_guards() {
+            let _lease = crate::tests::DEVICE.lock().await;
+            type Transfers =
+                RowPlan<axis::Rows<10496>, axis::Rows<512>, axis::Rows<112>, axis::Rows<9328>>;
+            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+            let requests: Vec<_> = [77usize, 129, 2048, 1, 77]
+                .into_iter()
+                .map(|tokens| {
+                    let text = tokens.div_ceil(64) * 16;
+                    let work = (text + 112 + 9328).div_ceil(256) * 256;
+                    let expected = Case {
+                        initialized: [0..text, 0..112, 0..9328],
+                        copies: [(0..text, 0), (0..112, text), (0..9328, text + 112)],
+                        work,
+                    };
+                    let plan = Capacity::default()
+                        .plan(tokens)
+                        .unwrap()
+                        .row_plan()
+                        .unwrap();
+                    (expected, plan)
+                })
+                .chain([(
+                    Case {
+                        initialized: [0..0, 0..0, 0..0],
+                        copies: [(0..0, 0), (0..0, 0), (0..0, 0)],
+                        work: 0,
+                    },
+                    Transfers::try_new([0..0, 0..0, 0..0], [(0..0, 0), (0..0, 0), (0..0, 0)], 0)
+                        .unwrap(),
+                )])
+                .collect();
+            cases::<axis::Rows<10496>, axis::Rows<512>, axis::Rows<112>, axis::Rows<9328>>(
+                &mut device,
+                &requests,
+            )
+            .await;
+        }
     }
 }

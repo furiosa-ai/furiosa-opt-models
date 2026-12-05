@@ -1,0 +1,26 @@
+name: push
+
+on: workflow_call
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions: {actions: read, contents: write, packages: read}
+    with:
+      ref: ${{ github.sha }}
+      wheel: false
+      reference: true
+      cache-write: true
+    secrets: inherit
+
+  report:
+    uses: ./.github/workflows/record.yml
+    permissions: {actions: read, contents: read}
+    with:
+      record: true
+    secrets: inherit
+
+  deploy:
+    needs: build
+    uses: ./.github/workflows/deploy.yml
+    permissions: {actions: read, contents: read, pages: write, id-token: write}

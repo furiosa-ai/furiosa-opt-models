@@ -315,7 +315,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn consumes_prefetched_norm_and_qkv_after_mlp() {
         let _lease = crate::tests::DEVICE.lock().await;
         let mut device = Device::new(fused.topology()).unwrap();
@@ -536,7 +535,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn fused_mlp_matches_dense_block_dots_with_cancellation_and_poisoned_padding() {
         let _lease = crate::tests::DEVICE.lock().await;
         let mut device = Device::new(fused.topology()).unwrap();

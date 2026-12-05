@@ -4,6 +4,7 @@ overrides set, as Transformers computes the same configuration."""
 from typing import TYPE_CHECKING
 
 import pytest
+from conftest import revision_of
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -60,8 +61,10 @@ def test_extended_context_matches_transformers(
     from vllm import LLM, SamplingParams
 
     ids = prompt(tokenizer)
+    revision = revision_of(CHECKPOINT)
     llm = LLM(
         model=CHECKPOINT,
+        revision=revision,
         dtype="bfloat16",
         hf_overrides=overrides,
         max_num_seqs=1,
@@ -73,9 +76,9 @@ def test_extended_context_matches_transformers(
         output = llm.generate({"prompt_token_ids": ids}, greedy)[0].outputs[0]
     finally:
         llm.llm_engine.engine_core.shutdown()
-    config = AutoConfig.from_pretrained(CHECKPOINT, **overrides)
+    config = AutoConfig.from_pretrained(CHECKPOINT, revision=revision, **overrides)
     reference = AutoModelForCausalLM.from_pretrained(
-        CHECKPOINT, config=config, dtype=torch.bfloat16
+        CHECKPOINT, revision=revision, config=config, dtype=torch.bfloat16
     )
     tokens, cache = torch.tensor([ids]), None
     with torch.inference_mode():

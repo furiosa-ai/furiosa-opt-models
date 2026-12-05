@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
 import pytest
+from conftest import revision_of
 from pydantic import ValidationError
 from test_vllm_platform import refusal
 
@@ -35,10 +36,12 @@ def adapters(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     flattens the scores until BF16 rounding picks the token.
     """
     import torch
+    from huggingface_hub import snapshot_download
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM
 
     directory = tmp_path_factory.mktemp("adapters")
+    base = snapshot_download(MODEL, revision=revision_of(MODEL))
     forms = {
         # An update grows as alpha / r times sqrt(r): alpha 45 at rank 32 keeps rank 16's size.
         "full": LoraConfig(r=32, lora_alpha=45, target_modules=ATTENTION + MLP),
@@ -46,7 +49,7 @@ def adapters(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
         "partial": LoraConfig(r=4, lora_alpha=32, target_modules=["q_proj", "o_proj"]),
     }
     for seed, (name, config) in enumerate(forms.items()):
-        model = get_peft_model(AutoModelForCausalLM.from_pretrained(MODEL), config)
+        model = get_peft_model(AutoModelForCausalLM.from_pretrained(base), config)
         generator = torch.Generator().manual_seed(seed)
         with torch.no_grad():
             for parameter, value in model.named_parameters():
@@ -63,6 +66,7 @@ def llm() -> Generator["LLM"]:
 
     llm = LLM(
         model=MODEL,
+        revision=revision_of(MODEL),
         dtype="bfloat16",
         max_model_len=2048,
         generation_config="vllm",
@@ -96,10 +100,14 @@ def assert_peft_greedy(tokens: list[int], adapter: Path | None) -> None:
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    reference = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32)
+    reference = AutoModelForCausalLM.from_pretrained(
+        MODEL, revision=revision_of(MODEL), dtype=torch.float32
+    )
     if adapter is not None:
         reference = PeftModel.from_pretrained(reference, str(adapter)).merge_and_unload()
-    context = AutoTokenizer.from_pretrained(MODEL)(PROMPT, return_tensors="pt").input_ids
+    context = AutoTokenizer.from_pretrained(MODEL, revision=revision_of(MODEL))(
+        PROMPT, return_tensors="pt"
+    ).input_ids
     with torch.inference_mode():
         for token in tokens:
             scores = reference(context).logits[0, -1]
@@ -244,15 +252,20 @@ NO_ADAPTER: Final = "adapters: unsupported, the Qwen3ForCausalLM {} implementati
 
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize(
-    ("model", "quantization", "reason"),
+    ("model", "revision", "quantization", "reason"),
     [
-        ("furiosa-ai/Qwen3-8B-FP8", None, NO_ADAPTER.format("8B")),
-        (MODEL, "fp8_per_tensor", NO_ADAPTER.format("0.6B")),
+        (
+            "furiosa-ai/Qwen3-8B-FP8",
+            "7219d1f03ad971c5bff7d3310c6b16a5882809f9",
+            None,
+            NO_ADAPTER.format("8B"),
+        ),
+        (MODEL, revision_of(MODEL), "fp8_per_tensor", NO_ADAPTER.format("0.6B")),
     ],
     ids=["block-scaled", "quantized"],
 )
 def test_refuses_lora_on_loads_without_adapters(
-    tmp_path: Path, model: str, quantization: str | None, reason: str
+    tmp_path: Path, model: str, revision: str, quantization: str | None, reason: str
 ) -> None:
     """Startup refuses LoRA with the engine's reason when the model or the quantization vLLM asks
     for loads a decoder whose projections take no adapter, from the checkpoint's configuration
@@ -260,7 +273,7 @@ def test_refuses_lora_on_loads_without_adapters(
     from transformers import AutoConfig
     from vllm.engine.arg_utils import EngineArgs
 
-    AutoConfig.from_pretrained(model).save_pretrained(tmp_path)
+    AutoConfig.from_pretrained(model, revision=revision).save_pretrained(tmp_path)
     arguments = EngineArgs(
         model=str(tmp_path),
         dtype="bfloat16",

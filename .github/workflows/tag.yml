@@ -1,0 +1,19 @@
+name: tag
+
+on: workflow_call
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions: {actions: read, contents: write, packages: read}
+    with:
+      ref: ${{ github.sha }}
+      cache-write: true
+    secrets: inherit
+
+  publish:
+    needs: build
+    uses: ./.github/workflows/publish.yml
+    permissions: {actions: read, contents: write}
+    with:
+      ref: ${{ github.sha }}

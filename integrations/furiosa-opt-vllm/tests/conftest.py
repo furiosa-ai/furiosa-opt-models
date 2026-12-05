@@ -1,6 +1,6 @@
 """Tests run on the inventory's checkpoints, served with the flags their model pages document.
 
-A test that takes `row` runs once per `.github/benchmarks.json` row whose task is its module's
+A test that takes `row` runs once per inventory row whose task is its module's
 `TASK`, so a new row is tested without editing a test. The chips a module's in-process models hold
 are free before the next module's tests start.
 """
@@ -14,12 +14,13 @@ import subprocess
 import time
 import urllib.request
 from contextlib import contextmanager, suppress
+from importlib import import_module
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
 
 import pytest
-from integrations.features import features
+from integrations.features import mark_unsupported
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from http.client import HTTPResponse
 
     import torch
+    from _pytest.mark.structures import ParameterSet
     from pydantic import BaseModel
     from transformers import PreTrainedModel
 
@@ -81,11 +83,16 @@ class Row(TypedDict):
     """A checkpoint of the inventory and the task its tests serve."""
 
     id: str
+    scope: Literal["pr", "nightly"]
     task: str
+    revision: str
     serve: NotRequired[list[str]]
-    revision: NotRequired[str]
     download: NotRequired[list[str]]
     reference: NotRequired[str]
+    chat: NotRequired[bool]
+    thinking: NotRequired[bool]
+    tools: NotRequired[str]
+    quantization: NotRequired[dict[str, list[str]]]
 
 
 class Inventory(TypedDict):
@@ -99,6 +106,7 @@ class Options(TypedDict, total=False):
     """`LLM` keyword arguments of the flags the inventory documents."""
 
     model: Required[str]
+    revision: str
     runner: RunnerOption
     convert: ConvertOption
     dtype: ModelDType
@@ -113,10 +121,19 @@ class Options(TypedDict, total=False):
 
 
 INVENTORY: Final = TypeAdapter(Inventory).validate_json(
-    (Path(__file__).resolve().parents[3] / ".github/benchmarks.json").read_bytes()
+    (Path(__file__).resolve().parents[3] / "docs/models/inventory.json").read_bytes()
 )
+REVISIONS: Final[dict[str, str]] = {row["id"]: row["revision"] for row in INVENTORY["models"]}
+INVENTORY["models"] = [
+    row for row in INVENTORY["models"] if os.getenv("SCOPE") != "pr" or row["scope"] == "pr"
+]
 # A flag's value, where it is JSON.
 JSON: Final = TypeAdapter[JsonValue](JsonValue)
+
+
+def revision_of(checkpoint: str) -> str:
+    """The immutable commit SHA pinned in the inventory for `checkpoint`."""
+    return REVISIONS[checkpoint]
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -128,20 +145,87 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "h3: requires --h3, four selected chips, a local H3 checkpoint and private references",
+    )
+
+
+def pytest_sessionstart() -> None:
+    # A broken OpenCV import can leave its directory shadowing Python's typing module.
+    import_module("cv2")
+
+
+def task_rows(task: str) -> list[Row]:
+    """Scoped inventory rows for `task`."""
+    return [row for row in INVENTORY["models"] if row["task"] == task]
+
+
+def row_flags(row: Row) -> list[str]:
+    """The row's documented `vllm serve` flags: its task's, then its own."""
+    return [*INVENTORY["tasks"][row["task"]].get("serve", []), *row.get("serve", [])]
+
+
+def parse_flags(flags: list[str]) -> dict[str, JsonValue]:
+    """Parse CLI flags into option values, preserving `--no-X` polarity and last-flag precedence."""
+    arguments: dict[str, JsonValue] = {}
+    name = ""
+    for flag in flags:
+        if flag.startswith("--"):
+            positive = not flag.startswith("--no-")
+            name = flag.removeprefix("--").removeprefix("no-").replace("-", "_")
+            arguments[name] = positive
+            continue
+        try:
+            arguments[name] = JSON.validate_json(flag)
+        except ValidationError:
+            arguments[name] = flag
+    return arguments
+
+
+def prefix_caching_enabled(row: Row) -> bool:
+    """Whether `row`'s effective serve flags leave prefix caching enabled."""
+    return bool(parse_flags(row_flags(row)).get("enable_prefix_caching", True))
+
+
+def _explicitly_parametrized(metafunc: pytest.Metafunc, name: str) -> bool:
+    for mark in metafunc.definition.iter_markers("parametrize"):
+        argnames = mark.args[0]
+        names = (
+            [part.strip() for part in argnames.split(",")]
+            if isinstance(argnames, str)
+            else list(argnames)
+        )
+        if name in names:
+            return True
+    return False
+
+
+def row_param(row: Row) -> ParameterSet:
+    """Inventory `row` as a pytest parameter, marking quantized checkpoints on that row alone."""
+    return pytest.param(
+        row,
+        marks=[pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")]
+        if row.get("quantization")
+        else [],
+        id=row["id"],
+    )
+
+
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
-    if "row" in metafunc.fixturenames:
-        rows = [row for row in INVENTORY["models"] if row["task"] == metafunc.module.TASK]
-        metafunc.parametrize("row", rows, ids=[row["id"] for row in rows], scope="module")
+    if "row" not in metafunc.fixturenames or _explicitly_parametrized(metafunc, "row"):
+        return
+    rows = task_rows(metafunc.module.TASK)
+    if (select := getattr(metafunc.module, "rows_for", None)) is not None:
+        rows = select(metafunc.function.__name__, rows)
+    metafunc.parametrize("row", [row_param(row) for row in rows], scope="module")
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    cells = features("vLLM")
+    mark_unsupported("vLLM", items)
     disabled = pytest.mark.skip(reason="H3 requires explicit --h3 and private local inputs")
     for item in items:
-        for mark in item.iter_markers("feature"):
-            support = cells[mark.args[0]]
-            if not support.supported:
-                item.add_marker(pytest.mark.skip(reason=support.reason))
         if item.get_closest_marker("h3") is not None and not item.config.getoption(
             "h3", default=False
         ):
@@ -164,7 +248,7 @@ def pytest_runtest_protocol(
 @pytest.fixture(scope="module")
 def flags(row: Row) -> list[str]:
     """The row's documented `vllm serve` flags: its task's, then its own."""
-    return [*INVENTORY["tasks"][row["task"]].get("serve", []), *row.get("serve", [])]
+    return row_flags(row)
 
 
 @pytest.fixture(scope="module")
@@ -181,20 +265,18 @@ def parse_options(row: Row, flags: list[str]) -> Options:
     """
     from huggingface_hub import hf_hub_download
 
-    arguments: dict[str, JsonValue] = {"model": row["id"]}
-    name = ""
-    for flag in flags:
-        if flag.startswith("--"):
-            positive = not flag.startswith("--no-")
-            name = flag.removeprefix("--").removeprefix("no-").replace("-", "_")
-            arguments[name] = positive
-            continue
-        if flag.startswith("{checkpoint}/"):
-            flag = hf_hub_download(row["id"], flag.removeprefix("{checkpoint}/"))
-        try:
-            arguments[name] = JSON.validate_json(flag)
-        except ValidationError:
-            arguments[name] = flag
+    revision = row["revision"]
+    resolved = [
+        hf_hub_download(row["id"], flag.removeprefix("{checkpoint}/"), revision=revision)
+        if flag.startswith("{checkpoint}/")
+        else flag
+        for flag in flags
+    ]
+    arguments: dict[str, JsonValue] = {
+        "model": row["id"],
+        "revision": revision,
+        **parse_flags(resolved),
+    }
     return TypeAdapter(Options).validate_python(arguments)
 
 
@@ -213,7 +295,9 @@ def server(
 ) -> Generator[str]:
     """`vllm serve` with the row's documented flags and the module's `serving` ones, on a chip of
     its own."""
-    with serve([row["id"], *flags, *serving], tmp_path_factory) as url:
+    with serve(
+        [row["id"], "--revision", row["revision"], *flags, *serving], tmp_path_factory
+    ) as url:
         yield url
 
 
@@ -313,13 +397,17 @@ def served(tmp_path: Path) -> Path:
     """The configuration of a checkpoint the engine serves, without its weights, in `tmp_path`."""
     from transformers import AutoConfig
 
-    AutoConfig.from_pretrained("Qwen/Qwen3-0.6B").save_pretrained(tmp_path)
+    AutoConfig.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B")
+    ).save_pretrained(tmp_path)
     return tmp_path
 
 
 @pytest.fixture(scope="module")
 def tokenizer() -> PreTrainedTokenizerBase:
-    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+    tokenizer = AutoTokenizer.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B")
+    )
     assert isinstance(tokenizer, PreTrainedTokenizerBase)
     return tokenizer
 

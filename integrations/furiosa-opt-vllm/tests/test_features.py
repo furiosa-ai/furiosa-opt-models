@@ -1,11 +1,10 @@
-"""The serving table is backed by feature-marked tests without importing device suites."""
+"""Documented vLLM serve flags and nightly collection contracts."""
 
-import ast
 from pathlib import Path
 
 import pytest
-from conftest import parse_options, pytest_collection_modifyitems
-from integrations.features import features
+from conftest import parse_flags, parse_options, prefix_caching_enabled
+from integrations.features import assert_quantized_witnesses, collect_nightly
 from pydantic import ValidationError
 
 
@@ -23,72 +22,55 @@ from pydantic import ValidationError
 )
 def test_parses_booleans(flags: list[str], expected: dict[str, bool]) -> None:
     """Documented boolean flags preserve their polarity and last occurrence."""
-    parsed = parse_options({"id": "checkpoint", "task": "text"}, flags)
-    assert parsed == {"model": "checkpoint", **expected}
+    assert parse_flags(flags) == expected
+    parsed = parse_options(
+        {"id": "checkpoint", "scope": "pr", "task": "text", "revision": "a" * 40}, flags
+    )
+    assert parsed == {"model": "checkpoint", "revision": "a" * 40, **expected}
+
+
+def test_prefix_caching_follows_flag_parser() -> None:
+    """Row prefix-cache filtering delegates to the shared flag parser."""
+    base = {"id": "checkpoint", "scope": "pr", "task": "text", "revision": "a" * 40}
+    assert prefix_caching_enabled(base) is True
+    assert (
+        prefix_caching_enabled(
+            {
+                **base,
+                "serve": ["--no-enable-prefix-caching"],
+            }
+        )
+        is False
+    )
+
+
+def test_preserves_pinned_revision() -> None:
+    """Pinned inventory rows forward their revision into `LLM` options."""
+    parsed = parse_options(
+        {"id": "checkpoint", "scope": "nightly", "task": "text", "revision": "a" * 40}, []
+    )
+    assert parsed == {"model": "checkpoint", "revision": "a" * 40}
 
 
 def test_refuses_unknown() -> None:
     """Unknown documented flags fail at the options boundary."""
     with pytest.raises(ValidationError):
-        _ = parse_options({"id": "checkpoint", "task": "text"}, ["--no-unknown"])
+        _ = parse_options(
+            {"id": "checkpoint", "scope": "pr", "task": "text", "revision": "a" * 40},
+            ["--no-unknown"],
+        )
 
 
-@pytest.mark.parametrize("name", list(features("vLLM")))
-def test_follows_table(name: str, request: pytest.FixtureRequest) -> None:
-    """Collection skips unsupported rows with the table cell's reason."""
-    module = pytest.Module.from_parent(request.session, path=Path(__file__))
-    item = pytest.Function.from_parent(module, name="contract", callobj=lambda: None)
-    item.add_marker(pytest.mark.feature(name))
-    pytest_collection_modifyitems([item])
-    support = features("vLLM")[name]
-    skip = item.get_closest_marker("skip")
-    assert (skip is None) == support.supported
-    if skip is not None:
-        assert skip.kwargs["reason"] == support.reason
-
-
-def test_keeps_unmarked(request: pytest.FixtureRequest) -> None:
-    """Collection leaves contracts without feature marks runnable."""
-    module = pytest.Module.from_parent(request.session, path=Path(__file__))
-    item = pytest.Function.from_parent(module, name="contract", callobj=lambda: None)
-    pytest_collection_modifyitems([item])
-    assert item.get_closest_marker("skip") is None
-
-
-def test_covers_every_feature() -> None:
-    """Every documented cell has a marked test, and every feature mark names a documented row."""
-    directory = Path(__file__).resolve().parent
-    cells = features("vLLM")
-    assert cells, "Feature support table has no cells"
-    marks: set[str] = set()
-    for path in sorted(directory.rglob("test_*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
-        roots = [
-            decorator
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            and node.name.startswith(("test_", "Test"))
-            for decorator in node.decorator_list
-        ] + [
-            node.value
-            for node in tree.body
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Name) and target.id == "pytestmark"
-                for target in node.targets
-            )
-        ]
-        for root in roots:
-            for node in ast.walk(root):
-                if isinstance(node, ast.Call) and ast.unparse(node.func) == "pytest.mark.feature":
-                    assert len(node.args) == 1 and not node.keywords, (
-                        f"Invalid feature mark: {path}"
-                    )
-                    argument = node.args[0]
-                    assert isinstance(argument, ast.Constant) and isinstance(argument.value, str), (
-                        path
-                    )
-                    marks.add(argument.value)
-    missing = [f"vLLM: {name}: {cells[name]}" for name in sorted(cells.keys() - marks)]
-    unknown = [f"Unknown feature mark: {name}" for name in sorted(marks - cells.keys())]
-    assert not missing + unknown, "\n".join(missing + unknown)
+def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:
+    """Nightly collection wires FP8/NVFP4 marks to `test_greedy_matches` without marking BF16."""
+    items = collect_nightly(
+        [Path(__file__).resolve().with_name("test_generation.py")],
+        tmp_path / "collected.json",
+    )
+    assert_quantized_witnesses(items, "test_greedy_matches")
+    assert any(
+        item.name == "test_prefix_cache"
+        and not item.skipped
+        and "Automatic prefix caching" in item.features
+        for item in items
+    ), "Expected at least one unskipped nightly item for test_prefix_cache"

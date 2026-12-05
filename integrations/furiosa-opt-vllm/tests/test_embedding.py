@@ -19,9 +19,13 @@ def expected(row: dict[str, Any]) -> "torch.Tensor":
     import torch
     from transformers import AutoModel, AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(row["id"], padding_side="left")
+    tokenizer = AutoTokenizer.from_pretrained(
+        row["id"], revision=row.get("revision"), padding_side="left"
+    )
     tokens = tokenizer(PROMPTS, padding=True, return_tensors="pt")
-    reference = AutoModel.from_pretrained(row["id"], dtype=torch.bfloat16).eval()
+    reference = AutoModel.from_pretrained(
+        row["id"], revision=row.get("revision"), dtype=torch.bfloat16
+    ).eval()
     with torch.inference_mode():
         hidden = reference(**tokens).last_hidden_state[:, -1].float()
     return torch.nn.functional.normalize(hidden, dim=-1)

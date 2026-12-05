@@ -10,7 +10,7 @@ The composition example is Mistral NeMo, and the later steps follow the Qwen3 fi
 | Load its weights | the same file |
 | Serve it from the engine | `crates/furiosa-opt-engine/src/decoder/mod.rs`, `crates/furiosa-opt-python/src/model/<model type>.rs` |
 | Add it to the registry | [`registry.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-engine/src/registry.rs) |
-| List the checkpoint | `.github/benchmarks.json` |
+| List the checkpoint | `docs/models/inventory.json` |
 | Document it | `docs/models/<name>.md`, `nav` in `mkdocs.yml` |
 | Test it | `crates/furiosa-opt-engine/tests/<model type>.rs` |
 
@@ -69,12 +69,12 @@ A type is listed once it implements `Implements`, its size and the scope it read
 
 ## List the checkpoint
 
-Add a row to `models` in `.github/benchmarks.json`, copying a similar model's row:
+Add a row to `models` in `docs/models/inventory.json`, copying a similar model's row:
 
 ```json
 {
   "id": "org/Model-Name",
-  "tier": "nightly",
+  "scope": "nightly",
   "task": "text",
   "doc": "model-name",
   "serve": ["--max-model-len", "40960"],
@@ -85,8 +85,8 @@ Add a row to `models` in `.github/benchmarks.json`, copying a similar model's ro
 - `doc` names the model's page.
 - `serve` adds server flags to the task's defaults.
 - `quantization` lists a quantized checkpoint's `weights` and `activations` precisions, each naming the layers it applies to when they differ; a row without it runs BF16.
-- `tier` sets how often CI runs the row.
-- `forward` names the row's device test, which CI runs alone and measures at the row's tier.
+- `scope` selects the smallest CI scope that runs the row.
+- `forward` names the row's device test, which CI runs alone when measuring that scope.
 - `serving: true` marks the one row the serving benchmark serves.
 - `download` lists the files CI downloads as `hf download --include` patterns; without it, CI downloads every file.
 - `revision` pins the checkpoint commit that CI downloads.

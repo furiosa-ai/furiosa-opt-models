@@ -1,0 +1,46 @@
+name: record
+
+on:
+  workflow_call:
+    inputs:
+      record: {description: Record measurements of the landed tree., type: boolean}
+      summary: {description: Publish a summary of the verified nightly run., type: boolean}
+    secrets:
+      DATADOG_API_KEY: {required: true}
+      DATADOG_APP_KEY: {required: true}
+
+permissions: {actions: read, contents: read}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out report code
+        uses: actions/checkout@v4
+      - name: Find measurements of the landed tree
+        if: inputs.record
+        id: main
+        uses: ./.github/actions/report/landed
+        with:
+          api-key: ${{ secrets.DATADOG_API_KEY }}
+          app-key: ${{ secrets.DATADOG_APP_KEY }}
+      - name: Record landed measurements
+        if: steps.main.outputs.path
+        uses: ./.github/actions/report/datadog
+        with:
+          path: ${{ steps.main.outputs.path }}
+          api-key: ${{ secrets.DATADOG_API_KEY }}
+          app-key: ${{ secrets.DATADOG_APP_KEY }}
+      - name: Update dashboards
+        if: inputs.record
+        uses: ./.github/actions/report/dashboard
+        env:
+          DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
+          DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
+      - name: Publish nightly measurements
+        if: ${{ !inputs.record }}
+        uses: ./.github/actions/report/measurements
+        with:
+          summary: ${{ inputs.summary }}
+          api-key: ${{ secrets.DATADOG_API_KEY }}
+          app-key: ${{ secrets.DATADOG_APP_KEY }}

@@ -1,6 +1,6 @@
 """SGLang's HTTP server returns the checkpoint's answer with its scheduling and caching intact.
 
-Tests run on the checkpoints of `.github/benchmarks.json`, so a new row is tested without editing
+Tests run on the checkpoints in the inventory, so a new row is tested without editing
 a test.
 """
 
@@ -28,8 +28,12 @@ if TYPE_CHECKING:
     import torch
 
 INVENTORY: dict[str, Any] = json.loads(
-    (Path(__file__).resolve().parents[3] / ".github/benchmarks.json").read_text()
+    (Path(__file__).resolve().parents[3] / "docs/models/inventory.json").read_text()
 )
+REVISIONS: Final[dict[str, str]] = {row["id"]: row["revision"] for row in INVENTORY["models"]}
+INVENTORY["models"] = [
+    row for row in INVENTORY["models"] if os.getenv("SCOPE") != "pr" or row["scope"] == "pr"
+]
 TEXT = [row for row in INVENTORY["models"] if row["task"] == "text"]
 EMBEDDING = [row for row in INVENTORY["models"] if row["task"] == "embedding"]
 RERANKING = [row for row in INVENTORY["models"] if row["task"] == "reranking"]
@@ -61,25 +65,26 @@ PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 CACHE_DTYPE = "--kv-cache-dtype"
 """The one row flag SGLang reads as vLLM does; the others select vLLM's own loading."""
 TOP = 5
-# What serving each inventory checkpoint without a listed decoder waits for.
-PENDING = {
-    "mistralai/Mistral-7B-v0.3": "a Mistral line",
-    "mistralai/Mistral-7B-v0.1": "a Mistral line",
-    "RedHatAI/Mistral-Nemo-Instruct-2407-FP8": "a Mistral line of FP8 weights and an FP8 cache",
-    "unsloth/gemma-4-12b-it-NVFP4": "a Gemma 4 line of NVFP4 weights",
-}
+
+
+def revision_of(checkpoint: str) -> str:
+    """The immutable commit SHA pinned in the inventory for `checkpoint`."""
+    return REVISIONS[checkpoint]
+
+
+def _revision(checkpoint: str) -> str | None:
+    return REVISIONS.get(checkpoint)
 
 
 def served(rows: list[dict[str, Any]]) -> list[Any]:
-    """`rows` as server parameters, those without a listed decoder pending with what they wait
-    for."""
+    """`rows` as server parameters keyed by checkpoint ID, marking quantized rows alone."""
     return [
         pytest.param(
             row,
-            id=row["id"],
-            marks=[pytest.mark.skip(reason=f"pending: {PENDING[row['id']]}")]
-            if row["id"] in PENDING
+            marks=[pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")]
+            if row.get("quantization")
             else [],
+            id=row["id"],
         )
         for row in rows
     ]
@@ -230,6 +235,7 @@ class Chips:
                     "sglang.launch_server",
                     "--model-path",
                     row["id"],
+                    *(["--revision", row["revision"]] if "revision" in row else []),
                     *(["--is-embedding"] if pooling else []),
                     # SGLang serves `dimensions` only for Matryoshka embeddings, and its
                     # `--language-model-only` refuses most multimodal architectures, so a checkpoint
@@ -333,6 +339,7 @@ def test_translates_shared_options(flags: list[str], kept: list[str]) -> None:
     indirect=True,
     ids=["dp2"],
 )
+@pytest.mark.chips2
 @pytest.mark.feature("Data parallelism")
 def test_replicas_answer_alike(server: Callable[..., HTTPResponse]) -> None:
     """Two data-parallel replicas, each on its own chip and taking requests in turn, answer one
@@ -352,7 +359,15 @@ STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-mode
 
 @pytest.mark.parametrize(
     "flags",
-    [(*NGRAM, "--speculative-num-draft-tokens", "4"), (*STANDALONE, "Qwen/Qwen3-0.6B")],
+    [
+        (*NGRAM, "--speculative-num-draft-tokens", "4"),
+        (
+            *STANDALONE,
+            "Qwen/Qwen3-0.6B",
+            "--speculative-draft-model-revision",
+            revision_of("Qwen/Qwen3-0.6B"),
+        ),
+    ],
     ids=["ngram", "standalone"],
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
@@ -384,17 +399,29 @@ def test_speculative_parity(
 @pytest.mark.parametrize(
     ("row", "requirement"),
     [
-        (
-            DEFAULT | {"flags": [*STANDALONE, "mistralai/Mistral-7B-v0.1"]},
+        pytest.param(
+            DEFAULT
+            | {
+                "flags": [
+                    *STANDALONE,
+                    "mistralai/Mistral-7B-v0.1",
+                    "--speculative-draft-model-revision",
+                    "27d67f1b5f57dc0953326b2601d68371d40ea8da",
+                ]
+            },
             "speculative_draft_model_path requires the target's token-to-id mapping",
+            id="draft-tokenizer",
         ),
-        (
-            next(row for row in EMBEDDING if row["id"] == "Qwen/Qwen3-Embedding-0.6B")
-            | {"flags": list(NGRAM)},
-            "speculative_algorithm requires a causal attention language model",
-        ),
+        *[
+            pytest.param(
+                row | {"flags": list(NGRAM)},
+                "speculative_algorithm requires a causal attention language model",
+                id="embedding-target",
+            )
+            for row in EMBEDDING
+            if row["id"] == "Qwen/Qwen3-Embedding-0.6B"
+        ],
     ],
-    ids=["draft-tokenizer", "embedding-target"],
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_refuses_checkpoints(
@@ -413,20 +440,40 @@ GREEDY = "serves only greedy decoding, without logprobs or logit changes"
 @pytest.mark.parametrize(
     ("body", "requirement"),
     [
-        (
+        pytest.param(
             {"sampling_params": {"temperature": 0.8}},
             f"requires temperature 0 or top_k 1: {GREEDY}",
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="sampling",
         ),
-        ({"sampling_params": {"temperature": 0, "frequency_penalty": 0.2}}, GREEDY),
+        pytest.param(
+            {"sampling_params": {"temperature": 0, "frequency_penalty": 0.2}},
+            GREEDY,
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="penalty",
+        ),
         # SGLang biases the scores of a request given any logit bias, even an empty one.
-        ({"sampling_params": {"temperature": 0, "logit_bias": {}}}, GREEDY),
-        ({"sampling_params": {"temperature": 0, "regex": " (Paris|Rome)"}}, GREEDY),
-        ({"sampling_params": {"temperature": 0}, "return_logprob": True}, GREEDY),
+        pytest.param(
+            {"sampling_params": {"temperature": 0, "logit_bias": {}}},
+            GREEDY,
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="empty-bias",
+        ),
+        pytest.param(
+            {"sampling_params": {"temperature": 0, "regex": " (Paris|Rome)"}},
+            GREEDY,
+            marks=pytest.mark.feature("Structured outputs", when="unsupported"),
+            id="grammar",
+        ),
+        pytest.param(
+            {"sampling_params": {"temperature": 0}, "return_logprob": True},
+            GREEDY,
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="logprobs",
+        ),
     ],
-    ids=["sampling", "penalty", "empty-bias", "grammar", "logprobs"],
 )
 @pytest.mark.feature("Text generation")
-@pytest.mark.feature("Structured outputs")
 def test_refuses_scored_requests(
     server: Callable[..., HTTPResponse], body: dict[str, object], requirement: str
 ) -> None:
@@ -450,20 +497,22 @@ def test_refuses_scored_requests(
         pytest.param(
             DEFAULT | {"flags": ["--enable-watermark"]},
             "serves no watermarking, which samples from scores the engine does not return",
-            marks=pytest.mark.feature("Watermarking"),
+            marks=pytest.mark.feature("Watermarking", when="unsupported"),
             id="watermark",
         ),
         pytest.param(
             DEFAULT | {"serve": [CACHE_DTYPE, "fp8_e4m3"]},
             "kv_cache: unsupported, every implementation caches keys and values in BF16",
-            marks=pytest.mark.feature("FP8 KV cache"),
+            marks=pytest.mark.feature("FP8 KV cache", when="unsupported"),
             id="fp8-cache",
         ),
         *(
             pytest.param(
                 row,
                 "ForSequenceClassification is no served decoder",
-                marks=pytest.mark.feature("Classification and rewards from a score head"),
+                marks=pytest.mark.feature(
+                    "Classification and rewards from a score head", when="unsupported"
+                ),
                 id="score-head",
             )
             for row in CLASSIFICATION
@@ -471,12 +520,18 @@ def test_refuses_scored_requests(
         pytest.param(
             DEFAULT | {"flags": ["--tp-size", "2"]},
             "chips: unsupported, every implementation runs on one chip",
-            marks=pytest.mark.feature("Tensor parallelism over a compiled chip count"),
+            marks=pytest.mark.feature(
+                "Tensor parallelism over a compiled chip count", when="unsupported"
+            ),
             id="tensor-parallel",
         ),
         # A checkpoint of a family the engine lists no model of, refused with the engine's reason.
         pytest.param(
-            {"id": "hf-internal-testing/tiny-random-MambaForCausalLM", "task": "text"},
+            {
+                "id": "hf-internal-testing/tiny-random-MambaForCausalLM",
+                "revision": "37d9497313482d89fc4fdd3f5f12163a1f12be7a",
+                "task": "text",
+            },
             "MambaForCausalLM: unsupported, no model type is implemented",
             id="recurrent",
         ),
@@ -588,7 +643,7 @@ def ask(checkpoint: str, people: tuple[tuple[str, str, str], ...]) -> list[int]:
     """A chat question whose answer only the notes at its start hold."""
     from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=_revision(checkpoint))
     assert isinstance(tokenizer, PreTrainedTokenizerBase)
     facts = " ".join(
         f"{name} lives in {city} and spends every weekend on {hobby}."
@@ -617,37 +672,21 @@ def generate(
         return GENERATED.validate_json(response.read())
 
 
-# A checkpoint whose cache splits over two chips, each holding its part of every host page.
-SPLIT: Final = "RedHatAI/Mistral-Nemo-Instruct-2407-FP8"
-
-
-@pytest.mark.parametrize(
-    ("model", "parallel"),
-    [
-        pytest.param(DEFAULT["id"], (), id="one-chip"),
-        pytest.param(
-            SPLIT,
-            ("--tp-size", "2"),
-            marks=pytest.mark.skip(reason=f"pending: {PENDING[SPLIT]}"),
-            id="two-chips-fp8",
-        ),
-    ],
-)
 @pytest.mark.feature("KV cache offloading")
 def test_reloads_evicted_prefix(
-    model: str, parallel: tuple[str, ...], chips: Chips, tmp_path_factory: pytest.TempPathFactory
+    chips: Chips,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
     """A prompt whose pages other prompts evicted from the device reloads them from host memory:
     the hierarchical cache answers it as a server without one answers from its device cache."""
-    row = next(row for row in TEXT if row["id"] == model)
-    first, *others = (ask(model, people) for people in NOTES)
+    first, *others = (ask(DEFAULT["id"], people) for people in NOTES)
     cached = len(first) // PAGE * PAGE
-    flags = [*parallel, *SMALL]
-    with chips.serve(tmp_path_factory, row | {"flags": flags}) as server:
+    flags = list(SMALL)
+    with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as server:
         _ = generate(server, first)
         resident = generate(server, first)
     assert resident["meta_info"]["cached_tokens"] == cached
-    with chips.serve(tmp_path_factory, row | {"flags": [*flags, *HIERARCHICAL]}) as server:
+    with chips.serve(tmp_path_factory, DEFAULT | {"flags": [*flags, *HIERARCHICAL]}) as server:
         _ = generate(server, first)
         for prompt in others:
             _ = generate(server, prompt)
@@ -721,7 +760,9 @@ def test_embedding_inputs(server: Callable[..., HTTPResponse]) -> None:
     with server("/model_info") as response:
         checkpoint = json.load(response)["model_path"]
     directory = (
-        Path(checkpoint) if Path(checkpoint).is_dir() else Path(snapshot_download(checkpoint))
+        Path(checkpoint)
+        if Path(checkpoint).is_dir()
+        else Path(snapshot_download(checkpoint, revision=_revision(checkpoint)))
     )
     index = directory / "model.safetensors.index.json"
     shard = (
@@ -884,7 +925,13 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
         prompts: list[list[int]] = json.load(response)["tokens"]
     with server("/encode", {"input_ids": prompts}) as response:
         actual = torch.tensor([item["embedding"] for item in json.load(response)])
-    model = AutoModelForSequenceClassification.from_pretrained(checkpoint).float().eval()
+    model = (
+        AutoModelForSequenceClassification.from_pretrained(
+            checkpoint, revision=_revision(checkpoint)
+        )
+        .float()
+        .eval()
+    )
     weight = model.score.weight
     with torch.inference_mode():
         rows = torch.stack(
@@ -951,7 +998,6 @@ def test_abort_releases(server: Callable[..., HTTPResponse]) -> None:
         assert "Paris" in json.load(response)["text"]
 
 
-@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_sampling_and_logprobs(server: Callable[..., HTTPResponse]) -> None:
     with server(
@@ -978,9 +1024,10 @@ def reference(server: Callable[..., HTTPResponse]) -> "torch.Tensor":
 
     with server("/model_info") as response:
         checkpoint = json.load(response)["model_path"]
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint, padding_side="left")
+    revision = _revision(checkpoint)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision, padding_side="left")
     inputs = tokenizer(PROMPTS, padding=True, return_tensors="pt")
-    model = AutoModel.from_pretrained(checkpoint, dtype=torch.bfloat16).eval()
+    model = AutoModel.from_pretrained(checkpoint, revision=revision, dtype=torch.bfloat16).eval()
     with torch.inference_mode():
         return model(**inputs).last_hidden_state[:, -1].float()
 

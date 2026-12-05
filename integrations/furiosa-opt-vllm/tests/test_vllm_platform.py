@@ -3,6 +3,7 @@ from typing import Final, Literal, TypedDict, get_args
 
 import pytest
 import torch
+from conftest import revision_of
 from pydantic import ValidationError
 from transformers import (
     AutoConfig,
@@ -103,7 +104,9 @@ def test_refuses_unserved_requests(
 
 
 @pytest.mark.parametrize("name", sorted(UPSTREAM - set(Method)))
-@pytest.mark.feature("Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models)")
+@pytest.mark.feature(
+    "Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models)", when="unsupported"
+)
 def test_refuses_unbuilt_methods(name: str) -> None:
     """Admission refuses every speculative method vLLM names but ngram, suffix and a draft model."""
     with pytest.raises(Refused) as error:
@@ -245,7 +248,7 @@ def test_inherits_settings(
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("FP8 KV cache")
+@pytest.mark.feature("FP8 KV cache", when="unsupported")
 @pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3"])
 def test_refuses_unserved_cache(dtype: CacheDType, served: Path) -> None:
     """Startup refuses a cache dtype the engine does not cache the model in, with the engine's
@@ -324,7 +327,10 @@ def test_refuses_offloading_recurrent_state(hybrid: Path) -> None:
 def test_refuses_offloading_on_an_encoder_only_instance(tmp_path: Path) -> None:
     """An encoder-only instance runs a checkpoint's media encoder alone, which caches no
     attention."""
-    AutoConfig.from_pretrained("unsloth/gemma-4-12b-it-NVFP4").save_pretrained(tmp_path)
+    AutoConfig.from_pretrained(
+        "unsloth/gemma-4-12b-it-NVFP4",
+        revision="b1f649734b34aa5575b03d186abd1b9be3d0d5c4",
+    ).save_pretrained(tmp_path)
     producer = ECTransferConfig(ec_connector="ECExampleConnector", ec_role="ec_producer")
     arguments = EngineArgs(
         model=str(tmp_path),
@@ -379,7 +385,6 @@ class Ignored(TypedDict, total=False):
     kv_transfer_config: KVTransferConfig
     ec_transfer_config: ECTransferConfig
     tensor_parallel_size: int
-    pipeline_parallel_size: int
     data_parallel_size: int
     enable_sleep_mode: bool
 
@@ -477,12 +482,6 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
             "tensor_parallel_size",
             RANKS.format("offloads at tensor_parallel_size=1"),
         ),
-        pytest.param(
-            Ignored(kv_offloading_size=1, pipeline_parallel_size=2),
-            "pipeline_parallel_size",
-            RANKS.format("offloads at pipeline_parallel_size=1"),
-            marks=pytest.mark.skip(reason="pending: pipeline parallelism, refused for every model"),
-        ),
         (
             Ignored(kv_offloading_size=1, data_parallel_size=2),
             "data_parallel_size",
@@ -502,7 +501,6 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         "canonical",
         "recompute",
         "tp",
-        "pp",
         "dp",
         "sleep",
     ],
@@ -537,7 +535,8 @@ def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, ser
             ),
             "kv_transfer_config",
             marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)"
+                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
+                when="unsupported",
             ),
         ),
         pytest.param(
@@ -547,7 +546,9 @@ def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, ser
                 )
             ),
             "ec_transfer_config",
-            marks=pytest.mark.feature("Disaggregated encoder and encoder caches"),
+            marks=pytest.mark.feature(
+                "Disaggregated encoder and encoder caches", when="unsupported"
+            ),
         ),
         pytest.param(
             Ignored(
@@ -556,7 +557,9 @@ def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, ser
                 )
             ),
             "ec_transfer_config",
-            marks=pytest.mark.feature("Disaggregated encoder and encoder caches"),
+            marks=pytest.mark.feature(
+                "Disaggregated encoder and encoder caches", when="unsupported"
+            ),
         ),
     ],
 )
@@ -646,6 +649,7 @@ def test_refuses_an_unquantizable_checkpoint_before_its_download(
     monkeypatch.setattr(checkpoint, "checkout", download)
     arguments = EngineArgs(
         model="Qwen/Qwen3-8B",
+        revision=revision_of("Qwen/Qwen3-8B"),
         dtype="bfloat16",
         skip_tokenizer_init=True,
         quantization="fp8_per_tensor",
@@ -679,7 +683,7 @@ def test_refuses_experts(tmp_path: Path) -> None:
 @pytest.mark.parametrize("named", [None, "fp8"], ids=["detected", "named"])
 def test_keeps_quantization(named: QuantizationMethods | None, tmp_path: Path) -> None:
     """Checkpoint quantization remains accepted whether detected or explicitly named."""
-    config = AutoConfig.from_pretrained("Qwen/Qwen3-8B")
+    config = AutoConfig.from_pretrained("Qwen/Qwen3-8B", revision=revision_of("Qwen/Qwen3-8B"))
     config.quantization_config = {
         "quant_method": "fp8",
         "activation_scheme": "dynamic",

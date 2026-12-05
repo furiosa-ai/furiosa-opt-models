@@ -272,31 +272,35 @@ mod tests {
         AllGather::<Parallel<2>>::default().forward(device, input)
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn preserves_vocabulary_order() {
-        type Local = Part<Vocabulary, 2>;
-        let mut device = Device::new(gather.topology()).unwrap();
-        let values: Vec<_> = (0..Vocabulary::SIZE)
-            .map(|i| {
-                bf16::from_f32(
-                    f32::from(u16::try_from(i % 251).unwrap())
-                        + 512.0 * f32::from(u16::try_from(i / Local::SIZE).unwrap()),
-                )
-            })
-            .collect();
-        let input: HbmTensor<bf16, ChipMap<2>, m![Local]> =
-            HostTensor::<bf16, m![{ Symbol<Shard<2>> }, Local]>::from_vec(values.clone())
-                .to_hbm(&mut device.pdma)
+    mod chips2 {
+        use super::*;
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn preserves_vocabulary_order() {
+            type Local = Part<Vocabulary, 2>;
+            let mut device = Device::new(gather.topology()).unwrap();
+            let values: Vec<_> = (0..Vocabulary::SIZE)
+                .map(|i| {
+                    bf16::from_f32(
+                        f32::from(u16::try_from(i % 251).unwrap())
+                            + 512.0 * f32::from(u16::try_from(i / Local::SIZE).unwrap()),
+                    )
+                })
+                .collect();
+            let input: HbmTensor<bf16, ChipMap<2>, m![Local]> =
+                HostTensor::<bf16, m![{ Symbol<Shard<2>> }, Local]>::from_vec(values.clone())
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap();
+            let output = launch(gather, (&mut device, input)).await.unwrap();
+            let output = output
+                .to_host::<m![{ Symbol<Shard<2>> }, Vocabulary]>(&mut device.pdma)
                 .await
-                .unwrap();
-        let output = launch(gather, (&mut device, input)).await.unwrap();
-        let output = output
-            .to_host::<m![{ Symbol<Shard<2>> }, Vocabulary]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        for chip in output.chunks_exact(Vocabulary::SIZE) {
-            assert_eq!(chip, values);
+                .unwrap()
+                .into_vec();
+            for chip in output.chunks_exact(Vocabulary::SIZE) {
+                assert_eq!(chip, values);
+            }
         }
     }
 
@@ -308,35 +312,39 @@ mod tests {
         AllGather::<Parallel<4>>::default().forward(device, input)
     }
 
-    /// The gathered rows are every chip's part in chip order, on every chip.
-    #[tokio::test(flavor = "current_thread")]
-    async fn gathers_the_parts() {
-        let _lease = DEVICE.lock().await;
-        let mut device = Device::new(gather_small.topology()).unwrap();
-        let (rows, width) = (Small::SIZE, Width::SIZE);
-        let parts: Vec<bf16> = (0..4 * rows)
-            .flat_map(|row| (0..width).map(move |column| value(row, column)))
-            .collect();
-        let input = HostTensor::<bf16, m![{ Symbol<Shard<4>> }, Small, Width]>::from_vec(parts)
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let gathered = launch(gather_small, (&mut device, &input))
-            .await
-            .unwrap()
-            .to_host::<m![{ Symbol<Shard<4>> }, { Symbol<Pieces<Small, 4>> }, Width]>(
-                &mut device.pdma,
-            )
-            .await
-            .unwrap()
-            .into_vec();
-        for (chip, rows) in gathered.chunks_exact(4 * rows * width).enumerate() {
-            for (at, got) in rows.iter().enumerate() {
-                assert_eq!(
-                    *got,
-                    value(at / width, at % width),
-                    "chip {chip} element {at}"
-                );
+    mod chips4 {
+        use super::*;
+
+        /// The gathered rows are every chip's part in chip order, on every chip.
+        #[tokio::test(flavor = "current_thread")]
+        async fn gathers_the_parts() {
+            let _lease = DEVICE.lock().await;
+            let mut device = Device::new(gather_small.topology()).unwrap();
+            let (rows, width) = (Small::SIZE, Width::SIZE);
+            let parts: Vec<bf16> = (0..4 * rows)
+                .flat_map(|row| (0..width).map(move |column| value(row, column)))
+                .collect();
+            let input = HostTensor::<bf16, m![{ Symbol<Shard<4>> }, Small, Width]>::from_vec(parts)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let gathered = launch(gather_small, (&mut device, &input))
+                .await
+                .unwrap()
+                .to_host::<m![{ Symbol<Shard<4>> }, { Symbol<Pieces<Small, 4>> }, Width]>(
+                    &mut device.pdma,
+                )
+                .await
+                .unwrap()
+                .into_vec();
+            for (chip, rows) in gathered.chunks_exact(4 * rows * width).enumerate() {
+                for (at, got) in rows.iter().enumerate() {
+                    assert_eq!(
+                        *got,
+                        value(at / width, at % width),
+                        "chip {chip} element {at}"
+                    );
+                }
             }
         }
     }

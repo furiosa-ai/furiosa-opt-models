@@ -263,7 +263,6 @@ mod tests {
     /// The published block-FP8 Qwen3-8B checkpoint is served by the FP8 line and loads strictly
     /// into it, its rotary table built from the config.
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "reads the published checkpoint from the local hub cache"]
     async fn loads_the_published_checkpoint() {
         use furiosa_opt_std::prelude::Topology;
         let hub = (

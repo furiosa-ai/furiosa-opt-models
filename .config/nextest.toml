@@ -1,0 +1,11 @@
+experimental = ["wrapper-scripts"]
+
+[scripts.wrapper.visible]
+command = { command-line = ".config/visible", relative-to = "workspace-root" }
+
+[profile.ci]
+fail-fast = false
+
+[[profile.ci.scripts]]
+filter = 'all()'
+run-wrapper = 'visible'

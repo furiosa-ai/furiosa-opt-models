@@ -1,0 +1,61 @@
+name: checkpoints
+description: >-
+  Make a run's model checkpoints, and the reference outputs their tests compare with,
+  available on a measurement or test runner.
+inputs:
+  scope:
+    description: '`pr` downloads its subset; `nightly` downloads every checkpoint.'
+    required: true
+  checkpoint:
+    description: Limit the download to this checkpoint when set.
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Download pinned checkpoints and references
+      shell: bash
+      env:
+        SCOPE: ${{ inputs.scope }}
+        CHECKPOINT: ${{ inputs.checkpoint }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        selected=$(jq -c '.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
+          | select(env.CHECKPOINT == "" or .id == env.CHECKPOINT)' docs/models/inventory.json)
+        if [ -z "$selected" ]; then
+          echo "::error::No inventory checkpoints matched scope='$SCOPE' checkpoint='$CHECKPOINT'." >&2
+          exit 1
+        fi
+        hub="${HF_HOME:?}/hub"
+        while IFS= read -r model; do
+          id=$(jq -er '.id' <<< "$model")
+          rev=$(jq -r '.revision // empty' <<< "$model")
+          if [[ ! $rev =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Inventory model '$id' must pin a 40-hex revision, got '$rev'." >&2
+            exit 1
+          fi
+          mapfile -t patterns < <(jq -r '.download // [] | .[] | "--include", .' <<< "$model")
+          uvx --from huggingface-hub hf download "$id" --revision "$rev" "${patterns[@]}"
+          snapshot="$hub/models--${id/\//--}/snapshots/$rev"
+          if [ ! -d "$snapshot" ]; then
+            echo "::error::Expected downloaded snapshot directory missing: $snapshot" >&2
+            exit 1
+          fi
+          reference="$(jq -r '.reference // empty' <<< "$model")"
+          if [ -n "$reference" ]; then
+            directory="${FURIOSA_OPT_REFERENCES:?}/$reference"
+            mkdir -p "$(dirname "$directory")"
+            (
+              flock 9
+              if [ ! -d "$directory" ]; then
+                temporary="$(mktemp -d "$directory.XXXXXX")"
+                trap 'rm -rf "$temporary"' EXIT
+                gh release download "$reference" --dir "$temporary"
+                # A release is immutable, so a file that differs from its manifest's digest is a
+                # broken download and never enters the cache.
+                (cd "$temporary" && jq -r '.sha256 | to_entries[] | "\(.value)  \(.key)"' manifest.json |
+                  sha256sum --check --strict --quiet)
+                mv "$temporary" "$directory"
+              fi
+            ) 9> "$directory.lock"
+          fi
+        done <<< "$selected"

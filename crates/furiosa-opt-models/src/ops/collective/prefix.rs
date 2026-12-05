@@ -381,44 +381,50 @@ mod tests {
             );
         }
 
-        #[tokio::test(flavor = "current_thread")]
-        async fn compact_live_attention_feeds_whole_exchange_in_one_module_launch() {
-            let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-            let module = AttentionExchange;
-            let mut buffer =
-                HbmBuffer::alloc_shared(&device, Capacity::SIZE * Width::SIZE * 2).unwrap();
-            // One compiled entry and one destination allocation: grow, then shrink runtime work.
-            for (work, keys) in [(9472, 37787), (9984, 39758), (9728, 37839)] {
-                let mut output: Output = buffer.try_into().unwrap();
-                let (query, key, value, visible) = inputs(&mut device, work, keys).await;
-                let key_count = KeyCount::upload(&mut device, keys).await.unwrap();
-                let plan = PrefixPlan::<(), Capacity, Transfers, Rows<1>>::new(
-                    BlockPrefix::try_over(work).unwrap(),
-                )
-                .unwrap();
-                let work_count = Work::upload(&mut device, &plan).await.unwrap();
-                HostTensor::<bf16, m![{ Chips }, Capacity, Width]>::from_vec(std::iter::repeat_n(
-                    bf16::from_bits(POISON),
-                    CHIPS * Capacity::SIZE * Width::SIZE,
-                ))
-                .to_hbm(&mut device.pdma)
-                .output(&mut output)
-                .await
-                .unwrap();
-                launch(
-                    attention_exchange,
-                    (
-                        &mut device,
-                        &module,
-                        (&query, &key, &value, &visible, &key_count, &work_count),
-                        &mut output,
-                    ),
-                )
-                .await
-                .unwrap();
-                buffer = output.into_buffer();
-                check(&mut device, &buffer, work, keys).await;
+        mod chips4 {
+            use super::*;
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn compact_live_attention_feeds_whole_exchange_in_one_module_launch() {
+                let _lease = DEVICE.lock().await;
+                let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+                let module = AttentionExchange;
+                let mut buffer =
+                    HbmBuffer::alloc_shared(&device, Capacity::SIZE * Width::SIZE * 2).unwrap();
+                // One compiled entry and one destination allocation: grow, then shrink runtime work.
+                for (work, keys) in [(9472, 37787), (9984, 39758), (9728, 37839)] {
+                    let mut output: Output = buffer.try_into().unwrap();
+                    let (query, key, value, visible) = inputs(&mut device, work, keys).await;
+                    let key_count = KeyCount::upload(&mut device, keys).await.unwrap();
+                    let plan = PrefixPlan::<(), Capacity, Transfers, Rows<1>>::new(
+                        BlockPrefix::try_over(work).unwrap(),
+                    )
+                    .unwrap();
+                    let work_count = Work::upload(&mut device, &plan).await.unwrap();
+                    HostTensor::<bf16, m![{ Chips }, Capacity, Width]>::from_vec(
+                        std::iter::repeat_n(
+                            bf16::from_bits(POISON),
+                            CHIPS * Capacity::SIZE * Width::SIZE,
+                        ),
+                    )
+                    .to_hbm(&mut device.pdma)
+                    .output(&mut output)
+                    .await
+                    .unwrap();
+                    launch(
+                        attention_exchange,
+                        (
+                            &mut device,
+                            &module,
+                            (&query, &key, &value, &visible, &key_count, &work_count),
+                            &mut output,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                    buffer = output.into_buffer();
+                    check(&mut device, &buffer, work, keys).await;
+                }
             }
         }
     }
@@ -479,11 +485,15 @@ mod tests {
         }
     }
 
-    /// The same prefix can come from a preceding operation's capacity-shaped output inside a launch.
-    #[tokio::test(flavor = "current_thread")]
-    async fn device_prefix_exchange_preserves_rows_and_capacity_tail() {
-        let _lease = crate::tests::DEVICE.lock().await;
-        check_device_prefix::<Rows<1280>, Narrow, Rows<256>, Rows<1280>, Rows<512>>().await;
-        check_device_prefix::<Rows<10496>, Width, Rows<9472>, Rows<9984>, Rows<256>>().await;
+    mod chips4 {
+        use super::*;
+
+        /// The same prefix can come from a preceding operation's capacity-shaped output inside a launch.
+        #[tokio::test(flavor = "current_thread")]
+        async fn device_prefix_exchange_preserves_rows_and_capacity_tail() {
+            let _lease = crate::tests::DEVICE.lock().await;
+            check_device_prefix::<Rows<1280>, Narrow, Rows<256>, Rows<1280>, Rows<512>>().await;
+            check_device_prefix::<Rows<10496>, Width, Rows<9472>, Rows<9984>, Rows<256>>().await;
+        }
     }
 }

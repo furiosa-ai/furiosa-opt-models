@@ -3,6 +3,9 @@ option, and serves a tensor degree from one scheduler that drives every chip, on
 replica."""
 
 import pytest
+from test_server import revision_of
+
+MODEL = ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B")]
 
 
 @pytest.mark.parametrize(
@@ -16,12 +19,12 @@ import pytest
         "attn_dp_size",
     ],
 )
-@pytest.mark.feature("Pipeline, expert and context parallelism")
+@pytest.mark.feature("Pipeline, expert and context parallelism", when="unsupported")
 def test_refuses_parallelism_at_startup(option: str) -> None:
     from sglang.srt.server_args import prepare_server_args
 
     flag = "--" + option.replace("_", "-")
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", flag, "2"])
+    arguments = prepare_server_args([*MODEL, flag, "2"])
     # The server resolves its arguments, including the platform's defaults, before it starts.
     with pytest.raises(ValueError, match=f"requires {option}=1"):
         arguments.resolve_once()
@@ -32,7 +35,7 @@ def test_refuses_parallelism_derived_from_another_option() -> None:
     from sglang.srt.server_args import prepare_server_args
 
     flags = ["--tp-size", "2", "--dwdp-size", "2"]
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *flags])
+    arguments = prepare_server_args([*MODEL, *flags])
     with pytest.raises(ValueError, match="requires ep_size=1"):
         arguments.resolve_once()
 
@@ -43,7 +46,7 @@ def test_drives_tensor_ranks_from_one_scheduler() -> None:
     from sglang.srt.arg_groups.model_override_base import resolving_view
     from sglang.srt.server_args import prepare_server_args
 
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", "--tp-size", "2"])
+    arguments = prepare_server_args([*MODEL, "--tp-size", "2"])
     arguments.resolve_once()
     assert resolving_view(arguments).tp_size == 1
     assert arguments.tp_size == 2
@@ -57,7 +60,7 @@ def test_starts_one_scheduler_per_data_parallel_replica() -> None:
     from sglang.srt.server_args import prepare_server_args
 
     flags = ["--tp-size", "2", "--dp-size", "3"]
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *flags])
+    arguments = prepare_server_args([*MODEL, *flags])
     arguments.resolve_once()
     view = resolving_view(arguments)
     assert (view.tp_size, view.dp_size, arguments.tp_size) == (1, 3, 2)
@@ -72,7 +75,7 @@ def test_refuses_replica_spacing() -> None:
     from sglang.srt.server_args import prepare_server_args
 
     flags = ["--dp-size", "2", "--gpu-id-step", "2"]
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *flags])
+    arguments = prepare_server_args([*MODEL, *flags])
     with pytest.raises(ValueError, match="requires gpu_id_step=1"):
         arguments.resolve_once()
 
@@ -86,7 +89,7 @@ def test_refuses_speculation() -> None:
 
     flags = ["--dp-size", "2", "--speculative-algorithm", "NGRAM"]
     flags += ["--speculative-ngram-max-bfs-breadth", "1"]
-    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *flags])
+    arguments = prepare_server_args([*MODEL, *flags])
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert (error.value.option, error.value.requirement) == (
