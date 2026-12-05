@@ -2,8 +2,9 @@
 {%- set embedding = benchmarks.models | selectattr("id", "equalto", "Qwen/Qwen3-Embedding-0.6B") | first -%}
 # Serving
 
-The vLLM and SGLang plugins serve model functions through each framework's own Python and HTTP APIs, and the model computation runs on RNGD.
-This page shows each serving task for both frameworks; the tabs switch together.
+The serving plugins expose model functions through their frameworks' Python and HTTP APIs, and the model computation runs on RNGD.
+This page is the task guide: it compares feature support and gives recipes for each supported framework; the tabs switch together.
+The [vLLM](vllm.md) and [SGLang](sglang.md) pages are configuration references for accepted options and startup refusals.
 Install a plugin first ([Installation](../getting-started/installation.md)); [Quickstart](../getting-started/quickstart.md) shows text generation.
 For video with stereo audio through vLLM-Omni, see [MiniMax H3](minimax-h3.md).
 
@@ -32,6 +33,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Quantized checkpoints (FP8, NVFP4) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Online quantization | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Quantize a BF16 checkpoint at load](#quantize-a-bf16-checkpoint-at-load) |
 | KV cache offloading | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Offload the KV cache to host memory](#offload-the-kv-cache-to-host-memory) |
+| Shared KV storage (Mooncake Store) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Share KV pages with Mooncake Store](#share-kv-pages-with-mooncake-store) |
 | Sleep mode | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> (without speculative decoding) | [Put the server to sleep](#put-the-server-to-sleep) |
 | Reload weights | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reload the served checkpoint](#put-the-server-to-sleep) |
 | Long contexts, up to the compiled window | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve long contexts](#serve-long-contexts) |
@@ -40,7 +42,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Data parallelism | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Run data-parallel replicas](#run-data-parallel-replicas) |
 | Pipeline, expert and context parallelism | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | LoRA | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Serve LoRA adapters](#serve-lora-adapters) |
-| Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Disaggregated prefill and KV transfer (NIXL, Mooncake P/D, MoRIIO, LMCache) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Disaggregated encoder and encoder caches | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Per-request metrics | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Report per-request metrics](#report-per-request-metrics) |
 | Batch invariance | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Keep outputs independent of the batch](#keep-outputs-independent-of-the-batch) |
@@ -138,35 +140,57 @@ Both servers reuse the cache rows of a prompt prefix they computed before, as lo
 
 ## Offload the KV cache to host memory
 
-Both servers copy the cache blocks of computed prompts to a tier of host memory, and copy them back into the device cache when a later prompt shares a prefix whose blocks the device has evicted, instead of computing it again:
+KV cache offload keeps evicted prefix blocks in host memory or on disk so a later request can reload them. These recipes enable the filesystem tier.
 
 === "vLLM"
 
     ```bash
-    vllm serve Qwen/Qwen3-0.6B --kv-offloading-size 16
+    vllm serve Qwen/Qwen3-0.6B --kv-offloading-size 16 \
+      --kv-transfer-config '{"kv_connector_extra_config":{"secondary_tiers":[{"type":"fs","root_dir":"/mnt/kv-cache"}]}}'
     ```
 
-    `--kv-offloading-size` sets the host tier in GiB, as on a GPU.
-    The platform serves it through the plugin's `RNGDOffloadingConnector` instead of vLLM's `OffloadingConnector`, which copies with CUDA streams; vLLM's scheduler still decides what to store, load and evict.
-    Options of vLLM's CPU offloading, such as `blocks_per_chunk` and `eviction_policy`, go in `--kv-transfer-config '{"kv_connector_extra_config": {...}}'` beside the size.
-    vLLM completes a transfer once the worker of each rank reports it, and one worker drives every chip, so offloading serves one chip a replica.
-    It also serves one replica: with data parallelism vLLM ranks each replica's worker among all of them.
-    Sleep mode frees the cache storage the host tier copies, so startup refuses `--enable-sleep-mode` beside offloading.
-    The `vllm:kv_offload_store_bytes` and `vllm:kv_offload_load_bytes` metrics count the bytes moved each way.
+    See [vLLM KV cache offloading](vllm.md#kv-cache-offloading) for settings and limits.
 
 === "SGLang"
 
     ```bash
-    python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B --enable-hierarchical-cache --hicache-ratio 2
+    python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
+      --enable-hierarchical-cache --hicache-ratio 2 --hicache-storage-backend file \
+      --hicache-host-memory-mode cache --hicache-io-backend kernel --hicache-mem-layout page_first \
+      --hicache-storage-backend-extra-config '{"file_storage_path":"/mnt/kv-cache"}'
     ```
 
-    `--hicache-ratio` sizes the host tier as a multiple of the device cache, `--hicache-size` in GB; SGLang sizes it from the free host memory only for the device pools it builds itself, so one of them is required.
-    The memory saver frees the cache storage the host tier copies, so startup refuses `--enable-memory-saver` beside the hierarchical cache.
-    A `/generate` response reports reused tokens by tier in `meta_info.cached_tokens_details`.
+    See [SGLang hierarchical cache](sglang.md#hierarchical-cache) for settings and limits.
 
-Only the attention cache moves, so both servers refuse offloading at startup for a model with recurrent state, and vLLM also for one with encoder memory; the [vLLM](vllm.md#options) and [SGLang](sglang.md#options) option pages name the other refused settings.
-A failed copy poisons the memory it touched, and neither server recovers once it observes the failure, so vLLM's `kv_load_failure_policy` takes only `fail`.
-vLLM observes the failure as soon as the copy ends; SGLang may observe it only later, when a call or copy next uses that memory.
+See [Integrating frameworks](../engine/frameworks.md#offload-cache-pages) for how the engine moves cache pages.
+
+## Share KV pages with Mooncake Store
+
+Mooncake Store lets compatible instances of the same framework reuse stored prefix KV pages; it does not provide disaggregated prefill/decode transfer. The adapters preserve each framework's key format, so vLLM and SGLang do not reuse each other's objects. Reuse also requires matching model, cache format and parallel layout. Configure the Mooncake service and client for TCP, then select the framework's Store adapter.
+
+=== "vLLM"
+
+    ```bash
+    vllm serve Qwen/Qwen3-0.6B \
+      --kv-offloading-size 16 \
+      --kv-transfer-config '{"kv_connector_extra_config":{"secondary_tiers":[{"type":"mooncake"}]}}'
+    ```
+
+    See [vLLM storage tiers](vllm.md#filesystem-and-mooncake-storage-tiers) for filesystem, Mooncake, capacity and limits.
+
+=== "SGLang"
+
+    ```bash
+    SGLANG_HICACHE_MOONCAKE_CONFIG_PATH=/etc/mooncake/sglang.json \
+    python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
+      --enable-hierarchical-cache --hicache-ratio 2 \
+      --hicache-host-memory-mode cache --hicache-io-backend kernel \
+      --hicache-mem-layout page_first --hicache-storage-backend mooncake
+    ```
+
+    See [SGLang Mooncake Store](sglang.md#mooncake-store) for the config file and limits.
+
+The plugin passes registered pinned host pages directly to Mooncake without an adapter-side host-to-host payload copy. RNGD HBM↔host transfers use engine PDMA. This is not an end-to-end no-copy guarantee: TCP and Mooncake's SSD backend have their own transfer paths, and current local SSD writes use buffered I/O that may copy into Linux page cache. Mooncake storage options and their versions determine those internal copies.
 
 ## Put the server to sleep
 
@@ -377,7 +401,7 @@ Each item's rows, one for each of its placeholder tokens, are written to `<share
 
 Set `FURIOSA_VISIBLE_CHIPS` to a comma-separated list of chip indices, such as `FURIOSA_VISIBLE_CHIPS=2,3`; the server then places the model on those chips in that order, and on chips `0`, `1` and so on when it is unset.
 
-## What both plugins accept
+## Shared serving options
 
 - Each plugin overrides or checks some framework options and refuses unsupported values at startup: [vLLM options](vllm.md), [SGLang options](sglang.md). Other options keep the framework's behavior.
 - The engine accepts a tensor degree of 1 or a chip count the model is compiled to split over, and a pipeline degree of 1; startup refuses any other with the engine's reason.
