@@ -26,7 +26,7 @@ def test_refuses_extension(served: Path) -> None:
     assert refusal(arguments) == "model"
 
 
-@pytest.mark.feature("Multimodal inputs (images, video, audio)")
+@pytest.mark.feature("Multimodal inputs (images, video, audio)", when="unsupported")
 def test_refuses_multimodal(tmp_path: Path) -> None:
     """A load of a vision-language checkpoint whole is refused before any weight is read, since the
     engine lists only its media encoder; a load of the media encoder alone is admitted."""

@@ -421,20 +421,40 @@ GREEDY = "serves only greedy decoding, without logprobs or logit changes"
 @pytest.mark.parametrize(
     ("body", "requirement"),
     [
-        (
+        pytest.param(
             {"sampling_params": {"temperature": 0.8}},
             f"requires temperature 0 or top_k 1: {GREEDY}",
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="sampling",
         ),
-        ({"sampling_params": {"temperature": 0, "frequency_penalty": 0.2}}, GREEDY),
+        pytest.param(
+            {"sampling_params": {"temperature": 0, "frequency_penalty": 0.2}},
+            GREEDY,
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="penalty",
+        ),
         # SGLang biases the scores of a request given any logit bias, even an empty one.
-        ({"sampling_params": {"temperature": 0, "logit_bias": {}}}, GREEDY),
-        ({"sampling_params": {"temperature": 0, "regex": " (Paris|Rome)"}}, GREEDY),
-        ({"sampling_params": {"temperature": 0}, "return_logprob": True}, GREEDY),
+        pytest.param(
+            {"sampling_params": {"temperature": 0, "logit_bias": {}}},
+            GREEDY,
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="empty-bias",
+        ),
+        pytest.param(
+            {"sampling_params": {"temperature": 0, "regex": " (Paris|Rome)"}},
+            GREEDY,
+            marks=pytest.mark.feature("Structured outputs", when="unsupported"),
+            id="grammar",
+        ),
+        pytest.param(
+            {"sampling_params": {"temperature": 0}, "return_logprob": True},
+            GREEDY,
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="logprobs",
+        ),
     ],
-    ids=["sampling", "penalty", "empty-bias", "grammar", "logprobs"],
 )
 @pytest.mark.feature("Text generation")
-@pytest.mark.feature("Structured outputs")
 def test_refuses_scored_requests(
     server: Callable[..., HTTPResponse], body: dict[str, object], requirement: str
 ) -> None:
@@ -458,20 +478,22 @@ def test_refuses_scored_requests(
         pytest.param(
             DEFAULT | {"flags": ["--enable-watermark"]},
             "serves no watermarking, which samples from scores the engine does not return",
-            marks=pytest.mark.feature("Watermarking"),
+            marks=pytest.mark.feature("Watermarking", when="unsupported"),
             id="watermark",
         ),
         pytest.param(
             DEFAULT | {"serve": [CACHE_DTYPE, "fp8_e4m3"]},
             "kv_cache: unsupported, every implementation caches keys and values in BF16",
-            marks=pytest.mark.feature("FP8 KV cache"),
+            marks=pytest.mark.feature("FP8 KV cache", when="unsupported"),
             id="fp8-cache",
         ),
         *(
             pytest.param(
                 row,
                 "ForSequenceClassification is no served decoder",
-                marks=pytest.mark.feature("Classification and rewards from a score head"),
+                marks=pytest.mark.feature(
+                    "Classification and rewards from a score head", when="unsupported"
+                ),
                 id="score-head",
             )
             for row in CLASSIFICATION
@@ -479,7 +501,9 @@ def test_refuses_scored_requests(
         pytest.param(
             DEFAULT | {"flags": ["--tp-size", "2"]},
             "chips: unsupported, every implementation runs on one chip",
-            marks=pytest.mark.feature("Tensor parallelism over a compiled chip count"),
+            marks=pytest.mark.feature(
+                "Tensor parallelism over a compiled chip count", when="unsupported"
+            ),
             id="tensor-parallel",
         ),
         # A checkpoint of a family the engine lists no model of, refused with the engine's reason.

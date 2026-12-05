@@ -15,7 +15,7 @@ TASK = "text"
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Pipeline, expert and context parallelism")
+@pytest.mark.feature("Pipeline, expert and context parallelism", when="unsupported")
 @pytest.mark.parametrize(
     ("options", "refused"),
     [

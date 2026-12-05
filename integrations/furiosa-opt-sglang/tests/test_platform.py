@@ -46,24 +46,29 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
 @pytest.mark.parametrize(
     ("flags", "option"),
     [
-        pytest.param(["--enable-lora"], "enable_lora", marks=pytest.mark.feature("LoRA")),
+        pytest.param(
+            ["--enable-lora"],
+            "enable_lora",
+            marks=pytest.mark.feature("LoRA", when="unsupported"),
+        ),
         (["--lora-paths", "adapter=/nonexistent"], "lora_paths"),
         pytest.param(
             ["--speculative-algorithm", "EAGLE"],
             "speculative_algorithm",
             marks=pytest.mark.feature(
-                "Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models)"
+                "Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models)",
+                when="unsupported",
             ),
         ),
         pytest.param(
             ["--quantization", "awq"],
             "quantization",
-            marks=pytest.mark.feature("Online quantization"),
+            marks=pytest.mark.feature("Online quantization", when="unsupported"),
         ),
         pytest.param(
             ["--quantization", "fp8"],
             "quantization",
-            marks=pytest.mark.feature("Online quantization"),
+            marks=pytest.mark.feature("Online quantization", when="unsupported"),
             id="fp8",
         ),
         (["--device", "cuda"], "device"),
@@ -77,7 +82,8 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
             ["--disaggregation-mode", "prefill"],
             "disaggregation_mode",
             marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)"
+                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
+                when="unsupported",
             ),
         ),
         (["--load-format", "dummy"], "load_format"),
@@ -87,13 +93,15 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         pytest.param(
             ["--encoder-only"],
             "encoder_only",
-            marks=pytest.mark.feature("Disaggregated encoder and encoder caches"),
+            marks=pytest.mark.feature(
+                "Disaggregated encoder and encoder caches", when="unsupported"
+            ),
         ),
         (["--language-only"], "language_only"),
         pytest.param(
             ["--enable-watermark"],
             "enable_watermark",
-            marks=pytest.mark.feature("Watermarking"),
+            marks=pytest.mark.feature("Watermarking", when="unsupported"),
             id="watermark",
         ),
         pytest.param(
@@ -112,7 +120,7 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     assert error.value.option == option
 
 
-@pytest.mark.feature("FP8 KV cache")
+@pytest.mark.feature("FP8 KV cache", when="unsupported")
 @pytest.mark.parametrize("dtype", ["fp8_e4m3"])
 def test_refuses_unserved_cache(dtype: str) -> None:
     """Startup refuses a cache dtype the engine does not cache the model in, with the engine's

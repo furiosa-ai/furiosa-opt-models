@@ -16,7 +16,7 @@ import pytest
         "attn_dp_size",
     ],
 )
-@pytest.mark.feature("Pipeline, expert and context parallelism")
+@pytest.mark.feature("Pipeline, expert and context parallelism", when="unsupported")
 def test_refuses_parallelism_at_startup(option: str) -> None:
     from sglang.srt.server_args import prepare_server_args
 

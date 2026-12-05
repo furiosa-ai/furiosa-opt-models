@@ -61,7 +61,7 @@ markers = [
     "chips4: uses four RNGD chips",
     "chips8: uses eight RNGD chips",
     "cpu: runs without a framework installation or device",
-    "feature(name): covers the named row of the serving feature support table",
+    "feature(name, when='supported'): covers the named row of the serving feature support table",
 ]
 pythonpath = ["."]
 filterwarnings = [

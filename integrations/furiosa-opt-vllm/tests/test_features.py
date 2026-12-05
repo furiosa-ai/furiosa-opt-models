@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from conftest import parse_options, pytest_collection_modifyitems
-from integrations.features import features
+from integrations.features import WHEN, When, features
 from pydantic import ValidationError
 
 
@@ -34,17 +34,37 @@ def test_refuses_unknown() -> None:
 
 
 @pytest.mark.parametrize("name", list(features("vLLM")))
-def test_follows_table(name: str, request: pytest.FixtureRequest) -> None:
-    """Collection skips unsupported rows with the table cell's reason."""
+@pytest.mark.parametrize("when", [None, "supported", "unsupported", "always"])
+def test_follows_table(name: str, when: When | None, request: pytest.FixtureRequest) -> None:
+    """Collection gates each feature mark according to its `when` mode and the support table."""
     module = pytest.Module.from_parent(request.session, path=Path(__file__))
     item = pytest.Function.from_parent(module, name="contract", callobj=lambda: None)
-    item.add_marker(pytest.mark.feature(name))
+    item.add_marker(
+        pytest.mark.feature(name) if when is None else pytest.mark.feature(name, when=when)
+    )
     pytest_collection_modifyitems([item])
     support = features("vLLM")[name]
     skip = item.get_closest_marker("skip")
-    assert (skip is None) == support.supported
-    if skip is not None:
-        assert skip.kwargs["reason"] == support.reason
+    mode = "supported" if when is None else when
+    if mode == "supported":
+        assert (skip is None) == support.supported
+        if skip is not None:
+            assert skip.kwargs["reason"] == support.reason
+    elif mode == "unsupported":
+        assert (skip is None) == (not support.supported)
+        if skip is not None:
+            assert skip.kwargs["reason"] == f"{name}: {support.reason}"
+    else:
+        assert skip is None
+
+
+def test_refuses_invalid_when(request: pytest.FixtureRequest) -> None:
+    """Unknown `when` values fail at collection rather than silently falling through."""
+    module = pytest.Module.from_parent(request.session, path=Path(__file__))
+    item = pytest.Function.from_parent(module, name="contract", callobj=lambda: None)
+    item.add_marker(pytest.mark.feature("Text generation", when="invalid"))
+    with pytest.raises(ValueError, match="when"):
+        pytest_collection_modifyitems([item])
 
 
 def test_keeps_unmarked(request: pytest.FixtureRequest) -> None:
@@ -81,9 +101,13 @@ def test_covers_every_feature() -> None:
         for root in roots:
             for node in ast.walk(root):
                 if isinstance(node, ast.Call) and ast.unparse(node.func) == "pytest.mark.feature":
-                    assert len(node.args) == 1 and not node.keywords, (
-                        f"Invalid feature mark: {path}"
+                    valid_keywords = len(node.keywords) <= 1 and all(
+                        kw.arg == "when"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value in WHEN
+                        for kw in node.keywords
                     )
+                    assert len(node.args) == 1 and valid_keywords, f"Invalid feature mark: {path}"
                     argument = node.args[0]
                     assert isinstance(argument, ast.Constant) and isinstance(argument.value, str), (
                         path
