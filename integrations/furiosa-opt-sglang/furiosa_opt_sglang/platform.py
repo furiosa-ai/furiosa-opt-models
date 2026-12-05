@@ -343,7 +343,7 @@ class Platform(SRTPlatform):
             checkpoint = configured(server_args.model_path, server_args.revision, overrides)
             if resolved.encoder_only:
                 import furiosa_opt_engine as engine
-                from furiosa_opt_sglang.media_adapter import require_adapter
+                from furiosa_opt_sglang.encoder_adapter import require_adapter
 
                 architectures = getattr(hf_config, "architectures", ()) or ()
                 _ = require_adapter(architectures)

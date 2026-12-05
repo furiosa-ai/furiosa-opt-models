@@ -10,8 +10,8 @@ from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
 from furiosa_opt_sglang.decoder import PES
 from furiosa_opt_sglang.encoder import EncoderModel
-from furiosa_opt_sglang.media_adapter import require_adapter
-from furiosa_opt_sglang.media_adapters.positioned_media import PositionedMediaAdapter
+from furiosa_opt_sglang.encoder_adapter import require_adapter
+from furiosa_opt_sglang.encoder_adapters.positioned_media import PositionedMediaAdapter
 
 MODEL = "unsloth/gemma-4-12b-it-NVFP4"
 REVISION = "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"

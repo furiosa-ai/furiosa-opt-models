@@ -138,7 +138,7 @@ def test_refuses_encoder_only_without_a_registered_adapter(tmp_path: Path) -> No
         else error.value
     )
     assert isinstance(refusal, NotImplementedError)
-    assert "no vLLM media input adapter is registered" in str(refusal)
+    assert "no vLLM encoder input adapter is registered" in str(refusal)
 
 
 @pytest.mark.parametrize("name", sorted(UPSTREAM - set(Method)))
