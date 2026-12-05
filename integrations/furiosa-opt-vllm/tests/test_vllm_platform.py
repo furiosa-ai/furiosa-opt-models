@@ -718,7 +718,7 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
 @pytest.mark.parametrize("named", [None, "modelopt_fp4"], ids=["detected", "native-option"])
 @pytest.mark.feature("Native quantized checkpoints")
 def test_keeps_native_nvfp4(named: str | None, tmp_path: Path) -> None:
-    """The pinned ModelOpt NVFP4 config loads from its declaration or vLLM's native option."""
+    """The NVFP4 checkpoint loads with BF16 KV and cross-request prefix caching enabled."""
     AutoConfig.from_pretrained(
         "nvidia/Llama-3.1-8B-Instruct-NVFP4",
         revision="bdb54e24298451af785c0ac63c1b485e9b7400a2",
@@ -728,13 +728,13 @@ def test_keeps_native_nvfp4(named: str | None, tmp_path: Path) -> None:
         dtype="bfloat16",
         kv_cache_dtype="bfloat16",
         skip_tokenizer_init=True,
-        enable_prefix_caching=False,
+        enable_prefix_caching=True,
         quantization=named,
     )
     config = arguments.create_engine_config()
     assert config.model_config.quantization == "modelopt_fp4"
     assert config.cache_config.cache_dtype == "bfloat16"
-    assert config.cache_config.enable_prefix_caching is False
+    assert config.cache_config.enable_prefix_caching is True
 
 
 @pytest.mark.usefixtures("platform_env")

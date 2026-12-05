@@ -131,7 +131,7 @@ def test_refuses_native_nvfp4_option_on_bf16_checkpoint(quantization: str) -> No
 )
 @pytest.mark.feature("Native quantized checkpoints")
 def test_accepts_native_nvfp4_checkpoint(quantization: str | None) -> None:
-    """The checkpoint config works by default and with SGLang's matching native option."""
+    """The checkpoint loads with SGLang's native method and default radix cache enabled."""
     flags = [
         "--model-path",
         "nvidia/Llama-3.1-8B-Instruct-NVFP4",
@@ -139,13 +139,12 @@ def test_accepts_native_nvfp4_checkpoint(quantization: str | None) -> None:
         "bdb54e24298451af785c0ac63c1b485e9b7400a2",
         "--kv-cache-dtype",
         "bf16",
-        "--disable-radix-cache",
     ]
     if quantization is not None:
         flags.extend(["--quantization", quantization])
     arguments = prepare_server_args(flags)
     arguments.resolve_once()
-    assert arguments.disable_radix_cache is True
+    assert arguments.disable_radix_cache is False
 
 
 @pytest.mark.feature("FP8 KV cache")
