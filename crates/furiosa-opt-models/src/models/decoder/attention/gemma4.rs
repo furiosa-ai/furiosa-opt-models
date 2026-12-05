@@ -1379,11 +1379,16 @@ mod tests {
                     let element = <HeadElements<OracleRows, Head> as M>::map(
                         (row / 8) * Head::SIZE + feature,
                     );
+                    let mapped = cluster.clone().combine(slice.clone()).combine(element);
+                    let flat = <m![OracleRows, Queries, Head] as M>::map(
+                        (row * Queries::SIZE + query) * Head::SIZE + feature,
+                    );
                     assert_eq!(
-                        cluster.clone().combine(slice.clone()).combine(element),
-                        <m![OracleRows, Queries, Head] as M>::map(
-                            (row * Queries::SIZE + query) * Head::SIZE + feature,
-                        )
+                        mapped
+                            .finalize(PaddingKind::Zero)
+                            .expect("mapped query feature is live"),
+                        flat.finalize(PaddingKind::Zero)
+                            .expect("flat query feature is live"),
                     );
                 }
             }
