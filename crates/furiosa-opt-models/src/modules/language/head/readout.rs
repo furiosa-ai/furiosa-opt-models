@@ -194,18 +194,6 @@ where
         self.read_with(context, hidden, selected, tokens, ());
     }
 
-    /// Gather each selected tile directly into its head operand. The channel-scaled Llama
-    /// decoder has already applied final RMSNorm to its hidden rows.
-    pub(crate) fn read_gathered<Capacity: AxisName>(
-        &self,
-        device: &mut Device,
-        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
-        selected: &Selected<Capacity>,
-        tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
-    ) {
-        self.read_with(device, hidden, selected, tokens, ());
-    }
-
     /// Gather only the requested rows, normalizing each 8/64/128-row head tile. Limiting
     /// the norm to a tile also keeps its row inverses within the vector register file.
     pub(crate) fn read_normalized<Capacity: AxisName, const EPSILON: usize>(
