@@ -13,8 +13,8 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
 
 
-class PositionedMediaAdapter:
-    """Convert position-based processor features into engine media inputs."""
+class PositionedEncoderAdapter:
+    """Convert position-based processor features into engine encoder inputs."""
 
     architectures = ("Gemma4UnifiedForConditionalGeneration",)
 

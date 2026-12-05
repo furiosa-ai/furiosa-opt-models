@@ -11,7 +11,7 @@ def test_video_adapter_uses_processor_position_field(monkeypatch: pytest.MonkeyP
     import torch
 
     import furiosa_opt_engine as engine
-    from furiosa_opt_vllm.encoder_adapters.positioned_media import PositionedMediaAdapter
+    from furiosa_opt_vllm.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
     data = {
         "pixel_values_videos": torch.tensor(
@@ -35,7 +35,7 @@ def test_video_adapter_uses_processor_position_field(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(engine.encoder, "image_from_dlpack", image_from_dlpack)
 
-    PositionedMediaAdapter().prepare_vision(feature, device)
+    PositionedEncoderAdapter().prepare_vision(feature, device)
 
     rows = captured["rows"]
     assert isinstance(rows, torch.Tensor)
@@ -49,7 +49,7 @@ def test_audio_adapter_filters_padded_frames(monkeypatch: pytest.MonkeyPatch) ->
     import torch
 
     import furiosa_opt_engine as engine
-    from furiosa_opt_vllm.encoder_adapters.positioned_media import PositionedMediaAdapter
+    from furiosa_opt_vllm.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
     data = {
         "input_features_padded": torch.tensor([[[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]]]),
@@ -70,7 +70,7 @@ def test_audio_adapter_filters_padded_frames(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr(engine.encoder, "audio_from_dlpack", audio_from_dlpack)
 
-    PositionedMediaAdapter().prepare_audio(feature, device)
+    PositionedEncoderAdapter().prepare_audio(feature, device)
 
     rows = captured["rows"]
     assert isinstance(rows, torch.Tensor)

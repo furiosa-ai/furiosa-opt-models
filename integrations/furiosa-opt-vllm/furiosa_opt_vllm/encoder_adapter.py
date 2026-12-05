@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
 
 import furiosa_opt_engine as engine
-from furiosa_opt_vllm.encoder_adapters.positioned_media import PositionedMediaAdapter
+from furiosa_opt_vllm.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
 if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -37,7 +37,8 @@ class AudioAdapter(Protocol):
 
 
 _ADAPTERS: dict[str, type[Adapter]] = {
-    architecture: PositionedMediaAdapter for architecture in PositionedMediaAdapter.architectures
+    architecture: PositionedEncoderAdapter
+    for architecture in PositionedEncoderAdapter.architectures
 }
 
 
