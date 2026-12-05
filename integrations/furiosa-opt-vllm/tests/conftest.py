@@ -16,10 +16,11 @@ import urllib.request
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
+from typing import TYPE_CHECKING, Final, NotRequired, Required, TypeVar
 
 import pytest
 from integrations.features import features
+from integrations.score_reference import ScoreReference as Reference  # noqa: F401
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -32,43 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator
     from http.client import HTTPResponse
 
-    import torch
     from pydantic import BaseModel
-    from transformers import PreTrainedModel
-
-
-class Reference(NamedTuple):
-    model: PreTrainedModel
-    weight: torch.Tensor
-    bias: torch.Tensor | None = None
-
-    def rows(
-        self, sequences: list[list[int]], side: Literal["right", "left"] = "right"
-    ) -> list[torch.Tensor]:
-        import torch
-
-        width = max(map(len, sequences))
-        ids = torch.full((len(sequences), width), self.model.config.pad_token_id)
-        mask = torch.zeros_like(ids)
-        spans = [
-            slice(0, len(tokens)) if side == "right" else slice(width - len(tokens), width)
-            for tokens in sequences
-        ]
-        for row, (tokens, span) in enumerate(zip(sequences, spans, strict=True)):
-            ids[row, span] = torch.tensor(tokens)
-            mask[row, span] = 1
-        with torch.inference_mode():
-            hidden = self.model.base_model(input_ids=ids, attention_mask=mask).last_hidden_state
-        return [hidden[row, span] for row, span in enumerate(spans)]
-
-    def check(self, actual: torch.Tensor, rows: torch.Tensor) -> None:
-        # Each BF16 hidden value can move a score by its weighted relative precision.
-        import torch
-
-        expected = torch.nn.functional.linear(rows, self.weight, self.bias)
-        bound = torch.nn.functional.linear(rows.abs(), self.weight.abs()) * 2**-8
-        assert actual.shape == expected.shape
-        assert ((actual - expected).abs() <= bound).all(), (actual, expected, bound)
 
 
 class Task(TypedDict, total=False):
@@ -99,6 +64,7 @@ class Options(TypedDict, total=False):
     """`LLM` keyword arguments of the flags the inventory documents."""
 
     model: Required[str]
+    revision: str
     runner: RunnerOption
     convert: ConvertOption
     dtype: ModelDType
@@ -182,6 +148,8 @@ def parse_options(row: Row, flags: list[str]) -> Options:
     from huggingface_hub import hf_hub_download
 
     arguments: dict[str, JsonValue] = {"model": row["id"]}
+    if revision := row.get("revision"):
+        arguments["revision"] = revision
     name = ""
     for flag in flags:
         if flag.startswith("--"):
@@ -213,7 +181,13 @@ def server(
 ) -> Generator[str]:
     """`vllm serve` with the row's documented flags and the module's `serving` ones, on a chip of
     its own."""
-    with serve([row["id"], *flags, *serving], tmp_path_factory) as url:
+    arguments = [
+        row["id"],
+        *(["--revision", row["revision"]] if row.get("revision") else []),
+        *flags,
+        *serving,
+    ]
+    with serve(arguments, tmp_path_factory) as url:
         yield url
 
 

@@ -51,7 +51,10 @@ def checkout(directory: str, revision: str | None) -> str:
 
 
 def text(core: Decoder) -> Model:
-    """A text model over `core`, pooling the last row of each sequence."""
+    """A text model over `core`, whose hidden rows use a normalized LAST pooler.
+
+    Score rows bypass the pooler in the embedding adapter.
+    """
     from sglang.srt.layers.pooler import Pooler, PoolingType
 
     from furiosa_opt_sglang.generation.model import Model

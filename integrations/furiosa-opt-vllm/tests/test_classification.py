@@ -30,14 +30,17 @@ DOCUMENTS: Final[list[ScoreInput]] = [
 
 @pytest.fixture(scope="module")
 def reference(row: Row) -> Reference:
-    from huggingface_hub import hf_hub_download
-    from safetensors import safe_open
+    import torch
     from transformers import AutoModelForSequenceClassification
 
-    model = AutoModelForSequenceClassification.from_pretrained(row["id"]).float().eval()
-    with safe_open(hf_hub_download(row["id"], "model.safetensors"), "pt") as tensors:
-        weight = tensors.get_tensor("score.weight").float()
-    return Reference(model, weight)
+    revision = row.get("revision")
+    model = AutoModelForSequenceClassification.from_pretrained(
+        row["id"], revision=revision, dtype=torch.float32
+    )
+    # The engine keeps the score projection in FP32 and runs the backbone in BF16.
+    model.base_model.to(dtype=torch.bfloat16)
+    model.eval()
+    return Reference(model, model.score.weight, model.score.bias)
 
 
 @pytest.fixture(scope="module")
