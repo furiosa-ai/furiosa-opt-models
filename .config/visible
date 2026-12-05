@@ -16,11 +16,20 @@ if [[ -n $nodes ]]; then
     exit 1
   fi
   mapfile -t installed <<< "$nodes"
-  offset=$((10#$slot * 10#$size))
+  if (( ${#size} > 9 || ${#slot} > 9 )); then
+    echo "Slot '$slot' or size '$size' exceeds supported integer range" >&2
+    exit 1
+  fi
+  total=${#installed[@]}
   count=$((10#$size))
+  if (( count > total || 10#$slot > (total - count) / count )); then
+    echo "Slot $slot needs $size chips from $total installed under $devices" >&2
+    exit 1
+  fi
+  offset=$((10#$slot * count))
   share=("${installed[@]:offset:count}")
   if (( ${#share[@]} != count )); then
-    echo "Slot $slot needs $size chips from ${#installed[@]} installed under $devices, got ${#share[@]}" >&2
+    echo "Slot $slot needs $size chips from $total installed under $devices, got ${#share[@]}" >&2
     exit 1
   fi
   export FURIOSA_VISIBLE_CHIPS=$(IFS=,; echo "${share[*]}")

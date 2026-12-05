@@ -128,6 +128,27 @@ def test_nextest_wrapper_rejects_octal_slot_even_with_ten_devices(tmp_path: Path
     assert result.stderr.strip()
 
 
+@pytest.mark.parametrize(
+    ("slot", "size"),
+    [("18446744073709551616", "1"), ("0", "18446744073709551616")],
+)
+def test_nextest_wrapper_rejects_integer_overflow_without_running_child(
+    tmp_path: Path, slot: str, size: str
+) -> None:
+    """64-bit wrapping slot or size values fail before arithmetic instead of wrapping to slot 0."""
+    (tmp_path / "npu7mgmt").touch()
+    result = _run_visible(
+        {
+            "RNGD_DEVICES": str(tmp_path),
+            "FURIOSA_TEST_CHIPS": size,
+            "NEXTEST_TEST_GLOBAL_SLOT": slot,
+        }
+    )
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert result.stderr.strip()
+
+
 def test_nextest_wrapper_passes_through_without_devices(tmp_path: Path) -> None:
     """Without RNGD management devices, `.config/visible` leaves `FURIOSA_VISIBLE_CHIPS` alone."""
     missing = tmp_path / "absent"

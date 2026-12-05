@@ -6,7 +6,7 @@ import urllib.request
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import post, serve
+from conftest import post, revision_of, serve
 from pydantic import TypeAdapter
 from test_sleep import CHECKPOINT, PROMPTS
 
@@ -21,7 +21,16 @@ SLEEPING: Final = TypeAdapter(dict[str, bool])
 def server(tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
     """`vllm serve` of the checkpoint with sleep mode and vLLM's development endpoints, which serve
     `/sleep`."""
-    arguments = [CHECKPOINT, "--dtype", "bfloat16", "--enable-sleep-mode", "--max-model-len", "512"]
+    arguments = [
+        CHECKPOINT,
+        "--revision",
+        revision_of(CHECKPOINT),
+        "--dtype",
+        "bfloat16",
+        "--enable-sleep-mode",
+        "--max-model-len",
+        "512",
+    ]
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("VLLM_SERVER_DEV_MODE", "1")
         with serve(arguments, tmp_path_factory) as url:

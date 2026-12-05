@@ -17,7 +17,7 @@ from contextlib import contextmanager, suppress
 from importlib import import_module
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
 
 import pytest
 from integrations.features import mark_unsupported
@@ -201,7 +201,7 @@ def _explicitly_parametrized(metafunc: pytest.Metafunc, name: str) -> bool:
     return False
 
 
-def row_param(row: Row) -> Any:
+def row_param(row: Row) -> object:
     """Inventory `row` as a pytest parameter, marking quantized checkpoints on that row alone."""
     return pytest.param(
         row,
