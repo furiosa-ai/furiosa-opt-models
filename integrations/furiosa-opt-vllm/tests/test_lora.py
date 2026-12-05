@@ -36,10 +36,12 @@ def adapters(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     flattens the scores until BF16 rounding picks the token.
     """
     import torch
+    from huggingface_hub import snapshot_download
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM
 
     directory = tmp_path_factory.mktemp("adapters")
+    base = snapshot_download(MODEL, revision=revision_of(MODEL))
     forms = {
         # An update grows as alpha / r times sqrt(r): alpha 45 at rank 32 keeps rank 16's size.
         "full": LoraConfig(r=32, lora_alpha=45, target_modules=ATTENTION + MLP),
@@ -47,9 +49,7 @@ def adapters(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
         "partial": LoraConfig(r=4, lora_alpha=32, target_modules=["q_proj", "o_proj"]),
     }
     for seed, (name, config) in enumerate(forms.items()):
-        model = get_peft_model(
-            AutoModelForCausalLM.from_pretrained(MODEL, revision=revision_of(MODEL)), config
-        )
+        model = get_peft_model(AutoModelForCausalLM.from_pretrained(base), config)
         generator = torch.Generator().manual_seed(seed)
         with torch.no_grad():
             for parameter, value in model.named_parameters():
