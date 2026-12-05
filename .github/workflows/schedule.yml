@@ -99,7 +99,7 @@ jobs:
           IFS='|' read -r libdir pyhome purelib < <(python -c 'import sys, sysconfig; print(sysconfig.get_config_var("LIBDIR"), sys.base_prefix, sysconfig.get_path("purelib"), sep="|")')
           export LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
           cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 1 \
-            -E 'test(/^(qwen3_8b_bf16_logits_match_the_answer_key|qwen3_8b_block_fp8_logits_match_the_answer_key|scores_the_prompt_and_continues_with_w4a16_logits)$/)'
+            -E 'test(/^(qwen3_8b_bf16_logits_match_the_answer_key|qwen3_8b_block_fp8_logits_match_the_answer_key|scores_the_prompt_and_continues_with_w4a16_logits|scores_prefill_rows_and_continues_with_token_dynamic_fp8)$/)'
 
   record:
     needs: [test, bench, model-correctness]
