@@ -269,7 +269,7 @@ def test_session_reuses_prefix_when_decode_appends_blocks(model: Model) -> None:
     _ = session.propose((appended,))
 
     assert model.calls[0][0].cached == 2
-    assert model.calls[0][0].rows == ((3, 4),)
+    assert tuple(tuple(group) for group in model.calls[0][0].rows) == ((3, 4),)
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["retire", "reset"])
@@ -293,7 +293,7 @@ def test_session_retires_reused_sequence_and_cache_block(model: Model, reset: bo
     _ = session.propose((replacement,))
 
     assert model.calls[0][0].cached == 0
-    assert model.calls[0][0].rows == ((7, 8),)
+    assert tuple(tuple(group) for group in model.calls[0][0].rows) == ((7, 8),)
 
 
 def test_session_prefills_cold_cache_and_reuses_known_prefix(model: Model) -> None:
