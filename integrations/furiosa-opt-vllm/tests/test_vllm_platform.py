@@ -4,7 +4,7 @@ from typing import Final, Literal, TypedDict, get_args
 
 import pytest
 import torch
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from transformers import (
     AutoConfig,
     BambaConfig,
@@ -25,9 +25,12 @@ from vllm.config import (
     speculative,
 )
 from vllm.config.cache import CacheDType, KVOffloadingBackend
+from vllm.config.lora import MaxLoRARanks
 from vllm.config.speculative import DraftSampleMethod, RejectionSampleMethod, SpeculativeMethod
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorLogging
 from vllm.engine.arg_utils import EngineArgs
+from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.inputs import EngineInput, embeds_input, tokens_input
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.models import ModelRegistry
@@ -38,12 +41,21 @@ import furiosa_opt_engine as engine
 from furiosa_opt_vllm import offload
 from furiosa_opt_vllm.additional import Placement, Section
 from furiosa_opt_vllm.admission import Draft, Method, Refused, quantization
+from furiosa_opt_vllm.offload import OffloadingConnectorStats
 from furiosa_opt_vllm.offload.spec import FuriosaOffloadingSpec
 from furiosa_opt_vllm.platform import FuriosaPlatform
 from furiosa_opt_vllm.transfer import CONNECTOR, CONNECTOR_MODULE
 
 # Every speculative method vLLM names.
 UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
+NO_CONNECTOR: Final = (
+    "serves no KV connector but RNGDOffloadingConnector, which --kv-offloading-size selects, "
+    "the plugin's TCP Mooncake adapter, and vLLM's NIXL connectors with kv_buffer_device=cpu; "
+    "compose either remote connector with local offloading in a MultiConnector"
+)
+RANKS: Final = "connects through NIXL at tensor_parallel_size=1: vLLM awaits each rank; " + (
+    "one worker drives all chips"
+)
 
 
 @pytest.mark.parametrize(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import ctypes
 import logging
 import threading
 from collections.abc import Sequence
@@ -33,6 +34,7 @@ from furiosa_opt_engine.cache_transfer import (
     HostStaging,
     HostStagingCopy,
     HostStagingPages,
+    LayerPageRoutes,
     StagingPageAllocator,
     bounded_staging_capacity,
     cache_staging_capacity,
@@ -70,13 +72,202 @@ class _Layer:
 
     index: int
     group: int
-    view: torch.Tensor
+    segments: tuple[torch.Tensor, ...]
+
+    @property
+    def view(self) -> torch.Tensor:
+        return self.segments[0]
+
+
+@dataclass(frozen=True, slots=True)
+class _PoolRegion:
+    """One HostBufferPool allocation and the staging pages it contains."""
+
+    address: int
+    size: int
+    first_page: int
+    page_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class _SegmentRegion:
+    """One layer's view into a registered HostBufferPool allocation."""
+
+    allocation: _PoolRegion
+    base_addr: int
+    block_len: int
+    kv_block_len: int
+
+    @property
+    def first_page(self) -> int:
+        return self.allocation.first_page
+
+    @property
+    def page_count(self) -> int:
+        return self.allocation.page_count
+
+
+@dataclass(frozen=True, slots=True)
+class _LayerRegions:
+    """A layer registered over one or more HostBufferPool allocations."""
+
+    layer_name: str
+    layer_index: int
+    group_index: int
+    segments: tuple[_SegmentRegion, ...]
+
+    @property
+    def base_addr(self) -> int:
+        return self.segments[0].base_addr
+
+    @property
+    def block_len(self) -> int:
+        return self.segments[0].block_len
+
+    @property
+    def kv_block_len(self) -> int:
+        return self.segments[0].kv_block_len
+
+
+_SEGMENTED_LAYER_MARKER = "::furiosa_host_segment_v1::"
+
+
+def _encode_segment_layer_name(layer_name: str, region: _PoolRegion) -> str:
+    return (
+        f"{layer_name}{_SEGMENTED_LAYER_MARKER}"
+        f"{region.first_page}:{region.page_count}:{region.address}:{region.size}"
+    )
+
+
+def _decode_segment_layer_name(layer_name: str) -> tuple[str, int, int, int, int]:
+    logical_name, marker, encoded = layer_name.partition(_SEGMENTED_LAYER_MARKER)
+    if not marker or not logical_name:
+        raise ValueError(f"Mooncake layer registration is missing segment metadata: {layer_name}")
+    values = encoded.split(":")
+    if len(values) != 4:
+        raise ValueError(
+            f"Mooncake layer registration has malformed segment metadata: {layer_name}"
+        )
+    try:
+        first_page, page_count, address, size = (int(value) for value in values)
+    except ValueError:
+        raise ValueError(
+            f"Mooncake layer registration has malformed segment metadata: {layer_name}"
+        ) from None
+    if first_page < 0 or page_count <= 0 or address <= 0 or size <= 0:
+        raise ValueError(f"Mooncake layer registration has invalid segment bounds: {layer_name}")
+    return logical_name, first_page, page_count, address, size
+
+
+def _parse_segment_regions(
+    base_addrs: Sequence[int],
+    block_lens: Sequence[int],
+    kv_block_lens: Sequence[int],
+    layer_names: Sequence[str],
+    layer_indices: Sequence[int],
+    group_indices: Sequence[int],
+) -> tuple[_LayerRegions, ...]:
+    """Validate and group per-layer metadata for page-aligned pool segments."""
+    lengths = {
+        len(base_addrs),
+        len(block_lens),
+        len(kv_block_lens),
+        len(layer_names),
+        len(layer_indices),
+        len(group_indices),
+    }
+    if len(lengths) != 1:
+        raise ValueError("Mooncake segmented registration arrays have inconsistent lengths")
+    if not layer_names:
+        return ()
+
+    grouped: dict[tuple[str, int, int], list[_SegmentRegion]] = {}
+    for base, block_len, kv_block_len, encoded_name, index, group in zip(
+        base_addrs,
+        block_lens,
+        kv_block_lens,
+        layer_names,
+        layer_indices,
+        group_indices,
+        strict=True,
+    ):
+        name, first_page, page_count, allocation_address, allocation_size = (
+            _decode_segment_layer_name(encoded_name)
+        )
+        allocation = _PoolRegion(allocation_address, allocation_size, first_page, page_count)
+        allocation_end = allocation_address + allocation_size
+        if (
+            block_len <= 0
+            or kv_block_len <= 0
+            or kv_block_len > block_len
+            or allocation_size != page_count * block_len
+            or base < allocation_address
+            or base >= allocation_end
+            or base + (page_count - 1) * block_len + kv_block_len > allocation_end
+        ):
+            raise ValueError(f"Mooncake layer {name} points outside its registered allocation")
+        segment = _SegmentRegion(
+            allocation,
+            base,
+            block_len,
+            kv_block_len,
+        )
+        grouped.setdefault((name, index, group), []).append(segment)
+
+    result = []
+    expected_intervals: tuple[tuple[int, int], ...] | None = None
+    for (name, index, group), segments in grouped.items():
+        segments.sort(key=lambda segment: segment.first_page)
+        intervals = tuple(
+            (segment.first_page, segment.first_page + segment.page_count) for segment in segments
+        )
+        if not intervals or intervals[0][0] != 0:
+            raise ValueError(f"Mooncake layer {name} does not start at staging page zero")
+        if any(left[1] != right[0] for left, right in zip(intervals, intervals[1:], strict=False)):
+            raise ValueError(f"Mooncake layer {name} has a gap or overlap between segments")
+        if expected_intervals is None:
+            expected_intervals = intervals
+        elif expected_intervals != intervals:
+            raise ValueError("Mooncake layers use different staging segment page ranges")
+        first = segments[0]
+        if any(
+            segment.block_len != first.block_len
+            or segment.kv_block_len != first.kv_block_len
+            or segment.base_addr - segment.allocation.address
+            != first.base_addr - first.allocation.address
+            for segment in segments[1:]
+        ):
+            raise ValueError(f"Mooncake layer {name} has inconsistent segment geometry")
+        result.append(_LayerRegions(name, index, group, tuple(segments)))
+    result.sort(key=lambda regions: regions.layer_index)
+    return tuple(result)
+
+
+class _SegmentRegistrationEngine:
+    """Add every HostBufferPool allocation to vLLM's single registration call."""
+
+    def __init__(self, engine: Any, staging: _CacheStaging, worker: Any) -> None:
+        self._engine = engine
+        self._staging = staging
+        self._worker = worker
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._engine, name)
+
+    def batch_register_memory(self, _addresses: Sequence[int], _sizes: Sequence[int]) -> int:
+        regions = self._staging.regions
+        result = self._engine.batch_register_memory(
+            [region.address for region in regions], [region.size for region in regions]
+        )
+        if result == 0:
+            self._staging.register_worker_segments(self._worker)
+        return result
 
 
 @dataclass(frozen=True, slots=True)
 class _StagedPages:
     reservation: HostStagingPages
-    device_pages_by_layer: dict[int, list[int]]
+    device_pages_by_layer: dict[int, LayerPageRoutes]
     staging_pages_by_group: list[list[int]]
     device_pages_by_group: list[list[int]]
 
@@ -172,28 +363,68 @@ class _CacheStaging:
         if cache.blocks != config.num_blocks:
             raise ValueError("vLLM and engine cache block counts differ for Mooncake staging")
         capacity_pages = cache_staging_capacity(cache, self.chips, budget_bytes)
-        # HostPool owns the pinned bytes; this view retains their registered address.
+        # HostPool owns the pinned bytes. Torch views alias each allocation directly and never
+        # acquire the per-page access guards used by engine copies or Mooncake transports.
         self.pool = HostStaging(cache, self.chips, capacity_pages)
         layout = self.pool.layout
-        self._host_region = self.pool.host_region_view()
-        self._host_view = self._host_region.view
+        pool_regions: list[_PoolRegion] = []
+        first_page = 0
+        for address, size in self.pool.regions():
+            if address <= 0 or size <= 0 or size % layout.page_bytes:
+                raise ValueError("HostStaging returned a non-page-aligned allocation")
+            page_count = size // layout.page_bytes
+            pool_regions.append(_PoolRegion(address, size, first_page, page_count))
+            first_page += page_count
+        if first_page != layout.capacity_pages:
+            raise ValueError("HostStaging allocations do not cover its configured page capacity")
+
+        self.regions = tuple(pool_regions)
+        self._region_owners: list[Any] = []
+        self._region_views: list[torch.Tensor] = []
+        for region in self.regions:
+            owner = (ctypes.c_ubyte * region.size).from_address(region.address)
+            self._region_owners.append(owner)
+            self._region_views.append(torch.frombuffer(owner, dtype=torch.uint8))
+
         self.layers: dict[str, _Layer] = {}
-        page_major = torch.frombuffer(self._host_view, dtype=torch.uint8)
         for index, page_bytes in layer_page_bytes:
             group = groups_by_layer[index]
             if not 0 <= group < self.group_count:
                 raise ValueError(f"vLLM assigned layer {index} to unknown group {group}")
-            view = page_major.as_strided(
-                (layout.capacity_pages, page_bytes),
-                (layout.page_bytes, 1),
-                storage_offset=layout.layers[index].byte_offset,
+            layer_layout = layout.layers[index]
+            views = tuple(
+                page_major.as_strided(
+                    (region.page_count, page_bytes),
+                    (layout.page_bytes, 1),
+                    storage_offset=layer_layout.byte_offset,
+                )
+                for region, page_major in zip(self.regions, self._region_views, strict=True)
             )
-            self.layers[f"layers.{index}"] = _Layer(index, group, view)
+            self.layers[f"layers.{index}"] = _Layer(index, group, views)
 
     @property
     def views(self) -> dict[str, torch.Tensor]:
-        """The bounded byte pages Mooncake registers, in engine layer order."""
+        """First-segment views used to enter vLLM's native cache registration path."""
         return {name: layer.view for name, layer in self.layers.items()}
+
+    def register_worker_segments(self, worker: Any) -> None:
+        """Register every allocation and publish its layer/page interval to Mooncake."""
+        worker.kv_caches_base_addr = []
+        worker.block_len_per_layer = []
+        worker.kv_block_len_per_layer = []
+        worker.registered_layer_names = []
+        worker.registered_layer_indices = []
+        worker.registered_group_indices = []
+        for name, layer in self.layers.items():
+            layer_offset = self.pool.layout.layers[layer.index].byte_offset
+            for region in self.regions:
+                worker.kv_caches_base_addr.append(region.address + layer_offset)
+                worker.block_len_per_layer.append(self.pool.layout.page_bytes)
+                worker.kv_block_len_per_layer.append(layer.view.shape[1])
+                worker.registered_layer_names.append(_encode_segment_layer_name(name, region))
+                worker.registered_layer_indices.append(layer.index)
+                worker.registered_group_indices.append(layer.group)
+        worker.seen_base_addresses = [region.address for region in self.regions]
 
     def try_stage(self, pages_by_group: Sequence[Sequence[int]]) -> _StagedPages | None:
         """Gather pages when a bounded host reservation is available."""
@@ -254,7 +485,10 @@ class _CacheStaging:
         try:
             normalized = [list(pages) for pages in pages_by_group]
             device_pages_by_layer = {
-                layer.index: normalized[layer.group]
+                layer.index: LayerPageRoutes(
+                    normalized[layer.group],
+                    list(reservation.indices[: len(normalized[layer.group])]),
+                )
                 for layer in self.layers.values()
                 if normalized[layer.group]
             }
@@ -373,16 +607,319 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
             raise RuntimeError("Mooncake staging pool was already registered")
         staging = _CacheStaging(runner, config, _configured_staging_budget_bytes(self.vllm_config))
         self._staging = staging
-        super().register_kv_caches(staging.views)
-
-        # Each registered base points at one layer inside a page-major HostPool page. Keep the
-        # whole-page stride for block addressing, but transfer only that layer's bytes.
         worker = self.connector_worker
-        if len(worker.block_len_per_layer) != len(staging.layers):
-            raise RuntimeError("Mooncake registered a different number of engine cache layers")
-        worker.kv_block_len_per_layer = [
-            staging.pool.layout.layers[layer.index].page_bytes for layer in staging.layers.values()
-        ]
+        self._install_segmented_worker_adapter(worker)
+        native_engine = worker.engine
+        worker.engine = _SegmentRegistrationEngine(native_engine, staging, worker)
+        try:
+            super().register_kv_caches(staging.views)
+        finally:
+            worker.engine = native_engine
+
+    def _install_segmented_worker_adapter(self, worker: Any) -> None:
+        native_get_regions = worker._get_transfer_regions
+
+        def get_transfer_regions(
+            base_addrs: list[int],
+            block_lens: list[int],
+            kv_block_lens: list[int],
+            layer_names: list[str],
+            layer_indices: list[int],
+            group_indices: list[int] | None = None,
+        ) -> Any:
+            if not layer_names or not any(_SEGMENTED_LAYER_MARKER in name for name in layer_names):
+                return native_get_regions(
+                    base_addrs,
+                    block_lens,
+                    kv_block_lens,
+                    layer_names,
+                    layer_indices,
+                    group_indices,
+                )
+            if group_indices is None or len(group_indices) == 0:
+                group_indices = [
+                    worker.kv_cache_config.transfer_group_index_by_layer.get(
+                        _decode_segment_layer_name(name)[0], 0
+                    )
+                    for name in layer_names
+                ]
+            layers = _parse_segment_regions(
+                base_addrs,
+                block_lens,
+                kv_block_lens,
+                layer_names,
+                layer_indices,
+                group_indices,
+            )
+            return native_get_regions(
+                [layer.segments[0].base_addr for layer in layers],
+                [layer.block_len for layer in layers],
+                [layer.kv_block_len for layer in layers],
+                [layer.layer_name for layer in layers],
+                [layer.layer_index for layer in layers],
+                [layer.group_index for layer in layers],
+            )
+
+        worker._get_transfer_regions = get_transfer_regions
+
+        async def build_transfer_params(
+            ready_reqs: list[tuple[str, Any]],
+            metadata: MooncakeXferMetadata,
+            local_regions: Any,
+            remote_regions: Any,
+        ) -> tuple[list[int], list[int], list[int], list[str], str | None]:
+            return await self._build_segmented_transfer_params(
+                worker, ready_reqs, metadata, local_regions, remote_regions
+            )
+
+        worker._build_transfer_params = build_transfer_params
+
+    async def _build_segmented_transfer_params(
+        self,
+        worker: Any,
+        ready_reqs: list[tuple[str, Any]],
+        metadata: MooncakeXferMetadata,
+        local_regions: Sequence[Any],
+        remote_regions: Sequence[Any],
+    ) -> tuple[list[int], list[int], list[int], list[str], str | None]:
+        """Build native Mooncake descriptors split at source and destination segments."""
+        local_layers = _parse_segment_regions(
+            worker.kv_caches_base_addr,
+            worker.block_len_per_layer,
+            worker.kv_block_len_per_layer,
+            worker.registered_layer_names,
+            worker.registered_layer_indices,
+            worker.registered_group_indices,
+        )
+        remote_layers = _parse_segment_regions(
+            metadata.kv_caches_base_addr,
+            metadata.block_lens,
+            metadata.kv_block_lens,
+            metadata.registered_layer_names,
+            metadata.registered_layer_indices,
+            metadata.registered_group_indices,
+        )
+        if not local_layers or not remote_layers:
+            return [], [], [], [], None
+        local_by_key = {
+            (layer.layer_name, layer.layer_index, layer.group_index): layer
+            for layer in local_layers
+        }
+        remote_by_key = {
+            (layer.layer_name, layer.layer_index, layer.group_index): layer
+            for layer in remote_layers
+        }
+        if len(local_regions) != len(remote_regions):
+            raise ValueError("Mooncake segmented transfer regions were not aligned")
+        for local, _remote in zip(local_regions, remote_regions, strict=True):
+            key = (local.layer_name, local.layer_index, local.group_index)
+            if key not in local_by_key or key not in remote_by_key:
+                raise ValueError(f"Mooncake has no segment metadata for layer {local.layer_name}")
+
+        source_template = local_layers[0].segments
+        destination_template = remote_layers[0].segments
+        group_specs = worker.kv_cache_config.transfer_groups
+        source_ptrs: list[int] = []
+        destination_ptrs: list[int] = []
+        lengths: list[int] = []
+        errors: list[str] = []
+        error_message: str | None = None
+
+        def segment_index(segments: Sequence[_SegmentRegion], block_id: int) -> int:
+            if block_id < 0:
+                raise ValueError("Mooncake supplied a negative non-null block ID")
+            for index, segment in enumerate(segments):
+                if segment.first_page <= block_id < segment.first_page + segment.page_count:
+                    return index
+            raise ValueError("Mooncake block ID is outside registered HostBufferPool regions")
+
+        def checked_address(
+            segment: _SegmentRegion,
+            block_id: int,
+            offset: int,
+            length: int,
+            block_count: int = 1,
+        ) -> int:
+            relative_page = block_id - segment.first_page
+            if (
+                not 0 <= relative_page < segment.page_count
+                or block_count <= 0
+                or relative_page + block_count > segment.page_count
+            ):
+                raise ValueError("Mooncake transfer block is outside its HostBufferPool region")
+            if offset < 0 or length <= 0 or offset + length > segment.kv_block_len:
+                raise ValueError("Mooncake transfer bytes exceed the registered layer page")
+            address = segment.base_addr + relative_page * segment.block_len + offset
+            end = address + length * block_count
+            allocation_end = segment.allocation.address + segment.allocation.size
+            if address < segment.allocation.address or end > allocation_end:
+                raise ValueError("Mooncake transfer address escapes its HostBufferPool allocation")
+            return address
+
+        for request_id, send_meta in ready_reqs:
+            output_start = len(source_ptrs)
+            try:
+                remote_groups = metadata.req_blocks[request_id][1]
+                local_groups = [list(group) for group in send_meta.local_block_ids]
+                remote_groups = [list(group) for group in remote_groups]
+                if len(local_groups) != len(remote_groups):
+                    raise ValueError("KV group count mismatch")
+                if len(local_groups) != len(group_specs):
+                    raise ValueError("KV group count differs from the registered cache")
+
+                for group_index, (local, remote) in enumerate(
+                    zip(local_groups, remote_groups, strict=True)
+                ):
+                    if isinstance(group_specs[group_index].kv_cache_spec, mooncake.MambaSpec):
+                        local_groups[group_index] = [
+                            block for block in local if block != mooncake.NULL_BLOCK_ID
+                        ]
+                        remote_groups[group_index] = [
+                            block for block in remote if block != mooncake.NULL_BLOCK_ID
+                        ]
+                    local = local_groups[group_index]
+                    remote = remote_groups[group_index]
+                    if len(local) < len(remote):
+                        raise ValueError("P num blocks less than D")
+                    if len(local) > len(remote):
+                        local_groups[group_index] = local[-len(remote) :] if remote else []
+
+                if not any(local_groups):
+                    continue
+                source_blocks = worker._logical_to_kernel_block_ids(local_groups)
+                destination_blocks = worker._logical_to_kernel_block_ids(remote_groups)
+                if any(
+                    len(source) != len(destination)
+                    for source, destination in zip(source_blocks, destination_blocks, strict=True)
+                ):
+                    raise ValueError("logical-to-kernel block mapping changed paired lengths")
+
+                pairs: dict[tuple[int, int], dict[int, tuple[list[int], list[int]]]] = {}
+                for group_index, (source, destination) in enumerate(
+                    zip(source_blocks, destination_blocks, strict=True)
+                ):
+                    for source_block, destination_block in zip(source, destination, strict=True):
+                        pair = (
+                            segment_index(source_template, source_block),
+                            segment_index(destination_template, destination_block),
+                        )
+                        group_pair = pairs.setdefault(pair, {}).get(group_index)
+                        if group_pair is None:
+                            group_pair = ([], [])
+                            pairs[pair][group_index] = group_pair
+                        group_pair[0].append(source_block)
+                        group_pair[1].append(destination_block)
+
+                for (
+                    source_segment_index,
+                    destination_segment_index,
+                ), blocks_by_group in pairs.items():
+                    for local_region, remote_region in zip(
+                        local_regions, remote_regions, strict=True
+                    ):
+                        group_index = local_region.group_index
+                        group_blocks = blocks_by_group.get(group_index)
+                        if not group_blocks:
+                            continue
+                        local_layer = local_by_key[
+                            (local_region.layer_name, local_region.layer_index, group_index)
+                        ]
+                        remote_layer = remote_by_key[
+                            (remote_region.layer_name, remote_region.layer_index, group_index)
+                        ]
+                        source_segment = local_layer.segments[source_segment_index]
+                        destination_segment = remote_layer.segments[destination_segment_index]
+                        local_segment_region = replace(
+                            local_region,
+                            base_addr=source_segment.base_addr,
+                            block_len=source_segment.block_len,
+                            kv_block_len=source_segment.kv_block_len,
+                        )
+                        remote_segment_region = replace(
+                            remote_region,
+                            base_addr=destination_segment.base_addr,
+                            block_len=destination_segment.block_len,
+                            kv_block_len=destination_segment.kv_block_len,
+                        )
+                        should_transfer, source_offset, destination_offset, transfer_len = (
+                            worker._get_sender_transfer_plan(
+                                local_kv_block_len=source_segment.kv_block_len,
+                                remote_kv_block_len=destination_segment.kv_block_len,
+                                remote_tp_rank=metadata.remote_tp_rank,
+                                remote_tp_size=metadata.remote_tp_size,
+                            )
+                        )
+                        if not should_transfer:
+                            continue
+                        if (
+                            source_offset + transfer_len > source_segment.kv_block_len
+                            or destination_offset + transfer_len > destination_segment.kv_block_len
+                        ):
+                            raise ValueError("Mooncake transfer plan exceeds a layer page")
+                        local_blocks, remote_blocks = group_blocks
+                        contiguous_sources, contiguous_destinations = (
+                            mooncake.group_concurrent_contiguous(local_blocks, remote_blocks)
+                        )
+                        can_coalesce = mooncake._can_coalesce_block_transfers(
+                            local_region_block_len=local_segment_region.block_len,
+                            remote_region_block_len=remote_segment_region.block_len,
+                            src_region_offset=source_offset,
+                            dst_region_offset=destination_offset,
+                            transfer_len=transfer_len,
+                        )
+                        for source_run, destination_run in zip(
+                            contiguous_sources, contiguous_destinations, strict=True
+                        ):
+                            if can_coalesce:
+                                source_ptrs.append(
+                                    checked_address(
+                                        source_segment,
+                                        source_run[0],
+                                        source_offset,
+                                        transfer_len,
+                                        len(source_run),
+                                    )
+                                )
+                                destination_ptrs.append(
+                                    checked_address(
+                                        destination_segment,
+                                        destination_run[0],
+                                        destination_offset,
+                                        transfer_len,
+                                        len(destination_run),
+                                    )
+                                )
+                                lengths.append(transfer_len * len(source_run))
+                            else:
+                                for source_block, destination_block in zip(
+                                    source_run, destination_run, strict=True
+                                ):
+                                    source_ptrs.append(
+                                        checked_address(
+                                            source_segment,
+                                            source_block,
+                                            source_offset,
+                                            transfer_len,
+                                        )
+                                    )
+                                    destination_ptrs.append(
+                                        checked_address(
+                                            destination_segment,
+                                            destination_block,
+                                            destination_offset,
+                                            transfer_len,
+                                        )
+                                    )
+                                    lengths.append(transfer_len)
+            except (IndexError, KeyError, ValueError) as error:
+                del source_ptrs[output_start:]
+                del destination_ptrs[output_start:]
+                del lengths[output_start:]
+                errors.append(request_id)
+                if error_message is None:
+                    error_message = str(error)
+
+        return source_ptrs, destination_ptrs, lengths, errors, error_message
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         # ActiveKVConnector then passes an empty mapping because engine owns the cache.
