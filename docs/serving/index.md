@@ -29,7 +29,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Automatic prefix caching | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reuse cached prefixes](#reuse-cached-prefixes) |
 | FP8 KV cache | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Native quantized checkpoints | <span class="support support-yes">Supported</span> (currently: Llama 3.1 8B NVFP4) | <span class="support support-yes">Supported</span> (currently: Llama 3.1 8B NVFP4) | [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) |
+| Native quantized checkpoints | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | Currently validated with [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) |
 | Online quantization | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Quantize a BF16 checkpoint at load](#quantize-a-bf16-checkpoint-at-load) |
 | KV cache offloading | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Offload the KV cache to host memory](#offload-the-kv-cache-to-host-memory) |
 | Sleep mode | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> (without speculative decoding) | [Put the server to sleep](#put-the-server-to-sleep) |
