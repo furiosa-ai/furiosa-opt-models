@@ -66,8 +66,8 @@ class DraftRequest(Generic[SequenceId]):
 
     Token histories and block-table prefixes for a sequence ID only grow within one history. The
     adapter invalidates a rewritten token history or retires the ID before replacing its blocks.
-    Block tables are copied when this request is built; token sources must remain stable until the
-    session snapshots them.
+    Block tables remain framework-owned until a session snapshots them; token sources must remain
+    stable until the session snapshots them.
     """
 
     sequence: SequenceId
@@ -77,7 +77,6 @@ class DraftRequest(Generic[SequenceId]):
     drafts: int
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "blocks", tuple(tuple(table) for table in self.blocks))
         if type(self.drafts) is not int or self.drafts < 0:
             raise ValueError("draft count must be a nonnegative integer")
         end = len(self.tokens)
