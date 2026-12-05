@@ -98,6 +98,12 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
       - if: matrix.package == 'engine'
+        name: Build engine wheel for CPU API tests
+        run: uv build crates/furiosa-opt-engine --wheel --out-dir products/wheels
+        env:
+          CARGO: cargo-furiosa-opt
+          MATURIN_PEP517_ARGS: --compatibility manylinux_2_34
+      - if: matrix.package == 'engine'
         run: cargo furiosa-opt test -p furiosa-opt-engine --release --doc
       # Pull requests build the reference too, so one that breaks it fails before it merges.
       - if: matrix.package == 'engine'

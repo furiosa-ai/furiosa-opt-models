@@ -50,6 +50,9 @@ jobs:
           export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export PYTHONHOME="$(python -c 'import sys; print(sys.base_prefix)')"
           export PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          uv pip install pytest products/build-engine/wheels/furiosa_opt_engine-*.whl
+          # Shared engine API tests use host tensors and fake decoders; they do not open an NPU.
+          (cd "$RUNNER_TEMP" && pytest -p no:cacheprovider "$GITHUB_WORKSPACE/crates/furiosa-opt-engine/python/tests")
           # Forward tests run alone in the bench workflow, which measures them.
           mapfile -t skip < <(jq -r '.models[].forward // empty | "--skip", .' .github/benchmarks.json)
           # A shard a chip; a test whose device failed to reserve its chips, which a sibling shard
