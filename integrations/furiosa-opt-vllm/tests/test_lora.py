@@ -16,9 +16,11 @@ from furiosa_opt_vllm.admission import Refused
 if TYPE_CHECKING:
     from vllm import LLM
     from vllm.lora.request import LoRARequest
+    from vllm.outputs import RequestOutput
 
 MODEL = "Qwen/Qwen3-0.6B"
 PROMPT = "Explain briefly why the sky is blue."
+CACHE_PROMPT = (PROMPT + " ") * 8
 TOKENS = 8
 ATTENTION = ["q_proj", "k_proj", "v_proj", "o_proj"]
 MLP = ["gate_proj", "up_proj", "down_proj"]
@@ -71,6 +73,7 @@ def llm() -> Generator["LLM"]:
         max_cpu_loras=3,
         max_lora_rank=32,
         max_num_seqs=4,
+        enable_prefix_caching=True,
     )
     yield llm
     llm.llm_engine.engine_core.shutdown()
@@ -89,8 +92,8 @@ def generate(llm: "LLM", requests: "list[LoRARequest | None]") -> list[list[int]
     return [list(output.outputs[0].token_ids) for output in outputs]
 
 
-def assert_peft_greedy(tokens: list[int], adapter: Path | None) -> None:
-    """Each of `tokens` is a greedy token of `PROMPT` and the tokens before it under Transformers
+def assert_peft_greedy(tokens: list[int], adapter: Path | None, prompt: str = PROMPT) -> None:
+    """Each of `tokens` is a greedy token of `prompt` and the tokens before it under Transformers
     with `adapter` merged by PEFT, in FP32: its probability is at least 95% of the highest one's."""
     import torch
     from peft import PeftModel
@@ -99,7 +102,7 @@ def assert_peft_greedy(tokens: list[int], adapter: Path | None) -> None:
     reference = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32)
     if adapter is not None:
         reference = PeftModel.from_pretrained(reference, str(adapter)).merge_and_unload()
-    context = AutoTokenizer.from_pretrained(MODEL)(PROMPT, return_tensors="pt").input_ids
+    context = AutoTokenizer.from_pretrained(MODEL)(prompt, return_tensors="pt").input_ids
     with torch.inference_mode():
         for token in tokens:
             scores = reference(context).logits[0, -1]
@@ -170,6 +173,40 @@ def test_reloads_in_place(llm: "LLM", adapters: dict[str, Path], tmp_path: Path)
         assert kept == after
     finally:
         _ = engine.remove_lora(7)
+
+
+@pytest.mark.feature("LoRA")
+def test_prefix_cache_isolated_between_adapter_revisions(
+    llm: "LLM", adapters: dict[str, Path]
+) -> None:
+    """A cached prompt of an adapter ID is not reused after that ID loads different weights, and
+    the new revision can cache and reuse its own prompt."""
+    from vllm import SamplingParams
+    from vllm.lora.request import LoRARequest
+
+    assert llm.reset_prefix_cache()
+    sampling = SamplingParams(temperature=0, max_tokens=TOKENS, ignore_eos=True)
+    old = LoRARequest("swap-cache", 11, str(adapters["full"]))
+    replacement = LoRARequest("swap-cache", 11, str(adapters["rslora"]), load_inplace=True)
+    current = LoRARequest("swap-cache", 11, str(adapters["rslora"]))
+
+    def generate_one(request: "LoRARequest") -> "RequestOutput":
+        (output,) = llm.generate(CACHE_PROMPT, sampling, use_tqdm=False, lora_request=request)
+        return output
+
+    first = generate_one(old)
+    cached = generate_one(old)
+    assert cached.num_cached_tokens is not None and cached.num_cached_tokens > 0
+    assert cached.outputs[0].token_ids == first.outputs[0].token_ids
+
+    changed = generate_one(replacement)
+    assert changed.num_cached_tokens == 0
+    tokens = list(changed.outputs[0].token_ids)
+    assert_peft_greedy(tokens, adapters["rslora"], CACHE_PROMPT)
+
+    recached = generate_one(current)
+    assert recached.num_cached_tokens is not None and recached.num_cached_tokens > 0
+    assert recached.outputs[0].token_ids == changed.outputs[0].token_ids
 
 
 @pytest.mark.feature("LoRA")
