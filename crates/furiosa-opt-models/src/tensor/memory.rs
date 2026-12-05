@@ -64,7 +64,6 @@ pub fn alias<D: Scalar, Chips: M, E: M>(
     buffer: &Buffer,
     range: impl RangeBounds<usize>,
 ) -> io::Result<HbmTensor<D, Chips, E>> {
-    // The pinned Furiosa compiler cannot lower `io::Error::other` passed as a function item.
     let buffer = buffer
         .alias(range)
         .map_err(|error| io::Error::other(error))?;
