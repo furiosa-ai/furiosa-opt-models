@@ -4,8 +4,9 @@ import ast
 from pathlib import Path
 
 import pytest
-from conftest import pytest_collection_modifyitems
 from integrations.features import features
+
+from conftest import pytest_collection_modifyitems
 
 
 @pytest.mark.parametrize("name", list(features("SGLang")))

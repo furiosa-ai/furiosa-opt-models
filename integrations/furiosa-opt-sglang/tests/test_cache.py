@@ -41,6 +41,50 @@ def test_hierarchical_cache_requires_positive_page_size() -> None:
         _ = offload.pages(torch.empty(0, dtype=torch.int64), 0)
 
 
+@pytest.mark.parametrize(
+    ("chips", "heads", "width"),
+    [(True, 2, 4), (1, True, 4), (1, 2, 4.0)],
+    ids=["boolean-chips", "boolean-heads", "fractional-width"],
+)
+def test_pages_reject_non_integer_dimensions(chips: int, heads: int, width: int) -> None:
+    from types import SimpleNamespace
+
+    import torch
+
+    from furiosa_opt_sglang.cache import Pages
+
+    pool = SimpleNamespace(
+        block=16,
+        bytes=512,
+        element_bytes=2,
+        shape=(16, 2, 2, 4),
+        strides=(32, 16, 8, 2),
+    )
+    with pytest.raises(ValueError, match="positive integer"):
+        Pages(pool, range(2), chips, torch.bfloat16, heads, width)
+
+
+def test_pages_direct_construction_enforces_pool_layout() -> None:
+    from types import SimpleNamespace
+
+    import torch
+
+    from furiosa_opt_sglang.cache import Pages
+
+    pool = SimpleNamespace(
+        block=16,
+        bytes=512,
+        element_bytes=2,
+        shape=(16, 2, 2, 4),
+        strides=(32, 16, 8, 2),
+    )
+    Pages(pool, range(2), 1, torch.bfloat16, 2, 4)
+
+    pool.strides = (32, 16, 7, 2)
+    with pytest.raises(ValueError, match=r"contiguous \[block, key/value, heads, width\]"):
+        Pages(pool, range(2), 1, torch.bfloat16, 2, 4)
+
+
 @pytest.mark.parametrize("coalescing", [False, True], ids=["direct", "coalesced"])
 def test_layer_load_callbacks_submit_one_engine_copy(coalescing: bool) -> None:
     import torch
