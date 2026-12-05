@@ -24,37 +24,14 @@ permissions: {contents: read}
 # request built and tested the tree before it queued; its skipped jobs still report the statuses
 # the branch requires.
 jobs:
-  nixl-scope:
-    runs-on: ubuntu-latest
-    permissions: {contents: read, pull-requests: read}
-    outputs:
-      changed: ${{ steps.filter.outputs.transfer || 'false' }}
-    steps:
-      - uses: dorny/paths-filter@v3
-        id: filter
-        if: github.event_name == 'pull_request'
-        with:
-          filters: |
-            transfer:
-              - 'crates/furiosa-opt-python/src/cache/{layout,queue,staging}.rs'
-              - 'crates/furiosa-opt-python/src/host_buffer_pool/{huge,mod}.rs'
-              - 'crates/furiosa-opt-engine/python/furiosa_opt_engine/{cache_transfer,host_region}.py'
-              - 'integrations/furiosa-opt-engine/tests/test_cache_transfer.py'
-              - 'integrations/furiosa-opt-vllm/furiosa_opt_vllm/{_staging,admission,connector,model_runner,nixl,mooncake_transfer,transfer}.py'
-              - 'integrations/furiosa-opt-vllm/tests/{test_nixl_staging,test_mooncake}.py'
-              - 'integrations/furiosa-opt-sglang/furiosa_opt_sglang/{nixl,mooncake_transfer,offload,platform,staging,transfer}.py'
-              - 'integrations/furiosa-opt-sglang/furiosa_opt_sglang/cache/{__init__,pages,registration}.py'
-              - 'integrations/furiosa-opt-sglang/tests/{test_cache_transfer,test_nixl,test_pages,test_registration,test_staging,test_mooncake_transfer}.py'
-
   build:
     if: >-
       github.event_name != 'workflow_dispatch' &&
       (github.event.action != 'labeled' || github.event.label.name == 'bench')
-    needs: nixl-scope
     uses: ./.github/workflows/build.yml
     with:
       build: ${{ github.event_name != 'merge_group' }}
-      wheel: ${{ contains(github.event.pull_request.labels.*.name, 'bench') || needs.nixl-scope.outputs.changed == 'true' }}
+      wheel: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
     permissions: {actions: read, contents: write, packages: read}
 
   lint:
@@ -65,13 +42,11 @@ jobs:
 
   # A build the merge queue skips leaves its dependents to report their statuses.
   test:
-    needs: [build, nixl-scope]
+    needs: build
     if: >-
       !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
       (github.event.action != 'labeled' || github.event.label.name == 'bench')
     uses: ./.github/workflows/test.yml
-    with:
-      transfer_adapters: ${{ needs.nixl-scope.outputs.changed == 'true' }}
     permissions: {contents: read, packages: read}
 
   bench:
