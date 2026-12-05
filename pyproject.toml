@@ -71,6 +71,8 @@ filterwarnings = [
     "ignore:`torch.jit.script_method` is deprecated:DeprecationWarning:torch.*",
     # SGLang's quantization layers import FlashInfer kernels that use renamed CUTLASS DSL names.
     "ignore:cutlass.utils.* is deprecated:DeprecationWarning:flashinfer.*",
+    # FastAPI imports OpenTelemetry's `_logs` module, which OpenTelemetry 1.46 deprecates.
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning:opentelemetry.*",
     # sentencepiece's SWIG types declare no module; as an error this crashes the importing process.
     "ignore:builtin type Swig.* has no __module__ attribute:DeprecationWarning",
     # vLLM's engine client closes its sockets but never terminates its zmq context.
