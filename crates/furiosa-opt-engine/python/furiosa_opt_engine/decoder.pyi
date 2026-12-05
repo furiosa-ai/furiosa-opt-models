@@ -14,6 +14,7 @@ __all__ = [
     "AdapterSpec",
     "Cache",
     "CacheSpec",
+    "EmbeddingOverride",
     "Group",
     "Keep",
     "Kind",
@@ -108,6 +109,36 @@ class CacheSpec:
         """
 
 @typing.final
+class EmbeddingOverride:
+    r"""
+    A named range of appended rows to replace with projected encoder features.
+    """
+    @property
+    def offset(self) -> builtins.int:
+        r"""
+        First appended position replaced by `rows`.
+        """
+    @property
+    def rows(self) -> engine.HbmTensor:
+        r"""
+        BF16 feature rows with one row for each replaced token.
+        """
+    def __new__(cls, offset: builtins.int, rows: engine.HbmTensor) -> EmbeddingOverride:
+        r"""
+        `offset` is the first appended token replaced by the BF16 `rows` tensor.
+        """
+    @staticmethod
+    def packed(
+        offset: builtins.int,
+        base: engine.HbmTensor,
+        source_start: builtins.int,
+        row_count: builtins.int,
+    ) -> EmbeddingOverride:
+        r"""
+        A span of `row_count` rows beginning at `source_start` in one packed BF16 tensor.
+        """
+
+@typing.final
 class Group:
     r"""
     Layers whose cache has one kind and takes its blocks from one pool.
@@ -118,7 +149,7 @@ class Group:
         Index of the pool in `CacheSpec.pools`.
         """
     @property
-    def layers(self) -> range:
+    def layers(self) -> range | list[int]:
         r"""
         The model layers the group caches.
         """
@@ -233,7 +264,7 @@ class Request:
     @property
     def rows(self) -> builtins.list[builtins.list[builtins.int]]:
         r"""
-        The sequence's block IDs, a list for each group of the cache.
+        The sequence's block IDs, one list per cache group.
         """
     @property
     def cached(self) -> builtins.int:
@@ -268,10 +299,11 @@ class Request:
         positions. `None` is causal.
         """
     @property
-    def overrides(self) -> builtins.list[tuple[builtins.int, engine.HbmTensor]]:
+    def overrides(self) -> builtins.list[EmbeddingOverride]:
         r"""
-        BF16 rows of the body's width that replace the embeddings of the appended rows from each
-        offset on.
+        Named BF16 replacements: each `offset` names the first appended position, and the rows'
+        first dimension gives the number of positions replaced; the second dimension is the body's
+        width.
         """
     def __new__(
         cls,
@@ -283,13 +315,14 @@ class Request:
         adapter: builtins.int | None = None,
         positions: engine.HbmTensor | None = None,
         mask: engine.HbmTensor | None = None,
-        overrides: typing.Sequence[tuple[builtins.int, engine.HbmTensor]] = [],
+        overrides: typing.Sequence[EmbeddingOverride] = [],
     ) -> Request:
         r"""
         `tokens` lie on the model's device. The engine never reads an ID, so the framework keeps
         every ID within the model's vocabulary: an ID outside it reads other device memory.
 
         Raises:
-            ValueError: `tokens` are not one-dimensional I32 IDs, or `keep` is a range with a step
-                other than 1 or a negative bound.
+            ValueError: `tokens` are not one-dimensional I32 IDs, `keep` is a range with a step
+                other than 1 or a negative bound, or a replacement has an invalid BF16 shape, lies
+                outside appended tokens, or overlaps another replacement.
         """

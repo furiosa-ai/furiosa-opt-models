@@ -326,18 +326,25 @@ CONTRACTS: Final = (
         ),
         "offloads the KV cache without sleep mode, which frees the cache its host tier copies",
     ),
-    # A consumer needs the checkpoint's language model, which the engine does not serve; of vLLM's
-    # connectors, the example one saves a producer's host rows as they are.
+    # The engine serves the Gemma 4 language model, which consumes the host rows its encoder
+    # producer saved through vLLM's example connector.
     Contract(
         "ec_transfer_config",
         lambda c: (
             c.ec_transfer_config is None
             or (
-                c.ec_transfer_config.is_encode_only
-                and c.ec_transfer_config.ec_connector == "ECExampleConnector"
+                c.ec_transfer_config.ec_connector == "ECExampleConnector"
+                and (
+                    (c.is_mm_encoder_only and c.ec_transfer_config.is_encode_only)
+                    or (
+                        not c.is_mm_encoder_only
+                        and c.model_config.hf_config.model_type == "gemma4_unified"
+                        and c.ec_transfer_config.ec_role == "ec_consumer"
+                    )
+                )
             )
         ),
-        "serves an encoder cache connector only as an encoder-only ECExampleConnector producer",
+        "serves ECExampleConnector producers and Gemma 4 consumers",
     ),
     Contract(
         "cpu_offload_gb",

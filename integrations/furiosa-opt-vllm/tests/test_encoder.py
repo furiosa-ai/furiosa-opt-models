@@ -205,6 +205,62 @@ def test_encoder_instance_saves_transformers_rows(
     check(rows, model, revision, inputs, medium.modality)
 
 
+@pytest.mark.feature("Multimodal inputs (images, video, audio)")
+@pytest.mark.parametrize(("model", "revision"), ENCODERS)
+@pytest.mark.parametrize("name", ["stop_sign", "baby_reading", "mary_had_lamb"])
+def test_encoder_cache_serves_gemma4_media_request(
+    tmp_path: Path, model: str, revision: str, media: dict[str, Medium], name: str
+) -> None:
+    """An encoder request writes cache rows that a Gemma 4 decoder consumes for the same media."""
+    from transformers import AutoProcessor
+    from vllm import LLM, SamplingParams
+    from vllm.config import ECTransferConfig
+
+    medium = media[name]
+    processor = AutoProcessor.from_pretrained(model, revision=revision)
+    text = processor.apply_chat_template(prompt(medium), add_generation_prompt=True, tokenize=False)
+    transfer = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_producer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+    params = SamplingParams(temperature=0, max_tokens=1)
+    producer = LLM(
+        model=model,
+        revision=revision,
+        max_num_seqs=1,
+        ec_transfer_config=transfer,
+    )
+    try:
+        _ = producer.generate(
+            {"prompt": text, "multi_modal_data": {medium.modality: medium.served}}, params
+        )
+    finally:
+        producer.llm_engine.engine_core.shutdown()
+    cache_files = tuple(tmp_path.glob("*/encoder_cache.safetensors"))
+    assert len(cache_files) == 1
+
+    consumer = LLM(
+        model=model,
+        revision=revision,
+        max_num_seqs=1,
+        max_model_len=4096,
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector",
+            ec_role="ec_consumer",
+            ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+        ),
+    )
+    try:
+        (request,) = consumer.generate(
+            {"prompt": text, "multi_modal_data": {medium.modality: medium.served}}, params
+        )
+    finally:
+        consumer.llm_engine.engine_core.shutdown()
+
+    assert len(request.outputs[0].token_ids) == 1
+
+
 def check(
     rows: torch.Tensor, model: str, revision: str, inputs: dict[str, torch.Tensor], modality: str
 ) -> None:

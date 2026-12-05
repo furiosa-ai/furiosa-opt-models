@@ -3,8 +3,154 @@
 import subprocess
 import sys
 from collections.abc import Sequence
+from types import SimpleNamespace
 
 import pytest
+
+
+def test_interleaved_gemma_groups_keep_their_declared_page_geometry() -> None:
+    import torch
+
+    from furiosa_opt_sglang.cache import Pages
+
+    sliding = SimpleNamespace(block=16, bytes=16 * 2 * 8 * 256 * 2)
+    full = SimpleNamespace(block=16, bytes=16 * 2 * 1 * 512 * 2)
+    spec = SimpleNamespace(
+        pools=(sliding, full),
+        groups=(
+            SimpleNamespace(pool=0, window=256, layers=[0, 2]),
+            SimpleNamespace(pool=1, window=None, layers=[1]),
+        ),
+    )
+    checkpoint = SimpleNamespace(
+        config={
+            "text_config": {
+                "num_key_value_heads": 8,
+                "head_dim": 256,
+                "num_global_key_value_heads": 1,
+                "global_head_dim": 512,
+            }
+        }
+    )
+    model = SimpleNamespace(kv_cache="bfloat16", parallel=1)
+    decoder = SimpleNamespace(cache_spec=spec, checkpoint=checkpoint, model=model, pool=sliding)
+
+    pages = Pages.parse(decoder, 8, 256)
+
+    assert [(page.pool, page.storage, page.heads, page.width) for page in pages.layers] == [
+        (sliding, 0, 8, 256),
+        (full, 2, 1, 512),
+        (sliding, 1, 8, 256),
+    ]
+    assert all(page.dtype == torch.bfloat16 for page in pages.layers)
+
+
+def test_cache_storage_order_preserves_contiguous_models() -> None:
+    import torch
+
+    from furiosa_opt_sglang.cache import Pages
+
+    pool = SimpleNamespace(block=16, bytes=16 * 2 * 8 * 128 * 2)
+    spec = SimpleNamespace(
+        pools=(pool,),
+        groups=(SimpleNamespace(pool=0, window=None, layers=range(4)),),
+    )
+    decoder = SimpleNamespace(
+        cache_spec=spec,
+        checkpoint=SimpleNamespace(config={"num_key_value_heads": 8, "head_dim": 128}),
+        model=SimpleNamespace(kv_cache="bfloat16", parallel=1),
+        pool=pool,
+    )
+
+    pages = Pages.parse(decoder, 8, 128)
+
+    assert [(page.storage, page.pool) for page in pages.layers] == [(i, pool) for i in range(4)]
+    assert all(page.dtype == torch.bfloat16 for page in pages.layers)
+
+
+def test_interleaved_cache_copy_round_trip_uses_model_layer_storage() -> None:
+    """CPU-backed HBM fakes verify each logical layer uses its interleaved storage slot."""
+    import torch
+
+    from furiosa_opt_sglang import cache as cache_module
+    from furiosa_opt_sglang.cache import LayerPage, Pages, copy
+
+    class Window:
+        def __init__(self, storage: bytearray, start: int, size: int) -> None:
+            self.bytes = memoryview(storage)[start : start + size]
+
+        def __len__(self) -> int:
+            return len(self.bytes)
+
+        def to_host(self, host: bytearray) -> SimpleNamespace:
+            host[:] = self.bytes
+            return SimpleNamespace(wait=lambda: None)
+
+    class Storage:
+        def __init__(self, size: int) -> None:
+            self.bytes = bytearray(size)
+
+        def slice(self, start: int, size: int) -> Window:
+            return Window(self.bytes, start, size)
+
+    class HostBuffer(bytearray):
+        def __new__(cls, source: int | memoryview) -> "HostBuffer":
+            return super().__new__(cls)
+
+        def __init__(self, source: int | memoryview) -> None:
+            super().__init__(source if isinstance(source, int) else bytes(source))
+
+        def to_hbm(self, window: Window) -> None:
+            window.bytes[:] = self
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(cache_module.engine, "HostBuffer", HostBuffer)
+    try:
+        sliding = SimpleNamespace(block=2, bytes=64)
+        full = SimpleNamespace(block=2, bytes=64)
+        pages = Pages(
+            (
+                LayerPage(sliding, 0, 1, torch.bfloat16, 2, 4),
+                LayerPage(full, 2, 1, torch.bfloat16, 1, 8),
+                LayerPage(sliding, 1, 1, torch.bfloat16, 2, 4),
+            )
+        )
+        cache = SimpleNamespace(
+            page_size=2,
+            dtype=torch.bfloat16,
+            pages=pages,
+            storage=SimpleNamespace(layers=[Storage(128), Storage(128), Storage(128)]),
+        )
+        for storage in cache.storage.layers:
+            storage.bytes[:] = bytes([0xA5]) * len(storage.bytes)
+        indices = torch.tensor([0, 3], dtype=torch.int64)
+        storage_by_layer = (0, 2, 1)
+        for layer, page in enumerate(pages.layers):
+            expected = (
+                torch.arange(2 * 2 * page.heads * page.width, dtype=torch.float32)
+                .reshape(2, 2, page.heads, page.width)
+                .add_(layer * 100)
+                .to(torch.bfloat16)
+            )
+            copy(cache, layer, indices, expected)
+
+            row_bytes = (
+                2 * page.heads * page.width * torch.empty((), dtype=torch.bfloat16).element_size()
+            )
+            physical = bytearray([0xA5]) * 128
+            for index, value in zip(indices.tolist(), expected, strict=True):
+                offset = (index // cache.page_size) * page.pool.bytes + (
+                    index % cache.page_size
+                ) * row_bytes
+                physical[offset : offset + row_bytes] = (
+                    value.contiguous().view(torch.uint8).flatten().tolist()
+                )
+            assert cache.storage.layers[storage_by_layer[layer]].bytes == physical
+
+            actual = copy(cache, layer, indices)
+            assert torch.equal(actual, expected)
+    finally:
+        monkeypatch.undo()
 
 
 def test_offload_hooks_copy_cache_rows() -> None:

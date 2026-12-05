@@ -6,8 +6,10 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine.media import upload_overrides
 from furiosa_opt_sglang.batch import Batch, Call, Row, operand
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
+from furiosa_opt_sglang.generation.gemma4_media import spans as media_spans
 from furiosa_opt_sglang.generation.model import Model
 
 if TYPE_CHECKING:
@@ -79,8 +81,19 @@ def paged(
             [Row(i, positions[i] + offset, offset + 1 == lengths[i]) for i, offset in rows],
             every=every,
         )
+        overrides = upload_overrides(
+            decoder.device,
+            [
+                media_spans(
+                    batch.reqs[request.sequence],
+                    request.cached,
+                    request.cached + len(request.rows),
+                )
+                for request in call.requests
+            ],
+        )
         requests: list[engine.decoder.Request] = []
-        for request in call.requests:
+        for request, media in zip(call.requests, overrides, strict=True):
             i = request.sequence
             run = list(request.rows)
             blocks = (
@@ -96,10 +109,11 @@ def paged(
                 tokens = uploaded[run[0] : run[-1] + 1]
             requests.append(
                 engine.decoder.Request(
-                    [values(blocks)],
+                    [values(blocks) for _ in decoder.cache_spec.groups],
                     request.cached,
                     tokens,
                     engine.decoder.Keep.ALL if every else last,
+                    overrides=media,
                 )
             )
         output = loaded.forward(requests, storage)

@@ -1,3 +1,4 @@
+use super::group::{TilePair, Tiles};
 use super::launch::Normalized;
 use super::{Cluster, Output, Tile};
 pub(crate) use super::{
@@ -12,6 +13,8 @@ use furiosa_opt_std::prelude::*;
 pub(crate) use spread::{PairRows, PairScales, Stage};
 use std::marker::PhantomData;
 pub(crate) use to_dm::ToDm;
+pub(crate) type PairPeriod<Hidden, KvHeads> = produce::Period<Hidden, TilePair, KvHeads>;
+pub(crate) type SinglePeriod<Hidden, KvHeads> = produce::Period<Hidden, Tiles<1>, KvHeads>;
 
 mod activation;
 pub mod channel;
