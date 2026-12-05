@@ -30,7 +30,10 @@ class Support(NamedTuple):
 
 
 class CollectedItem(NamedTuple):
-    """Collected pytest item metadata observed from a `--collect-only` run."""
+    """Pytest `--collect-only` item metadata; does not represent device execution.
+
+    `skipped` is conservatively True for `skip`, `skipif`, or `xfail(run=False)` marks.
+    """
 
     name: str
     nodeid: str
@@ -67,6 +70,14 @@ class _Collector:
                 for mark in item.iter_markers("feature")
                 if mark.args and isinstance(mark.args[0], str)
             ]
+            skipped = (
+                item.get_closest_marker("skip") is not None
+                or item.get_closest_marker("skipif") is not None
+                or any(
+                    mark.kwargs.get("run") is False
+                    for mark in item.iter_markers("xfail")
+                )
+            )
             records.append(
                 {
                     "name": getattr(item, "originalname", item.name),
@@ -74,7 +85,7 @@ class _Collector:
                     "row_id": row_id if isinstance(row_id, str) else None,
                     "quantized": quantized,
                     "features": marks,
-                    "skipped": item.get_closest_marker("skip") is not None,
+                    "skipped": skipped,
                 }
             )
 
@@ -140,7 +151,7 @@ def collect_nightly(
     *,
     cwd: Path = REPO_ROOT,
 ) -> list[CollectedItem]:
-    """Collect `targets` under `SCOPE=nightly` in a fresh pytest subprocess."""
+    """Collect `targets` under `SCOPE=nightly` via `--collect-only`; does not execute tests."""
     env = {
         key: value
         for key, value in os.environ.items()
@@ -180,7 +191,10 @@ def collect_nightly(
 
 
 def assert_quantized_witnesses(items: Sequence[CollectedItem], test_name: str) -> None:
-    """Assert `test_name` collects both required quantized checkpoints marked and zero BF16 ones."""
+    """Assert `test_name` collects eligible quantized rows and a BF16 inventory control.
+
+    Verifies pytest collection and mark wiring only, not device execution.
+    """
     matched = [item for item in items if item.name == test_name]
     assert matched, f"No collected items for {test_name}"
     missing_mark = [
@@ -203,11 +217,26 @@ def assert_quantized_witnesses(items: Sequence[CollectedItem], test_name: str) -
         f"{test_name}: missing quantized witnesses "
         f"{sorted(REQUIRED_QUANTIZED_ROWS - quantized_ids)} (got {sorted(quantized_ids)})"
     )
-    bf16_items = [item for item in matched if not item.quantized]
-    assert any(not item.skipped for item in bf16_items), (
-        f"{test_name}: expected at least one unskipped BF16 item"
+    inventory = cast(
+        "dict[str, object]",
+        json.loads((REPO_ROOT / "docs/models/inventory.json").read_text()),
     )
-    wrongly_marked = [item.nodeid for item in bf16_items if QUANTIZED_FEATURE in item.features]
+    models = cast("list[dict[str, object]]", inventory["models"])
+    nonquantized = {
+        row_id
+        for row in models
+        if not row.get("quantization") and isinstance((row_id := row.get("id")), str)
+    }
+    bf16_items = [item for item in matched if item.row_id in nonquantized]
+    assert any(not item.skipped and not item.quantized for item in bf16_items), (
+        f"{test_name}: expected at least one unskipped non-quantized inventory item"
+    )
+    wrongly_marked = [
+        item.nodeid
+        for item in matched
+        if (item.row_id in nonquantized or not item.quantized)
+        and QUANTIZED_FEATURE in item.features
+    ]
     assert not wrongly_marked, (
         f"{test_name}: BF16 items unexpectedly carry {QUANTIZED_FEATURE}: {wrongly_marked}"
     )

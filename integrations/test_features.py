@@ -41,7 +41,19 @@ def _mark_name(node: ast.AST) -> str | None:
 
 
 def _has_skip(node: ast.AST) -> bool:
-    return any(_mark_name(sub) in _SKIP_MARKS for sub in ast.walk(node))
+    for sub in ast.walk(node):
+        if _mark_name(sub) in _SKIP_MARKS:
+            return True
+        if (
+            isinstance(sub, ast.Call)
+            and ast.unparse(sub.func) == "pytest.mark.xfail"
+            and any(
+                kw.arg == "run" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                for kw in sub.keywords
+            )
+        ):
+            return True
+    return False
 
 
 def _extract_feature_call(node: ast.Call, path: Path) -> tuple[str, When]:
@@ -180,20 +192,8 @@ def _scan_module_witnesses(
                         base_marks.extend(_feature_calls(dec, path))
                 if func_skipped:
                     continue
-                if has_dynamic_dim:
-                    if (
-                        all(dim for dim in static_dims)
-                        and all(name in cells for name, _ in base_marks)
-                        and all(_is_active(cells, mark) for mark in base_marks)
-                    ):
-                        dynamic_declarations.update(
-                            name for name, mode in base_marks if mode in ("supported", "always")
-                        )
-                    continue
-                combinations: list[tuple[tuple[list[tuple[str, When]], bool], ...]] = (
-                    list(itertools.product(*static_dims)) if static_dims else [()]
-                )
-                for combo in combinations:
+                target = dynamic_declarations if has_dynamic_dim else static_witnesses
+                for combo in itertools.product(*static_dims):
                     if any(skipped for _, skipped in combo):
                         continue
                     combined_marks = list(base_marks)
@@ -202,7 +202,7 @@ def _scan_module_witnesses(
                     if all(name in cells for name, _ in combined_marks) and all(
                         _is_active(cells, mark) for mark in combined_marks
                     ):
-                        static_witnesses.update(
+                        target.update(
                             name for name, mode in combined_marks if mode in ("supported", "always")
                         )
 
@@ -293,6 +293,47 @@ def test_starred_dynamic_dimension(f):
     tree = ast.parse(source)
     _, static_witnesses, _, _, _ = _scan_module_witnesses(tree, Path("test_synthetic.py"), cells)
     assert "Supported" not in static_witnesses
+
+
+def test_dynamic_requires_eligible_static() -> None:
+    """Dynamic declarations still require at least one eligible static parameter combination."""
+    cells = {
+        "f": Support(True, "Supported"),
+        "u": Support(False, "Not yet"),
+    }
+    source = """
+import pytest
+
+@pytest.mark.feature("f")
+@pytest.mark.parametrize("a", items)
+@pytest.mark.parametrize("b", [pytest.param(1, marks=pytest.mark.skip(reason="off"))])
+def test_dynamic_with_skipped_static(a, b):
+    pass
+
+@pytest.mark.feature("f")
+@pytest.mark.parametrize("a", items)
+@pytest.mark.parametrize("b", [pytest.param(1, marks=pytest.mark.feature("u"))])
+def test_dynamic_with_unsupported_static(a, b):
+    pass
+
+@pytest.mark.feature("f")
+@pytest.mark.parametrize("a", items)
+@pytest.mark.parametrize("b", [pytest.param(1, marks=pytest.mark.feature("f", when="unsupported"))])
+def test_dynamic_with_inactive_when_static(a, b):
+    pass
+
+@pytest.mark.feature("f", when="unsupported")
+@pytest.mark.parametrize("a", items)
+@pytest.mark.parametrize("b", [1])
+def test_dynamic_with_when_unsupported_function(a, b):
+    pass
+"""
+    tree = ast.parse(source)
+    _, static_witnesses, dynamic_declarations, _, _ = _scan_module_witnesses(
+        tree, Path("test_synthetic.py"), cells
+    )
+    assert not static_witnesses
+    assert not dynamic_declarations
 
 
 @pytest.mark.parametrize("framework", FRAMEWORKS)
@@ -403,3 +444,85 @@ def test_greedy(row): pass
     leaked = collect_nightly([target], tmp_path / "leaked.json", cwd=suite)
     with pytest.raises(AssertionError, match="BF16 items unexpectedly carry"):
         assert_quantized_witnesses(leaked, "test_greedy")
+
+
+def test_rejects_ineligible_witnesses(tmp_path: Path) -> None:
+    """Nightly collection verification rejects skipif, non-running xfail, and row=None controls."""
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    _ = (suite / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\nmarkers = [\"feature(name, when='supported'): feature\"]\n"
+    )
+    conftest = suite / "conftest.py"
+    target = suite / "test_sample.py"
+    _ = target.write_text(
+        'import pytest\n@pytest.mark.feature("Text generation")\ndef test_greedy(row): pass\n'
+    )
+
+    base_conftest = """
+import pytest
+from integrations.features import mark_unsupported
+
+ROWS = [
+    {bf16_row},
+    {{"id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "quantization": {{"weights": ["NVFP4"]}}}},
+    {{
+        "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
+        "quantization": {{"weights": ["FP8"]}},
+    }},
+]
+
+def row_param(row):
+    if row is None:
+        return pytest.param(None, id="none")
+    marks = (
+        [pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")]
+        if row.get("quantization")
+        else []
+    )
+    {extra_marks}
+    return pytest.param(row, marks=marks, id=row["id"])
+
+def pytest_generate_tests(metafunc):
+    if "row" in metafunc.fixturenames:
+        metafunc.parametrize("row", [row_param(r) for r in ROWS], scope="module")
+
+def pytest_collection_modifyitems(items):
+    mark_unsupported("vLLM", items)
+"""
+
+    _ = conftest.write_text(
+        base_conftest.format(
+            bf16_row='{"id": "Qwen/Qwen3-0.6B"}',
+            extra_marks=(
+                'if row.get("quantization"):\n'
+                '        marks.append(pytest.mark.skipif(True, reason="off"))'
+            ),
+        )
+    )
+    skipif_items = collect_nightly([target], tmp_path / "skipif.json", cwd=suite)
+    with pytest.raises(AssertionError, match="quantized items skipped or missing"):
+        assert_quantized_witnesses(skipif_items, "test_greedy")
+
+    _ = conftest.write_text(
+        base_conftest.format(
+            bf16_row='{"id": "Qwen/Qwen3-0.6B"}',
+            extra_marks=(
+                'if row["id"] == "nvidia/Llama-3.1-8B-Instruct-NVFP4":\n'
+                '        marks.append(pytest.mark.xfail(run=False, reason="off"))'
+            ),
+        )
+    )
+    xfail_items = collect_nightly([target], tmp_path / "xfail.json", cwd=suite)
+    with pytest.raises(AssertionError, match="quantized items skipped or missing"):
+        assert_quantized_witnesses(xfail_items, "test_greedy")
+
+    _ = conftest.write_text(
+        base_conftest.format(
+            bf16_row="None",
+            extra_marks="",
+        )
+    )
+    missing_control = collect_nightly([target], tmp_path / "none.json", cwd=suite)
+    with pytest.raises(AssertionError, match="non-quantized inventory item"):
+        assert_quantized_witnesses(missing_control, "test_greedy")
