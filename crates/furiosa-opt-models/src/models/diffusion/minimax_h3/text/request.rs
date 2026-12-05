@@ -11,62 +11,49 @@ use std::io;
 
 pub struct Prepared {
     image: Vec<u8>,
-    layout: Layout,
-}
-
-pub struct Layout {
     rows: usize,
 }
 
 const IDS: usize = 8 * size_of::<i32>();
 const BYTES: usize = IDS + ChunkRows::SIZE * size_of::<i32>();
 
-impl Layout {
-    pub fn new(rows: usize, capacity: usize) -> io::Result<Self> {
-        if !(1..=DEFAULT_MAX_TEXT).contains(&capacity) || !(1..=capacity).contains(&rows) {
-            return Err(invalid_tokens());
-        }
-        Ok(Self { rows })
-    }
-
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
-    pub fn image_bytes(&self) -> usize {
-        BYTES
-    }
-
-    pub fn bind(&self, image: &HbmBuffer) -> io::Result<Chunk> {
-        Ok(Chunk {
-            tokens: Tokens {
-                blocks: alias(image, 0..4)?,
-                ids: alias(image, IDS..BYTES)?,
-            },
-        })
-    }
-}
-
 impl Prepared {
+    /// The fixed allocation for prompt metadata, including padding for a full panel.
+    pub const IMAGE_BYTES: usize = BYTES;
+
     pub fn new(tokens: &[i32], capacity: usize) -> io::Result<Self> {
-        let layout = Layout::new(tokens.len(), capacity)?;
-        if tokens
-            .iter()
-            .any(|&id| !(0..text::Vocabulary::SIZE as i32).contains(&id))
+        let rows = tokens.len();
+        if !(1..=DEFAULT_MAX_TEXT).contains(&capacity)
+            || !(1..=capacity).contains(&rows)
+            || tokens
+                .iter()
+                .any(|&id| !(0..text::Vocabulary::SIZE as i32).contains(&id))
         {
             return Err(invalid_tokens());
         }
-        let mut image = vec![0; layout.image_bytes()];
-        let blocks = tokens.len().div_ceil(KeyPanel::SIZE) as i32;
+        let mut image = vec![0; Self::IMAGE_BYTES];
+        let blocks = rows.div_ceil(KeyPanel::SIZE) as i32;
         image[..4].copy_from_slice(&blocks.to_le_bytes());
         for (row, &id) in tokens.iter().enumerate() {
             image[IDS + row * 4..IDS + (row + 1) * 4].copy_from_slice(&id.to_le_bytes());
         }
-        Ok(Self { image, layout })
+        Ok(Self { image, rows })
     }
 
-    pub fn into_parts(self) -> (Layout, Vec<u8>) {
-        (self.layout, self.image)
+    /// Host image to replicate on the selected chips.
+    pub fn image(&self) -> &[u8] {
+        &self.image
+    }
+
+    /// Bind the launch operands after uploading this prompt's image.
+    pub fn bind(self, storage: &HbmBuffer) -> io::Result<(usize, Chunk)> {
+        let chunk = Chunk {
+            tokens: Tokens {
+                blocks: alias(storage, 0..4)?,
+                ids: alias(storage, IDS..Self::IMAGE_BYTES)?,
+            },
+        };
+        Ok((self.rows, chunk))
     }
 }
 
