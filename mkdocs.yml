@@ -134,7 +134,6 @@ nav:
   - User guide:
       - serving/index.md
       - serving/diffusion.md
-      - serving/minimax-h3.md
       - engine/python.md
       - concepts.md
       - reference/troubleshooting.md
