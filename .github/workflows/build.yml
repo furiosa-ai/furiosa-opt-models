@@ -152,14 +152,9 @@ jobs:
   wheel:
     if: inputs.build && inputs.wheel
     needs: compiler
-    permissions: {contents: read, packages: read}
-    runs-on: furiosa-opt-models-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
-    container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
+    permissions: {contents: read}
+    # Build the extension on the host runner, where maturin produces the engine wheel.
+    runs-on: furiosa-opt-models-runner
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -169,6 +164,17 @@ jobs:
         with:
           revision: ${{ needs.compiler.outputs.revision }}
           writer: wheel
+      - name: Install host wheel prerequisites
+        run: |
+          packages=()
+          command -v gh >/dev/null 2>&1 || packages+=(gh)
+          command -v cc >/dev/null 2>&1 || packages+=(gcc)
+          if (( ${#packages[@]} > 0 )); then
+            sudo apt-get -o Acquire::Retries=5 update -qq
+            sudo apt-get -o Acquire::Retries=5 install -yqq --no-install-recommends "${packages[@]}"
+          fi
+          command -v gh
+          command -v cc
       - uses: ./.github/actions/toolchain
         with:
           revision: ${{ needs.compiler.outputs.revision }}
@@ -180,19 +186,30 @@ jobs:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-      - run: uv build crates/furiosa-opt-engine --wheel --out-dir products
+      - run: mkdir -p "$GITHUB_WORKSPACE/products"
+      - run: uv build crates/furiosa-opt-engine --wheel --out-dir "$GITHUB_WORKSPACE/products"
         env:
           CARGO: cargo-furiosa-opt
           # PyPI takes only manylinux-tagged Linux wheels, and maturin's PEP 517 build reads the
           # tag only from here; the extension needs glibc 2.34, which maturin checks.
           MATURIN_PEP517_ARGS: --compatibility manylinux_2_34
+      - name: Check engine wheel output
+        run: |
+          shopt -s nullglob
+          engine_wheels=("$GITHUB_WORKSPACE"/products/furiosa_opt_engine-*.whl)
+          if (( ${#engine_wheels[@]} != 1 )); then
+            printf 'Expected one engine wheel in %s/products; found %d\n' \
+              "$GITHUB_WORKSPACE" "${#engine_wheels[@]}" >&2
+            ls -la "$GITHUB_WORKSPACE/products" || true
+            exit 1
+          fi
       - run: |
-          uv build integrations/furiosa-opt-vllm --wheel --out-dir products
-          uv build integrations/furiosa-opt-sglang --wheel --out-dir products
+          uv build integrations/furiosa-opt-vllm --wheel --out-dir "$GITHUB_WORKSPACE/products"
+          uv build integrations/furiosa-opt-sglang --wheel --out-dir "$GITHUB_WORKSPACE/products"
       - name: Check Python stubs against the wheel
         run: |
           uv sync --only-group dev --locked
-          uv pip install --no-deps products/*.whl
+          uv pip install --no-deps "$GITHUB_WORKSPACE"/products/*.whl
           uv run --only-group dev --no-sync python -m mypy.stubtest furiosa_opt_engine
       - if: ${{ !cancelled() }}
         run: sccache --show-stats
