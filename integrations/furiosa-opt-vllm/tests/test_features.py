@@ -1,7 +1,10 @@
-"""Documented vLLM serve flags parse into validated `LLM` options."""
+"""Documented vLLM serve flags and nightly collection contracts."""
+
+from pathlib import Path
 
 import pytest
 from conftest import parse_flags, parse_options, prefix_caching_enabled
+from integrations.features import assert_quantized_witnesses, collect_nightly
 from pydantic import ValidationError
 
 
@@ -56,3 +59,18 @@ def test_refuses_unknown() -> None:
             {"id": "checkpoint", "scope": "pr", "task": "text", "revision": "a" * 40},
             ["--no-unknown"],
         )
+
+
+def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:
+    """Nightly collection wires FP8/NVFP4 marks to `test_greedy_matches` without marking BF16."""
+    items = collect_nightly(
+        [Path(__file__).resolve().with_name("test_generation.py")],
+        tmp_path / "collected.json",
+    )
+    assert_quantized_witnesses(items, "test_greedy_matches")
+    assert any(
+        item.name == "test_prefix_cache"
+        and not item.skipped
+        and "Automatic prefix caching" in item.features
+        for item in items
+    ), "Expected at least one unskipped nightly item for test_prefix_cache"

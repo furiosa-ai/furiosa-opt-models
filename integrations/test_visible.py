@@ -11,6 +11,7 @@ pytestmark = pytest.mark.cpu
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[1]
 VISIBLE_SCRIPT: Final = REPO_ROOT / ".config/visible"
+CHIP_PASSES_SCRIPT: Final = REPO_ROOT / ".github/actions/test/pass/chip-passes.sh"
 _SCHEDULER_ENV: Final = frozenset(
     {
         "NEXTEST_TEST_GLOBAL_SLOT",
@@ -219,3 +220,19 @@ def test_conftest_leaves_mask_alone_without_devices(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "preset"
+
+
+@pytest.mark.parametrize("chips", ["18446744073709551616", "0", "08", "-1", ""])
+def test_chip_passes_refuses_overflow_or_invalid_count(chips: str) -> None:
+    """`chip-passes.sh` fails loudly on wrapping 64-bit or invalid `CHIPS` without passing."""
+    env = {k: v for k, v in os.environ.items() if k != "CHIPS"}
+    env["CHIPS"] = chips
+    result = subprocess.run(
+        ["bash", str(CHIP_PASSES_SCRIPT), "rust", "false"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert result.stderr.strip()

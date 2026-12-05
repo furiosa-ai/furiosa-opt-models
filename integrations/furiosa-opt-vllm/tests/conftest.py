@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from http.client import HTTPResponse
 
     import torch
+    from _pytest.mark.structures import ParameterSet
     from pydantic import BaseModel
     from transformers import PreTrainedModel
 
@@ -201,7 +202,7 @@ def _explicitly_parametrized(metafunc: pytest.Metafunc, name: str) -> bool:
     return False
 
 
-def row_param(row: Row) -> object:
+def row_param(row: Row) -> ParameterSet:
     """Inventory `row` as a pytest parameter, marking quantized checkpoints on that row alone."""
     return pytest.param(
         row,
