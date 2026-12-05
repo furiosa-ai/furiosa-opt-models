@@ -16,12 +16,14 @@ pub(super) struct Head<'a> {
     pub qkv: &'a Qkv,
     pub enabled: bool,
     pub rows: usize,
+    pub fixed: bool,
 }
 
 pub(super) struct First<'a> {
     qkv: &'a Qkv,
     enabled: bool,
     rows: usize,
+    fixed: bool,
     norm: Norm,
     value: Weight<Hidden, KvWidth>,
 }
@@ -40,7 +42,7 @@ impl<'a> Points<Device> for Head<'a> {
         // No speculative loads on the final layer. Empty buffers are never consumed there.
         let (value, norm) = if self.enabled {
             (
-                qkv::prepare(device, &self.qkv.value.0, self.rows),
+                qkv::prepare(device, &self.qkv.value.0, self.rows, self.fixed),
                 crate::Op::forward(&crate::ops::normalization::span::Stage, device, self.norm),
             )
         } else {
@@ -50,6 +52,7 @@ impl<'a> Points<Device> for Head<'a> {
             qkv: self.qkv,
             enabled: self.enabled,
             rows: self.rows,
+            fixed: self.fixed,
             norm,
             value,
         }
@@ -71,8 +74,8 @@ impl Points<Device> for First<'_> {
             let key = qkv::stage(device, &self.qkv.key.0);
             let query = qkv::stage(device, &self.qkv.query.0);
             (
-                qkv::prepared(device, key, self.rows),
-                qkv::prepared(device, query, self.rows),
+                qkv::prepared(device, key, self.rows, self.fixed),
+                qkv::prepared(device, query, self.rows, self.fixed),
             )
         } else {
             (Weight::empty(), Weight::empty())

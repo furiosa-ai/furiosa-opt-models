@@ -110,7 +110,7 @@ pub fn forward<H: AxisName, I: AxisName, R: AxisName>(
     input: &Owned<H, R>,
     rows: usize,
 ) -> Owned<H, R> {
-    forward_with_next(device, gate, up, down, input, rows, ()).0
+    forward_with_next(device, gate, up, down, input, rows, false, ()).0
 }
 
 /// Host the caller's following operand loads at the first two down-panel boundaries.
@@ -121,10 +121,11 @@ pub(crate) fn forward_with_next<H: AxisName, I: AxisName, R: AxisName, N: Points
     down: &Down<I, H>,
     input: &Owned<H, R>,
     rows: usize,
+    fixed: bool,
     next: N,
 ) -> (Owned<H, R>, N::Output) {
     let entry = stage(device, gate, up, down).finish(device);
-    forward_prepared(device, gate, up, down, input, rows, entry, next)
+    forward_prepared(device, gate, up, down, input, rows, fixed, entry, next)
 }
 
 pub(crate) fn forward_prepared<H: AxisName, I: AxisName, R: AxisName, N: Points<Device>>(
@@ -134,6 +135,7 @@ pub(crate) fn forward_prepared<H: AxisName, I: AxisName, R: AxisName, N: Points<
     down: &Down<I, H>,
     input: &Owned<H, R>,
     rows: usize,
+    fixed: bool,
     entry: Entry<H, I>,
     next: N,
 ) -> (Owned<H, R>, N::Output) {
@@ -141,8 +143,9 @@ pub(crate) fn forward_prepared<H: AxisName, I: AxisName, R: AxisName, N: Points<
         assert!(H::SIZE == 4096 && I::SIZE == 14336 && R::SIZE == 512);
     }
     let mut product = Products::new();
-    let first = if rows > 16 {
-        let (g, u, first) = gate::sweep::<H, I, R>(device, gate, up, down, input, rows, entry);
+    let first = if fixed || rows > 16 {
+        let (g, u, first) =
+            gate::sweep::<H, I, R>(device, gate, up, down, input, rows, fixed, entry);
         product::stage(device, &g, &u, rows, &mut product);
         first
     } else if rows > 8 {
@@ -150,7 +153,7 @@ pub(crate) fn forward_prepared<H: AxisName, I: AxisName, R: AxisName, N: Points<
     } else {
         compact::prepare::<H, I, R, 8>(device, gate, up, down, input, entry, &mut product)
     };
-    down.forward(device, &product, first, rows, next)
+    down.forward(device, &product, first, rows, fixed, next)
 }
 
 /// FP32 panel sums remain in DM; no BF16 rounding occurs between panels.

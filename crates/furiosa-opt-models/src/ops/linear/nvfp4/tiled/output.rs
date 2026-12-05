@@ -291,7 +291,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
         start: usize,
         weight: &Staged<I, O>,
     ) -> Owned<O, R> {
-        self.prepared_window_with_next(device, live, input, start, weight, ())
+        self.prepared_window_with_next(device, live, input, start, weight, (), false)
             .0
     }
 
@@ -303,6 +303,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
         start: usize,
         weight: &Staged<I, O>,
         next: N,
+        fixed: bool,
     ) -> (Owned<O, R>, N::Output) {
         const {
             assert!(I::SIZE == 4096 && O::SIZE == 4096 && R::SIZE == 512);
@@ -310,11 +311,11 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
         let mut output = Owned::new();
         // Small launches need one live 8/16/32-row pass. Its tensor factor loads
         // after the first contraction and the following-operand prefetch hook.
-        let next = if live.rows() <= 8 {
+        let next = if !fixed && live.rows() <= 8 {
             self.pass::<R, All, 8, _>(device, weight, input, &mut output, 0, start, next)
-        } else if live.rows() <= 16 {
+        } else if !fixed && live.rows() <= 16 {
             self.pass::<R, All, 16, _>(device, weight, input, &mut output, 0, start, next)
-        } else if live.rows() <= 32 {
+        } else if !fixed && live.rows() <= 32 {
             self.pass::<R, All, 32, _>(device, weight, input, &mut output, 0, start, next)
         } else {
             // Restore once for all live 128-row waves. Attention's prefetch hook
@@ -331,7 +332,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
             // Round coverage to 32 rows, then pack four such groups into a
             // 128-row pass, matching Qwen's granularity without extra launches.
             let groups = live.rows().div_ceil(32);
-            let full = groups / 4;
+            let full = if fixed { 0 } else { groups / 4 };
             let next = if full > 0 {
                 self.compact_pass::<R, All, 128, _>(
                     device,
@@ -369,7 +370,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
                     (),
                 );
             }
-            for tail in 0..groups % 4 {
+            for tail in 0..groups - full * 4 {
                 // The first 32-row pass already ran when there was no full wave.
                 if full > 0 || tail > 0 {
                     self.compact_pass::<R, All, 32, _>(

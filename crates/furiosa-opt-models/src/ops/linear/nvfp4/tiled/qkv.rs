@@ -107,13 +107,14 @@ impl<H: AxisName, O: AxisName, const N: usize> View<N> for QkvProjection<H, O> {
 }
 
 /// Select the representation for this span. Consumption must use the same row
-/// classification (direct through DIRECT_MAX_ROWS, restored above it).
+/// classification (direct through DIRECT_MAX_ROWS when adaptive, always restored when fixed).
 pub(crate) fn prepared<H: AxisName, O: AxisName>(
     device: &mut Device,
     packed: Staged<H, O>,
     rows: usize,
+    fixed: bool,
 ) -> Weight<H, O> {
-    if rows <= DIRECT_MAX_ROWS {
+    if !fixed && rows <= DIRECT_MAX_ROWS {
         Weight {
             packed,
             restored: DmTensor::new(),
@@ -130,9 +131,10 @@ pub(crate) fn prepare<H: AxisName, O: AxisName>(
     device: &mut Device,
     projection: &QkvProjection<H, O>,
     rows: usize,
+    fixed: bool,
 ) -> Weight<H, O> {
     let packed = stage(device, projection);
-    prepared(device, packed, rows)
+    prepared(device, packed, rows, fixed)
 }
 pub(crate) fn stage<H: AxisName, O: AxisName>(
     device: &mut Device,
@@ -374,6 +376,7 @@ pub(crate) fn consume<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
     weights: (&Weight<H, Q>, &Weight<H, K>, &Weight<H, K>),
     input: &Owned<H, R>,
     rows: usize,
+    fixed: bool,
     mut consume: F,
 ) where
     F: FnMut(&mut Device, WaveOutput<Q, R>, WaveOutput<K, R>, WaveOutput<K, R>, usize),
@@ -383,19 +386,37 @@ pub(crate) fn consume<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
         assert!(256 * 64 * size_of::<bf16>() == 32768);
     }
     // Stage normalized rows once; each pair's activation is shared by all three projections.
-    let stored = if rows <= 8 {
+    let stored = if !fixed && rows <= 8 {
         stage_rows::<H, R, 8>(device, input)
-    } else if rows <= 16 {
+    } else if !fixed && rows <= 16 {
         stage_rows::<H, R, 16>(device, input)
-    } else if rows <= DIRECT_MAX_ROWS {
+    } else if !fixed && rows <= DIRECT_MAX_ROWS {
         stage_rows::<H, R, 32>(device, input)
-    } else if rows <= 64 {
+    } else if !fixed && rows <= 64 {
         stage_rows::<H, R, 64>(device, input)
-    } else if rows <= 128 {
+    } else if !fixed && rows <= 128 {
         stage_rows::<H, R, 128>(device, input)
     } else {
         stage_rows::<H, R, 256>(device, input)
     };
+    if fixed {
+        for wave in 0..rows.div_ceil(128) {
+            let live = (rows - (wave * 128).min(rows)).min(128);
+            let input = load_rows::<H, R, 128, 128>(device, &stored, wave);
+            let lanes = fill(device, &input, live.div_ceil(8));
+            run_restored::<H, Q, K, R, 128, F, _>(
+                device,
+                projections,
+                weights,
+                lanes,
+                wave,
+                live,
+                &mut consume,
+                (),
+            );
+        }
+        return;
+    }
     if rows <= DIRECT_MAX_ROWS {
         single::<H, Q, K, R, F>(device, projections, weights, &stored, 0, rows, &mut consume);
         return;

@@ -146,14 +146,15 @@ impl<I: AxisName, O: AxisName> Down<I, O> {
         product: &impl Product<I, R>,
         stripe: usize,
         rows: usize,
+        fixed: bool,
     ) -> Activation<I, O, R, K> {
-        if rows <= 16 {
+        if !fixed && rows <= 16 {
             Self::input::<R, K, 16, PARTS>(device, product, stripe)
-        } else if rows <= 64 {
+        } else if !fixed && rows <= 64 {
             Self::input::<R, K, 64, PARTS>(device, product, stripe)
-        } else if rows <= 128 {
+        } else if !fixed && rows <= 128 {
             Self::input::<R, K, 128, PARTS>(device, product, stripe)
-        } else if rows <= 256 {
+        } else if !fixed && rows <= 256 {
             Self::input::<R, K, 256, PARTS>(device, product, stripe)
         } else {
             Self::input::<R, K, 512, PARTS>(device, product, stripe)
@@ -285,7 +286,7 @@ impl<I: AxisName, O: AxisName> Down<I, O> {
     ) -> (Owned<O, R>, N::Output) {
         let (first, second) = first;
         let mut partials = Partials::new();
-        let input0 = Self::land::<R, Wide, 2>(device, product, 0, rows);
+        let input0 = Self::land::<R, Wide, 2>(device, product, 0, rows, false);
         let tail = self.load::<Tail, 1>(device, 6);
         let mut next = next.at(device);
         Self::panel::<R, Wide, W, 0>(device, &first, &input0, &mut partials, rows);
@@ -293,13 +294,13 @@ impl<I: AxisName, O: AxisName> Down<I, O> {
         // This bounds SRAM while retaining O-weight reuse across spans.
         let third = self.stage(device, 2);
         // These loads follow command issuance, so they can execute during down 0.
-        let input1 = Self::land::<R, Wide, 2>(device, product, 2, rows);
+        let input1 = Self::land::<R, Wide, 2>(device, product, 2, rows, false);
         next.between(device);
         let next = next.at(device);
         Self::panel::<R, Wide, W, 1>(device, &second, &input1, &mut partials, rows);
-        let input2 = Self::land::<R, Wide, 2>(device, product, 4, rows);
+        let input2 = Self::land::<R, Wide, 2>(device, product, 4, rows, false);
         Self::panel::<R, Wide, W, 2>(device, &third, &input2, &mut partials, rows);
-        let input3 = Self::land::<R, Tail, 1>(device, product, 6, rows);
+        let input3 = Self::land::<R, Tail, 1>(device, product, 6, rows, false);
         Self::panel::<R, Tail, W, 3>(device, &tail, &input3, &mut partials, rows);
         let sums = Self::sum_panels(device, &partials, rows);
         let output = if rows <= 16 {
@@ -400,12 +401,13 @@ impl<I: AxisName, O: AxisName> Down<I, O> {
         product: &impl Product<I, R>,
         first: Ahead<I, O>,
         rows: usize,
+        fixed: bool,
         next: N,
     ) -> (Owned<O, R>, N::Output) {
         let (first, second) = first;
         let first = Self::restore(device, first);
         let mut partials = Partials::new();
-        let input0 = Self::land::<R, Wide, 2>(device, product, 0, rows);
+        let input0 = Self::land::<R, Wide, 2>(device, product, 0, rows, fixed);
         let tail = self.load::<Tail, 1>(device, 6);
         let mut next = next.at(device);
         Self::panel_restored::<R, Wide, W, 0>(device, &first, &input0, &mut partials, rows);
@@ -413,21 +415,21 @@ impl<I: AxisName, O: AxisName> Down<I, O> {
         // This bounds SRAM while retaining O-weight reuse across spans.
         let third = self.stage(device, 2);
         // These loads follow command issuance, so they can execute during down 0.
-        let input1 = Self::land::<R, Wide, 2>(device, product, 2, rows);
+        let input1 = Self::land::<R, Wide, 2>(device, product, 2, rows, fixed);
         let second = Self::restore(device, second);
         next.between(device);
         let next = next.at(device);
         Self::panel_restored::<R, Wide, W, 1>(device, &second, &input1, &mut partials, rows);
-        let input2 = Self::land::<R, Wide, 2>(device, product, 4, rows);
+        let input2 = Self::land::<R, Wide, 2>(device, product, 4, rows, fixed);
         let third = Self::restore(device, third);
         Self::panel_restored::<R, Wide, W, 2>(device, &third, &input2, &mut partials, rows);
-        let input3 = Self::land::<R, Tail, 1>(device, product, 6, rows);
+        let input3 = Self::land::<R, Tail, 1>(device, product, 6, rows, fixed);
         let tail = block::restore(device, tail.0, tail.1);
         Self::panel_restored::<R, Tail, W, 3>(device, &tail, &input3, &mut partials, rows);
         let sums = Self::sum_panels(device, &partials, rows);
-        let output = if rows <= 16 {
+        let output = if !fixed && rows <= 16 {
             self.finish::<R, 16>(device, &sums)
-        } else if rows <= 128 {
+        } else if !fixed && rows <= 128 {
             self.finish::<R, 128>(device, &sums)
         } else {
             self.finish::<R, 256>(device, &sums)
@@ -497,15 +499,16 @@ impl<I: AxisName, O: AxisName> Down<I, O> {
         product: &impl Product<I, R>,
         first: Ahead<I, O>,
         rows: usize,
+        fixed: bool,
         next: N,
     ) -> (Owned<O, R>, N::Output) {
         const {
             assert!(I::SIZE == 14336 && O::SIZE == 4096 && R::SIZE == 512);
         }
-        if rows <= 16 {
+        if !fixed && rows <= 16 {
             self.run::<R, 16, N>(device, product, first, rows, next)
         } else {
-            self.run_restored::<R, 256, N>(device, product, first, rows, next)
+            self.run_restored::<R, 256, N>(device, product, first, rows, fixed, next)
         }
     }
 }

@@ -17,6 +17,7 @@ use crate::ops::pointwise::add::Add;
 use crate::tensor::cache;
 use crate::tensor::live::{Fill, Live, Spill};
 use crate::tensor::parallel::Chip;
+use crate::tensor::scalar;
 use crate::{Module, Op, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 
@@ -25,10 +26,10 @@ type Capacity = launch::Capacity<Size>;
 type Reach = <Size as crate::specialize::attention::Decode>::Reach;
 type Slots = <Size as crate::specialize::attention::Decode>::Slots;
 
-impl<'i, 'a, 's, 'b, Env>
+impl<'i, 'a, 'e, 's, 'b>
     Module<
         &'i mut launch::Input<'a, Size>,
-        Env,
+        &'e scalar::Value,
         launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
     > for ForCausalLM
 {
@@ -36,11 +37,12 @@ impl<'i, 'a, 's, 'b, Env>
     fn forward(
         &self,
         device: &mut Device,
-        _: Env,
+        fixed: &'e scalar::Value,
         state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
         input: &'i mut launch::Input<'a, Size>,
     ) {
         let causal = &self.model;
+        let fixed = fixed.extent::<m![1]>() != 0;
         let live = Live::<(), Capacity>::read(&input.count);
         let (context, selected) = Op::forward(
             &causal.model.rotary_emb,
@@ -76,6 +78,7 @@ impl<'i, 'a, 's, 'b, Env>
                 qkv: &attention.0.qkv.projection,
                 enabled: true,
                 rows: tile.rows(),
+                fixed,
             }
             .load(device);
             let rows = Op::forward(&gain, &mut *device, &rows);
@@ -94,6 +97,7 @@ impl<'i, 'a, 's, 'b, Env>
                 &mut retained.1,
                 tile.start(),
                 tile.rows(),
+                fixed,
             );
         }
         for index in 0..DEPTH {
@@ -164,6 +168,7 @@ impl<'i, 'a, 's, 'b, Env>
                     tile.start(),
                     &output_weight,
                     entry,
+                    fixed,
                 );
                 let residual = tile.with(hidden.fill(&mut *device, tile));
                 let residual = Op::forward(&Add, &mut *device, (&residual, &tile.with(output)));
@@ -175,12 +180,14 @@ impl<'i, 'a, 's, 'b, Env>
                     &mlp.down_proj,
                     normalized.value(),
                     tile.rows(),
+                    fixed,
                     entry,
                     prefetch::Head {
                         norm: &next_norm.0,
                         qkv: &next_attention.0.qkv.projection,
                         enabled: index + 1 < DEPTH,
                         rows: tile.rows(),
+                        fixed,
                     },
                 );
                 let output = Op::forward(&Add, &mut *device, (&residual, &tile.with(output)));
@@ -208,6 +215,7 @@ impl<'i, 'a, 's, 'b, Env>
                         &mut retained.1,
                         tile.start(),
                         tile.rows(),
+                        fixed,
                     );
                 }
             }
@@ -240,11 +248,13 @@ pub fn inspect_transition(
         &mlp.down_proj,
         input,
         rows,
+        false,
         prefetch::Head {
             norm,
             qkv,
             enabled: true,
             rows,
+            fixed: false,
         },
     );
     let live = Live::<(), Span>::all().subrange(0, rows);
@@ -256,6 +266,7 @@ pub fn inspect_transition(
         (&prepared.query, &prepared.key, &prepared.value),
         normalized.value(),
         rows,
+        false,
         |device, qo, ko, vo, wave| {
             kernel::store_wave(device, &qo, &mut q, wave);
             kernel::store_wave(device, &ko, &mut k, wave);
