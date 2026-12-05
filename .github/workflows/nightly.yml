@@ -133,6 +133,8 @@ jobs:
             qwen3_8b_block_fp8_logits_match_the_answer_key --test-threads 1
           products/tests/llama31_nvfp4 --include-ignored --exact \
             scores_the_prompt_and_continues_with_w4a16_logits --test-threads 1
+          products/tests/llama31_fp8 --include-ignored --exact \
+            scores_prefill_rows_and_continues_with_token_dynamic_fp8 --test-threads 1
         env:
           FURIOSA_OPT_PROFILE: info
 
