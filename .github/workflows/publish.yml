@@ -34,19 +34,7 @@ jobs:
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
             exit 1
           fi
-          if [[ ! $WHEELS_KEY =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::Invalid wheels-key '$WHEELS_KEY'." >&2
-            exit 1
-          fi
-          pattern="^(s3://[^/]+(/.+)?/builds/wheels/${WHEELS_KEY}\.tar\.gz|gha:build-wheel-${WHEELS_KEY})$"
-          if [[ ! $WHEELS_ARTIFACT =~ $pattern ]]; then
-            echo "::error::Invalid wheels-artifact '$WHEELS_ARTIFACT' for key '$WHEELS_KEY'." >&2
-            exit 1
-          fi
-          if [[ -n ${CACHE_URI:-} && $WHEELS_ARTIFACT == s3://* && $WHEELS_ARTIFACT != "${CACHE_URI%/}/"* ]]; then
-            echo "::error::Input wheels-artifact='$WHEELS_ARTIFACT' is outside configured CACHE_URI '$CACHE_URI'." >&2
-            exit 1
-          fi
+          bash .github/actions/build/artifact/check-locator.sh wheels "$WHEELS_KEY" "$WHEELS_ARTIFACT" "${CACHE_URI:-}"
       - name: Set up Python
         if: startsWith(inputs.wheels-artifact, 's3://')
         uses: astral-sh/setup-uv@v7

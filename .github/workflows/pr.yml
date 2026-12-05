@@ -17,6 +17,7 @@ jobs:
     permissions: {actions: read, contents: write, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      workflow-ref: ${{ github.sha }}
       suites: true
       cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
     secrets:
@@ -28,6 +29,7 @@ jobs:
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      workflow-ref: ${{ github.sha }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
       reuse: ${{ github.event_name != 'workflow_dispatch' }}
@@ -54,6 +56,8 @@ jobs:
       scope: pr
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
+      engine-key: ${{ needs.build.outputs.engine-key }}
+      wheels-key: ${{ needs.build.outputs.wheels-key }}
       engine-artifact: ${{ needs.build.outputs.engine-artifact }}
       wheels-artifact: ${{ needs.build.outputs.wheels-artifact }}
     secrets:

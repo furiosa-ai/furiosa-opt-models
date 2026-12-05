@@ -8,6 +8,7 @@ jobs:
     permissions: {actions: read, contents: write, packages: read}
     with:
       ref: ${{ github.sha }}
+      workflow-ref: ${{ github.sha }}
       wheel: false
       reference: true
       cache-write: true

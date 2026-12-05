@@ -4,6 +4,7 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
+      workflow-ref: {description: Commit SHA of the executing workflow revision., type: string, required: true}
       suites: {description: Archive device tests and check the source., type: boolean}
       reference: {description: Upload the Rust reference for docs deploy., type: boolean}
       cache-write: {description: Allow writes to shared build caches., type: boolean}
@@ -70,15 +71,26 @@ jobs:
       - name: Verify checked-out commit
         env:
           REF: ${{ inputs.ref }}
+          WORKFLOW_REF: ${{ inputs.workflow-ref }}
         run: |
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Invalid required input ref='$REF' (expected 40-hex commit SHA)." >&2
+            exit 1
+          fi
+          if [[ ! $WORKFLOW_REF =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid required input workflow-ref='$WORKFLOW_REF' (expected 40-hex commit SHA)." >&2
             exit 1
           fi
           head_sha=$(git rev-parse HEAD)
           if [[ $head_sha != "$REF" ]]; then
             echo "::error::Checked-out HEAD '$head_sha' does not match requested ref '$REF'." >&2
             exit 1
+          fi
+          if [[ $WORKFLOW_REF != "$head_sha" ]]; then
+            if ! git cat-file -e "${WORKFLOW_REF}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$WORKFLOW_REF"
+            fi
+            git cat-file -e "${WORKFLOW_REF}^{commit}"
           fi
       - name: Resolve runner image digest
         id: image
@@ -126,13 +138,14 @@ jobs:
       - name: Compute build cache keys
         id: keys
         env:
+          WORKFLOW_REF: ${{ inputs.workflow-ref }}
           REVISION: ${{ steps.compiler.outputs.revision }}
           COMPILER_SHA256: ${{ steps.compiler.outputs.compiler-sha256 }}
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           digest() { printf '%s\n' "$@" | sha256sum | cut -d' ' -f1; }
           build_recipe=$(bash .github/actions/build/artifact/hash-trees.sh \
-            HEAD:.github/workflows/build.yml \
+            "${WORKFLOW_REF}:.github/workflows/build.yml" \
             HEAD:.github/actions/build \
             HEAD:.github/actions/runner/image/install-nextest.sh)
           models_tree=$(bash .github/actions/build/artifact/hash-trees.sh \
@@ -344,11 +357,26 @@ jobs:
           name: build-engine-${{ needs.compiler.outputs.engine-key }}
           write: ${{ inputs.cache-write }}
       - name: Mark Rust kernel cache complete
-        if: inputs.suites && inputs.cache-write && env.KERNEL_CACHE_URI != '' && steps.save_kernels.outcome == 'success' && (steps.models_check.outputs.hit == 'true' || steps.models_upload.outcome == 'success') && (steps.engine_check.outputs.hit == 'true' || steps.engine_upload.outcome == 'success')
+        if: >-
+          inputs.suites && inputs.cache-write && env.CACHE_URI != '' &&
+          ((steps.models_check.outputs.hit == 'true' && steps.engine_check.outputs.hit == 'true' && !inputs.reference) ||
+           steps.save_kernels.outcome == 'success') &&
+          (steps.models_check.outputs.hit == 'true' || steps.models_upload.outcome == 'success') &&
+          (steps.engine_check.outputs.hit == 'true' || steps.engine_upload.outcome == 'success')
+        env:
+          REVISION: ${{ needs.compiler.outputs.revision }}
+          WRITE: ${{ inputs.cache-write }}
         run: |
-          printf '%s\n' "$GITHUB_RUN_ID" \
-            | uvx --from awscli aws s3 cp - "${KERNEL_CACHE_URI}_complete-rust" \
-              --region "$AWS_REGION" --only-show-errors
+          marker="${CACHE_URI%/}/kernels/${REVISION}/_complete-rust"
+          rc=0
+          bash .github/actions/build/artifact/s3-exists.sh "$marker" "$WRITE" || rc=$?
+          if (( rc == 1 )); then
+            printf '%s\n' "$GITHUB_RUN_ID" \
+              | uvx --from awscli aws s3 cp - "$marker" \
+                --region "$AWS_REGION" --only-show-errors
+          elif (( rc != 0 )); then
+            exit "$rc"
+          fi
       # The engine reference is optional because neither rustdoc solver builds it reliably.
       - name: Build engine rustdoc
         if: inputs.reference
@@ -493,11 +521,24 @@ jobs:
           name: build-wheel-${{ needs.compiler.outputs.wheels-key }}
           write: ${{ inputs.cache-write }}
       - name: Mark Python kernel cache complete
-        if: steps.wheels_check.outputs.hit != 'true' && inputs.cache-write && env.KERNEL_CACHE_URI != '' && steps.save_kernels.outcome == 'success' && steps.wheels_upload.outcome == 'success'
+        if: >-
+          inputs.cache-write && env.CACHE_URI != '' &&
+          (steps.wheels_check.outputs.hit == 'true' ||
+           (steps.save_kernels.outcome == 'success' && steps.wheels_upload.outcome == 'success'))
+        env:
+          REVISION: ${{ needs.compiler.outputs.revision }}
+          WRITE: ${{ inputs.cache-write }}
         run: |
-          printf '%s\n' "$GITHUB_RUN_ID" \
-            | uvx --from awscli aws s3 cp - "${KERNEL_CACHE_URI}_complete-python" \
-              --region "$AWS_REGION" --only-show-errors
+          marker="${CACHE_URI%/}/kernels/${REVISION}/_complete-python"
+          rc=0
+          bash .github/actions/build/artifact/s3-exists.sh "$marker" "$WRITE" || rc=$?
+          if (( rc == 1 )); then
+            printf '%s\n' "$GITHUB_RUN_ID" \
+              | uvx --from awscli aws s3 cp - "$marker" \
+                --region "$AWS_REGION" --only-show-errors
+          elif (( rc != 0 )); then
+            exit "$rc"
+          fi
 
   run:
     needs: [compiler, rust, python]

@@ -4,6 +4,7 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
+      workflow-ref: {description: Commit SHA of the executing workflow revision., type: string, required: true}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
       reuse: {description: Skip suites whose inputs already passed in S3., type: boolean}
@@ -53,6 +54,7 @@ jobs:
         id: env
         env:
           REF: ${{ inputs.ref }}
+          WORKFLOW_REF: ${{ inputs.workflow-ref }}
           SCOPE: ${{ inputs.scope }}
           IMAGE: ${{ inputs.image }}
           SDK_SOURCE: ${{ inputs.sdk-source }}
@@ -70,32 +72,25 @@ jobs:
               exit 1
             fi
           }
-          require_artifact() {
-            local name=$1 value=$2 pattern=$3
-            require_match "$name" "$value" "$pattern"
-            if [[ -n ${CACHE_URI:-} && $value == s3://* && $value != "${CACHE_URI%/}/"* ]]; then
-              echo "::error::Input $name='$value' is outside configured CACHE_URI '$CACHE_URI'" >&2
-              exit 1
-            fi
-          }
           require_match ref "$REF" '^[0-9a-f]{40}$'
+          require_match workflow-ref "$WORKFLOW_REF" '^[0-9a-f]{40}$'
           head_sha=$(git rev-parse HEAD)
           if [[ $head_sha != "$REF" ]]; then
             echo "::error::Checked-out HEAD '$head_sha' does not match requested ref '$REF'." >&2
             exit 1
           fi
+          if [[ $WORKFLOW_REF != "$head_sha" ]]; then
+            if ! git cat-file -e "${WORKFLOW_REF}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$WORKFLOW_REF"
+            fi
+            git cat-file -e "${WORKFLOW_REF}^{commit}"
+          fi
           require_match scope "$SCOPE" '^(pr|nightly)$'
           require_match image "$IMAGE" '^ghcr\.io/.+@sha256:[0-9a-f]{64}$'
           require_match sdk-source "$SDK_SOURCE" '^(release|artifact)$'
-          require_match models-key "$MODELS_KEY" '^[0-9a-f]{64}$'
-          require_match engine-key "$ENGINE_KEY" '^[0-9a-f]{64}$'
-          require_match wheels-key "$WHEELS_KEY" '^[0-9a-f]{64}$'
-          require_artifact models-artifact "$MODELS_ARTIFACT" \
-            "^(s3://[^/]+(/.+)?/builds/models/${MODELS_KEY}\.tar\.zst|gha:build-models-${MODELS_KEY})$"
-          require_artifact engine-artifact "$ENGINE_ARTIFACT" \
-            "^(s3://[^/]+(/.+)?/builds/engine/${ENGINE_KEY}\.tar\.zst|gha:build-engine-${ENGINE_KEY})$"
-          require_artifact wheels-artifact "$WHEELS_ARTIFACT" \
-            "^(s3://[^/]+(/.+)?/builds/wheels/${WHEELS_KEY}\.tar\.gz|gha:build-wheel-${WHEELS_KEY})$"
+          bash .github/actions/build/artifact/check-locator.sh models "$MODELS_KEY" "$MODELS_ARTIFACT" "${CACHE_URI:-}"
+          bash .github/actions/build/artifact/check-locator.sh engine "$ENGINE_KEY" "$ENGINE_ARTIFACT" "${CACHE_URI:-}"
+          bash .github/actions/build/artifact/check-locator.sh wheels "$WHEELS_KEY" "$WHEELS_ARTIFACT" "${CACHE_URI:-}"
 
           jq -e '(.models | length > 0) and all(.models[]; (.revision // "") | test("^[0-9a-f]{40}$"))' \
             docs/models/inventory.json > /dev/null || {
@@ -128,7 +123,7 @@ jobs:
           image_digest="${IMAGE##*@}"
 
           test_recipe=$(bash .github/actions/build/artifact/hash-trees.sh \
-            HEAD:.github/workflows/test.yml \
+            "${WORKFLOW_REF}:.github/workflows/test.yml" \
             HEAD:.github/actions/test \
             HEAD:.github/actions/build/artifact \
             HEAD:.github/actions/build/nextest \

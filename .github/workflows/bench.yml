@@ -10,6 +10,8 @@ on:
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
       image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
+      engine-key: {description: Content key of the engine Rust test archive., type: string, required: true}
+      wheels-key: {description: Content key of the built Python wheels., type: string, required: true}
       engine-artifact: {description: Producer-selected transport URI for the engine archive., type: string, required: true}
       wheels-artifact: {description: Producer-selected transport URI for the built wheels., type: string, required: true}
     secrets:
@@ -84,6 +86,7 @@ jobs:
           REF: ${{ inputs.ref }}
           IMAGE: ${{ inputs.image }}
           SDK_SOURCE: ${{ inputs.sdk-source }}
+          ENGINE_KEY: ${{ inputs.engine-key }}
           ENGINE_ARTIFACT: ${{ inputs.engine-artifact }}
         run: |
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
@@ -102,10 +105,7 @@ jobs:
             echo "::error::Invalid sdk-source '$SDK_SOURCE'." >&2
             exit 1
           fi
-          if [[ ! $ENGINE_ARTIFACT =~ ^(s3://[^/]+(/.+)?/builds/engine/[0-9a-f]{64}\.tar\.zst|gha:build-engine-[0-9a-f]{64})$ ]]; then
-            echo "::error::Invalid engine-artifact '$ENGINE_ARTIFACT'." >&2
-            exit 1
-          fi
+          bash .github/actions/build/artifact/check-locator.sh engine "$ENGINE_KEY" "$ENGINE_ARTIFACT" "${CACHE_URI:-}"
       - name: Install SDK
         uses: ./.github/actions/build/toolchain
         with:
@@ -186,6 +186,7 @@ jobs:
         env:
           REF: ${{ inputs.ref }}
           IMAGE: ${{ inputs.image }}
+          WHEELS_KEY: ${{ inputs.wheels-key }}
           WHEELS_ARTIFACT: ${{ inputs.wheels-artifact }}
         run: |
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
@@ -200,10 +201,7 @@ jobs:
             echo "::error::Invalid runner image '$IMAGE'." >&2
             exit 1
           fi
-          if [[ ! $WHEELS_ARTIFACT =~ ^(s3://[^/]+(/.+)?/builds/wheels/[0-9a-f]{64}\.tar\.gz|gha:build-wheel-[0-9a-f]{64})$ ]]; then
-            echo "::error::Invalid wheels-artifact '$WHEELS_ARTIFACT'." >&2
-            exit 1
-          fi
+          bash .github/actions/build/artifact/check-locator.sh wheels "$WHEELS_KEY" "$WHEELS_ARTIFACT" "${CACHE_URI:-}"
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
         with:
