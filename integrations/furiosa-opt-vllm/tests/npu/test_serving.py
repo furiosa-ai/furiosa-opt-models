@@ -7,6 +7,7 @@ import json
 from typing import TYPE_CHECKING, Final
 
 import pytest
+
 from conftest import post
 from integrations.conftest import INVENTORY, Session
 
