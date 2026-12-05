@@ -1,4 +1,4 @@
-"""The vLLM Mooncake tier passes engine pages directly to Mooncake Store."""
+"""Mocked-store tests for the vLLM adapter; they do not exercise live Mooncake or RNGD DMA."""
 
 from __future__ import annotations
 
