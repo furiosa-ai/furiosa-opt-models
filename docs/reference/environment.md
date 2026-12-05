@@ -24,4 +24,4 @@ Model selection (`--all-models`), [reference outputs](../develop/testing.md#refe
 
 | Variable | Effect |
 | --- | --- |
-| `FURIOSA_H3_CHECKPOINT` | Local MiniMax H3 checkpoint root or `FL2VA` directory for the opt-in [H3 reference tests](../develop/testing.md#h3-reference-tests). |
+| `FURIOSA_H3_CHECKPOINT` | Local MiniMax H3 checkpoint root or `FL2VA` directory for the opt-in [H3 framework tests](../develop/testing.md#h3-framework-tests). |
