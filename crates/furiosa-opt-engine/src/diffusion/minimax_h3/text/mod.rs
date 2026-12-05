@@ -100,8 +100,7 @@ impl Encoder {
         let layered = available()?;
         // Capacity admission reserves the same request layout and indirect-address storage.
         // No fabricated prompt or numerical layer execution is needed.
-        let request_bytes =
-            device.with_device(|device| request::workspace_bytes(device, capacity))?;
+        let request_bytes = device.with_device(request::workspace_bytes)?;
         let fixed = start
             .checked_sub(embedded)
             .ok_or_else(|| io::Error::other("encoder fixed allocation accounting changed"))?;
