@@ -10,7 +10,8 @@ outputs:
 runs:
   using: composite
   steps:
-    - id: read
+    - name: Read landed tree measurements from Datadog
+      id: read
       shell: bash
       env:
         DATADOG_API_KEY: ${{ inputs.api-key }}

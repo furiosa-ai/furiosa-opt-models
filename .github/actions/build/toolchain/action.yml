@@ -2,12 +2,35 @@ name: toolchain
 description: Install the Rust SDK and optional kernel compiler.
 inputs:
   revision:
-    description: Kernel compiler revision to install from the compiler release.
+    description: Kernel compiler revision to install.
     default: ''
+  compiler-source:
+    description: Where to fetch the compiler archive (`release` or `artifact`).
+    default: 'release'
+  sdk-source:
+    description: Where to fetch the Rust SDK archive (`release` or `artifact`).
+    default: 'release'
 runs:
   using: composite
   steps:
-    - shell: bash
+    - name: Download same-run Rust SDK artifact
+      if: inputs.sdk-source == 'artifact'
+      uses: actions/download-artifact@v4
+      with:
+        name: build-sdk
+        path: ${{ runner.temp }}/sdk-artifact
+    - name: Download same-run compiler artifact
+      if: inputs.revision != '' && inputs.compiler-source == 'artifact'
+      uses: actions/download-artifact@v4
+      with:
+        name: build-compiler
+        path: ${{ runner.temp }}
+    - name: Install Rust SDK and kernel compiler
+      shell: bash
+      env:
+        REVISION: ${{ inputs.revision }}
+        COMPILER_SOURCE: ${{ inputs.compiler-source }}
+        SDK_SOURCE: ${{ inputs.sdk-source }}
       run: |
         sdk="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/toolchains/ubuntu-24.04-cross-$TOOLCHAIN"
         mkdir -p "$(dirname "$sdk")"
@@ -17,7 +40,11 @@ runs:
             temporary="$(mktemp -d "$sdk.XXXXXX")"
             trap 'rm -rf "$temporary"' EXIT
             name="toolchain-ubuntu-24.04-cross-$RUNNER_ARCH-$TOOLCHAIN.tar.gz"
-            gh release download compiler --pattern "$name" --dir "$temporary"
+            if [ "$SDK_SOURCE" = artifact ]; then
+              cp "$RUNNER_TEMP/sdk-artifact/$name" "$temporary/$name"
+            else
+              gh release download compiler --pattern "$name" --dir "$temporary"
+            fi
             tar xzf "$temporary/$name" -C "$temporary"
             rm "$temporary/$name"
             mv "$temporary" "$sdk"
@@ -26,9 +53,9 @@ runs:
         echo "$sdk/bin" >> "$GITHUB_PATH"
         echo "LD_LIBRARY_PATH=$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
         if [ -n "$REVISION" ]; then
-          gh release download compiler --pattern "$REVISION.tar.gz" --dir "$RUNNER_TEMP"
+          if [ "$COMPILER_SOURCE" != artifact ]; then
+            gh release download compiler --pattern "$REVISION.tar.gz" --dir "$RUNNER_TEMP"
+          fi
           tar xzf "$RUNNER_TEMP/$REVISION.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
         fi
-      env:
-        REVISION: ${{ inputs.revision }}

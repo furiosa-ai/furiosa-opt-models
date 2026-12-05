@@ -9,10 +9,24 @@ inputs:
   checkpoint:
     description: Limit the download to this checkpoint when set.
     default: ''
+  manifest:
+    description: Optional JSON map of expected checkpoint commit SHAs to verify on disk.
+    default: ''
+outputs:
+  verified:
+    description: '`true` when every downloaded checkpoint snapshot matches its immutable SHA on disk.'
+    value: ${{ steps.fetch.outputs.verified }}
 runs:
   using: composite
   steps:
-    - shell: bash
+    - name: Download checkpoints and verify snapshots
+      id: fetch
+      shell: bash
+      env:
+        SCOPE: ${{ inputs.scope }}
+        CHECKPOINT: ${{ inputs.checkpoint }}
+        MANIFEST: ${{ inputs.manifest }}
+        GH_TOKEN: ${{ github.token }}
       run: |
         jq -c '.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
           | select(env.CHECKPOINT == "" or .id == env.CHECKPOINT)' docs/models/inventory.json |
@@ -22,7 +36,6 @@ runs:
             uvx --from huggingface-hub hf download "$(jq -r .id <<< "$model")" "${revision[@]}" "${patterns[@]}"
             reference="$(jq -r '.reference // empty' <<< "$model")"
             if [ -n "$reference" ]; then
-              command -v gh > /dev/null || { sudo apt-get -o Acquire::Retries=5 update -qq; sudo apt-get -o Acquire::Retries=5 install -yqq gh; }
               directory="${FURIOSA_OPT_REFERENCES:?}/$reference"
               mkdir -p "$(dirname "$directory")"
               (
@@ -40,7 +53,32 @@ runs:
               ) 9> "$directory.lock"
             fi
           done
-      env:
-        SCOPE: ${{ inputs.scope }}
-        CHECKPOINT: ${{ inputs.checkpoint }}
-        GH_TOKEN: ${{ github.token }}
+
+        verified=true
+        hub="${HF_HOME:?}/hub"
+        while IFS= read -r model; do
+          id=$(jq -r .id <<< "$model")
+          pinned=$(jq -r '.revision // empty' <<< "$model")
+          repo_dir="$hub/models--${id/\//--}"
+          if [ -n "$pinned" ]; then
+            local_sha="$pinned"
+          elif [ -f "$repo_dir/refs/main" ]; then
+            local_sha=$(tr -d '[:space:]' < "$repo_dir/refs/main")
+          else
+            verified=false
+            break
+          fi
+          if [[ ! $local_sha =~ ^[0-9a-f]{40}$ ]] || [ ! -d "$repo_dir/snapshots/$local_sha" ]; then
+            verified=false
+            break
+          fi
+          if [ -n "$MANIFEST" ] && [ -f "$MANIFEST" ]; then
+            expected=$(jq -r --arg id "$id" '.[$id] // empty' "$MANIFEST")
+            if [ "$local_sha" != "$expected" ]; then
+              verified=false
+              break
+            fi
+          fi
+        done < <(jq -c '.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
+          | select(env.CHECKPOINT == "" or .id == env.CHECKPOINT)' docs/models/inventory.json)
+        echo "verified=$verified" >> "$GITHUB_OUTPUT"

@@ -2,19 +2,12 @@ name: kernels
 description: Restore compiler artifacts and make them available to both build packages.
 inputs:
   revision: {description: Compiler revision., required: true}
-  write: {description: Whether to use credentials for the shared store., required: true}
-  access-key: {description: AWS access key ID., required: false}
-  secret-key: {description: AWS secret access key., required: false}
+  write: {description: Whether AWS credentials are active for the shared store., required: true}
 runs:
   using: composite
   steps:
-    - if: inputs.write == 'true' && env.CACHE_URI != ''
-      uses: aws-actions/configure-aws-credentials@v4
-      with:
-        aws-access-key-id: ${{ inputs.access-key }}
-        aws-secret-access-key: ${{ inputs.secret-key }}
-        aws-region: ${{ env.AWS_REGION }}
-    - shell: bash
+    - name: Restore kernels and share across packages
+      shell: bash
       env:
         REVISION: ${{ inputs.revision }}
         WRITE: ${{ inputs.write }}

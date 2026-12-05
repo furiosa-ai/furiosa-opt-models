@@ -15,5 +15,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/runner/image
+      - name: Check out runner image sources
+        uses: actions/checkout@v4
+      - name: Build and push runner image
+        uses: ./.github/actions/runner/image

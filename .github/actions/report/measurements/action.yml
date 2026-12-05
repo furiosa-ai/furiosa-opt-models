@@ -31,7 +31,7 @@ runs:
         for artifact in measurements/measure-*; do
           case ${artifact##*/} in
             measure-serving-*) cp -R "$artifact/." sweep/ ;;
-            measure-forward|measure-test-*) cp -R "$artifact/." trace/ ;;
+            measure-forward) cp -R "$artifact/." trace/ ;;
           esac
         done
     - name: Convert measurements to metrics

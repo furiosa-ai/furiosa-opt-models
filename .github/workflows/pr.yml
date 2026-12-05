@@ -35,6 +35,9 @@ jobs:
       models-key: ${{ needs.build.outputs.models-key }}
       engine-key: ${{ needs.build.outputs.engine-key }}
       wheels-key: ${{ needs.build.outputs.wheels-key }}
+      models-artifact: ${{ needs.build.outputs.models-artifact }}
+      engine-artifact: ${{ needs.build.outputs.engine-artifact }}
+      wheels-artifact: ${{ needs.build.outputs.wheels-artifact }}
     secrets:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
@@ -47,7 +50,7 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
-      engine-key: ${{ needs.build.outputs.engine-key }}
-      wheels-key: ${{ needs.build.outputs.wheels-key }}
+      engine-artifact: ${{ needs.build.outputs.engine-artifact }}
+      wheels-artifact: ${{ needs.build.outputs.wheels-artifact }}
     secrets:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

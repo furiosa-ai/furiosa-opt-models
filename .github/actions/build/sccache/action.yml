@@ -6,7 +6,8 @@ inputs:
 runs:
   using: composite
   steps:
-    - shell: bash
+    - name: Configure sccache environment
+      shell: bash
       env:
         WRITE: ${{ inputs.write }}
       run: |
@@ -29,11 +30,13 @@ runs:
             echo SCCACHE_SKIP_CACHE_CHECK=true
           fi
         } >> "$GITHUB_ENV"
-    - uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
+    - name: Start sccache server
+      uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
       with:
         disable_annotations: true
         version: v0.18.0
-    - if: inputs.compilers != ''
+    - name: Wrap additional compilers
+      if: inputs.compilers != ''
       shell: bash
       env:
         COMPILERS: ${{ inputs.compilers }}

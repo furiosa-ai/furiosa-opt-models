@@ -8,8 +8,8 @@ on:
       ref: {type: string, required: true}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
-      engine-key: {description: Content key of the engine Rust test archive., type: string, default: ''}
-      wheels-key: {description: Content key of the built Python wheels., type: string, default: ''}
+      engine-artifact: {description: Producer-selected transport URI for the engine archive., type: string, default: ''}
+      wheels-artifact: {description: Producer-selected transport URI for the built wheels., type: string, default: ''}
     secrets:
       AWS_SECRET_ACCESS_KEY: {required: false}
 
@@ -87,29 +87,13 @@ jobs:
         uses: ./.github/actions/test/checkpoints
         with:
           scope: ${{ inputs.scope }}
-      - name: Fetch engine test archive from S3
-        id: archive
-        env:
-          FORK: ${{ inputs.fork }}
-          ENGINE_KEY: ${{ inputs.engine-key }}
-        run: |
-          hit=false
-          if [ -n "$CACHE_URI" ] && [ -n "$ENGINE_KEY" ]; then
-            args=(--region "$AWS_REGION" --only-show-errors)
-            [ "$FORK" != true ] || args+=(--no-sign-request)
-            if uvx --from awscli aws s3 cp \
-                "${CACHE_URI%/}/builds/engine/$ENGINE_KEY.tar.zst" engine.tar.zst "${args[@]}" 2>/dev/null; then
-              hit=true
-            else
-              rm -f engine.tar.zst
-            fi
-          fi
-          echo "hit=$hit" >> "$GITHUB_OUTPUT"
-      - name: Download engine test archive
-        if: steps.archive.outputs.hit != 'true'
-        uses: actions/download-artifact@v4
+      - name: Fetch engine test archive
+        uses: ./.github/actions/build/artifact
         with:
-          name: build-engine
+          action: fetch
+          artifact: ${{ inputs.engine-artifact }}
+          filename: engine.tar.zst
+          write: ${{ !inputs.fork }}
       - name: Select forward tests and locate libpython
         id: forward
         run: |
@@ -174,31 +158,14 @@ jobs:
         with:
           scope: ${{ inputs.scope }}
           checkpoint: ${{ matrix.checkpoint }}
-      - name: Fetch wheels from S3
-        id: wheels
-        env:
-          FORK: ${{ inputs.fork }}
-          WHEELS_KEY: ${{ inputs.wheels-key }}
-        run: |
-          hit=false
-          if [ -n "$CACHE_URI" ] && [ -n "$WHEELS_KEY" ]; then
-            mkdir -p products
-            args=(--region "$AWS_REGION" --only-show-errors)
-            [ "$FORK" != true ] || args+=(--no-sign-request)
-            if uvx --from awscli aws s3 cp \
-                "${CACHE_URI%/}/builds/wheels/$WHEELS_KEY.tar.gz" products/products.tar.gz "${args[@]}" 2>/dev/null; then
-              hit=true
-            else
-              rm -f products/products.tar.gz
-            fi
-          fi
-          echo "hit=$hit" >> "$GITHUB_OUTPUT"
-      - name: Download wheels
-        if: steps.wheels.outputs.hit != 'true'
-        uses: actions/download-artifact@v4
+      - name: Fetch wheels
+        uses: ./.github/actions/build/artifact
         with:
-          name: build-wheel
-          path: products
+          action: fetch
+          artifact: ${{ inputs.wheels-artifact }}
+          dest-dir: products
+          filename: products.tar.gz
+          write: ${{ !inputs.fork }}
       - name: Install serving dependencies
         run: |
           tar xzf products/products.tar.gz -C products
@@ -213,13 +180,13 @@ jobs:
           row=$(jq -cer --arg id "$CHECKPOINT" '.models[] | select(.id == $id)' "$inventory")
           task=$(jq -cer --argjson row "$row" '.tasks[$row.task]' "$inventory")
           workloads=$(jq -c '.serving[env.SCOPE][]' <<< "$task")
-          serve=$(jq -c --argjson row "$row" '.serve + ($row.serve // [])' <<< "$task")
+          serve=$(jq -c --argjson row "$row" '.serve + ($row.serve // []) + (if $row.revision then ["--revision", $row.revision] else [] end)' <<< "$task")
           mapfile -t revision < <(jq -r '.revision // empty | "--revision", .' <<< "$row")
+          config=$(uvx --from huggingface-hub hf download "$CHECKPOINT" config.json "${revision[@]}" --quiet)
+          snapshot=$(dirname "$config")
           if [[ $serve == *'{checkpoint}'* ]]; then
-            snapshot=$(uvx --from huggingface-hub hf download "$CHECKPOINT" "${revision[@]}" --quiet)
             serve=$(jq -c --arg snapshot "$snapshot" 'map(split("{checkpoint}") | join($snapshot))' <<< "$serve")
           fi
-          config=$(uvx --from huggingface-hub hf download "$CHECKPOINT" config.json "${revision[@]}" --quiet)
           context=$(jq -er --argjson serve "$serve" '
             [.max_position_embeddings // .text_config.max_position_embeddings | numbers]
             + [$serve | index("--max-model-len") // empty | $serve[. + 1] | tonumber | select(. > 0)]
@@ -235,8 +202,9 @@ jobs:
             fi
             jq --slurpfile inventory "$inventory" '$inventory[0].sweep as $w | .widths | map({max_concurrency: .,
               num_prompts: ([$w.minimum_prompts, $w.waves * .] | max), num_warmups: ($w.warmup_waves * .)})' <<< "$workload" > widths.json
-            bench=$(jq -r --argjson w "$workload" '.bench
-              + ["--random-input-len", "\($w.input)"] + if $w.output then ["--random-output-len", "\($w.output)"] else [] end
+            bench=$(jq -r --argjson w "$workload" --arg tokenizer "$snapshot" '.bench
+              + ["--tokenizer", $tokenizer, "--random-input-len", "\($w.input)"]
+              + if $w.output then ["--random-output-len", "\($w.output)"] else [] end
               | @sh' <<< "$task")
             python3 -m vllm.benchmarks.sweep.serve --output-dir "$directory" --experiment-name "$lengths" --num-runs 1 \
               --bench-params widths.json \

@@ -15,10 +15,13 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - name: Check out documentation sources
+        uses: actions/checkout@v4
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
       # Only trusted scheduled runs supply the docs' verification date.
-      - shell: bash
+      - name: Download nightly summary
+        shell: bash
         run: |
           if [ "$CURRENT_SUMMARY" = true ] && gh run download "$GITHUB_RUN_ID" --name nightly-summary --dir docs/theme/data; then
             exit 0
@@ -31,13 +34,17 @@ jobs:
         env:
           CURRENT_SUMMARY: ${{ inputs.current-summary }}
           GH_TOKEN: ${{ github.token }}
-      - run: uv run --only-group dev mkdocs build --strict
-      - uses: actions/download-artifact@v4
+      - name: Build documentation site
+        run: uv run --only-group dev mkdocs build --strict
+      - name: Download Rust reference
+        uses: actions/download-artifact@v4
         with:
           name: rust-reference
           path: site/api/rust
-      - uses: actions/upload-pages-artifact@v3
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
         with:
           path: site
-      - id: deployment
+      - name: Deploy GitHub Pages
+        id: deployment
         uses: actions/deploy-pages@v4

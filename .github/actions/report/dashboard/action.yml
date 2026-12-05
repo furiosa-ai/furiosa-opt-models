@@ -3,7 +3,8 @@ description: Publish each model family's performance dashboard and its sharing s
 runs:
   using: composite
   steps:
-    - shell: bash
+    - name: Publish Datadog dashboards and sharing settings
+      shell: bash
       run: |
         jq -s -f .github/actions/report/dashboard/build.jq docs/models/inventory.json \
           .github/actions/report/dashboard/{dashboards,trend,capacity}.json > "$RUNNER_TEMP/dashboards.json"

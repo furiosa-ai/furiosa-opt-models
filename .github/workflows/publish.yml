@@ -9,10 +9,12 @@ jobs:
   run:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download built wheels
+        uses: actions/download-artifact@v4
         with:
           name: build-wheel
-      - shell: bash
+      - name: Publish GitHub release
+        shell: bash
         run: |
           mkdir wheels
           tar xzf products.tar.gz -C wheels

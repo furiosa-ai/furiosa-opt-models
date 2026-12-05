@@ -1,8 +1,7 @@
 //! Write the engine's type stubs into its Python package.
 
 use pyo3_stub_gen::pyproject::PyProject;
-use std::fs;
-use std::{io, path::Path, process::Command};
+use std::{env, fs, io, path::Path, process::Command};
 
 fn main() -> pyo3_stub_gen::Result<()> {
     let info = furiosa_opt_python::stub_info()?;
@@ -79,22 +78,21 @@ fn main() -> pyo3_stub_gen::Result<()> {
         paths.push(path);
     }
     let root = manifest.join("../..");
+    let ruff = env::var_os("RUFF").filter(|value| !value.is_empty());
     for args in [&["format"][..], &["check", "--fix"][..], &["format"][..]] {
-        let status = match Command::new("ruff")
+        let mut command = match &ruff {
+            Some(program) => Command::new(program),
+            None => {
+                let mut uv = Command::new("uv");
+                uv.args(["run", "--only-group", "dev", "ruff"]);
+                uv
+            }
+        };
+        let status = command
             .current_dir(&root)
             .args(args)
             .args(&paths)
-            .status()
-        {
-            Ok(status) => status,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Command::new("uv")
-                .current_dir(&root)
-                .args(["run", "--only-group", "dev", "ruff"])
-                .args(args)
-                .args(&paths)
-                .status()?,
-            Err(error) => return Err(error.into()),
-        };
+            .status()?;
         if !status.success() {
             return Err(io::Error::other(format!("ruff {} failed", args[0])).into());
         }
