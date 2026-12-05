@@ -20,6 +20,9 @@ on:
       sdk-source:
         description: Where downstream jobs fetch the Rust SDK archive (`release` or `artifact`).
         value: ${{ jobs.compiler.outputs.sdk-source }}
+      archive-source:
+        description: Where downstream jobs fetch the Rust test archive (`s3` or `artifact`).
+        value: ${{ jobs.compiler.outputs.archive-source }}
 
 permissions: {contents: read, packages: read}
 
@@ -113,12 +116,21 @@ jobs:
             fi
           fi
           echo "cold=$cold" >> "$GITHUB_OUTPUT"
+      - name: Select Rust archive transport
+        id: archive
+        run: |
+          if [[ '${{ inputs.cache-write }}' == true && -n $CACHE_URI ]]; then
+            echo "source=s3" >> "$GITHUB_OUTPUT"
+          else
+            echo "source=artifact" >> "$GITHUB_OUTPUT"
+          fi
     outputs:
       image: ${{ steps.image.outputs.ref }}
       revision: ${{ steps.compiler.outputs.revision }}
       compiler-sha256: ${{ steps.compiler.outputs.compiler-sha256 }}
       compiler-source: ${{ steps.compiler.outputs.compiler-source }}
       sdk-source: ${{ steps.compiler.outputs.sdk-source }}
+      archive-source: ${{ steps.archive.outputs.source }}
       cold: ${{ steps.store.outputs.cold }}
 
   rust:
@@ -223,10 +235,9 @@ jobs:
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
           uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" ruff
-          export RUFF=ruff
           libdir=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
           export LD_LIBRARY_PATH="${libdir}:${LD_LIBRARY_PATH:-}"
-          cargo furiosa-opt run -p furiosa-opt-python --release --bin stub --locked
+          cargo furiosa-opt run -p furiosa-opt-python --release --bin stub --locked -- --ruff ruff
           if [ -n "$(git status --porcelain -- crates/furiosa-opt-engine/python)" ]; then
             git status --short -- crates/furiosa-opt-engine/python
             git diff -- crates/furiosa-opt-engine/python
@@ -235,8 +246,14 @@ jobs:
       - name: Save kernels
         if: inputs.cache-write && env.KERNEL_CACHE_URI != ''
         run: uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$KERNEL_CACHE_URI" --only-show-errors
+      - name: Upload Rust test archive to S3
+        if: inputs.suites && needs.compiler.outputs.archive-source == 's3'
+        run: >-
+          uvx --from awscli aws s3 cp rust.tar.zst
+          "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
+          --region "$AWS_REGION" --only-show-errors
       - name: Upload Rust test archive
-        if: inputs.suites
+        if: inputs.suites && needs.compiler.outputs.archive-source == 'artifact'
         uses: actions/upload-artifact@v4
         with:
           name: build-rust

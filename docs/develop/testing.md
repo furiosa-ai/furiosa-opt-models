@@ -33,7 +33,8 @@ python -m pytest integrations/furiosa-opt-vllm/tests -m 'not (chips2 or chips4 o
 python -m pytest integrations/furiosa-opt-sglang/tests -m 'not (chips2 or chips4 or chips8)'
 ```
 
-To run a multi-chip class locally, select its marker, such as `-m chips2`, with enough free chips.
+To run a multi-chip class locally, select its marker, such as `-m chips2`, with enough free chips (and pass `--chips 2` when using pytest-xdist).
+Pass `--scope pr` or `--models <id,...>` to narrow inventory-parametrized tests to a scope or explicit checkpoints.
 A test that compares with [reference outputs](#reference-outputs) reads them from [`FURIOSA_OPT_REFERENCES`](../reference/environment.md#tests).
 
 ## Test MiniMax H3

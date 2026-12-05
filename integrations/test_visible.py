@@ -15,9 +15,7 @@ _SCHEDULER_ENV: Final = frozenset(
     {
         "NEXTEST_TEST_GLOBAL_SLOT",
         "PYTEST_XDIST_WORKER",
-        "FURIOSA_TEST_CHIPS",
         "FURIOSA_VISIBLE_CHIPS",
-        "RNGD_DEVICES",
     }
 )
 
@@ -52,13 +50,19 @@ def test_share_refuses_invalid_worker_or_size(tmp_path: Path, worker: str, size:
         _ = share(worker, size, tmp_path)
 
 
-def _run_visible(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _run_visible(
+    devices: Path, size: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     clean = {k: v for k, v in os.environ.items() if k not in _SCHEDULER_ENV}
-    clean.update(env)
+    if env:
+        clean.update(env)
     return subprocess.run(
         [
             "bash",
             str(VISIBLE_SCRIPT),
+            "--devices",
+            str(devices),
+            size,
             "bash",
             "-c",
             'printf "%s" "${FURIOSA_VISIBLE_CHIPS-<UNSET>}"',
@@ -79,35 +83,29 @@ def test_nextest_wrapper_sets_exact_chip_slice(
 ) -> None:
     """`.config/visible` exports the worker's exact chip slice on device hosts."""
     _populate_devices(tmp_path)
-    result = _run_visible(
-        {
-            "RNGD_DEVICES": str(tmp_path),
-            "FURIOSA_TEST_CHIPS": size,
-            "NEXTEST_TEST_GLOBAL_SLOT": slot,
-        }
-    )
+    result = _run_visible(tmp_path, size, {"NEXTEST_TEST_GLOBAL_SLOT": slot})
     assert result.returncode == 0, result.stderr
     assert result.stdout == expected
 
 
 @pytest.mark.parametrize(
-    ("extra_env", "label"),
+    ("size", "extra_env", "label"),
     [
-        ({"FURIOSA_TEST_CHIPS": "2"}, "missing-slot"),
-        ({"FURIOSA_TEST_CHIPS": "2", "NEXTEST_TEST_GLOBAL_SLOT": "abc"}, "non-numeric-slot"),
-        ({"FURIOSA_TEST_CHIPS": "1", "NEXTEST_TEST_GLOBAL_SLOT": "08"}, "octal-slot"),
-        ({"FURIOSA_TEST_CHIPS": "1", "NEXTEST_TEST_GLOBAL_SLOT": "00"}, "leading-zero-slot"),
-        ({"FURIOSA_TEST_CHIPS": "0", "NEXTEST_TEST_GLOBAL_SLOT": "0"}, "zero-size"),
-        ({"FURIOSA_TEST_CHIPS": "4", "NEXTEST_TEST_GLOBAL_SLOT": "1"}, "short-slice"),
-        ({"FURIOSA_TEST_CHIPS": "2", "NEXTEST_TEST_GLOBAL_SLOT": "3"}, "empty-slice"),
+        ("2", {}, "missing-slot"),
+        ("2", {"NEXTEST_TEST_GLOBAL_SLOT": "abc"}, "non-numeric-slot"),
+        ("1", {"NEXTEST_TEST_GLOBAL_SLOT": "08"}, "octal-slot"),
+        ("1", {"NEXTEST_TEST_GLOBAL_SLOT": "00"}, "leading-zero-slot"),
+        ("0", {"NEXTEST_TEST_GLOBAL_SLOT": "0"}, "zero-size"),
+        ("4", {"NEXTEST_TEST_GLOBAL_SLOT": "1"}, "short-slice"),
+        ("2", {"NEXTEST_TEST_GLOBAL_SLOT": "3"}, "empty-slice"),
     ],
 )
 def test_nextest_wrapper_refuses_invalid_slot_or_short_slice(
-    tmp_path: Path, extra_env: dict[str, str], label: str
+    tmp_path: Path, size: str, extra_env: dict[str, str], label: str
 ) -> None:
     """`.config/visible` fails loudly without executing the child on invalid slots or slices."""
     _populate_devices(tmp_path)
-    result = _run_visible({"RNGD_DEVICES": str(tmp_path), **extra_env})
+    result = _run_visible(tmp_path, size, extra_env)
     assert result.returncode != 0, f"{label} unexpectedly succeeded: {result.stdout!r}"
     assert result.stdout == "", f"{label} executed child process: {result.stdout!r}"
     assert result.stderr.strip()
@@ -116,13 +114,7 @@ def test_nextest_wrapper_refuses_invalid_slot_or_short_slice(
 def test_nextest_wrapper_rejects_octal_slot_even_with_ten_devices(tmp_path: Path) -> None:
     """A leading-zero slot like `08` fails before arithmetic instead of running unmasked."""
     _populate_devices(tmp_path, tuple(range(10)))
-    result = _run_visible(
-        {
-            "RNGD_DEVICES": str(tmp_path),
-            "FURIOSA_TEST_CHIPS": "1",
-            "NEXTEST_TEST_GLOBAL_SLOT": "08",
-        }
-    )
+    result = _run_visible(tmp_path, "1", {"NEXTEST_TEST_GLOBAL_SLOT": "08"})
     assert result.returncode != 0
     assert result.stdout == ""
     assert result.stderr.strip()
@@ -137,13 +129,7 @@ def test_nextest_wrapper_rejects_integer_overflow_without_running_child(
 ) -> None:
     """64-bit wrapping slot or size values fail before arithmetic instead of wrapping to slot 0."""
     (tmp_path / "npu7mgmt").touch()
-    result = _run_visible(
-        {
-            "RNGD_DEVICES": str(tmp_path),
-            "FURIOSA_TEST_CHIPS": size,
-            "NEXTEST_TEST_GLOBAL_SLOT": slot,
-        }
-    )
+    result = _run_visible(tmp_path, size, {"NEXTEST_TEST_GLOBAL_SLOT": slot})
     assert result.returncode != 0
     assert result.stdout == ""
     assert result.stderr.strip()
@@ -152,21 +138,44 @@ def test_nextest_wrapper_rejects_integer_overflow_without_running_child(
 def test_nextest_wrapper_passes_through_without_devices(tmp_path: Path) -> None:
     """Without RNGD management devices, `.config/visible` leaves `FURIOSA_VISIBLE_CHIPS` alone."""
     missing = tmp_path / "absent"
-    result = _run_visible({"RNGD_DEVICES": str(missing), "FURIOSA_VISIBLE_CHIPS": "preset"})
+    result = _run_visible(missing, "1", {"FURIOSA_VISIBLE_CHIPS": "preset"})
     assert result.returncode == 0, result.stderr
     assert result.stdout == "preset"
 
 
-def _import_conftest(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _configure_conftest(
+    tmp_path: Path,
+    devices: Path,
+    worker: str,
+    size: str,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     clean = {k: v for k, v in os.environ.items() if k not in _SCHEDULER_ENV}
     clean["PYTHONPATH"] = str(REPO_ROOT)
-    clean.update(env)
+    clean["PYTEST_XDIST_WORKER"] = worker
+    if extra_env:
+        clean.update(extra_env)
+    dummy = tmp_path / "test_dummy.py"
+    _ = dummy.write_text("def test_noop():\n    pass\n")
     script = (
-        "import os, integrations.conftest; "
-        'print(os.environ.get("FURIOSA_VISIBLE_CHIPS", "<UNSET>"))'
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "from integrations import visible\n"
+        "root = Path(sys.argv[1])\n"
+        "original = visible.installed\n"
+        "visible.installed = lambda devices=root: original(root)\n"
+        "code = pytest.main([\n"
+        "    '--collect-only', '-q', '-o', 'addopts=',\n"
+        "    '-p', 'no:cacheprovider', '-p', 'no:xdist',\n"
+        "    '-p', 'integrations.conftest', '--chips', sys.argv[2], sys.argv[3],\n"
+        "])\n"
+        "if code not in (0, 5):\n"
+        "    raise SystemExit(code)\n"
+        "print(os.environ.get('FURIOSA_VISIBLE_CHIPS', '<UNSET>'))\n"
     )
     return subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-c", script, str(devices), size, str(dummy)],
         env=clean,
         capture_output=True,
         text=True,
@@ -175,17 +184,13 @@ def _import_conftest(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
 
 
 def test_conftest_sets_exact_visible_chips_for_xdist_worker(tmp_path: Path) -> None:
-    """Importing `integrations.conftest` inside an xdist worker pins its exact chip slice."""
-    _populate_devices(tmp_path)
-    result = _import_conftest(
-        {
-            "RNGD_DEVICES": str(tmp_path),
-            "PYTEST_XDIST_WORKER": "gw1",
-            "FURIOSA_TEST_CHIPS": "2",
-        }
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "5,6"
+    """Configuring `integrations.conftest` inside an xdist worker pins its exact chip slice."""
+    devices = tmp_path / "devices"
+    devices.mkdir()
+    _populate_devices(devices)
+    result = _configure_conftest(tmp_path, devices, "gw1", "2")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1].strip() == "5,6"
 
 
 @pytest.mark.parametrize(
@@ -196,26 +201,17 @@ def test_conftest_refuses_short_empty_or_invalid_xdist_slice(
     tmp_path: Path, worker: str, size: str
 ) -> None:
     """An xdist worker on a device host fails if its chip slice is short, empty, or invalid."""
-    _populate_devices(tmp_path)
-    result = _import_conftest(
-        {
-            "RNGD_DEVICES": str(tmp_path),
-            "PYTEST_XDIST_WORKER": worker,
-            "FURIOSA_TEST_CHIPS": size,
-        }
-    )
+    devices = tmp_path / "devices"
+    devices.mkdir()
+    _populate_devices(devices)
+    result = _configure_conftest(tmp_path, devices, worker, size)
     assert result.returncode != 0, result.stdout
 
 
 def test_conftest_leaves_mask_alone_without_devices(tmp_path: Path) -> None:
     """Without RNGD devices, `integrations.conftest` leaves `FURIOSA_VISIBLE_CHIPS` alone."""
-    result = _import_conftest(
-        {
-            "RNGD_DEVICES": str(tmp_path / "absent"),
-            "PYTEST_XDIST_WORKER": "gw0",
-            "FURIOSA_TEST_CHIPS": "2",
-            "FURIOSA_VISIBLE_CHIPS": "preset",
-        }
+    result = _configure_conftest(
+        tmp_path, tmp_path / "absent", "gw0", "2", {"FURIOSA_VISIBLE_CHIPS": "preset"}
     )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "preset"
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1].strip() == "preset"

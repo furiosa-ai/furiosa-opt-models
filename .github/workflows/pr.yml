@@ -28,10 +28,12 @@ jobs:
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
+      archive-source: ${{ needs.build.outputs.archive-source }}
 
   bench:
     needs: build
@@ -40,7 +42,9 @@ jobs:
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
+      archive-source: ${{ needs.build.outputs.archive-source }}

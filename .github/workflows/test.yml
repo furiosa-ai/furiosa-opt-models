@@ -4,10 +4,12 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
+      base: {description: Base commit SHA for changed-file model selection., type: string, default: ''}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
       image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
+      archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, required: true}
 
 permissions: {contents: read, packages: read}
 
@@ -18,6 +20,8 @@ defaults:
 env:
   GH_TOKEN: ${{ github.token }}
   TOOLCHAIN: nightly-2026-05-01
+  CACHE_URI: ${{ vars.CACHE_URI }}
+  AWS_REGION: ap-northeast-2
   HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
   FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
   XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
@@ -31,26 +35,33 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    timeout-minutes: 65
+    timeout-minutes: 90
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+          fetch-depth: ${{ inputs.base != '' && 0 || 1 }}
       - name: Validate inputs and count RNGD chips
         id: env
         env:
           REF: ${{ inputs.ref }}
-          SCOPE: ${{ inputs.scope }}
           IMAGE: ${{ inputs.image }}
           SDK_SOURCE: ${{ inputs.sdk-source }}
         run: |
+          scope='${{ inputs.scope }}'
+          base='${{ inputs.base }}'
+          archive_source='${{ inputs.archive-source }}'
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
             exit 1
           fi
-          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
-            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
+          if [[ -n $base && ! $base =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid base commit '$base' (expected empty or 40-hex SHA)." >&2
+            exit 1
+          fi
+          if [[ ! $scope =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$scope' (expected pr or nightly)." >&2
             exit 1
           fi
           if [[ ! $IMAGE =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]; then
@@ -59,6 +70,14 @@ jobs:
           fi
           if [[ ! $SDK_SOURCE =~ ^(release|artifact)$ ]]; then
             echo "::error::Invalid sdk-source '$SDK_SOURCE'." >&2
+            exit 1
+          fi
+          if [[ ! $archive_source =~ ^(s3|artifact)$ ]]; then
+            echo "::error::Invalid archive-source '$archive_source'." >&2
+            exit 1
+          fi
+          if [[ $archive_source == s3 && -z $CACHE_URI ]]; then
+            echo "::error::archive-source is 's3' but CACHE_URI is empty." >&2
             exit 1
           fi
           shopt -s nullglob
@@ -83,25 +102,60 @@ jobs:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
+      - name: Select models
+        id: select
+        run: |
+          scope='${{ inputs.scope }}'
+          base='${{ inputs.base }}'
+          ref='${{ inputs.ref }}'
+          args=(--scope "$scope")
+          if [[ -n $base ]]; then
+            git cat-file -e "$base^{commit}" 2>/dev/null || git fetch --no-tags origin "$base"
+            args+=(--base "$base" --head "$ref")
+          fi
+          python3 -m integrations.selection "${args[@]}" > "$RUNNER_TEMP/selection.json"
+          models=$(jq -r '.models_csv' "$RUNNER_TEMP/selection.json")
+          echo "Selected models ($scope): ${models:-<none>}"
+          echo "models=$models" >> "$GITHUB_OUTPUT"
       - name: Fetch checkpoints
         uses: ./.github/actions/test/checkpoints
         with:
-          scope: nightly
+          scope: ${{ inputs.scope }}
+          models: ${{ inputs.scope == 'pr' && format('{0},Qwen/Qwen3-0.6B,Qwen/Qwen3-1.7B,Qwen/Qwen3-4B,Qwen/Qwen3-Embedding-0.6B', steps.select.outputs.models) || '' }}
       - name: Fetch ancillary framework test checkpoints
         run: |
-          # Prefetch non-inventory test pins so parallel pytest workers can run with HF_HUB_OFFLINE=1.
+          # Prefetch hardcoded framework test pins so parallel pytest workers can run with HF_HUB_OFFLINE=1.
           uvx --from huggingface-hub hf download unsloth/gemma-4-12b-it-NVFP4 \
             --revision b1f649734b34aa5575b03d186abd1b9be3d0d5c4
+          uvx --from huggingface-hub hf download tomaarsen/Qwen3-Reranker-0.6B-seq-cls \
+            --revision 6a5829f5079c66e78d911e06fe21931cc00232f7
           uvx --from huggingface-hub hf download furiosa-ai/Qwen3-8B-FP8 \
             --revision 7219d1f03ad971c5bff7d3310c6b16a5882809f9 --include 'config.json'
           uvx --from huggingface-hub hf download mistralai/Mistral-7B-v0.1 \
             --revision 27d67f1b5f57dc0953326b2601d68371d40ea8da --include 'config.json' --include 'tokenizer*'
           uvx --from huggingface-hub hf download hf-internal-testing/tiny-random-MambaForCausalLM \
             --revision 37d9497313482d89fc4fdd3f5f12163a1f12be7a --include 'config.json'
+          uvx --from huggingface-hub hf download Qwen/Qwen3-8B \
+            --revision b968826d9c46dd6066d109eabc6255188de91218 --include 'config.json'
+          uvx --from huggingface-hub hf download RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic \
+            --revision 442e7f522277df12f53d63e8384087af31fbfc4b --include 'config.json'
+      - name: Download Rust test archive from S3
+        if: inputs.archive-source == 's3'
+        run: >-
+          uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION"
+          "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
+          rust.tar.zst --only-show-errors
       - name: Download Rust test archive
+        if: inputs.archive-source == 'artifact'
         uses: actions/download-artifact@v4
         with:
           name: build-rust
+      - name: Verify Rust test archive exists
+        run: |
+          if [[ ! -s rust.tar.zst ]]; then
+            echo '::error::Downloaded Rust test archive is missing or empty.' >&2
+            exit 1
+          fi
       - name: Download wheels
         uses: actions/download-artifact@v4
         with:
@@ -127,13 +181,16 @@ jobs:
           purelib=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
           export LD_LIBRARY_PATH="${libdir}:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
           [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
+          rust_exclude=$(jq -r '.rust_exclude' "$RUNNER_TEMP/selection.json")
           status=0
           for n in 1 2 4 8; do
             class="test(/::chips$n::/)"
             empty=()
             if (( n == 1 )); then class='not test(/::chips(2|4|8)::/)'; else empty=(--no-tests=pass); fi
-            FURIOSA_TEST_CHIPS=$n cargo nextest run --profile ci --archive-file rust.tar.zst \
-              --workspace-remap . --test-threads "$((10#$CHIPS / n))" "${empty[@]}" -E "$class" || status=$?
+            filter="$class"
+            if [[ -n $rust_exclude ]]; then filter="($class) & ($rust_exclude)"; fi
+            cargo nextest run --profile ci --archive-file rust.tar.zst \
+              --workspace-remap . --test-threads "$((10#$CHIPS / n))" "${empty[@]}" -E "$filter" || status=$?
           done
           if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
           exit "$status"
@@ -141,15 +198,18 @@ jobs:
       - name: Run vLLM device tests
         id: vllm
         if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
-        timeout-minutes: 20
+        timeout-minutes: 35
         env:
           CHIPS: ${{ steps.env.outputs.chips }}
           HF_HUB_OFFLINE: '1'
-          SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: if-necessary-or-explicit
         run: |
           [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
+          scope='${{ inputs.scope }}'
+          models=$(jq -r '.models_csv' "$RUNNER_TEMP/selection.json")
+          selection_args=(--scope "$scope")
+          if [[ $scope == pr && -n $models ]]; then selection_args+=(--models "$models"); fi
           uv venv --python 3.11 .venv-vllm
           uv pip install --python .venv-vllm/bin/python products/furiosa_opt_engine-*.whl \
             "$(compgen -G 'products/furiosa_opt_vllm-*.whl')[test]"
@@ -159,8 +219,8 @@ jobs:
             marker="chips$n"
             (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
             code=0
-            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((10#$CHIPS / n))" --max-worker-restart=0 \
-              --dist loadgroup --durations=15 integrations/furiosa-opt-vllm/tests || code=$?
+            pytest --chips "$n" "${selection_args[@]}" -m "$marker" -n "$((10#$CHIPS / n))" \
+              --max-worker-restart=0 --dist loadgroup --durations=15 integrations/furiosa-opt-vllm/tests || code=$?
             # A class above one chip may have no tests; an empty one-chip class is a failure.
             (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
           done
@@ -170,15 +230,18 @@ jobs:
       - name: Run SGLang device tests
         id: sglang
         if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
-        timeout-minutes: 20
+        timeout-minutes: 35
         env:
           CHIPS: ${{ steps.env.outputs.chips }}
           HF_HUB_OFFLINE: '1'
-          SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: allow
         run: |
           [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
+          scope='${{ inputs.scope }}'
+          models=$(jq -r '.models_csv' "$RUNNER_TEMP/selection.json")
+          selection_args=(--scope "$scope")
+          if [[ $scope == pr && -n $models ]]; then selection_args+=(--models "$models"); fi
           uv venv --python 3.11 .venv-sglang
           uv pip install --python .venv-sglang/bin/python products/furiosa_opt_engine-*.whl \
             "$(compgen -G 'products/furiosa_opt_sglang-*.whl')[test]"
@@ -188,8 +251,8 @@ jobs:
             marker="chips$n"
             (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
             code=0
-            FURIOSA_TEST_CHIPS=$n pytest -m "$marker" -n "$((10#$CHIPS / n))" --max-worker-restart=0 \
-              --dist loadgroup --durations=15 integrations/furiosa-opt-sglang/tests || code=$?
+            pytest --chips "$n" "${selection_args[@]}" -m "$marker" -n "$((10#$CHIPS / n))" \
+              --max-worker-restart=0 --dist loadgroup --durations=15 integrations/furiosa-opt-sglang/tests || code=$?
             # A class above one chip may have no tests; an empty one-chip class is a failure.
             (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
           done

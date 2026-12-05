@@ -6,6 +6,9 @@ inputs:
   scope:
     description: '`pr` downloads its subset; `nightly` downloads every checkpoint.'
     required: true
+  models:
+    description: Comma-separated model IDs to download; overrides `scope` when set.
+    default: ''
   checkpoint:
     description: Limit the download to this checkpoint when set.
     default: ''
@@ -15,14 +18,34 @@ runs:
     - name: Download pinned checkpoints and references
       shell: bash
       env:
-        SCOPE: ${{ inputs.scope }}
-        CHECKPOINT: ${{ inputs.checkpoint }}
         GH_TOKEN: ${{ github.token }}
       run: |
-        selected=$(jq -c '.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
-          | select(env.CHECKPOINT == "" or .id == env.CHECKPOINT)' docs/models/inventory.json)
+        scope='${{ inputs.scope }}'
+        models='${{ inputs.models }}'
+        checkpoint='${{ inputs.checkpoint }}'
+        if [[ ! $scope =~ ^(pr|nightly)$ ]]; then
+          echo "::error::Invalid scope '$scope' (expected pr or nightly)." >&2
+          exit 1
+        fi
+        if [[ -n $checkpoint ]]; then
+          selected=$(jq -c --arg checkpoint "$checkpoint" '.models[] | select(.id == $checkpoint)' docs/models/inventory.json)
+        elif [[ -n $models ]]; then
+          unknown=$(jq -r --arg models "$models" '
+            ([.models[].id]) as $known
+            | ($models | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | unique)
+            | map(select(. as $id | ($known | index($id)) == null)) | join(", ")' docs/models/inventory.json)
+          if [[ -n $unknown ]]; then
+            echo "::error::Unknown inventory checkpoints: $unknown" >&2
+            exit 1
+          fi
+          selected=$(jq -c --arg models "$models" '
+            ($models | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | unique) as $wanted
+            | .models[] | select(.id as $id | ($wanted | index($id)) != null)' docs/models/inventory.json)
+        else
+          selected=$(jq -c --arg scope "$scope" '.models[] | select($scope == "nightly" or .scope == $scope)' docs/models/inventory.json)
+        fi
         if [ -z "$selected" ]; then
-          echo "::error::No inventory checkpoints matched scope='$SCOPE' checkpoint='$CHECKPOINT'." >&2
+          echo "::error::No inventory checkpoints matched scope='$scope' models='$models' checkpoint='$checkpoint'." >&2
           exit 1
         fi
         hub="${HF_HOME:?}/hub"

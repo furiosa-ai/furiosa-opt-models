@@ -7,7 +7,7 @@ The engine refuses tensor degrees it has no build for when it loads the model.
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from conftest import revision_of, task_rows
+from conftest import revision_of, row_of, task_rows
 
 if TYPE_CHECKING:
     from conftest import Options
@@ -61,7 +61,7 @@ def test_runs_each_data_parallel_replica_in_one_process() -> None:
 @pytest.mark.feature("Data parallelism")
 @pytest.mark.parametrize(
     "row",
-    [next(row for row in task_rows(TASK) if row["id"] == "Qwen/Qwen3-0.6B")],
+    [row_of("Qwen/Qwen3-0.6B")],
     ids=["Qwen/Qwen3-0.6B"],
     scope="module",
 )

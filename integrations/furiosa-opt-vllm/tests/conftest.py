@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Requi
 
 import pytest
 from integrations.features import mark_unsupported
+from integrations.selection import filter_rows
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -93,6 +94,8 @@ class Row(TypedDict):
     thinking: NotRequired[bool]
     tools: NotRequired[str]
     quantization: NotRequired[dict[str, list[str]]]
+    paths: NotRequired[list[str]]
+    rust_tests: NotRequired[list[str]]
 
 
 class Inventory(TypedDict):
@@ -124,9 +127,6 @@ INVENTORY: Final = TypeAdapter(Inventory).validate_json(
     (Path(__file__).resolve().parents[3] / "docs/models/inventory.json").read_bytes()
 )
 REVISIONS: Final[dict[str, str]] = {row["id"]: row["revision"] for row in INVENTORY["models"]}
-INVENTORY["models"] = [
-    row for row in INVENTORY["models"] if os.getenv("SCOPE") != "pr" or row["scope"] == "pr"
-]
 # A flag's value, where it is JSON.
 JSON: Final = TypeAdapter[JsonValue](JsonValue)
 
@@ -134,6 +134,11 @@ JSON: Final = TypeAdapter[JsonValue](JsonValue)
 def revision_of(checkpoint: str) -> str:
     """The immutable commit SHA pinned in the inventory for `checkpoint`."""
     return REVISIONS[checkpoint]
+
+
+def row_of(checkpoint: str) -> Row:
+    """The inventory row pinned for `checkpoint`."""
+    return next(row for row in INVENTORY["models"] if row["id"] == checkpoint)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -158,8 +163,8 @@ def pytest_sessionstart() -> None:
 
 
 def task_rows(task: str) -> list[Row]:
-    """Scoped inventory rows for `task`."""
-    return [row for row in INVENTORY["models"] if row["task"] == task]
+    """Selected inventory rows for `task`."""
+    return [row for row in filter_rows(INVENTORY["models"]) if row["task"] == task]
 
 
 def row_flags(row: Row) -> list[str]:

@@ -1,23 +1,22 @@
-import os
 import re
 from pathlib import Path
 from typing import Final
 
 _NODE: Final = re.compile(r"^npu([0-9]+)mgmt$")
 _WORKER: Final = re.compile(r"^gw([0-9]+)$")
+_DEFAULT_DEVICES: Final = Path("/dev/rngd")
 
 
-def installed(devices: Path | None = None) -> list[int]:
+def installed(devices: Path = _DEFAULT_DEVICES) -> list[int]:
     """Numerically sorted chip indices exposed under `devices` (default `/dev/rngd`)."""
-    root = Path(os.environ.get("RNGD_DEVICES", "/dev/rngd")) if devices is None else devices
-    if not root.is_dir():
+    if not devices.is_dir():
         return []
     return sorted(
-        int(match.group(1)) for entry in root.iterdir() if (match := _NODE.match(entry.name))
+        int(match.group(1)) for entry in devices.iterdir() if (match := _NODE.match(entry.name))
     )
 
 
-def share(worker: str, size: int, devices: Path | None = None) -> list[int]:
+def share(worker: str, size: int, devices: Path = _DEFAULT_DEVICES) -> list[int]:
     """The installed chips of xdist worker `gwK`: installed[K*size : (K+1)*size]."""
     if size < 1:
         raise ValueError(f"chip count must be at least 1, got {size}")

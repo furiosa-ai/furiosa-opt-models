@@ -6,21 +6,31 @@ from pathlib import Path, PurePath
 from typing import Final, cast
 
 import pytest
-from integrations.visible import installed, share
+from integrations import selection, visible
 
 _CHIP_MARKS: Final = ("chips2", "chips4", "chips8")
 _ORDER_PLUGIN: Final = "furiosa-group-order"
 
-# An xdist worker sees only its share of the chips, from before any framework loads.
-if worker := os.environ.get("PYTEST_XDIST_WORKER"):
-    if devices := installed():
-        size = int(os.environ.get("FURIOSA_TEST_CHIPS", "1"))
-        chips = share(worker, size)
-        if len(chips) != size:
-            raise RuntimeError(
-                f"xdist worker {worker} requires {size} chips from {devices}, got {chips}"
-            )
-        os.environ["FURIOSA_VISIBLE_CHIPS"] = ",".join(map(str, chips))
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    group = parser.getgroup("furiosa")
+    group.addoption(
+        "--chips",
+        type=int,
+        default=1,
+        help="RNGD chips assigned to each xdist worker",
+    )
+    group.addoption(
+        "--scope",
+        choices=("pr", "nightly"),
+        default="nightly",
+        help="inventory scope to run",
+    )
+    group.addoption(
+        "--models",
+        default="",
+        help="comma-separated inventory model IDs to run",
+    )
 
 
 def _effective_group(item: pytest.Item) -> str | None:
@@ -50,7 +60,31 @@ class _GroupOrder:
         items[:] = [item for bucket in buckets for item in bucket]
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
+    size = cast("int", config.getoption("--chips", default=1))
+    if size < 1:
+        raise pytest.UsageError(f"--chips must be a positive integer, got {size}")
+    raw_scope = cast("str", config.getoption("--scope", default="nightly"))
+    raw_models = cast("str", config.getoption("--models", default=""))
+    try:
+        scope = selection.parse_scope(raw_scope)
+        known = frozenset(entry.id for entry in selection.load_inventory().models)
+        models = selection.parse_models(raw_models, known=known)
+    except ValueError as error:
+        raise pytest.UsageError(str(error)) from error
+    _ = selection.configure(scope, models)
+
+    # An xdist worker sees only its share of the chips, from before any test module imports.
+    if worker := os.environ.get("PYTEST_XDIST_WORKER"):
+        if devices := visible.installed():
+            chips = visible.share(worker, size)
+            if len(chips) != size:
+                raise RuntimeError(
+                    f"xdist worker {worker} requires {size} chips from {devices}, got {chips}"
+                )
+            os.environ["FURIOSA_VISIBLE_CHIPS"] = ",".join(map(str, chips))
+
     if not config.pluginmanager.hasplugin("xdist"):
         config.addinivalue_line(
             "markers", "xdist_group(name): run marked tests on one xdist worker"

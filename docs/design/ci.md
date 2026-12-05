@@ -28,7 +28,8 @@ A change lands only on the promise of the merge queue's tree.
 - **The merge queue runs every required check.**
   A pull request is checked at its head, so a change that compiles alone can still break main against a caller another change added meanwhile; only the merge group checks the tree that lands.
 - **A scope selects inventory coverage, not an event.**
-  `pr` covers the [model inventory](../models/inventory.json) rows that every pull request can afford; `nightly` covers all of them.
+  `pr` selects models dynamically from the git diff against the [model inventory](../models/inventory.json)'s per-model `paths`: a model-only diff runs only the touched models across both `test` and `bench`, a shared diff runs the `pr` defaults (`Qwen/Qwen3-0.6B` and `Qwen/Qwen3-8B`) union any touched models, and a docs-only diff skips `bench` while keeping the `pr` defaults for `test`.
+  Unselected models' Rust integration tests (`rust_tests`) are excluded on `pr`, while all unit and shared tests still run; `nightly` covers every inventory row and every Rust test.
   The long workloads run nightly rather than weekly so regressions are caught daily instead of up to a week later.
 - **Measurements do not gate.**
   The merge queue does not measure, and the `bench` label only decides whether a pull request is measured.
@@ -50,11 +51,11 @@ The cost is wall time, as an author sees it: until a pull request is green, from
 - **Tests run in passes by chip class.**
   A test's chip count N, one of 1, 2, 4 or 8, is its `chipsN` Rust module or pytest marker, and an unmarked test takes one chip.
   A step runs one pass per class N up to the pod's chip count, each with `chips / N` concurrent workers, and worker `k` sees `installed[k*N : (k+1)*N]` as `FURIOSA_VISIBLE_CHIPS`, where `installed` lists the indices of `/dev/rngd/npu<i>mgmt` in numeric order.
-  Rust gets its share from the `visible` nextest wrapper, and Python from `integrations/conftest.py` in each xdist worker.
+  Rust gets its share from the per-class nextest wrappers (`chips1`, `chips2`, `chips4`, `chips8`, invoking `.config/visible <N>`), and Python from `integrations/conftest.py` via `--chips <N>` in each xdist worker (with `--scope` and `--models` selecting inventory rows).
   The same hook groups Python tests by module and module-scoped fixture parameters for xdist's `loadgroup` scheduler, so tests sharing a module-scoped server or model stay on one worker while distinct configurations and standalone tests run in parallel.
 - **One store in S3, shared across pull requests and events.**
   GitHub's cache was rejected: a pull request's saves reach that pull request alone.
-  S3 shares `kernels/` and `sccache/` across runs; within one run, `build` hands its Rust test archive (`build-rust`) and wheels (`build-wheel`) to downstream jobs through GitHub Actions artifacts.
+  S3 shares `kernels/` and `sccache/` across runs; on trusted runs, `build` also uploads its Rust test archive to `tmp/<run>-<attempt>/rust.tar.zst` in S3 for fast regional handoff, while wheels (`build-wheel`) and fork Rust test archives (`build-rust`) move through GitHub Actions artifacts.
 - **Every trusted run writes, commit by commit.**
   A later push of the same pull request, a stacked pull request and the merge queue then reuse what an earlier run compiled.
 - **The engine's tests and the wheel share kernels.**
@@ -73,7 +74,7 @@ A result counts only if code we trust produced it from a step that finished.
   `build / compiler` resolves the runner image tag to one immutable OCI digest once per run, reads the expected SHA-256 digest of the verbatim upstream compiler tarball for the pinned `furiosa-opt-std` commit from `SHA256SUMS` on every run, and verifies any cached mirror or fresh download against that digest (`build/toolchain` verifies the downloaded tarball again before extraction).
   Plugin wheel builds constrain their PEP 517 build backends with `--force-pep517`, every build, test, bench and publish job verifies its checked-out commit matches the requested 40-hex `ref`, and checkpoint downloads require pinned 40-hex revisions from `docs/models/inventory.json`.
 - **Forks read, never write.**
-  A fork's run gets no secrets and its code produced whatever it would store, so it reads the S3 store anonymously, carries any unpublished compiler or SDK archive only as a same-run GitHub artifact, and compiles on a miss.
+  A fork's run gets no secrets and its code produced whatever it would store, so it reads the S3 store anonymously, carries any unpublished compiler, SDK, or Rust test archive only as a same-run GitHub artifact, and compiles on a miss.
 - **A fork is reported by main's code.**
   `report.yml` runs on `workflow_run` with main's code, holds the keys, and reads the fork's artifacts as data.
 - **A step passes only with its output.**
@@ -100,7 +101,7 @@ This index lists each workflow file and action directory (supporting data sits b
 ```
 
 - The first row of `workflows/` holds the only files with events; `ci.yml` calls the pipelines on the second row, and they call the rest.
-- `docs/models/inventory.json` lists the checkpoints and workloads the entries cover.
+- `docs/models/inventory.json` lists the checkpoints, workloads, owned `paths`, and `rust_tests` that `integrations/selection.py` uses to select models and filters.
 - `test.yml` has one RNGD job, with Rust, vLLM and SGLang test steps in that order, followed by the aggregate `run` job.
 
 A step's data sits beside it: wheel build constraints in `build/toolchain/`, the dashboard definitions in `report/dashboard/`, the job image's Dockerfile in `runner/image/`.

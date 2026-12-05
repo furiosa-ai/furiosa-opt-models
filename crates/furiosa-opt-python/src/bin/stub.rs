@@ -4,6 +4,23 @@ use pyo3_stub_gen::pyproject::PyProject;
 use std::{env, fs, io, path::Path, process::Command};
 
 fn main() -> pyo3_stub_gen::Result<()> {
+    let mut ruff = None;
+    let mut arguments = env::args_os().skip(1);
+    while let Some(argument) = arguments.next() {
+        if argument == "--ruff" {
+            let value = arguments
+                .next()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| io::Error::other("--ruff requires a program path"))?;
+            ruff = Some(value);
+        } else {
+            return Err(io::Error::other(format!(
+                "unexpected argument: {}",
+                argument.to_string_lossy()
+            ))
+            .into());
+        }
+    }
     let info = furiosa_opt_python::stub_info()?;
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     // The wheel's pyproject sits in the engine's directory and builds this package.
@@ -78,7 +95,6 @@ fn main() -> pyo3_stub_gen::Result<()> {
         paths.push(path);
     }
     let root = manifest.join("../..");
-    let ruff = env::var_os("RUFF").filter(|value| !value.is_empty());
     for args in [&["format"][..], &["check", "--fix"][..], &["format"][..]] {
         let mut command = match &ruff {
             Some(program) => Command::new(program),

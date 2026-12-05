@@ -6,10 +6,12 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
+      base: {description: Base commit SHA for changed-file model selection., type: string, default: ''}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
       image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
+      archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, required: true}
 
 permissions: {contents: read, packages: read}
 
@@ -21,45 +23,72 @@ defaults:
 env:
   GH_TOKEN: ${{ github.token }}
   TOOLCHAIN: nightly-2026-05-01
+  CACHE_URI: ${{ vars.CACHE_URI }}
+  AWS_REGION: ap-northeast-2
   HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
   FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
   UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
   XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
-  SCOPE: ${{ inputs.scope }}
 
 jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
       served: ${{ steps.plan.outputs.served }}
+      forward-models: ${{ steps.plan.outputs.forward-models }}
+      forward-filter: ${{ steps.plan.outputs.forward-filter }}
     steps:
       - name: Check out inventory
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+          fetch-depth: ${{ inputs.base != '' && 0 || 1 }}
       - name: Validate inputs and checked-out commit
         env:
           REF: ${{ inputs.ref }}
         run: |
+          scope='${{ inputs.scope }}'
+          base='${{ inputs.base }}'
+          archive_source='${{ inputs.archive-source }}'
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
             exit 1
           fi
-          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
-            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
+          if [[ -n $base && ! $base =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid base commit '$base' (expected empty or 40-hex SHA)." >&2
             exit 1
           fi
-      - name: Select serving checkpoints
+          if [[ ! $scope =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$scope' (expected pr or nightly)." >&2
+            exit 1
+          fi
+          if [[ ! $archive_source =~ ^(s3|artifact)$ ]]; then
+            echo "::error::Invalid archive-source '$archive_source'." >&2
+            exit 1
+          fi
+          if [[ $archive_source == s3 && -z $CACHE_URI ]]; then
+            echo "::error::archive-source is 's3' but CACHE_URI is empty." >&2
+            exit 1
+          fi
+      - name: Select benchmark checkpoints
         id: plan
         run: |
-          # Within a task, a checkpoint that shares kernels also shares serving measurements.
-          echo "served=$(jq -c '
-            . as $inventory | [.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
-            | select($inventory.tasks[.task].serving[env.SCOPE] | length > 0) | . as $row
-            | select(all($inventory.models[] | select(.id == $row.measured_as); .task != $row.task))
-            | .id]' docs/models/inventory.json)" >> "$GITHUB_OUTPUT"
+          scope='${{ inputs.scope }}'
+          base='${{ inputs.base }}'
+          ref='${{ inputs.ref }}'
+          args=(--scope "$scope")
+          if [[ -n $base ]]; then
+            git cat-file -e "$base^{commit}" 2>/dev/null || git fetch --no-tags origin "$base"
+            args+=(--base "$base" --head "$ref")
+          fi
+          plan=$(python3 -m integrations.selection "${args[@]}")
+          echo "served=$(jq -c '.served' <<< "$plan")" >> "$GITHUB_OUTPUT"
+          echo "forward-models=$(jq -r '.forward_models_csv' <<< "$plan")" >> "$GITHUB_OUTPUT"
+          echo "forward-filter=$(jq -r '.forward_filter' <<< "$plan")" >> "$GITHUB_OUTPUT"
 
   kernel-forward:
+    needs: plan
+    if: needs.plan.outputs.forward-filter != ''
     runs-on: furiosa-opt-models-rngd4-container
     container:
       image: ${{ inputs.image }}
@@ -78,12 +107,14 @@ jobs:
           IMAGE: ${{ inputs.image }}
           SDK_SOURCE: ${{ inputs.sdk-source }}
         run: |
+          scope='${{ inputs.scope }}'
+          archive_source='${{ inputs.archive-source }}'
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
             exit 1
           fi
-          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
-            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
+          if [[ ! $scope =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$scope' (expected pr or nightly)." >&2
             exit 1
           fi
           if [[ ! $IMAGE =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]; then
@@ -92,6 +123,14 @@ jobs:
           fi
           if [[ ! $SDK_SOURCE =~ ^(release|artifact)$ ]]; then
             echo "::error::Invalid sdk-source '$SDK_SOURCE'." >&2
+            exit 1
+          fi
+          if [[ ! $archive_source =~ ^(s3|artifact)$ ]]; then
+            echo "::error::Invalid archive-source '$archive_source'." >&2
+            exit 1
+          fi
+          if [[ $archive_source == s3 && -z $CACHE_URI ]]; then
+            echo "::error::archive-source is 's3' but CACHE_URI is empty." >&2
             exit 1
           fi
       - name: Install SDK
@@ -111,23 +150,33 @@ jobs:
         uses: ./.github/actions/test/checkpoints
         with:
           scope: ${{ inputs.scope }}
+          models: ${{ needs.plan.outputs.forward-models }}
+      - name: Download Rust test archive from S3
+        if: inputs.archive-source == 's3'
+        run: >-
+          uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION"
+          "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
+          rust.tar.zst --only-show-errors
       - name: Download Rust test archive
+        if: inputs.archive-source == 'artifact'
         uses: actions/download-artifact@v4
         with:
           name: build-rust
-      - name: Select forward tests and locate libpython
-        id: forward
+      - name: Verify Rust test archive exists
         run: |
-          cases=$(jq -er '[.models[] | select(env.SCOPE == "nightly" or .scope == env.SCOPE)
-            | .forward // empty | "test(=\(.))"] | select(length > 0) | join(" | ")' docs/models/inventory.json)
-          echo "cases=$cases" >> "$GITHUB_OUTPUT"
-          echo "lib=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}" >> "$GITHUB_OUTPUT"
+          if [[ ! -s rust.tar.zst ]]; then
+            echo '::error::Downloaded Rust test archive is missing or empty.' >&2
+            exit 1
+          fi
+      - name: Locate libpython
+        id: forward
+        run: echo "lib=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}" >> "$GITHUB_OUTPUT"
       - name: Measure forward tests
         env:
-          CASES: ${{ steps.forward.outputs.cases }}
+          CASES: ${{ needs.plan.outputs.forward-filter }}
           LD_LIBRARY_PATH: ${{ steps.forward.outputs.lib }}
           FURIOSA_OPT_PROFILE: info
-        run: cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 1 -E "test(/_forward$/) & ($CASES)"
+        run: cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 1 -E "$CASES"
       - name: Upload forward traces
         uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -164,12 +213,13 @@ jobs:
           REF: ${{ inputs.ref }}
           IMAGE: ${{ inputs.image }}
         run: |
+          scope='${{ inputs.scope }}'
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
             exit 1
           fi
-          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
-            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
+          if [[ ! $scope =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$scope' (expected pr or nightly)." >&2
             exit 1
           fi
           if [[ ! $IMAGE =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]; then
@@ -203,10 +253,11 @@ jobs:
           CHECKPOINT: ${{ matrix.checkpoint }}
           VLLM_ENABLE_V1_MULTIPROCESSING: '0'
         run: |
+          scope='${{ inputs.scope }}'
           inventory=docs/models/inventory.json
           row=$(jq -cer --arg id "$CHECKPOINT" '.models[] | select(.id == $id)' "$inventory")
           task=$(jq -cer --argjson row "$row" '.tasks[$row.task]' "$inventory")
-          workloads=$(jq -c '.serving[env.SCOPE][]' <<< "$task")
+          workloads=$(jq -c --arg scope "$scope" '.serving[$scope][]' <<< "$task")
           rev=$(jq -er '.revision' <<< "$row")
           if [[ ! $rev =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Expected 40-hex revision for $CHECKPOINT in $inventory, got '$rev'." >&2

@@ -27,18 +27,25 @@ from typing_extensions import TypedDict
 if TYPE_CHECKING:
     import torch
 
+
+def _selected_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    try:
+        from integrations.selection import filter_rows
+    except ModuleNotFoundError:
+        return list(rows)
+    return filter_rows(rows)
+
+
 INVENTORY: dict[str, Any] = json.loads(
     (Path(__file__).resolve().parents[3] / "docs/models/inventory.json").read_text()
 )
 REVISIONS: Final[dict[str, str]] = {row["id"]: row["revision"] for row in INVENTORY["models"]}
-INVENTORY["models"] = [
-    row for row in INVENTORY["models"] if os.getenv("SCOPE") != "pr" or row["scope"] == "pr"
-]
-TEXT = [row for row in INVENTORY["models"] if row["task"] == "text"]
-EMBEDDING = [row for row in INVENTORY["models"] if row["task"] == "embedding"]
-RERANKING = [row for row in INVENTORY["models"] if row["task"] == "reranking"]
-CLASSIFICATION = [row for row in INVENTORY["models"] if row["task"] == "classification"]
-DEFAULT = next(row for row in TEXT if row["id"] == "Qwen/Qwen3-1.7B")
+DEFAULT = next(row for row in INVENTORY["models"] if row["id"] == "Qwen/Qwen3-0.6B")
+SELECTED = _selected_rows(INVENTORY["models"])
+TEXT = [row for row in SELECTED if row["task"] == "text"]
+EMBEDDING = [row for row in SELECTED if row["task"] == "embedding"]
+RERANKING = [row for row in SELECTED if row["task"] == "reranking"]
+CLASSIFICATION = [row for row in SELECTED if row["task"] == "classification"]
 WATERMARK_KEY = "0x5eed"
 WATERMARKED = DEFAULT | {
     "flags": [
@@ -314,7 +321,7 @@ def server(
     """Serve one inventory row and yield a handle exposing its row and JSON request callable.
 
     `request.param` is the row, optionally with `disable_radix_cache` and SGLang `flags` that
-    override the defaults; tests that pass none share a Qwen3-1.7B server. The row's flags that
+    override the defaults; tests that pass none share a Qwen3-0.6B server. The row's flags that
     mean the same in SGLang are passed on; the task flags are vLLM's. A test that starts its own
     server stops this one, which starts again for the next request.
     """
@@ -570,7 +577,7 @@ def test_bounds_context_by_the_window(
     """A context one position past the decoder's window stops the server, naming the window, even
     where SGLang allows a context past the checkpoint's own; the window itself serves."""
     monkeypatch.setenv("SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN", "1")
-    # Qwen3-1.7B's decoder is compiled for 131072 positions.
+    # Qwen3-0.6B's decoder is compiled for 131072 positions.
     past = DEFAULT | {"flags": ["--context-length", "131073"]}
     log = chips.refusal(tmp_path_factory, past)
     assert "furiosa-opt-sglang requires context_length at most 131072" in log
@@ -825,7 +832,7 @@ def test_chat_completion(server: Callable[..., HTTPResponse]) -> None:
     with server(
         "/v1/chat/completions",
         {
-            "model": "Qwen/Qwen3-1.7B",
+            "model": DEFAULT["id"],
             "messages": [{"role": "user", "content": "What is 2+2?"}],
             "temperature": 0,
             "max_tokens": 16,

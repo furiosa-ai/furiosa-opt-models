@@ -151,18 +151,31 @@ def collect_nightly(
     *,
     cwd: Path = REPO_ROOT,
 ) -> list[CollectedItem]:
-    """Collect `targets` under `SCOPE=nightly` via `--collect-only`; does not execute tests."""
+    """Collect `targets` under `--scope=nightly` via `--collect-only`; does not execute tests."""
     env = {
         key: value
         for key, value in os.environ.items()
         if key not in {"PYTEST_XDIST_WORKER", "PYTEST_CURRENT_TEST", "PYTEST_ADDOPTS"}
     }
-    env["SCOPE"] = "nightly"
     if cwd != REPO_ROOT:
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{existing}{os.pathsep}{REPO_ROOT}" if existing else str(REPO_ROOT)
+    integrations_root = (REPO_ROOT / "integrations").resolve()
+    under_integrations = bool(targets) and all(
+        (cwd / target).resolve().is_relative_to(integrations_root) for target in targets
+    )
+    extra_args = ["--scope=nightly"]
+    if not under_integrations:
+        extra_args = ["-p", "integrations.conftest", *extra_args]
     result = subprocess.run(
-        [sys.executable, "-c", _COLLECT_SCRIPT, str(output), *(str(t) for t in targets)],
+        [
+            sys.executable,
+            "-c",
+            _COLLECT_SCRIPT,
+            str(output),
+            *extra_args,
+            *(str(t) for t in targets),
+        ],
         cwd=cwd,
         env=env,
         capture_output=True,

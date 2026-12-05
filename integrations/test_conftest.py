@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -178,7 +179,19 @@ def test_xdist_two_workers_group_matching_parameters_with_shared_display_id(tmp_
     repo_root = Path(__file__).resolve().parents[1]
     log_file = tmp_path / "events.log"
     _ = (tmp_path / "conftest.py").write_text(
-        "from integrations.conftest import pytest_configure, pytest_collection_modifyitems\n"
+        dedent(
+            """
+            from pathlib import Path
+            from integrations import visible
+            from integrations.conftest import (
+                pytest_addoption,
+                pytest_collection_modifyitems,
+                pytest_configure,
+            )
+
+            visible.installed = lambda devices=Path("/dev/rngd"): []
+            """
+        )
     )
     _ = (tmp_path / "test_xdist_groups.py").write_text(
         dedent(
@@ -219,7 +232,6 @@ def test_xdist_two_workers_group_matching_parameters_with_shared_display_id(tmp_
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(repo_root)
-    env["RNGD_DEVICES"] = str(tmp_path / "absent")
     result = subprocess.run(
         [
             sys.executable,
@@ -324,3 +336,97 @@ def test_orders_keyword_and_stacked_xdist_group_marks_contiguously(tmp_path: Pat
         "test_bare_first",
         "test_bare_second",
     ]
+
+
+def test_cli_options_configure_scope_models_and_chips(tmp_path: Path) -> None:
+    """`--chips`, `--scope`, and `--models` configure selection before test modules import."""
+    repo_root = Path(__file__).resolve().parents[1]
+    _ = (tmp_path / "conftest.py").write_text(
+        dedent(
+            """
+            from pathlib import Path
+            from integrations import visible
+            from integrations.conftest import (
+                pytest_addoption,
+                pytest_collection_modifyitems,
+                pytest_configure,
+            )
+
+            visible.installed = lambda devices=Path("/dev/rngd"): []
+            """
+        )
+    )
+    _ = (tmp_path / "test_options.py").write_text(
+        dedent(
+            """
+            import json
+            from pathlib import Path
+            import pytest
+            from integrations.selection import active, filter_rows
+
+            rows_path = Path(__file__).resolve().with_name("rows.json")
+            INVENTORY = json.loads(rows_path.read_text())
+            SELECTED = [row["id"] for row in filter_rows(INVENTORY)]
+
+            @pytest.mark.parametrize("model_id", SELECTED)
+            def test_selected(model_id):
+                assert model_id in SELECTED
+
+            def test_active():
+                assert active().scope in ("pr", "nightly")
+            """
+        )
+    )
+    _ = (tmp_path / "rows.json").write_text(
+        json.dumps(
+            [
+                {"id": "Qwen/Qwen3-0.6B", "scope": "pr"},
+                {"id": "Qwen/Qwen3-8B", "scope": "pr"},
+                {"id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "scope": "nightly"},
+            ]
+        )
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root)
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                str(tmp_path / "test_options.py"),
+                "--collect-only",
+                "-q",
+                "-o",
+                "addopts=",
+                "-p",
+                "no:cacheprovider",
+                "-p",
+                "no:xdist",
+                *args,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    pr_run = run("--scope=pr", "--chips=2")
+    assert pr_run.returncode == 0, pr_run.stdout + pr_run.stderr
+    assert "test_selected[Qwen/Qwen3-0.6B]" in pr_run.stdout
+    assert "test_selected[Qwen/Qwen3-8B]" in pr_run.stdout
+    assert "nvidia/Llama-3.1-8B-Instruct-NVFP4" not in pr_run.stdout
+
+    models_run = run("--scope=pr", "--models=nvidia/Llama-3.1-8B-Instruct-NVFP4")
+    assert models_run.returncode == 0, models_run.stdout + models_run.stderr
+    assert "test_selected[nvidia/Llama-3.1-8B-Instruct-NVFP4]" in models_run.stdout
+    assert "Qwen/Qwen3-0.6B" not in models_run.stdout
+
+    bad_chips = run("--chips=0")
+    assert bad_chips.returncode != 0
+    assert "--chips must be a positive integer" in bad_chips.stderr + bad_chips.stdout
+
+    bad_model = run("--models=unknown/Does-Not-Exist")
+    assert bad_model.returncode != 0
+    assert "unknown inventory models" in bad_model.stderr + bad_model.stdout

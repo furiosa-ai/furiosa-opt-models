@@ -22,6 +22,7 @@ jobs:
       scope: nightly
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
+      archive-source: ${{ needs.build.outputs.archive-source }}
 
   bench:
     needs: build
@@ -32,6 +33,7 @@ jobs:
       scope: nightly
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
+      archive-source: ${{ needs.build.outputs.archive-source }}
 
   report:
     needs: [test, bench]

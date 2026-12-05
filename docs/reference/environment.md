@@ -20,6 +20,8 @@ Framework variables, such as vLLM's, keep their framework's meaning.
 
 ## Tests
 
+Test scope, model filtering, and worker chip counts are passed as CLI options (`--scope`, `--models`, `--chips` for pytest; `--ruff` for the stub generator) rather than environment variables.
+
 | Variable | Effect |
 | --- | --- |
 | `FURIOSA_OPT_REFERENCES` | Local directory of [reference outputs](../develop/testing.md#reference-outputs), each in `<directory>/<tag>`. Inventory tests use their row's tag. The opt-in [H3 reference tests](../develop/testing.md#h3-reference-tests) use the private tag `MiniMaxAI--MiniMax-H3@42ed227` and validate the captured checkpoint identity, workload, and file hashes. |

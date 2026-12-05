@@ -1,11 +1,32 @@
 experimental = ["wrapper-scripts"]
 
-[scripts.wrapper.visible]
-command = { command-line = ".config/visible", relative-to = "workspace-root" }
+[scripts.wrapper.chips1]
+command = { command-line = [".config/visible", "1"], relative-to = "workspace-root" }
+
+[scripts.wrapper.chips2]
+command = { command-line = [".config/visible", "2"], relative-to = "workspace-root" }
+
+[scripts.wrapper.chips4]
+command = { command-line = [".config/visible", "4"], relative-to = "workspace-root" }
+
+[scripts.wrapper.chips8]
+command = { command-line = [".config/visible", "8"], relative-to = "workspace-root" }
 
 [profile.ci]
 fail-fast = false
 
 [[profile.ci.scripts]]
-filter = 'all()'
-run-wrapper = 'visible'
+filter = 'not test(/::chips(2|4|8)::/)'
+run-wrapper = 'chips1'
+
+[[profile.ci.scripts]]
+filter = 'test(/::chips2::/)'
+run-wrapper = 'chips2'
+
+[[profile.ci.scripts]]
+filter = 'test(/::chips4::/)'
+run-wrapper = 'chips4'
+
+[[profile.ci.scripts]]
+filter = 'test(/::chips8::/)'
+run-wrapper = 'chips8'

@@ -14,6 +14,7 @@ from typing import Any, Final, NotRequired, TypedDict
 import pytest
 import torch
 from huggingface_hub import snapshot_download
+from integrations.selection import active
 from safetensors.torch import load, save
 from test_server import DEFAULT, EMBEDDING, TEXT, TOP, Chips, revision_of, served
 from test_server import chips as chips
@@ -105,12 +106,13 @@ DETERMINISTIC: Final = [
 
 
 def scoped(rows: list[dict[str, Any]], checkpoint: str, flags: list[str]) -> Any:
-    """The server parameter for `checkpoint` with `flags`, skipped only in PR scope if absent."""
+    """The server parameter for `checkpoint` with `flags`, skipped when excluded by selection."""
     row = next((row for row in rows if row["id"] == checkpoint), None)
     if row is None:
-        if os.getenv("SCOPE") == "pr":
+        current = active()
+        if current.scope == "pr" or current.models is not None:
             return pytest.param(
-                None, marks=pytest.mark.skip(reason=f"{checkpoint} is outside PR scope")
+                None, marks=pytest.mark.skip(reason=f"{checkpoint} is outside selection")
             )
         raise LookupError(f"{checkpoint} is missing from the nightly inventory")
     return row | {"flags": flags}

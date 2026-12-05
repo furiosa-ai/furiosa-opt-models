@@ -1,25 +1,42 @@
 #!/usr/bin/env bash
-# Slot k of a pass of N-chip tests (FURIOSA_TEST_CHIPS, default 1) sees installed[k*N : (k+1)*N].
-# The installed chips are the indices of $RNGD_DEVICES/npu<i>mgmt, sorted; without any, nothing changes.
+# Slot k of a pass of N-chip tests sees installed[k*N : (k+1)*N].
+# Installed chips are the indices of <devices>/npu<i>mgmt (default /dev/rngd), sorted.
 set -euo pipefail
-size=${FURIOSA_TEST_CHIPS:-1}
-devices=${RNGD_DEVICES:-/dev/rngd}
-nodes=$(if [[ -d $devices ]]; then ls "$devices" | sed -En 's/^npu([0-9]+)mgmt$/\1/p' | sort -n; fi)
-if [[ -n $nodes ]]; then
-  if [[ ! $size =~ ^[1-9][0-9]*$ ]]; then
-    echo "FURIOSA_TEST_CHIPS must be a positive integer, got '$size'" >&2
+devices=/dev/rngd
+if [[ ${1:-} == --devices ]]; then
+  if (( $# < 2 )) || [[ -z $2 ]]; then
+    echo "--devices requires a directory path" >&2
     exit 1
   fi
+  devices=$2
+  shift 2
+fi
+if (( $# < 2 )); then
+  echo "usage: visible [--devices <dir>] <chips> <command...>" >&2
+  exit 1
+fi
+size=$1
+shift
+if [[ ! $size =~ ^[1-9][0-9]*$ ]]; then
+  echo "chips must be a positive integer, got '$size'" >&2
+  exit 1
+fi
+if (( ${#size} > 9 )); then
+  echo "chips '$size' exceeds supported integer range" >&2
+  exit 1
+fi
+nodes=$(if [[ -d $devices ]]; then ls "$devices" | sed -En 's/^npu([0-9]+)mgmt$/\1/p' | sort -n; fi)
+if [[ -n $nodes ]]; then
   slot=${NEXTEST_TEST_GLOBAL_SLOT:-}
   if [[ ! $slot =~ ^(0|[1-9][0-9]*)$ ]]; then
     echo "NEXTEST_TEST_GLOBAL_SLOT must be a canonical non-negative integer, got '$slot'" >&2
     exit 1
   fi
-  mapfile -t installed <<< "$nodes"
-  if (( ${#size} > 9 || ${#slot} > 9 )); then
-    echo "Slot '$slot' or size '$size' exceeds supported integer range" >&2
+  if (( ${#slot} > 9 )); then
+    echo "Slot '$slot' exceeds supported integer range" >&2
     exit 1
   fi
+  mapfile -t installed <<< "$nodes"
   total=${#installed[@]}
   count=$((10#$size))
   if (( count > total || 10#$slot > (total - count) / count )); then
