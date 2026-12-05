@@ -70,6 +70,7 @@ jobs:
       # The installed adapter is the revision source of truth. `--dry-run` accounts for cached
       # shards; require the remaining bytes plus 20 GiB of working room before starting a transfer.
       - name: Download MiniMax H3 FL2VA checkpoint
+        id: checkpoint
         run: |
           revision="$(python -c 'from furiosa_opt_sglang.minimax_h3 import _H3_REVISION; print(_H3_REVISION)')"
           mkdir -p "$HF_HOME"
@@ -95,11 +96,13 @@ jobs:
           PY
           checkpoint="$(uvx --from huggingface-hub hf download MiniMaxAI/MiniMax-H3 --revision "$revision" --include 'FL2VA/**' --quiet)"
           test -d "$checkpoint/FL2VA"
-          echo "FURIOSA_H3_CHECKPOINT=$checkpoint/FL2VA" >> "$GITHUB_ENV"
+          echo "path=$checkpoint/FL2VA" >> "$GITHUB_OUTPUT"
           echo 'SGLANG_EXTERNAL_MODEL_PACKAGE=furiosa_opt_sglang.minimax_h3' >> "$GITHUB_ENV"
           echo 'FURIOSA_VISIBLE_CHIPS=0,1,2,3' >> "$GITHUB_ENV"
       - working-directory: ${{ runner.temp }}
-        run: pytest -p no:cacheprovider --h3 "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_minimax_h3.py::test_sglang_generates_t2va_on_four_rngd_chips"
+        run: >-
+          pytest -p no:cacheprovider --h3 --h3-checkpoint "${{ steps.checkpoint.outputs.path }}"
+          "$GITHUB_WORKSPACE/integrations/furiosa-opt-sglang/tests/test_minimax_h3.py::test_sglang_generates_t2va_on_four_rngd_chips"
 
   record:
     needs: [test, bench, sglang-h3]

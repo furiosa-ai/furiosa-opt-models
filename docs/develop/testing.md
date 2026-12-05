@@ -68,8 +68,8 @@ The tag directory contains `manifest.json`, `inputs.safetensors`, and `outputs.s
 
 ```bash
 FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
-FURIOSA_H3_CHECKPOINT=/path/to/MiniMax-H3/FL2VA \
-python -m pytest --h3 --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
+python -m pytest --h3 --h3-checkpoint /path/to/MiniMax-H3/FL2VA \
+  --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
 ```
 
 `test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference.
@@ -85,8 +85,8 @@ The opt-in request uses the same local checkpoint and four-chip selection:
 ```bash
 SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
 FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
-FURIOSA_H3_CHECKPOINT=/path/to/MiniMax-H3/FL2VA \
-python -m pytest --h3 integrations/furiosa-opt-sglang/tests/test_minimax_h3.py
+python -m pytest --h3 --h3-checkpoint /path/to/MiniMax-H3/FL2VA \
+  integrations/furiosa-opt-sglang/tests/test_minimax_h3.py
 ```
 
 The ordinary plugin test command does not pass `--h3`; the H3 device test therefore remains opt-in, like the vLLM-Omni H3 tests.
