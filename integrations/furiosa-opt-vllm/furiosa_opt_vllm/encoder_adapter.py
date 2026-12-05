@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
 
 import furiosa_opt_engine as engine
-from furiosa_opt_vllm.media_adapters.positioned_media import PositionedMediaAdapter
+from furiosa_opt_vllm.encoder_adapters.positioned_media import PositionedMediaAdapter
 
 if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -49,6 +49,6 @@ def adapter_for(architectures: Sequence[str]) -> Adapter:
     )
     if adapter_type is None:
         raise NotImplementedError(
-            f"no vLLM media input adapter is registered for architectures {tuple(architectures)}"
+            f"no vLLM encoder input adapter is registered for architectures {tuple(architectures)}"
         )
     return adapter_type()

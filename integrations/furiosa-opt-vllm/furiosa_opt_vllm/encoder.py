@@ -22,7 +22,7 @@ from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunne
 from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
 import furiosa_opt_engine as engine
-from furiosa_opt_vllm.media_adapter import Adapter, AudioAdapter, VisionAdapter
+from furiosa_opt_vllm.encoder_adapter import Adapter, AudioAdapter, VisionAdapter
 
 if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec
