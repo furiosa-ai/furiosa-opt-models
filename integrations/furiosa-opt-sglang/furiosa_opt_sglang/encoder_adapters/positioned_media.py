@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
-    from furiosa_opt_sglang.media_adapter import EncoderPreprocessor, PreprocessResult
+    from furiosa_opt_sglang.encoder_adapter import EncoderPreprocessor, PreprocessResult
 
 
 @dataclass(slots=True)

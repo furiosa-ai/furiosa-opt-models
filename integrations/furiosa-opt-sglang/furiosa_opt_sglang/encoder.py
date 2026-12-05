@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 
-from furiosa_opt_sglang.media_adapter import (
+from furiosa_opt_sglang.encoder_adapter import (
     Adapter,
     AudioAdapter,
     EncoderPreprocessor,
@@ -89,7 +89,7 @@ def load_encoder_model(
     load_config: object,
     device_config: object,
 ) -> object:
-    """Replace the framework model on encoder-only workers with a registered media adapter."""
+    """Replace the framework model on encoder-only workers with a registered encoder adapter."""
     from sglang.srt.runtime_context import get_disagg
 
     if not get_disagg().encoder_only:
@@ -107,7 +107,7 @@ def load_encoder_model(
 def allow_registered_encoder_disaggregation(
     original: Callable[..., object], server_args: object
 ) -> object:
-    """Admit registered engine media adapters through SGLang's EPD architecture allowlist."""
+    """Admit registered engine encoder adapters through SGLang's EPD architecture allowlist."""
     from sglang.srt.arg_groups.pd_disaggregation_hook import model_config_of, resolving_view
 
     config = resolving_view(server_args)

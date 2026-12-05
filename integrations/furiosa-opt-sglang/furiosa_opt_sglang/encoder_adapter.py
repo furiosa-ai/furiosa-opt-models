@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence, Sized
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, runtime_checkable
 
 import furiosa_opt_engine as engine
-from furiosa_opt_sglang.media_adapters.positioned_media import PositionedMediaAdapter
+from furiosa_opt_sglang.encoder_adapters.positioned_media import PositionedMediaAdapter
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -24,7 +24,7 @@ class PreprocessResult(Protocol):
 
 
 class EncoderPreprocessor(Protocol):
-    """The pinned SGLang preprocessor surface used by media adapters."""
+    """The pinned SGLang preprocessor surface used by encoder adapters."""
 
     model_type: str
     video_processor: Callable[..., Mapping[str, object]] | None
@@ -44,7 +44,7 @@ class EncoderPreprocessor(Protocol):
 
 
 class Adapter(Protocol):
-    """Architecture registration for engine-backed SGLang media models."""
+    """Architecture registration for engine-backed SGLang encoder models."""
 
     architectures: ClassVar[tuple[str, ...]]
 
@@ -108,7 +108,8 @@ def require_adapter(architectures: Sequence[str]) -> Adapter:
     adapter = find_adapter(architectures)
     if adapter is None:
         raise NotImplementedError(
-            f"no SGLang media input adapter is registered for architectures {tuple(architectures)}"
+            "no SGLang encoder input adapter is registered for architectures "
+            f"{tuple(architectures)}"
         )
     return adapter
 

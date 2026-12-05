@@ -30,28 +30,39 @@ use furiosa_opt_std::prelude::{Device, Placement};
 use safetensors::Dtype;
 use serde_json::Value;
 
-/// Shared state for a typed decoder or encoder load.
+/// Choices shared by decoder and encoder loads.
 #[derive(Clone, Debug, Default)]
-struct Options {
+struct CommonOptions {
     chips: Option<NonZeroUsize>,
-    kv_cache: Option<Dtype>,
     architecture: Option<&'static str>,
+    quantization: Option<Quantization>,
+}
+
+/// Decoder-only choices that the common load path validates.
+#[derive(Clone, Debug, Default)]
+struct DecoderOptions {
+    common: CommonOptions,
+    kv_cache: Option<Dtype>,
     layers: Option<Range<usize>>,
     tiling: Tiling,
-    quantization: Option<Quantization>,
-    part: Part,
     adapters: bool,
+}
+
+/// The common choices for loading the media encoder alone.
+#[derive(Clone, Debug, Default)]
+struct EncoderOptions {
+    common: CommonOptions,
 }
 
 /// Choices for loading a decoder; a choice the registry refuses is reported before any weight is
 /// read.
 #[derive(Clone, Debug, Default)]
-pub struct DecoderLoadOptions(Options);
+pub struct DecoderLoadOptions(DecoderOptions);
 
 /// Choices for loading a media encoder alone. Its type makes the loaded part explicit and keeps
 /// decoder-only choices out of the encoder load API.
 #[derive(Clone, Debug)]
-pub struct EncoderLoadOptions(Options);
+pub struct EncoderLoadOptions(EncoderOptions);
 
 /// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
 /// codes, restored to BF16 before each contraction, under FP32 scales of the largest magnitude
@@ -79,7 +90,7 @@ pub struct Config {
     tiling: Tiling,
 }
 
-impl Options {
+impl CommonOptions {
     /// Load onto `chips` chips instead of the one count the selected model allows; refuses zero.
     fn chips(self, chips: usize) -> Result<Self, LoadError> {
         let chips = NonZeroUsize::new(chips).ok_or_else(|| LoadError::InvalidData {
@@ -90,14 +101,6 @@ impl Options {
             chips: Some(chips),
             ..self
         })
-    }
-
-    /// Cache keys and values as `dtype` instead of BF16.
-    fn kv_cache(self, dtype: Dtype) -> Self {
-        Self {
-            kv_cache: Some(dtype),
-            ..self
-        }
     }
 
     /// Load the architecture `name` instead of the one the checkpoint's config names; refuses a
@@ -111,23 +114,6 @@ impl Options {
         })
     }
 
-    /// Load only the layers `layers`, at their positions in the whole model.
-    fn layers(self, layers: Range<usize>) -> Self {
-        Self {
-            layers: Some(layers),
-            ..self
-        }
-    }
-
-    /// Serve calls whose rows keep their values' bits whatever other rows share the calls: their
-    /// attention tiles each row's history by itself alone, `Tiling::Fixed`.
-    fn batch_invariant(self) -> Self {
-        Self {
-            tiling: Tiling::Fixed,
-            ..self
-        }
-    }
-
     /// Quantize a BF16 checkpoint's projections at load as `quantization` says.
     fn quantization(self, quantization: Quantization) -> Self {
         Self {
@@ -136,44 +122,50 @@ impl Options {
         }
     }
 
-    /// Load for calls that run LoRA adapters: an implementation whose projections take none is
-    /// unsupported.
-    fn adapters(self) -> Self {
-        Self {
-            adapters: true,
-            ..self
-        }
-    }
-
     /// The implementation `checkpoint` loads as with these choices, from its config and its names
     /// alone: no weight is read and no device is needed.
-    fn parse(&self, checkpoint: &Checkpoint) -> Result<Config, LoadError> {
-        self.read(checkpoint, |checkpoint| self.select(checkpoint))
-    }
-
-    /// The implementation `checkpoint` loads as with these choices, loaded strictly into HBM of
-    /// `device` as the decoder a framework serves; a refused choice is reported before any weight
-    /// is read. Dropping the model frees its device memory, and a new load of the same
-    /// implementation serves the caches the dropped one did.
-    fn load(&self, device: &mut Device, checkpoint: &Checkpoint) -> Result<Model, LoadError> {
-        self.read(checkpoint, |checkpoint| {
-            let Config {
-                implementation,
-                tiling,
-                ..
-            } = self.select(checkpoint)?;
-            implementation.load(&mut Context::new(device), checkpoint, tiling)
+    fn parse(
+        &self,
+        checkpoint: &Checkpoint,
+        part: Part,
+        kv_cache: Option<Dtype>,
+        tiling: Tiling,
+        validate: impl FnOnce(&Config) -> Result<(), LoadError>,
+    ) -> Result<Config, LoadError> {
+        self.read(checkpoint, part, |checkpoint| {
+            let config = self.select(checkpoint, kv_cache, tiling)?;
+            validate(&config)?;
+            Ok(config)
         })
     }
 
-    /// `visit` of `checkpoint` as the load reads it: for the part the options choose, quantized
-    /// when they quantize it.
+    /// Load a selected model after common and part-specific choices pass validation.
+    fn load(
+        &self,
+        device: &mut Device,
+        checkpoint: &Checkpoint,
+        part: Part,
+        kv_cache: Option<Dtype>,
+        tiling: Tiling,
+        validate: impl FnOnce(&Config) -> Result<(), LoadError>,
+    ) -> Result<Model, LoadError> {
+        self.read(checkpoint, part, |checkpoint| {
+            let config = self.select(checkpoint, kv_cache, tiling)?;
+            validate(&config)?;
+            config
+                .implementation
+                .load(&mut Context::new(device), checkpoint, config.tiling)
+        })
+    }
+
+    /// Visit the selected model part, quantized when these common choices request it.
     fn read<R>(
         &self,
         checkpoint: &Checkpoint,
+        part: Part,
         visit: impl FnOnce(&Checkpoint) -> Result<R, LoadError>,
     ) -> Result<R, LoadError> {
-        let encoder = (self.part == Part::Encoder).then(|| checkpoint.encoder());
+        let encoder = (part == Part::Encoder).then(|| checkpoint.encoder());
         let checkpoint = encoder.as_ref().unwrap_or(checkpoint);
         let granularity = match self.quantization {
             Some(Quantization::Fp8PerTensor) => Granularity::Tensor,
@@ -184,7 +176,12 @@ impl Options {
     }
 
     /// The implementation the load of `checkpoint`, as it reads it, selects.
-    fn select(&self, checkpoint: &Checkpoint) -> Result<Config, LoadError> {
+    fn select(
+        &self,
+        checkpoint: &Checkpoint,
+        kv_cache: Option<Dtype>,
+        tiling: Tiling,
+    ) -> Result<Config, LoadError> {
         let config = checkpoint.config();
         let names: Vec<&str> = match self.architecture {
             Some(name) => vec![name],
@@ -201,34 +198,12 @@ impl Options {
         }
         let (architecture, implementations) = Implementation::listed(&names)?;
         let implementation = Implementation::choose(architecture, implementations, checkpoint)?;
-        let unsupported = |name: &str, reason: &str| LoadError::Unsupported {
-            name: name.into(),
-            reason: reason.into(),
-        };
         implementation.options(
             self.chips.map(NonZeroUsize::get),
-            self.kv_cache,
+            kv_cache,
             self.quantization,
-            self.tiling,
+            tiling,
         )?;
-        if self.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) {
-            return Err(unsupported(
-                "kv_cache",
-                "every implementation caches keys and values in BF16",
-            ));
-        }
-        if self.layers.is_some() {
-            return Err(unsupported("layers", "every implementation loads whole"));
-        }
-        if self.adapters && implementation.adapters() == 0 {
-            return Err(LoadError::Unsupported {
-                name: "adapters".into(),
-                reason: format!(
-                    "the {architecture} {} implementation takes no adapter",
-                    implementation.size()
-                ),
-            });
-        }
         Ok(Config {
             architecture,
             implementation,
@@ -253,17 +228,162 @@ impl Options {
             },
             kv_cache: Dtype::BF16,
             chips: 1,
-            tiling: self.tiling,
+            tiling,
         })
+    }
+}
+
+impl DecoderOptions {
+    fn chips(mut self, chips: usize) -> Result<Self, LoadError> {
+        self.common = self.common.chips(chips)?;
+        Ok(self)
+    }
+
+    fn kv_cache(mut self, dtype: Dtype) -> Self {
+        self.kv_cache = Some(dtype);
+        self
+    }
+
+    fn architecture(mut self, name: &str) -> Result<Self, LoadError> {
+        self.common = self.common.architecture(name)?;
+        Ok(self)
+    }
+
+    fn layers(mut self, layers: Range<usize>) -> Self {
+        self.layers = Some(layers);
+        self
+    }
+
+    fn batch_invariant(mut self) -> Self {
+        self.tiling = Tiling::Fixed;
+        self
+    }
+
+    fn quantization(mut self, quantization: Quantization) -> Self {
+        self.common = self.common.quantization(quantization);
+        self
+    }
+
+    fn adapters(mut self) -> Self {
+        self.adapters = true;
+        self
+    }
+
+    fn validate(&self, config: &Config) -> Result<(), LoadError> {
+        let unsupported = |name: &str, reason: &str| LoadError::Unsupported {
+            name: name.into(),
+            reason: reason.into(),
+        };
+        if self.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) {
+            return Err(unsupported(
+                "kv_cache",
+                "every implementation caches keys and values in BF16",
+            ));
+        }
+        if self.layers.is_some() {
+            return Err(unsupported("layers", "every implementation loads whole"));
+        }
+        if self.adapters && config.implementation.adapters() == 0 {
+            return Err(LoadError::Unsupported {
+                name: "adapters".into(),
+                reason: format!(
+                    "the {} {} implementation takes no adapter",
+                    config.architecture,
+                    config.implementation.size()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn parse(&self, checkpoint: &Checkpoint) -> Result<Config, LoadError> {
+        self.common.parse(
+            checkpoint,
+            Part::Whole,
+            self.kv_cache,
+            self.tiling,
+            |config| self.validate(config),
+        )
+    }
+
+    fn load(&self, device: &mut Device, checkpoint: &Checkpoint) -> Result<Model, LoadError> {
+        self.common.load(
+            device,
+            checkpoint,
+            Part::Whole,
+            self.kv_cache,
+            self.tiling,
+            |config| self.validate(config),
+        )
+    }
+
+    fn prepare_pipeline<P: Pipeline>(
+        &self,
+        checkpoint: &Checkpoint,
+        placement: &Placement,
+    ) -> Result<P::Prepared, LoadError> {
+        self.common.read(checkpoint, Part::Whole, |checkpoint| {
+            let config = self.common.select(checkpoint, self.kv_cache, self.tiling)?;
+            self.validate(&config)?;
+            if !config.implementation.is_pipeline_type::<P>() {
+                return Err(LoadError::Unsupported {
+                    name: "pipeline".into(),
+                    reason: "the selected implementation is not this pipeline type".into(),
+                });
+            }
+            P::check_placement(placement)?;
+            P::prepare(checkpoint, P::inputs(checkpoint)?)
+        })
+    }
+}
+
+impl EncoderOptions {
+    fn chips(mut self, chips: usize) -> Result<Self, LoadError> {
+        self.common = self.common.chips(chips)?;
+        Ok(self)
+    }
+
+    fn architecture(mut self, name: &str) -> Result<Self, LoadError> {
+        self.common = self.common.architecture(name)?;
+        Ok(self)
+    }
+
+    fn quantization(mut self, quantization: Quantization) -> Self {
+        self.common = self.common.quantization(quantization);
+        self
+    }
+
+    fn parse(&self, checkpoint: &Checkpoint) -> Result<Config, LoadError> {
+        self.common
+            .parse(checkpoint, Part::Encoder, None, Tiling::default(), |_| {
+                Ok(())
+            })
+    }
+
+    fn load(
+        &self,
+        device: &mut Device,
+        checkpoint: &Checkpoint,
+    ) -> Result<Box<dyn crate::encoder::Encoder>, LoadError> {
+        match self.common.load(
+            device,
+            checkpoint,
+            Part::Encoder,
+            None,
+            Tiling::default(),
+            |_| Ok(()),
+        )? {
+            Model::Encoder(encoder) => Ok(encoder),
+            Model::Decoder(_) => {
+                unreachable!("encoder load options select a media encoder implementation")
+            }
+        }
     }
 }
 
 impl EncoderLoadOptions {
     pub fn new() -> Self {
-        Self(Options {
-            part: Part::Encoder,
-            ..Options::default()
-        })
+        Self(EncoderOptions::default())
     }
 
     /// Load onto `chips` chips instead of the one count the selected encoder allows; refuses zero.
@@ -293,12 +413,7 @@ impl EncoderLoadOptions {
         device: &mut Device,
         checkpoint: &Checkpoint,
     ) -> Result<Box<dyn crate::encoder::Encoder>, LoadError> {
-        match self.0.load(device, checkpoint)? {
-            Model::Encoder(encoder) => Ok(encoder),
-            Model::Decoder(_) => {
-                unreachable!("encoder load options select a media encoder implementation")
-            }
-        }
+        self.0.load(device, checkpoint)
     }
 }
 
@@ -371,17 +486,7 @@ impl DecoderLoadOptions {
         checkpoint: &Checkpoint,
         placement: &Placement,
     ) -> Result<P::Prepared, LoadError> {
-        self.0.read(checkpoint, |checkpoint| {
-            let config = self.0.select(checkpoint)?;
-            if !config.implementation.is_pipeline_type::<P>() {
-                return Err(LoadError::Unsupported {
-                    name: "pipeline".into(),
-                    reason: "the selected implementation is not this pipeline type".into(),
-                });
-            }
-            P::check_placement(placement)?;
-            P::prepare(checkpoint, P::inputs(checkpoint)?)
-        })
+        self.0.prepare_pipeline::<P>(checkpoint, placement)
     }
 }
 
@@ -456,9 +561,43 @@ impl FromStr for Quantization {
 
 #[cfg(test)]
 mod tests {
-    use super::DecoderLoadOptions;
-    use furiosa_opt_models::load::{Checkpoint, LoadError};
+    use super::{DecoderLoadOptions, EncoderLoadOptions};
+    use furiosa_opt_models::load::{Checkpoint, LoadError, Part};
     use serde_json::json;
+
+    /// A typed encoder load reads the encoder part; decoder choices continue to read the whole.
+    #[test]
+    fn reads_the_encoder_part_only_through_encoder_options() {
+        let empty = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(
+            empty.path(),
+            Some(json!({
+                "model_type": "gemma4_unified",
+                "text_config": {"hidden_size": 3840},
+                "vision_config": {
+                    "mm_embed_dim": 3840,
+                    "mm_posemb_size": 1120,
+                    "patch_size": 16,
+                    "pooling_kernel_size": 3,
+                    "rms_norm_eps": 1e-6,
+                },
+                "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
+                "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+            })),
+        )
+        .unwrap();
+
+        let encoder = EncoderLoadOptions::new().parse(&checkpoint).unwrap();
+        assert_eq!(encoder.part(), Part::Encoder);
+        assert_eq!(
+            encoder.architecture(),
+            "Gemma4UnifiedForConditionalGeneration"
+        );
+        assert!(matches!(
+            DecoderLoadOptions::new().parse(&checkpoint),
+            Err(LoadError::Unsupported { name, .. }) if name == "encoder"
+        ));
+    }
 
     /// A config's architecture is the first of its `architectures`, then its `_class_name`, that the
     /// registry lists, refused or not, past any unknown name; names it lists none of are invalid.

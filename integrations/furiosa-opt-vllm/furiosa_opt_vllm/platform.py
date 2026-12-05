@@ -23,7 +23,7 @@ from furiosa_opt_vllm.admission import (
     speculative,
     verify_checkpoint,
 )
-from furiosa_opt_vllm.media_adapter import adapter_for
+from furiosa_opt_vllm.encoder_adapter import adapter_for
 
 if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig, VllmConfig

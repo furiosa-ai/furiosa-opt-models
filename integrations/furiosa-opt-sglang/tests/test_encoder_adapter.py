@@ -11,8 +11,8 @@ from sglang.srt.managers.schedule_batch import Modality
 from sglang.srt.multimodal.encoder_preprocessing import get_encoder_preprocessed_items
 
 from furiosa_opt_sglang.encoder import update_media_token_counts
-from furiosa_opt_sglang.media_adapter import PreprocessResult
-from furiosa_opt_sglang.media_adapters.positioned_media import _audio_rows, _vision_rows
+from furiosa_opt_sglang.encoder_adapter import PreprocessResult
+from furiosa_opt_sglang.encoder_adapters.positioned_media import _audio_rows, _vision_rows
 
 
 class Processor:
@@ -169,7 +169,7 @@ def test_video_decoder_sampling_matches_sglang_gemma_policy(
     """SGLang video decoders use Gemma's configured uniform frame sampling."""
     from sglang.srt.utils import video_decoder
 
-    from furiosa_opt_sglang.media_adapters.positioned_media import PositionedMediaAdapter
+    from furiosa_opt_sglang.encoder_adapters.positioned_media import PositionedMediaAdapter
 
     class VideoDecoder:
         def __init__(self) -> None:

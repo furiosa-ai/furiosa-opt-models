@@ -12,7 +12,7 @@ from furiosa_opt_vllm import checkpoint, lora, selection
 from furiosa_opt_vllm.admission import encoder_options
 from furiosa_opt_vllm.decoder import PES, Decoder
 from furiosa_opt_vllm.encoder import Encoder
-from furiosa_opt_vllm.media_adapter import adapter_for
+from furiosa_opt_vllm.encoder_adapter import adapter_for
 from furiosa_opt_vllm.runner import Labels, Vocabulary
 
 if TYPE_CHECKING:
