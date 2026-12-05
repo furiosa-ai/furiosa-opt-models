@@ -4,6 +4,9 @@ inputs:
   revision:
     description: Kernel compiler revision to install.
     default: ''
+  compiler-sha256:
+    description: Expected SHA-256 digest of the verbatim compiler tarball.
+    default: ''
   compiler-source:
     description: Where to fetch the compiler archive (`release` or `artifact`).
     default: 'release'
@@ -23,12 +26,13 @@ runs:
       if: inputs.revision != '' && inputs.compiler-source == 'artifact'
       uses: actions/download-artifact@v4
       with:
-        name: build-compiler
+        name: build-compiler-${{ inputs.revision }}
         path: ${{ runner.temp }}
     - name: Install Rust SDK and kernel compiler
       shell: bash
       env:
         REVISION: ${{ inputs.revision }}
+        COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
         COMPILER_SOURCE: ${{ inputs.compiler-source }}
         SDK_SOURCE: ${{ inputs.sdk-source }}
       run: |
@@ -61,9 +65,30 @@ runs:
         echo "$sdk/bin" >> "$GITHUB_PATH"
         echo "LD_LIBRARY_PATH=$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
         if [ -n "$REVISION" ]; then
-          if [ "$COMPILER_SOURCE" != artifact ]; then
-            gh release download compiler --pattern "$REVISION.tar.gz" --dir "$RUNNER_TEMP"
+          if [[ ! $REVISION =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid compiler revision '$REVISION' (expected 40-hex commit SHA)." >&2
+            exit 1
           fi
-          tar xzf "$RUNNER_TEMP/$REVISION.tar.gz" -C "$RUNNER_TEMP"
+          if [[ ! $COMPILER_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid compiler-sha256 '$COMPILER_SHA256' (expected 64-hex SHA-256 digest)." >&2
+            exit 1
+          fi
+          if [ "$COMPILER_SOURCE" != artifact ]; then
+            rm -f "$RUNNER_TEMP/$REVISION.tgz"
+            gh release download compiler --pattern "$REVISION.tgz" --dir "$RUNNER_TEMP"
+          fi
+          printf '%s  %s\n' "$COMPILER_SHA256" "$RUNNER_TEMP/$REVISION.tgz" | sha256sum --check --strict
+          staging="$RUNNER_TEMP/compiler-extract"
+          rm -rf "$staging" "$RUNNER_TEMP/bin"
+          mkdir -p "$staging" "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$REVISION.tgz" -C "$staging"
+          for binary in cargo-furiosa-opt furiosa-opt-driver; do
+            mapfile -t found < <(find "$staging" -type f -name "$binary")
+            if (( ${#found[@]} != 1 )); then
+              echo "::error::Expected one $binary inside $REVISION.tgz, found ${#found[@]}." >&2
+              exit 1
+            fi
+            install -m 0755 "${found[0]}" "$RUNNER_TEMP/bin/$binary"
+          done
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
         fi

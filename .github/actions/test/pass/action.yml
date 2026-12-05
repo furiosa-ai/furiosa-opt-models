@@ -52,7 +52,7 @@ runs:
           uri="${CACHE_URI%/}/results/$SUITE/$KEY.json"
           if [ "$REUSE" = true ]; then
             rc=0
-            bash .github/actions/build/s3-exists.sh "$uri" "$WRITE" || rc=$?
+            bash .github/actions/build/artifact/s3-exists.sh "$uri" "$WRITE" || rc=$?
             if (( rc == 0 )); then
               skip=true
             elif (( rc != 1 )); then

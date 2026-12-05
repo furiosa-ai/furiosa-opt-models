@@ -9,10 +9,14 @@ jobs:
     with:
       ref: ${{ github.sha }}
       cache-write: true
-      wheel-artifact: true
     secrets: inherit
 
   publish:
     needs: build
     uses: ./.github/workflows/publish.yml
-    permissions: {contents: write}
+    permissions: {actions: read, contents: write}
+    with:
+      ref: ${{ github.sha }}
+      wheels-key: ${{ needs.build.outputs.wheels-key }}
+      wheels-artifact: ${{ needs.build.outputs.wheels-artifact }}
+    secrets: inherit

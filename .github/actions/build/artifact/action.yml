@@ -11,7 +11,7 @@ inputs:
     description: Local file path to upload for `upload`.
     default: ''
   name:
-    description: Workflow artifact name for `upload` fallback or `always-gha`.
+    description: Workflow artifact name for `upload` fallback.
     default: ''
   artifact:
     description: Producer-selected transport URI (`s3://...` or `gha:<name>`) for `fetch`.
@@ -24,9 +24,6 @@ inputs:
     default: ''
   write:
     description: Whether AWS credentials are active (`true`) or anonymous reads apply.
-    default: 'false'
-  always-gha:
-    description: Upload the workflow artifact in addition to S3 when `action` is `upload`.
     default: 'false'
 outputs:
   hit:
@@ -51,7 +48,7 @@ runs:
         if [ -n "${CACHE_URI:-}" ] && [ -n "$S3_PATH" ]; then
           uri="${CACHE_URI%/}/${S3_PATH#/}"
           rc=0
-          bash .github/actions/build/s3-exists.sh "$uri" "$WRITE" || rc=$?
+          bash .github/actions/build/artifact/s3-exists.sh "$uri" "$WRITE" || rc=$?
           if (( rc == 0 )); then
             hit=true
             artifact="$uri"
@@ -73,14 +70,13 @@ runs:
         FILE: ${{ inputs.file }}
         NAME: ${{ inputs.name }}
         WRITE: ${{ inputs.write }}
-        ALWAYS_GHA: ${{ inputs.always-gha }}
       run: |
         test -s "$FILE"
         if [ "$WRITE" = true ] && [ -n "${CACHE_URI:-}" ] && [ -n "$S3_PATH" ]; then
           uri="${CACHE_URI%/}/${S3_PATH#/}"
           uvx --from awscli aws s3 cp "$FILE" "$uri" --region "$AWS_REGION" --only-show-errors
           echo "artifact=$uri" >> "$GITHUB_OUTPUT"
-          echo "upload_gha=$ALWAYS_GHA" >> "$GITHUB_OUTPUT"
+          echo "upload_gha=false" >> "$GITHUB_OUTPUT"
         else
           echo "artifact=gha:$NAME" >> "$GITHUB_OUTPUT"
           echo "upload_gha=true" >> "$GITHUB_OUTPUT"

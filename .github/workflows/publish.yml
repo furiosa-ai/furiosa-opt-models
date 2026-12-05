@@ -2,21 +2,76 @@ name: publish
 
 on:
   workflow_call:
+    inputs:
+      ref: {type: string, required: true}
+      wheels-key: {description: Content key of the built Python wheels., type: string, required: true}
+      wheels-artifact: {description: Producer-selected transport URI for the built wheels., type: string, required: true}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: {required: false}
 
-permissions: {contents: write}
+permissions: {actions: read, contents: write}
+
+env:
+  CACHE_URI: ${{ vars.CACHE_URI }}
+  AWS_REGION: ap-northeast-2
 
 jobs:
   run:
     runs-on: ubuntu-latest
     steps:
-      - name: Download built wheels
-        uses: actions/download-artifact@v4
+      - name: Check out sources
+        uses: actions/checkout@v4
         with:
-          name: build-wheel
+          ref: ${{ inputs.ref }}
+      - name: Validate inputs and checked-out commit
+        shell: bash
+        env:
+          REF: ${{ inputs.ref }}
+          WHEELS_KEY: ${{ inputs.wheels-key }}
+          WHEELS_ARTIFACT: ${{ inputs.wheels-artifact }}
+        run: |
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+          if [[ ! $WHEELS_KEY =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid wheels-key '$WHEELS_KEY'." >&2
+            exit 1
+          fi
+          pattern="^(s3://[^/]+(/.+)?/builds/wheels/${WHEELS_KEY}\.tar\.gz|gha:build-wheel-${WHEELS_KEY})$"
+          if [[ ! $WHEELS_ARTIFACT =~ $pattern ]]; then
+            echo "::error::Invalid wheels-artifact '$WHEELS_ARTIFACT' for key '$WHEELS_KEY'." >&2
+            exit 1
+          fi
+          if [[ -n ${CACHE_URI:-} && $WHEELS_ARTIFACT == s3://* && $WHEELS_ARTIFACT != "${CACHE_URI%/}/"* ]]; then
+            echo "::error::Input wheels-artifact='$WHEELS_ARTIFACT' is outside configured CACHE_URI '$CACHE_URI'." >&2
+            exit 1
+          fi
+      - name: Set up Python
+        if: startsWith(inputs.wheels-artifact, 's3://')
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.11'
+          activate-environment: true
+          enable-cache: false
+      - name: Configure AWS credentials
+        if: startsWith(inputs.wheels-artifact, 's3://') && env.CACHE_URI != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Fetch built wheels
+        uses: ./.github/actions/build/artifact
+        with:
+          action: fetch
+          artifact: ${{ inputs.wheels-artifact }}
+          filename: products.tar.gz
+          write: ${{ startsWith(inputs.wheels-artifact, 's3://') && env.CACHE_URI != '' }}
       - name: Publish GitHub release
         shell: bash
         run: |
-          mkdir wheels
+          mkdir -p wheels
           tar xzf products.tar.gz -C wheels
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
             --verify-tag wheels/furiosa_opt_engine-*.whl

@@ -43,6 +43,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+      - name: Validate inputs and checked-out commit
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
+            exit 1
+          fi
       - name: Select serving checkpoints
         id: plan
         run: |
@@ -67,6 +79,33 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+      - name: Validate inputs and checked-out commit
+        env:
+          REF: ${{ inputs.ref }}
+          IMAGE: ${{ inputs.image }}
+          SDK_SOURCE: ${{ inputs.sdk-source }}
+          ENGINE_ARTIFACT: ${{ inputs.engine-artifact }}
+        run: |
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
+            exit 1
+          fi
+          if [[ ! $IMAGE =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid runner image '$IMAGE'." >&2
+            exit 1
+          fi
+          if [[ ! $SDK_SOURCE =~ ^(release|artifact)$ ]]; then
+            echo "::error::Invalid sdk-source '$SDK_SOURCE'." >&2
+            exit 1
+          fi
+          if [[ ! $ENGINE_ARTIFACT =~ ^(s3://[^/]+(/.+)?/builds/engine/[0-9a-f]{64}\.tar\.zst|gha:build-engine-[0-9a-f]{64})$ ]]; then
+            echo "::error::Invalid engine-artifact '$ENGINE_ARTIFACT'." >&2
+            exit 1
+          fi
       - name: Install SDK
         uses: ./.github/actions/build/toolchain
         with:
@@ -143,6 +182,28 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+      - name: Validate inputs and checked-out commit
+        env:
+          REF: ${{ inputs.ref }}
+          IMAGE: ${{ inputs.image }}
+          WHEELS_ARTIFACT: ${{ inputs.wheels-artifact }}
+        run: |
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
+            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+            exit 1
+          fi
+          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
+            exit 1
+          fi
+          if [[ ! $IMAGE =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid runner image '$IMAGE'." >&2
+            exit 1
+          fi
+          if [[ ! $WHEELS_ARTIFACT =~ ^(s3://[^/]+(/.+)?/builds/wheels/[0-9a-f]{64}\.tar\.gz|gha:build-wheel-[0-9a-f]{64})$ ]]; then
+            echo "::error::Invalid wheels-artifact '$WHEELS_ARTIFACT'." >&2
+            exit 1
+          fi
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
         with:

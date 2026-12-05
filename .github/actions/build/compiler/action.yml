@@ -8,6 +8,9 @@ outputs:
   revision:
     description: The compiler revision from the workspace dependencies.
     value: ${{ steps.pin.outputs.revision }}
+  compiler-sha256:
+    description: Expected SHA-256 digest of the verbatim upstream compiler tarball.
+    value: ${{ steps.assets.outputs.sha256 }}
   compiler-source:
     description: Where downstream jobs fetch the compiler archive (`release` or `artifact`).
     value: ${{ (steps.assets.outputs.compiler == 'true' || inputs.publish == 'true') && 'release' || 'artifact' }}
@@ -27,36 +30,8 @@ runs:
           exit 1
         fi
         echo "revision=$revision" >> "$GITHUB_OUTPUT"
-    - name: Check compiler release assets
+    - name: Resolve upstream compiler digest and check release assets
       id: assets
-      shell: bash
-      env:
-        REVISION: ${{ steps.pin.outputs.revision }}
-        PUBLISH: ${{ inputs.publish }}
-      run: |
-        # The `compiler` release caches the installed compiler per pin and the Rust SDK; only
-        # trusted runs create or update it.
-        if [ "$PUBLISH" = true ]; then
-          gh release view compiler > /dev/null 2>&1 ||
-            gh release create compiler --prerelease --title compiler --notes "CI's cache of the pinned compiler and the Rust SDK."
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/compiler" > "$RUNNER_TEMP/compiler-assets.json"
-        else
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/compiler" > "$RUNNER_TEMP/compiler-assets.json" 2>/dev/null ||
-            echo '{"assets":[]}' > "$RUNNER_TEMP/compiler-assets.json"
-        fi
-        for name in compiler sdk; do
-          if [ "$name" = compiler ]; then file="$REVISION.tar.gz"; else file="toolchain-ubuntu-24.04-cross-$RUNNER_ARCH-$TOOLCHAIN.tar.gz"; fi
-          echo "$name=$(jq --arg name "$file" 'any(.assets[]; .name == $name and .state == "uploaded")' "$RUNNER_TEMP/compiler-assets.json")" >> "$GITHUB_OUTPUT"
-        done
-    - name: Install Rust toolchain for SDK archive
-      if: steps.assets.outputs.sdk != 'true'
-      uses: dtolnay/rust-toolchain@master
-      with:
-        toolchain: ${{ env.TOOLCHAIN }}
-        components: rustc-dev, llvm-tools
-        targets: aarch64-unknown-none,aarch64-unknown-none-softfloat
-    - name: Fetch verified compiler release and package archive
-      if: steps.assets.outputs.compiler != 'true'
       shell: bash
       env:
         REVISION: ${{ steps.pin.outputs.revision }}
@@ -79,41 +54,83 @@ runs:
         fi
         tarball="cargo-furiosa-opt-${tag}-${target}.tgz"
         staging="$RUNNER_TEMP/preview"
-        rm -rf "$staging" "$RUNNER_TEMP/compiler"
-        mkdir -p "$staging" "$RUNNER_TEMP/compiler/bin"
+        rm -rf "$staging"
+        mkdir -p "$staging"
         gh release download "$tag" --repo furiosa-ai/furiosa-opt-preview \
-          --pattern "$tarball" --pattern SHA256SUMS --dir "$staging"
-        (
-          cd "$staging"
-          awk -v f="$tarball" '$2 == f || $2 == "*" f' SHA256SUMS > tarball.sha256
-          if [ ! -s tarball.sha256 ]; then
-            echo "::error::$tarball is missing from SHA256SUMS in release $tag." >&2
-            exit 1
-          fi
-          sha256sum --check --strict tarball.sha256
+          --pattern SHA256SUMS --dir "$staging"
+        mapfile -t digests < <(
+          tr -d '\r' < "$staging/SHA256SUMS" | awk -v f="$tarball" '$2 == f || $2 == "*" f { print $1 }'
         )
-        tar -xzf "$staging/$tarball" -C "$staging"
-        for binary in cargo-furiosa-opt furiosa-opt-driver; do
-          mapfile -t found < <(find "$staging" -type f -name "$binary")
-          if (( ${#found[@]} != 1 )); then
-            echo "::error::Expected one $binary inside $tarball, found ${#found[@]}." >&2
-            exit 1
-          fi
-          install -m 0755 "${found[0]}" "$RUNNER_TEMP/compiler/bin/$binary"
-        done
-        tar -I 'gzip -1' -cf "$RUNNER_TEMP/$REVISION.tar.gz" -C "$RUNNER_TEMP/compiler" bin
+        if (( ${#digests[@]} != 1 )) || [[ ! ${digests[0]} =~ ^[0-9a-f]{64}$ ]]; then
+          echo "::error::Expected one 64-hex SHA-256 entry for $tarball in $tag SHA256SUMS, found ${#digests[@]}." >&2
+          exit 1
+        fi
+        expected_sha="${digests[0]}"
+
+        # The `compiler` release caches the verbatim upstream compiler tarball and the Rust SDK;
+        # only trusted runs create or update it.
         if [ "$PUBLISH" = true ]; then
-          if ! gh release upload compiler "$RUNNER_TEMP/$REVISION.tar.gz"; then
+          if ! gh release view compiler > /dev/null 2>&1; then
+            gh release create compiler --prerelease --title compiler \
+              --notes "CI's cache of the pinned compiler and the Rust SDK." \
+              || gh release view compiler > /dev/null 2>&1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/compiler" > "$RUNNER_TEMP/compiler-assets.json"
+        else
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/compiler" > "$RUNNER_TEMP/compiler-assets.json" 2>/dev/null ||
+            echo '{"assets":[]}' > "$RUNNER_TEMP/compiler-assets.json"
+        fi
+        compiler_hit=$(jq --arg name "$REVISION.tgz" --arg digest "sha256:$expected_sha" \
+          'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' \
+          "$RUNNER_TEMP/compiler-assets.json")
+        sdk_file="toolchain-ubuntu-24.04-cross-$RUNNER_ARCH-$TOOLCHAIN.tar.gz"
+        sdk_hit=$(jq --arg name "$sdk_file" \
+          'any(.assets[]; .name == $name and .state == "uploaded")' \
+          "$RUNNER_TEMP/compiler-assets.json")
+        {
+          echo "tag=$tag"
+          echo "tarball=$tarball"
+          echo "sha256=$expected_sha"
+          echo "compiler=$compiler_hit"
+          echo "sdk=$sdk_hit"
+        } >> "$GITHUB_OUTPUT"
+    - name: Install Rust toolchain for SDK archive
+      if: steps.assets.outputs.sdk != 'true'
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ env.TOOLCHAIN }}
+        components: rustc-dev, llvm-tools
+        targets: aarch64-unknown-none,aarch64-unknown-none-softfloat
+    - name: Fetch and verify verbatim compiler archive
+      if: steps.assets.outputs.compiler != 'true'
+      shell: bash
+      env:
+        REVISION: ${{ steps.pin.outputs.revision }}
+        TAG: ${{ steps.assets.outputs.tag }}
+        TARBALL: ${{ steps.assets.outputs.tarball }}
+        EXPECTED_SHA: ${{ steps.assets.outputs.sha256 }}
+        PUBLISH: ${{ inputs.publish }}
+      run: |
+        staging="$RUNNER_TEMP/preview"
+        mkdir -p "$staging"
+        rm -f "$staging/$TARBALL" "$RUNNER_TEMP/$REVISION.tgz"
+        gh release download "$TAG" --repo furiosa-ai/furiosa-opt-preview \
+          --pattern "$TARBALL" --dir "$staging"
+        printf '%s  %s\n' "$EXPECTED_SHA" "$staging/$TARBALL" | sha256sum --check --strict
+        mv "$staging/$TARBALL" "$RUNNER_TEMP/$REVISION.tgz"
+        if [ "$PUBLISH" = true ]; then
+          if ! gh release upload compiler "$RUNNER_TEMP/$REVISION.tgz"; then
             gh api "repos/$GITHUB_REPOSITORY/releases/tags/compiler" \
-              | jq -e --arg name "$REVISION.tar.gz" 'any(.assets[]; .name == $name and .state == "uploaded")' > /dev/null
+              | jq -e --arg name "$REVISION.tgz" --arg digest "sha256:$EXPECTED_SHA" \
+                'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' > /dev/null
           fi
         fi
     - name: Upload local compiler archive for same-run jobs
       if: steps.assets.outputs.compiler != 'true' && inputs.publish != 'true'
       uses: actions/upload-artifact@v4
       with:
-        name: build-compiler
-        path: ${{ runner.temp }}/${{ steps.pin.outputs.revision }}.tar.gz
+        name: build-compiler-${{ steps.pin.outputs.revision }}
+        path: ${{ runner.temp }}/${{ steps.pin.outputs.revision }}.tgz
         overwrite: true
         if-no-files-found: error
         compression-level: 0
