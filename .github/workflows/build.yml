@@ -95,20 +95,12 @@ jobs:
           cargo furiosa-opt test -p furiosa-opt-models --release --no-run --message-format=json-render-diagnostics > tests.jsonl
           jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' tests.jsonl |
             while IFS= read -r binary; do cp "$binary" products/tests/; done
-      # Keep test builds below the runner's per-step limit and fail if a build is interrupted.
       - if: matrix.package == 'engine'
-        name: Build engine test binaries
-        run: |
-          set -euo pipefail
-          mkdir -p products/tests
-          timeout --kill-after=30s 42m cargo furiosa-opt test -p furiosa-opt-engine --release --no-run --message-format=json-render-diagnostics > tests-engine.jsonl
-          artifact_count=$(jq -s '[.[] | select(.reason == "compiler-artifact" and .profile.test and .executable != null)] | length' tests-engine.jsonl)
-          if ((artifact_count == 0)); then
-            echo "::error::cargo furiosa-opt emitted no engine test executables"
-            exit 1
-          fi
-          jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' tests-engine.jsonl |
-            while IFS= read -r binary; do cp "$binary" products/tests/; done
+        name: Build first engine test binaries
+        run: bash .github/scripts/build-engine-test-binaries.sh first
+      - if: matrix.package == 'engine'
+        name: Build second engine test binaries
+        run: bash .github/scripts/build-engine-test-binaries.sh second
       - if: matrix.package == 'engine'
         name: Build Python binding test binaries
         run: |
@@ -129,7 +121,7 @@ jobs:
           binaries=(products/tests/*)
           if ((${#binaries[@]} == 0)); then
             echo "::error::cargo furiosa-opt produced no engine test binary"
-            jq -r 'select(.reason == "compiler-artifact") | [.target.name, .profile.test, (.executable // "-")] | @tsv' tests-engine.jsonl tests-python.jsonl
+            jq -r 'select(.reason == "compiler-artifact") | [.target.name, .profile.test, (.executable // "-")] | @tsv' tests-engine-first.jsonl tests-engine-second.jsonl tests-python.jsonl
             exit 1
           fi
       - if: matrix.package == 'engine'
