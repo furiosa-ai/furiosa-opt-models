@@ -1,8 +1,9 @@
 //! Native W8A8 scores and continuation through the engine's checkpoint and request boundaries.
 use furiosa_opt_engine::decoder::{self, Cache, HbmTensor, Keep, LogitsPlace, Request, Root, Rows};
 use furiosa_opt_engine::{Checkpoint, Decoder};
+use furiosa_opt_models::models::decoder::attention::{Geometry, llama::fp8};
 use furiosa_opt_models::models::decoder::attention::llama::fp8::ForCausalLM;
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
+use furiosa_opt_std::prelude::{AxisName, Device, HostBufferSlice, Topology, bf16};
 use safetensors::Dtype;
 use std::process::{Command, Stdio};
 
@@ -17,6 +18,9 @@ const PROMPT: [i32; 27] = [
 /// Independent PyTorch W8A8 reference using the frozen vLLM v0.8.4 token quantizer,
 /// FP32 attention scores through softmax, and BF16 O/MLP partial-storage boundaries.
 const CONTINUATION: [i32; 8] = [720, 12465, 425, 220, 16, 25, 27647, 374];
+/// The pinned PyTorch W8A8 continuation of the long repeated-passage prompt below.
+const LONG_CONTINUATION: [i32; 8] = [12366, 13, 578, 6864, 315, 9822, 374, 12366];
+type PaddedVocabulary = <fp8::Size as Geometry>::Vocabulary;
 
 #[test]
 fn channel_fp8_root_supports_vocabulary_scores() {
@@ -164,68 +168,6 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
 }
 
 #[test]
-fn continues_the_prompt_with_token_dynamic_fp8() {
-    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
-    let model = Instance::new(
-        checkpoint().load::<ForCausalLM>(&mut device).unwrap(),
-        Tiling::Adaptive,
-    );
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            // "The capital of France is Paris. " repeated 80 times, then
-            // "Question: What is the capital of France? Answer:". This crosses a span boundary.
-            let mut long = vec![128000, 791, 6864, 315, 9822, 374, 12366, 13];
-            long.extend([578, 6864, 315, 9822, 374, 12366, 13].repeat(79));
-            long.extend([16225, 25, 3639, 374, 279, 6864, 315, 9822, 30, 22559, 25]);
-            for (prompt, expected) in [
-                (PROMPT.to_vec(), CONTINUATION),
-                (long, [12366, 13, 578, 6864, 315, 9822, 374, 12366]),
-            ] {
-                let count = (prompt.len() + expected.len()).div_ceil(16);
-                let blocks: Vec<u32> = (0..count as u32).rev().collect();
-                let cache = Cache::new(&device, &model.limits().cache, count).unwrap();
-                let (mut ids, mut cached, mut generated) = (prompt, 0, Vec::new());
-                for _ in expected {
-                    let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-                    let tokens = HostBufferSlice::from(&bytes[..])
-                        .to_hbm(&mut device.pdma)
-                        .await
-                        .unwrap();
-                    let request = Request {
-                        rows: vec![blocks.clone()],
-                        cached,
-                        tokens: Rows::new(&tokens, 0..ids.len()).unwrap(),
-                        keep: Keep::Last,
-                        adapter: None,
-                        positions: None,
-                        mask: None,
-                        overrides: Vec::new(),
-                    };
-                    let output = model
-                        .forward(&mut device, &cache, &[request], &[])
-                        .await
-                        .unwrap();
-                    let mut bytes = [0; 4];
-                    output
-                        .buffer
-                        .to_host(&mut device.pdma)
-                        .output(&mut bytes[..])
-                        .await
-                        .unwrap();
-                    let selected = i32::from_le_bytes(bytes);
-                    cached += ids.len();
-                    generated.push(selected);
-                    ids = vec![selected];
-                }
-                assert_eq!(generated, expected);
-            }
-        });
-}
-
-#[test]
 #[ignore = "opens a device and loads the pinned checkpoint"]
 fn scores_prefill_rows_and_continues_with_token_dynamic_fp8() {
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
@@ -270,7 +212,7 @@ fn scores_prefill_rows_and_continues_with_token_dynamic_fp8() {
                             )
                             .await
                             .unwrap();
-                        assert_eq!(output.shape, [33, 128256]);
+                        assert_eq!(output.shape, [33, PaddedVocabulary::SIZE]);
                         let scores = score_rows(&mut device, output).await;
                         assert!(scores.iter().flatten().all(|score| score.is_finite()));
                         let token = argmax(scores.last().unwrap());
