@@ -10,10 +10,9 @@ Run the model type's tests on a chip. They load the checkpoint, decode on the de
 
 ```bash
 cargo furiosa-opt test -p furiosa-opt-engine --release --test qwen3_bf16 \
-  -- --include-ignored --test-threads 1
+  -- --test-threads 1
 ```
 
-Some tests that open a device are marked `#[ignore]`. Use `--include-ignored` to run them with the others.
 The first build on a new compiler revision is slow.
 To test one numerical operation, run a models test such as `adds_elementwise` with `-p furiosa-opt-models`.
 A test that opens several chips lives in a `chipsN` module, so run it by that path with at least N chips free; CI runs it in the [pass for its chip class](../design/ci.md#2-cost).
@@ -48,12 +47,11 @@ cargo furiosa-opt test -p furiosa-opt-models --release --lib \
   -- --exact --test-threads 1
 ```
 
-The normal engine suite skips residency tests marked `#[ignore]`.
 Use a host with four free chips and page-locked memory from `/dev/dma_heap/system` to run the full residency group.
 
 ```bash
 cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
-  -- --include-ignored --test-threads 1
+  -- --test-threads 1
 ```
 
 ### H3 reference tests

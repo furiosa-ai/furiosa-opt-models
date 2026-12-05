@@ -73,7 +73,6 @@ async fn tokens(device: &mut Device, buffer: furiosa_opt_engine::decoder::HbmTen
         .collect()
 }
 #[test]
-#[ignore = "opens a device and loads the pinned checkpoint"]
 fn continues_the_prompt_with_w4a16_tokens() {
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
     let model = Instance::new(

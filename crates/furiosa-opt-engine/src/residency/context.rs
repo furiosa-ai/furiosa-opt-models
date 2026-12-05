@@ -137,7 +137,6 @@ mod tests {
         use super::*;
 
         #[test]
-        #[ignore = "requires four explicitly selected RNGD chips and pinned host memory"]
         fn residency_uses_and_retains_the_original_framework_context() {
             let dropped = Arc::new(AtomicBool::new(false));
             let shared = Arc::new(Mutex::new(Framework {

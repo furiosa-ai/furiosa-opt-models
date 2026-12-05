@@ -629,7 +629,6 @@ mod tests {
     /// A call with adapters refuses a list longer than the call holds and a request that names a
     /// slot outside the list or empty, each as invalid input with its own message.
     #[test]
-    #[ignore = "needs a device: run on a chip with --ignored"]
     fn refuses_unheld_adapters() -> io::Result<()> {
         let device = device()?;
         let limits = Limits {

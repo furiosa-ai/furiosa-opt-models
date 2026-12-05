@@ -480,7 +480,6 @@ mod tests {
         projection.forward(device, (Live::<(), Rows>::read(count), input, 512))
     }
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn projects_live_rows_and_selects_the_requested_span() {
         let _lease = crate::tests::DEVICE.lock().await;
         let mut device = Device::new(project_output.topology()).unwrap();
@@ -518,7 +517,6 @@ mod tests {
         }
     }
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn preserves_fp32_partials_until_the_output_is_scaled() {
         let _lease = crate::tests::DEVICE.lock().await;
         let mut device = Device::new(project_output.topology()).unwrap();

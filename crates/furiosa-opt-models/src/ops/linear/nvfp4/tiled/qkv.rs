@@ -757,7 +757,6 @@ mod tests {
         (qo, ko, vo)
     }
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn projects_live_rows_into_qkv_heads() {
         let _lease = crate::tests::DEVICE.lock().await;
         let mut device = Device::new(shared.topology()).unwrap();
@@ -794,7 +793,6 @@ mod tests {
         }
     }
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn sums_scaled_blocks_before_rounding() {
         let _lease = crate::tests::DEVICE.lock().await;
         let mut device = Device::new(shared.topology()).unwrap();
@@ -866,7 +864,6 @@ mod tests {
         }
     }
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn applies_the_tensor_factor_to_the_complete_dot() {
         let _lease = crate::tests::DEVICE.lock().await;
         let mut device = Device::new(shared.topology()).unwrap();

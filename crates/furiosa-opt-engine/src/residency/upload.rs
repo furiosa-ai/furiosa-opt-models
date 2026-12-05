@@ -69,7 +69,6 @@ mod tests {
         /// Pageable and pinned paths preserve both distinct shards and identical chip images. The pinned transfer owns
         /// its source after issue, so freeing the caller's source/image cannot cancel it.
         #[test]
-        #[ignore = "requires four explicitly selected RNGD chips and page-locked host memory"]
         fn preserves_prepared_shards_after_the_host_owner_is_dropped() {
             let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
             for replicated in [false, true] {

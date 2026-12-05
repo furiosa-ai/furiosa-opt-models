@@ -2888,7 +2888,6 @@ pub mod group {
             }
         }
         #[tokio::test(flavor = "current_thread")]
-        #[ignore = "opens a device"]
         async fn loads_llama3_scaled_rotation_coefficients() {
             let _lease = crate::tests::DEVICE.lock().await;
             let config = serde_json::json!({

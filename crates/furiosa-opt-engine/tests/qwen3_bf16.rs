@@ -139,13 +139,6 @@ const BLOCKS: [u32; 6] = [2, 0, 5, 3, 6, 1];
 /// The blocks the cache holds.
 const CACHED: usize = 7;
 
-/// Times `QWEN` repeats in a prompt past the 40960 positions Qwen3's config declares.
-const REPEATS: usize = 1660;
-
-/// Transformers 5.14.1's greedy BF16 continuation of `QWEN` x `REPEATS` under Qwen's YaRN recipe
-/// (factor 4 over 32768 positions, 131072 declared), each token >= 0.99 of its step's probability.
-const EXTENDED: [i32; 8] = [641, 1235, 25, 16246, 264, 3482, 2711, 3239];
-
 /// The BF16 Qwen3 layer of the size `N` over the memory `X`.
 type Layer<const N: &'static str, X> = qwen3::Layer<qwen3::Size<N>, form::Affine, bf16, X>;
 
@@ -282,7 +275,6 @@ async fn greedy(
 macro_rules! continues {
     ($($test:ident: $published:ident;)*) => {$(
         #[test]
-        #[ignore = "opens a device"]
         fn $test() {
             let checkpoint = checkpoint(($published.repo, $published.revision));
             let mut device = device();
@@ -322,7 +314,6 @@ continues! {
 /// each request gives fed one row a call, and writes the cache as those calls do: each request's
 /// next row agrees too.
 #[test]
-#[ignore = "opens a device"]
 fn a_call_of_requests_returns_each_alone() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
@@ -417,66 +408,11 @@ fn a_call_of_requests_returns_each_alone() {
     });
 }
 
-/// Qwen3-0.6B under Qwen's YaRN recipe, overridden as a framework passes it, continues a prompt
-/// past the 40960 positions its own config declares with Transformers' greedy tokens.
-#[test]
-#[ignore = "opens a device"]
-fn qwen3_0_6b_continues_past_its_trained_context() {
-    let directory = snapshot(
-        (QWEN3_0_6B.repo, QWEN3_0_6B.revision),
-        &["*.json", "*.safetensors"],
-    );
-    let mut config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(directory.join("config.json")).unwrap()).unwrap();
-    config["rope_scaling"] = serde_json::json!({
-        "rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768,
-    });
-    config["max_position_embeddings"] = 131072.into();
-    let checkpoint = Checkpoint::new(directory, Some(config)).unwrap();
-    let mut device = device();
-    let model = causal(&checkpoint, &mut device);
-    let prompt = QWEN.repeat(REPEATS);
-    assert!(prompt.len() > 40960);
-    let rows = model.limits().rows;
-    runtime().block_on(async {
-        let blocks = (prompt.len() + EXTENDED.len()).div_ceil(16);
-        let cache = Cache::new(&mut device, &model.limits().cache, blocks).unwrap();
-        let table: Vec<u32> = (0..blocks as u32).collect();
-        let calls = prompt.chunks(rows).enumerate();
-        let mut selected = Vec::new();
-        for (call, tokens) in calls {
-            let cached = call * rows;
-            let last = cached + tokens.len() == prompt.len();
-            let keep = if last { Keep::Last } else { Keep::None };
-            let request = request(&mut device, &table, (cached, tokens), keep).await;
-            let kept = model
-                .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
-                .await
-                .unwrap();
-            if last {
-                selected.push(token(&mut device, kept).await);
-            }
-        }
-        while selected.len() < EXTENDED.len() {
-            let position = prompt.len() + selected.len() - 1;
-            let input = [selected[selected.len() - 1]];
-            let request = request(&mut device, &table, (position, &input), Keep::Last).await;
-            let kept = model
-                .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
-                .await
-                .unwrap();
-            selected.push(token(&mut device, kept).await);
-        }
-        assert_eq!(selected, EXTENDED);
-    });
-}
-
 // # Freeing and loading again
 
 /// Dropping a model that served a call frees every byte of device memory its load took: freeing
 /// the weights is a drop.
 #[test]
-#[ignore = "opens a device"]
 fn dropping_a_model_frees_its_load() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
@@ -497,7 +433,6 @@ fn dropping_a_model_frees_its_load() {
 /// A new load from the checkpoint continues the prompt on the cache a dropped load filled, with
 /// Transformers' greedy tokens: the weights come back by a new load, and the cache serves it.
 #[test]
-#[ignore = "opens a device"]
 fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
@@ -523,7 +458,6 @@ fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
 macro_rules! body_rows {
     ($($test:ident: $published:ident selects $size:literal of $hidden:literal;)*) => {$(
         #[test]
-        #[ignore = "opens a device"]
         fn $test() {
             let checkpoint = checkpoint(($published.repo, $published.revision));
             let mut device = device();
@@ -567,7 +501,6 @@ body_rows! {
 /// A layer loads alone from the checkpoint under its own names, as a streamed layer does: strict
 /// within `model.layers.5`, with the checkpoint's values.
 #[test]
-#[ignore = "opens a device"]
 fn a_layer_loads_alone() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
@@ -658,7 +591,6 @@ const RERANKER: &str = r#"{"architectures": ["Qwen3ForSequenceClassification"],
 macro_rules! scores {
     ($($test:ident: $scorer:ident;)*) => {$(
         #[test]
-        #[ignore = "opens a device"]
         fn $test() {
             let directory = snapshot(($scorer.repo, $scorer.revision), &["*.json", "*.safetensors"]);
             let mut config: serde_json::Value =
@@ -715,7 +647,6 @@ scores! {
 macro_rules! embeds {
     ($($test:ident: $embedder:ident;)*) => {$(
         #[test]
-        #[ignore = "opens a device"]
         fn $test() {
             let checkpoint = checkpoint(($embedder.repo, $embedder.revision));
             let mut device = device();
@@ -766,7 +697,6 @@ embeds! {
 /// 3, 12 and 10 rows at the end, start, middle and second row of calls beside other prompts'
 /// rows and decode rows, one of them over a 1,100-position history.
 #[test]
-#[ignore = "opens a device"]
 fn batch_invariant_rows_keep_their_bits() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();

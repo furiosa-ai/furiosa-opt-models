@@ -26,7 +26,7 @@ const REPETITIONS: usize = 20;
 macro_rules! forward {
     ($($test:ident: $hub:expr;)*) => {$(
         #[test]
-        #[ignore = "opens a device"]
+        #[ignore = "measures forward latency; run alone"]
         fn $test() {
             measure($hub);
         }

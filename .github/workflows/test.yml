@@ -207,7 +207,7 @@ jobs:
             empty=()
             if ((n == 1)); then class='not test(/::chips(2|4|8)::/)'; else empty=(--no-tests=pass); fi
             FURIOSA_TEST_CHIPS=$n cargo nextest run --profile ci --archive-file models.tar.zst \
-              --workspace-remap . --run-ignored all --test-threads "$((CHIPS / n))" "${empty[@]}" \
+              --workspace-remap . --test-threads "$((CHIPS / n))" "${empty[@]}" \
               -E "$class" || status=$?
           done
           if ((status == 0)) && [ "$CACHE_WRITE" = true ] && [ -n "$PASS_URI" ]; then
@@ -253,8 +253,8 @@ jobs:
             if ((n == 1)); then class='not test(/::chips(2|4|8)::/)'; else empty=(--no-tests=pass); fi
             FURIOSA_TEST_CHIPS=$n LD_LIBRARY_PATH="$py_lib" PYTHONHOME="$py_home" PYTHONPATH="$py_packages" \
               cargo nextest run --profile ci --archive-file engine.tar.zst \
-              --workspace-remap . --run-ignored all --test-threads "$((CHIPS / n))" "${empty[@]}" \
-              -E "($class) & not test(/_forward\$/)" || status=$?
+              --workspace-remap . --test-threads "$((CHIPS / n))" "${empty[@]}" \
+              -E "$class" || status=$?
           done
           if ((status == 0)) && [ "$CACHE_WRITE" = true ] && [ -n "$PASS_URI" ]; then
             jq -nc --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
