@@ -190,7 +190,7 @@ class _TextSealState:
         contexts = [
             tokens[:length] for tokens, length in zip(context_values, length_values, strict=True)
         ]
-        hashes = engine.textseal_context_hashes(contexts)
+        hashes = engine.generation.textseal_context_hashes(contexts)
         device = state.token_ids.device
         context_hashes = torch.tensor(hashes, dtype=torch.int64, device=device)
         eligible = private_state._new_context_mask(  # pyright: ignore[reportPrivateUsage]
@@ -236,13 +236,13 @@ class _TextSealState:
             if mixing_index is not None
             else None
         )
-        strategy = engine.TextSealWatermark(
+        strategy = engine.generation.TextSealWatermark(
             key_values,
             key_b_values,
             mix,
             state.max_probability,
         )
-        options = engine.WatermarkSampling(
+        options = engine.generation.WatermarkSampling(
             [row[_TEMPERATURE_COLUMN] for row in float_rows],
             [row[_TOP_K_COLUMN] for row in integer_rows],
             [row[_TOP_P_COLUMN] for row in float_rows],

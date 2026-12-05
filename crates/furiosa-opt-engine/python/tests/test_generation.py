@@ -5,6 +5,7 @@ import warnings
 import numpy as np
 import pytest
 
+import furiosa_opt_engine as engine
 import furiosa_opt_engine.generation as generation
 from furiosa_opt_engine.generation import (
     DualKeyGumbelWatermark,
@@ -16,6 +17,13 @@ from furiosa_opt_engine.generation import (
     apply_textseal_watermark,
     textseal_context_hashes,
 )
+
+
+def test_generation_is_exposed_as_a_package_module() -> None:
+    assert engine.generation is generation
+    assert "generation" in engine.__all__
+    assert "GumbelWatermark" not in engine.__all__
+    assert not hasattr(engine, "GumbelWatermark")
 
 
 def test_constraints_run_after_processors() -> None:

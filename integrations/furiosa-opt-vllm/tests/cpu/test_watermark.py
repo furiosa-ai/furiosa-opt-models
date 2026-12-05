@@ -47,26 +47,26 @@ GUMBEL: Final = Watermark(key=7, context_width=WIDTH)
 @pytest.mark.parametrize("alpha", [0.0, 1.0, -0.1, 1.1, math.nan, math.inf, True])
 def test_dual_key_carrier_rejects_invalid_configuration(alpha: float) -> None:
     with pytest.raises(ValueError, match="alpha"):
-        DualKeyStrategy(engine.DualKeyGumbelWatermark(1, 2), alpha, False)
+        DualKeyStrategy(engine.generation.DualKeyGumbelWatermark(1, 2), alpha, False)
 
 
 @pytest.mark.parametrize("fp64", [0, 1, "true"])
 def test_dual_key_carrier_requires_a_boolean_precision_flag(fp64: object) -> None:
     with pytest.raises(ValueError, match="fp64 must be a boolean"):
-        DualKeyStrategy(engine.DualKeyGumbelWatermark(1, 2), 0.5, fp64)  # type: ignore[arg-type]
+        DualKeyStrategy(engine.generation.DualKeyGumbelWatermark(1, 2), 0.5, fp64)  # type: ignore[arg-type]
 
 
 def test_watermark_carrier_derives_width_from_its_shared_strategy() -> None:
-    strategy = engine.GumbelWatermark(7, WIDTH)
+    strategy = engine.generation.GumbelWatermark(7, WIDTH)
     watermark = WatermarkStrategy(strategy, None)
     assert watermark.width == strategy.context_width
 
-    dual = DualKeyStrategy(engine.DualKeyGumbelWatermark(1, 2, WIDTH), 0.5, False)
+    dual = DualKeyStrategy(engine.generation.DualKeyGumbelWatermark(1, 2, WIDTH), 0.5, False)
     watermark = WatermarkStrategy(dual, None)
     assert watermark.width == dual.strategy.context_width
 
     with pytest.raises(ValueError, match="supported shared Gumbel"):
-        WatermarkStrategy(engine.TextSealWatermark(7), None)
+        WatermarkStrategy(engine.generation.TextSealWatermark(7), None)
 
     with pytest.raises(ValueError, match="Search value or None"):
         WatermarkStrategy(strategy, object())  # type: ignore[arg-type]

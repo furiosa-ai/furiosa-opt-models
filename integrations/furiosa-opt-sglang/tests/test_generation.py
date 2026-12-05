@@ -16,7 +16,6 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.watermarking.core import force_watermark_tokens
 
-import furiosa_opt_engine as engine
 import furiosa_opt_engine.generation as engine_generation
 import furiosa_opt_sglang.generation as generation
 from furiosa_opt_sglang.generation import _assemble_logits, _sample_logits, _TextSealState
@@ -86,7 +85,9 @@ def test_textseal_adapter_matches_native_dual_key_selection(
     valid_contexts = [
         row[:length].tolist() for row, length in zip(contexts, lengths.tolist(), strict=True)
     ]
-    context_hashes = torch.tensor(engine.textseal_context_hashes(valid_contexts), dtype=torch.int64)
+    context_hashes = torch.tensor(
+        engine_generation.textseal_context_hashes(valid_contexts), dtype=torch.int64
+    )
     torch.testing.assert_close(
         context_hashes,
         torch.tensor([1_969_870_626, 4_226_891_818, 700_705_772], dtype=torch.int64),
@@ -112,7 +113,7 @@ def test_textseal_adapter_matches_native_dual_key_selection(
     context_hash_calls = 0
     cpu_shapes: list[tuple[int, ...]] = []
     original_cpu = torch.Tensor.cpu
-    hash_contexts = engine.textseal_context_hashes
+    hash_contexts = engine_generation.textseal_context_hashes
     hash_context = engine_generation._textseal_context_hash
 
     def count_cpu(tensor: torch.Tensor) -> torch.Tensor:
@@ -129,7 +130,7 @@ def test_textseal_adapter_matches_native_dual_key_selection(
         context_hash_calls += 1
         return hash_context(context)
 
-    monkeypatch.setattr(engine, "textseal_context_hashes", count_hashes)
+    monkeypatch.setattr(engine_generation, "textseal_context_hashes", count_hashes)
     monkeypatch.setattr(engine_generation, "_textseal_context_hash", count_context_hash)
     monkeypatch.setattr(torch.Tensor, "cpu", count_cpu)
     _TextSealState(State()).force(actual, torch.arange(3), sampling)
