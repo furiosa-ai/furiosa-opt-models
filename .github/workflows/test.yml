@@ -87,6 +87,17 @@ jobs:
         uses: ./.github/actions/test/checkpoints
         with:
           scope: nightly
+      - name: Fetch ancillary framework test checkpoints
+        run: |
+          # Prefetch non-inventory test pins so parallel pytest workers can run with HF_HUB_OFFLINE=1.
+          uvx --from huggingface-hub hf download unsloth/gemma-4-12b-it-NVFP4 \
+            --revision b1f649734b34aa5575b03d186abd1b9be3d0d5c4
+          uvx --from huggingface-hub hf download furiosa-ai/Qwen3-8B-FP8 \
+            --revision 7219d1f03ad971c5bff7d3310c6b16a5882809f9 --include 'config.json'
+          uvx --from huggingface-hub hf download mistralai/Mistral-7B-v0.1 \
+            --revision 27d67f1b5f57dc0953326b2601d68371d40ea8da --include 'config.json' --include 'tokenizer*'
+          uvx --from huggingface-hub hf download hf-internal-testing/tiny-random-MambaForCausalLM \
+            --revision 37d9497313482d89fc4fdd3f5f12163a1f12be7a --include 'config.json'
       - name: Download Rust test archive
         uses: actions/download-artifact@v4
         with:
@@ -133,6 +144,7 @@ jobs:
         timeout-minutes: 20
         env:
           CHIPS: ${{ steps.env.outputs.chips }}
+          HF_HUB_OFFLINE: '1'
           SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: if-necessary-or-explicit
@@ -161,6 +173,7 @@ jobs:
         timeout-minutes: 20
         env:
           CHIPS: ${{ steps.env.outputs.chips }}
+          HF_HUB_OFFLINE: '1'
           SCOPE: ${{ inputs.scope }}
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: allow

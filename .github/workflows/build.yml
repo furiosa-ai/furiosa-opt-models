@@ -185,12 +185,18 @@ jobs:
       - name: Archive Rust device tests
         if: inputs.suites
         run: |
-          while sleep 60 >/dev/null 2>&1; do echo "building the Rust test archive"; done &
+          while sleep 30 >/dev/null 2>&1; do echo "building the Rust test archive"; done &
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
           cargo furiosa-opt nextest archive -p furiosa-opt-models -p furiosa-opt-engine \
             -p furiosa-opt-python --release --locked --archive-file rust.tar.zst
-          test -s rust.tar.zst
+      - name: Verify the Rust test archive exists
+        if: inputs.suites
+        run: |
+          if [[ ! -s rust.tar.zst ]]; then
+            echo '::error::The build did not produce a nonempty Rust test archive.'
+            exit 1
+          fi
       - name: Run Rust doc tests
         if: inputs.suites
         run: cargo furiosa-opt test -p furiosa-opt-engine --release --doc
@@ -304,7 +310,7 @@ jobs:
       # link triggers; a line a minute keeps the stream open.
       - name: Build engine wheel
         run: |
-          while sleep 60 >/dev/null 2>&1; do echo "building the engine wheel"; done &
+          while sleep 30 >/dev/null 2>&1; do echo "building the engine wheel"; done &
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
           uv build crates/furiosa-opt-engine --wheel --out-dir products
