@@ -103,19 +103,26 @@ def _storage_backend_selection(
     if adapter is None:
         reasons = {
             "aibrix": (
-                "AIBrix builds NCLD blocks from head_num/head_dim and an exclusive layer range; "
-                "the engine Cache exposes opaque flat pages with a different layer-boundary "
-                "contract, and page byte ordering is not verified against NCLD"
+                "AIBrix stores NCLD tensors; the engine exposes opaque pages with interleaved "
+                "K/V rows and has no tested strided NCLD page bridge"
             ),
-            "eic": "EIC requires one kv_buffer root and structured per-page K/V tensor views",
+            "eic": (
+                "EIC's native MHA path stores separate contiguous _k/_v values, while engine "
+                "pages expose one interleaved K/V region"
+            ),
             "npu_memcache": (
-                "NPU MemCache requires kv_buffer and optional V/index roots plus vendor "
-                "MemCache registration"
+                "NPU MemCache's native MHA path registers tensor roots and maps separate _k/_v "
+                "pointers; engine pages are independent interleaved regions"
             ),
-            "simm": "SiMM registers one kv_buffer/MR and maps separate K/V ranges",
+            "simm": (
+                "SiMM's native MHA path registers one kv_buffer memory region and builds "
+                "contiguous per-component BlockViews; engine pages are separate interleaved "
+                "regions"
+            ),
             "tensorcast": (
-                "TensorCast requires its exact upstream HostPool classes and contiguous root "
-                "tensors"
+                "TensorCast's native MHA path requires separate contiguous K/V spans and its "
+                "allocator mode requires TensorcastHostTensorAllocator; scratch mode needs a "
+                "separate configured capacity and staging adapter"
             ),
         }
         reason = reasons.get(storage_backend)
