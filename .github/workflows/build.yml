@@ -98,6 +98,16 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
       - if: matrix.package == 'engine'
+        name: Check engine test binaries
+        run: |
+          shopt -s nullglob
+          binaries=(products/tests/*)
+          if ((${#binaries[@]} == 0)); then
+            echo "::error::cargo furiosa-opt produced no engine test binary"
+            jq -r 'select(.reason == "compiler-artifact") | [.target.name, .profile.test, (.executable // "-")] | @tsv' tests.jsonl
+            exit 1
+          fi
+      - if: matrix.package == 'engine'
         run: cargo furiosa-opt test -p furiosa-opt-engine --release --doc
       # Pull requests build the reference too, so one that breaks it fails before it merges.
       - if: matrix.package == 'engine'

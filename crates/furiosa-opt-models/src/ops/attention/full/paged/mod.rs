@@ -155,7 +155,7 @@ pub struct Retained<'a, Reach: AxisName, Heads: AxisName, Head: AxisName> {
     pub pool: Layer<&'a Blocks<Heads, Head>>,
     pub key: &'a HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
     pub value: &'a HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
-    pub read: &'a Gather,
+    pub read: Gather,
 }
 
 /// A launch's query rows of each (KV head, group) and the rows attention returns.
@@ -201,7 +201,7 @@ impl<
             query,
             attended,
             self.shape,
-            (history.read, history.pool),
+            (&history.read, history.pool),
             boundary,
         )
     }
@@ -261,7 +261,7 @@ where
             &mut (),
             (
                 query,
-                (&work.work.items, work.shape, (history.read, history.pool)),
+                (&work.work.items, work.shape, (&history.read, history.pool)),
                 &mut *attended,
                 (boundary, &mut *state),
             ),
@@ -275,7 +275,7 @@ where
             (
                 (query, history.key, history.value),
                 (&work.work.chunks, work.chunks),
-                (history.read, history.pool),
+                (&history.read, history.pool),
                 attended,
                 ((boundary, state), idle),
             ),

@@ -107,11 +107,11 @@ def load_encoder_model(
 def allow_registered_encoder_disaggregation(
     original: Callable[..., object], server_args: object
 ) -> object:
-    """Admit registered engine encoder adapters through SGLang's EPD architecture allowlist."""
+    """Admit registered engine media adapters through SGLang's EPD architecture allowlist."""
     from sglang.srt.arg_groups.pd_disaggregation_hook import model_config_of, resolving_view
 
     config = resolving_view(server_args)
-    if not config.encoder_only:
+    if not (config.encoder_only or config.language_only):
         return original(server_args)
     model_config = model_config_of(server_args)
     architectures = getattr(model_config.hf_config, "architectures", ()) or ()
@@ -122,15 +122,25 @@ def allow_registered_encoder_disaggregation(
     try:
         return original(server_args)
     except ValueError as error:
-        # SGLang 0.5.22 exposes its architecture allowlist as this ValueError;
-        # no structured allowlist hook exists, so suppress only this exact refusal.
-        refused_architectures = (
-            f"Model type {architecture} is not supported for encoder disaggregation."
-            for architecture in adapter.architectures
-        )
-        if any(str(error) == message for message in refused_architectures):
-            # All other transfer/backend checks ran before SGLang's architecture allowlist.
-            return None
+        # SGLang 0.5.22 exposes its EPD architecture allowlist as this ValueError; no structured
+        # allowlist hook exists. Its refusal appends the supported architectures after this prefix.
+        refusal = str(error)
+        for architecture in adapter.architectures:
+            expected_prefix = (
+                f"Model type {architecture} is not supported for encoder disaggregation. "
+                "Supported architectures: "
+            )
+            allowed_architectures = refusal.removeprefix(expected_prefix)
+            if (
+                allowed_architectures != refusal
+                and allowed_architectures.endswith(".")
+                and all(
+                    name.replace("_", "a").replace("-", "a").replace(".", "a").isalnum()
+                    for name in allowed_architectures[:-1].split(", ")
+                )
+            ):
+                # Role, transfer and backend checks run before SGLang's architecture allowlist.
+                return None
         raise
 
 

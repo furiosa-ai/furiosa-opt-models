@@ -7,7 +7,7 @@ use crate::ops::embedding::{Embedding, Table};
 use crate::ops::index::gather::{self, Rows};
 use crate::ops::index::scatter::Store;
 use crate::ops::linear::affine::{self, COLUMNS, Weights};
-use crate::ops::linear::stream::{Columns, ToDm};
+use crate::ops::linear::stream::{Columns, Logits, ToDm};
 use crate::ops::linear::{Affine, Bias, Biased};
 use crate::ops::normalization::span::Span;
 use crate::ops::normalization::{Blocked, Spread};
@@ -250,20 +250,34 @@ where
 /// Each row's first maximum among a padded vocabulary's tokens: the head's logits reach the argmax
 /// pass by pass, as candidates, so no row's logits are stored whole.
 #[derive(DeviceSend)]
-pub struct Greedy<H: AxisName, V: AxisName, Head = Biased<H, V>, Select = Argmax<V>> {
+pub struct Greedy<H: AxisName, V: AxisName, Head = Biased<H, V>, Select = Argmax<V>, Cap = ()> {
     /// The projection onto the padded vocabulary; its bias is zero for the checkpoint's tokens and
     /// the lowest finite score for the padded rows.
     pub head: Head,
     /// The first maximum of each row's logits.
     pub argmax: Select,
+    /// A transform applied to every logit pass before comparison, or `()` for an uncapped head.
+    pub cap: Cap,
     shape: PhantomData<(H, V)>,
 }
 
-impl<H: AxisName, V: AxisName, Head, Select> Greedy<H, V, Head, Select> {
+impl<H: AxisName, V: AxisName, Head, Select> Greedy<H, V, Head, Select, ()> {
     pub const fn new(head: Head, argmax: Select) -> Self {
         Self {
             head,
             argmax,
+            cap: (),
+            shape: PhantomData,
+        }
+    }
+}
+
+impl<H: AxisName, V: AxisName, Head, Select, Cap> Greedy<H, V, Head, Select, Cap> {
+    pub(crate) const fn with_cap(head: Head, argmax: Select, cap: Cap) -> Self {
+        Self {
+            head,
+            argmax,
+            cap,
             shape: PhantomData,
         }
     }
@@ -271,43 +285,43 @@ impl<H: AxisName, V: AxisName, Head, Select> Greedy<H, V, Head, Select> {
 
 /// A greedy head with its bias and the argmax's indices in data memory, where each call's passes
 /// read them.
-pub(crate) type InDm<'a, H, V> = Greedy<
-    H,
-    V,
-    Affine<&'a HbmTensor<bf16, Chip, m![V, H]>, Columns<H, V, f32>>,
-    Argmax<V, Chip, Columns<H, V, i32>>,
->;
+pub(crate) type InDm<'a, H, V, Cap = ()> =
+    Greedy<H, V, Streamed<'a, H, V>, Argmax<V, Chip, Columns<H, V, i32>>, &'a Cap>;
+
+type Streamed<'a, H, V> = Affine<&'a HbmTensor<bf16, Chip, m![V, H]>, Columns<H, V, f32>>;
 
 /// A greedy head whose projection's weight, bias and argmax ranks are held as `W`, `B` and `I`:
 /// HBM tensors, or borrows of them in a borrowed tree.
-type Tree<H, V, W, B, I> = Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>>;
+type Tree<H, V, W, B, I, Cap = ()> = Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>, Cap>;
 
-impl<H: AxisName, V: AxisName, W, B, I> Tree<H, V, W, B, I>
+impl<H: AxisName, V: AxisName, W, B, I, Cap> Tree<H, V, W, B, I, Cap>
 where
     W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
     B: Borrow<HbmTensor<f32, Chip, m![V]>>,
     I: Borrow<HbmTensor<i32, Chip, m![V]>>,
 {
     /// This head with its bias and indices written in data memory.
-    pub(crate) fn to_dm(&self, device: &mut Device) -> InDm<'_, H, V> {
+    pub(crate) fn to_dm(&self, device: &mut Device) -> InDm<'_, H, V, Cap> {
         let columns = ToDm::<H>(PhantomData);
-        Greedy::new(
+        Greedy::with_cap(
             Affine::new(
                 self.head.weight.borrow(),
                 columns.forward(&mut *device, (), &mut (), self.head.bias.borrow()),
             ),
             self.argmax.to_dm(device),
+            &self.cap,
         )
     }
 }
 
 /// The projection's weight under `weight`, checked as [`Embedding::table`] checks a token table
 /// and read by a leaf that holds values; its bias and the argmax's ranks come from the config.
-impl<'a, H: AxisName, V: AxisName, W, B, I> Load<&'a Checkpoint> for Tree<H, V, W, B, I>
+impl<'a, H: AxisName, V: AxisName, W, B, I, Cap> Load<&'a Checkpoint> for Tree<H, V, W, B, I, Cap>
 where
     W: for<'t> Load<&'t Table<'t, V, H, Chip>>,
     B: Load<HostTensor<f32, m![{ Chip }, { m![V] }]>>,
     Argmax<V, Chip, I>: Load<&'a Checkpoint>,
+    Cap: Load<&'a Checkpoint>,
 {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
@@ -335,24 +349,26 @@ where
                 Argmax::<V, Chip, I>::load(cx, from)
             });
             let argmax = children.ask(argmax)?;
-            let parts = weight.zip(bias).zip(argmax);
-            children
-                .node(parts)
-                .map(|((weight, bias), argmax)| Greedy::new(Affine::new(weight, bias), argmax))
+            let cap = cx.field("cap", "", |cx| Cap::load(cx, from));
+            let cap = children.ask(cap)?;
+            let parts = weight.zip(bias).zip(argmax).zip(cap);
+            children.node(parts).map(|(((weight, bias), argmax), cap)| {
+                Greedy::with_cap(Affine::new(weight, bias), argmax, cap)
+            })
         })
     }
 }
 
 /// The projection's weight written in place: one rule of an update; the bias and the ranks are
 /// no update targets.
-impl<'t, 's, H: AxisName, V: AxisName, W: 'static, B, I>
-    Load<(&'t mut Tree<H, V, W, B, I>, &'s Checkpoint)> for &'t mut Tree<H, V, W, B, I>
+impl<'t, 's, H: AxisName, V: AxisName, W: 'static, B, I, Cap>
+    Load<(&'t mut Tree<H, V, W, B, I, Cap>, &'s Checkpoint)> for &'t mut Tree<H, V, W, B, I, Cap>
 where
     for<'u> &'u mut W: Load<(&'u mut W, HostTensor<bf16, m![{ Chip }, { m![V, H] }]>)>,
 {
     fn load(
         context: &mut Context<'_>,
-        (into, from): (&'t mut Tree<H, V, W, B, I>, &'s Checkpoint),
+        (into, from): (&'t mut Tree<H, V, W, B, I, Cap>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         let write = |cx: &mut Context<'_>| {
             let table = Embedding::<V, H, Chip>::table(from, cx)?;
@@ -369,46 +385,90 @@ where
     }
 }
 
-impl<'a, H: AxisName, V: AxisName, W, B, I, SourceWeight, SourceBias, SourceIndex>
-    Load<&'a Tree<H, V, SourceWeight, SourceBias, SourceIndex>> for Tree<H, V, W, B, I>
+impl<'a, H: AxisName, V: AxisName, W, B, I, Cap, SourceWeight, SourceBias, SourceIndex, SourceCap>
+    Load<&'a Tree<H, V, SourceWeight, SourceBias, SourceIndex, SourceCap>>
+    for Tree<H, V, W, B, I, Cap>
 where
     Affine<W, B>: Load<&'a Affine<SourceWeight, SourceBias>>,
     Argmax<V, Chip, I>: Load<&'a Argmax<V, Chip, SourceIndex>>,
+    Cap: Load<&'a SourceCap>,
 {
     fn load(
         context: &mut Context<'_>,
-        from: &'a Tree<H, V, SourceWeight, SourceBias, SourceIndex>,
+        from: &'a Tree<H, V, SourceWeight, SourceBias, SourceIndex, SourceCap>,
     ) -> Result<Self, LoadError> {
         let head = context.field("head", "", |cx| Load::load(cx, &from.head))?;
         let argmax = context.field("argmax", "argmax", |cx| Load::load(cx, &from.argmax))?;
-        Ok(Greedy::new(head, argmax))
+        let cap = context.field("cap", "", |cx| Load::load(cx, &from.cap))?;
+        Ok(Greedy::with_cap(head, argmax, cap))
     }
 }
 
-impl<'t, H: AxisName, V: AxisName, W, B, I> Load<(&'t mut Tree<H, V, W, B, I>, Tree<H, V, W, B, I>)>
-    for &'t mut Tree<H, V, W, B, I>
+impl<'t, H: AxisName, V: AxisName, W, B, I, Cap>
+    Load<(&'t mut Tree<H, V, W, B, I, Cap>, Tree<H, V, W, B, I, Cap>)>
+    for &'t mut Tree<H, V, W, B, I, Cap>
 where
     for<'u> &'u mut Affine<W, B>: Load<(&'u mut Affine<W, B>, Affine<W, B>)>,
     for<'u> &'u mut Argmax<V, Chip, I>: Load<(&'u mut Argmax<V, Chip, I>, Argmax<V, Chip, I>)>,
+    for<'u> &'u mut Cap: Load<(&'u mut Cap, Cap)>,
 {
     fn load(
         context: &mut Context<'_>,
-        (into, from): (&'t mut Tree<H, V, W, B, I>, Tree<H, V, W, B, I>),
+        (into, from): (&'t mut Tree<H, V, W, B, I, Cap>, Tree<H, V, W, B, I, Cap>),
     ) -> Result<Self, LoadError> {
-        let Greedy { head, argmax, .. } = from;
+        let Greedy {
+            head, argmax, cap, ..
+        } = from;
         context.field("head", "", |cx| {
             <&mut Affine<W, B> as Load<_>>::load(cx, (&mut into.head, head))
         })?;
         context.field("argmax", "argmax", |cx| {
             <&mut Argmax<V, Chip, I> as Load<_>>::load(cx, (&mut into.argmax, argmax))
         })?;
+        context.field("cap", "", |cx| {
+            <&mut Cap as Load<_>>::load(cx, (&mut into.cap, cap))
+        })?;
         Ok(into)
     }
 }
 
+/// Sends each vocabulary pass to argmax, optionally transforming the live logits first.
+pub(crate) trait Cap<H: AxisName, V: AxisName> {
+    fn project<R: AxisName>(
+        &self,
+        device: &mut Device,
+        projection: (&Streamed<'_, H, V>, &Spread<H, R>),
+        push: impl FnMut(&mut Device, &Logits<H, V, R>, usize),
+    );
+}
+
+impl<H: AxisName, V: AxisName> Cap<H, V> for () {
+    fn project<R: AxisName>(
+        &self,
+        device: &mut Device,
+        (head, input): (&Streamed<'_, H, V>, &Spread<H, R>),
+        push: impl FnMut(&mut Device, &Logits<H, V, R>, usize),
+    ) {
+        crate::Op::forward(head, device, (input, push));
+    }
+}
+
+impl<H: AxisName, V: AxisName, C: Cap<H, V>> Cap<H, V> for &C {
+    fn project<R: AxisName>(
+        &self,
+        device: &mut Device,
+        projection: (&Streamed<'_, H, V>, &Spread<H, R>),
+        push: impl FnMut(&mut Device, &Logits<H, V, R>, usize),
+    ) {
+        (**self).project(device, projection, push);
+    }
+}
+
 /// Each row's token; every row of the envelope is projected.
-impl<H: AxisName, V: AxisName, R: AxisName, Env: Copy> Module<&Spread<H, R>, Env, &mut ()>
-    for InDm<'_, H, V>
+impl<H: AxisName, V: AxisName, R: AxisName, Capper, Env: Copy> Module<&Spread<H, R>, Env, &mut ()>
+    for InDm<'_, H, V, Capper>
+where
+    Capper: Cap<H, V>,
 {
     type Output = reduction::Selected<R>;
 
@@ -420,18 +480,21 @@ impl<H: AxisName, V: AxisName, R: AxisName, Env: Copy> Module<&Spread<H, R>, Env
         input: &Spread<H, R>,
     ) -> reduction::Selected<R> {
         let mut candidates = self.argmax.candidates::<R>();
-        self.head
-            .forward(&mut *device, env, &mut (), (input, &mut candidates));
+        self.cap
+            .project(device, (&self.head, input), |device, logits, pass| {
+                candidates.push(device, logits, pass)
+            });
         self.argmax.forward(device, env, &mut (), candidates)
     }
 }
 
-impl<H: AxisName, V: AxisName, R: AxisName, W, B, I, Env: Copy>
-    Module<&mut Rows<'_, bf16, H, R>, Env, &mut ()> for Tree<H, V, W, B, I>
+impl<H: AxisName, V: AxisName, R: AxisName, W, B, I, Capper, Env: Copy>
+    Module<&mut Rows<'_, bf16, H, R>, Env, &mut ()> for Tree<H, V, W, B, I, Capper>
 where
     W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
     B: Borrow<HbmTensor<f32, Chip, m![V]>>,
     I: Borrow<HbmTensor<i32, Chip, m![V]>>,
+    Capper: Cap<H, V>,
 {
     type Output = HbmTensor<i32, Chip, m![R]>;
 

@@ -11,6 +11,7 @@ use crate::modules::language::{Backbone, Call};
 use crate::modules::residual::Residual;
 use crate::ops::attention::full::paged::Retained;
 use crate::ops::embedding;
+use crate::ops::index::gather::Gather;
 use crate::ops::linear::query::{
     self, Tile,
     fp8::channel as qkv,
@@ -462,6 +463,7 @@ impl<'m, 'i, 'a, 's, 'b, Env>
             call: Call {
                 context: &context,
                 tokens: &input.tokens,
+                live,
             },
             live,
         };
@@ -500,7 +502,7 @@ impl<'m, 'i, 'a, 's, 'b, Env>
                 pool: pool.read(),
                 key: &places.stored.retained.0,
                 value: &places.stored.retained.1,
-                read: &stage.read,
+                read: Gather,
             };
             let rows = (&places.stored.queries, &history, &context.read);
             let mut panel = FullPanel::new();

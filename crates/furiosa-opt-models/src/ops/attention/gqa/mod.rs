@@ -18,6 +18,8 @@ pub(crate) mod shard;
 
 axes![
     Cache = 512, // tokens one attention window holds; histories and block tables tile by it
+    VirtualKv = 8,
+    VirtualGroups = 2,
 ];
 
 /// The shards of `Count` row groups, every group of the envelope unless one is named.
@@ -275,6 +277,34 @@ pub type Attended<Rows, KvHeads, Groups, Head> = DmTensor<
 type Windowed<KvHeads, Groups, Head, const SCALE: usize> =
     Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>, { Strategy::Windows }>;
 
+/// A single physical KV head broadcast over the eight compute slots used by Windowed attention.
+/// Gemma 4's full-attention group has sixteen query heads, so each slot owns two groups.
+struct SingleKvPaged<'p, 'b, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> {
+    source: &'p Paged<'b, Rows, KvHeads, Head, Windows>,
+}
+
+impl<'p, 'b, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Op<usize>
+    for SingleKvPaged<'p, 'b, Rows, KvHeads, Head, Windows>
+{
+    type Output = Chunk<Rows, VirtualKv, Head>;
+
+    fn forward(&self, device: &mut Device, at: usize) -> Self::Output {
+        let source = self.source.forward(device, at);
+        broadcast_single_kv(device, &source)
+    }
+}
+
+impl<'p, 'b, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize>
+    Op<(usize, Pass<N>)> for SingleKvPaged<'p, 'b, Rows, KvHeads, Head, Windows>
+{
+    type Output = Chunk<Rows, VirtualKv, Head, TileRows<Rows, N>>;
+
+    fn forward(&self, device: &mut Device, input: (usize, Pass<N>)) -> Self::Output {
+        let source = self.source.forward(device, input);
+        broadcast_single_kv(device, &source)
+    }
+}
+
 /// The queries, the history they read, its mask, the windows after the first and the live rows.
 pub type History<'a, Rows, KvHeads, Groups, Head, Windows, Source> = (
     &'a Heads<Rows, KvHeads, Groups, Head>,
@@ -324,7 +354,10 @@ where
                 "one pass of the partition holds eight KV heads of four lanes and eight shards"
             )
         };
-        if live.count::<Lanes<Rows>>() == <RowGroups<Rows> as M>::SIZE {
+        if live.count::<Lanes<Rows>>() == <RowGroups<Rows> as M>::SIZE
+            && <RowGroups<Rows> as M>::SIZE <= <TileGroups<Rows, 32> as AxisName>::SIZE
+        {
+            // The shared fast pass is safe only when all rows fit the 32-row TRF budget.
             // A slice holds the query rows of the head it owns: each head is copied once, then
             // broadcast to the eight shards inside its processing element.
             let projected: Query<Rows, KvHeads, Groups, Head> = device
@@ -436,8 +469,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         _,
                         _,
                         _,
-                        _,
-                        _,
                     >(
                         device,
                         projected.view(),
@@ -448,8 +479,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                             .view()
                             .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
                         admitted.view(),
-                        partial.view_mut(),
-                        lse.view_mut(),
+                        &mut partial,
+                        &mut lse,
                     );
                     (partial, lse)
                 },
@@ -462,6 +493,45 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             ]>(pass.0),
         );
     }
+}
+
+/// Run the established eight-slot GQA kernel for one physical KV head and sixteen query groups.
+/// The cache gather remains one-head; only its already-gathered DM chunk is broadcast to slots.
+pub(crate) fn attend_single_kv<
+    Rows: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    const SCALE: usize,
+>(
+    device: &mut Device,
+    query: &Heads<Rows, VirtualKv, VirtualGroups, Head>,
+    history: &Paged<'_, Rows, KvHeads, Head, Windows>,
+    bias: &HbmTensor<f32, Chip, m![Rows, Windows, Cache]>,
+    rest: &Value,
+    live: Live<(), Rows>,
+) -> Attended<Rows, VirtualKv, VirtualGroups, Head> {
+    const { assert!(KvHeads::SIZE == 1) };
+    let source = SingleKvPaged { source: history };
+    Windowed::<VirtualKv, VirtualGroups, Head, SCALE>::default()
+        .forward(device, (query, &source, bias, rest, live))
+}
+
+fn broadcast_single_kv<Rows: AxisName, KvHeads: AxisName, Count: M, Head: AxisName>(
+    device: &mut Device,
+    source: &Chunk<Rows, KvHeads, Head, Count>,
+) -> Chunk<Rows, VirtualKv, Head, Count> {
+    const { assert!(KvHeads::SIZE == 1) };
+    device
+        .sub
+        .begin(source.view())
+        .fetch::<m![{ Count }, KeyValue, Cache % 64, Head / 16], m![Head % 16]>()
+        .switch::<CacheSlices<Rows, VirtualKv>, m![{ Count }, KeyValue, Cache % 64, Head / 16]>(
+            SwitchConfig::CustomBroadcast { ring_size: 8 },
+        )
+        .collect::<m![{ Count }, KeyValue, Cache % 64, Head / 16], m![Head % 16]>()
+        .commit_trim::<m![Head % 16]>()
+        .commit()
 }
 
 /// Attention in the partition the chunk was gathered in: each shard scores its own 64 slots and
@@ -483,35 +553,24 @@ fn attend<
 ) {
     let mut partial = Partial::<Rows, KvHeads, Groups, Head, SCALE>::new();
     let mut lse = Local::<Rows, KvHeads, Groups, Head, SCALE>::new();
-    #[unroll]
-    for tile in 0..<Tiles<Rows> as M>::SIZE {
-        <Partition<Rows, KvHeads, Groups, Head, SCALE> as shard::Partition>::attend::<TileRows<Rows>, _, _, _, _, _>(
-            device,
-            query
-                .view()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head]>(tile),
-            chunk
-                .view()
-                .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(0)
-                .tile::<Tiles<Rows>, 1, m![
-                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, KeyValue = 1 # 2, Cache % 64, Head
-                ]>(tile),
-            chunk
-                .view()
-                .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(1)
-                .tile::<Tiles<Rows>, 1, m![
-                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, KeyValue = 1 # 2, Cache % 64, Head
-                ]>(tile),
-            bias.view()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Cache % 64]>(tile),
-            partial
-                .view_mut()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head]>(tile),
-            lse.view_mut().tile::<Tiles<Rows>, 1, m![
-                { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, 1 # 8
-            ]>(tile),
-        );
-    }
+    <Partition<Rows, KvHeads, Groups, Head, SCALE> as shard::Partition>::attend::<
+        RowGroups<Rows>,
+        _,
+        _,
+        _,
+    >(
+        device,
+        query.view(),
+        chunk
+            .view()
+            .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(0),
+        chunk
+            .view()
+            .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(1),
+        bias.view(),
+        &mut partial,
+        &mut lse,
+    );
     (partial, lse)
 }
 

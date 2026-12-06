@@ -14,6 +14,7 @@ use super::tensor::{HbmBuffer, HbmTensor};
 use super::{Context, Error, Shared};
 use furiosa_opt_engine::decoder::{self, Served};
 use furiosa_opt_models::tensor::memory::Dtype;
+use furiosa_opt_std::prelude::bf16;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -26,6 +27,7 @@ use std::sync::{Arc, PoisonError};
 
 /// Adds the request and cache classes to `module`.
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<EmbeddingOverride>()?;
     module.add_class::<Request>()?;
     module.add_class::<Keep>()?;
     module.add_class::<Output>()?;
@@ -37,6 +39,81 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<AdapterSpec>()?;
     module.add_class::<Adapter>()?;
     Ok(())
+}
+
+/// A named range of appended rows to replace with projected encoder features.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.decoder")]
+pub(super) struct EmbeddingOverride {
+    /// First appended position replaced by `rows`.
+    #[pyo3(get)]
+    offset: usize,
+    /// BF16 feature rows with one row for each replaced token.
+    #[pyo3(get)]
+    rows: Py<HbmTensor>,
+    /// Parent tensor for the packed row view, retained so decoder batching can bind it once.
+    base: Py<HbmTensor>,
+    /// First row of `rows` in `base`.
+    source_start: usize,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl EmbeddingOverride {
+    /// `offset` is the first appended token replaced by the BF16 `rows` tensor.
+    #[new]
+    fn new(offset: usize, rows: Bound<'_, HbmTensor>) -> Self {
+        let base = rows.clone();
+        Self {
+            offset,
+            rows: rows.unbind(),
+            base: base.unbind(),
+            source_start: 0,
+        }
+    }
+
+    /// A span of `row_count` rows beginning at `source_start` in one packed BF16 tensor.
+    #[staticmethod]
+    fn packed(
+        py: Python<'_>,
+        offset: usize,
+        base: Bound<'_, HbmTensor>,
+        source_start: usize,
+        row_count: usize,
+    ) -> PyResult<Self> {
+        let tensor = base.borrow();
+        if tensor.shape.len() != 2 || tensor.dtype != Dtype::BF16 {
+            return Err(PyValueError::new_err(
+                "packed overrides require rank-2 BF16 rows",
+            ));
+        }
+        let width = tensor.shape[1];
+        let source_stop = source_start
+            .checked_add(row_count)
+            .filter(|&stop| stop <= tensor.shape[0])
+            .ok_or_else(|| PyValueError::new_err("packed override rows exceed source tensor"))?;
+        let row_bytes = width
+            .checked_mul(std::mem::size_of::<bf16>())
+            .ok_or_else(|| PyValueError::new_err("packed override row size overflows"))?;
+        let start = source_start
+            .checked_mul(row_bytes)
+            .ok_or_else(|| PyValueError::new_err("packed override offset overflows"))?;
+        let stop = source_stop
+            .checked_mul(row_bytes)
+            .ok_or_else(|| PyValueError::new_err("packed override end overflows"))?;
+        let rows = HbmTensor {
+            buffer: tensor.buffer.alias(start..stop).map_err(Error::from)?,
+            shape: vec![row_count, width],
+            dtype: tensor.dtype,
+            context: tensor.context.clone(),
+        };
+        Ok(Self {
+            offset,
+            rows: Py::new(py, rows)?,
+            base: base.unbind(),
+            source_start,
+        })
+    }
 }
 
 /// The rows `model` on `context`'s device keeps of `requests` on `cache` with `adapters`, called
@@ -82,7 +159,7 @@ pub(super) fn forward(
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct Request {
-    /// The sequence's block IDs, a list for each group of the cache.
+    /// The sequence's block IDs, one list per cache group.
     #[pyo3(get)]
     rows: Vec<Vec<u32>>,
     /// Positions already in the cache.
@@ -105,10 +182,11 @@ pub(super) struct Request {
     /// positions. `None` is causal.
     #[pyo3(get)]
     mask: Option<Py<HbmTensor>>,
-    /// BF16 rows of the body's width that replace the embeddings of the appended rows from each
-    /// offset on.
+    /// Named BF16 replacements: each `offset` names the first appended position, and the rows'
+    /// first dimension gives the number of positions replaced; the second dimension is the body's
+    /// width.
     #[pyo3(get)]
-    overrides: Vec<(usize, Py<HbmTensor>)>,
+    overrides: Vec<Py<EmbeddingOverride>>,
 }
 
 #[gen_stub_pymethods]
@@ -118,8 +196,9 @@ impl Request {
     /// every ID within the model's vocabulary: an ID outside it reads other device memory.
     ///
     /// Raises:
-    ///     ValueError: `tokens` are not one-dimensional I32 IDs, or `keep` is a range with a step
-    ///         other than 1 or a negative bound.
+    ///     ValueError: `tokens` are not one-dimensional I32 IDs, `keep` is a range with a step
+    ///         other than 1 or a negative bound, or a replacement has an invalid BF16 shape, lies
+    ///         outside appended tokens, or overlaps another replacement.
     #[new]
     #[pyo3(
         signature = (
@@ -137,11 +216,40 @@ impl Request {
         adapter: Option<usize>,
         positions: Option<Py<HbmTensor>>,
         mask: Option<Py<HbmTensor>>,
-        overrides: Vec<(usize, Py<HbmTensor>)>,
+        overrides: Vec<Py<EmbeddingOverride>>,
     ) -> PyResult<Self> {
         let ids = tokens.get();
         if ids.shape.len() != 1 || ids.dtype != Dtype::I32 {
             return Err(PyValueError::new_err("tokens are one-dimensional I32 IDs"));
+        }
+        let mut replaced = Vec::with_capacity(overrides.len());
+        for replacement in &overrides {
+            let replacement = replacement.get();
+            let offset = replacement.offset;
+            let rows = replacement.rows.get();
+            let [count, width] = rows.shape.as_slice() else {
+                return Err(PyValueError::new_err(
+                    "embedding overrides are two-dimensional BF16 rows",
+                ));
+            };
+            if rows.dtype != Dtype::BF16 || *count == 0 || *width == 0 {
+                return Err(PyValueError::new_err(
+                    "embedding overrides are nonempty two-dimensional BF16 rows",
+                ));
+            }
+            let end = offset
+                .checked_add(*count)
+                .filter(|end| *end <= ids.shape[0]);
+            let Some(end) = end else {
+                return Err(PyValueError::new_err(
+                    "embedding override rows lie outside appended tokens",
+                ));
+            };
+            replaced.push(offset..end);
+        }
+        replaced.sort_unstable_by_key(|range| range.start);
+        if replaced.windows(2).any(|pair| pair[0].end > pair[1].start) {
+            return Err(PyValueError::new_err("embedding override rows overlap"));
         }
         Ok(Self {
             rows,
@@ -179,7 +287,17 @@ impl Request {
             positions: self.positions.as_ref().map(buffer).transpose()?,
             mask: self.mask.as_ref().map(buffer).transpose()?,
             overrides: (self.overrides.iter())
-                .map(|(offset, rows)| Ok((*offset, buffer(rows)?)))
+                .map(|replacement| {
+                    let replacement = replacement.get();
+                    decoder::EmbeddingOverride::from_packed(
+                        replacement.offset,
+                        replacement.rows.get().shape[1],
+                        buffer(&replacement.base)?,
+                        replacement.source_start,
+                        buffer(&replacement.rows)?,
+                    )
+                    .map_err(Error::from)
+                })
                 .collect::<Result<_, Error>>()?,
         })
     }
@@ -294,7 +412,7 @@ impl CacheSpec {
     /// The cache the calls of `model`, on the device of `context`, read.
     pub(super) fn of(model: &dyn Served, context: &Shared) -> Self {
         Self {
-            inner: model.limits().cache,
+            inner: model.limits().cache.clone(),
             context: context.clone(),
         }
     }
@@ -353,10 +471,15 @@ impl Group {
 
     /// The model layers the group caches.
     #[getter]
-    #[gen_stub(override_return_type(type_repr = "range"))]
-    fn layers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyRange>> {
-        let layers = &self.0.layers;
-        PyRange::new(py, layers.start.try_into()?, layers.end.try_into()?)
+    #[gen_stub(override_return_type(type_repr = "range | list[int]"))]
+    fn layers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.0.layers {
+            decoder::Layers::Contiguous(layers) => {
+                PyRange::new(py, layers.start.try_into()?, layers.end.try_into()?)
+                    .map(Bound::into_any)
+            }
+            decoder::Layers::Listed(layers) => layers.clone().into_bound_py_any(py),
+        }
     }
 
     /// What the group's blocks hold.
@@ -570,6 +693,41 @@ for shape, dtype in (([1, 2], 'int32'), ([2], 'int64')):
         assert str(error) == 'tokens are one-dimensional I32 IDs', (shape, dtype, error)
     else:
         raise AssertionError(f'{shape} {dtype} tokens must be refused')
+",
+        );
+    }
+
+    /// Embedding overrides are nonempty 2D BF16 rows inside the appended token span, with no
+    /// repeated destination rows.
+    #[test]
+    fn validates_embedding_override_spans() {
+        crate::tensor::tests::run_on_device(
+            c"
+tokens = engine.HbmTensor(engine.HbmBuffer(device, 16), [4], 'int32')
+rows = engine.HbmTensor(engine.HbmBuffer(device, 16), [2, 4], 'bfloat16')
+empty_storage = engine.HbmBuffer(device, 8)
+empty_rows = engine.HbmTensor(empty_storage, [0, 4], 'bfloat16')
+empty_width = engine.HbmTensor(empty_storage, [2, 0], 'bfloat16')
+engine.decoder.Request([[0]], 0, tokens, overrides=[engine.decoder.EmbeddingOverride(1, rows)])
+for overrides, reason in (
+    ([engine.decoder.EmbeddingOverride(3, rows)], 'embedding override rows lie outside appended tokens'),
+    ([engine.decoder.EmbeddingOverride(0, engine.HbmTensor(engine.HbmBuffer(device, 32), [2, 4], 'float32'))],
+     'embedding overrides are nonempty two-dimensional BF16 rows'),
+    ([engine.decoder.EmbeddingOverride(0, engine.HbmTensor(engine.HbmBuffer(device, 16), [8], 'bfloat16'))],
+     'embedding overrides are two-dimensional BF16 rows'),
+    ([engine.decoder.EmbeddingOverride(0, empty_rows)],
+     'embedding overrides are nonempty two-dimensional BF16 rows'),
+    ([engine.decoder.EmbeddingOverride(0, empty_width)],
+     'embedding overrides are nonempty two-dimensional BF16 rows'),
+    ([engine.decoder.EmbeddingOverride(0, rows), engine.decoder.EmbeddingOverride(1, rows)],
+     'embedding override rows overlap'),
+):
+    try:
+        engine.decoder.Request([[0]], 0, tokens, overrides=overrides)
+    except ValueError as error:
+        assert str(error) == reason, (overrides, error)
+    else:
+        raise AssertionError(f'{overrides} must be refused')
 ",
         );
     }

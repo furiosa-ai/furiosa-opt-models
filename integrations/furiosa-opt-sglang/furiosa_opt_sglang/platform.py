@@ -126,9 +126,9 @@ class Resolved(Served):
     enable_flexkv: Unset
     enable_unified_cache_external_linker: Unset
     prefill_only_disable_kv_cache: Unset
-    # The engine runs registered encoder-only media producers; it serves no other EPD role.
+    # The engine runs registered media producers and consumes precomputed rows as a language worker.
     encoder_only: bool
-    language_only: Unset
+    language_only: bool = Field(description="receives cached Gemma 4 encoder rows")
     # The engine places every weight it loads; SGLang's per-layer embedding offload moves tables of
     # its own model, and its backend and directory options take effect only with it.
     ple_offload_embedding: Unset
@@ -314,6 +314,8 @@ class Platform(SRTPlatform):
         raw = requested(server_args)
         _ = Requested.parse(raw)
         resolved = Resolved.parse(server_args)
+        if resolved.encoder_only and resolved.language_only:
+            raise Refused("language_only", "cannot be combined with --encoder-only")
         speculative = Speculations.parse(server_args) is not None
         # One scheduler drives every chip of a split model, as SGLang's would drive one rank;
         # the engine reads the operator's degree, which SGLang's ranks would each load whole.
@@ -339,6 +341,8 @@ class Platform(SRTPlatform):
 
         overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
         hf_config = cast("PretrainedConfig", model_config.hf_config)
+        if resolved.language_only and hf_config.model_type != "gemma4_unified":
+            raise Refused("language_only", "receives cached rows for the Gemma 4 unified decoder")
         try:
             checkpoint = configured(server_args.model_path, server_args.revision, overrides)
             if resolved.encoder_only:

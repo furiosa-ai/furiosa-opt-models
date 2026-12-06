@@ -38,7 +38,7 @@ impl<
     Merged: M,
     Rows: M,
     Groups: M,
-    Head: M,
+    Head: M + 'static,
     Keys: M,
     Key: AxisName,
     const SHARDS: usize,

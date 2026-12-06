@@ -12,7 +12,7 @@
 
 use super::scalar::Value;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::{backend::Runtime, prelude::*};
 use std::io;
 
 /// `value` and its live rows: `rows` rows from row `start` of an envelope of `R` rows, never past
@@ -22,6 +22,22 @@ pub struct Live<X, R> {
     rows: usize,
     start: usize,
     envelope: PhantomData<R>,
+}
+
+/// Live-row counts and extents are launch metadata; only the wrapped value contributes bound
+/// device memory or requires preparation.
+impl<X, R, B> DeviceSend<B> for Live<X, R>
+where
+    B: Runtime,
+    X: DeviceSend<B>,
+{
+    fn prepare(&self, device: &B::Device) -> Result<(), Error> {
+        self.value.prepare(device)
+    }
+
+    fn arguments<'a>(&'a self, access: Access, bind: &mut Bind<'a, '_, B>) -> Result<(), Error> {
+        self.value.arguments(access, bind)
+    }
 }
 
 /// A zero-based prefix made of whole `B`-row blocks within capacity `R`.

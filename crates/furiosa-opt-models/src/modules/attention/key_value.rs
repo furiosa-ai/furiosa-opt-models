@@ -25,6 +25,10 @@ use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 
+/// Selects the attention windows that page preparation builds for each live row.
+#[derive(Default, DeviceSend, Load)]
+pub struct Windowed<Groups: AxisName>(PhantomData<fn() -> Groups>);
+
 /// Logical history operands, a copy on each chip of `Chips`; extents name segments, stored blocks
 /// and selected rows, not live rows.
 #[derive(DeviceSend)]
