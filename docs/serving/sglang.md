@@ -28,7 +28,7 @@ The platform accepts these values:
 
 ## Hierarchical cache
 
-HiCache manages KV page residency across device, host and storage tiers; this adapter supplies engine-backed host pages and the file and Mooncake Store backends.
+HiCache manages KV page residency across device, host and storage tiers; the adapter supplies engine-backed host pages and preserves SGLang's native storage-backend selection where its `HostKVCache` contract fits.
 
 ### Configure the host tier
 
@@ -36,9 +36,9 @@ Set the HiCache host-tier size with `--hicache-ratio` or `--hicache-size`. See t
 
 The engine exposes only complete pages that fit within the requested host budget. Startup reports usable page capacity and the number of backing allocations. See [Copier and host pools](../engine/frameworks.md#copier-and-host-pools) for page packing and allocation limits.
 
-The filesystem tier uses SGLang's `file` option and `FuriosaHiCacheFile`. Set `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel` and `--hicache-mem-layout page_first`. The storage backend must be unset or `file`; other backends need their own host-buffer integration. Automatic sizing from free host memory is available only for pools SGLang allocates itself.
+The adapter supports SGLang's `file`, `hf3fs`, `mooncake`, `mori` (UMBP), `nixl`, and `seaweedfs` storage selections through adapters over the engine's opaque host pages. Set `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel` and `--hicache-mem-layout page_first`. `sim` and `shm` remain available as no-data modes. Explicit `dynamic` backends are passed through and must accept SGLang's standard `HostKVCache` page API. The built-in `aibrix`, `eic`, `npu_memcache`, `simm`, and `tensorcast` selections are rejected because their pinned integrations require different tensor roots, split K/V regions, or component metadata. NIXL with file `O_DIRECT` requires every engine host page address and size to be 4096-byte aligned; the adapter fails at registration if that condition is not met rather than copying through a bounce buffer. Automatic sizing from free host memory is available only for pools SGLang allocates itself.
 
-The adapter loads through SGLang's `dynamic` storage-backend factory and preserves SGLang's cache keys and file-tier lifecycle. It writes one raw cache page per file through buffered vectored I/O on the original host-page view. Linux page-cache copies and memory use may occur; the adapter does not use `O_DIRECT` or add a scratch copy. See [Buffered filesystem I/O](../engine/frameworks.md#buffered-filesystem-io) for shared I/O behavior.
+The file adapter loads through SGLang's `dynamic` storage-backend factory and preserves SGLang's cache keys and file-tier lifecycle. It wraps each engine page as a byte tensor view and delegates reads and writes to `HiCacheFile`, retaining SGLang's file naming, admission, and eviction behavior. HF3FS keeps its native page keys, metadata manager, clients, and worker pool while passing the full engine page tensors to its native I/O clients and waiting for their futures. SeaweedFS keeps its native S3 path: reads materialize `Body.read()` bytes before copying them into the destination page, and writes materialize page bytes before `put_object`; the adapter holds the page lease until native calls finish. UMBP registers each pinned engine page and uses its native one-object page-envelope key. NIXL keeps its native tier keys, storage plugins and transfer completion; it registers each page allocation and passes its address and size directly to NIXL. Mooncake uses its native pointer Store API. See [Framework filesystem I/O](../engine/frameworks.md#framework-filesystem-io) for the vLLM segmented-file bridge.
 
 SGLang's controller calls file storage synchronously from its prefetch and backup workers. The adapter keeps that path inline by default. Optional `n_read_threads` and `n_write_threads` values in `--hicache-storage-backend-extra-config` create per-direction pools for intra-batch I/O concurrency; the backend closes them when SGLang closes storage.
 

@@ -296,10 +296,10 @@ class FuriosaHiCacheMooncake(MooncakeStore):
             return succeeded
 
         with ExitStack() as views:
-            pages = [
-                views.enter_context(host_pool.host_cache.buffer(page_indices[index]).access())
-                for index in pending
-            ]
+            page_views = {}
+            for page in sorted({page_indices[index] for index in pending}):
+                page_views[page] = views.enter_context(host_pool.host_cache.buffer(page).access())
+            pages = [page_views[page_indices[index]] for index in pending]
             addresses = [self._address(view) for view in pages]
             sizes = [len(view) for view in pages]
             selected_keys = [storage_keys[index] for index in pending]

@@ -23,7 +23,7 @@ The platform accepts these values:
 | `VLLM_BATCH_INVARIANT` | `0`, or `1` to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) |
 | `--ec-transfer-config` | An encoder-only instance (`ec_role` `ec_producer`) through `ECExampleConnector`, for a checkpoint whose media encoder the engine loads alone |
 | `--kv-offloading-size` | Enables native offloading through `RNGDOffloadingConnector`; [KV cache offloading](#kv-cache-offloading) lists supported layouts, settings and limits |
-| `--kv-transfer-config` | `RNGDOffloadingConnector`; use `secondary_tiers` for filesystem or Mooncake storage |
+| `--kv-transfer-config` | `RNGDOffloadingConnector`; use `secondary_tiers` for filesystem, Mooncake, or object storage |
 
 ## KV cache offloading
 
@@ -43,7 +43,7 @@ The Furiosa-only `coalescing` option defaults to `false`; set it to `true` besid
 
 ### Filesystem tier
 
-The filesystem tier writes vLLM's native layer-major chunks, including trailing alignment padding, and leaves file capacity and stale-directory cleanup to the operator. It uses buffered vectored I/O directly on the original pinned page views, preserving the byte format without an adapter scratch copy. Linux page-cache copies and memory use may occur; `O_DIRECT` is not used. vLLM's configured storage worker counts remain in effect. See [Buffered filesystem I/O](../engine/frameworks.md#buffered-filesystem-io) for syscall and copy details.
+The filesystem tier writes vLLM's native layer-major chunks, including trailing alignment padding, and leaves file capacity and stale-directory cleanup to the operator. It follows vLLM's `_use_o_direct` probe: aligned page views use direct vectored I/O, while unaligned or unsupported ranges fall back to buffered vectored I/O. Neither path adds a userspace scratch buffer; the buffered fallback retains Linux's page-cache copy and memory use. vLLM's configured storage worker counts remain in effect. See [Framework filesystem I/O](../engine/frameworks.md#framework-filesystem-io) for syscall and copy details.
 
 ### Page layout
 
@@ -57,9 +57,9 @@ Offloading supports causal full-attention and sliding-window `Paged` cache group
 
 The adapter propagates transfer errors through vLLM's native offload worker; the [shared transfer guide](../engine/frameworks.md#completion-and-failures) documents page reuse after failure. The `vllm:kv_offload_store_bytes` and `vllm:kv_offload_load_bytes` metrics count bytes moved in each direction. Set `HOST_TIMES=1` to emit per-copy `KV_JOB` timing records to stderr; the [shared transfer guide](../engine/frameworks.md#completion-and-failures) documents their fields and timestamp semantics.
 
-## Filesystem and Mooncake storage tiers
+## Filesystem, Mooncake, and object storage tiers
 
-vLLM's `TieringOffloadingSpec` keeps its CPU primary tier and schedules one or more secondary storage tiers. The plugin maps its native `fs` and `mooncake` choices to engine-backed managers that use the same pinned host pages and copy queue.
+vLLM's `TieringOffloadingSpec` keeps its CPU primary tier and schedules one or more secondary storage tiers. The plugin maps its native `fs`, `mooncake`, and `obj` choices to managers that use the engine's pinned host pages.
 
 Use `--kv-offloading-size` to size the CPU primary tier. vLLM's native `CPUOffloadingSpec` computes complete `num_chunks` from its aligned chunk size and requested budget; the engine allocates exactly those chunks' pages. See [Copier and host pools](../engine/frameworks.md#copier-and-host-pools) for the shared page-packing policy and allocation limits.
 
@@ -99,6 +99,16 @@ RNGD HBM↔host movement uses engine PDMA. Mooncake receives the existing pinned
 vLLM can cascade each stored chunk to multiple configured secondary tiers. Enabling both filesystem and Mooncake therefore writes to both and uses their combined I/O and storage capacity. A lookup follows vLLM's configured tier order. Cross-framework key reuse and cross-TP canonical Store layouts (`store_tp_size` and `enable_store_tp_lcm`) are not supported. The top-level `cache_prefix` option is included in the Mooncake namespace; set it to a checkpoint revision when a model name can refer to changing weights.
 
 These storage tiers support causal full-attention and sliding-window `Paged` groups under the existing RNGD offloading constraints. Reuse requires matching model, cache format and parallel layout. Recurrent `State`, encoder `Cross`, custom memory pools, `load_async=false`, and cross-TP Store layouts remain unsupported. Set Mooncake `protocol` to `tcp`; other transports are refused.
+
+The object tier uses vLLM's NIXL OBJ backend and requires its optional NIXL OBJ support. Configure the native `store_config` with an S3-compatible bucket and endpoint; credentials may use the AWS SDK default provider chain or the native credential fields:
+
+```json
+{"type":"obj","store_config":{"bucket":"kv-cache","endpoint_override":"https://s3.example.com","scheme":"https"},"prefix":"model-revision","io_threads":4}
+```
+
+It writes page fragments under generation-specific keys and publishes a manifest only after all fragments finish, so incomplete stores are not visible to readers. Interrupted stores can leave unreferenced generation fragments; configure object-store lifecycle cleanup for the selected prefix. NIXL OBJ controls its own object-store I/O policy.
+
+The plugin refuses vLLM's `p2p` and `kvcr` secondary tiers. The pinned P2P handshake requires one contiguous primary span, while engine host pages are separate allocations. The pinned KVCR manager likewise requires one contiguous `FrameworkDramInput` and a descriptor per key, and its optional package API is not pinned by this plugin.
 
 These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
 
