@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn reuses_encoder_memory() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let model = EncoderDecoder {
             encoder: Identity,
             decoder: Then(

@@ -211,7 +211,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn waveform_matches_independent_convolution_and_clamp() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(waveform.topology()).unwrap();
+        let mut device = testing::open(waveform.topology());
         let samples = Signal::SAMPLES;
         let frame_rows = FrameRows::<Signal>::SIZE;
         let mut signal = vec![0.0f32; 2 * samples * Channels::SIZE];

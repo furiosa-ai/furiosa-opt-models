@@ -500,7 +500,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn tables_take_their_modality_chunk() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let (width, inputs) = (Hidden::SIZE, Time::SIZE);
         let outputs = Modulations::<Hidden>::SIZE;
         let time: Vec<f32> = random(Timestep::SIZE * inputs, 0x2545_f491_4f6c_dd1d)
@@ -585,7 +585,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn head_takes_its_timestep_row() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let (width, inputs) = (Hidden::SIZE, Time::SIZE);
         let time: Vec<f32> = random(Timestep::SIZE * inputs, 0x2545_f491_4f6c_dd1d)
             .iter()

@@ -214,7 +214,7 @@ mod tests {
         use crate::load::LoadError;
         use furiosa_opt_std::prelude::Topology;
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let mut source = checkpoint(exact);
         let canonical = |name: String| name.replace("weight_scale_inv", "weight_scale");
         let names: Vec<String> = source.names().into_iter().map(canonical).collect();
@@ -271,7 +271,7 @@ mod tests {
         );
         let snapshot = crate::tests::snapshot(hub, &["*.json", "*.safetensors"]);
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let source = Checkpoint::new(snapshot, None).unwrap();
         assert_eq!(ForCausalLM::scope(&source).unwrap(), "");
         source.load::<ForCausalLM>(&mut device).unwrap();

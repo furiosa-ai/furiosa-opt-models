@@ -702,7 +702,7 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn loaded_live_joint_block_matches_analytic_values_across_alternating_requests() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+            let mut device = testing::open(Topology { chips: 4, pes: 8 });
             let model: Model = checkpoint().load(&mut device).unwrap();
             let view = Model::<&Hbm>::load(&mut Context::new(None), &model).unwrap();
             let condition: Condition =
@@ -1127,7 +1127,7 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn loaded_two_layer_refiner_matches_analytic_values() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = testing::open(Topology { chips: 1, pes: 8 });
             let model: Model = checkpoint().load(&mut device).unwrap();
             let view = Model::<&Hbm>::load(&mut Context::new(None), &model).unwrap();
             let mut mask = Mask::alloc(&device).unwrap();

@@ -289,7 +289,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn reads_each_selected_rows_first_maximum() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let rows = 520;
         let mut input = vec![bf16::from_f32(0.0); Capacity::SIZE * Hidden::SIZE];
         for row in 0..rows {
@@ -391,7 +391,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn normalizes_large_selected_tile_and_tail() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         // Nonuniform gain changes the winner once, and again if applied twice.
         let gains = [2.0_f32, 1.0];
         let pair = |row: usize| [1.0_f32, [1.5, 3.0, 0.5, 4.0][row % 4]];

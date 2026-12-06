@@ -310,7 +310,7 @@ mod tests {
     }
 
     fn device() -> io::Result<Device> {
-        Device::new(Topology { chips: 1, pes: 8 }).map_err(io::Error::other)
+        Ok(testing::open(Topology { chips: 1, pes: 8 }))
     }
 
     /// `count` token IDs on the device; a plan reads none of them.

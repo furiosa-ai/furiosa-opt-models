@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 
 use furiosa_opt_engine::decoder::{Cache, Keep, Request, Rows};
 use furiosa_opt_engine::{Checkpoint, LoadOptions};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
+use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
 use tracing::Instrument;
 
 /// Unmeasured calls before a case's samples, while the device and the host's caches settle.
@@ -49,7 +49,7 @@ forward! {
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
     let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = testing::open(Topology { chips: 1, pes: 8 });
     let model = LoadOptions::new()
         .load(&mut device, &checkpoint)
         .unwrap()

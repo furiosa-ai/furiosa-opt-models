@@ -403,7 +403,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn residual_matches_at_every_width() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         residual_matches_the_definition::<Hidden<1024>>(&mut device).await;
         residual_matches_the_definition::<Hidden<2048>>(&mut device).await;
         residual_matches_the_definition::<Hidden<2560>>(&mut device).await;

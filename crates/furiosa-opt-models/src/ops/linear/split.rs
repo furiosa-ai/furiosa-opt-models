@@ -1208,7 +1208,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn offsets_join_the_sum_before_rounding() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let (inputs, outputs) = (Encoded::SIZE, Hidden::SIZE);
         let rows = random(Envelope::SIZE * inputs, 0x2545_f491_4f6c_dd1d);
         let weight = random(outputs * inputs, 0x9e37_79b9_7f4a_7c15);
@@ -1269,7 +1269,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projects_with_fp32_coefficients() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let (inputs, outputs) = (Hidden::SIZE, Velocity::SIZE);
         let rows = random(Sequence::SIZE * inputs, 0x2545_f491_4f6c_dd1d);
         let weight: Vec<f32> = (0..outputs * inputs)
@@ -1336,7 +1336,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn embeds_fp32_rows() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let (inputs, outputs) = (Patch::SIZE, Hidden::SIZE);
         let rows: Vec<f32> = (0..Sequence::SIZE * inputs)
             .map(|index| ((index * 2_246_822_519) % 999_983) as f32 / 333_327.0 - 1.5)
@@ -1417,7 +1417,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn embeds_two_timesteps() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let (sinusoid, hidden, out) = (Sinusoid::SIZE, Hidden::SIZE, Embedded::SIZE);
         let coefficients = |count: usize, seed: usize| -> Vec<f32> {
             (0..count)

@@ -414,7 +414,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn shared_operand_preserves_channel_scales_and_live_rows() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(projected.topology()).unwrap();
+        let mut device = testing::open(projected.topology());
         fn code(out: usize, input: usize) -> f32 {
             ((out % 7 + input % 11) % 9) as f32 / 8.0
         }

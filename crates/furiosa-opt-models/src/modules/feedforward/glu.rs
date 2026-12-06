@@ -180,7 +180,7 @@ pub(crate) mod tests {
             >,
     {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let [gate, up, down] = weights(H::SIZE, I::SIZE);
         let mlp: Bf16<H, I> = Sum(
             Fork((

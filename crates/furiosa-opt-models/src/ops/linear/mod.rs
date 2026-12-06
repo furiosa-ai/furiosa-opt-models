@@ -523,7 +523,7 @@ pub(crate) mod tests {
             stride: usize,
         ) {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = testing::open(Topology { chips: 1, pes: 8 });
             let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
             let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
             let widened = |values: &[bf16]| values.iter().map(|v| v.to_f32()).collect::<Vec<f32>>();
@@ -573,7 +573,7 @@ pub(crate) mod tests {
     impl Fixture {
         async fn biased_bands_match<In: AxisName, Out: AxisName, R: AxisName>(stride: usize) {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = testing::open(Topology { chips: 1, pes: 8 });
             let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
             let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
             let bias: Vec<f32> = values(Out::SIZE, 0x1405_7b7e_f767_814f)
@@ -677,7 +677,7 @@ pub(crate) mod tests {
     /// `Count` rows through the fused projection give what the host computes for each, and what
     /// one row gives alone, bit for bit: a lane holds one row and nothing else.
     async fn rows_project_as_alone<In: AxisName, Out: AxisName, Count: AxisName>() {
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let inputs = values(Count::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
         let expected = oracle(&inputs, &weight, In::SIZE);
@@ -753,7 +753,7 @@ pub(crate) mod tests {
     /// The scratch a skipped group writes is whatever an earlier launch left, so full and partial
     /// launches over other rows precede each one that is compared.
     async fn counts_groups<In: AxisName, Out: AxisName>() {
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let qkv = linear::Affine::new(
             HostTensor::<bf16, m![Out, In]>::from_vec(weight)
@@ -924,7 +924,7 @@ pub(crate) mod tests {
         type In = geometry::Hidden<2048>;
         type Out = geometry::ProjectionWidth<3072>;
         type R = axis::Rows<2048>;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
         let bias: Vec<f32> = values(Out::SIZE, 0x1405_7b7e_f767_814f)
@@ -1015,7 +1015,7 @@ pub(crate) mod tests {
         type In = geometry::Hidden<5376>;
         type Out = geometry::ProjectionWidth<192>;
         type R = axis::Rows<128>;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
         let expected: Vec<f64> = inputs

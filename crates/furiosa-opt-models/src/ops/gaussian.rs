@@ -56,7 +56,7 @@ mod tests {
         type H = Height;
         type W = Width;
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(forward.topology()).unwrap();
+        let mut device = testing::open(forward.topology());
         let mean: Vec<_> = (0..C::SIZE * H::SIZE * W::SIZE)
             .map(|index| index as f32 / 8.0 - 3.0)
             .collect();

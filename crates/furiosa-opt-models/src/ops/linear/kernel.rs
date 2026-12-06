@@ -1516,7 +1516,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projects_only_the_live_bands() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         async fn upload<Out: AxisName, In: AxisName>(
             device: &mut Device,
             values: &[bf16],

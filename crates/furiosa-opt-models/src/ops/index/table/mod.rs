@@ -812,7 +812,7 @@ mod tests {
         const CONTEXT: usize = Chunks::SIZE * Cache::SIZE;
         const LENGTHS: [usize; 8] = [40_960, 40_959, 40_449, 40_448, 513, 512, 1, 0];
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(checked.topology()).unwrap();
+        let mut device = testing::open(checked.topology());
         let bytes = 2048 * <Blocks>::BLOCK_STRIDE as usize;
         let mut layer = Blocks::from_buffers([HbmBuffer::alloc(&device, bytes).unwrap()]).unwrap();
         let blocks = layer.tokens.len();

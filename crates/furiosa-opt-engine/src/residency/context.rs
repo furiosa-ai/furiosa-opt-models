@@ -134,11 +134,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires four explicitly selected RNGD chips and pinned host memory"]
     fn residency_uses_and_retains_the_original_framework_context() {
         let dropped = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(Framework {
-            device: Device::new(Topology { chips: 4, pes: 8 }).unwrap(),
+            device: testing::open(Topology { chips: 4, pes: 8 }),
             dropped: Arc::clone(&dropped),
         }));
         let weak = Arc::downgrade(&shared);

@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn gates_conditioned_branch() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let trace = &RefCell::new(Vec::new());
         let mut state = 11;
         let output =

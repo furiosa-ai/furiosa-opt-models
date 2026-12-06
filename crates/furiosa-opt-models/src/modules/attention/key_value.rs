@@ -776,12 +776,12 @@ mod tests {
             serde_json::json!({"rope_theta": 1_000_000.0, "max_position_embeddings": 40960});
         let checkpoint = Checkpoint::new(empty.path(), Some(config)).unwrap();
         let one = {
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = testing::open(Topology { chips: 1, pes: 8 });
             let paging: Constants<Chip> = checkpoint.load(&mut device).unwrap();
             copies(&mut device, &paging).await
         };
         let two = {
-            let mut device = Device::new(Topology { chips: 2, pes: 8 }).unwrap();
+            let mut device = testing::open(Topology { chips: 2, pes: 8 });
             let paging: Constants<Two> = checkpoint.load(&mut device).unwrap();
             copies(&mut device, &paging).await
         };

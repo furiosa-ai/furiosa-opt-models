@@ -65,7 +65,7 @@ mod tests {
     #[test]
     fn selects_common_output() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let trace = &RefCell::new(Vec::new());
         let input: Either<i32, i32> = Either::Right(7);
         let output: i32 = (Scale(2), Scale(3)).forward(device, trace, &mut ((), ()), input);

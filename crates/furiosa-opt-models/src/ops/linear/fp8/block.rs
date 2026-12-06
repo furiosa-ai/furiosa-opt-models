@@ -423,7 +423,7 @@ pub(super) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn quantizes_each_input() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(projected.topology()).unwrap();
+        let mut device = testing::open(projected.topology());
         let (inputs, outputs) = (Narrow::SIZE, Square::SIZE);
         let edges = [
             448.0,
@@ -510,7 +510,7 @@ pub(super) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn scales_each_block_before_the_sum() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(projected.topology()).unwrap();
+        let mut device = testing::open(projected.topology());
         let (inputs, outputs) = (Narrow::SIZE, Middle::SIZE);
         let input = powers(inputs);
         let (weight, grid) = integers(outputs, inputs, 0);
@@ -539,7 +539,7 @@ pub(super) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn keeps_each_projection_scales() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(projected.topology()).unwrap();
+        let mut device = testing::open(projected.topology());
         let input = powers(Narrow::SIZE);
         let (query, query_grid) = integers(Middle::SIZE, Narrow::SIZE, 1);
         let (key, key_grid) = integers(Keys::SIZE, Narrow::SIZE, 2);
@@ -565,7 +565,7 @@ pub(super) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn matches_the_reference_quantizer() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(projected.topology()).unwrap();
+        let mut device = testing::open(projected.topology());
         let (inputs, outputs) = (Wide::SIZE, Narrow::SIZE);
         let input: Vec<bf16> = (0..inputs)
             .map(|index| {

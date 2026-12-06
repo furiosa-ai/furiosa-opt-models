@@ -2474,7 +2474,7 @@ mod tests {
     impl Fixture {
         async fn fused_parts<R: AxisName, W: AxisName>() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(project_joint.topology()).unwrap();
+            let mut device = testing::open(project_joint.topology());
             let weight = HostTensor::<bf16, m![{ Symbol<Joint<W>> }, Input]>::from_vec(random(
                 Joint::<W>::SIZE * Input::SIZE,
                 7,
@@ -2521,7 +2521,7 @@ mod tests {
     impl Fixture {
         async fn heads_normalize_alone<Width: AxisName, Count: AxisName, Head: AxisName>() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = testing::open(Topology { chips: 1, pes: 8 });
             let inputs: Vec<bf16> = random(Count::SIZE * Width::SIZE, 0x2545_f491_4f6c_dd1d)
                 .iter()
                 .enumerate()
@@ -2630,7 +2630,7 @@ mod tests {
         {
             const LIVE_TEXT: usize = 77;
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = testing::open(Topology { chips: 1, pes: 8 });
             let (rows, width, head) = (S::SIZE, W::SIZE, 128);
             let heads = width / head;
             let live = |row: usize| match row {
@@ -2924,7 +2924,7 @@ mod tests {
     async fn text_rows_attend_the_live_keys() {
         const LIVE: usize = 77;
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(text_attended.topology()).unwrap();
+        let mut device = testing::open(text_attended.topology());
         let (rows, width, head) = (Envelope::SIZE, PairWidth::SIZE, 128);
         let operand = |seed: u64, gain: f32| -> Vec<bf16> {
             random(rows * width, seed)
@@ -3201,7 +3201,7 @@ mod envelope_tests {
                 Heads::SIZE * Head::SIZE == Width::SIZE && Spans::SIZE * Span::SIZE == KEY_BOUND
             )
         };
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 4, pes: 8 });
         let mut q = Rows::alloc(&device).unwrap();
         let mut k = Rows::alloc(&device).unwrap();
         let mut v = Rows::alloc(&device).unwrap();

@@ -276,7 +276,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn wide_activation_matches_definition() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(wide.topology()).unwrap();
+        let mut device = testing::open(wide.topology());
         let case = Case::new(Wide::SAMPLES, W::SIZE, (KAISER, KAISER));
         let input = HostTensor::<f32, m![Stereo, { frames::FrameRows<Wide> }, W]>::from_vec(
             case.frame::<Wide>(W::SIZE),

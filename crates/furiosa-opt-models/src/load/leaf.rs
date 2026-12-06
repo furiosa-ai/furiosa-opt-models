@@ -217,7 +217,7 @@ mod tests {
     #[test]
     fn each_chip_holds_its_share_or_a_copy() {
         let _lease = DEVICE.blocking_lock();
-        let mut device = Device::new(Topology { chips: 2, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 2, pes: 8 });
         let loaded = [0.5, -1.25, 3.0, 7.75, -2.5, 4.125, 9.0, -6.5];
         let mut leaves: Leaves<Hbm> = stored(&loaded).load(&mut device).unwrap();
         assert_held(&leaves, &loaded, &mut device);

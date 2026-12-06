@@ -469,7 +469,7 @@ mod tests {
 
     async fn separates<Width: AxisName, Groups: AxisName, Rows: AxisName>(live: usize) {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(split_rows.topology()).unwrap();
+        let mut device = testing::open(split_rows.topology());
         let values = (0..Rows::SIZE * Width::SIZE)
             .map(|index| bf16::from_f32(((index * 37) % 251) as f32))
             .collect::<Vec<_>>();
@@ -563,7 +563,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn scales_queries_per_row() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(scaled_heads.topology()).unwrap();
+        let mut device = testing::open(scaled_heads.topology());
         let values = |count: usize, seed: usize| {
             (0..count)
                 .map(|at| bf16::from_f32(((at * 37 + seed) % 251) as f32 / 31.0 - 4.0))

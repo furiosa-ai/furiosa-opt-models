@@ -260,8 +260,7 @@ mod tests {
             kind: Kind::State,
             window: None,
         });
-        let device = Device::new(furiosa_opt_std::prelude::Topology { chips: 1, pes: 8 })
-            .map_err(io::Error::other)?;
+        let device = testing::open(furiosa_opt_std::prelude::Topology { chips: 1, pes: 8 });
         let cache = Cache::new(&device, &spec, 3)?;
         let layers = cache.layers();
         assert_eq!(

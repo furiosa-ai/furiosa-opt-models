@@ -311,7 +311,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn normalizes_head_rows_near_zero_against_epsilon() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(normalized.topology()).unwrap();
+        let mut device = testing::open(normalized.topology());
         let gains = gains();
         let replicated: Vec<bf16> = (0..Replica::SIZE).flat_map(|_| gains.clone()).collect();
         let norm: Stored<Width, EPSILON> = HeadNorm {

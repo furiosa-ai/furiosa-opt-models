@@ -95,7 +95,7 @@ mod tests {
     use super::*;
     use crate::tensor::axis::Eight;
     use crate::tests::DEVICE;
-    use furiosa_opt_std::prelude::{Broadcast, Device, Symbol, Topology, m};
+    use furiosa_opt_std::prelude::{Broadcast, Symbol, Topology, m};
     use std::ops::Range;
 
     /// Storage splits only into whole, nonempty blocks that start 8-byte aligned and span whole
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn refuses_partial_or_unaligned_blocks() -> io::Result<()> {
         let _lease = DEVICE.blocking_lock();
-        let device = Device::new(Topology { chips: 1, pes: 8 }).map_err(io::Error::other)?;
+        let device = testing::open(Topology { chips: 1, pes: 8 });
         let buffer = Buffer::alloc(&device, 72).map_err(io::Error::other)?;
         let split = |range: Range<usize>, bytes| {
             let buffer = buffer.alias(range).map_err(io::Error::other)?;

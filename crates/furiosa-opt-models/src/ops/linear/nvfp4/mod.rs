@@ -301,7 +301,7 @@ pub(crate) mod tests {
     /// subnormal block scales and where the block scale saturates.
     #[tokio::test(flavor = "current_thread")]
     async fn quantizes_inputs_as_the_reference() {
-        let mut device = Device::new(projected.topology()).unwrap();
+        let mut device = testing::open(projected.topology());
         let mut codes = vec![f4e2m1::from_bits(0); Output::SIZE * Input::SIZE];
         for row in 0..Output::SIZE {
             codes[row * Input::SIZE + row] = f4e2m1::from_bits(0b0010);
@@ -402,7 +402,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn restores_exact_sums_once() {
-        let mut device = Device::new(projected.topology()).unwrap();
+        let mut device = testing::open(projected.topology());
         sums_exactly::<Input, Output>(&mut device).await;
         sums_exactly::<Wide, Narrow>(&mut device).await;
     }

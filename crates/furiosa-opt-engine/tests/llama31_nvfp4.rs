@@ -80,7 +80,7 @@ async fn tokens(device: &mut Device, buffer: furiosa_opt_engine::decoder::HbmTen
 }
 #[test]
 fn continues_the_prompt_with_w4a16_tokens() {
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = testing::open(Topology { chips: 1, pes: 8 });
     let model = Instance::new(
         checkpoint().load::<ForCausalLM>(&mut device).unwrap(),
         Tiling::Adaptive,
@@ -125,7 +125,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
 #[test]
 fn batch_invariant_tokens_keep_their_bits() {
     let checkpoint = checkpoint();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = testing::open(Topology { chips: 1, pes: 8 });
     let model = LoadOptions::new()
         .batch_invariant()
         .load(&mut device, &checkpoint)

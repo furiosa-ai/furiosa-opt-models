@@ -96,7 +96,7 @@ mod tests {
     #[test]
     fn preserves_composition_order() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let trace = &RefCell::new(Vec::new());
         let graph = Sequential((Scale(2), Scale(3)), (Identity, Scale(5)));
         let state = &mut (((), ()), ((), ()));
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn threads_each_childs_state() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let chain = Sequential(Step, Sequential(Identity, Step));
         let mut state = (Vec::new(), ((), Vec::new()));
         assert_eq!(chain.forward(device, (), &mut state, 1), 1);
@@ -122,7 +122,7 @@ mod tests {
     #[test]
     fn routes_destinations_in_the_input() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let mut output = 0;
         let written =
             Sequential(Identity, Write).forward(device, (), &mut ((), ()), (9, &mut output));

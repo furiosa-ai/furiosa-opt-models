@@ -359,7 +359,7 @@ mod tests {
     #[test]
     fn projects_each_on_its_own_slot() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let projection = Projection {
             query: Accumulate(1),
             key: Accumulate(2),
@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn keeps_attention_state_independent() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let attention = Attention {
             qkv: Projection {
                 query: Accumulate(1),
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn writes_and_reads_with_its_layers_operands() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let attention = Attention {
             qkv: Positioned {
                 projection: Projection {

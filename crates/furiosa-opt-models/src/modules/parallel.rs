@@ -671,7 +671,7 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn tiled_gather_preserves_fused_projection() {
             let _lease = crate::tests::DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+            let mut device = testing::open(Topology { chips: 4, pes: 8 });
             check::<Hidden<128>, ProjectionWidth<512>, Rows<768>, 512, 2, 256>(&mut device).await;
             check::<Hidden<128>, ProjectionWidth<512>, Rows<1280>, 512, 3, 256>(&mut device).await;
         }
@@ -681,7 +681,7 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn joined_gather_prefixes_preserve_projection() {
             let _lease = crate::tests::DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+            let mut device = testing::open(Topology { chips: 4, pes: 8 });
             check::<Hidden<5376>, ProjectionWidth<1792>, Rows<10496>, 1024, 11, 256>(&mut device)
                 .await;
         }

@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn preserves_shared_history() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let model = Appended {
             write: Store,
             read: Read,

@@ -2452,7 +2452,7 @@ mod tests {
         use crate::tensor::axis;
         type Capacity = axis::Rows<8192>;
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let query: Queries<Capacity, Seven> =
             HostTensor::<bf16, m![Capacity, Seven, Duo, Head]>::zero()
                 .to_hbm(&mut device.pdma)
@@ -2583,7 +2583,7 @@ mod tests {
         type Capacity = axis::Rows<41984>;
         const HEADS: usize = Seven::SIZE * Duo::SIZE;
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let amplitude = |row: usize, head: usize| ((row * 7 + head * 3) % 17) as f32 - 8.0;
         let base = |head: usize, channel: usize| (head * 8 + channel % 8 + 1) as f64 / 128.0;
         let scale = f64::from(f32::from_bits(INVERSE_ROOT as u32));
@@ -2750,7 +2750,7 @@ mod tests {
         let heads = Pairs::SIZE * Duo::SIZE;
         let keys = Spans::SIZE * Span::SIZE;
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(attend_heads.topology()).unwrap();
+        let mut device = testing::open(attend_heads.topology());
         let query: Queries<Rows, Pairs> =
             HostTensor::<bf16, m![Rows, Pairs, Duo, Head]>::from_vec(q.to_vec())
                 .to_hbm(&mut device.pdma)

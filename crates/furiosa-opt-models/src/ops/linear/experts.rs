@@ -265,7 +265,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projects_each_selection_through_its_expert() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(project.topology()).unwrap();
+        let mut device = testing::open(project.topology());
         let matrices: Vec<Vec<bf16>> = (0..8)
             .map(|expert| {
                 let mut matrix = random(Out::SIZE * In::SIZE, 0x1234 + expert);

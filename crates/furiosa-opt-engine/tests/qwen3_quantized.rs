@@ -99,7 +99,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn device() -> Device {
-    Device::new(Topology { chips: 1, pes: 8 }).unwrap()
+    testing::open(Topology { chips: 1, pes: 8 })
 }
 
 /// FNV-1a 64 of `bytes`.

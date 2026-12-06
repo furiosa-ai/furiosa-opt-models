@@ -624,7 +624,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn errs_at_most_twice_the_windowed_leaf() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(attend_windows.topology()).unwrap();
+        let mut device = testing::open(attend_windows.topology());
         let mut pool = items::pool::<KvHeads>(&mut device).await;
         let masks = chunks::Masks::<Windows>::new(&mut device).await.unwrap();
         let device = &mut device;
@@ -709,7 +709,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn attends_every_live_row_of_a_sequential_layer() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(attend_rows.topology()).unwrap();
+        let mut device = testing::open(attend_rows.topology());
         let mut pool = items::pool::<KvHeads>(&mut device).await;
         let masks = chunks::Masks::<Windows>::new(&mut device).await.unwrap();
         let device = &mut device;

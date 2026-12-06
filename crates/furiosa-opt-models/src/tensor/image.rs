@@ -209,7 +209,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn packs_channel_first_patches() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let (c, h, w) = (Channels::SIZE, Height::SIZE, Width::SIZE);
         let pixels: Vec<f32> = (0..c * h * w).map(|index| index as f32).collect();
         let image = HostTensor::<f32, m![Channels, Height, Width]>::from_vec(pixels)
@@ -249,7 +249,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn unpacks_what_it_packs() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let count = Channels::SIZE * Height::SIZE * Width::SIZE;
         let pixels: Vec<f32> = (0..count)
             .map(|index| (index * 7 % 1009) as f32 - 3.5)

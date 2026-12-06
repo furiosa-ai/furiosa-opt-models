@@ -327,7 +327,7 @@ mod tests {
         round: fn(f32) -> f32,
     ) {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let values: Vec<f32> = residual(R::SIZE, W::SIZE)
             .iter()
             .enumerate()

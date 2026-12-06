@@ -135,8 +135,7 @@ mod tests {
     #[test]
     fn accepts_ids_and_embedded_rows() {
         let _lease = DEVICE.blocking_lock();
-        let device =
-            &mut Device::new(furiosa_opt_std::prelude::Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(furiosa_opt_std::prelude::Topology { chips: 1, pes: 8 });
         let model = Normalized::new(
             Backbone {
                 embedding: Then(Embedding([7, 13]), Scale(3)),

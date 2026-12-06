@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn preserves_pre_norm_order() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let trace = &RefCell::new(Vec::new());
         let graph = Residual(Scale(2), Scale(3), Plus);
         let output = graph.forward(device, trace, &mut (), 7);
@@ -147,7 +147,7 @@ mod tests {
     #[test]
     fn normalizes_residual_sum() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let trace = &RefCell::new(Vec::new());
         let graph = Then(Residual((), Scale(3), Plus), Scale(2));
         let output = graph.forward(device, trace, &mut ((), ()), 7);
@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn merges_parts_in_order() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
         let graph = Sum(Fork((Scale(2), Scale(3))), Difference);
         let trace = &RefCell::new(Vec::new());
         let output = graph.forward(device, trace, &mut (((), ()), ()), &7);

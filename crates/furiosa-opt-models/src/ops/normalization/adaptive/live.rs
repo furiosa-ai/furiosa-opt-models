@@ -434,7 +434,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn runtime_spans_preserve_values_guards_and_allocation_tails() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = testing::open(Topology { chips: 1, pes: 8 });
         let mut requests: Vec<_> = [32usize, 48, 512, 16, 32]
             .into_iter()
             .map(|text| ([text, 112, 9328], (text + 112 + 9328).div_ceil(256) * 256))

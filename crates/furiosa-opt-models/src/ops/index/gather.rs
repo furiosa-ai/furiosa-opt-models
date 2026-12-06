@@ -428,7 +428,7 @@ mod tests {
         rows: Vec<usize>,
     ) {
         assert_eq!(rows.len(), Rows::SIZE);
-        let mut device = Device::new(selected.topology()).unwrap();
+        let mut device = testing::open(selected.topology());
         let mut bytes = vec![0; D::size_in_bytes_from_length(values.len())];
         for (index, &value) in values.iter().enumerate() {
             D::store(&mut bytes, index, value);
@@ -495,7 +495,7 @@ mod tests {
         rows: Vec<usize>,
     ) {
         assert_eq!(rows.len(), Rows::SIZE);
-        let mut device = Device::new(gathered.topology()).unwrap();
+        let mut device = testing::open(gathered.topology());
         let source = HostTensor::<D, m![Source, Width]>::from_vec(values.clone())
             .to_hbm::<m![1], m![Source, Width]>(&mut device.pdma)
             .await

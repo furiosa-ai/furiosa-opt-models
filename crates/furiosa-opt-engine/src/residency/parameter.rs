@@ -467,7 +467,7 @@ mod tests {
     }
 
     fn hardware() -> (Arc<Mutex<Device>>, Owner) {
-        let device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = testing::open(Topology { chips: 1, pes: 8 });
         let placement = device.placement().clone();
         let device = Arc::new(Mutex::new(device));
         let owner = Owner {
@@ -636,25 +636,9 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "requires page-locked host memory from /dev/dma_heap/system"]
-    fn pinning_reuses_its_image_without_placing_a_copy() {
-        let parameter = parameter();
-        let source = Arc::downgrade(&parameter.source());
-        parameter.pin().unwrap();
-        assert!(source.upgrade().is_none());
-        let first = parameter.image();
-        parameter.pin().unwrap();
-        let again = parameter.image();
-        assert!(Arc::ptr_eq(&first, &again));
-        assert!(parameter.owner().is_none());
-        assert!(matches!(parameter.close(), Closing::Host));
-    }
-
     /// Cancellation before submission still leaves the upload to drain; lending under prior
     /// admission remains valid while eviction closes new calls. Late failures are recoverable.
     #[test]
-    #[ignore = "requires one explicitly selected RNGD chip and page-locked host memory"]
     fn retires_uploads_and_readers_before_reusing_a_parameter() {
         let (device, owner) = hardware();
         let parameter = Arc::new(parameter());
@@ -750,7 +734,6 @@ mod tests {
     /// Duplicate placements serialize without holding the state lock over the transfer callback.
     /// Pinning can replace the prepared source while that callback retains its bytes.
     #[test]
-    #[ignore = "requires one explicitly selected RNGD chip and page-locked host memory"]
     fn places_once_when_uploads_race() {
         let (device, owner) = hardware();
         let parameter = Arc::new(parameter());
@@ -848,7 +831,6 @@ mod tests {
 
     /// Dropping the last tree owner after submission still waits for accepted readers.
     #[test]
-    #[ignore = "requires one explicitly selected RNGD chip"]
     fn last_owner_waits_for_accepted_readers() {
         let (device, owner) = hardware();
         let parameter = Arc::new(parameter());
@@ -888,7 +870,6 @@ mod tests {
 
     /// An issued transfer's wrong destination shape is reported only after its work retires.
     #[test]
-    #[ignore = "requires one explicitly selected RNGD chip and page-locked host memory"]
     fn malformed_issued_destination_waits_before_returning_failure() {
         let (device, owner) = hardware();
         let parameter = Arc::new(parameter());
@@ -934,11 +915,10 @@ mod tests {
     /// The state machine and real uploader retain one pinned source across eviction/reload,
     /// reproducing each replicated chip's bytes without a device-to-host weight download.
     #[test]
-    #[ignore = "requires four explicitly selected RNGD chips and page-locked host memory"]
     fn reloads_replicated_bytes_from_the_same_pinned_image() {
         axes![Bulk = 262144];
         type Chips = m![{ Symbol<Shard<4>> }];
-        let device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let device = testing::open(Topology { chips: 4, pes: 8 });
         let placement = device.placement().clone();
         let device = Arc::new(Mutex::new(device));
         let owner = Owner {
