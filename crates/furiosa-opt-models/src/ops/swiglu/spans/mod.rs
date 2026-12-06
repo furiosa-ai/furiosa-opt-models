@@ -317,7 +317,7 @@ mod tests {
         type H = Hidden<4096>;
         type I = Intermediate<12288>;
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let [base, changes @ ..] = weights::<H, I>();
         let mlp = quantized::<H, I>(&mut device, &base.1).await;
         let mut changed = Vec::new();
@@ -340,7 +340,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn bf16_matches_the_reference_at_every_width() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         linears_match::<Hidden<1024>, Intermediate<3072>>(&mut device).await;
         linears_match::<Hidden<2048>, Intermediate<6144>>(&mut device).await;
         linears_match::<Hidden<2560>, Intermediate<9728>>(&mut device).await;

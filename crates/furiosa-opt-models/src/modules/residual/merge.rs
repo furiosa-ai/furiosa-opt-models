@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn masks_branch_before_gate() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let trace = &RefCell::new(Vec::new());
         let graph = Residual(
             Scale(2, trace),

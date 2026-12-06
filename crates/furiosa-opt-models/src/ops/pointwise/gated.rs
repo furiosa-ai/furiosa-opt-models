@@ -249,7 +249,7 @@ mod tests {
         async fn span_rows_gate<T: AxisName, A: AxisName, V: AxisName>() {
             let _lease = DEVICE.lock().await;
             type Sequence<T, A, V> = Packed<T, A, V>;
-            let mut device = testing::open(Topology { chips: 1, pes: 8 });
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let width = Hidden::SIZE;
             let inputs = random(Sequence::<T, A, V>::SIZE * width, 0x2545_f491_4f6c_dd1d);
             let branches = random(Sequence::<T, A, V>::SIZE * width, 0x0123_4567_89ab_cdef);

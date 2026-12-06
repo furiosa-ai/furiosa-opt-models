@@ -515,7 +515,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn sums_two_chips() {
-        let mut device = testing::open(sum2.topology());
+        let mut device = crate::tests::open(sum2.topology());
         let values: Vec<_> = (0_u16..2)
             .flat_map(|chip| {
                 (0..Hidden::SIZE).map(move |i| {
@@ -549,7 +549,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn rounds_after_sum() {
-        let mut device = testing::open(sum4.topology());
+        let mut device = crate::tests::open(sum4.topology());
         let input = HostTensor::<bf16, m![{ Symbol<Shard<4>> }, Hidden]>::from_vec(
             [256.0_f32, 1.0, -256.0, 1.0]
                 .into_iter()
@@ -581,7 +581,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn exchanges_the_parts() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(exchange_small.topology());
+        let mut device = crate::tests::open(exchange_small.topology());
         let rows = Small::SIZE;
         let (local, attended) = (Attended::SIZE / 4, Attended::SIZE);
         let columns: Vec<bf16> = (0..4)
@@ -712,7 +712,7 @@ pub(crate) mod tests {
     }
 
     async fn check_root_windows<C: AxisName, W: AxisName, A: AxisName, B: AxisName, E: AxisName>() {
-        let mut device = testing::open(Topology { chips: 4, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let geometry = std::marker::PhantomData::<C>;
         let local_width = W::SIZE / 4;
         for work in [A::SIZE, E::SIZE, B::SIZE, A::SIZE] {

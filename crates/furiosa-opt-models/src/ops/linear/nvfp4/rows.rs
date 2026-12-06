@@ -512,7 +512,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn quantizes_rows_alone() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(projected.topology());
+        let mut device = crate::tests::open(projected.topology());
         // Weight row `o` selects input `o mod In`, so each output is one quantized input.
         let mut codes = vec![f4e2m1::from_bits(0); Output::SIZE * Input::SIZE];
         for row in 0..Output::SIZE {
@@ -634,7 +634,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn matches_the_reference() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(projected.topology());
+        let mut device = crate::tests::open(projected.topology());
         sums_exactly::<Input, Output, Eight>(&mut device, &[8, 3, 1]).await;
         sums_exactly::<Input, Output, Sixteen>(&mut device, &[16, 9]).await;
         sums_exactly::<Wide, Narrow, Eight>(&mut device, &[8]).await;
@@ -647,7 +647,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn scales_bf16_rows_late() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(resident.topology());
+        let mut device = crate::tests::open(resident.topology());
         // Row `o` holds two E2M1 codes, at inputs `o` and `o + 1`, under E4M3 block scales of 0.75
         // to 2; row 0 takes 1 * x[0] + 1.5 * x[1] under a unit block scale.
         let (first, second) = (

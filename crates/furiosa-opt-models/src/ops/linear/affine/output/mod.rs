@@ -180,7 +180,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projects_each_row_in_both_forms() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let codes: Vec<f8e4m3> = random(H::SIZE * QWidth::SIZE, 0x9e37)
             .iter()
             .map(|v| f8e4m3::from_f32(v.to_f32()))
@@ -255,7 +255,7 @@ mod tests {
             check(&mut *device, &matrix, run, &weights, 0.004).await;
         }
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         projects::<Hidden<2560>>(&mut device).await;
         projects::<Hidden<5120>>(&mut device).await;
         projects::<Hidden<6656>>(&mut device).await;

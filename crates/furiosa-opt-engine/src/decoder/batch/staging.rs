@@ -246,7 +246,7 @@ mod tests {
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            let mut device = testing::open(Topology { chips: 1, pes: 8 });
+            let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
             let limits = Limits {
                 window: 64,
                 rows: Envelope::SIZE,

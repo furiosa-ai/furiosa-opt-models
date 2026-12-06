@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn refuses_partial_or_unaligned_blocks() -> io::Result<()> {
         let _lease = DEVICE.blocking_lock();
-        let device = testing::open(Topology { chips: 1, pes: 8 });
+        let device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let buffer = Buffer::alloc(&device, 72).map_err(io::Error::other)?;
         let split = |range: Range<usize>, bytes| {
             let buffer = buffer.alias(range).map_err(io::Error::other)?;

@@ -50,7 +50,7 @@ The cost is wall time, as an author sees it: until a pull request is green, from
   GitHub keeps every job's duration, so no run reports its own.
 - **CPU and NPU tests split across runners; NPU tests lease chips dynamically.**
   `test / cpu` runs framework unit tests (`tests/cpu/`) on a chip-free container runner in parallel with `test / npu`, so a test that touches `/dev/rngd` fails immediately if placed under `tests/cpu/`.
-  `test / npu` runs each enabled suite (Rust, vLLM, SGLang) in a single pass on an 8-chip runner (`test-threads = 10` in `.config/nextest.toml` for nextest, `-n 10 --dist loadgroup` for pytest), and dynamic device opening (`testing::open` in Rust, `chips.open` in Python) coordinates concurrent single- and multi-chip tests without chip-class passes.
+  `test / npu` runs each enabled suite (Rust, vLLM, SGLang) in a single pass on an 8-chip runner (`test-threads = 10` in `.config/nextest.toml` for nextest, `-n 10 --dist loadgroup` for pytest), and dynamic device opening (`furiosa_opt_models::tests::open` in Rust, `chips.open` in Python) coordinates concurrent single- and multi-chip tests without chip-class passes.
   Pytest groups tests by module and module-scoped fixture parameters for xdist's `loadgroup` scheduler so tests sharing a server or model stay on one worker; pull requests run representative inventory witnesses while nightly adds `--all-models`.
 - **One store in S3, shared across pull requests and events.**
   GitHub's cache was rejected: a pull request's saves reach that pull request alone.

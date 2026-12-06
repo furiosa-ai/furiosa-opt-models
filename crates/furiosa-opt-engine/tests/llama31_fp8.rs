@@ -42,7 +42,7 @@ fn checkpoint() -> Checkpoint {
 
 #[test]
 fn continues_the_prompt_with_token_dynamic_fp8() {
-    let mut device = testing::open(Topology { chips: 1, pes: 8 });
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = Instance::new(
         checkpoint().load::<ForCausalLM>(&mut device).unwrap(),
         Tiling::Adaptive,

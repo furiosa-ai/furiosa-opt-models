@@ -787,7 +787,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projects_live_rows_into_qkv_heads() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = testing::open(shared.topology());
+        let mut device = crate::tests::open(shared.topology());
         let qn = projection::<OutputWidth>(&mut device).await;
         let kn = projection::<KvWidth>(&mut device).await;
         let mut vn = projection::<KvWidth>(&mut device).await;
@@ -823,7 +823,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn sums_scaled_blocks_before_rounding() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = testing::open(shared.topology());
+        let mut device = crate::tests::open(shared.topology());
         let mut qn = projection::<OutputWidth>(&mut device).await;
         let kn = projection::<KvWidth>(&mut device).await;
         let vn = projection::<KvWidth>(&mut device).await;
@@ -894,7 +894,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn applies_the_tensor_factor_to_the_complete_dot() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = testing::open(shared.topology());
+        let mut device = crate::tests::open(shared.topology());
         let mut qn = projection::<OutputWidth>(&mut device).await;
         let kn = projection::<KvWidth>(&mut device).await;
         let vn = projection::<KvWidth>(&mut device).await;

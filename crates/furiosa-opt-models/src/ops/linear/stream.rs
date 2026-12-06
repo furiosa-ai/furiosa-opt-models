@@ -538,7 +538,7 @@ mod tests {
             input[row * H::SIZE + first] = bf16::from_f32(1.0);
             input[row * H::SIZE + second] = bf16::from_f32(2.0);
         }
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let head = Biased::<H, Vocabulary>::new(
             HostTensor::<bf16, m![Vocabulary, H]>::from_vec(weight.clone())
                 .to_hbm(&mut device.pdma)

@@ -294,7 +294,7 @@ pub(super) mod tests {
     /// pieces must not cancel the later slots or release their pinned memory prematurely.
     #[test]
     fn uploads_every_piece_when_an_image_exceeds_one_runtime_slot() {
-        let mut device = testing::open(Topology { chips: 4, pes: 8 });
+        let mut device = furiosa_opt_models::tests::open(Topology { chips: 4, pes: 8 });
         let parts = 70;
         let len = parts * 8;
         let expected: Vec<u8> = (0..4 * parts * 2)

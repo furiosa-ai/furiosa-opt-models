@@ -91,7 +91,7 @@ Shared test infrastructure lives in `integrations/test_*.py` and enforces that n
 ### Topology-derived dynamic chip leasing
 
 Never annotate tests with static chip-count marks or statically partition chips per worker.
-Rust device tests open hardware through `testing::open` in the dev-only `testing` crate, queueing behind the shared host FIFO gate until the requested topology is free.
+Rust device tests open hardware through `furiosa_opt_models::tests::open` (exposed under the `test-support` feature for downstream crates), queueing behind the shared host FIFO gate until the requested topology is free.
 Each Python launch choke point derives the required chip count directly from the launch topology (`tp * dp`, plus separate draft-model chips when placed apart) and opens free chips dynamically through `chips.open` (`integrations/chips.py`) using kernel-managed `flock` locks over the same FIFO gate and per-chip lock pool.
 Leased chips are bound through `FURIOSA_VISIBLE_CHIPS` for the launch and released only after the process tree exits; if a worker dies abruptly, the kernel releases its locks automatically.
 

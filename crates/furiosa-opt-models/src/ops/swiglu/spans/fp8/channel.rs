@@ -737,7 +737,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn products_preserve_token_scales_and_live_rows() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(staged_products.topology());
+        let mut device = crate::tests::open(staged_products.topology());
         let codes = HostTensor::<f8e4m3, m![H, I]>::from_vec(vec![
             f8e4m3::from_f32(0.0);
             H::SIZE * I::SIZE
@@ -891,7 +891,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn down_panels_scale_fp32_sums_before_bf16_commit() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(panels.topology());
+        let mut device = crate::tests::open(panels.topology());
         fn coefficient(output: usize, input: usize) -> f32 {
             ((output % 5 + input % 7) % 9 + 1) as f32 / 8.0
         }

@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn normalizes_each_iteration() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let iterations = Layers {
             layers: Loop {
                 body: Step,

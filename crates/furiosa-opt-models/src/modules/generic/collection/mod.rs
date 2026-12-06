@@ -524,7 +524,7 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn loads_a_stack_into_one_backing_per_leaf() {
             let _lease = DEVICE.lock().await;
-            let mut device = testing::open(Topology { chips: 1, pes: 8 });
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let tensors = tensors();
             let model: Model<Hbm> = checkpoint(&tensors).load(&mut device).unwrap();
             let borrowed: Model<&Hbm> = Load::load(&mut Context::new(None), &model).unwrap();
@@ -593,7 +593,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn collected_layers_compute_what_bare_ones_do() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(rolled.topology());
+        let mut device = crate::tests::open(rolled.topology());
         let input: Launch = tensor(&mut device, Sixteen::SIZE * Features::SIZE, 4).await;
         let layers = Layers {
             layers: array(&mut device).await,

@@ -335,7 +335,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn consumes_prefetched_norm_and_qkv_after_mlp() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = testing::open(fused.topology());
+        let mut device = crate::tests::open(fused.topology());
         let (weight, weight_scale, scales) = fixtures::weights::<Hidden, Intermediate, _, _>(
             &mut device,
             Panels::<Hidden, Intermediate>::reorder::<1, _>,
@@ -555,7 +555,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn fused_mlp_matches_dense_block_dots_with_cancellation_and_poisoned_padding() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = testing::open(fused.topology());
+        let mut device = crate::tests::open(fused.topology());
         let (weight, weight_scale, scales) = dense_weights::<Hidden, Intermediate, _, _>(
             &mut device,
             0,

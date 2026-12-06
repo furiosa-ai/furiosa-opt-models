@@ -275,7 +275,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn preserves_vocabulary_order() {
         type Local = Part<Vocabulary, 2>;
-        let mut device = testing::open(gather.topology());
+        let mut device = crate::tests::open(gather.topology());
         let values: Vec<_> = (0..Vocabulary::SIZE)
             .map(|i| {
                 bf16::from_f32(
@@ -312,7 +312,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn gathers_the_parts() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(gather_small.topology());
+        let mut device = crate::tests::open(gather_small.topology());
         let (rows, width) = (Small::SIZE, Width::SIZE);
         let parts: Vec<bf16> = (0..4 * rows)
             .flat_map(|row| (0..width).map(move |column| value(row, column)))

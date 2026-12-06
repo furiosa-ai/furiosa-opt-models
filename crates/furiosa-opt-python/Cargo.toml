@@ -22,3 +22,6 @@ tokio = { version = "1", features = ["rt"] }
 # Unused in code: emits the engine's tracing events as `log` records, which `pyo3-log` passes to
 # Python's logging.
 tracing = { version = "0.1", features = ["log"] }
+
+[dev-dependencies]
+furiosa-opt-models = { path = "../furiosa-opt-models", features = ["test-support"] }

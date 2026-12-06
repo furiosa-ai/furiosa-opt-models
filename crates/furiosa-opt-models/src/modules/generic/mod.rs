@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn threads_each_childs_state() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let pair = (Step, Identity);
         let mut state = (vec![10], ());
         assert_eq!(pair.forward(device, (), &mut state, (1, 7)), (11, 7));
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn routes_destinations_in_the_input() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let mut output = 0;
         let mut state = (Vec::new(), ());
         let (sum, written) = (Step, Write).forward(device, (), &mut state, (3, (5, &mut output)));

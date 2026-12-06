@@ -485,7 +485,7 @@ mod tests {
     }
 
     fn hardware() -> (Arc<Mutex<Device>>, Owner) {
-        let device = testing::open(Topology { chips: 4, pes: 8 });
+        let device = furiosa_opt_models::tests::open(Topology { chips: 4, pes: 8 });
         let placement = device.placement().clone();
         let device = Arc::new(Mutex::new(device));
         let owner = Owner {

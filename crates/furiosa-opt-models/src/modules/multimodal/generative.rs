@@ -153,7 +153,7 @@ mod tests {
     #[test]
     fn shares_the_body_slot() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let model = Generative {
             text: Identity,
             image: Identity,

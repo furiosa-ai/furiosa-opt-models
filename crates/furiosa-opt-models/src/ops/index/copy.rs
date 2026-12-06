@@ -236,7 +236,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn places_runs_at_their_rows() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         axes![Source = 3072, Target = 4096];
         let tokens: Vec<i32> = (0..3072).map(|at| 9_000 + 7 * at).collect();
         let source: HbmTensor<i32, Chip, m![Source]> =
@@ -277,7 +277,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn places_words_of_their_own_buffers() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         axes![Target = 1024];
         let count = PIECES + 6;
         let mut sources = Vec::new();

@@ -137,7 +137,7 @@ mod tests {
     fn residency_uses_and_retains_the_original_framework_context() {
         let dropped = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(Framework {
-            device: testing::open(Topology { chips: 4, pes: 8 }),
+            device: furiosa_opt_models::tests::open(Topology { chips: 4, pes: 8 }),
             dropped: Arc::clone(&dropped),
         }));
         let weak = Arc::downgrade(&shared);

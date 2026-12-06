@@ -134,7 +134,7 @@ pub(super) mod tests {
     }
 
     async fn matches<R: AxisName, F: AxisName>((left, right): (Vec<bf16>, Vec<bf16>)) {
-        let mut device = testing::open(difference.topology());
+        let mut device = crate::tests::open(difference.topology());
         let expected: Vec<u16> = left
             .iter()
             .zip(&right)

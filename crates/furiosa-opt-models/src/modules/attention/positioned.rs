@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn uses_prepared_rotation() {
         let _lease = DEVICE.blocking_lock();
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let positioned = Positioned {
             projection: Project,
             positions: Rotate,

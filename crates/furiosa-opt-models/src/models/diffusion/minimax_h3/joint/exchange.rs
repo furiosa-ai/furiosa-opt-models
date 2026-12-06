@@ -264,7 +264,7 @@ mod tests {
     }
 
     async fn check<R: AxisName, I: AxisName, O: AxisName, G: Extents>(works: &[usize]) {
-        let mut device = testing::open(Topology {
+        let mut device = crate::tests::open(Topology {
             chips: CHIPS as u8,
             pes: 8,
         });

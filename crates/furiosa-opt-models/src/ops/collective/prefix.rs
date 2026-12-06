@@ -384,7 +384,7 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn compact_live_attention_feeds_whole_exchange_in_one_module_launch() {
             let _lease = DEVICE.lock().await;
-            let mut device = testing::open(Topology { chips: 4, pes: 8 });
+            let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
             let module = AttentionExchange;
             let mut buffer =
                 HbmBuffer::alloc_shared(&device, Capacity::SIZE * Width::SIZE * 2).unwrap();
@@ -450,7 +450,7 @@ mod tests {
         Last: AxisName,
         Step: AxisName,
     >() {
-        let mut device = testing::open(Topology { chips: 4, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let geometries = std::marker::PhantomData::<(First, Last, Step)>;
         // One compiled entry serves alternating sizes, including a return to the first size.
         for work in [

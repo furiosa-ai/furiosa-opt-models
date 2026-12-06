@@ -49,7 +49,7 @@ forward! {
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
     let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
-    let mut device = testing::open(Topology { chips: 1, pes: 8 });
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = LoadOptions::new()
         .load(&mut device, &checkpoint)
         .unwrap()

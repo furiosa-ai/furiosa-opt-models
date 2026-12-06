@@ -684,7 +684,7 @@ mod tests {
     /// Eight tokens' rows are written each in its own hidden row, bit for bit.
     #[tokio::test]
     async fn gathers_a_row_per_token() {
-        let mut device = testing::open(forward.topology());
+        let mut device = crate::tests::open(forward.topology());
         let values = table::<Served>();
         let rows = [23, 5, 61, 0, 40, 7, 63, 12];
         let embedding =
@@ -740,7 +740,7 @@ mod tests {
     /// On two chips each holding the table and the ids, each chip gathers the rows one chip does.
     #[tokio::test]
     async fn gathers_on_every_chip_of_a_placement() {
-        let mut device = testing::open(forward_two.topology());
+        let mut device = crate::tests::open(forward_two.topology());
         let values = table::<Served>();
         let rows = [23, 5, 61, 0, 40, 7, 63, 12];
         let embedding = Embedding::<Table, Served, Two> {
@@ -811,7 +811,7 @@ mod tests {
     /// block and a short rest.
     #[tokio::test]
     async fn launches_on_every_chip_of_a_placement() {
-        let mut device = testing::open(launch_two.topology());
+        let mut device = crate::tests::open(launch_two.topology());
         let values = table::<Model>();
         let tokens: Vec<i32> = (0..Capacity::SIZE)
             .map(|row| ((row * 37 + 11) % Table::SIZE) as i32)
@@ -871,7 +871,7 @@ mod tests {
     /// A 5120-wide row spans 320 slices, exceeding one gather instruction's slice count.
     #[tokio::test]
     async fn gathers_a_width_the_monolithic_geometry_cannot_lay_out() {
-        let mut device = testing::open(forward.topology());
+        let mut device = crate::tests::open(forward.topology());
         let values = table::<Wide>();
         let row = 41;
         let embedding = embedding::<Table, Wide>(&mut device, HostTensor::from_vec(values.clone()))
@@ -930,7 +930,7 @@ mod tests {
     /// their table row bit for bit in the decoder's feature mapping.
     #[tokio::test]
     async fn writes_the_rows_of_live_tokens() {
-        let mut device = testing::open(live.topology());
+        let mut device = crate::tests::open(live.topology());
         let values = table::<Served>();
         let tokens: Vec<usize> = (0..Sixteen::SIZE)
             .map(|row| (row * 37 + 11) % Table::SIZE)

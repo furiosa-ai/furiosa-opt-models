@@ -191,7 +191,7 @@ jobs:
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
           cargo furiosa-opt nextest archive -p furiosa-opt-models -p furiosa-opt-engine \
-            -p furiosa-opt-python -p testing --release --locked --archive-file rust.tar.zst
+            -p furiosa-opt-python --release --locked --archive-file rust.tar.zst
       - name: Run Rust doc tests
         if: inputs.suites
         run: cargo furiosa-opt test -p furiosa-opt-engine -p furiosa-opt-models --release --doc --locked

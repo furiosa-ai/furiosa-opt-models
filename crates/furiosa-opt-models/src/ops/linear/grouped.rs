@@ -368,7 +368,7 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn checked_ffn_prefixes_preserve_rounding_values_zero_rows_and_tails() {
             let _lease = DEVICE.lock().await;
-            let mut device = testing::open(Topology { chips: 1, pes: 8 });
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let (_directory, source) = checkpoint();
             let weights: Owned = source.load(&mut device).unwrap();
             let borrowed = Borrowed::load(&mut Context::new(None), &weights).unwrap();
@@ -478,7 +478,7 @@ mod tests {
         use furiosa_opt_std::runtime::launch;
 
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = testing::open(project.topology());
+        let mut device = crate::tests::open(project.topology());
         type In = Hidden<128>;
         type Out = ProjectionWidth<2048>;
         type R = Rows<768>;
@@ -902,7 +902,7 @@ mod prefix_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn full_width_prefix_matches_the_static_grouped_projection() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let canonical = Tensor::<bf16, m![FullOut, FullIn]>::from_vec(
             (0..FullOut::SIZE * FullIn::SIZE)
                 .map(|at| coefficient(at / FullIn::SIZE, at % FullIn::SIZE)),
@@ -983,7 +983,7 @@ mod prefix_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn loaded_grouped_prefixes_match_fp64_and_preserve_allocation_tails() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let (_directory, source) = checkpoint();
         let module: Owned = source.load(&mut device).unwrap();
         let borrowed = Borrowed::load(&mut Context::new(None), &module).unwrap();

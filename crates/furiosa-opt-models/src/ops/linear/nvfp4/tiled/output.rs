@@ -500,7 +500,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projects_live_rows_and_selects_the_requested_span() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = testing::open(project_output.topology());
+        let mut device = crate::tests::open(project_output.topology());
         let (weight, weight_scale, scales) = weights::<Hidden, OutputWidth, _, _>(
             &mut device,
             OutputProjection::<Hidden, OutputWidth>::reorder::<1, _>,
@@ -537,7 +537,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn preserves_fp32_partials_until_the_output_is_scaled() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = testing::open(project_output.topology());
+        let mut device = crate::tests::open(project_output.topology());
         let weight = fixtures::upload::<
             f4e2m1,
             crate::ops::linear::nvfp4::tiled::output::Stored<Hidden, OutputWidth>,

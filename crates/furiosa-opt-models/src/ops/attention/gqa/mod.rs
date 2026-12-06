@@ -616,7 +616,7 @@ mod tests {
     /// entry's position, for `Count` rows whose tables name the pool's blocks in different orders.
     async fn gathers_each_block_onto_its_slots_for<Count: AxisName>() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(gather_rows.topology());
+        let mut device = crate::tests::open(gather_rows.topology());
         let row_len = KeyValue::SIZE * KvHeads::SIZE * Head::SIZE;
         let rows = random(TEST_TOKENS * row_len, 0x5851_f42d_4c95_7f2d);
         let blocks = Blocks::from_rows(&mut device, rows.clone()).await;
@@ -697,7 +697,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn attends_only_to_the_valid_slots_of_each_row() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(attend_rows.topology());
+        let mut device = crate::tests::open(attend_rows.topology());
         let rest = count(0).to_hbm(&mut device.pdma).await.unwrap();
         let slot = |at: usize| (at / (KeyValue::SIZE * KvHeads::SIZE * Head::SIZE)) % Cache::SIZE;
         let chunk: Vec<bf16> = (0..Eight::SIZE
@@ -823,7 +823,7 @@ mod tests {
     /// chunks it cares about however wide the envelope grows.
     async fn constant_history(values: &[f32], admitted: &[bool]) -> Vec<bf16> {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(attend_rows.topology());
+        let mut device = crate::tests::open(attend_rows.topology());
         let rest = count(admitted.len() - 1)
             .to_hbm(&mut device.pdma)
             .await
@@ -979,7 +979,7 @@ mod tests {
             )
         };
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(attend_prefix.topology());
+        let mut device = crate::tests::open(attend_prefix.topology());
         let rest = count(1).to_hbm(&mut device.pdma).await.unwrap();
         let live_rows = count(live).to_hbm(&mut device.pdma).await.unwrap();
         let blocks = Blocks::from_rows(
@@ -1220,7 +1220,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn preserves_short_history() {
         let lease = DEVICE.lock().await;
-        let mut device = testing::open(attend_one.topology());
+        let mut device = crate::tests::open(attend_one.topology());
         let query = HostTensor::<bf16, m![Eight, KvHeads, Groups, Head]>::zero()
             .to_hbm(&mut device.pdma)
             .await
@@ -1322,7 +1322,7 @@ mod tests {
         let admitted = |row: usize| row + 1;
 
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(attend_rows.topology());
+        let mut device = crate::tests::open(attend_rows.topology());
         let rest = count(0).to_hbm(&mut device.pdma).await.unwrap();
         let chunk: Vec<bf16> = (0..Eight::SIZE
             * Chunks::SIZE
@@ -1420,7 +1420,7 @@ mod tests {
         };
 
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(attend_rows.topology());
+        let mut device = crate::tests::open(attend_rows.topology());
         let rest = count(windows - 1).to_hbm(&mut device.pdma).await.unwrap();
         let query = HostTensor::<bf16, m![Eight, KvHeads, Groups, Head]>::from_vec(
             repeat_n(

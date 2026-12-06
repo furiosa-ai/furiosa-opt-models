@@ -619,7 +619,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn selects_the_most_probable_experts() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(select.topology());
+        let mut device = crate::tests::open(select.topology());
         let ranks: Vec<i32> = (0..Experts::SIZE as i32).rev().collect();
         let router = TopK::<Experts, Selected>::new(
             HostTensor::<i32, m![Experts]>::from_vec(ranks)
@@ -663,7 +663,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn normalizes_each_row_to_one() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(normalize.topology());
+        let mut device = crate::tests::open(normalize.topology());
         let values: Vec<f32> = random(Rows::SIZE * Selected::SIZE, 0x51ed)
             .into_iter()
             .map(|v| (v.to_f32() + 1.0) / 4.0 + 1e-3)
@@ -700,7 +700,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn sums_the_weighted_selections_in_fp32() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(reduce.topology());
+        let mut device = crate::tests::open(reduce.topology());
         let rows = random(Rows::SIZE * Selected::SIZE * Hidden::SIZE, 0x9e37);
         let weights: Vec<f32> = (random(Rows::SIZE * Selected::SIZE, 0x7f4a).into_iter())
             .enumerate()
@@ -867,7 +867,7 @@ mod tests {
         let _lease = DEVICE.lock().await;
         let values = Values::new();
         let unsplit = {
-            let mut device = testing::open(one.topology());
+            let mut device = crate::tests::open(one.topology());
             let (router, mlp, logits, input) = operands::<8, Chip>(&mut device, &values).await;
             let rows = launch(one, (&mut device, &router, &mlp, &logits, &input)).await;
             (rows
@@ -880,7 +880,7 @@ mod tests {
         let bits = |values: &[bf16]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         assert!((unsplit.iter()).all(|v| v.to_f32().is_finite() && v.to_f32() != 0.0));
         let split = {
-            let mut device = testing::open(two.topology());
+            let mut device = crate::tests::open(two.topology());
             let (router, mlp, logits, input) = operands::<4, Chips<2>>(&mut device, &values).await;
             let rows = launch(two, (&mut device, &router, &mlp, &logits, &input)).await;
             (rows
@@ -892,7 +892,7 @@ mod tests {
         };
         assert_eq!(bits(&split), bits(&unsplit.repeat(2)), "two chips");
         let split = {
-            let mut device = testing::open(four.topology());
+            let mut device = crate::tests::open(four.topology());
             let (router, mlp, logits, input) = operands::<2, Chips<4>>(&mut device, &values).await;
             let rows = launch(four, (&mut device, &router, &mlp, &logits, &input)).await;
             (rows
@@ -920,7 +920,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn folds_split_selections_in_choice_order() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(reduce_two.topology());
+        let mut device = crate::tests::open(reduce_two.topology());
         let negative = bf16::from_f32(-0.0);
         // Rows 0..4 cancel at every feature, at its own scale and sign; the others are random, a
         // row of -0 at their first feature.

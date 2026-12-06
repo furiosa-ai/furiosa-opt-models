@@ -27,7 +27,6 @@ tracing-core = "0.1"
 tokio = { version = "1", features = ["sync"] }
 furiosa-opt-models = { path = "../furiosa-opt-models", features = ["test-support"] }
 tempfile = "3"
-testing = { path = "../testing" }
 tracing = "0.1"
 tracing-chrometrace = "0.2"
 tracing-subscriber = { version = "0.3", features = ["registry"] }

@@ -404,7 +404,7 @@ mod tests {
     #[test]
     fn preserves_joint_updates() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut testing::open(Topology { chips: 1, pes: 8 });
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let model = Dual {
             streams: (
                 Stream {

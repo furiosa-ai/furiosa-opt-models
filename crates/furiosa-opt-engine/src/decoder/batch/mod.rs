@@ -310,7 +310,10 @@ mod tests {
     }
 
     fn device() -> io::Result<Device> {
-        Ok(testing::open(Topology { chips: 1, pes: 8 }))
+        Ok(furiosa_opt_models::tests::open(Topology {
+            chips: 1,
+            pes: 8,
+        }))
     }
 
     /// `count` token IDs on the device; a plan reads none of them.

@@ -422,7 +422,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn token_scales_preserve_fp32_and_the_floor() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(token_quantized.topology());
+        let mut device = crate::tests::open(token_quantized.topology());
         let magnitudes = [0.0, 1e-8, 0.001, 1.25, 7.5, 33.0, 448.0, 1e30];
         let input: Vec<_> = (0..Rows::SIZE * Hidden::SIZE)
             .map(|at| {

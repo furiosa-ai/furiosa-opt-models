@@ -141,7 +141,7 @@ mod tests {
     #[tokio::test]
     async fn centered_gain_rounds_once() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(centered.topology());
+        let mut device = crate::tests::open(centered.topology());
         let width = Width::SIZE;
         let offsets = random(width, 0x2545_f491_4f6c_dd1d);
         for (epsilon, other, scale) in [(1e-5, 1e-8, 1e-3), (1e-8, 1e-5, 1e-3), (1e-5, 1e-8, 1.0)] {

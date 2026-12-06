@@ -336,7 +336,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn loads_block_scaled_projections_folded_by_row() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let source = checkpoint();
         let stack: Stacked<QuantizedMlp<H, I>, 2> = source.load(&mut device).unwrap();
         for layer in 0..2 {

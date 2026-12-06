@@ -504,7 +504,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projects_attended_rows_in_head_order() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(attended_rows.topology());
+        let mut device = crate::tests::open(attended_rows.topology());
         projects_attended_rows::<
             geometry::Hidden<2048>,
             geometry::QueryGroups<2>,
@@ -527,7 +527,7 @@ mod tests {
         type G = geometry::QueryGroups<2>;
         type Q = geometry::QueryWidth<2048>;
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(attended_rows.topology());
+        let mut device = crate::tests::open(attended_rows.topology());
         let live = count(LIVE).to_hbm(&mut device.pdma).await.unwrap();
         let attended = random(Sixteen::SIZE * Q::SIZE, 0x3f84_d5b5);
         let codes: Vec<f4e2m1> = (0..H::SIZE * Q::SIZE)

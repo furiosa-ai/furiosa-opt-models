@@ -67,7 +67,7 @@ mod tests {
     /// its source after issue, so freeing the caller's source/image cannot cancel it.
     #[test]
     fn preserves_prepared_shards_after_the_host_owner_is_dropped() {
-        let mut device = testing::open(Topology { chips: 4, pes: 8 });
+        let mut device = furiosa_opt_models::tests::open(Topology { chips: 4, pes: 8 });
         for replicated in [false, true] {
             let values: Vec<f32> = (0..Out::SIZE * In::SIZE)
                 .map(|at| {

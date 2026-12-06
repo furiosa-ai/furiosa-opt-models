@@ -374,7 +374,7 @@ mod tests {
     /// rows, into and out of a gated MLP's intermediate width.
     #[tokio::test(flavor = "current_thread")]
     async fn writes_the_early_rows_at_each_tiling() {
-        let mut device = testing::open(early_rows.topology());
+        let mut device = crate::tests::open(early_rows.topology());
         type Hidden = geometry::Hidden<3840>;
         type Intermediate = swiglu::Intermediate<15360>;
         writes_the_early_rows::<Hidden, Intermediate>(&mut device).await;

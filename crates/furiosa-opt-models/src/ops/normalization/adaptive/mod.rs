@@ -282,7 +282,7 @@ mod tests {
         async fn span_rows_modulate<T: AxisName, A: AxisName, V: AxisName>() {
             let _lease = DEVICE.lock().await;
             type Sequence<T, A, V> = Packed<T, A, V>;
-            let mut device = testing::open(Topology { chips: 1, pes: 8 });
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let width = Hidden::SIZE;
             let inputs: Vec<bf16> =
                 random(Sequence::<T, A, V>::SIZE * width, 0x2545_f491_4f6c_dd1d)
@@ -392,7 +392,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn rounds_the_norm_before_the_modulation() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let width = Hidden::SIZE;
         let inputs: Vec<bf16> = random(Sequence::SIZE * width, 0x2545_f491_4f6c_dd1d)
             .iter()

@@ -15,7 +15,7 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --test qwen3_bf16 \
 
 The first build on a new compiler revision is slow.
 To test one numerical operation, run a models test such as `adds_elementwise` with `-p furiosa-opt-models`.
-A test that opens several chips needs that many free RNGD chips; Rust tests open devices through `testing::open` and `.config/nextest.toml` caps default nextest concurrency to 10 workers, matching CI's single-pass [dynamic chip leasing](../design/ci.md#2-cost).
+A test that opens several chips needs that many free RNGD chips; Rust tests open devices through `furiosa_opt_models::tests::open` and `.config/nextest.toml` caps default nextest concurrency to 10 workers, matching CI's single-pass [dynamic chip leasing](../design/ci.md#2-cost).
 
 The engine's tests of a published checkpoint's config and strict load fetch no weights: the first run reads each checkpoint's `config.json` and safetensors headers from the Hugging Face hub, at the revision the test names, into the hub's cache (`$HF_HOME`, else `~/.cache/huggingface`).
 Later runs read the cache and need no network.

@@ -260,7 +260,7 @@ fn distance(left: &[f32], right: &[f32]) -> f32 {
 fn adapted_rows_match_merged_weights() {
     let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
-    let mut device = testing::open(Topology { chips: 1, pes: 8 });
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let every = MODULES.map(|(path, ..)| path.split_once('.').unwrap().1);
     let pefts = [
         Peft::new(11, 16, 32.0, false, &every),

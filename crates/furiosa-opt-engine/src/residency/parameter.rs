@@ -467,7 +467,7 @@ mod tests {
     }
 
     fn hardware() -> (Arc<Mutex<Device>>, Owner) {
-        let device = testing::open(Topology { chips: 1, pes: 8 });
+        let device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
         let placement = device.placement().clone();
         let device = Arc::new(Mutex::new(device));
         let owner = Owner {
@@ -918,7 +918,7 @@ mod tests {
     fn reloads_replicated_bytes_from_the_same_pinned_image() {
         axes![Bulk = 262144];
         type Chips = m![{ Symbol<Shard<4>> }];
-        let device = testing::open(Topology { chips: 4, pes: 8 });
+        let device = furiosa_opt_models::tests::open(Topology { chips: 4, pes: 8 });
         let placement = device.placement().clone();
         let device = Arc::new(Mutex::new(device));
         let owner = Owner {

@@ -853,7 +853,7 @@ mod tests {
     /// Against the definition on the host, per row. The small scale shrinks the mean square to
     /// epsilon's order, so an epsilon added once per slice instead of once overall fails loudly.
     async fn matches_the_definition_over<Width: AxisName, Count: AxisName>() {
-        let mut device = testing::open(normalized.topology());
+        let mut device = crate::tests::open(normalized.topology());
         for scale in [1.0f32, 1e-3] {
             let values = values(Count::SIZE, Width::SIZE, scale);
             let scales = scales(Width::SIZE);
@@ -917,7 +917,7 @@ mod tests {
     /// in, against the definition on the host. Mean squares differ from row to row, and the
     /// small scale shrinks them to epsilon's order.
     async fn normalizes_each_head_of<Kv: AxisName, Group: AxisName, H: AxisName>() {
-        let mut device = testing::open(heads.topology());
+        let mut device = crate::tests::open(heads.topology());
         let live = count(Sixteen::SIZE).to_hbm(&mut device.pdma).await.unwrap();
         for scale in [1.0f32, 1e-3] {
             let values: Vec<bf16> = random(
@@ -986,7 +986,7 @@ mod tests {
         round: fn(f32) -> f32,
     ) {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let inputs: Vec<f32> = residual(R::SIZE, W::SIZE).into_iter().map(round).collect();
         let weight: Vec<bf16> = random(W::SIZE, 0x9e37_79b9_7f4a_7c15)
             .iter()

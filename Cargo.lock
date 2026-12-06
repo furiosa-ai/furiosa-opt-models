@@ -510,7 +510,6 @@ dependencies = [
  "safetensors",
  "serde_json",
  "tempfile",
- "testing",
  "tokio",
  "tracing",
  "tracing-chrometrace",
@@ -578,7 +577,6 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "tempfile",
- "testing",
  "tokio",
  "tracing",
 ]
@@ -2031,13 +2029,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c27177b12a6399ffc08b98f76f7c9a1f4fe9fc967c784c5a071fa8d93cf7e1"
 dependencies = [
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "testing"
-version = "0.1.0"
-dependencies = [
- "furiosa-opt-std",
 ]
 
 [[package]]

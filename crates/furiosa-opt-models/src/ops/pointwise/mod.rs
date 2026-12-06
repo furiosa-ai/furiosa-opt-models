@@ -298,7 +298,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn gates_rows_as_alone() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(gated_rows.topology());
+        let mut device = crate::tests::open(gated_rows.topology());
         let values = |seed| random(8 * 4096, seed);
         let (gates, ups) = (values(3), values(5));
         async fn upload<E: M>(device: &mut Device, values: &[bf16]) -> HbmTensor<bf16, m![1], E> {
@@ -370,7 +370,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn sums_rows_past_the_origin_as_alone() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(summed_origin_rows.topology());
+        let mut device = crate::tests::open(summed_origin_rows.topology());
         let values = |seed| random(16 * 4096, seed);
         let (gates, ups) = (values(7), values(11));
         let upload = async |device: &mut Device, values: Vec<bf16>| {

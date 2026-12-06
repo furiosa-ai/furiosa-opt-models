@@ -22,7 +22,7 @@ impl<'x, 's> Module<&'x Rows, (), &'s mut ()> for Echo {
 /// rows. Ordinary acceptance-only calls preserve their existing result behavior.
 #[tokio::test(flavor = "current_thread")]
 async fn tracks_accepted_work_independently_of_output() {
-    let mut device = testing::open(Topology { chips: 1, pes: 8 });
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let expected: Vec<f32> = (0..Width::SIZE).map(|at| at as f32 - 3.0).collect();
     let input: Rows = HostTensor::<f32, m![Width]>::from_vec(expected.clone())
         .to_hbm(&mut device.pdma)

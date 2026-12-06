@@ -84,7 +84,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn computes_and_stores_only_initialized_rows() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = testing::open(arithmetic.topology());
+        let mut device = crate::tests::open(arithmetic.topology());
         let elements = Capacity::SIZE * ReferenceFeatures::SIZE;
         let (left, right) = rounding_terms(elements);
         let sentinel = bf16::from_f32(-9.0);

@@ -83,7 +83,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn matches_definition() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(softplus.topology());
+        let mut device = crate::tests::open(softplus.topology());
         let values: Vec<f32> = (0..Steps::SIZE)
             .map(|at| (at as f32 - 2048.0) / 64.0)
             .collect();

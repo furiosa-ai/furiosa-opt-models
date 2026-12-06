@@ -101,7 +101,7 @@ async fn token(device: &mut Device, tokens: HbmTensor) -> i32 {
 /// position a call through a scattered block table, selects after `prompt`.
 fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
     let checkpoint = checkpoint(hub);
-    let mut device = testing::open(Topology { chips: 1, pes: 8 });
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = LoadOptions::new()
         .load(&mut device, &checkpoint)
         .unwrap()

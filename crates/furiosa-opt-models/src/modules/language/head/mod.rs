@@ -714,7 +714,7 @@ mod tests {
             }
         }
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(Topology { chips: 1, pes: 8 });
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let weight = HostTensor::<bf16, m![V, Hidden]>::from_vec(weight)
             .to_hbm(&mut device.pdma)
             .await

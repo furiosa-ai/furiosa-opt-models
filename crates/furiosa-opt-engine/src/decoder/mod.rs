@@ -741,7 +741,7 @@ mod tests {
     #[test]
     fn launches_plan_the_compiled_context() -> io::Result<()> {
         type S = qwen3::Size<"4B">;
-        let device = testing::open(Topology { chips: 1, pes: 8 });
+        let device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
         // A request of `rows` rows ending at position `end`: its history reads block 0, and its
         // rows write their own blocks from `first`.
         let request = |rows: usize, end: usize, first: usize| -> io::Result<Request> {

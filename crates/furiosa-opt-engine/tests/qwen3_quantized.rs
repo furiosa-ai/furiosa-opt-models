@@ -99,7 +99,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn device() -> Device {
-    testing::open(Topology { chips: 1, pes: 8 })
+    furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 })
 }
 
 /// FNV-1a 64 of `bytes`.

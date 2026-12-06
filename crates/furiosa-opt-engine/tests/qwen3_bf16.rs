@@ -175,7 +175,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn device() -> Device {
-    testing::open(Topology { chips: 1, pes: 8 })
+    furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 })
 }
 
 /// The decoder `checkpoint` selects, loaded onto `device` by the options' selection.

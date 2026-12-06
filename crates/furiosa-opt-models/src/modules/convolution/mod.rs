@@ -562,7 +562,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn activation_matches_definition() {
         let _lease = DEVICE.lock().await;
-        let mut device = testing::open(activation.topology());
+        let mut device = crate::tests::open(activation.topology());
         let case = Case::new(Rows::SAMPLES, C::SIZE, (KAISER, NARROW));
         let input = HostTensor::<f32, m![Stereo, { frames::FrameRows<Rows> }, C]>::from_vec(
             case.frame::<Rows>(C::SIZE),

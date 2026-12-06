@@ -103,7 +103,10 @@ impl furiosa_opt_engine::residency::DeviceContext for Context {
 impl Context {
     /// Opens a device on the first of `placements` that is free, with the runtime that drives it.
     fn open(placements: impl ToPlacements) -> Result<Shared, Error> {
-        let device = Device::new(placements)?;
+        Self::with_device(Device::new(placements)?)
+    }
+
+    fn with_device(device: Device) -> Result<Shared, Error> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -201,7 +204,11 @@ mod tests {
 
     /// The context of a one-chip device, for objects that need a device but run no entry.
     pub(super) fn context() -> Shared {
-        Context::open(Topology { chips: 1, pes: 8 }).unwrap()
+        Context::with_device(furiosa_opt_models::tests::open(Topology {
+            chips: 1,
+            pes: 8,
+        }))
+        .unwrap()
     }
 
     /// Each refusal reaches Python as the exception its cause names, with its message: invalid
