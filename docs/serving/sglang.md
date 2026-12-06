@@ -81,7 +81,7 @@ The adapter supports one rank-local engine KV host pool registered as SGLang's F
 
 ### Coalesce page restores
 
-The Furiosa-only `coalescing` option defaults to `false`; use it only with the filesystem backend. Mooncake rejects `coalescing=true` because staging coalesced pages adds a host-to-host payload copy, which its direct registered-page path avoids.
+The Furiosa-only `coalescing` option defaults to `false`; it applies to engine host-to-HBM restores independently of the storage backend. Mooncake Store GET/PUT still use the original registered page allocations; coalescing changes only the subsequent engine restore copy.
 
 For each per-layer restore callback, the adapter applies coalescing to the selected pages for that layer. It does not combine different layers into one copy.
 
