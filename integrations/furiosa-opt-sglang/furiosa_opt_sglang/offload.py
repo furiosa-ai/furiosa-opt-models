@@ -181,6 +181,12 @@ class Strategy(StackStrategy):
         # The scheduler's cache parameters carry its tensor-parallel group.
         assert params.tp_cache_group is not None
         coalescing, storage_options = _take_coalescing_option(storage_backend_extra_config)
+        storage = kvcache.storage
+        if storage is None:
+            raise RuntimeError("the SGLang token pool must retain engine cache storage")
+        storage_backend, storage_options = _storage_backend_selection(
+            storage_backend, storage_options, page_bytes=storage.layout().buffer_bytes
+        )
         storage_backend_extra_config = storage_options
         options = Hierarchical.parse(get_memory())
         host = Host(
@@ -189,9 +195,6 @@ class Strategy(StackStrategy):
             options.hicache_size,
             params.page_size,
             coalescing=coalescing,
-        )
-        storage_backend, storage_backend_extra_config = _storage_backend_selection(
-            storage_backend, storage_options, page_bytes=host.layout.buffer_bytes
         )
         layers = kvcache.layer_num
         group = HostPoolGroup(

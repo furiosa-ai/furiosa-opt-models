@@ -299,6 +299,37 @@ def test_shared_memory_storage_rejects_process_local_engine_pages() -> None:
         _storage_backend_selection("shm", None)
 
 
+def test_strategy_rejects_unsupported_backend_before_host_allocation(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from furiosa_opt_sglang import offload
+    from furiosa_opt_sglang.cache import Cache
+
+    class Storage:
+        @staticmethod
+        def layout():
+            return SimpleNamespace(buffer_bytes=64)
+
+    cache = Cache.__new__(Cache)
+    cache.storage = Storage()
+    params = SimpleNamespace(mtp_draft_device_pools=(), tp_cache_group=object())
+    monkeypatch.setattr(
+        offload,
+        "Host",
+        lambda *_args, **_kwargs: pytest.fail("unsupported storage allocated a host pool"),
+    )
+
+    with pytest.raises(ValueError, match="'shm'.*requires a shared-memory HostKVCache"):
+        offload.Strategy().build(
+            cache=None,
+            kvcache=cache,
+            params=params,
+            server_args=None,
+            load_cache_event=None,
+            storage_backend="shm",
+        )
+
+
 @pytest.mark.parametrize(
     ("backend", "backend_name", "module_path", "class_name"),
     [
