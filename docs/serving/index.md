@@ -176,7 +176,7 @@ Mooncake Store lets compatible instances of the same framework reuse stored pref
       --kv-transfer-config '{"kv_connector_extra_config":{"secondary_tiers":[{"type":"mooncake"}]}}'
     ```
 
-    See [vLLM storage tiers](vllm.md#filesystem-and-mooncake-storage-tiers) for filesystem, Mooncake, capacity and limits.
+    See [vLLM storage tiers](vllm.md#storage-tiers) for filesystem, Mooncake, capacity and limits.
 
 === "SGLang"
 

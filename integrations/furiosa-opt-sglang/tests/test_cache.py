@@ -826,11 +826,57 @@ def test_native_storage_contract_reads_engine_host_pages() -> None:
         assert bytes(page) == expected
 
 
-def test_mooncake_storage_rejects_host_copy_coalescing() -> None:
-    from furiosa_opt_sglang.offload import _take_coalescing_option
+def test_mooncake_storage_allows_coalesced_engine_restore() -> None:
+    import torch
 
-    with pytest.raises(ValueError, match="Mooncake storage does not support coalescing"):
-        _take_coalescing_option({"coalescing": True}, storage_backend="mooncake")
+    from furiosa_opt_sglang.offload import (
+        Host,
+        _storage_backend_selection,
+        _take_coalescing_option,
+    )
+
+    coalescing, storage_options = _take_coalescing_option(
+        {"coalescing": True, "local_hostname": "store.example"}
+    )
+    selected_backend, selected_options = _storage_backend_selection("mooncake", storage_options)
+    assert coalescing is True
+    assert selected_backend == "dynamic"
+    assert selected_options == {
+        "local_hostname": "store.example",
+        "backend_name": "furiosa_mooncake",
+        "module_path": "furiosa_opt_sglang.mooncake",
+        "class_name": "FuriosaHiCacheMooncake",
+    }
+
+    class Copier:
+        def __init__(self) -> None:
+            self.copy_in_calls = []
+            self.copy_out_calls = []
+
+        def copy_in(self, pages, host_cache, *, coalesce=False, layer_id=None):
+            self.copy_in_calls.append((pages, host_cache, coalesce, layer_id))
+            return type("Copy", (), {"wait": lambda self: None})()
+
+        def copy_out(self, pages, host_cache):
+            self.copy_out_calls.append((pages, host_cache))
+            return object()
+
+    host = Host.__new__(Host)
+    host.page_size = 2
+    host.layer_num = 1
+    host.coalescing = coalescing
+    host.host_cache = object()
+    host.copier = Copier()
+    host.engine_group_indices = (0,)
+    host._submit_copy = lambda copy: None
+    host_indices = torch.tensor([4, 5], dtype=torch.int64)
+    device_indices = torch.tensor([2, 3], dtype=torch.int64)
+
+    host.load_to_device_per_layer(None, host_indices, device_indices, 0, "cpu")
+    host.backup_from_device_all_layer(None, host_indices, device_indices, "cpu")
+
+    assert host.copier.copy_in_calls == [([(2, [(0, 1)])], host.host_cache, True, 0)]
+    assert host.copier.copy_out_calls == [([(2, [(0, 1)])], host.host_cache)]
 
 
 def test_sglang_coalescing_option_must_be_boolean() -> None:
