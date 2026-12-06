@@ -84,6 +84,7 @@ class Row(TypedDict):
     """A checkpoint of the inventory and the task its tests serve."""
 
     id: str
+    architecture: str
     task: str
     revision: str
     serve: NotRequired[list[str]]
@@ -93,9 +94,6 @@ class Row(TypedDict):
     thinking: NotRequired[bool]
     tools: NotRequired[str]
     quantization: NotRequired[dict[str, list[str]]]
-    rust_module: NotRequired[str]
-    paths: NotRequired[list[str]]
-    rust_tests: NotRequired[list[str]]
 
 
 class Inventory(TypedDict):

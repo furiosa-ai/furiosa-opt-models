@@ -56,233 +56,88 @@
   },
   "models": [
     {
-      "id": "Qwen/Qwen3-0.6B", "task": "text", "doc": "qwen3-0.6b",
+      "id": "Qwen/Qwen3-0.6B", "architecture": "Qwen3ForCausalLM", "task": "text", "doc": "qwen3-0.6b",
       "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
       "forward": "qwen3_0_6b_forward",
-      "chat": true, "thinking": true, "tools": "hermes",
-      "rust_module": "models::decoder::attention::qwen3",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/qwen3/mod.rs",
-        "crates/furiosa-opt-python/src/model/qwen3.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_bf16.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_lora.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_quantized.rs"
-      ],
-      "rust_tests": [
-        "binary(=qwen3_bf16) & test(=qwen3_0_6b_continues_the_prompt)",
-        "binary(=qwen3_bf16) & test(=qwen3_model_returns_the_body_rows)",
-        "binary(=qwen3_lora)",
-        "binary(=qwen3_quantized)"
-      ]
+      "chat": true, "thinking": true, "tools": "hermes"
     },
     {
-      "id": "Qwen/Qwen3-1.7B", "task": "text", "doc": "qwen3-1.7b",
+      "id": "Qwen/Qwen3-1.7B", "architecture": "Qwen3ForCausalLM", "task": "text", "doc": "qwen3-1.7b",
       "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
       "forward": "qwen3_1_7b_forward",
-      "chat": true, "thinking": true, "tools": "hermes",
-      "rust_module": "models::decoder::attention::qwen3",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/qwen3/mod.rs",
-        "crates/furiosa-opt-python/src/model/qwen3.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_bf16.rs"
-      ],
-      "rust_tests": [
-        "binary(=qwen3_bf16) & test(=qwen3_1_7b_continues_the_prompt)",
-        "binary(=qwen3_bf16) & test(=qwen3_1_7b_model_returns_the_body_rows)"
-      ]
+      "chat": true, "thinking": true, "tools": "hermes"
     },
     {
-      "id": "Qwen/Qwen3-4B", "task": "text", "doc": "qwen3-4b",
+      "id": "Qwen/Qwen3-4B", "architecture": "Qwen3ForCausalLM", "task": "text", "doc": "qwen3-4b",
       "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
       "forward": "qwen3_4b_forward",
-      "chat": true, "thinking": true, "tools": "hermes",
-      "rust_module": "models::decoder::attention::qwen3",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/qwen3/mod.rs",
-        "crates/furiosa-opt-python/src/model/qwen3.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_bf16.rs"
-      ],
-      "rust_tests": [
-        "binary(=qwen3_bf16) & test(=qwen3_4b_continues_the_prompt)",
-        "binary(=qwen3_bf16) & test(=qwen3_4b_model_returns_the_body_rows)"
-      ]
+      "chat": true, "thinking": true, "tools": "hermes"
     },
     {
-      "id": "Qwen/Qwen3-4B-Instruct-2507", "task": "text", "doc": "qwen3-4b",
+      "id": "Qwen/Qwen3-4B-Instruct-2507", "architecture": "Qwen3ForCausalLM", "task": "text", "doc": "qwen3-4b",
       "revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
       "serve": ["--max-model-len", "40960"], "measured_as": "Qwen/Qwen3-4B",
-      "chat": true, "thinking": true, "tools": "hermes",
-      "rust_module": "models::decoder::attention::qwen3",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/qwen3/mod.rs",
-        "crates/furiosa-opt-python/src/model/qwen3.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_bf16.rs"
-      ],
-      "rust_tests": [
-        "binary(=qwen3_bf16) & test(=qwen3_4b_instruct_continues_the_prompt)"
-      ]
+      "chat": true, "thinking": true, "tools": "hermes"
     },
     {
-      "id": "Qwen/Qwen3-4B-Thinking-2507", "task": "text", "doc": "qwen3-4b",
+      "id": "Qwen/Qwen3-4B-Thinking-2507", "architecture": "Qwen3ForCausalLM", "task": "text", "doc": "qwen3-4b",
       "revision": "768f209d9ea81521153ed38c47d515654e938aea",
       "serve": ["--max-model-len", "40960"], "measured_as": "Qwen/Qwen3-4B",
-      "chat": true, "thinking": true, "tools": "hermes",
-      "rust_module": "models::decoder::attention::qwen3",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/qwen3/mod.rs",
-        "crates/furiosa-opt-python/src/model/qwen3.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_bf16.rs"
-      ],
-      "rust_tests": [
-        "binary(=qwen3_bf16) & test(=qwen3_4b_thinking_continues_the_prompt)"
-      ]
+      "chat": true, "thinking": true, "tools": "hermes"
     },
     {
-      "id": "Qwen/Qwen3-8B", "task": "text", "doc": "qwen3-8b",
+      "id": "Qwen/Qwen3-8B", "architecture": "Qwen3ForCausalLM", "task": "text", "doc": "qwen3-8b",
       "revision": "b968826d9c46dd6066d109eabc6255188de91218",
       "forward": "qwen3_8b_forward",
-      "chat": true, "thinking": true, "tools": "hermes",
-      "rust_module": "models::decoder::attention::qwen3",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/qwen3/",
-        "crates/furiosa-opt-python/src/model/qwen3.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_bf16.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_load.rs"
-      ],
-      "rust_tests": [
-        "binary(=qwen3_bf16) & test(=qwen3_8b_continues_the_prompt)",
-        "binary(=qwen3_bf16) & test(=qwen3_8b_model_returns_the_body_rows)",
-        "binary(=qwen3_load)"
-      ]
+      "chat": true, "thinking": true, "tools": "hermes"
     },
     {
-      "id": "Qwen/Qwen3-Embedding-0.6B", "task": "embedding",
+      "id": "Qwen/Qwen3-Embedding-0.6B", "architecture": "Qwen3Model", "task": "embedding",
       "doc": "qwen3-embedding", "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
-      "measured_as": "Qwen/Qwen3-0.6B",
-      "rust_module": "models::decoder::attention::qwen3",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/qwen3/mod.rs",
-        "crates/furiosa-opt-python/src/model/qwen3.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_bf16.rs"
-      ],
-      "rust_tests": [
-        "binary(=qwen3_bf16) & test(=qwen3_embedding_0_6b_embeds_the_last_row)"
-      ]
+      "measured_as": "Qwen/Qwen3-0.6B"
     },
     {
-      "id": "Qwen/Qwen3-Embedding-4B", "task": "embedding",
+      "id": "Qwen/Qwen3-Embedding-4B", "architecture": "Qwen3Model", "task": "embedding",
       "doc": "qwen3-embedding", "revision": "5cf2132abc99cad020ac570b19d031efec650f2b",
-      "measured_as": "Qwen/Qwen3-4B",
-      "rust_module": "models::decoder::attention::qwen3",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/qwen3/mod.rs",
-        "crates/furiosa-opt-python/src/model/qwen3.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_bf16.rs"
-      ],
-      "rust_tests": [
-        "binary(=qwen3_bf16) & test(=qwen3_embedding_4b_embeds_the_last_row)"
-      ]
+      "measured_as": "Qwen/Qwen3-4B"
     },
     {
-      "id": "Qwen/Qwen3-Embedding-8B", "task": "embedding",
+      "id": "Qwen/Qwen3-Embedding-8B", "architecture": "Qwen3Model", "task": "embedding",
       "doc": "qwen3-embedding", "revision": "1d8ad4ca9b3dd8059ad90a75d4983776a23d44af",
-      "measured_as": "Qwen/Qwen3-8B",
-      "rust_module": "models::decoder::attention::qwen3",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/qwen3/mod.rs",
-        "crates/furiosa-opt-python/src/model/qwen3.rs",
-        "crates/furiosa-opt-engine/tests/qwen3_bf16.rs"
-      ],
-      "rust_tests": [
-        "binary(=qwen3_bf16) & test(=qwen3_embedding_8b_embeds_the_last_row)"
-      ]
+      "measured_as": "Qwen/Qwen3-8B"
     },
     {
-      "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "task": "text",
+      "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "architecture": "LlamaForCausalLM", "task": "text",
       "doc": "llama3.1-8b-nvfp4", "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
       "forward": "llama31_8b_nvfp4_forward",
       "chat": true,
       "quantization": {"weights": ["NVFP4"], "activations": ["BF16"]},
       "serve": ["--kv-cache-dtype", "bfloat16", "--max-model-len", "40960", "--no-enable-prefix-caching"],
-      "download": ["*.json", "*.safetensors"],
-      "rust_module": "models::decoder::attention::llama::nvfp4",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/llama.rs",
-        "crates/furiosa-opt-models/src/models/decoder/attention/llama/nvfp4.rs",
-        "crates/furiosa-opt-models/src/schedule/decoder/nvfp4/",
-        "crates/furiosa-opt-models/src/ops/linear/nvfp4/",
-        "crates/furiosa-opt-models/src/tensor/form/nvfp4.rs",
-        "crates/furiosa-opt-python/src/model/llama.rs",
-        "crates/furiosa-opt-engine/tests/llama31_nvfp4.rs",
-        "crates/furiosa-opt-engine/tests/llama31_nvfp4_config.rs"
-      ],
-      "rust_tests": [
-        "binary(=llama31_nvfp4)",
-        "binary(=llama31_nvfp4_config)"
-      ]
+      "download": ["*.json", "*.safetensors"]
     },
     {
-      "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "task": "text",
+      "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "architecture": "LlamaForCausalLM", "task": "text",
       "doc": "llama3.1-8b-fp8", "revision": "442e7f522277df12f53d63e8384087af31fbfc4b",
       "forward": "llama31_8b_fp8_forward",
       "chat": true,
       "disable_radix_cache": true,
       "quantization": {"weights": ["FP8"], "activations": ["FP8"]},
       "serve": ["--kv-cache-dtype", "bfloat16", "--max-model-len", "40960", "--no-enable-prefix-caching"],
-      "download": ["*.json", "*.safetensors"],
-      "rust_module": "models::decoder::attention::llama::fp8",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/llama.rs",
-        "crates/furiosa-opt-models/src/models/decoder/attention/llama/fp8.rs",
-        "crates/furiosa-opt-models/src/schedule/decoder/channel.rs",
-        "crates/furiosa-opt-models/src/ops/linear/affine/query/fp8/channel.rs",
-        "crates/furiosa-opt-models/src/ops/linear/affine/output/fp8/channel.rs",
-        "crates/furiosa-opt-models/src/ops/linear/affine/output/fp8/channel_project.rs",
-        "crates/furiosa-opt-models/src/ops/swiglu/spans/fp8/channel.rs",
-        "crates/furiosa-opt-python/src/model/llama.rs",
-        "crates/furiosa-opt-engine/tests/llama31_fp8.rs",
-        "crates/furiosa-opt-engine/tests/llama31_fp8_config.rs"
-      ],
-      "rust_tests": [
-        "binary(=llama31_fp8)",
-        "binary(=llama31_fp8_config)"
-      ]
+      "download": ["*.json", "*.safetensors"]
     },
     {
-      "id": "NousResearch/Meta-Llama-3-8B",
-      "task": "text",
+      "id": "NousResearch/Meta-Llama-3-8B", "architecture": "LlamaForCausalLM", "task": "text",
       "doc": "llama3-8b",
       "revision": "315b20096dc791d381d514deb5f8bd9c8d6d3061",
       "forward": "llama3_8b_forward",
-      "download": ["*.json", "*.safetensors", "*.model"],
-      "rust_module": "models::decoder::attention::llama",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/llama.rs",
-        "crates/furiosa-opt-python/src/model/llama.rs",
-        "crates/furiosa-opt-engine/tests/llama3_8b.rs"
-      ],
-      "rust_tests": [
-        "binary(=llama3_8b) & test(=llama3_8b_continues_the_prompt)",
-        "binary(=llama3_8b) & test(=the_config_selects_the_8b_implementation)"
-      ]
+      "download": ["*.json", "*.safetensors", "*.model"]
     },
     {
-      "id": "mistralai/Mistral-7B-v0.3",
-      "task": "text",
+      "id": "mistralai/Mistral-7B-v0.3", "architecture": "MistralForCausalLM", "task": "text",
       "doc": "mistral-7b",
       "revision": "caa1feb0e54d415e2df31207e5f4e273e33509b1",
       "forward": "mistral_7b_v0_3_forward",
-      "download": ["*.json", "*.safetensors", "*.model"],
-      "rust_module": "models::decoder::attention::llama",
-      "paths": [
-        "crates/furiosa-opt-models/src/models/decoder/attention/llama.rs",
-        "crates/furiosa-opt-python/src/model/mistral.rs",
-        "crates/furiosa-opt-engine/tests/llama3_8b.rs"
-      ],
-      "rust_tests": [
-        "binary(=llama3_8b) & test(=mistral_7b_continues_the_prompt)",
-        "binary(=llama3_8b) & test(=the_config_selects_the_mistral_implementation)"
-      ]
+      "download": ["*.json", "*.safetensors", "*.model"]
     }
   ]
 }

@@ -28,10 +28,10 @@ A change lands only on the promise of the merge queue's tree.
 - **The merge queue runs every required check.**
   A pull request is checked at its head, so a change that compiles alone can still break main against a caller another change added meanwhile; only the merge group checks the tree that lands.
 - **Change-surface gating and static Rust impact selection.**
-  `pr` begins with a `plan` job running `integrations/selection.py`, which classifies every changed file and traces static Rust reverse-dependencies across `crates/furiosa-opt-models/src/` into the [model inventory](../models/inventory.json)'s `rust_module`, `paths`, and `rust_tests`.
+  `pr` begins with a `plan` job running `integrations/selection.py`, which resolves each [model inventory](../models/inventory.json) row's Hugging Face `architecture` and weight precision against `crates/furiosa-opt-engine/src/registry.rs`, traces static Rust reverse-dependencies (including trait implementations) across `crates/furiosa-opt-models/src/`, and discovers model-specific engine tests and Python bindings from the source tree.
   Docs-only diffs run `lint / source` alone and skip `clippy`, `build`, `test / device`, and `bench`.
   vLLM-only or SGLang-only diffs build wheels and run only that framework's suite without Rust builds or `clippy`.
-  A Rust diff reaching a strict subset of served models runs only those checkpoints across Rust, vLLM, SGLang, and `bench`, excluding unselected models' `rust_tests`.
+  A Rust diff reaching a strict subset of served models runs only those checkpoints across Rust, vLLM, SGLang, and `bench`, excluding unselected models' derived engine integration tests.
   A diff confined to non-served Rust models runs `clippy` and Rust tests (excluding served integration tests) and enables only targeted vLLM suites when H3 or Gemma4 code changes.
   Shared core diffs and `nightly` runs enable every surface and every inventory checkpoint, with `nightly` adding the long serving workloads so regressions are caught daily.
 - **Measurements do not gate.**
@@ -104,7 +104,7 @@ This index lists each workflow file and action directory (supporting data sits b
 ```
 
 - The first row of `workflows/` holds the only files with events; `ci.yml` calls the pipelines on the second row, and they call the rest.
-- `docs/models/inventory.json` lists the checkpoints, workloads, `rust_module` roots, owned `paths`, and `rust_tests` that `integrations/selection.py` uses in `pr / plan` to select surfaces, models, and filters.
+- `docs/models/inventory.json` lists the checkpoints, Hugging Face `architecture` names, and workloads that `integrations/selection.py` resolves through `registry.rs` and the Rust dependency graph in `pr / plan` to select surfaces, models, and filters.
 - `test.yml` has one RNGD job, with Rust, vLLM and SGLang test steps in that order, followed by the aggregate `run` job.
 
 A step's data sits beside it: wheel build constraints in `build/toolchain/`, the dashboard definitions in `report/dashboard/`, the job image's Dockerfile in `runner/image/`.
