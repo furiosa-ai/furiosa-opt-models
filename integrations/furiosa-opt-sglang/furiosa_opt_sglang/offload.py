@@ -83,8 +83,13 @@ def _storage_backend_selection(
     page_bytes: int | None = None,
 ) -> tuple[str | None, dict[str, object] | None]:
     """Select only backends compatible with opaque engine pages."""
-    if storage_backend in (None, "sim", "shm", "dynamic"):
+    if storage_backend in (None, "sim", "dynamic"):
         return storage_backend, storage_options
+    if storage_backend == "shm":
+        raise ValueError(
+            "SGLang storage backend 'shm' requires a shared-memory HostKVCache; the engine "
+            "HostBufferPool pages are process-local and cannot satisfy that contract"
+        )
 
     adapters = {
         "file": ("furiosa_opt_sglang.storage", "FuriosaHiCacheFile"),
@@ -96,10 +101,30 @@ def _storage_backend_selection(
     }
     adapter = adapters.get(storage_backend)
     if adapter is None:
+        reasons = {
+            "aibrix": (
+                "AIBrix builds NCLD blocks from head_num/head_dim and an exclusive layer range; "
+                "the engine Cache exposes opaque flat pages with a different layer-boundary "
+                "contract, and page byte ordering is not verified against NCLD"
+            ),
+            "eic": "EIC requires one kv_buffer root and structured per-page K/V tensor views",
+            "npu_memcache": (
+                "NPU MemCache requires kv_buffer and optional V/index roots plus vendor "
+                "MemCache registration"
+            ),
+            "simm": "SiMM registers one kv_buffer/MR and maps separate K/V ranges",
+            "tensorcast": (
+                "TensorCast requires its exact upstream HostPool classes and contiguous root "
+                "tensors"
+            ),
+        }
+        reason = reasons.get(storage_backend)
+        if reason is not None:
+            raise ValueError(f"SGLang storage backend {storage_backend!r} is unsupported: {reason}")
         raise ValueError(
-            f"SGLang storage backend {storage_backend!r} does not support the engine's "
-            "opaque page layout; Furiosa page adapters support 'file', 'hf3fs', "
-            "'mooncake', 'mori', 'nixl', and 'seaweedfs'; 'sim' and 'shm' are no-data modes"
+            f"SGLang storage backend {storage_backend!r} has no engine-page adapter; Furiosa "
+            "page adapters support 'file', 'hf3fs', 'mooncake', 'mori', 'nixl', and "
+            "'seaweedfs'; 'sim' is a keys-only benchmark simulator"
         )
     module_path, class_name = adapter
     options = {

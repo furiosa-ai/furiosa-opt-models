@@ -284,12 +284,19 @@ def test_sglang_coalescing_option_leaves_storage_config_unchanged() -> None:
     assert options == {"coalescing": True, "file_storage_path": "/tmp/cache"}
 
 
-@pytest.mark.parametrize("backend", ["sim", "shm", "dynamic"])
+@pytest.mark.parametrize("backend", ["sim", "dynamic"])
 def test_native_no_io_or_custom_storage_backend_passes_through(backend: str) -> None:
     from furiosa_opt_sglang.offload import _storage_backend_selection
 
     options = {"backend_option": "unchanged"}
     assert _storage_backend_selection(backend, options) == (backend, options)
+
+
+def test_shared_memory_storage_rejects_process_local_engine_pages() -> None:
+    from furiosa_opt_sglang.offload import _storage_backend_selection
+
+    with pytest.raises(ValueError, match="'shm'.*requires a shared-memory HostKVCache"):
+        _storage_backend_selection("shm", None)
 
 
 @pytest.mark.parametrize(
@@ -356,13 +363,25 @@ def test_page_specific_storage_backends_use_furiosa_adapters(
 
 
 @pytest.mark.parametrize(
-    "backend",
-    ["aibrix", "eic", "npu_memcache", "simm", "tensorcast"],
+    ("backend", "reason"),
+    [
+        (
+            "aibrix",
+            "NCLD blocks from head_num/head_dim and an exclusive layer range.*"
+            "byte ordering is not verified",
+        ),
+        ("eic", "one kv_buffer root and structured per-page K/V tensor views"),
+        ("npu_memcache", "kv_buffer.*V/index roots.*vendor MemCache registration"),
+        ("simm", "one kv_buffer/MR and maps separate K/V ranges"),
+        ("tensorcast", "exact upstream HostPool classes and contiguous root tensors"),
+    ],
 )
-def test_data_storage_backends_without_engine_page_adapter_are_rejected(backend: str) -> None:
+def test_data_storage_backends_without_engine_page_adapter_are_rejected(
+    backend: str, reason: str
+) -> None:
     from furiosa_opt_sglang.offload import _storage_backend_selection
 
-    with pytest.raises(ValueError, match=f"backend {backend!r}.*opaque page layout"):
+    with pytest.raises(ValueError, match=f"backend {backend!r} is unsupported: .*{reason}"):
         _storage_backend_selection(backend, None)
 
 

@@ -108,7 +108,7 @@ The object tier uses vLLM's NIXL OBJ backend and requires its optional NIXL OBJ 
 
 It writes page fragments under generation-specific keys and publishes a manifest only after all fragments finish, so incomplete stores are not visible to readers. Interrupted stores can leave unreferenced generation fragments; configure object-store lifecycle cleanup for the selected prefix. NIXL OBJ controls its own object-store I/O policy.
 
-The plugin refuses vLLM's `p2p` and `kvcr` secondary tiers. The pinned P2P handshake requires one contiguous primary span, while engine host pages are separate allocations. The pinned KVCR manager likewise requires one contiguous `FrameworkDramInput` and a descriptor per key, and its optional package API is not pinned by this plugin.
+The plugin supports vLLM's built-in `fs` and `obj` secondary tiers plus its own out-of-tree Mooncake tier. It refuses the built-in `example` tier because it records key presence and reports successful loads without storing KV payloads. The pinned P2P handshake requires one contiguous primary span, while engine host pages are separate allocations. The pinned KVCR manager requires one contiguous `FrameworkDramInput` and a descriptor per key, and its optional package API is not pinned by this plugin. Although vLLM's factory accepts arbitrary `module_path` tiers, this Furiosa spec does not pass those through: only its mapped tiers are accepted, and its primary-view argument exposes stride metadata rather than the engine's page views.
 
 These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
 
