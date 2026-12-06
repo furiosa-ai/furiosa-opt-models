@@ -66,8 +66,6 @@ class _PageKey:
 
 def _take_coalescing_option(
     options: dict[str, object] | None,
-    *,
-    storage_backend: str | None = None,
 ) -> tuple[bool, dict[str, object] | None]:
     if options is None:
         return False, None
@@ -75,11 +73,6 @@ def _take_coalescing_option(
     coalescing = storage_options.pop("coalescing", False)
     if type(coalescing) is not bool:
         raise ValueError("coalescing must be a boolean")
-    if coalescing and storage_backend == "mooncake":
-        raise ValueError(
-            "Mooncake storage does not support coalescing because it copies payloads between "
-            + "host buffers"
-        )
     return coalescing, storage_options
 
 
@@ -162,9 +155,7 @@ class Strategy(StackStrategy):
             )
         # The scheduler's cache parameters carry its tensor-parallel group.
         assert params.tp_cache_group is not None
-        coalescing, storage_options = _take_coalescing_option(
-            storage_backend_extra_config, storage_backend=storage_backend
-        )
+        coalescing, storage_options = _take_coalescing_option(storage_backend_extra_config)
         storage_backend_extra_config = storage_options
         options = Hierarchical.parse(get_memory())
         host = Host(

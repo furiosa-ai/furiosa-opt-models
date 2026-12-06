@@ -57,7 +57,7 @@ Offloading supports causal full-attention and sliding-window `Paged` cache group
 
 The adapter propagates transfer errors through vLLM's native offload worker; the [shared transfer guide](../engine/frameworks.md#completion-and-failures) documents page reuse after failure. The `vllm:kv_offload_store_bytes` and `vllm:kv_offload_load_bytes` metrics count bytes moved in each direction. Set `HOST_TIMES=1` to emit per-copy `KV_JOB` timing records to stderr; the [shared transfer guide](../engine/frameworks.md#completion-and-failures) documents their fields and timestamp semantics.
 
-## Filesystem, Mooncake, and object storage tiers
+## Storage tiers
 
 vLLM's `TieringOffloadingSpec` keeps its CPU primary tier and schedules one or more secondary storage tiers. The plugin maps its native `fs`, `mooncake`, and `obj` choices to managers that use the engine's pinned host pages.
 
