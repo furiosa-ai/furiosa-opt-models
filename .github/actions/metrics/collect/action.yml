@@ -1,0 +1,136 @@
+name: collect
+description: Download benchmark artifacts, extract metric records, and optionally summarize nightly serving runs.
+
+inputs:
+  run-id:
+    description: Source run ID for a cross-run report.
+    default: ''
+  summary:
+    description: Whether to upload a nightly summary artifact.
+    default: 'false'
+
+outputs:
+  path:
+    description: JSONL measurements file path.
+    value: ${{ steps.extract.outputs.path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download serving measurements
+      uses: actions/download-artifact@v4
+      with:
+        pattern: measure-serving-*
+        merge-multiple: true
+        path: sweep
+        run-id: ${{ inputs.run-id }}
+        github-token: ${{ inputs.run-id != '' && github.token || '' }}
+
+    - name: Download forward traces
+      uses: actions/download-artifact@v4
+      with:
+        pattern: measure-forward
+        merge-multiple: true
+        path: trace
+        run-id: ${{ inputs.run-id }}
+        github-token: ${{ inputs.run-id != '' && github.token || '' }}
+
+    - name: Extract trace and serving metrics
+      id: extract
+      shell: bash
+      run: |
+        out="$RUNNER_TEMP/metrics.jsonl"
+        shopt -s nullglob
+
+        for trace in trace/*/*.json; do
+          IFS=/ read -r _ slug file <<< "$trace"
+
+          # Steps run one at a time, so each step owns NPU events recorded inside its `forward` span.
+          jq -c --arg model "${slug/--//}" --arg test "${file%.json}" '
+            def median: sort | .[((length - 1) / 2 | floor)];
+            # Datadog lowercases tag values and replaces unsupported characters with `_`.
+            def tag: ascii_downcase | gsub("[^a-z0-9_./-]"; "_");
+
+            def record($e):
+              if $e.name == "forward" and $e.ph == "B" then
+                .step = {case: $e.args.case, begin: $e.ts, launch: 0, kernels: [], warnings: []}
+              elif .step == null then .
+              elif $e.name == "forward" and $e.ph == "E" then
+                .steps += [.step + {end: $e.ts}] | .step = null
+              elif $e.name == "launch" and $e.ph == "B" then .step.launch += 1
+              elif $e.cat == "NPU" then
+                .step.kernels += [{kernel: ($e.name | tag), launch: .step.launch,
+                  cluster: $e.tid, begin: $e.args.begin_cycle, end: $e.args.end_cycle}]
+              elif $e.args.message then .step.warnings += [$e.args.message]
+              else . end;
+
+            def cycles: group_by(.cluster) | map((map(.end) | max) - (map(.begin) | min)) | max;
+
+            def validate:
+              if .end == null or (.kernels | length) == 0 or any(.kernels[]; .end < .begin)
+              then error("Incomplete step measurements \(.warnings | unique)") else . end;
+
+            def emit:
+              {metric: "forward.step_ms", case, value: ((.end - .begin) / 1000)},
+              (.case as $c | .kernels | group_by(.kernel)[] |
+                {metric: "kernel.cycles", case: $c, kernel: .[0].kernel,
+                 value: (group_by(.launch) | map(cycles) | add)});
+
+            def tags:
+              ["model:\($model)", "test:\($test)", "case:\(.case)"] +
+              (if .kernel then ["kernel:\(.kernel)"] else [] end);
+
+            def requests:
+              [.[] | select(.name == "request" and .ph == "X") | .dur / 1000] | select(length > 0) |
+              {metric: "furiosa_opt.serving.request_ms", tags: ["model:\($model)", "test:\($test)"], value: median};
+
+            (reduce .[] as $e ({steps: []}; record($e)) | .steps + [.step | values] |
+              map(validate | emit) | group_by([.metric, .case, .kernel])[] |
+              {metric: "furiosa_opt.\(.[0].metric)", tags: (.[0] | tags), value: (map(.value) | median)}),
+            requests
+          ' "$trace"
+        done > "$out"
+
+        for summary in sweep/*/*/*/summary.json; do
+          IFS=/ read -r _ slug scenario _ <<< "$summary"
+
+          jq -c --arg model "${slug/--//}" --arg scenario "$scenario" '
+            def measure($m; $f):
+              {metric: "furiosa_opt.serving.\($m)_ms",
+               tags: ["model:\($model)", "batch:\(.max_concurrency)", "scenario:\($scenario)"],
+               value: .["median_\($f)_ms"]} | select(.value != null);
+
+            .[] |
+            if .completed != .num_prompts or (.failed // 0) != 0
+            then error("Incomplete serving measurements") else . end |
+            measure("ttft"; "ttft"), measure("tpot"; "tpot"), measure("request"; "e2el")
+          ' "$summary"
+        done >> "$out"
+
+        echo "path=$out" >> "$GITHUB_OUTPUT"
+
+    - name: Summarize nightly serving results
+      if: inputs.summary == 'true'
+      shell: bash
+      run: |
+        shopt -s nullglob
+
+        for summary in sweep/*/*/*/summary.json; do
+          IFS=/ read -r _ slug scenario _ <<< "$summary"
+          jq -c --arg model "${slug/--//}" --arg scenario "$scenario" '.[] | {
+            model: $model, scenario: $scenario, concurrency: .max_concurrency,
+            ttft_ms: .median_ttft_ms, tpot_ms: .median_tpot_ms, output_tokens_per_s: .output_throughput
+          }' "$summary"
+        done | jq -s --arg date "$(date -u +%F)" --arg commit "$GITHUB_SHA" \
+          --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+          '{date: $date, commit: $commit, run: $run, serving: .}' > nightly.json
+
+    - name: Upload nightly summary
+      if: inputs.summary == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: nightly-summary
+        path: nightly.json
+        overwrite: true
+        if-no-files-found: error
+        retention-days: 90

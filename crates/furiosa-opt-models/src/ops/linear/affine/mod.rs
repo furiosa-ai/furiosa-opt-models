@@ -413,7 +413,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn scores_live_rows() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         forms::<bf16>(&mut device).await;
         forms::<f32>(&mut device).await;
     }
@@ -423,7 +423,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn keeps_head_parameters() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let [features, weights, bias] = fixtures::<f32>(5, 3);
         let mut weight = weights.clone();
         weight[Width::SIZE + 7] += 0.25;

@@ -1,6 +1,6 @@
 """Tests run on the inventory's checkpoints, served with the flags their model pages document.
 
-A test that takes `row` runs once per `.github/benchmarks.json` row whose task is its module's
+A test that takes `row` runs once per inventory row whose task is its module's
 `TASK`, so a new row is tested without editing a test. The chips a module's in-process models hold
 are free before the next module's tests start.
 """
@@ -13,13 +13,16 @@ import socket
 import subprocess
 import time
 import urllib.request
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
+from importlib import import_module
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Required, TypeVar
 
 import pytest
-from integrations.features import features
+from integrations.conftest import INVENTORY, Device, Row, Session
+from integrations.features import FeatureTable
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -29,12 +32,16 @@ from vllm.config.cache import CacheDType
 from vllm.config.model import ConvertOption, ModelDType, RunnerOption
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
     from http.client import HTTPResponse
 
     import torch
+    from _pytest.mark.structures import ParameterSet
     from pydantic import BaseModel
     from transformers import PreTrainedModel
+    from vllm import LLM
+    from vllm.engine.arg_utils import EngineArgs
+
+    from furiosa_opt_vllm.admission import Refused
 
 
 class Reference(NamedTuple):
@@ -71,34 +78,13 @@ class Reference(NamedTuple):
         assert ((actual - expected).abs() <= bound).all(), (actual, expected, bound)
 
 
-class Task(TypedDict, total=False):
-    """The flags every row of a task documents."""
-
-    serve: list[str]
-
-
-class Row(TypedDict):
-    """A checkpoint of the inventory and the task its tests serve."""
-
-    id: str
-    task: str
-    serve: NotRequired[list[str]]
-    revision: NotRequired[str]
-    download: NotRequired[list[str]]
-    reference: NotRequired[str]
-
-
-class Inventory(TypedDict):
-    tasks: dict[str, Task]
-    models: list[Row]
-
-
 # Unknown flags fail the row's tests rather than reach `LLM` unchecked.
 @with_config(ConfigDict(extra="forbid"))
 class Options(TypedDict, total=False):
     """`LLM` keyword arguments of the flags the inventory documents."""
 
     model: Required[str]
+    revision: str
     runner: RunnerOption
     convert: ConvertOption
     dtype: ModelDType
@@ -112,9 +98,6 @@ class Options(TypedDict, total=False):
     tensor_parallel_size: int
 
 
-INVENTORY: Final = TypeAdapter(Inventory).validate_json(
-    (Path(__file__).resolve().parents[3] / ".github/benchmarks.json").read_bytes()
-)
 # A flag's value, where it is JSON.
 JSON: Final = TypeAdapter[JsonValue](JsonValue)
 
@@ -128,20 +111,81 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "h3: requires --h3, four selected chips, a local H3 checkpoint and private references",
+    )
+
+
+def pytest_sessionstart() -> None:
+    # A broken OpenCV import can leave its directory shadowing Python's typing module.
+    import_module("cv2")
+
+
+def row_flags(row: Row) -> list[str]:
+    """The row's documented `vllm serve` flags: its task's, then its own."""
+    return [*INVENTORY.tasks[row["task"]].get("serve", []), *row.get("serve", [])]
+
+
+def parse_flags(flags: list[str]) -> dict[str, JsonValue]:
+    """Parse CLI flags into option values, preserving `--no-X` polarity and last-flag precedence."""
+    arguments: dict[str, JsonValue] = {}
+    name = ""
+    for flag in flags:
+        if flag.startswith("--"):
+            positive = not flag.startswith("--no-")
+            name = flag.removeprefix("--").removeprefix("no-").replace("-", "_")
+            arguments[name] = positive
+            continue
+        try:
+            arguments[name] = JSON.validate_json(flag)
+        except ValidationError:
+            arguments[name] = flag
+    return arguments
+
+
+def prefix_caching_enabled(row: Row) -> bool:
+    """Whether `row`'s effective serve flags leave prefix caching enabled."""
+    return bool(parse_flags(row_flags(row)).get("enable_prefix_caching", True))
+
+
+def row_param(row: Row) -> ParameterSet:
+    """Inventory `row` as a pytest parameter, marking quantized checkpoints on that row alone."""
+    return pytest.param(
+        row,
+        marks=[pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")]
+        if row.get("quantization")
+        else [],
+        id=row["id"],
+    )
+
+
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
-    if "row" in metafunc.fixturenames:
-        rows = [row for row in INVENTORY["models"] if row["task"] == metafunc.module.TASK]
-        metafunc.parametrize("row", rows, ids=[row["id"] for row in rows], scope="module")
+    def explicitly_parametrized(name: str) -> bool:
+        for mark in metafunc.definition.iter_markers("parametrize"):
+            argnames = mark.args[0]
+            names = (
+                [part.strip() for part in argnames.split(",")]
+                if isinstance(argnames, str)
+                else list(argnames)
+            )
+            if name in names:
+                return True
+        return False
+
+    if "row" not in metafunc.fixturenames or explicitly_parametrized("row"):
+        return
+    rows = INVENTORY.task(metafunc.module.TASK)
+    if (select := getattr(metafunc.module, "rows_for", None)) is not None:
+        rows = select(metafunc.function.__name__, rows, Session.of(metafunc.config))
+    metafunc.parametrize("row", [row_param(row) for row in rows], scope="module")
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    cells = features("vLLM")
+    FeatureTable.load("vLLM").mark(items)
     disabled = pytest.mark.skip(reason="H3 requires explicit --h3 and private local inputs")
     for item in items:
-        for mark in item.iter_markers("feature"):
-            support = cells[mark.args[0]]
-            if not support.supported:
-                item.add_marker(pytest.mark.skip(reason=support.reason))
         if item.get_closest_marker("h3") is not None and not item.config.getoption(
             "h3", default=False
         ):
@@ -164,7 +208,7 @@ def pytest_runtest_protocol(
 @pytest.fixture(scope="module")
 def flags(row: Row) -> list[str]:
     """The row's documented `vllm serve` flags: its task's, then its own."""
-    return [*INVENTORY["tasks"][row["task"]].get("serve", []), *row.get("serve", [])]
+    return row_flags(row)
 
 
 @pytest.fixture(scope="module")
@@ -181,20 +225,18 @@ def parse_options(row: Row, flags: list[str]) -> Options:
     """
     from huggingface_hub import hf_hub_download
 
-    arguments: dict[str, JsonValue] = {"model": row["id"]}
-    name = ""
-    for flag in flags:
-        if flag.startswith("--"):
-            positive = not flag.startswith("--no-")
-            name = flag.removeprefix("--").removeprefix("no-").replace("-", "_")
-            arguments[name] = positive
-            continue
-        if flag.startswith("{checkpoint}/"):
-            flag = hf_hub_download(row["id"], flag.removeprefix("{checkpoint}/"))
-        try:
-            arguments[name] = JSON.validate_json(flag)
-        except ValidationError:
-            arguments[name] = flag
+    revision = row["revision"]
+    resolved = [
+        hf_hub_download(row["id"], flag.removeprefix("{checkpoint}/"), revision=revision)
+        if flag.startswith("{checkpoint}/")
+        else flag
+        for flag in flags
+    ]
+    arguments: dict[str, JsonValue] = {
+        "model": row["id"],
+        "revision": revision,
+        **parse_flags(resolved),
+    }
     return TypeAdapter(Options).validate_python(arguments)
 
 
@@ -213,44 +255,106 @@ def server(
 ) -> Generator[str]:
     """`vllm serve` with the row's documented flags and the module's `serving` ones, on a chip of
     its own."""
-    with serve([row["id"], *flags, *serving], tmp_path_factory) as url:
+    with serve(
+        [row["id"], "--revision", row["revision"], *flags, *serving], tmp_path_factory
+    ) as url:
         yield url
+
+
+def chips_for_options(options: Mapping[str, object]) -> int:
+    """Derive RNGD chip count from `LLM` options: `tp * dp` plus separate draft chips."""
+
+    def positive_int(value: object, default: int = 1) -> int:
+        if isinstance(value, bool):
+            return default
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            return int(value)
+        return default
+
+    tp = positive_int(options.get("tensor_parallel_size"), 1)
+    dp = positive_int(options.get("data_parallel_size"), 1)
+    draft = 0
+    spec = options.get("speculative_config")
+    if isinstance(spec, Mapping) and (spec.get("method") == "draft_model" or "model" in spec):
+        draft = positive_int(spec.get("draft_tensor_parallel_size"), 1)
+    return tp * dp + draft
+
+
+def chips_for_flags(arguments: Sequence[str]) -> int:
+    """Derive RNGD chip count from `vllm serve` CLI flags."""
+    parsed: dict[str, object] = {}
+    items = iter(arguments)
+    for token in items:
+        if token in ("-tp", "--tensor-parallel-size"):
+            parsed["tensor_parallel_size"] = next(items)
+        elif token.startswith("--tensor-parallel-size="):
+            parsed["tensor_parallel_size"] = token.split("=", 1)[1]
+        elif token in ("-dp", "--data-parallel-size"):
+            parsed["data_parallel_size"] = next(items)
+        elif token.startswith("--data-parallel-size="):
+            parsed["data_parallel_size"] = token.split("=", 1)[1]
+        elif token == "--speculative-config":
+            parsed["speculative_config"] = JSON.validate_json(next(items))
+        elif token.startswith("--speculative-config="):
+            parsed["speculative_config"] = JSON.validate_json(token.split("=", 1)[1])
+    return chips_for_options(parsed)
+
+
+@contextmanager
+def leased_llm(*args: Any, **kwargs: Any) -> Generator[LLM]:
+    """Run `vllm.LLM` on dynamically leased RNGD chips and release them after shutdown."""
+    from vllm import LLM
+
+    with Device.open(chips_for_options(kwargs)) as device, device.bind():
+        llm: LLM | None = None
+        try:
+            llm = LLM(*args, **kwargs)
+            yield llm
+        finally:
+            if llm is not None:
+                llm.llm_engine.engine_core.shutdown()
+            _ = gc.collect()
 
 
 @contextmanager
 def serve(arguments: list[str], tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
-    """The URL of `vllm serve` with `arguments`, until it and every process it started exited, so
-    that a server started next finds the chips free."""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port: int = probe.getsockname()[1]
-    log = tmp_path_factory.mktemp("serve") / "serve.log"
-    with log.open("wb") as output:
-        # A group of its own reaches the engine core even when it outlives the server.
-        process = subprocess.Popen(
-            ["vllm", "serve", *arguments, "--port", str(port)],
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            process_group=0,
-        )
-    url = f"http://127.0.0.1:{port}"
-    deadline = time.monotonic() + 300
+    """The URL of `vllm serve` with `arguments`, on leased chips until its process tree exits."""
+    with Device.open(chips_for_flags(arguments)) as device:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port: int = probe.getsockname()[1]
+        log = tmp_path_factory.mktemp("serve") / "serve.log"
+        with log.open("wb") as output:
+            # A group of its own reaches the engine core even when it outlives the server.
+            process = subprocess.Popen(
+                ["vllm", "serve", *arguments, "--port", str(port)],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                process_group=0,
+                env=device.env(),
+            )
+        url = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 300
 
-    def ready() -> bool:
+        def ready() -> bool:
+            try:
+                response: HTTPResponse = urllib.request.urlopen(f"{url}/health", timeout=5)
+            except OSError:
+                return False
+            with response:
+                return response.status == 200
+
         try:
-            response: HTTPResponse = urllib.request.urlopen(f"{url}/health", timeout=5)
-        except OSError:
-            return False
-        with response:
-            return response.status == 200
-
-    try:
-        while not ready():
-            assert process.poll() is None and time.monotonic() < deadline, log.read_text()[-4000:]
-            time.sleep(2)
-        yield url
-    finally:
-        stop(process, 60)
+            while not ready():
+                assert process.poll() is None and time.monotonic() < deadline, log.read_text()[
+                    -4000:
+                ]
+                time.sleep(2)
+            yield url
+        finally:
+            stop(process, 60)
 
 
 def stop(process: subprocess.Popen[bytes], timeout: float) -> None:
@@ -300,12 +404,15 @@ def reference_tag(row: Row) -> str:
 
 
 @pytest.fixture(scope="module")
-def reference(reference_tag: str) -> Path:
-    """Locate reference outputs by tag under the configured local directory."""
-    root = os.environ.get("FURIOSA_OPT_REFERENCES")
-    if not root:
-        pytest.fail("Set FURIOSA_OPT_REFERENCES to the reference outputs directory", pytrace=False)
-    return Path(root, reference_tag)
+def reference(request: pytest.FixtureRequest, reference_tag: str) -> Path:
+    """Locate reference outputs by tag under `--references` or the XDG cache default."""
+    path = Session.of(request.config).references / reference_tag
+    if not path.is_dir():
+        pytest.fail(
+            f"Reference outputs not found at {path}; download them or pass --references <dir>",
+            pytrace=False,
+        )
+    return path
 
 
 @pytest.fixture
@@ -313,13 +420,17 @@ def served(tmp_path: Path) -> Path:
     """The configuration of a checkpoint the engine serves, without its weights, in `tmp_path`."""
     from transformers import AutoConfig
 
-    AutoConfig.from_pretrained("Qwen/Qwen3-0.6B").save_pretrained(tmp_path)
+    AutoConfig.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+    ).save_pretrained(tmp_path)
     return tmp_path
 
 
 @pytest.fixture(scope="module")
 def tokenizer() -> PreTrainedTokenizerBase:
-    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+    tokenizer = AutoTokenizer.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+    )
     assert isinstance(tokenizer, PreTrainedTokenizerBase)
     return tokenizer
 
@@ -334,3 +445,19 @@ def platform_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NUMBA_NUM_THREADS", current or "1")
     if current is None:
         monkeypatch.delenv("NUMBA_NUM_THREADS")
+
+
+def refused(arguments: EngineArgs) -> Refused:
+    """The platform's refusal while vLLM configures `arguments`."""
+    from furiosa_opt_vllm.admission import Refused as AdmissionRefused
+
+    with pytest.raises(ValidationError) as error:
+        _ = arguments.create_engine_config()
+    refusal = error.value.errors()[0].get("ctx", {}).get("error")
+    assert isinstance(refusal, AdmissionRefused)
+    return refusal
+
+
+def refusal(arguments: EngineArgs) -> str:
+    """The option the platform refuses while vLLM configures `arguments`."""
+    return refused(arguments).option

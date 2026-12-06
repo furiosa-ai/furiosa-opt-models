@@ -1033,7 +1033,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn dilated_convolution_matches_definition() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(convolution.topology()).unwrap();
+            let mut device = crate::tests::open(convolution.topology());
             let case = Case::new(4000, In::SIZE, Out::SIZE, Tap::SIZE);
             let (input, weight, bias) =
                 Case::upload::<In, Out, Tap, Rows>(&mut device, &case, 4000).await;
@@ -1074,7 +1074,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn split_convolution_matches_definition() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(convolution.topology()).unwrap();
+            let mut device = crate::tests::open(convolution.topology());
             let case = Case::new(1035, In::SIZE, Out::SIZE, Tap::SIZE);
             let (input, weight, bias) =
                 Case::upload::<In, Out, Tap, Rows>(&mut device, &case, 1035).await;
@@ -1123,7 +1123,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn wide_single_convolution_matches_definition() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(single.topology()).unwrap();
+            let mut device = crate::tests::open(single.topology());
             let case = Case::new(207, In::SIZE, Out::SIZE, Tap::SIZE);
             let (_, weight, bias) =
                 Case::upload::<In, Out, Tap, Rows>(&mut device, &case, 207).await;
@@ -1149,7 +1149,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn wide_half_convolution_matches_definition() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(half.topology()).unwrap();
+            let mut device = crate::tests::open(half.topology());
             let case = Case::new(207, In::SIZE, Out::SIZE, Tap::SIZE);
             let (input, weight, bias) =
                 Case::upload::<In, Out, Tap, Rows>(&mut device, &case, 207).await;

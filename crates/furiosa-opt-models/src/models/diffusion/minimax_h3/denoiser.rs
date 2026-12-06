@@ -413,7 +413,7 @@ mod tests {
     async fn loaded_input_components_match_independent_sparse_references() {
         let _lease = DEVICE.lock().await;
         let source = input_checkpoint();
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let owned: Inputs = source.load(&mut device).unwrap();
         drop(source);
         let view: InputView<'_> = Load::load(&mut Context::new(None), &owned).unwrap();
@@ -655,7 +655,7 @@ mod tests {
                 > 0.01
         }));
         let source = head_checkpoint();
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let owned: Heads = source.load(&mut device).unwrap();
         drop(source);
         let view: HeadView<'_> = Load::load(&mut Context::new(None), &owned).unwrap();

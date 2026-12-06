@@ -1,0 +1,3 @@
+# Exact PEP 517 build backends for isolated `uv build` calls.
+maturin==1.16.0
+uv-build==0.11.33

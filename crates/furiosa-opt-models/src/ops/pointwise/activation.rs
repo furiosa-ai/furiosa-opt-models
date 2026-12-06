@@ -346,7 +346,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn sigmoid_rounds_once() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(sigmoid.topology()).unwrap();
+        let mut device = crate::tests::open(sigmoid.topology());
         let gates: Vec<bf16> = (0..Gates::SIZE)
             .map(|at| bf16::from_f32((at as f32 - 2048.0) / 50.0))
             .collect();
@@ -378,7 +378,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn scalar_tanh() {
-        let mut device = Device::new(tanh.topology()).unwrap();
+        let mut device = crate::tests::open(tanh.topology());
         for value in [-3.0_f32, -0.25, 0.0, 0.25, 3.0] {
             let input: HbmTensor<f32, m![1], m![1]> =
                 HostTensor::<f32, m![1]>::from_vec(vec![value])
@@ -421,7 +421,7 @@ mod tests {
             + for<'x> Op<&'x HbmTensor<bf16, m![1], S>, Output = HbmTensor<bf16, m![1], S>>,
     {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let inputs: Vec<bf16> = (0..S::SIZE)
             .map(|at| bf16::from_f32((at % 4096) as f32 / 256.0 - 8.0))
             .collect();

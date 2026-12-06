@@ -1,75 +1,51 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
-    # `labeled` lets the `bench` label start the measurements on a pull request already built.
     types: [opened, synchronize, reopened, labeled]
   merge_group:
+  push:
+    branches: [main]
+    tags: ['v*']
+  schedule:
+    - cron: '0 18 * * *'
   workflow_dispatch:
+    inputs:
+      pipeline: {type: choice, options: [pr, schedule], default: pr}
 
+# A label other than `bench` starts a run that does nothing; it must not cancel the running one.
 concurrency:
-  # A label other than `bench` starts a run of its own that does nothing, rather than cancel one.
   group: >-
-    ${{ github.workflow }}-${{ github.ref }}${{ github.event.action == 'labeled' &&
-    github.event.label.name != 'bench' && format('-{0}', github.run_id) || '' }}
+    ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ (github.event_name != 'pull_request' ||
+    (github.event.action == 'labeled' && github.event.label.name != 'bench')) && github.run_id || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions: {contents: read}
 
-# The RNGD runners are shared, so a pull request runs its tests and only a `bench`-labeled one its
-# measurements, which the nightly run takes otherwise; `report.yml` reports them once this run
-# completes. The merge queue lints only, as a pull
-# request built and tested the tree before it queued; its skipped jobs still report the statuses
-# the branch requires.
 jobs:
-  build:
+  pr:
     if: >-
-      github.event_name != 'workflow_dispatch' &&
-      (github.event.action != 'labeled' || github.event.label.name == 'bench')
-    uses: ./.github/workflows/build.yml
-    with:
-      build: ${{ github.event_name != 'merge_group' }}
-      wheel: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
-    permissions: {actions: read, contents: write, packages: read}
+      (github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'bench')) ||
+      github.event_name == 'merge_group' || inputs.pipeline == 'pr'
+    uses: ./.github/workflows/pr.yml
+    permissions: {actions: read, contents: write, packages: read, pull-requests: read}
+    secrets: inherit
 
-  lint:
-    if: >-
-      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'bench')
-    uses: ./.github/workflows/lint.yml
+  push:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/push.yml
+    permissions: {actions: read, contents: write, packages: read, pages: write, id-token: write}
+    secrets: inherit
 
-  # A build the merge queue skips leaves its dependents to report their statuses.
-  test:
-    needs: build
-    if: >-
-      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
-      (github.event.action != 'labeled' || github.event.label.name == 'bench')
-    uses: ./.github/workflows/test.yml
-    permissions: {contents: read, packages: read}
+  schedule:
+    if: github.event_name == 'schedule' || inputs.pipeline == 'schedule'
+    uses: ./.github/workflows/schedule.yml
+    permissions: {actions: read, contents: write, packages: read, pages: write, id-token: write}
+    secrets: inherit
 
-  bench:
-    if: >-
-      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
-      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'bench')
-    needs: build
-    uses: ./.github/workflows/bench.yml
-    permissions: {contents: read, packages: read}
-    with:
-      run: pull-request
-      measure: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
-
-  publish:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    uses: ./.github/workflows/publish.yml
-    secrets:
-      DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
-      DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
-
-  deploy:
-    if: github.event_name == 'push'
-    needs: build
-    uses: ./.github/workflows/deploy.yml
-    permissions: {actions: read, contents: read, pages: write, id-token: write}
+  # GitHub validates all nested jobs in release.yml statically; wheel itself requests only actions: read and contents: write.
+  tag:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/tag.yml
+    permissions: {actions: read, contents: write, packages: read, pages: write, id-token: write}
+    secrets: inherit

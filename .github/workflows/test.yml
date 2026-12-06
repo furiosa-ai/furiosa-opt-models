@@ -2,94 +2,189 @@ name: test
 
 on:
   workflow_call:
+    inputs:
+      ref: {type: string, required: true}
+      fork: {description: Isolate caches from trusted runs., type: boolean}
+      scope: {description: '`pr` or `nightly`.', type: string, required: true}
+      run-rust: {description: Run Rust NPU tests., type: boolean, default: true}
+      run-vllm: {description: Run vLLM CPU and NPU tests., type: boolean, default: true}
+      run-sglang: {description: Run SGLang CPU and NPU tests., type: boolean, default: true}
+      image: {description: Immutable OCI digest reference of the runner image., type: string, default: ''}
+      sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, default: ''}
+      archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, default: ''}
 
 permissions: {contents: read, packages: read}
 
-# A job container runs a step with `sh` unless told otherwise, and the steps are bash.
-defaults:
-  run:
-    shell: bash
+defaults: {run: {shell: bash}}
 
 env:
-  # A fork's code, which a maintainer approved but nobody trusts, gets caches of its own, so it
-  # cannot change what later runs of this repository read.
-  HF_HOME: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
+  GH_TOKEN: ${{ github.token }}
+  TOOLCHAIN: nightly-2026-05-01
+  CACHE_URI: ${{ vars.CACHE_URI }}
+  AWS_REGION: ap-northeast-2
 
 jobs:
-  run:
-    if: github.event_name == 'pull_request'
-    runs-on: furiosa-opt-models-rngd4-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
+  cpu:
+    if: inputs.run-rust || inputs.run-vllm || inputs.run-sglang
+    runs-on: furiosa-opt-models-container
     container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
-    # A runner without the checkpoints cached downloads the gate tier first, several minutes.
-    timeout-minutes: 60
+      image: ${{ inputs.image }}
+      credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
+    timeout-minutes: 25
     steps:
-      # The inventory and actions come from the tree the test binaries were built from.
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: '3.11'
-          activate-environment: true
-          enable-cache: false
-          cache-local-path: ${{ github.event.pull_request.head.repo.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}
-      - uses: ./.github/actions/checkpoints
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: build-*
-          path: products
-      - run: |
-          for archive in products/*/products.tar.gz; do tar xzf "$archive" -C "$(dirname "$archive")"; done
-          # The engine's binding tests embed this interpreter, which links it and imports numpy.
-          uv pip install numpy
-          export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          export PYTHONHOME="$(python -c 'import sys; print(sys.base_prefix)')"
-          export PYTHONPATH="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-          # Forward tests run alone in the bench workflow, which measures them.
-          mapfile -t skip < <(jq -r '.models[].forward // empty | "--skip", .' .github/benchmarks.json)
-          # A shard a chip; a test whose device failed to reserve its chips, which a sibling shard
-          # held, runs again alone. Every binary runs, so one run reports all of its failures.
-          reserved='Device[(]Reserved[(]|reserving npu[0-9]+:'
-          failed=()
-          for binary in products/*/tests/*; do
-            mapfile -t tests < <("$binary" "${skip[@]}" --list --format terse | sed -n 's/: test$//p')
-            [ ${#tests[@]} -gt 0 ] || continue
-            for shard in $(seq 0 $((SHARDS - 1))); do
-              mapfile -t mine < <(printf '%s\n' "${tests[@]}" | awk -v n="$SHARDS" -v s="$shard" 'NR % n == s')
-              [ ${#mine[@]} -gt 0 ] || continue
-              (
-                status=0
-                "$binary" --exact "${mine[@]}" --test-threads 1 > "shard-$shard.log" 2>&1 || status=$?
-                echo "$status" > "shard-$shard.status"
-              ) &
-            done
-            wait
-            refused=()
-            for log in shard-*.log; do
-              cat "$log"
-              mapfile -t named < <(awk -v r="$reserved" '
-                /^---- .* stdout ----$/ { name = $2 } $0 ~ r && name { print name; name = "" }' "$log")
-              mapfile -t broken < <(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log" |
-                grep -vxF -f <(printf '%s\n' "${named[@]}" | grep .) || true)
-              refused+=("${named[@]}")
-              [ ${#broken[@]} -eq 0 ] || failed+=("$binary: ${broken[*]}")
-              # A shard that exits failing but names no failed test crashed or timed out.
-              if [ "$(cat "${log%.log}.status")" -ne 0 ] && [ ${#broken[@]} -eq 0 ] && [ ${#named[@]} -eq 0 ]; then
-                failed+=("$binary: ${log%.log} exited without a test result")
-              fi
-            done
-            rm -f shard-*.log shard-*.status
-            if [ ${#refused[@]} -gt 0 ]; then
-              "$binary" --exact "${refused[@]}" --test-threads 1 || failed+=("$binary: ${refused[*]}")
-            fi
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with: {ref: '${{ inputs.ref }}'}
+
+      - name: Configure cache paths
+        uses: ./.github/actions/cache/paths
+        with: {fork: '${{ inputs.fork }}'}
+
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
+        with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
+      - name: Download wheels
+        id: wheels
+        uses: actions/download-artifact@v4
+        with: {name: build-wheel, path: products}
+
+      - name: Run engine Python CPU tests
+        id: engine
+        if: >-
+          ${{ !cancelled() && steps.wheels.outcome == 'success' &&
+          hashFiles('crates/furiosa-opt-engine/python/tests/**/*.py') != '' }}
+        timeout-minutes: 10
+        uses: ./.github/actions/setup/python-suite
+        with: {framework: engine, suite: cpu}
+
+      - name: Run vLLM CPU tests
+        id: vllm
+        if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 10
+        uses: ./.github/actions/setup/python-suite
+        with: {framework: vllm, suite: cpu}
+
+      - name: Run SGLang CPU tests
+        id: sglang
+        if: ${{ !cancelled() && inputs.run-sglang && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 10
+        uses: ./.github/actions/setup/python-suite
+        with: {framework: sglang, suite: cpu}
+
+      - name: Verify enabled CPU suites completed
+        if: ${{ !cancelled() }}
+        env:
+          CHECKS: >-
+            engine:${{ hashFiles('crates/furiosa-opt-engine/python/tests/**/*.py') != '' }}:${{ steps.engine.outcome }}:${{ steps.engine.outputs.completed }}
+            vllm:${{ inputs.run-vllm }}:${{ steps.vllm.outcome }}:${{ steps.vllm.outputs.completed }}
+            sglang:${{ inputs.run-sglang }}:${{ steps.sglang.outcome }}:${{ steps.sglang.outputs.completed }}
+        run: |
+          for entry in $CHECKS; do
+            IFS=: read -r suite enabled outcome completed <<< "$entry"
+            expect=$([[ $enabled == true ]] && echo success:true || echo skipped:)
+            [[ $outcome:$completed == "$expect" ]] || { echo "::error::$suite: got $outcome:$completed, expected $expect." >&2; exit 1; }
           done
-          [ ${#failed[@]} -eq 0 ] || { printf 'failed: %s\n' "${failed[@]}"; exit 1; }
+
+  npu:
+    if: inputs.run-rust || inputs.run-vllm || inputs.run-sglang
+    runs-on: furiosa-opt-models-rngd8-container
+    container:
+      image: ${{ inputs.image }}
+      credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
+    timeout-minutes: 90
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with: {ref: '${{ inputs.ref }}'}
+
+      - name: Configure cache paths
+        uses: ./.github/actions/cache/paths
+        with: {fork: '${{ inputs.fork }}'}
+
+      - name: Verify RNGD chips
+        env:
+          SCOPE: ${{ inputs.scope }}
+        run: |
+          [[ $SCOPE =~ ^(pr|nightly)$ ]] || { echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2; exit 1; }
+
+          shopt -s nullglob extglob
+          devs=(/dev/rngd/npu+([0-9])mgmt)
+          (( ${#devs[@]} >= 8 )) || { echo "::error::Expected at least 8 RNGD devices under /dev/rngd, found ${#devs[@]}." >&2; exit 1; }
+
+      - name: Install SDK and nextest
+        if: inputs.run-rust
+        uses: ./.github/actions/setup/toolchain
+        with: {sdk-source: '${{ inputs.sdk-source }}', nextest: 'true'}
+
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
+        with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
+      - name: Fetch checkpoints
+        uses: ./.github/actions/setup/checkpoints
+
+      - name: Download Rust test archive from S3
+        if: inputs.run-rust && inputs.archive-source == 's3'
+        run: >-
+          uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION"
+          "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
+          rust.tar.zst --only-show-errors
+
+      - name: Download Rust test archive
+        if: inputs.run-rust && inputs.archive-source == 'artifact'
+        uses: actions/download-artifact@v4
+        with: {name: build-rust}
+
+      - name: Install numpy for Rust binding tests
+        if: inputs.run-rust
+        run: |
+          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" numpy
+
+      - name: Download wheels
+        id: wheels
+        if: inputs.run-vllm || inputs.run-sglang
+        uses: actions/download-artifact@v4
+        with: {name: build-wheel, path: products}
+
+      - name: Run Rust NPU tests
+        id: rust
+        if: inputs.run-rust
+        timeout-minutes: 20
         env:
           FURIOSA_OPT_PROFILE: info
-          # The runner's chips.
-          SHARDS: '4'
+        run: |
+          IFS='|' read -r libdir pyhome purelib < <(python -c 'import sys, sysconfig; print(sysconfig.get_config_var("LIBDIR"), sys.base_prefix, sysconfig.get_path("purelib"), sep="|")')
+          export LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
+
+          cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . --test-threads 10
+          echo "completed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run vLLM NPU tests
+        id: vllm
+        if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 35
+        uses: ./.github/actions/setup/python-suite
+        with: {framework: vllm, suite: npu, scope: '${{ inputs.scope }}'}
+
+      - name: Run SGLang NPU tests
+        id: sglang
+        if: ${{ !cancelled() && inputs.run-sglang && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 35
+        uses: ./.github/actions/setup/python-suite
+        with: {framework: sglang, suite: npu, scope: '${{ inputs.scope }}'}
+
+      - name: Verify enabled NPU suites completed
+        if: ${{ !cancelled() }}
+        env:
+          CHECKS: >-
+            rust:${{ inputs.run-rust }}:${{ steps.rust.outcome }}:${{ steps.rust.outputs.completed }}
+            vllm:${{ inputs.run-vllm }}:${{ steps.vllm.outcome }}:${{ steps.vllm.outputs.completed }}
+            sglang:${{ inputs.run-sglang }}:${{ steps.sglang.outcome }}:${{ steps.sglang.outputs.completed }}
+        run: |
+          for entry in $CHECKS; do
+            IFS=: read -r suite enabled outcome completed <<< "$entry"
+            expect=$([[ $enabled == true ]] && echo success:true || echo skipped:)
+            [[ $outcome:$completed == "$expect" ]] || { echo "::error::$suite: got $outcome:$completed, expected $expect." >&2; exit 1; }
+          done

@@ -630,7 +630,7 @@ pub(crate) mod tests {
             })
             .collect();
         let plan = Checked::<R, Three>::try_from_runs(13..8180, runs).unwrap();
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let plans = [plan, Checked::try_from_runs(8192..8192, []).unwrap()].map(|plan| {
             let sources = plan.runs().flat_map(|(source, _)| source).collect();
             (plan, sources)

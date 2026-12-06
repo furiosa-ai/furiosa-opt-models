@@ -310,7 +310,10 @@ mod tests {
     }
 
     fn device() -> io::Result<Device> {
-        Device::new(Topology { chips: 1, pes: 8 }).map_err(io::Error::other)
+        Ok(furiosa_opt_models::tests::open(Topology {
+            chips: 1,
+            pes: 8,
+        }))
     }
 
     /// `count` token IDs on the device; a plan reads none of them.
@@ -629,7 +632,6 @@ mod tests {
     /// A call with adapters refuses a list longer than the call holds and a request that names a
     /// slot outside the list or empty, each as invalid input with its own message.
     #[test]
-    #[ignore = "needs a device: run on a chip with --ignored"]
     fn refuses_unheld_adapters() -> io::Result<()> {
         let device = device()?;
         let limits = Limits {

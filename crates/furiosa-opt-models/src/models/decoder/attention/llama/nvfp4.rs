@@ -25,9 +25,28 @@ use crate::tensor::{
 use furiosa_opt_std::prelude::*;
 use std::{io, marker::PhantomData};
 
+/// Compile-time tiling policy for NVFP4 linear projections.
+pub trait Mode: 'static {
+    const INVARIANT: bool;
+}
+
+/// Select projection tiling by live row count.
+pub struct Adaptive;
+
+impl Mode for Adaptive {
+    const INVARIANT: bool = false;
+}
+
+/// Fix projection tiling across batch sizes so each row keeps its bits.
+pub struct Invariant;
+
+impl Mode for Invariant {
+    const INVARIANT: bool = true;
+}
+
 /// The served causal model: a native catalog tree and validated, unused cache calibration.
 #[derive(DeviceSend, Load)]
-pub struct ForCausalLM {
+pub struct ForCausalLM<M: Mode = Adaptive> {
     #[load(rename = "")]
     pub model: attention::ForCausalLM<
         Size,
@@ -37,6 +56,7 @@ pub struct ForCausalLM {
     >,
     #[load(rename = "", with = calibration)]
     pub calibration: Calibration,
+    pub mode: PhantomData<fn() -> M>,
 }
 
 /// Source: <https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/llama/modeling_llama.py>.
@@ -151,7 +171,7 @@ impl TryFrom<decoder::Config<Spectrum>> for Size {
         Ok(Self)
     }
 }
-impl Implements for ForCausalLM {
+impl<M: Mode> Implements for ForCausalLM<M> {
     const SIZE: &'static str = "8B";
     const CLASS: Class = Class {
         family: "llama",
@@ -221,7 +241,8 @@ mod tests {
     #[test]
     fn admits_the_pinned_modelopt_checkpoint() {
         let source = Checkpoint::new(tempfile::tempdir().unwrap().path(), Some(config())).unwrap();
-        assert_eq!(ForCausalLM::scope(&source).unwrap(), "");
+        assert_eq!(ForCausalLM::<Adaptive>::scope(&source).unwrap(), "");
+        assert_eq!(ForCausalLM::<Invariant>::scope(&source).unwrap(), "");
     }
 
     #[test]

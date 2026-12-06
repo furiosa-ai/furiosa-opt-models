@@ -1,10 +1,26 @@
 //! Write the engine's type stubs into its Python package.
 
 use pyo3_stub_gen::pyproject::PyProject;
-use std::fs;
-use std::{io, path::Path, process::Command};
+use std::{env, fs, io, path::Path, process::Command};
 
 fn main() -> pyo3_stub_gen::Result<()> {
+    let mut ruff = None;
+    let mut arguments = env::args_os().skip(1);
+    while let Some(argument) = arguments.next() {
+        if argument == "--ruff" {
+            let value = arguments
+                .next()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| io::Error::other("--ruff requires a program path"))?;
+            ruff = Some(value);
+        } else {
+            return Err(io::Error::other(format!(
+                "unexpected argument: {}",
+                argument.to_string_lossy()
+            ))
+            .into());
+        }
+    }
     let info = furiosa_opt_python::stub_info()?;
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     // The wheel's pyproject sits in the engine's directory and builds this package.
@@ -78,11 +94,24 @@ fn main() -> pyo3_stub_gen::Result<()> {
         fs::write(&path, text)?;
         paths.push(path);
     }
+    for entry in fs::read_dir(&directory)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "pyi") && !paths.contains(&path) {
+            fs::remove_file(path)?;
+        }
+    }
     let root = manifest.join("../..");
     for args in [&["format"][..], &["check", "--fix"][..], &["format"][..]] {
-        let status = Command::new("uv")
+        let mut command = match &ruff {
+            Some(program) => Command::new(program),
+            None => {
+                let mut uv = Command::new("uv");
+                uv.args(["run", "--only-group", "dev", "ruff"]);
+                uv
+            }
+        };
+        let status = command
             .current_dir(&root)
-            .args(["run", "--only-group", "dev", "ruff"])
             .args(args)
             .args(&paths)
             .status()?;

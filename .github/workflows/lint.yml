@@ -2,29 +2,57 @@ name: lint
 
 on:
   workflow_call:
+    inputs:
+      ref: {type: string, required: true}
+      clippy: {description: Run Rust clippy., type: boolean, default: true}
+      write: {description: Allow writes to shared build caches., type: boolean}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: {required: false}
 
-permissions: {contents: read}
+permissions: {contents: read, packages: read}
 
 env:
   CARGO_TERM_COLOR: always
   TOOLCHAIN: nightly-2026-05-01
+  CACHE_URI: ${{ vars.CACHE_URI }}
+  AWS_REGION: ap-northeast-2
 
 jobs:
-  run:
+  source:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install rustfmt
+        uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.TOOLCHAIN }}
           components: rustfmt
-      - uses: astral-sh/setup-uv@v5
-      - run: cargo fmt --all --check
-      - run: uv run --only-group dev ruff check .
-      - run: uv run --only-group dev ruff format --check .
-      - run: uv run --only-group dev mkdocs build --strict
-      # Flags are in lychee.toml; links to this repository's files resolve against the checkout.
-      - uses: lycheeverse/lychee-action@v2
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Format Rust
+        run: cargo fmt --all --check
+
+      - name: Lint Python
+        run: uv run --only-group dev ruff check .
+
+      - name: Format Python
+        run: uv run --only-group dev ruff format --check .
+
+      - name: Run Python repo tests
+        run: uv run --only-group dev --with typing-extensions --with pytest-xdist pytest integrations/test_*.py
+
+      - name: Build docs
+        run: uv run --only-group dev mkdocs build --strict
+
+      - name: Check links
+        uses: lycheeverse/lychee-action@v2
         with:
           fail: true
           args: >-
@@ -33,3 +61,45 @@ jobs:
             --remap 'https?://developer.furiosa.ai/furiosa-opt-models/(.*) file://${{ github.workspace }}/site/$1'
             --remap 'file://${{ github.workspace }}/site/furiosa-opt-models(.*) file://${{ github.workspace }}/site$1'
             'site/**/*.html' README.md 'crates/*/README.md' 'integrations/*/README.md'
+
+  clippy:
+    if: inputs.clippy
+    runs-on: furiosa-opt-models-container
+    container:
+      image: ghcr.io/${{ github.repository }}-runner:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    timeout-minutes: 10
+    env:
+      RUSTFLAGS: -Znext-solver=globally -Ztrim-diagnostic-paths=false --cfg backend="npu"
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install compiler toolchain and Clippy
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+          components: clippy,rustc-dev,llvm-tools
+          targets: aarch64-unknown-none,aarch64-unknown-none-softfloat
+
+      - name: Configure AWS credentials
+        if: inputs.write && env.CACHE_URI != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Configure sccache
+        uses: ./.github/actions/cache/sccache
+        with:
+          write: ${{ inputs.write }}
+
+      - name: Lint Rust
+        run: >-
+          cargo clippy -p furiosa-opt-models -p furiosa-opt-models-macros --lib --tests --locked
+          -- --force-warn clippy::all

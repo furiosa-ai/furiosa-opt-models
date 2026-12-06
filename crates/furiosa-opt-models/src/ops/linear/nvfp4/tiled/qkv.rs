@@ -107,32 +107,34 @@ impl<H: AxisName, O: AxisName, const N: usize> View<N> for QkvProjection<H, O> {
 }
 
 /// Select the representation for this span. Consumption must use the same row
-/// classification (direct through DIRECT_MAX_ROWS, restored above it).
-pub(crate) fn prepared<H: AxisName, O: AxisName>(
+/// classification (direct through DIRECT_MAX_ROWS when adaptive, always restored when invariant).
+pub(crate) fn prepared<H: AxisName, O: AxisName, const INVARIANT: bool>(
     device: &mut Device,
     packed: Staged<H, O>,
     rows: usize,
 ) -> Weight<H, O> {
-    if rows <= DIRECT_MAX_ROWS {
+    let restore = |device: &mut Device, packed: Staged<H, O>| Weight {
+        packed: (DmTensor::new(), DmTensor::new()),
+        restored: block::restore(device, packed.0, packed.1),
+    };
+    if const { INVARIANT } {
+        restore(device, packed)
+    } else if rows <= DIRECT_MAX_ROWS {
         Weight {
             packed,
             restored: DmTensor::new(),
         }
     } else {
-        let restored = block::restore(device, packed.0, packed.1);
-        Weight {
-            packed: (DmTensor::new(), DmTensor::new()),
-            restored,
-        }
+        restore(device, packed)
     }
 }
-pub(crate) fn prepare<H: AxisName, O: AxisName>(
+pub(crate) fn prepare<H: AxisName, O: AxisName, const INVARIANT: bool>(
     device: &mut Device,
     projection: &QkvProjection<H, O>,
     rows: usize,
 ) -> Weight<H, O> {
     let packed = stage(device, projection);
-    prepared(device, packed, rows)
+    prepared::<H, O, INVARIANT>(device, packed, rows)
 }
 pub(crate) fn stage<H: AxisName, O: AxisName>(
     device: &mut Device,
@@ -364,7 +366,14 @@ fn land<O: AxisName, R: AxisName, const W: usize, const HALF: usize>(
 /// Each weight must come from its corresponding projection and be prepared with
 /// the same direct/restored row classification. Padding is not a valid result;
 /// attention must mask padded keys and zero padded values before consuming it.
-pub(crate) fn consume<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
+pub(crate) fn consume<
+    H: AxisName,
+    Q: AxisName,
+    K: AxisName,
+    R: AxisName,
+    F,
+    const INVARIANT: bool,
+>(
     device: &mut Device,
     projections: (
         &QkvProjection<H, Q>,
@@ -381,6 +390,25 @@ pub(crate) fn consume<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
     const {
         assert!(H::SIZE == 4096 && Q::SIZE == 4096 && K::SIZE == 1024 && R::SIZE == 512);
         assert!(256 * 64 * size_of::<bf16>() == 32768);
+    }
+    if const { INVARIANT } {
+        let stored = stage_rows::<H, R, 256>(device, input);
+        for wave in 0..rows.div_ceil(128).min(R::SIZE / 128) {
+            let live = (rows - (wave * 128).min(rows)).min(128);
+            let input = load_rows::<H, R, 128, 128>(device, &stored, wave);
+            let lanes = fill(device, &input, live.div_ceil(8));
+            run_restored::<H, Q, K, R, 128, F, _>(
+                device,
+                projections,
+                weights,
+                lanes,
+                wave,
+                live,
+                &mut consume,
+                (),
+            );
+        }
+        return;
     }
     // Stage normalized rows once; each pair's activation is shared by all three projections.
     let stored = if rows <= 8 {
@@ -757,10 +785,9 @@ mod tests {
         (qo, ko, vo)
     }
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn projects_live_rows_into_qkv_heads() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(shared.topology()).unwrap();
+        let mut device = crate::tests::open(shared.topology());
         let qn = projection::<OutputWidth>(&mut device).await;
         let kn = projection::<KvWidth>(&mut device).await;
         let mut vn = projection::<KvWidth>(&mut device).await;
@@ -794,10 +821,9 @@ mod tests {
         }
     }
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn sums_scaled_blocks_before_rounding() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(shared.topology()).unwrap();
+        let mut device = crate::tests::open(shared.topology());
         let mut qn = projection::<OutputWidth>(&mut device).await;
         let kn = projection::<KvWidth>(&mut device).await;
         let vn = projection::<KvWidth>(&mut device).await;
@@ -866,10 +892,9 @@ mod tests {
         }
     }
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn applies_the_tensor_factor_to_the_complete_dot() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(shared.topology()).unwrap();
+        let mut device = crate::tests::open(shared.topology());
         let mut qn = projection::<OutputWidth>(&mut device).await;
         let kn = projection::<KvWidth>(&mut device).await;
         let vn = projection::<KvWidth>(&mut device).await;

@@ -272,7 +272,6 @@ pub(super) mod tests {
 
     /// The image owns pinned copies in chip order, independent of the pageable source.
     #[test]
-    #[ignore = "requires page-locked host memory from /dev/dma_heap/system"]
     fn pins_prepared_bytes_in_chip_order() {
         let source = Source::from_host::<f32, Chips, Shape, m![Out, In]>(
             HostTensor::from_vec((0..16).map(|at| at as f32)),
@@ -294,9 +293,8 @@ pub(super) mod tests {
     /// A submitted image may span several runtime queue slots. Dropping its caller-owned
     /// pieces must not cancel the later slots or release their pinned memory prematurely.
     #[test]
-    #[ignore = "requires four explicitly selected RNGD chips and page-locked host memory"]
     fn uploads_every_piece_when_an_image_exceeds_one_runtime_slot() {
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let mut device = furiosa_opt_models::tests::open(Topology { chips: 4, pes: 8 });
         let parts = 70;
         let len = parts * 8;
         let expected: Vec<u8> = (0..4 * parts * 2)

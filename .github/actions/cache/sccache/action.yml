@@ -1,0 +1,62 @@
+name: sccache
+description: Cache compiler outputs in S3.
+
+inputs:
+  compilers:
+    description: Additional compiler executable names to wrap.
+    default: ''
+  write:
+    description: Whether shared cache entries may be written.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Configure sccache environment
+      shell: bash
+      env:
+        WRITE: ${{ inputs.write }}
+      run: |
+        {
+          echo RUSTC_WRAPPER=sccache
+          echo SCCACHE_IDLE_TIMEOUT=0
+          echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/sccache.sock"
+
+          if [[ -n $CACHE_URI ]]; then
+            loc="${CACHE_URI#s3://}"
+            loc="${loc%/}"
+            prefix=sccache
+            if [[ $loc == */* ]]; then
+              prefix="${loc#*/}/$prefix"
+            fi
+
+            echo "SCCACHE_BUCKET=${loc%%/*}"
+            echo "SCCACHE_REGION=$AWS_REGION"
+            echo "SCCACHE_S3_KEY_PREFIX=$prefix"
+
+            if [[ $WRITE != true ]]; then
+              echo SCCACHE_S3_NO_CREDENTIALS=true
+              echo SCCACHE_S3_RW_MODE=READ_ONLY
+              # A private bucket is a cache miss, not a reason to refuse compilation.
+              echo SCCACHE_SKIP_CACHE_CHECK=true
+            fi
+          fi
+        } >> "$GITHUB_ENV"
+
+    - name: Start sccache server
+      uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
+      with:
+        disable_annotations: true
+        version: v0.18.0
+
+    - name: Wrap additional compilers
+      if: inputs.compilers != ''
+      shell: bash
+      env:
+        COMPILERS: ${{ inputs.compilers }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/bin"
+        for compiler in $COMPILERS; do
+          ln -sf "$SCCACHE_PATH" "$RUNNER_TEMP/bin/$compiler"
+        done
+        echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"

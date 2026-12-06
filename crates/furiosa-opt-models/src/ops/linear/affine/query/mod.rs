@@ -482,7 +482,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projects_each_row_in_both_forms() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let weights = Weights::new(0x3c6e_f372_fe94_f82b);
         let matrices = weights.dense(&mut device).await;
         let run = async |device: &mut Device, p: &Matrices, input: &Input, live: &Value| {
@@ -733,7 +733,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn stores_rotated_heads_at_sixteen_queries() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(stored.topology()).unwrap();
+        let mut device = crate::tests::open(stored.topology());
         stores::<Sixteen, Two>(&mut device, 3 * Tile::SIZE).await;
         stores::<QueryHeads, Four>(&mut device, 3 * Tile::SIZE).await;
     }

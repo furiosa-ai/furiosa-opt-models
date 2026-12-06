@@ -65,7 +65,7 @@ mod tests {
     }
 
     async fn matches<S: M + 'static>() {
-        let mut device = Device::new(absolute.topology()).unwrap();
+        let mut device = crate::tests::open(absolute.topology());
         let cases = [
             -0.0_f32,
             0.0,

@@ -2867,7 +2867,7 @@ mod tests {
             Affine(1, 0),
         );
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let mut caches = Default::default();
         let layer = |cache| (((Default::default(), cache, ()), ()), Default::default());
         let logit = model.forward(&mut device, ENV, &mut state(&mut caches, layer), &TOKEN);
@@ -2997,7 +2997,7 @@ mod tests {
             Affine(1, 0),
         );
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let mut caches = Default::default();
         let layer = |cache| {
             let attention = (Default::default(), cache, ());
@@ -3075,7 +3075,7 @@ mod tests {
             Affine(1, 0),
         );
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let media = [(9, 1)];
         let mut caches = Default::default();
         let layer = |cache| {

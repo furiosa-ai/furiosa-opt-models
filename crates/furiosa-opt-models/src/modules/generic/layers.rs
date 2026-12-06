@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn gives_each_layer_its_state() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let stack = [Step, Step];
         let mut state = [Vec::new(), Vec::new()];
         assert_eq!(stack.forward(device, (), &mut state, 1), 1);
@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn preserves_iteration_states() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         struct Accumulate;
         impl<Env> Module<i32, Env, &mut i32> for Accumulate {
             type Output = i32;
@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn gives_each_layer_its_cache() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let layer = || crate::Sequential(Attend, crate::Sequential(Double, Double));
         let layers = Layers {
             layers: [layer(), layer()],

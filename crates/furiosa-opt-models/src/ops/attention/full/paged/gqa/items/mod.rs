@@ -495,7 +495,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn attends_each_live_row_once_derived() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(attend_items.topology()).unwrap();
+        let mut device = crate::tests::open(attend_items.topology());
         let (mut eight, firsts) = pool::<KvHeads>(&mut device).await;
         let (mut four, _) = pool::<FourHeads>(&mut device).await;
         let cases = cases();
@@ -528,7 +528,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn keeps_row_bits_under_fixed_tiling() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(attend_items.topology()).unwrap();
+        let mut device = crate::tests::open(attend_items.topology());
         let (mut pool, firsts) = pool::<KvHeads>(&mut device).await;
         let device = &mut device;
         let beside = [25, LONG, 1, 4097, 2048, 300, 17, 16385];
@@ -701,7 +701,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn ignores_query_rows_past_the_live_ones() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(attend_items.topology()).unwrap();
+        let mut device = crate::tests::open(attend_items.topology());
         let (mut pool, firsts) = pool::<KvHeads>(&mut device).await;
         let cases: [Vec<usize>; 4] = [
             vec![KEYS; 1],
