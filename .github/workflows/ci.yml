@@ -28,7 +28,7 @@ jobs:
       (github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'bench')) ||
       github.event_name == 'merge_group' || inputs.pipeline == 'pr'
     uses: ./.github/workflows/pr.yml
-    permissions: {actions: read, contents: write, packages: read}
+    permissions: {actions: read, contents: write, packages: read, pull-requests: read}
     secrets: inherit
 
   push:

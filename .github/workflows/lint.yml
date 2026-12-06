@@ -39,12 +39,8 @@ jobs:
         run: uv run --only-group dev ruff check .
       - name: Format Python
         run: uv run --only-group dev ruff format --check .
-      - name: Run CPU tests
-        run: >-
-          uv run --only-group dev --with typing-extensions --with pytest-xdist
-          pytest integrations/test_*.py integrations/furiosa-opt-vllm/cpu integrations/furiosa-opt-sglang/cpu
-        env:
-          PYTHONPATH: integrations/furiosa-opt-vllm:integrations/furiosa-opt-sglang
+      - name: Run Python repo tests
+        run: uv run --only-group dev --with typing-extensions --with pytest-xdist pytest integrations/test_*.py
       - name: Build docs
         run: uv run --only-group dev mkdocs build --strict
       - name: Check links

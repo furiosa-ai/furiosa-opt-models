@@ -16,24 +16,22 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Download measurement artifacts
+    - name: Download serving measurements
       uses: actions/download-artifact@v4
       with:
-        pattern: measure-*
-        path: measurements
+        pattern: measure-serving-*
+        merge-multiple: true
+        path: sweep
         run-id: ${{ inputs.run-id }}
         github-token: ${{ inputs.run-id != '' && github.token || '' }}
-    - name: Separate traces from serving results
-      shell: bash
-      run: |
-        shopt -s nullglob
-        mkdir -p trace sweep
-        for artifact in measurements/measure-*; do
-          case ${artifact##*/} in
-            measure-serving-*) cp -R "$artifact/." sweep/ ;;
-            measure-forward) cp -R "$artifact/." trace/ ;;
-          esac
-        done
+    - name: Download forward traces
+      uses: actions/download-artifact@v4
+      with:
+        pattern: measure-forward
+        merge-multiple: true
+        path: trace
+        run-id: ${{ inputs.run-id }}
+        github-token: ${{ inputs.run-id != '' && github.token || '' }}
     - name: Convert measurements to metrics
       id: metrics
       uses: ./.github/actions/report/metrics

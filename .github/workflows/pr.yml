@@ -6,73 +6,51 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {contents: read}
+    permissions: {pull-requests: read}
     outputs:
-      clippy: ${{ steps.plan.outputs.clippy }}
-      build-rust: ${{ steps.plan.outputs.build-rust }}
-      build-python: ${{ steps.plan.outputs.build-python }}
-      run-rust: ${{ steps.plan.outputs.run-rust }}
-      run-vllm: ${{ steps.plan.outputs.run-vllm }}
-      run-sglang: ${{ steps.plan.outputs.run-sglang }}
-      models: ${{ steps.plan.outputs.models }}
-      served: ${{ steps.plan.outputs.served }}
-      forward-models: ${{ steps.plan.outputs.forward-models }}
-      forward-filter: ${{ steps.plan.outputs.forward-filter }}
+      rust: >-
+        ${{ github.event_name != 'pull_request' || steps.filter.outputs.any != 'true' ||
+        steps.filter.outputs.rust_or_shared == 'true' || steps.filter.outputs.serving_doc == 'true' }}
+      python: >-
+        ${{ github.event_name != 'pull_request' || steps.filter.outputs.any != 'true' ||
+        steps.filter.outputs.rust_or_shared == 'true' || steps.filter.outputs.serving_doc == 'true' ||
+        steps.filter.outputs.vllm == 'true' || steps.filter.outputs.sglang == 'true' }}
+      vllm: >-
+        ${{ github.event_name != 'pull_request' || steps.filter.outputs.any != 'true' ||
+        steps.filter.outputs.rust_or_shared == 'true' || steps.filter.outputs.serving_doc == 'true' ||
+        steps.filter.outputs.vllm == 'true' }}
+      sglang: >-
+        ${{ github.event_name != 'pull_request' || steps.filter.outputs.any != 'true' ||
+        steps.filter.outputs.rust_or_shared == 'true' || steps.filter.outputs.serving_doc == 'true' ||
+        steps.filter.outputs.sglang == 'true' }}
     steps:
-      - name: Check out sources
-        uses: actions/checkout@v4
+      - name: Classify changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v3
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-      - name: Plan changed surfaces
-        id: plan
-        env:
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.event.pull_request.head.sha || github.sha }}
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
-        run: |
-          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
-            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
-            exit 1
-          fi
-          if [[ -n $BASE && ! $BASE =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid base commit '$BASE' (expected empty or 40-hex SHA)." >&2
-            exit 1
-          fi
-          args=(--scope pr --event "$EVENT")
-          if [[ -n $BASE ]]; then
-            git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE"
-            args+=(--base "$BASE" --head "$REF")
-          fi
-          plan=$(python3 -m integrations.selection "${args[@]}")
-          jq -e '
-            type == "object" and
-            (.clippy | type == "boolean") and
-            (.build_rust | type == "boolean") and
-            (.build_python | type == "boolean") and
-            (.run_rust | type == "boolean") and
-            (.run_vllm | type == "boolean") and
-            (.run_sglang | type == "boolean") and
-            (.models | type == "array" and all(.[]; type == "string" and length > 0)) and
-            (.models_csv | type == "string") and
-            (.served | type == "array" and all(.[]; type == "string" and length > 0)) and
-            (.forward_models | type == "array" and all(.[]; type == "string" and length > 0)) and
-            (.forward_models_csv | type == "string") and
-            (.forward_filter | type == "string")
-          ' <<< "$plan" >/dev/null
-          jq . <<< "$plan"
-          {
-            echo "clippy=$(jq -r '.clippy' <<< "$plan")"
-            echo "build-rust=$(jq -r '.build_rust' <<< "$plan")"
-            echo "build-python=$(jq -r '.build_python' <<< "$plan")"
-            echo "run-rust=$(jq -r '.run_rust' <<< "$plan")"
-            echo "run-vllm=$(jq -r '.run_vllm' <<< "$plan")"
-            echo "run-sglang=$(jq -r '.run_sglang' <<< "$plan")"
-            echo "models=$(jq -r '.models_csv' <<< "$plan")"
-            echo "served=$(jq -c '.served' <<< "$plan")"
-            echo "forward-models=$(jq -r '.forward_models_csv' <<< "$plan")"
-            echo "forward-filter=$(jq -r '.forward_filter' <<< "$plan")"
-          } >> "$GITHUB_OUTPUT"
+          predicate-quantifier: every
+          filters: |
+            any:
+              - '**'
+            serving_doc:
+              - 'docs/serving/index.md'
+            rust_or_shared:
+              - '**'
+              - '!README.md'
+              - '!mkdocs.yml'
+              - '!lychee.toml'
+              - '!LICENSE'
+              - '!NOTICE'
+              - '!docs/assets/**'
+              - '!docs/theme/**'
+              - '!docs/**/*.md'
+              - '!integrations/furiosa-opt-vllm/**'
+              - '!integrations/furiosa-opt-sglang/**'
+            vllm:
+              - 'integrations/furiosa-opt-vllm/**'
+            sglang:
+              - 'integrations/furiosa-opt-sglang/**'
 
   lint:
     needs: plan
@@ -80,7 +58,7 @@ jobs:
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      clippy: ${{ needs.plan.outputs.clippy == 'true' }}
+      clippy: ${{ needs.plan.outputs.rust == 'true' }}
       cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
     secrets:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -91,8 +69,8 @@ jobs:
     permissions: {actions: read, contents: write, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      suites: ${{ needs.plan.outputs.build-rust == 'true' }}
-      wheel: ${{ needs.plan.outputs.build-python == 'true' }}
+      suites: ${{ needs.plan.outputs.rust == 'true' }}
+      wheel: ${{ needs.plan.outputs.python == 'true' }}
       cache-write: ${{ github.event.pull_request.head.repo.fork != true }}
     secrets:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -105,10 +83,9 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
-      run-rust: ${{ needs.plan.outputs.run-rust == 'true' }}
-      run-vllm: ${{ needs.plan.outputs.run-vllm == 'true' }}
-      run-sglang: ${{ needs.plan.outputs.run-sglang == 'true' }}
-      models: ${{ needs.plan.outputs.models }}
+      run-rust: ${{ needs.plan.outputs.rust == 'true' }}
+      run-vllm: ${{ needs.plan.outputs.vllm == 'true' }}
+      run-sglang: ${{ needs.plan.outputs.sglang == 'true' }}
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
@@ -117,16 +94,15 @@ jobs:
     needs: [plan, build]
     if: >-
       contains(github.event.pull_request.labels.*.name, 'bench') &&
-      (needs.plan.outputs.served != '[]' || needs.plan.outputs.forward-filter != '')
+      (needs.plan.outputs.rust == 'true' || needs.plan.outputs.vllm == 'true')
     uses: ./.github/workflows/bench.yml
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
-      served: ${{ needs.plan.outputs.served }}
-      forward-models: ${{ needs.plan.outputs.forward-models }}
-      forward-filter: ${{ needs.plan.outputs.forward-filter }}
+      run-forward: ${{ needs.plan.outputs.rust == 'true' }}
+      run-serving: ${{ needs.plan.outputs.vllm == 'true' }}
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}

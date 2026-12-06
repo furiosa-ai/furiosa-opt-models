@@ -15,7 +15,7 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --test qwen3_bf16 \
 
 The first build on a new compiler revision is slow.
 To test one numerical operation, run a models test such as `adds_elementwise` with `-p furiosa-opt-models`.
-A test that opens several chips lives in a `chipsN` module, so run it by that path with at least N chips free; CI runs it in the [pass for its chip class](../design/ci.md#2-cost).
+A test that opens several chips needs that many free RNGD chips; Rust tests open devices through `testing::open` and `.config/nextest.toml` caps default nextest concurrency to 10 workers, matching CI's single-pass [dynamic chip leasing](../design/ci.md#2-cost).
 
 The engine's tests of a published checkpoint's config and strict load fetch no weights: the first run reads each checkpoint's `config.json` and safetensors headers from the Hugging Face hub, at the revision the test names, into the hub's cache (`$HF_HOME`, else `~/.cache/huggingface`).
 Later runs read the cache and need no network.
@@ -24,17 +24,19 @@ A gated checkpoint needs the token that `hf auth login` stores there.
 ## Run the framework tests
 
 Install each plugin with its `test` extra as in [Installation](../getting-started/installation.md), in separate environments because their dependencies conflict.
-On one chip, exclude the multi-chip markers ([what the tests check](../design/testing.md)):
+Each plugin splits chip-free unit tests (`tests/cpu`) from device tests (`tests/npu`); see [what the tests check](../design/testing.md).
 
 ```bash
 # In the vLLM environment:
-python -m pytest integrations/furiosa-opt-vllm/tests -m 'not (chips2 or chips4 or chips8)'
+python -m pytest integrations/furiosa-opt-vllm/tests/cpu
+python -m pytest integrations/furiosa-opt-vllm/tests/npu
 # In the SGLang environment:
-python -m pytest integrations/furiosa-opt-sglang/tests -m 'not (chips2 or chips4 or chips8)'
+python -m pytest integrations/furiosa-opt-sglang/tests/cpu
+python -m pytest integrations/furiosa-opt-sglang/tests/npu
 ```
 
-To run a multi-chip class locally, select its marker, such as `-m chips2`, with enough free chips (and pass `--chips 2` when using pytest-xdist; pass `--require-devices` to fail if fewer than `--chips` RNGD devices are present).
-Pass `--models <id,...>` to narrow inventory-parametrized tests to explicit checkpoints, and `--scope pr` or `--scope nightly` to select the CI scope.
+On a multi-chip host, pass `-n <workers> --dist loadgroup` to run NPU tests concurrently; `chips.open` coordinates single- and multi-chip tests in one pass.
+By default, inventory-parametrized tests run representative witnesses; pass `--all-models` to run every inventory checkpoint as nightly CI does.
 A test that compares with [reference outputs](#reference-outputs) reads them from [`FURIOSA_OPT_REFERENCES`](../reference/environment.md#tests).
 
 ## Test MiniMax H3
@@ -44,7 +46,7 @@ To run the four-chip attention and exchange case, make four free chips available
 
 ```bash
 cargo furiosa-opt test -p furiosa-opt-models --release --lib \
-  ops::collective::prefix::tests::attention::chips4::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
+  ops::collective::prefix::tests::attention::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
   -- --exact --test-threads 1
 ```
 
@@ -66,7 +68,7 @@ Select four free chips and pass `--h3` to enable the tests.
 FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
 FURIOSA_H3_CHECKPOINT=/path/to/MiniMax-H3/FL2VA \
 FURIOSA_OPT_REFERENCES=/private/references \
-python -m pytest --h3 integrations/furiosa-opt-vllm/tests/test_minimax_h3.py
+python -m pytest --h3 integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
 ```
 
 `test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference.

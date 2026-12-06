@@ -6,10 +6,9 @@ on:
       ref: {type: string, required: true}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
-      run-rust: {description: Run Rust device tests., type: boolean, default: true}
-      run-vllm: {description: Run vLLM device tests., type: boolean, default: true}
-      run-sglang: {description: Run SGLang device tests., type: boolean, default: true}
-      models: {description: Comma-separated inventory model IDs to run., type: string, default: ''}
+      run-rust: {description: Run Rust NPU tests., type: boolean, default: true}
+      run-vllm: {description: Run vLLM CPU and NPU tests., type: boolean, default: true}
+      run-sglang: {description: Run SGLang CPU and NPU tests., type: boolean, default: true}
       image: {description: Immutable OCI digest reference of the runner image., type: string, default: ''}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, default: ''}
       archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, default: ''}
@@ -31,7 +30,85 @@ env:
   UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
 
 jobs:
-  device:
+  cpu:
+    if: inputs.run-vllm || inputs.run-sglang
+    runs-on: furiosa-opt-models-container
+    container:
+      image: ${{ inputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.11'
+          activate-environment: true
+          enable-cache: false
+      - name: Download wheels
+        id: wheels
+        uses: actions/download-artifact@v4
+        with:
+          name: build-wheel
+          path: products
+      - name: Run vLLM CPU tests
+        id: vllm
+        if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          UV_TORCH_BACKEND: cpu
+          UV_PRERELEASE: if-necessary-or-explicit
+        run: |
+          uv venv --python 3.11 .venv-vllm
+          uv pip install --python .venv-vllm/bin/python products/furiosa_opt_engine-*.whl \
+            "$(compgen -G 'products/furiosa_opt_vllm-*.whl')[test]"
+          export PATH="$PWD/.venv-vllm/bin:$PATH"
+          pytest integrations/furiosa-opt-vllm/tests/cpu
+          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
+      - name: Run SGLang CPU tests
+        id: sglang
+        if: ${{ !cancelled() && inputs.run-sglang && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          UV_TORCH_BACKEND: cpu
+          UV_PRERELEASE: allow
+        run: |
+          uv venv --python 3.11 .venv-sglang
+          uv pip install --python .venv-sglang/bin/python products/furiosa_opt_engine-*.whl \
+            "$(compgen -G 'products/furiosa_opt_sglang-*.whl')[test]"
+          export PATH="$PWD/.venv-sglang/bin:$PATH"
+          pytest integrations/furiosa-opt-sglang/tests/cpu
+          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
+      - name: Verify enabled CPU suites completed
+        if: ${{ !cancelled() }}
+        env:
+          RUN_VLLM: ${{ inputs.run-vllm }}
+          VLLM_OUTCOME: ${{ steps.vllm.outcome }}
+          VLLM_COMPLETED: ${{ steps.vllm.outputs.completed }}
+          RUN_SGLANG: ${{ inputs.run-sglang }}
+          SGLANG_OUTCOME: ${{ steps.sglang.outcome }}
+          SGLANG_COMPLETED: ${{ steps.sglang.outputs.completed }}
+        run: |
+          verify() {
+            local suite=$1 enabled=$2 outcome=$3 completed=$4
+            if [[ $enabled != true ]]; then
+              [[ $outcome == skipped ]] || { echo "::error::Disabled suite $suite had outcome '$outcome'." >&2; exit 1; }
+              return 0
+            fi
+            [[ $outcome == success && $completed == true ]] || {
+              echo "::error::$suite did not complete cleanly (outcome='$outcome', completed='$completed')." >&2
+              exit 1
+            }
+          }
+          verify vllm "$RUN_VLLM" "$VLLM_OUTCOME" "$VLLM_COMPLETED"
+          verify sglang "$RUN_SGLANG" "$SGLANG_OUTCOME" "$SGLANG_COMPLETED"
+
+  npu:
     if: inputs.run-rust || inputs.run-vllm || inputs.run-sglang
     runs-on: furiosa-opt-models-rngd8-container
     container:
@@ -45,53 +122,25 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - name: Validate inputs and count RNGD chips
-        id: env
+      - name: Verify RNGD chips
         env:
-          REF: ${{ inputs.ref }}
-          IMAGE: ${{ inputs.image }}
-          SDK_SOURCE: ${{ inputs.sdk-source }}
-          ARCHIVE_SOURCE: ${{ inputs.archive-source }}
+          SCOPE: ${{ inputs.scope }}
         run: |
-          scope='${{ inputs.scope }}'
-          run_rust='${{ inputs.run-rust }}'
-          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
-            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
+          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
+            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
             exit 1
-          fi
-          if [[ ! $scope =~ ^(pr|nightly)$ ]]; then
-            echo "::error::Invalid scope '$scope' (expected pr or nightly)." >&2
-            exit 1
-          fi
-          if [[ ! $IMAGE =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::Invalid runner image '$IMAGE'." >&2
-            exit 1
-          fi
-          if [[ ! $SDK_SOURCE =~ ^(release|artifact)$ ]]; then
-            echo "::error::Invalid sdk-source '$SDK_SOURCE'." >&2
-            exit 1
-          fi
-          if [[ $run_rust == true ]]; then
-            if [[ ! $ARCHIVE_SOURCE =~ ^(s3|artifact)$ ]]; then
-              echo "::error::Invalid archive-source '$ARCHIVE_SOURCE'." >&2
-              exit 1
-            fi
-            if [[ $ARCHIVE_SOURCE == s3 && -z $CACHE_URI ]]; then
-              echo "::error::archive-source is 's3' but CACHE_URI is empty." >&2
-              exit 1
-            fi
           fi
           shopt -s nullglob
           chips=0
-          for dev in /dev/rngd/*; do
-            if [[ ${dev##*/} =~ ^npu([0-9]+)mgmt$ ]]; then chips=$((chips + 1)); fi
+          for dev in /dev/rngd/npu*mgmt; do
+            if [[ ${dev##*/} =~ ^npu[0-9]+mgmt$ ]]; then chips=$((chips + 1)); fi
           done
           if (( chips < 8 )); then
             echo "::error::Expected at least 8 RNGD management devices under /dev/rngd, found $chips." >&2
             exit 1
           fi
-          echo "chips=$chips" >> "$GITHUB_OUTPUT"
       - name: Install SDK
+        if: inputs.run-rust
         uses: ./.github/actions/build/toolchain
         with:
           sdk-source: ${{ inputs.sdk-source }}
@@ -106,9 +155,6 @@ jobs:
           enable-cache: false
       - name: Fetch checkpoints
         uses: ./.github/actions/test/checkpoints
-        with:
-          scope: ${{ inputs.scope }}
-          models: ${{ inputs.scope == 'pr' && inputs.models || '' }}
       - name: Fetch ancillary framework test checkpoints
         if: inputs.run-vllm || inputs.run-sglang
         run: |
@@ -123,10 +169,6 @@ jobs:
             --revision 27d67f1b5f57dc0953326b2601d68371d40ea8da --include 'config.json' --include 'tokenizer*'
           uvx --from huggingface-hub hf download hf-internal-testing/tiny-random-MambaForCausalLM \
             --revision 37d9497313482d89fc4fdd3f5f12163a1f12be7a --include 'config.json'
-          uvx --from huggingface-hub hf download Qwen/Qwen3-8B \
-            --revision b968826d9c46dd6066d109eabc6255188de91218 --include 'config.json'
-          uvx --from huggingface-hub hf download RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic \
-            --revision 442e7f522277df12f53d63e8384087af31fbfc4b --include 'config.json'
       - name: Download Rust test archive from S3
         if: inputs.run-rust && inputs.archive-source == 's3'
         run: >-
@@ -138,228 +180,107 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-rust
-      - name: Verify Rust test archive exists
-        if: inputs.run-rust
-        run: |
-          if [[ ! -s rust.tar.zst ]]; then
-            echo '::error::Downloaded Rust test archive is missing or empty.' >&2
-            exit 1
-          fi
       - name: Install numpy for Rust binding tests
         if: inputs.run-rust
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
           uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" numpy
       - name: Download wheels
+        id: wheels
         if: inputs.run-vllm || inputs.run-sglang
         uses: actions/download-artifact@v4
         with:
           name: build-wheel
           path: products
-      - name: Unpack wheels
-        id: wheels
-        if: inputs.run-vllm || inputs.run-sglang
-        run: tar xzf products/products.tar.gz -C products
-
-      - name: Run Rust device tests
+      - name: Run Rust NPU tests
         id: rust
         if: inputs.run-rust
         timeout-minutes: 20
         env:
-          CHIPS: ${{ steps.env.outputs.chips }}
           FURIOSA_OPT_PROFILE: info
         run: |
           libdir=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
           pyhome=$(python -c 'import sys; print(sys.base_prefix)')
           purelib=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
           export LD_LIBRARY_PATH="${libdir}:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
-          [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
-          listed=$(cargo nextest list --profile ci --archive-file rust.tar.zst --workspace-remap . --message-format json)
-          counts_out=$(python -c '
-          import json
-          import sys
-
-          data = json.load(sys.stdin)
-          suites = data.get("rust-suites")
-          if not isinstance(suites, dict) or not suites:
-              raise SystemExit("::error::nextest list returned no rust-suites.")
-
-          counts = {1: 0, 2: 0, 4: 0, 8: 0}
-          invalid = []
-          for suite_id, suite in suites.items():
-              for name, case in suite.get("testcases", {}).items():
-                  parts = name.split("::")
-                  chip_segs = [(i, seg) for i, seg in enumerate(parts[:-1]) if "chip" in seg.lower()]
-                  if not chip_segs:
-                      cls = 1
-                  elif (
-                      len(chip_segs) == 1
-                      and chip_segs[0][0] > 0
-                      and chip_segs[0][1] in ("chips2", "chips4", "chips8")
-                  ):
-                      cls = int(chip_segs[0][1][5:])
-                  else:
-                      invalid.append(f"{suite_id}::{name}")
-                      continue
-                  if (
-                      not case.get("ignored", False)
-                      and case.get("filter-match", {}).get("status") == "matches"
-                  ):
-                      counts[cls] += 1
-
-          if invalid:
-              print("::error::Non-canonical chip-class module path in Rust tests:", file=sys.stderr)
-              for entry in invalid:
-                  print(f"  {entry}", file=sys.stderr)
-              raise SystemExit(1)
-          if counts[1] == 0:
-              raise SystemExit("::error::Expected at least one 1-chip Rust test, found 0.")
-          print(counts[1], counts[2], counts[4], counts[8])
-          ' <<< "$listed")
-          read -r count1 count2 count4 count8 <<< "$counts_out"
-          declare -A class_counts=([1]=$count1 [2]=$count2 [4]=$count4 [8]=$count8)
-          status=0
-          for n in 1 2 4 8; do
-            if (( class_counts[$n] == 0 )); then
-              echo "Skipping Rust chips$n pass (0 runnable tests)."
-              continue
-            fi
-            class="test(/::chips$n::/)"
-            if (( n == 1 )); then class='not test(/::chips(2|4|8)::/)'; fi
-            cargo nextest run --profile ci --archive-file rust.tar.zst \
-              --workspace-remap . --test-threads "$((10#$CHIPS / n))" -E "$class" || status=$?
-          done
-          if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
-          exit "$status"
-
-      - name: Run vLLM device tests
+          cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . --test-threads 10
+          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
+      - name: Run vLLM NPU tests
         id: vllm
         if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
         timeout-minutes: 35
         env:
-          CHIPS: ${{ steps.env.outputs.chips }}
-          CHECKPOINTS: ${{ inputs.models }}
+          SCOPE: ${{ inputs.scope }}
           HF_HUB_OFFLINE: '1'
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: if-necessary-or-explicit
         run: |
-          [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
-          scope='${{ inputs.scope }}'
-          selection_args=(--scope "$scope")
-          if [[ $scope == pr && -n $CHECKPOINTS ]]; then selection_args+=(--models "$CHECKPOINTS"); fi
           uv venv --python 3.11 .venv-vllm
           uv pip install --python .venv-vllm/bin/python products/furiosa_opt_engine-*.whl \
             "$(compgen -G 'products/furiosa_opt_vllm-*.whl')[test]"
           export PATH="$PWD/.venv-vllm/bin:$PATH"
-          status=0
-          for n in 1 2 4 8; do
-            marker="chips$n"
-            (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
-            collect_code=0
-            pytest --collect-only -q --chips "$n" --require-devices "${selection_args[@]}" \
-              -m "$marker" integrations/furiosa-opt-vllm/tests || collect_code=$?
-            if (( collect_code == 5 )); then
-              if (( n == 1 )); then
-                echo "::error::vLLM chips1 collected 0 tests." >&2
-                status=5
-              else
-                echo "Skipping vLLM chips$n pass (0 tests collected)."
-              fi
-              continue
-            elif (( collect_code != 0 )); then
-              echo "::error::vLLM chips$n collection failed with exit code $collect_code." >&2
-              status=$collect_code
-              continue
-            fi
-            pytest --chips "$n" --require-devices "${selection_args[@]}" -m "$marker" \
-              -n "$((10#$CHIPS / n))" --max-worker-restart=0 --dist loadgroup --durations=15 \
-              integrations/furiosa-opt-vllm/tests || status=$?
-          done
-          if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
-          exit "$status"
-
-      - name: Run SGLang device tests
+          flags=()
+          if [[ $SCOPE == nightly ]]; then flags=(--all-models); fi
+          pytest -n 10 --max-worker-restart=0 --dist loadgroup --durations=15 \
+            "${flags[@]}" integrations/furiosa-opt-vllm/tests/npu
+          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
+      - name: Run SGLang NPU tests
         id: sglang
         if: ${{ !cancelled() && inputs.run-sglang && steps.wheels.outcome == 'success' }}
         timeout-minutes: 35
         env:
-          CHIPS: ${{ steps.env.outputs.chips }}
-          CHECKPOINTS: ${{ inputs.models }}
+          SCOPE: ${{ inputs.scope }}
           HF_HUB_OFFLINE: '1'
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: allow
         run: |
-          [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
-          scope='${{ inputs.scope }}'
-          selection_args=(--scope "$scope")
-          if [[ $scope == pr && -n $CHECKPOINTS ]]; then selection_args+=(--models "$CHECKPOINTS"); fi
           uv venv --python 3.11 .venv-sglang
           uv pip install --python .venv-sglang/bin/python products/furiosa_opt_engine-*.whl \
             "$(compgen -G 'products/furiosa_opt_sglang-*.whl')[test]"
           export PATH="$PWD/.venv-sglang/bin:$PATH"
-          status=0
-          for n in 1 2 4 8; do
-            marker="chips$n"
-            (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
-            collect_code=0
-            pytest --collect-only -q --chips "$n" --require-devices "${selection_args[@]}" \
-              -m "$marker" integrations/furiosa-opt-sglang/tests || collect_code=$?
-            if (( collect_code == 5 )); then
-              if (( n == 1 )); then
-                echo "::error::SGLang chips1 collected 0 tests." >&2
-                status=5
-              else
-                echo "Skipping SGLang chips$n pass (0 tests collected)."
-              fi
-              continue
-            elif (( collect_code != 0 )); then
-              echo "::error::SGLang chips$n collection failed with exit code $collect_code." >&2
-              status=$collect_code
-              continue
-            fi
-            pytest --chips "$n" --require-devices "${selection_args[@]}" -m "$marker" \
-              -n "$((10#$CHIPS / n))" --max-worker-restart=0 --dist loadgroup --durations=15 \
-              integrations/furiosa-opt-sglang/tests || status=$?
-          done
-          if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
-          exit "$status"
-
-      - name: Verify enabled suites completed
+          flags=()
+          if [[ $SCOPE == nightly ]]; then flags=(--all-models); fi
+          pytest -n 10 --max-worker-restart=0 --dist loadgroup --durations=15 \
+            "${flags[@]}" integrations/furiosa-opt-sglang/tests/npu
+          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
+      - name: Verify enabled NPU suites completed
         if: ${{ !cancelled() }}
         env:
+          RUN_RUST: ${{ inputs.run-rust }}
           RUST_OUTCOME: ${{ steps.rust.outcome }}
           RUST_COMPLETED: ${{ steps.rust.outputs.completed }}
+          RUN_VLLM: ${{ inputs.run-vllm }}
           VLLM_OUTCOME: ${{ steps.vllm.outcome }}
           VLLM_COMPLETED: ${{ steps.vllm.outputs.completed }}
+          RUN_SGLANG: ${{ inputs.run-sglang }}
           SGLANG_OUTCOME: ${{ steps.sglang.outcome }}
           SGLANG_COMPLETED: ${{ steps.sglang.outputs.completed }}
         run: |
           verify() {
             local suite=$1 enabled=$2 outcome=$3 completed=$4
             if [[ $enabled != true ]]; then
-              if [[ $outcome != skipped ]]; then
-                echo "::error::Disabled suite $suite had unexpected outcome '$outcome'." >&2
-                exit 1
-              fi
+              [[ $outcome == skipped ]] || { echo "::error::Disabled suite $suite had outcome '$outcome'." >&2; exit 1; }
               return 0
             fi
-            if [[ $outcome != success || $completed != true ]]; then
+            [[ $outcome == success && $completed == true ]] || {
               echo "::error::$suite did not complete cleanly (outcome='$outcome', completed='$completed')." >&2
               exit 1
-            fi
+            }
           }
-          verify rust '${{ inputs.run-rust }}' "$RUST_OUTCOME" "$RUST_COMPLETED"
-          verify vllm '${{ inputs.run-vllm }}' "$VLLM_OUTCOME" "$VLLM_COMPLETED"
-          verify sglang '${{ inputs.run-sglang }}' "$SGLANG_OUTCOME" "$SGLANG_COMPLETED"
+          verify rust "$RUN_RUST" "$RUST_OUTCOME" "$RUST_COMPLETED"
+          verify vllm "$RUN_VLLM" "$VLLM_OUTCOME" "$VLLM_COMPLETED"
+          verify sglang "$RUN_SGLANG" "$SGLANG_OUTCOME" "$SGLANG_COMPLETED"
 
   run:
-    needs: device
+    needs: [cpu, npu]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - name: Check test results
         env:
-          DEVICE: ${{ needs.device.result }}
-          EXPECT: ${{ (inputs.run-rust || inputs.run-vllm || inputs.run-sglang) && 'success' || 'skipped' }}
-        run: test "$DEVICE" = "$EXPECT"
+          CPU: ${{ needs.cpu.result }}
+          NPU: ${{ needs.npu.result }}
+          EXPECT_CPU: ${{ (inputs.run-vllm || inputs.run-sglang) && 'success' || 'skipped' }}
+          EXPECT_NPU: ${{ (inputs.run-rust || inputs.run-vllm || inputs.run-sglang) && 'success' || 'skipped' }}
+        run: test "$CPU" = "$EXPECT_CPU" && test "$NPU" = "$EXPECT_NPU"

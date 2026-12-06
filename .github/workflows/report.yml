@@ -59,11 +59,9 @@ jobs:
           baseline: ${{ needs.find.outputs.base }}
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
-      - name: Update performance comment
+      - name: Format performance summary
         if: ${{ !cancelled() }}
         env:
-          GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ needs.find.outputs.number }}
           CI_URL: ${{ github.event.workflow_run.html_url }}
           PERFORMANCE: ${{ needs.find.outputs.passed == 'true' && job.status || 'failure' }}
           BASELINE: ${{ steps.performance.outputs.baseline || 'none' }}
@@ -75,16 +73,13 @@ jobs:
           if [[ $PERFORMANCE != success && -z $REGRESSIONS ]]; then
             REGRESSIONS='Measurements or comparison unavailable; see CI and the report.'
           fi
-          body=$(mktemp)
-          printf '<!-- ci-performance -->\n**Performance: %s** · budgets: %s · baseline: %s\n\n[CI](%s) · [Report](%s) · [History](%s)\n\n%s\n' \
-            "$PERFORMANCE" "$budgets" "$BASELINE" "$CI_URL" "$report" "$history" "$REGRESSIONS" > "$body"
-          comment=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" --jq '
-            .[] | select(.user.login == "github-actions[bot]")
-            | select(.body | startswith("<!-- ci-performance -->") or
-                (startswith("**Performance:") and endswith("<!-- Sticky Pull Request Comment -->")))
-            | .id' | sort -n | tail -n 1)
-          if [[ -n $comment ]]; then
-            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment" -F "body=@$body" >/dev/null
-          else
-            gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" -F "body=@$body" >/dev/null
-          fi
+          printf '**Performance: %s** · budgets: %s · baseline: %s\n\n[CI](%s) · [Report](%s) · [History](%s)\n\n%s\n' \
+            "$PERFORMANCE" "$budgets" "$BASELINE" "$CI_URL" "$report" "$history" "$REGRESSIONS" \
+            > "$RUNNER_TEMP/performance.md"
+      - name: Update performance comment
+        if: ${{ !cancelled() }}
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: ci-performance
+          number: ${{ needs.find.outputs.number }}
+          path: ${{ runner.temp }}/performance.md

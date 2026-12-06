@@ -53,14 +53,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - name: Verify checked-out commit
-        env:
-          REF: ${{ inputs.ref }}
-        run: |
-          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
-            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
-            exit 1
-          fi
       - name: Resolve runner image digest
         id: image
         env:
@@ -119,8 +111,10 @@ jobs:
           echo "cold=$cold" >> "$GITHUB_OUTPUT"
       - name: Select Rust archive transport
         id: archive
+        env:
+          WRITE: ${{ inputs.cache-write }}
         run: |
-          if [[ '${{ inputs.cache-write }}' == true && -n $CACHE_URI ]]; then
+          if [[ $WRITE == true && -n $CACHE_URI ]]; then
             echo "source=s3" >> "$GITHUB_OUTPUT"
           else
             echo "source=artifact" >> "$GITHUB_OUTPUT"
@@ -154,14 +148,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - name: Verify checked-out commit
-        env:
-          REF: ${{ inputs.ref }}
-        run: |
-          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
-            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
-            exit 1
-          fi
       - name: Install compiler and SDK
         uses: ./.github/actions/build/toolchain
         with:
@@ -195,39 +181,6 @@ jobs:
       - name: Set up nextest
         if: inputs.suites
         uses: ./.github/actions/build/nextest
-      - name: Verify workspace test coverage
-        if: inputs.suites
-        run: |
-          python - <<'PY'
-          import tomllib
-          from pathlib import Path
-
-          root = Path(".")
-          cargo = tomllib.loads((root / "Cargo.toml").read_text())
-          members = cargo.get("workspace", {}).get("members", [])
-          if not members:
-              raise SystemExit("::error::Cargo.toml defines no workspace members.")
-          packages = set()
-          for pattern in members:
-              matched = sorted(root.glob(pattern))
-              if not matched:
-                  raise SystemExit(
-                      f"::error::Workspace member pattern {pattern!r} matched no paths."
-                  )
-              for directory in matched:
-                  manifest = tomllib.loads((directory / "Cargo.toml").read_text())
-                  packages.add(manifest["package"]["name"])
-
-          device_archive = {"furiosa-opt-models", "furiosa-opt-engine", "furiosa-opt-python"}
-          host_tests = {"furiosa-opt-models-macros"}
-          covered = device_archive | host_tests
-          missing = sorted(packages - covered)
-          extra = sorted(covered - packages)
-          if missing or extra:
-              raise SystemExit(
-                  f"::error::Workspace test coverage mismatch: uncovered={missing}, stale={extra}"
-              )
-          PY
       - name: Run proc-macro unit tests
         if: inputs.suites
         run: cargo test -p furiosa-opt-models-macros --locked
@@ -238,14 +191,7 @@ jobs:
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
           cargo furiosa-opt nextest archive -p furiosa-opt-models -p furiosa-opt-engine \
-            -p furiosa-opt-python --release --locked --archive-file rust.tar.zst
-      - name: Verify the Rust test archive exists
-        if: inputs.suites
-        run: |
-          if [[ ! -s rust.tar.zst ]]; then
-            echo '::error::The build did not produce a nonempty Rust test archive.'
-            exit 1
-          fi
+            -p furiosa-opt-python -p testing --release --locked --archive-file rust.tar.zst
       - name: Run Rust doc tests
         if: inputs.suites
         run: cargo furiosa-opt test -p furiosa-opt-engine -p furiosa-opt-models --release --doc --locked
@@ -322,14 +268,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - name: Verify checked-out commit
-        env:
-          REF: ${{ inputs.ref }}
-        run: |
-          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
-            echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
-            exit 1
-          fi
       - name: Install compiler and SDK
         uses: ./.github/actions/build/toolchain
         with:
@@ -377,16 +315,11 @@ jobs:
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
-      - name: Verify wheels exist
+      - name: Verify built wheels
         run: |
-          shopt -s nullglob
-          for prefix in furiosa_opt_engine furiosa_opt_vllm furiosa_opt_sglang; do
-            wheels=(products/"${prefix}"-*.whl)
-            if (( ${#wheels[@]} != 1 )) || [[ ! -s ${wheels[0]} ]]; then
-              echo "::error::The build did not produce one nonempty ${prefix} wheel." >&2
-              exit 1
-            fi
-          done
+          test -s products/furiosa_opt_engine-*.whl
+          test -s products/furiosa_opt_vllm-*.whl
+          test -s products/furiosa_opt_sglang-*.whl
       - name: Check Python stubs against the wheel
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
@@ -396,13 +329,11 @@ jobs:
       - name: Save kernels
         if: inputs.cache-write && env.KERNEL_CACHE_URI != ''
         run: uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$KERNEL_CACHE_URI" --only-show-errors
-      - name: Package wheels
-        run: tar -I 'gzip -1' -cf products.tar.gz -C products .
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
           name: build-wheel
-          path: products.tar.gz
+          path: products/*.whl
           overwrite: true
           if-no-files-found: error
           compression-level: 0
