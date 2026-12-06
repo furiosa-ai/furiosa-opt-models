@@ -354,7 +354,10 @@ where
                 "one pass of the partition holds eight KV heads of four lanes and eight shards"
             )
         };
-        if live.count::<Lanes<Rows>>() == <RowGroups<Rows> as M>::SIZE {
+        if live.count::<Lanes<Rows>>() == <RowGroups<Rows> as M>::SIZE
+            && <RowGroups<Rows> as M>::SIZE <= <TileGroups<Rows, 32> as AxisName>::SIZE
+        {
+            // The shared fast pass is safe only when all rows fit the 32-row TRF budget.
             // A slice holds the query rows of the head it owns: each head is copied once, then
             // broadcast to the eight shards inside its processing element.
             let projected: Query<Rows, KvHeads, Groups, Head> = device
@@ -466,8 +469,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         _,
                         _,
                         _,
-                        _,
-                        _,
                     >(
                         device,
                         projected.view(),
@@ -478,8 +479,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                             .view()
                             .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
                         admitted.view(),
-                        partial.view_mut(),
-                        lse.view_mut(),
+                        &mut partial,
+                        &mut lse,
                     );
                     (partial, lse)
                 },
@@ -552,35 +553,24 @@ fn attend<
 ) {
     let mut partial = Partial::<Rows, KvHeads, Groups, Head, SCALE>::new();
     let mut lse = Local::<Rows, KvHeads, Groups, Head, SCALE>::new();
-    #[unroll]
-    for tile in 0..<Tiles<Rows> as M>::SIZE {
-        <Partition<Rows, KvHeads, Groups, Head, SCALE> as shard::Partition>::attend::<TileRows<Rows>, _, _, _, _, _>(
-            device,
-            query
-                .view()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head]>(tile),
-            chunk
-                .view()
-                .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(0)
-                .tile::<Tiles<Rows>, 1, m![
-                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, KeyValue = 1 # 2, Cache % 64, Head
-                ]>(tile),
-            chunk
-                .view()
-                .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(1)
-                .tile::<Tiles<Rows>, 1, m![
-                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, KeyValue = 1 # 2, Cache % 64, Head
-                ]>(tile),
-            bias.view()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Cache % 64]>(tile),
-            partial
-                .view_mut()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head]>(tile),
-            lse.view_mut().tile::<Tiles<Rows>, 1, m![
-                { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, 1 # 8
-            ]>(tile),
-        );
-    }
+    <Partition<Rows, KvHeads, Groups, Head, SCALE> as shard::Partition>::attend::<
+        RowGroups<Rows>,
+        _,
+        _,
+        _,
+    >(
+        device,
+        query.view(),
+        chunk
+            .view()
+            .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(0),
+        chunk
+            .view()
+            .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(1),
+        bias.view(),
+        &mut partial,
+        &mut lse,
+    );
     (partial, lse)
 }
 
