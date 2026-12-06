@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from conftest import leased_llm, revision_of
-from integrations.reference import assert_greedy_matches_cached
+from integrations.reference import GreedyCache
 
 from furiosa_opt_vllm.admission import Refused
 
@@ -80,7 +80,7 @@ def test_extended_context_matches_transformers(overrides: dict[str, object]) -> 
             CHECKPOINT, revision=revision, config=config, dtype=torch.bfloat16
         )
 
-    assert_greedy_matches_cached(
+    GreedyCache.default().verify(
         CHECKPOINT,
         ids,
         output.token_ids,

@@ -7,11 +7,7 @@ from typing import NamedTuple, final
 
 import pytest
 import torch
-from integrations.reference import (
-    assert_greedy_matches,
-    assert_greedy_matches_cached,
-    quantize_nvfp4,
-)
+from integrations.reference import GreedyCache, Reference
 
 
 def test_quantize_nvfp4_matches_vllm() -> None:
@@ -111,14 +107,14 @@ def test_quantize_nvfp4_matches_vllm() -> None:
         ),
     ]
     for rows, global_scale in cases:
-        actual_codes, actual_scales = quantize_nvfp4(rows, global_scale, 16)
+        actual_codes, actual_scales = Reference.quantize_nvfp4(rows, global_scale, 16)
         expected_codes, expected_scales = ref_nvfp4_quant(rows, global_scale, 16)
         assert torch.equal(actual_codes.view(torch.int32), expected_codes.view(torch.int32))
         assert torch.equal(actual_scales.view(torch.int32), expected_scales.view(torch.int32))
 
 
-def test_assert_greedy_matches_threads_cache_and_checks_ratio(tmp_path: Path) -> None:
-    """`assert_greedy_matches` and its disk cache thread `past_key_values` and enforce ratios."""
+def test_verify_greedy_threads_cache_and_checks_ratio(tmp_path: Path) -> None:
+    """`Reference.verify_greedy` and `GreedyCache` thread `past_key_values` and enforce ratios."""
 
     class Step(NamedTuple):
         logits: torch.Tensor
@@ -146,14 +142,14 @@ def test_assert_greedy_matches_threads_cache_and_checks_ratio(tmp_path: Path) ->
             )
 
     passing_full = FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
-    assert_greedy_matches(passing_full, [10, 11], [1, 1])
+    Reference.verify_greedy(passing_full, [10, 11], [1, 1])
     assert passing_full.calls == [
         ([10, 11], None, False, 0),
         ([10, 11, 1], None, False, 0),
     ]
 
     passing_cached = FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
-    assert_greedy_matches(passing_cached, [10, 11], [1, 1], use_cache=True)
+    Reference.verify_greedy(passing_cached, [10, 11], [1, 1], use_cache=True)
     assert passing_cached.calls == [
         ([10, 11], None, True, 1),
         ([1], "cache-0", True, 1),
@@ -161,7 +157,7 @@ def test_assert_greedy_matches_threads_cache_and_checks_ratio(tmp_path: Path) ->
 
     failing = FakeReference([[0.0, 4.8, 5.0]])
     with pytest.raises(AssertionError, match="probability ratio"):
-        assert_greedy_matches(failing, [10, 11], [1])
+        Reference.verify_greedy(failing, [10, 11], [1])
 
     loads = 0
 
@@ -170,23 +166,8 @@ def test_assert_greedy_matches_threads_cache_and_checks_ratio(tmp_path: Path) ->
         loads += 1
         return FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
 
-    assert_greedy_matches_cached(
-        "m",
-        [10, 11],
-        [1, 1],
-        revision="r",
-        load_reference=load_ref,
-        use_cache=True,
-        cache_dir=tmp_path,
-    )
+    cache = GreedyCache(tmp_path)
+    cache.verify("m", [10, 11], [1, 1], revision="r", load_reference=load_ref, use_cache=True)
     assert loads == 1
-    assert_greedy_matches_cached(
-        "m",
-        [10, 11],
-        [1, 1],
-        revision="r",
-        load_reference=load_ref,
-        use_cache=True,
-        cache_dir=tmp_path,
-    )
+    cache.verify("m", [10, 11], [1, 1], revision="r", load_reference=load_ref, use_cache=True)
     assert loads == 1

@@ -156,7 +156,7 @@ def pooled(
     return [(bits(item["pooled_hidden_state"]), bits(item["embedding"])) for item in items]
 
 
-def _deterministic_servers(extra: tuple[str, ...] = ()) -> list[Any]:
+def deterministic(extra: tuple[str, ...] = ()) -> list[Any]:
     by_id = {row["id"]: row for row in TEXT_ALL}
     witnesses = [by_id[model_id] for model_id in PRECISION_WITNESSES]
     return [
@@ -170,7 +170,7 @@ def _deterministic_servers(extra: tuple[str, ...] = ()) -> list[Any]:
     ]
 
 
-def _assert_tokens_keep_bits(
+def tokens_keep_bits(
     server: Callable[..., HTTPResponse], prompts: list[list[int]], tokens: int
 ) -> None:
     params = GREEDY | {"max_new_tokens": tokens}
@@ -186,18 +186,18 @@ def _assert_tokens_keep_bits(
 
 @pytest.mark.feature("Batch invariance")
 @pytest.mark.feature("Text generation")
-@pytest.mark.parametrize("server", _deterministic_servers(), indirect=True)
+@pytest.mark.parametrize("server", deterministic(), indirect=True)
 @COMPOSITIONS
 def test_tokens_keep_bits(server: Callable[..., HTTPResponse], before: str, after: str) -> None:
     """Invariant attention preserves each prompt's greedy tokens across batch compositions."""
-    _assert_tokens_keep_bits(server, batch(before, after)[0], tokens=8)
+    tokens_keep_bits(server, batch(before, after)[0], tokens=8)
 
 
 @pytest.mark.feature("Batch invariance")
 @pytest.mark.feature("Text generation")
 @pytest.mark.parametrize(
     "server",
-    _deterministic_servers(("--chunked-prefill-size", "32", "--max-running-requests", "2")),
+    deterministic(("--chunked-prefill-size", "32", "--max-running-requests", "2")),
     indirect=True,
 )
 def test_two_prompts_keep_bits(server: Callable[..., HTTPResponse]) -> None:
@@ -208,7 +208,7 @@ def test_two_prompts_keep_bits(server: Callable[..., HTTPResponse]) -> None:
     ]
     with server("/v1/tokenize", {"prompt": texts}) as response:
         prompts: list[list[int]] = json.load(response)["tokens"]
-    _assert_tokens_keep_bits(server, prompts, tokens=16)
+    tokens_keep_bits(server, prompts, tokens=16)
 
 
 @pytest.mark.feature("Batch invariance")

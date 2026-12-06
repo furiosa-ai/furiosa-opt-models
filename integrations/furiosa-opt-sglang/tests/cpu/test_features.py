@@ -2,19 +2,19 @@
 
 from pathlib import Path
 
-from integrations.features import assert_quantized_witnesses, collect_nightly
+from integrations.features import Collector
 
 
 def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:
     """Nightly collection wires FP8/NVFP4 marks to batch-invariance and greedy-match tests without
     marking BF16."""
     npu = Path(__file__).resolve().parents[1] / "npu"
-    items = collect_nightly(
+    items = Collector.collect(
         [npu / "test_server_features.py", npu / "test_server.py"],
         tmp_path / "collected.json",
     )
-    assert_quantized_witnesses(items, "test_tokens_keep_bits")
-    assert_quantized_witnesses(items, "test_greedy_matches")
+    Collector.assert_quantized(items, "test_tokens_keep_bits")
+    Collector.assert_quantized(items, "test_greedy_matches")
     assert any(
         item.name == "test_embeddings_match_transformers"
         and not item.skipped

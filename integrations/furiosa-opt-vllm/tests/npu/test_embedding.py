@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from conftest import Row, leased_llm, row_of
-from integrations.conftest import select_signatures
+from integrations.conftest import Inventory
 
 if TYPE_CHECKING:
     import torch
@@ -19,7 +19,7 @@ PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 def rows_for(name: str, rows: list[Row]) -> list[Row]:
     """Run accuracy over unique signatures (`--all-models` runs all); features on one witness."""
     if name == "test_embeddings_match_transformers":
-        return select_signatures(rows)
+        return Inventory.select(rows)
     return [row_of(WITNESS)]
 
 

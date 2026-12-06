@@ -12,8 +12,8 @@ import pytest
 pytestmark = pytest.mark.cpu
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[1]
-_TEST_CMD: Final = re.compile(r"\bcargo\s+(?:test|furiosa-opt\s+nextest\s+archive)\b([^\n]+)")
-_PACKAGE_FLAG: Final = re.compile(r"(?:-p|--package)(?:\s+|=)([A-Za-z0-9_-]+)")
+TEST_CMD: Final = re.compile(r"\bcargo\s+(?:test|furiosa-opt\s+nextest\s+archive)\b([^\n]+)")
+PACKAGE_FLAG: Final = re.compile(r"(?:-p|--package)(?:\s+|=)([A-Za-z0-9_-]+)")
 
 
 def test_every_workspace_member_is_covered_in_build_workflow() -> None:
@@ -31,9 +31,7 @@ def test_every_workspace_member_is_covered_in_build_workflow() -> None:
 
     workflow = (REPO_ROOT / ".github/workflows/build.yml").read_text().replace("\\\n", " ")
     covered = {
-        pkg
-        for match in _TEST_CMD.finditer(workflow)
-        for pkg in _PACKAGE_FLAG.findall(match.group(1))
+        pkg for match in TEST_CMD.finditer(workflow) for pkg in PACKAGE_FLAG.findall(match.group(1))
     }
     missing = sorted(packages - covered)
     extra = sorted(covered - packages)

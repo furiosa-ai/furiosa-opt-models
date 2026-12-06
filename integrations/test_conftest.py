@@ -12,17 +12,18 @@ from textwrap import dedent
 from typing import NamedTuple, cast
 
 import pytest
-from integrations import conftest, reference
+from integrations import conftest
+from integrations.conftest import INVENTORY, REPO_ROOT, Device, GroupOrder, Inventory, Session
 
 pytestmark = pytest.mark.cpu
 
 
-class _SampleTuple(NamedTuple):
+class SampleTuple(NamedTuple):
     name: str
     size: int
 
 
-def _collect_groups(tmp_path: Path, source: str) -> dict[str, str | None]:
+def collect_groups(tmp_path: Path, source: str) -> dict[str, str | None]:
     target = tmp_path / "test_sample.py"
     _ = target.write_text(dedent(source))
     groups: dict[str, str | None] = {}
@@ -34,7 +35,7 @@ def _collect_groups(tmp_path: Path, source: str) -> dict[str, str | None]:
         def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
             conftest.pytest_collection_modifyitems(items)
             for item in items:
-                groups[item.nodeid.split("::", 1)[1]] = conftest._effective_group(item)  # pyright: ignore[reportPrivateUsage]
+                groups[item.nodeid.split("::", 1)[1]] = GroupOrder.effective(item)
 
     exit_code = pytest.main(
         [
@@ -56,7 +57,7 @@ def _collect_groups(tmp_path: Path, source: str) -> dict[str, str | None]:
 
 def test_groups_items_by_module_fixture_parameters(tmp_path: Path) -> None:
     """Module-scoped fixture parameters group matching setups and leave standalone tests apart."""
-    groups = _collect_groups(
+    groups = collect_groups(
         tmp_path,
         """
         import pytest
@@ -150,14 +151,17 @@ def test_groups_items_by_module_fixture_parameters(tmp_path: Path) -> None:
             assert "@" not in name and "]" not in name
 
 
-def test_encode_is_canonical_and_refuses_unknown_objects() -> None:
+def test_canonical_encoding_is_typed_and_refuses_unknown_objects() -> None:
     """Canonical parameter encoding distinguishes types and rejects custom objects."""
-    encode = conftest._encode  # pyright: ignore[reportPrivateUsage]
+
+    def encode(value: object) -> str:
+        return json.dumps(GroupOrder.canonical(value), sort_keys=True, allow_nan=False)
+
     assert encode(True) != encode(1)
     assert encode((1, 2)) != encode([1, 2])
     assert encode({"b": 2, "a": 1}) == encode({"a": 1, "b": 2})
     assert encode(Path("a/b")) == encode(Path("a") / "b")
-    assert encode(_SampleTuple("x", 3)) == encode(_SampleTuple("x", 3))
+    assert encode(SampleTuple("x", 3)) == encode(SampleTuple("x", 3))
     assert encode(None) != encode("None")
 
     class Opaque:
@@ -171,7 +175,6 @@ def test_xdist_two_workers_group_matching_parameters_with_shared_display_id(tmp_
     """Two real xdist workers isolate distinct setups sharing a display ID and share matches."""
     if not pytest.Config.fromdictargs({}, []).pluginmanager.hasplugin("xdist"):
         pytest.skip("pytest-xdist is not installed in this environment")
-    repo_root = Path(__file__).resolve().parents[1]
     log_file = tmp_path / "events.log"
     _ = (tmp_path / "conftest.py").write_text(
         dedent(
@@ -222,7 +225,7 @@ def test_xdist_two_workers_group_matching_parameters_with_shared_display_id(tmp_
         )
     )
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(repo_root)
+    env["PYTHONPATH"] = str(REPO_ROOT)
     result = subprocess.run(
         [
             sys.executable,
@@ -330,16 +333,14 @@ def test_orders_keyword_and_stacked_xdist_group_marks_contiguously(tmp_path: Pat
 
 def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
     """Default collection selects one row per signature; `--all-models` selects every row."""
-    repo_root = Path(__file__).resolve().parents[1]
-    inventory = cast(
-        "dict[str, object]", json.loads((repo_root / "docs/models/inventory.json").read_text())
-    )
-    models = cast("list[dict[str, object]]", inventory["models"])
-    text_rows = [row for row in models if row["task"] == "text"]
-    embed_rows = [row for row in models if row["task"] == "embedding"]
-    assert len(conftest.select_signatures(text_rows, include_all=False)) == 6
-    assert len(conftest.select_signatures(embed_rows, include_all=False)) == 1
-    assert len(conftest.select_signatures(text_rows, include_all=True)) == len(text_rows)
+    text_rows = INVENTORY.task("text")
+    embed_rows = INVENTORY.task("embedding")
+    assert len(Inventory.select(text_rows, all_models=False)) == 6
+    assert len(Inventory.select(embed_rows, all_models=False)) == 1
+    assert len(Inventory.select(text_rows, all_models=True)) == len(text_rows)
+    assert INVENTORY.row("Qwen/Qwen3-0.6B")["revision"] == INVENTORY.revision("Qwen/Qwen3-0.6B")
+    assert "Qwen/Qwen3-0.6B" in INVENTORY.nonquantized()
+    assert INVENTORY.quantized().isdisjoint(INVENTORY.nonquantized())
 
     _ = (tmp_path / "conftest.py").write_text(
         dedent(
@@ -356,14 +357,14 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
         dedent(
             """
             import pytest
-            from integrations.conftest import select_signatures
+            from integrations.conftest import Inventory
 
             ROWS = [
                 {"id": "a1", "architecture": "Qwen3ForCausalLM"},
                 {"id": "a2", "architecture": "Qwen3ForCausalLM"},
                 {"id": "b1", "architecture": "Llama", "quantization": {"weights": ["FP8"]}},
             ]
-            SELECTED = [row["id"] for row in select_signatures(ROWS)]
+            SELECTED = [row["id"] for row in Inventory.select(ROWS)]
 
             @pytest.mark.parametrize("model_id", SELECTED)
             def test_selected(model_id):
@@ -372,7 +373,7 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
         )
     )
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(repo_root)
+    env["PYTHONPATH"] = str(REPO_ROOT)
 
     def run(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -412,13 +413,12 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
 
 def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`--references` overrides the XDG cache default for both config and cache callers."""
-    monkeypatch.setattr(reference, "_references_dir", None)
+    monkeypatch.setattr(Session, "current", Session())
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
-    assert conftest.references_dir() == tmp_path / "xdg" / "furiosa-opt-models" / "references"
+    assert Session.references_dir() == tmp_path / "xdg" / "furiosa-opt-models" / "references"
     monkeypatch.delenv("XDG_CACHE_HOME")
-    assert conftest.references_dir() == Path.home() / ".cache" / "furiosa-opt-models" / "references"
+    assert Session.references_dir() == Path.home() / ".cache" / "furiosa-opt-models" / "references"
 
-    repo_root = Path(__file__).resolve().parents[1]
     _ = (tmp_path / "conftest.py").write_text(
         dedent(
             """
@@ -437,17 +437,17 @@ def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.M
             import os
             from pathlib import Path
             import pytest
-            from integrations.conftest import references_dir
-            from integrations.reference import reference_cache_dir
+            from integrations.conftest import Session
+            from integrations.reference import GreedyCache
 
             def test_report(request: pytest.FixtureRequest) -> None:
                 out = Path(os.environ["RESULT_PATH"])
                 _ = out.write_text(
                     json.dumps(
                         {
-                            "from_config": str(references_dir(request.config)),
-                            "from_default": str(references_dir()),
-                            "cache_dir": str(reference_cache_dir()),
+                            "from_config": str(Session.references_dir(request.config)),
+                            "from_default": str(Session.references_dir()),
+                            "cache_dir": str(GreedyCache.default().root),
                         }
                     )
                 )
@@ -458,7 +458,7 @@ def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.M
     def run(env_overrides: dict[str, str | None], *args: str) -> dict[str, str]:
         result_path = tmp_path / "result.json"
         env = os.environ.copy()
-        env["PYTHONPATH"] = str(repo_root)
+        env["PYTHONPATH"] = str(REPO_ROOT)
         env["RESULT_PATH"] = str(result_path)
         for key, value in env_overrides.items():
             if value is None:
@@ -556,7 +556,7 @@ def test_every_integration_test_file_lives_under_known_root() -> None:
         )
 
 
-def _make_devices(root: Path, *indices: int) -> Path:
+def make_devices(root: Path, *indices: int) -> Path:
     devices = root / "dev"
     devices.mkdir()
     for index in indices:
@@ -567,76 +567,90 @@ def _make_devices(root: Path, *indices: int) -> Path:
     return devices
 
 
-def test_installed_chips_sorts_numerically_and_handles_missing_directory(tmp_path: Path) -> None:
-    """Device discovery returns numerically sorted indices and empty on missing paths."""
-    assert conftest.installed_chips(tmp_path / "missing") == ()
-    devices = _make_devices(tmp_path, 10, 2, 0, 1)
-    assert conftest.installed_chips(devices) == (0, 1, 2, 10)
-    assert conftest.visible_chips((2, 10)) == "2,10"
+def test_device_installed_sorts_numerically_and_formats_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Device discovery sorts indices numerically and formats or binds `FURIOSA_VISIBLE_CHIPS`."""
+    assert Device.installed(tmp_path / "missing") == ()
+    devices = make_devices(tmp_path, 10, 2, 0, 1)
+    assert Device.installed(devices) == (0, 1, 2, 10)
+    device = Device((2, 10))
+    assert device.visible == "2,10"
+    assert device.env({"EXISTING": "1"}) == {"EXISTING": "1", "FURIOSA_VISIBLE_CHIPS": "2,10"}
+
+    monkeypatch.delenv("FURIOSA_VISIBLE_CHIPS", raising=False)
+    with device.bind():
+        assert os.environ["FURIOSA_VISIBLE_CHIPS"] == "2,10"
+    assert "FURIOSA_VISIBLE_CHIPS" not in os.environ
+
+    monkeypatch.setenv("FURIOSA_VISIBLE_CHIPS", "7")
+    with device.bind():
+        assert os.environ["FURIOSA_VISIBLE_CHIPS"] == "2,10"
+    assert os.environ["FURIOSA_VISIBLE_CHIPS"] == "7"
 
 
-def test_open_chips_rejects_invalid_or_unavailable_counts(tmp_path: Path) -> None:
+def test_device_open_rejects_invalid_or_unavailable_counts(tmp_path: Path) -> None:
     """Opening fails immediately on non-positive counts or insufficient installed chips."""
-    devices = _make_devices(tmp_path, 0, 1)
+    devices = make_devices(tmp_path, 0, 1)
     pool = tmp_path / "pool"
     with (
         pytest.raises(ValueError, match="at least 1"),
-        conftest.open_chips(0, devices=devices, pool=pool),
+        Device.open(0, devices=devices, pool=pool),
     ):
         pass
     with (
         pytest.raises(RuntimeError, match="need 3 RNGD chips"),
-        conftest.open_chips(3, devices=devices, pool=pool),
+        Device.open(3, devices=devices, pool=pool),
     ):
         pass
 
 
-def test_open_chips_allocates_disjoint_chips_and_releases_on_exit(tmp_path: Path) -> None:
+def test_device_open_allocates_disjoint_chips_and_releases_on_exit(tmp_path: Path) -> None:
     """Concurrent opens receive disjoint chip sets and return them on normal or error exit."""
-    devices = _make_devices(tmp_path, 0, 1, 2, 3)
+    devices = make_devices(tmp_path, 0, 1, 2, 3)
     pool = tmp_path / "pool"
-    with conftest.open_chips(2, devices=devices, pool=pool) as first:
-        assert first == (0, 1)
-        with conftest.open_chips(2, devices=devices, pool=pool) as second:
-            assert second == (2, 3)
+    with Device.open(2, devices=devices, pool=pool) as first:
+        assert first.chips == (0, 1)
+        with Device.open(2, devices=devices, pool=pool) as second:
+            assert second.chips == (2, 3)
             with (
                 pytest.raises(TimeoutError),
-                conftest.open_chips(1, devices=devices, pool=pool, timeout=0.05),
+                Device.open(1, devices=devices, pool=pool, timeout=0.05),
             ):
                 pass
         with pytest.raises(RuntimeError, match="boom"):
-            with conftest.open_chips(1, devices=devices, pool=pool) as third:
-                assert third == (2,)
+            with Device.open(1, devices=devices, pool=pool) as third:
+                assert third.chips == (2,)
                 raise RuntimeError("boom")
-        with conftest.open_chips(2, devices=devices, pool=pool) as reused:
-            assert reused == (2, 3)
+        with Device.open(2, devices=devices, pool=pool) as reused:
+            assert reused.chips == (2, 3)
 
 
-def test_open_chips_releases_partial_locks_and_waits_for_multi_chip_capacity(
+def test_device_open_releases_partial_locks_and_waits_for_multi_chip_capacity(
     tmp_path: Path,
 ) -> None:
     """A 2-chip waiter does not leak partial locks on timeout and proceeds once chips free."""
-    devices = _make_devices(tmp_path, 0, 1)
+    devices = make_devices(tmp_path, 0, 1)
     pool = tmp_path / "pool"
     acquired: list[tuple[int, ...]] = []
     ready = threading.Event()
 
     def waiter() -> None:
         ready.set()
-        with conftest.open_chips(2, devices=devices, pool=pool, timeout=5.0) as held:
-            acquired.append(held)
+        with Device.open(2, devices=devices, pool=pool, timeout=5.0) as device:
+            acquired.append(device.chips)
 
-    with conftest.open_chips(1, devices=devices, pool=pool) as first:
-        assert first == (0,)
+    with Device.open(1, devices=devices, pool=pool) as first:
+        assert first.chips == (0,)
         # Chip 1 is free, so a 2-chip request takes it temporarily, drops it, and times out cleanly.
         with (
             pytest.raises(TimeoutError),
-            conftest.open_chips(2, devices=devices, pool=pool, timeout=0.05),
+            Device.open(2, devices=devices, pool=pool, timeout=0.05),
         ):
             pass
         # Chip 1 must remain free after the failed 2-chip attempt.
-        with conftest.open_chips(1, devices=devices, pool=pool, timeout=0.5) as second:
-            assert second == (1,)
+        with Device.open(1, devices=devices, pool=pool, timeout=0.5) as second:
+            assert second.chips == (1,)
         thread = threading.Thread(target=waiter)
         thread.start()
         assert ready.wait(timeout=2.0)
@@ -646,17 +660,16 @@ def test_open_chips_releases_partial_locks_and_waits_for_multi_chip_capacity(
     assert acquired == [(0, 1)]
 
 
-def test_open_chips_reclaims_chips_when_holder_process_is_killed(tmp_path: Path) -> None:
+def test_device_open_reclaims_chips_when_holder_process_is_killed(tmp_path: Path) -> None:
     """OS kernel releases `flock` locks immediately if a worker dies via SIGKILL."""
-    devices = _make_devices(tmp_path, 0)
+    devices = make_devices(tmp_path, 0)
     pool = tmp_path / "pool"
-    repo_root = Path(__file__).resolve().parents[1]
     script = (
         "import sys; from pathlib import Path; "
-        f"sys.path.insert(0, {str(repo_root)!r}); "
-        "from integrations.conftest import open_chips; "
-        f"cm = open_chips(1, devices=Path({str(devices)!r}), pool=Path({str(pool)!r})); "
-        "held = cm.__enter__(); print(held, flush=True); "
+        f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
+        "from integrations.conftest import Device; "
+        f"cm = Device.open(1, devices=Path({str(devices)!r}), pool=Path({str(pool)!r})); "
+        "device = cm.__enter__(); print(device.chips, flush=True); "
         "import time; time.sleep(60)"
     )
     with subprocess.Popen(
@@ -670,35 +683,35 @@ def test_open_chips_reclaims_chips_when_holder_process_is_killed(tmp_path: Path)
             assert proc.stdout.readline().strip() == "(0,)"
             with (
                 pytest.raises(TimeoutError),
-                conftest.open_chips(1, devices=devices, pool=pool, timeout=0.05),
+                Device.open(1, devices=devices, pool=pool, timeout=0.05),
             ):
                 pass
             proc.kill()
             _ = proc.wait(timeout=5)
-            with conftest.open_chips(1, devices=devices, pool=pool, timeout=1.0) as reclaimed:
-                assert reclaimed == (0,)
+            with Device.open(1, devices=devices, pool=pool, timeout=1.0) as reclaimed:
+                assert reclaimed.chips == (0,)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 _ = proc.wait(timeout=5)
 
 
-def _worker_hold(
+def hold_one_chip(
     devices: str, pool: str, result_queue: multiprocessing.Queue[tuple[int, ...]]
 ) -> None:
-    with conftest.open_chips(1, devices=Path(devices), pool=Path(pool), timeout=5.0) as held:
+    with Device.open(1, devices=Path(devices), pool=Path(pool), timeout=5.0) as device:
         time.sleep(0.15)
-        result_queue.put(held)
+        result_queue.put(device.chips)
 
 
-def test_open_chips_serializes_across_processes(tmp_path: Path) -> None:
+def test_device_open_serializes_across_processes(tmp_path: Path) -> None:
     """Two child processes competing for one chip run exclusively without overlap."""
-    devices = _make_devices(tmp_path, 0)
+    devices = make_devices(tmp_path, 0)
     pool = tmp_path / "pool"
     ctx = multiprocessing.get_context("spawn")
     queue: multiprocessing.Queue[tuple[int, ...]] = ctx.Queue()
     workers = [
-        ctx.Process(target=_worker_hold, args=(str(devices), str(pool), queue)) for _ in range(2)
+        ctx.Process(target=hold_one_chip, args=(str(devices), str(pool), queue)) for _ in range(2)
     ]
     start = time.monotonic()
     for worker in workers:

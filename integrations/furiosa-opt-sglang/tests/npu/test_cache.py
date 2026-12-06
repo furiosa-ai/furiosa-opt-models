@@ -1,26 +1,26 @@
 """SGLang's cache hooks copy the token rows it selects to and from the engine cache."""
 
-import os
 import subprocess
 import sys
 
 
-def _run_isolated(mode: str, timeout: int) -> None:
-    from integrations.conftest import open_chips, visible_chips
+def run_isolated(mode: str, timeout: int) -> None:
+    from integrations.conftest import Device
 
-    with open_chips(1) as held:
-        env = os.environ | {"FURIOSA_VISIBLE_CHIPS": visible_chips(held)}
-        _ = subprocess.run([sys.executable, __file__, mode], env=env, check=True, timeout=timeout)
+    with Device.open(1) as device:
+        _ = subprocess.run(
+            [sys.executable, __file__, mode], env=device.env(), check=True, timeout=timeout
+        )
 
 
 def test_offload_hooks_copy_cache_rows() -> None:
     """Offload copy hooks round-trip selected token rows through the engine cache."""
-    _run_isolated("copy", timeout=180)
+    run_isolated("copy", timeout=180)
 
 
 def test_copy_hooks_follow_the_engine_layout() -> None:
     """Moved blocks serve later tokens bit for bit as where the engine wrote them."""
-    _run_isolated("layout", timeout=300)
+    run_isolated("layout", timeout=300)
 
 
 def copy_blocks() -> None:

@@ -15,7 +15,7 @@ from conftest import (
     prefix_caching_enabled,
     stop,
 )
-from integrations.features import assert_quantized_witnesses, collect_nightly
+from integrations.features import Collector
 from pydantic import ValidationError
 
 
@@ -72,11 +72,11 @@ def test_refuses_unknown() -> None:
 
 def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:
     """Nightly collection wires FP8/NVFP4 marks to `test_greedy_matches` without marking BF16."""
-    items = collect_nightly(
+    items = Collector.collect(
         [Path(__file__).resolve().parents[1] / "npu/test_generation.py"],
         tmp_path / "collected.json",
     )
-    assert_quantized_witnesses(items, "test_greedy_matches")
+    Collector.assert_quantized(items, "test_greedy_matches")
     assert any(
         item.name == "test_prefix_cache"
         and not item.skipped

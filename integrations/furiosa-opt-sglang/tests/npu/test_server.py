@@ -28,14 +28,6 @@ if TYPE_CHECKING:
     import torch
 
 
-def _select_signatures(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    try:
-        from integrations.conftest import select_signatures
-    except ModuleNotFoundError:
-        return list(rows)
-    return select_signatures(rows)
-
-
 INVENTORY: dict[str, Any] = json.loads(
     (Path(__file__).resolve().parents[4] / "docs/models/inventory.json").read_text()
 )
@@ -46,8 +38,16 @@ DEFAULT = next(row for row in INVENTORY["models"] if row["id"] == "Qwen/Qwen3-0.
 TEXT_ALL = [row for row in INVENTORY["models"] if row["task"] == "text"]
 EMBEDDING_ALL = [row for row in INVENTORY["models"] if row["task"] == "embedding"]
 EMBEDDING_WITNESS = next(row for row in EMBEDDING_ALL if row["id"] == "Qwen/Qwen3-Embedding-0.6B")
-TEXT = _select_signatures(TEXT_ALL)
-EMBEDDING = _select_signatures(EMBEDDING_ALL)
+try:
+    from integrations.conftest import Inventory
+
+    selected_text = Inventory.select(TEXT_ALL)
+    selected_embedding = Inventory.select(EMBEDDING_ALL)
+except ModuleNotFoundError:
+    selected_text = list(TEXT_ALL)
+    selected_embedding = list(EMBEDDING_ALL)
+TEXT = selected_text
+EMBEDDING = selected_embedding
 RERANKING = [row for row in INVENTORY["models"] if row["task"] == "reranking"]
 CLASSIFICATION = [row for row in INVENTORY["models"] if row["task"] == "classification"]
 WATERMARK_KEY = "0x5eed"
@@ -81,10 +81,6 @@ TOP = 5
 def revision_of(checkpoint: str) -> str:
     """The immutable commit SHA pinned in the inventory for `checkpoint`."""
     return REVISIONS[checkpoint]
-
-
-def _revision(checkpoint: str) -> str | None:
-    return REVISIONS.get(checkpoint)
 
 
 def served(rows: list[dict[str, Any]]) -> list[Any]:
@@ -253,14 +249,14 @@ class Chips:
         self, row: dict[str, Any], log: Path
     ) -> tuple[subprocess.Popen[bytes], str, ExitStack]:
         """Stop any live server, lease chips for `row`, and start SGLang logging to `log`."""
-        from integrations.conftest import open_chips, visible_chips
+        from integrations.conftest import Device
         from sglang.srt.utils.network import get_free_port
 
         self.stop()
         flags = list(row.get("flags", []))
         stack = ExitStack()
         try:
-            held = stack.enter_context(open_chips(chips_for_flags(flags)))
+            device = stack.enter_context(Device.open(chips_for_flags(flags)))
             embedding = row["task"] == "embedding"
             pooling = embedding or row["task"] == "classification"
             port = get_free_port()
@@ -299,9 +295,7 @@ class Chips:
                     stdout=output,
                     stderr=subprocess.STDOUT,
                     cwd=log.parent,
-                    env=os.environ
-                    | row.get("env", {})
-                    | {"FURIOSA_VISIBLE_CHIPS": visible_chips(held)},
+                    env=device.env(os.environ | row.get("env", {})),
                 )
         except BaseException:
             stack.close()
@@ -654,12 +648,7 @@ def test_prefix_cache(server: Callable[..., HTTPResponse]) -> None:
 @pytest.mark.feature("Text generation")
 def test_greedy_matches(server: Server) -> None:
     """Greedy token output agrees with the reference within BF16 top-score rounding."""
-    from integrations.reference import (
-        QUESTION,
-        assert_greedy_matches_cached,
-        reference_model,
-        render,
-    )
+    from integrations.reference import GreedyCache, Reference
     from transformers import AutoConfig, AutoTokenizer
 
     checkpoint = server.row["id"]
@@ -668,7 +657,7 @@ def test_greedy_matches(server: Server) -> None:
     assert revision is None or isinstance(revision, str)
     config = AutoConfig.from_pretrained(checkpoint, revision=revision)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
-    prompt_ids: list[int] = tokenizer(render(tokenizer, QUESTION)).input_ids
+    prompt_ids: list[int] = tokenizer(Reference.render(tokenizer, Reference.QUESTION)).input_ids
     body = {
         "input_ids": prompt_ids,
         "sampling_params": {"temperature": 0, "max_new_tokens": 4, "ignore_eos": True},
@@ -676,12 +665,12 @@ def test_greedy_matches(server: Server) -> None:
     with server("/generate", body) as response:
         generated: list[int] = json.load(response)["output_ids"]
     assert len(generated) == 4
-    assert_greedy_matches_cached(
+    GreedyCache.default().verify(
         checkpoint,
         prompt_ids,
         generated,
         revision=revision,
-        load_reference=lambda: reference_model(checkpoint, config, revision=revision),
+        load_reference=lambda: Reference.load(checkpoint, config, revision=revision),
     )
 
 
@@ -735,7 +724,7 @@ def ask(checkpoint: str, people: tuple[tuple[str, str, str], ...]) -> list[int]:
     """A chat question whose answer only the notes at its start hold."""
     from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=_revision(checkpoint))
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=REVISIONS.get(checkpoint))
     assert isinstance(tokenizer, PreTrainedTokenizerBase)
     facts = " ".join(
         f"{name} lives in {city} and spends every weekend on {hobby}."
@@ -854,7 +843,7 @@ def test_embedding_inputs(server: Callable[..., HTTPResponse]) -> None:
     directory = (
         Path(checkpoint)
         if Path(checkpoint).is_dir()
-        else Path(snapshot_download(checkpoint, revision=_revision(checkpoint)))
+        else Path(snapshot_download(checkpoint, revision=REVISIONS.get(checkpoint)))
     )
     index = directory / "model.safetensors.index.json"
     shard = (
@@ -1019,7 +1008,7 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
         actual = torch.tensor([item["embedding"] for item in json.load(response)])
     model = (
         AutoModelForSequenceClassification.from_pretrained(
-            checkpoint, revision=_revision(checkpoint)
+            checkpoint, revision=REVISIONS.get(checkpoint)
         )
         .float()
         .eval()
@@ -1116,7 +1105,7 @@ def reference(server: Callable[..., HTTPResponse]) -> "torch.Tensor":
 
     with server("/model_info") as response:
         checkpoint = json.load(response)["model_path"]
-    revision = _revision(checkpoint)
+    revision = REVISIONS.get(checkpoint)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision, padding_side="left")
     inputs = tokenizer(PROMPTS, padding=True, return_tensors="pt")
     model = AutoModel.from_pretrained(checkpoint, revision=revision, dtype=torch.bfloat16).eval()

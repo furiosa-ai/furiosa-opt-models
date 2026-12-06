@@ -7,7 +7,7 @@ from typing import Final, Literal, NotRequired
 import pytest
 import torch
 from huggingface_hub import snapshot_download
-from integrations.reference import assert_greedy_matches_cached
+from integrations.reference import GreedyCache
 from pydantic import JsonValue, TypeAdapter
 from test_server import Chips, revision_of
 from test_server import chips as chips
@@ -141,7 +141,7 @@ def test_extended_context_matches_transformers(
             CHECKPOINT, revision=revision, config=config, dtype=torch.bfloat16
         )
 
-    assert_greedy_matches_cached(
+    GreedyCache.default().verify(
         CHECKPOINT,
         ids,
         generated,

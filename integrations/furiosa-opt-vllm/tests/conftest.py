@@ -21,8 +21,8 @@ from signal import SIGKILL, SIGTERM
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
 
 import pytest
-from integrations.conftest import open_chips, references_dir, visible_chips
-from integrations.features import mark_unsupported
+from integrations.conftest import Device, Inventory, Session
+from integrations.features import FeatureTable
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -108,7 +108,9 @@ class Fixture(TypedDict):
     download: NotRequired[list[str]]
 
 
-class Inventory(TypedDict):
+class Schema(TypedDict):
+    """The inventory file's shape, with each row's fields typed."""
+
     tasks: dict[str, Task]
     models: list[Row]
     fixtures: NotRequired[list[Fixture]]
@@ -134,9 +136,7 @@ class Options(TypedDict, total=False):
     tensor_parallel_size: int
 
 
-INVENTORY: Final = TypeAdapter(Inventory).validate_json(
-    (Path(__file__).resolve().parents[3] / "docs/models/inventory.json").read_bytes()
-)
+INVENTORY: Final = TypeAdapter(Schema).validate_json(Inventory.PATH.read_bytes())
 REVISIONS: Final[dict[str, str]] = {
     row["id"]: row["revision"] for row in (*INVENTORY["models"], *INVENTORY.get("fixtures", ()))
 }
@@ -207,19 +207,6 @@ def prefix_caching_enabled(row: Row) -> bool:
     return bool(parse_flags(row_flags(row)).get("enable_prefix_caching", True))
 
 
-def _explicitly_parametrized(metafunc: pytest.Metafunc, name: str) -> bool:
-    for mark in metafunc.definition.iter_markers("parametrize"):
-        argnames = mark.args[0]
-        names = (
-            [part.strip() for part in argnames.split(",")]
-            if isinstance(argnames, str)
-            else list(argnames)
-        )
-        if name in names:
-            return True
-    return False
-
-
 def row_param(row: Row) -> ParameterSet:
     """Inventory `row` as a pytest parameter, marking quantized checkpoints on that row alone."""
     return pytest.param(
@@ -232,7 +219,19 @@ def row_param(row: Row) -> ParameterSet:
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
-    if "row" not in metafunc.fixturenames or _explicitly_parametrized(metafunc, "row"):
+    def explicitly_parametrized(name: str) -> bool:
+        for mark in metafunc.definition.iter_markers("parametrize"):
+            argnames = mark.args[0]
+            names = (
+                [part.strip() for part in argnames.split(",")]
+                if isinstance(argnames, str)
+                else list(argnames)
+            )
+            if name in names:
+                return True
+        return False
+
+    if "row" not in metafunc.fixturenames or explicitly_parametrized("row"):
         return
     rows = task_rows(metafunc.module.TASK)
     if (select := getattr(metafunc.module, "rows_for", None)) is not None:
@@ -241,7 +240,7 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    mark_unsupported("vLLM", items)
+    FeatureTable.load("vLLM").mark(items)
     disabled = pytest.mark.skip(reason="H3 requires explicit --h3 and private local inputs")
     for item in items:
         if item.get_closest_marker("h3") is not None and not item.config.getoption(
@@ -319,24 +318,24 @@ def server(
         yield url
 
 
-def _positive_int(value: object, default: int = 1) -> int:
-    if isinstance(value, bool):
-        return default
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        return int(value)
-    return default
-
-
 def chips_for_options(options: Mapping[str, object]) -> int:
     """Derive RNGD chip count from `LLM` options: `tp * dp` plus separate draft chips."""
-    tp = _positive_int(options.get("tensor_parallel_size"), 1)
-    dp = _positive_int(options.get("data_parallel_size"), 1)
+
+    def positive_int(value: object, default: int = 1) -> int:
+        if isinstance(value, bool):
+            return default
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            return int(value)
+        return default
+
+    tp = positive_int(options.get("tensor_parallel_size"), 1)
+    dp = positive_int(options.get("data_parallel_size"), 1)
     draft = 0
     spec = options.get("speculative_config")
     if isinstance(spec, Mapping) and (spec.get("method") == "draft_model" or "model" in spec):
-        draft = _positive_int(spec.get("draft_tensor_parallel_size"), 1)
+        draft = positive_int(spec.get("draft_tensor_parallel_size"), 1)
     return tp * dp + draft
 
 
@@ -361,25 +360,11 @@ def chips_for_flags(arguments: Sequence[str]) -> int:
 
 
 @contextmanager
-def bind_chips(indices: Sequence[int]) -> Generator[None]:
-    """Bind `FURIOSA_VISIBLE_CHIPS` to `indices` for the scope and restore the prior value."""
-    previous = os.environ.get("FURIOSA_VISIBLE_CHIPS")
-    os.environ["FURIOSA_VISIBLE_CHIPS"] = visible_chips(indices)
-    try:
-        yield
-    finally:
-        if previous is None:
-            _ = os.environ.pop("FURIOSA_VISIBLE_CHIPS", None)
-        else:
-            os.environ["FURIOSA_VISIBLE_CHIPS"] = previous
-
-
-@contextmanager
 def leased_llm(*args: Any, **kwargs: Any) -> Generator[LLM]:
     """Run `vllm.LLM` on dynamically leased RNGD chips and release them after shutdown."""
     from vllm import LLM
 
-    with open_chips(chips_for_options(kwargs)) as held, bind_chips(held):
+    with Device.open(chips_for_options(kwargs)) as device, device.bind():
         llm: LLM | None = None
         try:
             llm = LLM(*args, **kwargs)
@@ -393,7 +378,7 @@ def leased_llm(*args: Any, **kwargs: Any) -> Generator[LLM]:
 @contextmanager
 def serve(arguments: list[str], tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
     """The URL of `vllm serve` with `arguments`, on leased chips until its process tree exits."""
-    with open_chips(chips_for_flags(arguments)) as held:
+    with Device.open(chips_for_flags(arguments)) as device:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port: int = probe.getsockname()[1]
@@ -405,7 +390,7 @@ def serve(arguments: list[str], tmp_path_factory: pytest.TempPathFactory) -> Gen
                 stdout=output,
                 stderr=subprocess.STDOUT,
                 process_group=0,
-                env=os.environ | {"FURIOSA_VISIBLE_CHIPS": visible_chips(held)},
+                env=device.env(),
             )
         url = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + 300
@@ -478,7 +463,7 @@ def reference_tag(row: Row) -> str:
 @pytest.fixture(scope="module")
 def reference(request: pytest.FixtureRequest, reference_tag: str) -> Path:
     """Locate reference outputs by tag under `--references` or the XDG cache default."""
-    path = references_dir(request.config) / reference_tag
+    path = Session.references_dir(request.config) / reference_tag
     if not path.is_dir():
         pytest.fail(
             f"Reference outputs not found at {path}; download them or pass --references <dir>",

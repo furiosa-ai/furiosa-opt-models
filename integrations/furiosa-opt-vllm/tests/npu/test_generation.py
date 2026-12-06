@@ -5,13 +5,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from conftest import Row, leased_llm, row_of
-from integrations.conftest import select_signatures
-from integrations.reference import (
-    QUESTION,
-    assert_greedy_matches_cached,
-    reference_model,
-    render,
-)
+from integrations.conftest import Inventory
+from integrations.reference import GreedyCache, Reference
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerBase
@@ -26,7 +21,7 @@ BUDGET = 32
 def rows_for(name: str, rows: list[Row]) -> list[Row]:
     """Run greedy accuracy over unique signatures (`--all-models` runs all); features on witness."""
     if name == "test_greedy_matches":
-        return select_signatures(rows)
+        return Inventory.select(rows)
     return [row_of(WITNESS)]
 
 
@@ -75,7 +70,7 @@ def llm(options: dict[str, Any], window: int) -> Generator["LLM"]:
 def reference(row: dict[str, Any], config: "PretrainedConfig") -> "PreTrainedModel":
     # Loading a checkpoint, vLLM registers its own configuration class for some architectures;
     # the reference builds from the one Transformers parsed.
-    return reference_model(row["id"], config, revision=row.get("revision"))
+    return Reference.load(row["id"], config, revision=row.get("revision"))
 
 
 def long_prompt(tokenizer: "PreTrainedTokenizerBase", window: int) -> str:
@@ -83,7 +78,7 @@ def long_prompt(tokenizer: "PreTrainedTokenizerBase", window: int) -> str:
     context = "Explain briefly. " * 180
     while len(tokenizer(context).input_ids) <= window:
         context += context
-    return render(tokenizer, context + QUESTION)
+    return Reference.render(tokenizer, context + Reference.QUESTION)
 
 
 @pytest.mark.feature("Text generation")
@@ -96,18 +91,18 @@ def test_greedy_matches(
     """Greedy token output agrees with the reference within BF16 top-score rounding."""
     from vllm import SamplingParams
 
-    prompt = render(tokenizer, QUESTION)
+    prompt = Reference.render(tokenizer, Reference.QUESTION)
     actual = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=4, ignore_eos=True))[0]
     assert len(actual.outputs[0].token_ids) == 4
     prompt_ids = tokenizer(prompt).input_ids
     checkpoint = row["id"]
     revision = row.get("revision")
-    assert_greedy_matches_cached(
+    GreedyCache.default().verify(
         checkpoint,
         prompt_ids,
         actual.outputs[0].token_ids,
         revision=revision,
-        load_reference=lambda: reference_model(checkpoint, config, revision=revision),
+        load_reference=lambda: Reference.load(checkpoint, config, revision=revision),
     )
 
 
@@ -122,7 +117,7 @@ def test_next_token_matches_transformers(
     import torch
     from vllm import SamplingParams
 
-    prompt = render(tokenizer, QUESTION)
+    prompt = Reference.render(tokenizer, Reference.QUESTION)
     actual = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=4, logprobs=-1))[0]
     tokens = tokenizer(prompt, return_tensors="pt").input_ids
     assert actual.outputs[0].logprobs is not None
@@ -158,7 +153,8 @@ def test_prompt_embeds_match_token_ids(
     import torch
     from vllm import SamplingParams
 
-    tokens = tokenizer(render(tokenizer, QUESTION), return_tensors="pt").input_ids
+    prompt = Reference.render(tokenizer, Reference.QUESTION)
+    tokens = tokenizer(prompt, return_tensors="pt").input_ids
     # Longer than one step's budget, so both requests are prefilled in chunks.
     tokens = tokens.repeat(1, 1 + BUDGET // tokens.shape[1])
     with torch.inference_mode():
@@ -219,8 +215,8 @@ def test_sampling_and_logprobs(llm: "LLM", tokenizer: "PreTrainedTokenizerBase")
     from vllm import SamplingParams
 
     prompts = [
-        render(tokenizer, "What is the capital of France?"),
-        render(tokenizer, "What is the capital of Japan?"),
+        Reference.render(tokenizer, "What is the capital of France?"),
+        Reference.render(tokenizer, "What is the capital of Japan?"),
     ]
     params = SamplingParams(
         temperature=0.8, seed=7, frequency_penalty=0.2, max_tokens=4, logprobs=3, prompt_logprobs=2
@@ -252,7 +248,7 @@ def test_structured_choice(llm: "LLM", tokenizer: "PreTrainedTokenizerBase") -> 
     from vllm.sampling_params import StructuredOutputsParams
 
     constrained = llm.generate(
-        render(tokenizer, "What is the capital of France?"),
+        Reference.render(tokenizer, "What is the capital of France?"),
         SamplingParams(
             temperature=0,
             max_tokens=8,
@@ -268,7 +264,7 @@ def test_min_p_of_one_samples_the_greedy_tokens(
 ) -> None:
     from vllm import SamplingParams
 
-    prompt = render(tokenizer, QUESTION)
+    prompt = Reference.render(tokenizer, Reference.QUESTION)
     greedy = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=4))[0]
     sampled = llm.generate(prompt, SamplingParams(temperature=1, seed=7, max_tokens=4, min_p=1))[0]
     assert sampled.outputs[0].token_ids == greedy.outputs[0].token_ids
@@ -280,7 +276,7 @@ def test_logit_bias_and_allowed_tokens_bound_the_choice(
 ) -> None:
     from vllm import SamplingParams
 
-    prompt = render(tokenizer, QUESTION)
+    prompt = Reference.render(tokenizer, Reference.QUESTION)
     first, second = (
         tokenizer.encode(word, add_special_tokens=False)[0] for word in (" red", " blue")
     )
@@ -299,7 +295,7 @@ def test_logit_bias_and_allowed_tokens_bound_the_choice(
 def test_bad_words_never_appear(llm: "LLM", tokenizer: "PreTrainedTokenizerBase") -> None:
     from vllm import SamplingParams
 
-    prompt = render(tokenizer, QUESTION)
+    prompt = Reference.render(tokenizer, Reference.QUESTION)
     free = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=8))[0]
     if "Paris" not in free.outputs[0].text:
         pytest.skip("the checkpoint does not answer with the banned word")
@@ -313,7 +309,7 @@ def test_bad_words_never_appear(llm: "LLM", tokenizer: "PreTrainedTokenizerBase"
 def test_min_tokens_hold_back_the_stop(llm: "LLM", tokenizer: "PreTrainedTokenizerBase") -> None:
     from vllm import SamplingParams
 
-    prompt = render(tokenizer, QUESTION)
+    prompt = Reference.render(tokenizer, Reference.QUESTION)
     free = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=32))[0]
     least = len(free.outputs[0].token_ids) + 4
     if free.outputs[0].finish_reason != "stop" or least > 32:
@@ -329,7 +325,7 @@ def test_one_kept_token_samples_the_greedy_tokens(
 ) -> None:
     from vllm import SamplingParams
 
-    prompt = render(tokenizer, QUESTION)
+    prompt = Reference.render(tokenizer, Reference.QUESTION)
     greedy = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=4))[0]
     sampled = llm.generate(prompt, SamplingParams(temperature=1, seed=7, max_tokens=4, **bound))[0]
     assert sampled.outputs[0].token_ids == greedy.outputs[0].token_ids
@@ -341,7 +337,7 @@ def test_logprob_token_ids_match_the_full_distribution(
 ) -> None:
     from vllm import SamplingParams
 
-    prompt = render(tokenizer, QUESTION)
+    prompt = Reference.render(tokenizer, Reference.QUESTION)
     asked = [tokenizer.encode(word, add_special_tokens=False)[0] for word in (" Paris", " Tokyo")]
 
     def generate(scored: dict[str, Any]) -> "RequestOutput":
@@ -379,7 +375,7 @@ def test_structured_json_and_regex(llm: "LLM", tokenizer: "PreTrainedTokenizerBa
         "additionalProperties": False,
     }
     pattern = "[A-Z][a-z]{1,15}"
-    prompt = render(tokenizer, "What is the capital of France? Answer in JSON.")
+    prompt = Reference.render(tokenizer, "What is the capital of France? Answer in JSON.")
     shaped, matched = llm.generate(
         [prompt, prompt],
         [
@@ -405,7 +401,7 @@ def test_parallel_samples_are_seeded_children(
 ) -> None:
     from vllm import SamplingParams
 
-    prompt = render(tokenizer, QUESTION)
+    prompt = Reference.render(tokenizer, Reference.QUESTION)
     parallel = llm.generate(prompt, SamplingParams(n=3, temperature=1, seed=7, max_tokens=4))[0]
     # vLLM seeds child request i of a seeded request with the seed plus i.
     alone = llm.generate(
@@ -425,7 +421,7 @@ def test_presence_and_frequency_penalties_lower_repeated_tokens(
     import torch
     from vllm import SamplingParams
 
-    prompt = render(tokenizer, "Write a short poem about the sea.")
+    prompt = Reference.render(tokenizer, "Write a short poem about the sea.")
     free = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=64))[0]
     # The largest penalties vLLM accepts, so that they change some greedy choice.
     presence, frequency = 2.0, 2.0
@@ -456,8 +452,8 @@ def test_repetition_penalty_applies_to_its_request_alone(
 ) -> None:
     from vllm import SamplingParams
 
-    prompt = render(tokenizer, "Repeat the word hello ten times.")
-    other = render(tokenizer, QUESTION)
+    prompt = Reference.render(tokenizer, "Repeat the word hello ten times.")
+    other = Reference.render(tokenizer, Reference.QUESTION)
     free = SamplingParams(temperature=0, max_tokens=8)
     penalized = SamplingParams(temperature=0, max_tokens=8, repetition_penalty=100.0)
     alone = llm.generate(prompt, penalized)[0]

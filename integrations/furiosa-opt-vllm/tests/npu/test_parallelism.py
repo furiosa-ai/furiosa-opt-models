@@ -3,8 +3,8 @@
 from typing import TYPE_CHECKING
 
 import pytest
-from conftest import bind_chips, leased_llm, row_of
-from integrations.conftest import open_chips
+from conftest import leased_llm, row_of
+from integrations.conftest import Device
 
 if TYPE_CHECKING:
     from conftest import Options
@@ -32,7 +32,7 @@ def test_replicas_preserve_tokens(options: "Options") -> None:
         expected = [output.outputs[0].token_ids for output in llm.generate(prompts, params)]
 
     async def generate() -> list[list[int]]:
-        with open_chips(2) as held, bind_chips(held):
+        with Device.open(2) as device, device.bind():
             engine = AsyncLLM.from_engine_args(
                 AsyncEngineArgs(**options | single, data_parallel_size=2)
             )

@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
-from conftest import bind_chips, leased_llm, revision_of
-from integrations.conftest import open_chips
+from conftest import leased_llm, revision_of
+from integrations.conftest import Device
 
 if TYPE_CHECKING:
     import torch
@@ -126,7 +126,7 @@ def test_encoder_embeds_each_item_as_transformers_does(
             )
             return host(vision), host(audio)
 
-        with open_chips(1) as held, bind_chips(held):
+        with Device.open(1) as device, device.bind():
             try:
                 return run()
             finally:
