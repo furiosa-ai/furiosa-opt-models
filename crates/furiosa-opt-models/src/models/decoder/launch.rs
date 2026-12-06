@@ -145,7 +145,7 @@ pub type Layer<A = ()> = ((Front, (), ()), A);
 
 /// The state of a launch's layers: the cache, whose blocks hold each layer's as an equal range in
 /// layer order, so a layer selects its range by an entry, then the layers' slots `L`.
-pub type Stack<'b, L> = (&'b mut Blocks<KvHeads, Head>, L);
+pub type Stack<'b, L, D = bf16> = (&'b mut Blocks<KvHeads, Head, D>, L);
 
 /// A launch's body's state: the hidden rows the embedding writes and the layers' state `L`, a
 /// [`Stack`], then the final norm's, which holds none.

@@ -1,5 +1,5 @@
-use super::Attention;
 use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
+use super::{Attention, CacheFetch};
 use crate::Module;
 use crate::ops::index::gather::Gather;
 use crate::tensor::cache::Block;
@@ -629,6 +629,7 @@ impl<
     H,
     S,
     Env: Copy,
+    D: CacheFetch,
 >
     Module<
         (
@@ -638,7 +639,7 @@ impl<
                 &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
             ),
             (&Invocation<Sequences, W>, usize),
-            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+            (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
             &mut append::Output<KvHeads, Groups, Head, All>,
             ((&H, &mut S), usize),
         ),
@@ -662,7 +663,7 @@ where
                 &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
             ),
             (&Invocation<Sequences, W>, usize),
-            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+            (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
             &mut append::Output<KvHeads, Groups, Head, All>,
             ((&H, &mut S), usize),
         ),
