@@ -4,7 +4,8 @@ from pathlib import Path
 from typing import Final
 
 import pytest
-from conftest import refusal, revision_of
+from conftest import refusal
+from integrations.conftest import INVENTORY
 from pydantic import ValidationError
 from transformers import AutoConfig
 from vllm.engine.arg_utils import EngineArgs
@@ -37,7 +38,7 @@ def test_refuses_multimodal(tmp_path: Path) -> None:
     engine lists only its media encoder; a load of the media encoder alone is admitted."""
     AutoConfig.from_pretrained(
         "unsloth/gemma-4-12b-it-NVFP4",
-        revision=revision_of("unsloth/gemma-4-12b-it-NVFP4"),
+        revision=INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
     ).save_pretrained(tmp_path)
     checkpoint = engine.Checkpoint(tmp_path)
     with pytest.raises(NotImplementedError, match="a media encoder loads alone"):
@@ -74,11 +75,11 @@ def test_refuses_lora_settings(served: Path, option: str, value: object) -> None
     [
         (
             "furiosa-ai/Qwen3-8B-FP8",
-            revision_of("furiosa-ai/Qwen3-8B-FP8"),
+            INVENTORY.revisions["furiosa-ai/Qwen3-8B-FP8"],
             None,
             NO_ADAPTER.format("8B"),
         ),
-        (MODEL, revision_of(MODEL), "fp8_per_tensor", NO_ADAPTER.format("0.6B")),
+        (MODEL, INVENTORY.revisions[MODEL], "fp8_per_tensor", NO_ADAPTER.format("0.6B")),
     ],
     ids=["block-scaled", "quantized"],
 )

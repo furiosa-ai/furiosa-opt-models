@@ -4,8 +4,8 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from conftest import Row, leased_llm, row_of
-from integrations.conftest import Inventory
+from conftest import leased_llm
+from integrations.conftest import INVENTORY, Row, Session
 
 if TYPE_CHECKING:
     import torch
@@ -16,11 +16,11 @@ WITNESS = "Qwen/Qwen3-Embedding-0.6B"
 PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 
 
-def rows_for(name: str, rows: list[Row]) -> list[Row]:
+def rows_for(name: str, rows: list[Row], session: Session) -> list[Row]:
     """Run accuracy over unique signatures (`--all-models` runs all); features on one witness."""
     if name == "test_embeddings_match_transformers":
-        return Inventory.select(rows)
-    return [row_of(WITNESS)]
+        return session.select(rows)
+    return [INVENTORY.row(WITNESS)]
 
 
 @pytest.fixture(scope="module")

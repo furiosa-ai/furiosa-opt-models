@@ -6,8 +6,9 @@ from typing import ClassVar
 from urllib.error import HTTPError
 
 import pytest
+from integrations.conftest import INVENTORY
 from pydantic import BaseModel, ConfigDict
-from test_server import Chips, revision_of
+from test_server import Chips
 from test_server import chips as chips
 from test_server import plugin as plugin
 
@@ -36,7 +37,12 @@ def server(
         flags.append("--enable-weights-cpu-backup")
     with device.serve(
         tmp_path_factory,
-        {"id": CHECKPOINT, "revision": revision_of(CHECKPOINT), "task": "text", "flags": flags},
+        {
+            "id": CHECKPOINT,
+            "revision": INVENTORY.revisions[CHECKPOINT],
+            "task": "text",
+            "flags": flags,
+        },
     ) as send:
         yield send
 

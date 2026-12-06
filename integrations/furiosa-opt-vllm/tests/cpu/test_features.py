@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 from conftest import (
-    Row,
     chips_for_flags,
     chips_for_options,
     parse_flags,
@@ -15,6 +14,7 @@ from conftest import (
     prefix_caching_enabled,
     stop,
 )
+from integrations.conftest import INVENTORY, Row
 from integrations.features import Collector
 from pydantic import ValidationError
 
@@ -71,12 +71,14 @@ def test_refuses_unknown() -> None:
 
 
 def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:
-    """Nightly collection wires FP8/NVFP4 marks to `test_greedy_matches` without marking BF16."""
+    """Nightly collection runs every text checkpoint and marks only FP8/NVFP4 ones quantized."""
     items = Collector.collect(
         [Path(__file__).resolve().parents[1] / "npu/test_generation.py"],
         tmp_path / "collected.json",
     )
     Collector.assert_quantized(items, "test_greedy_matches")
+    greedy = {item.row_id for item in items if item.name == "test_greedy_matches"}
+    assert greedy == {row["id"] for row in INVENTORY.task("text")}, greedy
     assert any(
         item.name == "test_prefix_cache"
         and not item.skipped

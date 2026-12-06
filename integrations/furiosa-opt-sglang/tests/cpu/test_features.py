@@ -2,12 +2,12 @@
 
 from pathlib import Path
 
+from integrations.conftest import INVENTORY
 from integrations.features import Collector
 
 
 def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:
-    """Nightly collection wires FP8/NVFP4 marks to batch-invariance and greedy-match tests without
-    marking BF16."""
+    """Nightly collection runs every text checkpoint and marks only FP8/NVFP4 ones quantized."""
     npu = Path(__file__).resolve().parents[1] / "npu"
     items = Collector.collect(
         [npu / "test_server_features.py", npu / "test_server.py"],
@@ -15,6 +15,8 @@ def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:
     )
     Collector.assert_quantized(items, "test_tokens_keep_bits")
     Collector.assert_quantized(items, "test_greedy_matches")
+    greedy = {item.row_id for item in items if item.name == "test_greedy_matches"}
+    assert greedy == {row["id"] for row in INVENTORY.task("text")}, greedy
     assert any(
         item.name == "test_embeddings_match_transformers"
         and not item.skipped

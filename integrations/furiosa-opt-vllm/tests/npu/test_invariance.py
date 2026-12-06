@@ -7,7 +7,8 @@ from array import array
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import leased_llm, revision_of
+from conftest import leased_llm
+from integrations.conftest import INVENTORY
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 
@@ -43,7 +44,7 @@ def llm(request: pytest.FixtureRequest) -> Generator[LLM]:
         patch.setenv("VLLM_BATCH_INVARIANT", "1")
         with leased_llm(
             model="Qwen/Qwen3-0.6B",
-            revision=revision_of("Qwen/Qwen3-0.6B"),
+            revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"],
             runner=runner,
             convert=convert,
             dtype="bfloat16",

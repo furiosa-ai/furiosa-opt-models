@@ -4,8 +4,8 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from conftest import Row, leased_llm, row_of
-from integrations.conftest import Inventory
+from conftest import leased_llm
+from integrations.conftest import INVENTORY, Row, Session
 from integrations.reference import GreedyCache, Reference
 
 if TYPE_CHECKING:
@@ -18,11 +18,11 @@ BUDGET = 32
 """Tokens per scheduler step; a prompt longer than this is prefilled in chunks."""
 
 
-def rows_for(name: str, rows: list[Row]) -> list[Row]:
+def rows_for(name: str, rows: list[Row], session: Session) -> list[Row]:
     """Run greedy accuracy over unique signatures (`--all-models` runs all); features on witness."""
     if name == "test_greedy_matches":
-        return Inventory.select(rows)
-    return [row_of(WITNESS)]
+        return session.select(rows)
+    return [INVENTORY.row(WITNESS)]
 
 
 @pytest.fixture(scope="module")
@@ -87,6 +87,7 @@ def test_greedy_matches(
     llm: "LLM",
     config: "PretrainedConfig",
     tokenizer: "PreTrainedTokenizerBase",
+    pytestconfig: pytest.Config,
 ) -> None:
     """Greedy token output agrees with the reference within BF16 top-score rounding."""
     from vllm import SamplingParams
@@ -97,7 +98,7 @@ def test_greedy_matches(
     prompt_ids = tokenizer(prompt).input_ids
     checkpoint = row["id"]
     revision = row.get("revision")
-    GreedyCache.default().verify(
+    GreedyCache.of(Session.of(pytestconfig)).verify(
         checkpoint,
         prompt_ids,
         actual.outputs[0].token_ids,

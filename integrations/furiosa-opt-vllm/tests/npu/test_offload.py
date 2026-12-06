@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import leased_llm, post, revision_of, serve
+from conftest import leased_llm, post, serve
+from integrations.conftest import INVENTORY
 from test_preemption import CHECKPOINT, CONTEXT, PREEMPTED, counter, greedy
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
@@ -40,7 +41,7 @@ LOADED: Final = "vllm:kv_offload_load_bytes"
 SERVED: Final = [
     CHECKPOINT,
     "--revision",
-    revision_of(CHECKPOINT),
+    INVENTORY.revisions[CHECKPOINT],
     "--dtype",
     "bfloat16",
     "--generation-config",
@@ -154,7 +155,7 @@ def test_reloads_part_of_a_chunk(
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     with leased_llm(
         CHECKPOINT,
-        revision=revision_of(CHECKPOINT),
+        revision=INVENTORY.revisions[CHECKPOINT],
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=160,
@@ -181,7 +182,7 @@ def sequential(offloading: float | None = None) -> AbstractContextManager[LLM]:
     """One-request-at-a-time engine on 12 cache blocks with optional host offloading."""
     return leased_llm(
         CHECKPOINT,
-        revision=revision_of(CHECKPOINT),
+        revision=INVENTORY.revisions[CHECKPOINT],
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=12 * BLOCK,
@@ -246,7 +247,7 @@ def test_keeps_preempted_requests(
     ) -> AbstractContextManager[LLM]:
         return leased_llm(
             CHECKPOINT,
-            revision=revision_of(CHECKPOINT),
+            revision=INVENTORY.revisions[CHECKPOINT],
             dtype="bfloat16",
             generation_config="vllm",
             max_model_len=CONTEXT,

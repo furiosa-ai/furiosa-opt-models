@@ -3,8 +3,8 @@
 from typing import TYPE_CHECKING
 
 import pytest
-from conftest import leased_llm, row_of
-from integrations.conftest import Device
+from conftest import leased_llm
+from integrations.conftest import INVENTORY, Device
 
 if TYPE_CHECKING:
     from conftest import Options
@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 @pytest.mark.feature("Data parallelism")
 @pytest.mark.parametrize(
     "row",
-    [row_of("Qwen/Qwen3-0.6B")],
+    [INVENTORY.row("Qwen/Qwen3-0.6B")],
     ids=["Qwen/Qwen3-0.6B"],
     scope="module",
 )
@@ -55,7 +55,7 @@ def test_replicas_preserve_tokens(options: "Options") -> None:
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 @pytest.mark.parametrize(
     "row",
-    [row_of("Qwen/Qwen3-0.6B")],
+    [INVENTORY.row("Qwen/Qwen3-0.6B")],
     ids=["Qwen/Qwen3-0.6B"],
     scope="module",
 )

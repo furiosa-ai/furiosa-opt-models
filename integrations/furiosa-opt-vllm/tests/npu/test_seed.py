@@ -6,7 +6,8 @@ from __future__ import annotations
 from typing import Final
 
 import pytest
-from conftest import leased_llm, revision_of
+from conftest import leased_llm
+from integrations.conftest import INVENTORY
 from vllm import SamplingParams
 
 CHECKPOINT: Final = "Qwen/Qwen3-0.6B"
@@ -17,7 +18,7 @@ def sample(seed: int) -> list[list[int]]:
     """Each prompt's tokens, sampled without a request seed by a server started with `seed`."""
     with leased_llm(
         CHECKPOINT,
-        revision=revision_of(CHECKPOINT),
+        revision=INVENTORY.revisions[CHECKPOINT],
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=256,

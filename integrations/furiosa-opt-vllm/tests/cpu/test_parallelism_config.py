@@ -3,7 +3,7 @@
 from typing import Any
 
 import pytest
-from conftest import revision_of
+from integrations.conftest import INVENTORY
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -24,7 +24,7 @@ def test_refuses_parallelism_at_startup(options: dict[str, Any], refused: str) -
 
     arguments = EngineArgs(
         model="Qwen/Qwen3-0.6B",
-        revision=revision_of("Qwen/Qwen3-0.6B"),
+        revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"],
         dtype="bfloat16",
         **options,
     )
@@ -40,7 +40,7 @@ def test_runs_each_data_parallel_replica_in_one_process() -> None:
 
     arguments = EngineArgs(
         model="Qwen/Qwen3-0.6B",
-        revision=revision_of("Qwen/Qwen3-0.6B"),
+        revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"],
         dtype="bfloat16",
         data_parallel_size=2,
     )

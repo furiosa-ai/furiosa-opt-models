@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from conftest import leased_llm, revision_of
+from conftest import leased_llm
+from integrations.conftest import INVENTORY
 
 if TYPE_CHECKING:
     from vllm import LLM
@@ -37,7 +38,7 @@ def adapters(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     from transformers import AutoModelForCausalLM
 
     directory = tmp_path_factory.mktemp("adapters")
-    base = snapshot_download(MODEL, revision=revision_of(MODEL))
+    base = snapshot_download(MODEL, revision=INVENTORY.revisions[MODEL])
     forms = {
         # An update grows as alpha / r times sqrt(r): alpha 45 at rank 32 keeps rank 16's size.
         "full": LoraConfig(r=32, lora_alpha=45, target_modules=ATTENTION + MLP),
@@ -60,7 +61,7 @@ def llm() -> Generator["LLM"]:
     """Two adapter slots and three loaded adapters, as many as the checkpoints."""
     with leased_llm(
         model=MODEL,
-        revision=revision_of(MODEL),
+        revision=INVENTORY.revisions[MODEL],
         dtype="bfloat16",
         max_model_len=2048,
         generation_config="vllm",
@@ -94,11 +95,11 @@ def assert_peft_greedy(tokens: list[int], adapter: Path | None) -> None:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     reference = AutoModelForCausalLM.from_pretrained(
-        MODEL, revision=revision_of(MODEL), dtype=torch.float32
+        MODEL, revision=INVENTORY.revisions[MODEL], dtype=torch.float32
     )
     if adapter is not None:
         reference = PeftModel.from_pretrained(reference, str(adapter)).merge_and_unload()
-    context = AutoTokenizer.from_pretrained(MODEL, revision=revision_of(MODEL))(
+    context = AutoTokenizer.from_pretrained(MODEL, revision=INVENTORY.revisions[MODEL])(
         PROMPT, return_tensors="pt"
     ).input_ids
     with torch.inference_mode():

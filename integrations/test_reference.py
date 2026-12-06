@@ -102,17 +102,14 @@ def test_greedy_cache_root_follows_override_and_xdg_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cache directory follows `--references`, then `XDG_CACHE_HOME`, then `~/.cache`."""
-    monkeypatch.setattr(Session, "current", Session())
     expected_home = Path.home() / ".cache/furiosa-opt-models/references/greedy-cache"
     monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
-    assert GreedyCache.default().root == Path("/xdg/furiosa-opt-models/references/greedy-cache")
+    assert GreedyCache.of(Session()).root == Path("/xdg/furiosa-opt-models/references/greedy-cache")
     monkeypatch.setenv("XDG_CACHE_HOME", "")
-    assert GreedyCache.default().root == expected_home
+    assert GreedyCache.of(Session()).root == expected_home
     monkeypatch.delenv("XDG_CACHE_HOME")
-    assert GreedyCache.default().root == expected_home
-    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
-    monkeypatch.setattr(Session, "current", Session(references=Path("/refs")))
-    assert GreedyCache.default().root == Path("/refs/greedy-cache")
+    assert GreedyCache.of(Session()).root == expected_home
+    assert GreedyCache.of(Session(references=Path("/refs"))).root == Path("/refs/greedy-cache")
 
 
 def test_cached_greedy_verifies_hits_and_rejects_mismatches_without_loading(

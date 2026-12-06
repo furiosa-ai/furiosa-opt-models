@@ -7,9 +7,10 @@ from typing import Final, Literal, NotRequired
 import pytest
 import torch
 from huggingface_hub import snapshot_download
+from integrations.conftest import INVENTORY, Session
 from integrations.reference import GreedyCache
 from pydantic import JsonValue, TypeAdapter
-from test_server import Chips, revision_of
+from test_server import Chips
 from test_server import chips as chips
 from test_server import plugin as plugin
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
@@ -65,7 +66,12 @@ def test_refuses_extension_at_startup(
     flags = ["--json-model-override-args", json.dumps(dynamic)]
     log = chips.refusal(
         tmp_path_factory,
-        {"id": CHECKPOINT, "revision": revision_of(CHECKPOINT), "task": "text", "flags": flags},
+        {
+            "id": CHECKPOINT,
+            "revision": INVENTORY.revisions[CHECKPOINT],
+            "task": "text",
+            "flags": flags,
+        },
     )
     refusals = [line for line in log.splitlines() if "furiosa-opt-sglang " in line]
     assert any('rope_type "dynamic"' in line for line in refusals), refusals
@@ -96,12 +102,13 @@ def test_extended_context_matches_transformers(
     scaling: Scaling,
     source: Literal["override", "config"],
     reference_scaling: Scaling,
+    pytestconfig: pytest.Config,
 ) -> None:
     """Greedy tokens past the declared positions are within 5% of Transformers' top probability."""
     fields = FIELDS.validate_json(json.dumps(scaling))
     reference_overrides = FIELDS.validate_json(json.dumps(reference_scaling))
     flags = ["--context-length", "131072", "--chunked-prefill-size", "2048"]
-    revision = revision_of(CHECKPOINT)
+    revision = INVENTORY.revisions[CHECKPOINT]
     if source == "override":
         served, served_revision = CHECKPOINT, revision
         flags += ["--json-model-override-args", json.dumps(scaling)]
@@ -141,7 +148,7 @@ def test_extended_context_matches_transformers(
             CHECKPOINT, revision=revision, config=config, dtype=torch.bfloat16
         )
 
-    GreedyCache.default().verify(
+    GreedyCache.of(Session.of(pytestconfig)).verify(
         CHECKPOINT,
         ids,
         generated,

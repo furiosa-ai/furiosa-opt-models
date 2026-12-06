@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import leased_llm, revision_of
+from conftest import leased_llm
+from integrations.conftest import INVENTORY
 from transformers import PreTrainedTokenizerBase
 from typing_extensions import override
 from vllm import LLM, SamplingParams
@@ -88,7 +89,7 @@ def llm() -> Generator[LLM]:
         patch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
         with leased_llm(
             CHECKPOINT,
-            revision=revision_of(CHECKPOINT),
+            revision=INVENTORY.revisions[CHECKPOINT],
             dtype="bfloat16",
             generation_config="vllm",
             max_model_len=1024,

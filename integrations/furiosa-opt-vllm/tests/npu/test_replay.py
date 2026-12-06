@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import leased_llm, revision_of
+from conftest import leased_llm
+from integrations.conftest import INVENTORY
 from transformers import PreTrainedTokenizerBase
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
@@ -47,7 +48,7 @@ def test_scores_trace(tokenizer: PreTrainedTokenizerBase, prompt: list[int]) -> 
     trace = tokenizer.encode(" banana kiwi mango", add_special_tokens=False)
     with leased_llm(
         CHECKPOINT,
-        revision=revision_of(CHECKPOINT),
+        revision=INVENTORY.revisions[CHECKPOINT],
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=1024,
@@ -82,7 +83,7 @@ def test_reports_support(prompt: list[int]) -> None:
     """Each sampling mask equals processed support and includes the generated token."""
     with leased_llm(
         CHECKPOINT,
-        revision=revision_of(CHECKPOINT),
+        revision=INVENTORY.revisions[CHECKPOINT],
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=1024,

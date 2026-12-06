@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import pytest
-from conftest import leased_llm, revision_of
+from conftest import leased_llm
+from integrations.conftest import INVENTORY
 from test_sleep import BLOCKS, CHECKPOINT, answers
 
 
@@ -13,7 +14,7 @@ def test_refuses_sleep_without_sleep_mode() -> None:
     server without it releases nothing and answers as before once its scheduling resumes."""
     with leased_llm(
         CHECKPOINT,
-        revision=revision_of(CHECKPOINT),
+        revision=INVENTORY.revisions[CHECKPOINT],
         dtype="bfloat16",
         max_model_len=512,
         num_gpu_blocks_override=BLOCKS,

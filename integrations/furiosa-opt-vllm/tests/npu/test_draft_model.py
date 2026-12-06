@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 import torch
-from conftest import leased_llm, revision_of
-from integrations.conftest import Device
+from conftest import leased_llm
+from integrations.conftest import INVENTORY, Device
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
@@ -64,13 +64,13 @@ def config() -> VllmConfig:
     """A Qwen3-0.6B target that Qwen3-0.6B drafts for from the chips the target leaves free."""
     return EngineArgs(
         model="Qwen/Qwen3-0.6B",
-        revision=revision_of("Qwen/Qwen3-0.6B"),
+        revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"],
         dtype="bfloat16",
         max_model_len=2048,
         speculative_config={
             "method": "draft_model",
             "model": "Qwen/Qwen3-0.6B",
-            "revision": revision_of("Qwen/Qwen3-0.6B"),
+            "revision": INVENTORY.revisions["Qwen/Qwen3-0.6B"],
             "num_speculative_tokens": 3,
         },
     ).create_engine_config()
@@ -114,7 +114,9 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
         max_num_blocks_per_req=[128],
     )
     drafting = Drafting(Drafter.load(draft, standalone), 256, runner.requests)
-    match AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B")):
+    match AutoTokenizer.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+    ):
         case PreTrainedTokenizerBase() as tokenizer:
             text = tokenizer.encode(
                 "Repeat this exactly: The quick brown fox jumps over the lazy dog.\n"
@@ -200,7 +202,7 @@ def test_refuses_another_vocabulary(draft: Draft) -> None:
     vocabulary is not Qwen3-0.6B's."""
     config = EngineArgs(
         model="Qwen/Qwen3-Embedding-0.6B",
-        revision=revision_of("Qwen/Qwen3-Embedding-0.6B"),
+        revision=INVENTORY.revisions["Qwen/Qwen3-Embedding-0.6B"],
         runner="pooling",
         convert="embed",
         dtype="bfloat16",
@@ -219,7 +221,7 @@ def baseline() -> list[int]:
     """The target's greedy tokens without drafts, from an engine that releases its chip first."""
     with leased_llm(
         model="Qwen/Qwen3-1.7B",
-        revision=revision_of("Qwen/Qwen3-1.7B"),
+        revision=INVENTORY.revisions["Qwen/Qwen3-1.7B"],
         dtype="bfloat16",
         max_model_len=2048,
         max_num_seqs=2,
@@ -237,7 +239,7 @@ def baseline() -> list[int]:
 def llm(_baseline: list[int]) -> Generator[LLM]:
     with leased_llm(
         model="Qwen/Qwen3-1.7B",
-        revision=revision_of("Qwen/Qwen3-1.7B"),
+        revision=INVENTORY.revisions["Qwen/Qwen3-1.7B"],
         dtype="bfloat16",
         max_model_len=2048,
         max_num_seqs=2,
@@ -247,7 +249,7 @@ def llm(_baseline: list[int]) -> Generator[LLM]:
         speculative_config={
             "method": "draft_model",
             "model": "Qwen/Qwen3-0.6B",
-            "revision": revision_of("Qwen/Qwen3-0.6B"),
+            "revision": INVENTORY.revisions["Qwen/Qwen3-0.6B"],
             "num_speculative_tokens": 3,
         },
     ) as llm:

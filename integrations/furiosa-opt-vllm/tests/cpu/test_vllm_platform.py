@@ -3,7 +3,7 @@ from typing import Final, Literal, TypedDict, get_args
 
 import pytest
 import torch
-from conftest import revision_of
+from integrations.conftest import INVENTORY
 from pydantic import ValidationError
 from transformers import (
     AutoConfig,
@@ -329,7 +329,7 @@ def test_refuses_offloading_on_an_encoder_only_instance(tmp_path: Path) -> None:
     attention."""
     AutoConfig.from_pretrained(
         "unsloth/gemma-4-12b-it-NVFP4",
-        revision=revision_of("unsloth/gemma-4-12b-it-NVFP4"),
+        revision=INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
     ).save_pretrained(tmp_path)
     producer = ECTransferConfig(ec_connector="ECExampleConnector", ec_role="ec_producer")
     arguments = EngineArgs(
@@ -649,7 +649,7 @@ def test_refuses_an_unquantizable_checkpoint_before_its_download(
     monkeypatch.setattr(checkpoint, "checkout", download)
     arguments = EngineArgs(
         model="Qwen/Qwen3-8B",
-        revision=revision_of("Qwen/Qwen3-8B"),
+        revision=INVENTORY.revisions["Qwen/Qwen3-8B"],
         dtype="bfloat16",
         skip_tokenizer_init=True,
         quantization="fp8_per_tensor",
@@ -683,7 +683,9 @@ def test_refuses_experts(tmp_path: Path) -> None:
 @pytest.mark.parametrize("named", [None, "fp8"], ids=["detected", "named"])
 def test_keeps_quantization(named: QuantizationMethods | None, tmp_path: Path) -> None:
     """Checkpoint quantization remains accepted whether detected or explicitly named."""
-    config = AutoConfig.from_pretrained("Qwen/Qwen3-8B", revision=revision_of("Qwen/Qwen3-8B"))
+    config = AutoConfig.from_pretrained(
+        "Qwen/Qwen3-8B", revision=INVENTORY.revisions["Qwen/Qwen3-8B"]
+    )
     config.quantization_config = {
         "quant_method": "fp8",
         "activation_scheme": "dynamic",

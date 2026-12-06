@@ -4,7 +4,8 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
 import pytest
-from conftest import Options, Row, leased_llm, row_of
+from conftest import Options, leased_llm
+from integrations.conftest import INVENTORY, Row, Session
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.sampling_params import RequestOutputKind
@@ -20,10 +21,10 @@ DRAFTED = "vllm:spec_decode_num_draft_tokens"
 ACCEPTED = "vllm:spec_decode_num_accepted_tokens"
 
 
-def rows_for(name: str, rows: list[Row]) -> list[Row]:
+def rows_for(name: str, rows: list[Row], session: Session) -> list[Row]:
     """Run speculative decoding contracts on one witness checkpoint."""
-    del name, rows
-    return [row_of(WITNESS)]
+    del name, rows, session
+    return [INVENTORY.row(WITNESS)]
 
 
 class Ngram(TypedDict):

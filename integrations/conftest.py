@@ -8,9 +8,10 @@ import sys
 import time
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path, PurePath
-from typing import ClassVar, Final, TypeVar, cast, final
+from typing import ClassVar, Final, NotRequired, TypedDict, TypeVar, cast, final
 
 import pytest
 
@@ -125,79 +126,86 @@ class Device:
                 os.environ["FURIOSA_VISIBLE_CHIPS"] = previous
 
 
+class Task(TypedDict, total=False):
+    """The flags every row of a task documents."""
+
+    serve: list[str]
+
+
+class Row(TypedDict):
+    """A served checkpoint and the task its tests serve."""
+
+    id: str
+    architecture: str
+    task: str
+    revision: str
+    serve: NotRequired[list[str]]
+    download: NotRequired[list[str]]
+    reference: NotRequired[str]
+    chat: NotRequired[bool]
+    thinking: NotRequired[bool]
+    tools: NotRequired[str]
+    quantization: NotRequired[dict[str, list[str]]]
+
+
+class Fixture(TypedDict):
+    """An ancillary test checkpoint."""
+
+    id: str
+    revision: str
+    download: NotRequired[list[str]]
+
+
 @dataclass(frozen=True)
 class Inventory:
-    """Shared view of `docs/models/inventory.json`."""
+    """The checkpoints `docs/models/inventory.json` pins."""
 
     PATH: ClassVar[Path] = REPO_ROOT / "docs/models/inventory.json"
 
-    tasks: Mapping[str, Mapping[str, object]]
-    models: tuple[dict[str, object], ...]
-    fixtures: tuple[dict[str, object], ...]
+    tasks: Mapping[str, Task]
+    models: tuple[Row, ...]
+    fixtures: tuple[Fixture, ...]
 
     @classmethod
     def load(cls, path: Path = PATH) -> Inventory:
         raw = cast("dict[str, object]", json.loads(path.read_text()))
-        tasks = cast("Mapping[str, Mapping[str, object]]", raw.get("tasks", {}))
-        models = tuple(cast("list[dict[str, object]]", raw.get("models", [])))
-        fixtures = tuple(cast("list[dict[str, object]]", raw.get("fixtures", [])))
-        return cls(tasks=tasks, models=models, fixtures=fixtures)
+        return cls(
+            tasks=cast("Mapping[str, Task]", raw.get("tasks", {})),
+            models=tuple(cast("list[Row]", raw.get("models", []))),
+            fixtures=tuple(cast("list[Fixture]", raw.get("fixtures", []))),
+        )
 
-    def revision(self, checkpoint: str) -> str:
-        """Pinned commit SHA for `checkpoint` across models and test fixtures."""
-        for entry in (*self.models, *self.fixtures):
-            if entry.get("id") == checkpoint and isinstance((rev := entry.get("revision")), str):
-                return rev
+    @cached_property
+    def revisions(self) -> Mapping[str, str]:
+        """The commit SHA pinned for each checkpoint, a model or a fixture."""
+        return {entry["id"]: entry["revision"] for entry in (*self.models, *self.fixtures)}
+
+    def row(self, checkpoint: str) -> Row:
+        """The model row of `checkpoint`."""
+        for row in self.models:
+            if row["id"] == checkpoint:
+                return row
         raise KeyError(checkpoint)
 
-    def row(self, checkpoint: str) -> dict[str, object]:
-        """Inventory model row for `checkpoint`."""
-        for entry in self.models:
-            if entry.get("id") == checkpoint:
-                return entry
-        raise KeyError(checkpoint)
-
-    def task(self, name: str) -> list[dict[str, object]]:
-        """Model rows belonging to `name`."""
-        return [entry for entry in self.models if entry.get("task") == name]
+    def task(self, name: str) -> list[Row]:
+        """The model rows of task `name`."""
+        return [row for row in self.models if row["task"] == name]
 
     def quantized(self) -> frozenset[str]:
-        """Model IDs declaring a quantization configuration."""
-        return frozenset(
-            row_id
-            for entry in self.models
-            if entry.get("quantization") and isinstance((row_id := entry.get("id")), str)
-        )
+        """The models that declare a quantization."""
+        return frozenset(row["id"] for row in self.models if row.get("quantization"))
 
     def nonquantized(self) -> frozenset[str]:
-        """Model IDs without a quantization configuration."""
-        return frozenset(
-            row_id
-            for entry in self.models
-            if not entry.get("quantization") and isinstance((row_id := entry.get("id")), str)
-        )
+        """The models that declare no quantization."""
+        return frozenset(row["id"] for row in self.models if not row.get("quantization"))
 
     @staticmethod
     def signature(row: Mapping[str, object]) -> str:
-        """Canonical `(architecture, quantization, serve)` signature for an inventory row."""
+        """The `(architecture, quantization, serve)` a row's kernels and server depend on."""
         return json.dumps(
             [row.get("architecture"), row.get("quantization"), row.get("serve", [])],
             sort_keys=True,
         )
-
-    @staticmethod
-    def select(rows: Sequence[RowT], *, all_models: bool | None = None) -> list[RowT]:
-        """Every row when `--all-models` is active, else the first row per unique signature."""
-        if Session.current.all_models if all_models is None else all_models:
-            return list(rows)
-        seen: set[str] = set()
-        selected: list[RowT] = []
-        for entry in rows:
-            key = Inventory.signature(entry)
-            if key not in seen:
-                seen.add(key)
-                selected.append(entry)
-        return selected
 
 
 INVENTORY: Final = Inventory.load()
@@ -205,43 +213,31 @@ INVENTORY: Final = Inventory.load()
 
 @dataclass(frozen=True)
 class Session:
-    """Active pytest CLI options shared across test modules."""
+    """The options a pytest run was started with."""
 
     all_models: bool = False
-    references: Path | None = None
-    current: ClassVar[Session]
-
-    @classmethod
-    def default_references(cls) -> Path:
-        """Default XDG cache directory for reference outputs."""
-        base = Path(xdg) if (xdg := os.environ.get("XDG_CACHE_HOME")) else Path.home() / ".cache"
-        return base / "furiosa-opt-models" / "references"
-
-    @classmethod
-    def configure(cls, config: pytest.Config) -> Session:
-        """Read Furiosa CLI options from `config` and store them as the active session."""
-        raw: object = config.getoption("--references", default=None)
-        session = cls(
-            all_models=bool(config.getoption("--all-models", default=False)),
-            references=Path(raw) if isinstance(raw, (Path, str)) else None,
+    references: Path = field(
+        default_factory=lambda: (
+            Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+            / "furiosa-opt-models/references"
         )
-        cls.current = session
-        return session
+    )
 
     @classmethod
-    def references_dir(cls, config: pytest.Config | None = None) -> Path:
-        """Configured `--references` directory, or the XDG cache default."""
-        if config is not None:
-            raw: object = config.getoption("--references", default=None)
-            return Path(raw) if isinstance(raw, (Path, str)) else cls.default_references()
-        return (
-            cls.current.references
-            if cls.current.references is not None
-            else cls.default_references()
-        )
+    def of(cls, config: pytest.Config) -> Session:
+        """The session `config` describes."""
+        session = cls(all_models=bool(config.getoption("--all-models", default=False)))
+        references: Path | None = config.getoption("--references", default=None)
+        return session if references is None else replace(session, references=references)
 
-
-Session.current = Session()
+    def select(self, rows: Sequence[RowT]) -> list[RowT]:
+        """Every row under `--all-models`, else the first row of each signature."""
+        if self.all_models:
+            return list(rows)
+        first: dict[str, RowT] = {}
+        for row in rows:
+            _ = first.setdefault(Inventory.signature(row), row)
+        return list(first.values())
 
 
 @final
@@ -365,7 +361,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
-    _ = Session.configure(config)
     if not config.pluginmanager.hasplugin("xdist"):
         config.addinivalue_line(
             "markers", "xdist_group(name): run marked tests on one xdist worker"

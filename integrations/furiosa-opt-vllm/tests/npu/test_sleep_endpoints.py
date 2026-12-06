@@ -6,7 +6,8 @@ import urllib.request
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import post, revision_of, serve
+from conftest import post, serve
+from integrations.conftest import INVENTORY
 from pydantic import TypeAdapter
 from test_sleep import CHECKPOINT, PROMPTS
 
@@ -24,7 +25,7 @@ def server(tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
     arguments = [
         CHECKPOINT,
         "--revision",
-        revision_of(CHECKPOINT),
+        INVENTORY.revisions[CHECKPOINT],
         "--dtype",
         "bfloat16",
         "--enable-sleep-mode",

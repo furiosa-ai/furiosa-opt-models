@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from conftest import revision_of
+from integrations.conftest import INVENTORY
 from sglang.srt.server_args import ServerArgs, prepare_server_args
 from transformers import AutoConfig
 
@@ -117,7 +117,13 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
 def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     """Startup names the refused option, also when SGLang derives it from another flag."""
     arguments = prepare_server_args(
-        ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B"), *flags]
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            *flags,
+        ]
     )
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
@@ -134,7 +140,7 @@ def test_refuses_unserved_cache(dtype: str) -> None:
             "--model-path",
             "Qwen/Qwen3-1.7B",
             "--revision",
-            revision_of("Qwen/Qwen3-1.7B"),
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
             "--kv-cache-dtype",
             dtype,
         ]
@@ -158,7 +164,7 @@ STANDALONE = (
     "--speculative-draft-model-path",
     "Qwen/Qwen3-0.6B",
     "--speculative-draft-model-revision",
-    revision_of("Qwen/Qwen3-0.6B"),
+    INVENTORY.revisions["Qwen/Qwen3-0.6B"],
 )
 
 
@@ -166,7 +172,13 @@ def test_accepts_embedding_offload_options_without_the_offload() -> None:
     """The per-layer embedding offload's storage options take no effect while it is off."""
     flags = ["--ple-offload-backend", "file", "--ple-offload-dir", "/tmp/ple"]
     arguments = prepare_server_args(
-        ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B"), *flags]
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            *flags,
+        ]
     )
     arguments.resolve_once()
     assert arguments.resolved_dict()["ple_offload_dir"] == "/tmp/ple"
@@ -226,7 +238,7 @@ def test_refuses_hierarchical_cache(flags: tuple[str, ...], option: str, require
             "--model-path",
             "Qwen/Qwen3-1.7B",
             "--revision",
-            revision_of("Qwen/Qwen3-1.7B"),
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
             *HIERARCHICAL,
             *flags,
         ]
@@ -245,7 +257,7 @@ def test_refuses_sizing_hierarchical_cache_by_host_memory() -> None:
             "--model-path",
             "Qwen/Qwen3-1.7B",
             "--revision",
-            revision_of("Qwen/Qwen3-1.7B"),
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
             "--enable-hierarchical-cache",
         ]
     )
@@ -265,7 +277,7 @@ def test_refuses_recurrent_offloading() -> None:
             "--model-path",
             "Qwen/Qwen3-1.7B",
             "--revision",
-            revision_of("Qwen/Qwen3-1.7B"),
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
             *HIERARCHICAL,
         ]
     )
@@ -285,7 +297,7 @@ def test_accepts_hierarchical_cache_of_given_size(size: tuple[str, str]) -> None
             "--model-path",
             "Qwen/Qwen3-1.7B",
             "--revision",
-            revision_of("Qwen/Qwen3-1.7B"),
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
             "--enable-hierarchical-cache",
             *size,
         ]
@@ -339,7 +351,13 @@ def test_accepts_hierarchical_cache_of_given_size(size: tuple[str, str]) -> None
 def test_refuses_speculation(flags: tuple[str, ...], option: str, requirement: str) -> None:
     """Speculative options outside one chain a request are refused by name and reason."""
     arguments = prepare_server_args(
-        ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B"), *flags]
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            *flags,
+        ]
     )
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
@@ -350,7 +368,7 @@ def test_refuses_speculation(flags: tuple[str, ...], option: str, requirement: s
 def test_refuses_extension(tmp_path: Path) -> None:
     """The engine refuses a rotary scaling it does not compute before reading a weight."""
     config = AutoConfig.from_pretrained(
-        "Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B")
+        "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
     ).to_dict()
     config["rope_parameters"] = {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1000000.0}
     with pytest.raises(ValueError, match=r'rope_type "dynamic"'):

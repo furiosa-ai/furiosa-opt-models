@@ -14,16 +14,9 @@ from typing import Any, Final, NotRequired, TypedDict
 import pytest
 import torch
 from huggingface_hub import snapshot_download
+from integrations.conftest import INVENTORY
 from safetensors.torch import load, save
-from test_server import (
-    DEFAULT,
-    EMBEDDING_WITNESS,
-    TEXT_ALL,
-    TOP,
-    Chips,
-    revision_of,
-    served,
-)
+from test_server import DEFAULT, EMBEDDING_WITNESS, TEXT_ALL, TOP, Chips, served
 from test_server import chips as chips
 from test_server import plugin as plugin
 from test_server import server as serving
@@ -245,7 +238,7 @@ GENERATED: Final = 16
 def files(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A copy of the checkpoint, whose files the tests rewrite."""
     copy = tmp_path_factory.mktemp("checkpoint") / "Qwen3-0.6B"
-    _ = shutil.copytree(snapshot_download(SLEEPING, revision=revision_of(SLEEPING)), copy)
+    _ = shutil.copytree(snapshot_download(SLEEPING, revision=INVENTORY.revisions[SLEEPING]), copy)
     return copy
 
 
@@ -253,7 +246,7 @@ def files(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def swapped(files: Path, tokens: tuple[int, int]) -> Generator[None]:
     """The checkpoint's weight file with the token table rows of `tokens` swapped, until the block
     ends: weights of the same names and shapes that read each token as the other."""
-    [original] = Path(snapshot_download(SLEEPING, revision=revision_of(SLEEPING))).glob(
+    [original] = Path(snapshot_download(SLEEPING, revision=INVENTORY.revisions[SLEEPING])).glob(
         "*.safetensors"
     )
     tensors = load(original.read_bytes())
@@ -339,7 +332,7 @@ def test_releases_the_memory_of_each_tag(
     weights then load into theirs, taking no more than they freed."""
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    config = AutoConfig.from_pretrained(SLEEPING, revision=revision_of(SLEEPING))
+    config = AutoConfig.from_pretrained(SLEEPING, revision=INVENTORY.revisions[SLEEPING])
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
     # The distinct weights in BF16, a head tied to the token table once.
@@ -351,7 +344,7 @@ def test_releases_the_memory_of_each_tag(
     )
     row = {
         "id": SLEEPING,
-        "revision": revision_of(SLEEPING),
+        "revision": INVENTORY.revisions[SLEEPING],
         "task": "text",
         "flags": ["--enable-memory-saver"],
     }

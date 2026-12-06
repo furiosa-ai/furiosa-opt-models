@@ -4,7 +4,8 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from conftest import Row, leased_llm, row_of
+from conftest import leased_llm
+from integrations.conftest import INVENTORY, Row, Session
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -16,10 +17,10 @@ START, END = "<think>", "</think>"
 BUDGET = 4
 
 
-def rows_for(name: str, rows: list[Row]) -> list[Row]:
+def rows_for(name: str, rows: list[Row], session: Session) -> list[Row]:
     """Select one thinking-capable witness checkpoint."""
-    del name, rows
-    return [row_of(WITNESS)]
+    del name, rows, session
+    return [INVENTORY.row(WITNESS)]
 
 
 @pytest.fixture(scope="module")

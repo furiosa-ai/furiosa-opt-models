@@ -13,7 +13,7 @@ from typing import NamedTuple, cast
 
 import pytest
 from integrations import conftest
-from integrations.conftest import INVENTORY, REPO_ROOT, Device, GroupOrder, Inventory, Session
+from integrations.conftest import INVENTORY, REPO_ROOT, Device, GroupOrder, Session
 
 pytestmark = pytest.mark.cpu
 
@@ -335,10 +335,10 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
     """Default collection selects one row per signature; `--all-models` selects every row."""
     text_rows = INVENTORY.task("text")
     embed_rows = INVENTORY.task("embedding")
-    assert len(Inventory.select(text_rows, all_models=False)) == 6
-    assert len(Inventory.select(embed_rows, all_models=False)) == 1
-    assert len(Inventory.select(text_rows, all_models=True)) == len(text_rows)
-    assert INVENTORY.row("Qwen/Qwen3-0.6B")["revision"] == INVENTORY.revision("Qwen/Qwen3-0.6B")
+    assert len(Session().select(text_rows)) == 6
+    assert len(Session().select(embed_rows)) == 1
+    assert len(Session(all_models=True).select(text_rows)) == len(text_rows)
+    assert INVENTORY.row("Qwen/Qwen3-0.6B")["revision"] == INVENTORY.revisions["Qwen/Qwen3-0.6B"]
     assert "Qwen/Qwen3-0.6B" in INVENTORY.nonquantized()
     assert INVENTORY.quantized().isdisjoint(INVENTORY.nonquantized())
 
@@ -357,18 +357,20 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
         dedent(
             """
             import pytest
-            from integrations.conftest import Inventory
+            from integrations.conftest import Session
 
             ROWS = [
                 {"id": "a1", "architecture": "Qwen3ForCausalLM"},
                 {"id": "a2", "architecture": "Qwen3ForCausalLM"},
                 {"id": "b1", "architecture": "Llama", "quantization": {"weights": ["FP8"]}},
             ]
-            SELECTED = [row["id"] for row in Inventory.select(ROWS)]
 
-            @pytest.mark.parametrize("model_id", SELECTED)
+            def pytest_generate_tests(metafunc):
+                selected = Session.of(metafunc.config).select(ROWS)
+                metafunc.parametrize("model_id", [row["id"] for row in selected])
+
             def test_selected(model_id):
-                assert model_id in SELECTED
+                assert model_id
             """
         )
     )
@@ -413,11 +415,10 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
 
 def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`--references` overrides the XDG cache default for both config and cache callers."""
-    monkeypatch.setattr(Session, "current", Session())
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
-    assert Session.references_dir() == tmp_path / "xdg" / "furiosa-opt-models" / "references"
+    assert Session().references == tmp_path / "xdg" / "furiosa-opt-models" / "references"
     monkeypatch.delenv("XDG_CACHE_HOME")
-    assert Session.references_dir() == Path.home() / ".cache" / "furiosa-opt-models" / "references"
+    assert Session().references == Path.home() / ".cache" / "furiosa-opt-models" / "references"
 
     _ = (tmp_path / "conftest.py").write_text(
         dedent(
@@ -441,13 +442,13 @@ def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.M
             from integrations.reference import GreedyCache
 
             def test_report(request: pytest.FixtureRequest) -> None:
+                session = Session.of(request.config)
                 out = Path(os.environ["RESULT_PATH"])
                 _ = out.write_text(
                     json.dumps(
                         {
-                            "from_config": str(Session.references_dir(request.config)),
-                            "from_default": str(Session.references_dir()),
-                            "cache_dir": str(GreedyCache.default().root),
+                            "references": str(session.references),
+                            "cache": str(GreedyCache.of(session).root),
                         }
                     )
                 )
@@ -491,24 +492,21 @@ def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.M
     xdg = tmp_path / "xdg"
     expected_xdg = xdg / "furiosa-opt-models" / "references"
     assert run({"XDG_CACHE_HOME": str(xdg)}) == {
-        "from_config": str(expected_xdg),
-        "from_default": str(expected_xdg),
-        "cache_dir": str(expected_xdg / "greedy-cache"),
+        "references": str(expected_xdg),
+        "cache": str(expected_xdg / "greedy-cache"),
     }
 
     home = tmp_path / "home"
     expected_home = home / ".cache" / "furiosa-opt-models" / "references"
     assert run({"XDG_CACHE_HOME": None, "HOME": str(home)}) == {
-        "from_config": str(expected_home),
-        "from_default": str(expected_home),
-        "cache_dir": str(expected_home / "greedy-cache"),
+        "references": str(expected_home),
+        "cache": str(expected_home / "greedy-cache"),
     }
 
     explicit = tmp_path / "private-refs"
     assert run({"XDG_CACHE_HOME": str(xdg)}, "--references", str(explicit)) == {
-        "from_config": str(explicit),
-        "from_default": str(explicit),
-        "cache_dir": str(explicit / "greedy-cache"),
+        "references": str(explicit),
+        "cache": str(explicit / "greedy-cache"),
     }
 
 

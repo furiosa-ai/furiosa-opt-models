@@ -7,7 +7,8 @@ from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Final, Literal
 
 import pytest
-from conftest import leased_llm, revision_of
+from conftest import leased_llm
+from integrations.conftest import INVENTORY
 from transformers import PreTrainedTokenizerBase
 from vllm import LLM, PoolingRequestOutput, RequestOutput, SamplingParams
 from vllm.inputs import TokensPrompt
@@ -35,7 +36,7 @@ def start(*, blocks: int | None = None, budget: int = 64) -> AbstractContextMana
     `blocks` cache blocks if set."""
     return leased_llm(
         CHECKPOINT,
-        revision=revision_of(CHECKPOINT),
+        revision=INVENTORY.revisions[CHECKPOINT],
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=CONTEXT,

@@ -18,10 +18,10 @@ from contextlib import contextmanager, suppress
 from importlib import import_module
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Required, TypeVar
 
 import pytest
-from integrations.conftest import Device, Inventory, Session
+from integrations.conftest import INVENTORY, Device, Row, Session
 from integrations.features import FeatureTable
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
@@ -78,44 +78,6 @@ class Reference(NamedTuple):
         assert ((actual - expected).abs() <= bound).all(), (actual, expected, bound)
 
 
-class Task(TypedDict, total=False):
-    """The flags every row of a task documents."""
-
-    serve: list[str]
-
-
-class Row(TypedDict):
-    """A checkpoint of the inventory and the task its tests serve."""
-
-    id: str
-    architecture: str
-    task: str
-    revision: str
-    serve: NotRequired[list[str]]
-    download: NotRequired[list[str]]
-    reference: NotRequired[str]
-    chat: NotRequired[bool]
-    thinking: NotRequired[bool]
-    tools: NotRequired[str]
-    quantization: NotRequired[dict[str, list[str]]]
-
-
-class Fixture(TypedDict):
-    """An ancillary test checkpoint pinned in the inventory."""
-
-    id: str
-    revision: str
-    download: NotRequired[list[str]]
-
-
-class Schema(TypedDict):
-    """The inventory file's shape, with each row's fields typed."""
-
-    tasks: dict[str, Task]
-    models: list[Row]
-    fixtures: NotRequired[list[Fixture]]
-
-
 # Unknown flags fail the row's tests rather than reach `LLM` unchecked.
 @with_config(ConfigDict(extra="forbid"))
 class Options(TypedDict, total=False):
@@ -136,22 +98,8 @@ class Options(TypedDict, total=False):
     tensor_parallel_size: int
 
 
-INVENTORY: Final = TypeAdapter(Schema).validate_json(Inventory.PATH.read_bytes())
-REVISIONS: Final[dict[str, str]] = {
-    row["id"]: row["revision"] for row in (*INVENTORY["models"], *INVENTORY.get("fixtures", ()))
-}
 # A flag's value, where it is JSON.
 JSON: Final = TypeAdapter[JsonValue](JsonValue)
-
-
-def revision_of(checkpoint: str) -> str:
-    """The immutable commit SHA pinned in the inventory for `checkpoint`."""
-    return REVISIONS[checkpoint]
-
-
-def row_of(checkpoint: str) -> Row:
-    """The inventory row pinned for `checkpoint`."""
-    return next(row for row in INVENTORY["models"] if row["id"] == checkpoint)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -175,14 +123,9 @@ def pytest_sessionstart() -> None:
     import_module("cv2")
 
 
-def task_rows(task: str) -> list[Row]:
-    """Inventory rows for `task`."""
-    return [row for row in INVENTORY["models"] if row["task"] == task]
-
-
 def row_flags(row: Row) -> list[str]:
     """The row's documented `vllm serve` flags: its task's, then its own."""
-    return [*INVENTORY["tasks"][row["task"]].get("serve", []), *row.get("serve", [])]
+    return [*INVENTORY.tasks[row["task"]].get("serve", []), *row.get("serve", [])]
 
 
 def parse_flags(flags: list[str]) -> dict[str, JsonValue]:
@@ -233,9 +176,9 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
     if "row" not in metafunc.fixturenames or explicitly_parametrized("row"):
         return
-    rows = task_rows(metafunc.module.TASK)
+    rows = INVENTORY.task(metafunc.module.TASK)
     if (select := getattr(metafunc.module, "rows_for", None)) is not None:
-        rows = select(metafunc.function.__name__, rows)
+        rows = select(metafunc.function.__name__, rows, Session.of(metafunc.config))
     metafunc.parametrize("row", [row_param(row) for row in rows], scope="module")
 
 
@@ -463,7 +406,7 @@ def reference_tag(row: Row) -> str:
 @pytest.fixture(scope="module")
 def reference(request: pytest.FixtureRequest, reference_tag: str) -> Path:
     """Locate reference outputs by tag under `--references` or the XDG cache default."""
-    path = Session.references_dir(request.config) / reference_tag
+    path = Session.of(request.config).references / reference_tag
     if not path.is_dir():
         pytest.fail(
             f"Reference outputs not found at {path}; download them or pass --references <dir>",
@@ -478,7 +421,7 @@ def served(tmp_path: Path) -> Path:
     from transformers import AutoConfig
 
     AutoConfig.from_pretrained(
-        "Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B")
+        "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
     ).save_pretrained(tmp_path)
     return tmp_path
 
@@ -486,7 +429,7 @@ def served(tmp_path: Path) -> Path:
 @pytest.fixture(scope="module")
 def tokenizer() -> PreTrainedTokenizerBase:
     tokenizer = AutoTokenizer.from_pretrained(
-        "Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B")
+        "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
     )
     assert isinstance(tokenizer, PreTrainedTokenizerBase)
     return tokenizer

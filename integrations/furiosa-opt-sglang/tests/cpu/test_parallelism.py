@@ -3,9 +3,9 @@ option, and serves a tensor degree from one scheduler that drives every chip, on
 replica."""
 
 import pytest
-from conftest import revision_of
+from integrations.conftest import INVENTORY
 
-MODEL = ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B")]
+MODEL = ["--model-path", "Qwen/Qwen3-1.7B", "--revision", INVENTORY.revisions["Qwen/Qwen3-1.7B"]]
 
 
 @pytest.mark.parametrize(

@@ -5,7 +5,7 @@ from typing import TypeAlias
 
 import pytest
 import torch
-from conftest import revision_of
+from integrations.conftest import INVENTORY
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
@@ -27,7 +27,7 @@ def manager() -> TokenizerManager:
     manager = TokenizerManager.__new__(TokenizerManager)
     manager.model_config = config
     manager.server_args = prepare_server_args(
-        ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B")]
+        ["--model-path", "Qwen/Qwen3-1.7B", "--revision", INVENTORY.revisions["Qwen/Qwen3-1.7B"]]
     )
     manager.preferred_sampling_params = None
     return manager

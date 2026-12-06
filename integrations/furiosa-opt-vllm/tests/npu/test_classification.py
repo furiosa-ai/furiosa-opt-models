@@ -11,7 +11,8 @@ from conftest import Reference, leased_llm, post
 
 if TYPE_CHECKING:
     import torch
-    from conftest import Options, Row
+    from conftest import Options
+    from integrations.conftest import Row
     from vllm import LLM
     from vllm.entrypoints.pooling.scoring.typing import ScoreInput
 

@@ -7,10 +7,11 @@ import json
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import post, row_of
+from conftest import post
+from integrations.conftest import INVENTORY, Session
 
 if TYPE_CHECKING:
-    from conftest import Row
+    from integrations.conftest import Row
 
 TASK = "text"
 METRICS_WITNESS: Final = "Qwen/Qwen3-0.6B"
@@ -37,12 +38,12 @@ TOOL: Final = {
 }
 
 
-def rows_for(name: str, rows: list[Row]) -> list[Row]:
+def rows_for(name: str, rows: list[Row], session: Session) -> list[Row]:
     """Select one witness checkpoint per OpenAI serving contract."""
     if name == "test_calls_tool":
-        return [row_of(TOOLS_WITNESS)]
+        return [INVENTORY.row(TOOLS_WITNESS)]
     if name == "test_reports_metrics":
-        return [row_of(METRICS_WITNESS)]
+        return [INVENTORY.row(METRICS_WITNESS)]
     return rows
 
 

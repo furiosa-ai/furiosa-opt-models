@@ -4,32 +4,32 @@ import subprocess
 import sys
 
 
-def run_isolated(mode: str, timeout: int) -> None:
-    from integrations.conftest import Device
+def run_isolated(mode: str, checkpoint: str, timeout: int) -> None:
+    """Run `mode` on `checkpoint` in an interpreter of its own, on a chip of its own."""
+    # The child runs this file as a script, without the repository on its path.
+    from integrations.conftest import INVENTORY, Device
 
+    command = [sys.executable, __file__, mode, checkpoint, INVENTORY.revisions[checkpoint]]
     with Device.open(1) as device:
-        _ = subprocess.run(
-            [sys.executable, __file__, mode], env=device.env(), check=True, timeout=timeout
-        )
+        _ = subprocess.run(command, env=device.env(), check=True, timeout=timeout)
 
 
 def test_offload_hooks_copy_cache_rows() -> None:
     """Offload copy hooks round-trip selected token rows through the engine cache."""
-    run_isolated("copy", timeout=180)
+    run_isolated("copy", "Qwen/Qwen3-1.7B", timeout=180)
 
 
 def test_copy_hooks_follow_the_engine_layout() -> None:
     """Moved blocks serve later tokens bit for bit as where the engine wrote them."""
-    run_isolated("layout", timeout=300)
+    run_isolated("layout", "Qwen/Qwen3-0.6B", timeout=300)
 
 
-def copy_blocks() -> None:
+def copy_blocks(checkpoint: str, revision: str) -> None:
     from collections.abc import Callable
     from typing import cast
 
     import huggingface_hub
     import torch
-    from test_server import revision_of
     from transformers import AutoConfig
 
     import furiosa_opt_engine as engine
@@ -37,7 +37,7 @@ def copy_blocks() -> None:
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 
     download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
-    directory = download("Qwen/Qwen3-1.7B", revision=revision_of("Qwen/Qwen3-1.7B"))
+    directory = download(checkpoint, revision=revision)
     config = AutoConfig.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))
     decoder = Decoder.load(
@@ -61,14 +61,13 @@ def copy_blocks() -> None:
     assert cache.get_cpu_copy(torch.empty(0, dtype=torch.long))[0][0][0].numel() == 0
 
 
-def follow_layout() -> None:
+def follow_layout(checkpoint: str, revision: str) -> None:
     from collections.abc import Callable
     from typing import cast
 
     import huggingface_hub
     import numpy as np
     import torch
-    from test_server import revision_of
     from transformers import AutoConfig, AutoTokenizer
 
     import furiosa_opt_engine as engine
@@ -76,7 +75,7 @@ def follow_layout() -> None:
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 
     download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
-    directory = download("Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B"))
+    directory = download(checkpoint, revision=revision)
     config = AutoConfig.from_pretrained(directory)
     tokenizer = AutoTokenizer.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))
@@ -119,4 +118,4 @@ def follow_layout() -> None:
 
 
 if __name__ == "__main__":
-    {"copy": copy_blocks, "layout": follow_layout}[sys.argv[1]]()
+    {"copy": copy_blocks, "layout": follow_layout}[sys.argv[1]](*sys.argv[2:])

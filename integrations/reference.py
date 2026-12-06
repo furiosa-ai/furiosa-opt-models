@@ -370,9 +370,9 @@ class GreedyCache:
     root: Path
 
     @classmethod
-    def default(cls) -> GreedyCache:
-        """Shared on-disk cache directory under the active references root."""
-        return cls(Session.references_dir() / "greedy-cache")
+    def of(cls, session: Session) -> GreedyCache:
+        """The cache a session's runs share, under its references directory."""
+        return cls(session.references / "greedy-cache")
 
     @staticmethod
     @cache

@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
 import pytest
-from conftest import Reference, leased_llm, revision_of
+from conftest import Reference, leased_llm
+from integrations.conftest import INVENTORY
 from pydantic import JsonValue, TypeAdapter
 
 if TYPE_CHECKING:
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
     from vllm.config import PoolerConfig
 
 FRAME = "tomaarsen/Qwen3-Reranker-0.6B-seq-cls"
-FRAME_REVISION = revision_of(FRAME)
+FRAME_REVISION = INVENTORY.revisions[FRAME]
 """A converted reranker: its configuration and tokenizer frame each synthetic classifier."""
 DECODER = "Qwen/Qwen3-Reranker-0.6B"
 DECODER_REVISION = "e61197ed45024b0ed8a2d74b80b4d909f1255473"
@@ -216,7 +217,7 @@ def test_refuses_classifier(monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.raises(ValueError, match="has no score head to classify with"),
         leased_llm(
             "Qwen/Qwen3-0.6B",
-            revision=revision_of("Qwen/Qwen3-0.6B"),
+            revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"],
             runner="pooling",
             convert="classify",
             dtype="bfloat16",

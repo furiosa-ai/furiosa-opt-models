@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, NotRequired,
 from urllib.request import Request, urlopen
 
 import pytest
+from integrations.conftest import INVENTORY, Device, Session
 from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
@@ -28,28 +29,12 @@ if TYPE_CHECKING:
     import torch
 
 
-INVENTORY: dict[str, Any] = json.loads(
-    (Path(__file__).resolve().parents[4] / "docs/models/inventory.json").read_text()
-)
-REVISIONS: Final[dict[str, str]] = {
-    row["id"]: row["revision"] for row in (*INVENTORY["models"], *INVENTORY.get("fixtures", ()))
-}
-DEFAULT = next(row for row in INVENTORY["models"] if row["id"] == "Qwen/Qwen3-0.6B")
-TEXT_ALL = [row for row in INVENTORY["models"] if row["task"] == "text"]
-EMBEDDING_ALL = [row for row in INVENTORY["models"] if row["task"] == "embedding"]
-EMBEDDING_WITNESS = next(row for row in EMBEDDING_ALL if row["id"] == "Qwen/Qwen3-Embedding-0.6B")
-try:
-    from integrations.conftest import Inventory
-
-    selected_text = Inventory.select(TEXT_ALL)
-    selected_embedding = Inventory.select(EMBEDDING_ALL)
-except ModuleNotFoundError:
-    selected_text = list(TEXT_ALL)
-    selected_embedding = list(EMBEDDING_ALL)
-TEXT = selected_text
-EMBEDDING = selected_embedding
-RERANKING = [row for row in INVENTORY["models"] if row["task"] == "reranking"]
-CLASSIFICATION = [row for row in INVENTORY["models"] if row["task"] == "classification"]
+DEFAULT = INVENTORY.row("Qwen/Qwen3-0.6B")
+TEXT_ALL = INVENTORY.task("text")
+EMBEDDING_ALL = INVENTORY.task("embedding")
+EMBEDDING_WITNESS = INVENTORY.row("Qwen/Qwen3-Embedding-0.6B")
+RERANKING = INVENTORY.task("reranking")
+CLASSIFICATION = INVENTORY.task("classification")
 WATERMARK_KEY = "0x5eed"
 WATERMARKED = DEFAULT | {
     "flags": [
@@ -62,7 +47,7 @@ WATERMARKED = DEFAULT | {
 }
 PROCESSING = DEFAULT | {"flags": ["--enable-custom-logit-processor"]}
 # Parsers split a chat answer into tool calls and reasoning; a chat with tools exceeds 128 tokens.
-PARSING = next(row for row in INVENTORY["models"] if row["id"] == "Qwen/Qwen3-1.7B") | {
+PARSING = INVENTORY.row("Qwen/Qwen3-1.7B") | {
     "flags": [
         "--tool-call-parser",
         "qwen25",
@@ -78,12 +63,18 @@ CACHE_DTYPE = "--kv-cache-dtype"
 TOP = 5
 
 
-def revision_of(checkpoint: str) -> str:
-    """The immutable commit SHA pinned in the inventory for `checkpoint`."""
-    return REVISIONS[checkpoint]
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """Accuracy tests serve one checkpoint per signature, or every one under `--all-models`."""
+    rows = {
+        "test_greedy_matches": TEXT_ALL,
+        "test_embeddings_match_transformers": EMBEDDING_ALL,
+    }.get(metafunc.function.__name__)
+    if rows is not None:
+        selected = Session.of(metafunc.config).select(rows)
+        metafunc.parametrize("server", served(selected), indirect=True)
 
 
-def served(rows: list[dict[str, Any]]) -> list[Any]:
+def served(rows: Sequence[Mapping[str, Any]]) -> list[Any]:
     """`rows` as server parameters keyed by checkpoint ID, marking quantized rows alone."""
     return [
         pytest.param(
@@ -249,7 +240,6 @@ class Chips:
         self, row: dict[str, Any], log: Path
     ) -> tuple[subprocess.Popen[bytes], str, ExitStack]:
         """Stop any live server, lease chips for `row`, and start SGLang logging to `log`."""
-        from integrations.conftest import Device
         from sglang.srt.utils.network import get_free_port
 
         self.stop()
@@ -420,7 +410,7 @@ STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-mode
             *STANDALONE,
             "Qwen/Qwen3-0.6B",
             "--speculative-draft-model-revision",
-            revision_of("Qwen/Qwen3-0.6B"),
+            INVENTORY.revisions["Qwen/Qwen3-0.6B"],
         ),
     ],
     ids=["ngram", "standalone"],
@@ -461,7 +451,7 @@ def test_speculative_parity(
                     *STANDALONE,
                     "mistralai/Mistral-7B-v0.1",
                     "--speculative-draft-model-revision",
-                    revision_of("mistralai/Mistral-7B-v0.1"),
+                    INVENTORY.revisions["mistralai/Mistral-7B-v0.1"],
                 ]
             },
             "speculative_draft_model_path requires the target's token-to-id mapping",
@@ -580,7 +570,7 @@ def test_refuses_scored_requests(
         pytest.param(
             {
                 "id": "hf-internal-testing/tiny-random-MambaForCausalLM",
-                "revision": revision_of("hf-internal-testing/tiny-random-MambaForCausalLM"),
+                "revision": INVENTORY.revisions["hf-internal-testing/tiny-random-MambaForCausalLM"],
                 "task": "text",
             },
             "MambaForCausalLM: unsupported, no model type is implemented",
@@ -644,9 +634,8 @@ def test_prefix_cache(server: Callable[..., HTTPResponse]) -> None:
     assert second["meta_info"]["cached_tokens"] > 0
 
 
-@pytest.mark.parametrize("server", served(TEXT), indirect=True)
 @pytest.mark.feature("Text generation")
-def test_greedy_matches(server: Server) -> None:
+def test_greedy_matches(server: Server, pytestconfig: pytest.Config) -> None:
     """Greedy token output agrees with the reference within BF16 top-score rounding."""
     from integrations.reference import GreedyCache, Reference
     from transformers import AutoConfig, AutoTokenizer
@@ -665,7 +654,7 @@ def test_greedy_matches(server: Server) -> None:
     with server("/generate", body) as response:
         generated: list[int] = json.load(response)["output_ids"]
     assert len(generated) == 4
-    GreedyCache.default().verify(
+    GreedyCache.of(Session.of(pytestconfig)).verify(
         checkpoint,
         prompt_ids,
         generated,
@@ -724,7 +713,9 @@ def ask(checkpoint: str, people: tuple[tuple[str, str, str], ...]) -> list[int]:
     """A chat question whose answer only the notes at its start hold."""
     from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=REVISIONS.get(checkpoint))
+    tokenizer = AutoTokenizer.from_pretrained(
+        checkpoint, revision=INVENTORY.revisions.get(checkpoint)
+    )
     assert isinstance(tokenizer, PreTrainedTokenizerBase)
     facts = " ".join(
         f"{name} lives in {city} and spends every weekend on {hobby}."
@@ -843,7 +834,7 @@ def test_embedding_inputs(server: Callable[..., HTTPResponse]) -> None:
     directory = (
         Path(checkpoint)
         if Path(checkpoint).is_dir()
-        else Path(snapshot_download(checkpoint, revision=REVISIONS.get(checkpoint)))
+        else Path(snapshot_download(checkpoint, revision=INVENTORY.revisions.get(checkpoint)))
     )
     index = directory / "model.safetensors.index.json"
     shard = (
@@ -1008,7 +999,7 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
         actual = torch.tensor([item["embedding"] for item in json.load(response)])
     model = (
         AutoModelForSequenceClassification.from_pretrained(
-            checkpoint, revision=REVISIONS.get(checkpoint)
+            checkpoint, revision=INVENTORY.revisions.get(checkpoint)
         )
         .float()
         .eval()
@@ -1105,7 +1096,7 @@ def reference(server: Callable[..., HTTPResponse]) -> "torch.Tensor":
 
     with server("/model_info") as response:
         checkpoint = json.load(response)["model_path"]
-    revision = REVISIONS.get(checkpoint)
+    revision = INVENTORY.revisions.get(checkpoint)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision, padding_side="left")
     inputs = tokenizer(PROMPTS, padding=True, return_tensors="pt")
     model = AutoModel.from_pretrained(checkpoint, revision=revision, dtype=torch.bfloat16).eval()
@@ -1124,7 +1115,6 @@ def embed(server: Callable[..., HTTPResponse], **options: object) -> "torch.Tens
         return torch.tensor([item["embedding"] for item in json.load(response)["data"]])
 
 
-@pytest.mark.parametrize("server", EMBEDDING, indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Embeddings")
 def test_embeddings_match_transformers(
     server: Callable[..., HTTPResponse], reference: "torch.Tensor"

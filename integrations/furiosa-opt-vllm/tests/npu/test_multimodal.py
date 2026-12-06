@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
-from conftest import leased_llm, revision_of
-from integrations.conftest import Device
+from conftest import leased_llm
+from integrations.conftest import INVENTORY, Device
 
 if TYPE_CHECKING:
     import torch
@@ -24,7 +24,7 @@ pytestmark = pytest.mark.filterwarnings(
 ENCODERS = [
     pytest.param(
         "unsloth/gemma-4-12b-it-NVFP4",
-        revision_of("unsloth/gemma-4-12b-it-NVFP4"),
+        INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
         id="gemma4",
     )
 ]

@@ -4,7 +4,8 @@ overrides set, as Transformers computes the same configuration."""
 from typing import TYPE_CHECKING
 
 import pytest
-from conftest import leased_llm, revision_of
+from conftest import leased_llm
+from integrations.conftest import INVENTORY, Session
 from integrations.reference import GreedyCache
 
 from furiosa_opt_vllm.admission import Refused
@@ -53,13 +54,15 @@ def prompt(tokenizer: "PreTrainedTokenizerBase") -> list[int]:
         ),
     ],
 )
-def test_extended_context_matches_transformers(overrides: dict[str, object]) -> None:
+def test_extended_context_matches_transformers(
+    overrides: dict[str, object], pytestconfig: pytest.Config
+) -> None:
     """Each greedy token after a prompt past the declared context matches Transformers within 5%."""
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
     from vllm import SamplingParams
 
-    revision = revision_of(CHECKPOINT)
+    revision = INVENTORY.revisions[CHECKPOINT]
     tokenizer = AutoTokenizer.from_pretrained(CHECKPOINT, revision=revision)
     ids = prompt(tokenizer)
     with leased_llm(
@@ -80,7 +83,7 @@ def test_extended_context_matches_transformers(overrides: dict[str, object]) -> 
             CHECKPOINT, revision=revision, config=config, dtype=torch.bfloat16
         )
 
-    GreedyCache.default().verify(
+    GreedyCache.of(Session.of(pytestconfig)).verify(
         CHECKPOINT,
         ids,
         output.token_ids,
@@ -101,7 +104,7 @@ def test_bounds_context_by_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
     with leased_llm(
         model=CHECKPOINT,
-        revision=revision_of(CHECKPOINT),
+        revision=INVENTORY.revisions[CHECKPOINT],
         dtype="bfloat16",
         max_model_len=131072,
         max_num_seqs=1,
@@ -114,7 +117,7 @@ def test_bounds_context_by_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.raises(Refused) as refused,
         leased_llm(
             model=CHECKPOINT,
-            revision=revision_of(CHECKPOINT),
+            revision=INVENTORY.revisions[CHECKPOINT],
             dtype="bfloat16",
             max_model_len=131073,
             max_num_seqs=1,

@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import leased_llm, revision_of
+from conftest import leased_llm
+from integrations.conftest import INVENTORY
 from vllm import SamplingParams
 
 if TYPE_CHECKING:
@@ -21,7 +22,7 @@ def prompt_scores(mode: LogprobsMode) -> list[torch.Tensor]:
     """Each prompt row's scores over the whole vocabulary, from a server started in `mode`."""
     with leased_llm(
         CHECKPOINT,
-        revision=revision_of(CHECKPOINT),
+        revision=INVENTORY.revisions[CHECKPOINT],
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=256,
