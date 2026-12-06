@@ -458,7 +458,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn adds_elementwise() {
-        let mut device = Device::new(summed.topology()).unwrap();
+        let mut device = crate::tests::open(summed.topology());
         let (lhs, rhs) = (terms(37), terms(53));
         let expected: Vec<f32> = lhs
             .iter()
@@ -512,7 +512,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn adds_a_scaled_branch_in_fp32() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(gated.topology()).unwrap();
+        let mut device = crate::tests::open(gated.topology());
         let inputs = residual(Residual::SIZE, Quarters::SIZE);
         let branch = random(Residual::SIZE * Quarters::SIZE, 0x1405_7b7e_f767_814f);
         let gate: Vec<f32> = random(Quarters::SIZE, 0x9e37_79b9_7f4a_7c15)

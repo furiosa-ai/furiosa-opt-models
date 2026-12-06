@@ -110,11 +110,17 @@ pub fn forward<H: AxisName, I: AxisName, R: AxisName>(
     input: &Owned<H, R>,
     rows: usize,
 ) -> Owned<H, R> {
-    forward_with_next(device, gate, up, down, input, rows, ()).0
+    forward_with_next::<H, I, R, _, false>(device, gate, up, down, input, rows, ()).0
 }
 
 /// Host the caller's following operand loads at the first two down-panel boundaries.
-pub(crate) fn forward_with_next<H: AxisName, I: AxisName, R: AxisName, N: Points<Device>>(
+pub(crate) fn forward_with_next<
+    H: AxisName,
+    I: AxisName,
+    R: AxisName,
+    N: Points<Device>,
+    const INVARIANT: bool,
+>(
     device: &mut Device,
     gate: &Panels<H, I>,
     up: &Panels<H, I>,
@@ -124,10 +130,16 @@ pub(crate) fn forward_with_next<H: AxisName, I: AxisName, R: AxisName, N: Points
     next: N,
 ) -> (Owned<H, R>, N::Output) {
     let entry = stage(device, gate, up, down).finish(device);
-    forward_prepared(device, gate, up, down, input, rows, entry, next)
+    forward_prepared::<H, I, R, N, INVARIANT>(device, gate, up, down, input, rows, entry, next)
 }
 
-pub(crate) fn forward_prepared<H: AxisName, I: AxisName, R: AxisName, N: Points<Device>>(
+pub(crate) fn forward_prepared<
+    H: AxisName,
+    I: AxisName,
+    R: AxisName,
+    N: Points<Device>,
+    const INVARIANT: bool,
+>(
     device: &mut Device,
     gate: &Panels<H, I>,
     up: &Panels<H, I>,
@@ -141,16 +153,22 @@ pub(crate) fn forward_prepared<H: AxisName, I: AxisName, R: AxisName, N: Points<
         assert!(H::SIZE == 4096 && I::SIZE == 14336 && R::SIZE == 512);
     }
     let mut product = Products::new();
-    let first = if rows > 16 {
-        let (g, u, first) = gate::sweep::<H, I, R>(device, gate, up, down, input, rows, entry);
-        product::stage(device, &g, &u, rows, &mut product);
+    let sweep = |device: &mut Device, entry: Entry<H, I>, product: &mut Products<I, R>| {
+        let (g, u, first) =
+            gate::sweep::<H, I, R, INVARIANT>(device, gate, up, down, input, rows, entry);
+        product::stage(device, &g, &u, rows, product);
         first
+    };
+    let first = if const { INVARIANT } {
+        sweep(device, entry, &mut product)
+    } else if rows > 16 {
+        sweep(device, entry, &mut product)
     } else if rows > 8 {
         restored_compact::prepare::<H, I, R, 16>(device, gate, up, down, input, entry, &mut product)
     } else {
         compact::prepare::<H, I, R, 8>(device, gate, up, down, input, entry, &mut product)
     };
-    down.forward(device, &product, first, rows, next)
+    down.forward::<R, N, INVARIANT>(device, &product, first, rows, next)
 }
 
 /// FP32 panel sums remain in DM; no BF16 rounding occurs between panels.
@@ -315,10 +333,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn consumes_prefetched_norm_and_qkv_after_mlp() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(fused.topology()).unwrap();
+        let mut device = crate::tests::open(fused.topology());
         let (weight, weight_scale, scales) = fixtures::weights::<Hidden, Intermediate, _, _>(
             &mut device,
             Panels::<Hidden, Intermediate>::reorder::<1, _>,
@@ -536,10 +553,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn fused_mlp_matches_dense_block_dots_with_cancellation_and_poisoned_padding() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(fused.topology()).unwrap();
+        let mut device = crate::tests::open(fused.topology());
         let (weight, weight_scale, scales) = dense_weights::<Hidden, Intermediate, _, _>(
             &mut device,
             0,

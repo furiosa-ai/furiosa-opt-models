@@ -374,7 +374,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn named_adaptive_block_routes_spans_and_env_without_exposing_guards_or_tails() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let mut norm = async |gain| {
             AdaptiveRms::new(Weight::new(
                 HostTensor::<bf16, m![W]>::from_vec(std::iter::repeat_n(

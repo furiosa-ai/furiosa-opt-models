@@ -99,7 +99,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn device() -> Device {
-    Device::new(Topology { chips: 1, pes: 8 }).unwrap()
+    furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 })
 }
 
 /// FNV-1a 64 of `bytes`.
@@ -220,7 +220,6 @@ fn layer<P: for<'a> Load<&'a Checkpoint>>(
 /// scales: vLLM's tensor scale shared by the joined query, key and value rows and by gate and up,
 /// SGLang's channel scales.
 #[test]
-#[ignore = "opens a device"]
 fn holds_the_codes_and_scales_of_each_quantizer() {
     let checkpoint = checkpoint();
     let mut device = device();
@@ -267,7 +266,6 @@ fn holds_the_codes_and_scales_of_each_quantizer() {
 /// Qwen3-0.6B, loaded from its BF16 checkpoint with each quantization and decoded one position a
 /// call, continues the prompt with the greedy tokens of Transformers on the restored weights.
 #[test]
-#[ignore = "opens a device"]
 fn continues_the_prompt_quantized_at_load() {
     let checkpoint = checkpoint();
     let mut device = device();

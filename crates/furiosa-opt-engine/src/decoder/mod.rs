@@ -366,7 +366,7 @@ impl Root for fp8::ForCausalLM {
 }
 
 /// NVFP4 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
-impl Root for llama::nvfp4::ForCausalLM {
+impl<M: llama::nvfp4::Mode> Root for llama::nvfp4::ForCausalLM<M> {
     type Size = llama::nvfp4::Size;
     type Place = launch::Tokens<llama::nvfp4::Size>;
     type Row = m![1];
@@ -741,7 +741,7 @@ mod tests {
     #[test]
     fn launches_plan_the_compiled_context() -> io::Result<()> {
         type S = qwen3::Size<"4B">;
-        let device = Device::new(Topology { chips: 1, pes: 8 }).map_err(io::Error::other)?;
+        let device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
         // A request of `rows` rows ending at position `end`: its history reads block 0, and its
         // rows write their own blocks from `first`.
         let request = |rows: usize, end: usize, first: usize| -> io::Result<Request> {

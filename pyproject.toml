@@ -27,8 +27,12 @@ extraPaths = [
     "crates/furiosa-opt-engine/python",
     "integrations/furiosa-opt-vllm",
     "integrations/furiosa-opt-vllm/tests",
+    "integrations/furiosa-opt-vllm/tests/cpu",
+    "integrations/furiosa-opt-vllm/tests/npu",
     "integrations/furiosa-opt-sglang",
     "integrations/furiosa-opt-sglang/tests",
+    "integrations/furiosa-opt-sglang/tests/cpu",
+    "integrations/furiosa-opt-sglang/tests/npu",
 ]
 exclude = ["**/__pycache__", "**/.venv", "**/build", "**/dist"]
 reportUnusedCallResult = "warning"
@@ -57,8 +61,8 @@ docstring-code-format = true
 addopts = ["-ra", "--strict-config", "--strict-markers"]
 testpaths = ["integrations"]
 markers = [
-    "feature(name): covers the named row of the serving feature support table",
-    "h3: requires --h3, four selected chips, a local H3 checkpoint and private external references",
+    "cpu: runs without a framework installation or device",
+    "feature(name, when='supported'): covers the named row of the serving feature support table",
 ]
 pythonpath = ["."]
 filterwarnings = [
@@ -68,6 +72,8 @@ filterwarnings = [
     "ignore:`torch.jit.script_method` is deprecated:DeprecationWarning:torch.*",
     # SGLang's quantization layers import FlashInfer kernels that use renamed CUTLASS DSL names.
     "ignore:cutlass.utils.* is deprecated:DeprecationWarning:flashinfer.*",
+    # FastAPI imports OpenTelemetry's `_logs` module, which OpenTelemetry 1.46 deprecates.
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
     # sentencepiece's SWIG types declare no module; as an error this crashes the importing process.
     "ignore:builtin type Swig.* has no __module__ attribute:DeprecationWarning",
     # vLLM's engine client closes its sockets but never terminates its zmq context.

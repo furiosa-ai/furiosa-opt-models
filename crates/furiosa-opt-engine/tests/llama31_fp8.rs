@@ -2,7 +2,7 @@
 use furiosa_opt_engine::decoder::{Cache, Instance, Keep, Request, Rows, Served};
 use furiosa_opt_engine::{Checkpoint, Tiling};
 use furiosa_opt_models::models::decoder::attention::llama::fp8::ForCausalLM;
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
+use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
 use std::process::{Command, Stdio};
 
 const REPO: &str = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic";
@@ -41,9 +41,8 @@ fn checkpoint() -> Checkpoint {
 }
 
 #[test]
-#[ignore = "opens a device and loads the pinned checkpoint"]
 fn continues_the_prompt_with_token_dynamic_fp8() {
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = Instance::new(
         checkpoint().load::<ForCausalLM>(&mut device).unwrap(),
         Tiling::Adaptive,

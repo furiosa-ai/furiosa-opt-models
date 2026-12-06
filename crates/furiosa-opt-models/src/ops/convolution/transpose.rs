@@ -447,7 +447,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn unfold_places_phases() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(wide.topology()).unwrap();
+        let mut device = crate::tests::open(wide.topology());
         Fixture::unfolds::<Narrow, 2, Span<208, 8, 207>, Span<416, 8, 414>>(
             async |device, phased| launch(narrow, (device, phased)).await.unwrap(),
             &mut device,

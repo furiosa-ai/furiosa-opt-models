@@ -1,0 +1,20 @@
+name: tag
+
+on: workflow_call
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions: {actions: read, contents: write, packages: read}
+    with:
+      ref: ${{ github.sha }}
+      write: true
+    secrets: inherit
+
+  release:
+    needs: build
+    uses: ./.github/workflows/release.yml
+    permissions: {actions: read, contents: write, pages: write, id-token: write}
+    with:
+      target: wheel
+      ref: ${{ github.sha }}

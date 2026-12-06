@@ -209,7 +209,7 @@ mod tests {
     async fn assert_guidance<Prediction: M + 'static>() {
         type Sample = m![4096];
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(forward.topology()).unwrap();
+        let mut device = crate::tests::open(forward.topology());
         let model = Combine::<Prediction, Sample>::default();
         for scale in [1.0_f32, 4.0] {
             let conditional: Vec<f32> = (0..Prediction::SIZE)

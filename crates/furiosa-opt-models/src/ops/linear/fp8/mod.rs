@@ -279,7 +279,7 @@ mod tests {
     /// E4M3 activation rounding and saturation match the host cast before restoring both scales.
     #[tokio::test(flavor = "current_thread")]
     async fn quantizes_at_saturation() {
-        let mut device = Device::new(projected.topology()).unwrap();
+        let mut device = crate::tests::open(projected.topology());
         for identity in [true, false] {
             let (input_scale, weight_scale) = if identity {
                 (0.25, 0.125)
@@ -484,7 +484,7 @@ mod tests {
                 .collect();
             writes_the_restored_rows::<I, O>(device, coefficients, scales).await;
         }
-        let mut device = Device::new(channel_rows.topology()).unwrap();
+        let mut device = crate::tests::open(channel_rows.topology());
         arbitrary::<geometry::Hidden<2048>, geometry::ProjectionWidth<4096>>(&mut device).await;
         arbitrary::<geometry::Hidden<2560>, geometry::ProjectionWidth<19456>>(&mut device).await;
         arbitrary::<geometry::Hidden<4096>, geometry::ProjectionWidth<24576>>(&mut device).await;
@@ -513,7 +513,7 @@ mod tests {
                 writes_the_restored_rows::<I, O>(device, codes, scales).await;
             }
         }
-        let mut device = Device::new(channel_rows.topology()).unwrap();
+        let mut device = crate::tests::open(channel_rows.topology());
         type Hidden = geometry::Hidden<1024>;
         type Intermediate = swiglu::Intermediate<3072>;
         quantized::<Hidden, geometry::ProjectionWidth<4096>>(&mut device).await;

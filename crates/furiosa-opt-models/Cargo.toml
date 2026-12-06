@@ -30,7 +30,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
 
 [features]
-# Checkpoints edited tensor by tensor, for the tests of crates that load them.
+# Test helpers shared with downstream crates: editable checkpoints and gated device opening.
 test-support = []
 
 [lints.rust]

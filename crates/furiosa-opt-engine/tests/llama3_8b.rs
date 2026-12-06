@@ -101,7 +101,7 @@ async fn token(device: &mut Device, tokens: HbmTensor) -> i32 {
 /// position a call through a scattered block table, selects after `prompt`.
 fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
     let checkpoint = checkpoint(hub);
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = LoadOptions::new()
         .load(&mut device, &checkpoint)
         .unwrap()
@@ -143,7 +143,6 @@ fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
 
 /// Llama-3-8B continues the prompt with Transformers' greedy tokens.
 #[test]
-#[ignore = "opens a device"]
 fn llama3_8b_continues_the_prompt() {
     assert_eq!(
         continuation(LLAMA, &PROMPT, CONTINUATION.len()),
@@ -154,7 +153,6 @@ fn llama3_8b_continues_the_prompt() {
 /// Mistral-7B v0.3 continues the prompt with Transformers' greedy tokens; its snapshot also holds
 /// Mistral's own consolidated file, which the index leaves out.
 #[test]
-#[ignore = "opens a device"]
 fn mistral_7b_continues_the_prompt() {
     assert_eq!(
         continuation(MISTRAL, &MISTRAL_PROMPT, MISTRAL_CONTINUATION.len()),

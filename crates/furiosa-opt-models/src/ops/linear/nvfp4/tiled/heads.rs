@@ -79,6 +79,7 @@ pub(crate) fn project<
     QueryHeads: AxisName,
     Reach: AxisName,
     Slots: AxisName,
+    const INVARIANT: bool,
 >(
     device: &mut Device,
     qkv: (
@@ -98,7 +99,7 @@ pub(crate) fn project<
     let query_target = query;
     let key_target = key;
     let value_target = value;
-    qkv_resident::consume(
+    qkv_resident::consume::<H, Q, K, Span, _, INVARIANT>(
         device,
         qkv,
         prepared,
@@ -177,11 +178,11 @@ pub fn inspect_qkv_heads<H: AxisName, Q: AxisName, K: AxisName, R: AxisName>(
     };
     {
         let (q, k, v) = (
-            qkv_resident::prepare(device, projections.0, rows),
-            qkv_resident::prepare(device, projections.1, rows),
-            qkv_resident::prepare(device, projections.2, rows),
+            qkv_resident::prepare::<H, Q, false>(device, projections.0, rows),
+            qkv_resident::prepare::<H, K, false>(device, projections.1, rows),
+            qkv_resident::prepare::<H, K, false>(device, projections.2, rows),
         );
-        qkv_resident::consume(
+        qkv_resident::consume::<H, Q, K, R, _, false>(
             device,
             projections,
             (&q, &k, &v),

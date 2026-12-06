@@ -160,7 +160,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn sums_only_initialized_prefixes() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(magnitudes.topology()).unwrap();
+        let mut device = crate::tests::open(magnitudes.topology());
         let elements = Capacity::SIZE * ReferenceFeatures::SIZE;
         let (left, right) = rounding_terms(elements);
         let distance = (Sum(Then(Subtract, Abs)), Sum(Abs));

@@ -1,0 +1,59 @@
+name: checkpoints
+description: Download pinned model checkpoints, fixtures, and optional reference outputs from the inventory.
+
+inputs:
+  checkpoint:
+    description: Limit the download to this checkpoint when set; downloads every inventory model and fixture otherwise.
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Download pinned checkpoints and references
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        CHECKPOINT: ${{ inputs.checkpoint }}
+      run: |
+        selected=$(jq -c --arg id "$CHECKPOINT" '
+          if $id == "" then
+            .models[], (.fixtures // [])[]
+          else
+            .models[] | select(.id == $id)
+          end
+        ' docs/models/inventory.json)
+        [[ -n $selected ]] || { echo "::error::No inventory checkpoint matched '$CHECKPOINT'." >&2; exit 1; }
+
+        hub="${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub"
+        refs="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/references"
+
+        while IFS= read -r model; do
+          IFS='|' read -r id rev reference < <(
+            jq -r '[(.id // error("missing id")), (.revision // ""), (.reference // "")] | join("|")' <<< "$model"
+          )
+          [[ $rev =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Inventory checkpoint '$id' must pin a 40-hex revision, got '$rev'." >&2; exit 1; }
+
+          mapfile -t patterns < <(jq -r '.download // [] | .[] | "--include", .' <<< "$model")
+          uvx --from huggingface-hub hf download "$id" --revision "$rev" "${patterns[@]}"
+
+          snapshot="$hub/models--${id/\//--}/snapshots/$rev"
+          [[ -d $snapshot ]] || { echo "::error::Expected downloaded snapshot missing: $snapshot" >&2; exit 1; }
+
+          [[ -n $reference ]] || continue
+          dir="$refs/$reference"
+          mkdir -p "$(dirname "$dir")"
+
+          (
+            flock 9
+            if [[ ! -d $dir ]]; then
+              tmp=$(mktemp -d "$dir.XXXXXX")
+              trap 'rm -rf "$tmp"' EXIT
+              gh release download "$reference" --dir "$tmp"
+
+              # A release is immutable, so a digest mismatch never enters the cache.
+              (cd "$tmp" && jq -r '.sha256 | to_entries[] | "\(.value)  \(.key)"' manifest.json |
+                sha256sum --check --strict --quiet)
+              mv "$tmp" "$dir"
+            fi
+          ) 9>"$dir.lock"
+        done <<< "$selected"

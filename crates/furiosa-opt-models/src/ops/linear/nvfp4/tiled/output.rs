@@ -291,11 +291,16 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
         start: usize,
         weight: &Staged<I, O>,
     ) -> Owned<O, R> {
-        self.prepared_window_with_next(device, live, input, start, weight, ())
+        self.prepared_window_with_next::<R, All, _, false>(device, live, input, start, weight, ())
             .0
     }
 
-    pub(crate) fn prepared_window_with_next<R: AxisName, All: AxisName, N: Points<Device>>(
+    pub(crate) fn prepared_window_with_next<
+        R: AxisName,
+        All: AxisName,
+        N: Points<Device>,
+        const INVARIANT: bool,
+    >(
         &self,
         device: &mut Device,
         live: Live<(), R>,
@@ -308,17 +313,10 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
             assert!(I::SIZE == 4096 && O::SIZE == 4096 && R::SIZE == 512);
         }
         let mut output = Owned::new();
-        // Small launches need one live 8/16/32-row pass. Its tensor factor loads
-        // after the first contraction and the following-operand prefetch hook.
-        let next = if live.rows() <= 8 {
-            self.pass::<R, All, 8, _>(device, weight, input, &mut output, 0, start, next)
-        } else if live.rows() <= 16 {
-            self.pass::<R, All, 16, _>(device, weight, input, &mut output, 0, start, next)
-        } else if live.rows() <= 32 {
-            self.pass::<R, All, 32, _>(device, weight, input, &mut output, 0, start, next)
-        } else {
-            // Restore once for all live 128-row waves. Attention's prefetch hook
-            // stages packed DM only; the weight TRF becomes resident here.
+        let rows = live.rows();
+        let restored = |device: &mut Device, output: &mut Owned<O, R>, next: N| {
+            // Restore once for all live waves. Attention's prefetch hook stages
+            // packed DM only; the weight TRF becomes resident here.
             let weight = block::restore_view(device, weight.0.view(), weight.1.view());
             let resident: WeightOperand<I, O> = device
                 .sub
@@ -328,63 +326,83 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
                 .to_trf();
             let factor =
                 block::scalar::<Selected<I>, Reduced<O>>(device, &self.weights.contract.output);
-            // Round coverage to 32 rows, then pack four such groups into a
-            // 128-row pass, matching Qwen's granularity without extra launches.
-            let groups = live.rows().div_ceil(32);
-            let full = groups / 4;
-            let next = if full > 0 {
-                self.compact_pass::<R, All, 128, _>(
-                    device,
-                    &resident,
-                    &factor,
-                    input,
-                    &mut output,
-                    0,
-                    start,
-                    next,
-                )
-            } else {
-                self.compact_pass::<R, All, 32, _>(
-                    device,
-                    &resident,
-                    &factor,
-                    input,
-                    &mut output,
-                    0,
-                    start,
-                    next,
-                )
-            };
-            // Full ranges from zero to four; this is max(full - 1, 0),
-            // with a zero-based loop for the device compiler.
-            for wave in 0..3 * full / 4 {
-                self.compact_pass::<R, All, 128, _>(
-                    device,
-                    &resident,
-                    &factor,
-                    input,
-                    &mut output,
-                    wave + 1,
-                    start,
-                    (),
+            let groups = rows.div_ceil(32).min(R::SIZE / 32);
+            if const { INVARIANT } {
+                let next = self.compact_pass::<R, All, 32, _>(
+                    device, &resident, &factor, input, output, 0, start, next,
                 );
-            }
-            for tail in 0..groups % 4 {
-                // The first 32-row pass already ran when there was no full wave.
-                if full > 0 || tail > 0 {
+                for tail in 0..groups {
+                    if tail > 0 {
+                        self.compact_pass::<R, All, 32, _>(
+                            device,
+                            &resident,
+                            &factor,
+                            input,
+                            output,
+                            tail,
+                            start,
+                            (),
+                        );
+                    }
+                }
+                next
+            } else {
+                // Round coverage to 32 rows, then pack four such groups into a
+                // 128-row pass, matching Qwen's granularity without extra launches.
+                let full = groups / 4;
+                let next = if full > 0 {
+                    self.compact_pass::<R, All, 128, _>(
+                        device, &resident, &factor, input, output, 0, start, next,
+                    )
+                } else {
                     self.compact_pass::<R, All, 32, _>(
+                        device, &resident, &factor, input, output, 0, start, next,
+                    )
+                };
+                // Full ranges from zero to four; this is max(full - 1, 0),
+                // with a zero-based loop for the device compiler.
+                for wave in 0..3 * full / 4 {
+                    self.compact_pass::<R, All, 128, _>(
                         device,
                         &resident,
                         &factor,
                         input,
-                        &mut output,
-                        full * 4 + tail,
+                        output,
+                        wave + 1,
                         start,
                         (),
                     );
                 }
+                for tail in 0..groups % 4 {
+                    // The first 32-row pass already ran when there was no full wave.
+                    if full > 0 || tail > 0 {
+                        self.compact_pass::<R, All, 32, _>(
+                            device,
+                            &resident,
+                            &factor,
+                            input,
+                            output,
+                            full * 4 + tail,
+                            start,
+                            (),
+                        );
+                    }
+                }
+                next
             }
-            next
+        };
+        // Small adaptive launches need one live 8/16/32-row pass. Its tensor factor loads
+        // after the first contraction and the following-operand prefetch hook.
+        let next = if const { INVARIANT } {
+            restored(device, &mut output, next)
+        } else if rows <= 8 {
+            self.pass::<R, All, 8, _>(device, weight, input, &mut output, 0, start, next)
+        } else if rows <= 16 {
+            self.pass::<R, All, 16, _>(device, weight, input, &mut output, 0, start, next)
+        } else if rows <= 32 {
+            self.pass::<R, All, 32, _>(device, weight, input, &mut output, 0, start, next)
+        } else {
+            restored(device, &mut output, next)
         };
         (output, next.finish(device))
     }
@@ -480,10 +498,9 @@ mod tests {
         projection.forward(device, (Live::<(), Rows>::read(count), input, 512))
     }
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn projects_live_rows_and_selects_the_requested_span() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(project_output.topology()).unwrap();
+        let mut device = crate::tests::open(project_output.topology());
         let (weight, weight_scale, scales) = weights::<Hidden, OutputWidth, _, _>(
             &mut device,
             OutputProjection::<Hidden, OutputWidth>::reorder::<1, _>,
@@ -518,10 +535,9 @@ mod tests {
         }
     }
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "opens a device"]
     async fn preserves_fp32_partials_until_the_output_is_scaled() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(project_output.topology()).unwrap();
+        let mut device = crate::tests::open(project_output.topology());
         let weight = fixtures::upload::<
             f4e2m1,
             crate::ops::linear::nvfp4::tiled::output::Stored<Hidden, OutputWidth>,

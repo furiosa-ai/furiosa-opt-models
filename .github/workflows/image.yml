@@ -1,0 +1,22 @@
+name: image
+
+# Separate top-level workflow required by GitHub for push.paths triggers on the runner Dockerfile;
+# main-only so pull requests cannot alter self-hosted runner images.
+on:
+  push:
+    branches: [main]
+    paths: [.github/actions/runner/**, .github/workflows/image.yml]
+  workflow_dispatch:
+
+permissions: {contents: read, packages: write}
+
+jobs:
+  image:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out runner image sources
+        uses: actions/checkout@v4
+
+      - name: Build and push runner image
+        uses: ./.github/actions/runner/image

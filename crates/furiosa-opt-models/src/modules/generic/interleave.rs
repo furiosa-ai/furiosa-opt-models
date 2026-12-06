@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn preserves_interleaved_states() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         const ORDER: &[Branch] = &[Branch::First, Branch::Second, Branch::First];
         type Model = Interleave<([First; 2], [Second; 1]), ORDER>;
         const { assert!(matches!(Model::POSITIONS, ([0, 2], [1]))) };

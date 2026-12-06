@@ -25,18 +25,33 @@ type Capacity = launch::Capacity<Size>;
 type Reach = <Size as crate::specialize::attention::Decode>::Reach;
 type Slots = <Size as crate::specialize::attention::Decode>::Slots;
 
-impl<'i, 'a, 's, 'b, Env>
+impl<'i, 'a, 's, 'b, M: Mode, Env>
     Module<
         &'i mut launch::Input<'a, Size>,
         Env,
         launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
-    > for ForCausalLM
+    > for ForCausalLM<M>
 {
     type Output = ();
     fn forward(
         &self,
         device: &mut Device,
         _: Env,
+        state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+        input: &'i mut launch::Input<'a, Size>,
+    ) {
+        if const { M::INVARIANT } {
+            self.run::<true>(device, state, input);
+        } else {
+            self.run::<false>(device, state, input);
+        }
+    }
+}
+
+impl<M: Mode> ForCausalLM<M> {
+    fn run<'i, 'a, 's, 'b, const INVARIANT: bool>(
+        &self,
+        device: &mut Device,
         state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
         input: &'i mut launch::Input<'a, Size>,
     ) {
@@ -71,7 +86,7 @@ impl<'i, 'a, 's, 'b, Env>
         for index in 0..spans {
             let tile = live.tile::<Span>(index);
             let rows = tile.with(hidden.fill(&mut *device, tile));
-            let (gain, projection) = prefetch::Head {
+            let (gain, projection) = prefetch::Head::<INVARIANT> {
                 norm: &first_norm.0,
                 qkv: &attention.0.qkv.projection,
                 enabled: true,
@@ -79,7 +94,17 @@ impl<'i, 'a, 's, 'b, Env>
             }
             .load(device);
             let rows = Op::forward(&gain, &mut *device, &rows);
-            heads::project::<Hidden, QWidth, KvWidth, Head, KvHeads, QueryHeads, Reach, Slots>(
+            heads::project::<
+                Hidden,
+                QWidth,
+                KvWidth,
+                Head,
+                KvHeads,
+                QueryHeads,
+                Reach,
+                Slots,
+                INVARIANT,
+            >(
                 device,
                 (
                     &attention.0.qkv.projection.query.0,
@@ -157,18 +182,21 @@ impl<'i, 'a, 's, 'b, Env>
                 let mlp = &feedforward.0;
                 let gain = Op::forward(&Stage, &mut *device, &ff_norm.0);
                 let entry = mlp::stage(device, &mlp.gate_proj, &mlp.up_proj, &mlp.down_proj);
-                let (output, entry) = attention.output.0.prepared_window_with_next(
-                    device,
-                    Live::<(), Span>::all().subrange(0, tile.rows()),
-                    &attended,
-                    tile.start(),
-                    &output_weight,
-                    entry,
-                );
+                let (output, entry) = attention
+                    .output
+                    .0
+                    .prepared_window_with_next::<_, _, _, INVARIANT>(
+                        device,
+                        Live::<(), Span>::all().subrange(0, tile.rows()),
+                        &attended,
+                        tile.start(),
+                        &output_weight,
+                        entry,
+                    );
                 let residual = tile.with(hidden.fill(&mut *device, tile));
                 let residual = Op::forward(&Add, &mut *device, (&residual, &tile.with(output)));
                 let normalized = Op::forward(&gain, &mut *device, &residual);
-                let (output, (gain, projection)) = mlp::forward_prepared(
+                let (output, (gain, projection)) = mlp::forward_prepared::<_, _, _, _, INVARIANT>(
                     device,
                     &mlp.gate_proj,
                     &mlp.up_proj,
@@ -176,7 +204,7 @@ impl<'i, 'a, 's, 'b, Env>
                     normalized.value(),
                     tile.rows(),
                     entry,
-                    prefetch::Head {
+                    prefetch::Head::<INVARIANT> {
                         norm: &next_norm.0,
                         qkv: &next_attention.0.qkv.projection,
                         enabled: index + 1 < DEPTH,
@@ -197,6 +225,7 @@ impl<'i, 'a, 's, 'b, Env>
                         QueryHeads,
                         Reach,
                         Slots,
+                        INVARIANT,
                     >(
                         device,
                         (&qkv.query.0, &qkv.key.0, &qkv.value.0),
@@ -233,14 +262,14 @@ pub fn inspect_transition(
     crate::ops::linear::nvfp4::tiled::qkv::Output<KvWidth, Span>,
 ) {
     use crate::ops::linear::nvfp4::tiled::qkv as kernel;
-    let (output, (gain, prepared)) = mlp::forward_with_next(
+    let (output, (gain, prepared)) = mlp::forward_with_next::<_, _, _, _, false>(
         device,
         &mlp.gate_proj,
         &mlp.up_proj,
         &mlp.down_proj,
         input,
         rows,
-        prefetch::Head {
+        prefetch::Head::<false> {
             norm,
             qkv,
             enabled: true,
@@ -250,7 +279,7 @@ pub fn inspect_transition(
     let live = Live::<(), Span>::all().subrange(0, rows);
     let normalized = Op::forward(&gain, &mut *device, &live.with(output));
     let (mut q, mut k, mut v) = (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
-    kernel::consume(
+    kernel::consume::<_, _, _, _, _, false>(
         device,
         (&qkv.query.0, &qkv.key.0, &qkv.value.0),
         (&prepared.query, &prepared.key, &prepared.value),

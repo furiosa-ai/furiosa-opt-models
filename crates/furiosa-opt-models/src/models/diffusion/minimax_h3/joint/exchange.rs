@@ -264,11 +264,10 @@ mod tests {
     }
 
     async fn check<R: AxisName, I: AxisName, O: AxisName, G: Extents>(works: &[usize]) {
-        let mut device = Device::new(Topology {
+        let mut device = crate::tests::open(Topology {
             chips: CHIPS as u8,
             pes: 8,
-        })
-        .unwrap();
+        });
         let (_directory, checkpoint) = checkpoint::<I, O>();
         let weights: Owned<I, O> = checkpoint.load(&mut device).unwrap();
         let borrowed_weights = Borrowed::load(&mut Context::new(None), &weights).unwrap();

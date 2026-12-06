@@ -1,0 +1,29 @@
+name: paths
+description: Export local cache directories, isolating fork runs from shared host caches.
+
+inputs:
+  fork:
+    description: Isolate local caches under /tmp for untrusted fork runs.
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Export cache paths
+      shell: bash
+      env:
+        FORK: ${{ inputs.fork }}
+      run: |
+        if [[ $FORK == true ]]; then
+          {
+            echo XDG_CACHE_HOME=/tmp/fork-cache
+            echo HF_HOME=/tmp/fork-cache/huggingface
+            echo UV_PYTHON_INSTALL_DIR=/tmp/fork-cache/python
+          } >> "$GITHUB_ENV"
+        else
+          {
+            echo XDG_CACHE_HOME=/root/.cache
+            echo HF_HOME=/root/.cache/huggingface
+            echo UV_PYTHON_INSTALL_DIR=/root/.cache/furiosa-opt-models/python
+          } >> "$GITHUB_ENV"
+        fi

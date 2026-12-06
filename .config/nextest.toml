@@ -1,0 +1,7 @@
+[profile.default]
+# Sized to the 8-chip RNGD runner plus 2 host-setup headroom threads.
+test-threads = 10
+
+[profile.ci]
+fail-fast = false
+test-threads = 10

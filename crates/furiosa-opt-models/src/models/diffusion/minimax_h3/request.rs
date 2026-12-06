@@ -559,7 +559,7 @@ mod device_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn prepared_request_metadata_drives_all_three_consumers() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let weight = HostTensor::<bf16, m![Width]>::from_vec(vec![bf16::from_f32(1.); Width::SIZE])
             .to_hbm(&mut device.pdma)
             .await

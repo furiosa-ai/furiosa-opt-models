@@ -485,7 +485,7 @@ mod tests {
     }
 
     fn hardware() -> (Arc<Mutex<Device>>, Owner) {
-        let device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let device = furiosa_opt_models::tests::open(Topology { chips: 4, pes: 8 });
         let placement = device.placement().clone();
         let device = Arc::new(Mutex::new(device));
         let owner = Owner {
@@ -534,7 +534,6 @@ mod tests {
     /// The exact typed tree is lent to real four-chip work; eviction through another view then
     /// frees the shared copy, and the same host source can run another request after reloading.
     #[test]
-    #[ignore = "requires four explicitly selected RNGD chips and page-locked host memory"]
     fn lends_a_typed_tree_to_tracked_device_work_and_reloads() {
         let (device, owner) = hardware();
         let resident = Resident::<Weight<Hbm>>::new(weight(3.5));
@@ -574,7 +573,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires four explicitly selected RNGD chips and page-locked host memory"]
     fn cancelling_an_upload_wait_releases_admission_without_holding_the_device() {
         let (device, owner) = hardware();
         let resident = Resident::<Weight<Hbm>>::new(weight(1.));
@@ -611,7 +609,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires four explicitly selected RNGD chips"]
     fn a_later_call_failure_or_panic_keeps_accepted_work_registered() {
         let (device, owner) = hardware();
         let resident = Resident::<Weight<Hbm>>::new(weight(1.));
@@ -662,7 +659,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires four explicitly selected RNGD chips"]
     fn partial_admission_refusal_releases_prior_holds() {
         type Tree = Branches<Weight<Hbm>, Weight<Hbm>>;
         let (device, owner) = hardware();
@@ -700,7 +696,6 @@ mod tests {
     /// Every selected copy retires before a cached reader failure is returned; retry starts
     /// with new copies and no failure carried over from the retired ones.
     #[test]
-    #[ignore = "requires four explicitly selected RNGD chips"]
     fn a_reader_failure_cleans_every_selected_copy_before_retry() {
         type Tree = Branches<Weight<Hbm>, Weight<Hbm>>;
         let (device, owner) = hardware();
@@ -754,7 +749,6 @@ mod tests {
 
     /// Opposite tree orders and shared parameter cells still permit concurrent eviction.
     #[test]
-    #[ignore = "requires four explicitly selected RNGD chips"]
     fn concurrent_eviction_through_reordered_shared_views_finishes() {
         type Tree = Branches<Weight<Hbm>, Weight<Hbm>>;
         let (device, owner) = hardware();
