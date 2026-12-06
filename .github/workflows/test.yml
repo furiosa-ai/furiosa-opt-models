@@ -28,12 +28,12 @@ env:
 
 jobs:
   cpu:
-    if: inputs.run-vllm || inputs.run-sglang
+    if: inputs.run-rust || inputs.run-vllm || inputs.run-sglang
     runs-on: furiosa-opt-models-container
     container:
       image: ${{ inputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -45,6 +45,12 @@ jobs:
         id: wheels
         uses: actions/download-artifact@v4
         with: {name: build-wheel, path: products}
+      - name: Run engine Python CPU tests
+        id: engine
+        if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
+        timeout-minutes: 10
+        uses: ./.github/actions/setup/python-suite
+        with: {framework: engine, suite: cpu}
       - name: Run vLLM CPU tests
         id: vllm
         if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
@@ -61,6 +67,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           CHECKS: >-
+            engine:true:${{ steps.engine.outcome }}:${{ steps.engine.outputs.completed }}
             vllm:${{ inputs.run-vllm }}:${{ steps.vllm.outcome }}:${{ steps.vllm.outputs.completed }}
             sglang:${{ inputs.run-sglang }}:${{ steps.sglang.outcome }}:${{ steps.sglang.outputs.completed }}
         run: |
@@ -172,6 +179,6 @@ jobs:
         env:
           CPU: ${{ needs.cpu.result }}
           NPU: ${{ needs.npu.result }}
-          EXPECT_CPU: ${{ (inputs.run-vllm || inputs.run-sglang) && 'success' || 'skipped' }}
+          EXPECT_CPU: ${{ (inputs.run-rust || inputs.run-vllm || inputs.run-sglang) && 'success' || 'skipped' }}
           EXPECT_NPU: ${{ (inputs.run-rust || inputs.run-vllm || inputs.run-sglang) && 'success' || 'skipped' }}
         run: test "$CPU" = "$EXPECT_CPU" && test "$NPU" = "$EXPECT_NPU"

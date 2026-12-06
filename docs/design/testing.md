@@ -86,6 +86,8 @@ Every framework integration suite splits its tests into two mutually exclusive, 
 - `tests/cpu/`: host-only contracts (admission, config refusals, batching, scheduling, host sampling) that never open an RNGD device and run on zero-chip CPU runners.
 - `tests/npu/`: hardware contracts that open RNGD devices and run on accelerator runners.
 
+Framework-agnostic `furiosa_opt_engine` wheel CPU tests live in `crates/furiosa-opt-engine/python/tests/` and run alongside plugin CPU suites in `test / cpu`.
+Optional plugin dependencies required by feature tests (such as diffusion, Mooncake, or NIXL extras) belong in each plugin's `[project.optional-dependencies].test` so adding a feature needs no CI workflow edits.
 Shared test infrastructure lives in `integrations/test_*.py` and enforces that no integration test file falls outside those roots or duplicates basenames across `cpu/` and `npu/`.
 
 ### Topology-derived dynamic chip leasing
