@@ -284,6 +284,548 @@ def test_sglang_coalescing_option_leaves_storage_config_unchanged() -> None:
     assert options == {"coalescing": True, "file_storage_path": "/tmp/cache"}
 
 
+@pytest.mark.parametrize("backend", ["sim", "shm", "dynamic"])
+def test_native_no_io_or_custom_storage_backend_passes_through(backend: str) -> None:
+    from furiosa_opt_sglang.offload import _storage_backend_selection
+
+    options = {"backend_option": "unchanged"}
+    assert _storage_backend_selection(backend, options) == (backend, options)
+
+
+@pytest.mark.parametrize(
+    ("backend", "backend_name", "module_path", "class_name"),
+    [
+        (
+            "file",
+            "furiosa_file",
+            "furiosa_opt_sglang.storage",
+            "FuriosaHiCacheFile",
+        ),
+        (
+            "mooncake",
+            "furiosa_mooncake",
+            "furiosa_opt_sglang.mooncake",
+            "FuriosaHiCacheMooncake",
+        ),
+        (
+            "mori",
+            "furiosa_mori",
+            "furiosa_opt_sglang.umbp",
+            "FuriosaHiCacheUMBPStore",
+        ),
+        (
+            "seaweedfs",
+            "furiosa_seaweedfs",
+            "furiosa_opt_sglang.seaweedfs",
+            "FuriosaHiCacheSeaweedFSStore",
+        ),
+        (
+            "hf3fs",
+            "furiosa_hf3fs",
+            "furiosa_opt_sglang.hf3fs",
+            "FuriosaHiCacheHF3FS",
+        ),
+        (
+            "nixl",
+            "furiosa_nixl",
+            "furiosa_opt_sglang.nixl",
+            "FuriosaHiCacheNixl",
+        ),
+    ],
+)
+def test_page_specific_storage_backends_use_furiosa_adapters(
+    backend: str,
+    backend_name: str,
+    module_path: str,
+    class_name: str,
+) -> None:
+    from furiosa_opt_sglang.offload import _storage_backend_selection
+
+    options = {"backend_option": "unchanged"}
+    selected, selected_options = _storage_backend_selection(backend, options, page_bytes=64)
+    assert selected == "dynamic"
+    expected_options = {
+        "backend_option": "unchanged",
+        "backend_name": backend_name,
+        "module_path": module_path,
+        "class_name": class_name,
+    }
+    if backend == "hf3fs":
+        expected_options["furiosa_page_bytes"] = 64
+    assert selected_options == expected_options
+
+
+@pytest.mark.parametrize(
+    "backend",
+    ["aibrix", "eic", "npu_memcache", "simm", "tensorcast"],
+)
+def test_data_storage_backends_without_engine_page_adapter_are_rejected(backend: str) -> None:
+    from furiosa_opt_sglang.offload import _storage_backend_selection
+
+    with pytest.raises(ValueError, match=f"backend {backend!r}.*opaque page layout"):
+        _storage_backend_selection(backend, None)
+
+
+def test_host_page_metadata_uses_pinned_regions_in_page_order() -> None:
+    import torch
+
+    from furiosa_opt_sglang.offload import Host
+
+    class HostBufferPool:
+        def regions(self):
+            return [(0x1000, 32), (0x2000, 32), (0x3000, 32)]
+
+    host = Host.__new__(Host)
+    host.page_size = 4
+    host.page_num = 3
+    host.host_cache = HostBufferPool()
+
+    assert host.get_page_buffer_meta(torch.tensor([8, 9, 10, 11, 0, 1, 2, 3])) == (
+        [0x3000, 0x1000],
+        [32, 32],
+    )
+
+
+def test_host_page_metadata_rejects_partial_or_invalid_pages() -> None:
+    import torch
+
+    from furiosa_opt_sglang.offload import Host
+
+    class HostBufferPool:
+        def regions(self):
+            return [(0x1000, 32), (0x2000, 32)]
+
+    host = Host.__new__(Host)
+    host.page_size = 4
+    host.page_num = 2
+    host.host_cache = HostBufferPool()
+
+    with pytest.raises(ValueError, match="whole pages"):
+        host.get_page_buffer_meta(torch.tensor([0, 1, 2]))
+    with pytest.raises(ValueError, match="consecutive token slots"):
+        host.get_page_buffer_meta(torch.tensor([0, 2, 2, 3]))
+
+
+def test_host_page_alignment_checks_each_allocated_region() -> None:
+    from furiosa_opt_sglang.offload import Host
+
+    class HostBufferPool:
+        def __init__(self, regions):
+            self._regions = regions
+
+        def regions(self):
+            return self._regions
+
+    host = Host.__new__(Host)
+    host.page_num = 2
+    host.host_cache = HostBufferPool([(0x1000, 4096), (0x3000, 4096)])
+    assert host.is_stride_page_aligned()
+    host.host_cache = HostBufferPool([(0x1000, 4096), (0x3000, 2048)])
+    assert not host.is_stride_page_aligned()
+
+
+def test_nixl_uses_page_descriptors_and_holds_leases_to_completion(monkeypatch) -> None:
+    import sys
+    import types
+
+    import torch
+
+    nixl_package = types.ModuleType("nixl")
+    nixl_package.__path__ = []
+    nixl_api = types.ModuleType("nixl._api")
+    nixl_api.nixl_agent = object()
+    nixl_api.nixl_agent_config = object()
+    nixl_api.nixlBind = types.SimpleNamespace(NIXL_THREAD_SYNC_STRICT=0)
+    monkeypatch.setitem(sys.modules, "nixl", nixl_package)
+    monkeypatch.setitem(sys.modules, "nixl._api", nixl_api)
+
+    from sglang.srt.mem_cache.storage.nixl.hicache_nixl import HiCacheNixl
+
+    from furiosa_opt_sglang.nixl import FuriosaHiCacheNixl
+    from furiosa_opt_sglang.offload import Host
+
+    state = {"active": 0, "registered": [], "deregistered": []}
+
+    class Access:
+        def __enter__(self):
+            state["active"] += 1
+            return memoryview(bytearray(16))
+
+        def __exit__(self, *_):
+            state["active"] -= 1
+
+    class Buffer:
+        def access(self):
+            return Access()
+
+    class HostBufferPool:
+        def regions(self):
+            return [(0x1000, 16), (0x2000, 16)]
+
+        def buffer(self, index):
+            return Buffer()
+
+    host = Host.__new__(Host)
+    host.layout = "page_first"
+    host.page_size = 4
+    host.page_num = 2
+    host.kv_buffer = [object()]
+    host.host_cache = HostBufferPool()
+
+    class Agent:
+        def deregister_memory(self, region):
+            state["deregistered"].append(region)
+
+    def pre_register(store, address, size, kind):
+        assert kind.startswith("engine_page_")
+        region = (address, size)
+        store._host_regs.append(region)
+        state["registered"].append(region)
+
+    def native_batch_get(store, keys, host_indices, extra_info=None):
+        assert state["active"] == 2
+        key_list, buffers = store._batch_preprocess(keys, host_indices, "get")
+        assert key_list == ["first_model", "second_model"]
+        assert buffers == [(0x1000, 16), (0x2000, 16)]
+        return [True, True]
+
+    monkeypatch.setattr(HiCacheNixl, "_pre_register_host", pre_register)
+    monkeypatch.setattr(HiCacheNixl, "batch_get_v1", native_batch_get)
+
+    store = object.__new__(FuriosaHiCacheNixl)
+    store.needs_page_alignment = False
+    store.agent = Agent()
+    store._host_regs = []
+    store._l3_cleaner = None
+    store._hybrid_pool_ctx = {}
+    store.config_suffix = "_model"
+    store.backup_skip = False
+    store.register_mem_pool_host(host)
+    assert state["registered"] == [(0x1000, 16), (0x2000, 16)]
+
+    result = store.batch_get_v1(["first", "second"], torch.tensor([0, 1, 2, 3, 4, 5, 6, 7]))
+    assert result == [True, True]
+    assert state["active"] == 0
+    store.close()
+    assert state["deregistered"] == list(reversed(state["registered"]))
+
+
+def test_seaweedfs_reads_and_writes_through_engine_page_view(monkeypatch) -> None:
+    import torch
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+
+    from furiosa_opt_sglang.seaweedfs import FuriosaHiCacheSeaweedFSStore
+
+    payload = bytearray(range(16))
+    page = torch.frombuffer(payload, dtype=torch.uint8)
+
+    class HostPool:
+        def get_data_page(self, index, flat=True):
+            assert (index, flat) == (0, True)
+            return page
+
+        def get_dummy_flat_data_page(self):
+            raise AssertionError("engine-page read must not allocate a dummy page")
+
+        def set_from_flat_data_page(self, index, data):
+            raise AssertionError("engine-page read must not make a second host copy")
+
+    store = FuriosaHiCacheSeaweedFSStore.__new__(FuriosaHiCacheSeaweedFSStore)
+    seen = {}
+
+    def get(key, target):
+        seen["get"] = (key, target.data_ptr())
+        target.fill_(0x5A)
+        return target
+
+    def set_(key, value=None, **kwargs):
+        seen["set"] = (key, value.data_ptr())
+        return True
+
+    monkeypatch.setattr(store, "get", get)
+    monkeypatch.setattr(store, "set", set_)
+
+    assert store._read_page_v2(PoolName.KV, "prefix", HostPool(), 0)
+    assert bytes(payload) == bytes([0x5A]) * len(payload)
+    assert seen["get"] == ("prefix", page.data_ptr())
+
+    assert store._write_page_v2(PoolName.KV, "prefix", HostPool(), 0)
+    assert seen["set"] == ("prefix", page.data_ptr())
+
+
+def test_hf3fs_uses_native_factory_and_keeps_flat_page_keys(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import torch
+    from sglang.srt.mem_cache.storage.hf3fs.storage_hf3fs import HiCacheHF3FS
+
+    from furiosa_opt_sglang.hf3fs import FuriosaHiCacheHF3FS
+
+    native = object.__new__(HiCacheHF3FS)
+    factory_calls = []
+
+    def from_env_config(cls, page_bytes, dtype, storage_config):
+        factory_calls.append((page_bytes, dtype, storage_config))
+        return native
+
+    monkeypatch.setattr(HiCacheHF3FS, "from_env_config", classmethod(from_env_config))
+    storage_config = SimpleNamespace(extra_config={"furiosa_page_bytes": 16})
+    store = FuriosaHiCacheHF3FS(storage_config, {})
+    assert store is native
+    assert type(store) is FuriosaHiCacheHF3FS
+    assert factory_calls == [(16, torch.uint8, storage_config)]
+
+    backing = {0: bytearray(range(8)), 4: bytearray(range(8, 16))}
+
+    class HostPool:
+        page_size = 4
+        dtype = torch.uint8
+
+        def __init__(self):
+            self.access_order = []
+            self.host_cache = self
+
+        def buffer(self, page):
+            self.access_order.append(page)
+            return self
+
+        def access(self):
+            return memoryview(backing[self.access_order[-1] * self.page_size])
+
+        def _page_index(self, offset):
+            return offset // self.page_size
+
+    store.mem_pool_host = HostPool()
+    keys, pages = store._batch_set_preprocess(
+        ["second", "first"], torch.tensor([4, 5, 6, 7, 0, 1, 2, 3])
+    )
+    assert keys == ["second", "first"]
+    assert store.mem_pool_host.access_order == [0, 1]
+    assert [bytes(page.tolist()) for page in pages] == [
+        bytes(range(8, 16)),
+        bytes(range(8)),
+    ]
+    pages[0].fill_(0x33)
+    assert backing[4] == bytes([0x33]) * 8
+
+
+def test_umbp_registers_each_engine_region_once_and_uses_native_close() -> None:
+    from furiosa_opt_sglang.umbp import FuriosaHiCacheUMBPStore
+
+    class HostCache:
+        def regions(self):
+            return [(0x1000, 16), (0x2000, 16)]
+
+    class HostPool:
+        host_cache = HostCache()
+
+    class Client:
+        def __init__(self):
+            self.registered = []
+            self.flush_count = 0
+
+        def is_distributed(self):
+            return True
+
+        def register_memory(self, address, size):
+            self.registered.append((address, size))
+            return True
+
+        def flush(self):
+            self.flush_count += 1
+            return True
+
+    store = object.__new__(FuriosaHiCacheUMBPStore)
+    client = Client()
+    store.client = client
+    store._is_standalone_process = False
+    store._disable_zero_copy_register = False
+    store._registered_regions = set()
+    assert store._register_host_buffer_for_zero_copy(HostPool())
+    assert store._register_host_buffer_for_zero_copy(HostPool())
+    assert client.registered == [(0x1000, 16), (0x2000, 16)]
+
+    store.close()
+    assert client.flush_count == 1
+    assert store.client is None
+
+
+def test_umbp_pointer_batch_holds_engine_page_access_until_completion() -> None:
+    import torch
+    from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
+
+    from furiosa_opt_sglang.umbp import FuriosaHiCacheUMBPStore
+
+    class Buffer:
+        def __init__(self, state):
+            self.state = state
+
+        class Access:
+            def __init__(self, state):
+                self.state = state
+
+            def __enter__(self):
+                self.state["active"] += 1
+                return memoryview(bytearray(16))
+
+            def __exit__(self, *_):
+                self.state["active"] -= 1
+
+        def access(self):
+            return self.Access(self.state)
+
+    class HostCache:
+        def __init__(self, state):
+            self.state = state
+
+        def buffer(self, index):
+            return Buffer(self.state)
+
+        def regions(self):
+            return [(0x1000, 16), (0x2000, 16)]
+
+    class HostPool:
+        page_size = 4
+
+        def __init__(self, state):
+            self.host_cache = HostCache(state)
+
+        def get_page_buffer_meta(self, indices):
+            return ([0x1000, 0x2000], [16, 16])
+
+    state = {"active": 0}
+    host = HostPool(state)
+
+    class Client:
+        def batch_get_into_ptr(self, keys, pointers, sizes):
+            assert state["active"] == 2
+            assert keys == ["one_0_kv", "two_0_kv"]
+            assert pointers == [0x1000, 0x2000]
+            assert sizes == [16, 16]
+            return [True, False]
+
+    store = FuriosaHiCacheUMBPStore.__new__(FuriosaHiCacheUMBPStore)
+    store.client = Client()
+    store.mem_pool_host = host
+    store._kv_anchor_is_logical = False
+    store._kv_anchor_is_page_envelope = True
+    store.is_mla_backend = False
+    store.mha_suffix = "0"
+    store.config_prefix = None
+    store._registered_regions = set()
+    store.storage_config = HiCacheStorageConfig.__new__(HiCacheStorageConfig)
+
+    results = store.batch_get_v1(["one", "two"], torch.tensor([0, 1, 2, 3, 4, 5, 6, 7]))
+    assert results == [True, False]
+    assert state["active"] == 0
+
+
+def test_native_storage_contract_reads_engine_host_pages() -> None:
+    import torch
+    from sglang.srt.mem_cache.hicache_storage import (
+        HiCacheStorage,
+        PoolName,
+        PoolTransfer,
+    )
+    from sglang.srt.mem_cache.pool_host import HostKVCache
+
+    import furiosa_opt_engine as engine
+    from furiosa_opt_sglang.offload import Host
+
+    class PageStorage(HiCacheStorage):
+        """Test backend using only SGLang's standard HostKVCache and batch APIs."""
+
+        def __init__(self) -> None:
+            self.values: dict[str, bytes] = {}
+
+        def get(self, key, target_location=None, target_sizes=None):
+            payload = self.values.get(key)
+            if payload is None:
+                return None
+            if target_location is None:
+                return torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+            target = target_location.view(torch.uint8).reshape(-1)
+            target.copy_(torch.frombuffer(bytearray(payload), dtype=torch.uint8))
+            return target_location
+
+        def batch_get(self, keys, target_locations=None, target_sizes=None):
+            locations = target_locations if target_locations is not None else [None] * len(keys)
+            return [self.get(key, target) for key, target in zip(keys, locations, strict=True)]
+
+        def set(self, key, value=None, target_location=None, target_sizes=None):
+            if value is None:
+                return False
+            self.values[key] = bytes(value.contiguous().view(torch.uint8).reshape(-1).numpy())
+            return True
+
+        def batch_set(self, keys, values=None, target_locations=None, target_sizes=None):
+            if values is None:
+                return False
+            return all(self.set(key, value) for key, value in zip(keys, values, strict=True))
+
+        def exists(self, key):
+            return key in self.values
+
+        def batch_set_v2(self, transfers, extra_info=None):
+            results = {}
+            for transfer in transfers:
+                pool = self.registered_pools[transfer.name]
+                offsets = transfer.host_indices.reshape(-1)[:: pool.page_size].tolist()
+                statuses = []
+                for key, offset in zip(transfer.keys, offsets, strict=True):
+                    page = pool.get_data_page(offset)
+                    try:
+                        statuses.append(self.set(key, page))
+                    finally:
+                        del page
+                results[transfer.name] = statuses
+            return results
+
+        def batch_get_v2(self, transfers, extra_info=None):
+            results = {}
+            for transfer in transfers:
+                pool = self.registered_pools[transfer.name]
+                offsets = transfer.host_indices.reshape(-1)[:: pool.page_size].tolist()
+                statuses = []
+                for key, offset in zip(transfer.keys, offsets, strict=True):
+                    target = pool.get_dummy_flat_data_page()
+                    try:
+                        value = self.get(key, target)
+                        if value is None:
+                            statuses.append(False)
+                        else:
+                            pool.set_from_flat_data_page(offset, value)
+                            statuses.append(True)
+                    finally:
+                        del target
+                results[transfer.name] = statuses
+            return results
+
+    host = Host.__new__(Host)
+    host.page_size = 4
+    host.page_num = 2
+    host.dtype = torch.uint8
+    host.host_cache = engine.HostBufferPool(12, 2)
+    expected = bytes(range(12))
+    with host.host_cache.buffer(1).access() as page:
+        page[:] = expected
+
+    storage = PageStorage()
+    assert isinstance(host, HostKVCache)
+    storage.register_mem_host_pool_v2(host, PoolName.KV)
+    transfer = PoolTransfer(
+        name=PoolName.KV,
+        host_indices=torch.tensor([4, 5, 6, 7]),
+        keys=["native-host-page"],
+    )
+    assert storage.batch_set_v2([transfer]) == {PoolName.KV: [True]}
+    with host.host_cache.buffer(1).access() as page:
+        page[:] = bytes(len(page))
+    assert storage.batch_get_v2([transfer]) == {PoolName.KV: [True]}
+    with host.host_cache.buffer(1).access() as page:
+        assert bytes(page) == expected
+
+
 def test_mooncake_storage_rejects_host_copy_coalescing() -> None:
     from furiosa_opt_sglang.offload import _take_coalescing_option
 

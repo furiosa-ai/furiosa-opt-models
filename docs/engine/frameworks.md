@@ -66,11 +66,11 @@ Device-page reservations are local to a `Copier` instance. Two copiers over the 
 
 `HostBufferPool.buffer(index).access()` returns a writable memoryview. It holds that buffer against cache DMA until the view and derived views are released. Each logical page has a separate pinned allocation, and `HostBufferPool.regions()` returns one address and exact size per page for framework transports that register memory ranges; keep the pool alive while those ranges are registered. Ordinary DMA batches acquire buffer locks in index order and hold them through transfer completion. The framework remains responsible for coordinating its other host-side users.
 
-### Buffered filesystem I/O
+### Framework filesystem I/O
 
-`CacheFileIO` reads and writes framework-native cache bytes with buffered `preadv` and `pwritev` calls over the original host-page views. It advances vectors and file offsets when a syscall completes only part of a range. The adapter adds no payload scratch buffer or host-to-host copy. It does not use `O_DIRECT`; the Linux page cache may copy the payload and consume additional host memory.
+The vLLM adapter uses `CacheFileIO` to write and read its layer-segmented host pages in the native chunk format, including trailing chunk padding. It follows vLLM's `_use_o_direct` selection and uses direct vectored I/O when the filesystem, file offsets, and every page view meet their reported alignment requirements. Unsupported or unaligned ranges use buffered `preadv` and `pwritev`. Neither path adds a userspace payload scratch buffer; buffered fallback retains the operating system's page-cache copy and memory use. SGLang wraps each engine page in a zero-copy byte tensor and delegates file reads and writes to its native `HiCacheFile` methods.
 
-The vLLM adapter preserves its layer-major chunk format and trailing chunk padding. It groups page views by layer and splits vectors at the operating system's `IOV_MAX`; this bounds each syscall's descriptor count, not total transfer bytes or host-buffer size.
+The vLLM adapter groups page views by layer and splits vectors at the operating system's `IOV_MAX`; this bounds each syscall's descriptor count, not total transfer bytes or host-buffer size.
 
 ### DMA batches and ownership
 

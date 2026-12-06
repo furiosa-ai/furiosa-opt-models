@@ -25,8 +25,24 @@ def _tier_config(config: object, extra_config: dict[str, Any]) -> dict[str, Any]
     elif tier_type == "mooncake":
         manager_name = "FuriosaMooncakeTierManager"
         module_path = "furiosa_opt_vllm.offload.mooncake"
+    elif tier_type == "obj":
+        manager_name = "FuriosaObjectStoreTierManager"
+        module_path = "furiosa_opt_vllm.offload.obj"
+    elif tier_type == "p2p":
+        raise ValueError(
+            "Furiosa vLLM P2P is unsupported: vLLM 0.31's peer handshake advertises one "
+            "contiguous primary span, while engine HostBufferPool pages are separate "
+            "allocations"
+        )
+    elif tier_type == "kvcr":
+        raise ValueError(
+            "Furiosa vLLM KVCR is unsupported: vLLM 0.31's adapter requires one "
+            "contiguous FrameworkDramInput and one descriptor per key, while engine "
+            "host pages are separate allocations; the optional KVCR package API is "
+            "not pinned by this plugin"
+        )
     else:
-        raise ValueError("Furiosa vLLM supports secondary tier types 'fs' and 'mooncake'")
+        raise ValueError("Furiosa vLLM supports secondary tier types 'fs', 'mooncake', and 'obj'")
     options = {**config, "type": manager_name, "module_path": module_path}
     if tier_type == "mooncake" and "preferred_segment" not in options:
         preferred_segment = extra_config.get("preferred_segment")
