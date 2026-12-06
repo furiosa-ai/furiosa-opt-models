@@ -22,6 +22,7 @@ pub(crate) use live::Projection as LiveProjection;
 
 pub(crate) mod grouped;
 mod live;
+pub(crate) mod panels;
 mod swiglu;
 mod tiled;
 

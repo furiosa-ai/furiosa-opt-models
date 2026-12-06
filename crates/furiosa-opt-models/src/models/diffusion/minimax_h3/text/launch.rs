@@ -5,14 +5,19 @@ use super::{self as text, Head, Hidden as Width, Intermediate, KvHeads, QueryWid
 use crate::load::Named;
 use crate::modules::residual::{Residual, Sum};
 use crate::ops::{
+    attention::gqa,
+    collective::packed::PackedAdd,
     embedding::Ids,
-    index::scatter::Store,
-    normalization::{Chunk as NormChunk, Spread},
+    index::{
+        panels::{self, Count, FeaturePanels},
+        scatter::Store,
+    },
+    linear::rows::panels as projection,
+    normalization::{Chunk as NormChunk, panels as normalization},
     pointwise::{activation::Silu, multiply::Multiply},
-    rotary::{NormalizedHeads, Rotation},
+    rotary::Rotation,
 };
 use crate::tensor::{
-    axis::Rows,
     live::{BlockPrefix, Live},
     memory::Hbm,
     parallel::{Parallel, Parallelism},
@@ -20,13 +25,6 @@ use crate::tensor::{
 };
 use crate::{Fork, Module, Op, Sequential, Then};
 use furiosa_opt_std::prelude::*;
-
-mod causal;
-mod packed_reduce;
-mod projection;
-
-pub use causal::Causal;
-use projection::{FeaturePanels, linear, linear_from, project_heads, swiglu};
 
 pub(super) type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
 
@@ -38,13 +36,14 @@ impl AxisName for ChunkRows {
     const NAME: Ident = Ident::new("ChunkRows");
     const SIZE: usize = DEFAULT_MAX_TEXT;
 }
-type PanelCount = Rows<{ ChunkRows::SIZE / KeyPanel::SIZE }>;
+type PanelCount = Count<ChunkRows, KeyPanel>;
 type Panels = m![PanelCount];
 type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
-type PanelRowMut = m![PanelCount = 1 #{!} PanelCount, KeyPanel];
 type Work = BlockPrefix<(), ChunkRows, KeyPanel>;
 pub type Coordinates = HbmTensor<f32, Chips, m![ChunkRows, Head]>;
 pub type RotationTable = (Features<Head>, Features<Head>);
+pub type Causal =
+    gqa::causal::Causal<Chips, ChunkRows, LocalKv, text::Groups, Head, { text::SCALE }>;
 
 /// The replicated vocabulary IDs and live token count of the prompt.
 #[derive(DeviceSend)]
@@ -169,7 +168,7 @@ impl Module<HiddenChunk, &Chunk, &mut ()> for Layer<'_, '_> {
     }
 }
 
-type NormalizedRows = FeaturePanels<Width, NormChunk<Width>>;
+type NormalizedRows = FeaturePanels<Width, NormChunk<Width>, ChunkRows, KeyPanel, Chips>;
 
 struct PanelNorm<'a, 'w: 'a>(&'a text::Norm<Width, P, &'w Hbm>);
 
@@ -183,20 +182,7 @@ impl Module<&HiddenChunk, &Work, &mut ()> for PanelNorm<'_, '_> {
         _: &mut (),
         input: &HiddenChunk,
     ) -> NormalizedRows {
-        type Features = crate::ops::normalization::Blocked<Width, KeyPanel>;
-        let mut output = FeaturePanels(HbmTensor::new());
-        for panel in 0..work.interval().count::<KeyPanel>() {
-            let rows = read_panel(input, panel);
-            let rows: Spread<Width, KeyPanel, Chips> = rows.to_dm(&mut device.tdma);
-            let normalized = Op::forward(self.0, device, &rows);
-            normalized.view().to_hbm_view(
-                &mut device.tdma,
-                output.0.view_mut().tile::<Panels, 1, m![
-                    PanelCount = 1 #{!} PanelCount, { Features },
-                ]>(panel),
-            );
-        }
-        output
+        normalization::normalize(device, self.0, input, work)
     }
 }
 
@@ -215,13 +201,12 @@ impl Module<(&HiddenChunk, &PartialRows), &Work, &mut ()> for ReduceAdd {
         _: &mut (),
         (input, partial): (&HiddenChunk, &PartialRows),
     ) -> HiddenChunk {
-        packed_reduce::add_to(device, input, &partial.0, work.interval())
+        Op::forward(&PackedAdd, device, &work.with((input, &partial.0)))
     }
 }
 
 type QueryHeads = Local<text::Queries>;
-type HeadFeatures = crate::ops::normalization::Blocked<Head, KeyPanel>;
-type ProjectedQueries = HbmTensor<bf16, Chips, m![PanelCount, QueryHeads, { HeadFeatures }]>;
+type ProjectedQueries = normalization::ProjectedHeads<ChunkRows, QueryHeads, Head, KeyPanel, Chips>;
 
 struct Attention<'a, 'w: 'a> {
     weights: &'a text::Attention<P, &'w Hbm>,
@@ -243,7 +228,7 @@ impl Module<&NormalizedRows, &Work, &mut ()> for Attention<'_, '_> {
         let work = blocks.interval();
         let qkv = &attention.qkv.projection;
         let project = &qkv.projection;
-        let query = project_heads::<_, _, NormChunk<Head>, _>(
+        let query = projection::project_heads::<_, _, NormChunk<Head>, _, _, _, _>(
             device,
             project.query.0.0.weight.tensor(),
             hidden,
@@ -251,17 +236,18 @@ impl Module<&NormalizedRows, &Work, &mut ()> for Attention<'_, '_> {
         );
         // SAFETY: each head consists of whole norm feature chunks, in their stored order.
         let query: ProjectedQueries = unsafe { query.0.reshape() };
-        let key = linear_from(device, project.key.0.0.weight.tensor(), hidden, blocks);
-        let value = linear_from(device, project.value.0.0.weight.tensor(), hidden, blocks);
+        let key = projection::linear_from(device, project.key.0.0.weight.tensor(), hidden, blocks);
+        let value =
+            projection::linear_from(device, project.value.0.0.weight.tensor(), hidden, blocks);
 
         let (rotated_q, rotated_k) = self.rotate_heads(device, work, &query, &key);
         // SAFETY: grouping contiguous channels into heads preserves token order.
         let (query, key, value) =
             unsafe { (rotated_q.reshape(), rotated_k.reshape(), value.reshape()) };
-        let attended = self.causal.forward(device, &work, (&query, &key, &value));
+        let attended = Op::forward(self.causal, device, &blocks.with((&query, &key, &value)));
         // SAFETY: the output projection reads the same query heads flattened into columns.
         let attended: Features<Local<QueryWidth>> = unsafe { attended.reshape() };
-        let partial = linear(
+        let partial = projection::linear(
             device,
             attention.output.0.operation.weight.tensor(),
             &attended,
@@ -285,24 +271,13 @@ impl Attention<'_, '_> {
         let mut rotated_q = Features::<Local<QueryWidth>>::new();
         let mut rotated_k = Features::<Local<text::KvWidth>>::new();
         for panel in 0..work.count::<KeyPanel>() {
-            let query_panel = query.view().tile::<Panels, 1, m![
-                PanelCount = 1 # PanelCount, QueryHeads, { HeadFeatures },
-            ]>(panel);
-            let query =
-                normalize_heads::<QueryHeads>(device, &qkv.query_norm.0.0, |device, head| {
-                    query_panel.clone().tile::<m![QueryHeads], 1, m![
-                    PanelCount = 1 # PanelCount, QueryHeads = 1 # QueryHeads, { HeadFeatures },
-                ]>(head).to_dm(&mut device.tdma)
-                });
-            // SAFETY: each row of the key projection contains consecutive whole heads.
-            let key_panel =
-                unsafe { read_panel(key, panel).reshape::<Chips, m![KeyPanel, LocalKv, Head]>() };
-            let key = normalize_heads::<LocalKv>(device, &qkv.key_norm.0.0, |device, head| {
-                key_panel
-                    .view()
-                    .tile::<m![LocalKv], 1, m![KeyPanel, LocalKv = 1 # LocalKv, Head]>(head)
-                    .to_dm(&mut device.tdma)
-            });
+            let query = normalization::blocked_heads(device, &qkv.query_norm.0.0, query, panel);
+            let key = normalization::row_major_heads::<_, _, _, _, LocalKv, _>(
+                device,
+                &qkv.key_norm.0.0,
+                key,
+                panel,
+            );
             let rotation = Rotation {
                 low: read_panel(&self.rotation.0, panel),
                 high: read_panel(&self.rotation.1, panel),
@@ -333,14 +308,14 @@ impl Module<&NormalizedRows, &Work, &mut ()> for FeedForward<'_, '_> {
     ) -> PartialRows {
         let mlp = self.0;
         let Sum(Fork((Then(Named(gate), Silu), Named(up))), Then(Multiply, Named(down))) = mlp;
-        let gated = swiglu::<Width, Local<Intermediate>, _>(
+        let gated = projection::swiglu::<Width, Local<Intermediate>, _, _, _, _>(
             device,
             gate.weight.tensor(),
             up.weight.tensor(),
             hidden,
             blocks,
         );
-        PartialRows(linear_from(
+        PartialRows(projection::linear_from(
             device,
             down.operation.weight.tensor(),
             &gated,
@@ -353,14 +328,7 @@ fn read_panel<D: MaterializableScalar, W: AxisName>(
     input: &HbmTensor<D, Chips, m![ChunkRows, W]>,
     panel: usize,
 ) -> HbmTensor<D, Chips, m![KeyPanel, W]> {
-    // SAFETY: each panel is a contiguous, aligned group of rows in the input.
-    unsafe {
-        input
-            .view()
-            .reshape::<Chips, m![PanelCount, KeyPanel, W]>()
-            .tile::<Panels, 1, m![{ PanelRow }, W]>(panel)
-            .alias()
-    }
+    panels::read(input, panel)
 }
 
 fn store_panel<W: AxisName>(
@@ -369,16 +337,7 @@ fn store_panel<W: AxisName>(
     panel: usize,
     rows: &PanelFeatures<W>,
 ) {
-    // SAFETY: this panel is the same contiguous block of the row-major allocation.
-    let target = unsafe {
-        output
-            .view_mut()
-            .reshape::<Chips, m![PanelCount, KeyPanel, W]>()
-    };
-    rows.view().to_hbm_view(
-        &mut device.tdma,
-        target.tile::<Panels, 1, m![{ PanelRowMut }, W]>(panel),
-    );
+    panels::write(device, output, panel, rows);
 }
 
 fn map_panels<W: AxisName>(
@@ -390,25 +349,6 @@ fn map_panels<W: AxisName>(
     for panel in 0..work.count::<KeyPanel>() {
         let rows = forward(device, panel);
         store_panel(device, &mut output, panel, &rows);
-    }
-    output
-}
-
-fn normalize_heads<N: AxisName>(
-    device: &mut Device,
-    norm: &text::Norm<Head, P, &Hbm>,
-    mut read: impl FnMut(&mut Device, usize) -> Spread<Head, KeyPanel, Chips>,
-) -> NormalizedHeads<N, KeyPanel, Head, Chips> {
-    let mut output = NormalizedHeads::<N, KeyPanel, Head, Chips>::new();
-    for at in 0..N::SIZE {
-        let rows = read(device, at);
-        let normalized = Op::forward(norm, device, &rows);
-        normalized.view().to_dm_view(
-            &mut device.tdma,
-            output
-                .view_mut()
-                .tile::<m![N], 1, m![N = 1 #{!} N, { crate::ops::normalization::Element<Head, KeyPanel> }]>(at),
-        );
     }
     output
 }
