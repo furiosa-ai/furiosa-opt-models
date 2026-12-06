@@ -387,10 +387,67 @@ def test_page_specific_storage_backends_use_furiosa_adapters(
         "backend_name": backend_name,
         "module_path": module_path,
         "class_name": class_name,
+        "interface_v1": 1,
     }
     if backend == "hf3fs":
         expected_options["furiosa_page_bytes"] = 64
     assert selected_options == expected_options
+
+
+def test_dynamic_storage_controller_routes_to_page_adapter_methods(monkeypatch) -> None:
+    from threading import Event
+    from types import SimpleNamespace
+
+    import torch
+    from sglang.srt.mem_cache.cache_controller import HiCacheController
+    from sglang.srt.mem_cache.storage import StorageBackendFactory
+
+    from furiosa_opt_sglang.offload import _storage_backend_selection
+
+    backend_type, extra_config = _storage_backend_selection("file", None, page_bytes=64)
+    calls: list[tuple[str, list[str]]] = []
+
+    class Adapter:
+        def register_mem_pool_host(self, _host_pool) -> None:
+            pass
+
+        def batch_get_v1(self, keys, _host_indices, _extra_info=None):
+            calls.append(("get", keys))
+            return [True] * len(keys)
+
+        def batch_set_v1(self, keys, _host_indices, _extra_info=None):
+            calls.append(("set", keys))
+            return [True] * len(keys)
+
+    adapter = Adapter()
+    monkeypatch.setattr(
+        StorageBackendFactory,
+        "create_backend",
+        classmethod(lambda _cls, *_args, **_kwargs: adapter),
+    )
+
+    controller = HiCacheController.__new__(HiCacheController)
+    controller.enable_storage = False
+    controller._stop_storage_threads = lambda: None
+    controller._generate_storage_config = lambda _model, config: SimpleNamespace(
+        is_mla_model=False,
+        tp_rank=0,
+        extra_config=config,
+    )
+    controller.storage_host_pool = object()
+    controller.mem_pool_host = SimpleNamespace(size=64)
+    controller.page_size = 1
+    controller.host_memory_mode = "buffer_only"
+    controller._create_sync_groups = lambda: []
+    controller._destroy_sync_groups = lambda _groups: None
+    controller._start_storage_threads = lambda: None
+    controller.storage_stop_event = Event()
+
+    controller.attach_storage_backend(backend_type, storage_backend_extra_config=extra_config)
+    controller.page_get_func(object(), ["key-get"], torch.tensor([0]))
+    controller.page_set_func(["key-set"], torch.tensor([0]))
+
+    assert calls == [("get", ["key-get"]), ("set", ["key-set"])]
 
 
 @pytest.mark.parametrize(
@@ -1036,6 +1093,14 @@ def test_file_storage_round_trips_engine_host_page(tmp_path) -> None:
         host_cache.pages[1][:] = bytes(12)
         assert storage.batch_get_v2([transfer]) == {PoolName.KV: [True]}
         assert bytes(host_cache.pages[1]) == expected
+
+        host_cache.pages[0][:] = expected
+        storage.register_mem_pool_host(host)
+        host_indices = torch.tensor([0, 1, 2, 3])
+        assert storage.batch_set_v1(["page-key-v1"], host_indices) == [True]
+        host_cache.pages[0][:] = bytes(12)
+        assert storage.batch_get_v1(["page-key-v1"], host_indices) == [True]
+        assert bytes(host_cache.pages[0]) == expected
     finally:
         storage.close()
 

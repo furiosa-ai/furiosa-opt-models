@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheFile,
     HiCacheStorageExtraInfo,
+    PoolName,
     PoolTransfer,
 )
 from typing_extensions import override
@@ -28,6 +29,39 @@ class FuriosaHiCacheFile(HiCacheFile):
         settings = options if isinstance(options, dict) else {}
         self._read_io = _io_executor(settings, "n_read_threads", "furiosa_hicache_read")
         self._write_io = _io_executor(settings, "n_write_threads", "furiosa_hicache_write")
+
+    @override
+    def register_mem_pool_host(self, mem_pool_host: Any) -> None:
+        super().register_mem_pool_host(mem_pool_host)
+        self.register_mem_host_pool_v2(mem_pool_host, PoolName.KV)
+
+    @override
+    def batch_get_v1(
+        self,
+        keys: list[str],
+        host_indices: Any,
+        extra_info: HiCacheStorageExtraInfo | None = None,
+    ) -> list[bool]:
+        transfer = PoolTransfer(
+            name=PoolName.KV,
+            keys=keys,
+            host_indices=host_indices,
+        )
+        return self.batch_get_v2([transfer], extra_info)[PoolName.KV]
+
+    @override
+    def batch_set_v1(
+        self,
+        keys: list[str],
+        host_indices: Any,
+        extra_info: HiCacheStorageExtraInfo | None = None,
+    ) -> list[bool]:
+        transfer = PoolTransfer(
+            name=PoolName.KV,
+            keys=keys,
+            host_indices=host_indices,
+        )
+        return self.batch_set_v2([transfer], extra_info)[PoolName.KV]
 
     def _batch_io_v2(
         self,

@@ -132,6 +132,9 @@ def _storage_backend_selection(
         "backend_name": f"furiosa_{storage_backend}",
         "module_path": module_path,
         "class_name": class_name,
+        # SGLang otherwise routes dynamic backends through value-oriented
+        # batch_get/set and copies page payloads through temporary tensors.
+        "interface_v1": 1,
     }
     if storage_backend == "hf3fs":
         if page_bytes is None or page_bytes <= 0:
