@@ -4,7 +4,7 @@ use super::{Float, Registers, Rows, Segment, SpreadPacket, SpreadTime, Width, Wi
 use crate::Op;
 use crate::load::Load;
 use crate::ops::index::packed::Timestep;
-use crate::ops::normalization::{self, Chunk, Element, FeatureSlices, Spread};
+use crate::ops::normalization::{self, Chunk, FeatureSlices, Spread};
 use crate::ops::vector::Silu as _;
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
@@ -127,6 +127,43 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
 #[derive(Default, Clone, Copy, DeviceSend, Load)]
 pub struct NewGelu;
 
+/// Rows of a live GELU tile sized by the normalization VRF budget.
+#[derive(Clone, Debug)]
+struct GeluTileExtent<W, R>(core::marker::PhantomData<(W, R)>);
+
+impl<W: AxisName, R: AxisName> AxisName for GeluTileExtent<W, R> {
+    const NAME: Ident = Ident::new("GeluTileExtent");
+    const SIZE: usize = {
+        let mut rows = if R::SIZE < normalization::TileRows::<W, 1>::SIZE {
+            R::SIZE
+        } else {
+            normalization::TileRows::<W, 1>::SIZE
+        };
+        assert!(rows > 0);
+        while R::SIZE % rows != 0 {
+            rows -= 1;
+        }
+        assert!(rows * Chunk::<W>::SIZE * core::mem::size_of::<f32>() <= crate::specialize::VRF);
+        rows
+    };
+}
+
+type GeluTileExtentAxis<W, R> = Symbol<GeluTileExtent<W, R>>;
+type GeluTileRows<W, R> = m![R % ({ GeluTileExtentAxis<W, R> })];
+type GeluTileCount<W, R> = m![R / ({ GeluTileExtentAxis<W, R> })];
+type GeluTileElements<W, R> = m![{ GeluTileRows<W, R> }, W % ({ Symbol<Chunk<W>> })];
+type GeluTileTime<W, R> = m![{ GeluTileRows<W, R> }, W % ({ Symbol<Chunk<W>> }) / 8];
+type GeluTileMap<W, R> = m![
+    { GeluTileCount<W, R> } = 1 # ({ GeluTileCount<W, R> }),
+    { GeluTileRows<W, R> },
+    W % ({ Symbol<Chunk<W>> })
+];
+type GeluTileOutputMap<W, R> = m![
+    { GeluTileCount<W, R> } = 1 #{!} ({ GeluTileCount<W, R> }),
+    { GeluTileRows<W, R> },
+    W % ({ Symbol<Chunk<W>> })
+];
+
 impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for NewGelu {
     type Output = HbmTensor<D, Chips, S>;
 
@@ -209,74 +246,97 @@ impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Op<&'x Live<Spread<W, R, 
         device: &mut Device,
         input: &'x Live<Spread<W, R, Chips>, R>,
     ) -> Self::Output {
-        let source = device
-            .sub
-            .begin(input.value().view())
-            .fetch::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .fetch_cast::<f32>()
-            .collect::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .to_vrf::<Element<W, R>>();
-        // Mirror the three low-pressure passes of the HBM path while keeping both intermediates
-        // in DM: scaled square, tanh argument, then the final product.
-        let scaled_square: DmTensor<
-            f32,
-            Chips,
-            normalization::Cluster,
-            FeatureSlices<W>,
-            Element<W, R>,
-        > = device
-            .main
-            .begin(input.value().view())
-            .fetch::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .fetch_cast::<f32>()
-            .collect::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R, W % ({ Symbol<Chunk<W>> }) / 4], m![W % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.044715_f32)
-            .vector_fp_binary(FpBinaryOp::AddF, 1.0_f32)
-            .vector_widen_concat::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .vector_final()
-            .commit_trim::<m![W % 8]>()
-            .commit();
-        let argument: DmTensor<
-            f32,
-            Chips,
-            normalization::Cluster,
-            FeatureSlices<W>,
-            Element<W, R>,
-        > = device
-            .main
-            .begin(scaled_square.view())
-            .fetch::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .collect::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R, W % ({ Symbol<Chunk<W>> }) / 4], m![W % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.79788456_f32)
-            .vector_fp_unary(FpUnaryOp::Tanh)
-            .vector_widen_concat::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .vector_final()
-            .commit_trim::<m![W % 8]>()
-            .commit();
-        let value: Spread<W, R, Chips> = device
-            .main
-            .begin(argument.view())
-            .fetch::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .collect::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R, W % ({ Symbol<Chunk<W>> }) / 4], m![W % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, 1.0_f32)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.5_f32)
-            .vector_widen_concat::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .vector_final()
-            .cast::<bf16, m![W % 8 # 16]>()
-            .commit_trim::<m![W % 8]>()
-            .commit();
+        const {
+            assert!(R::SIZE.is_multiple_of(GeluTileExtent::<W, R>::SIZE));
+        }
+        let tiles = R::SIZE / GeluTileExtent::<W, R>::SIZE;
+        let mut value = Spread::<W, R, Chips>::new();
+        for at in 0..tiles {
+            let input = input
+                .value()
+                .view()
+                .tile::<GeluTileCount<W, R>, 1, GeluTileMap<W, R>>(at);
+            let source = device
+                .sub
+                .begin(input.clone())
+                .fetch::<GeluTileTime<W, R>, SpreadPacket<W>>()
+                .fetch_cast::<f32>()
+                .collect::<GeluTileTime<W, R>, SpreadPacket<W>>()
+                .to_vrf::<GeluTileElements<W, R>>();
+            // Keep both intermediates in DM: scaled square, tanh argument, then final product.
+            let scaled_square: DmTensor<
+                f32,
+                Chips,
+                normalization::Cluster,
+                FeatureSlices<W>,
+                GeluTileElements<W, R>,
+            > = device
+                .main
+                .begin(input)
+                .fetch::<GeluTileTime<W, R>, SpreadPacket<W>>()
+                .fetch_cast::<f32>()
+                .collect::<GeluTileTime<W, R>, SpreadPacket<W>>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![{ GeluTileRows<W, R> }, W % ({ Symbol<Chunk<W>> }) / 4],
+                    m![W % 4],
+                >()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.044715_f32)
+                .vector_fp_binary(FpBinaryOp::AddF, 1.0_f32)
+                .vector_widen_concat::<GeluTileTime<W, R>, SpreadPacket<W>>()
+                .vector_final()
+                .commit_trim::<m![W % 8]>()
+                .commit();
+            let argument: DmTensor<
+                f32,
+                Chips,
+                normalization::Cluster,
+                FeatureSlices<W>,
+                GeluTileElements<W, R>,
+            > = device
+                .main
+                .begin(scaled_square.view())
+                .fetch::<GeluTileTime<W, R>, SpreadPacket<W>>()
+                .collect::<GeluTileTime<W, R>, SpreadPacket<W>>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![{ GeluTileRows<W, R> }, W % ({ Symbol<Chunk<W>> }) / 4],
+                    m![W % 4],
+                >()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.79788456_f32)
+                .vector_fp_unary(FpUnaryOp::Tanh)
+                .vector_widen_concat::<GeluTileTime<W, R>, SpreadPacket<W>>()
+                .vector_final()
+                .commit_trim::<m![W % 8]>()
+                .commit();
+            device
+                .main
+                .begin(argument.view())
+                .fetch::<GeluTileTime<W, R>, SpreadPacket<W>>()
+                .collect::<GeluTileTime<W, R>, SpreadPacket<W>>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![{ GeluTileRows<W, R> }, W % ({ Symbol<Chunk<W>> }) / 4],
+                    m![W % 4],
+                >()
+                .vector_fp_binary(FpBinaryOp::AddF, 1.0_f32)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.5_f32)
+                .vector_widen_concat::<GeluTileTime<W, R>, SpreadPacket<W>>()
+                .vector_final()
+                .cast::<bf16, m![W % 8 # 16]>()
+                .commit_trim::<m![W % 8]>()
+                .commit_view(value.view_mut().tile::<
+                    GeluTileCount<W, R>,
+                    1,
+                    GeluTileOutputMap<W, R>,
+                >(at));
+        }
         input.with(value)
     }
 }
@@ -409,7 +469,7 @@ impl<In: AxisName, Chips: M> Op<HbmTensorView<'_, f32, Chips, m![Timestep, In]>>
 
 #[cfg(test)]
 mod tests {
-    use super::{Gelu, NewGelu, QuickGelu, Sigmoid, Tanh};
+    use super::{Gelu, GeluTileExtent, NewGelu, QuickGelu, Sigmoid, Tanh};
     use crate::Op;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
@@ -417,6 +477,19 @@ mod tests {
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
     axes![Gates = 4096, Rows = 8, Expanded = 15360];
+
+    #[test]
+    fn live_new_gelu_tiles_large_batches_to_fit_vrf() {
+        type Rows64 = crate::tensor::axis::Rows<64>;
+        type Tiles = m![Rows64 / ({ Symbol<GeluTileExtent<Expanded, Rows64>> })];
+
+        assert_eq!(GeluTileExtent::<Expanded, Rows64>::SIZE, 32);
+        assert_eq!(Tiles::SIZE, 2);
+        let bytes = GeluTileExtent::<Expanded, Rows64>::SIZE
+            * crate::ops::normalization::Chunk::<Expanded>::SIZE
+            * core::mem::size_of::<f32>();
+        assert_eq!(bytes, crate::specialize::VRF);
+    }
 
     #[device(chip = 1)]
     fn sigmoid(

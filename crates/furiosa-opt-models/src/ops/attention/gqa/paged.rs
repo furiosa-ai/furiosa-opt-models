@@ -157,8 +157,6 @@ where
                     _,
                     _,
                     _,
-                    _,
-                    _,
                 >(
                     device,
                     query.view(),
@@ -169,8 +167,8 @@ where
                         .view()
                         .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(1),
                     bias.view(),
-                    partial.view_mut(),
-                    lse.view_mut(),
+                    &mut partial,
+                    &mut lse,
                 );
                 (partial, lse)
             },
