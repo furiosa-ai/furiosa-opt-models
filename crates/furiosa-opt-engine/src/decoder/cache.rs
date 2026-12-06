@@ -3,7 +3,8 @@
 //!
 //! - A spec lists pools, each the tokens a block holds and the bytes a block of one layer spans
 //!   (its page), and groups, each layers of one kind whose blocks come from one pool.
-//! - A `Cache` holds `blocks` pages of every layer of every group, one allocation a layer.
+//! - A `Cache` holds `blocks` pages of every layer of every group. Multi-layer `Paged` groups
+//!   share one backing allocation; otherwise each layer gets its own.
 //! - A cache serves the decoders whose spec it was allocated for. A decoder's first call builds
 //!   its views of the layers; every later call borrows them, one call at a time.
 
