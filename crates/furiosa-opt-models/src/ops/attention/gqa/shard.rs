@@ -663,18 +663,18 @@ fn qk_logits<G: Partition, Count: M, Q: M, K: M, B: M>(
         device,
         query
             .clone()
-            .tile::<HeadTileGroups<G::Head>, 2, TiledHead<G::Head>>(0),
+            .tile::<HeadTileGroups<G::Head>, 1, TiledHead<G::Head>>(0),
         chunk
             .clone()
-            .tile::<HeadTileGroups<G::Head>, 2, TiledHead<G::Head>>(0),
+            .tile::<HeadTileGroups<G::Head>, 1, TiledHead<G::Head>>(0),
     );
     for tile in 1..HeadTiles::<G::Head>::SIZE {
         let query = query
             .clone()
-            .tile::<HeadTileGroups<G::Head>, 2, TiledHead<G::Head>>(tile);
+            .tile::<HeadTileGroups<G::Head>, 1, TiledHead<G::Head>>(tile);
         let chunk = chunk
             .clone()
-            .tile::<HeadTileGroups<G::Head>, 2, TiledHead<G::Head>>(tile);
+            .tile::<HeadTileGroups<G::Head>, 1, TiledHead<G::Head>>(tile);
         let partial = qk_partial::<G, Count, _, _, HeadFeature<G::Head>>(device, query, chunk);
         logits = add_logits::<G, Count>(device, &logits, &partial);
     }
@@ -801,10 +801,10 @@ fn weighted_sum_tiled<G: Partition, Count: M, K: M>(
     for tile in 0..HeadTiles::<G::Head>::SIZE {
         let chunk = chunk
             .clone()
-            .tile::<HeadTileGroups<G::Head>, 2, TiledHead<G::Head>>(tile);
+            .tile::<HeadTileGroups<G::Head>, 1, TiledHead<G::Head>>(tile);
         let output = output
             .view_mut()
-            .tile::<HeadTileGroups<G::Head>, 2, TiledHead<G::Head>>(tile);
+            .tile::<HeadTileGroups<G::Head>, 1, TiledHead<G::Head>>(tile);
         weighted_sum::<G, Count, HeadFeature<G::Head>, _, _>(device, weight, total, chunk, output);
     }
 }
