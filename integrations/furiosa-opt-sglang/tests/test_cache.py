@@ -133,7 +133,6 @@ def transfer_concurrency() -> None:
 
     repo = Path(__file__).resolve().parents[3]
     sys.path.insert(0, str(repo / "integrations/furiosa-opt-sglang"))
-    sys.path.insert(0, str(repo / "crates/furiosa-opt-engine/python"))
 
     def package(name: str) -> types.ModuleType:
         module = types.ModuleType(name)
@@ -963,6 +962,7 @@ def test_mooncake_storage_allows_coalesced_engine_restore() -> None:
         "backend_name": "furiosa_mooncake",
         "module_path": "furiosa_opt_sglang.mooncake",
         "class_name": "FuriosaHiCacheMooncake",
+        "interface_v1": 1,
     }
 
     class Copier:
