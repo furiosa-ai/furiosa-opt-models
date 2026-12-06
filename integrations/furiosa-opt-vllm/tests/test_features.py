@@ -4,9 +4,10 @@ import ast
 from pathlib import Path
 
 import pytest
-from conftest import parse_options, pytest_collection_modifyitems
 from integrations.features import features
 from pydantic import ValidationError
+
+from conftest import parse_options, pytest_collection_modifyitems
 
 
 @pytest.mark.parametrize(

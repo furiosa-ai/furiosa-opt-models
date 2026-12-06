@@ -15,16 +15,20 @@ from . import decoder, llama, minimax_h3, mistral, qwen3, vision_language
 
 __all__ = [
     "Checkpoint",
+    "Copier",
+    "Copy",
     "Decoder",
     "Device",
     "Encoder",
     "HbmBuffer",
     "HbmTensor",
     "HostBuffer",
+    "HostBufferPool",
     "HostTensor",
     "LoadOptions",
     "Placement",
     "Transfer",
+    "TransferLayout",
     "decoder",
     "llama",
     "minimax_h3",
@@ -56,6 +60,93 @@ class Checkpoint:
         r"""
         This checkpoint with every tensor copied into host memory, where neither the page cache's
         eviction nor a later change to its files reaches them.
+        """
+
+@typing.final
+class Copier:
+    r"""
+    Python handle for asynchronous device-cache copies. Submit calls from one caller at a time;
+    returned `Copy` handles can be waited or queried from worker threads.
+
+    `copy_in` and `copy_out` return a `Copy` handle without waiting for its DMA. The caller owns
+    host-buffer and device-layer-page lifetimes: before submitting work that reuses either, it must
+    wait for the earlier `Copy` to finish. An in-flight device-layer-page overlap raises
+    `BlockingIOError` and queues no work; managed host access is serialized with DMA. Page
+    reservations are local to this copier. Callers using multiple copiers over one cache must
+    coordinate writes to the same layer and device block with every other transfer touching it.
+    A failed copy leaves its selected layer pages unavailable for this copier's lifetime.
+    Device-to-host DMA reads the selected HBM ranges, so the runtime orders it after earlier writes
+    to those ranges; the API does not need a separate serving `Forward` token. Keep the device pages
+    assigned until the returned `Copy` finishes because the queue submits DMA asynchronously.
+    Coalescing gathers or scatters through temporary pinned buffers to reduce DMA commands.
+    Routes number groups from zero in the layout's selected logical-group order.
+    """
+    def __new__(cls, cache: decoder.Cache, *, layout: TransferLayout | None = None) -> Copier:
+        r"""
+        Bind a transfer queue to an allocated decoder cache.
+
+        By default the copier uses every cache logical group in ascending ID order. Pass a layout
+        from `Cache.layout` to transfer only selected groups or use a custom group order. Page
+        routes use group indexes in that layout's group order.
+
+        Raises:
+            ValueError: The layout does not match complete logical groups and page geometry of the
+                cache.
+        """
+    def copy_out(
+        self,
+        pages: typing.Sequence[
+            tuple[builtins.int, typing.Sequence[tuple[builtins.int, builtins.int]]]
+        ],
+        host: HostBufferPool,
+        *,
+        coalesce: builtins.bool = False,
+        layer_id: builtins.int | None = None,
+    ) -> Copy:
+        r"""
+        Queue device-to-host copies for host-buffer indexes and their `(group, device_block)` routes.
+
+        The runtime tracks reads of the selected HBM ranges and orders them after earlier writes
+        to those ranges. Set `layer_id` to copy only that model layer in each route, or omit it to
+        copy every layer in the routed groups.
+        Keep each source page assigned until the returned copy completes.
+        """
+    def copy_in(
+        self,
+        pages: typing.Sequence[
+            tuple[builtins.int, typing.Sequence[tuple[builtins.int, builtins.int]]]
+        ],
+        host: HostBufferPool,
+        *,
+        coalesce: builtins.bool = False,
+        layer_id: builtins.int | None = None,
+    ) -> Copy:
+        r"""
+        Queue host-to-device copies for host-buffer indexes and their `(group, device_block)` routes.
+        Set `layer_id` to copy only that model layer in each route, or omit it to copy every layer
+        in the routed groups.
+        """
+    def shutdown(self) -> None:
+        r"""
+        Wait for every submitted copy and stop the workers. Drop accessed host-buffer views first.
+        """
+
+@typing.final
+class Copy:
+    r"""
+    Completion handle for asynchronous cache copies.
+    """
+    def done(self, timeout: builtins.float | None = 0.0) -> builtins.bool:
+        r"""
+        Return whether the copy finished before `timeout` elapsed.
+        """
+    def wait(self) -> None:
+        r"""
+        Wait for the whole request and raise its transfer error, if any.
+        """
+    def times(self) -> tuple[builtins.int, builtins.int, builtins.int]:
+        r"""
+        When the copy was submitted, began moving and ended (CLOCK_MONOTONIC ns, 0 until then).
         """
 
 @typing_extensions.disjoint_base
@@ -297,13 +388,10 @@ class HbmTensor:
 @typing.final
 class HostBuffer:
     r"""
-    Host memory that copies read and write, page-locked where the system provides it; a `slice`
-    shares it, so one buffer holds the bytes of many copies. The buffer protocol lets `memoryview`,
-    NumPy and PyTorch read and change its bytes in place once a copy's `Transfer` is done.
-
-    Exporting waits for the copies already submitted on the bytes, and only for those. A later
-    copy through any view of the same bytes reads or writes them while the export is held, so wait
-    for that copy's `Transfer` before using the export.
+    Python binding for a runtime host allocation or a byte-range view into one. Call `access()` on
+    a buffer from `HostBufferPool` before using its buffer protocol. Release that view before
+    submitting a direct transfer from the buffer; queued copier transfers wait for the view. Wait
+    for the corresponding `Transfer` or `Copy` before reusing bytes.
     """
     def __new__(cls, source: int | typing_extensions.Buffer) -> HostBuffer:
         r"""
@@ -330,6 +418,10 @@ class HostBuffer:
         Raises:
             ValueError: `size` is zero, or the range is outside the buffer.
         """
+    def access(self) -> builtins.memoryview:
+        r"""
+        Return a writable view held against cache DMA until this view and its derived views end.
+        """
     def to_hbm(self, buffer: HbmBuffer) -> Transfer:
         r"""
         Copy the bytes into `buffer`, chip after chip; return once submitted. It runs after the
@@ -339,6 +431,45 @@ class HostBuffer:
             ValueError: The size is not `len(buffer)` times the chip count.
             RuntimeError: The transfer failed before this returns; the `Transfer` raises a later
                 failure.
+        """
+
+@typing.final
+class HostBufferPool:
+    r"""
+    Fixed-size pinned host buffers, one runtime allocation per logical buffer.
+    """
+    @property
+    def buffer_bytes(self) -> builtins.int:
+        r"""
+        Bytes in each logical host buffer.
+        """
+    def __new__(cls, buffer_bytes: builtins.int, buffer_count: builtins.int) -> HostBufferPool:
+        r"""
+        Allocate equal-sized pinned buffers, each backed by its own allocation.
+
+        Raises:
+            ValueError: A size or count is zero, one buffer exceeds 64 MiB, or total size overflows.
+            MemoryError: The pool metadata cannot be allocated.
+            RuntimeError: Host memory could not be allocated or page-locked.
+        """
+    @staticmethod
+    def buffer_count_for_budget(
+        buffer_bytes: builtins.int, budget_bytes: builtins.int
+    ) -> builtins.int:
+        r"""
+        Number of whole buffers that fit within the requested budget.
+        """
+    def __len__(self) -> builtins.int:
+        r"""
+        Number of host buffers.
+        """
+    def buffer(self, index: builtins.int) -> HostBuffer:
+        r"""
+        Return one zero-copy host buffer. Use its `access()` view for CPU or external I/O.
+        """
+    def regions(self) -> builtins.list[tuple[builtins.int, builtins.int]]:
+        r"""
+        Address and exact size of each pinned allocation; valid while this pool is alive.
         """
 
 @typing.final
@@ -543,4 +674,20 @@ class Transfer:
 
         Raises:
             RuntimeError: The copy failed.
+        """
+
+@typing.final
+class TransferLayout:
+    r"""
+    Immutable cache-page byte layout used by copiers.
+    """
+    @property
+    def buffer_bytes(self) -> builtins.int:
+        r"""
+        Bytes in one host buffer.
+        """
+    @property
+    def layer_ranges(self) -> builtins.list[builtins.list[tuple[builtins.int, builtins.int]]]:
+        r"""
+        Host-buffer byte offsets and lengths in transfer group and layer order.
         """

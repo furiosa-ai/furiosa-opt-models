@@ -153,13 +153,8 @@ jobs:
     if: inputs.build && inputs.wheel
     needs: compiler
     permissions: {contents: read, packages: read}
-    runs-on: furiosa-opt-models-container
-    # The job runs in the image `runner.yml` builds, which holds every system package it needs.
-    container:
-      image: ghcr.io/${{ github.repository }}-runner:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
+    # The container run reports success without producing the engine wheel.
+    runs-on: furiosa-opt-models-runner
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -180,19 +175,37 @@ jobs:
           python-version: '3.11'
           activate-environment: true
           enable-cache: false
-      - run: uv build crates/furiosa-opt-engine --wheel --out-dir products
+      - run: mkdir -p "$GITHUB_WORKSPACE/products"
+      - run: uv build crates/furiosa-opt-engine --wheel --out-dir "$GITHUB_WORKSPACE/products"
         env:
           CARGO: cargo-furiosa-opt
           # PyPI takes only manylinux-tagged Linux wheels, and maturin's PEP 517 build reads the
           # tag only from here; the extension needs glibc 2.34, which maturin checks.
           MATURIN_PEP517_ARGS: --compatibility manylinux_2_34
+      - name: Check engine wheel output
+        run: |
+          shopt -s nullglob
+          wheels=("$GITHUB_WORKSPACE"/products/furiosa_opt_engine-*.whl)
+          if ((${#wheels[@]} != 1)); then
+            echo "::error::Expected exactly one engine wheel in products/"
+            find "$GITHUB_WORKSPACE/products" -maxdepth 1 -type f -print
+            if [ -d target/wheels ]; then
+              find target/wheels -maxdepth 1 -type f -print
+            else
+              echo "Maturin target/wheels directory is missing"
+            fi
+            exit 1
+          fi
       - run: |
-          uv build integrations/furiosa-opt-vllm --wheel --out-dir products
-          uv build integrations/furiosa-opt-sglang --wheel --out-dir products
+          uv build integrations/furiosa-opt-vllm --wheel --out-dir "$GITHUB_WORKSPACE/products"
+          uv build integrations/furiosa-opt-sglang --wheel --out-dir "$GITHUB_WORKSPACE/products"
       - name: Check Python stubs against the wheel
         run: |
           uv sync --only-group dev --locked
-          uv pip install --no-deps products/*.whl
+          uv pip install --no-deps \
+            "$GITHUB_WORKSPACE"/products/furiosa_opt_engine-*.whl \
+            "$GITHUB_WORKSPACE"/products/furiosa_opt_vllm-*.whl \
+            "$GITHUB_WORKSPACE"/products/furiosa_opt_sglang-*.whl
           uv run --only-group dev --no-sync python -m mypy.stubtest furiosa_opt_engine
       - if: ${{ !cancelled() }}
         run: sccache --show-stats

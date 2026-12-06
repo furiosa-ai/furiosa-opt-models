@@ -9,6 +9,14 @@ runs:
   steps:
     - shell: bash
       run: |
+        # Container jobs have these tools in the runner image; the host wheel runner may not.
+        packages=()
+        command -v gh >/dev/null || packages+=(gh)
+        command -v cc >/dev/null || packages+=(build-essential)
+        if ((${#packages[@]})); then
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -yqq "${packages[@]}"
+        fi
         sdk="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/toolchains/ubuntu-24.04-cross-$TOOLCHAIN"
         mkdir -p "$(dirname "$sdk")"
         (
