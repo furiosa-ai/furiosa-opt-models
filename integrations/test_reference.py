@@ -15,6 +15,7 @@ from integrations.reference import (
     assert_greedy_matches_cached,
     reference_cache_dir,
     render,
+    set_references_dir,
 )
 
 pytestmark = pytest.mark.cpu
@@ -104,16 +105,21 @@ def test_assert_greedy_matches_refuses_empty_generation() -> None:
         assert_greedy_matches(_UnusedReference(), [1, 2], [])
 
 
-def test_reference_cache_dir_prefers_existing_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cache directory uses documented reference/HF/XDG roots without new custom env vars."""
-    monkeypatch.setenv("FURIOSA_OPT_REFERENCES", "/refs")
-    monkeypatch.setenv("HF_HOME", "/hf")
-    assert reference_cache_dir() == Path("/refs/greedy-cache")
-    monkeypatch.delenv("FURIOSA_OPT_REFERENCES")
-    assert reference_cache_dir() == Path("/hf/greedy-cache")
-    monkeypatch.delenv("HF_HOME")
+def test_reference_cache_dir_follows_override_and_xdg_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cache directory follows `--references`, then `XDG_CACHE_HOME`, then `~/.cache`."""
+    monkeypatch.setattr(ref_mod, "_references_dir", None)
+    expected_home = Path.home() / ".cache/furiosa-opt-models/references/greedy-cache"
     monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
-    assert reference_cache_dir() == Path("/xdg/furiosa-opt-models/greedy-cache")
+    assert reference_cache_dir() == Path("/xdg/furiosa-opt-models/references/greedy-cache")
+    monkeypatch.setenv("XDG_CACHE_HOME", "")
+    assert reference_cache_dir() == expected_home
+    monkeypatch.delenv("XDG_CACHE_HOME")
+    assert reference_cache_dir() == expected_home
+    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
+    set_references_dir(Path("/refs"))
+    assert reference_cache_dir() == Path("/refs/greedy-cache")
 
 
 def test_cached_greedy_verifies_hits_and_rejects_mismatches_without_loading(

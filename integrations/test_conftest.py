@@ -7,7 +7,7 @@ from textwrap import dedent
 from typing import NamedTuple, cast
 
 import pytest
-from integrations import conftest
+from integrations import conftest, reference
 
 pytestmark = pytest.mark.cpu
 
@@ -403,6 +403,108 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
     assert "test_selected[a1]" in all_run.stdout
     assert "test_selected[a2]" in all_run.stdout
     assert "test_selected[b1]" in all_run.stdout
+
+
+def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--references` overrides the XDG cache default for both config and cache callers."""
+    monkeypatch.setattr(reference, "_references_dir", None)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert conftest.references_dir() == tmp_path / "xdg" / "furiosa-opt-models" / "references"
+    monkeypatch.delenv("XDG_CACHE_HOME")
+    assert conftest.references_dir() == Path.home() / ".cache" / "furiosa-opt-models" / "references"
+
+    repo_root = Path(__file__).resolve().parents[1]
+    _ = (tmp_path / "conftest.py").write_text(
+        dedent(
+            """
+            from integrations.conftest import (
+                pytest_addoption,
+                pytest_collection_modifyitems,
+                pytest_configure,
+            )
+            """
+        )
+    )
+    _ = (tmp_path / "test_references_cli.py").write_text(
+        dedent(
+            """
+            import json
+            import os
+            from pathlib import Path
+            import pytest
+            from integrations.conftest import references_dir
+            from integrations.reference import reference_cache_dir
+
+            def test_report(request: pytest.FixtureRequest) -> None:
+                out = Path(os.environ["RESULT_PATH"])
+                _ = out.write_text(
+                    json.dumps(
+                        {
+                            "from_config": str(references_dir(request.config)),
+                            "from_default": str(references_dir()),
+                            "cache_dir": str(reference_cache_dir()),
+                        }
+                    )
+                )
+            """
+        )
+    )
+
+    def run(env_overrides: dict[str, str | None], *args: str) -> dict[str, str]:
+        result_path = tmp_path / "result.json"
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(repo_root)
+        env["RESULT_PATH"] = str(result_path)
+        for key, value in env_overrides.items():
+            if value is None:
+                _ = env.pop(key, None)
+            else:
+                env[key] = value
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                str(tmp_path / "test_references_cli.py"),
+                "-q",
+                "-o",
+                "addopts=",
+                "-p",
+                "no:cacheprovider",
+                "-p",
+                "no:xdist",
+                *args,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return cast("dict[str, str]", json.loads(result_path.read_text()))
+
+    xdg = tmp_path / "xdg"
+    expected_xdg = xdg / "furiosa-opt-models" / "references"
+    assert run({"XDG_CACHE_HOME": str(xdg)}) == {
+        "from_config": str(expected_xdg),
+        "from_default": str(expected_xdg),
+        "cache_dir": str(expected_xdg / "greedy-cache"),
+    }
+
+    home = tmp_path / "home"
+    expected_home = home / ".cache" / "furiosa-opt-models" / "references"
+    assert run({"XDG_CACHE_HOME": None, "HOME": str(home)}) == {
+        "from_config": str(expected_home),
+        "from_default": str(expected_home),
+        "cache_dir": str(expected_home / "greedy-cache"),
+    }
+
+    explicit = tmp_path / "private-refs"
+    assert run({"XDG_CACHE_HOME": str(xdg)}, "--references", str(explicit)) == {
+        "from_config": str(explicit),
+        "from_default": str(explicit),
+        "cache_dir": str(explicit / "greedy-cache"),
+    }
 
 
 def test_every_integration_test_file_lives_under_known_root() -> None:

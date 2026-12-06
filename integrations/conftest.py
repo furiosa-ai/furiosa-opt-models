@@ -6,6 +6,7 @@ from pathlib import Path, PurePath
 from typing import Final, TypeVar, cast
 
 import pytest
+from integrations import reference as _reference
 
 _ORDER_PLUGIN: Final = "furiosa-group-order"
 RowT = TypeVar("RowT", bound=Mapping[str, object])
@@ -14,17 +15,38 @@ _all_models = False
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.getgroup("furiosa").addoption(
+    group = parser.getgroup("furiosa")
+    group.addoption(
         "--all-models",
         action="store_true",
         default=False,
         help="run inventory accuracy tests across every checkpoint instead of one per signature",
+    )
+    group.addoption(
+        "--references",
+        type=Path,
+        default=None,
+        help="Directory of reference outputs (default: XDG cache furiosa-opt-models/references)",
     )
 
 
 def all_models() -> bool:
     """Whether `--all-models` was passed to pytest."""
     return _all_models
+
+
+def _configured_references(config: pytest.Config) -> Path | None:
+    value: object = config.getoption("--references", default=None)
+    return Path(value) if isinstance(value, (Path, str)) else None
+
+
+def references_dir(config: pytest.Config | None = None) -> Path:
+    """Configured `--references` directory, or the XDG cache default."""
+    if config is None:
+        return _reference.references_dir()
+    if (configured := _configured_references(config)) is not None:
+        return configured
+    return _reference.default_references_dir()
 
 
 def signature_key(row: Mapping[str, object]) -> str:
@@ -80,6 +102,7 @@ class _GroupOrder:
 def pytest_configure(config: pytest.Config) -> None:
     global _all_models
     _all_models = bool(config.getoption("--all-models", default=False))
+    _reference.set_references_dir(_configured_references(config))
 
     if not config.pluginmanager.hasplugin("xdist"):
         config.addinivalue_line(

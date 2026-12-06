@@ -321,15 +321,29 @@ def assert_greedy_matches(
             tokens = next_tokens
 
 
+_references_dir: Path | None = None
+
+
+def set_references_dir(path: Path | None) -> None:
+    """Record the active `--references` override for callers without a pytest config."""
+    global _references_dir
+    _references_dir = path
+
+
+def default_references_dir() -> Path:
+    """Default XDG cache directory for reference outputs."""
+    base = Path(xdg) if (xdg := os.environ.get("XDG_CACHE_HOME")) else Path.home() / ".cache"
+    return base / "furiosa-opt-models" / "references"
+
+
+def references_dir() -> Path:
+    """Configured `--references` directory, or the XDG cache default."""
+    return _references_dir if _references_dir is not None else default_references_dir()
+
+
 def reference_cache_dir() -> Path:
-    """Shared on-disk cache directory for CPU greedy reference logits, using existing env vars."""
-    if root := os.environ.get("FURIOSA_OPT_REFERENCES"):
-        return Path(root) / "greedy-cache"
-    if root := os.environ.get("HF_HOME"):
-        return Path(root) / "greedy-cache"
-    if root := os.environ.get("XDG_CACHE_HOME"):
-        return Path(root) / "furiosa-opt-models/greedy-cache"
-    return Path.home() / ".cache/furiosa-opt-models/greedy-cache"
+    """Shared on-disk cache directory for CPU greedy reference logits."""
+    return references_dir() / "greedy-cache"
 
 
 @cache

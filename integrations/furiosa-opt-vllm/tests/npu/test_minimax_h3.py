@@ -1,8 +1,8 @@
 """Opt-in H3 external-reference and native callback contracts.
 
 Run this module with --h3, FURIOSA_H3_CHECKPOINT (local FL2VA directory or repository root),
-FURIOSA_OPT_REFERENCES (the parent of the private reference tag directory), and four explicitly
-selected FURIOSA_VISIBLE_CHIPS. All inputs are local and comparisons stay in memory.
+--references (the parent of the private reference tag directory, defaulting to the XDG cache), and
+four explicitly selected FURIOSA_VISIBLE_CHIPS. All inputs are local and comparisons stay in memory.
 """
 
 from __future__ import annotations

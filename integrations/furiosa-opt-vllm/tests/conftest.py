@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, 
 
 import pytest
 from integrations import chips
+from integrations.conftest import references_dir
 from integrations.features import mark_unsupported
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
@@ -465,12 +466,15 @@ def reference_tag(row: Row) -> str:
 
 
 @pytest.fixture(scope="module")
-def reference(reference_tag: str) -> Path:
-    """Locate reference outputs by tag under the configured local directory."""
-    root = os.environ.get("FURIOSA_OPT_REFERENCES")
-    if not root:
-        pytest.fail("Set FURIOSA_OPT_REFERENCES to the reference outputs directory", pytrace=False)
-    return Path(root, reference_tag)
+def reference(request: pytest.FixtureRequest, reference_tag: str) -> Path:
+    """Locate reference outputs by tag under `--references` or the XDG cache default."""
+    path = references_dir(request.config) / reference_tag
+    if not path.is_dir():
+        pytest.fail(
+            f"Reference outputs not found at {path}; download them or pass --references <dir>",
+            pytrace=False,
+        )
+    return path
 
 
 @pytest.fixture
