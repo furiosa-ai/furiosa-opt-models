@@ -104,25 +104,44 @@ def parse_when(value: object) -> When:
     raise ValueError(f"feature mark `when` must be one of {sorted(WHEN)}, got {value!r}")
 
 
-def features(framework: str) -> dict[str, Support]:
-    section = (
-        (REPO_ROOT / "docs/serving/index.md")
-        .read_text()
-        .split("## Feature support\n", 1)[1]
-        .split("\n## ", 1)[0]
-    )
+def parse_features(markdown: str, framework: str) -> dict[str, Support]:
+    """Parse one framework column from the serving feature table, failing on bad rows or cells."""
+    if "## Feature support\n" not in markdown:
+        raise ValueError("missing '## Feature support' section")
+    section = markdown.split("## Feature support\n", 1)[1].split("\n## ", 1)[0]
     table = [line.split("|")[1:-1] for line in section.splitlines() if line.startswith("|")]
-    column = [cell.strip() for cell in table[0]].index(framework)
-    cells = {
-        row[0].strip(): ElementTree.fromstring(
-            row[column].strip().split("</span>", 1)[0] + "</span>"
-        )
-        for row in table[2:]
-    }
-    return {
-        name: Support("support-yes" in cell.attrib["class"].split(), "".join(cell.itertext()))
-        for name, cell in cells.items()
-    }
+    if len(table) < 3:
+        raise ValueError("feature support table has no rows")
+    headers = [cell.strip() for cell in table[0]]
+    if framework not in headers:
+        raise ValueError(f"framework column {framework!r} not found in {headers!r}")
+    column = headers.index(framework)
+    parsed: dict[str, Support] = {}
+    for row in table[2:]:
+        if len(row) <= column:
+            raise ValueError(f"malformed feature support row: {row!r}")
+        name = row[0].strip()
+        if not name:
+            raise ValueError("feature support table contains an empty feature name")
+        if name in parsed:
+            raise ValueError(f"duplicate feature name in feature support table: {name!r}")
+        raw_cell = row[column].strip()
+        if "</span>" not in raw_cell:
+            raise ValueError(f"feature {name!r} ({framework}) missing </span> tag: {raw_cell!r}")
+        span = ElementTree.fromstring(raw_cell.split("</span>", 1)[0] + "</span>")
+        classes = set(span.attrib.get("class", "").split())
+        matched = classes & {"support-yes", "support-no"}
+        if len(matched) != 1:
+            raise ValueError(
+                f"feature {name!r} ({framework}) must carry exactly one of "
+                + f"support-yes or support-no, got {sorted(classes)!r}"
+            )
+        parsed[name] = Support("support-yes" in matched, "".join(span.itertext()))
+    return parsed
+
+
+def features(framework: str) -> dict[str, Support]:
+    return parse_features((REPO_ROOT / "docs/serving/index.md").read_text(), framework)
 
 
 def mark_unsupported(framework: str, items: list[pytest.Item]) -> None:

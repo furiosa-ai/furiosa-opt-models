@@ -3,16 +3,36 @@
 # Installed chips are the indices of <devices>/npu<i>mgmt (default /dev/rngd), sorted.
 set -euo pipefail
 devices=/dev/rngd
-if [[ ${1:-} == --devices ]]; then
-  if (( $# < 2 )) || [[ -z $2 ]]; then
-    echo "--devices requires a directory path" >&2
-    exit 1
-  fi
-  devices=$2
-  shift 2
-fi
+require_devices=false
+while (( $# > 0 )); do
+  case $1 in
+    --devices)
+      if (( $# < 2 )) || [[ -z $2 ]]; then
+        echo "--devices requires a directory path" >&2
+        exit 1
+      fi
+      devices=$2
+      shift 2
+      ;;
+    --require-devices)
+      require_devices=true
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    --*)
+      echo "unknown option: $1" >&2
+      exit 1
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 if (( $# < 2 )); then
-  echo "usage: visible [--devices <dir>] <chips> <command...>" >&2
+  echo "usage: visible [--devices <dir>] [--require-devices] <chips> <command...>" >&2
   exit 1
 fi
 size=$1
@@ -26,7 +46,12 @@ if (( ${#size} > 9 )); then
   exit 1
 fi
 nodes=$(if [[ -d $devices ]]; then ls "$devices" | sed -En 's/^npu([0-9]+)mgmt$/\1/p' | sort -n; fi)
-if [[ -n $nodes ]]; then
+if [[ -z $nodes ]]; then
+  if [[ $require_devices == true ]]; then
+    echo "No RNGD management devices found under $devices" >&2
+    exit 1
+  fi
+else
   slot=${NEXTEST_TEST_GLOBAL_SLOT:-}
   if [[ ! $slot =~ ^(0|[1-9][0-9]*)$ ]]; then
     echo "NEXTEST_TEST_GLOBAL_SLOT must be a canonical non-negative integer, got '$slot'" >&2

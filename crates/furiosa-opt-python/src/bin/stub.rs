@@ -94,6 +94,12 @@ fn main() -> pyo3_stub_gen::Result<()> {
         fs::write(&path, text)?;
         paths.push(path);
     }
+    for entry in fs::read_dir(&directory)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "pyi") && !paths.contains(&path) {
+            fs::remove_file(path)?;
+        }
+    }
     let root = manifest.join("../..");
     for args in [&["format"][..], &["check", "--fix"][..], &["format"][..]] {
         let mut command = match &ruff {

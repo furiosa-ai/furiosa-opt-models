@@ -31,6 +31,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default="",
         help="comma-separated inventory model IDs to run",
     )
+    group.addoption(
+        "--require-devices",
+        action="store_true",
+        default=False,
+        help="fail if fewer than --chips RNGD management devices are visible",
+    )
 
 
 def _effective_group(item: pytest.Item) -> str | None:
@@ -75,15 +81,29 @@ def pytest_configure(config: pytest.Config) -> None:
         raise pytest.UsageError(str(error)) from error
     _ = selection.configure(scope, models)
 
+    require_devices = bool(config.getoption("--require-devices", default=False))
+
     # An xdist worker sees only its share of the chips, from before any test module imports.
     if worker := os.environ.get("PYTEST_XDIST_WORKER"):
-        if devices := visible.installed():
+        devices = visible.installed()
+        if not devices:
+            if require_devices:
+                raise RuntimeError(
+                    f"xdist worker {worker} requires {size} RNGD devices, but none were found"
+                )
+        else:
             chips = visible.share(worker, size)
             if len(chips) != size:
                 raise RuntimeError(
                     f"xdist worker {worker} requires {size} chips from {devices}, got {chips}"
                 )
             os.environ["FURIOSA_VISIBLE_CHIPS"] = ",".join(map(str, chips))
+    elif require_devices:
+        devices = visible.installed()
+        if len(devices) < size:
+            raise RuntimeError(
+                f"--require-devices needs at least {size} RNGD devices, found {len(devices)}"
+            )
 
     if not config.pluginmanager.hasplugin("xdist"):
         config.addinivalue_line(
@@ -95,7 +115,11 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
     # Marks are applied after import, but framework suites require wheels even to collect.
-    if config.option.markexpr == "cpu" and collection_path.name == "tests":
+    if (
+        config.option.markexpr == "cpu"
+        and collection_path.name == "tests"
+        and collection_path.parent.name in ("furiosa-opt-vllm", "furiosa-opt-sglang")
+    ):
         return True
     return None
 

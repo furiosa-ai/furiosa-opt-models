@@ -82,7 +82,7 @@ Add a row to `models` in `docs/models/inventory.json`, copying a similar model's
 }
 ```
 
-- `architecture` names the checkpoint's Hugging Face architecture key in `registry.rs`; CI derives the model's Rust module closure, Python bindings, and `furiosa-opt-engine` integration tests from `registry.rs` and the source tree.
+- `architecture` names the checkpoint's Hugging Face architecture key in `registry.rs`.
 - `doc` names the model's page.
 - `serve` adds server flags to the task's defaults.
 - `quantization` lists a quantized checkpoint's `weights` and `activations` precisions, each naming the layers it applies to when they differ; a row without it runs BF16.

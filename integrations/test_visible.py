@@ -51,7 +51,10 @@ def test_share_refuses_invalid_worker_or_size(tmp_path: Path, worker: str, size:
 
 
 def _run_visible(
-    devices: Path, size: str, env: dict[str, str] | None = None
+    devices: Path,
+    size: str,
+    env: dict[str, str] | None = None,
+    extra_args: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     clean = {k: v for k, v in os.environ.items() if k not in _SCHEDULER_ENV}
     if env:
@@ -62,6 +65,7 @@ def _run_visible(
             str(VISIBLE_SCRIPT),
             "--devices",
             str(devices),
+            *extra_args,
             size,
             "bash",
             "-c",
@@ -143,16 +147,41 @@ def test_nextest_wrapper_passes_through_without_devices(tmp_path: Path) -> None:
     assert result.stdout == "preset"
 
 
+def test_nextest_wrapper_require_devices_fails_without_devices(tmp_path: Path) -> None:
+    """With `--require-devices`, missing or empty device directories fail before running child."""
+    missing = tmp_path / "absent"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    for directory in (missing, empty):
+        result = _run_visible(
+            directory, "1", {"NEXTEST_TEST_GLOBAL_SLOT": "0"}, extra_args=("--require-devices",)
+        )
+        assert result.returncode != 0
+        assert result.stdout == ""
+        assert result.stderr.strip()
+
+    populated = tmp_path / "devices"
+    populated.mkdir()
+    _populate_devices(populated)
+    ok = _run_visible(
+        populated, "2", {"NEXTEST_TEST_GLOBAL_SLOT": "1"}, extra_args=("--require-devices",)
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert ok.stdout == "5,6"
+
+
 def _configure_conftest(
     tmp_path: Path,
     devices: Path,
-    worker: str,
+    worker: str | None,
     size: str,
     extra_env: dict[str, str] | None = None,
+    extra_args: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     clean = {k: v for k, v in os.environ.items() if k not in _SCHEDULER_ENV}
     clean["PYTHONPATH"] = str(REPO_ROOT)
-    clean["PYTEST_XDIST_WORKER"] = worker
+    if worker is not None:
+        clean["PYTEST_XDIST_WORKER"] = worker
     if extra_env:
         clean.update(extra_env)
     dummy = tmp_path / "test_dummy.py"
@@ -168,14 +197,14 @@ def _configure_conftest(
         "code = pytest.main([\n"
         "    '--collect-only', '-q', '-o', 'addopts=',\n"
         "    '-p', 'no:cacheprovider', '-p', 'no:xdist',\n"
-        "    '-p', 'integrations.conftest', '--chips', sys.argv[2], sys.argv[3],\n"
+        "    '-p', 'integrations.conftest', '--chips', sys.argv[2], *sys.argv[4:], sys.argv[3],\n"
         "])\n"
         "if code not in (0, 5):\n"
         "    raise SystemExit(code)\n"
         "print(os.environ.get('FURIOSA_VISIBLE_CHIPS', '<UNSET>'))\n"
     )
     return subprocess.run(
-        [sys.executable, "-c", script, str(devices), size, str(dummy)],
+        [sys.executable, "-c", script, str(devices), size, str(dummy), *extra_args],
         env=clean,
         capture_output=True,
         text=True,
@@ -215,3 +244,18 @@ def test_conftest_leaves_mask_alone_without_devices(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.splitlines()[-1].strip() == "preset"
+
+
+@pytest.mark.parametrize("worker", ["gw0", None])
+def test_conftest_require_devices_fails_without_devices(tmp_path: Path, worker: str | None) -> None:
+    """With `--require-devices`, absent RNGD devices fail configuration in worker and controller."""
+    missing = _configure_conftest(
+        tmp_path, tmp_path / "absent", worker, "2", extra_args=("--require-devices",)
+    )
+    assert missing.returncode != 0, missing.stdout + missing.stderr
+
+    devices = tmp_path / "devices"
+    devices.mkdir()
+    _populate_devices(devices)
+    ok = _configure_conftest(tmp_path, devices, worker, "2", extra_args=("--require-devices",))
+    assert ok.returncode == 0, ok.stdout + ok.stderr

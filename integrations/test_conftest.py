@@ -430,3 +430,36 @@ def test_cli_options_configure_scope_models_and_chips(tmp_path: Path) -> None:
     bad_model = run("--models=unknown/Does-Not-Exist")
     assert bad_model.returncode != 0
     assert "unknown inventory models" in bad_model.stderr + bad_model.stdout
+
+
+def test_every_integration_test_file_lives_under_known_root() -> None:
+    """Every pytest file under `integrations/` belongs to a known CPU or device test root."""
+    root = Path(__file__).resolve().parent
+    ignored = {"__pycache__", "build", "dist"}
+    found: list[Path] = []
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root)
+        if any(
+            part in ignored or part.startswith(".venv") or part.endswith(".egg-info")
+            for part in rel.parts
+        ):
+            continue
+        if path.name.startswith("test_") or path.name.endswith("_test.py"):
+            found.append(rel)
+
+    assert found, "No test files found under integrations/"
+    roots = (
+        Path("furiosa-opt-vllm/cpu"),
+        Path("furiosa-opt-sglang/cpu"),
+        Path("furiosa-opt-vllm/tests"),
+        Path("furiosa-opt-sglang/tests"),
+    )
+    stray = [
+        rel.as_posix()
+        for rel in found
+        if not (len(rel.parts) == 1 or any(rel.is_relative_to(known) for known in roots))
+    ]
+    assert not stray, f"Test files outside known CI discovery roots: {stray}"
+    assert any(len(rel.parts) == 1 for rel in found)
+    assert any(rel.is_relative_to(Path("furiosa-opt-vllm/cpu")) for rel in found)
+    assert any(rel.is_relative_to(Path("furiosa-opt-sglang/cpu")) for rel in found)

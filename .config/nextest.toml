@@ -1,16 +1,16 @@
 experimental = ["wrapper-scripts"]
 
 [scripts.wrapper.chips1]
-command = { command-line = [".config/visible", "1"], relative-to = "workspace-root" }
+command = { command-line = [".config/visible", "--require-devices", "1"], relative-to = "workspace-root" }
 
 [scripts.wrapper.chips2]
-command = { command-line = [".config/visible", "2"], relative-to = "workspace-root" }
+command = { command-line = [".config/visible", "--require-devices", "2"], relative-to = "workspace-root" }
 
 [scripts.wrapper.chips4]
-command = { command-line = [".config/visible", "4"], relative-to = "workspace-root" }
+command = { command-line = [".config/visible", "--require-devices", "4"], relative-to = "workspace-root" }
 
 [scripts.wrapper.chips8]
-command = { command-line = [".config/visible", "8"], relative-to = "workspace-root" }
+command = { command-line = [".config/visible", "--require-devices", "8"], relative-to = "workspace-root" }
 
 [profile.ci]
 fail-fast = false

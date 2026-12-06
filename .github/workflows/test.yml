@@ -10,8 +10,6 @@ on:
       run-vllm: {description: Run vLLM device tests., type: boolean, default: true}
       run-sglang: {description: Run SGLang device tests., type: boolean, default: true}
       models: {description: Comma-separated inventory model IDs to run., type: string, default: ''}
-      rust-exclude: {description: Nextest filter excluding unselected model tests., type: string, default: ''}
-      vllm-targets: {description: JSON array of pytest targets for vLLM tests., type: string, default: '["integrations/furiosa-opt-vllm/tests"]'}
       image: {description: Immutable OCI digest reference of the runner image., type: string, default: ''}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, default: ''}
       archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, default: ''}
@@ -54,11 +52,9 @@ jobs:
           IMAGE: ${{ inputs.image }}
           SDK_SOURCE: ${{ inputs.sdk-source }}
           ARCHIVE_SOURCE: ${{ inputs.archive-source }}
-          VLLM_TARGETS: ${{ inputs.vllm-targets }}
         run: |
           scope='${{ inputs.scope }}'
           run_rust='${{ inputs.run-rust }}'
-          run_vllm='${{ inputs.run-vllm }}'
           if [[ ! $REF =~ ^[0-9a-f]{40}$ ]] || [[ $(git rev-parse HEAD) != "$REF" ]]; then
             echo "::error::Checked-out commit does not match requested 40-hex ref '$REF'." >&2
             exit 1
@@ -82,12 +78,6 @@ jobs:
             fi
             if [[ $ARCHIVE_SOURCE == s3 && -z $CACHE_URI ]]; then
               echo "::error::archive-source is 's3' but CACHE_URI is empty." >&2
-              exit 1
-            fi
-          fi
-          if [[ $run_vllm == true ]]; then
-            if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0)' <<< "$VLLM_TARGETS" >/dev/null; then
-              echo "::error::Invalid vllm-targets '$VLLM_TARGETS'." >&2
               exit 1
             fi
           fi
@@ -115,13 +105,10 @@ jobs:
           activate-environment: true
           enable-cache: false
       - name: Fetch checkpoints
-        if: >-
-          inputs.scope == 'nightly' || inputs.models != '' || inputs.run-sglang ||
-          (inputs.run-vllm && inputs.vllm-targets == '["integrations/furiosa-opt-vllm/tests"]')
         uses: ./.github/actions/test/checkpoints
         with:
           scope: ${{ inputs.scope }}
-          models: ${{ inputs.scope == 'pr' && format('{0},Qwen/Qwen3-0.6B,Qwen/Qwen3-1.7B,Qwen/Qwen3-4B,Qwen/Qwen3-Embedding-0.6B', inputs.models) || '' }}
+          models: ${{ inputs.scope == 'pr' && inputs.models || '' }}
       - name: Fetch ancillary framework test checkpoints
         if: inputs.run-vllm || inputs.run-sglang
         run: |
@@ -181,22 +168,66 @@ jobs:
         env:
           CHIPS: ${{ steps.env.outputs.chips }}
           FURIOSA_OPT_PROFILE: info
-          RUST_EXCLUDE: ${{ inputs.rust-exclude }}
         run: |
           libdir=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
           pyhome=$(python -c 'import sys; print(sys.base_prefix)')
           purelib=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
           export LD_LIBRARY_PATH="${libdir}:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
           [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
+          listed=$(cargo nextest list --profile ci --archive-file rust.tar.zst --workspace-remap . --message-format json)
+          counts_out=$(python -c '
+          import json
+          import sys
+
+          data = json.load(sys.stdin)
+          suites = data.get("rust-suites")
+          if not isinstance(suites, dict) or not suites:
+              raise SystemExit("::error::nextest list returned no rust-suites.")
+
+          counts = {1: 0, 2: 0, 4: 0, 8: 0}
+          invalid = []
+          for suite_id, suite in suites.items():
+              for name, case in suite.get("testcases", {}).items():
+                  parts = name.split("::")
+                  chip_segs = [(i, seg) for i, seg in enumerate(parts[:-1]) if "chip" in seg.lower()]
+                  if not chip_segs:
+                      cls = 1
+                  elif (
+                      len(chip_segs) == 1
+                      and chip_segs[0][0] > 0
+                      and chip_segs[0][1] in ("chips2", "chips4", "chips8")
+                  ):
+                      cls = int(chip_segs[0][1][5:])
+                  else:
+                      invalid.append(f"{suite_id}::{name}")
+                      continue
+                  if (
+                      not case.get("ignored", False)
+                      and case.get("filter-match", {}).get("status") == "matches"
+                  ):
+                      counts[cls] += 1
+
+          if invalid:
+              print("::error::Non-canonical chip-class module path in Rust tests:", file=sys.stderr)
+              for entry in invalid:
+                  print(f"  {entry}", file=sys.stderr)
+              raise SystemExit(1)
+          if counts[1] == 0:
+              raise SystemExit("::error::Expected at least one 1-chip Rust test, found 0.")
+          print(counts[1], counts[2], counts[4], counts[8])
+          ' <<< "$listed")
+          read -r count1 count2 count4 count8 <<< "$counts_out"
+          declare -A class_counts=([1]=$count1 [2]=$count2 [4]=$count4 [8]=$count8)
           status=0
           for n in 1 2 4 8; do
+            if (( class_counts[$n] == 0 )); then
+              echo "Skipping Rust chips$n pass (0 runnable tests)."
+              continue
+            fi
             class="test(/::chips$n::/)"
-            empty=()
-            if (( n == 1 )); then class='not test(/::chips(2|4|8)::/)'; else empty=(--no-tests=pass); fi
-            filter="$class"
-            if [[ -n $RUST_EXCLUDE ]]; then filter="($class) & ($RUST_EXCLUDE)"; fi
+            if (( n == 1 )); then class='not test(/::chips(2|4|8)::/)'; fi
             cargo nextest run --profile ci --archive-file rust.tar.zst \
-              --workspace-remap . --test-threads "$((10#$CHIPS / n))" "${empty[@]}" -E "$filter" || status=$?
+              --workspace-remap . --test-threads "$((10#$CHIPS / n))" -E "$class" || status=$?
           done
           if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
           exit "$status"
@@ -208,14 +239,12 @@ jobs:
         env:
           CHIPS: ${{ steps.env.outputs.chips }}
           CHECKPOINTS: ${{ inputs.models }}
-          VLLM_TARGETS: ${{ inputs.vllm-targets }}
           HF_HUB_OFFLINE: '1'
           UV_TORCH_BACKEND: cpu
           UV_PRERELEASE: if-necessary-or-explicit
         run: |
           [[ $CHIPS =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$CHIPS >= 8 )) || { echo "::error::Expected at least 8 chips, got '$CHIPS'."; exit 1; }
           scope='${{ inputs.scope }}'
-          mapfile -t targets < <(jq -er '.[]' <<< "$VLLM_TARGETS")
           selection_args=(--scope "$scope")
           if [[ $scope == pr && -n $CHECKPOINTS ]]; then selection_args+=(--models "$CHECKPOINTS"); fi
           uv venv --python 3.11 .venv-vllm
@@ -226,11 +255,25 @@ jobs:
           for n in 1 2 4 8; do
             marker="chips$n"
             (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
-            code=0
-            pytest --chips "$n" "${selection_args[@]}" -m "$marker" -n "$((10#$CHIPS / n))" \
-              --max-worker-restart=0 --dist loadgroup --durations=15 "${targets[@]}" || code=$?
-            # A class above one chip may have no tests; an empty one-chip class is a failure.
-            (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
+            collect_code=0
+            pytest --collect-only -q --chips "$n" --require-devices "${selection_args[@]}" \
+              -m "$marker" integrations/furiosa-opt-vllm/tests || collect_code=$?
+            if (( collect_code == 5 )); then
+              if (( n == 1 )); then
+                echo "::error::vLLM chips1 collected 0 tests." >&2
+                status=5
+              else
+                echo "Skipping vLLM chips$n pass (0 tests collected)."
+              fi
+              continue
+            elif (( collect_code != 0 )); then
+              echo "::error::vLLM chips$n collection failed with exit code $collect_code." >&2
+              status=$collect_code
+              continue
+            fi
+            pytest --chips "$n" --require-devices "${selection_args[@]}" -m "$marker" \
+              -n "$((10#$CHIPS / n))" --max-worker-restart=0 --dist loadgroup --durations=15 \
+              integrations/furiosa-opt-vllm/tests || status=$?
           done
           if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
           exit "$status"
@@ -258,11 +301,25 @@ jobs:
           for n in 1 2 4 8; do
             marker="chips$n"
             (( n > 1 )) || marker='not (chips2 or chips4 or chips8)'
-            code=0
-            pytest --chips "$n" "${selection_args[@]}" -m "$marker" -n "$((10#$CHIPS / n))" \
-              --max-worker-restart=0 --dist loadgroup --durations=15 integrations/furiosa-opt-sglang/tests || code=$?
-            # A class above one chip may have no tests; an empty one-chip class is a failure.
-            (( n > 1 && code == 5 )) || (( code == 0 )) || status=$code
+            collect_code=0
+            pytest --collect-only -q --chips "$n" --require-devices "${selection_args[@]}" \
+              -m "$marker" integrations/furiosa-opt-sglang/tests || collect_code=$?
+            if (( collect_code == 5 )); then
+              if (( n == 1 )); then
+                echo "::error::SGLang chips1 collected 0 tests." >&2
+                status=5
+              else
+                echo "Skipping SGLang chips$n pass (0 tests collected)."
+              fi
+              continue
+            elif (( collect_code != 0 )); then
+              echo "::error::SGLang chips$n collection failed with exit code $collect_code." >&2
+              status=$collect_code
+              continue
+            fi
+            pytest --chips "$n" --require-devices "${selection_args[@]}" -m "$marker" \
+              -n "$((10#$CHIPS / n))" --max-worker-restart=0 --dist loadgroup --durations=15 \
+              integrations/furiosa-opt-sglang/tests || status=$?
           done
           if (( status == 0 )); then printf 'completed=true\n' >> "$GITHUB_OUTPUT"; fi
           exit "$status"

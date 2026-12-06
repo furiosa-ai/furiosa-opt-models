@@ -7,12 +7,10 @@ The engine refuses tensor degrees it has no build for when it loads the model.
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from conftest import revision_of, row_of, task_rows
+from conftest import revision_of, row_of
 
 if TYPE_CHECKING:
     from conftest import Options
-
-TASK = "text"
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -106,8 +104,8 @@ def test_replicas_preserve_tokens(options: "Options") -> None:
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 @pytest.mark.parametrize(
     "row",
-    [row for row in task_rows(TASK) if row["id"] == "RedHatAI/Mistral-Nemo-Instruct-2407-FP8"],
-    ids=lambda row: row["id"],
+    [row_of("Qwen/Qwen3-0.6B")],
+    ids=["Qwen/Qwen3-0.6B"],
     scope="module",
 )
 def test_preserves_tokens(options: "Options") -> None:

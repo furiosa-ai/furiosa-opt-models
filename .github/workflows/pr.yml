@@ -18,17 +18,16 @@ jobs:
       served: ${{ steps.plan.outputs.served }}
       forward-models: ${{ steps.plan.outputs.forward-models }}
       forward-filter: ${{ steps.plan.outputs.forward-filter }}
-      rust-exclude: ${{ steps.plan.outputs.rust-exclude }}
-      vllm-targets: ${{ steps.plan.outputs.vllm-targets }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: ${{ (github.event.pull_request.base.sha || github.event.merge_group.base_sha) != '' && 0 || 1 }}
+          fetch-depth: 0
       - name: Plan changed surfaces
         id: plan
         env:
+          EVENT: ${{ github.event_name }}
           REF: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
         run: |
@@ -40,12 +39,27 @@ jobs:
             echo "::error::Invalid base commit '$BASE' (expected empty or 40-hex SHA)." >&2
             exit 1
           fi
-          args=(--scope pr)
+          args=(--scope pr --event "$EVENT")
           if [[ -n $BASE ]]; then
             git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE"
             args+=(--base "$BASE" --head "$REF")
           fi
           plan=$(python3 -m integrations.selection "${args[@]}")
+          jq -e '
+            type == "object" and
+            (.clippy | type == "boolean") and
+            (.build_rust | type == "boolean") and
+            (.build_python | type == "boolean") and
+            (.run_rust | type == "boolean") and
+            (.run_vllm | type == "boolean") and
+            (.run_sglang | type == "boolean") and
+            (.models | type == "array" and all(.[]; type == "string" and length > 0)) and
+            (.models_csv | type == "string") and
+            (.served | type == "array" and all(.[]; type == "string" and length > 0)) and
+            (.forward_models | type == "array" and all(.[]; type == "string" and length > 0)) and
+            (.forward_models_csv | type == "string") and
+            (.forward_filter | type == "string")
+          ' <<< "$plan" >/dev/null
           jq . <<< "$plan"
           {
             echo "clippy=$(jq -r '.clippy' <<< "$plan")"
@@ -58,8 +72,6 @@ jobs:
             echo "served=$(jq -c '.served' <<< "$plan")"
             echo "forward-models=$(jq -r '.forward_models_csv' <<< "$plan")"
             echo "forward-filter=$(jq -r '.forward_filter' <<< "$plan")"
-            echo "rust-exclude=$(jq -r '.rust_exclude' <<< "$plan")"
-            echo "vllm-targets=$(jq -c '.vllm_targets' <<< "$plan")"
           } >> "$GITHUB_OUTPUT"
 
   lint:
@@ -97,8 +109,6 @@ jobs:
       run-vllm: ${{ needs.plan.outputs.run-vllm == 'true' }}
       run-sglang: ${{ needs.plan.outputs.run-sglang == 'true' }}
       models: ${{ needs.plan.outputs.models }}
-      rust-exclude: ${{ needs.plan.outputs.rust-exclude }}
-      vllm-targets: ${{ needs.plan.outputs.vllm-targets }}
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
@@ -120,3 +130,21 @@ jobs:
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
+
+  run:
+    needs: [plan, lint, build, test]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check PR results
+        env:
+          PLAN: ${{ needs.plan.result }}
+          LINT: ${{ needs.lint.result }}
+          BUILD: ${{ needs.build.result }}
+          TEST: ${{ needs.test.result }}
+        run: >-
+          test "$PLAN" = success &&
+          test "$LINT" = success &&
+          test "$BUILD" = success &&
+          test "$TEST" = success

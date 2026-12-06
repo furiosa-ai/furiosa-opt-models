@@ -195,6 +195,42 @@ jobs:
       - name: Set up nextest
         if: inputs.suites
         uses: ./.github/actions/build/nextest
+      - name: Verify workspace test coverage
+        if: inputs.suites
+        run: |
+          python - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          root = Path(".")
+          cargo = tomllib.loads((root / "Cargo.toml").read_text())
+          members = cargo.get("workspace", {}).get("members", [])
+          if not members:
+              raise SystemExit("::error::Cargo.toml defines no workspace members.")
+          packages = set()
+          for pattern in members:
+              matched = sorted(root.glob(pattern))
+              if not matched:
+                  raise SystemExit(
+                      f"::error::Workspace member pattern {pattern!r} matched no paths."
+                  )
+              for directory in matched:
+                  manifest = tomllib.loads((directory / "Cargo.toml").read_text())
+                  packages.add(manifest["package"]["name"])
+
+          device_archive = {"furiosa-opt-models", "furiosa-opt-engine", "furiosa-opt-python"}
+          host_tests = {"furiosa-opt-models-macros"}
+          covered = device_archive | host_tests
+          missing = sorted(packages - covered)
+          extra = sorted(covered - packages)
+          if missing or extra:
+              raise SystemExit(
+                  f"::error::Workspace test coverage mismatch: uncovered={missing}, stale={extra}"
+              )
+          PY
+      - name: Run proc-macro unit tests
+        if: inputs.suites
+        run: cargo test -p furiosa-opt-models-macros --locked
       - name: Archive Rust device tests
         if: inputs.suites
         run: |
@@ -212,7 +248,7 @@ jobs:
           fi
       - name: Run Rust doc tests
         if: inputs.suites
-        run: cargo furiosa-opt test -p furiosa-opt-engine --release --doc
+        run: cargo furiosa-opt test -p furiosa-opt-engine -p furiosa-opt-models --release --doc --locked
       - name: Build models rustdoc
         run: cargo furiosa-opt doc -p furiosa-opt-models --no-deps
       # The engine reference is optional because neither rustdoc solver builds it reliably.
@@ -337,18 +373,20 @@ jobs:
           # PyPI takes only manylinux-tagged Linux wheels, and maturin's PEP 517 build reads the
           # tag only from here; the extension needs glibc 2.34, which maturin checks.
           MATURIN_PEP517_ARGS: --compatibility manylinux_2_34
-      - name: Verify the engine wheel exists
-        run: |
-          shopt -s nullglob
-          wheels=(products/furiosa_opt_engine-*.whl)
-          if (( ${#wheels[@]} != 1 )) || [[ ! -s ${wheels[0]} ]]; then
-            echo '::error::The build did not produce one nonempty engine wheel.'
-            exit 1
-          fi
       - name: Build framework wheels
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
+      - name: Verify wheels exist
+        run: |
+          shopt -s nullglob
+          for prefix in furiosa_opt_engine furiosa_opt_vllm furiosa_opt_sglang; do
+            wheels=(products/"${prefix}"-*.whl)
+            if (( ${#wheels[@]} != 1 )) || [[ ! -s ${wheels[0]} ]]; then
+              echo "::error::The build did not produce one nonempty ${prefix} wheel." >&2
+              exit 1
+            fi
+          done
       - name: Check Python stubs against the wheel
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"

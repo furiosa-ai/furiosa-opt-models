@@ -67,7 +67,7 @@ Use real hardware and the pinned framework version, because a mock shares the co
 
 A Rust unit test sits inline, in a `#[cfg(test)] mod tests { ... }` of the file that owns the behavior.
 Do not add a `tests.rs`, a `tests/` directory or a `#[path]` module for it; a test file of its own is for an integration test that exercises a public boundary across modules or crates.
-Pull requests derive the `registry -> model -> ops` impact graph and per-model integration test filters from `crates/furiosa-opt-engine/src/registry.rs`, `crates/furiosa-opt-models/src/`, and `crates/furiosa-opt-engine/tests/*.rs` using each inventory row's Hugging Face `architecture` and weight precision, so pull requests run only affected surfaces and models while nightly runs every test.
+Pull requests use a fail-closed path allowlist to skip untouched builds and suites only for pure documentation or isolated vLLM/SGLang plugin changes; Rust, shared, and merge-group runs execute every workspace crate's tests and every inventory checkpoint, while nightly adds the long serving workloads.
 
 ### Assert against an oracle
 

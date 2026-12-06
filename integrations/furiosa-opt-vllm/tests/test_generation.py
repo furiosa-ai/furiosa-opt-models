@@ -89,7 +89,8 @@ def test_greedy_matches(
     from vllm import SamplingParams
 
     prompt = render(tokenizer, QUESTION)
-    actual = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=4))[0]
+    actual = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=4, ignore_eos=True))[0]
+    assert len(actual.outputs[0].token_ids) == 4
     prompt_ids = tokenizer(prompt).input_ids
     assert_greedy_matches(reference, prompt_ids, actual.outputs[0].token_ids)
 

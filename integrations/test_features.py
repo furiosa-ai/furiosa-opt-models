@@ -19,6 +19,7 @@ from integrations.features import (
     collect_nightly,
     features,
     mark_unsupported,
+    parse_features,
     parse_when,
 )
 
@@ -526,3 +527,35 @@ def pytest_collection_modifyitems(items):
     missing_control = collect_nightly([target], tmp_path / "none.json", cwd=suite)
     with pytest.raises(AssertionError, match="non-quantized inventory item"):
         assert_quantized_witnesses(missing_control, "test_greedy")
+
+
+def test_parse_features_rejects_duplicate_rows_and_invalid_support_classes() -> None:
+    """Feature table parsing rejects duplicate feature names and non-canonical support classes."""
+    valid = (
+        "# Serving\n\n"
+        "## Feature support\n\n"
+        "| Feature | vLLM | SGLang |\n"
+        "| --- | --- | --- |\n"
+        '| Text generation | <span class="support support-yes">Supported</span>'
+        ' | <span class="support support-no">Not yet</span> |\n'
+    )
+    assert parse_features(valid, "vLLM") == {"Text generation": Support(True, "Supported")}
+    assert parse_features(valid, "SGLang") == {"Text generation": Support(False, "Not yet")}
+
+    duplicate = (
+        valid
+        + '| Text generation | <span class="support support-no">Not yet</span>'
+        + ' | <span class="support support-no">Not yet</span> |\n'
+    )
+    with pytest.raises(ValueError, match="duplicate feature name"):
+        _ = parse_features(duplicate, "vLLM")
+
+    for bad_class in ("support support-yess", "support", "support-yes support-no"):
+        bad = (
+            "## Feature support\n\n"
+            "| Feature | vLLM |\n"
+            "| --- | --- |\n"
+            f'| Text generation | <span class="{bad_class}">Supported</span> |\n'
+        )
+        with pytest.raises(ValueError, match="support-yes or support-no"):
+            _ = parse_features(bad, "vLLM")
