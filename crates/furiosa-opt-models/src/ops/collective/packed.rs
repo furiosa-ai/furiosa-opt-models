@@ -1,13 +1,13 @@
 //! Pairwise reduction and residual add in the layout used for the final HBM write.
 
+use super::{AllReduce, ChipMap};
 use crate::Op;
-use crate::ops::collective::{AllReduce, ChipMap};
 use crate::ops::pointwise::{
     add::{Add, Term},
     cast::convert,
 };
 use crate::specialize::collective;
-use crate::tensor::{axis::Rows, live::Live, parallel::Parallel};
+use crate::tensor::{axis::Rows, live::BlockPrefix, parallel::Parallel};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -28,12 +28,32 @@ type Time<W> = m![Tile % 4, W % 128 / 8];
 type Lanes<W> = m![W % 8];
 type Packed<D, W, const N: usize> = DmTensor<D, ChipMap<N>, Clusters, Slices<W>, Elements<W>>;
 
-/// Reduce the projection, round to BF16, then add the residual before the HBM store.
-pub(super) fn add_to<R: AxisName, W: AxisName, const N: usize>(
+/// FP32 all-reduce followed by a BF16 residual add, in 32-row packed tiles.
+pub(crate) struct PackedAdd;
+
+type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
+
+impl<'a, R: AxisName, W: AxisName, B: AxisName, const N: usize>
+    Op<&BlockPrefix<(&'a Hidden<R, W, N>, &'a Hidden<R, W, N>), R, B>> for PackedAdd
+{
+    type Output = Hidden<R, W, N>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &BlockPrefix<(&'a Hidden<R, W, N>, &'a Hidden<R, W, N>), R, B>,
+    ) -> Self::Output {
+        const { assert!(B::SIZE.is_multiple_of(Tile::SIZE)) };
+        let &(residual, partial) = input.value();
+        add_to(device, residual, partial, input.interval().count::<Tile>())
+    }
+}
+
+fn add_to<R: AxisName, W: AxisName, const N: usize>(
     device: &mut Device,
     residual: &HbmTensor<bf16, ChipMap<N>, m![R, W]>,
     partial: &HbmTensor<bf16, ChipMap<N>, m![R, W]>,
-    live: Live<(), R>,
+    tiles: usize,
 ) -> HbmTensor<bf16, ChipMap<N>, m![R, W]> {
     const {
         assert!(R::SIZE.is_multiple_of(Tile::SIZE));
@@ -52,7 +72,7 @@ pub(super) fn add_to<R: AxisName, W: AxisName, const N: usize>(
     };
     type RowTile<R, W> = m![{ Symbol<Passes<R>> } = 1 # ({ Symbol<Passes<R>> }), Tile, W];
     let mut output: HbmTensor<bf16, ChipMap<N>, m![R, W]> = HbmTensor::new();
-    for pass in 0..live.count::<Tile>() {
+    for pass in 0..tiles {
         let tile: Packed<bf16, W, N> = rows
             .tile::<m![{ Symbol<Passes<R>> }], 1, RowTile<R, W>>(pass)
             .to_dm(&mut device.tdma);

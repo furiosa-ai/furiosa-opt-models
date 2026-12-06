@@ -19,6 +19,7 @@ mod gain;
 mod group_norm;
 mod layer_norm;
 mod normalize;
+pub(crate) mod panels;
 mod rms_norm;
 mod rows;
 pub(crate) mod span;
