@@ -132,15 +132,26 @@ jobs:
           # and the suffix extra arctic-inference (built from source), which suffix decoding's tests
           # use.
           wheel=(products/furiosa_opt_vllm-*.whl)
-          uv pip install --torch-backend cpu products/furiosa_opt_engine-*.whl "${wheel[0]}[omni,suffix,mooncake]" "mooncake-transfer-engine-non-cuda==$MOONCAKE_LATEST" pytest
+          uv pip install --torch-backend cpu products/furiosa_opt_engine-*.whl "${wheel[0]}[omni,suffix,mooncake,nixl]" "mooncake-transfer-engine-non-cuda==$MOONCAKE_LATEST" pytest
           # OpenCV leaves its directory on sys.path when it cannot load, and every process vLLM
           # spawns then imports its `typing` module instead of Python's.
           python -c 'import cv2'
-      # SGLang pins a pre-release dependency, which uv resolves only when allowed.
+      # SGLang's native NIXL suite needs its optional SDK; uv also resolves its pre-release deps.
       - if: matrix.framework == 'sglang'
         run: |
+          shopt -s nullglob
           wheel=(products/furiosa_opt_sglang-*.whl)
-          uv pip install --prerelease=allow --torch-backend cpu products/furiosa_opt_engine-*.whl "${wheel[0]}[mooncake]" "mooncake-transfer-engine-non-cuda==$MOONCAKE_LATEST" pytest
+          if (( ${#wheel[@]} != 1 )); then
+            echo "expected one SGLang wheel under products" >&2
+            exit 1
+          fi
+          uv pip install --prerelease=allow --torch-backend cpu \
+            products/furiosa_opt_engine-*.whl "${wheel[0]}[mooncake,nixl]" \
+            "mooncake-transfer-engine-non-cuda==$MOONCAKE_LATEST" pytest
+      # Run shared host-transfer helper tests once against the installed engine wheel.
+      - if: matrix.framework == 'vllm'
+        working-directory: ${{ runner.temp }}
+        run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-engine/tests/test_cache_transfer.py"
       # Run outside the checkout so the installed wheel, not the source package, is imported.
       - working-directory: ${{ runner.temp }}
         run: pytest -p no:cacheprovider "$GITHUB_WORKSPACE/integrations/furiosa-opt-$FRAMEWORK/tests"

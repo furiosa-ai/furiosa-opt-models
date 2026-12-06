@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 # The connector selected for vLLM's host offloading and secondary tiers.
 CONNECTOR: Final = "RNGDOffloadingConnector"
 CONNECTOR_MODULE: Final = "furiosa_opt_vllm.offload"
+MOONCAKE_CONNECTOR: Final = "FuriosaMooncakeConnector"
+MOONCAKE_MODULE: Final = "furiosa_opt_vllm.mooncake_transfer"
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,12 +47,39 @@ class Offloading:
         )
 
 
+def connector_configs(transfer: KVTransferConfig | None) -> tuple[KVTransferConfig, ...]:
+    """Return the leaf configs from vLLM's native MultiConnector tree."""
+    if transfer is None:
+        return ()
+    if transfer.kv_connector != "MultiConnector" or transfer.kv_connector_module_path is not None:
+        return (transfer,)
+
+    from vllm.config import KVTransferConfig
+
+    entries = transfer.kv_connector_extra_config.get("connectors", [])
+    return tuple(
+        child
+        for entry in entries
+        for child in connector_configs(
+            KVTransferConfig(**{"engine_id": transfer.engine_id, **entry})
+        )
+    )
+
+
 def offloading(config: VllmConfig) -> Offloading | None:
     """The settings for a config that uses the plugin's offloading connector."""
     transfer = config.kv_transfer_config
     if transfer is None or transfer.kv_connector != CONNECTOR:
         return None
     return Offloading.of(transfer)
+
+
+def mooncake(transfer: KVTransferConfig | None) -> bool:
+    """Whether `transfer` selects the bounded Mooncake staging connector."""
+    return transfer is not None and (
+        transfer.kv_connector == MOONCAKE_CONNECTOR
+        and transfer.kv_connector_module_path == MOONCAKE_MODULE
+    )
 
 
 def direct_offloadings(config: VllmConfig) -> tuple[Offloading, ...]:

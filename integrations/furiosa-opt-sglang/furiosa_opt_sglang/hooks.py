@@ -2,18 +2,63 @@
 inference takes, its response encoder, its host-pool strategy, and each SGLang function it replaces
 or precedes, beside the reason."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import cast
+
+
+def select_transfer_manager(
+    original: Callable[..., object], transfer_backend: object, class_type: object
+) -> object:
+    """Select engine adapters while retaining SGLang's native transfer backend."""
+    result = original(transfer_backend, class_type)
+    backend = getattr(transfer_backend, "value", None)
+    kind = getattr(class_type, "value", None)
+    if backend == "nixl":
+        from furiosa_opt_sglang.nixl import FuriosaNixlKVManager, FuriosaNixlKVReceiver
+
+        return {"manager": FuriosaNixlKVManager, "receiver": FuriosaNixlKVReceiver}.get(
+            kind, result
+        )
+    if backend == "mooncake":
+        from furiosa_opt_sglang.mooncake_transfer import (
+            FuriosaMooncakeKVManager,
+            FuriosaMooncakeKVReceiver,
+        )
+
+        return {"manager": FuriosaMooncakeKVManager, "receiver": FuriosaMooncakeKVReceiver}.get(
+            kind, result
+        )
+    return result
+
+
+def attach_transfer_manager(
+    original: Callable[..., object], owner: object, *args: object, **kwargs: object
+) -> object:
+    """Attach the engine cache after either native transfer manager initializes."""
+    manager = original(owner, *args, **kwargs)
+    from furiosa_opt_sglang.cache import Cache
+    from furiosa_opt_sglang.mooncake_transfer import FuriosaMooncakeKVManager
+    from furiosa_opt_sglang.nixl import FuriosaNixlKVManager
+
+    if isinstance(manager, (FuriosaNixlKVManager, FuriosaMooncakeKVManager)):
+        cache = getattr(owner, "token_to_kv_pool", None)
+        if not isinstance(cache, Cache):
+            raise TypeError("SGLang transfer adapter requires the engine-owned token cache")
+        manager.attach_cache(cache)
+    return manager
+
 
 def register() -> None:
     """Register extensions before SGLang starts its workers."""
-    from collections.abc import Callable
-    from typing import cast
-
     import torch
     from fastapi.encoders import ENCODERS_BY_TYPE
     from sglang.srt.configs.linear_attn_model_registry import (
         LinearAttnModelSpec,
         register_linear_attn_model,
     )
+    from sglang.srt.managers.io_struct import ReleaseMemoryOccupationReqInput
     from sglang.srt.managers.scheduler_components.weight_updater import (
         SchedulerWeightUpdaterManager,
     )
@@ -33,7 +78,13 @@ def register() -> None:
     from furiosa_opt_sglang.paging import assign
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
     from furiosa_opt_sglang.request import render, validate_request
-    from furiosa_opt_sglang.residency import Adapter
+    from furiosa_opt_sglang.residency import Adapter, transfer_managers
+    from furiosa_opt_sglang.staging import (
+        _MOONCAKE_SEGMENT_FRAME_INDEX,
+        _NIXL_SEGMENT_FRAME_INDEX,
+        EngineDecodeStagingHandler,
+        parse_staging_registration,
+    )
     from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
 
@@ -63,6 +114,28 @@ def register() -> None:
         create: Callable[[bool], TorchMemorySaverAdapter], enable: bool
     ) -> TorchMemorySaverAdapter:
         return Adapter() if enable else create(False)
+
+    def check_transfer_staging(
+        updater: SchedulerWeightUpdaterManager, request: ReleaseMemoryOccupationReqInput
+    ) -> None:
+        """Refuse upstream queue teardown while an adapter still owns staging pages."""
+        tags = request.tags
+        if tags and "kv_cache" not in tags:
+            return
+        for manager in transfer_managers(updater):
+            check = getattr(manager, "ensure_staging_quiescent", None)
+            if check is not None:
+                check()
+
+    def nixl_staging_registration(original, cls, message):
+        return parse_staging_registration(
+            original, cls, message, segment_frame_index=_NIXL_SEGMENT_FRAME_INDEX
+        )
+
+    def mooncake_staging_registration(original, cls, message):
+        return parse_staging_registration(
+            original, cls, message, segment_frame_index=_MOONCAKE_SEGMENT_FRAME_INDEX
+        )
 
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
     ENCODERS_BY_TYPE[torch.Tensor] = cast(
@@ -102,6 +175,42 @@ def register() -> None:
 
     manager = f"{SchedulerWeightUpdaterManager.__module__}.{SchedulerWeightUpdaterManager.__name__}"
     for target, kind, function in (
+        # Keep native sender/receiver protocols, routing engine KV through bounded staging.
+        (
+            "sglang.srt.disaggregation.decode.get_kv_class",
+            HookType.AROUND,
+            select_transfer_manager,
+        ),
+        (
+            "sglang.srt.disaggregation.prefill.get_kv_class",
+            HookType.AROUND,
+            select_transfer_manager,
+        ),
+        (
+            "sglang.srt.disaggregation.decode.DecodeTransferQueue._init_kv_manager",
+            HookType.AROUND,
+            attach_transfer_manager,
+        ),
+        (
+            "sglang.srt.disaggregation.prefill.PrefillBootstrapQueue._init_kv_manager",
+            HookType.AROUND,
+            attach_transfer_manager,
+        ),
+        (
+            "sglang.srt.disaggregation.nixl.conn.KVArgsRegisterInfo.from_zmq",
+            HookType.AROUND,
+            nixl_staging_registration,
+        ),
+        (
+            "sglang.srt.disaggregation.mooncake.conn.KVArgsRegisterInfo.from_zmq",
+            HookType.AROUND,
+            mooncake_staging_registration,
+        ),
+        (
+            "sglang.srt.disaggregation.common.staging_handler.DecodeStagingHandler",
+            HookType.REPLACE,
+            EngineDecodeStagingHandler,
+        ),
         # The engine executes the scheduled batches.
         ("sglang.srt.managers.tp_worker.TpModelWorker", HookType.REPLACE, Worker),
         # SGLang's speculative workers run torch draft models; the engine drafts and verifies.
@@ -137,6 +246,7 @@ def register() -> None:
             saver,
         ),
         (manager, HookType.REPLACE, Controls),
+        (f"{manager}.release_memory_occupation", HookType.BEFORE, check_transfer_staging),
         # Watermarking keeps every other check SGLang makes of its options.
         (
             "sglang.srt.arg_groups.validation_hook.check_watermark_server_args",

@@ -134,6 +134,7 @@ nav:
   - User guide:
       - serving/index.md
       - serving/minimax-h3.md
+      - serving/disaggregated-kv-transfer.md
       - engine/python.md
       - concepts.md
       - reference/troubleshooting.md
