@@ -4,19 +4,26 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
 import pytest
+from conftest import Options, Row, leased_llm, row_of
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.sampling_params import RequestOutputKind
 from vllm.v1.metrics.reader import Counter
 
 if TYPE_CHECKING:
-    from conftest import Options, Row
     from transformers import PreTrainedTokenizerBase
 
 TASK = "text"
+WITNESS: Final = "Qwen/Qwen3-0.6B"
 TEXT = "The quick brown fox jumps over the lazy dog. " * 8
 DRAFTED = "vllm:spec_decode_num_draft_tokens"
 ACCEPTED = "vllm:spec_decode_num_accepted_tokens"
+
+
+def rows_for(name: str, rows: list[Row]) -> list[Row]:
+    """Run speculative decoding contracts on one witness checkpoint."""
+    del name, rows
+    return [row_of(WITNESS)]
 
 
 class Ngram(TypedDict):
@@ -78,31 +85,26 @@ def prompt(tokenizer: "PreTrainedTokenizerBase") -> str:
 
 
 @pytest.fixture(scope="module", name="_baseline")
-def baseline(options: "Options", prompt: str) -> list[int]:
-    """The prompt's greedy tokens without drafts, from an engine that shuts down before `llm`'s
-    starts on the same chip."""
-    llm = LLM(**options, max_num_seqs=2, max_num_batched_tokens=32)
-    try:
+def baseline(options: Options, prompt: str) -> list[int]:
+    """The prompt's greedy tokens without drafts, from an engine that releases its chip first."""
+    with leased_llm(**options, max_num_seqs=2, max_num_batched_tokens=32) as llm:
         return list(
             llm.generate(prompt, SamplingParams(temperature=0, max_tokens=64))[0]
             .outputs[0]
             .token_ids
         )
-    finally:
-        llm.llm_engine.engine_core.shutdown()
 
 
 @pytest.fixture(scope="module")
-def llm(options: "Options", drafter: Ngram | Suffix, _baseline: list[int]) -> Generator[LLM]:
-    llm = LLM(
+def llm(options: Options, drafter: Ngram | Suffix, _baseline: list[int]) -> Generator[LLM]:
+    with leased_llm(
         **options,
         max_num_seqs=2,
         max_num_batched_tokens=32,
         disable_log_stats=False,
         speculative_config=drafter,
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    ) as llm:
+        yield llm
 
 
 def counter(llm: LLM, name: str) -> float:

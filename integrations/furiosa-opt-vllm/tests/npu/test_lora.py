@@ -5,14 +5,10 @@ import json
 import shutil
 from collections.abc import Generator
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
-from conftest import revision_of
-from pydantic import ValidationError
-from test_vllm_platform import refusal
-
-from furiosa_opt_vllm.admission import Refused
+from conftest import leased_llm, revision_of
 
 if TYPE_CHECKING:
     from vllm import LLM
@@ -62,9 +58,7 @@ def adapters(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 @pytest.fixture(scope="module")
 def llm() -> Generator["LLM"]:
     """Two adapter slots and three loaded adapters, as many as the checkpoints."""
-    from vllm import LLM
-
-    llm = LLM(
+    with leased_llm(
         model=MODEL,
         revision=revision_of(MODEL),
         dtype="bfloat16",
@@ -75,9 +69,8 @@ def llm() -> Generator["LLM"]:
         max_cpu_loras=3,
         max_lora_rank=32,
         max_num_seqs=4,
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    ) as llm:
+        yield llm
 
 
 def generate(llm: "LLM", requests: "list[LoRARequest | None]") -> list[list[int]]:
@@ -219,70 +212,3 @@ def test_refuses_loads_past_pinned_slots(llm: "LLM", adapters: dict[str, Path]) 
     finally:
         for lora_id in [1, 2, 3, 4]:
             _ = engine.remove_lora(lora_id)
-
-
-@pytest.mark.usefixtures("platform_env")
-@pytest.mark.parametrize(
-    ("option", "value"),
-    [
-        ("lora_target_modules", ["o_proj"]),
-        ("lora_target_modules", ["qkv_proj", "o_proj"]),
-        ("lora_dtype", "float16"),
-        ("fully_sharded_loras", True),
-        ("enable_tower_connector_lora", True),
-        ("max_lora_cls_labels", 4),
-        ("max_lora_rank", 64),
-        ("max_loras", 3),
-    ],
-)
-def test_refuses_lora_settings(served: Path, option: str, value: object) -> None:
-    """Startup refuses each LoRA setting the engine's adapter terms cannot honor, naming it."""
-    from vllm.engine.arg_utils import EngineArgs
-
-    arguments = EngineArgs(
-        model=str(served), dtype="bfloat16", skip_tokenizer_init=True, enable_lora=True
-    )
-    setattr(arguments, option, value)
-    assert refusal(arguments) == option
-
-
-# The engine's refusal of a load whose implementation takes no adapter, by its size.
-NO_ADAPTER: Final = "adapters: unsupported, the Qwen3ForCausalLM {} implementation takes no adapter"
-
-
-@pytest.mark.usefixtures("platform_env")
-@pytest.mark.parametrize(
-    ("model", "revision", "quantization", "reason"),
-    [
-        (
-            "furiosa-ai/Qwen3-8B-FP8",
-            "7219d1f03ad971c5bff7d3310c6b16a5882809f9",
-            None,
-            NO_ADAPTER.format("8B"),
-        ),
-        (MODEL, revision_of(MODEL), "fp8_per_tensor", NO_ADAPTER.format("0.6B")),
-    ],
-    ids=["block-scaled", "quantized"],
-)
-def test_refuses_lora_on_loads_without_adapters(
-    tmp_path: Path, model: str, revision: str, quantization: str | None, reason: str
-) -> None:
-    """Startup refuses LoRA with the engine's reason when the model or the quantization vLLM asks
-    for loads a decoder whose projections take no adapter, from the checkpoint's configuration
-    alone: no device opens and no weight is read."""
-    from transformers import AutoConfig
-    from vllm.engine.arg_utils import EngineArgs
-
-    AutoConfig.from_pretrained(model, revision=revision).save_pretrained(tmp_path)
-    arguments = EngineArgs(
-        model=str(tmp_path),
-        dtype="bfloat16",
-        skip_tokenizer_init=True,
-        enable_lora=True,
-        quantization=quantization,
-    )
-    with pytest.raises(ValidationError) as error:
-        _ = arguments.create_engine_config()
-    refused = error.value.errors()[0].get("ctx", {}).get("error")
-    assert isinstance(refused, Refused)
-    assert (refused.option, refused.requirement) == ("model", reason)

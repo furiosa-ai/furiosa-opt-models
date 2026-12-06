@@ -1,15 +1,19 @@
 """Unsupported serving features stop configuration or loading before device execution."""
 
 from pathlib import Path
+from typing import Final
 
 import pytest
-from conftest import revision_of
-from test_vllm_platform import refusal
+from conftest import refusal, revision_of
+from pydantic import ValidationError
 from transformers import AutoConfig
 from vllm.engine.arg_utils import EngineArgs
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.admission import Refused
+
+MODEL: Final = "Qwen/Qwen3-0.6B"
+NO_ADAPTER: Final = "adapters: unsupported, the Qwen3ForCausalLM {} implementation takes no adapter"
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -42,36 +46,56 @@ def test_refuses_multimodal(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Long contexts, up to the compiled window")
-def test_bounds_context_by_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A context one position past the decoder's window stops startup, naming the option and the
-    window, even where vLLM allows a context past the checkpoint's own; the window itself serves."""
-    from vllm import LLM, SamplingParams
-
-    def start(context: int) -> LLM:
-        return LLM(
-            model="Qwen/Qwen3-0.6B",
-            revision=revision_of("Qwen/Qwen3-0.6B"),
-            dtype="bfloat16",
-            max_model_len=context,
-            max_num_seqs=1,
-        )
-
-    # The checkpoint declares 40960 positions; its decoder is compiled for 131072.
-    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
-    llm = start(131072)
-    try:
-        greedy = SamplingParams(temperature=0, max_tokens=1)
-        output = llm.generate("The capital of France is", greedy)[0].outputs[0]
-    finally:
-        llm.llm_engine.engine_core.shutdown()
-    assert "Paris" in output.text
-    # The engine core runs in this process, so the load's refusal reaches the test; it runs last,
-    # as the error's frames keep the refused load's chip.
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    with pytest.raises(Refused) as refused:
-        _ = start(131073)
-    assert (refused.value.option, refused.value.requirement) == (
-        "max_model_len",
-        "requires max_model_len at most 131072",
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("lora_target_modules", ["o_proj"]),
+        ("lora_target_modules", ["qkv_proj", "o_proj"]),
+        ("lora_dtype", "float16"),
+        ("fully_sharded_loras", True),
+        ("enable_tower_connector_lora", True),
+        ("max_lora_cls_labels", 4),
+        ("max_lora_rank", 64),
+        ("max_loras", 3),
+    ],
+)
+def test_refuses_lora_settings(served: Path, option: str, value: object) -> None:
+    """Startup refuses each LoRA setting the engine's adapter terms cannot honor, naming it."""
+    arguments = EngineArgs(
+        model=str(served), dtype="bfloat16", skip_tokenizer_init=True, enable_lora=True
     )
+    setattr(arguments, option, value)
+    assert refusal(arguments) == option
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(
+    ("model", "revision", "quantization", "reason"),
+    [
+        (
+            "furiosa-ai/Qwen3-8B-FP8",
+            "7219d1f03ad971c5bff7d3310c6b16a5882809f9",
+            None,
+            NO_ADAPTER.format("8B"),
+        ),
+        (MODEL, revision_of(MODEL), "fp8_per_tensor", NO_ADAPTER.format("0.6B")),
+    ],
+    ids=["block-scaled", "quantized"],
+)
+def test_refuses_lora_on_loads_without_adapters(
+    tmp_path: Path, model: str, revision: str, quantization: str | None, reason: str
+) -> None:
+    """Startup refuses LoRA from checkpoint configuration when the decoder takes no adapter."""
+    AutoConfig.from_pretrained(model, revision=revision).save_pretrained(tmp_path)
+    arguments = EngineArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        enable_lora=True,
+        quantization=quantization,
+    )
+    with pytest.raises(ValidationError) as error:
+        _ = arguments.create_engine_config()
+    refused = error.value.errors()[0].get("ctx", {}).get("error")
+    assert isinstance(refused, Refused)
+    assert (refused.option, refused.requirement) == ("model", reason)

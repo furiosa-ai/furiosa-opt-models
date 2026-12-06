@@ -4,11 +4,11 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from conftest import prefix_caching_enabled, row_param, task_rows
+from conftest import Row, leased_llm, row_of
+from integrations.conftest import select_signatures
 from integrations.reference import (
     QUESTION,
-    assert_greedy_matches,
-    quantize_nvfp4,
+    assert_greedy_matches_cached,
     reference_model,
     render,
 )
@@ -18,8 +18,16 @@ if TYPE_CHECKING:
     from vllm import LLM, RequestOutput
 
 TASK = "text"
+WITNESS = "Qwen/Qwen3-0.6B"
 BUDGET = 32
 """Tokens per scheduler step; a prompt longer than this is prefilled in chunks."""
+
+
+def rows_for(name: str, rows: list[Row]) -> list[Row]:
+    """Run greedy accuracy over unique signatures (`--all-models` runs all); features on witness."""
+    if name == "test_greedy_matches":
+        return select_signatures(rows)
+    return [row_of(WITNESS)]
 
 
 @pytest.fixture(scope="module")
@@ -44,13 +52,11 @@ def tokenizer(row: dict[str, Any]) -> "PreTrainedTokenizerBase":
 
 @pytest.fixture(scope="module")
 def llm(options: dict[str, Any], window: int) -> Generator["LLM"]:
-    from vllm import LLM
-
     # Twice the window lets a prompt pass the sliding window; a documented context, which is the
     # checkpoint's own when the row names none, is only ever raised to that.
     documented = options.get("max_model_len")
     context = {"max_model_len": 2 * window} if documented and 0 < documented < 2 * window else {}
-    llm = LLM(
+    with leased_llm(
         **options
         | context
         | {
@@ -61,9 +67,8 @@ def llm(options: dict[str, Any], window: int) -> Generator["LLM"]:
             "enable_prompt_embeds": True,
             "max_logprobs": -1,
         }
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    ) as llm:
+        yield llm
 
 
 @pytest.fixture(scope="module")
@@ -83,7 +88,10 @@ def long_prompt(tokenizer: "PreTrainedTokenizerBase", window: int) -> str:
 
 @pytest.mark.feature("Text generation")
 def test_greedy_matches(
-    llm: "LLM", reference: "PreTrainedModel", tokenizer: "PreTrainedTokenizerBase"
+    row: dict[str, Any],
+    llm: "LLM",
+    config: "PretrainedConfig",
+    tokenizer: "PreTrainedTokenizerBase",
 ) -> None:
     """Greedy token output agrees with the reference within BF16 top-score rounding."""
     from vllm import SamplingParams
@@ -92,7 +100,15 @@ def test_greedy_matches(
     actual = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=4, ignore_eos=True))[0]
     assert len(actual.outputs[0].token_ids) == 4
     prompt_ids = tokenizer(prompt).input_ids
-    assert_greedy_matches(reference, prompt_ids, actual.outputs[0].token_ids)
+    checkpoint = row["id"]
+    revision = row.get("revision")
+    assert_greedy_matches_cached(
+        checkpoint,
+        prompt_ids,
+        actual.outputs[0].token_ids,
+        revision=revision,
+        load_reference=lambda: reference_model(checkpoint, config, revision=revision),
+    )
 
 
 @pytest.mark.feature("FP8 KV cache")
@@ -169,11 +185,6 @@ def test_long_context_matches_transformers(
     assert (expected[actual.outputs[0].token_ids[0]] - expected.max()).exp() >= 0.95
 
 
-@pytest.mark.parametrize(
-    "row",
-    [row_param(row) for row in task_rows(TASK) if prefix_caching_enabled(row)],
-    scope="module",
-)
 @pytest.mark.feature("Automatic prefix caching")
 def test_prefix_cache(llm: "LLM", tokenizer: "PreTrainedTokenizerBase", window: int) -> None:
     from vllm import SamplingParams
@@ -454,157 +465,3 @@ def test_repetition_penalty_applies_to_its_request_alone(
     assert alone.outputs[0].token_ids != llm.generate(prompt, free)[0].outputs[0].token_ids
     assert together.outputs[0].token_ids == alone.outputs[0].token_ids
     assert beside.outputs[0].token_ids == llm.generate(other, free)[0].outputs[0].token_ids
-
-
-def test_quantize_nvfp4_matches_vllm() -> None:
-    """Shared NVFP4 quantization matches vLLM's reference quantizer bit-for-bit."""
-    import torch
-    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import ref_nvfp4_quant
-
-    # Peak 6.0 with global_scale 1.0 sets block scale to 1.0 so inputs hit exact E2M1 thresholds.
-    edge_rows = torch.tensor(
-        [
-            [
-                0.0,
-                0.25,
-                0.5,
-                0.75,
-                1.0,
-                1.25,
-                1.5,
-                1.75,
-                2.0,
-                2.5,
-                3.0,
-                3.5,
-                4.0,
-                5.0,
-                5.5,
-                6.0,
-                -0.0,
-                -0.25,
-                -0.5,
-                -0.75,
-                -1.0,
-                -1.25,
-                -1.5,
-                -1.75,
-                -2.0,
-                -2.5,
-                -3.0,
-                -3.5,
-                -4.0,
-                -5.0,
-                -5.5,
-                -6.0,
-            ],
-            [
-                0.24,
-                0.26,
-                0.74,
-                0.76,
-                1.24,
-                1.26,
-                1.74,
-                1.76,
-                2.49,
-                2.51,
-                3.49,
-                3.51,
-                4.99,
-                5.01,
-                -6.0,
-                6.0,
-                *([0.0] * 16),
-            ],
-            [
-                *([0.0] * 16),
-                -1000.0,
-                -500.0,
-                -12.5,
-                -0.1,
-                0.0,
-                0.1,
-                12.5,
-                500.0,
-                -900.0,
-                -250.0,
-                -3.3,
-                -0.25,
-                0.25,
-                3.3,
-                250.0,
-                900.0,
-            ],
-        ],
-        dtype=torch.float32,
-    )
-    generator = torch.Generator().manual_seed(0)
-    cases = [
-        (edge_rows, torch.tensor(1.0, dtype=torch.float32)),
-        (edge_rows.to(torch.bfloat16), torch.tensor(1.0, dtype=torch.float32)),
-        (edge_rows, torch.tensor(0.0, dtype=torch.float32)),
-        (
-            torch.randn((8, 64), generator=generator, dtype=torch.bfloat16) * 10.0,
-            torch.tensor(3.5, dtype=torch.float32),
-        ),
-        (
-            torch.randn((4, 32), generator=generator, dtype=torch.float32) * 1000.0,
-            torch.tensor(10.0, dtype=torch.float32),
-        ),
-    ]
-    for rows, global_scale in cases:
-        actual_codes, actual_scales = quantize_nvfp4(rows, global_scale, 16)
-        expected_codes, expected_scales = ref_nvfp4_quant(rows, global_scale, 16)
-        assert torch.equal(actual_codes.view(torch.int32), expected_codes.view(torch.int32))
-        assert torch.equal(actual_scales.view(torch.int32), expected_scales.view(torch.int32))
-
-
-def test_assert_greedy_matches_threads_cache_and_checks_ratio() -> None:
-    """`assert_greedy_matches` threads `past_key_values` and enforces the ratio floor."""
-    from typing import NamedTuple, final
-
-    import torch
-
-    class Step(NamedTuple):
-        logits: torch.Tensor
-        past_key_values: object
-
-    @final
-    class FakeReference:
-        def __init__(self, rows: list[list[float]]) -> None:
-            self._rows = rows
-            self.calls: list[tuple[list[int], object, bool, int]] = []
-
-        def __call__(
-            self,
-            input_ids: torch.Tensor,
-            *,
-            past_key_values: object = None,
-            use_cache: bool = False,
-            logits_to_keep: int = 0,
-        ) -> Step:
-            index = len(self.calls)
-            self.calls.append((input_ids[0].tolist(), past_key_values, use_cache, logits_to_keep))
-            return Step(
-                logits=torch.tensor([[self._rows[index]]], dtype=torch.float32),
-                past_key_values=f"cache-{index}",
-            )
-
-    passing_full = FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
-    assert_greedy_matches(passing_full, [10, 11], [1, 1])
-    assert passing_full.calls == [
-        ([10, 11], None, False, 0),
-        ([10, 11, 1], None, False, 0),
-    ]
-
-    passing_cached = FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
-    assert_greedy_matches(passing_cached, [10, 11], [1, 1], use_cache=True)
-    assert passing_cached.calls == [
-        ([10, 11], None, True, 1),
-        ([1], "cache-0", True, 1),
-    ]
-
-    failing = FakeReference([[0.0, 4.8, 5.0]])
-    with pytest.raises(AssertionError, match="probability ratio"):
-        assert_greedy_matches(failing, [10, 11], [1])

@@ -1,42 +1,52 @@
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePath
-from typing import Final, cast
+from typing import Final, TypeVar, cast
 
 import pytest
-from integrations import selection, visible
 
-_CHIP_MARKS: Final = ("chips2", "chips4", "chips8")
 _ORDER_PLUGIN: Final = "furiosa-group-order"
+RowT = TypeVar("RowT", bound=Mapping[str, object])
+
+_all_models = False
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    group = parser.getgroup("furiosa")
-    group.addoption(
-        "--chips",
-        type=int,
-        default=1,
-        help="RNGD chips assigned to each xdist worker",
-    )
-    group.addoption(
-        "--scope",
-        choices=("pr", "nightly"),
-        default="nightly",
-        help="inventory scope to run",
-    )
-    group.addoption(
-        "--models",
-        default="",
-        help="comma-separated inventory model IDs to run",
-    )
-    group.addoption(
-        "--require-devices",
+    parser.getgroup("furiosa").addoption(
+        "--all-models",
         action="store_true",
         default=False,
-        help="fail if fewer than --chips RNGD management devices are visible",
+        help="run inventory accuracy tests across every checkpoint instead of one per signature",
     )
+
+
+def all_models() -> bool:
+    """Whether `--all-models` was passed to pytest."""
+    return _all_models
+
+
+def signature_key(row: Mapping[str, object]) -> str:
+    """Canonical `(architecture, quantization, serve)` signature for an inventory row."""
+    return json.dumps(
+        [row.get("architecture"), row.get("quantization"), row.get("serve", [])],
+        sort_keys=True,
+    )
+
+
+def select_signatures(rows: Sequence[RowT], *, include_all: bool | None = None) -> list[RowT]:
+    """Every row when `--all-models` is active, else the first row per unique signature."""
+    if _all_models if include_all is None else include_all:
+        return list(rows)
+    seen: set[str] = set()
+    selected: list[RowT] = []
+    for row in rows:
+        key = signature_key(row)
+        if key not in seen:
+            seen.add(key)
+            selected.append(row)
+    return selected
 
 
 def _effective_group(item: pytest.Item) -> str | None:
@@ -68,42 +78,8 @@ class _GroupOrder:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
-    size = cast("int", config.getoption("--chips", default=1))
-    if size < 1:
-        raise pytest.UsageError(f"--chips must be a positive integer, got {size}")
-    raw_scope = cast("str", config.getoption("--scope", default="nightly"))
-    raw_models = cast("str", config.getoption("--models", default=""))
-    try:
-        scope = selection.parse_scope(raw_scope)
-        known = frozenset(entry.id for entry in selection.load_inventory().models)
-        models = selection.parse_models(raw_models, known=known)
-    except ValueError as error:
-        raise pytest.UsageError(str(error)) from error
-    _ = selection.configure(scope, models)
-
-    require_devices = bool(config.getoption("--require-devices", default=False))
-
-    # An xdist worker sees only its share of the chips, from before any test module imports.
-    if worker := os.environ.get("PYTEST_XDIST_WORKER"):
-        devices = visible.installed()
-        if not devices:
-            if require_devices:
-                raise RuntimeError(
-                    f"xdist worker {worker} requires {size} RNGD devices, but none were found"
-                )
-        else:
-            chips = visible.share(worker, size)
-            if len(chips) != size:
-                raise RuntimeError(
-                    f"xdist worker {worker} requires {size} chips from {devices}, got {chips}"
-                )
-            os.environ["FURIOSA_VISIBLE_CHIPS"] = ",".join(map(str, chips))
-    elif require_devices:
-        devices = visible.installed()
-        if len(devices) < size:
-            raise RuntimeError(
-                f"--require-devices needs at least {size} RNGD devices, found {len(devices)}"
-            )
+    global _all_models
+    _all_models = bool(config.getoption("--all-models", default=False))
 
     if not config.pluginmanager.hasplugin("xdist"):
         config.addinivalue_line(
@@ -111,17 +87,6 @@ def pytest_configure(config: pytest.Config) -> None:
         )
     if not config.pluginmanager.has_plugin(_ORDER_PLUGIN):
         _ = config.pluginmanager.register(_GroupOrder(), name=_ORDER_PLUGIN)
-
-
-def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
-    # Marks are applied after import, but framework suites require wheels even to collect.
-    if (
-        config.option.markexpr == "cpu"
-        and collection_path.name == "tests"
-        and collection_path.parent.name in ("furiosa-opt-vllm", "furiosa-opt-sglang")
-    ):
-        return True
-    return None
 
 
 def _canonical(value: object) -> object:
@@ -184,11 +149,6 @@ def _group(item: pytest.Item) -> str | None:
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     # Share each module-scoped fixture instance on one worker while parallelizing distinct setups.
     for item in items:
-        chip_marks = [name for name in _CHIP_MARKS if item.get_closest_marker(name) is not None]
-        if len(chip_marks) > 1:
-            raise pytest.UsageError(
-                f"{item.nodeid} carries conflicting chip-class marks: {', '.join(chip_marks)}"
-            )
         if item.get_closest_marker("xdist_group") is not None:
             continue
         if (name := _group(item)) is not None:

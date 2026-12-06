@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import revision_of
+from conftest import leased_llm, revision_of
 from transformers import PreTrainedTokenizerBase
-from vllm import LLM, SamplingParams
+from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 
 if TYPE_CHECKING:
@@ -45,7 +45,7 @@ def test_scores_trace(tokenizer: PreTrainedTokenizerBase, prompt: list[int]) -> 
     """Trace replay returns forced tokens with the checkpoint's scores at each trace prefix."""
     # Words that no answer to the question starts with.
     trace = tokenizer.encode(" banana kiwi mango", add_special_tokens=False)
-    llm = LLM(
+    with leased_llm(
         CHECKPOINT,
         revision=revision_of(CHECKPOINT),
         dtype="bfloat16",
@@ -57,8 +57,7 @@ def test_scores_trace(tokenizer: PreTrainedTokenizerBase, prompt: list[int]) -> 
         # the replay and every prefix then compute each position in the same one-row call.
         max_num_batched_tokens=1,
         max_num_seqs=1,
-    )
-    try:
+    ) as llm:
         traced = llm.generate(
             TokensPrompt(prompt_token_ids=prompt),
             SamplingParams(temperature=0, logprobs=-1, trace_decode_token_ids=trace),
@@ -72,8 +71,6 @@ def test_scores_trace(tokenizer: PreTrainedTokenizerBase, prompt: list[int]) -> 
             for length in range(len(trace))
         ]
         vocabulary = llm.llm_engine.model_config.get_vocab_size()
-    finally:
-        llm.llm_engine.engine_core.shutdown()
     assert list(traced.token_ids) == trace
     expected = [steps(output.logprobs, vocabulary)[0] for output in prefixed]
     measured = steps(traced.logprobs, vocabulary)
@@ -83,7 +80,7 @@ def test_scores_trace(tokenizer: PreTrainedTokenizerBase, prompt: list[int]) -> 
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_reports_support(prompt: list[int]) -> None:
     """Each sampling mask equals processed support and includes the generated token."""
-    llm = LLM(
+    with leased_llm(
         CHECKPOINT,
         revision=revision_of(CHECKPOINT),
         dtype="bfloat16",
@@ -92,13 +89,10 @@ def test_reports_support(prompt: list[int]) -> None:
         max_logprobs=-1,
         return_sampling_mask=True,
         logprobs_mode="processed_logprobs",
-    )
-    try:
+    ) as llm:
         params = SamplingParams(temperature=1, top_k=5, seed=3, max_tokens=6, logprobs=-1)
         output = llm.generate(TokensPrompt(prompt_token_ids=prompt), params)[0].outputs[0]
         vocabulary = llm.llm_engine.model_config.get_vocab_size()
-    finally:
-        llm.llm_engine.engine_core.shutdown()
     assert output.sampling_mask is not None
     supports = [
         [index for index, logprob in enumerate(step.tolist()) if logprob != -math.inf]

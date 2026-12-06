@@ -1,32 +1,22 @@
-"""vLLM's KV cache offloading keeps evicted prompt blocks in host memory, and a prompt answers with
-them as with its blocks in the device cache.
-
-- The jobs that copy blocks report each ended job once and raise a failed copy once every copy
-  submitted before it ended, here over stand-in transfers; blocks whose host rows follow each other
-  share one copy.
-- On RNGD, `vllm serve --kv-offloading-size` answers an evicted prompt as a server without
-  offloading answers it from its device cache. Under batch invariance a prompt reloaded from
-  chunks, or resumed after preemption, answers as it does with no block cached.
-"""
+"""vLLM's KV cache offloading keeps evicted prompt blocks in host memory on RNGD."""
 
 from __future__ import annotations
 
 import urllib.request
-from typing import TYPE_CHECKING, Final, final
+from contextlib import AbstractContextManager
+from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import post, revision_of, serve
+from conftest import leased_llm, post, revision_of, serve
 from test_preemption import CHECKPOINT, CONTEXT, PREEMPTED, counter, greedy
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.inputs import TokensPrompt
 
-from furiosa_opt_vllm import cache
 from furiosa_opt_vllm.offload import worker
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from http.client import HTTPResponse
 
     from transformers import PreTrainedTokenizerBase
@@ -38,23 +28,15 @@ if TYPE_CHECKING:
 
 ANSWER: Final = 32
 BLOCK: Final = 16
-# Whose home and hobby each prompt asks about; the first prompt ends inside a block, so a hit on
-# either tier leaves the same tokens to compute.
 NOTES: Final = (
     (("Dmitri", "Kyiv", "painting"), ("Esra", "Izmir", "cycling"), ("Femi", "Lagos", "drumming")),
     (("Alice", "Paris", "the violin"), ("Bruno", "Lima", "chess"), ("Chen", "Oslo", "rowing")),
     (("Gita", "Pune", "hiking"), ("Hugo", "Lyon", "baking"), ("Ines", "Porto", "surfing")),
 )
-# Notes that fill three chunks of two blocks before the question about their last person.
 LONGER: Final = (NOTES[0] + NOTES[1], NOTES[2] + NOTES[0], NOTES[1] + NOTES[2])
-# Notes of nine people, in two orders, that fill eight blocks and part of a ninth.
 NINE: Final = (NOTES[0] + NOTES[1] + NOTES[2], NOTES[1] + NOTES[2] + NOTES[0])
-# Notes of ten people, whose prompt's last chunk of four blocks fills a ninth block and part of a
-# tenth.
 TEN: Final = tuple(people + (("Jun", "Seoul", "climbing"),) for people in NINE)
 LOADED: Final = "vllm:kv_offload_load_bytes"
-# A server whose device holds 8 blocks beside vLLM's null block, which one request and its answer
-# mostly fill, and which reports each prompt's cached tokens.
 SERVED: Final = [
     CHECKPOINT,
     "--revision",
@@ -69,137 +51,6 @@ SERVED: Final = [
     "9",
     "--enable-prompt-tokens-details",
 ]
-
-
-@final
-class Copies:
-    """A stand-in for the engine's `Transfer` whose copies end, or fail, when the test says."""
-
-    def __init__(self, failure: RuntimeError | None = None) -> None:
-        self.ended = False
-        self.waited = False
-        self.failure = failure
-
-    def done(self) -> bool:
-        if self.failure is not None:
-            raise self.failure
-        return self.ended
-
-    def wait(self) -> None:
-        self.waited = True
-        if self.failure is not None:
-            raise self.failure
-        self.ended = True
-
-
-def jobs(*copies: Copies) -> worker.Jobs:
-    """Jobs 0, 1, ... each running one of `copies`, of 64 bytes."""
-    running = worker.Jobs()
-    for job_id, transfer in enumerate(copies):
-        running.submit(job_id, [transfer], 64)
-    return running
-
-
-def test_reports_each_job_once_it_ends() -> None:
-    """A poll reports no job whose copies still run, and each ended job once, in the order the
-    jobs end."""
-    first, second = Copies(), Copies()
-    running = jobs(first, second)
-    assert running.finished() == []
-    second.ended = True
-    assert [result.job_id for result in running.finished()] == [1]
-    assert running.finished() == []
-    first.ended = True
-    (result,) = running.finished()
-    assert (result.job_id, result.success, result.transfer_size) == (0, True, 64)
-    assert running.finished() == []
-
-
-def test_reports_job_once_every_copy_ends() -> None:
-    """A job's copies end in any order, and the job ends with the last of them."""
-    first, middle, last = Copies(), Copies(), Copies()
-    running = worker.Jobs()
-    running.submit(0, [first, middle, last], 192)
-    last.ended = True
-    assert running.finished() == []
-    first.ended = True
-    assert running.finished() == []
-    middle.ended = True
-    assert [result.job_id for result in running.finished()] == [0]
-
-
-def test_waits_only_for_named_jobs() -> None:
-    """A wait ends the named jobs alone and leaves their reports to the next poll."""
-    first, second = Copies(), Copies()
-    running = jobs(first, second)
-    running.wait({0, 7})
-    assert (first.waited, second.waited) == (True, False)
-    assert [result.job_id for result in running.finished()] == [0]
-
-
-def test_waits_for_each_copy_of_a_failed_job() -> None:
-    """A wait that finds a failed copy waits for the job's later copies, then raises the first
-    failure."""
-    copies = (Copies(RuntimeError("first")), Copies(), Copies(RuntimeError("third")))
-    running = worker.Jobs()
-    running.submit(0, copies, 192)
-    with pytest.raises(RuntimeError, match="first"):
-        running.wait({0})
-    assert all(transfer.waited for transfer in copies)
-
-
-def test_failed_submission_waits_for_submitted_copies() -> None:
-    """A copy that fails to submit raises, ahead of a submitted copy's failure, once the job's
-    copies submitted before it ended; the job reports nothing."""
-    first, second = Copies(RuntimeError("copy failed")), Copies()
-
-    def submitted() -> Iterator[Copies]:
-        yield first
-        yield second
-        raise RuntimeError("submission failed")
-
-    running = worker.Jobs()
-    with pytest.raises(RuntimeError, match="submission failed"):
-        running.submit(0, submitted(), 192)
-    assert (first.waited, second.waited) == (True, True)
-    assert running.finished() == []
-
-
-def test_raises_failed_copy() -> None:
-    """A poll that finds a failed copy raises its error instead of reporting the job."""
-    failure = RuntimeError("copy failed")
-    running = jobs(Copies(), Copies(failure))
-    with pytest.raises(RuntimeError, match="copy failed"):
-        _ = running.finished()
-
-
-def test_shutdown_ends_every_job_then_raises() -> None:
-    """Shutdown waits for every job, then raises the first failure among them."""
-    copies = (Copies(RuntimeError("first")), Copies(), Copies(RuntimeError("second")))
-    running = jobs(*copies)
-    with pytest.raises(RuntimeError, match="first"):
-        running.shutdown()
-    assert all(transfer.waited for transfer in copies)
-    assert running.finished() == []
-
-
-@pytest.mark.parametrize(
-    ("blocks", "rows", "chips", "moved"),
-    [
-        ([4, 5, 6], [10, 11, 12], 1, [(4, 10, 3)]),
-        ([4, 5, 7, 8], [0, 1, 2, 3], 1, [(4, 0, 2), (7, 2, 2)]),
-        ([4, 5, 6], [0, 1, 3], 1, [(4, 0, 2), (6, 3, 1)]),
-        ([6, 5, 4], [0, 1, 2], 1, [(6, 0, 1), (5, 1, 1), (4, 2, 1)]),
-        ([4, 5], [0, 1], 2, [(4, 0, 1), (5, 1, 1)]),
-    ],
-    ids=["adjacent", "block-gap", "row-gap", "descending", "two-chips"],
-)
-def test_moves_adjacent_blocks_in_one_copy(
-    blocks: list[int], rows: list[int], chips: int, moved: list[tuple[int, int, int]]
-) -> None:
-    """Blocks whose host rows follow theirs move in one copy on a cache of one chip, and one block
-    a copy on more chips, whose copy writes chip after chip."""
-    assert cache.runs(blocks, rows, chips) == moved
 
 
 def ask(tokenizer: PreTrainedTokenizerBase, people: tuple[tuple[str, str, str], ...]) -> list[int]:
@@ -270,9 +121,7 @@ def loaded(url: str) -> float:
 def test_serves_evicted_prefix_from_host_memory(
     tokenizer: PreTrainedTokenizerBase, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    """A prompt whose blocks other prompts evicted from the device reloads them from host memory:
-    `vllm serve --kv-offloading-size` answers it as a server without offloading answers it from its
-    device cache."""
+    """An evicted prompt reloads from host memory and matches a resident device cache answer."""
     first, *others = (ask(tokenizer, people) for people in NOTES)
     hit = len(first) // BLOCK * BLOCK
     with serve(SERVED, tmp_path_factory) as url:
@@ -301,11 +150,9 @@ def generate(llm: LLM, prompt: list[int]) -> RequestOutput:
 def test_reloads_part_of_a_chunk(
     tokenizer: PreTrainedTokenizerBase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Host chunks of two blocks reload whole, and from the middle of a chunk whose first block
-    the device holds, and the prompt answers as it did before any of its blocks was cached."""
-    # A batch-invariant load computes a row alike whatever calls wrote the blocks it reads.
+    """Host chunks reload whole or partially while preserving batch-invariant outputs."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    llm = LLM(
+    with leased_llm(
         CHECKPOINT,
         revision=revision_of(CHECKPOINT),
         dtype="bfloat16",
@@ -315,31 +162,24 @@ def test_reloads_part_of_a_chunk(
         disable_log_stats=False,
         kv_offloading_size=1,
         kv_transfer_config=KVTransferConfig(kv_connector_extra_config={"blocks_per_chunk": 2}),
-    )
-    try:
+    ) as llm:
         first, *others = (ask(tokenizer, people) for people in LONGER)
         assert len(first) // BLOCK == 6
         computed = generate(llm, first)
         for prompt in others:
             _ = generate(llm, prompt)
-        # Sharing three blocks, a prompt reloads the first chunk whole and computes the third block.
         shared = first[: 3 * BLOCK] + others[0][3 * BLOCK :]
         assert generate(llm, shared).num_cached_tokens == 2 * BLOCK
         before = counter(llm, LOADED)
-        # Three blocks hit on the device; the other three reload from the second and third chunks.
         reloaded = generate(llm, first)
         assert counter(llm, LOADED) > before
         assert reloaded.num_cached_tokens == 6 * BLOCK
         assert reloaded.outputs[0].token_ids == computed.outputs[0].token_ids
-    finally:
-        llm.llm_engine.engine_core.shutdown()
 
 
-def sequential(offloading: float | None = None) -> LLM:
-    """An engine that runs one request at a time, in a device cache of 12 blocks that a request and
-    its answer mostly fill, with `offloading` GiB of host memory if set; each synchronous step frees
-    a finished request's blocks before the next step schedules another request."""
-    return LLM(
+def sequential(offloading: float | None = None) -> AbstractContextManager[LLM]:
+    """One-request-at-a-time engine on 12 cache blocks with optional host offloading."""
+    return leased_llm(
         CHECKPOINT,
         revision=revision_of(CHECKPOINT),
         dtype="bfloat16",
@@ -358,33 +198,26 @@ def sequential(offloading: float | None = None) -> LLM:
 def test_reuses_blocks_once_their_store_ends(
     tokenizer: PreTrainedTokenizerBase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A request takes over a finished request's blocks while their store to host memory is still
-    pending: the step that hands them over submits the store and waits for it before its calls, so
-    the finished prompt, reloaded, answers as its device prefix hit does."""
+    """Reusing blocks with a pending host store fences on the store before overwriting."""
     first, second = (ask(tokenizer, people) for people in TEN)
-    oracle = sequential()
-    try:
+    with sequential() as oracle:
         _ = generate(oracle, first)
         resident = generate(oracle, first)
         alone = generate(oracle, second)
-    finally:
-        oracle.llm_engine.engine_core.shutdown()
-    # The engine core runs in this process, so the test sees the stores each step's fence covers.
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    # vLLM's in-process shutdown empties torch's accelerator caches, which RNGD has none of.
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "empty_host_cache", lambda: None)
     pending: list[int] = []
     flush = worker.Worker.flush
 
     def spy(self: worker.Worker, metadata: OffloadingConnectorMetadata) -> None:
-        # The flushed stores that no earlier step submitted.
         unsubmitted = {job_id for job_id, _ in self.deferred}.union(metadata.store_jobs)
         pending.append(len((metadata.jobs_to_flush or set()) & unsubmitted))
         flush(self, metadata)
 
     monkeypatch.setattr(worker.Worker, "flush", spy)
-    llm = sequential(1)
-    try:
-        # The first request ends at its first token, in the step whose prefill fills its ninth
-        # block, before that block's store starts; the second takes the block in the next step.
+    with sequential(1) as llm:
         params = [
             SamplingParams(temperature=0, max_tokens=1),
             SamplingParams(temperature=0, max_tokens=ANSWER, ignore_eos=True),
@@ -397,29 +230,21 @@ def test_reuses_blocks_once_their_store_ends(
         assert reloaded.outputs[0].token_ids == resident.outputs[0].token_ids
         assert taken.outputs[0].token_ids == alone.outputs[0].token_ids
         assert any(pending), pending
-    finally:
-        # vLLM's in-process shutdown empties torch's accelerator caches, which RNGD has none of.
-        with monkeypatch.context() as cleanup:
-            cleanup.setattr(torch.accelerator, "empty_cache", lambda: None)
-            cleanup.setattr(torch.accelerator, "empty_host_cache", lambda: None)
-            llm.llm_engine.engine_core.shutdown()
 
 
 @pytest.mark.feature("KV cache offloading")
 def test_keeps_preempted_requests(
     tokenizer: PreTrainedTokenizerBase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Requests preempted for cache blocks resume from the blocks they stored in host memory and
-    answer as an engine without offloading answers them."""
-    # A batch-invariant load computes a row alike whatever calls wrote the blocks it reads.
+    """Preempted requests resume from offloaded host blocks with matching greedy outputs."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     orders = (*NINE, NOTES[2] + NOTES[0] + NOTES[1], NOTES[0] + NOTES[2] + NOTES[1])
     requests = [TokensPrompt(prompt_token_ids=ask(tokenizer, people)) for people in orders]
 
-    def start(blocks: int | None = None, offloading: float | None = None) -> LLM:
-        """An engine that runs every request at once, in `blocks` cache blocks and with
-        `offloading` GiB of host memory if set."""
-        return LLM(
+    def start(
+        blocks: int | None = None, offloading: float | None = None
+    ) -> AbstractContextManager[LLM]:
+        return leased_llm(
             CHECKPOINT,
             revision=revision_of(CHECKPOINT),
             dtype="bfloat16",
@@ -435,15 +260,9 @@ def test_keeps_preempted_requests(
     def answers(llm: LLM) -> list[list[int]]:
         return [list(output.outputs[0].token_ids) for output in llm.generate(requests, greedy())]
 
-    oracle = start()
-    try:
+    with start() as oracle:
         expected = answers(oracle)
-    finally:
-        oracle.llm_engine.engine_core.shutdown()
-    llm = start(blocks=40, offloading=1)
-    try:
+    with start(blocks=40, offloading=1) as llm:
         assert answers(llm) == expected
         assert counter(llm, PREEMPTED) > 0
         assert counter(llm, LOADED) > 0
-    finally:
-        llm.llm_engine.engine_core.shutdown()

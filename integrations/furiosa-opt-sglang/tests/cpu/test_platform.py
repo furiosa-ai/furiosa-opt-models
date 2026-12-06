@@ -3,10 +3,11 @@
 from pathlib import Path
 
 import pytest
+from conftest import revision_of
 from sglang.srt.server_args import ServerArgs, prepare_server_args
-from test_server import revision_of
 from transformers import AutoConfig
 
+import furiosa_opt_engine as engine
 from furiosa_opt_sglang.platform import (
     Hierarchical,
     Platform,
@@ -343,3 +344,14 @@ def test_refuses_speculation(flags: tuple[str, ...], option: str, requirement: s
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert (error.value.option, error.value.requirement) == (option, requirement)
+
+
+@pytest.mark.feature("Context extension past the trained length")
+def test_refuses_extension(tmp_path: Path) -> None:
+    """The engine refuses a rotary scaling it does not compute before reading a weight."""
+    config = AutoConfig.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=revision_of("Qwen/Qwen3-0.6B")
+    ).to_dict()
+    config["rope_parameters"] = {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1000000.0}
+    with pytest.raises(ValueError, match=r'rope_type "dynamic"'):
+        engine.LoadOptions().parse(engine.Checkpoint(tmp_path, config=config))

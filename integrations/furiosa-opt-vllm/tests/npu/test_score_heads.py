@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
 import pytest
-from conftest import Reference, revision_of
+from conftest import Reference, leased_llm, revision_of
 from pydantic import JsonValue, TypeAdapter
 
 if TYPE_CHECKING:
@@ -106,7 +106,6 @@ def decoder() -> PreTrainedModel:
 
 @pytest.fixture(scope="module")
 def served(head: Head, tmp_path_factory: pytest.TempPathFactory) -> Generator[Served]:
-    from vllm import LLM
     from vllm.config import PoolerConfig
 
     directory = tmp_path_factory.mktemp(f"head-{head.labels}")
@@ -116,7 +115,7 @@ def served(head: Head, tmp_path_factory: pytest.TempPathFactory) -> Generator[Se
         if head.calibrated
         else PoolerConfig(task=head.task)
     )
-    llm = LLM(
+    with leased_llm(
         model=str(directory),
         runner="pooling",
         convert="classify",
@@ -125,9 +124,8 @@ def served(head: Head, tmp_path_factory: pytest.TempPathFactory) -> Generator[Se
         max_num_batched_tokens=16,
         enable_chunked_prefill=True,
         pooler_config=pooler,
-    )
-    yield Served(llm, head, weight, bias)
-    llm.llm_engine.engine_core.shutdown()
+    ) as llm:
+        yield Served(llm, head, weight, bias)
 
 
 def scores(served: Served, use_activation: bool | None) -> tuple[torch.Tensor, list[list[int]]]:
@@ -195,34 +193,36 @@ def test_refuses_head(
     refusal: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm import LLM
-
     # The engine core runs in this process, so the load's refusal reaches the test.
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    with pytest.raises(ValueError, match=refusal):
-        _ = LLM(
+    with (
+        pytest.raises(ValueError, match=refusal),
+        leased_llm(
             model=model,
             revision=revision,
             runner="pooling",
             convert="classify",
             dtype="bfloat16",
             hf_overrides=overrides,
-        )
+        ),
+    ):
+        pass
 
 
 def test_refuses_classifier(monkeypatch: pytest.MonkeyPatch) -> None:
     """Classification without a score head reports the missing head."""
-    from vllm import LLM
-
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    with pytest.raises(ValueError, match="has no score head to classify with"):
-        _ = LLM(
+    with (
+        pytest.raises(ValueError, match="has no score head to classify with"),
+        leased_llm(
             "Qwen/Qwen3-0.6B",
             revision=revision_of("Qwen/Qwen3-0.6B"),
             runner="pooling",
             convert="classify",
             dtype="bfloat16",
-        )
+        ),
+    ):
+        pass
 
 
 @pytest.mark.parametrize(

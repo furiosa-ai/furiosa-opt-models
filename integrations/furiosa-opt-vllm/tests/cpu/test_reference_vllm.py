@@ -1,0 +1,192 @@
+"""Host-side PyTorch contracts of the shared reference quantization and greedy cache helpers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import NamedTuple, final
+
+import pytest
+import torch
+from integrations.reference import (
+    assert_greedy_matches,
+    assert_greedy_matches_cached,
+    quantize_nvfp4,
+)
+
+
+def test_quantize_nvfp4_matches_vllm() -> None:
+    """Shared NVFP4 quantization matches vLLM's reference quantizer bit-for-bit."""
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import ref_nvfp4_quant
+
+    # Peak 6.0 with global_scale 1.0 sets block scale to 1.0 so inputs hit exact E2M1 thresholds.
+    edge_rows = torch.tensor(
+        [
+            [
+                0.0,
+                0.25,
+                0.5,
+                0.75,
+                1.0,
+                1.25,
+                1.5,
+                1.75,
+                2.0,
+                2.5,
+                3.0,
+                3.5,
+                4.0,
+                5.0,
+                5.5,
+                6.0,
+                -0.0,
+                -0.25,
+                -0.5,
+                -0.75,
+                -1.0,
+                -1.25,
+                -1.5,
+                -1.75,
+                -2.0,
+                -2.5,
+                -3.0,
+                -3.5,
+                -4.0,
+                -5.0,
+                -5.5,
+                -6.0,
+            ],
+            [
+                0.24,
+                0.26,
+                0.74,
+                0.76,
+                1.24,
+                1.26,
+                1.74,
+                1.76,
+                2.49,
+                2.51,
+                3.49,
+                3.51,
+                4.99,
+                5.01,
+                -6.0,
+                6.0,
+                *([0.0] * 16),
+            ],
+            [
+                *([0.0] * 16),
+                -1000.0,
+                -500.0,
+                -12.5,
+                -0.1,
+                0.0,
+                0.1,
+                12.5,
+                500.0,
+                -900.0,
+                -250.0,
+                -3.3,
+                -0.25,
+                0.25,
+                3.3,
+                250.0,
+                900.0,
+            ],
+        ],
+        dtype=torch.float32,
+    )
+    generator = torch.Generator().manual_seed(0)
+    cases = [
+        (edge_rows, torch.tensor(1.0, dtype=torch.float32)),
+        (edge_rows.to(torch.bfloat16), torch.tensor(1.0, dtype=torch.float32)),
+        (edge_rows, torch.tensor(0.0, dtype=torch.float32)),
+        (
+            torch.randn((8, 64), generator=generator, dtype=torch.bfloat16) * 10.0,
+            torch.tensor(3.5, dtype=torch.float32),
+        ),
+        (
+            torch.randn((4, 32), generator=generator, dtype=torch.float32) * 1000.0,
+            torch.tensor(10.0, dtype=torch.float32),
+        ),
+    ]
+    for rows, global_scale in cases:
+        actual_codes, actual_scales = quantize_nvfp4(rows, global_scale, 16)
+        expected_codes, expected_scales = ref_nvfp4_quant(rows, global_scale, 16)
+        assert torch.equal(actual_codes.view(torch.int32), expected_codes.view(torch.int32))
+        assert torch.equal(actual_scales.view(torch.int32), expected_scales.view(torch.int32))
+
+
+def test_assert_greedy_matches_threads_cache_and_checks_ratio(tmp_path: Path) -> None:
+    """`assert_greedy_matches` and its disk cache thread `past_key_values` and enforce ratios."""
+
+    class Step(NamedTuple):
+        logits: torch.Tensor
+        past_key_values: object
+
+    @final
+    class FakeReference:
+        def __init__(self, rows: list[list[float]]) -> None:
+            self._rows = rows
+            self.calls: list[tuple[list[int], object, bool, int]] = []
+
+        def __call__(
+            self,
+            input_ids: torch.Tensor,
+            *,
+            past_key_values: object = None,
+            use_cache: bool = False,
+            logits_to_keep: int = 0,
+        ) -> Step:
+            index = len(self.calls)
+            self.calls.append((input_ids[0].tolist(), past_key_values, use_cache, logits_to_keep))
+            return Step(
+                logits=torch.tensor([[self._rows[index]]], dtype=torch.float32),
+                past_key_values=f"cache-{index}",
+            )
+
+    passing_full = FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
+    assert_greedy_matches(passing_full, [10, 11], [1, 1])
+    assert passing_full.calls == [
+        ([10, 11], None, False, 0),
+        ([10, 11, 1], None, False, 0),
+    ]
+
+    passing_cached = FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
+    assert_greedy_matches(passing_cached, [10, 11], [1, 1], use_cache=True)
+    assert passing_cached.calls == [
+        ([10, 11], None, True, 1),
+        ([1], "cache-0", True, 1),
+    ]
+
+    failing = FakeReference([[0.0, 4.8, 5.0]])
+    with pytest.raises(AssertionError, match="probability ratio"):
+        assert_greedy_matches(failing, [10, 11], [1])
+
+    loads = 0
+
+    def load_ref() -> FakeReference:
+        nonlocal loads
+        loads += 1
+        return FakeReference([[0.0, 5.0, 1.0], [1.0, 4.96, 5.0]])
+
+    assert_greedy_matches_cached(
+        "m",
+        [10, 11],
+        [1, 1],
+        revision="r",
+        load_reference=load_ref,
+        use_cache=True,
+        cache_dir=tmp_path,
+    )
+    assert loads == 1
+    assert_greedy_matches_cached(
+        "m",
+        [10, 11],
+        [1, 1],
+        revision="r",
+        load_reference=load_ref,
+        use_cache=True,
+        cache_dir=tmp_path,
+    )
+    assert loads == 1

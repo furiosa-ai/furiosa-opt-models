@@ -170,7 +170,7 @@ def collect_nightly(
     *,
     cwd: Path = REPO_ROOT,
 ) -> list[CollectedItem]:
-    """Collect `targets` under `--scope=nightly` via `--collect-only`; does not execute tests."""
+    """Collect `targets` under `--all-models` via `--collect-only`; does not execute tests."""
     env = {
         key: value
         for key, value in os.environ.items()
@@ -183,7 +183,7 @@ def collect_nightly(
     under_integrations = bool(targets) and all(
         (cwd / target).resolve().is_relative_to(integrations_root) for target in targets
     )
-    extra_args = ["--scope=nightly"]
+    extra_args = ["--all-models"]
     if not under_integrations:
         extra_args = ["-p", "integrations.conftest", *extra_args]
     result = subprocess.run(

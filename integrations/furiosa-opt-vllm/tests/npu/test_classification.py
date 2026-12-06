@@ -7,7 +7,7 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import Reference, post
+from conftest import Reference, leased_llm, post
 
 if TYPE_CHECKING:
     import torch
@@ -26,12 +26,6 @@ DOCUMENTS: Final[list[ScoreInput]] = [
     "Tokyo is the capital of Japan.",
     "Paris is the capital of France.",
 ]
-
-
-@pytest.fixture(scope="module")
-def serving() -> list[str]:
-    # The offline engine holds the first visible chip, so the server takes the second.
-    return ["--device-ids", "1"]
 
 
 @pytest.fixture(scope="module")
@@ -55,18 +49,15 @@ def reference(row: Row) -> Reference:
 
 @pytest.fixture(scope="module")
 def llm(options: Options) -> Generator[LLM]:
-    from vllm import LLM
-
-    llm = LLM(
+    with leased_llm(
         **options,
         max_num_seqs=2,
         # Smaller than the first prompt, so it is prefilled in chunks.
         max_num_batched_tokens=16,
         enable_chunked_prefill=True,
         enable_prefix_caching=True,
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    ) as llm:
+        yield llm
 
 
 def raw(llm: LLM, prompts: list[str]) -> tuple[torch.Tensor, list[list[int]]]:
@@ -136,7 +127,6 @@ def test_scores_pairs(llm: LLM, reference: Reference) -> None:
     torch.testing.assert_close(activated, torch.sigmoid(actual))
 
 
-@pytest.mark.chips2
 @pytest.mark.feature("Classification and rewards from a score head")
 def test_matches_offline(llm: LLM, server: str, row: Row) -> None:
     import torch

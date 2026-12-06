@@ -4,21 +4,22 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from conftest import Row, leased_llm, row_of
 
 if TYPE_CHECKING:
-    from conftest import Row
     from transformers import PreTrainedTokenizerBase
     from vllm import LLM
 
 TASK = "text"
+WITNESS = "Qwen/Qwen3-0.6B"
 START, END = "<think>", "</think>"
 BUDGET = 4
 
 
-def rows_for(name: str, rows: list["Row"]) -> list["Row"]:
-    """Select thinking-capable checkpoints from inventory metadata without loading tokenizers."""
-    del name
-    return [row for row in rows if row.get("thinking")]
+def rows_for(name: str, rows: list[Row]) -> list[Row]:
+    """Select one thinking-capable witness checkpoint."""
+    del name, rows
+    return [row_of(WITNESS)]
 
 
 @pytest.fixture(scope="module")
@@ -34,12 +35,9 @@ def tokenizer(row: "Row") -> "PreTrainedTokenizerBase":
 @pytest.fixture(scope="module")
 def llm(options: dict[str, Any], tokenizer: "PreTrainedTokenizerBase") -> Generator["LLM"]:
     """The engine with the reasoning parser for a thinking-capable checkpoint."""
-    from vllm import LLM
-
     del tokenizer
-    llm = LLM(**options | {"max_num_seqs": 2, "reasoning_parser": "qwen3"})
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    with leased_llm(**options | {"max_num_seqs": 2, "reasoning_parser": "qwen3"}) as llm:
+        yield llm
 
 
 def thinking(tokenizer: "PreTrainedTokenizerBase", tokens: list[int]) -> int | None:

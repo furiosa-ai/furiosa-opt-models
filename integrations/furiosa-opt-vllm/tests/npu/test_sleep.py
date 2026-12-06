@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import revision_of
+from conftest import leased_llm, revision_of
 from huggingface_hub import snapshot_download
 from pydantic import JsonValue, TypeAdapter
 from safetensors.torch import load, save
@@ -54,15 +54,14 @@ def llm(files: Path) -> Generator[LLM]:
     with pytest.MonkeyPatch.context() as patch:
         # The tests reach the worker's device through functions of their own.
         patch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-        llm = LLM(
+        with leased_llm(
             str(files),
             dtype="bfloat16",
             enable_sleep_mode=True,
             max_model_len=512,
             num_gpu_blocks_override=BLOCKS,
-        )
-        yield llm
-        llm.llm_engine.engine_core.shutdown()
+        ) as llm:
+            yield llm
 
 
 def answers(llm: LLM) -> list[list[int]]:

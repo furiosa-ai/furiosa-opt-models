@@ -3,7 +3,7 @@ option, and serves a tensor degree from one scheduler that drives every chip, on
 replica."""
 
 import pytest
-from test_server import revision_of
+from conftest import revision_of
 
 MODEL = ["--model-path", "Qwen/Qwen3-1.7B", "--revision", revision_of("Qwen/Qwen3-1.7B")]
 

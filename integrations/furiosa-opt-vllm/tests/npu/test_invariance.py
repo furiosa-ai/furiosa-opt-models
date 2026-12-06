@@ -7,7 +7,7 @@ from array import array
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import revision_of
+from conftest import leased_llm, revision_of
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 
@@ -41,9 +41,7 @@ def llm(request: pytest.FixtureRequest) -> Generator[LLM]:
     convert: ConvertOption = "embed" if runner == "pooling" else "auto"
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("VLLM_BATCH_INVARIANT", "1")
-        from vllm import LLM
-
-        model = LLM(
+        with leased_llm(
             model="Qwen/Qwen3-0.6B",
             revision=revision_of("Qwen/Qwen3-0.6B"),
             runner=runner,
@@ -54,9 +52,8 @@ def llm(request: pytest.FixtureRequest) -> Generator[LLM]:
             max_num_batched_tokens=BUDGET,
             enable_chunked_prefill=True,
             enable_prefix_caching=False,
-        )
-        yield model
-        model.llm_engine.engine_core.shutdown()
+        ) as model:
+            yield model
 
 
 def prompts(before: str, after: str) -> tuple[list[TokensPrompt], int]:

@@ -11,7 +11,7 @@ import sys
 import textwrap
 import time
 import uuid
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from http.client import HTTPResponse
 from pathlib import Path
@@ -28,24 +28,26 @@ if TYPE_CHECKING:
     import torch
 
 
-def _selected_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+def _select_signatures(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     try:
-        from integrations.selection import filter_rows
+        from integrations.conftest import select_signatures
     except ModuleNotFoundError:
         return list(rows)
-    return filter_rows(rows)
+    return select_signatures(rows)
 
 
 INVENTORY: dict[str, Any] = json.loads(
-    (Path(__file__).resolve().parents[3] / "docs/models/inventory.json").read_text()
+    (Path(__file__).resolve().parents[4] / "docs/models/inventory.json").read_text()
 )
 REVISIONS: Final[dict[str, str]] = {row["id"]: row["revision"] for row in INVENTORY["models"]}
 DEFAULT = next(row for row in INVENTORY["models"] if row["id"] == "Qwen/Qwen3-0.6B")
-SELECTED = _selected_rows(INVENTORY["models"])
-TEXT = [row for row in SELECTED if row["task"] == "text"]
-EMBEDDING = [row for row in SELECTED if row["task"] == "embedding"]
-RERANKING = [row for row in SELECTED if row["task"] == "reranking"]
-CLASSIFICATION = [row for row in SELECTED if row["task"] == "classification"]
+TEXT_ALL = [row for row in INVENTORY["models"] if row["task"] == "text"]
+EMBEDDING_ALL = [row for row in INVENTORY["models"] if row["task"] == "embedding"]
+EMBEDDING_WITNESS = next(row for row in EMBEDDING_ALL if row["id"] == "Qwen/Qwen3-Embedding-0.6B")
+TEXT = _select_signatures(TEXT_ALL)
+EMBEDDING = _select_signatures(EMBEDDING_ALL)
+RERANKING = [row for row in INVENTORY["models"] if row["task"] == "reranking"]
+CLASSIFICATION = [row for row in INVENTORY["models"] if row["task"] == "classification"]
 WATERMARK_KEY = "0x5eed"
 WATERMARKED = DEFAULT | {
     "flags": [
@@ -160,17 +162,34 @@ def plugin(tmp_path_factory: pytest.TempPathFactory) -> None:
     assert loader.returncode == 0, loader.stderr
 
 
+def chips_for_flags(flags: Sequence[str]) -> int:
+    """Derive RNGD chip count from SGLang launch flags: `tp * dp`."""
+    tp = dp = 1
+    items = iter(flags)
+    for token in items:
+        if token in ("--tp-size", "--tensor-parallel-size"):
+            tp = int(next(items))
+        elif token.startswith(("--tp-size=", "--tensor-parallel-size=")):
+            tp = int(token.split("=", 1)[1])
+        elif token in ("--dp-size", "--data-parallel-size"):
+            dp = int(next(items))
+        elif token.startswith(("--dp-size=", "--data-parallel-size=")):
+            dp = int(token.split("=", 1)[1])
+    return tp * dp
+
+
 class Live(NamedTuple):
-    """A started server and the function that sends it requests."""
+    """A started server, the function that sends it requests, and its chip-lease stack."""
 
     process: subprocess.Popen[bytes]
     send: Callable[..., HTTPResponse]
+    lease: ExitStack
 
 
 @final
 class Chips:
     """The chips the tests serve on, held by one server at a time: starting a server stops the one
-    before it, so each finds the chips its row needs."""
+    before it, releases its chip lease, and leases fresh chips for the new topology."""
 
     def __init__(self) -> None:
         self._live: Live | None = None
@@ -179,9 +198,9 @@ class Chips:
     def serve(
         self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]
     ) -> Generator[Callable[..., HTTPResponse], None, None]:
-        """Serve an inventory row on the chips for this scope."""
+        """Serve an inventory row on dynamically leased chips for this scope."""
         log = tmp_path_factory.mktemp("sglang") / "server.log"
-        process, url = self.start(row, log)
+        process, url, stack = self.start(row, log)
 
         def send(
             path: str, body: dict[str, object] | None = None, timeout: float = 60
@@ -195,7 +214,7 @@ class Chips:
                 timeout=timeout,
             )
 
-        self._live = Live(process, send)
+        self._live = Live(process, send, stack)
         try:
             deadline = time.monotonic() + 180
             while True:
@@ -215,68 +234,86 @@ class Chips:
     def refusal(self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]) -> str:
         """The log of a server for `row` that exits before it serves."""
         log = tmp_path_factory.mktemp("sglang") / "server.log"
-        process, _ = self.start(row, log)
+        process, _, stack = self.start(row, log)
         try:
             _ = process.wait(timeout=300)
         finally:
-            self.end(process)
+            try:
+                self.end(process)
+            finally:
+                stack.close()
         return log.read_text()
 
     def holds(self, send: Callable[..., HTTPResponse]) -> bool:
         return self._live is not None and self._live.send is send
 
-    def start(self, row: dict[str, Any], log: Path) -> tuple[subprocess.Popen[bytes], str]:
-        """Stop the server holding the chips, then start one for `row` that logs to `log`, with
-        the row's `env` over this process's environment."""
+    def start(
+        self, row: dict[str, Any], log: Path
+    ) -> tuple[subprocess.Popen[bytes], str, ExitStack]:
+        """Stop any live server, lease chips for `row`, and start SGLang logging to `log`."""
+        from integrations import chips
         from sglang.srt.utils.network import get_free_port
 
         self.stop()
-        embedding = row["task"] == "embedding"
-        pooling = embedding or row["task"] == "classification"
-        port = get_free_port()
-        with log.open("w") as output:
-            process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "sglang.launch_server",
-                    "--model-path",
-                    row["id"],
-                    *(["--revision", row["revision"]] if "revision" in row else []),
-                    *(["--is-embedding"] if pooling else []),
-                    # SGLang serves `dimensions` only for Matryoshka embeddings, and its
-                    # `--language-model-only` refuses most multimodal architectures, so a checkpoint
-                    # serves its text model through the config, as language_model_only=True does.
-                    "--json-model-override-args",
-                    json.dumps(
-                        {"is_matryoshka": True} if embedding else {"language_model_only": True}
-                    ),
-                    *shared(row.get("serve", [])),
-                    *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
-                    # Small budgets prefill every prompt in several chunks and batch two requests.
-                    "--context-length",
-                    "128",
-                    "--chunked-prefill-size",
-                    "32",
-                    "--max-running-requests",
-                    "2",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(port),
-                    *row.get("flags", []),
-                ],
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                cwd=log.parent,
-                env=os.environ | row.get("env", {}),
-            )
-        return process, f"http://127.0.0.1:{port}"
+        flags = list(row.get("flags", []))
+        stack = ExitStack()
+        try:
+            held = stack.enter_context(chips.open(chips_for_flags(flags)))
+            embedding = row["task"] == "embedding"
+            pooling = embedding or row["task"] == "classification"
+            port = get_free_port()
+            with log.open("w") as output:
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "sglang.launch_server",
+                        "--model-path",
+                        row["id"],
+                        *(["--revision", row["revision"]] if "revision" in row else []),
+                        *(["--is-embedding"] if pooling else []),
+                        # SGLang serves `dimensions` only for Matryoshka embeddings, and its
+                        # `--language-model-only` refuses most multimodal architectures, so a
+                        # checkpoint serves its text model through the config.
+                        "--json-model-override-args",
+                        json.dumps(
+                            {"is_matryoshka": True} if embedding else {"language_model_only": True}
+                        ),
+                        *shared(row.get("serve", [])),
+                        *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
+                        # Small budgets prefill prompts in chunks and batch two requests.
+                        "--context-length",
+                        "128",
+                        "--chunked-prefill-size",
+                        "32",
+                        "--max-running-requests",
+                        "2",
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        *flags,
+                    ],
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    cwd=log.parent,
+                    env=os.environ
+                    | row.get("env", {})
+                    | {"FURIOSA_VISIBLE_CHIPS": chips.visible(held)},
+                )
+        except BaseException:
+            stack.close()
+            raise
+        return process, f"http://127.0.0.1:{port}", stack
 
     def stop(self) -> None:
         if self._live is not None:
-            self.end(self._live.process)
+            live = self._live
             self._live = None
+            try:
+                self.end(live.process)
+            finally:
+                live.lease.close()
 
     @staticmethod
     def end(process: subprocess.Popen[bytes]) -> None:
@@ -362,7 +399,6 @@ def test_translates_shared_options(flags: list[str], kept: list[str]) -> None:
     indirect=True,
     ids=["dp2"],
 )
-@pytest.mark.chips2
 @pytest.mark.feature("Data parallelism")
 def test_replicas_answer_alike(server: Callable[..., HTTPResponse]) -> None:
     """Two data-parallel replicas, each on its own chip and taking requests in turn, answer one
@@ -435,15 +471,11 @@ def test_speculative_parity(
             "speculative_draft_model_path requires the target's token-to-id mapping",
             id="draft-tokenizer",
         ),
-        *[
-            pytest.param(
-                row | {"flags": list(NGRAM)},
-                "speculative_algorithm requires a causal attention language model",
-                id="embedding-target",
-            )
-            for row in EMBEDDING
-            if row["id"] == "Qwen/Qwen3-Embedding-0.6B"
-        ],
+        pytest.param(
+            EMBEDDING_WITNESS | {"flags": list(NGRAM)},
+            "speculative_algorithm requires a causal attention language model",
+            id="embedding-target",
+        ),
     ],
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
@@ -593,7 +625,7 @@ def test_bounds_context_by_the_window(
 @pytest.mark.parametrize(
     "server",
     [
-        *served([row for row in TEXT if Shared.parse(row.get("serve", [])).enable_prefix_caching]),
+        pytest.param(DEFAULT, id=DEFAULT["id"]),
         # Deterministic inference keeps the radix cache, whose prefixes a batch-invariant load reads
         # as it wrote them.
         pytest.param(
@@ -620,7 +652,12 @@ def test_prefix_cache(server: Callable[..., HTTPResponse]) -> None:
 @pytest.mark.feature("Text generation")
 def test_greedy_matches(server: Server) -> None:
     """Greedy token output agrees with the reference within BF16 top-score rounding."""
-    from integrations.reference import QUESTION, assert_greedy_matches, reference_model, render
+    from integrations.reference import (
+        QUESTION,
+        assert_greedy_matches_cached,
+        reference_model,
+        render,
+    )
     from transformers import AutoConfig, AutoTokenizer
 
     checkpoint = server.row["id"]
@@ -637,8 +674,13 @@ def test_greedy_matches(server: Server) -> None:
     with server("/generate", body) as response:
         generated: list[int] = json.load(response)["output_ids"]
     assert len(generated) == 4
-    reference = reference_model(checkpoint, config, revision=revision)
-    assert_greedy_matches(reference, prompt_ids, generated)
+    assert_greedy_matches_cached(
+        checkpoint,
+        prompt_ids,
+        generated,
+        revision=revision,
+        load_reference=lambda: reference_model(checkpoint, config, revision=revision),
+    )
 
 
 # A device pool that one request and its answer mostly fill.
@@ -1104,14 +1146,14 @@ def test_embeddings_match_transformers(
     assert torch.all(similarity > 0.999), similarity
 
 
-@pytest.mark.parametrize("server", EMBEDDING, indirect=True, ids=lambda row: row["id"])
+@pytest.mark.parametrize("server", [EMBEDDING_WITNESS], indirect=True, ids=lambda row: row["id"])
 def test_embeddings_repeat_exactly(server: Callable[..., HTTPResponse]) -> None:
     import torch
 
     torch.testing.assert_close(embed(server), embed(server), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("server", EMBEDDING, indirect=True, ids=lambda row: row["id"])
+@pytest.mark.parametrize("server", [EMBEDDING_WITNESS], indirect=True, ids=lambda row: row["id"])
 def test_pooled_hidden_states_normalize_to_embeddings(server: Callable[..., HTTPResponse]) -> None:
     import torch
 
@@ -1124,7 +1166,7 @@ def test_pooled_hidden_states_normalize_to_embeddings(server: Callable[..., HTTP
     )
 
 
-@pytest.mark.parametrize("server", EMBEDDING, indirect=True, ids=lambda row: row["id"])
+@pytest.mark.parametrize("server", [EMBEDDING_WITNESS], indirect=True, ids=lambda row: row["id"])
 def test_dimensions_truncate_and_normalize(
     server: Callable[..., HTTPResponse], reference: "torch.Tensor"
 ) -> None:

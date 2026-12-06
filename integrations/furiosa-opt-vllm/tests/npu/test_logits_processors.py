@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import revision_of
+from conftest import leased_llm, revision_of
 from transformers import PreTrainedTokenizerBase
 from typing_extensions import override
 from vllm import LLM, SamplingParams
@@ -86,18 +86,15 @@ def llm() -> Generator[LLM]:
     """An engine under Model Runner V1 with the processor, which vLLM loads at startup."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
-        llm = LLM(
+        with leased_llm(
             CHECKPOINT,
             revision=revision_of(CHECKPOINT),
             dtype="bfloat16",
             generation_config="vllm",
             max_model_len=1024,
             logits_processors=[TargetToken],
-        )
-        try:
+        ) as llm:
             yield llm
-        finally:
-            llm.llm_engine.engine_core.shutdown()
 
 
 @pytest.fixture(scope="module")

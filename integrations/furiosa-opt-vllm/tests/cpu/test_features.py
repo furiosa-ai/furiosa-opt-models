@@ -1,9 +1,20 @@
-"""Documented vLLM serve flags and nightly collection contracts."""
+"""Documented vLLM serve flags, chip topology sizing, and nightly collection contracts."""
 
+import subprocess
+import sys
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
-from conftest import Row, parse_flags, parse_options, prefix_caching_enabled
+from conftest import (
+    Row,
+    chips_for_flags,
+    chips_for_options,
+    parse_flags,
+    parse_options,
+    prefix_caching_enabled,
+    stop,
+)
 from integrations.features import assert_quantized_witnesses, collect_nightly
 from pydantic import ValidationError
 
@@ -62,7 +73,7 @@ def test_refuses_unknown() -> None:
 def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:
     """Nightly collection wires FP8/NVFP4 marks to `test_greedy_matches` without marking BF16."""
     items = collect_nightly(
-        [Path(__file__).resolve().with_name("test_generation.py")],
+        [Path(__file__).resolve().parents[1] / "npu/test_generation.py"],
         tmp_path / "collected.json",
     )
     assert_quantized_witnesses(items, "test_greedy_matches")
@@ -72,3 +83,33 @@ def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:
         and "Automatic prefix caching" in item.features
         for item in items
     ), "Expected at least one unskipped nightly item for test_prefix_cache"
+
+
+def test_derives_chip_count_from_topology_and_draft_config() -> None:
+    """Chip leasing derives count from tp * dp plus separate draft chips."""
+    assert chips_for_options({}) == 1
+    assert chips_for_options({"tensor_parallel_size": 2, "data_parallel_size": 3}) == 6
+    assert chips_for_options({"speculative_config": {"method": "ngram"}}) == 1
+    assert chips_for_options({"speculative_config": {"method": "draft_model", "model": "m"}}) == 2
+    assert chips_for_flags(["Qwen/Qwen3-0.6B", "-tp", "2", "--data-parallel-size=2"]) == 4
+    assert chips_for_flags(["m", "--speculative-config", '{"method":"draft_model"}']) == 2
+
+
+def test_stops_every_process_a_server_started() -> None:
+    """Stopping a server ends its process group, including children that ignore SIGTERM."""
+    import psutil
+
+    child = (
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "print(os.getpid(), flush=True)\n"
+        "time.sleep(600)\n"
+    )
+    starts = f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {child!r}])\n"
+    command = [sys.executable, "-c", starts + "time.sleep(600)\n"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, process_group=0) as server:
+        assert server.stdout is not None
+        survivor = psutil.Process(int(server.stdout.readline()))
+        stop(server, 1)
+    with suppress(psutil.NoSuchProcess):
+        assert survivor.status() == psutil.STATUS_ZOMBIE

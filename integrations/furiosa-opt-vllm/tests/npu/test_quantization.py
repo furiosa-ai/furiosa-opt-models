@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import revision_of
+from conftest import leased_llm, revision_of
 from transformers import PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 
@@ -32,16 +32,15 @@ def checkpoint(request: pytest.FixtureRequest) -> str:
 
 @pytest.fixture(scope="module")
 def llm(checkpoint: str) -> Generator[LLM]:
-    llm = LLM(
+    with leased_llm(
         checkpoint,
         revision=revision_of(checkpoint),
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=256,
         quantization="fp8_per_tensor",
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    ) as llm:
+        yield llm
 
 
 def quantized(weight: torch.Tensor, amax: torch.Tensor) -> torch.Tensor:

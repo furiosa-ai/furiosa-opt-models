@@ -6,8 +6,8 @@ from __future__ import annotations
 from typing import Final
 
 import pytest
-from conftest import revision_of
-from vllm import LLM, SamplingParams
+from conftest import leased_llm, revision_of
+from vllm import SamplingParams
 
 CHECKPOINT: Final = "Qwen/Qwen3-0.6B"
 PROMPTS: Final = ["Name a color.", "Write one sentence about rivers.", "Count to five."]
@@ -15,20 +15,17 @@ PROMPTS: Final = ["Name a color.", "Write one sentence about rivers.", "Count to
 
 def sample(seed: int) -> list[list[int]]:
     """Each prompt's tokens, sampled without a request seed by a server started with `seed`."""
-    llm = LLM(
+    with leased_llm(
         CHECKPOINT,
         revision=revision_of(CHECKPOINT),
         dtype="bfloat16",
         generation_config="vllm",
         max_model_len=256,
         seed=seed,
-    )
-    try:
+    ) as llm:
         # One request a call, so arrival cannot change the calls or the order of draws.
         params = SamplingParams(temperature=1, max_tokens=16)
         outputs = [llm.generate(prompt, params, use_tqdm=False)[0] for prompt in PROMPTS]
-    finally:
-        llm.llm_engine.engine_core.shutdown()
     return [list(output.outputs[0].token_ids) for output in outputs]
 
 

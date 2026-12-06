@@ -4,10 +4,13 @@ instance, which hands them to the encoder cache connector."""
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
+from conftest import leased_llm, visible_chips
+from integrations import chips
 
 if TYPE_CHECKING:
     import torch
@@ -100,22 +103,32 @@ def test_encoder_embeds_each_item_as_transformers_does(
     ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """The rows of each of `images`, patches and their positions, from one call, and of each
         of `clips` from another, read before the device objects drop."""
-        device = engine.Device(engine.Placement.visible([0], range(8)))
-        encoder = engine.LoadOptions().encoder().load(engine.Checkpoint(directory), device)
-        assert isinstance(encoder, engine.Encoder)
 
-        def upload(rows: torch.Tensor) -> engine.HbmTensor:
-            rows = rows.to(torch.bfloat16).contiguous()
-            return engine.HostTensor.from_dlpack(rows).to_hbm(device)
+        def run() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+            device = engine.Device(engine.Placement.visible([0], range(8)))
+            encoder = engine.LoadOptions().encoder().load(engine.Checkpoint(directory), device)
+            assert isinstance(encoder, engine.Encoder)
 
-        def host(call: list[engine.HbmTensor]) -> list[torch.Tensor]:
-            return [torch.from_numpy(rows.to_host().numpy()) for rows in call]
+            def upload(rows: torch.Tensor) -> engine.HbmTensor:
+                rows = rows.to(torch.bfloat16).contiguous()
+                return engine.HostTensor.from_dlpack(rows).to_hbm(device)
 
-        vision = encoder.vision(
-            [engine.vision_language.Image(upload(p), xy.tolist()) for p, xy in images]
-        )
-        audio = encoder.audio([engine.vision_language.Audio(upload(frames)) for frames in clips])
-        return host(vision), host(audio)
+            def host(call: list[engine.HbmTensor]) -> list[torch.Tensor]:
+                return [torch.from_numpy(rows.to_host().numpy()) for rows in call]
+
+            vision = encoder.vision(
+                [engine.vision_language.Image(upload(p), xy.tolist()) for p, xy in images]
+            )
+            audio = encoder.audio(
+                [engine.vision_language.Audio(upload(frames)) for frames in clips]
+            )
+            return host(vision), host(audio)
+
+        with chips.open(1) as held, visible_chips(held):
+            try:
+                return run()
+            finally:
+                _ = gc.collect()
 
     def patches(pixels: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The patches of every frame that have a position, the processor's padding left out."""
@@ -162,7 +175,7 @@ def test_encoder_instance_saves_transformers_rows(
     magnitude and in direction."""
     import safetensors.torch
     from transformers import AutoProcessor
-    from vllm import LLM, SamplingParams
+    from vllm import SamplingParams
     from vllm.config import ECTransferConfig
 
     medium = media[name]
@@ -173,12 +186,13 @@ def test_encoder_instance_saves_transformers_rows(
         ec_role="ec_producer",
         ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
     )
-    producer = LLM(model=model, revision=revision, max_num_seqs=1, ec_transfer_config=transfer)
-    _ = producer.generate(
-        {"prompt": text, "multi_modal_data": {medium.modality: medium.served}},
-        SamplingParams(temperature=0, max_tokens=1),
-    )
-    producer.llm_engine.engine_core.shutdown()
+    with leased_llm(
+        model=model, revision=revision, max_num_seqs=1, ec_transfer_config=transfer
+    ) as producer:
+        _ = producer.generate(
+            {"prompt": text, "multi_modal_data": {medium.modality: medium.served}},
+            SamplingParams(temperature=0, max_tokens=1),
+        )
     (saved,) = tmp_path.glob("*/encoder_cache.safetensors")
     rows = safetensors.torch.load_file(saved)["ec_cache"]
     inputs = processor.apply_chat_template(

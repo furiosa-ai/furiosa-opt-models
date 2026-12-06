@@ -4,13 +4,23 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from conftest import Row, leased_llm, row_of
+from integrations.conftest import select_signatures
 
 if TYPE_CHECKING:
     import torch
     from vllm import LLM
 
 TASK = "embedding"
+WITNESS = "Qwen/Qwen3-Embedding-0.6B"
 PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
+
+
+def rows_for(name: str, rows: list[Row]) -> list[Row]:
+    """Run accuracy over unique signatures (`--all-models` runs all); features on one witness."""
+    if name == "test_embeddings_match_transformers":
+        return select_signatures(rows)
+    return [row_of(WITNESS)]
 
 
 @pytest.fixture(scope="module")
@@ -33,9 +43,7 @@ def expected(row: dict[str, Any]) -> "torch.Tensor":
 
 @pytest.fixture(scope="module")
 def llm(options: dict[str, Any]) -> Generator["LLM"]:
-    from vllm import LLM
-
-    llm = LLM(
+    with leased_llm(
         **options
         | {
             "max_num_seqs": 2,
@@ -44,9 +52,8 @@ def llm(options: dict[str, Any]) -> Generator["LLM"]:
             "enable_chunked_prefill": True,
             "enable_prefix_caching": True,
         }
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    ) as llm:
+        yield llm
 
 
 @pytest.mark.feature("Embeddings")

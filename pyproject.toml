@@ -27,8 +27,12 @@ extraPaths = [
     "crates/furiosa-opt-engine/python",
     "integrations/furiosa-opt-vllm",
     "integrations/furiosa-opt-vllm/tests",
+    "integrations/furiosa-opt-vllm/tests/cpu",
+    "integrations/furiosa-opt-vllm/tests/npu",
     "integrations/furiosa-opt-sglang",
     "integrations/furiosa-opt-sglang/tests",
+    "integrations/furiosa-opt-sglang/tests/cpu",
+    "integrations/furiosa-opt-sglang/tests/npu",
 ]
 exclude = ["**/__pycache__", "**/.venv", "**/build", "**/dist"]
 reportUnusedCallResult = "warning"
@@ -57,9 +61,6 @@ docstring-code-format = true
 addopts = ["-ra", "--strict-config", "--strict-markers"]
 testpaths = ["integrations"]
 markers = [
-    "chips2: uses two RNGD chips",
-    "chips4: uses four RNGD chips",
-    "chips8: uses eight RNGD chips",
     "cpu: runs without a framework installation or device",
     "feature(name, when='supported'): covers the named row of the serving feature support table",
 ]

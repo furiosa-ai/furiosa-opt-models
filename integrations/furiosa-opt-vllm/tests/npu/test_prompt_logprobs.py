@@ -6,9 +6,9 @@ from typing import Final
 
 import numpy as np
 import pytest
-from conftest import revision_of
+from conftest import leased_llm, revision_of
 from transformers import PreTrainedTokenizerBase
-from vllm import LLM, SamplingParams
+from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 
 CHECKPOINT: Final = "Qwen/Qwen3-0.6B"
@@ -33,7 +33,7 @@ def test_scores_prompt(tokenizer: PreTrainedTokenizerBase, cached: bool) -> None
         case _:
             raise TypeError("untokenized chat rendering must return text")
     asked = [tokenizer.encode(word, add_special_tokens=False)[0] for word in (" Paris", " Tokyo")]
-    llm = LLM(
+    with leased_llm(
         CHECKPOINT,
         revision=revision_of(CHECKPOINT),
         dtype="bfloat16",
@@ -41,8 +41,7 @@ def test_scores_prompt(tokenizer: PreTrainedTokenizerBase, cached: bool) -> None
         max_model_len=1024,
         max_num_batched_tokens=BUDGET,
         max_logprobs=-1,
-    )
-    try:
+    ) as llm:
         full, scored = (
             llm.generate(prompt, params)[0]
             for params in (
@@ -56,8 +55,6 @@ def test_scores_prompt(tokenizer: PreTrainedTokenizerBase, cached: bool) -> None
                 ),
             )
         )
-    finally:
-        llm.llm_engine.engine_core.shutdown()
     length = len(prompt["prompt_token_ids"])
     assert length > BUDGET and full.prompt_logprobs is not None
     if cached:

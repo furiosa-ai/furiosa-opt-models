@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Callable, Generator
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import torch
-from conftest import revision_of
+from conftest import leased_llm, revision_of, visible_chips
+from integrations import chips
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
@@ -82,12 +84,17 @@ def draft(config: VllmConfig) -> Draft:
 
 
 @pytest.fixture
-def standalone(config: VllmConfig) -> Decoder:
-    """The draft model loaded alone, on the first free chips, as a target loads."""
-    return Decoder.load(config)
+def standalone(config: VllmConfig) -> Generator[Decoder]:
+    """The draft model loaded on two leased chips, leaving the second chip free for a drafter."""
+    with chips.open(2) as held, visible_chips(held):
+        decoder: Decoder | None = Decoder.load(config)
+        try:
+            yield decoder
+        finally:
+            decoder = None
+            _ = gc.collect()
 
 
-@pytest.mark.chips2
 def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decoder) -> None:
     """Drafts proposed together match each request's standalone continuation after rejected and
     accepted suffixes, also when its known tokens take more than one call's rows."""
@@ -173,7 +180,6 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
             assert proposed[req_id] == continuation(known), (rejected, req_id)
 
 
-@pytest.mark.chips2
 def test_refuses_shorter_window(draft: Draft, standalone: Decoder) -> None:
     """A draft model must hold as long a context as the target serves."""
     assert standalone.model is not None
@@ -199,15 +205,19 @@ def test_refuses_another_vocabulary(draft: Draft) -> None:
         convert="embed",
         dtype="bfloat16",
     ).create_engine_config()
-    target = Decoder.load(config)
-    assert refusal(lambda: Drafter.load(draft, target)) == "speculative_config.model"
+    with chips.open(1) as held, visible_chips(held):
+        target: Decoder | None = Decoder.load(config)
+        try:
+            assert refusal(lambda: Drafter.load(draft, target)) == "speculative_config.model"
+        finally:
+            target = None
+            _ = gc.collect()
 
 
 @pytest.fixture(scope="module", name="_baseline")
 def baseline() -> list[int]:
-    """The target's greedy tokens without drafts, from an engine that shuts down before `llm`'s
-    starts on the same chips."""
-    llm = LLM(
+    """The target's greedy tokens without drafts, from an engine that releases its chip first."""
+    with leased_llm(
         model="Qwen/Qwen3-1.7B",
         revision=revision_of("Qwen/Qwen3-1.7B"),
         dtype="bfloat16",
@@ -215,20 +225,17 @@ def baseline() -> list[int]:
         max_num_seqs=2,
         max_num_batched_tokens=32,
         generation_config="vllm",
-    )
-    try:
+    ) as llm:
         return list(
             llm.generate(PROMPT, SamplingParams(temperature=0, max_tokens=64))[0]
             .outputs[0]
             .token_ids
         )
-    finally:
-        llm.llm_engine.engine_core.shutdown()
 
 
 @pytest.fixture(scope="module")
 def llm(_baseline: list[int]) -> Generator[LLM]:
-    llm = LLM(
+    with leased_llm(
         model="Qwen/Qwen3-1.7B",
         revision=revision_of("Qwen/Qwen3-1.7B"),
         dtype="bfloat16",
@@ -243,9 +250,8 @@ def llm(_baseline: list[int]) -> Generator[LLM]:
             "revision": revision_of("Qwen/Qwen3-0.6B"),
             "num_speculative_tokens": 3,
         },
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    ) as llm:
+        yield llm
 
 
 def counter(llm: LLM, name: str) -> float:
@@ -257,7 +263,6 @@ def counter(llm: LLM, name: str) -> float:
     )
 
 
-@pytest.mark.chips2
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_keeps_greedy(llm: LLM, _baseline: list[int]) -> None:
     """Drafts keep the target's greedy tokens, and on copied text the target accepts most."""
@@ -270,7 +275,6 @@ def test_keeps_greedy(llm: LLM, _baseline: list[int]) -> None:
     assert drafted > 0 and accepted >= drafted / 2
 
 
-@pytest.mark.chips2
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_sampling_finishes(llm: LLM) -> None:
     """Rejection sampling finishes seeded requests drafted together."""

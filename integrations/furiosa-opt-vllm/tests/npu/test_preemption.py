@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Final, Literal
 
 import pytest
-from conftest import revision_of
+from conftest import leased_llm, revision_of
 from transformers import PreTrainedTokenizerBase
 from vllm import LLM, PoolingRequestOutput, RequestOutput, SamplingParams
 from vllm.inputs import TokensPrompt
@@ -29,10 +30,10 @@ RUNNERS: Final = pytest.mark.parametrize("runner", ["0", "1"], ids=["v1", "v2"])
 TOP: Final = 5
 
 
-def start(*, blocks: int | None = None, budget: int = 64) -> LLM:
+def start(*, blocks: int | None = None, budget: int = 64) -> AbstractContextManager[LLM]:
     """An engine that runs the four requests at once and schedules `budget` tokens a step, with
     `blocks` cache blocks if set."""
-    return LLM(
+    return leased_llm(
         CHECKPOINT,
         revision=revision_of(CHECKPOINT),
         dtype="bfloat16",
@@ -147,21 +148,15 @@ def test_keeps_preempted(
 ) -> None:
     """Requests preempted for cache blocks resume with their tokens and keep their greedy answer."""
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", runner)
-    llm = start()
-    try:
+    with start() as llm:
         expected = generate(llm, prompts)
         block = llm.llm_engine.vllm_config.cache_config.block_size
         assert counter(llm, PREEMPTED) == 0
-    finally:
-        llm.llm_engine.engine_core.shutdown()
     # One full context and a quarter more holds about two of the four requests.
-    llm = start(blocks=CONTEXT * 5 // 4 // block)
-    try:
+    with start(blocks=CONTEXT * 5 // 4 // block) as llm:
         resumed = generate(llm, prompts)
         assert counter(llm, PREEMPTED) > 0
         assert_close(llm, prompts, resumed, expected)
-    finally:
-        llm.llm_engine.engine_core.shutdown()
 
 
 @RUNNERS
@@ -172,8 +167,7 @@ def test_keeps_reset(
     """Prefix-cache reset resumes in-flight requests with tokens satisfying the top-five check."""
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", runner)
     # A step holds every request's whole context, so the resumed requests recompute in one.
-    llm = start(budget=CONTEXT * len(TOPICS))
-    try:
+    with start(budget=CONTEXT * len(TOPICS)) as llm:
         expected = generate(llm, prompts)
         engine = llm.llm_engine
         for index, prompt in enumerate(prompts):
@@ -190,5 +184,3 @@ def test_keeps_reset(
         finished = answers(reports)
         resumed = [finished[str(index)] for index in range(len(prompts))]
         assert_close(llm, prompts, resumed, expected)
-    finally:
-        llm.llm_engine.engine_core.shutdown()

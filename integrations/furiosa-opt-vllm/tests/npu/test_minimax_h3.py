@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
+from integrations import chips
 from torch import nn
 
 from furiosa_opt_vllm.omni.transformer import prepare_transformer
@@ -187,19 +189,24 @@ def h3_distributed(
     from furiosa_opt_vllm.omni.platform import Platform
 
     del h3_reference  # Validate local inputs before any model/device setup.
-    try:
-        chips = [int(chip) for chip in os.environ["FURIOSA_VISIBLE_CHIPS"].split(",")]
-    except (KeyError, ValueError):
-        pytest.fail("H3 requires four explicit FURIOSA_VISIBLE_CHIPS", pytrace=False)
-    if len(chips) != 4 or len(set(chips)) != 4 or min(chips) < 0:
-        pytest.fail("H3 requires four distinct nonnegative FURIOSA_VISIBLE_CHIPS", pytrace=False)
     rendezvous = tmp_path_factory.mktemp("h3-distributed") / "rendezvous"
-    with (
-        patch.object(vllm.platforms, "_current_platform", CpuPlatform()),
-        patch.object(vllm_omni.platforms, "_current_omni_platform", Platform()),
-        patch.object(mem_utils, "current_platform", Platform()),
-        pytest.MonkeyPatch.context() as environment,
-    ):
+    with ExitStack() as stack:
+        environment = stack.enter_context(pytest.MonkeyPatch.context())
+        if "FURIOSA_VISIBLE_CHIPS" in os.environ:
+            try:
+                selected = [int(chip) for chip in os.environ["FURIOSA_VISIBLE_CHIPS"].split(",")]
+            except ValueError:
+                pytest.fail("H3 requires four explicit FURIOSA_VISIBLE_CHIPS", pytrace=False)
+            if len(selected) != 4 or len(set(selected)) != 4 or min(selected) < 0:
+                pytest.fail(
+                    "H3 requires four distinct nonnegative FURIOSA_VISIBLE_CHIPS", pytrace=False
+                )
+        else:
+            leased = stack.enter_context(chips.open(4))
+            environment.setenv("FURIOSA_VISIBLE_CHIPS", chips.visible(leased))
+        stack.enter_context(patch.object(vllm.platforms, "_current_platform", CpuPlatform()))
+        stack.enter_context(patch.object(vllm_omni.platforms, "_current_omni_platform", Platform()))
+        stack.enter_context(patch.object(mem_utils, "current_platform", Platform()))
         environment.setenv("HF_HUB_OFFLINE", "1")
         environment.setenv("TRANSFORMERS_OFFLINE", "1")
         environment.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
@@ -333,7 +340,6 @@ def compare(
 
 
 @pytest.mark.h3
-@pytest.mark.chips4
 def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference) -> None:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
 
@@ -407,7 +413,6 @@ def callback_deadline(h3_forward: Forward) -> Iterator[None]:
 
 @pytest.mark.usefixtures("callback_deadline")
 @pytest.mark.h3
-@pytest.mark.chips4
 def test_refuses_same_thread_calls_while_handle_is_live(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:
@@ -430,7 +435,6 @@ def test_refuses_same_thread_calls_while_handle_is_live(
 
 @pytest.mark.usefixtures("callback_deadline")
 @pytest.mark.h3
-@pytest.mark.chips4
 def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward: Forward) -> None:
     native, kwargs = h3_pipeline.transformer, h3_forward.kwargs
     ids = torch.tensor([1], dtype=torch.int64)
@@ -475,7 +479,6 @@ def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward:
 @pytest.mark.parametrize("failure_kind", ["python", "reentry"])
 @pytest.mark.usefixtures("callback_deadline")
 @pytest.mark.h3
-@pytest.mark.chips4
 def test_callback_exception_invalidates_cache(
     h3_pipeline: Loaded, h3_forward: Forward, failure_kind: str
 ) -> None:
@@ -514,7 +517,6 @@ def test_callback_exception_invalidates_cache(
 
 @pytest.mark.usefixtures("callback_deadline")
 @pytest.mark.h3
-@pytest.mark.chips4
 def test_callback_allows_queued_other_thread_reset(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:

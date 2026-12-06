@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import revision_of
-from vllm import LLM, SamplingParams
+from conftest import leased_llm, revision_of
+from vllm import SamplingParams
 
 if TYPE_CHECKING:
     from vllm.config.model import LogprobsMode
@@ -19,7 +19,7 @@ PROMPT: Final = "The capital of France is"
 
 def prompt_scores(mode: LogprobsMode) -> list[torch.Tensor]:
     """Each prompt row's scores over the whole vocabulary, from a server started in `mode`."""
-    llm = LLM(
+    with leased_llm(
         CHECKPOINT,
         revision=revision_of(CHECKPOINT),
         dtype="bfloat16",
@@ -27,13 +27,10 @@ def prompt_scores(mode: LogprobsMode) -> list[torch.Tensor]:
         max_model_len=256,
         max_logprobs=-1,
         logprobs_mode=mode,
-    )
-    try:
+    ) as llm:
         params = SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=-1, detokenize=False)
         output = llm.generate(PROMPT, params)[0]
         vocabulary = llm.llm_engine.model_config.get_vocab_size()
-    finally:
-        llm.llm_engine.engine_core.shutdown()
     assert output.prompt_logprobs is not None
     return [
         torch.tensor([row[token].logprob for token in range(vocabulary)])

@@ -4,7 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 from textwrap import dedent
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import pytest
 from integrations import conftest
@@ -162,16 +162,6 @@ def test_encode_is_canonical_and_refuses_unknown_objects() -> None:
         _ = encode(Opaque())
 
 
-def test_rejects_conflicting_chip_class_marks(request: pytest.FixtureRequest) -> None:
-    """An item carrying two chip-class marks fails collection with `UsageError`."""
-    module = pytest.Module.from_parent(request.session, path=Path(__file__))
-    item = pytest.Function.from_parent(module, name="conflict", callobj=lambda: None)
-    item.add_marker(pytest.mark.chips2)
-    item.add_marker(pytest.mark.chips4)
-    with pytest.raises(pytest.UsageError, match="conflicting chip-class marks"):
-        conftest.pytest_collection_modifyitems([item])
-
-
 def test_xdist_two_workers_group_matching_parameters_with_shared_display_id(tmp_path: Path) -> None:
     """Two real xdist workers isolate distinct setups sharing a display ID and share matches."""
     if not pytest.Config.fromdictargs({}, []).pluginmanager.hasplugin("xdist"):
@@ -181,15 +171,11 @@ def test_xdist_two_workers_group_matching_parameters_with_shared_display_id(tmp_
     _ = (tmp_path / "conftest.py").write_text(
         dedent(
             """
-            from pathlib import Path
-            from integrations import visible
             from integrations.conftest import (
                 pytest_addoption,
                 pytest_collection_modifyitems,
                 pytest_configure,
             )
-
-            visible.installed = lambda devices=Path("/dev/rngd"): []
             """
         )
     )
@@ -256,7 +242,6 @@ def test_xdist_two_workers_group_matching_parameters_with_shared_display_id(tmp_
     )
     assert result.returncode == 0, result.stdout + result.stderr
     setups = log_file.read_text().splitlines()
-    # Each distinct parameter dict starts its module fixture exactly once across the two workers.
     assert sorted(line.split(":")[-1] for line in setups) == ["a", "b"]
 
 
@@ -338,52 +323,47 @@ def test_orders_keyword_and_stacked_xdist_group_marks_contiguously(tmp_path: Pat
     ]
 
 
-def test_cli_options_configure_scope_models_and_chips(tmp_path: Path) -> None:
-    """`--chips`, `--scope`, and `--models` configure selection before test modules import."""
+def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
+    """Default collection selects one row per signature; `--all-models` selects every row."""
     repo_root = Path(__file__).resolve().parents[1]
+    inventory = cast(
+        "dict[str, object]", json.loads((repo_root / "docs/models/inventory.json").read_text())
+    )
+    models = cast("list[dict[str, object]]", inventory["models"])
+    text_rows = [row for row in models if row["task"] == "text"]
+    embed_rows = [row for row in models if row["task"] == "embedding"]
+    assert len(conftest.select_signatures(text_rows, include_all=False)) == 6
+    assert len(conftest.select_signatures(embed_rows, include_all=False)) == 1
+    assert len(conftest.select_signatures(text_rows, include_all=True)) == len(text_rows)
+
     _ = (tmp_path / "conftest.py").write_text(
         dedent(
             """
-            from pathlib import Path
-            from integrations import visible
             from integrations.conftest import (
                 pytest_addoption,
                 pytest_collection_modifyitems,
                 pytest_configure,
             )
-
-            visible.installed = lambda devices=Path("/dev/rngd"): []
             """
         )
     )
-    _ = (tmp_path / "test_options.py").write_text(
+    _ = (tmp_path / "test_signatures.py").write_text(
         dedent(
             """
-            import json
-            from pathlib import Path
             import pytest
-            from integrations.selection import active, filter_rows
+            from integrations.conftest import select_signatures
 
-            rows_path = Path(__file__).resolve().with_name("rows.json")
-            INVENTORY = json.loads(rows_path.read_text())
-            SELECTED = [row["id"] for row in filter_rows(INVENTORY)]
+            ROWS = [
+                {"id": "a1", "architecture": "Qwen3ForCausalLM"},
+                {"id": "a2", "architecture": "Qwen3ForCausalLM"},
+                {"id": "b1", "architecture": "Llama", "quantization": {"weights": ["FP8"]}},
+            ]
+            SELECTED = [row["id"] for row in select_signatures(ROWS)]
 
             @pytest.mark.parametrize("model_id", SELECTED)
             def test_selected(model_id):
                 assert model_id in SELECTED
-
-            def test_active():
-                assert active().scope in ("pr", "nightly")
             """
-        )
-    )
-    _ = (tmp_path / "rows.json").write_text(
-        json.dumps(
-            [
-                {"id": "Qwen/Qwen3-0.6B"},
-                {"id": "Qwen/Qwen3-8B"},
-                {"id": "nvidia/Llama-3.1-8B-Instruct-NVFP4"},
-            ]
         )
     )
     env = os.environ.copy()
@@ -395,7 +375,7 @@ def test_cli_options_configure_scope_models_and_chips(tmp_path: Path) -> None:
                 sys.executable,
                 "-m",
                 "pytest",
-                str(tmp_path / "test_options.py"),
+                str(tmp_path / "test_signatures.py"),
                 "--collect-only",
                 "-q",
                 "-o",
@@ -412,28 +392,21 @@ def test_cli_options_configure_scope_models_and_chips(tmp_path: Path) -> None:
             check=False,
         )
 
-    all_run = run("--scope=pr", "--chips=2")
+    default_run = run()
+    assert default_run.returncode == 0, default_run.stdout + default_run.stderr
+    assert "test_selected[a1]" in default_run.stdout
+    assert "test_selected[b1]" in default_run.stdout
+    assert "test_selected[a2]" not in default_run.stdout
+
+    all_run = run("--all-models")
     assert all_run.returncode == 0, all_run.stdout + all_run.stderr
-    assert "test_selected[Qwen/Qwen3-0.6B]" in all_run.stdout
-    assert "test_selected[Qwen/Qwen3-8B]" in all_run.stdout
-    assert "test_selected[nvidia/Llama-3.1-8B-Instruct-NVFP4]" in all_run.stdout
-
-    models_run = run("--scope=pr", "--models=nvidia/Llama-3.1-8B-Instruct-NVFP4")
-    assert models_run.returncode == 0, models_run.stdout + models_run.stderr
-    assert "test_selected[nvidia/Llama-3.1-8B-Instruct-NVFP4]" in models_run.stdout
-    assert "Qwen/Qwen3-0.6B" not in models_run.stdout
-
-    bad_chips = run("--chips=0")
-    assert bad_chips.returncode != 0
-    assert "--chips must be a positive integer" in bad_chips.stderr + bad_chips.stdout
-
-    bad_model = run("--models=unknown/Does-Not-Exist")
-    assert bad_model.returncode != 0
-    assert "unknown inventory models" in bad_model.stderr + bad_model.stdout
+    assert "test_selected[a1]" in all_run.stdout
+    assert "test_selected[a2]" in all_run.stdout
+    assert "test_selected[b1]" in all_run.stdout
 
 
 def test_every_integration_test_file_lives_under_known_root() -> None:
-    """Every pytest file under `integrations/` belongs to a known CPU or device test root."""
+    """Every pytest file under `integrations/` belongs to the MECE root, cpu, or npu directory."""
     root = Path(__file__).resolve().parent
     ignored = {"__pycache__", "build", "dist"}
     found: list[Path] = []
@@ -449,17 +422,28 @@ def test_every_integration_test_file_lives_under_known_root() -> None:
 
     assert found, "No test files found under integrations/"
     roots = (
-        Path("furiosa-opt-vllm/cpu"),
-        Path("furiosa-opt-sglang/cpu"),
-        Path("furiosa-opt-vllm/tests"),
-        Path("furiosa-opt-sglang/tests"),
+        Path("furiosa-opt-vllm/tests/cpu"),
+        Path("furiosa-opt-vllm/tests/npu"),
+        Path("furiosa-opt-sglang/tests/cpu"),
+        Path("furiosa-opt-sglang/tests/npu"),
     )
     stray = [
         rel.as_posix()
         for rel in found
         if not (len(rel.parts) == 1 or any(rel.is_relative_to(known) for known in roots))
     ]
-    assert not stray, f"Test files outside known CI discovery roots: {stray}"
+    assert not stray, f"Test files outside MECE CI discovery roots: {stray}"
     assert any(len(rel.parts) == 1 for rel in found)
-    assert any(rel.is_relative_to(Path("furiosa-opt-vllm/cpu")) for rel in found)
-    assert any(rel.is_relative_to(Path("furiosa-opt-sglang/cpu")) for rel in found)
+    for known in roots:
+        assert any(rel.is_relative_to(known) for rel in found), f"No tests under {known}"
+    for framework in ("furiosa-opt-vllm", "furiosa-opt-sglang"):
+        cpu_names = {
+            rel.name for rel in found if rel.is_relative_to(Path(f"{framework}/tests/cpu"))
+        }
+        npu_names = {
+            rel.name for rel in found if rel.is_relative_to(Path(f"{framework}/tests/npu"))
+        }
+        overlap = sorted(cpu_names & npu_names)
+        assert not overlap, (
+            f"{framework} has duplicate test basenames across cpu/ and npu/: {overlap}"
+        )

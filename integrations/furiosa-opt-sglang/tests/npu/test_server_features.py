@@ -14,9 +14,16 @@ from typing import Any, Final, NotRequired, TypedDict
 import pytest
 import torch
 from huggingface_hub import snapshot_download
-from integrations.selection import active
 from safetensors.torch import load, save
-from test_server import DEFAULT, EMBEDDING, INVENTORY, TEXT, TOP, Chips, revision_of, served
+from test_server import (
+    DEFAULT,
+    EMBEDDING_WITNESS,
+    TEXT_ALL,
+    TOP,
+    Chips,
+    revision_of,
+    served,
+)
 from test_server import chips as chips
 from test_server import plugin as plugin
 from test_server import server as serving
@@ -56,7 +63,6 @@ def test_preserves_long_prompt(server: Callable[..., HTTPResponse]) -> None:
     assert answers == expected
 
 
-@pytest.mark.chips2
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 @pytest.mark.parametrize("row", [DEFAULT], ids=[DEFAULT["id"]])
@@ -101,25 +107,13 @@ DETERMINISTIC: Final = [
 ]
 
 
-def scoped(rows: list[dict[str, Any]], checkpoint: str, flags: list[str]) -> Any:
-    """The server parameter for `checkpoint` with `flags`, skipped when excluded by `--models`."""
-    if not any(row["id"] == checkpoint for row in INVENTORY["models"]):
-        raise LookupError(f"{checkpoint} is missing from docs/models/inventory.json")
-    row = next((row for row in rows if row["id"] == checkpoint), None)
-    if row is None:
-        current = active()
-        if current.models is not None and checkpoint not in current.models:
-            return pytest.param(
-                None, marks=pytest.mark.skip(reason=f"{checkpoint} is outside --models selection")
-            )
-        raise LookupError(f"{checkpoint} is missing from selected task rows")
-    return row | {"flags": flags}
-
-
-# The context holds the 1,100-token prompt beside whose last rows the cached prefix prefills.
-POOLING: Final = scoped(
-    EMBEDDING, "Qwen/Qwen3-Embedding-0.6B", [*DETERMINISTIC, "--context-length", "2048"]
+# One witness per distinct kernel precision path: BF16, FP8, and NVFP4.
+PRECISION_WITNESSES: Final = (
+    "Qwen/Qwen3-0.6B",
+    "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
+    "nvidia/Llama-3.1-8B-Instruct-NVFP4",
 )
+POOLING: Final = EMBEDDING_WITNESS | {"flags": [*DETERMINISTIC, "--context-length", "2048"]}
 REQUEST: Final = [100, 101, 102, 103] * 25
 LONGEST: Final = [200, 201, 202, 203] * 275
 GREEDY: Final = {"temperature": 0, "max_new_tokens": 8, "ignore_eos": True}
@@ -163,6 +157,8 @@ def pooled(
 
 
 def _deterministic_servers(extra: tuple[str, ...] = ()) -> list[Any]:
+    by_id = {row["id"]: row for row in TEXT_ALL}
+    witnesses = [by_id[model_id] for model_id in PRECISION_WITNESSES]
     return [
         pytest.param(
             parameter.values[0]
@@ -170,7 +166,7 @@ def _deterministic_servers(extra: tuple[str, ...] = ()) -> list[Any]:
             marks=parameter.marks,
             id=parameter.id,
         )
-        for parameter in served(TEXT)
+        for parameter in served(witnesses)
     ]
 
 

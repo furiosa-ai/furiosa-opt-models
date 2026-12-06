@@ -2,16 +2,30 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from contextlib import ExitStack
+import hashlib
+import inspect
+import json
+import os
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack, suppress
+from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol, TypedDict, cast
 
 if TYPE_CHECKING:
     import torch
     from transformers import PretrainedConfig, PreTrainedModel
 
 QUESTION: Final = "What is the capital of France? Answer with only the city name."
+_CACHE_VERSION: Final = 1
+_CACHE_THRESHOLD: Final = 0.5
+
+
+class _CachedStep(TypedDict):
+    top: int
+    threshold: float
+    ratios: dict[str, float]
 
 
 class ChatTokenizer(Protocol):
@@ -305,3 +319,197 @@ def assert_greedy_matches(
                 f"(expected {int(expected.argmax())})"
             )
             tokens = next_tokens
+
+
+def reference_cache_dir() -> Path:
+    """Shared on-disk cache directory for CPU greedy reference logits, using existing env vars."""
+    if root := os.environ.get("FURIOSA_OPT_REFERENCES"):
+        return Path(root) / "greedy-cache"
+    if root := os.environ.get("HF_HOME"):
+        return Path(root) / "greedy-cache"
+    if root := os.environ.get("XDG_CACHE_HOME"):
+        return Path(root) / "furiosa-opt-models/greedy-cache"
+    return Path.home() / ".cache/furiosa-opt-models/greedy-cache"
+
+
+@cache
+def _quant_code_hash() -> str:
+    source = inspect.getsource(quantize_nvfp4) + "\n" + inspect.getsource(reference_model)
+    return hashlib.sha256(source.encode()).hexdigest()[:16]
+
+
+def _prefix_hash(prompt_ids: Sequence[int], generated_prefix: Sequence[int]) -> str:
+    payload = ",".join(map(str, (*prompt_ids, *generated_prefix))).encode()
+    return hashlib.sha256(payload).hexdigest()[:24]
+
+
+def _cache_key(
+    checkpoint: str,
+    revision: str | None,
+    config_overrides: Mapping[str, object] | None,
+    prompt_ids: Sequence[int],
+) -> str:
+    prompt_hash = _prefix_hash(prompt_ids, ())
+    payload = json.dumps(
+        {
+            "version": _CACHE_VERSION,
+            "checkpoint": checkpoint,
+            "revision": revision,
+            "overrides": config_overrides,
+            "prompt": prompt_hash,
+            "code": _quant_code_hash(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    return hashlib.sha256(payload).hexdigest()[:32]
+
+
+def _read_cache(path: Path) -> dict[str, _CachedStep]:
+    try:
+        raw = cast("dict[str, object]", json.loads(path.read_text()))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if raw.get("version") != _CACHE_VERSION or not isinstance(raw.get("steps"), dict):
+        return {}
+    raw_steps = cast("dict[object, object]", raw["steps"])
+    steps: dict[str, _CachedStep] = {}
+    for key, value in raw_steps.items():
+        if not isinstance(key, str) or not isinstance(value, dict):
+            continue
+        entry = cast("dict[str, object]", value)
+        top, threshold, ratios = entry.get("top"), entry.get("threshold"), entry.get("ratios")
+        if (
+            isinstance(top, int)
+            and isinstance(threshold, (int, float))
+            and isinstance(ratios, dict)
+        ):
+            ratio_map = cast("dict[object, object]", ratios)
+            if all(
+                isinstance(k, str) and isinstance(v, (int, float)) for k, v in ratio_map.items()
+            ):
+                steps[key] = _CachedStep(
+                    top=top,
+                    threshold=float(threshold),
+                    ratios={cast("str", k): float(cast("float", v)) for k, v in ratio_map.items()},
+                )
+    return steps
+
+
+def _save_cache(path: Path, new_steps: Mapping[str, _CachedStep]) -> None:
+    if not new_steps:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        merged = _read_cache(path) | dict(new_steps)
+        payload = json.dumps(
+            {"version": _CACHE_VERSION, "steps": merged},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                _ = handle.write(payload)
+                handle.flush()
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                with suppress(OSError):
+                    tmp_path.unlink()
+    except OSError:
+        return
+
+
+def _verify_cached_steps(
+    steps: Mapping[str, _CachedStep],
+    prefix_hashes: Sequence[str],
+    generated_ids: Sequence[int],
+    min_ratio: float,
+) -> bool:
+    for prefix_hash, token in zip(prefix_hashes, generated_ids, strict=True):
+        entry = steps.get(prefix_hash)
+        if entry is None:
+            return False
+        token_key = str(token)
+        if token_key in entry["ratios"]:
+            ratio = entry["ratios"][token_key]
+            assert ratio >= min_ratio, (
+                f"token {token} probability ratio {ratio:.4f} < {min_ratio} "
+                + f"(expected {entry['top']})"
+            )
+        elif min_ratio >= entry["threshold"]:
+            raise AssertionError(
+                f"token {token} probability ratio < {entry['threshold']:.2f} < {min_ratio} "
+                + f"(expected {entry['top']})"
+            )
+        else:
+            return False
+    return True
+
+
+def assert_greedy_matches_cached(
+    checkpoint: str,
+    prompt_ids: Sequence[int],
+    generated_ids: Sequence[int],
+    *,
+    load_reference: Callable[[], CausalReference],
+    revision: str | None = None,
+    config_overrides: Mapping[str, object] | None = None,
+    min_ratio: float = 0.95,
+    use_cache: bool = False,
+    cache_dir: Path | None = None,
+) -> None:
+    """Verify greedy tokens against a CPU reference, reusing atomic on-disk top-ratio entries."""
+    assert generated_ids, "expected at least one generated token"
+    directory = cache_dir if cache_dir is not None else reference_cache_dir()
+    path = directory / f"{_cache_key(checkpoint, revision, config_overrides, prompt_ids)}.json"
+    prefix_hashes = [_prefix_hash(prompt_ids, generated_ids[:i]) for i in range(len(generated_ids))]
+    if _verify_cached_steps(_read_cache(path), prefix_hashes, generated_ids, min_ratio):
+        return
+
+    import torch
+
+    reference = load_reference()
+    tokens = torch.tensor([list(prompt_ids)])
+    cache_state: object = None
+    computed: dict[str, _CachedStep] = {}
+    try:
+        with torch.inference_mode():
+            for prefix_hash, token in zip(prefix_hashes, generated_ids, strict=True):
+                if use_cache:
+                    step = reference(
+                        tokens, past_key_values=cache_state, use_cache=True, logits_to_keep=1
+                    )
+                    expected = step.logits[0, -1].float()
+                    cache_state = step.past_key_values
+                    next_tokens = torch.tensor([[token]])
+                else:
+                    expected = reference(tokens).logits[0, -1].float()
+                    next_tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
+                top_val = expected.max()
+                top_id = int(expected.argmax())
+                probs = (expected - top_val).exp()
+                kept = (probs >= _CACHE_THRESHOLD).nonzero().flatten().tolist()
+                ratios = {str(int(idx)): float(probs[idx]) for idx in kept}
+                _ = ratios.setdefault(str(top_id), 1.0)
+                computed[prefix_hash] = _CachedStep(
+                    top=top_id, threshold=_CACHE_THRESHOLD, ratios=ratios
+                )
+                ratio = float(probs[token])
+                assert ratio >= min_ratio, (
+                    f"token {token} probability ratio {ratio:.4f} < {min_ratio} "
+                    + f"(expected {top_id})"
+                )
+                tokens = next_tokens
+    finally:
+        _save_cache(path, computed)

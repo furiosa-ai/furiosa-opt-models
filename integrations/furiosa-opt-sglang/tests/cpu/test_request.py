@@ -5,12 +5,12 @@ from typing import TypeAlias
 
 import pytest
 import torch
+from conftest import revision_of
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.server_args import prepare_server_args
-from test_server import revision_of
 from transformers import PretrainedConfig
 
 from furiosa_opt_sglang.platform import Refused

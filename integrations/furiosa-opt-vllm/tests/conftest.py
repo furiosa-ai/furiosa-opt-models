@@ -13,15 +13,16 @@ import socket
 import subprocess
 import time
 import urllib.request
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from importlib import import_module
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
 
 import pytest
+from integrations import chips
 from integrations.features import mark_unsupported
-from integrations.selection import filter_rows
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -31,13 +32,16 @@ from vllm.config.cache import CacheDType
 from vllm.config.model import ConvertOption, ModelDType, RunnerOption
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
     from http.client import HTTPResponse
 
     import torch
     from _pytest.mark.structures import ParameterSet
     from pydantic import BaseModel
     from transformers import PreTrainedModel
+    from vllm import LLM
+    from vllm.engine.arg_utils import EngineArgs
+
+    from furiosa_opt_vllm.admission import Refused
 
 
 class Reference(NamedTuple):
@@ -161,8 +165,8 @@ def pytest_sessionstart() -> None:
 
 
 def task_rows(task: str) -> list[Row]:
-    """Selected inventory rows for `task`."""
-    return [row for row in filter_rows(INVENTORY["models"]) if row["task"] == task]
+    """Inventory rows for `task`."""
+    return [row for row in INVENTORY["models"] if row["task"] == task]
 
 
 def row_flags(row: Row) -> list[str]:
@@ -304,40 +308,114 @@ def server(
         yield url
 
 
+def _positive_int(value: object, default: int = 1) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        return int(value)
+    return default
+
+
+def chips_for_options(options: Mapping[str, object]) -> int:
+    """Derive RNGD chip count from `LLM` options: `tp * dp` plus separate draft chips."""
+    tp = _positive_int(options.get("tensor_parallel_size"), 1)
+    dp = _positive_int(options.get("data_parallel_size"), 1)
+    draft = 0
+    spec = options.get("speculative_config")
+    if isinstance(spec, Mapping) and (spec.get("method") == "draft_model" or "model" in spec):
+        draft = _positive_int(spec.get("draft_tensor_parallel_size"), 1)
+    return tp * dp + draft
+
+
+def chips_for_flags(arguments: Sequence[str]) -> int:
+    """Derive RNGD chip count from `vllm serve` CLI flags."""
+    parsed: dict[str, object] = {}
+    items = iter(arguments)
+    for token in items:
+        if token in ("-tp", "--tensor-parallel-size"):
+            parsed["tensor_parallel_size"] = next(items)
+        elif token.startswith("--tensor-parallel-size="):
+            parsed["tensor_parallel_size"] = token.split("=", 1)[1]
+        elif token in ("-dp", "--data-parallel-size"):
+            parsed["data_parallel_size"] = next(items)
+        elif token.startswith("--data-parallel-size="):
+            parsed["data_parallel_size"] = token.split("=", 1)[1]
+        elif token == "--speculative-config":
+            parsed["speculative_config"] = JSON.validate_json(next(items))
+        elif token.startswith("--speculative-config="):
+            parsed["speculative_config"] = JSON.validate_json(token.split("=", 1)[1])
+    return chips_for_options(parsed)
+
+
+@contextmanager
+def visible_chips(indices: Sequence[int]) -> Generator[None]:
+    """Bind `FURIOSA_VISIBLE_CHIPS` to `indices` for the scope and restore the prior value."""
+    previous = os.environ.get("FURIOSA_VISIBLE_CHIPS")
+    os.environ["FURIOSA_VISIBLE_CHIPS"] = chips.visible(indices)
+    try:
+        yield
+    finally:
+        if previous is None:
+            _ = os.environ.pop("FURIOSA_VISIBLE_CHIPS", None)
+        else:
+            os.environ["FURIOSA_VISIBLE_CHIPS"] = previous
+
+
+@contextmanager
+def leased_llm(*args: Any, **kwargs: Any) -> Generator[LLM]:
+    """Run `vllm.LLM` on dynamically leased RNGD chips and release them after shutdown."""
+    from vllm import LLM
+
+    with chips.open(chips_for_options(kwargs)) as held, visible_chips(held):
+        llm: LLM | None = None
+        try:
+            llm = LLM(*args, **kwargs)
+            yield llm
+        finally:
+            if llm is not None:
+                llm.llm_engine.engine_core.shutdown()
+            _ = gc.collect()
+
+
 @contextmanager
 def serve(arguments: list[str], tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
-    """The URL of `vllm serve` with `arguments`, until it and every process it started exited, so
-    that a server started next finds the chips free."""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port: int = probe.getsockname()[1]
-    log = tmp_path_factory.mktemp("serve") / "serve.log"
-    with log.open("wb") as output:
-        # A group of its own reaches the engine core even when it outlives the server.
-        process = subprocess.Popen(
-            ["vllm", "serve", *arguments, "--port", str(port)],
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            process_group=0,
-        )
-    url = f"http://127.0.0.1:{port}"
-    deadline = time.monotonic() + 300
+    """The URL of `vllm serve` with `arguments`, on leased chips until its process tree exits."""
+    with chips.open(chips_for_flags(arguments)) as held:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port: int = probe.getsockname()[1]
+        log = tmp_path_factory.mktemp("serve") / "serve.log"
+        with log.open("wb") as output:
+            # A group of its own reaches the engine core even when it outlives the server.
+            process = subprocess.Popen(
+                ["vllm", "serve", *arguments, "--port", str(port)],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                process_group=0,
+                env=os.environ | {"FURIOSA_VISIBLE_CHIPS": chips.visible(held)},
+            )
+        url = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 300
 
-    def ready() -> bool:
+        def ready() -> bool:
+            try:
+                response: HTTPResponse = urllib.request.urlopen(f"{url}/health", timeout=5)
+            except OSError:
+                return False
+            with response:
+                return response.status == 200
+
         try:
-            response: HTTPResponse = urllib.request.urlopen(f"{url}/health", timeout=5)
-        except OSError:
-            return False
-        with response:
-            return response.status == 200
-
-    try:
-        while not ready():
-            assert process.poll() is None and time.monotonic() < deadline, log.read_text()[-4000:]
-            time.sleep(2)
-        yield url
-    finally:
-        stop(process, 60)
+            while not ready():
+                assert process.poll() is None and time.monotonic() < deadline, log.read_text()[
+                    -4000:
+                ]
+                time.sleep(2)
+            yield url
+        finally:
+            stop(process, 60)
 
 
 def stop(process: subprocess.Popen[bytes], timeout: float) -> None:
@@ -425,3 +503,19 @@ def platform_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NUMBA_NUM_THREADS", current or "1")
     if current is None:
         monkeypatch.delenv("NUMBA_NUM_THREADS")
+
+
+def refused(arguments: EngineArgs) -> Refused:
+    """The platform's refusal while vLLM configures `arguments`."""
+    from furiosa_opt_vllm.admission import Refused as AdmissionRefused
+
+    with pytest.raises(ValidationError) as error:
+        _ = arguments.create_engine_config()
+    refusal = error.value.errors()[0].get("ctx", {}).get("error")
+    assert isinstance(refusal, AdmissionRefused)
+    return refusal
+
+
+def refusal(arguments: EngineArgs) -> str:
+    """The option the platform refuses while vLLM configures `arguments`."""
+    return refused(arguments).option

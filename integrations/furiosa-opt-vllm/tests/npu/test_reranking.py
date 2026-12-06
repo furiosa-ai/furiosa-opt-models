@@ -4,6 +4,7 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from conftest import leased_llm
 
 if TYPE_CHECKING:
     from vllm import LLM
@@ -15,9 +16,7 @@ DOCUMENTS = ["Paris is the capital of France.", "Tokyo is the capital of Japan."
 
 @pytest.fixture(scope="module")
 def llm(options: dict[str, Any]) -> Generator["LLM"]:
-    from vllm import LLM
-
-    llm = LLM(
+    with leased_llm(
         **options
         | {
             "max_num_seqs": 2,
@@ -26,9 +25,8 @@ def llm(options: dict[str, Any]) -> Generator["LLM"]:
             "enable_chunked_prefill": True,
             "enable_prefix_caching": True,
         }
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    ) as llm:
+        yield llm
 
 
 def score(llm: "LLM", query: str, documents: list[str]) -> list[float]:
