@@ -1,4 +1,4 @@
-name: report
+name: pr-report
 
 on:
   workflow_run:
@@ -42,7 +42,7 @@ jobs:
     if: needs.find.outputs.number
     permissions: {actions: read, contents: read, pull-requests: write}
     concurrency:
-      group: report-${{ needs.find.outputs.number }}
+      group: pr-report-${{ needs.find.outputs.number }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     steps:
@@ -51,11 +51,16 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Compare PR measurements
-        id: performance
-        uses: ./.github/actions/report/measurements
+      - name: Collect PR measurements
+        id: collect
+        uses: ./.github/actions/metrics/collect
         with:
           run-id: ${{ github.event.workflow_run.id }}
+      - name: Publish and compare PR measurements
+        id: performance
+        uses: ./.github/actions/metrics/publish
+        with:
+          path: ${{ steps.collect.outputs.path }}
           baseline: ${{ needs.find.outputs.base }}
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
@@ -68,7 +73,7 @@ jobs:
           REGRESSIONS: ${{ steps.performance.outputs.regressions }}
         run: |
           budgets=$(jq -r '.budgets | to_entries | map("\(.key) \(.value)%") | join(", ")' docs/models/inventory.json)
-          history=$(jq -r '.["text-generation"].share' .github/actions/report/dashboard/dashboards.json)
+          history=$(jq -r '.["text-generation"].share' .github/actions/metrics/dashboard/dashboards.json)
           report="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           if [[ $PERFORMANCE != success && -z $REGRESSIONS ]]; then
             REGRESSIONS='Measurements or comparison unavailable; see CI and the report.'

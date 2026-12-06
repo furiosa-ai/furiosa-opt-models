@@ -1,0 +1,36 @@
+name: python-suite
+description: Install a framework wheel in an isolated venv, run its pytest suite, and emit completion.
+inputs:
+  framework: {description: Framework plugin name (`vllm` or `sglang`)., required: true}
+  suite: {description: Suite tier (`cpu` or `npu`)., required: true}
+  scope: {description: '`pr` or `nightly`.', default: pr}
+outputs:
+  completed: {description: Set to `true` only after pytest exits cleanly., value: '${{ steps.run.outputs.completed }}'}
+runs:
+  using: composite
+  steps:
+    - name: Install wheels and run pytest suite
+      id: run
+      shell: bash
+      env:
+        FRAMEWORK: ${{ inputs.framework }}
+        SUITE: ${{ inputs.suite }}
+        SCOPE: ${{ inputs.scope }}
+        UV_TORCH_BACKEND: cpu
+      run: |
+        [[ $SUITE =~ ^(cpu|npu)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu or npu)." >&2; exit 1; }
+        if [[ $FRAMEWORK == sglang ]]; then export UV_PRERELEASE=allow; else export UV_PRERELEASE=if-necessary-or-explicit; fi
+        venv=".venv-$FRAMEWORK"
+        wheel=$(compgen -G "products/furiosa_opt_${FRAMEWORK}-*.whl")
+        [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${FRAMEWORK}-*.whl." >&2; exit 1; }
+        uv venv --python 3.11 "$venv"
+        uv pip install --python "$venv/bin/python" products/furiosa_opt_engine-*.whl "${wheel}[test]"
+        export PATH="$PWD/$venv/bin:$PATH"
+        flags=()
+        if [[ $SUITE == npu ]]; then
+          export HF_HUB_OFFLINE=1
+          flags=(-n 10 --max-worker-restart=0 --dist loadgroup --durations=15)
+          if [[ $SCOPE == nightly ]]; then flags+=(--all-models); fi
+        fi
+        pytest "${flags[@]}" "integrations/furiosa-opt-${FRAMEWORK}/tests/$SUITE"
+        echo "completed=true" >> "$GITHUB_OUTPUT"

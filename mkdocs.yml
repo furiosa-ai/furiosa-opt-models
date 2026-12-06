@@ -103,7 +103,7 @@ plugins:
   - macros:
       include_yaml:
         - inventory: docs/models/inventory.json
-        - dashboards: .github/actions/report/dashboard/dashboards.json
+        - dashboards: .github/actions/metrics/dashboard/dashboards.json
       include_dir: docs/theme/partials
       module_name: docs/theme/macros
       on_undefined: strict

@@ -1,7 +1,5 @@
 name: checkpoints
-description: >-
-  Make a run's model checkpoints, and the reference outputs their tests compare with,
-  available on a measurement or test runner.
+description: Download pinned model checkpoints and optional reference outputs from the inventory.
 inputs:
   checkpoint:
     description: Limit the download to this checkpoint when set; downloads every inventory checkpoint otherwise.
@@ -15,46 +13,32 @@ runs:
         GH_TOKEN: ${{ github.token }}
         CHECKPOINT: ${{ inputs.checkpoint }}
       run: |
-        if [[ -n $CHECKPOINT ]]; then
-          selected=$(jq -c --arg checkpoint "$CHECKPOINT" '.models[] | select(.id == $checkpoint)' docs/models/inventory.json)
-        else
-          selected=$(jq -c '.models[]' docs/models/inventory.json)
-        fi
-        if [[ -z $selected ]]; then
-          echo "::error::No inventory checkpoint matched '$CHECKPOINT'." >&2
-          exit 1
-        fi
-        hub="${HF_HOME:?}/hub"
+        selected=$(jq -c --arg id "$CHECKPOINT" '.models[] | select($id == "" or .id == $id)' docs/models/inventory.json)
+        [[ -n $selected ]] || { echo "::error::No inventory checkpoint matched '$CHECKPOINT'." >&2; exit 1; }
+        hub="${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub"
+        refs="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/references"
         while IFS= read -r model; do
-          id=$(jq -er '.id' <<< "$model")
-          rev=$(jq -r '.revision // empty' <<< "$model")
-          if [[ ! $rev =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Inventory model '$id' must pin a 40-hex revision, got '$rev'." >&2
-            exit 1
-          fi
+          IFS='|' read -r id rev reference < <(
+            jq -r '[(.id // error("missing id")), (.revision // ""), (.reference // "")] | join("|")' <<< "$model"
+          )
+          [[ $rev =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Inventory model '$id' must pin a 40-hex revision, got '$rev'." >&2; exit 1; }
           mapfile -t patterns < <(jq -r '.download // [] | .[] | "--include", .' <<< "$model")
           uvx --from huggingface-hub hf download "$id" --revision "$rev" "${patterns[@]}"
           snapshot="$hub/models--${id/\//--}/snapshots/$rev"
-          if [[ ! -d $snapshot ]]; then
-            echo "::error::Expected downloaded snapshot directory missing: $snapshot" >&2
-            exit 1
-          fi
-          reference="$(jq -r '.reference // empty' <<< "$model")"
-          if [[ -n $reference ]]; then
-            directory="${FURIOSA_OPT_REFERENCES:?}/$reference"
-            mkdir -p "$(dirname "$directory")"
-            (
-              flock 9
-              if [[ ! -d $directory ]]; then
-                temporary="$(mktemp -d "$directory.XXXXXX")"
-                trap 'rm -rf "$temporary"' EXIT
-                gh release download "$reference" --dir "$temporary"
-                # A release is immutable, so a file that differs from its manifest's digest is a
-                # broken download and never enters the cache.
-                (cd "$temporary" && jq -r '.sha256 | to_entries[] | "\(.value)  \(.key)"' manifest.json |
-                  sha256sum --check --strict --quiet)
-                mv "$temporary" "$directory"
-              fi
-            ) 9> "$directory.lock"
-          fi
+          [[ -d $snapshot ]] || { echo "::error::Expected downloaded snapshot missing: $snapshot" >&2; exit 1; }
+          [[ -n $reference ]] || continue
+          dir="$refs/$reference"
+          mkdir -p "$(dirname "$dir")"
+          (
+            flock 9
+            if [[ ! -d $dir ]]; then
+              tmp=$(mktemp -d "$dir.XXXXXX")
+              trap 'rm -rf "$tmp"' EXIT
+              gh release download "$reference" --dir "$tmp"
+              # A release is immutable, so a digest mismatch never enters the cache.
+              (cd "$tmp" && jq -r '.sha256 | to_entries[] | "\(.value)  \(.key)"' manifest.json |
+                sha256sum --check --strict --quiet)
+              mv "$tmp" "$dir"
+            fi
+          ) 9>"$dir.lock"
         done <<< "$selected"

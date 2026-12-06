@@ -1,27 +1,27 @@
-name: datadog
-description: Record measurements and, given a baseline Git revision, reject regressions against it
-  beyond the inventory's budget for each level.
+name: publish
+description: Publish measurements to Datadog, optionally sourcing landed PR data or checking baseline budgets.
 inputs:
-  path: {description: "JSONL records with metric, tags, and value.", required: true}
+  path: {description: 'JSONL records with metric, tags, and value; omit when `landed` is true.', default: ''}
+  landed: {description: Query and re-record the latest trusted PR measurements for the current tree., default: 'false'}
   baseline: {description: Baseline Git commit; empty records without comparing., default: ''}
   api-key: {description: Datadog API key., required: true}
   app-key: {description: Datadog application key., required: true}
 outputs:
-  regressions:
-    description: Markdown list of measurements exceeding the budget.
-    value: ${{ steps.compare.outputs.regressions }}
-  baseline:
-    description: What the measurements were compared with, `base` or `nightly <commit>`.
-    value: ${{ steps.compare.outputs.baseline }}
+  regressions: {description: Markdown list of measurements exceeding the budget., value: '${{ steps.publish.outputs.regressions }}'}
+  baseline: {description: 'Baseline used (`base`, `nightly <commit>`, or `none`).', value: '${{ steps.publish.outputs.baseline }}'}
 runs:
   using: composite
   steps:
-    - name: Publish
+    - name: Publish and compare measurements
       id: publish
       shell: bash
       env:
         METRICS: ${{ inputs.path }}
+        LANDED: ${{ inputs.landed }}
+        BASE: ${{ inputs.baseline }}
         DATADOG_API_KEY: ${{ inputs.api-key }}
+        DATADOG_APP_KEY: ${{ inputs.app-key }}
+        GH_TOKEN: ${{ github.token }}
         # The run that measured: the completed CI run a report reads, else this one.
         RUN_ID: ${{ github.event.workflow_run.id || github.run_id }}
         ATTEMPT: ${{ github.event.workflow_run.run_attempt || github.run_attempt }}
@@ -30,133 +30,113 @@ runs:
         EVENT: ${{ github.event.workflow_run.event || github.event_name }}
         FORK: ${{ github.event.workflow_run.head_repository.fork }}
       run: |
-        directory="$(mktemp -d)"
-        echo "path=$directory" >> "$GITHUB_OUTPUT"
-        jq -s --arg tree "${TREE:-$(git rev-parse HEAD^{tree})}" '
-          def validate:
-            if length == 0 or (unique_by([.metric, (.tags | sort)]) | length) != length or
-              any(.[]; .value | type != "number" or . <= 0 or isinfinite or isnan)
-            then error("Invalid measurements") else . end;
-          def annotate:
-            .tags += ["commit:\(env.COMMIT[:7])", "tree:\($tree)", "event:\(env.EVENT)",
-              "run:\(env.RUN_ID)", "attempt:\(env.ATTEMPT)"] +
-              # Code from a fork wrote these measurements, so no other run takes them as a baseline.
-              if env.FORK == "true" then ["fork:true"] else [] end;
-          def encode:
-            {metric, type: 0, tags, points: [{timestamp: (now | floor), value}]};
-          validate | {series: map(annotate | encode)}
-        ' "$METRICS" > "$directory/series.json"
-        curl --fail-with-body -sS https://api.us3.datadoghq.com/api/v2/series \
-          -H "DD-API-KEY: $DATADOG_API_KEY" -H 'Content-Type: application/json' \
-          --data-binary @"$directory/series.json"
-    - name: Read
-      if: inputs.baseline != ''
-      shell: bash
-      env:
-        METRICS: ${{ inputs.path }}
-        DIRECTORY: ${{ steps.publish.outputs.path }}
-        BASE: ${{ inputs.baseline }}
-        DATADOG_API_KEY: ${{ inputs.api-key }}
-        DATADOG_APP_KEY: ${{ inputs.app-key }}
-        GITHUB_TOKEN: ${{ github.token }}
-        # The run that measured: the completed CI run a report reads, else this one.
-        RUN_ID: ${{ github.event.workflow_run.id || github.run_id }}
-        ATTEMPT: ${{ github.event.workflow_run.run_attempt || github.run_attempt }}
-      run: |
-        tree="$(curl --fail-with-body -sS -H "Authorization: Bearer $GITHUB_TOKEN" \
-          "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/commits/$BASE" | jq -er '.tree.sha')"
-        current="run:$RUN_ID AND attempt:$ATTEMPT"
-        # A base commit nobody measured compares with the latest nightly run on main.
-        baseline="tree:$tree OR commit:${BASE:0:7} OR event:schedule"
-        for retry in {0..5}; do
-          if [ "$retry" -gt 0 ]; then sleep 10; fi
-          while read -r metric dimensions; do
-            query="avg:furiosa_opt.$metric{(($current) OR (($baseline) AND NOT fork:true)) AND NOT stage:sample}"
+        QUERIES=(
+          "forward.step_ms model,test,case"
+          "kernel.cycles model,test,case,kernel"
+          "serving.ttft_ms model,batch,scenario"
+          "serving.tpot_ms model,batch,scenario"
+          "serving.request_ms model,batch,scenario"
+        )
+        query_datadog() {
+          local filter=$1 group=$2 from to metric dims
+          from=$(date -d '30 days ago' +%s)
+          to=$(date +%s)
+          for entry in "${QUERIES[@]}"; do
+            read -r metric dims <<< "$entry"
             curl --fail-with-body -sS --get https://api.us3.datadoghq.com/api/v1/query \
               -H "DD-API-KEY: $DATADOG_API_KEY" -H "DD-APPLICATION-KEY: $DATADOG_APP_KEY" \
-              --data-urlencode "from=$(date -d '30 days ago' +%s)" \
-              --data-urlencode "to=$(date +%s)" \
-              --data-urlencode "query=$query by {$dimensions,run,attempt,commit,tree,event}.fill(null)" |
-              jq -c --arg dimensions "$dimensions" '
-                def validate:
-                  if (.errors // [] | length) > 0
-                  then error("Datadog query failed") else . end;
-                def tags:
-                  .scope | split(",") |
-                  map(select(split(":")[0] | IN($dimensions | split(",")[]))) | sort;
-                def tag($name):
-                  .scope | split(",") | map(select(startswith("\($name):")) | ltrimstr("\($name):"))
-                  | first;
-                def current:
-                  .scope | split(",") | index("run:\(env.RUN_ID)") != null
-                    and index("attempt:\(env.ATTEMPT)") != null;
-                def measure:
-                  [.pointlist[] | select(.[1] != null)] | last | select(. != null) |
-                  {timestamp: .[0], value: .[1]};
-                validate | .series[]? | {metric, tags: tags, current: current,
-                  commit: tag("commit"), tree: tag("tree"), event: tag("event")} + measure
-              '
-          done > "$DIRECTORY/points.jsonl" <<'QUERIES'
-        forward.step_ms model,test,case
-        kernel.cycles model,test,case,kernel
-        serving.ttft_ms model,batch,scenario
-        serving.tpot_ms model,batch,scenario
-        serving.request_ms model,batch,scenario
-        QUERIES
+              --data-urlencode "from=$from" --data-urlencode "to=$to" \
+              --data-urlencode "query=avg:furiosa_opt.$metric{$filter} by {$dims,$group}.fill(null)" |
+              jq -c --arg dims "$dims" '
+                if (.errors // [] | length) > 0 then error("Datadog query failed") else . end |
+                .series[]? |
+                (.scope | split(",")) as $parts |
+                def tag($k): $parts | map(select(startswith("\($k):")) | ltrimstr("\($k):")) | first;
+                ([.pointlist[] | select(.[1] != null)] | last | select(. != null)) as $pt |
+                {
+                  metric,
+                  tags: ($parts | map(select(split(":")[0] | IN($dims | split(",")[]))) | sort),
+                  current: (($parts | index("run:\(env.RUN_ID)")) != null and ($parts | index("attempt:\(env.ATTEMPT)")) != null),
+                  commit: tag("commit"), tree: tag("tree"), event: tag("event"),
+                  timestamp: $pt[0], value: $pt[1]
+                }'
+          done
+        }
+
+        tree=${TREE:-$(git rev-parse 'HEAD^{tree}')}
+        if [[ $LANDED == true ]]; then
+          METRICS="$RUNNER_TEMP/landed.jsonl"
+          query_datadog "tree:$tree AND event:pull_request AND NOT fork:true AND NOT stage:sample" "run,attempt" |
+            jq -sc 'group_by([.metric, .tags])[] | max_by(.timestamp) | {metric, tags, value}' > "$METRICS"
+          if [[ ! -s $METRICS ]]; then
+            echo "::notice::No pull request measured tree $tree; main records nothing for it."
+            exit 0
+          fi
+        fi
+        [[ -n $METRICS ]] || { echo "::error::Either path or landed=true is required." >&2; exit 1; }
+
+        jq -s --arg tree "$tree" '
+          def valid: type == "number" and . > 0 and (isinfinite | not) and (isnan | not);
+          if length == 0 or (unique_by([.metric, (.tags | sort)]) | length) != length or any(.[]; .value | valid | not)
+          then error("Invalid measurements") else . end |
+          {series: map(
+            # Code from a fork wrote these measurements, so no other run takes them as a baseline.
+            .tags += ["commit:\(env.COMMIT[:7])", "tree:\($tree)", "event:\(env.EVENT)",
+              "run:\(env.RUN_ID)", "attempt:\(env.ATTEMPT)"] +
+              (if env.FORK == "true" then ["fork:true"] else [] end) |
+            {metric, type: 0, tags, points: [{timestamp: (now | floor), value}]}
+          )}
+        ' "$METRICS" > "$RUNNER_TEMP/series.json"
+        curl --fail-with-body -sS https://api.us3.datadoghq.com/api/v2/series \
+          -H "DD-API-KEY: $DATADOG_API_KEY" -H 'Content-Type: application/json' \
+          --data-binary @"$RUNNER_TEMP/series.json"
+
+        [[ -n $BASE ]] || exit 0
+        base_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$BASE" --jq '.tree.sha')
+        # A base commit nobody measured compares with the latest nightly run on main.
+        filter="((run:$RUN_ID AND attempt:$ATTEMPT) OR ((tree:$base_tree OR commit:${BASE:0:7} OR event:schedule) AND NOT fork:true)) AND NOT stage:sample"
+        points="$RUNNER_TEMP/points.jsonl"
+        for retry in {0..5}; do
+          (( retry == 0 )) || sleep 10
+          query_datadog "$filter" "run,attempt,commit,tree,event" > "$points"
           if jq -se --slurpfile expected "$METRICS" '
             def key: [.metric, (.tags | sort)];
             (map(select(.current) | key) | sort) == ($expected | map(key) | sort)
-          ' "$DIRECTORY/points.jsonl" > /dev/null; then break; fi
+          ' "$points" >/dev/null; then break; fi
           echo "Waiting for complete Datadog measurements (attempt $((retry + 1))/6)"
-          test "$retry" -lt 5
+          (( retry < 5 ))
         done
-        jq -s --arg tree "$tree" --arg commit "${BASE:0:7}" '
+
+        jq -s --arg tree "$base_tree" --arg commit "${BASE:0:7}" '
           def key: [.metric, .tags] | tojson;
-          def base: .tree == $tree or .commit == $commit;
+          def is_base: .tree == $tree or .commit == $commit;
           def latest: sort_by(.timestamp) | last;
           # Each measurement takes the value of its base commit, else the latest nightly one.
-          def baseline:
-            map(select(.current | not)) | group_by(key)
-            | map((map(select(base)) | latest) // (map(select(.event == "schedule")) | latest))
-            | INDEX(.[]; key);
-          def pair($baseline):
-            $baseline[key] as $point |
-            {metric, tags, value, baseline: $point.value,
-             against: ($point | if . == null then null elif base then "base"
-               else "nightly \(.commit)" end)};
-          baseline as $baseline | map(select(.current) | pair($baseline))
-        ' "$DIRECTORY/points.jsonl" > "$DIRECTORY/comparison.json"
-    - name: Compare
-      id: compare
-      if: inputs.baseline != ''
-      shell: bash
-      env:
-        DIRECTORY: ${{ steps.publish.outputs.path }}
-      run: |
-        jq -r --slurpfile inventory docs/models/inventory.json '
+          (map(select(.current | not)) | group_by(key)
+            | map((map(select(is_base)) | latest) // (map(select(.event == "schedule")) | latest))
+            | INDEX(.[]; key)) as $base |
+          map(select(.current) | $base[key] as $pt |
+            {metric, tags, value, baseline: $pt.value,
+             against: ($pt | if . == null then null elif is_base then "base" else "nightly \(.commit)" end)})
+        ' "$points" > "$RUNNER_TEMP/comparison.json"
+
+        jq -r --slurpfile inv docs/models/inventory.json '
           # `furiosa_opt.<level>.<name>`: each level has its own percentage budget.
-          def budget: $inventory[0].budgets[.metric | split(".")[1]];
+          def budget: $inv[0].budgets[.metric | split(".")[1]];
           def rounded: . * 100 | round / 100;
           def valid: type == "number" and . > 0 and (isinfinite | not) and (isnan | not);
-          def validate:
-            if (.value | valid) and (.baseline == null or (.baseline | valid)) then .
-            else error("Invalid measurement: \(.metric) \(.tags)") end;
-          def regression:
-            select(.value > .baseline * (1 + budget / 100)) |
-            . + {change: ((.value / .baseline - 1) * 100)};
-          def render:
-            "- \(.metric) · \(.tags | join(", ")): " +
-            "\(.baseline | rounded) → \(.value | rounded) (+\(.change | rounded)% > \(budget)%)";
-          # A level without a budget is recorded only; a measurement the baseline never recorded
-          # has nothing to regress against.
-          map(validate) | map(select(.baseline != null and budget != null) | regression)
-          | sort_by(-.change)[] | render
-        ' "$DIRECTORY/comparison.json" > "$DIRECTORY/regression.md"
+          map(if (.value | valid) and (.baseline == null or (.baseline | valid)) then .
+              else error("Invalid measurement: \(.metric) \(.tags)") end) |
+          map(select(.baseline != null and budget != null and .value > .baseline * (1 + budget / 100)) |
+              . + {change: ((.value / .baseline - 1) * 100)}) |
+          sort_by(-.change)[] |
+          "- \(.metric) · \(.tags | join(", ")): \(.baseline | rounded) → \(.value | rounded) (+\(.change | rounded)% > \(budget)%)"
+        ' "$RUNNER_TEMP/comparison.json" > "$RUNNER_TEMP/regression.md"
+
         {
           echo 'regressions<<EOF'
-          cat "$DIRECTORY/regression.md"
+          cat "$RUNNER_TEMP/regression.md"
           echo EOF
-          echo "baseline=$(jq -r 'map(.against // "none") | unique | join(", ")' \
-            "$DIRECTORY/comparison.json")"
+          echo "baseline=$(jq -r 'map(.against // "none") | unique | join(", ")' "$RUNNER_TEMP/comparison.json")"
         } >> "$GITHUB_OUTPUT"
-        test ! -s "$DIRECTORY/regression.md"
+        test ! -s "$RUNNER_TEMP/regression.md"

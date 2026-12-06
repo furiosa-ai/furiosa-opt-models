@@ -84,7 +84,7 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
       - name: Configure sccache
-        uses: ./.github/actions/build/sccache
+        uses: ./.github/actions/cache/sccache
         with:
           write: ${{ inputs.cache-write }}
       - name: Lint Rust

@@ -13,14 +13,14 @@ jobs:
       cache-write: true
     secrets: inherit
 
-  report:
+  record:
     uses: ./.github/workflows/record.yml
     permissions: {actions: read, contents: read}
     with:
       record: true
     secrets: inherit
 
-  deploy:
+  release-docs:
     needs: build
-    uses: ./.github/workflows/deploy.yml
+    uses: ./.github/workflows/release-docs.yml
     permissions: {actions: read, contents: read, pages: write, id-token: write}

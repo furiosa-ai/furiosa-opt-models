@@ -17,30 +17,29 @@ jobs:
     steps:
       - name: Check out report code
         uses: actions/checkout@v4
-      - name: Find measurements of the landed tree
-        if: inputs.record
-        id: main
-        uses: ./.github/actions/report/landed
-        with:
-          api-key: ${{ secrets.DATADOG_API_KEY }}
-          app-key: ${{ secrets.DATADOG_APP_KEY }}
       - name: Record landed measurements
-        if: steps.main.outputs.path
-        uses: ./.github/actions/report/datadog
+        if: inputs.record
+        uses: ./.github/actions/metrics/publish
         with:
-          path: ${{ steps.main.outputs.path }}
+          landed: 'true'
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
       - name: Update dashboards
         if: inputs.record
-        uses: ./.github/actions/report/dashboard
+        uses: ./.github/actions/metrics/dashboard
         env:
           DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
           DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
-      - name: Publish nightly measurements
+      - name: Collect nightly measurements
         if: ${{ !inputs.record }}
-        uses: ./.github/actions/report/measurements
+        id: collect
+        uses: ./.github/actions/metrics/collect
         with:
           summary: ${{ inputs.summary }}
+      - name: Publish nightly measurements
+        if: ${{ !inputs.record }}
+        uses: ./.github/actions/metrics/publish
+        with:
+          path: ${{ steps.collect.outputs.path }}
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}

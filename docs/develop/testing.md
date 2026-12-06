@@ -37,7 +37,7 @@ python -m pytest integrations/furiosa-opt-sglang/tests/npu
 
 On a multi-chip host, pass `-n <workers> --dist loadgroup` to run NPU tests concurrently; `chips.open` coordinates single- and multi-chip tests in one pass.
 By default, inventory-parametrized tests run representative witnesses; pass `--all-models` to run every inventory checkpoint as nightly CI does.
-A test that compares with [reference outputs](#reference-outputs) reads them from [`FURIOSA_OPT_REFERENCES`](../reference/environment.md#tests).
+A test that compares with [reference outputs](#reference-outputs) reads them from `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or from the directory passed to `--references <dir>`.
 
 ## Test MiniMax H3
 
@@ -60,15 +60,14 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
 ### H3 reference tests
 
 Install the vLLM plugin with its `omni` extra.
-Supply a local FL2VA checkpoint and place the private GPU reference files in `MiniMaxAI--MiniMax-H3@42ed227/` under [`FURIOSA_OPT_REFERENCES`](../reference/environment.md#tests).
+Supply a local FL2VA checkpoint and place the private GPU reference files in `MiniMaxAI--MiniMax-H3@42ed227/` under the references directory (default `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or pass `--references <dir>`).
 The tag directory contains `manifest.json`, `inputs.safetensors`, and `outputs.safetensors`.
 Select four free chips and pass `--h3` to enable the tests.
 
 ```bash
 FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
 FURIOSA_H3_CHECKPOINT=/path/to/MiniMax-H3/FL2VA \
-FURIOSA_OPT_REFERENCES=/private/references \
-python -m pytest --h3 integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
+python -m pytest --h3 --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
 ```
 
 `test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference.
@@ -89,13 +88,13 @@ The following workflow applies to checkpoints with a published inventory referen
 
 Each reference is a release of this repository, tagged `references/<org>--<name>@<revision>` with the first seven characters of the checkpoint revision.
 An inventory row names it in `reference`.
-The [`checkpoints` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/test/checkpoints/action.yml) downloads the release into `$FURIOSA_OPT_REFERENCES/<tag>` and checks every file against the digests in its `manifest.json`; a test reads it through the `reference` fixture.
+The [`checkpoints` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/setup/checkpoints/action.yml) downloads the release into `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references/<tag>` and checks every file against the digests in its `manifest.json`; a test reads it through the `reference` fixture (override the directory with `--references <dir>`).
 To run such a test locally, download the release the same way:
 
 ```bash
-export FURIOSA_OPT_REFERENCES=~/.cache/furiosa-opt-models/references
+refs="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/references"
 tag=references/<org>--<checkpoint>@<revision>
-gh release download "$tag" --repo furiosa-ai/furiosa-opt-models --dir "$FURIOSA_OPT_REFERENCES/$tag"
+gh release download "$tag" --repo furiosa-ai/furiosa-opt-models --dir "$refs/$tag"
 ```
 
 Publish a reference with a newly served checkpoint, and a new one for a new checkpoint revision or upstream version:
@@ -155,6 +154,6 @@ How CI records the three levels defined in [Models](../models/index.md#what-is-m
 | Serving | Client-observed request | `vllm bench serve` |
 
 - Kernel time is `begin_cycle` to `end_cycle`, aggregated per kernel. Forward time is recorded in microseconds and published in milliseconds.
-- The [`metrics` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/report/metrics/action.yml) turns traces and serving summaries into records, taking the median across steps and across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
-- The [`datadog` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/report/datadog/action.yml) publishes them. For a pull request it compares against the baseline revision within each level's budget in the [model inventory](../models/inventory.json).
+- The [`metrics/collect` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/collect/action.yml) downloads traces and serving summaries and turns them into records, taking the median across steps and across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
+- The [`metrics/publish` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/publish/action.yml) publishes them. For a pull request it compares against the baseline revision within each level's budget in the [model inventory](../models/inventory.json).
 - Serving records median time to first token, time per output token and whole-request latency per concurrency width and workload, using vLLM's sweep tool in the [bench workflow](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/workflows/bench.yml).

@@ -11,23 +11,23 @@ runs:
       env:
         WRITE: ${{ inputs.write }}
       run: |
-        echo RUSTC_WRAPPER=sccache >> "$GITHUB_ENV"
-        echo SCCACHE_IDLE_TIMEOUT=0 >> "$GITHUB_ENV"
-        echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/sccache.sock" >> "$GITHUB_ENV"
-        [ -n "$CACHE_URI" ] || exit 0
-        location="${CACHE_URI#s3://}"
-        location="${location%/}"
-        prefix=sccache
-        if [[ $location == */* ]]; then prefix="${location#*/}/$prefix"; fi
         {
-          echo "SCCACHE_BUCKET=${location%%/*}"
-          echo "SCCACHE_REGION=$AWS_REGION"
-          echo "SCCACHE_S3_KEY_PREFIX=$prefix"
-          if [ "$WRITE" != true ]; then
-            echo SCCACHE_S3_NO_CREDENTIALS=true
-            echo SCCACHE_S3_RW_MODE=READ_ONLY
-            # A private bucket is a cache miss, not a reason to refuse compilation.
-            echo SCCACHE_SKIP_CACHE_CHECK=true
+          echo RUSTC_WRAPPER=sccache
+          echo SCCACHE_IDLE_TIMEOUT=0
+          echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/sccache.sock"
+          if [[ -n $CACHE_URI ]]; then
+            loc="${CACHE_URI#s3://}"; loc="${loc%/}"
+            prefix=sccache
+            if [[ $loc == */* ]]; then prefix="${loc#*/}/$prefix"; fi
+            echo "SCCACHE_BUCKET=${loc%%/*}"
+            echo "SCCACHE_REGION=$AWS_REGION"
+            echo "SCCACHE_S3_KEY_PREFIX=$prefix"
+            if [[ $WRITE != true ]]; then
+              echo SCCACHE_S3_NO_CREDENTIALS=true
+              echo SCCACHE_S3_RW_MODE=READ_ONLY
+              # A private bucket is a cache miss, not a reason to refuse compilation.
+              echo SCCACHE_SKIP_CACHE_CHECK=true
+            fi
           fi
         } >> "$GITHUB_ENV"
     - name: Start sccache server
@@ -43,6 +43,6 @@ runs:
       run: |
         mkdir -p "$RUNNER_TEMP/bin"
         for compiler in $COMPILERS; do
-          ln -s "$SCCACHE_PATH" "$RUNNER_TEMP/bin/$compiler"
+          ln -sf "$SCCACHE_PATH" "$RUNNER_TEMP/bin/$compiler"
         done
         echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"

@@ -13,7 +13,7 @@ To run the checks locally, see [Testing and benchmarking](../develop/testing.md)
 
 ## 1. Guarantee
 
-`ci.yml` is the only workflow with events of its own besides `report.yml` and `runner.yml`; it hands each event to one pipeline, which makes a promise about the tree it checks.
+`ci.yml` is the only workflow with events of its own besides `pr-report.yml` and `runner-image.yml`; it hands each event to one pipeline, which makes a promise about the tree it checks.
 A change lands only on the promise of the merge queue's tree.
 
 | Pipeline | Event | Promises | Scope |
@@ -70,12 +70,12 @@ The cost is wall time, as an author sees it: until a pull request is green, from
 A result counts only if code we trust produced it from a step that finished.
 
 - **Runs pin their inputs and verify provenance.**
-  `build / compiler` resolves the runner image tag to one immutable OCI digest once per run, reads the expected SHA-256 digest of the verbatim upstream compiler tarball for the pinned `furiosa-opt-std` commit from `SHA256SUMS` on every run, and verifies any cached mirror or fresh download against that digest (`build/toolchain` verifies the downloaded tarball again before extraction).
+  `build / compiler` resolves the runner image tag to one immutable OCI digest once per run, reads the expected SHA-256 digest of the verbatim upstream compiler tarball for the pinned `furiosa-opt-std` commit from `SHA256SUMS` on every run, and verifies any cached mirror or fresh download against that digest (`setup/toolchain` verifies the downloaded tarball again before extraction).
   Plugin wheel builds constrain their PEP 517 build backends with `--force-pep517`, jobs check out the commit SHA passed in `ref`, and checkpoint downloads require pinned 40-hex revisions from `docs/models/inventory.json`.
 - **Forks read, never write.**
   A fork's run gets no secrets and its code produced whatever it would store, so it reads the S3 store anonymously, carries any unpublished compiler, SDK, or Rust test archive only as a same-run GitHub artifact, and compiles on a miss.
 - **A fork is reported by main's code.**
-  `report.yml` runs on `workflow_run` with main's code, holds the keys, and reads the fork's artifacts as data.
+  `pr-report.yml` runs on `workflow_run` with main's code, holds the keys, and reads the fork's artifacts as data.
 - **A step passes only with its output.**
   The container runner ends a step as passed when its stream to the job pod drops, which minutes of silence trigger.
   A long silent build step prints a line a minute and verifies its outputs (proc-macro unit tests, `furiosa-opt-engine` and `furiosa-opt-models` doctests, and all three wheels); each enabled suite step in `test / cpu` and `test / npu` emits `completed=true` only after its command exits cleanly, and a final verifier rejects any enabled suite without `outcome == 'success'` and `completed == 'true'` or any disabled suite whose outcome is not `skipped`.
@@ -88,28 +88,28 @@ This index lists each workflow file and action directory (supporting data sits b
 ```text
 .github/
 ├── workflows/
-│   ├── ci.yml, report.yml, runner.yml
+│   ├── ci.yml, pr-report.yml, runner-image.yml
 │   ├── pr.yml, push.yml, schedule.yml, tag.yml
 │   ├── lint.yml, build.yml, test.yml, bench.yml
-│   └── record.yml, deploy.yml, publish.yml
+│   └── record.yml, release-docs.yml, release-wheel.yml
 └── actions/
-    ├── build/     toolchain, compiler, kernels, sccache, nextest
-    ├── test/      checkpoints
-    ├── report/    metrics, measurements, datadog, landed, dashboard
+    ├── setup/     compiler, toolchain, python-suite, checkpoints
+    ├── cache/     kernels, sccache
+    ├── metrics/   collect, publish, dashboard
     └── runner/    image
 ```
 
 - The first row of `workflows/` holds the only files with events; `ci.yml` calls the pipelines on the second row, and they call the rest.
-- `docs/models/inventory.json` lists the pinned checkpoints, tasks, forward test names, and serving workloads that `checkpoints` downloads and `bench / plan` selects directly.
+- `docs/models/inventory.json` lists the pinned checkpoints, tasks, forward test names, and serving workloads that `setup/checkpoints` downloads and `bench / plan` selects directly.
 - `test.yml` runs `cpu` (0-chip) and `npu` (8-chip, with Rust, vLLM, and SGLang steps in order) in parallel, followed by the aggregate `run` job.
 
-A step's data sits beside it: wheel build constraints in `build/toolchain/`, the dashboard definitions in `report/dashboard/`, the job image's Dockerfile in `runner/image/`.
+A step's data sits beside it: wheel build constraints in `setup/toolchain/`, the dashboard definitions in `metrics/dashboard/`, the job image's Dockerfile in `runner/image/`.
 
-| Pipeline | `lint` | `build` | `test` | `bench` | `record` | `deploy` | `publish` |
+| Pipeline | `lint` | `build` | `test` | `bench` | `record` | `release-docs` | `release-wheel` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `pr` | ✅ | ✅ | ✅ | PR with `bench` | | | |
 | `push` | | ✅ Rust reference | | | ✅ Landed tree | ✅ | |
 | `schedule` | | ✅ | ✅ | ✅ | ✅ Measurements | ✅ Scheduled only | |
 | `tag` | | ✅ Wheels | | | | | ✅ |
 
-`report.yml` runs after CI completes and compares a measured pull request with its baseline.
+`pr-report.yml` runs after CI completes and compares a measured pull request with its baseline.

@@ -35,7 +35,7 @@ jobs:
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
 
-  report:
+  record:
     needs: [test, bench]
     uses: ./.github/workflows/record.yml
     permissions: {actions: read, contents: read}
@@ -43,9 +43,9 @@ jobs:
       summary: true
     secrets: inherit
 
-  deploy:
-    needs: report
-    uses: ./.github/workflows/deploy.yml
+  release-docs:
+    needs: record
+    uses: ./.github/workflows/release-docs.yml
     permissions: {actions: read, contents: read, pages: write, id-token: write}
     with:
       current-summary: true

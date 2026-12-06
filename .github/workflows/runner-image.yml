@@ -1,11 +1,11 @@
-name: runner
+name: runner-image
 
 # Builds the image self-hosted jobs run in. Only main's tree builds it, so no pull request changes what
 # those jobs run.
 on:
   push:
     branches: [main]
-    paths: [.github/actions/runner/**, .github/workflows/runner.yml]
+    paths: [.github/actions/runner/**, .github/workflows/runner-image.yml]
   workflow_dispatch:
 
 permissions: {contents: read, packages: write}

@@ -15,18 +15,15 @@ on:
 
 permissions: {contents: read, packages: read}
 
-defaults:
-  run:
-    shell: bash
+defaults: {run: {shell: bash}}
 
 env:
   GH_TOKEN: ${{ github.token }}
   TOOLCHAIN: nightly-2026-05-01
   CACHE_URI: ${{ vars.CACHE_URI }}
   AWS_REGION: ap-northeast-2
-  HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
-  FURIOSA_OPT_REFERENCES: ${{ inputs.fork && '/tmp/fork-cache/references' || '/root/.cache/furiosa-opt-models/references' }}
   XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
+  HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
   UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
 
 jobs:
@@ -35,140 +32,80 @@ jobs:
     runs-on: furiosa-opt-models-container
     container:
       image: ${{ inputs.image }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
+      credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     timeout-minutes: 20
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
+        with: {ref: '${{ inputs.ref }}'}
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
-        with:
-          python-version: '3.11'
-          activate-environment: true
-          enable-cache: false
+        with: {python-version: '3.11', activate-environment: true, enable-cache: false}
       - name: Download wheels
         id: wheels
         uses: actions/download-artifact@v4
-        with:
-          name: build-wheel
-          path: products
+        with: {name: build-wheel, path: products}
       - name: Run vLLM CPU tests
         id: vllm
         if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
         timeout-minutes: 10
-        env:
-          UV_TORCH_BACKEND: cpu
-          UV_PRERELEASE: if-necessary-or-explicit
-        run: |
-          uv venv --python 3.11 .venv-vllm
-          uv pip install --python .venv-vllm/bin/python products/furiosa_opt_engine-*.whl \
-            "$(compgen -G 'products/furiosa_opt_vllm-*.whl')[test]"
-          export PATH="$PWD/.venv-vllm/bin:$PATH"
-          pytest integrations/furiosa-opt-vllm/tests/cpu
-          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/setup/python-suite
+        with: {framework: vllm, suite: cpu}
       - name: Run SGLang CPU tests
         id: sglang
         if: ${{ !cancelled() && inputs.run-sglang && steps.wheels.outcome == 'success' }}
         timeout-minutes: 10
-        env:
-          UV_TORCH_BACKEND: cpu
-          UV_PRERELEASE: allow
-        run: |
-          uv venv --python 3.11 .venv-sglang
-          uv pip install --python .venv-sglang/bin/python products/furiosa_opt_engine-*.whl \
-            "$(compgen -G 'products/furiosa_opt_sglang-*.whl')[test]"
-          export PATH="$PWD/.venv-sglang/bin:$PATH"
-          pytest integrations/furiosa-opt-sglang/tests/cpu
-          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/setup/python-suite
+        with: {framework: sglang, suite: cpu}
       - name: Verify enabled CPU suites completed
         if: ${{ !cancelled() }}
         env:
-          RUN_VLLM: ${{ inputs.run-vllm }}
-          VLLM_OUTCOME: ${{ steps.vllm.outcome }}
-          VLLM_COMPLETED: ${{ steps.vllm.outputs.completed }}
-          RUN_SGLANG: ${{ inputs.run-sglang }}
-          SGLANG_OUTCOME: ${{ steps.sglang.outcome }}
-          SGLANG_COMPLETED: ${{ steps.sglang.outputs.completed }}
+          CHECKS: >-
+            vllm:${{ inputs.run-vllm }}:${{ steps.vllm.outcome }}:${{ steps.vllm.outputs.completed }}
+            sglang:${{ inputs.run-sglang }}:${{ steps.sglang.outcome }}:${{ steps.sglang.outputs.completed }}
         run: |
-          verify() {
-            local suite=$1 enabled=$2 outcome=$3 completed=$4
-            if [[ $enabled != true ]]; then
-              [[ $outcome == skipped ]] || { echo "::error::Disabled suite $suite had outcome '$outcome'." >&2; exit 1; }
-              return 0
-            fi
-            [[ $outcome == success && $completed == true ]] || {
-              echo "::error::$suite did not complete cleanly (outcome='$outcome', completed='$completed')." >&2
-              exit 1
-            }
-          }
-          verify vllm "$RUN_VLLM" "$VLLM_OUTCOME" "$VLLM_COMPLETED"
-          verify sglang "$RUN_SGLANG" "$SGLANG_OUTCOME" "$SGLANG_COMPLETED"
+          for entry in $CHECKS; do
+            IFS=: read -r suite enabled outcome completed <<< "$entry"
+            expect=$([[ $enabled == true ]] && echo success:true || echo skipped:)
+            [[ $outcome:$completed == "$expect" ]] || { echo "::error::$suite: got $outcome:$completed, expected $expect." >&2; exit 1; }
+          done
 
   npu:
     if: inputs.run-rust || inputs.run-vllm || inputs.run-sglang
     runs-on: furiosa-opt-models-rngd8-container
     container:
       image: ${{ inputs.image }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
+      credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     timeout-minutes: 90
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
+        with: {ref: '${{ inputs.ref }}'}
       - name: Verify RNGD chips
-        env:
-          SCOPE: ${{ inputs.scope }}
+        env: {SCOPE: '${{ inputs.scope }}'}
         run: |
-          if [[ ! $SCOPE =~ ^(pr|nightly)$ ]]; then
-            echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2
-            exit 1
-          fi
-          shopt -s nullglob
-          chips=0
-          for dev in /dev/rngd/npu*mgmt; do
-            if [[ ${dev##*/} =~ ^npu[0-9]+mgmt$ ]]; then chips=$((chips + 1)); fi
-          done
-          if (( chips < 8 )); then
-            echo "::error::Expected at least 8 RNGD management devices under /dev/rngd, found $chips." >&2
-            exit 1
-          fi
-      - name: Install SDK
+          [[ $SCOPE =~ ^(pr|nightly)$ ]] || { echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2; exit 1; }
+          shopt -s nullglob extglob
+          devs=(/dev/rngd/npu+([0-9])mgmt)
+          (( ${#devs[@]} >= 8 )) || { echo "::error::Expected at least 8 RNGD devices under /dev/rngd, found ${#devs[@]}." >&2; exit 1; }
+      - name: Install SDK and nextest
         if: inputs.run-rust
-        uses: ./.github/actions/build/toolchain
-        with:
-          sdk-source: ${{ inputs.sdk-source }}
-      - name: Set up nextest
-        if: inputs.run-rust
-        uses: ./.github/actions/build/nextest
+        uses: ./.github/actions/setup/toolchain
+        with: {sdk-source: '${{ inputs.sdk-source }}', nextest: 'true'}
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
-        with:
-          python-version: '3.11'
-          activate-environment: true
-          enable-cache: false
+        with: {python-version: '3.11', activate-environment: true, enable-cache: false}
       - name: Fetch checkpoints
-        uses: ./.github/actions/test/checkpoints
+        uses: ./.github/actions/setup/checkpoints
       - name: Fetch ancillary framework test checkpoints
         if: inputs.run-vllm || inputs.run-sglang
         run: |
           # Prefetch hardcoded framework test pins so parallel pytest workers can run with HF_HUB_OFFLINE=1.
-          uvx --from huggingface-hub hf download unsloth/gemma-4-12b-it-NVFP4 \
-            --revision b1f649734b34aa5575b03d186abd1b9be3d0d5c4
-          uvx --from huggingface-hub hf download tomaarsen/Qwen3-Reranker-0.6B-seq-cls \
-            --revision 6a5829f5079c66e78d911e06fe21931cc00232f7
-          uvx --from huggingface-hub hf download furiosa-ai/Qwen3-8B-FP8 \
-            --revision 7219d1f03ad971c5bff7d3310c6b16a5882809f9 --include 'config.json'
-          uvx --from huggingface-hub hf download mistralai/Mistral-7B-v0.1 \
-            --revision 27d67f1b5f57dc0953326b2601d68371d40ea8da --include 'config.json' --include 'tokenizer*'
-          uvx --from huggingface-hub hf download hf-internal-testing/tiny-random-MambaForCausalLM \
-            --revision 37d9497313482d89fc4fdd3f5f12163a1f12be7a --include 'config.json'
+          uvx --from huggingface-hub hf download unsloth/gemma-4-12b-it-NVFP4 --revision b1f649734b34aa5575b03d186abd1b9be3d0d5c4
+          uvx --from huggingface-hub hf download tomaarsen/Qwen3-Reranker-0.6B-seq-cls --revision 6a5829f5079c66e78d911e06fe21931cc00232f7
+          uvx --from huggingface-hub hf download furiosa-ai/Qwen3-8B-FP8 --revision 7219d1f03ad971c5bff7d3310c6b16a5882809f9 --include 'config.json'
+          uvx --from huggingface-hub hf download mistralai/Mistral-7B-v0.1 --revision 27d67f1b5f57dc0953326b2601d68371d40ea8da --include 'config.json' --include 'tokenizer*'
+          uvx --from huggingface-hub hf download hf-internal-testing/tiny-random-MambaForCausalLM --revision 37d9497313482d89fc4fdd3f5f12163a1f12be7a --include 'config.json'
       - name: Download Rust test archive from S3
         if: inputs.run-rust && inputs.archive-source == 's3'
         run: >-
@@ -178,8 +115,7 @@ jobs:
       - name: Download Rust test archive
         if: inputs.run-rust && inputs.archive-source == 'artifact'
         uses: actions/download-artifact@v4
-        with:
-          name: build-rust
+        with: {name: build-rust}
       - name: Install numpy for Rust binding tests
         if: inputs.run-rust
         run: |
@@ -189,87 +125,42 @@ jobs:
         id: wheels
         if: inputs.run-vllm || inputs.run-sglang
         uses: actions/download-artifact@v4
-        with:
-          name: build-wheel
-          path: products
+        with: {name: build-wheel, path: products}
       - name: Run Rust NPU tests
         id: rust
         if: inputs.run-rust
         timeout-minutes: 20
-        env:
-          FURIOSA_OPT_PROFILE: info
+        env: {FURIOSA_OPT_PROFILE: info}
         run: |
-          libdir=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
-          pyhome=$(python -c 'import sys; print(sys.base_prefix)')
-          purelib=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-          export LD_LIBRARY_PATH="${libdir}:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
+          IFS='|' read -r libdir pyhome purelib < <(python -c 'import sys, sysconfig; print(sysconfig.get_config_var("LIBDIR"), sys.base_prefix, sysconfig.get_path("purelib"), sep="|")')
+          export LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
           cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . --test-threads 10
-          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
+          echo "completed=true" >> "$GITHUB_OUTPUT"
       - name: Run vLLM NPU tests
         id: vllm
         if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
         timeout-minutes: 35
-        env:
-          SCOPE: ${{ inputs.scope }}
-          HF_HUB_OFFLINE: '1'
-          UV_TORCH_BACKEND: cpu
-          UV_PRERELEASE: if-necessary-or-explicit
-        run: |
-          uv venv --python 3.11 .venv-vllm
-          uv pip install --python .venv-vllm/bin/python products/furiosa_opt_engine-*.whl \
-            "$(compgen -G 'products/furiosa_opt_vllm-*.whl')[test]"
-          export PATH="$PWD/.venv-vllm/bin:$PATH"
-          flags=()
-          if [[ $SCOPE == nightly ]]; then flags=(--all-models); fi
-          pytest -n 10 --max-worker-restart=0 --dist loadgroup --durations=15 \
-            "${flags[@]}" integrations/furiosa-opt-vllm/tests/npu
-          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/setup/python-suite
+        with: {framework: vllm, suite: npu, scope: '${{ inputs.scope }}'}
       - name: Run SGLang NPU tests
         id: sglang
         if: ${{ !cancelled() && inputs.run-sglang && steps.wheels.outcome == 'success' }}
         timeout-minutes: 35
-        env:
-          SCOPE: ${{ inputs.scope }}
-          HF_HUB_OFFLINE: '1'
-          UV_TORCH_BACKEND: cpu
-          UV_PRERELEASE: allow
-        run: |
-          uv venv --python 3.11 .venv-sglang
-          uv pip install --python .venv-sglang/bin/python products/furiosa_opt_engine-*.whl \
-            "$(compgen -G 'products/furiosa_opt_sglang-*.whl')[test]"
-          export PATH="$PWD/.venv-sglang/bin:$PATH"
-          flags=()
-          if [[ $SCOPE == nightly ]]; then flags=(--all-models); fi
-          pytest -n 10 --max-worker-restart=0 --dist loadgroup --durations=15 \
-            "${flags[@]}" integrations/furiosa-opt-sglang/tests/npu
-          printf 'completed=true\n' >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/setup/python-suite
+        with: {framework: sglang, suite: npu, scope: '${{ inputs.scope }}'}
       - name: Verify enabled NPU suites completed
         if: ${{ !cancelled() }}
         env:
-          RUN_RUST: ${{ inputs.run-rust }}
-          RUST_OUTCOME: ${{ steps.rust.outcome }}
-          RUST_COMPLETED: ${{ steps.rust.outputs.completed }}
-          RUN_VLLM: ${{ inputs.run-vllm }}
-          VLLM_OUTCOME: ${{ steps.vllm.outcome }}
-          VLLM_COMPLETED: ${{ steps.vllm.outputs.completed }}
-          RUN_SGLANG: ${{ inputs.run-sglang }}
-          SGLANG_OUTCOME: ${{ steps.sglang.outcome }}
-          SGLANG_COMPLETED: ${{ steps.sglang.outputs.completed }}
+          CHECKS: >-
+            rust:${{ inputs.run-rust }}:${{ steps.rust.outcome }}:${{ steps.rust.outputs.completed }}
+            vllm:${{ inputs.run-vllm }}:${{ steps.vllm.outcome }}:${{ steps.vllm.outputs.completed }}
+            sglang:${{ inputs.run-sglang }}:${{ steps.sglang.outcome }}:${{ steps.sglang.outputs.completed }}
         run: |
-          verify() {
-            local suite=$1 enabled=$2 outcome=$3 completed=$4
-            if [[ $enabled != true ]]; then
-              [[ $outcome == skipped ]] || { echo "::error::Disabled suite $suite had outcome '$outcome'." >&2; exit 1; }
-              return 0
-            fi
-            [[ $outcome == success && $completed == true ]] || {
-              echo "::error::$suite did not complete cleanly (outcome='$outcome', completed='$completed')." >&2
-              exit 1
-            }
-          }
-          verify rust "$RUN_RUST" "$RUST_OUTCOME" "$RUST_COMPLETED"
-          verify vllm "$RUN_VLLM" "$VLLM_OUTCOME" "$VLLM_COMPLETED"
-          verify sglang "$RUN_SGLANG" "$SGLANG_OUTCOME" "$SGLANG_COMPLETED"
+          for entry in $CHECKS; do
+            IFS=: read -r suite enabled outcome completed <<< "$entry"
+            expect=$([[ $enabled == true ]] && echo success:true || echo skipped:)
+            [[ $outcome:$completed == "$expect" ]] || { echo "::error::$suite: got $outcome:$completed, expected $expect." >&2; exit 1; }
+          done
 
   run:
     needs: [cpu, npu]

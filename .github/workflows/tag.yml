@@ -11,9 +11,9 @@ jobs:
       cache-write: true
     secrets: inherit
 
-  publish:
+  release-wheel:
     needs: build
-    uses: ./.github/workflows/publish.yml
+    uses: ./.github/workflows/release-wheel.yml
     permissions: {actions: read, contents: write}
     with:
       ref: ${{ github.sha }}

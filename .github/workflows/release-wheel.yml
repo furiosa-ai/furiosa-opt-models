@@ -1,4 +1,4 @@
-name: publish
+name: release-wheel
 
 on:
   workflow_call:

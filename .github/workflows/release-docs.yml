@@ -1,4 +1,4 @@
-name: deploy
+name: release-docs
 
 on:
   workflow_call:
@@ -22,18 +22,17 @@ jobs:
       # Only trusted scheduled runs supply the docs' verification date.
       - name: Download nightly summary
         shell: bash
-        run: |
-          if [ "$CURRENT_SUMMARY" = true ] && gh run download "$GITHUB_RUN_ID" --name nightly-summary --dir docs/theme/data; then
-            exit 0
-          fi
-          runs="$(gh run list --workflow ci.yml --event schedule --branch main --status completed \
-              --limit 10 --json databaseId --jq '.[].databaseId')"
-          for run in $runs; do
-            if gh run download "$run" --name nightly-summary --dir docs/theme/data; then break; fi
-          done
         env:
           CURRENT_SUMMARY: ${{ inputs.current-summary }}
           GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ $CURRENT_SUMMARY == true ]] && gh run download "$GITHUB_RUN_ID" --name nightly-summary --dir docs/theme/data; then
+            exit 0
+          fi
+          for run in $(gh run list --workflow ci.yml --event schedule --branch main --status completed \
+            --limit 10 --json databaseId --jq '.[].databaseId'); do
+            if gh run download "$run" --name nightly-summary --dir docs/theme/data; then break; fi
+          done
       - name: Build documentation site
         run: uv run --only-group dev mkdocs build --strict
       - name: Download Rust reference
