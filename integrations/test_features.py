@@ -6,6 +6,7 @@ witness verifier; installed framework suites run that verifier against their own
 
 import ast
 import itertools
+import json
 from pathlib import Path
 from typing import Final, Literal
 
@@ -13,6 +14,7 @@ import pytest
 from integrations.features import (
     QUANTIZED_FEATURE,
     WHEN,
+    CollectedItem,
     Support,
     When,
     assert_quantized_witnesses,
@@ -21,6 +23,7 @@ from integrations.features import (
     mark_unsupported,
     parse_features,
     parse_when,
+    quantized_rows,
 )
 
 pytestmark = pytest.mark.cpu
@@ -377,6 +380,41 @@ def test_covers_every_feature(framework: str) -> None:
     assert not missing + unknown + unwitnessed, "\n".join(missing + unknown + unwitnessed)
 
 
+def test_quantized_rows_reads_inventory_dynamically(tmp_path: Path) -> None:
+    """Required quantized witnesses derive from `inventory.json` without hardcoded model IDs."""
+    current = quantized_rows()
+    assert current, "Expected at least one quantized model in docs/models/inventory.json"
+    assert "Qwen/Qwen3-0.6B" not in current
+
+    custom = tmp_path / "inventory.json"
+    _ = custom.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"id": "example/bf16-model"},
+                    {"id": "example/fp8-model", "quantization": {"weights": ["FP8"]}},
+                    {"id": "example/nvfp4-model", "quantization": {"weights": ["NVFP4"]}},
+                ]
+            }
+        )
+    )
+    assert quantized_rows(custom) == frozenset({"example/fp8-model", "example/nvfp4-model"})
+
+    partial = [
+        CollectedItem("test_greedy", "t::bf16", "example/bf16-model", False, (), False),
+        CollectedItem(
+            "test_greedy",
+            "t::fp8",
+            "example/fp8-model",
+            True,
+            (QUANTIZED_FEATURE,),
+            False,
+        ),
+    ]
+    with pytest.raises(AssertionError, match="example/nvfp4-model"):
+        assert_quantized_witnesses(partial, "test_greedy", inventory_path=custom)
+
+
 def test_collect_nightly_catches_dropped_or_misapplied_quantized_rows(tmp_path: Path) -> None:
     """Real pytest collection verification catches filtered quantized rows and marked BF16 rows."""
     suite = tmp_path / "suite"
@@ -384,18 +422,18 @@ def test_collect_nightly_catches_dropped_or_misapplied_quantized_rows(tmp_path: 
     _ = (suite / "pyproject.toml").write_text(
         "[tool.pytest.ini_options]\nmarkers = [\"feature(name, when='supported'): feature\"]\n"
     )
-    rows_code = """
+    rows: list[dict[str, object]] = [
+        {"id": "Qwen/Qwen3-0.6B"},
+        *(
+            {"id": model_id, "quantization": {"weights": ["FP8"]}}
+            for model_id in sorted(quantized_rows())
+        ),
+    ]
+    rows_code = f"""
 import pytest
 from integrations.features import mark_unsupported
 
-ROWS = [
-    {"id": "Qwen/Qwen3-0.6B"},
-    {"id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "quantization": {"weights": ["NVFP4"]}},
-    {
-        "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
-        "quantization": {"weights": ["FP8"]},
-    },
-]
+ROWS = {rows!r}
 
 def row_param(row):
     marks = (
@@ -460,18 +498,15 @@ def test_rejects_ineligible_witnesses(tmp_path: Path) -> None:
         'import pytest\n@pytest.mark.feature("Text generation")\ndef test_greedy(row): pass\n'
     )
 
+    quantized_ids = sorted(quantized_rows())
+    quantized_entries = [
+        {"id": model_id, "quantization": {"weights": ["FP8"]}} for model_id in quantized_ids
+    ]
     base_conftest = """
 import pytest
 from integrations.features import mark_unsupported
 
-ROWS = [
-    {bf16_row},
-    {{"id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "quantization": {{"weights": ["NVFP4"]}}}},
-    {{
-        "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
-        "quantization": {{"weights": ["FP8"]}},
-    }},
-]
+ROWS = [{bf16_row}, *{quantized_entries}]
 
 def row_param(row):
     if row is None:
@@ -495,6 +530,7 @@ def pytest_collection_modifyitems(items):
     _ = conftest.write_text(
         base_conftest.format(
             bf16_row='{"id": "Qwen/Qwen3-0.6B"}',
+            quantized_entries=repr(quantized_entries),
             extra_marks=(
                 'if row.get("quantization"):\n'
                 '        marks.append(pytest.mark.skipif(True, reason="off"))'
@@ -508,8 +544,9 @@ def pytest_collection_modifyitems(items):
     _ = conftest.write_text(
         base_conftest.format(
             bf16_row='{"id": "Qwen/Qwen3-0.6B"}',
+            quantized_entries=repr(quantized_entries),
             extra_marks=(
-                'if row["id"] == "nvidia/Llama-3.1-8B-Instruct-NVFP4":\n'
+                f'if row["id"] == {quantized_ids[0]!r}:\n'
                 '        marks.append(pytest.mark.xfail(run=False, reason="off"))'
             ),
         )
@@ -521,6 +558,7 @@ def pytest_collection_modifyitems(items):
     _ = conftest.write_text(
         base_conftest.format(
             bf16_row="None",
+            quantized_entries=repr(quantized_entries),
             extra_marks="",
         )
     )

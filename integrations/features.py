@@ -6,19 +6,14 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Final, Literal, NamedTuple, cast, get_args
+from typing import Final, Literal, NamedTuple, cast, final, get_args
 from xml.etree import ElementTree
 
 import pytest
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[1]
+INVENTORY_PATH: Final = REPO_ROOT / "docs/models/inventory.json"
 QUANTIZED_FEATURE: Final = "Quantized checkpoints (FP8, NVFP4)"
-REQUIRED_QUANTIZED_ROWS: Final = frozenset(
-    {
-        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
-        "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
-    }
-)
 
 When = Literal["supported", "unsupported", "always"]
 WHEN: Final[frozenset[When]] = frozenset(get_args(When))
@@ -43,28 +38,39 @@ class CollectedItem(NamedTuple):
     skipped: bool
 
 
-_COLLECT_SCRIPT: Final = """
-import json
-import sys
-from pathlib import Path
-
-import pytest
-
-output = Path(sys.argv[1])
-records = []
+def _inventory_models(inventory_path: Path = INVENTORY_PATH) -> list[dict[str, object]]:
+    inventory = cast("dict[str, object]", json.loads(inventory_path.read_text()))
+    return cast("list[dict[str, object]]", inventory["models"])
 
 
+def quantized_rows(inventory_path: Path = INVENTORY_PATH) -> frozenset[str]:
+    """Inventory checkpoint IDs that declare a quantization configuration."""
+    return frozenset(
+        row_id
+        for row in _inventory_models(inventory_path)
+        if row.get("quantization") and isinstance((row_id := row.get("id")), str)
+    )
+
+
+@final
 class _Collector:
+    def __init__(self) -> None:
+        self.records: list[dict[str, object]] = []
+
     @pytest.hookimpl(trylast=True)
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         for item in session.items:
-            callspec = getattr(item, "callspec", None)
-            params = callspec.params if callspec is not None else {}
+            params: Mapping[str, object] = (
+                item.callspec.params
+                if isinstance(item, pytest.Function) and hasattr(item, "callspec")
+                else {}
+            )
             row = params.get("row")
-            if not isinstance(row, dict):
+            if not isinstance(row, Mapping):
                 row = params.get("server")
-            row_id = row.get("id") if isinstance(row, dict) else None
-            quantized = bool(row.get("quantization")) if isinstance(row, dict) else False
+            row_map = cast("Mapping[str, object]", row) if isinstance(row, Mapping) else None
+            row_id = row_map.get("id") if row_map is not None else None
+            quantized = bool(row_map.get("quantization")) if row_map is not None else False
             marks = [
                 mark.args[0]
                 for mark in item.iter_markers("feature")
@@ -73,14 +79,11 @@ class _Collector:
             skipped = (
                 item.get_closest_marker("skip") is not None
                 or item.get_closest_marker("skipif") is not None
-                or any(
-                    mark.kwargs.get("run") is False
-                    for mark in item.iter_markers("xfail")
-                )
+                or any(mark.kwargs.get("run") is False for mark in item.iter_markers("xfail"))
             )
-            records.append(
+            self.records.append(
                 {
-                    "name": getattr(item, "originalname", item.name),
+                    "name": item.originalname if isinstance(item, pytest.Function) else item.name,
                     "nodeid": item.nodeid,
                     "row_id": row_id if isinstance(row_id, str) else None,
                     "quantized": quantized,
@@ -90,11 +93,16 @@ class _Collector:
             )
 
 
-code = pytest.main(["--collect-only", "-q", *sys.argv[2:]], plugins=[_Collector()])
-if code != 0:
-    raise SystemExit(code)
-output.write_text(json.dumps(records))
-"""
+def _collect_main(argv: Sequence[str]) -> int:
+    if not argv:
+        raise SystemExit("usage: python -m integrations.features <output.json> [pytest args...]")
+    output = Path(argv[0])
+    collector = _Collector()
+    code = int(pytest.main(["--collect-only", "-q", *argv[1:]], plugins=[collector]))
+    if code != 0:
+        return code
+    _ = output.write_text(json.dumps(collector.records))
+    return 0
 
 
 def parse_when(value: object) -> When:
@@ -176,9 +184,11 @@ def collect_nightly(
         for key, value in os.environ.items()
         if key not in {"PYTEST_XDIST_WORKER", "PYTEST_CURRENT_TEST", "PYTEST_ADDOPTS"}
     }
-    if cwd != REPO_ROOT:
-        existing = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{existing}{os.pathsep}{REPO_ROOT}" if existing else str(REPO_ROOT)
+    repo = str(REPO_ROOT)
+    existing = env.get("PYTHONPATH", "")
+    entries = existing.split(os.pathsep) if existing else []
+    if repo not in entries:
+        env["PYTHONPATH"] = os.pathsep.join((*entries, repo))
     integrations_root = (REPO_ROOT / "integrations").resolve()
     under_integrations = bool(targets) and all(
         (cwd / target).resolve().is_relative_to(integrations_root) for target in targets
@@ -189,8 +199,8 @@ def collect_nightly(
     result = subprocess.run(
         [
             sys.executable,
-            "-c",
-            _COLLECT_SCRIPT,
+            "-m",
+            "integrations.features",
             str(output),
             *extra_args,
             *(str(t) for t in targets),
@@ -222,7 +232,12 @@ def collect_nightly(
     return items
 
 
-def assert_quantized_witnesses(items: Sequence[CollectedItem], test_name: str) -> None:
+def assert_quantized_witnesses(
+    items: Sequence[CollectedItem],
+    test_name: str,
+    *,
+    inventory_path: Path = INVENTORY_PATH,
+) -> None:
     """Assert `test_name` collects eligible quantized rows and a BF16 inventory control.
 
     Verifies pytest collection and mark wiring only, not device execution.
@@ -245,18 +260,15 @@ def assert_quantized_witnesses(items: Sequence[CollectedItem], test_name: str) -
         and QUANTIZED_FEATURE in item.features
         and item.row_id is not None
     }
-    assert REQUIRED_QUANTIZED_ROWS <= quantized_ids, (
+    required = quantized_rows(inventory_path)
+    assert required, f"No quantized models defined in {inventory_path}"
+    assert required <= quantized_ids, (
         f"{test_name}: missing quantized witnesses "
-        f"{sorted(REQUIRED_QUANTIZED_ROWS - quantized_ids)} (got {sorted(quantized_ids)})"
+        f"{sorted(required - quantized_ids)} (got {sorted(quantized_ids)})"
     )
-    inventory = cast(
-        "dict[str, object]",
-        json.loads((REPO_ROOT / "docs/models/inventory.json").read_text()),
-    )
-    models = cast("list[dict[str, object]]", inventory["models"])
     nonquantized = {
         row_id
-        for row in models
+        for row in _inventory_models(inventory_path)
         if not row.get("quantization") and isinstance((row_id := row.get("id")), str)
     }
     bf16_items = [item for item in matched if item.row_id in nonquantized]
@@ -272,3 +284,7 @@ def assert_quantized_witnesses(items: Sequence[CollectedItem], test_name: str) -
     assert not wrongly_marked, (
         f"{test_name}: BF16 items unexpectedly carry {QUANTIZED_FEATURE}: {wrongly_marked}"
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(_collect_main(sys.argv[1:]))

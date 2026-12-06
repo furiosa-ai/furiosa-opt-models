@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
-from conftest import leased_llm, visible_chips
-from integrations import chips
+from conftest import bind_chips, leased_llm, revision_of
+from integrations.conftest import open_chips
 
 if TYPE_CHECKING:
     import torch
@@ -23,7 +23,9 @@ pytestmark = pytest.mark.filterwarnings(
 # theirs yet, so the inventory lists none of them for media.
 ENCODERS = [
     pytest.param(
-        "unsloth/gemma-4-12b-it-NVFP4", "b1f649734b34aa5575b03d186abd1b9be3d0d5c4", id="gemma4"
+        "unsloth/gemma-4-12b-it-NVFP4",
+        revision_of("unsloth/gemma-4-12b-it-NVFP4"),
+        id="gemma4",
     )
 ]
 QUESTIONS = {
@@ -124,7 +126,7 @@ def test_encoder_embeds_each_item_as_transformers_does(
             )
             return host(vision), host(audio)
 
-        with chips.open(1) as held, visible_chips(held):
+        with open_chips(1) as held, bind_chips(held):
             try:
                 return run()
             finally:

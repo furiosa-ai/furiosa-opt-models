@@ -139,5 +139,30 @@
       "forward": "mistral_7b_v0_3_forward",
       "download": ["*.json", "*.safetensors", "*.model"]
     }
+  ],
+  "fixtures": [
+    {
+      "id": "unsloth/gemma-4-12b-it-NVFP4",
+      "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"
+    },
+    {
+      "id": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
+      "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7"
+    },
+    {
+      "id": "furiosa-ai/Qwen3-8B-FP8",
+      "revision": "7219d1f03ad971c5bff7d3310c6b16a5882809f9",
+      "download": ["config.json"]
+    },
+    {
+      "id": "mistralai/Mistral-7B-v0.1",
+      "revision": "27d67f1b5f57dc0953326b2601d68371d40ea8da",
+      "download": ["config.json", "tokenizer*"]
+    },
+    {
+      "id": "hf-internal-testing/tiny-random-MambaForCausalLM",
+      "revision": "37d9497313482d89fc4fdd3f5f12163a1f12be7a",
+      "download": ["config.json"]
+    }
   ]
 }

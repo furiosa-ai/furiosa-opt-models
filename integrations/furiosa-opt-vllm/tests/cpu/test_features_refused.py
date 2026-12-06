@@ -37,7 +37,7 @@ def test_refuses_multimodal(tmp_path: Path) -> None:
     engine lists only its media encoder; a load of the media encoder alone is admitted."""
     AutoConfig.from_pretrained(
         "unsloth/gemma-4-12b-it-NVFP4",
-        revision="b1f649734b34aa5575b03d186abd1b9be3d0d5c4",
+        revision=revision_of("unsloth/gemma-4-12b-it-NVFP4"),
     ).save_pretrained(tmp_path)
     checkpoint = engine.Checkpoint(tmp_path)
     with pytest.raises(NotImplementedError, match="a media encoder loads alone"):
@@ -74,7 +74,7 @@ def test_refuses_lora_settings(served: Path, option: str, value: object) -> None
     [
         (
             "furiosa-ai/Qwen3-8B-FP8",
-            "7219d1f03ad971c5bff7d3310c6b16a5882809f9",
+            revision_of("furiosa-ai/Qwen3-8B-FP8"),
             None,
             NO_ADAPTER.format("8B"),
         ),

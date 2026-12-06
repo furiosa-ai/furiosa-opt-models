@@ -11,7 +11,10 @@ _INVENTORY: Final = cast(
 )
 _REVISIONS: Final[dict[str, str]] = {
     cast("str", row["id"]): cast("str", row["revision"])
-    for row in cast("list[dict[str, object]]", _INVENTORY["models"])
+    for row in (
+        *cast("list[dict[str, object]]", _INVENTORY["models"]),
+        *cast("list[dict[str, object]]", _INVENTORY.get("fixtures", [])),
+    )
 }
 
 

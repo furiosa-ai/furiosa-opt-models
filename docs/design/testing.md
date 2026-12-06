@@ -49,17 +49,15 @@ A test covers only:
 - A contract with an outside party: hardware, compiler, framework, checkpoint format.
 - Numerical agreement with a reference.
 
-### Lowest layer and O(M) + O(F) factorization
+### Scope
 
-Test each property at the lowest surface where a caller observes it, and keep model coverage orthogonal to serving feature coverage so suite cost grows as `O(M) + O(F)` rather than `O(M × F)`.
+Test each property at the lowest surface where a caller observes it, named for the guarantee (`test_prefix_cache`), and keep model coverage orthogonal to serving feature coverage so suite cost grows as `O(M) + O(F)` rather than `O(M × F)`.
 
 | Layer | Scaling | Scope |
 | --- | --- | --- |
 | Engine forward table | `O(M)` | Every inventory checkpoint verified once against its reference |
 | Framework adapter smoke | Signatures on PR, `O(M)` on nightly | One representative per unique `(architecture, quantization, serve-flags)` signature by default; every inventory checkpoint with `--all-models` |
 | Framework feature contracts | `O(F)` | One witness checkpoint per feature, or one per distinct kernel precision path (BF16, FP8, NVFP4) where execution paths differ |
-
-Test at the narrowest surface a caller can observe, named for the guarantee (`test_prefix_cache`).
 
 | Contract | Surface |
 | --- | --- |
@@ -69,14 +67,10 @@ Test at the narrowest surface a caller can observe, named for the guarantee (`te
 | Parallelism limits | Startup, in [`test_parallelism_config.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/tests/cpu/test_parallelism_config.py) |
 | Cache transfers | Copy hooks, in [`test_cache.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/tests/npu/test_cache.py) |
 
+Write one generic parameterized contract over a data table rather than duplicating per-model or per-option test functions: adding a checkpoint to `docs/models/inventory.json` (served `models` or ancillary `fixtures`) or a refusal case to a table extends coverage without boilerplate test code.
 Use real hardware and the pinned framework version, because a mock shares the code's wrong assumptions.
 
-### Generic contract functions over data tables
-
-Write one generic parameterized contract function over a data table rather than duplicating per-model or per-option test functions.
-Adding a checkpoint to the inventory or a refusal case to a table extends coverage without adding boilerplate test code.
-
-### MECE CPU and NPU split
+### Layout
 
 A Rust unit test sits inline, in a `#[cfg(test)] mod tests { ... }` of the file that owns the behavior.
 Do not add a `tests.rs`, a `tests/` directory or a `#[path]` module for it; a test file of its own is for an integration test that exercises a public boundary across modules or crates.
@@ -86,18 +80,18 @@ Every framework integration suite splits its tests into two mutually exclusive, 
 - `tests/cpu/`: host-only contracts (admission, config refusals, batching, scheduling, host sampling) that never open an RNGD device and run on zero-chip CPU runners.
 - `tests/npu/`: hardware contracts that open RNGD devices and run on accelerator runners.
 
-Framework-agnostic `furiosa_opt_engine` wheel CPU tests live in `crates/furiosa-opt-engine/python/tests/` and run alongside plugin CPU suites in `test / cpu`.
+Public exports of the installed `furiosa_opt_engine` wheel are checked against its type stubs at build time by `mypy.stubtest` (Level 1/2), so they need no separate Python export test.
 Optional plugin dependencies required by feature tests (such as diffusion, Mooncake, or NIXL extras) belong in each plugin's `[project.optional-dependencies].test` so adding a feature needs no CI workflow edits.
 Shared test infrastructure lives in `integrations/test_*.py` and enforces that no integration test file falls outside those roots or duplicates basenames across `cpu/` and `npu/`.
 
-### Topology-derived dynamic chip leasing
+### Hardware
 
 Never annotate tests with static chip-count marks or statically partition chips per worker.
 Rust device tests open hardware through `furiosa_opt_models::tests::open` (exposed under the `test-support` feature for downstream crates), queueing behind the shared host FIFO gate until the requested topology is free.
-Each Python launch choke point derives the required chip count directly from the launch topology (`tp * dp`, plus separate draft-model chips when placed apart) and opens free chips dynamically through `chips.open` (`integrations/chips.py`) using kernel-managed `flock` locks over the same FIFO gate and per-chip lock pool.
+Each Python launch choke point derives the required chip count directly from the launch topology (`tp * dp`, plus separate draft-model chips when placed apart) and opens free chips dynamically through `open_chips` (`integrations/conftest.py`) using kernel-managed `flock` locks over the same FIFO gate and per-chip lock pool.
 Leased chips are bound through `FURIOSA_VISIBLE_CHIPS` for the launch and released only after the process tree exits; if a worker dies abruptly, the kernel releases its locks automatically.
 
-### Assert against an oracle
+### Oracles { #assert-against-an-oracle }
 
 Never compare with a recording of our own output, or re-implement the code under test.
 `adds_elementwise` computes the expected sum on the host in `f32`.
@@ -111,7 +105,7 @@ Tolerances are chosen for each comparison, not fitted to past runs:
 - Require exact greedy tokens across batch compositions only under the invariant option.
 - Adaptive-path numerical comparisons need an independent, quantization-matched reference and a tolerance justified for that comparison.
 
-### Pin each rejection
+### Rejections
 
 Each way to be refused gets its own case asserting the kind and the reason.
 

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from vllm.config import PoolerConfig
 
 FRAME = "tomaarsen/Qwen3-Reranker-0.6B-seq-cls"
-FRAME_REVISION = "6a5829f5079c66e78d911e06fe21931cc00232f7"
+FRAME_REVISION = revision_of(FRAME)
 """A converted reranker: its configuration and tokenizer frame each synthetic classifier."""
 DECODER = "Qwen/Qwen3-Reranker-0.6B"
 DECODER_REVISION = "e61197ed45024b0ed8a2d74b80b4d909f1255473"

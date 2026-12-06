@@ -6,10 +6,10 @@ import sys
 
 
 def _run_isolated(mode: str, timeout: int) -> None:
-    from integrations import chips
+    from integrations.conftest import open_chips, visible_chips
 
-    with chips.open(1) as held:
-        env = os.environ | {"FURIOSA_VISIBLE_CHIPS": chips.visible(held)}
+    with open_chips(1) as held:
+        env = os.environ | {"FURIOSA_VISIBLE_CHIPS": visible_chips(held)}
         _ = subprocess.run([sys.executable, __file__, mode], env=env, check=True, timeout=timeout)
 
 

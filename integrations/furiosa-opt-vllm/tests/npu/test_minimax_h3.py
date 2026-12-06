@@ -25,7 +25,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from integrations import chips
+from integrations.conftest import open_chips, visible_chips
 from torch import nn
 
 from furiosa_opt_vllm.omni.transformer import prepare_transformer
@@ -202,8 +202,8 @@ def h3_distributed(
                     "H3 requires four distinct nonnegative FURIOSA_VISIBLE_CHIPS", pytrace=False
                 )
         else:
-            leased = stack.enter_context(chips.open(4))
-            environment.setenv("FURIOSA_VISIBLE_CHIPS", chips.visible(leased))
+            leased = stack.enter_context(open_chips(4))
+            environment.setenv("FURIOSA_VISIBLE_CHIPS", visible_chips(leased))
         stack.enter_context(patch.object(vllm.platforms, "_current_platform", CpuPlatform()))
         stack.enter_context(patch.object(vllm_omni.platforms, "_current_omni_platform", Platform()))
         stack.enter_context(patch.object(mem_utils, "current_platform", Platform()))

@@ -1,7 +1,11 @@
 import hashlib
 import json
 import os
-from collections.abc import Mapping, Sequence
+import re
+import sys
+import time
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePath
 from typing import Final, TypeVar, cast
 
@@ -9,6 +13,11 @@ import pytest
 from integrations import reference as _reference
 
 _ORDER_PLUGIN: Final = "furiosa-group-order"
+_CHIP_NODE: Final = re.compile(r"^npu([0-9]+)mgmt$")
+_DEFAULT_DEVICES: Final = Path("/dev/rngd")
+_DEFAULT_POOL: Final = Path("/tmp/furiosa-rngd-pool")
+_DEFAULT_GATE: Final = Path("/tmp/furiosa-rngd-gate.lock")
+_POLL_SECONDS: Final = 0.05
 RowT = TypeVar("RowT", bound=Mapping[str, object])
 
 _all_models = False
@@ -176,3 +185,93 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             continue
         if (name := _group(item)) is not None:
             item.add_marker(pytest.mark.xdist_group(name))
+
+
+def installed_chips(devices: Path = _DEFAULT_DEVICES) -> tuple[int, ...]:
+    """Numerically sorted chip indices exposed under `devices` (default `/dev/rngd`)."""
+    if not devices.is_dir():
+        return ()
+    return tuple(
+        sorted(
+            int(match.group(1))
+            for entry in devices.iterdir()
+            if (match := _CHIP_NODE.match(entry.name))
+        )
+    )
+
+
+def visible_chips(chips: Sequence[int]) -> str:
+    """Format leased chip indices for `FURIOSA_VISIBLE_CHIPS`."""
+    return ",".join(map(str, chips))
+
+
+@contextmanager
+def open_chips(
+    count: int,
+    *,
+    devices: Path = _DEFAULT_DEVICES,
+    pool: Path = _DEFAULT_POOL,
+    gate: Path | None = None,
+    timeout: float = 600.0,
+) -> Generator[tuple[int, ...], None, None]:
+    """Open `count` exclusive RNGD chips via FIFO gate + per-chip `flock` locks."""
+    if sys.platform == "win32":
+        raise OSError("RNGD chip leasing requires POSIX flock")
+    import fcntl
+
+    if count < 1:
+        raise ValueError(f"chip count must be at least 1, got {count}")
+
+    available = installed_chips(devices)
+    if len(available) < count:
+        raise RuntimeError(f"need {count} RNGD chips, found {len(available)} in {devices}")
+
+    gate_path = (
+        gate
+        if gate is not None
+        else (_DEFAULT_GATE if pool == _DEFAULT_POOL else pool / "gate.lock")
+    )
+    pool.mkdir(parents=True, exist_ok=True)
+    gate_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with ExitStack() as lease:
+        with gate_path.open("a+b") as gate_file:
+            fcntl.flock(gate_file.fileno(), fcntl.LOCK_EX)
+            held, locks = _acquire(available, count, pool, time.monotonic() + timeout)
+            _ = lease.enter_context(locks)
+
+        yield held
+
+
+def _try_lock(stack: ExitStack, path: Path) -> bool:
+    if sys.platform == "win32":
+        raise OSError("RNGD chip leasing requires POSIX flock")
+    import fcntl
+
+    with ExitStack() as probe:
+        lock = probe.enter_context(path.open("a+b"))
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+
+        _ = stack.enter_context(probe.pop_all())
+        return True
+
+
+def _acquire(
+    available: tuple[int, ...], count: int, pool: Path, deadline: float
+) -> tuple[tuple[int, ...], ExitStack]:
+    while True:
+        with ExitStack() as attempt:
+            held: list[int] = []
+            for chip in available:
+                if _try_lock(attempt, pool / f"chip-{chip}.lock"):
+                    held.append(chip)
+                    if len(held) == count:
+                        return tuple(held), attempt.pop_all()
+
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"timed out waiting for {count} free RNGD chips")
+
+        time.sleep(_POLL_SECONDS)

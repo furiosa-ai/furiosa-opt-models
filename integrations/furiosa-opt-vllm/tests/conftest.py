@@ -21,8 +21,7 @@ from signal import SIGKILL, SIGTERM
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
 
 import pytest
-from integrations import chips
-from integrations.conftest import references_dir
+from integrations.conftest import open_chips, references_dir, visible_chips
 from integrations.features import mark_unsupported
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
@@ -101,9 +100,18 @@ class Row(TypedDict):
     quantization: NotRequired[dict[str, list[str]]]
 
 
+class Fixture(TypedDict):
+    """An ancillary test checkpoint pinned in the inventory."""
+
+    id: str
+    revision: str
+    download: NotRequired[list[str]]
+
+
 class Inventory(TypedDict):
     tasks: dict[str, Task]
     models: list[Row]
+    fixtures: NotRequired[list[Fixture]]
 
 
 # Unknown flags fail the row's tests rather than reach `LLM` unchecked.
@@ -129,7 +137,9 @@ class Options(TypedDict, total=False):
 INVENTORY: Final = TypeAdapter(Inventory).validate_json(
     (Path(__file__).resolve().parents[3] / "docs/models/inventory.json").read_bytes()
 )
-REVISIONS: Final[dict[str, str]] = {row["id"]: row["revision"] for row in INVENTORY["models"]}
+REVISIONS: Final[dict[str, str]] = {
+    row["id"]: row["revision"] for row in (*INVENTORY["models"], *INVENTORY.get("fixtures", ()))
+}
 # A flag's value, where it is JSON.
 JSON: Final = TypeAdapter[JsonValue](JsonValue)
 
@@ -351,10 +361,10 @@ def chips_for_flags(arguments: Sequence[str]) -> int:
 
 
 @contextmanager
-def visible_chips(indices: Sequence[int]) -> Generator[None]:
+def bind_chips(indices: Sequence[int]) -> Generator[None]:
     """Bind `FURIOSA_VISIBLE_CHIPS` to `indices` for the scope and restore the prior value."""
     previous = os.environ.get("FURIOSA_VISIBLE_CHIPS")
-    os.environ["FURIOSA_VISIBLE_CHIPS"] = chips.visible(indices)
+    os.environ["FURIOSA_VISIBLE_CHIPS"] = visible_chips(indices)
     try:
         yield
     finally:
@@ -369,7 +379,7 @@ def leased_llm(*args: Any, **kwargs: Any) -> Generator[LLM]:
     """Run `vllm.LLM` on dynamically leased RNGD chips and release them after shutdown."""
     from vllm import LLM
 
-    with chips.open(chips_for_options(kwargs)) as held, visible_chips(held):
+    with open_chips(chips_for_options(kwargs)) as held, bind_chips(held):
         llm: LLM | None = None
         try:
             llm = LLM(*args, **kwargs)
@@ -383,7 +393,7 @@ def leased_llm(*args: Any, **kwargs: Any) -> Generator[LLM]:
 @contextmanager
 def serve(arguments: list[str], tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
     """The URL of `vllm serve` with `arguments`, on leased chips until its process tree exits."""
-    with chips.open(chips_for_flags(arguments)) as held:
+    with open_chips(chips_for_flags(arguments)) as held:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port: int = probe.getsockname()[1]
@@ -395,7 +405,7 @@ def serve(arguments: list[str], tmp_path_factory: pytest.TempPathFactory) -> Gen
                 stdout=output,
                 stderr=subprocess.STDOUT,
                 process_group=0,
-                env=os.environ | {"FURIOSA_VISIBLE_CHIPS": chips.visible(held)},
+                env=os.environ | {"FURIOSA_VISIBLE_CHIPS": visible_chips(held)},
             )
         url = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + 300

@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 import torch
-from conftest import leased_llm, revision_of, visible_chips
-from integrations import chips
+from conftest import bind_chips, leased_llm, revision_of
+from integrations.conftest import open_chips
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
@@ -86,7 +86,7 @@ def draft(config: VllmConfig) -> Draft:
 @pytest.fixture
 def standalone(config: VllmConfig) -> Generator[Decoder]:
     """The draft model loaded on two leased chips, leaving the second chip free for a drafter."""
-    with chips.open(2) as held, visible_chips(held):
+    with open_chips(2) as held, bind_chips(held):
         decoder: Decoder | None = Decoder.load(config)
         try:
             yield decoder
@@ -205,7 +205,7 @@ def test_refuses_another_vocabulary(draft: Draft) -> None:
         convert="embed",
         dtype="bfloat16",
     ).create_engine_config()
-    with chips.open(1) as held, visible_chips(held):
+    with open_chips(1) as held, bind_chips(held):
         target: Decoder | None = Decoder.load(config)
         try:
             assert refusal(lambda: Drafter.load(draft, target)) == "speculative_config.model"

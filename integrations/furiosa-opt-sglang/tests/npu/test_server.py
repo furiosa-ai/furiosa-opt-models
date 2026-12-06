@@ -39,7 +39,9 @@ def _select_signatures(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 INVENTORY: dict[str, Any] = json.loads(
     (Path(__file__).resolve().parents[4] / "docs/models/inventory.json").read_text()
 )
-REVISIONS: Final[dict[str, str]] = {row["id"]: row["revision"] for row in INVENTORY["models"]}
+REVISIONS: Final[dict[str, str]] = {
+    row["id"]: row["revision"] for row in (*INVENTORY["models"], *INVENTORY.get("fixtures", ()))
+}
 DEFAULT = next(row for row in INVENTORY["models"] if row["id"] == "Qwen/Qwen3-0.6B")
 TEXT_ALL = [row for row in INVENTORY["models"] if row["task"] == "text"]
 EMBEDDING_ALL = [row for row in INVENTORY["models"] if row["task"] == "embedding"]
@@ -251,14 +253,14 @@ class Chips:
         self, row: dict[str, Any], log: Path
     ) -> tuple[subprocess.Popen[bytes], str, ExitStack]:
         """Stop any live server, lease chips for `row`, and start SGLang logging to `log`."""
-        from integrations import chips
+        from integrations.conftest import open_chips, visible_chips
         from sglang.srt.utils.network import get_free_port
 
         self.stop()
         flags = list(row.get("flags", []))
         stack = ExitStack()
         try:
-            held = stack.enter_context(chips.open(chips_for_flags(flags)))
+            held = stack.enter_context(open_chips(chips_for_flags(flags)))
             embedding = row["task"] == "embedding"
             pooling = embedding or row["task"] == "classification"
             port = get_free_port()
@@ -299,7 +301,7 @@ class Chips:
                     cwd=log.parent,
                     env=os.environ
                     | row.get("env", {})
-                    | {"FURIOSA_VISIBLE_CHIPS": chips.visible(held)},
+                    | {"FURIOSA_VISIBLE_CHIPS": visible_chips(held)},
                 )
         except BaseException:
             stack.close()
@@ -465,7 +467,7 @@ def test_speculative_parity(
                     *STANDALONE,
                     "mistralai/Mistral-7B-v0.1",
                     "--speculative-draft-model-revision",
-                    "27d67f1b5f57dc0953326b2601d68371d40ea8da",
+                    revision_of("mistralai/Mistral-7B-v0.1"),
                 ]
             },
             "speculative_draft_model_path requires the target's token-to-id mapping",
@@ -584,7 +586,7 @@ def test_refuses_scored_requests(
         pytest.param(
             {
                 "id": "hf-internal-testing/tiny-random-MambaForCausalLM",
-                "revision": "37d9497313482d89fc4fdd3f5f12163a1f12be7a",
+                "revision": revision_of("hf-internal-testing/tiny-random-MambaForCausalLM"),
                 "task": "text",
             },
             "MambaForCausalLM: unsupported, no model type is implemented",
