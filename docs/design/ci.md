@@ -26,8 +26,10 @@ A change lands only on the merge queue's promise.
 | `tag` | Push of a `v*` tag | The release is built from the tag | none |
 | `pr` or `schedule` | `workflow_dispatch` | Run the selected checks without deploying | chosen |
 
-- **The merge queue runs every required check.**
+- **The merge queue checks the tree that lands.**
   A pull request is checked at its head, so a change that passes alone can still break main beside another change; only the merge group checks the tree that lands.
+- **A tree is checked once.**
+  A pull request that is up to date with main and first in the queue lands the tree its own run passed, so its merge group runs `lint / source` alone.
 - **A pull request skips only what its diff cannot reach.**
   A documentation-only diff runs `lint / source` alone, and a diff inside one plugin runs that plugin's tests.
   Every other path, listed or not, runs the full suite, so a new directory is never skipped by omission.
