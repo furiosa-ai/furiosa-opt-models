@@ -1,6 +1,6 @@
 name: bench
 
-# Measures forward cases and serving workloads, uploading traces and sweep summaries for reporting.
+# Measures engine forward cases and serving workloads, uploading traces and sweep summaries for reporting.
 on:
   workflow_call:
     inputs:
@@ -23,9 +23,6 @@ env:
   TOOLCHAIN: nightly-2026-05-01
   CACHE_URI: ${{ vars.CACHE_URI }}
   AWS_REGION: ap-northeast-2
-  XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
-  HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
-  UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
 
 jobs:
   plan:
@@ -37,6 +34,7 @@ jobs:
       - name: Check out inventory
         uses: actions/checkout@v4
         with: {ref: '${{ inputs.ref }}'}
+
       - name: Select benchmark checkpoints
         id: plan
         env:
@@ -45,6 +43,7 @@ jobs:
           RUN_SERVING: ${{ inputs.run-serving }}
         run: |
           [[ $SCOPE =~ ^(pr|nightly)$ ]] || { echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2; exit 1; }
+
           jq -re --arg scope "$SCOPE" --argjson forward "$RUN_FORWARD" --argjson serving "$RUN_SERVING" '
             (.models | INDEX(.id)) as $by_id | . as $inv |
             (if $serving then
@@ -55,10 +54,11 @@ jobs:
               [.models[] | .forward // empty | "test(=\(.))"] |
               if length > 0 then "binary(=forward) & (\(join(" | ")))" else "" end
              else "" end) as $filter |
-            "served=\($served | tojson)", "forward-filter=\($filter)"
+            "served=\($served | tojson)",
+            "forward-filter=\($filter)"
           ' docs/models/inventory.json >> "$GITHUB_OUTPUT"
 
-  kernel-forward:
+  engine:
     needs: plan
     if: needs.plan.outputs.forward-filter != ''
     runs-on: furiosa-opt-models-rngd4-container
@@ -70,36 +70,49 @@ jobs:
       - name: Check out sources
         uses: actions/checkout@v4
         with: {ref: '${{ inputs.ref }}'}
+
+      - name: Configure cache paths
+        uses: ./.github/actions/cache/paths
+        with: {fork: '${{ inputs.fork }}'}
+
       - name: Install SDK and nextest
         uses: ./.github/actions/setup/toolchain
         with: {sdk-source: '${{ inputs.sdk-source }}', nextest: 'true'}
+
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
-        with: {python-version: '3.11', activate-environment: true, enable-cache: false, cache-local-path: "${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}"}
+        with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
       - name: Fetch forward checkpoints
         uses: ./.github/actions/setup/checkpoints
+
       - name: Download Rust test archive from S3
         if: inputs.archive-source == 's3'
         run: >-
           uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION"
           "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
           rust.tar.zst --only-show-errors
+
       - name: Download Rust test archive
         if: inputs.archive-source == 'artifact'
         uses: actions/download-artifact@v4
         with: {name: build-rust}
+
       - name: Measure forward tests
         env:
           CASES: ${{ needs.plan.outputs.forward-filter }}
           FURIOSA_OPT_PROFILE: info
         run: |
           export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}"
+
           cargo nextest list --archive-file rust.tar.zst --workspace-remap . --run-ignored all --message-format json |
             jq -e --slurpfile inv docs/models/inventory.json '
               ([$inv[0].models[].forward | strings]) as $want |
               ([.["rust-suites"][] | select(.["binary-name"] == "forward") | .testcases | keys[]]) as $have |
               ($want - $have) | length == 0' >/dev/null
+
           cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 1 -E "$CASES"
+
       - name: Upload forward traces
         uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -122,73 +135,98 @@ jobs:
       - name: Check out inventory
         uses: actions/checkout@v4
         with: {ref: '${{ inputs.ref }}'}
+
+      - name: Configure cache paths
+        uses: ./.github/actions/cache/paths
+        with: {fork: '${{ inputs.fork }}'}
+
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
-        with: {python-version: '3.11', activate-environment: true, enable-cache: false, cache-local-path: "${{ inputs.fork && '/tmp/fork-cache/uv' || '/root/.cache/furiosa-opt-models/uv' }}"}
+        with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
       - name: Fetch serving checkpoint
         uses: ./.github/actions/setup/checkpoints
         with: {checkpoint: '${{ matrix.checkpoint }}'}
+
       - name: Download wheels
         uses: actions/download-artifact@v4
         with: {name: build-wheel, path: products}
+
       - name: Install serving dependencies
         run: |
           # The serving sweep writes its summary with pandas, which vLLM does not install.
           uv pip install --torch-backend cpu products/furiosa_opt_{engine,vllm}-*.whl pandas
+
       - name: Sweep serving concurrency
         env:
           SCOPE: ${{ inputs.scope }}
           CHECKPOINT: ${{ matrix.checkpoint }}
           VLLM_ENABLE_V1_MULTIPROCESSING: '0'
         run: |
-          rev=$(jq -er --arg id "$CHECKPOINT" '.models[] | select(.id == $id) | .revision | select(test("^[0-9a-f]{40}$"))' docs/models/inventory.json)
+          rev=$(jq -er --arg id "$CHECKPOINT" '
+            .models[] | select(.id == $id) | .revision | select(test("^[0-9a-f]{40}$"))
+          ' docs/models/inventory.json)
+
           config=$(uvx --from huggingface-hub hf download "$CHECKPOINT" config.json --revision "$rev" --quiet)
           snap=$(dirname "$config")
-          rows=$(jq -re --arg id "$CHECKPOINT" --arg rev "$rev" --arg scope "$SCOPE" --arg snap "$snap" --slurpfile cfg "$config" '
-            (.models[] | select(.id == $id)) as $row | .tasks[$row.task] as $task |
-            ($task.serve + ($row.serve // []) + ["--revision", $rev] | map(split("{checkpoint}") | join($snap))) as $serve |
-            ([$cfg[0].max_position_embeddings // $cfg[0].text_config.max_position_embeddings | numbers]
+
+          rows=$(jq -re --arg id "$CHECKPOINT" --arg rev "$rev" --arg scope "$SCOPE" \
+            --arg snap "$snap" --slurpfile cfg "$config" '
+            def expand: split("{checkpoint}") | join($snap);
+            def context($serve):
+              [$cfg[0].max_position_embeddings // $cfg[0].text_config.max_position_embeddings | numbers]
               + [$serve | index("--max-model-len") // empty | $serve[. + 1] | tonumber | select(. > 0)]
-              | min | numbers) as $ctx |
-            .sweep as $w | ($serve | @sh) as $serve_sh |
-            $task.serving[$scope][] |
-            [
-              ([.input, .output | values] | map(tostring) | join("-")),
-              ($ctx | tostring),
-              ((.input + (.output // 0)) | tostring),
-              $serve_sh,
-              ($task.bench + ["--tokenizer", $snap, "--random-input-len", "\(.input)"]
-                + (if .output then ["--random-output-len", "\(.output)"] else [] end) | @sh),
-              (.widths | map({max_concurrency: ., num_prompts: ([$w.minimum_prompts, $w.waves * .] | max), num_warmups: ($w.warmup_waves * .)}) | tojson)
-            ] | join("\u001f")
+              | min | numbers;
+            def scenario: [.input, .output | values] | map(tostring) | join("-");
+            def bench_args($task):
+              $task.bench
+              + ["--tokenizer", $snap, "--random-input-len", "\(.input)"]
+              + (if .output then ["--random-output-len", "\(.output)"] else [] end);
+            def width_params($w):
+              .widths | map({
+                max_concurrency: .,
+                num_prompts: ([$w.minimum_prompts, $w.waves * .] | max),
+                num_warmups: ($w.warmup_waves * .)
+              });
+
+            (.models[] | select(.id == $id)) as $row
+            | .tasks[$row.task] as $task
+            | ($task.serve + ($row.serve // []) + ["--revision", $rev] | map(expand)) as $serve
+            | context($serve) as $ctx
+            | .sweep as $w
+            | ($serve | @sh) as $serve_sh
+            | $task.serving[$scope][]
+            | [
+                scenario,
+                ($ctx | tostring),
+                ((.input + (.output // 0)) | tostring),
+                $serve_sh,
+                (bench_args($task) | @sh),
+                (width_params($w) | tojson)
+              ]
+            | join("\u001f")
           ' docs/models/inventory.json)
+
           model="${CHECKPOINT,,}"
           dir="sweep/${model/\//--}"
+
           while IFS=$'\x1f' read -r lengths ctx total serve bench widths; do
             if (( total > ctx )); then
               echo "::notice::$CHECKPOINT serves $ctx tokens, short of the $lengths workload."
               continue
             fi
+
             printf '%s\n' "$widths" > widths.json
-            python3 -m vllm.benchmarks.sweep.serve --output-dir "$dir" --experiment-name "$lengths" --num-runs 1 \
-              --bench-params widths.json --serve-cmd "vllm serve $CHECKPOINT $serve" --bench-cmd "vllm bench serve --model $CHECKPOINT $bench"
+            python3 -m vllm.benchmarks.sweep.serve \
+              --output-dir "$dir" \
+              --experiment-name "$lengths" \
+              --num-runs 1 \
+              --bench-params widths.json \
+              --serve-cmd "vllm serve $CHECKPOINT $serve" \
+              --bench-cmd "vllm bench serve --model $CHECKPOINT $bench"
           done <<< "$rows"
+
       - name: Upload serving sweeps
         uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with: {name: 'measure-serving-${{ strategy.job-index }}', path: sweep/, overwrite: true, if-no-files-found: ignore, retention-days: 7}
-
-  run:
-    needs: [plan, kernel-forward, serving]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - name: Check measurement results
-        env:
-          PLAN: ${{ needs.plan.result }}
-          FORWARD: ${{ needs.kernel-forward.result }}
-          SERVING: ${{ needs.serving.result }}
-          EXPECT_FORWARD: ${{ needs.plan.outputs.forward-filter != '' && 'success' || 'skipped' }}
-          EXPECT_SERVING: ${{ needs.plan.outputs.served != '[]' && 'success' || 'skipped' }}
-        run: test "$PLAN" = success && test "$FORWARD" = "$EXPECT_FORWARD" && test "$SERVING" = "$EXPECT_SERVING"

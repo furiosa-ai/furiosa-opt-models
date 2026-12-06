@@ -1,22 +1,40 @@
 name: toolchain
 description: Install the Rust SDK, optional kernel compiler, and optional nextest.
+
 inputs:
-  revision: {description: Kernel compiler revision to install., default: ''}
-  compiler-sha256: {description: Expected SHA-256 digest of the verbatim compiler tarball., default: ''}
-  compiler-source: {description: 'Where to fetch the compiler archive (`release` or `artifact`).', default: release}
-  sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', default: release}
-  nextest: {description: Ensure pinned cargo-nextest is on PATH., default: 'false'}
+  revision:
+    description: Kernel compiler revision to install.
+    default: ''
+  compiler-sha256:
+    description: Expected SHA-256 digest of the verbatim compiler tarball.
+    default: ''
+  compiler-source:
+    description: Where to fetch the compiler archive (`release` or `artifact`).
+    default: release
+  sdk-source:
+    description: Where to fetch the Rust SDK archive (`release` or `artifact`).
+    default: release
+  nextest:
+    description: Ensure pinned cargo-nextest is on PATH.
+    default: 'false'
+
 runs:
   using: composite
   steps:
     - name: Download same-run Rust SDK artifact
       if: inputs.sdk-source == 'artifact'
       uses: actions/download-artifact@v4
-      with: {name: build-sdk, path: '${{ runner.temp }}/sdk-artifact'}
+      with:
+        name: build-sdk
+        path: ${{ runner.temp }}/sdk-artifact
+
     - name: Download same-run compiler artifact
       if: inputs.revision != '' && inputs.compiler-source == 'artifact'
       uses: actions/download-artifact@v4
-      with: {name: 'build-compiler-${{ inputs.revision }}', path: '${{ runner.temp }}'}
+      with:
+        name: build-compiler-${{ inputs.revision }}
+        path: ${{ runner.temp }}
+
     - name: Install Rust SDK and kernel compiler
       shell: bash
       env:
@@ -27,33 +45,48 @@ runs:
       run: |
         sdk="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/toolchains/ubuntu-24.04-cross-$TOOLCHAIN"
         mkdir -p "$(dirname "$sdk")"
+
         (
           flock 9
           if [[ ! -x $sdk/bin/rustc ]]; then
             tmp=$(mktemp -d "$sdk.XXXXXX")
             trap 'rm -rf "$tmp"' EXIT
             name="toolchain-ubuntu-24.04-cross-$RUNNER_ARCH-$TOOLCHAIN.tar.gz"
-            if [[ $SDK_SOURCE == artifact ]]; then cp "$RUNNER_TEMP/sdk-artifact/$name" "$tmp/$name"
-            else gh release download compiler --pattern "$name" --dir "$tmp"; fi
+
+            if [[ $SDK_SOURCE == artifact ]]; then
+              cp "$RUNNER_TEMP/sdk-artifact/$name" "$tmp/$name"
+            else
+              gh release download compiler --pattern "$name" --dir "$tmp"
+            fi
+
             tar -xzf "$tmp/$name" -C "$tmp" && rm "$tmp/$name" && mv "$tmp" "$sdk"
           fi
         ) 9>"$sdk.lock"
+
         echo "$sdk/bin" >> "$GITHUB_PATH"
         echo "LD_LIBRARY_PATH=$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
         [[ -n $REVISION ]] || exit 0
         tarball="$RUNNER_TEMP/$REVISION.tgz"
-        if [[ $COMPILER_SOURCE != artifact ]]; then gh release download compiler --pattern "$REVISION.tgz" --dir "$RUNNER_TEMP" --clobber; fi
+        if [[ $COMPILER_SOURCE != artifact ]]; then
+          gh release download compiler --pattern "$REVISION.tgz" --dir "$RUNNER_TEMP" --clobber
+        fi
         printf '%s  %s\n' "$COMPILER_SHA256" "$tarball" | sha256sum --check --strict
+
         mkdir -p "$RUNNER_TEMP/bin"
         tar -xzf "$tarball" -C "$RUNNER_TEMP/bin" --no-anchored --transform='s|.*/||' cargo-furiosa-opt furiosa-opt-driver
         chmod 0755 "$RUNNER_TEMP/bin/cargo-furiosa-opt" "$RUNNER_TEMP/bin/furiosa-opt-driver"
         echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
     - name: Install nextest if missing
       if: inputs.nextest == 'true'
       shell: bash
       run: |
         version=0.9.108
-        if command -v cargo-nextest >/dev/null && [[ $(cargo-nextest nextest --version | head -n 1) == "cargo-nextest $version "* ]]; then exit 0; fi
+        if command -v cargo-nextest >/dev/null && [[ $(cargo-nextest nextest --version | head -n 1) == "cargo-nextest $version "* ]]; then
+          exit 0
+        fi
+
         mkdir -p "$RUNNER_TEMP/bin"
         curl -fsSL --retry 3 "https://get.nexte.st/$version/linux" | tar -xzf - -C "$RUNNER_TEMP/bin" cargo-nextest
         echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"

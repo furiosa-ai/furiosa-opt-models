@@ -1,11 +1,11 @@
-name: runner-image
+name: image
 
-# Builds the image self-hosted jobs run in. Only main's tree builds it, so no pull request changes what
-# those jobs run.
+# Separate top-level workflow required by GitHub for push.paths triggers on the runner Dockerfile;
+# main-only so pull requests cannot alter self-hosted runner images.
 on:
   push:
     branches: [main]
-    paths: [.github/actions/runner/**, .github/workflows/runner-image.yml]
+    paths: [.github/actions/runner/**, .github/workflows/image.yml]
   workflow_dispatch:
 
 permissions: {contents: read, packages: write}
@@ -17,5 +17,6 @@ jobs:
     steps:
       - name: Check out runner image sources
         uses: actions/checkout@v4
+
       - name: Build and push runner image
         uses: ./.github/actions/runner/image

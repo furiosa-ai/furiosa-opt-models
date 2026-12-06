@@ -43,8 +43,9 @@ jobs:
     permissions: {actions: read, contents: write, packages: read, pages: write, id-token: write}
     secrets: inherit
 
+  # GitHub validates all nested jobs in release.yml statically; wheel itself requests only actions: read and contents: write.
   tag:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     uses: ./.github/workflows/tag.yml
-    permissions: {actions: read, contents: write, packages: read}
+    permissions: {actions: read, contents: write, packages: read, pages: write, id-token: write}
     secrets: inherit

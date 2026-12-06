@@ -1,14 +1,31 @@
 name: publish
 description: Publish measurements to Datadog, optionally sourcing landed PR data or checking baseline budgets.
+
 inputs:
-  path: {description: 'JSONL records with metric, tags, and value; omit when `landed` is true.', default: ''}
-  landed: {description: Query and re-record the latest trusted PR measurements for the current tree., default: 'false'}
-  baseline: {description: Baseline Git commit; empty records without comparing., default: ''}
-  api-key: {description: Datadog API key., required: true}
-  app-key: {description: Datadog application key., required: true}
+  path:
+    description: JSONL records with metric, tags, and value; omit when `landed` is true.
+    default: ''
+  landed:
+    description: Query and re-record the latest trusted PR measurements for the current tree.
+    default: 'false'
+  baseline:
+    description: Baseline Git commit; empty records without comparing.
+    default: ''
+  api-key:
+    description: Datadog API key.
+    required: true
+  app-key:
+    description: Datadog application key.
+    required: true
+
 outputs:
-  regressions: {description: Markdown list of measurements exceeding the budget., value: '${{ steps.publish.outputs.regressions }}'}
-  baseline: {description: 'Baseline used (`base`, `nightly <commit>`, or `none`).', value: '${{ steps.publish.outputs.baseline }}'}
+  regressions:
+    description: Markdown list of measurements exceeding the budget.
+    value: ${{ steps.publish.outputs.regressions }}
+  baseline:
+    description: Baseline used (`base`, `nightly <commit>`, or `none`).
+    value: ${{ steps.publish.outputs.baseline }}
+
 runs:
   using: composite
   steps:
@@ -37,10 +54,12 @@ runs:
           "serving.tpot_ms model,batch,scenario"
           "serving.request_ms model,batch,scenario"
         )
+
         query_datadog() {
           local filter=$1 group=$2 from to metric dims
           from=$(date -d '30 days ago' +%s)
           to=$(date +%s)
+
           for entry in "${QUERIES[@]}"; do
             read -r metric dims <<< "$entry"
             curl --fail-with-body -sS --get https://api.us3.datadoghq.com/api/v1/query \
@@ -77,6 +96,7 @@ runs:
 
         jq -s --arg tree "$tree" '
           def valid: type == "number" and . > 0 and (isinfinite | not) and (isnan | not);
+
           if length == 0 or (unique_by([.metric, (.tags | sort)]) | length) != length or any(.[]; .value | valid | not)
           then error("Invalid measurements") else . end |
           {series: map(
@@ -87,12 +107,14 @@ runs:
             {metric, type: 0, tags, points: [{timestamp: (now | floor), value}]}
           )}
         ' "$METRICS" > "$RUNNER_TEMP/series.json"
+
         curl --fail-with-body -sS https://api.us3.datadoghq.com/api/v2/series \
           -H "DD-API-KEY: $DATADOG_API_KEY" -H 'Content-Type: application/json' \
           --data-binary @"$RUNNER_TEMP/series.json"
 
         [[ -n $BASE ]] || exit 0
         base_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$BASE" --jq '.tree.sha')
+
         # A base commit nobody measured compares with the latest nightly run on main.
         filter="((run:$RUN_ID AND attempt:$ATTEMPT) OR ((tree:$base_tree OR commit:${BASE:0:7} OR event:schedule) AND NOT fork:true)) AND NOT stage:sample"
         points="$RUNNER_TEMP/points.jsonl"
@@ -102,7 +124,9 @@ runs:
           if jq -se --slurpfile expected "$METRICS" '
             def key: [.metric, (.tags | sort)];
             (map(select(.current) | key) | sort) == ($expected | map(key) | sort)
-          ' "$points" >/dev/null; then break; fi
+          ' "$points" >/dev/null; then
+            break
+          fi
           echo "Waiting for complete Datadog measurements (attempt $((retry + 1))/6)"
           (( retry < 5 ))
         done
@@ -111,6 +135,7 @@ runs:
           def key: [.metric, .tags] | tojson;
           def is_base: .tree == $tree or .commit == $commit;
           def latest: sort_by(.timestamp) | last;
+
           # Each measurement takes the value of its base commit, else the latest nightly one.
           (map(select(.current | not)) | group_by(key)
             | map((map(select(is_base)) | latest) // (map(select(.event == "schedule")) | latest))
@@ -125,6 +150,7 @@ runs:
           def budget: $inv[0].budgets[.metric | split(".")[1]];
           def rounded: . * 100 | round / 100;
           def valid: type == "number" and . > 0 and (isinfinite | not) and (isnan | not);
+
           map(if (.value | valid) and (.baseline == null or (.baseline | valid)) then .
               else error("Invalid measurement: \(.metric) \(.tags)") end) |
           map(select(.baseline != null and budget != null and .value > .baseline * (1 + budget / 100)) |
@@ -139,4 +165,5 @@ runs:
           echo EOF
           echo "baseline=$(jq -r 'map(.against // "none") | unique | join(", ")' "$RUNNER_TEMP/comparison.json")"
         } >> "$GITHUB_OUTPUT"
+
         test ! -s "$RUNNER_TEMP/regression.md"

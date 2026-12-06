@@ -5,7 +5,7 @@ on:
     inputs:
       ref: {type: string, required: true}
       clippy: {description: Run Rust clippy., type: boolean, default: true}
-      cache-write: {description: Allow writes to shared build caches., type: boolean}
+      write: {description: Allow writes to shared build caches., type: boolean}
     secrets:
       AWS_SECRET_ACCESS_KEY: {required: false}
 
@@ -26,23 +26,31 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+
       - name: Install rustfmt
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.TOOLCHAIN }}
           components: rustfmt
+
       - name: Install uv
         uses: astral-sh/setup-uv@v7
+
       - name: Format Rust
         run: cargo fmt --all --check
+
       - name: Lint Python
         run: uv run --only-group dev ruff check .
+
       - name: Format Python
         run: uv run --only-group dev ruff format --check .
+
       - name: Run Python repo tests
         run: uv run --only-group dev --with typing-extensions --with pytest-xdist pytest integrations/test_*.py
+
       - name: Build docs
         run: uv run --only-group dev mkdocs build --strict
+
       - name: Check links
         uses: lycheeverse/lychee-action@v2
         with:
@@ -70,37 +78,28 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+
       - name: Install compiler toolchain and Clippy
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.TOOLCHAIN }}
           components: clippy,rustc-dev,llvm-tools
           targets: aarch64-unknown-none,aarch64-unknown-none-softfloat
+
       - name: Configure AWS credentials
-        if: inputs.cache-write && env.CACHE_URI != ''
+        if: inputs.write && env.CACHE_URI != ''
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
+
       - name: Configure sccache
         uses: ./.github/actions/cache/sccache
         with:
-          write: ${{ inputs.cache-write }}
+          write: ${{ inputs.write }}
+
       - name: Lint Rust
         run: >-
           cargo clippy -p furiosa-opt-models -p furiosa-opt-models-macros --lib --tests --locked
           -- --force-warn clippy::all
-
-  run:
-    needs: [source, clippy]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - name: Check lint results
-        env:
-          SOURCE: ${{ needs.source.result }}
-          CLIPPY: ${{ needs.clippy.result }}
-          EXPECT_CLIPPY: ${{ inputs.clippy && 'success' || 'skipped' }}
-        run: test "$SOURCE" = success && test "$CLIPPY" = "$EXPECT_CLIPPY"

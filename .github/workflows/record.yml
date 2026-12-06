@@ -17,6 +17,7 @@ jobs:
     steps:
       - name: Check out report code
         uses: actions/checkout@v4
+
       - name: Record landed measurements
         if: inputs.record
         uses: ./.github/actions/metrics/publish
@@ -24,18 +25,21 @@ jobs:
           landed: 'true'
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
+
       - name: Update dashboards
         if: inputs.record
         uses: ./.github/actions/metrics/dashboard
         env:
           DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
           DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
+
       - name: Collect nightly measurements
         if: ${{ !inputs.record }}
         id: collect
         uses: ./.github/actions/metrics/collect
         with:
           summary: ${{ inputs.summary }}
+
       - name: Publish nightly measurements
         if: ${{ !inputs.record }}
         uses: ./.github/actions/metrics/publish

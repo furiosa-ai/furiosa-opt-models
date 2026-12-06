@@ -1,5 +1,7 @@
-name: pr-report
+name: report
 
+# Separate workflow_run workflow required by GitHub: untrusted fork PRs lack secrets,
+# so main's code reads their benchmark artifacts and posts the comparison.
 on:
   workflow_run:
     workflows: [CI]
@@ -29,20 +31,32 @@ jobs:
           HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
           COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |
-          bench=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
-            | jq -r '[.[].jobs[] | select(.name | endswith("bench / run"))][0].conclusion // "skipped"')
+          bench=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" |
+            jq -r '
+              [.[].jobs[] | select(.name | test("(^| / )bench / (plan|engine|serving)( |$)"))]
+              | map(select(.conclusion != null and .conclusion != "skipped"))
+              | if length == 0 then "skipped"
+                elif all(.conclusion == "success")
+                  and any(.name | test("(^| / )bench / (engine|serving)( |$)"))
+                then "success"
+                else "failure"
+                end
+            ')
           [[ $bench != skipped ]] || exit 0
+
           echo "passed=$([[ $bench == success ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
           gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" --jq '
             first(.[] | select(.head.sha == env.COMMIT and any(.labels[]; .name == "bench")))
-            | "number=\(.number)", "base=\(.base.sha)"' >> "$GITHUB_OUTPUT"
+            | "number=\(.number)", "base=\(.base.sha)"
+          ' >> "$GITHUB_OUTPUT"
 
   comment:
     needs: find
     if: needs.find.outputs.number
     permissions: {actions: read, contents: read, pull-requests: write}
     concurrency:
-      group: pr-report-${{ needs.find.outputs.number }}
+      group: report-${{ needs.find.outputs.number }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     steps:
@@ -51,11 +65,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
       - name: Collect PR measurements
         id: collect
         uses: ./.github/actions/metrics/collect
         with:
           run-id: ${{ github.event.workflow_run.id }}
+
       - name: Publish and compare PR measurements
         id: performance
         uses: ./.github/actions/metrics/publish
@@ -64,6 +80,7 @@ jobs:
           baseline: ${{ needs.find.outputs.base }}
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
+
       - name: Format performance summary
         if: ${{ !cancelled() }}
         env:
@@ -75,12 +92,15 @@ jobs:
           budgets=$(jq -r '.budgets | to_entries | map("\(.key) \(.value)%") | join(", ")' docs/models/inventory.json)
           history=$(jq -r '.["text-generation"].share' .github/actions/metrics/dashboard/dashboards.json)
           report="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
           if [[ $PERFORMANCE != success && -z $REGRESSIONS ]]; then
             REGRESSIONS='Measurements or comparison unavailable; see CI and the report.'
           fi
+
           printf '**Performance: %s** · budgets: %s · baseline: %s\n\n[CI](%s) · [Report](%s) · [History](%s)\n\n%s\n' \
             "$PERFORMANCE" "$budgets" "$BASELINE" "$CI_URL" "$report" "$history" "$REGRESSIONS" \
             > "$RUNNER_TEMP/performance.md"
+
       - name: Update performance comment
         if: ${{ !cancelled() }}
         uses: marocchino/sticky-pull-request-comment@v2

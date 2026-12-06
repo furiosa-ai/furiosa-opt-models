@@ -6,7 +6,7 @@ on:
       ref: {type: string, required: true}
       suites: {description: Archive device tests and check the source., type: boolean}
       reference: {description: Upload the Rust reference for docs deploy., type: boolean}
-      cache-write: {description: Allow writes to shared build caches., type: boolean}
+      write: {description: Allow writes to shared build caches., type: boolean}
       wheel: {description: Build the engine and plugin wheels., type: boolean, default: true}
     secrets:
       AWS_SECRET_ACCESS_KEY: {required: false}
@@ -49,48 +49,55 @@ jobs:
       - name: Check out sources
         uses: actions/checkout@v4
         with: {ref: '${{ inputs.ref }}'}
+
+      # Pin the floating :latest tag to one digest so runner image pushes cannot cause mid-run drift.
       - name: Resolve runner image digest
         id: image
-        env: {GH_ACTOR: '${{ github.actor }}'}
+        env:
+          GH_ACTOR: ${{ github.actor }}
         run: |
           repo="${GITHUB_REPOSITORY,,}-runner"
+          accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+
           bearer=$(curl -fsSL -u "$GH_ACTOR:$GH_TOKEN" \
             "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull" | jq -er '.token')
-          digest=$(curl -fsSI -H "Authorization: Bearer $bearer" \
-            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
-            "https://ghcr.io/v2/$repo/manifests/latest" |
-            awk 'tolower($1) == "docker-content-digest:" {print $2}' | tr -d '\r\n ')
+          digest=$(curl -fsSI -H "Authorization: Bearer $bearer" -H "Accept: $accept" \
+            "https://ghcr.io/v2/$repo/manifests/latest" \
+            | awk 'tolower($1) == "docker-content-digest:" { print $2 }' | tr -d '\r\n ')
+
           [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Bad digest for ghcr.io/$repo:latest ('$digest')." >&2; exit 1; }
           echo "ref=ghcr.io/$repo@$digest" >> "$GITHUB_OUTPUT"
+
       - name: Prepare compiler and SDK
         id: compiler
         uses: ./.github/actions/setup/compiler
-        with: {publish: '${{ inputs.cache-write }}'}
+        with: {publish: '${{ inputs.write }}'}
+
       - name: Configure AWS credentials
-        if: inputs.cache-write && env.CACHE_URI != ''
+        if: inputs.write && env.CACHE_URI != ''
         uses: aws-actions/configure-aws-credentials@v4
-        with: {aws-access-key-id: '${{ vars.AWS_ACCESS_KEY_ID }}', aws-secret-access-key: '${{ secrets.AWS_SECRET_ACCESS_KEY }}', aws-region: '${{ env.AWS_REGION }}'}
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
       # A compiler revision whose kernel store is empty compiles every kernel: the cold path.
       - name: Probe kernel store and archive transport
         id: store
         env:
           REVISION: ${{ steps.compiler.outputs.revision }}
-          WRITE: ${{ inputs.cache-write }}
+          WRITE: ${{ inputs.write }}
         run: |
           cold=true
           if [[ -n $CACHE_URI ]]; then
-            loc="${CACHE_URI#s3://}"; loc="${loc%/}"
-            if [[ $loc == */* ]]; then prefix="${loc#*/}/kernels/$REVISION/"; else prefix="kernels/$REVISION/"; fi
-            auth=(); if [[ $WRITE != true ]]; then auth=(--no-sign-request); fi
-            if key=$(aws s3api list-objects-v2 --bucket "${loc%%/*}" --prefix "$prefix" --max-items 10 \
-              --region "$AWS_REGION" "${auth[@]}" --query "Contents[?ends_with(Key, '.bin')].Key | [0]" \
-              --output text); then
-              if [[ $key == *.bin ]]; then cold=false; fi
-            else
-              echo "::warning::Kernel store probe failed; keeping the cold budget."
-            fi
+            auth=()
+            [[ $WRITE == true ]] || auth=(--no-sign-request)
+            listing=$(aws s3 ls "${CACHE_URI%/}/kernels/$REVISION/" --region "$AWS_REGION" "${auth[@]}") || true
+            [[ -z $listing ]] || cold=false
           fi
-          printf 'cold=%s\narchive-source=%s\n' "$cold" "$([[ $WRITE == true && -n $CACHE_URI ]] && echo s3 || echo artifact)" >> "$GITHUB_OUTPUT"
+
+          archive=$([[ $WRITE == true && -n $CACHE_URI ]] && echo s3 || echo artifact)
+          printf 'cold=%s\narchive-source=%s\n' "$cold" "$archive" >> "$GITHUB_OUTPUT"
 
   rust:
     needs: compiler
@@ -99,15 +106,17 @@ jobs:
     container:
       image: ${{ needs.compiler.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
-    env:
-      XDG_CACHE_HOME: ${{ !inputs.cache-write && '/tmp/fork-cache' || '/root/.cache' }}
-      UV_PYTHON_INSTALL_DIR: ${{ !inputs.cache-write && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
     # Budgets: warm allows adding several new kernels; cold compiles every kernel on a compiler bump.
     timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 30 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
         with: {ref: '${{ inputs.ref }}'}
+
+      - name: Configure cache paths
+        uses: ./.github/actions/cache/paths
+        with: {fork: '${{ !inputs.write }}'}
+
       - name: Install compiler and SDK
         uses: ./.github/actions/setup/toolchain
         with:
@@ -116,35 +125,49 @@ jobs:
           compiler-source: ${{ needs.compiler.outputs.compiler-source }}
           sdk-source: ${{ needs.compiler.outputs.sdk-source }}
           nextest: ${{ inputs.suites }}
+
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
         with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
       - name: Configure AWS credentials
-        if: inputs.cache-write && env.CACHE_URI != ''
+        if: inputs.write && env.CACHE_URI != ''
         uses: aws-actions/configure-aws-credentials@v4
-        with: {aws-access-key-id: '${{ vars.AWS_ACCESS_KEY_ID }}', aws-secret-access-key: '${{ secrets.AWS_SECRET_ACCESS_KEY }}', aws-region: '${{ env.AWS_REGION }}'}
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
       - name: Restore kernels
         uses: ./.github/actions/cache/kernels
-        with: {mode: restore, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.cache-write }}'}
+        with: {mode: restore, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
+
       - name: Configure sccache
         uses: ./.github/actions/cache/sccache
-        with: {compilers: aarch64-linux-gnu-gcc, write: '${{ inputs.cache-write }}'}
+        with: {compilers: aarch64-linux-gnu-gcc, write: '${{ inputs.write }}'}
+
       - name: Run proc-macro unit tests
         if: inputs.suites
         run: cargo test -p furiosa-opt-models-macros --locked
+
+      # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Archive Rust device tests
         if: inputs.suites
         run: |
           while sleep 30 >/dev/null 2>&1; do echo "building the Rust test archive"; done &
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
+
           cargo furiosa-opt nextest archive -p furiosa-opt-models -p furiosa-opt-engine \
             -p furiosa-opt-python --release --locked --archive-file rust.tar.zst
+
       - name: Run Rust doc tests
         if: inputs.suites
         run: cargo furiosa-opt test -p furiosa-opt-engine -p furiosa-opt-models --release --doc --locked
+
       - name: Build models rustdoc
         run: cargo furiosa-opt doc -p furiosa-opt-models --no-deps
+
       # The engine reference is optional because neither rustdoc solver builds it reliably.
       - name: Build engine rustdoc
         if: inputs.reference
@@ -152,31 +175,35 @@ jobs:
         timeout-minutes: 10
         # The engine's interface is its Python module, so its Rust reference documents internal items.
         run: RUSTDOCFLAGS=--document-private-items cargo furiosa-opt doc -p furiosa-opt-engine --no-deps
+
       - name: Upload Rust reference
         if: inputs.reference
         uses: actions/upload-artifact@v4
         with: {name: rust-reference, path: target/doc, overwrite: true, if-no-files-found: error, retention-days: 1}
+
       - name: Check generated Python stubs
         if: inputs.suites
         run: |
-          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
-          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" ruff
-          LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}" \
-            cargo furiosa-opt run -p furiosa-opt-python --release --bin stub --locked -- --ruff ruff
+          export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}"
+          cargo furiosa-opt run -p furiosa-opt-python --release --bin stub --locked
+
           if [[ -n $(git status --porcelain -- crates/furiosa-opt-engine/python) ]]; then
             git status --short -- crates/furiosa-opt-engine/python
             git diff -- crates/furiosa-opt-engine/python
             exit 1
           fi
+
       - name: Save kernels
         uses: ./.github/actions/cache/kernels
-        with: {mode: save, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.cache-write }}'}
+        with: {mode: save, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
+
       - name: Upload Rust test archive to S3
         if: inputs.suites && needs.compiler.outputs.archive-source == 's3'
         run: >-
           uvx --from awscli aws s3 cp rust.tar.zst
           "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
           --region "$AWS_REGION" --only-show-errors
+
       - name: Upload Rust test archive
         if: inputs.suites && needs.compiler.outputs.archive-source == 'artifact'
         uses: actions/upload-artifact@v4
@@ -192,14 +219,17 @@ jobs:
       image: ${{ needs.compiler.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     env:
-      XDG_CACHE_HOME: ${{ !inputs.cache-write && '/tmp/fork-cache' || '/root/.cache' }}
-      UV_PYTHON_INSTALL_DIR: ${{ !inputs.cache-write && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
       UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/actions/setup/toolchain/constraints.txt
     timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 20 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
         with: {ref: '${{ inputs.ref }}'}
+
+      - name: Configure cache paths
+        uses: ./.github/actions/cache/paths
+        with: {fork: '${{ !inputs.write }}'}
+
       - name: Install compiler and SDK
         uses: ./.github/actions/setup/toolchain
         with:
@@ -207,20 +237,28 @@ jobs:
           compiler-sha256: ${{ needs.compiler.outputs.compiler-sha256 }}
           compiler-source: ${{ needs.compiler.outputs.compiler-source }}
           sdk-source: ${{ needs.compiler.outputs.sdk-source }}
+
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
         with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
       - name: Configure AWS credentials
-        if: inputs.cache-write && env.CACHE_URI != ''
+        if: inputs.write && env.CACHE_URI != ''
         uses: aws-actions/configure-aws-credentials@v4
-        with: {aws-access-key-id: '${{ vars.AWS_ACCESS_KEY_ID }}', aws-secret-access-key: '${{ secrets.AWS_SECRET_ACCESS_KEY }}', aws-region: '${{ env.AWS_REGION }}'}
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
       - name: Restore kernels
         uses: ./.github/actions/cache/kernels
-        with: {mode: restore, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.cache-write }}'}
+        with: {mode: restore, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
+
       - name: Configure sccache
         uses: ./.github/actions/cache/sccache
-        with: {compilers: aarch64-linux-gnu-gcc, write: '${{ inputs.cache-write }}'}
-      # The runner ends a step as passed when its stream drops during a long silent link.
+        with: {compilers: aarch64-linux-gnu-gcc, write: '${{ inputs.write }}'}
+
+      # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Build engine wheel
         env:
           CARGO: cargo-furiosa-opt
@@ -230,39 +268,30 @@ jobs:
           while sleep 30 >/dev/null 2>&1; do echo "building the engine wheel"; done &
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
+
           uv build crates/furiosa-opt-engine --wheel --out-dir products
+
       - name: Build and verify framework wheels
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
+
           for pkg in furiosa_opt_engine furiosa_opt_vllm furiosa_opt_sglang; do
             test -s products/"$pkg"-*.whl
           done
+
       - name: Check Python stubs against the wheel
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
           uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy
           uv pip install --no-deps products/*.whl
+
           python -m mypy.stubtest furiosa_opt_engine
+
       - name: Save kernels
         uses: ./.github/actions/cache/kernels
-        with: {mode: save, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.cache-write }}'}
+        with: {mode: save, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
+
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with: {name: build-wheel, path: 'products/*.whl', overwrite: true, if-no-files-found: error, compression-level: 0, retention-days: 1}
-
-  run:
-    needs: [compiler, rust, python]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - name: Check build results
-        env:
-          COMPILER: ${{ needs.compiler.result }}
-          RUST: ${{ needs.rust.result }}
-          PYTHON: ${{ needs.python.result }}
-          EXPECT_COMPILER: ${{ (inputs.suites || inputs.reference || inputs.wheel) && 'success' || 'skipped' }}
-          EXPECT_RUST: ${{ (inputs.suites || inputs.reference) && 'success' || 'skipped' }}
-          EXPECT_PYTHON: ${{ inputs.wheel && 'success' || 'skipped' }}
-        run: test "$COMPILER" = "$EXPECT_COMPILER" && test "$RUST" = "$EXPECT_RUST" && test "$PYTHON" = "$EXPECT_PYTHON"

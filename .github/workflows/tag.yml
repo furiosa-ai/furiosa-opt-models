@@ -8,12 +8,13 @@ jobs:
     permissions: {actions: read, contents: write, packages: read}
     with:
       ref: ${{ github.sha }}
-      cache-write: true
+      write: true
     secrets: inherit
 
-  release-wheel:
+  release:
     needs: build
-    uses: ./.github/workflows/release-wheel.yml
-    permissions: {actions: read, contents: write}
+    uses: ./.github/workflows/release.yml
+    permissions: {actions: read, contents: write, pages: write, id-token: write}
     with:
+      target: wheel
       ref: ${{ github.sha }}

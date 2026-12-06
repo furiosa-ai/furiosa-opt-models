@@ -1,5 +1,6 @@
 name: image
 description: Build the image the self-hosted jobs run in, from the Dockerfile beside this action, and push it.
+
 runs:
   using: composite
   steps:
@@ -9,6 +10,7 @@ runs:
         registry: ghcr.io
         username: ${{ github.actor }}
         password: ${{ github.token }}
+
     - name: Build and push runner container image
       uses: docker/build-push-action@v6
       with:

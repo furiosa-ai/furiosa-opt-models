@@ -22,9 +22,6 @@ env:
   TOOLCHAIN: nightly-2026-05-01
   CACHE_URI: ${{ vars.CACHE_URI }}
   AWS_REGION: ap-northeast-2
-  XDG_CACHE_HOME: ${{ inputs.fork && '/tmp/fork-cache' || '/root/.cache' }}
-  HF_HOME: ${{ inputs.fork && '/tmp/fork-cache/huggingface' || '/root/.cache/huggingface' }}
-  UV_PYTHON_INSTALL_DIR: ${{ inputs.fork && '/tmp/fork-cache/python' || '/root/.cache/furiosa-opt-models/python' }}
 
 jobs:
   cpu:
@@ -38,36 +35,48 @@ jobs:
       - name: Check out sources
         uses: actions/checkout@v4
         with: {ref: '${{ inputs.ref }}'}
+
+      - name: Configure cache paths
+        uses: ./.github/actions/cache/paths
+        with: {fork: '${{ inputs.fork }}'}
+
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
         with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
       - name: Download wheels
         id: wheels
         uses: actions/download-artifact@v4
         with: {name: build-wheel, path: products}
+
       - name: Run engine Python CPU tests
         id: engine
-        if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
+        if: >-
+          ${{ !cancelled() && steps.wheels.outcome == 'success' &&
+          hashFiles('crates/furiosa-opt-engine/python/tests/**/*.py') != '' }}
         timeout-minutes: 10
         uses: ./.github/actions/setup/python-suite
         with: {framework: engine, suite: cpu}
+
       - name: Run vLLM CPU tests
         id: vllm
         if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
         timeout-minutes: 10
         uses: ./.github/actions/setup/python-suite
         with: {framework: vllm, suite: cpu}
+
       - name: Run SGLang CPU tests
         id: sglang
         if: ${{ !cancelled() && inputs.run-sglang && steps.wheels.outcome == 'success' }}
         timeout-minutes: 10
         uses: ./.github/actions/setup/python-suite
         with: {framework: sglang, suite: cpu}
+
       - name: Verify enabled CPU suites completed
         if: ${{ !cancelled() }}
         env:
           CHECKS: >-
-            engine:true:${{ steps.engine.outcome }}:${{ steps.engine.outputs.completed }}
+            engine:${{ hashFiles('crates/furiosa-opt-engine/python/tests/**/*.py') != '' }}:${{ steps.engine.outcome }}:${{ steps.engine.outputs.completed }}
             vllm:${{ inputs.run-vllm }}:${{ steps.vllm.outcome }}:${{ steps.vllm.outputs.completed }}
             sglang:${{ inputs.run-sglang }}:${{ steps.sglang.outcome }}:${{ steps.sglang.outputs.completed }}
         run: |
@@ -88,73 +97,84 @@ jobs:
       - name: Check out sources
         uses: actions/checkout@v4
         with: {ref: '${{ inputs.ref }}'}
+
+      - name: Configure cache paths
+        uses: ./.github/actions/cache/paths
+        with: {fork: '${{ inputs.fork }}'}
+
       - name: Verify RNGD chips
-        env: {SCOPE: '${{ inputs.scope }}'}
+        env:
+          SCOPE: ${{ inputs.scope }}
         run: |
           [[ $SCOPE =~ ^(pr|nightly)$ ]] || { echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2; exit 1; }
+
           shopt -s nullglob extglob
           devs=(/dev/rngd/npu+([0-9])mgmt)
           (( ${#devs[@]} >= 8 )) || { echo "::error::Expected at least 8 RNGD devices under /dev/rngd, found ${#devs[@]}." >&2; exit 1; }
+
       - name: Install SDK and nextest
         if: inputs.run-rust
         uses: ./.github/actions/setup/toolchain
         with: {sdk-source: '${{ inputs.sdk-source }}', nextest: 'true'}
+
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
         with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
       - name: Fetch checkpoints
         uses: ./.github/actions/setup/checkpoints
-      - name: Fetch ancillary framework test checkpoints
-        if: inputs.run-vllm || inputs.run-sglang
-        run: |
-          # Prefetch hardcoded framework test pins so parallel pytest workers can run with HF_HUB_OFFLINE=1.
-          uvx --from huggingface-hub hf download unsloth/gemma-4-12b-it-NVFP4 --revision b1f649734b34aa5575b03d186abd1b9be3d0d5c4
-          uvx --from huggingface-hub hf download tomaarsen/Qwen3-Reranker-0.6B-seq-cls --revision 6a5829f5079c66e78d911e06fe21931cc00232f7
-          uvx --from huggingface-hub hf download furiosa-ai/Qwen3-8B-FP8 --revision 7219d1f03ad971c5bff7d3310c6b16a5882809f9 --include 'config.json'
-          uvx --from huggingface-hub hf download mistralai/Mistral-7B-v0.1 --revision 27d67f1b5f57dc0953326b2601d68371d40ea8da --include 'config.json' --include 'tokenizer*'
-          uvx --from huggingface-hub hf download hf-internal-testing/tiny-random-MambaForCausalLM --revision 37d9497313482d89fc4fdd3f5f12163a1f12be7a --include 'config.json'
+
       - name: Download Rust test archive from S3
         if: inputs.run-rust && inputs.archive-source == 's3'
         run: >-
           uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION"
           "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
           rust.tar.zst --only-show-errors
+
       - name: Download Rust test archive
         if: inputs.run-rust && inputs.archive-source == 'artifact'
         uses: actions/download-artifact@v4
         with: {name: build-rust}
+
       - name: Install numpy for Rust binding tests
         if: inputs.run-rust
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
           uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" numpy
+
       - name: Download wheels
         id: wheels
         if: inputs.run-vllm || inputs.run-sglang
         uses: actions/download-artifact@v4
         with: {name: build-wheel, path: products}
+
       - name: Run Rust NPU tests
         id: rust
         if: inputs.run-rust
         timeout-minutes: 20
-        env: {FURIOSA_OPT_PROFILE: info}
+        env:
+          FURIOSA_OPT_PROFILE: info
         run: |
           IFS='|' read -r libdir pyhome purelib < <(python -c 'import sys, sysconfig; print(sysconfig.get_config_var("LIBDIR"), sys.base_prefix, sysconfig.get_path("purelib"), sep="|")')
           export LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
+
           cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . --test-threads 10
           echo "completed=true" >> "$GITHUB_OUTPUT"
+
       - name: Run vLLM NPU tests
         id: vllm
         if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
         timeout-minutes: 35
         uses: ./.github/actions/setup/python-suite
         with: {framework: vllm, suite: npu, scope: '${{ inputs.scope }}'}
+
       - name: Run SGLang NPU tests
         id: sglang
         if: ${{ !cancelled() && inputs.run-sglang && steps.wheels.outcome == 'success' }}
         timeout-minutes: 35
         uses: ./.github/actions/setup/python-suite
         with: {framework: sglang, suite: npu, scope: '${{ inputs.scope }}'}
+
       - name: Verify enabled NPU suites completed
         if: ${{ !cancelled() }}
         env:
@@ -168,17 +188,3 @@ jobs:
             expect=$([[ $enabled == true ]] && echo success:true || echo skipped:)
             [[ $outcome:$completed == "$expect" ]] || { echo "::error::$suite: got $outcome:$completed, expected $expect." >&2; exit 1; }
           done
-
-  run:
-    needs: [cpu, npu]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - name: Check test results
-        env:
-          CPU: ${{ needs.cpu.result }}
-          NPU: ${{ needs.npu.result }}
-          EXPECT_CPU: ${{ (inputs.run-rust || inputs.run-vllm || inputs.run-sglang) && 'success' || 'skipped' }}
-          EXPECT_NPU: ${{ (inputs.run-rust || inputs.run-vllm || inputs.run-sglang) && 'success' || 'skipped' }}
-        run: test "$CPU" = "$EXPECT_CPU" && test "$NPU" = "$EXPECT_NPU"
