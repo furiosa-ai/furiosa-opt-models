@@ -781,13 +781,45 @@ pub(crate) struct Rows<
     pub pool: Layer<&'a mut Blocks<Heads, Head, bf16, Chips>>,
 }
 
-/// A store's `T` rows in DM, `P` a slice: each cluster copies and scatters its own four heads, so
-/// no scatter reads the other cluster's copy.
+/// Number of heads assigned to one cluster's slice group: one small head set stays on one cluster;
+/// larger sets retain the existing four-head cluster grouping.
+#[derive(Clone, Debug)]
+struct HeadsPerCluster<Heads>(PhantomData<Heads>);
+
+impl<Heads: AxisName> AxisName for HeadsPerCluster<Heads> {
+    const NAME: Ident = Ident::new("HeadsPerCluster");
+    const SIZE: usize = {
+        assert!(
+            Heads::SIZE > 0
+                && (Heads::SIZE <= 4 || (Heads::SIZE >= 8 && Heads::SIZE.is_multiple_of(4)))
+        );
+        if Heads::SIZE < 8 { Heads::SIZE } else { 4 }
+    };
+}
+
+/// Logical cluster groups: two for one through eight heads, then one group per four heads.
+#[derive(Clone, Debug)]
+struct ClusterExtent<Heads>(PhantomData<Heads>);
+
+impl<Heads: AxisName> AxisName for ClusterExtent<Heads> {
+    const NAME: Ident = Ident::new("ScatterClusters");
+    const SIZE: usize = if Heads::SIZE < 8 { 2 } else { Heads::SIZE / 4 };
+}
+
+type ScatterClusters<Heads> =
+    Padding<Stride<Symbol<Heads>, Symbol<HeadsPerCluster<Heads>>>, Symbol<ClusterExtent<Heads>>>;
+
+type TokenSlices<Heads, T, const P: usize> = m![
+    Heads % ({ Symbol<HeadsPerCluster<Heads>> }) # 4,
+    T / { P } # 64
+];
+
+/// A store's `T` rows in DM, `P` a slice.
 type Token<Chips, T, const P: usize, Heads, Head> = DmTensor<
     bf16,
     Chips,
-    m![Heads / 4],
-    m![Heads % 4, T / { P } # 64],
+    ScatterClusters<Heads>,
+    TokenSlices<Heads, T, P>,
     m![T % { P }, KeyValue, Head],
 >;
 
@@ -1069,6 +1101,107 @@ where
 /// Rows a slice holds of a store of `rows` rows over a head's 64 slices.
 const fn per_slice(rows: usize) -> usize {
     rows.div_ceil(64)
+}
+
+#[cfg(test)]
+mod scatter_token_mapping_tests {
+    use super::{HeadsPerCluster, ScatterClusters, TokenSlices};
+    use crate::tensor::axis::Rows as RowAxis;
+    use crate::tensor::cache::KeyValue;
+    use furiosa_opt_std::prelude::*;
+
+    axes![OneHead = 1, EightHeads = 8, TwelveHeads = 12, Head = 16];
+
+    type ScatterHeadSlices<Heads> = m![Heads % ({ Symbol<HeadsPerCluster<Heads>> }) # 4];
+
+    fn preserves_each_head_once<Heads: AxisName, const P: usize>() {
+        type Rows = RowAxis<64>;
+        type Elements<T, H, const P: usize> = m![T % { P }, KeyValue, H, Head];
+        type Target<T, H> = m![T, KeyValue, H, Head];
+
+        for target in 0..<Target<Rows, Heads> as M>::SIZE {
+            let row = target / (KeyValue::SIZE * Heads::SIZE * Head::SIZE);
+            let kv = target / (Heads::SIZE * Head::SIZE) % KeyValue::SIZE;
+            let head = target / Head::SIZE % Heads::SIZE;
+            let feature = target % Head::SIZE;
+            let cluster = if Heads::SIZE < 8 { 0 } else { head / 4 };
+            let head_slice = if Heads::SIZE < 8 { head } else { head % 4 };
+            let slice = head_slice * Rows::SIZE + row;
+            let element = kv * Head::SIZE + feature;
+            let mapped = <ScatterClusters<Heads> as M>::map(cluster)
+                .combine(<TokenSlices<Heads, Rows, P> as M>::map(slice))
+                .combine(<Elements<Rows, Heads, P> as M>::map(element));
+            assert_eq!(
+                mapped,
+                <Target<Rows, Heads> as M>::map(target),
+                "target index {target} must map to its one owning cluster and slice"
+            );
+        }
+    }
+
+    fn assert_mapping_cells_equal(actual: Mapping, expected: Mapping) {
+        assert_eq!(actual.size(), expected.size());
+        for index in 0..=actual.size() {
+            assert_eq!(
+                actual.index(index),
+                expected.index(index),
+                "mapping metadata must agree at index {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_head_set_pads_the_other_cluster_without_replicating_heads() {
+        assert_eq!(<ScatterClusters<OneHead> as M>::SIZE, 2);
+        assert_mapping_cells_equal(
+            <ScatterHeadSlices<OneHead> as M>::to_value(),
+            <m![OneHead # 4] as M>::to_value(),
+        );
+        assert!(matches!(
+            <ScatterClusters<OneHead> as M>::map(1),
+            Cell::Padding(PaddingKind::Top)
+        ));
+        preserves_each_head_once::<OneHead, 1>();
+    }
+
+    #[test]
+    fn eight_heads_remain_split_four_per_cluster() {
+        assert_eq!(<ScatterClusters<EightHeads> as M>::SIZE, 2);
+        assert_mapping_cells_equal(
+            <ScatterHeadSlices<EightHeads> as M>::to_value(),
+            <m![EightHeads % 4] as M>::to_value(),
+        );
+        for index in 0..=4 {
+            assert_eq!(
+                <ScatterHeadSlices<EightHeads> as M>::map(index),
+                <m![EightHeads % 4] as M>::map(index),
+                "padding and modulo maps must agree on all four live head slices"
+            );
+        }
+        preserves_each_head_once::<EightHeads, 1>();
+    }
+
+    #[test]
+    fn twelve_heads_keep_the_three_existing_four_head_groups() {
+        assert_eq!(<ScatterClusters<TwelveHeads> as M>::SIZE, 3);
+        assert_mapping_cells_equal(
+            <ScatterHeadSlices<TwelveHeads> as M>::to_value(),
+            <m![TwelveHeads % 4] as M>::to_value(),
+        );
+        for cluster in 0..=3 {
+            assert_eq!(
+                <ScatterClusters<TwelveHeads> as M>::map(cluster),
+                <m![TwelveHeads / 4] as M>::map(cluster)
+            );
+        }
+        for slice in 0..=4 {
+            assert_eq!(
+                <ScatterHeadSlices<TwelveHeads> as M>::map(slice),
+                <m![TwelveHeads % 4] as M>::map(slice)
+            );
+        }
+        preserves_each_head_once::<TwelveHeads, 1>();
+    }
 }
 
 #[cfg(test)]
