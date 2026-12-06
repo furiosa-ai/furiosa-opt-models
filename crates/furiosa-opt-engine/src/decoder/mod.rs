@@ -43,7 +43,6 @@ use furiosa_opt_models::specialize::attention::Decode;
 use furiosa_opt_models::tensor::cache::{Block, Blocks};
 use furiosa_opt_models::tensor::memory::{Dtype, Hbm, alias, dtype};
 use furiosa_opt_models::tensor::parallel::Chip;
-use furiosa_opt_models::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::convert::Infallible;
@@ -318,48 +317,6 @@ impl<D: Decoder> Served for Instance<D> {
     }
 }
 
-/// Per-call device environment staged for a root's launch: none (`()`), or the call's tiling flag.
-pub trait Env: Sized + 'static {
-    /// The launch argument passed to `Module::forward`.
-    type Borrowed<'e>: DeviceSend;
-
-    /// Read-only words staged in a call's transfer for [`Self::bind`].
-    fn reads(_tiling: Tiling) -> Vec<(Vec<i32>, usize)> {
-        Vec::new()
-    }
-
-    /// Binds the call's environment from the views staged for [`Self::reads`].
-    fn bind(next: impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self>;
-
-    fn borrow(&self) -> Self::Borrowed<'_>;
-}
-
-impl Env for () {
-    type Borrowed<'e> = ();
-
-    fn bind(_: impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
-        Ok(())
-    }
-
-    fn borrow(&self) {}
-}
-
-impl Env for Value {
-    type Borrowed<'e> = &'e Value;
-
-    fn reads(tiling: Tiling) -> Vec<(Vec<i32>, usize)> {
-        vec![(vec![i32::from(tiling == Tiling::Fixed)], 1)]
-    }
-
-    fn bind(mut next: impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
-        alias(&next()?, ..)
-    }
-
-    fn borrow(&self) -> &Value {
-        self
-    }
-}
-
 /// A root of the decoder family's catalog, which a call launches once: of the size `Size`, writing
 /// each selected row's output, `Row` elements, into `Place` in order, its projections running
 /// with the adapters `Adapting` gives.
@@ -368,7 +325,6 @@ pub trait Root {
     type Place: Place;
     type Row: M;
     type Adapting: Adapting<Self::Size>;
-    type Env: Env;
 }
 
 /// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
@@ -379,7 +335,6 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
     type Place = launch::Tokens<S>;
     type Row = m![1];
     type Adapting = P;
-    type Env = ();
 }
 
 /// The base model writes the selected rows' hidden values; its projections' form runs its
@@ -389,7 +344,6 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for launch::Over<S,
     type Place = launch::Values<S>;
     type Row = m![{ Symbol<<S as Geometry>::Hidden> }];
     type Adapting = P;
-    type Env = ();
 }
 
 /// The sequence classifier writes the selected rows' scores, label columns first; it runs no
@@ -401,7 +355,6 @@ impl<S: Geometry + Decode + 'static, B, P> Root
     type Place = launch::Scores<S>;
     type Row = m![{ Symbol<Columns> }];
     type Adapting = Infallible;
-    type Env = ();
 }
 
 /// Block-scaled FP8 Qwen3-8B writes the selected rows' tokens; it runs no adapter.
@@ -410,16 +363,14 @@ impl Root for fp8::ForCausalLM {
     type Place = launch::Tokens<Size8B>;
     type Row = m![1];
     type Adapting = Infallible;
-    type Env = ();
 }
 
 /// NVFP4 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
-impl Root for llama::nvfp4::ForCausalLM {
+impl<M: llama::nvfp4::Mode> Root for llama::nvfp4::ForCausalLM<M> {
     type Size = llama::nvfp4::Size;
     type Place = launch::Tokens<llama::nvfp4::Size>;
     type Row = m![1];
     type Adapting = Infallible;
-    type Env = Value;
 }
 
 impl Root for llama::fp8::ForCausalLM {
@@ -427,7 +378,6 @@ impl Root for llama::fp8::ForCausalLM {
     type Place = launch::Tokens<llama::fp8::Size>;
     type Row = m![1];
     type Adapting = Infallible;
-    type Env = ();
 }
 
 type Size8B = furiosa_opt_models::models::decoder::attention::qwen3::Size<"8B">;
@@ -579,9 +529,9 @@ where
     for<'t> <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>:
         TryFrom<Vec<launch::Layer<Held<'t, R>>>> + DeviceSend,
     <R::Size as Geometry>::Layers<launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
-    for<'i, 'a, 'e, 's, 'b> R: Module<
+    for<'i, 'a, 's, 'b> R: Module<
             &'i mut launch::Input<'a, R::Size>,
-            <R::Env as Env>::Borrowed<'e>,
+            (),
             launch::State<
                 's,
                 R::Size,
@@ -590,9 +540,9 @@ where
             >,
             Output = (),
         >,
-    for<'i, 'a, 'e, 's, 'b, 't> R: Module<
+    for<'i, 'a, 's, 'b, 't> R: Module<
             &'i mut launch::Input<'a, R::Size>,
-            <R::Env as Env>::Borrowed<'e>,
+            (),
             launch::State<
                 's,
                 R::Size,
@@ -644,7 +594,6 @@ where
                 launch::Waves<R::Size>,
                 <R::Size as Decode>::Windows,
             >(0, tiling)?;
-            reads.extend(<R::Env as Env>::reads(tiling));
             if let Some(binding) = batch.adapters() {
                 reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
                 reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
@@ -675,7 +624,6 @@ where
                 },
                 slots: PhantomData,
             };
-            let env = <R::Env as Env>::bind(&mut next)?;
             let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
             let mut input: launch::Input<'_, R::Size> = Input::new(tokens, staged.count, &operands);
             let place = DeviceOutput::alloc(device).map_err(io::Error::other)?;
@@ -684,14 +632,7 @@ where
                     let slots = (0..<R::Size as Geometry>::LAYERS)
                         .map(|_| <launch::Layer>::default())
                         .collect();
-                    submit(
-                        device,
-                        root,
-                        env.borrow(),
-                        &mut input,
-                        (layers, slots),
-                        place,
-                    )?
+                    submit(device, root, &mut input, (layers, slots), place)?
                 }
                 Some(binding) => {
                     let selections = (
@@ -706,14 +647,7 @@ where
                             (Default::default(), states)
                         })
                         .collect();
-                    submit(
-                        device,
-                        root,
-                        env.borrow(),
-                        &mut input,
-                        (layers, slots),
-                        place,
-                    )?
+                    submit(device, root, &mut input, (layers, slots), place)?
                 }
             };
             Rows::new(&place.into_buffer(), 0..batch.kept().len())
@@ -759,10 +693,9 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
 /// One launch of `root` over a call's `input`, its layers' cache `blocks` and their `slots`,
 /// writing the selected rows' outputs into `place`, which it returns once the device accepted the
 /// launch.
-fn submit<'i, 'a, 'e, 'b, R, L>(
+fn submit<'i, 'a, 'b, R, L>(
     device: &mut Device,
     root: &R,
-    env: <R::Env as Env>::Borrowed<'e>,
     input: &'i mut launch::Input<'a, R::Size>,
     (blocks, slots): (&'b mut Blocks<KvHeads, Head>, Vec<L>),
     place: R::Place,
@@ -772,7 +705,7 @@ where
     <R::Size as Geometry>::Layers<L>: TryFrom<Vec<L>> + DeviceSend,
     for<'s> R: Module<
             &'i mut launch::Input<'a, R::Size>,
-            <R::Env as Env>::Borrowed<'e>,
+            (),
             launch::State<
                 's,
                 R::Size,
@@ -787,7 +720,7 @@ where
     let hidden = DeviceOutput::alloc(device).map_err(io::Error::other)?;
     let mut places = (((hidden, (blocks, slots)), ()), place);
     let state: launch::State<'_, R::Size, _, R::Place> = &mut places;
-    launch(forward, (&mut *device, root, env, state, input))
+    launch(forward, (&mut *device, root, (), state, input))
         .output(&mut ())
         .submit()
         .accepted()
@@ -808,7 +741,7 @@ mod tests {
     #[test]
     fn launches_plan_the_compiled_context() -> io::Result<()> {
         type S = qwen3::Size<"4B">;
-        let device = Device::new(Topology { chips: 1, pes: 8 }).map_err(io::Error::other)?;
+        let device = testing::open(Topology { chips: 1, pes: 8 });
         // A request of `rows` rows ending at position `end`: its history reads block 0, and its
         // rows write their own blocks from `first`.
         let request = |rows: usize, end: usize, first: usize| -> io::Result<Request> {

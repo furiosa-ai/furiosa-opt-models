@@ -368,19 +368,15 @@ mod tests {
         }
     }
 
-    mod chips4 {
-        use super::*;
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn full_width_exchange_projection_matches_fp64_at_one_block() {
-            let _lease = crate::tests::DEVICE.lock().await;
-            check::<
-                Rows<768>,
-                Hidden<7168>,
-                ProjectionWidth<5376>,
-                ExtentRange<Rows<256>, Rows<256>, B>,
-            >(&[256])
-            .await;
-        }
+    #[tokio::test(flavor = "current_thread")]
+    async fn full_width_exchange_projection_matches_fp64_at_one_block() {
+        let _lease = crate::tests::DEVICE.lock().await;
+        check::<
+            Rows<768>,
+            Hidden<7168>,
+            ProjectionWidth<5376>,
+            ExtentRange<Rows<256>, Rows<256>, B>,
+        >(&[256])
+        .await;
     }
 }

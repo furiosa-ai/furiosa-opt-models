@@ -294,32 +294,35 @@ fn last<H: AxisName, I: AxisName, R: AxisName>(
     (output, current)
 }
 
-pub(super) fn sweep<H: AxisName, I: AxisName, R: AxisName>(
+pub(super) fn sweep<H: AxisName, I: AxisName, R: AxisName, const INVARIANT: bool>(
     device: &mut Device,
     gate: &Panels<H, I>,
     up: &Panels<H, I>,
     down: &Down<I, H>,
     normalized: &Owned<H, R>,
     rows: usize,
-    fixed: bool,
     entry: super::Entry<H, I>,
 ) -> (Ready<I, R>, Ready<I, R>, down::Ahead<I, H>) {
     const {
         assert!(I::SIZE / 64 == 224);
     }
     let (g0, u0, down0) = entry;
-    let packed = if !fixed && rows <= 64 {
+    let packed = if const { INVARIANT } {
+        pack_rows::<H, R, 256>(device, normalized)
+    } else if rows <= 64 {
         pack_rows::<H, R, 64>(device, normalized)
-    } else if !fixed && rows <= 128 {
+    } else if rows <= 128 {
         pack_rows::<H, R, 128>(device, normalized)
     } else {
         pack_rows::<H, R, 256>(device, normalized)
     };
-    let input = if !fixed && rows <= 64 {
+    let input = if const { INVARIANT } {
+        resident::<H, I, R, 512, 8>(device, &packed)
+    } else if rows <= 64 {
         resident::<H, I, R, 64, 1>(device, &packed)
-    } else if !fixed && rows <= 128 {
+    } else if rows <= 128 {
         resident::<H, I, R, 128, 2>(device, &packed)
-    } else if !fixed && rows <= 256 {
+    } else if rows <= 256 {
         resident::<H, I, R, 256, 4>(device, &packed)
     } else {
         resident::<H, I, R, 512, 8>(device, &packed)

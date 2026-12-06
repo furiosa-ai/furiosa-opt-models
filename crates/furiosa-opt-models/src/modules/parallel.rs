@@ -668,30 +668,22 @@ mod tests {
             }
         }
 
-        mod chips4 {
-            use super::*;
+        #[tokio::test(flavor = "current_thread")]
+        async fn tiled_gather_preserves_fused_projection() {
+            let _lease = crate::tests::DEVICE.lock().await;
+            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+            check::<Hidden<128>, ProjectionWidth<512>, Rows<768>, 512, 2, 256>(&mut device).await;
+            check::<Hidden<128>, ProjectionWidth<512>, Rows<1280>, 512, 3, 256>(&mut device).await;
+        }
 
-            #[tokio::test(flavor = "current_thread")]
-            async fn tiled_gather_preserves_fused_projection() {
-                let _lease = crate::tests::DEVICE.lock().await;
-                let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-                check::<Hidden<128>, ProjectionWidth<512>, Rows<768>, 512, 2, 256>(&mut device)
-                    .await;
-                check::<Hidden<128>, ProjectionWidth<512>, Rows<1280>, 512, 3, 256>(&mut device)
-                    .await;
-            }
-
-            /// One first/body gather envelope serves the runtime work extents required through 2048 text
-            /// tokens. This checks compact projection placement; full model packing is validated separately.
-            #[tokio::test(flavor = "current_thread")]
-            async fn joined_gather_prefixes_preserve_projection() {
-                let _lease = crate::tests::DEVICE.lock().await;
-                let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-                check::<Hidden<5376>, ProjectionWidth<1792>, Rows<10496>, 1024, 11, 256>(
-                    &mut device,
-                )
+        /// One first/body gather envelope serves the runtime work extents required through 2048 text
+        /// tokens. This checks compact projection placement; full model packing is validated separately.
+        #[tokio::test(flavor = "current_thread")]
+        async fn joined_gather_prefixes_preserve_projection() {
+            let _lease = crate::tests::DEVICE.lock().await;
+            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+            check::<Hidden<5376>, ProjectionWidth<1792>, Rows<10496>, 1024, 11, 256>(&mut device)
                 .await;
-            }
         }
     }
 }

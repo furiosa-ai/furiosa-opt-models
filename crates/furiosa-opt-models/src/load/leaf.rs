@@ -211,26 +211,22 @@ mod tests {
         assert_eq!(held.into_vec(), copies);
     }
 
-    mod chips2 {
-        use super::*;
-
-        /// A leaf whose chips split a stored axis holds each chip's share of the stored tensor on
-        /// that chip, one whose chips name no stored axis the whole tensor on every chip, both when
-        /// loaded and when an update writes them in place.
-        #[test]
-        fn each_chip_holds_its_share_or_a_copy() {
-            let _lease = DEVICE.blocking_lock();
-            let mut device = Device::new(Topology { chips: 2, pes: 8 }).unwrap();
-            let loaded = [0.5, -1.25, 3.0, 7.75, -2.5, 4.125, 9.0, -6.5];
-            let mut leaves: Leaves<Hbm> = stored(&loaded).load(&mut device).unwrap();
-            assert_held(&leaves, &loaded, &mut device);
-            let written = [11.0, 12.5, -13.0, 14.25, 15.0, -16.5, 17.0, 18.75];
-            let update = Update::new(&mut leaves, &mut device);
-            match update.load(&stored(&written)) {
-                Ok(update) => update.finish().unwrap(),
-                Err(Failed::Refused(_, error) | Failed::Poisoned(error)) => panic!("{error}"),
-            }
-            assert_held(&leaves, &written, &mut device);
+    /// A leaf whose chips split a stored axis holds each chip's share of the stored tensor on
+    /// that chip, one whose chips name no stored axis the whole tensor on every chip, both when
+    /// loaded and when an update writes them in place.
+    #[test]
+    fn each_chip_holds_its_share_or_a_copy() {
+        let _lease = DEVICE.blocking_lock();
+        let mut device = Device::new(Topology { chips: 2, pes: 8 }).unwrap();
+        let loaded = [0.5, -1.25, 3.0, 7.75, -2.5, 4.125, 9.0, -6.5];
+        let mut leaves: Leaves<Hbm> = stored(&loaded).load(&mut device).unwrap();
+        assert_held(&leaves, &loaded, &mut device);
+        let written = [11.0, 12.5, -13.0, 14.25, 15.0, -16.5, 17.0, 18.75];
+        let update = Update::new(&mut leaves, &mut device);
+        match update.load(&stored(&written)) {
+            Ok(update) => update.finish().unwrap(),
+            Err(Failed::Refused(_, error) | Failed::Poisoned(error)) => panic!("{error}"),
         }
+        assert_held(&leaves, &written, &mut device);
     }
 }

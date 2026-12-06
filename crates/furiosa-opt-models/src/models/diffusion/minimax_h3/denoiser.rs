@@ -408,6 +408,96 @@ mod tests {
         }
     }
 
+    /// Load the named embeddings and check their text, media, and timestep projections.
+    #[tokio::test(flavor = "current_thread")]
+    async fn loaded_input_components_match_independent_sparse_references() {
+        let _lease = DEVICE.lock().await;
+        let source = input_checkpoint();
+        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let owned: Inputs = source.load(&mut device).unwrap();
+        drop(source);
+        let view: InputView<'_> = Load::load(&mut Context::new(None), &owned).unwrap();
+        let text: HbmTensor<bf16, Chips, m![Rows, Condition]> =
+            HostTensor::<bf16, m![{ Chips }, Rows, Condition]>::from_vec((0..4).flat_map(|c| {
+                (0..Rows::SIZE)
+                    .flat_map(move |r| (0..Condition::SIZE).map(move |i| text_input(c, r, i)))
+            }))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let video: HbmTensor<f32, Chips, m![Rows, Patch]> =
+            HostTensor::<f32, m![{ Chips }, Rows, Patch]>::from_vec((0..4).flat_map(|c| {
+                (0..Rows::SIZE)
+                    .flat_map(move |r| (0..Patch::SIZE).map(move |i| media_input(c, r, i)))
+            }))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let audio: HbmTensor<f32, Chips, m![Rows, Latent]> =
+            HostTensor::<f32, m![{ Chips }, Rows, Latent]>::from_vec((0..4).flat_map(|c| {
+                (0..Rows::SIZE)
+                    .flat_map(move |r| (0..Latent::SIZE).map(move |i| media_input(c, r, i)))
+            }))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let times: HbmTensor<f32, Chips, m![TimeRows,1 # 8]> =
+            HostTensor::<f32, m![{ Chips },TimeRows,1 # 8]>::from_vec((0..4).flat_map(|c| {
+                (0..TimeRows::SIZE)
+                    .flat_map(move |r| [scalar_time(c, r), 0., 0., 0., 0., 0., 0., 0.])
+            }))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        // Check repeated calls through the same loaded, borrowed tree.
+        let projections = (&view.0.time, &view.0.video, &view.0.audio);
+        for _ in 0..4 {
+            let output = launch(four, (&mut device, &view.0.text, (), &mut (), &text))
+                .await
+                .unwrap();
+            output.ready().await.unwrap();
+            let got = output
+                .to_host::<m![{ Chips }, Rows, Width]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            check_text(&got);
+            let (time_out, video_out, audio_out) = launch(
+                four,
+                (
+                    &mut device,
+                    &projections,
+                    (),
+                    &mut ((), (), ()),
+                    (&times, &video, &audio),
+                ),
+            )
+            .await
+            .unwrap();
+            time_out.ready().await.unwrap();
+            video_out.ready().await.unwrap();
+            audio_out.ready().await.unwrap();
+            let got_time = time_out
+                .to_host::<m![{ Chips }, TimeRows, Time]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let got_video = video_out
+                .to_host::<m![{ Chips }, Rows, Width]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let got_audio = audio_out
+                .to_host::<m![{ Chips }, Rows, Width]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            check_time(&got_time);
+            check_media(&got_video, Patch::SIZE, "video input");
+            check_media(&got_audio, Latent::SIZE, "audio input");
+        }
+    }
+
     fn norm_weight() -> f32 {
         1. + 1. / 128.
     }
@@ -547,178 +637,79 @@ mod tests {
         }
     }
 
-    mod chips4 {
-        use super::*;
-
-        /// Load the named embeddings and check their text, media, and timestep projections.
-        #[tokio::test(flavor = "current_thread")]
-        async fn loaded_input_components_match_independent_sparse_references() {
-            let _lease = DEVICE.lock().await;
-            let source = input_checkpoint();
-            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-            let owned: Inputs = source.load(&mut device).unwrap();
-            drop(source);
-            let view: InputView<'_> = Load::load(&mut Context::new(None), &owned).unwrap();
-            let text: HbmTensor<bf16, Chips, m![Rows, Condition]> =
-                HostTensor::<bf16, m![{ Chips }, Rows, Condition]>::from_vec((0..4).flat_map(
-                    |c| {
-                        (0..Rows::SIZE).flat_map(move |r| {
-                            (0..Condition::SIZE).map(move |i| text_input(c, r, i))
-                        })
-                    },
-                ))
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-            let video: HbmTensor<f32, Chips, m![Rows, Patch]> =
-                HostTensor::<f32, m![{ Chips }, Rows, Patch]>::from_vec((0..4).flat_map(|c| {
+    /// Actual final-head Module, sensitive to both RMS roundings and the two timestep selectors.
+    #[tokio::test(flavor = "current_thread")]
+    async fn loaded_final_heads_preserve_rounding_and_timestep_selection() {
+        let _lease = DEVICE.lock().await;
+        // Establish that this analytic fixture would fail a fused RMS+modulation or the wrong STEP.
+        assert!((0..Patch::SIZE).any(|out| {
+            (expected_head(0, 0, out, false, 0, false).0
+                - expected_head(0, 0, out, false, 0, true).0)
+                .abs()
+                > 0.001
+        }));
+        assert!((0..Latent::SIZE).any(|out| {
+            (expected_head(0, 0, out, true, 1, false).0
+                - expected_head(0, 0, out, true, 0, false).0)
+                .abs()
+                > 0.01
+        }));
+        let source = head_checkpoint();
+        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let owned: Heads = source.load(&mut device).unwrap();
+        drop(source);
+        let view: HeadView<'_> = Load::load(&mut Context::new(None), &owned).unwrap();
+        let mut values = Vec::new();
+        for audio in [false, true] {
+            let tensor: Hidden =
+                HostTensor::<bf16, m![{ Chips }, Rows, Width]>::from_vec((0..4).flat_map(|c| {
                     (0..Rows::SIZE)
-                        .flat_map(move |r| (0..Patch::SIZE).map(move |i| media_input(c, r, i)))
+                        .flat_map(move |r| (0..Width::SIZE).map(move |i| hidden(c, r, i, audio)))
                 }))
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
-            let audio: HbmTensor<f32, Chips, m![Rows, Latent]> =
-                HostTensor::<f32, m![{ Chips }, Rows, Latent]>::from_vec((0..4).flat_map(|c| {
-                    (0..Rows::SIZE)
-                        .flat_map(move |r| (0..Latent::SIZE).map(move |i| media_input(c, r, i)))
-                }))
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-            let times: HbmTensor<f32, Chips, m![TimeRows,1 # 8]> =
-                HostTensor::<f32, m![{ Chips },TimeRows,1 # 8]>::from_vec((0..4).flat_map(|c| {
-                    (0..TimeRows::SIZE)
-                        .flat_map(move |r| [scalar_time(c, r), 0., 0., 0., 0., 0., 0., 0.])
-                }))
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-            // Check repeated calls through the same loaded, borrowed tree.
-            let projections = (&view.0.time, &view.0.video, &view.0.audio);
-            for _ in 0..4 {
-                let output = launch(four, (&mut device, &view.0.text, (), &mut (), &text))
-                    .await
-                    .unwrap();
-                output.ready().await.unwrap();
-                let got = output
-                    .to_host::<m![{ Chips }, Rows, Width]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-                    .into_vec();
-                check_text(&got);
-                let (time_out, video_out, audio_out) = launch(
-                    four,
-                    (
-                        &mut device,
-                        &projections,
-                        (),
-                        &mut ((), (), ()),
-                        (&times, &video, &audio),
-                    ),
-                )
-                .await
-                .unwrap();
-                time_out.ready().await.unwrap();
-                video_out.ready().await.unwrap();
-                audio_out.ready().await.unwrap();
-                let got_time = time_out
-                    .to_host::<m![{ Chips }, TimeRows, Time]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-                    .into_vec();
-                let got_video = video_out
-                    .to_host::<m![{ Chips }, Rows, Width]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-                    .into_vec();
-                let got_audio = audio_out
-                    .to_host::<m![{ Chips }, Rows, Width]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-                    .into_vec();
-                check_time(&got_time);
-                check_media(&got_video, Patch::SIZE, "video input");
-                check_media(&got_audio, Latent::SIZE, "audio input");
-            }
+            values.push(tensor);
         }
-
-        /// Actual final-head Module, sensitive to both RMS roundings and the two timestep selectors.
-        #[tokio::test(flavor = "current_thread")]
-        async fn loaded_final_heads_preserve_rounding_and_timestep_selection() {
-            let _lease = DEVICE.lock().await;
-            // Establish that this analytic fixture would fail a fused RMS+modulation or the wrong STEP.
-            assert!((0..Patch::SIZE).any(|out| {
-                (expected_head(0, 0, out, false, 0, false).0
-                    - expected_head(0, 0, out, false, 0, true).0)
-                    .abs()
-                    > 0.001
-            }));
-            assert!((0..Latent::SIZE).any(|out| {
-                (expected_head(0, 0, out, true, 1, false).0
-                    - expected_head(0, 0, out, true, 0, false).0)
-                    .abs()
-                    > 0.01
-            }));
-            let source = head_checkpoint();
-            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-            let owned: Heads = source.load(&mut device).unwrap();
-            drop(source);
-            let view: HeadView<'_> = Load::load(&mut Context::new(None), &owned).unwrap();
-            let mut values = Vec::new();
-            for audio in [false, true] {
-                let tensor: Hidden = HostTensor::<bf16, m![{ Chips }, Rows, Width]>::from_vec(
-                    (0..4).flat_map(|c| {
-                        (0..Rows::SIZE).flat_map(move |r| {
-                            (0..Width::SIZE).map(move |i| hidden(c, r, i, audio))
-                        })
-                    }),
-                )
-                .to_hbm(&mut device.pdma)
+        let mut tensors = values.into_iter();
+        let hidden = (tensors.next().unwrap(), tensors.next().unwrap());
+        let times: HbmTensor<f32, Chips, m![Timestep, Time]> =
+            HostTensor::<f32, m![{ Chips }, Timestep, Time]>::from_vec((0..4).flat_map(|c| {
+                (0..2).flat_map(move |step| (0..Time::SIZE).map(move |i| condition(c, step, i)))
+            }))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        // Both timestep selectors and their rounding contracts hold on repeated calls.
+        for _ in 0..4 {
+            let output = launch(
+                four,
+                (
+                    &mut device,
+                    view.0.readout(),
+                    (),
+                    &mut ((), ()),
+                    (&hidden, &times),
+                ),
+            )
+            .await
+            .unwrap();
+            output.0.ready().await.unwrap();
+            output.1.ready().await.unwrap();
+            let video = output
+                .0
+                .to_host::<m![{ Chips }, Rows, Patch]>(&mut device.pdma)
                 .await
-                .unwrap();
-                values.push(tensor);
-            }
-            let mut tensors = values.into_iter();
-            let hidden = (tensors.next().unwrap(), tensors.next().unwrap());
-            let times: HbmTensor<f32, Chips, m![Timestep, Time]> =
-                HostTensor::<f32, m![{ Chips }, Timestep, Time]>::from_vec((0..4).flat_map(|c| {
-                    (0..2).flat_map(move |step| (0..Time::SIZE).map(move |i| condition(c, step, i)))
-                }))
-                .to_hbm(&mut device.pdma)
+                .unwrap()
+                .into_vec();
+            let audio = output
+                .1
+                .to_host::<m![{ Chips }, Rows, Latent]>(&mut device.pdma)
                 .await
-                .unwrap();
-            // Both timestep selectors and their rounding contracts hold on repeated calls.
-            for _ in 0..4 {
-                let output = launch(
-                    four,
-                    (
-                        &mut device,
-                        view.0.readout(),
-                        (),
-                        &mut ((), ()),
-                        (&hidden, &times),
-                    ),
-                )
-                .await
-                .unwrap();
-                output.0.ready().await.unwrap();
-                output.1.ready().await.unwrap();
-                let video = output
-                    .0
-                    .to_host::<m![{ Chips }, Rows, Patch]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-                    .into_vec();
-                let audio = output
-                    .1
-                    .to_host::<m![{ Chips }, Rows, Latent]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-                    .into_vec();
-                check_heads(&video, false);
-                check_heads(&audio, true);
-            }
+                .unwrap()
+                .into_vec();
+            check_heads(&video, false);
+            check_heads(&audio, true);
         }
     }
 }

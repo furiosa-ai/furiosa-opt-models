@@ -107,34 +107,34 @@ impl<H: AxisName, O: AxisName, const N: usize> View<N> for QkvProjection<H, O> {
 }
 
 /// Select the representation for this span. Consumption must use the same row
-/// classification (direct through DIRECT_MAX_ROWS when adaptive, always restored when fixed).
-pub(crate) fn prepared<H: AxisName, O: AxisName>(
+/// classification (direct through DIRECT_MAX_ROWS when adaptive, always restored when invariant).
+pub(crate) fn prepared<H: AxisName, O: AxisName, const INVARIANT: bool>(
     device: &mut Device,
     packed: Staged<H, O>,
     rows: usize,
-    fixed: bool,
 ) -> Weight<H, O> {
-    if !fixed && rows <= DIRECT_MAX_ROWS {
+    let restore = |device: &mut Device, packed: Staged<H, O>| Weight {
+        packed: (DmTensor::new(), DmTensor::new()),
+        restored: block::restore(device, packed.0, packed.1),
+    };
+    if const { INVARIANT } {
+        restore(device, packed)
+    } else if rows <= DIRECT_MAX_ROWS {
         Weight {
             packed,
             restored: DmTensor::new(),
         }
     } else {
-        let restored = block::restore(device, packed.0, packed.1);
-        Weight {
-            packed: (DmTensor::new(), DmTensor::new()),
-            restored,
-        }
+        restore(device, packed)
     }
 }
-pub(crate) fn prepare<H: AxisName, O: AxisName>(
+pub(crate) fn prepare<H: AxisName, O: AxisName, const INVARIANT: bool>(
     device: &mut Device,
     projection: &QkvProjection<H, O>,
     rows: usize,
-    fixed: bool,
 ) -> Weight<H, O> {
     let packed = stage(device, projection);
-    prepared(device, packed, rows, fixed)
+    prepared::<H, O, INVARIANT>(device, packed, rows)
 }
 pub(crate) fn stage<H: AxisName, O: AxisName>(
     device: &mut Device,
@@ -366,7 +366,14 @@ fn land<O: AxisName, R: AxisName, const W: usize, const HALF: usize>(
 /// Each weight must come from its corresponding projection and be prepared with
 /// the same direct/restored row classification. Padding is not a valid result;
 /// attention must mask padded keys and zero padded values before consuming it.
-pub(crate) fn consume<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
+pub(crate) fn consume<
+    H: AxisName,
+    Q: AxisName,
+    K: AxisName,
+    R: AxisName,
+    F,
+    const INVARIANT: bool,
+>(
     device: &mut Device,
     projections: (
         &QkvProjection<H, Q>,
@@ -376,7 +383,6 @@ pub(crate) fn consume<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
     weights: (&Weight<H, Q>, &Weight<H, K>, &Weight<H, K>),
     input: &Owned<H, R>,
     rows: usize,
-    fixed: bool,
     mut consume: F,
 ) where
     F: FnMut(&mut Device, WaveOutput<Q, R>, WaveOutput<K, R>, WaveOutput<K, R>, usize),
@@ -385,21 +391,8 @@ pub(crate) fn consume<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
         assert!(H::SIZE == 4096 && Q::SIZE == 4096 && K::SIZE == 1024 && R::SIZE == 512);
         assert!(256 * 64 * size_of::<bf16>() == 32768);
     }
-    // Stage normalized rows once; each pair's activation is shared by all three projections.
-    let stored = if !fixed && rows <= 8 {
-        stage_rows::<H, R, 8>(device, input)
-    } else if !fixed && rows <= 16 {
-        stage_rows::<H, R, 16>(device, input)
-    } else if !fixed && rows <= DIRECT_MAX_ROWS {
-        stage_rows::<H, R, 32>(device, input)
-    } else if !fixed && rows <= 64 {
-        stage_rows::<H, R, 64>(device, input)
-    } else if !fixed && rows <= 128 {
-        stage_rows::<H, R, 128>(device, input)
-    } else {
-        stage_rows::<H, R, 256>(device, input)
-    };
-    if fixed {
+    if const { INVARIANT } {
+        let stored = stage_rows::<H, R, 256>(device, input);
         for wave in 0..rows.div_ceil(128).min(R::SIZE / 128) {
             let live = (rows - (wave * 128).min(rows)).min(128);
             let input = load_rows::<H, R, 128, 128>(device, &stored, wave);
@@ -417,6 +410,20 @@ pub(crate) fn consume<H: AxisName, Q: AxisName, K: AxisName, R: AxisName, F>(
         }
         return;
     }
+    // Stage normalized rows once; each pair's activation is shared by all three projections.
+    let stored = if rows <= 8 {
+        stage_rows::<H, R, 8>(device, input)
+    } else if rows <= 16 {
+        stage_rows::<H, R, 16>(device, input)
+    } else if rows <= DIRECT_MAX_ROWS {
+        stage_rows::<H, R, 32>(device, input)
+    } else if rows <= 64 {
+        stage_rows::<H, R, 64>(device, input)
+    } else if rows <= 128 {
+        stage_rows::<H, R, 128>(device, input)
+    } else {
+        stage_rows::<H, R, 256>(device, input)
+    };
     if rows <= DIRECT_MAX_ROWS {
         single::<H, Q, K, R, F>(device, projections, weights, &stored, 0, rows, &mut consume);
         return;
@@ -780,7 +787,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projects_live_rows_into_qkv_heads() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(shared.topology()).unwrap();
+        let mut device = testing::open(shared.topology());
         let qn = projection::<OutputWidth>(&mut device).await;
         let kn = projection::<KvWidth>(&mut device).await;
         let mut vn = projection::<KvWidth>(&mut device).await;
@@ -816,7 +823,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn sums_scaled_blocks_before_rounding() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(shared.topology()).unwrap();
+        let mut device = testing::open(shared.topology());
         let mut qn = projection::<OutputWidth>(&mut device).await;
         let kn = projection::<KvWidth>(&mut device).await;
         let vn = projection::<KvWidth>(&mut device).await;
@@ -887,7 +894,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn applies_the_tensor_factor_to_the_complete_dot() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(shared.topology()).unwrap();
+        let mut device = testing::open(shared.topology());
         let mut qn = projection::<OutputWidth>(&mut device).await;
         let kn = projection::<KvWidth>(&mut device).await;
         let vn = projection::<KvWidth>(&mut device).await;

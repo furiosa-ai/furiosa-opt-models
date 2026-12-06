@@ -11,38 +11,36 @@ pub(super) struct Projection {
     pub value: Weight<Hidden, KvWidth>,
 }
 
-pub(super) struct Head<'a> {
+pub(super) struct Head<'a, const INVARIANT: bool> {
     pub norm: &'a super::Norm,
     pub qkv: &'a Qkv,
     pub enabled: bool,
     pub rows: usize,
-    pub fixed: bool,
 }
 
-pub(super) struct First<'a> {
+pub(super) struct First<'a, const INVARIANT: bool> {
     qkv: &'a Qkv,
     enabled: bool,
     rows: usize,
-    fixed: bool,
     norm: Norm,
     value: Weight<Hidden, KvWidth>,
 }
 
-impl Head<'_> {
+impl<const INVARIANT: bool> Head<'_, INVARIANT> {
     pub(super) fn load(self, device: &mut Device) -> (Norm, Projection) {
         self.finish(device)
     }
 }
 
-impl<'a> Points<Device> for Head<'a> {
-    type Next = First<'a>;
+impl<'a, const INVARIANT: bool> Points<Device> for Head<'a, INVARIANT> {
+    type Next = First<'a, INVARIANT>;
     type Output = (Norm, Projection);
 
     fn at(self, device: &mut Device) -> Self::Next {
         // No speculative loads on the final layer. Empty buffers are never consumed there.
         let (value, norm) = if self.enabled {
             (
-                qkv::prepare(device, &self.qkv.value.0, self.rows, self.fixed),
+                qkv::prepare::<_, _, INVARIANT>(device, &self.qkv.value.0, self.rows),
                 crate::Op::forward(&crate::ops::normalization::span::Stage, device, self.norm),
             )
         } else {
@@ -52,7 +50,6 @@ impl<'a> Points<Device> for Head<'a> {
             qkv: self.qkv,
             enabled: self.enabled,
             rows: self.rows,
-            fixed: self.fixed,
             norm,
             value,
         }
@@ -63,7 +60,7 @@ impl<'a> Points<Device> for Head<'a> {
     }
 }
 
-impl Points<Device> for First<'_> {
+impl<const INVARIANT: bool> Points<Device> for First<'_, INVARIANT> {
     type Next = Issued<(Norm, Projection)>;
     type Output = (Norm, Projection);
 
@@ -74,8 +71,8 @@ impl Points<Device> for First<'_> {
             let key = qkv::stage(device, &self.qkv.key.0);
             let query = qkv::stage(device, &self.qkv.query.0);
             (
-                qkv::prepared(device, key, self.rows, self.fixed),
-                qkv::prepared(device, query, self.rows, self.fixed),
+                qkv::prepared::<_, _, INVARIANT>(device, key, self.rows),
+                qkv::prepared::<_, _, INVARIANT>(device, query, self.rows),
             )
         } else {
             (Weight::empty(), Weight::empty())

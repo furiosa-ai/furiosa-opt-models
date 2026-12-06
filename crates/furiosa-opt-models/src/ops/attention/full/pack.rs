@@ -614,31 +614,27 @@ pub(crate) mod tests {
         }
     }
 
-    mod chips4 {
-        use super::*;
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn unaligned_runs_cross_spans_and_empty_plan_clears_every_key() {
-            let _lease = crate::tests::DEVICE.lock().await;
-            type R = Rows<8192>;
-            let lengths = [1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 2051];
-            let mut next = 0;
-            let runs: Vec<_> = lengths
-                .into_iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    let destination = next..next + n;
-                    next += n;
-                    (13 + 17 * i..13 + 17 * i + n, destination)
-                })
-                .collect();
-            let plan = Checked::<R, Three>::try_from_runs(13..8180, runs).unwrap();
-            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-            let plans = [plan, Checked::try_from_runs(8192..8192, []).unwrap()].map(|plan| {
-                let sources = plan.runs().flat_map(|(source, _)| source).collect();
-                (plan, sources)
-            });
-            run::<R, Three, ToyWidth>(&mut device, plans).await;
-        }
+    #[tokio::test(flavor = "current_thread")]
+    async fn unaligned_runs_cross_spans_and_empty_plan_clears_every_key() {
+        let _lease = crate::tests::DEVICE.lock().await;
+        type R = Rows<8192>;
+        let lengths = [1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 2051];
+        let mut next = 0;
+        let runs: Vec<_> = lengths
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let destination = next..next + n;
+                next += n;
+                (13 + 17 * i..13 + 17 * i + n, destination)
+            })
+            .collect();
+        let plan = Checked::<R, Three>::try_from_runs(13..8180, runs).unwrap();
+        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let plans = [plan, Checked::try_from_runs(8192..8192, []).unwrap()].map(|plan| {
+            let sources = plan.runs().flat_map(|(source, _)| source).collect();
+            (plan, sources)
+        });
+        run::<R, Three, ToyWidth>(&mut device, plans).await;
     }
 }

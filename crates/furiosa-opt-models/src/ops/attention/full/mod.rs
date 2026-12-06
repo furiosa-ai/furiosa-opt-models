@@ -3193,95 +3193,89 @@ mod envelope_tests {
         }
     }
 
-    mod chips4 {
-        use super::*;
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn compact_and_ordinary_refiner_envelopes_preserve_masks_and_values() {
-            let _lease = crate::tests::DEVICE.lock().await;
-            const {
-                assert!(
-                    Heads::SIZE * Head::SIZE == Width::SIZE
-                        && Spans::SIZE * Span::SIZE == KEY_BOUND
-                )
-            };
-            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
-            let mut q = Rows::alloc(&device).unwrap();
-            let mut k = Rows::alloc(&device).unwrap();
-            let mut v = Rows::alloc(&device).unwrap();
-            let mut mask = Mask::alloc(&device).unwrap();
-            let bound = KeyCount::<Spans, Chips>::upload(&mut device, KEY_BOUND)
-                .await
-                .unwrap();
-            let single_pass = Attention::<
-                PhantomData<Heads>,
-                F32<SCALE>,
-                { Strategy::Items },
-                { Flash::SinglePass },
-            >::default();
-            let ordinary = Ordinary::default();
-            let mut cases: Vec<_> = [128, 129, 511, 1025, 2047, 2048, 1, 128, 2048, 129, 128]
-                .into_iter()
-                .enumerate()
-                .map(|(index, valid)| Case {
-                    valid,
-                    scattered: false,
-                    uniform: index == 0,
-                })
-                .collect();
-            cases.insert(
-                6,
-                Case {
-                    valid: 2048,
-                    scattered: true,
-                    uniform: false,
-                },
-            );
-            for (index, case) in cases.into_iter().enumerate() {
-                // Reuse allocations and rewrite every cell: shrink after growth cannot retain old keys.
-                upload(&mut device, &mut q, case, 0).await;
-                upload(&mut device, &mut k, case, 1).await;
-                upload(&mut device, &mut v, case, 2).await;
-                HostTensor::<bf16, m![{ Chips }, Spans, Span]>::from_vec((0..4).flat_map(|_| {
-                    (0..KEY_BOUND)
-                        .map(|position| bf16::from_f32(f32::from(visible(case, position))))
-                }))
-                .to_hbm(&mut device.pdma)
-                .output(&mut mask)
-                .await
-                .unwrap();
-                let expected = oracle(case);
-                // Alternate variant order while reusing the rewritten operands and mask.
-                for use_single_pass in [index % 2 == 0, index % 2 != 0] {
-                    let variant = if use_single_pass {
-                        "single-pass"
-                    } else {
-                        "ordinary"
-                    };
-                    let output = if use_single_pass {
-                        launch(
-                            attend,
-                            (&mut device, &single_pass, (&q, &k, &v, &mask, &bound)),
-                        )
-                        .await
-                        .unwrap()
-                    } else {
-                        launch(
-                            attend,
-                            (&mut device, &ordinary, (&q, &k, &v, &mask, &bound)),
-                        )
-                        .await
-                        .unwrap()
-                    };
-                    output.ready().await.unwrap();
-                    let values = output
-                        .to_host::<m![{ Chips }, Envelope, Width]>(&mut device.pdma)
-                        .await
-                        .unwrap()
-                        .into_vec();
-                    check(&values, &expected, case, variant);
-                    drop(output);
-                }
+    #[tokio::test(flavor = "current_thread")]
+    async fn compact_and_ordinary_refiner_envelopes_preserve_masks_and_values() {
+        let _lease = crate::tests::DEVICE.lock().await;
+        const {
+            assert!(
+                Heads::SIZE * Head::SIZE == Width::SIZE && Spans::SIZE * Span::SIZE == KEY_BOUND
+            )
+        };
+        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let mut q = Rows::alloc(&device).unwrap();
+        let mut k = Rows::alloc(&device).unwrap();
+        let mut v = Rows::alloc(&device).unwrap();
+        let mut mask = Mask::alloc(&device).unwrap();
+        let bound = KeyCount::<Spans, Chips>::upload(&mut device, KEY_BOUND)
+            .await
+            .unwrap();
+        let single_pass = Attention::<
+            PhantomData<Heads>,
+            F32<SCALE>,
+            { Strategy::Items },
+            { Flash::SinglePass },
+        >::default();
+        let ordinary = Ordinary::default();
+        let mut cases: Vec<_> = [128, 129, 511, 1025, 2047, 2048, 1, 128, 2048, 129, 128]
+            .into_iter()
+            .enumerate()
+            .map(|(index, valid)| Case {
+                valid,
+                scattered: false,
+                uniform: index == 0,
+            })
+            .collect();
+        cases.insert(
+            6,
+            Case {
+                valid: 2048,
+                scattered: true,
+                uniform: false,
+            },
+        );
+        for (index, case) in cases.into_iter().enumerate() {
+            // Reuse allocations and rewrite every cell: shrink after growth cannot retain old keys.
+            upload(&mut device, &mut q, case, 0).await;
+            upload(&mut device, &mut k, case, 1).await;
+            upload(&mut device, &mut v, case, 2).await;
+            HostTensor::<bf16, m![{ Chips }, Spans, Span]>::from_vec((0..4).flat_map(|_| {
+                (0..KEY_BOUND).map(|position| bf16::from_f32(f32::from(visible(case, position))))
+            }))
+            .to_hbm(&mut device.pdma)
+            .output(&mut mask)
+            .await
+            .unwrap();
+            let expected = oracle(case);
+            // Alternate variant order while reusing the rewritten operands and mask.
+            for use_single_pass in [index % 2 == 0, index % 2 != 0] {
+                let variant = if use_single_pass {
+                    "single-pass"
+                } else {
+                    "ordinary"
+                };
+                let output = if use_single_pass {
+                    launch(
+                        attend,
+                        (&mut device, &single_pass, (&q, &k, &v, &mask, &bound)),
+                    )
+                    .await
+                    .unwrap()
+                } else {
+                    launch(
+                        attend,
+                        (&mut device, &ordinary, (&q, &k, &v, &mask, &bound)),
+                    )
+                    .await
+                    .unwrap()
+                };
+                output.ready().await.unwrap();
+                let values = output
+                    .to_host::<m![{ Chips }, Envelope, Width]>(&mut device.pdma)
+                    .await
+                    .unwrap()
+                    .into_vec();
+                check(&values, &expected, case, variant);
+                drop(output);
             }
         }
     }

@@ -765,33 +765,29 @@ mod tests {
         ]
     }
 
-    mod chips2 {
-        use super::*;
-
-        /// A load of the paged read form's constants from a config on two chips gives each chip the
-        /// constants a one-chip load computes.
-        #[tokio::test(flavor = "current_thread")]
-        async fn copies_the_paged_constants_to_every_chip() {
-            type Two = <Replicated<2> as Parallelism>::Chip;
-            let _lease = DEVICE.lock().await;
-            let empty = tempfile::tempdir().unwrap();
-            let config =
-                serde_json::json!({"rope_theta": 1_000_000.0, "max_position_embeddings": 40960});
-            let checkpoint = Checkpoint::new(empty.path(), Some(config)).unwrap();
-            let one = {
-                let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
-                let paging: Constants<Chip> = checkpoint.load(&mut device).unwrap();
-                copies(&mut device, &paging).await
-            };
-            let two = {
-                let mut device = Device::new(Topology { chips: 2, pes: 8 }).unwrap();
-                let paging: Constants<Two> = checkpoint.load(&mut device).unwrap();
-                copies(&mut device, &paging).await
-            };
-            for (field, (one, two)) in one.iter().zip(&two).enumerate() {
-                assert_eq!(two.len(), 2, "field {field}: a copy a chip");
-                assert!(two.iter().all(|copy| copy == &one[0]), "field {field}");
-            }
+    /// A load of the paged read form's constants from a config on two chips gives each chip the
+    /// constants a one-chip load computes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn copies_the_paged_constants_to_every_chip() {
+        type Two = <Replicated<2> as Parallelism>::Chip;
+        let _lease = DEVICE.lock().await;
+        let empty = tempfile::tempdir().unwrap();
+        let config =
+            serde_json::json!({"rope_theta": 1_000_000.0, "max_position_embeddings": 40960});
+        let checkpoint = Checkpoint::new(empty.path(), Some(config)).unwrap();
+        let one = {
+            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let paging: Constants<Chip> = checkpoint.load(&mut device).unwrap();
+            copies(&mut device, &paging).await
+        };
+        let two = {
+            let mut device = Device::new(Topology { chips: 2, pes: 8 }).unwrap();
+            let paging: Constants<Two> = checkpoint.load(&mut device).unwrap();
+            copies(&mut device, &paging).await
+        };
+        for (field, (one, two)) in one.iter().zip(&two).enumerate() {
+            assert_eq!(two.len(), 2, "field {field}: a copy a chip");
+            assert!(two.iter().all(|copy| copy == &one[0]), "field {field}");
         }
     }
 
