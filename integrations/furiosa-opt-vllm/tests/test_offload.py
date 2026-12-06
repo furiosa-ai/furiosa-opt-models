@@ -544,6 +544,7 @@ def test_vllm_tiering_uses_engine_owned_primary_layout(tmp_path) -> None:
         assert manager.primary_tier is primary
         assert storage._primary_kv_view is view
         assert storage.block_size_bytes == 4096
+        assert storage._file_io._use_direct is storage._use_o_direct
     finally:
         if storage is not None:
             storage.shutdown()
@@ -551,7 +552,7 @@ def test_vllm_tiering_uses_engine_owned_primary_layout(tmp_path) -> None:
 
 
 def test_vllm_chunk_store_round_trips_layer_major_pages(tmp_path) -> None:
-    from furiosa_opt_engine.cache_file import CacheFileIO
+    from furiosa_opt_vllm.offload.file_io import CacheFileIO
     from furiosa_opt_vllm.offload.pool import FilePageSegment
     from furiosa_opt_vllm.offload.storage import (
         FuriosaFileSystemTierManager,

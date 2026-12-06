@@ -12,11 +12,11 @@ from threading import Lock
 from typing import TYPE_CHECKING
 
 from typing_extensions import override
-from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
+from vllm.v1.kv_offload.tiering.base import TransferJob
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 
-from furiosa_opt_engine.cache_file import CacheFileIO
 from furiosa_opt_vllm.offload import pool as host_pool
+from furiosa_opt_vllm.offload.file_io import CacheFileIO
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
@@ -115,11 +115,10 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
         **options: object,
     ) -> None:
         super().__init__(offloading_spec, primary_kv_view, tier_type, **options)
-        self._file_io = CacheFileIO()
+        self._file_io = CacheFileIO(use_direct=self._use_o_direct)
         self._blocks_per_chunk = offloading_spec.blocks_per_chunk
         self._num_chunks = offloading_spec.num_chunks
         self._engine_id = offloading_spec.config.engine_id
-        self._job_transfer_bytes: dict[int, int] = {}
 
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
@@ -159,7 +158,6 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
         if self.events is not None:
             self._store_job_keys[job_id] = keys
         self._job_block_counts[job_id] = len(keys)
-        self._job_transfer_bytes[job_id] = len(keys) * self._block_size
         self._pool.enqueue_store(job_id, len(tasks), tasks)
 
     @override
@@ -192,17 +190,8 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
             tasks.append(_noop)
         self._load_job_keys[job_id] = keys
         self._job_block_counts[job_id] = len(keys)
-        self._job_transfer_bytes[job_id] = len(keys) * self._block_size
         self._load_progress[job_id] = 0
         self._pool.enqueue_load(job_id, len(tasks), tasks)
-
-    @override
-    def get_finished_jobs(self) -> Iterable[JobResult]:
-        for result in super().get_finished_jobs():
-            transfer_bytes = self._job_transfer_bytes.pop(result.job_id, None)
-            if transfer_bytes is not None:
-                result.transfer_bytes = transfer_bytes
-            yield result
 
     def _chunk_buffers(self, chunk_id: int) -> range:
         if not 0 <= chunk_id < self._num_chunks:

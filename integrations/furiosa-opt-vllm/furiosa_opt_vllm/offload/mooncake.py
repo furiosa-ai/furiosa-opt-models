@@ -364,12 +364,16 @@ class FuriosaMooncakeTierManager(SecondaryTierManager):
         storage_keys: list[str] = []
         addresses: list[list[int]] = []
         sizes: list[list[int]] = []
+        page_views = {
+            index: views.enter_context(self.host.buffer(index).access())
+            for index in sorted({index for chunk in chunks for index in self._buffers(chunk)})
+        }
         for key, chunk in zip(keys, chunks, strict=True):
             storage_keys.append(_storage_key(key, self.namespace))
             page_addresses = []
             page_sizes = []
             for index in self._buffers(chunk):
-                view = views.enter_context(self.host.buffer(index).access())
+                view = page_views[index]
                 if view.readonly or not view.contiguous:
                     raise ValueError("Mooncake requires writable contiguous engine host pages")
                 page_addresses.append(ctypes.addressof(ctypes.c_ubyte.from_buffer(view)))

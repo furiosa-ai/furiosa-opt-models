@@ -83,6 +83,45 @@ def _take_coalescing_option(
     return coalescing, storage_options
 
 
+def _storage_backend_selection(
+    storage_backend: str | None,
+    storage_options: dict[str, object] | None,
+    *,
+    page_bytes: int | None = None,
+) -> tuple[str | None, dict[str, object] | None]:
+    """Select only backends compatible with opaque engine pages."""
+    if storage_backend in (None, "sim", "shm", "dynamic"):
+        return storage_backend, storage_options
+
+    adapters = {
+        "file": ("furiosa_opt_sglang.storage", "FuriosaHiCacheFile"),
+        "mooncake": ("furiosa_opt_sglang.mooncake", "FuriosaHiCacheMooncake"),
+        "mori": ("furiosa_opt_sglang.umbp", "FuriosaHiCacheUMBPStore"),
+        "seaweedfs": ("furiosa_opt_sglang.seaweedfs", "FuriosaHiCacheSeaweedFSStore"),
+        "hf3fs": ("furiosa_opt_sglang.hf3fs", "FuriosaHiCacheHF3FS"),
+        "nixl": ("furiosa_opt_sglang.nixl", "FuriosaHiCacheNixl"),
+    }
+    adapter = adapters.get(storage_backend)
+    if adapter is None:
+        raise ValueError(
+            f"SGLang storage backend {storage_backend!r} does not support the engine's "
+            "opaque page layout; Furiosa page adapters support 'file', 'hf3fs', "
+            "'mooncake', 'mori', 'nixl', and 'seaweedfs'; 'sim' and 'shm' are no-data modes"
+        )
+    module_path, class_name = adapter
+    options = {
+        **(storage_options or {}),
+        "backend_name": f"furiosa_{storage_backend}",
+        "module_path": module_path,
+        "class_name": class_name,
+    }
+    if storage_backend == "hf3fs":
+        if page_bytes is None or page_bytes <= 0:
+            raise ValueError("Furiosa HF3FS requires a positive engine page size")
+        options["furiosa_page_bytes"] = page_bytes
+    return "dynamic", options
+
+
 if TYPE_CHECKING:
     from threading import Event
 
@@ -116,11 +155,6 @@ class Strategy(StackStrategy):
         enable_storage_metrics: bool = False,
     ) -> StackBuildResult:
         assert isinstance(kvcache, Cache)
-        if storage_backend not in (None, "file", "mooncake"):
-            raise ValueError(
-                "the Furiosa engine cache supports SGLang HiCache storage only with "
-                "the file or Mooncake backend"
-            )
         if params.mtp_draft_device_pools:
             raise ValueError(
                 "Furiosa HiCache cannot offload SGLang MTP draft pools: its host pool covers only "
@@ -140,20 +174,9 @@ class Strategy(StackStrategy):
             params.page_size,
             coalescing=coalescing,
         )
-        if storage_backend in ("file", "mooncake"):
-            backend_name = f"furiosa_{storage_backend}"
-            module_path, class_name = (
-                ("furiosa_opt_sglang.storage", "FuriosaHiCacheFile")
-                if storage_backend == "file"
-                else ("furiosa_opt_sglang.mooncake", "FuriosaHiCacheMooncake")
-            )
-            storage_backend = "dynamic"
-            storage_backend_extra_config = {
-                **(storage_options or {}),
-                "backend_name": backend_name,
-                "module_path": module_path,
-                "class_name": class_name,
-            }
+        storage_backend, storage_backend_extra_config = _storage_backend_selection(
+            storage_backend, storage_options, page_bytes=host.layout.buffer_bytes
+        )
         layers = kvcache.layer_num
         group = HostPoolGroup(
             [
@@ -419,6 +442,29 @@ class Host(HostKVCache):
         page = self._page_index(index)
         page_bytes = self.host_cache.buffer(page).access()
         return torch.frombuffer(page_bytes, dtype=torch.uint8).view(self.dtype)
+
+    def get_page_buffer_meta(self, indices: torch.Tensor) -> tuple[list[int], list[int]]:
+        """Return one address and byte extent for each opaque engine cache page."""
+        page_indices = pages(indices, self.page_size)
+        regions = self.host_cache.regions()
+        if len(regions) != self.page_num:
+            raise RuntimeError(
+                "engine host pool region count differs from its configured page count"
+            )
+        return (
+            [regions[page][0] for page in page_indices],
+            [regions[page][1] for page in page_indices],
+        )
+
+    @override
+    def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:
+        if page_size_bytes <= 0:
+            return False
+        regions = self.host_cache.regions()
+        return len(regions) == self.page_num and all(
+            address % page_size_bytes == 0 and size % page_size_bytes == 0
+            for address, size in regions
+        )
 
     @override
     def get_dummy_flat_data_page(self) -> torch.Tensor:

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
-import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -14,8 +12,6 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from typing_extensions import override
-
-from furiosa_opt_engine.cache_file import CacheFileIO
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
@@ -29,7 +25,6 @@ class FuriosaHiCacheFile(HiCacheFile):
 
     def __init__(self, storage_config: HiCacheStorageConfig, options: Any = None) -> None:
         super().__init__(storage_config)
-        self.file_io = CacheFileIO()
         settings = options if isinstance(options, dict) else {}
         self._read_io = _io_executor(settings, "n_read_threads", "furiosa_hicache_read")
         self._write_io = _io_executor(settings, "n_write_threads", "furiosa_hicache_write")
@@ -125,56 +120,33 @@ class FuriosaHiCacheFile(HiCacheFile):
             return super()._read_page(pool_name, key, host_pool, page_offset)
 
         storage_key = self._log_key(pool_name, key)
-        suffixed = self._get_suffixed_key(storage_key)
-        path = os.path.join(self.file_path, f"{suffixed}.bin")
-        try:
-            with host_pool.host_cache.buffer(host_pool._page_index(page_offset)).access() as page:
-                self.file_io.read(path, page)
-        except FileNotFoundError:
-            if self.metadata_cache is not None:
-                self.metadata_cache.remove(suffixed)
-            logger.warning("Failed to fetch %s from Furiosa file storage.", storage_key)
-            return False
-        self._evictor.touch(suffixed, path)
-        if self.metadata_cache is not None:
-            self.metadata_cache.add(suffixed)
-        return True
+        with host_pool.host_cache.buffer(host_pool._page_index(page_offset)).access() as page:
+            target = _tensor_view(page)
+            try:
+                loaded = super().get(storage_key, target) is not None
+            finally:
+                del target
+        return loaded
 
     def _write_page(self, pool_name: str, key: str, host_pool: Any, page_offset: int) -> bool:
         if not hasattr(host_pool, "host_cache"):
             return super()._write_page(pool_name, key, host_pool, page_offset)
 
         storage_key = self._log_key(pool_name, key)
-        suffixed = self._get_suffixed_key(storage_key)
-        path = os.path.join(self.file_path, f"{suffixed}.bin")
-        if self.exists(storage_key):
-            self._evictor.touch(suffixed, path)
-            return True
-
         index = host_pool._page_index(page_offset)
-        size = host_pool.host_cache.buffer_bytes
-        if not self._evictor.reserve(suffixed, size, key=storage_key):
-            return False
-
-        temporary = os.path.join(self.file_path, f".{uuid.uuid4().hex}.tmp")
-        try:
-            with host_pool.host_cache.buffer(index).access() as page:
-                self.file_io.write(temporary, page)
-            os.replace(temporary, path)
-            self._evictor.commit(suffixed)
-            if self.metadata_cache is not None:
-                self.metadata_cache.add(suffixed)
-            return True
-        except Exception as error:
-            logger.error("Failed to store %s in Furiosa file storage: %s", storage_key, error)
-            self._evictor.abort(suffixed)
+        with host_pool.host_cache.buffer(index).access() as page:
+            value = _tensor_view(page)
             try:
-                os.remove(temporary)
-            except OSError:
-                pass
-            if self.metadata_cache is not None:
-                self.metadata_cache.remove(suffixed)
-            return False
+                return super().set(storage_key, value=value)
+            finally:
+                del value
+
+
+def _tensor_view(page: memoryview) -> Any:
+    """Wrap an engine page in a tensor for HiCacheFile without copying its bytes."""
+    import torch
+
+    return torch.frombuffer(page, dtype=torch.uint8, count=len(page))
 
 
 def _io_executor(
