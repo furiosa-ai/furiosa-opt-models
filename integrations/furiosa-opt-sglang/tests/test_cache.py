@@ -455,13 +455,21 @@ def test_dynamic_storage_controller_routes_to_page_adapter_methods(monkeypatch) 
     [
         (
             "aibrix",
-            "NCLD blocks from head_num/head_dim and an exclusive layer range.*"
-            "byte ordering is not verified",
+            "stores NCLD tensors.*no tested strided NCLD page bridge",
         ),
-        ("eic", "one kv_buffer root and structured per-page K/V tensor views"),
-        ("npu_memcache", "kv_buffer.*V/index roots.*vendor MemCache registration"),
-        ("simm", "one kv_buffer/MR and maps separate K/V ranges"),
-        ("tensorcast", "exact upstream HostPool classes and contiguous root tensors"),
+        ("eic", "separate contiguous _k/_v values.*one interleaved K/V region"),
+        (
+            "npu_memcache",
+            "registers tensor roots and maps separate _k/_v pointers.*independent interleaved",
+        ),
+        (
+            "simm",
+            "registers one kv_buffer memory region.*contiguous per-component BlockViews",
+        ),
+        (
+            "tensorcast",
+            "separate contiguous K/V spans.*TensorcastHostTensorAllocator.*capacity and staging",
+        ),
     ],
 )
 def test_data_storage_backends_without_engine_page_adapter_are_rejected(
