@@ -16,6 +16,7 @@ use furiosa_opt_std::prelude::*;
 pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};
 
 mod gather;
+pub(crate) mod packed;
 pub mod prefix;
 
 /// Sum chip-local vectors in a fixed pairwise f32 order and replicate the result on every chip.
