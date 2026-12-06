@@ -61,6 +61,8 @@ The adapter propagates transfer errors through vLLM's native offload worker; the
 
 vLLM's `TieringOffloadingSpec` keeps its CPU primary tier and schedules one or more secondary storage tiers. The plugin maps its native `fs`, `mooncake`, and `obj` choices to managers that use the engine's pinned host pages.
 
+The pinned vLLM spec rejects `store_threshold >= 2`; this is an upstream `TieringOffloadingSpec` constraint.
+
 Use `--kv-offloading-size` to size the CPU primary tier. vLLM's native `CPUOffloadingSpec` computes complete `num_chunks` from its aligned chunk size and requested budget; the engine allocates exactly those chunks' pages. See [Copier and host pools](../engine/frameworks.md#copier-and-host-pools) for the shared page-packing policy and allocation limits.
 
 Install the plugin with its optional Mooncake dependency only when selecting Mooncake, then configure Mooncake with TCP:
