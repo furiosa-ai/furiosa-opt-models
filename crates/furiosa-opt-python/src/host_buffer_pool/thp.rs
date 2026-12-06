@@ -131,4 +131,15 @@ mod tests {
         assert!(ThpMode::from_prctl(2).is_err());
         assert_eq!(ThpMode::DisabledExceptAdvised.prctl_args(), (1, 1));
     }
+
+    #[test]
+    fn prefault_restores_inherited_thp_disable() {
+        std::thread::spawn(|| {
+            set_mode(ThpMode::Disabled).unwrap();
+            prefault(SIZE).unwrap();
+            assert_eq!(get_mode().unwrap(), ThpMode::Disabled);
+        })
+        .join()
+        .unwrap();
+    }
 }

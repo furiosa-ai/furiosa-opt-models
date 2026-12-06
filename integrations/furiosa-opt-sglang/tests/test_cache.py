@@ -399,7 +399,9 @@ def test_dynamic_storage_controller_routes_to_page_adapter_methods(monkeypatch) 
     from types import SimpleNamespace
 
     import torch
-    from sglang.srt.mem_cache.cache_controller import HiCacheController
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+    )
     from sglang.srt.mem_cache.storage import StorageBackendFactory
 
     from furiosa_opt_sglang.offload import _storage_backend_selection
@@ -426,7 +428,7 @@ def test_dynamic_storage_controller_routes_to_page_adapter_methods(monkeypatch) 
         classmethod(lambda _cls, *_args, **_kwargs: adapter),
     )
 
-    controller = HiCacheController.__new__(HiCacheController)
+    controller = HybridCacheController.__new__(HybridCacheController)
     controller.enable_storage = False
     controller._stop_storage_threads = lambda: None
     controller._generate_storage_config = lambda _model, config: SimpleNamespace(
