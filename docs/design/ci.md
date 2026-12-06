@@ -5,17 +5,17 @@ To run the checks locally, see [Testing and benchmarking](../develop/testing.md)
 
 | Principle | Question | Decides |
 | --- | --- | --- |
-| 1. Guarantee | What does a green run promise? | Pipelines, scopes, required checks |
+| 1. Guarantee | What does a green run promise? | Pipelines, scopes, the required check |
 | 2. Cost | How long does a change wait? | Timeouts, caches, chip scheduling |
-| 3. Trust | Whose code can change a result? | Forks, provenance, a step's own output |
-| 4. Reproducibility | Can a developer read and run CI locally? | Direct commands, single sources of truth, commented workarounds |
+| 3. Trust | Whose code can change a result? | Forks, pinned inputs, a step's own output |
+| 4. Reproducibility | Can a developer run what CI ran? | Commands, sources of truth, workarounds |
 
-[Structure](#structure) lays out the files and which event runs which workflow.
+[Structure](#structure) lists the files and which pipeline runs which stage.
 
 ## 1. Guarantee
 
-`ci.yml` is the only workflow with events of its own besides `report.yml` and `image.yml`; it hands each event to one pipeline, which makes a promise about the tree it checks.
-A change lands only on the promise of the merge queue's tree.
+`ci.yml` hands each event to one pipeline, and a pipeline promises something about the tree it checks.
+A change lands only on the merge queue's promise.
 
 | Pipeline | Event | Promises | Scope |
 | --- | --- | --- | --- |
@@ -27,39 +27,33 @@ A change lands only on the promise of the merge queue's tree.
 | `pr` or `schedule` | `workflow_dispatch` | Run the selected checks without deploying | chosen |
 
 - **The merge queue runs every required check.**
-  A pull request is checked at its head, so a change that compiles alone can still break main against a caller another change added meanwhile; only the merge group checks the tree that lands.
-- **Fail-closed change-surface classification.**
-  `pr / changes` classifies pull-request diffs with `dorny/paths-filter`, which checks both old and new paths on renames, and skips untouched surfaces only for pure documentation or isolated plugin changes.
-  Pure documentation changes run `lint / source` alone; isolated `integrations/furiosa-opt-vllm/**` changes build wheels and run vLLM CPU and NPU tests (plus serving benchmarks under `bench`); isolated `integrations/furiosa-opt-sglang/**` changes build wheels and run SGLang CPU and NPU tests.
-  Core code roots (`crates/**`, `Cargo.*`, `rust-toolchain.toml`, `clippy.toml`, `pyproject.toml`, `uv.lock`, `.cargo/**`, `.github/**`, `.config/**`, shared `integrations/*.py`, `docs/models/inventory.json`, `docs/serving/index.md`) and a fail-closed catch-all for any other non-doc path, as well as `merge_group`, `workflow_dispatch`, and empty diffs, run the full suite, while `schedule` adds `--all-models` and the long serving workloads.
+  A pull request is checked at its head, so a change that passes alone can still break main beside another change; only the merge group checks the tree that lands.
+- **A pull request skips only what its diff cannot reach.**
+  A documentation-only diff runs `lint / source` alone, and a diff inside one plugin runs that plugin's tests.
+  Every other path, listed or not, runs the full suite, so a new directory is never skipped by omission.
 - **Measurements do not gate.**
   The merge queue does not measure, and the `bench` label only decides whether a pull request is measured.
-- **One required verdict check.**
-  A job that its `if:` skips reports success to branch protection, so a required job that pure-docs pull requests skip proves nothing.
-  When any job inside `lint`, `build`, or `test` fails or is cancelled, GitHub reports that outcome directly on the reusable workflow call; when all jobs inside a call are skipped, it reports `skipped`.
-  `pr` therefore keeps one unconditional verdict job (`pr / run`, `if: always()`) verifying `changes` and `lint` succeeded and `build` and `test` matched their expected `success` or `skipped` outcome; require `pr / run` for pull requests and merge groups alike.
+- **One check is required, `pr / run`.**
+  Branch protection counts a skipped job as passed, so a required job that a documentation-only pull request skips proves nothing.
+  `pr / run` always runs, and fails unless each stage ended as the diff requires: passed, or skipped.
 
 ## 2. Cost
 
-A change waits only for the work its inputs need, and each job's budget is its timeout.
+A change waits only for the work its inputs need.
+The cost is wall time as an author sees it: until a pull request is green, and until it is green again after one more commit.
 
-The cost is wall time, as an author sees it: until a pull request is green, from the merge queue to main, and until green again after one more commit.
-
-- **A timeout is the budget, not a safety net.**
-  Each job's `timeout-minutes` is its hot-path budget, so a slower job fails and raising its budget is a reviewed change.
-  The cold path is the one case a timeout allows for: a compiler revision whose kernel store is empty, which the `compiler` job probes and the build jobs' budgets follow.
-  GitHub keeps every job's duration, so no run reports its own.
-- **CPU and NPU tests split across runners; NPU tests lease chips dynamically.**
-  `test / cpu` runs framework unit tests (`tests/cpu/`, plus engine Python tests when present under `crates/furiosa-opt-engine/python/tests`) on a chip-free container runner in parallel with `test / npu`, so a test that touches `/dev/rngd` fails immediately if placed under `tests/cpu/`.
-  `test / npu` runs each enabled suite (Rust, vLLM, SGLang) in a single pass on an 8-chip runner (`test-threads = 10` in `.config/nextest.toml` for nextest, `-n 10 --dist loadgroup` for pytest), and dynamic device opening (`furiosa_opt_models::tests::open` in Rust, `Device.open` in Python) coordinates concurrent single- and multi-chip tests without chip-class passes.
-  Pytest groups tests by module and module-scoped fixture parameters for xdist's `loadgroup` scheduler so tests sharing a server or model stay on one worker; pull requests run representative inventory witnesses while nightly adds `--all-models`.
-- **One store in S3, shared across pull requests and events.**
-  GitHub's cache was rejected: a pull request's saves reach that pull request alone.
-  S3 shares `kernels/` and `sccache/` across runs; on trusted runs, `build` also uploads its Rust test archive to `tmp/<run>-<attempt>/rust.tar.zst` in S3 for fast regional handoff, while wheels (`build-wheel`) and fork Rust test archives (`build-rust`) move through GitHub Actions artifacts.
-- **Every trusted run writes, commit by commit.**
-  A later push of the same pull request, a stacked pull request and the merge queue then reuse what an earlier run compiled.
-- **The engine's tests and the wheel share kernels.**
-  The compiler files a kernel under the package being built, so the build copies entries between the two package directories; the compiler verifies each entry's driver and inputs on lookup, so a copy is never used wrongly.
+- **A timeout is a budget, not a safety net.**
+  Each job's `timeout-minutes` is its expected time on warm caches, so a slower job fails and raising the number is a reviewed change.
+  The one allowance is a compiler revision whose kernel store is empty, which compiles every kernel.
+- **A test that needs no chip runs without one.**
+  `test / cpu` runs beside `test / npu` on a runner with no device, so a host-only test never waits for chips and a test that opens one there fails at once.
+- **Device tests run in one pass.**
+  Each test opens the chips its topology needs and waits until they are free, so single- and multi-chip tests share the 8-chip runner without a pass per chip count ([Hardware](testing.md#hardware)).
+- **A pull request tests one checkpoint per signature.**
+  The nightly run tests every checkpoint ([Scope](testing.md#scope)).
+- **Caches live in S3, shared by every run.**
+  GitHub's cache was rejected because a pull request's saves reach that pull request alone.
+  Every trusted run writes, so a later push, a stacked pull request and the merge queue reuse what an earlier run compiled.
 
 | Cache | Key |
 | --- | --- |
@@ -68,77 +62,73 @@ The cost is wall time, as an author sees it: until a pull request is green, from
 
 ## 3. Trust
 
-A result counts only if code we trust produced it from a step that finished.
+A result counts only if code we trust produced it, from inputs we pinned, in a step that finished.
 
-- **Runs pin their inputs and verify provenance.**
-  `build / compiler` resolves the runner image tag to one immutable OCI digest once per run, reads the expected SHA-256 digest of the verbatim upstream compiler tarball for the pinned `furiosa-opt-std` commit from `SHA256SUMS` on every run, and verifies any cached mirror or fresh download against that digest (`setup/toolchain` verifies the downloaded tarball again before extraction).
-  Plugin wheel builds constrain their PEP 517 build backends with `--force-pep517`, jobs check out the commit SHA passed in `ref`, and `setup/checkpoints` requires pinned 40-hex revisions from `docs/models/inventory.json` for every model and test fixture.
+- **Inputs are pinned.**
+  A run resolves the runner image to one digest, verifies the compiler against its published checksum, and downloads each checkpoint at the revision the inventory pins.
 - **Forks read, never write.**
-  A fork's run gets no secrets and its code produced whatever it would store, so `write` is `false`, `cache/paths` isolates local caches under `/tmp/fork-cache`, S3 reads anonymously, any unpublished compiler, SDK, or Rust test archive travels only as a same-run GitHub artifact, and a miss compiles locally.
-- **A fork is reported by main's code.**
-  `report.yml` runs on `workflow_run` with main's code, holds the keys, and reads the fork's artifacts as data.
+  A fork's run has no secrets and its code produced whatever it would store, so it reads the shared caches anonymously, keeps its own in a separate directory, and compiles what it misses.
+- **Main's code reports a fork.**
+  `report.yml` runs after the fork's run with main's code, holds the keys, and reads the fork's artifacts as data.
 - **A step passes only with its output.**
-  The container runner ends a step as passed when its stream to the job pod drops, which minutes of silence trigger.
-  Long silent build steps keep the stream alive with a heartbeat and verify their outputs (proc-macro unit tests, `furiosa-opt-engine` and `furiosa-opt-models` doctests, and all three wheels); each enabled suite step in `test / cpu` and `test / npu` emits `completed=true` only after its command exits cleanly, and a final verifier rejects any enabled suite without `outcome == 'success'` and `completed == 'true'` or any disabled suite whose outcome is not `skipped`.
+  The container runner reports a step as passed when its log stream drops, which minutes of silence cause.
+  A long silent step prints a heartbeat, and each test suite must report that it finished before its job passes.
 
 ## 4. Reproducibility
 
-CI is an executable, human-first workflow manual: a developer should be able to read any stage top to bottom and run the same commands locally.
+CI is a workflow manual that runs: a developer reads a stage top to bottom and runs the same commands locally.
+Every step that exists for CI alone moves it away from that, so each one needs a reason.
 
-- **Run developer commands directly.**
-  Invoke the tools developers use (`cargo fmt`, `cargo clippy`, `cargo furiosa-opt nextest`, `cargo furiosa-opt run -p furiosa-opt-python --release --bin stub`, `pytest`, `mkdocs build --strict`) instead of hiding them behind ad-hoc wrapper scripts or custom CI-only environment variables.
-- **Keep configuration in one source of truth.**
-  `docs/models/inventory.json` holds every pinned checkpoint and test fixture so no workflow hardcodes model IDs or revisions; `cache/paths` exports fork-isolated vs. shared host cache paths in one place; every workflow uses crisp single-word file, job, and input names (`write`, `changes`, `engine`, `serving`, `release`).
-- **Keep scripts readable and comment every infrastructure workaround.**
-  Separate logical step groups and shell paragraphs with blank lines, and leave a short comment on every step forced by CI infrastructure rather than the build itself (immutable OCI digest pinning, container-runner keepalive heartbeats, branch-protection verdict aggregation, and top-level `workflow_run` or `push.paths` triggers).
+- **A step runs the developer's command.**
+  `cargo fmt`, `cargo furiosa-opt nextest`, `pytest` and `mkdocs build --strict` run as written, with no wrapper script and no variable that only CI sets.
+- **A fact has one source.**
+  Workflows read checkpoints and their revisions from `docs/models/inventory.json` and name no model themselves.
+- **A workaround says why.**
+  A step that serves the infrastructure and not the build, such as the pinned image digest, a heartbeat or the verdict job, carries a comment naming the constraint.
+- **Files, jobs and inputs take one-word names.**
+  `release.yml` takes its target as an input rather than splitting into a file per target.
 
 ## Structure
 
-GitHub reads workflows only from `.github/workflows/` itself, so workflows stay flat, steps carry the hierarchy, and `workflows/` and `actions/` are the only top-level directories under `.github/`.
-This index lists each workflow file and action directory (supporting data sits beside each action's `action.yml`):
+GitHub reads workflows only from `.github/workflows/`, so workflows stay flat and actions carry the hierarchy.
+A step's data sits beside its action: the dashboard definitions in `metrics/dashboard/`, the runner's Dockerfile in `runner/image/`.
 
 ```text
 .github/
 ├── workflows/
-│   # Entrypoints: the only workflows with GitHub event triggers
-│   ├── ci.yml          # dispatches PR, merge_group, push, schedule, tag, and manual runs
-│   ├── report.yml      # workflow_run: compares PR benchmarks with main's trusted code
-│   ├── image.yml       # push.paths on main: builds and pushes the runner container image
-│   # Pipelines: called by ci.yml
-│   ├── pr.yml          # pull_request and merge_group gate, ending in required pr / run
-│   ├── push.yml        # main push: builds Rust reference, records landed metrics, releases docs
-│   ├── schedule.yml    # nightly: full build, test, bench, nightly summary, and docs release
-│   ├── tag.yml         # v* tag: builds wheels and publishes a GitHub release
+│   # Entrypoints: the workflows an event starts
+│   ├── ci.yml          # every pull request, merge group, push, schedule and tag
+│   ├── report.yml      # after CI: comments a pull request's measurements
+│   ├── image.yml       # a change to the runner image on main: builds it
+│   # Pipelines: one per event, called by ci.yml
+│   ├── pr.yml          # gates a pull request and a merge group
+│   ├── push.yml        # records what landed and deploys the docs
+│   ├── schedule.yml    # tests and measures the whole inventory
+│   ├── tag.yml         # builds and publishes a release
 │   # Stages: called by pipelines
-│   ├── lint.yml        # Rust fmt/clippy, Python lint/repo tests, docs build, link checks
-│   ├── build.yml       # compiler/SDK prep, Rust test archive and docs, Python wheels
-│   ├── test.yml        # parallel 0-chip CPU and 8-chip NPU test suites
-│   ├── bench.yml       # engine forward traces and vLLM serving concurrency sweeps
-│   ├── record.yml      # Datadog metric publishing, dashboards, and nightly summaries
-│   └── release.yml     # parameterized release target: GitHub Pages docs or tag wheel
+│   ├── lint.yml        # formatting, lints, docs and links
+│   ├── build.yml       # compiler, Rust test archive, wheels
+│   ├── test.yml        # CPU and NPU suites
+│   ├── bench.yml       # engine and serving measurements
+│   ├── record.yml      # metrics and dashboards
+│   └── release.yml     # docs site or wheels
 └── actions/
-    ├── setup/          # run prerequisites and suite execution
-    │   ├── compiler/      # resolves compiler pin, verifies SHA256SUMS, mirrors SDK/compiler
-    │   ├── toolchain/     # installs Rust SDK, kernel compiler, and nextest (+ constraints.txt)
-    │   ├── checkpoints/   # downloads pinned inventory models, fixtures, and reference outputs
-    │   └── python-suite/  # installs built wheels in an isolated venv and runs pytest
-    ├── cache/          # local and shared build caches
-    │   ├── paths/         # exports fork-isolated or shared host cache paths
-    │   ├── kernels/       # syncs compiled kernel artifacts with S3
-    │   └── sccache/       # configures S3-backed sccache and compiler wrappers
-    ├── metrics/        # benchmark collection and reporting
-    │   ├── collect/       # extracts trace and sweep records and writes nightly.json
-    │   ├── publish/       # posts Datadog series and checks regression budgets
-    │   └── dashboard/     # builds and publishes Datadog dashboards (+ build.jq, *.json)
-    └── runner/         # self-hosted runner image
-        └── image/         # builds and pushes the runner container (+ Dockerfile)
+    ├── setup/          # what a job needs before it runs
+    │   ├── compiler/      # pins and verifies the compiler
+    │   ├── toolchain/     # installs the SDK, compiler and nextest
+    │   ├── checkpoints/   # downloads the inventory's checkpoints and references
+    │   └── python-suite/  # installs the wheels and runs pytest
+    ├── cache/          # what a run reuses
+    │   ├── paths/         # local cache directories, separate for forks
+    │   ├── kernels/       # compiled kernels in S3
+    │   └── sccache/       # Rust objects in S3
+    ├── metrics/        # what a run measured
+    │   ├── collect/       # reads traces and sweeps
+    │   ├── publish/       # sends metrics and checks budgets
+    │   └── dashboard/     # builds the dashboards
+    └── runner/         # where jobs run
+        └── image/         # the runner's container image
 ```
-
-- `docs/models/inventory.json` lists the pinned checkpoints, test fixtures, tasks, forward test names, and serving workloads that `setup/checkpoints` downloads and `bench / plan` selects directly.
-- `test.yml` runs `cpu` (0-chip) and `npu` (8-chip, with Rust, vLLM, and SGLang steps in order) in parallel.
-- `bench.yml` selects checkpoints in `plan` and runs `engine` (forward traces) and `serving` (per-checkpoint concurrency sweeps) in parallel.
-
-A step's data sits beside it: wheel build constraints in `setup/toolchain/`, the dashboard definitions in `metrics/dashboard/`, the job image's Dockerfile in `runner/image/`.
 
 | Pipeline | `lint` | `build` | `test` | `bench` | `record` | `release` |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -146,5 +136,3 @@ A step's data sits beside it: wheel build constraints in `setup/toolchain/`, the
 | `push` | | ✅ Rust reference | | | ✅ Landed tree | `docs` |
 | `schedule` | | ✅ | ✅ | ✅ | ✅ Measurements | `docs` (scheduled only) |
 | `tag` | | ✅ Wheels | | | | `wheel` |
-
-`report.yml` runs after `CI` completes and compares a measured pull request with its baseline.
