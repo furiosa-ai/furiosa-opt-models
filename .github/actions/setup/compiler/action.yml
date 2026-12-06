@@ -27,8 +27,8 @@ runs:
           ARM64) target=aarch64-unknown-linux-gnu ;;
           *) echo "::error::Unsupported runner architecture '$RUNNER_ARCH'." >&2; exit 1 ;;
         esac
-        tag=$(REVISION="$revision" gh api --paginate --slurp repos/furiosa-ai/furiosa-opt-preview/tags \
-          --jq 'first(.[][] | select(.commit.sha == env.REVISION) | .name) // empty')
+        tag=$(gh api --paginate --slurp repos/furiosa-ai/furiosa-opt-preview/tags \
+          | jq -r --arg rev "$revision" 'first(.[][] | select(.commit.sha == $rev) | .name) // empty')
         [[ -n $tag ]] || { echo "::error::No furiosa-opt-preview tag points to revision $revision." >&2; exit 1; }
         tarball="cargo-furiosa-opt-${tag}-${target}.tgz"
         mkdir -p "$RUNNER_TEMP/preview"

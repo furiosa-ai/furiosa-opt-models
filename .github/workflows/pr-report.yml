@@ -30,7 +30,7 @@ jobs:
           COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |
           bench=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
-            --jq '[.[].jobs[] | select(.name | endswith("bench / run"))][0].conclusion // "skipped"')
+            | jq -r '[.[].jobs[] | select(.name | endswith("bench / run"))][0].conclusion // "skipped"')
           [[ $bench != skipped ]] || exit 0
           echo "passed=$([[ $bench == success ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" --jq '
