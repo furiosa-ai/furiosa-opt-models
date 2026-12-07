@@ -150,6 +150,7 @@ def test_interleaved_cache_copy_round_trip_uses_model_layer_storage() -> None:
     finally:
         monkeypatch.undo()
 
+
 @pytest.mark.parametrize(
     ("slots", "pages"),
     [(range(16, 32), [1]), ([*range(48, 64), *range(16, 32)], [3, 1]), ([], [])],
