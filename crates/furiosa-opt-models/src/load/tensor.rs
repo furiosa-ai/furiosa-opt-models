@@ -8,20 +8,19 @@
 //!   `m![W % 1024, In]`); one naming none holds every value on every chip, read as one copy.
 
 use std::borrow::Cow;
-use std::thread;
 
 use furiosa_opt_std::prelude::{
     AxisTerm, HostTensor, Index, M, Mapping, MappingExt, MappingIter, MaterializableScalar,
 };
 use furiosa_opt_std::runtime::HostBuffer;
+use rayon::prelude::*;
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 
 use super::{Checkpoint, Context, LoadError};
 use crate::tensor::memory::dtype;
 
-const PARALLEL_BYTES: usize = 8 << 20;
-const MAX_THREADS: usize = 16;
+const CHUNK_BYTES: usize = 1 << 20;
 
 impl Checkpoint {
     /// The bytes of the float tensor `view` of `name` as BF16: its own, or its FP32 values rounded
@@ -257,27 +256,6 @@ impl Checkpoint {
         axes
     }
 
-    fn parallel_chunks<T: Send>(dst: &mut [T], unit: usize, work: impl Fn(usize, &mut [T]) + Sync) {
-        assert!(unit > 0 && dst.len().is_multiple_of(unit));
-        let units = dst.len() / unit;
-        let threads = if size_of_val(dst) >= PARALLEL_BYTES && units >= 2 {
-            Self::threads().min(units)
-        } else {
-            1
-        };
-        if threads <= 1 {
-            work(0, dst);
-            return;
-        }
-        let per_thread = units.div_ceil(threads);
-        let work = &work;
-        thread::scope(|scope| {
-            for (worker, slice) in dst.chunks_mut(per_thread * unit).enumerate() {
-                scope.spawn(move || work(worker * per_thread, slice));
-            }
-        });
-    }
-
     fn write_run(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
         debug_assert!(dst.len().is_multiple_of(to.size()));
         debug_assert!(src.len().is_multiple_of(from.size()));
@@ -354,19 +332,13 @@ impl Checkpoint {
     }
 
     fn copy_flat(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
-        let from_width = from.size();
-        let to_width = to.size();
+        let (from_width, to_width) = (from.size(), to.size());
         assert!(dst.len().is_multiple_of(to_width));
         assert_eq!(src.len(), dst.len() / to_width * from_width);
-        Self::parallel_chunks(dst, to_width, |start, slice| {
-            let count = slice.len() / to_width;
-            Self::write_run(
-                slice,
-                &src[start * from_width..][..count * from_width],
-                from,
-                to,
-            );
-        });
+        let chunk = (CHUNK_BYTES / to_width).max(1);
+        dst.par_chunks_mut(chunk * to_width)
+            .zip(src.par_chunks(chunk * from_width))
+            .for_each(|(dst, src)| Self::write_run(dst, src, from, to));
     }
 
     fn copy_layout(
@@ -379,11 +351,15 @@ impl Checkpoint {
     ) {
         let width = to.size();
         assert_eq!(dst.len(), layout.size() * width);
+        let chunk = (CHUNK_BYTES / width).max(1);
         let iter = layout.iter(stored, &Index::new(), true);
-        Self::parallel_chunks(dst, width, |start, slice| {
-            let count = slice.len() / width;
-            Self::copy_cells(slice, src, iter.range(start, start + count), from, to);
-        });
+        dst.par_chunks_mut(chunk * width)
+            .enumerate()
+            .for_each(|(index, slice)| {
+                let start = index * chunk;
+                let count = slice.len() / width;
+                Self::copy_cells(slice, src, iter.range(start, start + count), from, to);
+            });
     }
 
     fn copy_cells(dst: &mut [u8], src: &[u8], cells: MappingIter, from: Dtype, to: Dtype) {
@@ -438,13 +414,6 @@ impl Checkpoint {
         if let Some(prev) = run {
             flush(dst, prev);
         }
-    }
-
-    fn threads() -> usize {
-        thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .min(MAX_THREADS)
     }
 }
 
@@ -674,10 +643,10 @@ mod tests {
         assert_eq!(f16_from_bf16, expected_f16);
     }
 
-    /// Tensors above `PARALLEL_BYTES` match the oracle on both flat and relayout paths.
+    /// Tensors spanning multiple `CHUNK_BYTES` chunks match the oracle on flat and relayout paths.
     #[test]
     fn parallel_matches_oracle() {
-        axes![ParO = 1024, ParI = 2048];
+        axes![ParO = 1024, ParI = 1024];
         type ParByOutput = m![ParO / 4, ParO % 4, ParI];
         type ParByInput = m![ParI / 64, ParO, ParI % 64];
         type ParResize = m![ParO # 1032 = 1028, ParI];
@@ -700,7 +669,7 @@ mod tests {
     /// `bf16` borrows BF16 verbatim, rounds FP32 bit-for-bit, and refuses other dtypes.
     #[test]
     fn bf16_copies_and_converts() {
-        for count in [8usize, PARALLEL_BYTES / 2 + 13] {
+        for count in [8usize, CHUNK_BYTES / 2 + 13] {
             let f32_bytes: Vec<u8> = (0..count)
                 .flat_map(|i| (((i % 257) as f32 - 128.0) * 0.1375).to_le_bytes())
                 .collect();

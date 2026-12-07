@@ -141,10 +141,13 @@ impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
                 .map(JointHost::Replicated)
                 .map_err(|error| invalid(error.to_string()));
         }
+        use rayon::prelude::*;
+
         let mut joint = vec![0; Chips::SIZE * rows * row];
-        for (chip, image) in joint.chunks_exact_mut(rows * row).enumerate() {
-            fill(chip * heads, image);
-        }
+        joint
+            .par_chunks_exact_mut(rows * row)
+            .enumerate()
+            .for_each(|(chip, image)| fill(chip * heads, image));
         let image = furiosa_opt_std::runtime::HostBuffer::from_vec(joint);
         HostTensor::try_from(image)
             .map(JointHost::Sharded)
