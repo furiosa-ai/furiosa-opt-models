@@ -44,8 +44,6 @@ jobs:
       compiler-source: ${{ steps.compiler.outputs.compiler-source }}
       sdk-source: ${{ steps.compiler.outputs.sdk-source }}
       archive-source: ${{ steps.store.outputs.archive-source }}
-      kernels: ${{ steps.store.outputs.kernels }}
-      seed: ${{ steps.store.outputs.seed }}
       cold: ${{ steps.store.outputs.cold }}
     steps:
       - name: Check out sources
@@ -83,41 +81,23 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # A tree's kernels are stored under a hash of the sources that compile into them, so trees
-      # that differ never overwrite each other's and trees that agree share one set.
-      - name: Locate kernel store and archive transport
+      # A compiler revision whose kernel store is empty compiles every kernel: the cold path.
+      - name: Probe kernel store and archive transport
         id: store
         env:
           REVISION: ${{ steps.compiler.outputs.revision }}
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           WRITE: ${{ inputs.write }}
         run: |
-          key() {
-            git ls-tree -r "$1" -- crates .cargo Cargo.toml Cargo.lock rust-toolchain.toml |
-              grep -vE '\.(pyi?|md)$' | sha256sum | cut -c1-16
-          }
-
-          auth=()
-          [[ $WRITE == true ]] || auth=(--no-sign-request)
-          stored() { [[ -n $(aws s3 ls "$1" --region "$AWS_REGION" "${auth[@]}") ]]; }
-
-          root="${CACHE_URI:+${CACHE_URI%/}/kernels/$REVISION}"
-          kernels="${root:+$root/$(key HEAD)/}"
-
-          # A tree whose kernels are not stored yet starts from its base's and compiles what
-          # differs, at most every kernel: the cold path.
-          seed=$kernels
           cold=true
-          if [[ -n $root ]]; then
-            if stored "${kernels}furiosa-opt-engine/" && stored "${kernels}furiosa-opt-python/"; then
-              cold=false
-            elif ! stored "$kernels" && [[ $BASE =~ [1-9a-f] ]] && git fetch --quiet --depth=1 origin "$BASE"; then
-              seed="$root/$(key "$BASE")/"
-            fi
+          if [[ -n $CACHE_URI ]]; then
+            auth=()
+            [[ $WRITE == true ]] || auth=(--no-sign-request)
+            listing=$(aws s3 ls "${CACHE_URI%/}/kernels/$REVISION/" --region "$AWS_REGION" "${auth[@]}") || true
+            [[ -z $listing ]] || cold=false
           fi
 
           archive=$([[ $WRITE == true && -n $CACHE_URI ]] && echo s3 || echo artifact)
-          printf 'kernels=%s\nseed=%s\ncold=%s\narchive-source=%s\n' "$kernels" "$seed" "$cold" "$archive" >> "$GITHUB_OUTPUT"
+          printf 'cold=%s\narchive-source=%s\n' "$cold" "$archive" >> "$GITHUB_OUTPUT"
 
   rust:
     needs: compiler
@@ -126,7 +106,7 @@ jobs:
     container:
       image: ${{ needs.compiler.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
-    # Budgets: warm allows adding several new kernels; cold compiles every kernel of a new tree.
+    # Budgets: warm allows adding several new kernels; cold compiles every kernel on a compiler bump.
     timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 30 }}
     steps:
       - name: Check out sources
@@ -160,7 +140,7 @@ jobs:
 
       - name: Restore kernels
         uses: ./.github/actions/cache/kernels
-        with: {mode: restore, uri: '${{ needs.compiler.outputs.seed }}', write: '${{ inputs.write }}'}
+        with: {mode: restore, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
 
       - name: Configure sccache
         uses: ./.github/actions/cache/sccache
@@ -173,6 +153,7 @@ jobs:
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Archive Rust device tests
         if: inputs.suites
+        timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 75 || 20 }}
         run: |
           while sleep 30 >/dev/null 2>&1; do echo "building the Rust test archive"; done &
           heartbeat=$!
@@ -214,8 +195,9 @@ jobs:
           fi
 
       - name: Save kernels
+        if: ${{ !cancelled() }}
         uses: ./.github/actions/cache/kernels
-        with: {mode: save, uri: '${{ needs.compiler.outputs.kernels }}', write: '${{ inputs.write }}'}
+        with: {mode: save, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
 
       - name: Upload Rust test archive to S3
         if: inputs.suites && needs.compiler.outputs.archive-source == 's3'
@@ -272,7 +254,7 @@ jobs:
 
       - name: Restore kernels
         uses: ./.github/actions/cache/kernels
-        with: {mode: restore, uri: '${{ needs.compiler.outputs.seed }}', write: '${{ inputs.write }}'}
+        with: {mode: restore, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
 
       - name: Configure sccache
         uses: ./.github/actions/cache/sccache
@@ -280,6 +262,7 @@ jobs:
 
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Build engine wheel
+        timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 35 || 15 }}
         env:
           CARGO: cargo-furiosa-opt
           # PyPI takes only manylinux wheels; maturin reads the tag here and verifies glibc 2.34.
@@ -309,8 +292,9 @@ jobs:
           python -m mypy.stubtest furiosa_opt_engine
 
       - name: Save kernels
+        if: ${{ !cancelled() }}
         uses: ./.github/actions/cache/kernels
-        with: {mode: save, uri: '${{ needs.compiler.outputs.kernels }}', write: '${{ inputs.write }}'}
+        with: {mode: save, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
 
       - name: Upload wheels
         uses: actions/upload-artifact@v4
