@@ -475,6 +475,34 @@ def test_offloads_through_the_rngd_connector(
     assert transfer.kv_connector_extra_config == {"cpu_bytes_to_use": 1 << 30, **options}
 
 
+def test_offloading_connector_accepts_its_registered_spec_on_reentry(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+
+    from furiosa_opt_vllm import offload as connector
+
+    spec = object.__new__(connector.FuriosaOffloadingSpec)
+    spec.extra_config = {}
+    monkeypatch.setattr(connector.KVConnectorBase_V1, "__init__", lambda *_args: None)
+    monkeypatch.setattr(connector, "build_offloading_config", lambda *_args: object())
+    monkeypatch.setattr(
+        connector.OffloadingSpecFactory,
+        "create_spec",
+        staticmethod(lambda _config: spec),
+    )
+    transfer = SimpleNamespace(kv_connector_extra_config={})
+    config = SimpleNamespace(kv_transfer_config=transfer)
+
+    for _ in range(2):
+        _ = connector.RNGDOffloadingConnector(config, KVConnectorRole.WORKER, object())
+
+    assert transfer.kv_connector_extra_config == {
+        "spec_name": "FuriosaOffloadingSpec",
+        "spec_module_path": "furiosa_opt_vllm.offload.spec",
+    }
+
+
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize(
     ("ignored", "option", "requirement"),
