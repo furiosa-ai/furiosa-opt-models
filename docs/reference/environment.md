@@ -16,4 +16,4 @@ Framework variables, such as vLLM's, keep their framework's meaning.
 
 ## Tests
 
-Model selection (`--all-models`), [reference outputs](../develop/testing.md#reference-outputs) (`--references`, defaulting to `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`), H3 tests (`--h3`, `--h3-checkpoint`), and the stub generator's formatter (`--ruff`) are CLI options rather than environment variables.
+Model selection (`--all-models`), [reference outputs](../develop/testing.md#reference-outputs) (`--references`, defaulting to `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`), H3 tests (`--h3 PATH`), and the stub generator's formatter (`--ruff`) are CLI options rather than environment variables.
