@@ -243,7 +243,8 @@ jobs:
     runs-on: furiosa-opt-models-runner
     env:
       UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/actions/setup/toolchain/constraints.txt
-    timeout-minutes: ${{ needs.compiler.outputs.cold-python == 'true' && 45 || 30 }}
+    # The latest host build reached all specializations but hit the cold build budget before wheel verification.
+    timeout-minutes: ${{ needs.compiler.outputs.cold-python == 'true' && 60 || 30 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
