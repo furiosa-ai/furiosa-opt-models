@@ -74,7 +74,10 @@ def test_rejects_a_vllm_cache_tensor_placed_in_host_memory() -> None:
 
 
 @pytest.mark.parametrize("name", LAYOUTS)
-def test_validates_upstream_tensor_strides_for_every_global_layout(name: str) -> None:
+@pytest.mark.parametrize("size_delta", [0, -1], ids=["exact-fit", "one-byte-short"])
+def test_validates_upstream_tensor_strides_for_every_global_layout(
+    name: str, size_delta: int
+) -> None:
     spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=4, dtype=torch.bfloat16)
     group = KVCacheGroupSpec(layer_names=["layers.0", "layers.1"], kv_cache_spec=spec)
     selected = KVCacheLayout[name]
@@ -89,7 +92,8 @@ def test_validates_upstream_tensor_strides_for_every_global_layout(name: str) ->
         fixed_strides=(None, block_stride, None, None, None),
     )
     shape = (len(group.layer_names), *compute_layer_kv_cache_shape_bytes(spec, num_blocks))
-    size = sum((dim - 1) * stride for dim, stride in zip(shape, strides, strict=True)) + shape[-1]
+    required_end = sum((dim - 1) * stride for dim, stride in zip(shape, strides, strict=True)) + 1
+    size = required_end + size_delta
     tensor = KVCacheTensor(
         size=size,
         layers=group.layer_names,
@@ -102,4 +106,11 @@ def test_validates_upstream_tensor_strides_for_every_global_layout(name: str) ->
         kv_cache_groups=[group],
     )
 
-    _validate_kv_cache_tensors(config, selected, {name: spec for name in group.layer_names})
+    if size_delta == 0:
+        _validate_kv_cache_tensors(config, selected, {name: spec for name in group.layer_names})
+    else:
+        with pytest.raises(
+            ValueError,
+            match=f"required_end={required_end}, size={size}",
+        ):
+            _validate_kv_cache_tensors(config, selected, {name: spec for name in group.layer_names})
