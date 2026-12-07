@@ -713,10 +713,11 @@ class Generated(TypedDict):
 
 @with_config(ConfigDict(extra="forbid"))
 class Allocation(TypedDict):
-    """A host-pool allocation, as the watcher logs it: its pages that held a copy, and those whose
-    copy still ran."""
+    """A host-pool allocation: reused pages with a pending copy at the lifetime wait, and copies
+    still running after that wait returned."""
 
     reused: int
+    pending: int
     running: int
 
 
@@ -796,7 +797,7 @@ WRITE_BACK: Final = (
 def test_reloads_reallocated_host_pages(
     chips: Chips, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    """Reallocated host pages reload the new prompt while an earlier copy is still running."""
+    """Reused host pages wait for earlier copies, then reload the latest prompt correctly."""
     model: str = DEFAULT["id"]
     reloaded_prompt = ask(model, NOTES[0])
     assert 4 * PAGE < len(reloaded_prompt) < 5 * PAGE
@@ -826,7 +827,12 @@ def test_reloads_reallocated_host_pages(
         reloaded = generate(server, reloaded_prompt)
     log = (plugin / "allocations.jsonl").read_text().splitlines()
     allocations = [ALLOCATION.validate_json(line) for line in log]
-    assert any(allocation["running"] > 0 for allocation in allocations), allocations
+    assert any(
+        allocation["reused"] > 0
+        and allocation["pending"] == allocation["reused"]
+        and allocation["running"] == 0
+        for allocation in allocations
+    ), allocations
     assert reloaded["meta_info"].get("cached_tokens_details") == {"device": 0, "host": 4 * PAGE}
     assert reloaded["output_ids"] == resident["output_ids"]
 

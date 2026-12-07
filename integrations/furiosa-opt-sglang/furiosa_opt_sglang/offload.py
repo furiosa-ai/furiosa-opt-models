@@ -8,8 +8,10 @@ arrives. SGLang keeps page selection and lifecycle; the adapter records native e
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
-from threading import local
+from threading import Lock, local
 from typing import TYPE_CHECKING, Final, final
 
 import torch
@@ -26,6 +28,7 @@ from sglang.srt.runtime_context import get_memory
 from typing_extensions import override
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine.cache_transfer import settle as settle_copies
 from furiosa_opt_sglang.cache import Cache
 from furiosa_opt_sglang.platform import Hierarchical
 from furiosa_opt_sglang.transfer import AsyncL2TransferEngine
@@ -310,7 +313,111 @@ class Host(HostKVCache):
             self.page_num,
             self.page_num * self.storage_layout.buffer_bytes / (1 << 30),
         )
+        self._host_page_locks = [Lock() for _ in range(self.page_num)]
+        # Copier submission mutates one shared queue and must have a single caller, even when
+        # independent pages are being transferred concurrently.
+        self._copier_submit_lock = Lock()
+        self._host_page_copies: list[list[tuple[bool, engine.Copy]]] = [
+            [] for _ in range(self.page_num)
+        ]
         super()._allocate_host_buffer()
+
+    @override
+    def alloc(self, need_size: int) -> torch.Tensor | None:
+        indices = super().alloc(need_size)
+        if indices is None:
+            return None
+        try:
+            self._wait_host_pages(pages(indices, self.page_size))
+        except BaseException:
+            super().free(indices)
+            raise
+        return indices
+
+    def _submit_host_page_copy(
+        self,
+        page_ids: list[int] | tuple[int, ...],
+        *,
+        writes_host: bool,
+        submit: Callable[[], engine.Copy],
+    ) -> engine.Copy:
+        """Order DMA that reuses host-page bytes, while leaving unrelated pages independent."""
+        selected = tuple(sorted(set(page_ids)))
+        if any(page < 0 or page >= self.page_num for page in selected):
+            raise ValueError("cache transfer names a page outside the engine host pool")
+        with ExitStack() as locks:
+            for page in selected:
+                locks.enter_context(self._host_page_locks[page])
+
+            dependencies: list[engine.Copy] = []
+            dependency_ids: set[int] = set()
+            completed: list[engine.Copy] = []
+            completed_ids: set[int] = set()
+            for page in selected:
+                retained: list[tuple[bool, engine.Copy]] = []
+                for previous_writes_host, previous in self._host_page_copies[page]:
+                    done = getattr(previous, "done", None)
+                    if done is not None and done():
+                        previous_id = id(previous)
+                        if previous_id not in completed_ids:
+                            completed_ids.add(previous_id)
+                            completed.append(previous)
+                        continue
+                    if writes_host or previous_writes_host:
+                        previous_id = id(previous)
+                        if previous_id not in dependency_ids:
+                            dependency_ids.add(previous_id)
+                            dependencies.append(previous)
+                    else:
+                        retained.append((previous_writes_host, previous))
+                self._host_page_copies[page] = retained
+
+            to_settle = [*completed, *dependencies]
+            failure = settle_copies(to_settle)
+            self._remove_host_page_copies(selected, to_settle)
+            if failure is not None:
+                raise failure
+
+            with self._copier_submit_lock:
+                copy = submit()
+            for page in selected:
+                self._host_page_copies[page].append((writes_host, copy))
+            return copy
+
+    def _wait_host_pages(self, page_ids: list[int] | tuple[int, ...]) -> None:
+        selected = tuple(sorted(set(page_ids)))
+        if any(page < 0 or page >= self.page_num for page in selected):
+            raise ValueError("cache transfer names a page outside the engine host pool")
+        with ExitStack() as locks:
+            for page in selected:
+                locks.enter_context(self._host_page_locks[page])
+            self._wait_host_pages_locked(selected)
+
+    def _wait_host_pages_locked(self, page_ids: tuple[int, ...]) -> None:
+        """Wait for copies of `page_ids`; callers hold their page locks in ascending order."""
+        copies: list[engine.Copy] = []
+        copy_ids: set[int] = set()
+        for page in page_ids:
+            for _, copy in self._host_page_copies[page]:
+                copy_id = id(copy)
+                if copy_id not in copy_ids:
+                    copy_ids.add(copy_id)
+                    copies.append(copy)
+        failure = settle_copies(copies)
+        self._remove_host_page_copies(page_ids, copies)
+        if failure is not None:
+            raise failure
+
+    def _remove_host_page_copies(
+        self, page_ids: tuple[int, ...], copies: list[engine.Copy]
+    ) -> None:
+        copy_ids = {id(copy) for copy in copies}
+        for page in page_ids:
+            self._host_page_copies[page] = [
+                (writes_host, copy)
+                for writes_host, copy in self._host_page_copies[page]
+                if id(copy) not in copy_ids
+            ]
 
     @override
     def get_size_per_token(self) -> int:
@@ -377,7 +484,11 @@ class Host(HostKVCache):
             (target, [(group, source) for group in self.engine_group_indices])
             for source, target in zip(device, host, strict=True)
         ]
-        copy = self.copier.copy_out(transfers, self.host_cache)
+        copy = self._submit_host_page_copy(
+            host,
+            writes_host=True,
+            submit=lambda: self.copier.copy_out(transfers, self.host_cache),
+        )
         self._submit_copy(copy)
 
     @override
@@ -420,11 +531,15 @@ class Host(HostKVCache):
 
         if copy_batch is not None and layer_id in route.submitted_layers:
             return
-        copy = self.copier.copy_in(
-            route.transfers,
-            self.host_cache,
-            coalesce=self.coalescing,
-            layer_id=layer_id,
+        copy = self._submit_host_page_copy(
+            route.page_key.host,
+            writes_host=False,
+            submit=lambda: self.copier.copy_in(
+                route.transfers,
+                self.host_cache,
+                coalesce=self.coalescing,
+                layer_id=layer_id,
+            ),
         )
         if copy_batch is not None:
             route.submitted_layers.add(layer_id)
