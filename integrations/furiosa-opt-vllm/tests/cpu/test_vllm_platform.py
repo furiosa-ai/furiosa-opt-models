@@ -513,7 +513,8 @@ def test_offloads_through_the_rngd_connector(
         (
             Ignored(kv_offloading_size=1, tensor_parallel_size=2),
             "tensor_parallel_size",
-            RANKS.format("offloads at tensor_parallel_size=1"),
+            "offloads at tensor_parallel_size=1: vLLM awaits each rank; "
+            "one worker drives all chips",
         ),
         pytest.param(
             Ignored(kv_offloading_size=1, pipeline_parallel_size=2),
@@ -575,7 +576,7 @@ def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, ser
             ),
             "kv_transfer_config",
             marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
+                "Disaggregated prefill and KV transfer (NIXL, Mooncake P/D, MoRIIO, LMCache)",
                 when="unsupported",
             ),
         ),

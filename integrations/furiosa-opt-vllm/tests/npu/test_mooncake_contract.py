@@ -2,10 +2,22 @@ from __future__ import annotations
 
 import time
 from contextlib import ExitStack
+from typing import Any
 from uuid import uuid4
 
 import numpy as np
 import pytest
+from integrations.conftest import Device
+from integrations.mooncake_contracts.support import (
+    PAGE_BYTES,
+    PinnedPage,
+    contents_slot,
+    device_to_host,
+    fill_slot,
+    host_to_device,
+    pinned_page,
+    write_vllm_mooncake_config,
+)
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
@@ -17,24 +29,12 @@ from vllm.v1.kv_offload.config import (
 from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 
-from furiosa_opt_vllm.offload import pool as host_pools
-from furiosa_opt_vllm.offload.mooncake import FuriosaMooncakeTierManager
-from furiosa_opt_vllm.offload.pool import FilePageSegment
-from furiosa_opt_vllm.offload.spec import FuriosaOffloadingSpec
-from support import (
-    PAGE_BYTES,
-    PinnedPage,
-    contents_slot,
-    device_to_host,
-    fill_slot,
-    host_to_device,
-    open_device,
-    pinned_page,
-    write_vllm_mooncake_config,
-)
+import furiosa_opt_engine as engine
 
 
-def _spec(engine_id: str) -> FuriosaOffloadingSpec:
+def _spec(engine_id: str) -> Any:
+    from furiosa_opt_vllm.offload.spec import FuriosaOffloadingSpec
+
     config = OffloadingConfig(
         groups=(OffloadingGroupConfig(tokens_per_block=1, layer_names=("layers.0",), group_id=0),),
         worker_kv_bytes_per_block=PAGE_BYTES,
@@ -67,7 +67,11 @@ def _tier(
     stack: ExitStack,
     page: PinnedPage,
     engine_id: str,
-) -> FuriosaMooncakeTierManager:
+) -> Any:
+    from furiosa_opt_vllm.offload import pool as host_pools
+    from furiosa_opt_vllm.offload.mooncake import FuriosaMooncakeTierManager
+    from furiosa_opt_vllm.offload.pool import FilePageSegment
+
     host_pools.register(
         engine_id,
         page.host_cache,
@@ -83,7 +87,7 @@ def _tier(
     return tier
 
 
-def _wait_for_job(tier: FuriosaMooncakeTierManager, job_id: int) -> JobResult:
+def _wait_for_job(tier: Any, job_id: int) -> JobResult:
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         for result in tier.get_finished_jobs():
@@ -103,15 +107,27 @@ def _job(job_id: int, key: OffloadKey, *, promotion: bool) -> TransferJob:
     )
 
 
+@pytest.mark.mooncake_contract
+@pytest.mark.feature("Shared KV storage (Mooncake Store)")
 def test_vllm_tiering_round_trips_registered_engine_pages(
     mooncake_master: str,
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    with Device.open(1) as lease, lease.bind():
+        _round_trip(mooncake_master, tmp_path, monkeypatch, lease.chips)
+
+
+def _round_trip(
+    mooncake_master: str,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    chips: tuple[int, ...],
+) -> None:
     from furiosa_opt_vllm.decoder import PES
 
     with ExitStack() as stack:
-        device = open_device(PES)
+        device = engine.Device(engine.Placement(chips, PES))
         writer_page = pinned_page(device, slots=2)
         reader_page = pinned_page(device, slots=2)
         config_path = tmp_path / "mooncake.json"

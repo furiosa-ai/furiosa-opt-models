@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,12 +20,6 @@ class PinnedPage:
     @property
     def slots(self) -> int:
         return len(self.host_cache)
-
-
-def open_device(pes: range) -> engine.Device:
-    visible_chips = os.environ.get("FURIOSA_VISIBLE_CHIPS", "0")
-    chip = int(visible_chips.split(",", maxsplit=1)[0])
-    return engine.Device(engine.Placement([chip], pes))
 
 
 def pinned_page(device: engine.Device, slots: int) -> PinnedPage:

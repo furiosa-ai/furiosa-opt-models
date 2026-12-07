@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
+import pytest
 import torch
-from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
-
-from furiosa_opt_sglang.mooncake import FuriosaHiCacheMooncake
-from support import (
+from integrations.conftest import Device
+from integrations.mooncake_contracts.support import (
     GLOBAL_SEGMENT_BYTES,
     PAGE_BYTES,
     PinnedPage,
@@ -16,9 +16,10 @@ from support import (
     device_to_host,
     fill_slot,
     host_to_device,
-    open_device,
     pinned_page,
 )
+
+import furiosa_opt_engine as engine
 
 
 class _EngineHostPool:
@@ -39,7 +40,11 @@ def _backend(
     page: PinnedPage,
     master: str,
     model_name: str,
-) -> FuriosaHiCacheMooncake:
+) -> Any:
+    from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
+
+    from furiosa_opt_sglang.mooncake import FuriosaHiCacheMooncake
+
     storage_config = HiCacheStorageConfig(
         tp_rank=0,
         tp_size=1,
@@ -69,11 +74,18 @@ def _backend(
     return backend
 
 
-def test_sglang_hicache_round_trips_registered_engine_pages(mooncake_master) -> None:
+@pytest.mark.mooncake_contract
+@pytest.mark.feature("Shared KV storage (Mooncake Store)")
+def test_sglang_hicache_round_trips_registered_engine_pages(mooncake_master: str) -> None:
+    with Device.open(1) as lease, lease.bind():
+        _round_trip(mooncake_master, lease.chips)
+
+
+def _round_trip(mooncake_master: str, chips: tuple[int, ...]) -> None:
     from furiosa_opt_sglang.decoder import PES
 
     with ExitStack() as stack:
-        device = open_device(PES)
+        device = engine.Device(engine.Placement(chips, PES))
         writer_page = pinned_page(device, slots=2)
         reader_page = pinned_page(device, slots=2)
         namespace = f"mooncake-contract-{uuid4().hex}"

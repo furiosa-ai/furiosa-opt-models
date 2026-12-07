@@ -84,7 +84,7 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
             ["--disaggregation-mode", "prefill"],
             "disaggregation_mode",
             marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
+                "Disaggregated prefill and KV transfer (NIXL, Mooncake P/D, MoRIIO, LMCache)",
                 when="unsupported",
             ),
         ),
