@@ -572,6 +572,7 @@ dependencies = [
  "half",
  "memmap2",
  "ndarray",
+ "rayon",
  "safetensors",
  "serde",
  "serde_json",

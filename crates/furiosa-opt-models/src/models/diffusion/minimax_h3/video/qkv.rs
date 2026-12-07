@@ -13,6 +13,7 @@ use crate::tensor::memory::residency::Residency;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
+use rayon::prelude::*;
 use safetensors::Dtype;
 
 /// Three projections replicated on `C`, each retained in the memory selected by `X`.
@@ -207,25 +208,21 @@ fn weights(
         }
         _ => unreachable!("float dtype admitted above"),
     };
-    std::thread::scope(|scope| {
-        for (part, dst) in parts.iter_mut().enumerate() {
-            scope.spawn(move || {
-                for head in 0..Heads::SIZE {
-                    for d in 0..HeadWidth::SIZE {
-                        let paired = if part == 2 {
-                            d
-                        } else {
-                            Rotary::<HeadWidth, Rotated>::paired(d)
-                        };
-                        let from = (head * 3 + part) * HeadWidth::SIZE + d;
-                        let to = head * HeadWidth::SIZE + paired;
-                        write_row(
-                            &mut dst[to * dst_row..][..dst_row],
-                            &src[from * src_row..][..src_row],
-                        );
-                    }
-                }
-            });
+    parts.par_iter_mut().enumerate().for_each(|(part, dst)| {
+        for head in 0..Heads::SIZE {
+            for d in 0..HeadWidth::SIZE {
+                let paired = if part == 2 {
+                    d
+                } else {
+                    Rotary::<HeadWidth, Rotated>::paired(d)
+                };
+                let from = (head * 3 + part) * HeadWidth::SIZE + d;
+                let to = head * HeadWidth::SIZE + paired;
+                write_row(
+                    &mut dst[to * dst_row..][..dst_row],
+                    &src[from * src_row..][..src_row],
+                );
+            }
         }
     });
     let wrap = |buf| {
