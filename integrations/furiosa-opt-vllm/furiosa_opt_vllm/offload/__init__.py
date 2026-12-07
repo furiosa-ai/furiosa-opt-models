@@ -73,9 +73,18 @@ class RNGDOffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if transfer is not None:
             extra = transfer.kv_connector_extra_config
             requested_spec = extra.get("spec_name")
-            if requested_spec not in (None, "CPUOffloadingSpec", "TieringOffloadingSpec"):
+            requested_module = extra.get("spec_module_path")
+            plugin_spec = requested_spec == FuriosaOffloadingSpec.__name__
+            if not plugin_spec and requested_spec not in (
+                None,
+                "CPUOffloadingSpec",
+                "TieringOffloadingSpec",
+            ):
                 raise ValueError(f"unsupported vLLM offloading spec: {requested_spec}")
-            if extra.get("spec_module_path") is not None:
+            if plugin_spec:
+                if requested_module not in (None, FuriosaOffloadingSpec.__module__):
+                    raise ValueError("out-of-tree vLLM offloading specs are not supported")
+            elif requested_module is not None:
                 raise ValueError("out-of-tree vLLM offloading specs are not supported")
             if extra.get("spec_name") is None:
                 if extra.get("secondary_tiers"):
