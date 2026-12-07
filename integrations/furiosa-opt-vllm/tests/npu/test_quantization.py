@@ -121,7 +121,7 @@ def test_generates_as_the_checkpoint_quantized_by_vllm(
         assert ((chosen - expected.max(-1).values).exp() >= 0.95).all(), (prompt, generated)
 
 
-@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
+@pytest.mark.feature("Online quantization")
 def test_channel_scaled_logits_match_transformers_reference() -> None:
     """The channel-scaled Qwen3 head returns numerical logits for 32 rows and a partial tile."""
     import os

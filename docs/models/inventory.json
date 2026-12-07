@@ -58,7 +58,7 @@
     {
       "id": "Qwen/Qwen3-0.6B", "architecture": "Qwen3ForCausalLM", "task": "text", "doc": "qwen3-0.6b",
       "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
-      "forward": ["qwen3_0_6b_forward", "qwen3_0_6b_logits_match_the_answer_key"],
+      "forward": "qwen3_0_6b_forward",
       "chat": true, "thinking": true, "tools": "hermes"
     },
     {
@@ -88,7 +88,7 @@
     {
       "id": "Qwen/Qwen3-8B", "architecture": "Qwen3ForCausalLM", "task": "text", "doc": "qwen3-8b",
       "revision": "b968826d9c46dd6066d109eabc6255188de91218",
-      "forward": ["qwen3_8b_forward", "qwen3_8b_bf16_logits_match_the_answer_key", "qwen3_8b_block_fp8_logits_match_the_answer_key"],
+      "forward": "qwen3_8b_forward",
       "chat": true, "thinking": true, "tools": "hermes"
     },
     {
@@ -110,7 +110,6 @@
       "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "architecture": "LlamaForCausalLM", "task": "text",
       "doc": "llama3.1-8b-nvfp4", "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
       "forward": "llama31_8b_nvfp4_forward",
-      "forward_nightly": "scores_the_prompt_and_continues_with_w4a16_logits",
       "chat": true,
       "quantization": {"weights": ["NVFP4"], "activations": ["BF16"]},
       "serve": ["--kv-cache-dtype", "bfloat16", "--max-model-len", "40960", "--no-enable-prefix-caching"],
@@ -120,7 +119,6 @@
       "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "architecture": "LlamaForCausalLM", "task": "text",
       "doc": "llama3.1-8b-fp8", "revision": "442e7f522277df12f53d63e8384087af31fbfc4b",
       "forward": "llama31_8b_fp8_forward",
-      "forward_nightly": "scores_prefill_rows_and_continues_with_token_dynamic_fp8",
       "chat": true,
       "disable_radix_cache": true,
       "quantization": {"weights": ["FP8"], "activations": ["FP8"]},

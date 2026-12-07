@@ -1,7 +1,8 @@
 //! A short W4A16 continuation through the engine, with inline input and expected tokens.
 use furiosa_opt_engine::decoder::{Cache, HbmTensor, Instance, Keep, Request, Rows, Served};
 use furiosa_opt_engine::{Checkpoint, LoadOptions, Tiling};
-use furiosa_opt_models::models::decoder::attention::llama::nvfp4::{self, ForCausalLM, Geometry};
+use furiosa_opt_models::models::decoder::attention::Geometry;
+use furiosa_opt_models::models::decoder::attention::llama::nvfp4::{self, ForCausalLM};
 use furiosa_opt_std::prelude::{AxisName, Device, HostBufferSlice, Topology, bf16};
 use safetensors::Dtype;
 use std::{

@@ -477,7 +477,6 @@ def test_refuses_checkpoints(
     assert f"furiosa-opt-sglang {requirement}" in chips.refusal(tmp_path_factory, row)
 
 
-
 @pytest.mark.parametrize(
     ("row", "requirement"),
     [

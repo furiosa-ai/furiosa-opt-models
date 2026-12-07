@@ -44,9 +44,9 @@ where
         input: &'i mut launch::Input<'a, Size>,
     ) {
         if const { M::INVARIANT } {
-            self.run::<true>(device, state, input);
+            self.run::<O, true>(device, state, input);
         } else {
-            self.run::<false>(device, state, input);
+            self.run::<O, false>(device, state, input);
         }
     }
 }
@@ -57,7 +57,9 @@ impl<M: Mode> ForCausalLM<M> {
         device: &mut Device,
         state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>, O>,
         input: &'i mut launch::Input<'a, Size>,
-    ) {
+    ) where
+        for<'n> qwen3::LmHead<Size, Hbm>: ReadoutInto<Hidden, Vocabulary, Capacity, O, &'n Norm>,
+    {
         let causal = &self.model;
         let live = Live::<(), Capacity>::read(&input.count);
         let (context, selected) = Op::forward(

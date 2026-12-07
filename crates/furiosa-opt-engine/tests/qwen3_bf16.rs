@@ -141,6 +141,13 @@ const BLOCKS: [u32; 6] = [2, 0, 5, 3, 6, 1];
 /// The blocks the cache holds.
 const CACHED: usize = 7;
 
+/// Times `QWEN` repeats in a prompt past the 40960 positions Qwen3's config declares.
+const REPEATS: usize = 1660;
+
+/// Transformers 5.14.1's greedy BF16 continuation of `QWEN` x `REPEATS` under Qwen's YaRN recipe
+/// (factor 4 over 32768 positions, 131072 declared), each token >= 0.99 of its step's probability.
+const EXTENDED: [i32; 8] = [641, 1235, 25, 16246, 264, 3482, 2711, 3239];
+
 /// The BF16 Qwen3 layer of the size `N` over the memory `X`.
 type Layer<const N: &'static str, X> = qwen3::Layer<qwen3::Size<N>, form::Affine, bf16, X>;
 
@@ -309,7 +316,6 @@ const QWEN3_8B_BLOCK_FP8_LOGIT_TOLERANCE: f32 = 1.0;
 
 /// The small BF16 case checks the shared score path on the gate-sized Qwen checkpoint.
 #[test]
-#[ignore = "opens a device and reads the published checkpoint"]
 fn qwen3_0_6b_logits_match_the_answer_key() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
@@ -603,7 +609,6 @@ fn a_call_of_requests_returns_each_alone() {
 /// The BF16 catalog launch matches sparse CPU score probes and answer-key greedy IDs, including
 /// partial rows, and advances cache state even when a call keeps no rows.
 #[test]
-#[ignore = "opens a device and reads the published checkpoint"]
 fn qwen3_8b_bf16_logits_match_the_answer_key() {
     let checkpoint = checkpoint((QWEN3_8B.repo, QWEN3_8B.revision));
     let mut device = device();
@@ -621,7 +626,6 @@ fn qwen3_8b_bf16_logits_match_the_answer_key() {
 /// The block-FP8 catalog launch matches sparse CPU score probes and answer-key greedy IDs,
 /// including partial rows, and advances cache state even when a call keeps no rows.
 #[test]
-#[ignore = "opens a device and reads the published checkpoint"]
 fn qwen3_8b_block_fp8_logits_match_the_answer_key() {
     let directory = snapshot(
         (
