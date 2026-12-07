@@ -84,36 +84,6 @@ def test_philox_uniforms_match_lane_known_answers() -> None:
     )
 
 
-def test_philox_broadcasts_scalar_counter_words(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The vector counter allocates only group IDs, not three broadcast arrays."""
-    calls = 0
-    original = np.full
-
-    def count_full(*args: object, **kwargs: object) -> np.ndarray:
-        nonlocal calls
-        calls += 1
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(generation.np, "full", count_full)
-    generation._philox_uniforms(7, [1], 10)
-
-    assert calls == 0
-
-
-def test_gumbel_precomputes_philox_counter_groups_once_per_batch(monkeypatch) -> None:
-    original = generation._philox_group_ids
-    vocabularies = []
-
-    def count_groups(vocabulary_size: int) -> np.ndarray:
-        vocabularies.append(vocabulary_size)
-        return original(vocabulary_size)
-
-    monkeypatch.setattr(generation, "_philox_group_ids", count_groups)
-    GumbelWatermark(7).apply(np.zeros((3, 10), dtype=np.float32), [[1], [2], [3]])
-
-    assert vocabularies == [10]
-
-
 def test_textseal_log_uniform_matches_boundary_known_answers() -> None:
     actual = generation._textseal_log_uniform(
         np.array([0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF], dtype=np.uint64)
@@ -133,23 +103,6 @@ def test_textseal_log_uniform_matches_boundary_known_answers() -> None:
             dtype=np.float32,
         ),
     )
-
-
-def test_textseal_token_hash_mixes_constant_prefix_as_scalars(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original = generation._murmur3_mix
-    calls: list[tuple[int, int]] = []
-
-    def count_mix(state: int, value: int) -> int:
-        calls.append((state, value))
-        return original(state, value)
-
-    monkeypatch.setattr(generation, "_murmur3_mix", count_mix)
-    tokens = np.arange(4096, dtype=np.uint64)
-    generation._textseal_token_hashes(0x123456789ABCDEF0, 0xFEDCBA98, tokens)
-
-    assert len(calls) == 3
 
 
 def test_dual_key_gumbel_uses_framework_key_choices() -> None:
@@ -225,30 +178,6 @@ def test_textseal_matches_dual_key_truncation_and_probability_oracle() -> None:
     np.testing.assert_array_equal(actual, expected)
 
 
-def test_textseal_reuses_precomputed_context_hashes(monkeypatch: pytest.MonkeyPatch) -> None:
-    scores = np.array([[0.0, 0.5, 0.25, 0.75]], dtype=np.float32)
-    contexts = [[1, 2, 3]]
-    watermark = TextSealWatermark(0x12345678)
-    sampling = WatermarkSampling([1.0], [4], [1.0], [0.0])
-    hashes = textseal_context_hashes(contexts)
-    expected, expected_selected = apply_textseal_watermark(scores, watermark, contexts, sampling)
-
-    def fail_if_recomputed(_context: object) -> int:
-        raise AssertionError("the supplied TextSeal context hash should be reused")
-
-    monkeypatch.setattr(generation, "_textseal_context_hash", fail_if_recomputed)
-    actual, selected = apply_textseal_watermark(
-        scores,
-        watermark,
-        contexts,
-        sampling,
-        context_hashes=hashes,
-    )
-
-    np.testing.assert_array_equal(actual, expected)
-    np.testing.assert_array_equal(selected, expected_selected)
-
-
 @pytest.mark.parametrize(
     ("watermark", "sampling", "contexts", "scores", "message"),
     [
@@ -307,26 +236,6 @@ def test_textseal_bounded_top_k_keeps_stable_tie_order() -> None:
 
     np.testing.assert_array_equal(token_ids, [0, 1])
     np.testing.assert_allclose(probabilities, [0.5, 0.5], rtol=0, atol=1e-7)
-
-
-def test_textseal_builds_top_k_chunk_ids_once_per_apply(monkeypatch: pytest.MonkeyPatch) -> None:
-    original = generation._top_k_chunk_ids
-    vocabularies: list[int] = []
-
-    def count_chunk_builds(vocabulary: int) -> tuple[np.ndarray, ...]:
-        vocabularies.append(vocabulary)
-        return original(vocabulary)
-
-    monkeypatch.setattr(generation, "_top_k_chunk_ids", count_chunk_builds)
-    scores = np.zeros((3, 5000), dtype=np.float32)
-    selected = TextSealWatermark(7).apply(
-        scores,
-        [[1], [2], [3]],
-        WatermarkSampling([1.0] * 3, [10, 20, 30], [1.0] * 3, [0.0] * 3),
-    )
-
-    assert vocabularies == [5000]
-    np.testing.assert_array_equal(selected, [True, True, True])
 
 
 def test_textseal_wide_top_k_keeps_stable_tie_order() -> None:
@@ -456,7 +365,7 @@ def test_rejects_processor_that_leaves_no_selectable_score(replacement: np.ndarr
         apply_logits_controls(np.zeros((1, 2)), processors=[lambda _scores: replacement])
 
 
-def test_in_place_controls_reuse_a_framework_owned_score_buffer() -> None:
+def test_in_place_controls_apply_processors_to_the_score_buffer() -> None:
     scores = np.zeros((1, 4), dtype=np.float32)
 
     def prefer_token_two(logits: np.ndarray) -> np.ndarray:

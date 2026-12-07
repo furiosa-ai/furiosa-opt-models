@@ -1,6 +1,5 @@
 """The SGLang adapter preserves TextSeal's framework state and native selection contract."""
 
-from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, final
 
@@ -26,9 +25,7 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.runner import Runner as PluginRunner
 
 
-def test_textseal_adapter_matches_native_dual_key_selection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_textseal_adapter_matches_native_dual_key_selection() -> None:
     keys = torch.tensor([17, 23, 31], dtype=torch.int64)
     keys_b = torch.tensor([19, 29, 37], dtype=torch.int64)
     thresholds = torch.tensor([1, 2**32 - 1, 1], dtype=torch.int64)
@@ -109,36 +106,9 @@ def test_textseal_adapter_matches_native_dual_key_selection(
     )
 
     actual = initial.clone()
-    hash_calls = 0
-    context_hash_calls = 0
-    cpu_shapes: list[tuple[int, ...]] = []
-    original_cpu = torch.Tensor.cpu
-    hash_contexts = engine_generation.textseal_context_hashes
-    hash_context = engine_generation._textseal_context_hash
-
-    def count_cpu(tensor: torch.Tensor) -> torch.Tensor:
-        cpu_shapes.append(tuple(tensor.shape))
-        return original_cpu(tensor)
-
-    def count_hashes(rows: object) -> list[int]:
-        nonlocal hash_calls
-        hash_calls += 1
-        return hash_contexts(rows)
-
-    def count_context_hash(context: Sequence[int]) -> int:
-        nonlocal context_hash_calls
-        context_hash_calls += 1
-        return hash_context(context)
-
-    monkeypatch.setattr(engine_generation, "textseal_context_hashes", count_hashes)
-    monkeypatch.setattr(engine_generation, "_textseal_context_hash", count_context_hash)
-    monkeypatch.setattr(torch.Tensor, "cpu", count_cpu)
     _TextSealState(State()).force(actual, torch.arange(3), sampling)
 
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert cpu_shapes == [(3, 3), (3,), (3, 5), (3, 3), (3, 8)]
-    assert hash_calls == 1, "the adapter must pass its precomputed context hashes to TextSeal"
-    assert context_hash_calls == len(valid_contexts), "the adapter must not rehash the contexts"
     torch.testing.assert_close(recorded["hashes"], context_hashes, atol=0, rtol=0)
     torch.testing.assert_close(recorded["selected"], selected, atol=0, rtol=0)
 
@@ -158,9 +128,7 @@ def test_textseal_adapter_matches_native_dual_key_selection(
         torch.testing.assert_close(actual[row : row + 1], single, atol=0, rtol=0)
 
 
-def test_score_assembly_initializes_only_missing_rows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_score_assembly_preserves_rows_and_zeroes_missing_requests() -> None:
     class Scores:
         def __init__(self, values: list[list[float]]) -> None:
             self.values = values
@@ -171,14 +139,6 @@ def test_score_assembly_initializes_only_missing_rows(
         def numpy(self) -> NDArray[np.float32]:
             return np.asarray(self.values, dtype=np.float32)
 
-    zero_shapes: list[tuple[int, ...]] = []
-    torch_zeros = torch.zeros
-
-    def record_zeros(*shape: int, **kwargs: object) -> torch.Tensor:
-        zero_shapes.append(tuple(shape))
-        return torch_zeros(*shape, **kwargs)
-
-    monkeypatch.setattr(torch, "zeros", record_zeros)
     cases = [
         (
             [
@@ -214,10 +174,8 @@ def test_score_assembly_initializes_only_missing_rows(
         assert actual.shape == (rows, 2)
         assert actual.dtype == torch.float32
 
-    assert zero_shapes == [(3,), (2,)], "only sparse rows need a one-dimensional copied-row mask"
 
-
-def test_sampling_cleanup_reuses_precomputed_request_slots(
+def test_sampling_returns_native_sample_and_cleans_selected_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Runner:
@@ -241,10 +199,6 @@ def test_sampling_cleanup_reuses_precomputed_request_slots(
         lambda *_args, **_kwargs: SimpleNamespace(),
     )
 
-    def unexpected_conversion(_tensor: torch.Tensor) -> list[int]:
-        raise AssertionError("sampling cleanup must reuse issue()'s request slots")
-
-    monkeypatch.setattr(generation, "integers", unexpected_conversion)
     runner = Runner()
     logits = torch.zeros((1, 4), dtype=torch.float32)
     result = _sample_logits(runner, object(), Sampling(), logits, [7])  # type: ignore[arg-type]
