@@ -5,8 +5,8 @@ inputs:
   mode:
     description: Cache operation (`restore` or `save`).
     default: restore
-  revision:
-    description: Compiler revision.
+  uri:
+    description: The stored kernels to restore, or where to save this tree's; empty without a shared store.
     required: true
   write:
     description: Whether AWS credentials are active for the shared store.
@@ -19,21 +19,19 @@ runs:
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
-        REVISION: ${{ inputs.revision }}
+        URI: ${{ inputs.uri }}
         WRITE: ${{ inputs.write }}
       run: |
-        uri="${CACHE_URI:+${CACHE_URI%/}/kernels/$REVISION/}"
-
         case "$MODE" in
           restore)
             dir="$RUNNER_TEMP/kernel"
             echo "FURIOSA_OPT_OUT_DIR=$dir" >> "$GITHUB_ENV"
             mkdir -p "$dir"
 
-            if [[ -n $uri ]]; then
+            if [[ -n $URI ]]; then
               if [[ $WRITE == true ]]; then
-                uvx --from awscli aws s3 sync "$uri" "$dir/" --region "$AWS_REGION" --only-show-errors
-              elif ! uvx --from awscli aws s3 sync "$uri" "$dir/" --region "$AWS_REGION" \
+                uvx --from awscli aws s3 sync "$URI" "$dir/" --region "$AWS_REGION" --only-show-errors
+              elif ! uvx --from awscli aws s3 sync "$URI" "$dir/" --region "$AWS_REGION" \
                   --no-sign-request --only-show-errors > "$RUNNER_TEMP/kernel-sync.log" 2>&1; then
                 cat "$RUNNER_TEMP/kernel-sync.log" >&2
                 grep -qiE 'AccessDenied|Forbidden|\(403\)' "$RUNNER_TEMP/kernel-sync.log"
@@ -52,8 +50,8 @@ runs:
             ;;
 
           save)
-            [[ $WRITE == true && -n $uri ]] || exit 0
-            uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$uri" --region "$AWS_REGION" --only-show-errors
+            [[ $WRITE == true && -n $URI ]] || exit 0
+            uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$URI" --region "$AWS_REGION" --only-show-errors
             ;;
 
           *)

@@ -46,7 +46,7 @@ The cost is wall time as an author sees it: until a pull request is green, and u
 
 - **A timeout is a budget, not a safety net.**
   Each job's `timeout-minutes` is its expected time on warm caches, so a slower job fails and raising the number is a reviewed change.
-  The one allowance is a compiler revision whose kernel store is empty, which compiles every kernel.
+  The one allowance is a source tree whose kernels are not stored yet, which may compile every kernel.
 - **A test that needs no chip runs without one.**
   `test / cpu` runs beside `test / npu` on a runner with no device, so a host-only test never waits for chips and a test that opens one there fails at once.
 - **Device tests run in one pass.**
@@ -56,6 +56,9 @@ The cost is wall time as an author sees it: until a pull request is green, and u
 - **Caches live in S3, shared by every run.**
   GitHub's cache was rejected because a pull request's saves reach that pull request alone.
   Every trusted run writes, so a later push, a stacked pull request and the merge queue reuse what an earlier run compiled.
+- **A tree's kernels are stored apart from every other tree's.**
+  The compiler keeps one entry per kernel, so two trees that compile a kernel differently would replace each other's entry on every run.
+  Each set is filed under a hash of the Rust sources it was compiled from: trees that agree share a set, and a new tree starts from its base's.
 
 | Cache | Key |
 | --- | --- |
