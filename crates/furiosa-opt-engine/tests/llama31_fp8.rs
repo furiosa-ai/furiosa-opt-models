@@ -1,8 +1,8 @@
 //! Native W8A8 scores and continuation through the engine's checkpoint and request boundaries.
 use furiosa_opt_engine::decoder::{self, Cache, HbmTensor, Keep, LogitsPlace, Request, Root, Rows};
 use furiosa_opt_engine::{Checkpoint, Decoder};
-use furiosa_opt_models::models::decoder::attention::{Geometry, llama::fp8};
 use furiosa_opt_models::models::decoder::attention::llama::fp8::ForCausalLM;
+use furiosa_opt_models::models::decoder::attention::{Geometry, llama::fp8};
 use furiosa_opt_std::prelude::{AxisName, Device, HostBufferSlice, Topology, bf16};
 use safetensors::Dtype;
 use std::process::{Command, Stdio};

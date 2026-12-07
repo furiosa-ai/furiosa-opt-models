@@ -149,7 +149,6 @@ def test_next_token_matches_transformers(
             tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
 
 
-@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
 def test_block_fp8_logits_match_dequantized_transformers_reference() -> None:
     """One partial-tile row returns the block-FP8 checkpoint's full numerical logits."""
     import torch
@@ -160,7 +159,7 @@ def test_block_fp8_logits_match_dequantized_transformers_reference() -> None:
     checkpoint = snapshot_download(QWEN3_8B_FP8, revision=QWEN3_8B_FP8_REVISION)
     config = AutoConfig.from_pretrained(checkpoint)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
-    reference = reference_model(checkpoint, config)
+    reference = Reference.load(checkpoint, config)
     llm = LLM(
         checkpoint,
         dtype="bfloat16",
