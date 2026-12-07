@@ -485,7 +485,9 @@ class Greedy:
         from transformers import AutoModelForCausalLM
 
         if name not in self.models:
-            self.models[name] = AutoModelForCausalLM.from_pretrained(name, dtype=torch.float32)
+            self.models[name] = AutoModelForCausalLM.from_pretrained(
+                name, revision=INVENTORY.revisions[name], dtype=torch.float32
+            )
         return self.models[name]
 
     def scores(self, name: str, tokens: list[int]) -> torch.Tensor:
@@ -532,7 +534,7 @@ class Greedy:
         from transformers import AutoTokenizer
 
         self.drafts(name, prompt, tokens)
-        stop = AutoTokenizer.from_pretrained(name).eos_token_id
+        stop = AutoTokenizer.from_pretrained(name, revision=INVENTORY.revisions[name]).eos_token_id
         ends = [at for at, token in enumerate(tokens) if token == stop]
         expected = min(length, ends[0] + 1) if ends else length
         assert len(tokens) == expected, (len(tokens), ends, length)

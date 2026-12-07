@@ -402,7 +402,12 @@ def test_replicas_answer_alike(server: Callable[..., HTTPResponse]) -> None:
 
 NGRAM = ("--speculative-algorithm", "NGRAM", "--speculative-ngram-max-bfs-breadth", "1")
 STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-model-path")
-PARALLEL = (*STANDALONE, "amd/PARD-Qwen3-0.6B")
+PARALLEL = (
+    *STANDALONE,
+    "amd/PARD-Qwen3-0.6B",
+    "--speculative-draft-model-revision",
+    INVENTORY.revisions["amd/PARD-Qwen3-0.6B"],
+)
 
 
 @pytest.mark.parametrize(

@@ -4,17 +4,16 @@ token at each later position computes them, and keeps the target's greedy tokens
 from __future__ import annotations
 
 import gc
-import os
 from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
+from integrations.conftest import INVENTORY, Device
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
-from vllm.platforms import current_platform
 from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
@@ -51,11 +50,13 @@ def config() -> VllmConfig:
     """The target drafted by the parallel draft model on the target's chip."""
     return EngineArgs(
         model=TARGET,
+        revision=INVENTORY.revisions[TARGET],
         dtype="bfloat16",
         max_model_len=2048,
         speculative_config={
             "method": "draft_model",
             "model": DRAFT,
+            "revision": INVENTORY.revisions[DRAFT],
             "num_speculative_tokens": 4,
             "parallel_drafting": True,
         },
@@ -76,17 +77,22 @@ def test_proposes_parallel_drafts(
     proposed together, after accepted and rejected drafts whose positions the next step writes
     again, and for known tokens that take more than one call's rows. The disjoint case runs the
     target on rank 0's chip and the draft on rank 1's chip."""
+    if disjoint and len(Device.installed()) < 2:
+        pytest.skip("separate draft placement needs two installed NPU chips")
+    with Device.open(2 if disjoint else 1) as devices, devices.bind():
+        _propose_parallel_drafts(config, greedy, count, disjoint, devices.chips)
+
+
+def _propose_parallel_drafts(
+    config: VllmConfig,
+    greedy: Greedy,
+    count: int,
+    disjoint: bool,
+    chips: tuple[int, ...],
+) -> None:
     if disjoint:
-        visible = os.environ.get("FURIOSA_VISIBLE_CHIPS", "")
-        listed = tuple(chip.strip() for chip in visible.split(","))
-        if visible.strip() and all(chip.isdecimal() for chip in listed) and len(listed) < 2:
-            pytest.skip("separate draft placement needs two visible NPU chips")
-        chip = current_platform.device_id_to_physical_device_id(1)
-        target_chip = current_platform.device_id_to_physical_device_id(0)
-        if chip == target_chip:
-            raise ValueError("the target and draft resolve to the same physical chip")
         config.additional_config = {
-            "furiosa": {"draft_placement": {"chips": [chip], "pes": [0, 8]}}
+            "furiosa": {"draft_placement": {"chips": [chips[1]], "pes": [0, 8]}}
         }
     draft = speculative(config, Section.parse(config))
     assert isinstance(draft, Draft)
@@ -112,7 +118,7 @@ def test_proposes_parallel_drafts(
     drafter = Drafter.load(draft, target, config.model_config)
     assert drafter.model is not None
     drafting = Drafting(drafter, 256, runner.requests)
-    match AutoTokenizer.from_pretrained(DRAFT):
+    match AutoTokenizer.from_pretrained(DRAFT, revision=INVENTORY.revisions[DRAFT]):
         case PreTrainedTokenizerBase() as tokenizer:
             text = tokenizer.encode(
                 "Repeat this exactly: The quick brown fox jumps over the lazy dog.\n"
@@ -175,19 +181,6 @@ def test_proposes_parallel_drafts(
 def test_draft_weights_and_cache_follow_sleep_tags() -> None:
     """Sleep and restore a speculative draft with vLLM's separate weights and KV-cache tags."""
     target = "Qwen/Qwen3-0.6B"
-    llm = LLM(
-        model=target,
-        dtype="bfloat16",
-        max_model_len=512,
-        enable_sleep_mode=True,
-        generation_config="vllm",
-        speculative_config={
-            "method": "draft_model",
-            "model": DRAFT,
-            "num_speculative_tokens": 4,
-            "parallel_drafting": True,
-        },
-    )
 
     def residency(worker: FuriosaWorker) -> tuple[bool, ...]:
         runner = worker.runner
@@ -206,33 +199,54 @@ def test_draft_weights_and_cache_follow_sleep_tags() -> None:
             proposer._session._cache is None,
         )
 
-    try:
-        prompt = "The quick brown fox jumps over the lazy dog."
-        params = SamplingParams(temperature=0, max_tokens=16)
-        expected = [list(output.outputs[0].token_ids) for output in llm.generate([prompt], params)]
+    with Device.open(1) as device, device.bind():
+        llm: LLM | None = LLM(
+            model=target,
+            revision=INVENTORY.revisions[target],
+            dtype="bfloat16",
+            max_model_len=512,
+            enable_sleep_mode=True,
+            generation_config="vllm",
+            speculative_config={
+                "method": "draft_model",
+                "model": DRAFT,
+                "revision": INVENTORY.revisions[DRAFT],
+                "num_speculative_tokens": 4,
+                "parallel_drafting": True,
+            },
+        )
+        try:
+            prompt = "The quick brown fox jumps over the lazy dog."
+            params = SamplingParams(temperature=0, max_tokens=16)
+            expected = [
+                list(output.outputs[0].token_ids) for output in llm.generate([prompt], params)
+            ]
 
-        llm.sleep(level=1)
-        assert llm.collective_rpc(residency) == [(True, True, True, True, True)]
-        llm.wake_up()
-        assert llm.collective_rpc(residency) == [(False, False, False, False, False)]
-        after_level_one = [
-            list(output.outputs[0].token_ids) for output in llm.generate([prompt], params)
-        ]
-        assert after_level_one == expected
+            llm.sleep(level=1)
+            assert llm.collective_rpc(residency) == [(True, True, True, True, True)]
+            llm.wake_up()
+            assert llm.collective_rpc(residency) == [(False, False, False, False, False)]
+            after_level_one = [
+                list(output.outputs[0].token_ids) for output in llm.generate([prompt], params)
+            ]
+            assert after_level_one == expected
 
-        llm.sleep(level=2)
-        assert llm.collective_rpc(residency) == [(True, True, True, True, True)]
-        llm.wake_up(tags=["weights"])
-        assert llm.collective_rpc(residency) == [(False, True, False, False, True)]
-        _ = llm.collective_rpc("reload_weights")
-        llm.wake_up(tags=["kv_cache"])
-        assert llm.collective_rpc(residency) == [(False, False, False, False, False)]
-        after_level_two = [
-            list(output.outputs[0].token_ids) for output in llm.generate([prompt], params)
-        ]
-        assert after_level_two == expected
-    finally:
-        llm.llm_engine.engine_core.shutdown()
+            llm.sleep(level=2)
+            assert llm.collective_rpc(residency) == [(True, True, True, True, True)]
+            llm.wake_up(tags=["weights"])
+            assert llm.collective_rpc(residency) == [(False, True, False, False, True)]
+            _ = llm.collective_rpc("reload_weights")
+            llm.wake_up(tags=["kv_cache"])
+            assert llm.collective_rpc(residency) == [(False, False, False, False, False)]
+            after_level_two = [
+                list(output.outputs[0].token_ids) for output in llm.generate([prompt], params)
+            ]
+            assert after_level_two == expected
+        finally:
+            if llm is not None:
+                llm.llm_engine.engine_core.shutdown()
+            llm = None
+            _ = gc.collect()
 
 
 @pytest.fixture(scope="module", params=[4, 18], ids=["one-call", "two-calls"])
@@ -240,21 +254,29 @@ def llm(request: pytest.FixtureRequest) -> Generator[LLM]:
     # The models this module's earlier tests load sit in reference cycles until a collection, and
     # they hold the chip the engine core opens.
     _ = gc.collect()
-    llm = LLM(
-        model=TARGET,
-        dtype="bfloat16",
-        max_model_len=2048,
-        generation_config="vllm",
-        disable_log_stats=False,
-        speculative_config={
-            "method": "draft_model",
-            "model": DRAFT,
-            "num_speculative_tokens": request.param,
-            "parallel_drafting": True,
-        },
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    with Device.open(1) as device, device.bind():
+        llm: LLM | None = LLM(
+            model=TARGET,
+            revision=INVENTORY.revisions[TARGET],
+            dtype="bfloat16",
+            max_model_len=2048,
+            generation_config="vllm",
+            disable_log_stats=False,
+            speculative_config={
+                "method": "draft_model",
+                "model": DRAFT,
+                "revision": INVENTORY.revisions[DRAFT],
+                "num_speculative_tokens": request.param,
+                "parallel_drafting": True,
+            },
+        )
+        try:
+            yield llm
+        finally:
+            if llm is not None:
+                llm.llm_engine.engine_core.shutdown()
+            llm = None
+            _ = gc.collect()
 
 
 def counter(llm: LLM, name: str) -> float:
