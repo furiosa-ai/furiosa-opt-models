@@ -240,8 +240,7 @@ jobs:
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     env:
       UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/actions/setup/toolchain/constraints.txt
-    # Budgets: warm covers shared-type changes that rebuild a subset of kernels; cold builds all.
-    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 30 }}
+    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 20 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
