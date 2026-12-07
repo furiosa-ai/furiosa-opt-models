@@ -1,6 +1,6 @@
 //! A short W4A16 continuation through the engine, with inline input and expected tokens.
 use furiosa_opt_engine::decoder::{Cache, Instance, Keep, Request, Rows, Served};
-use furiosa_opt_engine::{Checkpoint, LoadOptions, Tiling};
+use furiosa_opt_engine::{Checkpoint, DecoderLoadOptions, Tiling};
 use furiosa_opt_models::models::decoder::attention::llama::nvfp4::ForCausalLM;
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
 use std::{
@@ -126,7 +126,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
 fn batch_invariant_tokens_keep_their_bits() {
     let checkpoint = checkpoint();
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
-    let model = LoadOptions::new()
+    let model = DecoderLoadOptions::new()
         .batch_invariant()
         .load(&mut device, &checkpoint)
         .unwrap()
