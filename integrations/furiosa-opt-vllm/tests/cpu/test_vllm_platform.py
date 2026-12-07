@@ -493,8 +493,7 @@ def test_offloads_through_the_rngd_connector(
         (
             Ignored(kv_transfer_config=connector("RNGDOffloadingConnector", "example.offloading")),
             "kv_transfer_config",
-            "serves no KV connector but RNGDOffloadingConnector, which --kv-offloading-size "
-            + "selects",
+            "uses no KV connector or configures RNGDOffloadingConnector from furiosa-opt-vllm",
         ),
         (
             Ignored(kv_offloading_size=1, kv_transfer_config=extra(spec_name="ExampleSpec")),

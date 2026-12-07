@@ -1,4 +1,4 @@
-"""KV offloading transfer job accounting and adjacent block coalescing run without a device."""
+"""KV offloading job accounting and page submission run without a device."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, final
 
 import pytest
 
-from furiosa_opt_vllm import cache
 from furiosa_opt_vllm.offload import worker
 
 if TYPE_CHECKING:
@@ -122,19 +121,35 @@ def test_shutdown_ends_every_job_then_raises() -> None:
     assert running.finished() == []
 
 
-@pytest.mark.parametrize(
-    ("blocks", "rows", "chips", "moved"),
-    [
-        ([4, 5, 6], [10, 11, 12], 1, [(4, 10, 3)]),
-        ([4, 5, 7, 8], [0, 1, 2, 3], 1, [(4, 0, 2), (7, 2, 2)]),
-        ([4, 5, 6], [0, 1, 3], 1, [(4, 0, 2), (6, 3, 1)]),
-        ([6, 5, 4], [0, 1, 2], 1, [(6, 0, 1), (5, 1, 1), (4, 2, 1)]),
-        ([4, 5], [0, 1], 2, [(4, 0, 1), (5, 1, 1)]),
-    ],
-    ids=["adjacent", "block-gap", "row-gap", "descending", "two-chips"],
-)
-def test_moves_adjacent_blocks_in_one_copy(
-    blocks: list[int], rows: list[int], chips: int, moved: list[tuple[int, int, int]]
-) -> None:
-    """Adjacent blocks coalesce on one chip and stay single-block on multi-chip caches."""
-    assert cache.runs(blocks, rows, chips) == moved
+def test_transfer_submits_adjacent_blocks_in_one_engine_request() -> None:
+    """The adapter gives the engine ordered pages together for its coalescing path."""
+    submissions = []
+    transfer = object()
+
+    class Copier:
+        def copy_in(self, pages, host):
+            submissions.append((pages, host))
+            return transfer
+
+    host = worker.Host.__new__(worker.Host)
+    host.blocks = 4
+    host.group_indices = {0: 0}
+    host.host_cache = object()
+    host.copier = Copier()
+    groups = [
+        worker.GroupWork(
+            group_id=0,
+            chunks=(
+                worker.ChunkWork(
+                    chunk_id=1,
+                    device_blocks=(4, 5, 6),
+                    host_slots=(0, 1, 2),
+                ),
+            ),
+        )
+    ]
+
+    assert list(host.transfers(groups, store=False)) == [transfer]
+    assert submissions == [
+        ([(4, [(0, 4)]), (5, [(0, 5)]), (6, [(0, 6)])], host.host_cache)
+    ]
