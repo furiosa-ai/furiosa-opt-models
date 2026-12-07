@@ -180,6 +180,33 @@ fn weights(
         Hidden::SIZE * size_of::<bf16>(),
     );
     let mut parts: [Vec<u8>; 3] = core::array::from_fn(|_| vec![0; AttentionWidth::SIZE * dst_row]);
+    let write_row = |dst: &mut [u8], src: &[u8]| match dtype {
+        Dtype::BF16 => dst.copy_from_slice(src),
+        Dtype::F32 => {
+            for (out, &inp) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                *out = bf16::from_f32(f32::from_le_bytes(inp))
+                    .to_bits()
+                    .to_le_bytes();
+            }
+        }
+        Dtype::F16 => {
+            for (out, &inp) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0)
+            {
+                let value = half::f16::from_le_bytes(inp).to_f32();
+                *out = bf16::from_f32(value).to_bits().to_le_bytes();
+            }
+        }
+        _ => unreachable!("float dtype admitted above"),
+    };
     std::thread::scope(|scope| {
         for (part, dst) in parts.iter_mut().enumerate() {
             scope.spawn(move || {
@@ -192,11 +219,9 @@ fn weights(
                         };
                         let from = (head * 3 + part) * HeadWidth::SIZE + d;
                         let to = head * HeadWidth::SIZE + paired;
-                        Checkpoint::write_run(
+                        write_row(
                             &mut dst[to * dst_row..][..dst_row],
                             &src[from * src_row..][..src_row],
-                            dtype,
-                            Dtype::BF16,
                         );
                     }
                 }
