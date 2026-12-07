@@ -43,6 +43,8 @@ TARGET: Final = "Qwen/Qwen3-0.6B"
 PARALLEL: Final = "amd/PARD-Qwen3-0.6B"
 VOCABULARY: Final = 151936
 BLOCK: Final = 16
+# One fake layer with a one-element key and value for each position, stored as BF16.
+PAGE_BYTES: Final = BLOCK * 4
 # Rows one call of the model in memory holds: fewer than a long prompt's or many masks' rows.
 ROWS: Final = 8
 PROMPTS: Final = {"short": list(range(100, 105)), "long": list(range(200, 200 + ROWS + 3))}
@@ -104,10 +106,18 @@ class Model:
 
     cache: SimpleNamespace = field(
         default_factory=lambda: SimpleNamespace(
-            pools=[SimpleNamespace(block=BLOCK)],
-            groups=[SimpleNamespace(pool=0, kind=engine.decoder.Kind.Paged())],
+            pools=[SimpleNamespace(block=BLOCK, bytes=PAGE_BYTES)],
+            groups=[
+                SimpleNamespace(
+                    pool=0,
+                    kind=engine.decoder.Kind.Paged(),
+                    layers=range(1),
+                    window=None,
+                )
+            ],
         )
     )
+    kv_cache: str = "bfloat16"
     rows: int = ROWS
     window: int = 2048
     output: engine.decoder.Output = field(default_factory=lambda: engine.decoder.Output.TOKENS)
@@ -284,10 +294,23 @@ def test_uses_each_cache_group_and_tightest_capacity(
     run = session(configuration(TARGET, parallel=False))
     tables = ((128, 129), (512,))
     cache = SimpleNamespace(
-        pools=[SimpleNamespace(block=BLOCK), SimpleNamespace(block=8)],
+        pools=[
+            SimpleNamespace(block=BLOCK, bytes=PAGE_BYTES),
+            SimpleNamespace(block=8, bytes=8 * 4),
+        ],
         groups=[
-            SimpleNamespace(pool=0, kind=engine.decoder.Kind.Paged()),
-            SimpleNamespace(pool=1, kind=engine.decoder.Kind.Paged()),
+            SimpleNamespace(
+                pool=0,
+                kind=engine.decoder.Kind.Paged(),
+                layers=range(1),
+                window=None,
+            ),
+            SimpleNamespace(
+                pool=1,
+                kind=engine.decoder.Kind.Paged(),
+                layers=range(1, 2),
+                window=BLOCK,
+            ),
         ],
     )
     run.model.cache = cache
@@ -308,7 +331,7 @@ def test_uses_each_cache_group_and_tightest_capacity(
     assert len(proposals[0]) == 4
     assert proposals[1] == []
     assert run.model.calls
-    assert all(request.rows == list(tables) for call in run.model.calls for request in call)
+    assert all(request.rows == tables for call in run.model.calls for request in call)
 
 
 @pytest.mark.usefixtures("platform_env")

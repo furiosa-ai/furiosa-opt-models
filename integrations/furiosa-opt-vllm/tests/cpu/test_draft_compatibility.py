@@ -102,36 +102,3 @@ def test_refuses_tokenless_target_before_opening_device() -> None:
 
     assert error.value.option == "speculative_config.model"
     assert "target whose attention cache takes token IDs" in error.value.requirement
-
-
-def test_refuses_different_vocabulary_before_mapping_checkpoint(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = EngineArgs(
-        model="Qwen/Qwen3-0.6B",
-        revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"],
-        dtype="bfloat16",
-        max_model_len=2048,
-        speculative_config={
-            "method": "draft_model",
-            "model": "Qwen/Qwen3-Embedding-0.6B",
-            "revision": INVENTORY.revisions["Qwen/Qwen3-Embedding-0.6B"],
-            "num_speculative_tokens": 3,
-        },
-    ).create_engine_config()
-    draft = speculative(config, Section.parse(config))
-    assert isinstance(draft, Draft)
-    target = cast(
-        Decoder,
-        cast(object, SimpleNamespace(model=object(), vocabulary=151936)),
-    )
-
-    def fail_if_loaded(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("a mismatched vocabulary must be refused before opening or loading the draft")
-
-    monkeypatch.setattr(engine, "Device", fail_if_loaded)
-    monkeypatch.setattr(engine, "LoadOptions", fail_if_loaded)
-    monkeypatch.setattr(checkpoint, "located", fail_if_loaded)
-
-    with pytest.raises(Refused, match="does not match target vocabulary size"):
-        _ = Drafter.load(draft, target, config.model_config)

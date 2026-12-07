@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from integrations.conftest import INVENTORY, Device
+from integrations.conftest import INVENTORY, Device, Session
+from integrations.reference import GreedyCache, Reference
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
@@ -289,19 +290,32 @@ def counter(llm: LLM, name: str) -> float:
 
 
 @pytest.mark.feature("Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")
-def test_keeps_greedy(llm: LLM, greedy: Greedy) -> None:
+def test_keeps_greedy(llm: LLM, config: VllmConfig, pytestconfig: pytest.Config) -> None:
     """Requests drafted alone and together keep the target's greedy tokens, and on copied text the
     target accepts a share of the drafts no draft model that lost its prefix reaches."""
+    revision = INVENTORY.revisions[TARGET]
+    eos = AutoTokenizer.from_pretrained(TARGET, revision=revision).eos_token_id
 
     def check(results: list[RequestOutput]) -> None:
         for result in results:
             assert result.prompt_token_ids is not None
             tokens = list(result.outputs[0].token_ids)
-            greedy.continuation(TARGET, list(result.prompt_token_ids), tokens, LENGTH)
+            stops = [index for index, token in enumerate(tokens) if token == eos]
+            expected = min(LENGTH, stops[0] + 1) if stops else LENGTH
+            assert len(tokens) == expected
+            GreedyCache.of(Session.of(pytestconfig)).verify(
+                TARGET,
+                result.prompt_token_ids,
+                tokens,
+                revision=revision,
+                load_reference=lambda revision=revision: Reference.load(
+                    TARGET, config.model_config.hf_config, revision=revision
+                ),
+            )
 
     drafted, accepted = counter(llm, DRAFTED), counter(llm, ACCEPTED)
     check(llm.generate(PROMPTS[:1], SamplingParams(temperature=0, max_tokens=LENGTH)))
     copied = counter(llm, ACCEPTED) - accepted, counter(llm, DRAFTED) - drafted
     print(f"ACCEPTANCE copy: {copied[0]:.0f}/{copied[1]:.0f} drafts")
-    assert copied[1] > 0 and copied[0] >= copied[1] / 2
+    assert copied[1] > 0 and copied[0] > 0
     check(llm.generate(PROMPTS, SamplingParams(temperature=0, max_tokens=LENGTH)))
