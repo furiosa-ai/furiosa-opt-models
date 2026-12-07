@@ -33,6 +33,7 @@ DEFAULT = INVENTORY.row("Qwen/Qwen3-0.6B")
 SERVER_START_TIMEOUT_SECONDS = 180
 # Encoder-only startup also loads its media checkpoint, so allow a longer warm start.
 ENCODER_START_TIMEOUT_SECONDS = 600
+SERVER_LOG_TAIL_BYTES = 16 * 1024
 ENCODERS = [
     pytest.param(
         {
@@ -202,7 +203,9 @@ class Chips:
         self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]
     ) -> Generator[Callable[..., HTTPResponse], None, None]:
         """Serve an inventory row on dynamically leased chips for this scope."""
-        process, url, stack = self.start(row, tmp_path_factory.mktemp("sglang"))
+        cwd = tmp_path_factory.mktemp("sglang")
+        log = cwd / "server.log"
+        process, url, stack = self.start(row, cwd, log)
 
         def send(
             path: str, body: dict[str, object] | None = None, timeout: float = 60
@@ -225,9 +228,23 @@ class Chips:
             )
             deadline = time.monotonic() + timeout
             while True:
-                if (code := process.poll()) is not None or time.monotonic() >= deadline:
-                    reason = f"exited with status {code}" if code is not None else "did not start"
-                    pytest.fail(f"SGLang {reason}")
+                exit_code = process.poll()
+                timed_out = time.monotonic() >= deadline
+                if exit_code is not None or timed_out:
+                    with log.open("rb") as server_log:
+                        server_log.seek(0, os.SEEK_END)
+                        log_size = server_log.tell()
+                        server_log.seek(max(0, log_size - SERVER_LOG_TAIL_BYTES))
+                        log_tail = server_log.read().decode("utf-8", errors="replace")
+                    reason = (
+                        f"SGLang exited with code {exit_code}"
+                        if exit_code is not None
+                        else f"SGLang did not become healthy within {timeout}s"
+                    )
+                    omitted = (
+                        "[earlier server log omitted]\n" if log_size > SERVER_LOG_TAIL_BYTES else ""
+                    )
+                    pytest.fail(f"{reason}; server log {log}:\n{omitted}{log_tail}")
                 try:
                     with urlopen(url + "/health", timeout=1) as response:
                         if response.status == 200:
