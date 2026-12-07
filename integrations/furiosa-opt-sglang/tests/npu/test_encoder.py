@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from integrations.conftest import INVENTORY
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
 from furiosa_opt_sglang.decoder import PES
@@ -11,7 +12,7 @@ from furiosa_opt_sglang.encoder import EncoderModel
 from furiosa_opt_sglang.encoder_adapter import require_adapter
 
 MODEL = "unsloth/gemma-4-12b-it-NVFP4"
-REVISION = "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"
+REVISION = INVENTORY.revisions[MODEL]
 
 
 @pytest.mark.feature("Disaggregated encoder and encoder caches")

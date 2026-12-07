@@ -37,7 +37,7 @@ ENCODERS = [
     pytest.param(
         {
             "id": "unsloth/gemma-4-12b-it-NVFP4",
-            "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4",
+            "revision": INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
             "task": "encoder",
             "flags": ["--encoder-only"],
         },
