@@ -293,7 +293,9 @@ impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B>
     /// The values of a stored tensor of every modality's and chunk's `W` features, `row` values a
     /// feature, as the chips hold them: chip `c` the `c`-th part of each chunk's features when a
     /// chip holds a part (`L` narrower than `W`), every feature on every chip otherwise.
-    fn shares<V: Copy + Default>(stored: &[V], row: usize) -> Vec<V> {
+    fn shares<V: Copy + Default + Send + Sync>(stored: &[V], row: usize) -> Vec<V> {
+        use rayon::prelude::*;
+
         const { assert!(L::SIZE == W::SIZE || Chips::SIZE * L::SIZE == W::SIZE) };
         let part = L::SIZE * row;
         let chip_len = stored.chunks_exact(W::SIZE * row).len() * part;
@@ -301,15 +303,17 @@ impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B>
         if chip_len == 0 {
             return out;
         }
-        for (chip, dst) in out.chunks_exact_mut(chip_len).enumerate() {
-            let start = if L::SIZE == W::SIZE { 0 } else { chip * part };
-            for (src, to) in stored
-                .chunks_exact(W::SIZE * row)
-                .zip(dst.chunks_exact_mut(part))
-            {
-                to.copy_from_slice(&src[start..][..part]);
-            }
-        }
+        out.par_chunks_exact_mut(chip_len)
+            .enumerate()
+            .for_each(|(chip, dst)| {
+                let start = if L::SIZE == W::SIZE { 0 } else { chip * part };
+                for (src, to) in stored
+                    .chunks_exact(W::SIZE * row)
+                    .zip(dst.chunks_exact_mut(part))
+                {
+                    to.copy_from_slice(&src[start..][..part]);
+                }
+            });
         out
     }
 
