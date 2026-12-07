@@ -164,7 +164,7 @@ jobs:
           if [[ $SCOPE == nightly ]]; then
             cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . \
               --run-ignored only --test-threads 1 \
-              -E 'binary(=qwen3_bf16) & test(=qwen3_8b_fp8_kv_matches_bf16_kv)'
+              -E 'binary(=qwen3_bf16) & test(=qwen3_8b_fp8_kv_matches_bf16_at_panel_boundaries)'
           fi
           echo "completed=true" >> "$GITHUB_OUTPUT"
 

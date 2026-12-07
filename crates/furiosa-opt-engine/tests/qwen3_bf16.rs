@@ -492,15 +492,13 @@ fn qwen3_model_returns_the_body_rows() {
     });
 }
 
-/// Compare FP8 and BF16 hidden rows around the first two 128-key history panels.
-#[test]
-#[ignore = "opens a device"]
-fn qwen3_8b_fp8_kv_matches_bf16_kv() {
-    const HISTORY_PANEL_ROWS: usize = 128;
-    const PANEL_BOUNDARIES: [usize; 2] = [HISTORY_PANEL_ROWS, HISTORY_PANEL_ROWS * 2];
-    const OBSERVED_DECODE_STEPS: [usize; 2] = [1, 2];
-
-    fn outputs(cache_dtype: Option<Dtype>) -> (Vec<Vec<f32>>, Option<Vec<u8>>) {
+/// Compare FP8 and BF16 hidden rows at selected history-panel boundaries.
+fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[usize]) {
+    fn outputs(
+        cache_dtype: Option<Dtype>,
+        panel_boundaries: &[usize],
+        observed_decode_steps: &[usize],
+    ) -> (Vec<Vec<f32>>, Option<Vec<u8>>) {
         let checkpoint = checkpoint((QWEN3_8B.repo, QWEN3_8B.revision));
         let mut device = device();
         let mut options = LoadOptions::new().architecture("Qwen3Model").unwrap();
@@ -525,13 +523,18 @@ fn qwen3_8b_fp8_kv_matches_bf16_kv() {
             }
         }
 
-        // Sample one and two decoded rows past each of the first two history-panel edges.
-        let observation_ends: Vec<_> = PANEL_BOUNDARIES
+        // Sample each selected decode step after its history-panel boundary.
+        let observation_ends: Vec<_> = panel_boundaries
             .iter()
-            .flat_map(|&boundary| OBSERVED_DECODE_STEPS.map(|step| boundary + step))
+            .flat_map(|&boundary| {
+                observed_decode_steps
+                    .iter()
+                    .map(move |&step| boundary + step)
+            })
             .collect();
-        let split_points: Vec<_> = PANEL_BOUNDARIES
-            .into_iter()
+        let split_points: Vec<_> = panel_boundaries
+            .iter()
+            .copied()
             .chain(observation_ends.iter().copied())
             .collect();
         let token_count = *observation_ends.last().unwrap();
@@ -587,8 +590,12 @@ fn qwen3_8b_fp8_kv_matches_bf16_kv() {
         })
     }
 
-    let (bf16, _) = outputs(None);
-    let (fp8, written_fp8_cache) = outputs(Some(Dtype::F8_E4M3));
+    let (bf16, _) = outputs(None, panel_boundaries, observed_decode_steps);
+    let (fp8, written_fp8_cache) = outputs(
+        Some(Dtype::F8_E4M3),
+        panel_boundaries,
+        observed_decode_steps,
+    );
     let written_fp8_cache = written_fp8_cache.expect("FP8 output returns its written cache");
     // E4M3 uses 0x7f and 0xff for NaN; the unit-scale cache should not store either code.
     let cache_nan_codes = written_fp8_cache
@@ -603,8 +610,8 @@ fn qwen3_8b_fp8_kv_matches_bf16_kv() {
         .count();
     assert_eq!(
         bf16.len(),
-        PANEL_BOUNDARIES.len() * OBSERVED_DECODE_STEPS.len(),
-        "expected observations around both panels"
+        panel_boundaries.len() * observed_decode_steps.len(),
+        "expected observations at each selected panel boundary"
     );
     assert_eq!(fp8.len(), bf16.len());
     for (step, (actual, reference)) in fp8.iter().zip(&bf16).enumerate() {
@@ -653,6 +660,19 @@ fn qwen3_8b_fp8_kv_matches_bf16_kv() {
             &reference[..reference.len().min(8)]
         );
     }
+}
+
+/// Compare the first decoded row after one cached token; the second call must read FP8 KV.
+#[test]
+fn qwen3_8b_fp8_kv_matches_bf16_kv() {
+    compare_fp8_and_bf16_kv(&[1], &[1]);
+}
+
+/// Compare FP8 and BF16 hidden rows around the first two 128-key history panels.
+#[test]
+#[ignore = "opens a device"]
+fn qwen3_8b_fp8_kv_matches_bf16_at_panel_boundaries() {
+    compare_fp8_and_bf16_kv(&[128, 256], &[1, 2]);
 }
 
 /// A layer loads alone from the checkpoint under its own names, as a streamed layer does: strict
