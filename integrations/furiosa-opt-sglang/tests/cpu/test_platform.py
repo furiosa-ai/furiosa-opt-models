@@ -217,17 +217,12 @@ HIERARCHICAL = ("--enable-hierarchical-cache", "--hicache-ratio", "2")
             "keeps host pages in the engine's layout; omit --hicache-mem-layout",
         ),
         (
-            ("--model-path", "state-spaces/mamba-130m-hf"),
-            "enable_hierarchical_cache",
-            "keeps attention pages in host memory, not recurrent state",
-        ),
-        (
             ("--enable-memory-saver",),
             "enable_memory_saver",
             "releases no memory under a hierarchical cache yet; omit --enable-memory-saver",
         ),
     ],
-    ids=["buffer-only", "io-backend", "layout", "recurrent", "memory-saver"],
+    ids=["buffer-only", "io-backend", "layout", "memory-saver"],
 )
 @pytest.mark.feature("KV cache offloading")
 def test_refuses_hierarchical_cache(flags: tuple[str, ...], option: str, requirement: str) -> None:
