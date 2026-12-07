@@ -271,28 +271,7 @@ fn pack_bytes<In: AxisName, Out: AxisName>(src: &[u8], chips: usize) -> Vec<u8> 
         }
     };
 
-    let total_blocks = chips * blocks;
-    let threads = if src.len() >= 1 << 20 && total_blocks >= 2 {
-        std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .min(16)
-            .min(total_blocks)
-    } else {
-        1
-    };
-    if threads <= 1 {
-        copy(0, &mut dst);
-        return dst;
-    }
-
-    let per_thread = total_blocks.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (worker, slice) in dst.chunks_mut(per_thread * block_bytes).enumerate() {
-            let start = worker * per_thread;
-            scope.spawn(move || copy(start, slice));
-        }
-    });
+    Checkpoint::parallel_chunks(&mut dst, block_bytes, copy);
     dst
 }
 
