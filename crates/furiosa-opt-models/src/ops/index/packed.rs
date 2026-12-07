@@ -344,7 +344,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn joins_and_splits_the_spans() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let width = Narrow::SIZE;
         let text = random(64 * width, 0x2545_f491_4f6c_dd1d);
         let audio = random(64 * width, 0x9e37_79b9_7f4a_7c15);

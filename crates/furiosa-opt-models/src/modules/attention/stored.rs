@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn reuses_encoder_history() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let model = Stored {
             projection: Projection,
             write: Write,

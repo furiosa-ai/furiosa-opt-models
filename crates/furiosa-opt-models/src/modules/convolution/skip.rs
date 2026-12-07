@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn consumes_reverse_skips() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let model = UNet {
             down: Down(Affine(2), Affine(3)),
             middle: Affine(4),

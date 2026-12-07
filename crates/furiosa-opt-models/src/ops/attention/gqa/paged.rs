@@ -337,7 +337,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn preserves_score_differences_across_blocks() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(forward.topology()).unwrap();
+        let mut device = crate::tests::open(forward.topology());
         check::<Heads, Groups, Head, UNIT>(&mut device).await;
         check::<FullHeads, FullGroups, FullHead, UNIT>(&mut device).await;
     }
@@ -348,7 +348,7 @@ mod tests {
     async fn scores_scale_by_the_leaf_scale() {
         const HALF: usize = 0.5_f32.to_bits() as usize;
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(forward.topology()).unwrap();
+        let mut device = crate::tests::open(forward.topology());
         let unit = check::<Heads, Groups, Head, UNIT>(&mut device).await;
         let half = check::<Heads, Groups, Head, HALF>(&mut device).await;
         assert_ne!(unit, half, "the scale did not change the attention");

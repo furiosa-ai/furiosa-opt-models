@@ -328,7 +328,7 @@ mod tests {
     /// slice, the down projection splits them in four.
     #[tokio::test(flavor = "current_thread")]
     async fn projects_gemma4_mlp_rows() {
-        let mut device = Device::new(projected.topology()).unwrap();
+        let mut device = crate::tests::open(projected.topology());
         rounds_the_product::<Hidden, Intermediate>(&mut device, 1).await;
         rounds_the_product::<Intermediate, Hidden>(&mut device, 4).await;
     }
@@ -350,7 +350,7 @@ mod tests {
     /// cluster's four slices idle.
     #[tokio::test(flavor = "current_thread")]
     async fn projects_rows_over_each_derived_tiling() {
-        let mut device = Device::new(projected.topology()).unwrap();
+        let mut device = crate::tests::open(projected.topology());
         rounds_the_product::<Width, Span>(&mut device, 7).await;
         rounds_the_product::<Narrow, Uneven>(&mut device, 10).await;
     }

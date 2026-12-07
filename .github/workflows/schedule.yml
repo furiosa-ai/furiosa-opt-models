@@ -1,0 +1,52 @@
+name: schedule
+
+on: workflow_call
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions: {actions: read, contents: write, packages: read}
+    with:
+      ref: ${{ github.sha }}
+      suites: true
+      reference: true
+      write: true
+    secrets: inherit
+
+  test:
+    needs: build
+    uses: ./.github/workflows/test.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.sha }}
+      scope: nightly
+      image: ${{ needs.build.outputs.image }}
+      sdk-source: ${{ needs.build.outputs.sdk-source }}
+      archive-source: ${{ needs.build.outputs.archive-source }}
+
+  bench:
+    needs: build
+    uses: ./.github/workflows/bench.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.sha }}
+      scope: nightly
+      image: ${{ needs.build.outputs.image }}
+      sdk-source: ${{ needs.build.outputs.sdk-source }}
+      archive-source: ${{ needs.build.outputs.archive-source }}
+
+  record:
+    needs: [test, bench]
+    uses: ./.github/workflows/record.yml
+    permissions: {actions: read, contents: read}
+    with:
+      summary: true
+    secrets: inherit
+
+  release:
+    needs: record
+    uses: ./.github/workflows/release.yml
+    permissions: {actions: read, contents: write, pages: write, id-token: write}
+    with:
+      target: docs
+      current-summary: true

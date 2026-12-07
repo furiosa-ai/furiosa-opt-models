@@ -7,6 +7,7 @@ Installing a plugin also builds the engine and compiles every model function.
 
 - Linux on x86_64.
 - One or more RNGD devices with the RNGD driver of Furiosa SDK 2026.4 or later, installed as described in [Installing Prerequisites](https://developer.furiosa.ai/latest/en/get_started/prerequisites.html); `ls /dev/rngd` then lists the device nodes. The SDK documentation lists driver and firmware versions.
+- Access to `/dev/dma_heap/system` for the serving user, which only root has by default; a udev rule such as `SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="<group>", MODE="0660"` grants it.
 - For the vLLM plugin: Python `{{ vllm_project["requires-python"] }}` and glibc 2.39 or later, such as Ubuntu 24.04, because the plugin depends on vLLM's CPU wheel, which is built for `manylinux_2_39`.
 - For the vLLM plugin: a C compiler, such as `sudo apt install gcc`. vLLM's CPU build samples on the host with triton-cpu and `torch.compile` kernels, which it compiles on first use.
 - For the SGLang plugin: Python `{{ sglang_project["requires-python"] }}`.
@@ -60,11 +61,12 @@ The plugin uses [vLLM's CPU build](https://docs.vllm.ai/en/stable/getting_starte
 
 <!-- --8<-- [start:sglang] -->
 ```bash
-CARGO=cargo-furiosa-opt uv pip install --prerelease=allow ./integrations/furiosa-opt-sglang
+CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu ./integrations/furiosa-opt-sglang
 ```
 <!-- --8<-- [end:sglang] -->
 
 Installation registers the platform and worker through SGLang's plugin entry points.
+The plugin requires CPU torch for framework operations; the engine owns RNGD execution and memory.
 
 `--prerelease=allow` is needed because SGLang pins a pre-release dependency (`cuda-tile`), which uv does not resolve by default.
 

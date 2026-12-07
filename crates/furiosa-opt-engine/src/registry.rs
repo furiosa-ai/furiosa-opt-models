@@ -187,7 +187,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "LlamaForCausalLM",
         &[
-            Implementation::of::<llama::nvfp4::ForCausalLM>(),
+            Implementation::tiled::<
+                llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>,
+                llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
+            >(),
             Implementation::of::<llama::fp8::ForCausalLM>(),
             Implementation::of::<launch::Model<llama::Size<"8B">, form::Affine>>(),
         ],
@@ -915,16 +918,25 @@ impl<D: Implements + for<'a> Load<&'a Checkpoint> + Decoder + 'static> Listed fo
 impl Implementation {
     /// The implementation the type `T` is.
     pub const fn of<T: Listed>() -> Self {
+        Self::tiled::<T, T>()
+    }
+
+    /// The implementation backed by `A` under adaptive tiling and `F` under fixed tiling.
+    const fn tiled<A: Listed, F: Listed>() -> Self {
+        const {
+            assert!(A::ADAPTERS == F::ADAPTERS);
+        }
         Self {
-            size: T::SIZE,
-            class: T::CLASS,
+            size: A::SIZE,
+            class: A::CLASS,
             scope: |source| {
-                T::reads(source.part())?;
-                T::scope(source)
+                A::reads(source.part())?;
+                A::scope(source)
             },
-            adapters: T::ADAPTERS,
-            load: Loader::Model(|context, source, tiling| {
-                Ok(T::load(context, source)?.served(tiling))
+            adapters: A::ADAPTERS,
+            load: Loader::Model(|context, source, tiling| match tiling {
+                Tiling::Adaptive => Ok(A::load(context, source)?.served(tiling)),
+                Tiling::Fixed => Ok(F::load(context, source)?.served(tiling)),
             }),
         }
     }
@@ -1255,5 +1267,22 @@ mod tests {
                 "{refused:?}"
             );
         }
+    }
+
+    /// A tiled implementation loads its adaptive type under adaptive tiling and its fixed type
+    /// under fixed tiling.
+    #[test]
+    fn loads_by_tiling() {
+        let empty = tempfile::tempdir().unwrap();
+        let config = Some(serde_json::json!({ "size": "every" }));
+        let source = Checkpoint::new(empty.path(), config).unwrap();
+        let tiled = Implementation::tiled::<Fixture<false>, Fixture<true>>();
+        let adaptive = tiled.load(&mut Context::new(None), &source, Tiling::Adaptive);
+        assert_eq!(
+            adaptive.unwrap().decoder().unwrap().output(),
+            Output::Tokens
+        );
+        let fixed = tiled.load(&mut Context::new(None), &source, Tiling::Fixed);
+        assert_eq!(fixed.unwrap().decoder().unwrap().output(), Output::Hidden);
     }
 }

@@ -269,7 +269,7 @@ mod tests {
     }
 
     async fn matches<R: AxisName, F: AxisName>((left, right): (Vec<bf16>, Vec<bf16>)) {
-        let mut device = Device::new(magnitudes.topology()).unwrap();
+        let mut device = crate::tests::open(magnitudes.topology());
         let part = left.len() / 4;
         let expected: Vec<(f64, f64)> = (0..4)
             .map(|chip| {

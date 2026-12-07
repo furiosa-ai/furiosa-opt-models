@@ -214,7 +214,7 @@ mod tests {
         use crate::load::LoadError;
         use furiosa_opt_std::prelude::Topology;
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let mut source = checkpoint(exact);
         let canonical = |name: String| name.replace("weight_scale_inv", "weight_scale");
         let names: Vec<String> = source.names().into_iter().map(canonical).collect();
@@ -263,7 +263,6 @@ mod tests {
     /// The published block-FP8 Qwen3-8B checkpoint is served by the FP8 line and loads strictly
     /// into it, its rotary table built from the config.
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "reads the published checkpoint from the local hub cache"]
     async fn loads_the_published_checkpoint() {
         use furiosa_opt_std::prelude::Topology;
         let hub = (
@@ -272,7 +271,7 @@ mod tests {
         );
         let snapshot = crate::tests::snapshot(hub, &["*.json", "*.safetensors"]);
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let source = Checkpoint::new(snapshot, None).unwrap();
         assert_eq!(ForCausalLM::scope(&source).unwrap(), "");
         source.load::<ForCausalLM>(&mut device).unwrap();

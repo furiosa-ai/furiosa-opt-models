@@ -1,0 +1,177 @@
+name: pr
+
+on: workflow_call
+
+defaults: {run: {shell: bash}}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {contents: read, pull-requests: read}
+    outputs:
+      core: >-
+        ${{ steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
+        steps.roots.outputs.any != 'true' || steps.roots.outputs.core == 'true' ||
+        steps.other.outputs.other == 'true') }}
+      vllm: >-
+        ${{ steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
+        steps.roots.outputs.any != 'true' || steps.roots.outputs.core == 'true' ||
+        steps.other.outputs.other == 'true' || steps.roots.outputs.vllm == 'true') }}
+      sglang: >-
+        ${{ steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
+        steps.roots.outputs.any != 'true' || steps.roots.outputs.core == 'true' ||
+        steps.other.outputs.other == 'true' || steps.roots.outputs.sglang == 'true') }}
+    steps:
+      # A pull request enters the queue once its head passed, so a merge group with that tree is
+      # checked. A failed lookup leaves `same` unset, which runs every stage.
+      - name: Compare the merge group's tree with its pull request's
+        id: tree
+        if: github.event_name == 'merge_group'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.merge_group.head_ref }}
+          TREE: ${{ github.event.merge_group.head_commit.tree_id }}
+        run: |
+          [[ $REF =~ /pr-([0-9]+)- ]]
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/pull/${BASH_REMATCH[1]}/head" --jq .commit.tree.sha)
+          [[ $head != "$TREE" ]] || echo same=true >> "$GITHUB_OUTPUT"
+
+      - name: Classify known change roots
+        id: roots
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            any:
+              - '**'
+            vllm:
+              - 'integrations/furiosa-opt-vllm/**'
+            sglang:
+              - 'integrations/furiosa-opt-sglang/**'
+            core:
+              - 'crates/**'
+              - 'Cargo.*'
+              - 'rust-toolchain.toml'
+              - 'clippy.toml'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - '.cargo/**'
+              - '.github/**'
+              - '.config/**'
+              - 'integrations/*.py'
+              - 'docs/models/inventory.json'
+              - 'docs/serving/index.md'
+
+      # Fail closed on any file outside pure docs and isolated plugin directories.
+      - name: Catch unknown non-doc files
+        id: other
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v3
+        with:
+          predicate-quantifier: every
+          filters: |
+            other:
+              - '**'
+              - '!README.md'
+              - '!LICENSE'
+              - '!NOTICE'
+              - '!mkdocs.yml'
+              - '!lychee.toml'
+              - '!docs/**'
+              - '!integrations/furiosa-opt-vllm/**'
+              - '!integrations/furiosa-opt-sglang/**'
+
+  lint:
+    needs: changes
+    uses: ./.github/workflows/lint.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      clippy: ${{ needs.changes.outputs.core == 'true' }}
+      write: ${{ github.event.pull_request.head.repo.fork != true }}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+  build:
+    needs: changes
+    if: >-
+      needs.changes.outputs.core == 'true' ||
+      needs.changes.outputs.vllm == 'true' ||
+      needs.changes.outputs.sglang == 'true'
+    uses: ./.github/workflows/build.yml
+    permissions: {actions: read, contents: write, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      suites: ${{ needs.changes.outputs.core == 'true' }}
+      wheel: true
+      write: ${{ github.event.pull_request.head.repo.fork != true }}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+  test:
+    needs: [changes, build]
+    if: >-
+      needs.changes.outputs.core == 'true' ||
+      needs.changes.outputs.vllm == 'true' ||
+      needs.changes.outputs.sglang == 'true'
+    uses: ./.github/workflows/test.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      fork: ${{ github.event.pull_request.head.repo.fork == true }}
+      scope: pr
+      run-rust: ${{ needs.changes.outputs.core == 'true' }}
+      run-vllm: ${{ needs.changes.outputs.vllm == 'true' }}
+      run-sglang: ${{ needs.changes.outputs.sglang == 'true' }}
+      image: ${{ needs.build.outputs.image }}
+      sdk-source: ${{ needs.build.outputs.sdk-source }}
+      archive-source: ${{ needs.build.outputs.archive-source }}
+
+  bench:
+    needs: [changes, build]
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'bench') &&
+      (needs.changes.outputs.core == 'true' || needs.changes.outputs.vllm == 'true')
+    uses: ./.github/workflows/bench.yml
+    permissions: {contents: read, packages: read}
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      fork: ${{ github.event.pull_request.head.repo.fork == true }}
+      scope: pr
+      run-forward: ${{ needs.changes.outputs.core == 'true' }}
+      run-serving: ${{ needs.changes.outputs.vllm == 'true' }}
+      image: ${{ needs.build.outputs.image }}
+      sdk-source: ${{ needs.build.outputs.sdk-source }}
+      archive-source: ${{ needs.build.outputs.archive-source }}
+
+  # Branch protection needs one always-present check so pure-docs PRs that skip build and test stay green.
+  run:
+    needs: [changes, lint, build, test]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check PR results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          LINT: ${{ needs.lint.result }}
+          BUILD: ${{ needs.build.result }}
+          TEST: ${{ needs.test.result }}
+          EXPECT_BUILD: >-
+            ${{ (needs.changes.outputs.core == 'true' || needs.changes.outputs.vllm == 'true' ||
+            needs.changes.outputs.sglang == 'true') && 'success' || 'skipped' }}
+          EXPECT_TEST: >-
+            ${{ (needs.changes.outputs.core == 'true' || needs.changes.outputs.vllm == 'true' ||
+            needs.changes.outputs.sglang == 'true') && 'success' || 'skipped' }}
+        run: |
+          for check in \
+            "changes:$CHANGES:success" \
+            "lint:$LINT:success" \
+            "build:$BUILD:$EXPECT_BUILD" \
+            "test:$TEST:$EXPECT_TEST"
+          do
+            IFS=: read -r stage got expect <<< "$check"
+            [[ $got == "$expect" ]] || { echo "::error::$stage: got $got, expected $expect." >&2; exit 1; }
+          done

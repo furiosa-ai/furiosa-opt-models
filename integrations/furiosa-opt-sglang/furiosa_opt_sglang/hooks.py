@@ -14,12 +14,6 @@ def register() -> None:
         LinearAttnModelSpec,
         register_linear_attn_model,
     )
-    from sglang.srt.managers.io_struct import (
-        ReleaseMemoryOccupationReqInput,
-        ReleaseMemoryOccupationReqOutput,
-        ResumeMemoryOccupationReqInput,
-        ResumeMemoryOccupationReqOutput,
-    )
     from sglang.srt.managers.scheduler_components.weight_updater import (
         SchedulerWeightUpdaterManager,
     )
@@ -39,8 +33,8 @@ def register() -> None:
     from furiosa_opt_sglang.paging import assign
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
     from furiosa_opt_sglang.request import render, validate_request
-    from furiosa_opt_sglang.residency import release, resume
-    from furiosa_opt_sglang.runner import Module
+    from furiosa_opt_sglang.residency import Adapter
+    from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
 
     def unbound(*, device: str) -> None:
@@ -68,26 +62,7 @@ def register() -> None:
     def saver(
         create: Callable[[bool], TorchMemorySaverAdapter], enable: bool
     ) -> TorchMemorySaverAdapter:
-        _ = enable
-        return create(False)
-
-    def module(updater: SchedulerWeightUpdaterManager) -> Module:
-        # SGLang leaves the updater's worker untyped; the plugin replaces SGLang's worker.
-        return cast("Worker", updater.tp_worker).runner.model
-
-    def released(
-        _result: ReleaseMemoryOccupationReqOutput,
-        updater: SchedulerWeightUpdaterManager,
-        request: ReleaseMemoryOccupationReqInput,
-    ) -> None:
-        release(module(updater), request.tags, updater.flush_cache)
-
-    def resumed(
-        _result: ResumeMemoryOccupationReqOutput,
-        updater: SchedulerWeightUpdaterManager,
-        request: ResumeMemoryOccupationReqInput,
-    ) -> None:
-        resume(module(updater), request.tags)
+        return Adapter() if enable else create(False)
 
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
     ENCODERS_BY_TYPE[torch.Tensor] = cast(
@@ -161,9 +136,7 @@ def register() -> None:
             HookType.AROUND,
             saver,
         ),
-        # Releasing and resuming memory by tag move the engine's weights and cache storage.
-        (f"{manager}.release_memory_occupation", HookType.AFTER, released),
-        (f"{manager}.resume_memory_occupation", HookType.AFTER, resumed),
+        (manager, HookType.REPLACE, Controls),
         # Watermarking keeps every other check SGLang makes of its options.
         (
             "sglang.srt.arg_groups.validation_hook.check_watermark_server_args",

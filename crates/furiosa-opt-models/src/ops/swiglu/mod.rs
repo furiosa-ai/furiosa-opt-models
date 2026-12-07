@@ -242,7 +242,7 @@ mod tests {
         async fn gated_rows_match<R: AxisName>(stride: usize) {
             let _lease = DEVICE.lock().await;
             type I = Intermediate<14336>;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let width = I::SIZE;
             let packed: Vec<bf16> =
                 normalization::tests::random(R::SIZE * 2 * width, 0x2545_f491_4f6c_dd1d)
@@ -283,7 +283,7 @@ mod tests {
             let _lease = DEVICE.lock().await;
             type H = Hidden<5376>;
             type I = Intermediate<14336>;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let random = normalization::tests::random;
             let (hidden, width) = (H::SIZE, I::SIZE);
             let inputs = random(R::SIZE * hidden, 0x2545_f491_4f6c_dd1d);
@@ -354,7 +354,7 @@ mod tests {
         {
             use crate::modules::feedforward::glu::tests::{inputs, oracle, weights};
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let [gate, up, down] = weights(H::SIZE, I::SIZE);
             let up =
                 HostTensor::<bf16, m![{ Symbol<GateUp<I>> }, H]>::from_vec([gate, up].concat())

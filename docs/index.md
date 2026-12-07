@@ -94,9 +94,6 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
 <div markdown>
 
-The plugins incubate in this repository while the interface between frameworks and the engine is designed.
-Once it settles, each moves to a dedicated repository, and this repository keeps the engine and the models.
-
 [Concepts](concepts.md) explains what this split means for the options you can set.
 
 </div>

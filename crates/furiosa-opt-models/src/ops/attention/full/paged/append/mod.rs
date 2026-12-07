@@ -2138,7 +2138,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn ignores_scratch_rows_past_the_live_ones() {
         let _lease = DEVICE.lock().await;
-        let mut context = Device::new(attend_chunk.topology()).unwrap();
+        let mut context = crate::tests::open(attend_chunk.topology());
         ignores_scratch_rows::<Groups>(&mut context).await;
         ignores_scratch_rows::<Pairs>(&mut context).await;
     }
@@ -2190,7 +2190,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn attends_causally_with_poisoned_padding() {
         let _lease = DEVICE.lock().await;
-        let mut context = Device::new(attend_chunk.topology()).unwrap();
+        let mut context = crate::tests::open(attend_chunk.topology());
         attends_causally::<Groups>(&mut context, 1.0).await;
         attends_causally::<Pairs>(&mut context, 1.0).await;
     }
@@ -2200,7 +2200,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn attends_causally_at_trained_scores() {
         let _lease = DEVICE.lock().await;
-        let mut context = Device::new(attend_chunk.topology()).unwrap();
+        let mut context = crate::tests::open(attend_chunk.topology());
         attends_causally::<Groups>(&mut context, 32.0).await;
         attends_causally::<Pairs>(&mut context, 32.0).await;
     }

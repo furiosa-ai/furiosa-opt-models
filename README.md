@@ -45,16 +45,13 @@ The server speaks vLLM's OpenAI-compatible API; [Quickstart](https://developer.f
 - **Framework agnostic.** The models and the engine know no serving framework; a thin plugin adapts each one, which keeps its own APIs, scheduling and sampling. vLLM and SGLang work today, and FuriosaAI's own engine, Furiosa LLM, is next.
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](https://developer.furiosa.ai/furiosa-opt-models/models/) lists the ones that do.
 - **One engine underneath.** The same compiled functions are callable from Python without a framework.
-- **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request, and blocks regressions.
+- **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request, and reports regressions.
 
 ## How it fits together
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-dark.svg"><img src="docs/assets/stack-light.svg" alt="Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on the engine directly. The plugins, the engine and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator." width="592"></picture></p>
 
-The plugins incubate in this repository while the interface between frameworks and the engine is designed.
-Once it settles, each moves to a dedicated repository, and this repository keeps the engine and the models.
-
-- **Plugins.** [`furiosa-opt-vllm`](integrations/furiosa-opt-vllm/README.md) and [`furiosa-opt-sglang`](integrations/furiosa-opt-sglang/README.md) adapt each framework, incubating until they move to dedicated repositories.
+- **Plugins.** [`furiosa-opt-vllm`](integrations/furiosa-opt-vllm/README.md) and [`furiosa-opt-sglang`](integrations/furiosa-opt-sglang/README.md) adapt each framework.
 - **Engine.** [`furiosa-opt-engine`](crates/furiosa-opt-engine/README.md) loads checkpoints, launches model functions and stores the KV cache, behind Python bindings.
 - **Binding.** `furiosa-opt-python` is the engine's Python binding, the extension module the `furiosa_opt_engine` wheel installs.
 - **Models.** [`furiosa-opt-models`](crates/furiosa-opt-models/README.md) holds the model functions, written in Rust.

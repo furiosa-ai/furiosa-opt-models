@@ -829,7 +829,7 @@ mod device_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn h3_valid_runs_pack_exactly_and_clear_stale_keys() {
         let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         run_keys::<axis::Rows<20>>(&mut device, &[77, 2048, 129, 77], 2048).await;
         run_keys::<axis::Rows<19>>(&mut device, &[1202], 1202).await;
     }
@@ -839,7 +839,7 @@ mod device_tests {
         let _lease = crate::tests::DEVICE.lock().await;
         type Transfers =
             RowPlan<axis::Rows<10496>, axis::Rows<512>, axis::Rows<112>, axis::Rows<9328>>;
-        let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let requests: Vec<_> = [77usize, 129, 2048, 1, 77]
             .into_iter()
             .map(|tokens| {

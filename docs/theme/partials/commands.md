@@ -7,7 +7,7 @@
 {%- endif -%}
 {%- endmacro -%}
 {%- macro vllm_serve(row) -%}
-{%- set args = benchmarks.tasks[row.task].serve + row.serve | default([]) -%}
+{%- set args = inventory.tasks[row.task].serve + row.serve | default([]) -%}
 {% if "{checkpoint}" in args | join(" ") %}checkpoint=$(hf download {{ quote(row.id) }} --quiet)
 {% endif %}vllm serve {{ quote(row.id) }}
 {%- for arg in args %} {% for part in arg.split("{checkpoint}") %}
@@ -15,8 +15,8 @@
 {%- endfor %}{% endfor %}
 {%- endmacro -%}
 {%- macro vllm_bench(id, s, width) -%}
-{%- set w = benchmarks.sweep -%}
-vllm bench serve --model {{ quote(id) }} {{ benchmarks.tasks.text.bench | map("string") | join(" ") }} \
+{%- set w = inventory.sweep -%}
+vllm bench serve --model {{ quote(id) }} {{ inventory.tasks.text.bench | map("string") | join(" ") }} \
   --random-input-len {{ s.input }} --random-output-len {{ s.output }} --max-concurrency {{ width }} \
   --num-prompts {{ [w.minimum_prompts, w.waves * width] | max }} --num-warmups {{ w.warmup_waves * width }}
 {%- endmacro -%}
@@ -37,7 +37,7 @@ curl http://127.0.0.1:{{ port }}/v1/rerank -H 'Content-Type: application/json' \
 {%- endif -%}
 {%- endmacro -%}
 {%- macro kv_cache(row) -%}
-{%- if "serve" not in benchmarks.tasks[row.task] %}—{% else -%}
+{%- if "serve" not in inventory.tasks[row.task] %}—{% else -%}
 <span class="pill">BF16</span>{% if "fp8_e4m3" in row.serve | default([]) %} <span class="pill">FP8</span>{% endif %}
 {%- endif -%}
 {%- endmacro -%}

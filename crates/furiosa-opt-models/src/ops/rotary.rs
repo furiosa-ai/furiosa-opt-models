@@ -1049,7 +1049,7 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn live_hbm_norm_and_rope_match_fp64_and_preserve_unwritten_rows() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
             let module = module(&mut device).await;
             let positions = positions(&mut device).await;
             let oracle = Oracle::new();
@@ -1211,7 +1211,7 @@ mod tests {
     async fn matches_position_coefficients() {
         axes![Full = 256, Partial = 512];
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(positioned.topology()).unwrap();
+        let mut device = crate::tests::open(positioned.topology());
         check_coefficients::<Head, Head>(&mut device, 1.0).await;
         check_coefficients::<Full, Full>(&mut device, 1.0).await;
         check_coefficients::<Partial, Head>(&mut device, 1.0).await;
@@ -1309,7 +1309,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn matches_rotation() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(forward.topology()).unwrap();
+        let mut device = crate::tests::open(forward.topology());
         check_rotation::<Single>(&mut device).await;
         check_rotation::<Rows<32>>(&mut device).await;
         check_rotation::<Rows<64>>(&mut device).await;
@@ -1383,7 +1383,7 @@ mod tests {
     async fn rounds_products_before_adding() {
         axes![Full = 256, Partial = 512];
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(rotate.topology()).unwrap();
+        let mut device = crate::tests::open(rotate.topology());
         check_products::<Full, Full>(&mut device).await;
         check_products::<Partial, Head>(&mut device).await;
     }
@@ -2856,7 +2856,7 @@ pub mod group {
         async fn loads_every_positions_rotation() {
             type Rotation = SplitHalf<Head, Table<Position, super::super::Row<Head>>>;
             let _lease = crate::tests::DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let pairs: Vec<f64> = (0..Head::SIZE / 2)
                 .map(|pair| 1e4f64.powf(-2.0 * pair as f64 / Head::SIZE as f64))
                 .collect();
@@ -2887,7 +2887,6 @@ pub mod group {
             }
         }
         #[tokio::test(flavor = "current_thread")]
-        #[ignore = "opens a device"]
         async fn loads_llama3_scaled_rotation_coefficients() {
             let _lease = crate::tests::DEVICE.lock().await;
             let config = serde_json::json!({
@@ -2899,7 +2898,7 @@ pub mod group {
             });
             let directory = tempfile::tempdir().unwrap();
             let checkpoint = Checkpoint::new(directory.path(), Some(config)).unwrap();
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let rotation: SplitHalf<LlamaHead, Table<LlamaPosition, super::super::Row<LlamaHead>>> =
                 checkpoint.load(&mut device).unwrap();
             let table = rotation
@@ -3048,7 +3047,7 @@ mod frequencies {
             "rope_type": "proportional", "rope_theta": 1e4, "factor": 2.0,
         }});
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(super::tests::positioned.topology()).unwrap();
+        let mut device = crate::tests::open(super::tests::positioned.topology());
         let coefficients = super::tests::coefficients::<Head>(&mut device, 1.0).await;
         for (document, original, admitted) in [
             (yarn, 16384, 262144),
@@ -3235,7 +3234,7 @@ mod frequencies {
         });
         let linear = json!({"rope_type": "linear", "factor": 3.2});
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(super::tests::positioned.topology()).unwrap();
+        let mut device = crate::tests::open(super::tests::positioned.topology());
         for (rope, golden) in [(yarn, YARN), (linear, LINEAR)] {
             let document = json!({"rope_theta": 1e6, "rope_scaling": rope});
             let spectrum: Spectrum = parse(&document).unwrap();

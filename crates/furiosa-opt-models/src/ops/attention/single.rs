@@ -117,7 +117,7 @@ mod tests {
             tokens(0x2545_f491_4f6c_dd1d, (1.0, 4.0)),
             tokens(0x1405_7b7e_f767_814f, (1.0, 4.0)),
         );
-        let mut device = Device::new(attend_heads.topology()).unwrap();
+        let mut device = crate::tests::open(attend_heads.topology());
         // Token-major values, head-major on chip.
         let upload = async |device: &mut Device, values: &[bf16]| -> Tokens<One> {
             let major: Vec<bf16> = (0..values.len())

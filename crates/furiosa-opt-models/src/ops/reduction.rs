@@ -740,7 +740,7 @@ mod tests {
     /// Finite BF16 maxima select the first index across signed-zero ties and window boundaries.
     #[tokio::test(flavor = "current_thread")]
     async fn selects_first_finite_maximum() {
-        let mut device = Device::new(argmax.topology()).unwrap();
+        let mut device = crate::tests::open(argmax.topology());
         let indices = HostTensor::<i32, m![Vocabulary]>::from_vec(
             (0..Vocabulary::SIZE).map(|i| (Vocabulary::SIZE - 1 - i) as i32),
         )

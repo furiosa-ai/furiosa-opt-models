@@ -1215,7 +1215,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn stores_only_live_rows_at_every_count() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         for live in [0, 1, 7, 8] {
             stores_only_live_rows::<Eight>(&mut device, live).await;
         }
@@ -1378,7 +1378,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn writes_only_live_rows_at_every_count() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         for live in [0, 1, 7, 8] {
             writes_only_live_rows::<Eight>(&mut device, live).await;
         }
@@ -1417,7 +1417,7 @@ mod tests {
     async fn writes_each_live_projected_row_to_its_slot() {
         const TOKENS: usize = 2 * Reach::SIZE;
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(write_projected.topology()).unwrap();
+        let mut device = crate::tests::open(write_projected.topology());
         let width = KeyValue::SIZE * KvHeads::SIZE * Head::SIZE;
         let half = KvHeads::SIZE * Head::SIZE;
         let keys = random(Reach::SIZE * half, 0x9e37_79b9_7f4a_7c15);

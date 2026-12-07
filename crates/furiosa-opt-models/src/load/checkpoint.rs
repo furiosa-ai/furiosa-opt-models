@@ -663,7 +663,7 @@ pub(super) mod tests {
     }
 
     pub(in crate::load) fn device() -> Device {
-        Device::new(Topology { chips: 1, pes: 8 }).unwrap()
+        crate::tests::open(Topology { chips: 1, pes: 8 })
     }
 
     /// The values of an HBM leaf, read back laid out as `E`.

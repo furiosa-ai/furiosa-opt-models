@@ -1,0 +1,82 @@
+name: python-suite
+description: Install an engine or framework wheel in an isolated venv, run its pytest suite, and emit completion.
+
+inputs:
+  framework:
+    description: Target package name (`engine`, `vllm`, or `sglang`).
+    required: true
+  suite:
+    description: Suite tier (`cpu` or `npu`).
+    required: true
+  scope:
+    description: '`pr` or `nightly`.'
+    default: pr
+
+outputs:
+  completed:
+    description: Set to `true` only after pytest exits cleanly.
+    value: ${{ steps.run.outputs.completed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install wheels and run pytest suite
+      id: run
+      shell: bash
+      env:
+        FRAMEWORK: ${{ inputs.framework }}
+        SUITE: ${{ inputs.suite }}
+        SCOPE: ${{ inputs.scope }}
+        UV_TORCH_BACKEND: cpu
+      run: |
+        [[ $SUITE =~ ^(cpu|npu)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu or npu)." >&2; exit 1; }
+
+        if [[ $FRAMEWORK == sglang ]]; then
+          export UV_PRERELEASE=allow
+        else
+          export UV_PRERELEASE=if-necessary-or-explicit
+        fi
+
+        venv=".venv-$FRAMEWORK"
+        uv venv --python 3.11 "$venv"
+
+        if [[ $FRAMEWORK == engine ]]; then
+          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --python "$venv/bin/python" -c "$RUNNER_TEMP/dev-constraints.txt" \
+            products/furiosa_opt_engine-*.whl numpy pytest
+          target="crates/furiosa-opt-engine/python/tests"
+          packages=(furiosa_opt_engine)
+        else
+          wheel=$(compgen -G "products/furiosa_opt_${FRAMEWORK}-*.whl")
+          [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${FRAMEWORK}-*.whl." >&2; exit 1; }
+          uv pip install --python "$venv/bin/python" products/furiosa_opt_engine-*.whl "${wheel}[test]"
+          target="integrations/furiosa-opt-${FRAMEWORK}/tests/$SUITE"
+          packages=(furiosa_opt_engine "furiosa_opt_${FRAMEWORK}")
+        fi
+
+        export PATH="$PWD/$venv/bin:$PATH"
+        python - "$PWD/$venv" "${packages[@]}" <<'PY'
+        import importlib, pathlib, sys
+        venv = pathlib.Path(sys.argv[1]).resolve()
+        for name in sys.argv[2:]:
+            mod = importlib.import_module(name)
+            path = pathlib.Path(mod.__file__ or "").resolve()
+            if not path.is_relative_to(venv):
+                raise SystemExit(f"::error::{name} imported from {path}, outside venv {venv}")
+        PY
+
+        if [[ $FRAMEWORK == vllm ]]; then
+          python -c 'import cv2'
+        fi
+
+        flags=()
+        if [[ $SUITE == npu ]]; then
+          export HF_HUB_OFFLINE=1
+          flags=(-n 10 --max-worker-restart=0 --dist loadgroup --durations=15)
+          if [[ $SCOPE == nightly ]]; then
+            flags+=(--all-models)
+          fi
+        fi
+
+        pytest "${flags[@]}" "$target"
+        echo "completed=true" >> "$GITHUB_OUTPUT"
