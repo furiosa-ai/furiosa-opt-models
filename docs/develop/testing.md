@@ -60,7 +60,7 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
 
 ### H3 framework tests
 
-H3 framework tests are opt-in through `--h3` and use a local FL2VA checkpoint on four explicitly selected chips.
+Both framework suites use `--h3` to opt in and `--h3-checkpoint` for the local FL2VA directory. This H3-specific option is needed because FL2VA is a composite Diffusion checkpoint, not an inventory model; ordinary model tests select checkpoints through inventory rows. vLLM and SGLang use the same options and four-chip selection.
 The vLLM-Omni test compares denoising and decode outputs with a pinned private GPU capture. That capture stores encoder embeddings, not the prompt input used by SGLang's full `DiffGenerator` request, so it is not a verified oracle for SGLang. The SGLang test checks full video/audio shapes, nonconstant video, and finite nonzero audio.
 
 For vLLM-Omni, install the `omni` extra and place the private reference files in `MiniMaxAI--MiniMax-H3@42ed227/` under the references directory (default `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or pass `--references <dir>`).
