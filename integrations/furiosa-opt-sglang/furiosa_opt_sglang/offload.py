@@ -264,11 +264,11 @@ class Host(HostKVCache):
     ) -> None:
         # The platform refuses the memory saver beside this tier, so the storage is never released.
         assert cache.storage is not None, "a token pool holds its storage until it is released"
-        self.layout = cache.storage.layout()
-        self.engine_group_indices = tuple(range(len(self.layout.layer_ranges)))
+        self.storage_layout = cache.storage.layout()
+        self.engine_group_indices = tuple(range(len(self.storage_layout.layer_ranges)))
         self.copier = engine.Copier(cache.storage)
         item_bytes = cache.dtype.itemsize
-        page_bytes = self.layout.buffer_bytes
+        page_bytes = self.storage_layout.buffer_bytes
         if page_size <= 0 or page_bytes % (page_size * item_bytes):
             raise ValueError("the host cache page must align to its token count and storage dtype")
         # SGLang's pool reads these while it allocates the pages.
@@ -298,7 +298,7 @@ class Host(HostKVCache):
     @override
     def _allocate_host_buffer(self) -> None:
         self.page_num = engine.HostBufferPool.buffer_count_for_budget(
-            self.layout.buffer_bytes, self._host_budget_bytes
+            self.storage_layout.buffer_bytes, self._host_budget_bytes
         )
         if self.page_num == 0:
             raise ValueError("SGLang HiCache host budget cannot fit one cache page")
@@ -308,7 +308,7 @@ class Host(HostKVCache):
             "(%.2f GiB usable and pinned)",
             self._host_budget_bytes / (1 << 30),
             self.page_num,
-            self.page_num * self.layout.buffer_bytes / (1 << 30),
+            self.page_num * self.storage_layout.buffer_bytes / (1 << 30),
         )
         super()._allocate_host_buffer()
 
@@ -319,7 +319,7 @@ class Host(HostKVCache):
     @override
     def init_kv_buffer(self) -> list[engine.HostBufferPool]:
         self.host_cache = engine.HostBufferPool(
-            self.layout.buffer_bytes,
+            self.storage_layout.buffer_bytes,
             self.page_num,
         )
         self._copy_batch = local()

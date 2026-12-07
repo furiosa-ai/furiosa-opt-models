@@ -222,11 +222,53 @@ def test_host_pages_use_one_pinned_allocation_each(monkeypatch) -> None:
 
     monkeypatch.setattr(offload.engine, "HostBufferPool", HostBufferPool, raising=False)
     host = Host.__new__(Host)
-    host.layout = type("Layout", (), {"buffer_bytes": 64})()
+    host.storage_layout = type("Layout", (), {"buffer_bytes": 64})()
     host.page_num = 9
 
     assert host.init_kv_buffer() == [host.host_cache]
     assert host.host_cache.args == (64, 9)
+
+
+def test_sglang_layout_does_not_replace_engine_storage_layout(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import torch
+    from sglang.srt.mem_cache.pool_host import HostKVCache
+
+    from furiosa_opt_sglang import offload
+    from furiosa_opt_sglang.offload import Host
+
+    storage_layout = SimpleNamespace(layer_ranges=[[(0, 64)]], buffer_bytes=64)
+
+    class Storage:
+        def layout(self):
+            return storage_layout
+
+    class Cache:
+        storage = Storage()
+        dtype = torch.float16
+        layer_num = 1
+        size = 32
+        start_layer = 0
+        end_layer = 1
+
+    class Copier:
+        def __init__(self, _storage):
+            pass
+
+    class HostBufferPool:
+        @staticmethod
+        def buffer_count_for_budget(_buffer_bytes, _budget_bytes):
+            return 2
+
+    monkeypatch.setattr(offload.engine, "Copier", Copier)
+    monkeypatch.setattr(offload.engine, "HostBufferPool", HostBufferPool)
+    monkeypatch.setattr(HostKVCache, "_allocate_host_buffer", lambda _self: None)
+
+    host = Host(Cache(), ratio=0.5, size=0, page_size=16)
+
+    assert host.layout == "page_first"
+    assert host.storage_layout is storage_layout
 
 
 @pytest.mark.parametrize(
@@ -251,7 +293,7 @@ def test_sglang_host_capacity_uses_whole_pages_within_budget(
     monkeypatch.setattr(offload.engine, "HostBufferPool", HostBufferPool, raising=False)
     monkeypatch.setattr(offload.HostKVCache, "_allocate_host_buffer", lambda self: None)
     host = Host.__new__(Host)
-    host.layout = type("Layout", (), {"buffer_bytes": page_mib << 20})()
+    host.storage_layout = type("Layout", (), {"buffer_bytes": page_mib << 20})()
     host._host_budget_bytes = budget_mib << 20
     host.page_size = 16
     caplog.set_level("INFO", logger=offload.logger.name)
