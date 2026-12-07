@@ -220,6 +220,7 @@ def test_encoder_instance_saves_transformers_rows(
 
 
 @pytest.mark.feature("Multimodal inputs (images, video, audio)")
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
 @pytest.mark.parametrize(("model", "revision"), ENCODERS)
 @pytest.mark.parametrize("name", ["stop_sign", "baby_reading", "mary_had_lamb"])
 def test_encoder_cache_serves_gemma4_media_request(
