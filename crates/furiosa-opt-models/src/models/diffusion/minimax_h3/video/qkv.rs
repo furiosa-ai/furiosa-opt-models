@@ -13,6 +13,7 @@ use crate::tensor::memory::residency::Residency;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
+use safetensors::Dtype;
 
 /// Three projections replicated on `C`, each retained in the memory selected by `X`.
 pub type Projection<C = Chips, X = Hbm> = Fused<
@@ -53,14 +54,14 @@ where
 
 impl<'a, C: M + 'static, T, B> Load<&'a Checkpoint> for Fused<C, T, B>
 where
-    T: Load<HostTensor<bf16, m![{ C }, { WeightLayout }]>>,
-    B: Load<HostTensor<f32, m![{ C }, { BiasLayout }]>>,
+    T: Load<HostTensor<bf16, WeightLayout>>,
+    B: Load<HostTensor<f32, BiasLayout>>,
 {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
-            let [query, key, value] = images::<C>(from, cx)?;
+            let [query, key, value] = images(from, cx)?;
             let mut load =
-                |name: &str, (weight, bias): Image<C>| -> Result<Part<C, T, B>, LoadError> {
+                |name: &str, (weight, bias): Image| -> Result<Part<C, T, B>, LoadError> {
                     cx.field("projection", "", |cx| {
                         cx.field(name, "", |cx| {
                             let weight = cx.field("0.weight", "", |cx| T::load(cx, weight))?;
@@ -82,8 +83,8 @@ where
 impl<'t, 's, C: M + 'static, T, B> Load<(&'t mut Fused<C, T, B>, &'s Checkpoint)>
     for &'t mut Fused<C, T, B>
 where
-    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, m![{ C }, { WeightLayout }]>)>,
-    for<'u> &'u mut B: Load<(&'u mut B, HostTensor<f32, m![{ C }, { BiasLayout }]>)>,
+    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, WeightLayout>)>,
+    for<'u> &'u mut B: Load<(&'u mut B, HostTensor<f32, BiasLayout>)>,
 {
     fn load(
         context: &mut Context<'_>,
@@ -92,7 +93,7 @@ where
         context.checkpoint(from, |cx| {
             cx.field("weight", "", |cx| {
                 cx.rule(
-                    |cx| cx.field("source", "weight", |cx| weights::<C>(from, cx)),
+                    |cx| cx.field("source", "weight", |cx| weights(from, cx)),
                     |cx, images| {
                         let parts = [
                             &mut into.projection.query,
@@ -112,7 +113,7 @@ where
             })?;
             cx.field("bias", "", |cx| {
                 cx.rule(
-                    |cx| cx.field("source", "bias", |cx| biases::<C>(from, cx)),
+                    |cx| cx.field("source", "bias", |cx| biases(from, cx)),
                     |cx, images| {
                         let parts = [
                             &mut into.projection.query,
@@ -137,47 +138,85 @@ where
 }
 
 type Part<C, T, B> = PerHead<Hidden, AttentionWidth, HeadWidth, C, T, B>;
-type Image<C> = (
-    HostTensor<bf16, m![{ C }, { WeightLayout }]>,
-    HostTensor<f32, m![{ C }, { BiasLayout }]>,
-);
+type Image = (HostTensor<bf16, WeightLayout>, HostTensor<f32, BiasLayout>);
 
 pub type WeightLayout = m![AttentionWidth, Hidden];
 pub type BiasLayout = m![AttentionWidth];
 
 /// Strict source shapes, shared source rounding, then each part's rows in head order.
-fn images<C: M>(
-    source: &Checkpoint,
-    context: &mut Context<'_>,
-) -> Result<[Image<C>; 3], LoadError> {
+fn images(source: &Checkpoint, context: &mut Context<'_>) -> Result<[Image; 3], LoadError> {
     let mut children = Children::default();
-    let weight = children.ask(context.field("weight", "weight", |cx| weights::<C>(source, cx)))?;
-    let bias = children.ask(context.field("bias", "bias", |cx| biases::<C>(source, cx)))?;
+    let weight = children.ask(context.field("weight", "weight", |cx| weights(source, cx)))?;
+    let bias = children.ask(context.field("bias", "bias", |cx| biases(source, cx)))?;
     let ([qw, kw, vw], [qb, kb, vb]) = children.node(weight.zip(bias))?;
     Ok([(qw, qb), (kw, kb), (vw, vb)])
 }
 
-fn weights<C: M>(
+fn weights(
     source: &Checkpoint,
     context: &mut Context<'_>,
-) -> Result<[HostTensor<bf16, m![{ C }, { WeightLayout }]>; 3], LoadError> {
-    let weight = rounded(source, context, &[3 * AttentionWidth::SIZE, Hidden::SIZE])?;
-    Ok(core::array::from_fn(|part| {
-        let weights: Vec<bf16> = split(&weight, part, Hidden::SIZE)
-            .into_iter()
-            .map(bf16::from_f32)
-            .collect();
-        HostTensor::from_vec(weights.repeat(C::SIZE))
-    }))
+) -> Result<[HostTensor<bf16, WeightLayout>; 3], LoadError> {
+    let (name, view) = context.tensor(source)?;
+    let invalid = |reason: String| LoadError::InvalidData {
+        name: name.clone(),
+        reason,
+    };
+    let shape = [3 * AttentionWidth::SIZE, Hidden::SIZE];
+    if view.shape() != shape {
+        let stored = view.shape();
+        return Err(invalid(format!(
+            "shape {stored:?}, the leaf holds {shape:?}"
+        )));
+    }
+    let dtype = view.dtype();
+    if !matches!(dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) {
+        return Err(invalid(format!(
+            "stored as {dtype:?}, the leaf holds FP32 values"
+        )));
+    }
+    let src = view.data();
+    let (src_row, dst_row) = (
+        Hidden::SIZE * dtype.size(),
+        Hidden::SIZE * size_of::<bf16>(),
+    );
+    let mut parts: [Vec<u8>; 3] = core::array::from_fn(|_| vec![0; AttentionWidth::SIZE * dst_row]);
+    std::thread::scope(|scope| {
+        for (part, dst) in parts.iter_mut().enumerate() {
+            scope.spawn(move || {
+                for head in 0..Heads::SIZE {
+                    for d in 0..HeadWidth::SIZE {
+                        let paired = if part == 2 {
+                            d
+                        } else {
+                            Rotary::<HeadWidth, Rotated>::paired(d)
+                        };
+                        let from = (head * 3 + part) * HeadWidth::SIZE + d;
+                        let to = head * HeadWidth::SIZE + paired;
+                        Checkpoint::write_run(
+                            &mut dst[to * dst_row..][..dst_row],
+                            &src[from * src_row..][..src_row],
+                            dtype,
+                            Dtype::BF16,
+                        );
+                    }
+                }
+            });
+        }
+    });
+    let wrap = |buf| {
+        HostTensor::try_from(HostBuffer::from_vec(buf)).map_err(|error| invalid(error.to_string()))
+    };
+    let [query, key, value] = parts;
+    Ok([wrap(query)?, wrap(key)?, wrap(value)?])
 }
 
-fn biases<C: M>(
+fn biases(
     source: &Checkpoint,
     context: &mut Context<'_>,
-) -> Result<[HostTensor<f32, m![{ C }, { BiasLayout }]>; 3], LoadError> {
+) -> Result<[HostTensor<f32, BiasLayout>; 3], LoadError> {
     let bias = rounded(source, context, &[3 * AttentionWidth::SIZE])?;
     Ok(core::array::from_fn(|part| {
-        HostTensor::from_vec(split(&bias, part, 1).repeat(C::SIZE))
+        HostTensor::from_vec(split(&bias, part, 1))
     }))
 }
 

@@ -310,17 +310,11 @@ impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B>
                 to.copy_from_slice(&src[start..][..part]);
             }
         };
-        if out.len() * size_of::<V>() >= 1 << 20 && Chips::SIZE > 1 {
-            std::thread::scope(|scope| {
-                for (chip, dst) in out.chunks_exact_mut(chip_len).enumerate() {
-                    scope.spawn(move || fill(chip, dst));
-                }
-            });
-        } else {
-            for (chip, dst) in out.chunks_exact_mut(chip_len).enumerate() {
-                fill(chip, dst);
+        Checkpoint::parallel_chunks(&mut out, chip_len, |start, slice| {
+            for (offset, dst) in slice.chunks_exact_mut(chip_len).enumerate() {
+                fill(start + offset, dst);
             }
-        }
+        });
         out
     }
 

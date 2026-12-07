@@ -8,7 +8,6 @@
 //!   `m![W % 1024, In]`); one naming none holds every value on every chip, read as one copy.
 
 use std::borrow::Cow;
-use std::ops::Range;
 use std::thread;
 
 use furiosa_opt_std::prelude::{
@@ -21,7 +20,7 @@ use safetensors::tensor::TensorView;
 use super::{Checkpoint, Context, LoadError};
 use crate::tensor::memory::dtype;
 
-const PARALLEL_BYTES: usize = 1 << 20;
+const PARALLEL_BYTES: usize = 8 << 20;
 const MAX_THREADS: usize = 16;
 
 impl Checkpoint {
@@ -196,9 +195,11 @@ impl Checkpoint {
             Vec::new()
         } else {
             let mut image = vec![0; total * width];
-            match Plan::new(&stored, &layout) {
-                Some(plan) => plan.fill(&mut image, src, from, to),
-                None => Self::fill_fallback(&mut image, src, &stored, &layout, from, to),
+            let ordered = Mapping::from_terms(stored.iter().map(|axis| axis.to_term()));
+            if layout.normalize() == ordered.normalize() {
+                Self::copy_flat(&mut image, src, from, to);
+            } else {
+                Self::copy_layout(&mut image, src, &stored, &layout, from, to);
             }
             image
         };
@@ -272,119 +273,35 @@ impl Checkpoint {
         axes
     }
 
-    fn fill_fallback(
-        dst: &mut [u8],
-        src: &[u8],
-        stored: &[AxisTerm],
-        layout: &Mapping,
-        from: Dtype,
-        to: Dtype,
+    /// Splits `dst` into `unit`-element chunks and runs `work(start_unit, slice)` across worker
+    /// threads once the buffer reaches [`PARALLEL_BYTES`].
+    pub(crate) fn parallel_chunks<T: Send>(
+        dst: &mut [T],
+        unit: usize,
+        work: impl Fn(usize, &mut [T]) + Sync,
     ) {
-        let total = layout.size();
-        let width = to.size();
-        assert_eq!(dst.len(), total * width);
-        let iter = layout.iter(stored, &Index::new(), true);
-        let threads = if dst.len() >= PARALLEL_BYTES && total >= 2 {
-            Self::threads().min(total)
+        assert!(unit > 0 && dst.len().is_multiple_of(unit));
+        let units = dst.len() / unit;
+        let threads = if size_of_val(dst) >= PARALLEL_BYTES && units >= 2 {
+            Self::threads().min(units)
         } else {
             1
         };
         if threads <= 1 {
-            Self::copy_cells(dst, src, iter, from, to);
+            work(0, dst);
             return;
         }
-        let chunk = total.div_ceil(threads);
+        let per_thread = units.div_ceil(threads);
+        let work = &work;
         thread::scope(|scope| {
-            for (index, slice) in dst.chunks_mut(chunk * width).enumerate() {
-                let lo = index * chunk;
-                let hi = (lo + chunk).min(total);
-                let sub = iter.range(lo, hi);
-                scope.spawn(move || Self::copy_cells(slice, src, sub, from, to));
+            for (worker, slice) in dst.chunks_mut(per_thread * unit).enumerate() {
+                scope.spawn(move || work(worker * per_thread, slice));
             }
         });
     }
 
-    fn copy_cells(dst: &mut [u8], src: &[u8], cells: MappingIter, from: Dtype, to: Dtype) {
-        #[derive(Clone, Copy)]
-        struct Run {
-            dst: usize,
-            src: usize,
-            len: usize,
-        }
-
-        let from_width = from.size();
-        let to_width = to.size();
-        let flush = |dst: &mut [u8], run: Run| {
-            Self::write_run(
-                &mut dst[run.dst * to_width..][..run.len * to_width],
-                &src[run.src * from_width..][..run.len * from_width],
-                from,
-                to,
-            );
-        };
-        let mut run: Option<Run> = None;
-        for (cell, at) in cells.enumerate() {
-            match (at, run) {
-                (Some(off), Some(prev)) if off == prev.src + prev.len => {
-                    run = Some(Run {
-                        len: prev.len + 1,
-                        ..prev
-                    });
-                }
-                (Some(off), Some(prev)) => {
-                    flush(dst, prev);
-                    run = Some(Run {
-                        dst: cell,
-                        src: off,
-                        len: 1,
-                    });
-                }
-                (Some(off), None) => {
-                    run = Some(Run {
-                        dst: cell,
-                        src: off,
-                        len: 1,
-                    });
-                }
-                (None, Some(prev)) => {
-                    flush(dst, prev);
-                    run = None;
-                }
-                (None, None) => {}
-            }
-        }
-        if let Some(prev) = run {
-            flush(dst, prev);
-        }
-    }
-
-    fn copy_flat(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
-        let from_width = from.size();
-        let to_width = to.size();
-        assert!(dst.len().is_multiple_of(to_width));
-        let count = dst.len() / to_width;
-        assert_eq!(src.len(), count * from_width);
-        let threads = if dst.len() >= PARALLEL_BYTES && count >= 2 {
-            Self::threads().min(count)
-        } else {
-            1
-        };
-        if threads <= 1 {
-            Self::write_run(dst, src, from, to);
-            return;
-        }
-        let chunk = count.div_ceil(threads);
-        thread::scope(|scope| {
-            for (dst_chunk, src_chunk) in dst
-                .chunks_mut(chunk * to_width)
-                .zip(src.chunks(chunk * from_width))
-            {
-                scope.spawn(move || Self::write_run(dst_chunk, src_chunk, from, to));
-            }
-        });
-    }
-
-    fn write_run(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
+    /// Copies a contiguous run of elements from `src` to `dst`, converting between float dtypes.
+    pub(crate) fn write_run(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
         debug_assert!(dst.len().is_multiple_of(to.size()));
         debug_assert!(src.len().is_multiple_of(from.size()));
         debug_assert_eq!(dst.len() / to.size(), src.len() / from.size());
@@ -459,272 +376,98 @@ impl Checkpoint {
         }
     }
 
+    fn copy_flat(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
+        let from_width = from.size();
+        let to_width = to.size();
+        assert!(dst.len().is_multiple_of(to_width));
+        assert_eq!(src.len(), dst.len() / to_width * from_width);
+        Self::parallel_chunks(dst, to_width, |start, slice| {
+            let count = slice.len() / to_width;
+            Self::write_run(
+                slice,
+                &src[start * from_width..][..count * from_width],
+                from,
+                to,
+            );
+        });
+    }
+
+    fn copy_layout(
+        dst: &mut [u8],
+        src: &[u8],
+        stored: &[AxisTerm],
+        layout: &Mapping,
+        from: Dtype,
+        to: Dtype,
+    ) {
+        let width = to.size();
+        assert_eq!(dst.len(), layout.size() * width);
+        let iter = layout.iter(stored, &Index::new(), true);
+        Self::parallel_chunks(dst, width, |start, slice| {
+            let count = slice.len() / width;
+            Self::copy_cells(slice, src, iter.range(start, start + count), from, to);
+        });
+    }
+
+    fn copy_cells(dst: &mut [u8], src: &[u8], cells: MappingIter, from: Dtype, to: Dtype) {
+        #[derive(Clone, Copy)]
+        struct Run {
+            dst: usize,
+            src: usize,
+            len: usize,
+        }
+
+        let from_width = from.size();
+        let to_width = to.size();
+        let flush = |dst: &mut [u8], run: Run| {
+            Self::write_run(
+                &mut dst[run.dst * to_width..][..run.len * to_width],
+                &src[run.src * from_width..][..run.len * from_width],
+                from,
+                to,
+            );
+        };
+        let mut run: Option<Run> = None;
+        for (cell, at) in cells.enumerate() {
+            match (at, run) {
+                (Some(off), Some(prev)) if off == prev.src + prev.len => {
+                    run = Some(Run {
+                        len: prev.len + 1,
+                        ..prev
+                    });
+                }
+                (Some(off), Some(prev)) => {
+                    flush(dst, prev);
+                    run = Some(Run {
+                        dst: cell,
+                        src: off,
+                        len: 1,
+                    });
+                }
+                (Some(off), None) => {
+                    run = Some(Run {
+                        dst: cell,
+                        src: off,
+                        len: 1,
+                    });
+                }
+                (None, Some(prev)) => {
+                    flush(dst, prev);
+                    run = None;
+                }
+                (None, None) => {}
+            }
+        }
+        if let Some(prev) = run {
+            flush(dst, prev);
+        }
+    }
+
     fn threads() -> usize {
         thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
             .min(MAX_THREADS)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Factor {
-    live: usize,
-    extent: usize,
-    stride: usize,
-}
-
-struct Plan {
-    outer: Vec<Factor>,
-    outer_count: usize,
-    run_live: usize,
-    run_extent: usize,
-}
-
-impl Plan {
-    fn new(stored: &[AxisTerm], layout: &Mapping) -> Option<Self> {
-        let mut strides = vec![0; stored.len()];
-        let mut stride = 1usize;
-        for (slot, axis) in strides.iter_mut().zip(stored).rev() {
-            if axis.size == 0 {
-                return None;
-            }
-            *slot = stride;
-            stride = stride.checked_mul(axis.size)?;
-        }
-        let mut raw = Vec::new();
-        Self::extract(layout, stored, &strides, &mut raw)?;
-        let mut factors: Vec<Factor> = Vec::with_capacity(raw.len());
-        for factor in raw.into_iter().filter(|f| !(f.extent == 1 && f.live == 1)) {
-            match factors.last_mut() {
-                Some(prev)
-                    if prev.live == prev.extent
-                        && factor.live == factor.extent
-                        && factor.stride != 0
-                        && factor.stride.checked_mul(factor.extent) == Some(prev.stride) =>
-                {
-                    prev.live = prev.live.checked_mul(factor.extent)?;
-                    prev.extent = prev.live;
-                    prev.stride = factor.stride;
-                }
-                _ => factors.push(factor),
-            }
-        }
-        let (run_live, run_extent) = match factors.last() {
-            Some(inner) if inner.stride == 1 => {
-                let inner = factors.pop().expect("inner factor present");
-                (inner.live, inner.extent)
-            }
-            _ => (1, 1),
-        };
-        let outer_count = factors
-            .iter()
-            .try_fold(1usize, |acc, factor| acc.checked_mul(factor.extent))?;
-        assert_eq!(outer_count.checked_mul(run_extent), Some(layout.size()));
-        Some(Self {
-            outer: factors,
-            outer_count,
-            run_live,
-            run_extent,
-        })
-    }
-
-    fn fill(&self, dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
-        let to_width = to.size();
-        if self.outer.is_empty() {
-            Checkpoint::copy_flat(
-                &mut dst[..self.run_live * to_width],
-                &src[..self.run_live * from.size()],
-                from,
-                to,
-            );
-            return;
-        }
-        let dst_run = self.run_extent * to_width;
-        assert_eq!(dst.len(), self.outer_count * dst_run);
-        let threads = if dst.len() >= PARALLEL_BYTES && self.outer_count >= 2 {
-            Checkpoint::threads().min(self.outer_count)
-        } else {
-            1
-        };
-        if threads <= 1 {
-            self.fill_range(dst, src, from, to, 0..self.outer_count);
-            return;
-        }
-        let chunk = self.outer_count.div_ceil(threads);
-        thread::scope(|scope| {
-            for (index, slice) in dst.chunks_mut(chunk * dst_run).enumerate() {
-                let lo = index * chunk;
-                let hi = (lo + chunk).min(self.outer_count);
-                scope.spawn(move || self.fill_range(slice, src, from, to, lo..hi));
-            }
-        });
-    }
-
-    fn fill_range(&self, dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype, runs: Range<usize>) {
-        let from_width = from.size();
-        let to_width = to.size();
-        let dst_run = self.run_extent * to_width;
-        let live_dst = self.run_live * to_width;
-        let live_src = self.run_live * from_width;
-        let mut coords = vec![0usize; self.outer.len()];
-        let mut rem = runs.start;
-        let mut src_off = 0usize;
-        let mut pad_axes = 0usize;
-        for (coord, factor) in coords.iter_mut().zip(&self.outer).rev() {
-            *coord = rem % factor.extent;
-            rem /= factor.extent;
-            if *coord >= factor.live {
-                pad_axes += 1;
-            }
-            src_off = src_off.wrapping_add((*coord).wrapping_mul(factor.stride));
-        }
-        debug_assert_eq!(rem, 0);
-        let count = runs.len();
-        debug_assert_eq!(dst.len(), count * dst_run);
-        for (step, slot) in dst.chunks_exact_mut(dst_run).enumerate() {
-            if pad_axes == 0 {
-                let src_at = src_off * from_width;
-                Checkpoint::write_run(
-                    &mut slot[..live_dst],
-                    &src[src_at..src_at + live_src],
-                    from,
-                    to,
-                );
-            }
-            if step + 1 == count {
-                break;
-            }
-            for (coord, factor) in coords.iter_mut().zip(&self.outer).rev() {
-                let next = *coord + 1;
-                if next < factor.extent {
-                    if next == factor.live {
-                        pad_axes += 1;
-                    }
-                    *coord = next;
-                    src_off = src_off.wrapping_add(factor.stride);
-                    break;
-                }
-                if factor.live < factor.extent {
-                    pad_axes -= 1;
-                }
-                *coord = 0;
-                src_off = src_off.wrapping_sub((factor.extent - 1).wrapping_mul(factor.stride));
-            }
-        }
-    }
-
-    fn extract(
-        mapping: &Mapping,
-        stored: &[AxisTerm],
-        strides: &[usize],
-        out: &mut Vec<Factor>,
-    ) -> Option<()> {
-        enum Step {
-            Stride(usize),
-            Modulo(usize),
-        }
-
-        let resolve = |symbol, size| match stored
-            .iter()
-            .zip(strides)
-            .find(|(axis, _)| axis.symbol == symbol)
-        {
-            Some((axis, &base)) => (size == axis.size).then_some(base),
-            None => Some(0),
-        };
-
-        match mapping {
-            Mapping::Pair { left, right } => {
-                Self::extract(left, stored, strides, out)?;
-                Self::extract(right, stored, strides, out)
-            }
-            Mapping::Broadcast { size } => (*size > 0).then(|| {
-                out.push(Factor {
-                    live: *size,
-                    extent: *size,
-                    stride: 0,
-                });
-            }),
-            Mapping::Symbol { symbol, size } => {
-                if *size == 0 {
-                    return None;
-                }
-                let stride = resolve(*symbol, *size)?;
-                out.push(Factor {
-                    live: *size,
-                    extent: *size,
-                    stride,
-                });
-                Some(())
-            }
-            Mapping::Stride { .. } | Mapping::Modulo { .. } => {
-                let mut steps = Vec::new();
-                let mut cur = mapping;
-                loop {
-                    match cur {
-                        Mapping::Stride { inner, stride } => {
-                            steps.push(Step::Stride(*stride));
-                            cur = inner;
-                        }
-                        Mapping::Modulo { inner, modulo } => {
-                            steps.push(Step::Modulo(*modulo));
-                            cur = inner;
-                        }
-                        _ => break,
-                    }
-                }
-                let Mapping::Symbol { symbol, size } = cur else {
-                    return None;
-                };
-                if *size == 0 {
-                    return None;
-                }
-                let mut cur_size = *size;
-                let mut cur_stride = 1usize;
-                for step in steps.into_iter().rev() {
-                    match step {
-                        Step::Stride(s) => {
-                            if s == 0 || !cur_size.is_multiple_of(s) {
-                                return None;
-                            }
-                            cur_size /= s;
-                            cur_stride = cur_stride.checked_mul(s)?;
-                        }
-                        Step::Modulo(m) => {
-                            if m == 0 || !cur_size.is_multiple_of(m) {
-                                return None;
-                            }
-                            cur_size = m;
-                        }
-                    }
-                }
-                let stride = cur_stride.checked_mul(resolve(*symbol, *size)?)?;
-                out.push(Factor {
-                    live: cur_size,
-                    extent: cur_size,
-                    stride,
-                });
-                Some(())
-            }
-            Mapping::Padding { inner, padding, .. } => {
-                let mut inner_factors = Vec::new();
-                Self::extract(inner, stored, strides, &mut inner_factors)?;
-                let [factor] = inner_factors.as_slice() else {
-                    return None;
-                };
-                if factor.live != factor.extent || *padding < factor.extent {
-                    return None;
-                }
-                out.push(Factor {
-                    live: factor.live,
-                    extent: *padding,
-                    stride: factor.stride,
-                });
-                Some(())
-            }
-            Mapping::Resize { .. } => None,
-        }
     }
 }
 
@@ -841,55 +584,9 @@ mod tests {
         );
     }
 
-    fn oracle<D: MaterializableScalar, S: M, E: M>(view: &TensorView<'_>, name: &str) -> Vec<u8> {
-        let to = Checkpoint::admit::<D, S, E>(view.dtype(), view.shape(), name).unwrap();
-        let from = view.dtype();
-        let data = match from == to {
-            true => view.data().to_vec(),
-            false => {
-                let values = Checkpoint::floats(view).unwrap();
-                match to {
-                    Dtype::F32 => values.into_iter().flat_map(f32::to_le_bytes).collect(),
-                    Dtype::BF16 => values
-                        .into_iter()
-                        .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
-                        .collect(),
-                    Dtype::F16 => values
-                        .into_iter()
-                        .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
-                        .collect(),
-                    _ => unreachable!(),
-                }
-            }
-        };
-        let width = to.size();
-        let (stored, layout) = (Checkpoint::stored(&S::to_value()), E::to_value());
-        let ordered = Mapping::from_terms(stored.iter().map(|axis| axis.to_term()));
-        match layout.normalize() == ordered.normalize() {
-            true => data,
-            false => {
-                let mut image = vec![0; layout.size() * width];
-                let cells = layout.iter(&stored, &Index::new(), true).enumerate();
-                for (cell, at) in cells.filter_map(|(cell, at)| Some((cell, at?))) {
-                    image[cell * width..][..width].copy_from_slice(&data[at * width..][..width]);
-                }
-                image
-            }
-        }
-    }
-
-    fn check_value<D: MaterializableScalar, S: M, E: M>(view: &TensorView<'_>) {
-        let actual = Checkpoint::value::<D, S, E>(view, "w")
-            .unwrap()
-            .into_buffer();
-        let expected = oracle::<D, S, E>(view, "w");
-        assert_eq!(&*actual, expected.as_slice());
-    }
-
-    /// Relayout and dtype conversion match the per-cell iterator oracle across tiled, sharded,
-    /// replicated, padded, broadcast, resized, and parallel-sized tensors.
+    /// Tiled, sharded, transposed, replicated, broadcast, and resized layouts match the oracle.
     #[test]
-    fn value_matches_oracle() {
+    fn relayout_matches_oracle() {
         use crate::tensor::parallel::Shard;
 
         axes![Out = 64, In = 128, Chunk = 32];
@@ -901,20 +598,10 @@ mod tests {
         type InnerBroadcast = m![Out, In, 3];
         type Resized = m![Out # 68 = 66, In];
 
-        let stored = Checkpoint::stored(&<m![Out, In]>::to_value());
-        assert!(Plan::new(&stored, &<Grouped>::to_value()).is_some());
-        assert!(Plan::new(&stored, &<ByInput>::to_value()).is_some());
-        assert!(Plan::new(&stored, &<ByOutput>::to_value()).is_some_and(|p| p.outer.is_empty()));
-        assert!(Plan::new(&stored, &<Replicated>::to_value()).is_some());
-        assert!(Plan::new(&stored, &<Resized>::to_value()).is_none());
-
-        let sample = |i: usize| -> f32 {
-            ((i % 257) as f32 - 128.0) * 0.1375 + ((i / 257) as f32) * 0.03125
-        };
-        let matrix_bf16: Vec<u8> = (0..Out::SIZE * In::SIZE)
+        let data: Vec<u8> = (0..Out::SIZE * In::SIZE)
             .flat_map(|i| half::bf16::from_f32(sample(i)).to_le_bytes())
             .collect();
-        let matrix = TensorView::new(Dtype::BF16, vec![Out::SIZE, In::SIZE], &matrix_bf16).unwrap();
+        let matrix = TensorView::new(Dtype::BF16, vec![Out::SIZE, In::SIZE], &data).unwrap();
 
         check_value::<bf16, m![Out, In], m![Out, In]>(&matrix);
         check_value::<bf16, m![Out, In], Grouped>(&matrix);
@@ -925,46 +612,57 @@ mod tests {
         check_value::<bf16, m![Out, In], OuterBroadcast>(&matrix);
         check_value::<bf16, m![Out, In], InnerBroadcast>(&matrix);
         check_value::<bf16, m![Out, In], Resized>(&matrix);
+    }
 
-        let small_f32 = [0.0_f32, -0.0, 0.1, -1.25, 2.5, 3.75, -4.125, 65504.0];
-        let small_f32_bytes: Vec<u8> = small_f32.into_iter().flat_map(f32::to_le_bytes).collect();
-        let small_bf16_bytes: Vec<u8> = small_f32
+    /// Padded matrix, vector, and scalar layouts zero-fill padding and match the oracle.
+    #[test]
+    fn padded_matches_oracle() {
+        let data: Vec<u8> = [0.0_f32, -0.0, 0.1, -1.25, 2.5, 3.75, -4.125, 65504.0]
             .into_iter()
             .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
             .collect();
-        let small_f16_bytes: Vec<u8> = small_f32
+        let matrix = TensorView::new(Dtype::BF16, vec![2, 4], &data).unwrap();
+        check_value::<bf16, m![O, I], m![O, I # 8]>(&matrix);
+        check_value::<bf16, m![O, I], m![O # 4, I]>(&matrix);
+        check_value::<bf16, m![O, I], m![O, (I / 2) # 4, I % 2]>(&matrix);
+        check_value::<bf16, m![O, I], m![(O, I) # 10]>(&matrix);
+
+        let vector = TensorView::new(Dtype::BF16, vec![2], &data[..4]).unwrap();
+        check_value::<bf16, m![O, 1 # 8], m![O, 1 # 8]>(&vector);
+
+        let scalar = TensorView::new(Dtype::BF16, vec![1], &data[..2]).unwrap();
+        check_value::<bf16, m![1], m![1]>(&scalar);
+        check_value::<bf16, m![1], m![1 # 8]>(&scalar);
+    }
+
+    /// Float conversions and verbatim integer dtypes match the oracle across layout shapes.
+    #[test]
+    fn conversions_match_oracle() {
+        let values = [0.0_f32, -0.0, 0.1, -1.25, 2.5, 3.75, -4.125, 65504.0];
+        let f32_bytes: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+        let bf16_bytes: Vec<u8> = values
+            .into_iter()
+            .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let f16_bytes: Vec<u8> = values
             .into_iter()
             .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
             .collect();
-        let small_i32_bytes: Vec<u8> = [0_i32, -1, 42, -1000, i32::MIN, i32::MAX, 123456, -654321]
+        let i32_bytes: Vec<u8> = [0_i32, -1, 42, -1000, i32::MIN, i32::MAX, 123456, -654321]
             .into_iter()
             .flat_map(i32::to_le_bytes)
             .collect();
-        let small_u8_bytes = [0_u8, 1, 17, 127, 128, 200, 254, 255];
+        let u8_bytes = [0_u8, 1, 17, 127, 128, 200, 254, 255];
 
-        let view_f32 = TensorView::new(Dtype::F32, vec![2, 4], &small_f32_bytes).unwrap();
-        let view_bf16 = TensorView::new(Dtype::BF16, vec![2, 4], &small_bf16_bytes).unwrap();
-        let view_f16 = TensorView::new(Dtype::F16, vec![2, 4], &small_f16_bytes).unwrap();
-        let view_i32 = TensorView::new(Dtype::I32, vec![2, 4], &small_i32_bytes).unwrap();
-        let view_u8 = TensorView::new(Dtype::U8, vec![2, 4], &small_u8_bytes).unwrap();
+        let view_f32 = TensorView::new(Dtype::F32, vec![2, 4], &f32_bytes).unwrap();
+        let view_bf16 = TensorView::new(Dtype::BF16, vec![2, 4], &bf16_bytes).unwrap();
+        let view_f16 = TensorView::new(Dtype::F16, vec![2, 4], &f16_bytes).unwrap();
+        let view_i32 = TensorView::new(Dtype::I32, vec![2, 4], &i32_bytes).unwrap();
+        let view_u8 = TensorView::new(Dtype::U8, vec![2, 4], &u8_bytes).unwrap();
 
         type PaddedShard = m![O, I % 2, 1 # 2];
         type PaddedHost = m![I / 2, { PaddedShard }];
         type SmallResize = m![O # 4 = 3, I];
-        let small_stored = Checkpoint::stored(&<m![O, I]>::to_value());
-        assert!(Plan::new(&small_stored, &<SmallResize>::to_value()).is_none());
-        assert!(Plan::new(&small_stored, &<m![(O, I) # 10]>::to_value()).is_none());
-
-        check_value::<bf16, m![O, I], m![O, I # 8]>(&view_bf16);
-        check_value::<bf16, m![O, I], m![O # 4, I]>(&view_bf16);
-        check_value::<bf16, m![O, I], m![O, (I / 2) # 4, I % 2]>(&view_bf16);
-        check_value::<bf16, m![O, I], m![(O, I) # 10]>(&view_bf16);
-
-        let vec_view = TensorView::new(Dtype::BF16, vec![2], &small_bf16_bytes[..4]).unwrap();
-        check_value::<bf16, m![O, 1 # 8], m![O, 1 # 8]>(&vec_view);
-        let scalar_view = TensorView::new(Dtype::BF16, vec![1], &small_bf16_bytes[..2]).unwrap();
-        check_value::<bf16, m![1], m![1]>(&scalar_view);
-        check_value::<bf16, m![1], m![1 # 8]>(&scalar_view);
 
         for view in [&view_bf16, &view_f32, &view_f16] {
             check_value::<bf16, m![O, I], m![O, I]>(view);
@@ -985,46 +683,41 @@ mod tests {
         check_value::<u8, PaddedShard, PaddedHost>(&view_u8);
         check_value::<u8, m![O, I], SmallResize>(&view_u8);
 
-        let mut f16_from_f32 = vec![0u8; small_f16_bytes.len()];
-        Checkpoint::write_run(&mut f16_from_f32, &small_f32_bytes, Dtype::F32, Dtype::F16);
-        assert_eq!(f16_from_f32, small_f16_bytes);
-        let mut f16_from_bf16 = vec![0u8; small_f16_bytes.len()];
-        Checkpoint::write_run(
-            &mut f16_from_bf16,
-            &small_bf16_bytes,
-            Dtype::BF16,
-            Dtype::F16,
-        );
-        let expected_f16: Vec<u8> = small_bf16_bytes
+        let mut f16_from_f32 = vec![0u8; f16_bytes.len()];
+        Checkpoint::write_run(&mut f16_from_f32, &f32_bytes, Dtype::F32, Dtype::F16);
+        assert_eq!(f16_from_f32, f16_bytes);
+        let mut f16_from_bf16 = vec![0u8; f16_bytes.len()];
+        Checkpoint::write_run(&mut f16_from_bf16, &bf16_bytes, Dtype::BF16, Dtype::F16);
+        let expected_f16: Vec<u8> = bf16_bytes
             .as_chunks::<2>()
             .0
             .iter()
             .flat_map(|&b| half::f16::from_f32(half::bf16::from_le_bytes(b).to_f32()).to_le_bytes())
             .collect();
         assert_eq!(f16_from_bf16, expected_f16);
+    }
 
-        axes![ParO = 512, ParI = 1024];
+    /// Tensors above `PARALLEL_BYTES` match the oracle on both flat and relayout paths.
+    #[test]
+    fn parallel_matches_oracle() {
+        axes![ParO = 1024, ParI = 2048];
         type ParByOutput = m![ParO / 4, ParO % 4, ParI];
         type ParByInput = m![ParI / 64, ParO, ParI % 64];
-        type ParResize = m![ParO # 520 = 516, ParI];
-        let par_stored = Checkpoint::stored(&<m![ParO, ParI]>::to_value());
-        assert!(Plan::new(&par_stored, &<ParResize>::to_value()).is_none());
+        type ParResize = m![ParO # 1032 = 1028, ParI];
 
-        let par_count = ParO::SIZE * ParI::SIZE;
-        let par_bf16_bytes: Vec<u8> = (0..par_count)
+        let count = ParO::SIZE * ParI::SIZE;
+        let bf16_bytes: Vec<u8> = (0..count)
             .flat_map(|i| ((i as u16).wrapping_mul(251).wrapping_add(17)).to_le_bytes())
             .collect();
-        let par_bf16 =
-            TensorView::new(Dtype::BF16, vec![ParO::SIZE, ParI::SIZE], &par_bf16_bytes).unwrap();
-        let par_f32_bytes: Vec<u8> = (0..par_count)
-            .flat_map(|i| sample(i).to_le_bytes())
-            .collect();
-        let par_f32 =
-            TensorView::new(Dtype::F32, vec![ParO::SIZE, ParI::SIZE], &par_f32_bytes).unwrap();
+        let bf16_view =
+            TensorView::new(Dtype::BF16, vec![ParO::SIZE, ParI::SIZE], &bf16_bytes).unwrap();
+        let f32_bytes: Vec<u8> = (0..count).flat_map(|i| sample(i).to_le_bytes()).collect();
+        let f32_view =
+            TensorView::new(Dtype::F32, vec![ParO::SIZE, ParI::SIZE], &f32_bytes).unwrap();
 
-        check_value::<bf16, m![ParO, ParI], ParByOutput>(&par_f32);
-        check_value::<bf16, m![ParO, ParI], ParByInput>(&par_bf16);
-        check_value::<bf16, m![ParO, ParI], ParResize>(&par_bf16);
+        check_value::<f32, m![ParO, ParI], ParByOutput>(&bf16_view);
+        check_value::<f32, m![ParO, ParI], ParByInput>(&f32_view);
+        check_value::<f32, m![ParO, ParI], ParResize>(&f32_view);
     }
 
     /// `bf16` and `copy_bf16` borrow or copy BF16 verbatim, round FP32 bit-for-bit, and refuse
@@ -1072,41 +765,52 @@ mod tests {
         ));
     }
 
-    /// Host speed check on a 5120x5120 BF16 matrix for input-sharded and 4D tiled layouts,
-    /// asserting byte-identity against the per-cell oracle.
-    #[test]
-    #[ignore]
-    fn bench_large_relayout() {
-        use std::time::Instant;
+    fn check_value<D: MaterializableScalar, S: M, E: M>(view: &TensorView<'_>) {
+        let actual = Checkpoint::value::<D, S, E>(view, "w")
+            .unwrap()
+            .into_buffer();
+        let expected = oracle::<D, S, E>(view, "w");
+        assert_eq!(&*actual, expected.as_slice());
+    }
 
-        axes![Rows = 5120, Cols = 5120, Group = 256];
-        type ByInput = m![Cols / 64, Rows, Cols % 64];
-        type Grouped = m![Rows / 32, Cols / Group, Rows % 32, Cols % Group];
-
-        fn measure<S: M, L: M>(label: &str, view: &TensorView<'_>) {
-            let t0 = Instant::now();
-            let expected = oracle::<bf16, S, L>(view, "w");
-            let old = t0.elapsed();
-            let t1 = Instant::now();
-            let actual = Checkpoint::value::<bf16, S, L>(view, "w")
-                .unwrap()
-                .into_buffer();
-            let new = t1.elapsed();
-            assert_eq!(&*actual, expected.as_slice(), "{label} mismatch");
-            println!(
-                "{label}: old={old:?} new={new:?} speedup={:.2}x",
-                old.as_secs_f64() / new.as_secs_f64()
-            );
+    fn oracle<D: MaterializableScalar, S: M, E: M>(view: &TensorView<'_>, name: &str) -> Vec<u8> {
+        let to = Checkpoint::admit::<D, S, E>(view.dtype(), view.shape(), name).unwrap();
+        let from = view.dtype();
+        let data = match from == to {
+            true => view.data().to_vec(),
+            false => {
+                let values = Checkpoint::floats(view).unwrap();
+                match to {
+                    Dtype::F32 => values.into_iter().flat_map(f32::to_le_bytes).collect(),
+                    Dtype::BF16 => values
+                        .into_iter()
+                        .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
+                        .collect(),
+                    Dtype::F16 => values
+                        .into_iter()
+                        .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
+                        .collect(),
+                    _ => unreachable!(),
+                }
+            }
+        };
+        let width = to.size();
+        let (stored, layout) = (Checkpoint::stored(&S::to_value()), E::to_value());
+        let ordered = Mapping::from_terms(stored.iter().map(|axis| axis.to_term()));
+        match layout.normalize() == ordered.normalize() {
+            true => data,
+            false => {
+                let mut image = vec![0; layout.size() * width];
+                let cells = layout.iter(&stored, &Index::new(), true).enumerate();
+                for (cell, at) in cells.filter_map(|(cell, at)| Some((cell, at?))) {
+                    image[cell * width..][..width].copy_from_slice(&data[at * width..][..width]);
+                }
+                image
+            }
         }
+    }
 
-        let count = Rows::SIZE * Cols::SIZE;
-        let mut data = vec![0u8; count * 2];
-        for (i, slot) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            *slot = ((i as u16).wrapping_mul(251).wrapping_add(17)).to_le_bytes();
-        }
-        let view = TensorView::new(Dtype::BF16, vec![Rows::SIZE, Cols::SIZE], &data).unwrap();
-
-        measure::<m![Rows, Cols], ByInput>("ByInput [5120x5120 bf16]", &view);
-        measure::<m![Rows, Cols], Grouped>("Grouped [5120x5120 bf16]", &view);
+    fn sample(i: usize) -> f32 {
+        ((i % 257) as f32 - 128.0) * 0.1375 + ((i / 257) as f32) * 0.03125
     }
 }

@@ -68,9 +68,12 @@ impl<L, Head, Rotated, const SOURCE: QkvSource> Projection<L, Head, Rotated, SOU
     }
 }
 
+type ReplicatedJoint<W, In> = HostTensor<bf16, m![{ Symbol<Joint<W>> }, In]>;
+type ShardedJoint<W, In, Chips> = HostTensor<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>;
+
 enum JointHost<W: AxisName, In: AxisName, Chips: M> {
-    Replicated(HostTensor<bf16, m![{ Symbol<Joint<W>> }, In]>),
-    Sharded(HostTensor<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>),
+    Replicated(ReplicatedJoint<W, In>),
+    Sharded(ShardedJoint<W, In, Chips>),
 }
 
 impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
@@ -139,17 +142,11 @@ impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
                 .map_err(|error| invalid(error.to_string()));
         }
         let mut joint = vec![0; Chips::SIZE * rows * row];
-        if Chips::SIZE > 1 && joint.len() >= 1 << 20 {
-            std::thread::scope(|scope| {
-                for (chip, image) in joint.chunks_exact_mut(rows * row).enumerate() {
-                    scope.spawn(move || fill(chip * heads, image));
-                }
-            });
-        } else {
-            for (chip, image) in joint.chunks_exact_mut(rows * row).enumerate() {
-                fill(chip * heads, image);
+        Checkpoint::parallel_chunks(&mut joint, rows * row, |start, slice| {
+            for (offset, image) in slice.chunks_exact_mut(rows * row).enumerate() {
+                fill((start + offset) * heads, image);
             }
-        }
+        });
         let image = furiosa_opt_std::runtime::HostBuffer::from_vec(joint);
         HostTensor::try_from(image)
             .map(JointHost::Sharded)
