@@ -176,29 +176,9 @@ class Hbm:
         return self.chip.submit(lambda: np.copyto(host, self.data))
 
 
-class MultiCopy:
-    """A host-side transfer spanning one byte copy on each chip."""
-
-    def __init__(self, copies: list[Copy]) -> None:
-        self.copies = copies
-
-    def wait(self) -> None:
-        failure: RuntimeError | None = None
-        for copy in self.copies:
-            try:
-                copy.wait()
-            except RuntimeError as error:
-                failure = failure or error
-        if failure is not None:
-            raise failure
-
-    def done(self) -> bool:
-        return all(copy.done() for copy in self.copies)
-
-
 @dataclass(frozen=True)
 class MultiHbm:
-    """A cache layer with one byte array per chip and one logical block order."""
+    """A cache layer split across the chips in one worker."""
 
     data: tuple[NDArray[np.uint8], ...]
     chips: tuple[Chip, ...]
@@ -206,64 +186,32 @@ class MultiHbm:
     def __len__(self) -> int:
         return len(self.data[0])
 
-    def slice(self, offset: int, size: int) -> MultiHbm:
-        assert offset % 8 == 0 and size % 8 == 0 and offset + size <= len(self)
-        return MultiHbm(tuple(data[offset : offset + size] for data in self.data), self.chips)
-
-    def to_host(self, host: MultiHost) -> MultiCopy:
-        assert len(host) == len(self) * len(self.chips)
-        copies = []
-        for index, (data, chip) in enumerate(zip(self.data, self.chips, strict=True)):
-            start = index * len(data)
-            target = host[start : start + len(data)]
-            copies.append(chip.submit(lambda target=target, data=data: np.copyto(target, data)))
-        return MultiCopy(copies)
-
-    def from_host(self, host: MultiHost) -> MultiCopy:
-        assert len(host) == len(self) * len(self.chips)
-        copies = []
-        for index, (data, chip) in enumerate(zip(self.data, self.chips, strict=True)):
-            start = index * len(data)
-            source = host[start : start + len(data)]
-            copies.append(chip.submit(lambda data=data, source=source: np.copyto(data, source)))
-        return MultiCopy(copies)
-
-
-class MultiHost(np.ndarray[tuple[int], np.dtype[np.uint8]]):
-    """A host row whose bytes hold each chip's part of its cache blocks."""
-
-    chips: tuple[Chip, ...] | None = None
-
-    @override
-    def __array_finalize__(self, obj: object) -> None:
-        self.chips = cast("tuple[Chip, ...] | None", getattr(obj, "chips", None))
-
-    def slice(self, offset: int, size: int) -> MultiHost:
-        assert 0 <= offset and size > 0 and offset + size <= len(self)
-        return cast("MultiHost", self[offset : offset + size])
-
-    def to_hbm(self, buffer: MultiHbm) -> MultiCopy:
-        assert self.chips == buffer.chips
-        return buffer.from_host(self)
-
 
 @dataclass(frozen=True)
 class Group:
     layers: range
+    logical_group: int = 0
+    pool: int = 0
+
+
+@dataclass(frozen=True)
+class Pool:
+    bytes: int
 
 
 @dataclass(frozen=True)
 class Spec:
     groups: list[Group]
+    pools: list[Pool]
 
 
 @dataclass(frozen=True)
 class Cache:
     """A stand-in for the engine's cache: `LAYERS` layers of `BLOCKS` blocks in one group."""
 
-    layers: list[Hbm]
+    layers: list[Hbm | MultiHbm]
     blocks: int = BLOCKS
-    spec: Spec = Spec([Group(range(LAYERS))])
+    spec: Spec = Spec([Group(range(LAYERS))], [Pool(SPEC.page_size_bytes)])
 
     @classmethod
     def on(cls, chip: Chip) -> Cache:
@@ -272,24 +220,23 @@ class Cache:
     def blocks_of(self, layer: int) -> torch.Tensor:
         """Layer `layer`'s blocks in the engine's order: `[block, token, key or value, head,
         width]`."""
-        data = torch.from_numpy(self.layers[layer].data).view(torch.bfloat16)
+        hbm = self.layers[layer]
+        assert isinstance(hbm, Hbm)
+        data = torch.from_numpy(hbm.data).view(torch.bfloat16)
         return data.view(BLOCKS, TOKENS, 2, HEADS, WIDTH)
 
-
-@dataclass(frozen=True)
-class MultiCache:
-    """A test cache with one storage array for every chip."""
-
-    layers: list[MultiHbm]
-    blocks: int = BLOCKS
-    spec: Spec = Spec([Group(range(LAYERS))])
-
-
-@dataclass
-class Holder:
-    """A runner's part that the copy reads: the cache it holds now."""
-
-    cache: Cache | MultiCache | None
+    def layout(self, logical_groups: list[int]) -> SimpleNamespace:
+        if logical_groups != [0]:
+            raise ValueError(f"unexpected test cache groups: {logical_groups}")
+        page_bytes = SPEC.page_size_bytes
+        first = self.layers[0]
+        chips = len(first.chips) if isinstance(first, MultiHbm) else 1
+        return SimpleNamespace(
+            buffer_bytes=LAYERS * page_bytes * chips,
+            layer_ranges=[
+                [(index * page_bytes * chips, page_bytes * chips) for index in range(LAYERS)]
+            ],
+        )
 
 
 @pytest.fixture
@@ -307,18 +254,203 @@ def chip(monkeypatch: pytest.MonkeyPatch) -> Chip:
     return chip
 
 
-@pytest.fixture
-def two_chips(monkeypatch: pytest.MonkeyPatch) -> tuple[Chip, Chip]:
-    """Each engine host row has one segment for each stand-in chip."""
+class CopyBatch:
+    """An engine copy across the cache pages submitted for one host job."""
+
+    def __init__(self, copies: list[Copy]) -> None:
+        self.copies = copies
+
+    def wait(self) -> None:
+        failure: BaseException | None = None
+        for copy in self.copies:
+            try:
+                copy.wait()
+            except BaseException as error:
+                failure = failure or error
+        if failure is not None:
+            raise failure
+
+    def done(self) -> bool:
+        return all(copy.done() for copy in self.copies)
+
+
+class CacheCopier:
+    """Copy the test cache's layer pages to or from the host pool in engine layout order."""
+
+    def __init__(self, cache: Cache, *, layout: object) -> None:
+        self.cache = cache
+        self.layout = cast("SimpleNamespace", layout)
+
+    def copy_out(self, pages: list[tuple[int, list[tuple[int, int]]]], host: object) -> CopyBatch:
+        return self._copy(pages, cast("SimpleNamespace", host), store=True)
+
+    def copy_in(
+        self,
+        pages: list[tuple[int, list[tuple[int, int]]]],
+        host: object,
+        **_: object,
+    ) -> CopyBatch:
+        return self._copy(pages, cast("SimpleNamespace", host), store=False)
+
+    def _copy(
+        self,
+        pages: list[tuple[int, list[tuple[int, int]]]],
+        host: SimpleNamespace,
+        *,
+        store: bool,
+    ) -> CopyBatch:
+        copies: list[Copy] = []
+        page_bytes = SPEC.page_size_bytes
+        for host_page, group_pages in pages:
+            target_page = host.pages[host_page]
+            for group_index, device_page in group_pages:
+                group = self.cache.spec.groups[group_index]
+                ranges = self.layout.layer_ranges[group_index]
+                for layer_id, (host_offset, group_page_bytes) in zip(
+                    group.layers, ranges, strict=True
+                ):
+                    layer = self.cache.layers[layer_id]
+                    if isinstance(layer, MultiHbm):
+                        segments = zip(layer.data, layer.chips, strict=True)
+                    else:
+                        segments = ((layer.data, layer.chip),)
+                    chips = len(layer.chips) if isinstance(layer, MultiHbm) else 1
+                    assert group_page_bytes == page_bytes * chips
+                    for chip_index, (data, chip) in enumerate(segments):
+                        start = device_page * page_bytes
+                        end = start + page_bytes
+                        host_start = host_offset + chip_index * page_bytes
+                        host_end = host_start + page_bytes
+                        if store:
+                            source = data[start:end]
+                            destination = target_page[host_start:host_end]
+                        else:
+                            source = target_page[host_start:host_end]
+                            destination = data[start:end]
+
+                        def land(source=source, destination=destination) -> None:
+                            np.copyto(destination, source)
+
+                        copies.append(chip.submit(land))
+        return CopyBatch(copies)
+
+    def shutdown(self) -> None:
+        pass
+
+
+class HostBufferPool:
+    """The host pages allocated by an adapter test, each in engine page order."""
+
+    @staticmethod
+    def buffer_count_for_budget(buffer_bytes: int, budget: int) -> int:
+        return budget // buffer_bytes
+
+    def __init__(self, buffer_bytes: int, buffer_count: int) -> None:
+        self.pages = [np.zeros(buffer_bytes, np.uint8) for _ in range(buffer_count)]
+
+
+def use_test_host_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep vLLM's Host adapter real while replacing only the engine's allocator and copier."""
+    monkeypatch.setattr(worker.engine, "Copier", CacheCopier)
+    monkeypatch.setattr(worker.engine, "HostBufferPool", HostBufferPool)
+    monkeypatch.setattr(worker.host_pool, "register", lambda *_args: None)
+    monkeypatch.setattr(worker.host_pool, "unregister", lambda *_args: None)
+
+
+def host_tier(
+    cache: Cache,
+    chips: int,
+    monkeypatch: pytest.MonkeyPatch,
+    engine_id: str,
+) -> worker.Host:
+    """Create the production vLLM Host with the test cache's current engine layout."""
+    use_test_host_backend(monkeypatch)
+    layout = cache.layout([0])
+    spec = SimpleNamespace(
+        blocks_per_chunk=2,
+        num_chunks=2,
+        kv_bytes_per_chunk=layout.buffer_bytes * 2,
+        extra_config={"cpu_bytes_to_use": 1 << 20},
+        config=SimpleNamespace(
+            canonical_layout=False,
+            parallel=SimpleNamespace(is_parallelism_agnostic=False),
+            engine_id=engine_id,
+        ),
+    )
+    return worker.Host(cache, chips, spec, SimpleNamespace(), CONFIG, (0,))
+
+
+def test_host_tier_copies_the_cache_registered_after_wake(
+    chip: Chip, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host tier registered after sleep/wake stores and reloads the new cache allocation."""
+    freed = Cache.on(chip)
+    woken = Cache.on(chip)
+    tier = host_tier(woken, 1, monkeypatch, "cache-after-wake")
+    stored = random_blocks(5, (TOKENS, 2, HEADS, WIDTH))
+    _ = woken.blocks_of(0)[4].copy_(stored)
+    _ = tier.submit_store(1, GPULoadStoreSpec([4], [1], [0]), CPULoadStoreSpec([0]))
+    tier.wait({1})
+    _ = tier.submit_load(2, CPULoadStoreSpec([0]), GPULoadStoreSpec([6], [1], [0]))
+    tier.wait({2})
+    assert torch.equal(woken.blocks_of(0)[6], stored)
+    assert not freed.layers[0].data.any()
+
+
+def test_host_tier_stores_and_loads_each_chip_through_its_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each host page holds every chip's layer slice and restores it to that chip."""
     chips = Chip(), Chip()
+    size = SPEC.page_size_bytes
+    cache = Cache(
+        [MultiHbm(tuple(np.zeros(BLOCKS * size, np.uint8) for _ in chips), chips) for _ in NAMES]
+    )
+    for layer_index, layer in enumerate(cache.layers):
+        assert isinstance(layer, MultiHbm)
+        for chip_index, data in enumerate(layer.data):
+            for block in (4, 5):
+                value = 1 + layer_index * 64 + chip_index * 16 + block
+                data[block * size : (block + 1) * size].fill(value)
 
-    def allocate(size: int) -> MultiHost:
-        host = np.zeros(size, np.uint8).view(MultiHost)
-        host.chips = chips
-        return host
+    tier = host_tier(cache, len(chips), monkeypatch, "multi-chip-host")
+    host_spec = CPULoadStoreSpec([0])
+    _ = tier.submit_store(1, GPULoadStoreSpec([4, 5], [2], [0]), host_spec)
+    tier.wait({1})
 
-    monkeypatch.setattr(engine, "HostBuffer", allocate)
-    return chips
+    for row, block in enumerate((4, 5)):
+        for layer_index in range(LAYERS):
+            for chip_index in range(len(chips)):
+                start = layer_index * size * len(chips) + chip_index * size
+                stored = tier.host_cache.pages[row][start : start + size]
+                expected = cache.layers[layer_index].data[chip_index][
+                    block * size : (block + 1) * size
+                ]
+                assert np.array_equal(stored, expected), (layer_index, chip_index, row)
+                cache.layers[layer_index].data[chip_index][
+                    (block + 2) * size : (block + 3) * size
+                ].fill(0)
+
+    _ = tier.submit_load(
+        2,
+        host_spec,
+        GPULoadStoreSpec([6, 7], [2], [0]),
+    )
+    tier.wait({2})
+    for layer_index, layer in enumerate(cache.layers):
+        assert isinstance(layer, MultiHbm)
+        for chip_index, data in enumerate(layer.data):
+            for row, target in enumerate((6, 7)):
+                source = row + 4
+                actual = data[target * size : (target + 1) * size]
+                expected = np.full(
+                    size,
+                    1 + layer_index * 64 + chip_index * 16 + source,
+                    np.uint8,
+                )
+                assert np.array_equal(actual, expected), (layer_index, chip_index, target)
+
+    assert all(chip.settled() for chip in chips)
 
 
 def nixl_order(block: torch.Tensor) -> torch.Tensor:
@@ -340,73 +472,6 @@ def random_blocks(seed: int, shape: tuple[int, ...]) -> torch.Tensor:
 def host_buffers(views: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Host buffers of each registered layer's shape, as NIXL allocates them, zeroed."""
     return {name: torch.zeros(view.shape, dtype=view.dtype) for name, view in views.items()}
-
-
-def test_host_tier_copies_the_cache_waking_allocates(chip: Chip) -> None:
-    """After sleep mode frees the cache and waking allocates another, the offloading host tier
-    stores and loads blocks of the cache the runner holds, not the freed one."""
-    freed = Cache.on(chip)
-    holder = Holder(freed)
-    # The host tier reads only the cache a runner holds.
-    tier = worker.Host(cast("Runner", cast("object", holder)), 1, 1, 2)
-    holder.cache = None
-    woken = Cache.on(chip)
-    holder.cache = woken
-    stored = random_blocks(5, (TOKENS, 2, HEADS, WIDTH))
-    _ = woken.blocks_of(0)[4].copy_(stored)
-    _ = tier.submit_store(1, GPULoadStoreSpec([4], [1], [0]), CPULoadStoreSpec([0]))
-    tier.wait({1})
-    _ = tier.submit_load(2, CPULoadStoreSpec([0]), GPULoadStoreSpec([6], [1], [0]))
-    tier.wait({2})
-    assert torch.equal(woken.blocks_of(0)[6], stored)
-    assert not freed.layers[0].data.any()
-
-
-def test_host_tier_stores_and_loads_each_chip_through_its_row(
-    two_chips: tuple[Chip, Chip],
-) -> None:
-    """A host row holds each chip's part and restores it to that chip's requested block."""
-    size = SPEC.page_size_bytes
-    cache = MultiCache(
-        [
-            MultiHbm(tuple(np.zeros(BLOCKS * size, np.uint8) for _ in two_chips), two_chips)
-            for _ in NAMES
-        ]
-    )
-    for layer_index, layer in enumerate(cache.layers):
-        for chip_index, data in enumerate(layer.data):
-            for block in (4, 5):
-                value = 1 + layer_index * 64 + chip_index * 16 + block
-                data[block * size : (block + 1) * size].fill(value)
-
-    holder = Holder(cache)
-    tier = worker.Host(cast("Runner", cast("object", holder)), len(two_chips), 1, 2)
-    host_spec = CPULoadStoreSpec([0])
-    source_spec = GPULoadStoreSpec([4, 5], [2], [0])
-    _ = tier.submit_store(1, source_spec, host_spec)
-    tier.wait({1})
-
-    for layer_index, layer in enumerate(cache.layers):
-        for row, block in enumerate((4, 5)):
-            for chip_index, data in enumerate(layer.data):
-                start = row * size * len(two_chips) + chip_index * size
-                stored = tier.rows[layer_index][start : start + size]
-                expected = data[block * size : (block + 1) * size]
-                assert np.array_equal(stored, expected), (layer_index, chip_index, row)
-                data[(block + 2) * size : (block + 3) * size].fill(0)
-
-    target_spec = GPULoadStoreSpec([6, 7], [2], [0])
-    _ = tier.submit_load(2, host_spec, target_spec)
-    tier.wait({2})
-    for layer_index, layer in enumerate(cache.layers):
-        for row, target in enumerate((6, 7)):
-            source = row + 4
-            for chip_index, data in enumerate(layer.data):
-                actual = data[target * size : (target + 1) * size]
-                expected = np.full(size, 1 + layer_index * 64 + chip_index * 16 + source, np.uint8)
-                assert np.array_equal(actual, expected), (layer_index, chip_index, target)
-
-    assert all(chip.settled() for chip in two_chips)
 
 
 # Through vLLM's MultiConnector
@@ -538,7 +603,7 @@ class Connected:
         # The connectors read only the parallel chips of the engine's decoder.
         unread = cast("object", None)
         runner.model = Decoder(
-            cast("engine.Decoder", cast("object", SimpleNamespace(parallel=1))),
+            cast("engine.Decoder", cast("object", SimpleNamespace(parallel=1, chips=1))),
             None,
             cast("Location", unread),
             cast("engine.LoadOptions", unread),
@@ -546,6 +611,7 @@ class Connected:
             0,
         )
         cache = Cache.on(chip)
+        use_test_host_backend(monkeypatch)
 
         def initialize(runner: Runner, _: KVCacheConfig) -> None:
             runner.cache = cast("engine.decoder.Cache", cast("object", cache))
@@ -570,8 +636,9 @@ def test_connects_the_cache_to_each_child_connector(
     chip: Chip, served: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Under vLLM's MultiConnector, the plugin's offloading connector copies the engine cache
-    through its host tier, and a connector staging blocks in host buffers takes the cache's
-    NIXL views and the engine's copy."""
+    through its host tier, and a transfer connector staging blocks in host buffers takes the
+    cache's NIXL views and the engine's copy. The base CPU suite covers the host tier's own
+    store/load behavior; this assertion checks the added transfer path's bytes."""
     connected = Connected.on(chip, served, monkeypatch)
     assert isinstance(connected.offloading.worker.worker, worker.Host)
     staged = connected.staged

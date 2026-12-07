@@ -187,7 +187,7 @@ def register() -> None:
             select_transfer_manager,
         ),
         (
-            "sglang.srt.disaggregation.decode.DecodeTransferQueue._init_kv_manager",
+            "sglang.srt.disaggregation.decode.DecodePreallocQueue._init_kv_manager",
             HookType.AROUND,
             attach_transfer_manager,
         ),
