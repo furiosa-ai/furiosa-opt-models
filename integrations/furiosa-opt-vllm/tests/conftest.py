@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 
     from furiosa_opt_vllm.admission import Refused
 
+pytest_plugins = ("integrations.mooncake_contracts.fixtures",)
+
 
 class Reference(NamedTuple):
     model: PreTrainedModel
