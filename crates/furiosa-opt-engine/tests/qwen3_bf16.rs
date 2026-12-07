@@ -498,11 +498,6 @@ body_rows! {
     qwen3_4b_model_returns_the_body_rows: QWEN3_4B selects "4B" of 2560;
     qwen3_8b_model_returns_the_body_rows: QWEN3_8B selects "8B" of 4096;
 }
-        }
-        assert_eq!(hidden[0].len(), 1024 * size_of::<bf16>());
-        assert_eq!(hidden[0], hidden[1]);
-    });
-}
 
 /// A layer loads alone from the checkpoint under its own names, as a streamed layer does: strict
 /// within `model.layers.5`, with the checkpoint's values.

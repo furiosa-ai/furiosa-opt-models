@@ -56,12 +56,13 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<tensor::HostTensor>()?;
     module.add_class::<tensor::HbmTensor>()?;
     // Calls
-    submodule(module, "decoder", decoder::register)?;
-    submodule(module, "encoder", encoder::register)?;
+    submodule(module, "decoder", true, decoder::register)?;
+    // The Python `encoder` wrapper adds DLPack helpers around these native classes.
+    submodule(module, "encoder", false, encoder::register)?;
     for (name, register, _) in model::FAMILIES {
-        submodule(module, name, register)?;
+        submodule(module, name, true, register)?;
     }
-    submodule(module, "minimax_h3", model::minimax_h3::register)?;
+    submodule(module, "minimax_h3", true, model::minimax_h3::register)?;
     Ok(())
 }
 
@@ -69,6 +70,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 fn submodule(
     module: &Bound<'_, PyModule>,
     name: &str,
+    package_import: bool,
     classes: impl FnOnce(&Bound<'_, PyModule>) -> PyResult<()>,
 ) -> PyResult<()> {
     let py = module.py();
@@ -84,9 +86,12 @@ fn submodule(
         .map_or(parent, |(package, _)| package);
     let qualified = format!("{package}.{name}");
     child.setattr("__name__", &qualified)?;
-    py.import("sys")?
-        .getattr("modules")?
-        .set_item(qualified, child)
+    if package_import {
+        py.import("sys")?
+            .getattr("modules")?
+            .set_item(qualified, child)?;
+    }
+    Ok(())
 }
 
 /// The opened device and the runtime that drives its transfers and calls.
