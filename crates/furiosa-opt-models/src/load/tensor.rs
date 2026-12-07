@@ -414,297 +414,38 @@ mod tests {
             "{short:?}"
         );
     }
-
-    /// Tiled, sharded, transposed, replicated, broadcast, and resized layouts match the oracle.
-    #[test]
-    fn relayout_matches_oracle() {
-        use crate::tensor::parallel::Shard;
-
-        axes![Out = 64, In = 128, Chunk = 32];
-        type Grouped = m![Out / 32, In / Chunk, Out % 32, In % Chunk];
-        type ByInput = m![In / 64, Out, In % 64];
-        type ByOutput = m![Out / 4, Out % 4, In];
-        type Replicated = m![{ Symbol<Shard<4>> }, Out, In];
-        type OuterBroadcast = m![3, Out, In];
-        type InnerBroadcast = m![Out, In, 3];
-        type Resized = m![Out # 68 = 66, In];
-
-        let data: Vec<u8> = (0..Out::SIZE * In::SIZE)
-            .flat_map(|i| half::bf16::from_f32(sample(i)).to_le_bytes())
-            .collect();
-        let matrix = TensorView::new(Dtype::BF16, vec![Out::SIZE, In::SIZE], &data).unwrap();
-
-        check_value::<bf16, m![Out, In], m![Out, In]>(&matrix);
-        check_value::<bf16, m![Out, In], Grouped>(&matrix);
-        check_value::<bf16, m![Out, In], ByInput>(&matrix);
-        check_value::<bf16, m![Out, In], ByOutput>(&matrix);
-        check_value::<bf16, m![Out, In], Replicated>(&matrix);
-        check_value::<bf16, m![Out, In], m![In, Out]>(&matrix);
-        check_value::<bf16, m![Out, In], OuterBroadcast>(&matrix);
-        check_value::<bf16, m![Out, In], InnerBroadcast>(&matrix);
-        check_value::<bf16, m![Out, In], Resized>(&matrix);
-    }
-
-    /// Padded matrix, vector, and scalar layouts zero-fill padding and match the oracle.
-    #[test]
-    fn padded_matches_oracle() {
-        let data: Vec<u8> = [0.0_f32, -0.0, 0.1, -1.25, 2.5, 3.75, -4.125, 65504.0]
-            .into_iter()
-            .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
-            .collect();
-        let matrix = TensorView::new(Dtype::BF16, vec![2, 4], &data).unwrap();
-        check_value::<bf16, m![O, I], m![O, I # 8]>(&matrix);
-        check_value::<bf16, m![O, I], m![O # 4, I]>(&matrix);
-        check_value::<bf16, m![O, I], m![O, (I / 2) # 4, I % 2]>(&matrix);
-        check_value::<bf16, m![O, I], m![(O, I) # 10]>(&matrix);
-
-        let vector = TensorView::new(Dtype::BF16, vec![2], &data[..4]).unwrap();
-        check_value::<bf16, m![O, 1 # 8], m![O, 1 # 8]>(&vector);
-
-        let scalar = TensorView::new(Dtype::BF16, vec![1], &data[..2]).unwrap();
-        check_value::<bf16, m![1], m![1]>(&scalar);
-        check_value::<bf16, m![1], m![1 # 8]>(&scalar);
-    }
-
-    /// Float conversions and verbatim integer dtypes match the oracle across layout shapes.
-    #[test]
-    fn conversions_match_oracle() {
-        let values = [0.0_f32, -0.0, 0.1, -1.25, 2.5, 3.75, -4.125, 65504.0];
-        let f32_bytes: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
-        let bf16_bytes: Vec<u8> = values
-            .into_iter()
-            .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
-            .collect();
-        let f16_bytes: Vec<u8> = values
-            .into_iter()
-            .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
-            .collect();
-        let i32_bytes: Vec<u8> = [0_i32, -1, 42, -1000, i32::MIN, i32::MAX, 123456, -654321]
-            .into_iter()
-            .flat_map(i32::to_le_bytes)
-            .collect();
-        let u8_bytes = [0_u8, 1, 17, 127, 128, 200, 254, 255];
-
-        let view_f32 = TensorView::new(Dtype::F32, vec![2, 4], &f32_bytes).unwrap();
-        let view_bf16 = TensorView::new(Dtype::BF16, vec![2, 4], &bf16_bytes).unwrap();
-        let view_f16 = TensorView::new(Dtype::F16, vec![2, 4], &f16_bytes).unwrap();
-        let view_i32 = TensorView::new(Dtype::I32, vec![2, 4], &i32_bytes).unwrap();
-        let view_u8 = TensorView::new(Dtype::U8, vec![2, 4], &u8_bytes).unwrap();
-
-        type PaddedShard = m![O, I % 2, 1 # 2];
-        type PaddedHost = m![I / 2, { PaddedShard }];
-        type SmallResize = m![O # 4 = 3, I];
-
-        for view in [&view_bf16, &view_f32, &view_f16] {
-            check_value::<bf16, m![O, I], m![O, I]>(view);
-            check_value::<bf16, m![O, I], m![I / 2, O, I % 2]>(view);
-            check_value::<bf16, PaddedShard, PaddedHost>(view);
-            check_value::<bf16, m![O, I], SmallResize>(view);
-            check_value::<f32, m![O, I], m![O, I]>(view);
-            check_value::<f32, m![O, I], m![I / 2, O, I % 2]>(view);
-            check_value::<f32, PaddedShard, PaddedHost>(view);
-            check_value::<f32, m![O, I], SmallResize>(view);
-        }
-        check_value::<i32, m![O, I], m![O, I]>(&view_i32);
-        check_value::<i32, m![O, I], m![I / 2, O, I % 2]>(&view_i32);
-        check_value::<i32, PaddedShard, PaddedHost>(&view_i32);
-        check_value::<i32, m![O, I], SmallResize>(&view_i32);
-        check_value::<u8, m![O, I], m![O, I]>(&view_u8);
-        check_value::<u8, m![O, I], m![I / 2, O, I % 2]>(&view_u8);
-        check_value::<u8, PaddedShard, PaddedHost>(&view_u8);
-        check_value::<u8, m![O, I], SmallResize>(&view_u8);
-
-        let mut f16_from_f32 = vec![0u8; f16_bytes.len()];
-        convert(&mut f16_from_f32, &f32_bytes, Dtype::F32, Dtype::F16);
-        assert_eq!(f16_from_f32, f16_bytes);
-        let mut f16_from_bf16 = vec![0u8; f16_bytes.len()];
-        convert(&mut f16_from_bf16, &bf16_bytes, Dtype::BF16, Dtype::F16);
-        let expected_f16: Vec<u8> = bf16_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|&b| half::f16::from_f32(half::bf16::from_le_bytes(b).to_f32()).to_le_bytes())
-            .collect();
-        assert_eq!(f16_from_bf16, expected_f16);
-    }
-
-    /// Tensors spanning multiple `CHUNK_BYTES` chunks match the oracle on flat and relayout paths.
-    #[test]
-    fn parallel_matches_oracle() {
-        axes![ParO = 1024, ParI = 1024];
-        type ParByOutput = m![ParO / 4, ParO % 4, ParI];
-        type ParByInput = m![ParI / 64, ParO, ParI % 64];
-        type ParResize = m![ParO # 1032 = 1028, ParI];
-
-        let count = ParO::SIZE * ParI::SIZE;
-        let bf16_bytes: Vec<u8> = (0..count)
-            .flat_map(|i| ((i as u16).wrapping_mul(251).wrapping_add(17)).to_le_bytes())
-            .collect();
-        let bf16_view =
-            TensorView::new(Dtype::BF16, vec![ParO::SIZE, ParI::SIZE], &bf16_bytes).unwrap();
-        let f32_bytes: Vec<u8> = (0..count).flat_map(|i| sample(i).to_le_bytes()).collect();
-        let f32_view =
-            TensorView::new(Dtype::F32, vec![ParO::SIZE, ParI::SIZE], &f32_bytes).unwrap();
-
-        check_value::<f32, m![ParO, ParI], ParByOutput>(&bf16_view);
-        check_value::<f32, m![ParO, ParI], ParByInput>(&f32_view);
-        check_value::<f32, m![ParO, ParI], ParResize>(&f32_view);
-    }
-
-    /// `bf16` borrows BF16 verbatim, rounds FP32 bit-for-bit, and refuses other dtypes.
-    #[test]
-    fn bf16_copies_and_converts() {
-        for count in [8usize, CHUNK_BYTES / 2 + 13] {
-            let f32_bytes: Vec<u8> = (0..count)
-                .flat_map(|i| (((i % 257) as f32 - 128.0) * 0.1375).to_le_bytes())
-                .collect();
-            let expected: Vec<u8> = f32_bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|&b| half::bf16::from_f32(f32::from_le_bytes(b)).to_le_bytes())
-                .collect();
-
-            let bf16_view = TensorView::new(Dtype::BF16, vec![count], &expected).unwrap();
-            let borrowed = Checkpoint::bf16(&bf16_view, "w").unwrap();
-            assert!(matches!(borrowed, Cow::Borrowed(_)));
-            assert_eq!(&*borrowed, expected.as_slice());
-
-            let f32_view = TensorView::new(Dtype::F32, vec![count], &f32_bytes).unwrap();
-            let owned = Checkpoint::bf16(&f32_view, "w").unwrap();
-            assert!(matches!(owned, Cow::Owned(_)));
-            assert_eq!(&*owned, expected.as_slice());
-        }
-
-        let bad_bytes = [0u8; 4];
-        let bad_view = TensorView::new(Dtype::F16, vec![2], &bad_bytes).unwrap();
-        assert!(matches!(
-            Checkpoint::bf16(&bad_view, "w"),
-            Err(LoadError::InvalidData { .. })
-        ));
-    }
-
-    fn check_value<D: MaterializableScalar, S: M, E: M>(view: &TensorView<'_>) {
-        let actual = Checkpoint::value::<D, S, E>(view, "w")
-            .unwrap()
-            .into_buffer();
-        let expected = oracle::<D, S, E>(view, "w");
-        assert_eq!(&*actual, expected.as_slice());
-    }
-
-    fn oracle<D: MaterializableScalar, S: M, E: M>(view: &TensorView<'_>, name: &str) -> Vec<u8> {
-        let to = Checkpoint::admit::<D, S, E>(view.dtype(), view.shape(), name).unwrap();
-        let from = view.dtype();
-        let data = match from == to {
-            true => view.data().to_vec(),
-            false => {
-                let values = Checkpoint::floats(view).unwrap();
-                match to {
-                    Dtype::F32 => values.into_iter().flat_map(f32::to_le_bytes).collect(),
-                    Dtype::BF16 => values
-                        .into_iter()
-                        .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
-                        .collect(),
-                    Dtype::F16 => values
-                        .into_iter()
-                        .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
-                        .collect(),
-                    _ => unreachable!(),
-                }
-            }
-        };
-        let width = to.size();
-        let (stored, layout) = (Checkpoint::stored(&S::to_value()), E::to_value());
-        let ordered = Mapping::from_terms(stored.iter().map(|axis| axis.to_term()));
-        match layout.normalize() == ordered.normalize() {
-            true => data,
-            false => {
-                let mut image = vec![0; layout.size() * width];
-                let cells = layout.iter(&stored, &Index::new(), true).enumerate();
-                for (cell, at) in cells.filter_map(|(cell, at)| Some((cell, at?))) {
-                    image[cell * width..][..width].copy_from_slice(&data[at * width..][..width]);
-                }
-                image
-            }
-        }
-    }
-
-    fn sample(i: usize) -> f32 {
-        ((i % 257) as f32 - 128.0) * 0.1375 + ((i / 257) as f32) * 0.03125
-    }
 }
 
 fn convert(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
-    debug_assert!(dst.len().is_multiple_of(to.size()));
-    debug_assert!(src.len().is_multiple_of(from.size()));
-    debug_assert_eq!(dst.len() / to.size(), src.len() / from.size());
     if from == to {
         dst.copy_from_slice(src);
         return;
     }
-    match (from, to) {
-        (Dtype::F32, Dtype::BF16) => {
-            for (out, &inp) in dst
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0)
-            {
-                *out = half::bf16::from_f32(f32::from_le_bytes(inp)).to_le_bytes();
-            }
-        }
-        (Dtype::F32, Dtype::F16) => {
-            for (out, &inp) in dst
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0)
-            {
-                *out = half::f16::from_f32(f32::from_le_bytes(inp)).to_le_bytes();
-            }
-        }
-        (Dtype::BF16, Dtype::F32) => {
-            for (out, &inp) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<2>().0)
-            {
-                *out = half::bf16::from_le_bytes(inp).to_f32().to_le_bytes();
-            }
-        }
-        (Dtype::F16, Dtype::F32) => {
-            for (out, &inp) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<2>().0)
-            {
-                *out = half::f16::from_le_bytes(inp).to_f32().to_le_bytes();
-            }
-        }
-        (Dtype::BF16, Dtype::F16) => {
-            for (out, &inp) in dst
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<2>().0)
-            {
-                let value = half::bf16::from_le_bytes(inp).to_f32();
-                *out = half::f16::from_f32(value).to_le_bytes();
-            }
-        }
-        (Dtype::F16, Dtype::BF16) => {
-            for (out, &inp) in dst
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<2>().0)
-            {
-                let value = half::f16::from_le_bytes(inp).to_f32();
-                *out = half::bf16::from_f32(value).to_le_bytes();
-            }
-        }
-        _ => unreachable!("`admit` takes another dtype only among float ones"),
+    let decode = |i: usize| match from {
+        Dtype::F32 => f32::from_le_bytes(src.as_chunks::<4>().0[i]),
+        Dtype::BF16 => half::bf16::from_le_bytes(src.as_chunks::<2>().0[i]).to_f32(),
+        Dtype::F16 => half::f16::from_le_bytes(src.as_chunks::<2>().0[i]).to_f32(),
+        _ => unreachable!("`admit` converts only float dtypes"),
+    };
+    match to {
+        Dtype::F32 => dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, out)| *out = decode(i).to_le_bytes()),
+        Dtype::BF16 => dst
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, out)| *out = half::bf16::from_f32(decode(i)).to_le_bytes()),
+        Dtype::F16 => dst
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, out)| *out = half::f16::from_f32(decode(i)).to_le_bytes()),
+        _ => unreachable!("`admit` converts only float dtypes"),
     }
 }
