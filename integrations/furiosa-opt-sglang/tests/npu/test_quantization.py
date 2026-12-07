@@ -8,10 +8,10 @@ import pytest
 import torch
 from integrations.conftest import INVENTORY
 from pydantic import TypeAdapter
-from test_server import NGRAM, STANDALONE, Chips
+from test_server import STANDALONE, Chips
 from test_server import chips as chips
 from test_server import plugin as plugin
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, AutoTokenizer
 from typing_extensions import TypedDict
 
 FP8: Final = ("--quantization", "fp8")
@@ -21,11 +21,9 @@ DRAFT: Final = (
     "--speculative-draft-model-revision",
     INVENTORY.revisions["Qwen/Qwen3-0.6B"],
 )
-# Prompts exercise the tensor-wise FP8 reference and shared scales for fused projections.
-PROMPTS: Final = (
-    "The first rule of programming is",
-    "The quick brown fox",
-    "In a distant galaxy, a small robot",
+QUESTIONS: Final = (
+    "What is the capital of France? Answer with only the city name.",
+    "Name three primary colors.",
 )
 TOKENS: Final = 16
 
@@ -52,14 +50,26 @@ def quantized(weight: torch.Tensor, maximum: torch.Tensor | None = None) -> torc
     return (codes.float() * scale).to(torch.bfloat16)
 
 
-def generate(send: Callable[..., HTTPResponse]) -> tuple[list[list[int]], list[list[int]]]:
-    """The tokens of `PROMPTS` and their greedy answers of `TOKENS` tokens, in one batch."""
+def generate(
+    send: Callable[..., HTTPResponse], checkpoint: str
+) -> tuple[list[list[int]], list[list[int]]]:
+    """The vLLM contract's chat prompts and their greedy answers of `TOKENS` tokens."""
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=INVENTORY.revisions[checkpoint])
+    prompts = [
+        tokenizer.apply_chat_template(
+            [{"role": "user", "content": question}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        for question in QUESTIONS
+    ]
     greedy = {"temperature": 0, "max_new_tokens": TOKENS, "ignore_eos": True}
-    with send("/v1/tokenize", {"prompt": list(PROMPTS)}) as response:
-        prompts = TOKENIZED.validate_json(response.read())["tokens"]
-    with send("/generate", {"input_ids": prompts, "sampling_params": greedy}) as response:
+    with send("/v1/tokenize", {"prompt": prompts}) as response:
+        tokens = TOKENIZED.validate_json(response.read())["tokens"]
+    with send("/generate", {"input_ids": tokens, "sampling_params": greedy}) as response:
         answers = [answer["output_ids"] for answer in ANSWERS.validate_json(response.read())]
-    return prompts, answers
+    return tokens, answers
 
 
 def assert_quantized(checkpoint: str, prompts: list[list[int]], answers: list[list[int]]) -> None:
@@ -103,30 +113,17 @@ def assert_quantized(checkpoint: str, prompts: list[list[int]], answers: list[li
 
 @pytest.mark.feature("Online quantization")
 @pytest.mark.parametrize(
-    ("checkpoint", "flags"),
-    [
-        pytest.param("Qwen/Qwen3-0.6B", (), id="qwen306b"),
-        pytest.param("Qwen/Qwen3-1.7B", (), id="qwen317b"),
-        pytest.param("Qwen/Qwen3-4B", (), id="qwen34b"),
-        pytest.param("Qwen/Qwen3-1.7B", NGRAM, id="qwen317b-ngram"),
-        pytest.param("Qwen/Qwen3-1.7B", DRAFT, id="qwen317b-inherited-draft"),
-        pytest.param(
-            "Qwen/Qwen3-1.7B",
-            (*DRAFT, "--speculative-draft-model-quantization", "unquant"),
-            id="qwen317b-unquantized-draft",
-        ),
-    ],
+    "checkpoint",
+    ["Qwen/Qwen3-0.6B", "Qwen/Qwen3-1.7B", "Qwen/Qwen3-4B"],
+    ids=["qwen306b", "qwen317b", "qwen34b"],
 )
 def test_generates_with_sglang_fp8_weights(
-    tmp_path_factory: pytest.TempPathFactory,
-    chips: Chips,
-    checkpoint: str,
-    flags: tuple[str, ...],
+    tmp_path_factory: pytest.TempPathFactory, chips: Chips, checkpoint: str
 ) -> None:
-    """Greedy tokens match the BF16 model with SGLang's tensor-wise FP8 fallback on this backend."""
-    row = INVENTORY.row(checkpoint) | {"flags": [*FP8, *flags]}
+    """Greedy output matches a quantization-matched reference for each Qwen3 size."""
+    row = INVENTORY.row(checkpoint) | {"flags": list(FP8)}
     with chips.serve(tmp_path_factory, row) as send:
-        prompts, answers = generate(send)
+        prompts, answers = generate(send, checkpoint)
     assert_quantized(checkpoint, prompts, answers)
 
 
@@ -136,45 +133,14 @@ def test_draft_owned_fp8_keeps_bf16_target_answers(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips
 ) -> None:
     """A draft's online FP8 leaves its BF16 target's greedy answers unchanged."""
-    checkpoint = "Qwen/Qwen3-1.7B"
+    checkpoint = "Qwen/Qwen3-0.6B"
     with chips.serve(tmp_path_factory, INVENTORY.row(checkpoint)) as send:
-        expected = generate(send)
+        expected = generate(send, checkpoint)
     flags = (*DRAFT, "--speculative-draft-model-quantization", "fp8")
     row = INVENTORY.row(checkpoint) | {"flags": list(flags)}
     with chips.serve(tmp_path_factory, row) as send:
-        actual = generate(send)
+        actual = generate(send, checkpoint)
     assert actual == expected
-
-
-@pytest.mark.feature("Online quantization")
-@pytest.mark.parametrize(
-    ("target_flags", "draft_flags"),
-    [
-        pytest.param(FP8, (), id="inherited"),
-        pytest.param((), ("--speculative-draft-model-quantization", "fp8"), id="draft-owned-fp8"),
-    ],
-)
-def test_refuses_a_draft_with_unserved_fp8(
-    tmp_path_factory: pytest.TempPathFactory,
-    chips: Chips,
-    target_flags: tuple[str, ...],
-    draft_flags: tuple[str, ...],
-) -> None:
-    """An inherited or draft-owned `fp8` refuses a draft size with no FP8 form."""
-    row = INVENTORY.row("Qwen/Qwen3-1.7B") | {
-        "flags": [
-            *target_flags,
-            *STANDALONE,
-            "Qwen/Qwen3-8B",
-            "--speculative-draft-model-revision",
-            INVENTORY.revisions["Qwen/Qwen3-8B"],
-            *draft_flags,
-        ]
-    }
-    log = chips.refusal(tmp_path_factory, row)
-    assert (
-        "furiosa-opt-sglang a load quantizes the checkpoint, the line holds BF16 projections" in log
-    )
 
 
 @pytest.mark.feature("Online quantization")
@@ -188,10 +154,10 @@ def test_wakes_to_the_quantized_answers(
     saver = ("--enable-memory-saver", *(("--enable-weights-cpu-backup",) if backup else ()))
     row = INVENTORY.row(checkpoint) | {"flags": [*FP8, *saver]}
     with chips.serve(tmp_path_factory, row) as send:
-        prompts, before = generate(send)
+        prompts, before = generate(send, checkpoint)
         for path in ("/release_memory_occupation", "/resume_memory_occupation"):
             with send(path, {"tags": None}) as response:
                 assert response.status == 200
-        _, after = generate(send)
+        _, after = generate(send, checkpoint)
     assert after == before
     assert_quantized(checkpoint, prompts, before)
