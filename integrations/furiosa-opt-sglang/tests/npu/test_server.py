@@ -49,6 +49,34 @@ EMBEDDING_ALL = INVENTORY.task("embedding")
 EMBEDDING_WITNESS = INVENTORY.row("Qwen/Qwen3-Embedding-0.6B")
 RERANKING = INVENTORY.task("reranking")
 CLASSIFICATION = INVENTORY.task("classification")
+GEMMA4_MEDIA = {
+    "id": "unsloth/gemma-4-12b-it-NVFP4",
+    "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4",
+    "task": "multimodal",
+    "multimodal": True,
+    "context_length": 4096,
+    "chunked_prefill_size": 512,
+}
+MEDIA_REQUESTS = [
+    pytest.param(
+        "image_data",
+        "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/stop_sign.jpg",
+        "What is shown in this image? Answer briefly.",
+        id="image",
+    ),
+    pytest.param(
+        "video_data",
+        "https://huggingface.co/datasets/raushan-testing-hf/videos-test/resolve/main/sample_demo_1.mp4",
+        "What happens in this video? Answer briefly.",
+        id="video",
+    ),
+    pytest.param(
+        "audio_data",
+        "https://vllm-public-assets.s3.us-west-2.amazonaws.com/multimodal_asset/mary_had_lamb.ogg",
+        "Transcribe this audio.",
+        id="audio",
+    ),
+]
 WATERMARK_KEY = "0x5eed"
 WATERMARKED = DEFAULT | {
     "flags": [
@@ -221,7 +249,7 @@ class Chips:
         try:
             timeout = (
                 ENCODER_START_TIMEOUT_SECONDS
-                if row.get("task") == "encoder"
+                if row.get("task") in {"encoder", "multimodal"}
                 else SERVER_START_TIMEOUT_SECONDS
             )
             deadline = time.monotonic() + timeout
@@ -256,16 +284,16 @@ class Chips:
         return self._live is not None and self._live.send is send
 
     def start(
-        self, row: dict[str, Any], log: Path
+        self, row: dict[str, Any], log: Path, device: Device | None = None
     ) -> tuple[subprocess.Popen[bytes], str, ExitStack]:
-        """Stop any live server, lease chips for `row`, and start SGLang logging to `log`."""
+        """Stop any live server, lease or use `device`, and start SGLang logging to `log`."""
         from sglang.srt.utils.network import get_free_port
 
         self.stop()
         flags = list(row.get("flags", []))
         stack = ExitStack()
         try:
-            device = stack.enter_context(Device.open(chips_for_flags(flags)))
+            device = device or stack.enter_context(Device.open(chips_for_flags(flags)))
             embedding = row["task"] == "embedding"
             pooling = embedding or row["task"] == "classification"
             encoder = row["task"] == "encoder"
@@ -278,7 +306,7 @@ class Chips:
                         "sglang.launch_server",
                         "--model-path",
                         row["id"],
-                        *(["--revision", row["revision"]] if "revision" in row else []),
+                        *(["--revision", row["revision"]] if row.get("revision") else []),
                         *(["--is-embedding"] if pooling else []),
                         # SGLang serves `dimensions` only for Matryoshka embeddings, and its
                         # `--language-model-only` refuses most multimodal architectures, so a
@@ -286,7 +314,7 @@ class Chips:
                         "--json-model-override-args",
                         json.dumps(
                             {}
-                            if encoder
+                            if encoder or row.get("multimodal")
                             else {"is_matryoshka": True}
                             if embedding
                             else {"language_model_only": True}
@@ -295,9 +323,9 @@ class Chips:
                         *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
                         # Small budgets prefill prompts in chunks and batch two requests.
                         "--context-length",
-                        "128",
+                        str(row.get("context_length", 128)),
                         "--chunked-prefill-size",
-                        "32",
+                        str(row.get("chunked_prefill_size", 32)),
                         "--max-running-requests",
                         "2",
                         "--host",
@@ -369,6 +397,105 @@ class Server:
 
     def __call__(self, path: str, body: Mapping[str, object] | None = None) -> HTTPResponse:
         return self._send(path, dict(body) if body is not None else None)
+
+
+@pytest.mark.parametrize(("field", "media", "text"), MEDIA_REQUESTS)
+@pytest.mark.feature("Multimodal inputs (images, video, audio)")
+def test_gemma4_consumes_media_and_generates_text(
+    tmp_path_factory: pytest.TempPathFactory,
+    chips: Chips,
+    field: str,
+    media: str,
+    text: str,
+) -> None:
+    """A real Gemma 4 decoder step consumes each media input and returns a token."""
+    with chips.serve(tmp_path_factory, GEMMA4_MEDIA) as send:
+        with send(
+            "/generate",
+            {
+                "text": text,
+                field: media,
+                "sampling_params": {"temperature": 0, "max_new_tokens": 1, "ignore_eos": True},
+            },
+            timeout=600,
+        ) as response:
+            result = json.load(response)
+
+    assert len(result["output_ids"]) == 1
+
+
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.feature("Multimodal inputs (images, video, audio)")
+def test_gemma4_epd_producer_rows_reach_language_only_consumer(
+    tmp_path_factory: pytest.TempPathFactory, chips: Chips
+) -> None:
+    """EPD transfers each Gemma media modality to the engine-backed language-only decoder."""
+    encoder_log = tmp_path_factory.mktemp("sglang-epd-encoder") / "server.log"
+    consumer_log = tmp_path_factory.mktemp("sglang-epd-consumer") / "server.log"
+    encoder = GEMMA4_MEDIA | {
+        "task": "encoder",
+        "flags": ["--encoder-only", "--encoder-transfer-backend", "zmq_to_scheduler"],
+    }
+    consumer_flags = ["--language-only", "--encoder-transfer-backend", "zmq_to_scheduler"]
+    consumer = GEMMA4_MEDIA | {"flags": consumer_flags}
+
+    def wait_ready(process: subprocess.Popen[bytes], url: str, log: Path) -> None:
+        deadline = time.monotonic() + ENCODER_START_TIMEOUT_SECONDS
+        while True:
+            if process.poll() is not None or time.monotonic() >= deadline:
+                pytest.fail(f"SGLang EPD server did not start; see {log}")
+            try:
+                with urlopen(url + "/health", timeout=1) as response:
+                    if response.status == 200:
+                        return
+            except OSError:
+                time.sleep(0.1)
+
+    with Device.open(2) as lease:
+        encoder_device = Device((lease.chips[0],))
+        consumer_device = Device((lease.chips[1],))
+        encoder_process: subprocess.Popen[bytes] | None = None
+        consumer_process: subprocess.Popen[bytes] | None = None
+        encoder_stack = ExitStack()
+        consumer_stack = ExitStack()
+        try:
+            encoder_process, encoder_url, encoder_stack = chips.start(
+                encoder, encoder_log, encoder_device
+            )
+            consumer_flags.extend(["--encoder-urls", encoder_url])
+            consumer_process, consumer_url, consumer_stack = chips.start(
+                consumer, consumer_log, consumer_device
+            )
+            wait_ready(encoder_process, encoder_url, encoder_log)
+            wait_ready(consumer_process, consumer_url, consumer_log)
+            for field, media, text in MEDIA_REQUESTS:
+                with urlopen(
+                    Request(
+                        consumer_url + "/generate",
+                        data=json.dumps(
+                            {
+                                "text": text,
+                                field: media,
+                                "sampling_params": {
+                                    "temperature": 0,
+                                    "max_new_tokens": 1,
+                                    "ignore_eos": True,
+                                },
+                            }
+                        ).encode(),
+                        headers={"Content-Type": "application/json"},
+                    ),
+                    timeout=600,
+                ) as response:
+                    result = json.load(response)
+                assert len(result["output_ids"]) == 1
+        finally:
+            if consumer_process is not None:
+                chips.end(consumer_process)
+            if encoder_process is not None:
+                chips.end(encoder_process)
+            consumer_stack.close()
+            encoder_stack.close()
 
 
 @pytest.fixture(scope="module")

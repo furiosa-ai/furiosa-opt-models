@@ -1,11 +1,12 @@
-//! Gemma 4's dense text function: a scaled token embedding, sliding and full attention layers
-//! interleaved in checkpoint order, and a softcapped tied vocabulary head.
+//! Gemma 4's served text function: a scaled token embedding, sliding and full attention layers
+//! interleaved in checkpoint order, and a pass-streamed softcapped greedy head.
 //!
 //! - A size is a [`decoder::Geometry`] of the model axes with the sliding group first, and the
 //!   projection forms are [`decoder::Projections`]; every default is the served 12B checkpoint,
 //!   whose axes this module declares.
 
 use crate::Sequential;
+use crate::load::{Checkpoint, Context as LoadContext, Load, LoadError, Named};
 use crate::models::Family;
 use crate::models::config::decoder::Language;
 use crate::models::config::{
@@ -15,70 +16,591 @@ use crate::models::config::{
 use crate::models::decoder::{
     self, Attention, Declaration, Forms, Requirement, Rotation, Shape, form,
 };
-use crate::modules::attention;
+use crate::modules::attention::{self, key_value};
+use crate::modules::language::Cap;
 use crate::modules::{language, multimodal, transformer};
 use crate::ops::attention::gqa::Cache;
 use crate::ops::embedding;
-use crate::ops::index::scatter::Scatter;
+use crate::ops::index::scatter::{self, Scatter};
 use crate::ops::index::table::History;
-use crate::ops::linear::Affine;
-use crate::ops::normalization::{RmsNorm, UnitRmsNorm};
+use crate::ops::linear::stream::{self, Logits};
+use crate::ops::linear::{Affine, Groups, MappedOutput, OutputMapping};
+use crate::ops::normalization::{Chunk, RmsNorm, Spread, UnitRmsNorm};
 use crate::ops::pointwise::activation::NewGelu;
-use crate::ops::pointwise::activation::Tanh;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply;
-use crate::tensor::cache::Blocks;
-use crate::tensor::scalar::Value;
-use crate::{Branch, Then};
+use crate::tensor::axis::Single;
+use crate::tensor::cache::{Blocks, Layer};
+use crate::tensor::live::{Live, Spill};
+use crate::tensor::mapping::Rows as Layout;
+use crate::tensor::memory::alias;
+use crate::tensor::scalar::{self, Value};
+use crate::{Branch, Module, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData, num::NonZeroUsize};
 
-/// Scaled embedding, `S` sliding and `F` full attention layers in order `O`, final norm and
-/// softcapped vocabulary logits, at geometry `G` with projection forms `P`.
-pub type Model<
-    G = Sizes,
-    P = Quantized,
-    const S: usize = SLIDING,
-    const F: usize = FULL,
-    const O: &'static [Branch] = ORDER,
-> = Gemma4ForCausalLM<
-    Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, P>,
-    decoder::Position<<G as Shape>::First>,
-    decoder::Attend<<G as Shape>::First, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::First>,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::Second, P>,
-    decoder::Position<<G as Shape>::Second>,
-    decoder::Attend<<G as Shape>::Second, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::Second>,
-    Scatter,
-    (),
-    decoder::FeedForward<P, <G as Shape>::Hidden, <G as Shape>::Intermediate, NewGelu>,
-    RmsNorm<<G as Shape>::Hidden>,
-    add::Add,
-    Scale,
-    Head<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
-    S,
-    F,
-    O,
->;
+type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
+type HeadSlices<Rows, Heads> = m![{ Layout<Rows>::Lanes } # 8, Heads # 8, 1 # 4];
+type QueryClusters<Queries> = m![Queries / 8];
+type QueryHeadSlices<Rows, Queries> = m![{ Layout<Rows>::Lanes } # 8, Queries % 8, 1 # 4];
+type HeadRowElements<Rows> = m![{ Groups<Rows> }, Single];
+type HeadElements<Rows, Head> = m![{ HeadRowElements<Rows> }, Head];
 
-/// Scaled embedding and interleaved decoder layers followed by final RMS normalization.
-pub type Body<
-    G = Sizes,
-    P = Quantized,
-    const S: usize = SLIDING,
-    const F: usize = FULL,
-    const O: &'static [Branch] = ORDER,
-> = Model<G, P, S, F, O>::Body;
+/// The query projection's cluster, slice and element ownership, selected at its output landing.
+pub struct QueryProjectionMap<Queries, Head>(PhantomData<fn() -> (Queries, Head)>);
+
+impl<Rows: AxisName, Queries: AxisName, Head: AxisName, Out: AxisName> OutputMapping<Rows, Out>
+    for QueryProjectionMap<Queries, Head>
+{
+    const VALIDATE: () = assert!(Out::SIZE == Queries::SIZE * Head::SIZE);
+
+    type Clusters = QueryClusters<Queries>;
+    type Slices = QueryHeadSlices<Rows, Queries>;
+    type Elements = HeadElements<Rows, Head>;
+}
+
+/// Gemma 4's greedy language head, applying the checkpoint softcap before argmax.
+/// Served embedding and interleaved decoder layers followed by final RMS normalization.
+pub type Body = Served::Body;
 
 /// Token lookup scaled by the factor its configuration fixes.
-pub type Embedding<Vocabulary, Hidden> = Then<embedding::Embedding<Vocabulary, Hidden>, Scale>;
+pub type Embedding<Vocabulary, Hidden> =
+    Then<embedding::Embedding<Vocabulary, Hidden>, EmbeddingScale>;
 
-type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
+pub type ServedHead<Vocabulary, Hidden> = language::Greedy<
+    Hidden,
+    Vocabulary,
+    Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, HbmTensor<f32, Chip, m![Vocabulary]>>,
+    crate::ops::reduction::Argmax<Vocabulary>,
+    Softcap,
+>;
+
+/// Gemma 4's served decoder, with media-row replacement and a pass-streamed greedy head.
+pub type Served = Gemma4ForCausalLM<
+    Named<
+        "embed_tokens",
+        OverrideEmbedding<Embedding<<Sizes as Shape>::Vocabulary, <Sizes as Shape>::Hidden>>,
+    >,
+    Qkv<<Sizes as Shape>::Hidden, <Sizes as Shape>::Queries, <Sizes as Shape>::First, Quantized>,
+    decoder::Position<<Sizes as Shape>::First>,
+    decoder::Attend<<Sizes as Shape>::First, UNSCALED>,
+    decoder::Output<Quantized, <Sizes as Shape>::Hidden, <Sizes as Shape>::First>,
+    Qkv<<Sizes as Shape>::Hidden, <Sizes as Shape>::Queries, <Sizes as Shape>::Second, Quantized>,
+    decoder::Position<<Sizes as Shape>::Second>,
+    attention::SingleKvWindowed<UNSCALED, <<Sizes as Shape>::Second as Attention>::Groups>,
+    decoder::Output<Quantized, <Sizes as Shape>::Hidden, <Sizes as Shape>::Second>,
+    CacheWrite,
+    key_value::Windowed<<<Sizes as Shape>::First as Attention>::Groups>,
+    key_value::Windowed<<<Sizes as Shape>::Second as Attention>::Groups>,
+    decoder::FeedForward<
+        Quantized,
+        <Sizes as Shape>::Hidden,
+        <Sizes as Shape>::Intermediate,
+        NewGelu,
+    >,
+    RmsNorm<<Sizes as Shape>::Hidden>,
+    add::Add,
+    Named<"layer_scalar", Scale>,
+    ServedHead<<Sizes as Shape>::Vocabulary, <Sizes as Shape>::Hidden>,
+    SLIDING,
+    FULL,
+    ORDER,
+>;
+
+/// Materializes projected K/V rows, then writes only the live rows to this layer's cache slots.
+#[derive(DeviceSend, Load, crate::tensor::memory::residency::Residency)]
+pub struct CacheWrite;
+
+impl<'s, 'b, 'k, 'w, Rows, Heads, Head, Key, Value, Env>
+    Module<
+        (
+            &'b mut Blocks<Heads, Head>,
+            &'w HbmTensor<i32, Chip, m![Rows]>,
+            (&'k Live<Key, Rows>, &'k Live<Value, Rows>),
+        ),
+        Env,
+        &'s mut (),
+    > for CacheWrite
+where
+    Rows: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    (
+        HbmTensor<bf16, Chip, m![Rows, Heads, Head]>,
+        HbmTensor<bf16, Chip, m![Rows, Heads, Head]>,
+    ): for<'r> Spill<Device, (&'r Live<Key, Rows>, &'r Live<Value, Rows>), usize>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Env,
+        _: &'s mut (),
+        (blocks, slot, (key, value)): (
+            &'b mut Blocks<Heads, Head>,
+            &'w HbmTensor<i32, Chip, m![Rows]>,
+            (&'k Live<Key, Rows>, &'k Live<Value, Rows>),
+        ),
+    ) {
+        let mut pair = (HbmTensor::new(), HbmTensor::new());
+        pair.spill(&mut *device, (key, value), 0);
+        let (keys, values) = pair;
+        crate::Op::forward(
+            &Scatter,
+            device,
+            scatter::Rows {
+                pair: (&keys, &values),
+                slot,
+                rows: key.with(()),
+                pool: Layer { blocks, entry: 0 },
+            },
+        );
+    }
+}
+
+impl<
+    'r,
+    Rows: AxisName,
+    Reach: AxisName,
+    KvHeads: AxisName,
+    QueryGroups: AxisName,
+    Queries: AxisName,
+    Head: AxisName,
+>
+    Spill<
+        furiosa_opt_std::prelude::Device,
+        &'r Live<
+            DmTensor<
+                bf16,
+                Chip,
+                QueryClusters<Queries>,
+                QueryHeadSlices<Rows, Queries>,
+                HeadElements<Rows, Head>,
+            >,
+            Rows,
+        >,
+        usize,
+    > for HbmTensor<bf16, Chip, m![Reach, KvHeads, QueryGroups, Head]>
+{
+    fn spill(
+        &mut self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        rows: &'r Live<
+            DmTensor<
+                bf16,
+                Chip,
+                QueryClusters<Queries>,
+                QueryHeadSlices<Rows, Queries>,
+                HeadElements<Rows, Head>,
+            >,
+            Rows,
+        >,
+        _: usize,
+    ) {
+        const {
+            assert!(Rows::SIZE == Reach::SIZE);
+            assert!(Queries::SIZE == KvHeads::SIZE * QueryGroups::SIZE);
+        }
+        spill_head_rows(device, rows, self);
+    }
+}
+
+impl<'r, Rows: AxisName, Reach: AxisName, Heads: AxisName, Head: AxisName>
+    Spill<
+        furiosa_opt_std::prelude::Device,
+        (
+            &'r Live<
+                DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Heads>, HeadElements<Rows, Head>>,
+                Rows,
+            >,
+            &'r Live<
+                DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Heads>, HeadElements<Rows, Head>>,
+                Rows,
+            >,
+        ),
+        usize,
+    >
+    for (
+        HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+        HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+    )
+{
+    fn spill(
+        &mut self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        (keys, values): (
+            &'r Live<
+                DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Heads>, HeadElements<Rows, Head>>,
+                Rows,
+            >,
+            &'r Live<
+                DmTensor<bf16, Chip, m![1 # 2], HeadSlices<Rows, Heads>, HeadElements<Rows, Head>>,
+                Rows,
+            >,
+        ),
+        _: usize,
+    ) {
+        const {
+            assert!(Rows::SIZE == Reach::SIZE);
+        }
+        spill_head_rows(device, keys, &mut self.0);
+        spill_head_rows(device, values, &mut self.1);
+    }
+}
+
+/// A loadable Gemma 4 text model: its body under `model.language_model`, then the tied greedy head.
+#[derive(DeviceSend, Load)]
+pub struct ForCausalLM {
+    pub model: Named<"language_model", Served::Body>,
+    #[load(tied = "model.language_model.embed_tokens")]
+    pub lm_head: Served::Head,
+}
+
+impl crate::models::Implements for ForCausalLM {
+    const SIZE: &'static str = "12B";
+    const CLASS: crate::models::Class = crate::models::Class {
+        family: "gemma4",
+        name: "ForCausalLM",
+    };
+
+    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
+        Config::<Sizes, Quantized, SLIDING, FULL, ORDER>::parse(source.config())
+            .map_err(config_load_error)?;
+        Ok("")
+    }
+}
+
+/// Token embedding scale, derived from the checkpoint's hidden width.
+#[derive(DeviceSend)]
+pub struct EmbeddingScale(Scale);
+
+impl<'a> Load<&'a Checkpoint> for EmbeddingScale
+where
+    HbmTensor<f32, Chip, m![1 # 8]>: Load<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+{
+    fn load(context: &mut LoadContext<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let (_, hidden) =
+                cx.config("text_config", |cx| cx.config_number(from, "hidden_size"))?;
+            let factor = bf16::from_f32((hidden as f32).sqrt()).to_f32();
+            let host: HostTensor<f32, m![{ Chip }, { m![1 # 8] }]> =
+                HostTensor::from_vec([factor, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            cx.field("0", "", |cx| {
+                cx.field("0", "", |cx| {
+                    Load::load(cx, host).map(|factor| Self(multiply::Scale(factor)))
+                })
+            })
+        })
+    }
+}
+
+impl<I> crate::Op<I> for EmbeddingScale
+where
+    Scale: crate::Op<I>,
+{
+    type Output = <Scale as crate::Op<I>>::Output;
+
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
+        crate::Op::forward(&self.0, device, input)
+    }
+}
+
+/// Gemma 4's final logit softcap, with the reciprocal and cap derived from `text_config`.
+#[derive(DeviceSend)]
+pub struct Softcap {
+    reciprocal: Scale,
+    cap: Scale,
+}
+
+impl<'a> Load<&'a Checkpoint> for Softcap
+where
+    HbmTensor<f32, Chip, m![1 # 8]>: Load<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+{
+    fn load(context: &mut LoadContext<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let (_, configured_cap) = cx.config("text_config", |cx| {
+                cx.config_number(from, "final_logit_softcapping")
+            })?;
+            let cap = configured_cap as f32;
+            let reciprocal = 1.0_f32 / cap;
+            if cap <= 0.0
+                || !cap.is_finite()
+                || reciprocal <= 0.0
+                || !reciprocal.is_finite()
+            {
+                return Err(LoadError::InvalidData {
+                    name: "config.json:text_config.final_logit_softcapping".into(),
+                    reason: format!(
+                        "{configured_cap} must be positive and finite as f32, with a positive finite reciprocal"
+                    ),
+                });
+            }
+            let factor = |value: f32, field: &'static str, cx: &mut LoadContext<'_>| {
+                let host: HostTensor<f32, m![{ Chip }, { m![1 # 8] }]> =
+                    HostTensor::from_vec([value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                cx.field(field, field, |cx| Load::load(cx, host).map(multiply::Scale))
+            };
+            Ok(Self {
+                reciprocal: factor(reciprocal, "reciprocal", cx)?,
+                cap: factor(cap, "cap", cx)?,
+            })
+        })
+    }
+}
+
+/// The two softcap scalars placed in the vocabulary pass registers.
+#[derive(DeviceSend)]
+struct SoftcapRegisters<Hidden: AxisName, Vocabulary: AxisName> {
+    reciprocal: VrfTensor<
+        f32,
+        Chip,
+        stream::Cluster<Vocabulary>,
+        stream::Reduced<Hidden, Vocabulary>,
+        m![1 # 8],
+    >,
+    cap: VrfTensor<
+        f32,
+        Chip,
+        stream::Cluster<Vocabulary>,
+        stream::Reduced<Hidden, Vocabulary>,
+        m![1 # 8],
+    >,
+}
+
+impl Softcap {
+    /// Place the cap scalars once before the pass stream begins.
+    fn to_vrf<Hidden: AxisName, Vocabulary: AxisName>(
+        &self,
+        device: &mut Device,
+    ) -> SoftcapRegisters<Hidden, Vocabulary> {
+        type Placed<Hidden, Vocabulary> = DmTensor<
+            f32,
+            Chip,
+            stream::Cluster<Vocabulary>,
+            stream::Reduced<Hidden, Vocabulary>,
+            m![1 # 8],
+        >;
+        let reciprocal: Placed<Hidden, Vocabulary> = self.reciprocal.0.to_dm(&mut device.tdma);
+        let cap: Placed<Hidden, Vocabulary> = self.cap.0.to_dm(&mut device.tdma);
+        SoftcapRegisters {
+            reciprocal: scalar::register(device, &reciprocal),
+            cap: scalar::register(device, &cap),
+        }
+    }
+}
+
+/// Apply the Gemma cap to each transient vocabulary pass before argmax sees it.
+impl<Hidden: AxisName, Vocabulary: AxisName, Rows: AxisName>
+    crate::Op<&Logits<Hidden, Vocabulary, Rows>> for SoftcapRegisters<Hidden, Vocabulary>
+{
+    type Output = Logits<Hidden, Vocabulary, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        logits: &Logits<Hidden, Vocabulary, Rows>,
+    ) -> Self::Output {
+        type Time<Hidden, Vocabulary, Rows> =
+            m![Vocabulary % ({ stream::PassRows<Hidden, Vocabulary> }), { Groups<Rows> }];
+        type Lanes<Rows> = m![{ Layout<Rows>::Lanes } # 8];
+        device
+            .main
+            .begin(logits.view())
+            .fetch::<Time<Hidden, Vocabulary, Rows>, Lanes<Rows>>()
+            .collect::<Time<Hidden, Vocabulary, Rows>, Lanes<Rows>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![
+                Vocabulary % ({ stream::PassRows<Hidden, Vocabulary> }),
+                { Groups<Rows> },
+                { Layout<Rows>::Lanes } # 8 / 4
+            ], m![{ Layout<Rows>::Lanes } # 8 % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &self.reciprocal)
+            .vector_fp_unary(FpUnaryOp::Tanh)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &self.cap)
+            .vector_widen_concat::<Time<Hidden, Vocabulary, Rows>, Lanes<Rows>>()
+            .vector_final()
+            .commit_trim::<Lanes<Rows>>()
+            .commit()
+    }
+}
+
+/// Stream Gemma logits through softcap without materializing the full vocabulary.
+impl<Hidden: AxisName, Vocabulary: AxisName> Cap<Hidden, Vocabulary> for Softcap {
+    fn project<Rows: AxisName>(
+        &self,
+        device: &mut Device,
+        (projection, input): (
+            &Affine<
+                &HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>,
+                stream::Columns<Hidden, Vocabulary, f32>,
+            >,
+            &crate::ops::normalization::Spread<Hidden, Rows>,
+        ),
+        mut push: impl FnMut(&mut Device, &Logits<Hidden, Vocabulary, Rows>, usize),
+    ) {
+        let cap = self.to_vrf::<Hidden, Vocabulary>(device);
+        let capped = |device: &mut Device, logits: &Logits<Hidden, Vocabulary, Rows>, pass| {
+            let logits = crate::Op::forward(&cap, device, logits);
+            push(device, &logits, pass);
+        };
+        crate::Op::forward(projection, device, (input, capped));
+    }
+}
+
+/// Token IDs plus already projected media rows to replace at their call-row offsets.
+pub struct OverrideInput<'a, Rows: AxisName, Hidden: AxisName> {
+    tokens: embedding::Ids<Rows>,
+    /// Host-validated `[total source rows, span count, (target row, packed-source start)*]` table.
+    descriptors: HbmTensor<i32, Chip, m![ReplacementWords]>,
+    payload: &'a HbmBuffer,
+    axes: PhantomData<fn() -> Hidden>,
+}
+
+/// The served Gemma call has 64 compiled rows, so disjoint nonempty spans can number at most 64.
+const MAX_MEDIA_REPLACEMENTS: usize = language::MAX_EMBEDDING_OVERRIDES;
+type ReplacementWords = crate::tensor::axis::Rows<{ 2 + 2 * MAX_MEDIA_REPLACEMENTS }>;
+
+impl<Rows: AxisName, Hidden: AxisName> furiosa_opt_std::runtime::DeviceSend
+    for OverrideInput<'_, Rows, Hidden>
+{
+    fn prepare(&self, device: &BindingDevice) -> Result<(), furiosa_opt_std::Error> {
+        self.tokens.prepare(device)?;
+        self.descriptors.prepare(device)?;
+        self.payload.prepare(device)
+    }
+
+    fn arguments<'a>(
+        &'a self,
+        access: furiosa_opt_std::runtime::Access,
+        bind: &mut furiosa_opt_std::runtime::Bind<'a, '_>,
+    ) -> Result<(), furiosa_opt_std::Error> {
+        self.tokens.arguments(access, bind)?;
+        self.descriptors.arguments(access, bind)?;
+        self.payload.arguments(access, bind)
+    }
+}
+
+impl<'a, Rows: AxisName, Hidden: AxisName> OverrideInput<'a, Rows, Hidden> {
+    /// A call's token IDs, one shared packed media payload, and its staged span descriptors.
+    ///
+    /// # Safety
+    /// The device entry reads the descriptor and payload without validating their contents. The
+    /// descriptor must use the fixed `ReplacementWords` layout, `Rows::SIZE` must be 64, and its
+    /// total source rows and span count must be at most 64. Active entries must form a prefix of
+    /// nonempty, pairwise-disjoint target ranges within `Rows`; their source starts must describe
+    /// contiguous rows in `payload`, starting at zero and ending at the header's total. `payload`
+    /// must contain at least the total number of BF16 rows of `Hidden` width. Violating these
+    /// conditions can make device transfers read or write outside the buffers.
+    pub unsafe fn new(
+        tokens: embedding::Ids<Rows>,
+        descriptor_buffer: HbmBuffer,
+        payload: &'a HbmBuffer,
+    ) -> io::Result<Self> {
+        let descriptors = alias::<i32, Chip, m![ReplacementWords]>(&descriptor_buffer, ..)
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            tokens,
+            descriptors,
+            payload,
+            axes: PhantomData,
+        })
+    }
+}
+
+/// Gemma 4's token embedding with preprojected media rows copied over placeholder embeddings.
+#[derive(DeviceSend)]
+pub struct OverrideEmbedding<Embedding>(pub Embedding);
+
+impl<'a, Embedding: Load<&'a Checkpoint>> Load<&'a Checkpoint> for OverrideEmbedding<Embedding> {
+    fn load(context: &mut LoadContext<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        Embedding::load(context, from).map(Self)
+    }
+}
+
+/// Embed all call tokens, then replace complete rows from encoder buffers in decoder memory.
+impl<'c, Rows, Hidden, Embedding, Env>
+    Module<(&'c OverrideInput<'c, Rows, Hidden>, Live<(), Rows>), Env, &mut ()>
+    for OverrideEmbedding<Embedding>
+where
+    Rows: AxisName,
+    Hidden: AxisName,
+    Env: Copy,
+    Embedding: for<'s> Module<
+            (&'c embedding::Ids<Rows>, Live<(), Rows>),
+            Env,
+            &'s mut ((), ()),
+            Output = Live<Spread<Hidden, Rows>, Rows>,
+        >,
+{
+    type Output = Live<Spread<Hidden, Rows>, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        (input, live): (&'c OverrideInput<'c, Rows, Hidden>, Live<(), Rows>),
+    ) -> Self::Output {
+        let embedded = self
+            .0
+            .forward(device, env, &mut ((), ()), (&input.tokens, live));
+        let live = embedded.with(());
+        let mut hidden = embedded.into_value();
+        let row_bytes = Hidden::SIZE * size_of::<bf16>();
+        let total_source_rows = replacement_descriptor::<Rows>(&input.descriptors, 0);
+        if total_source_rows > 0 {
+            let span_count = replacement_descriptor::<Rows>(&input.descriptors, 1);
+            for index in 0..span_count {
+                let offset = replacement_descriptor::<Rows>(&input.descriptors, 2 + 2 * index);
+                let source_start =
+                    replacement_descriptor::<Rows>(&input.descriptors, 3 + 2 * index);
+                let source_stop = if index + 1 < span_count {
+                    replacement_descriptor::<Rows>(&input.descriptors, 5 + 2 * index)
+                } else {
+                    total_source_rows
+                };
+                let count = source_stop - source_start;
+                let bulk = count / 8 * 8;
+                for tile in 0..Rows::SIZE / 8 {
+                    if tile < count / 8 {
+                        let row = tile * 8;
+                        let source = HbmTensorView::<bf16, Chip, m![8, Hidden]>::new(
+                            input.payload,
+                            (source_start + row) * row_bytes,
+                        );
+                        let target = hidden.view_mut().tile::<m![Rows], 8, m![
+                            Rows = 8 #{!} Rows,
+                            Hidden % ({ Symbol<Chunk<Hidden>> })
+                        ]>(offset + row);
+                        source.to_dm_view(&mut device.tdma, target);
+                    }
+                }
+                for tail in 0..8 {
+                    if tail < count % 8 {
+                        let row = bulk + tail;
+                        let source = HbmTensorView::<bf16, Chip, m![1, Hidden]>::new(
+                            input.payload,
+                            (source_start + row) * row_bytes,
+                        );
+                        let target = hidden.view_mut().tile::<m![Rows], 1, m![
+                            Rows = 1 #{!} Rows,
+                            Hidden % ({ Symbol<Chunk<Hidden>> })
+                        ]>(offset + row);
+                        source.to_dm_view(&mut device.tdma, target);
+                    }
+                }
+            }
+        }
+        live.with(hidden)
+    }
+}
 
 type Chip = m![1];
+type BindingDevice =
+    <furiosa_opt_std::runtime::CurrentBackend as furiosa_opt_std::backend::Runtime>::Device;
 
 /// Normalized queries and keys make scores need no multiplier.
 const UNSCALED: usize = 1.0_f32.to_bits() as usize;
@@ -86,13 +608,12 @@ const UNSCALED: usize = 1.0_f32.to_bits() as usize;
 /// Group `A`'s query, key and value projections into heads: queries and keys normalized by learned
 /// gains, values by unit gain.
 pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
-    decoder::NormalizedHeads<
+    QueryHeads<
         <P as Forms>::Query,
         Hidden,
         <A as Attention>::QueryWidth,
         Queries,
         <A as Attention>::Head,
-        RmsNorm<<A as Attention>::Head>,
     >,
     decoder::NormalizedHeads<
         <P as Forms>::Key,
@@ -112,9 +633,11 @@ pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
     >,
 >;
 
-/// Tied vocabulary projection whose logits `z` become `c * tanh(z / c)`.
-pub type Head<Vocabulary, Hidden> =
-    Then<Then<Then<Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>, Scale>, Tanh>, Scale>;
+/// Queries land directly in their cluster and head-slice layout before per-head normalization.
+type QueryHeads<F, Hidden, Width, Queries, Head> = Then<
+    MappedOutput<decoder::Projection<F, Hidden, Width>, QueryProjectionMap<Queries, Head>>,
+    RmsNorm<Head>,
+>;
 
 /// Token id, semantic attention context and writable sliding/full layer-cache arrays.
 pub type Context<
@@ -248,33 +771,6 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
     for Config<G, P, S, F, O>
 {
     type Hf = Hf<G>;
-}
-
-impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Branch]> decoder::Paired
-    for Config<G, P, S, F, O>
-{
-    type Model<CacheScalar: Scalar> =
-        decoder::Interleaved<G, S, F, CacheScalar, Model<G, P, S, F, O>>;
-
-    type First = <Sliding<G> as Attention>::Rotated;
-    type Second = <Full<G> as Attention>::Rotated;
-
-    fn positions(&self) -> usize {
-        self.positions
-    }
-
-    fn groups(&self) -> ((Bound<Sliding<G>>, usize), (Bound<Full<G>>, usize)) {
-        let (sliding, full) = self.rotary.clone();
-        ((sliding, self.window), (full, self.positions))
-    }
-
-    fn constants(&self) -> decoder::Constants {
-        decoder::Constants {
-            embedding: Some(self.embedding),
-            softcap: Some(self.softcap),
-            ..Default::default()
-        }
-    }
 }
 
 /// The sliding attention group of geometry `G`.
@@ -517,7 +1013,8 @@ pub type Gemma4ForConditionalGeneration<
     FullAttend,
     FullProject,
     Write,
-    Read,
+    SlidingRead,
+    FullRead,
     Mlp,
     Norm,
     Add,
@@ -557,7 +1054,7 @@ pub type Gemma4ForConditionalGeneration<
                 SlidingQkv,
                 SlidingPosition,
                 Write,
-                Read,
+                SlidingRead,
                 SlidingAttend,
                 SlidingProject,
             >,
@@ -569,7 +1066,7 @@ pub type Gemma4ForConditionalGeneration<
     >; SLIDING_LAYERS],
     [Then<
         transformer::SandwichNorm<
-            attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
+            attention::Cached<FullQkv, FullPosition, Write, FullRead, FullAttend, FullProject>,
             Mlp,
             Norm,
             Add,
@@ -595,7 +1092,8 @@ pub type Gemma4ForCausalLM<
     FullAttend,
     FullProject,
     Write,
-    Read,
+    SlidingRead,
+    FullRead,
     Mlp,
     Norm,
     Add,
@@ -612,7 +1110,7 @@ pub type Gemma4ForCausalLM<
                 SlidingQkv,
                 SlidingPosition,
                 Write,
-                Read,
+                SlidingRead,
                 SlidingAttend,
                 SlidingProject,
             >,
@@ -624,7 +1122,7 @@ pub type Gemma4ForCausalLM<
     >; SLIDING_LAYERS],
     [crate::Then<
         transformer::SandwichNorm<
-            attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
+            attention::Cached<FullQkv, FullPosition, Write, FullRead, FullAttend, FullProject>,
             Mlp,
             Norm,
             Add,
@@ -636,12 +1134,179 @@ pub type Gemma4ForCausalLM<
     ORDER,
 >;
 
+/// Classify an error from Gemma 4 config parsing for a model load boundary.
+///
+/// `error` is returned by [`Config::parse`]. Unsupported compiled configurations remain distinct
+/// from malformed configuration data.
+#[doc(hidden)]
+pub fn config_load_error(error: io::Error) -> LoadError {
+    let name = "config.json:text_config".into();
+    let reason = error.to_string();
+    match error.kind() {
+        io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
+        _ => LoadError::InvalidData { name, reason },
+    }
+}
+
+/// Read one bounded replacement value from the HBM descriptor table as a device loop scalar.
+fn replacement_descriptor<Rows: AxisName>(
+    descriptors: &HbmTensor<i32, Chip, m![ReplacementWords]>,
+    word: usize,
+) -> usize {
+    let value = descriptors
+        .view()
+        .tile::<m![ReplacementWords], 1, m![ReplacementWords = 1 # ReplacementWords]>(word);
+    // SAFETY: the tile is one contiguous i32 in a read-only descriptor table; the alias writes
+    // nowhere and stays within its selected one-word view.
+    unsafe { value.alias::<Chip, m![Single]>() }.extent::<m![Rows]>()
+}
+
+fn validate_override_ranges(ranges: &mut [std::ops::Range<usize>]) -> io::Result<()> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "embedding override rows overlap",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_replacement_count(count: usize) -> io::Result<()> {
+    if count <= MAX_MEDIA_REPLACEMENTS {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "media replacement count exceeds the 64-row Gemma envelope",
+        ))
+    }
+}
+
+fn override_range(
+    offset: usize,
+    count: usize,
+    capacity: usize,
+) -> io::Result<std::ops::Range<usize>> {
+    offset
+        .checked_add(count)
+        .filter(|&end| end <= capacity)
+        .map(|end| offset..end)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedding override rows lie outside the call envelope",
+            )
+        })
+}
+
+fn override_rows(
+    hidden_width: usize,
+    source_width: usize,
+    source_bytes: usize,
+) -> io::Result<usize> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "embedding overrides are BF16 rows of the model width",
+        )
+    };
+    if source_width != hidden_width {
+        return Err(invalid());
+    }
+    let row_bytes = hidden_width
+        .checked_mul(size_of::<bf16>())
+        .ok_or_else(|| io::Error::other("embedding row size overflows usize"))?;
+    if row_bytes == 0 || source_bytes == 0 || source_bytes % row_bytes != 0 {
+        return Err(invalid());
+    }
+    Ok(source_bytes / row_bytes)
+}
+
+/// Store a projected live tile in its row-major cache place without gathering the full envelope.
+fn spill_head_rows<
+    Rows: AxisName,
+    Reach: AxisName,
+    Space: M,
+    Cluster: M,
+    Slice: M,
+    Head: AxisName,
+    Destination: M,
+>(
+    device: &mut furiosa_opt_std::prelude::Device,
+    source: &Live<DmTensor<bf16, Space, Cluster, Slice, HeadElements<Rows, Head>>, Rows>,
+    target: &mut HbmTensor<bf16, Space, m![Reach, { Destination }]>,
+) {
+    const {
+        assert!(Rows::SIZE == Reach::SIZE);
+    }
+    // Keep the projected DM mapping intact: its feature axes may span Cluster and Slice as well
+    // as Element. Cache destinations are contiguous row-major feature mappings.
+    source.cover::<crate::tensor::axis::Lanes<Rows>, _>(
+        &mut (device, source.value(), target),
+        (
+            |(device, source, target)| {
+                source
+                    .view()
+                    .to_hbm_view(&mut device.tdma, target.view_mut());
+            },
+            |(device, source, target), group| {
+                let target = target
+                    .view_mut()
+                    .tile::<Layout<Rows>::Groups, 1, Layout<Rows>::GroupMut<Destination>>(group);
+                let source = source
+                    .view()
+                    .tile::<Layout<Rows>::Groups, 1, Layout<Rows>::Elements<m![Single, Head]>>(
+                        group,
+                    );
+                source.to_hbm_view(&mut device.tdma, target);
+            },
+            |(device, source, target), row| {
+                let target = target
+                    .view_mut()
+                    .tile::<m![Reach], 1, m![Reach = 1 #{!} Reach, { Destination }]>(row);
+                let source = source
+                    .view()
+                    .tile::<m![Rows], 1, m![Rows = 1 # Rows, Single, Head]>(row);
+                source.to_hbm_view(&mut device.tdma, target);
+            },
+        ),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::Family;
+    use crate::modules::language::Greedy;
     use crate::ops::attention::geometry::{QueryGroups, QueryWidth};
+    use crate::ops::index::scatter::Store;
+    use crate::ops::linear::Affine;
+    use crate::ops::reduction::Argmax;
     use crate::ops::rotary::PairFrequencies;
+    use crate::tests::DEVICE;
+
+    axes![
+        OracleHidden = 512,
+        OracleVocabulary = 256,
+        OracleRows = 8,
+        OverrideRows = 64
+    ];
+
+    type OracleHead<'a> = Greedy<
+        OracleHidden,
+        OracleVocabulary,
+        Affine<
+            &'a HbmTensor<bf16, Chip, m![OracleVocabulary, OracleHidden]>,
+            &'a HbmTensor<f32, Chip, m![OracleVocabulary]>,
+        >,
+        Argmax<OracleVocabulary, Chip, &'a HbmTensor<i32, Chip, m![OracleVocabulary]>>,
+        Softcap,
+    >;
+
+    type OracleEmbedding = embedding::Embedding<OracleVocabulary, OracleHidden>;
+    type OracleScaledEmbedding = Then<OracleEmbedding, EmbeddingScale>;
+    type OracleOverride = OverrideEmbedding<OracleScaledEmbedding>;
 
     axes![
         Heads2 = 2,
@@ -670,6 +1335,175 @@ mod tests {
     axes![Sixteen = 16];
 
     const ORDER: &[Branch] = &Branch::periodic::<6>(3);
+
+    /// Query heads are split between clusters and slices, retaining their flat HBM order.
+    #[test]
+    fn maps_sixteen_query_heads_across_two_clusters() {
+        type Queries = Heads16;
+        type QueryProjection = MappedOutput<
+            decoder::Projection<form::ChannelScaled, OracleHidden, QueryWidth<2048>>,
+            QueryProjectionMap<Queries, Head>,
+        >;
+        type ProjectionInput =
+            Live<DmTensor<bf16, Chip, m![1], m![1], m![OracleRows, OracleHidden]>, OracleRows>;
+        type QueryRows = Live<
+            DmTensor<
+                bf16,
+                Chip,
+                QueryClusters<Queries>,
+                QueryHeadSlices<OracleRows, Queries>,
+                HeadElements<OracleRows, Head>,
+            >,
+            OracleRows,
+        >;
+        type KeyRows = Live<
+            DmTensor<
+                bf16,
+                Chip,
+                m![1 # 2],
+                HeadSlices<OracleRows, Heads8>,
+                HeadElements<OracleRows, Head>,
+            >,
+            OracleRows,
+        >;
+        type RotaryInput<'a> = (
+            (QueryRows, KeyRows),
+            &'a crate::ops::rotary::Rotation<Head, Chip, OracleRows>,
+        );
+
+        fn assert_rotary_type<Op, Input, Output>()
+        where
+            Op: crate::Op<Input, Output = Output>,
+        {
+        }
+
+        assert_rotary_type::<QueryProjection, &ProjectionInput, QueryRows>();
+        assert_rotary_type::<RmsNorm<Head>, &QueryRows, QueryRows>();
+
+        assert_rotary_type::<
+            crate::ops::rotary::Rotary<Head, Head, bf16, Chip>,
+            RotaryInput<'static>,
+            (QueryRows, KeyRows),
+        >();
+
+        assert_eq!(<QueryClusters<Queries> as M>::SIZE, 2);
+        for row in 0..OracleRows::SIZE {
+            for query in 0..Queries::SIZE {
+                let cluster = <QueryClusters<Queries> as M>::map(query / 8);
+                let slice = <QueryHeadSlices<OracleRows, Queries> as M>::map(
+                    ((row % 8) * 8 + query % 8) * 4,
+                );
+                for feature in 0..Head::SIZE {
+                    let element = <HeadElements<OracleRows, Head> as M>::map(
+                        (row / 8) * Head::SIZE + feature,
+                    );
+                    let mapped = cluster.clone().combine(slice.clone()).combine(element);
+                    let flat = <m![OracleRows, Queries, Head] as M>::map(
+                        (row * Queries::SIZE + query) * Head::SIZE + feature,
+                    );
+                    assert_eq!(
+                        mapped
+                            .finalize(PaddingKind::Zero)
+                            .expect("mapped query feature is live"),
+                        flat.finalize(PaddingKind::Zero)
+                            .expect("flat query feature is live"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_unsupported_configuration_error() {
+        let error = config_load_error(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "compiled geometry is unavailable",
+        ));
+        assert!(matches!(
+            error,
+            LoadError::Unsupported { name, reason }
+                if name == "config.json:text_config" && reason == "compiled geometry is unavailable"
+        ));
+    }
+
+    #[test]
+    fn accepts_unordered_disjoint_and_adjacent_override_ranges() {
+        let mut ranges = vec![8..10, 3..5, 0..3];
+        validate_override_ranges(&mut ranges).unwrap();
+        assert_eq!(ranges, [0..3, 3..5, 8..10]);
+    }
+
+    #[test]
+    fn rejects_overlapping_override_ranges() {
+        let mut ranges = vec![8..12, 3..9];
+        let error = validate_override_ranges(&mut ranges).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "embedding override rows overlap");
+    }
+
+    #[test]
+    fn bounds_media_replacement_slots_to_the_served_row_envelope() {
+        validate_replacement_count(MAX_MEDIA_REPLACEMENTS).unwrap();
+        let error = validate_replacement_count(MAX_MEDIA_REPLACEMENTS + 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "media replacement count exceeds the 64-row Gemma envelope"
+        );
+    }
+
+    #[test]
+    fn checks_override_offset_addition_and_call_envelope_bounds() {
+        assert_eq!(override_range(14, 2, 16).unwrap(), 14..16);
+        for (offset, count) in [(15, 2), (usize::MAX, 1)] {
+            let error = override_range(offset, count, 16).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "embedding override rows lie outside the call envelope"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_override_source_width_before_counting_rows() {
+        assert_eq!(override_rows(2, 2, 8).unwrap(), 2);
+        let error = override_rows(2, 1, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "embedding overrides are BF16 rows of the model width"
+        );
+        let error = override_rows(2, 2, 0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "embedding overrides are BF16 rows of the model width"
+        );
+    }
+
+    #[device(chip = 1)]
+    fn replace(
+        device: &mut Device,
+        model: &OracleOverride,
+        input: &OverrideInput<'_, OverrideRows, OracleHidden>,
+    ) -> HbmTensor<bf16, Chip, m![OverrideRows, OracleHidden]> {
+        let live = Live::<(), OverrideRows>::all();
+        let embedded = Module::forward(model, device, (), &mut (), (input, live));
+        crate::Op::forward(&Store, device, &embedded)
+    }
+
+    #[device(chip = 1)]
+    fn select(
+        device: &mut Device,
+        head: &OracleHead<'_>,
+        input: &HbmTensor<bf16, Chip, m![OracleRows, OracleHidden]>,
+    ) -> HbmTensor<i32, Chip, m![OracleRows]> {
+        let input = input.to_dm(&mut device.tdma);
+        let head = head.to_dm(&mut *device);
+        let selected = Module::forward(&head, device, (), &mut (), &input);
+        crate::Op::forward(&Store, device, &selected)
+    }
 
     /// A checkpoint document for geometry `G` with `O`'s layer types.
     fn document<G: Shape, const O: &'static [Branch]>() -> serde_json::Value {
@@ -991,5 +1825,164 @@ mod tests {
                 (io::ErrorKind::Unsupported, reason)
             );
         }
+    }
+
+    /// The configured cap matches `c * tanh(logit / c)`, and BF16-backed logits that cap to the
+    /// same FP32 value leave the first vocabulary index as the greedy result.
+    #[tokio::test(flavor = "current_thread")]
+    async fn softcap_matches_oracle_and_preserves_tied_greedy_output() {
+        let _lease = DEVICE.lock().await;
+        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(
+            directory.path(),
+            Some(serde_json::json!({
+                "text_config": {"final_logit_softcapping": 30.0},
+            })),
+        )
+        .unwrap();
+        let cap = Softcap::load(&mut LoadContext::new(&mut device), &checkpoint).unwrap();
+
+        let mut values = vec![bf16::from_f32(0.0); OracleVocabulary::SIZE * OracleHidden::SIZE];
+        values[11 * OracleHidden::SIZE] = bf16::from_f32(300.0);
+        values[47 * OracleHidden::SIZE] = bf16::from_f32(330.0);
+        let weights = HostTensor::<bf16, m![OracleVocabulary, OracleHidden]>::from_vec(values)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let mut bias = vec![f32::MIN; OracleVocabulary::SIZE];
+        bias[11] = 0.0;
+        bias[47] = 0.0;
+        bias[7] = 0.0;
+        let bias = HostTensor::<f32, m![OracleVocabulary]>::from_vec(bias)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let stored = Argmax::<OracleVocabulary>::load(
+            &mut LoadContext::new(&mut device),
+            &Checkpoint::default(),
+        )
+        .unwrap();
+        let argmax: Argmax<OracleVocabulary, Chip, &HbmTensor<i32, Chip, m![OracleVocabulary]>> =
+            Load::load(&mut LoadContext::new(None), &stored).unwrap();
+        let head: OracleHead<'_> = Greedy::with_cap(Affine::new(&weights, &bias), argmax, cap);
+        let mut values = vec![bf16::from_f32(0.0); OracleRows::SIZE * OracleHidden::SIZE];
+        values[0] = bf16::from_f32(1.0);
+        let input = HostTensor::<bf16, m![OracleRows, OracleHidden]>::from_vec(values)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let selected = launch(select, (&mut device, &head, &input))
+            .await
+            .unwrap()
+            .to_host::<m![OracleRows]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(
+            30.0 * (300.0_f32 / 30.0).tanh(),
+            30.0 * (330.0_f32 / 30.0).tanh()
+        );
+        assert_eq!(selected, [11; OracleRows::SIZE]);
+    }
+
+    /// Caps that cannot be represented along with their reciprocal in the FP32 pass are refused
+    /// before loading device scalars.
+    #[test]
+    fn softcap_rejects_unrepresentable_config_values() {
+        for cap in [1.0e-40, f64::MAX, 0.0, -1.0] {
+            let directory = tempfile::tempdir().unwrap();
+            let checkpoint = Checkpoint::new(
+                directory.path(),
+                Some(serde_json::json!({
+                    "text_config": {"final_logit_softcapping": cap},
+                })),
+            )
+            .unwrap();
+            let Err(error) = Softcap::load(&mut LoadContext::new(None), &checkpoint) else {
+                panic!("{cap} must not load as a softcap")
+            };
+            let LoadError::InvalidData { name, reason } = error else {
+                panic!("{cap} must fail as invalid configuration")
+            };
+            assert_eq!(name, "config.json:text_config.final_logit_softcapping");
+            assert!(reason.contains("positive and finite as f32"));
+        }
+    }
+
+    /// The embedding replacement copies every source BF16 row to exactly its placeholder row.
+    #[tokio::test]
+    async fn copies_encoder_rows_over_token_embeddings() {
+        let _lease = DEVICE.lock().await;
+        let mut device = Device::new(replace.topology()).unwrap();
+        let table = HostTensor::<bf16, m![OracleVocabulary, OracleHidden]>::from_vec(vec![
+            bf16::from_f32(0.5);
+            OracleVocabulary::SIZE * OracleHidden::SIZE
+        ]);
+        let table = table.to_hbm(&mut device.pdma).await.unwrap();
+        let scale = HostTensor::<f32, m![{ Chip }, { m![1 # 8] }]>::from_vec([
+            2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ])
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let model: OracleOverride = OverrideEmbedding(crate::Then(
+            OracleEmbedding::new(crate::tensor::form::Weight::new(table)),
+            EmbeddingScale(multiply::Scale(scale)),
+        ));
+        let token_ids: HbmTensor<i32, Chip, crate::tensor::mapping::Packets<OverrideRows>> =
+            HostTensor::<i32, crate::tensor::mapping::Packets<OverrideRows>>::from_vec(
+                vec![0; OverrideRows::SIZE],
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let payload: HbmTensor<bf16, Chip, m![11, OracleHidden]> =
+            HostTensor::<bf16, m![11, OracleHidden]>::from_vec((0..11).flat_map(|row| {
+                let value = if row < 2 {
+                    9.0 + row as f32
+                } else {
+                    18.0 + row as f32
+                };
+                vec![bf16::from_f32(value); OracleHidden::SIZE]
+            }))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let payload = payload.into_buffer();
+        let mut descriptor_words = vec![0; ReplacementWords::SIZE];
+        descriptor_words[0] = 11;
+        descriptor_words[1] = 2;
+        descriptor_words[2..6].copy_from_slice(&[12, 0, 2, 2]);
+        let descriptors: HbmTensor<i32, Chip, m![ReplacementWords]> =
+            HostTensor::<i32, m![ReplacementWords]>::from_vec(descriptor_words)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let descriptors = descriptors.into_buffer();
+        let token_ids = embedding::Ids::<OverrideRows>::try_from(token_ids.into_buffer()).unwrap();
+        // SAFETY: the descriptor uses the fixed 64-row format, its two disjoint target spans and
+        // contiguous packed-source spans match `payload`, and its count and starts bound the table.
+        let input = unsafe { OverrideInput::new(token_ids, descriptors, &payload) }.unwrap();
+
+        let actual = launch(replace, (&mut device, &model, &input))
+            .await
+            .unwrap()
+            .to_host::<m![OverrideRows, OracleHidden]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let expected: Vec<_> = (0..OverrideRows::SIZE)
+            .flat_map(|row| {
+                let value = match row {
+                    2..=10 => 18.0 + row as f32,
+                    12 => 9.0,
+                    13 => 10.0,
+                    _ => 1.0,
+                };
+                vec![bf16::from_f32(value); OracleHidden::SIZE]
+            })
+            .collect();
+        assert_eq!(actual, expected);
     }
 }

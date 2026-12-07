@@ -99,6 +99,8 @@ class Runner:
         # The LoRA adapters vLLM loads, when it enables LoRA.
         self.adapters: lora.Adapters | None = None
         self.requests: dict[str, CachedRequestState] = {}
+        # Encoder connector rows read by a Gemma 4 decoder from this runner's scheduled calls.
+        self.encoder_cache: dict[str, torch.Tensor] = {}
         # req_id -> the logprobs of fixed token IDs the request asks for at its prompt rows.
         self.prompt_scores: dict[str, TokenScores] = {}
         self.draws: dict[str, dict[int, torch.Tensor]] = {}

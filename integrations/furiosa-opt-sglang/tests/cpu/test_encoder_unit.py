@@ -31,7 +31,11 @@ def test_encoder_model_preserves_adapter_item_order_without_device(
     """The wrapper preserves one rowwise engine input per SGLang item, in order."""
     import furiosa_opt_engine as engine
 
-    monkeypatch.setattr(engine, "HostBuffer", bytearray)
+    class HostBuffer(bytearray):
+        def slice(self, offset: int, size: int) -> memoryview:
+            return memoryview(self)[offset : offset + size]
+
+    monkeypatch.setattr(engine, "HostBuffer", HostBuffer)
 
     class Transfer:
         def wait(self) -> None:
@@ -44,7 +48,7 @@ def test_encoder_model_preserves_adapter_item_order_without_device(
         def __len__(self) -> int:
             return len(self.raw)
 
-        def to_host(self, host: bytearray) -> Transfer:
+        def to_host(self, host: memoryview) -> Transfer:
             memoryview(host)[:] = self.raw
             return Transfer()
 
@@ -84,10 +88,11 @@ def test_encoder_model_preserves_adapter_item_order_without_device(
     assert torch.equal(audio, torch.tensor([[7], [8], [9]], dtype=torch.bfloat16))
 
 
+@pytest.mark.parametrize("role", ["encoder_only", "language_only"])
 def test_encoder_disaggregation_allowlist_bypasses_only_registered_architecture(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, role: str
 ) -> None:
-    """The hook skips SGLang's allowlist refusal without swallowing unrelated errors."""
+    """EPD admits the registered Gemma producer/consumer but preserves unrelated refusals."""
     from sglang.srt.arg_groups import pd_disaggregation_hook
 
     from furiosa_opt_sglang.encoder import allow_registered_encoder_disaggregation
@@ -96,7 +101,9 @@ def test_encoder_disaggregation_allowlist_bypasses_only_registered_architecture(
     monkeypatch.setattr(
         pd_disaggregation_hook,
         "resolving_view",
-        lambda _arguments: SimpleNamespace(encoder_only=True),
+        lambda _arguments: SimpleNamespace(
+            encoder_only=role == "encoder_only", language_only=role == "language_only"
+        ),
     )
     monkeypatch.setattr(
         pd_disaggregation_hook,
@@ -108,8 +115,9 @@ def test_encoder_disaggregation_allowlist_bypasses_only_registered_architecture(
 
     def rejected_by_architecture(_arguments: object) -> None:
         raise ValueError(
-            "Model type Gemma4UnifiedForConditionalGeneration is not supported "
-            "for encoder disaggregation."
+            "Model type Gemma4UnifiedForConditionalGeneration is not supported for encoder "
+            "disaggregation. Supported architectures: Qwen2VL, Qwen3VL, Qwen3.5, InternS2, "
+            "Qwen2Audio, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next."
         )
 
     assert allow_registered_encoder_disaggregation(rejected_by_architecture, server_args) is None
@@ -119,3 +127,14 @@ def test_encoder_disaggregation_allowlist_bypasses_only_registered_architecture(
 
     with pytest.raises(ValueError, match="encoder transfer backend is unsupported"):
         allow_registered_encoder_disaggregation(rejected_for_another_reason, server_args)
+
+    def rejected_with_another_architecture_error(_arguments: object) -> None:
+        raise ValueError(
+            "Model type Gemma4UnifiedForConditionalGeneration is not supported for encoder "
+            "disaggregation."
+        )
+
+    with pytest.raises(ValueError, match="Gemma4UnifiedForConditionalGeneration"):
+        allow_registered_encoder_disaggregation(
+            rejected_with_another_architecture_error, server_args
+        )

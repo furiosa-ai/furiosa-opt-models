@@ -1,6 +1,6 @@
 //! A greedy head over a body's normalized rows: it reads the tokens of the rows a launch selects.
 
-use super::{InDm, Tree};
+use super::{Cap, InDm, Tree};
 use crate::Module;
 use crate::ops::index::scatter::Store;
 use crate::ops::normalization::span::{Selection, Span};
@@ -58,11 +58,12 @@ impl<Capacity: AxisName> Selected<Capacity> {
     }
 }
 
-impl<Width: AxisName, V: AxisName, W, B, I> Tree<Width, V, W, B, I>
+impl<Width: AxisName, V: AxisName, W, B, I, C> Tree<Width, V, W, B, I, C>
 where
     W: Borrow<HbmTensor<bf16, Chip, m![V, Width]>>,
     B: Borrow<HbmTensor<f32, Chip, m![V]>>,
     I: Borrow<HbmTensor<i32, Chip, m![V]>>,
+    C: Cap<Width, V>,
 {
     /// The tokens of the rows `selected` names among a launch's normalized rows `hidden`, a span
     /// a trip, into `tokens`; called once the rows' last effect is issued.
@@ -150,15 +151,17 @@ where
     }
 }
 
-struct Gathered<'a, Width: AxisName, V: AxisName, Capacity: AxisName> {
+struct Gathered<'a, Width: AxisName, V: AxisName, Capacity: AxisName, C> {
     selection: &'a Selection<'a, Width, Capacity>,
-    head: &'a InDm<'a, Width, V>,
+    head: &'a InDm<'a, Width, V, C>,
     tokens: &'a mut HbmTensor<i32, Chip, m![Capacity]>,
     tile: Live<(), Capacity>,
 }
 
-impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName> OnTile<Device, R>
-    for Gathered<'_, Width, V, Capacity>
+impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName, C> OnTile<Device, R>
+    for Gathered<'_, Width, V, Capacity, C>
+where
+    C: Cap<Width, V>,
 {
     fn run(&mut self, device: &mut Device, index: usize) {
         let rows = self.selection.gather::<R>(device, self.tile, index);
@@ -184,16 +187,18 @@ impl<Width: AxisName, const EPSILON: usize> Prepare<Width> for &RmsNorm<Width, E
 
 /// One span's tiles of the selected rows: each gathered and read by the head, and its tokens
 /// stored where its rows sit among the launch's.
-struct Tiles<'a, Width: AxisName, V: AxisName, Capacity: AxisName, P> {
+struct Tiles<'a, Width: AxisName, V: AxisName, Capacity: AxisName, P, C> {
     selection: &'a Selection<'a, Width, Capacity>,
     prepare: &'a P,
-    head: &'a InDm<'a, Width, V>,
+    head: &'a InDm<'a, Width, V, C>,
     tokens: &'a mut HbmTensor<i32, Chip, m![Capacity]>,
     tile: Live<(), Capacity>,
 }
 
-impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<Width>>
-    OnTile<Device, R> for Tiles<'_, Width, V, Capacity, P>
+impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<Width>, C>
+    OnTile<Device, R> for Tiles<'_, Width, V, Capacity, P, C>
+where
+    C: Cap<Width, V>,
 {
     fn run(&mut self, device: &mut Device, index: usize) {
         let rows: Spread<Width, R> = self.selection.gather(&mut *device, self.tile, index);

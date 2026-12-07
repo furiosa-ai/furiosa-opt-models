@@ -125,6 +125,7 @@ type Launched<'c, 'a, Z> = Call<
         <Z as Decode>::Windows,
     >,
     launch::Ids<Z>,
+    Capacity<Z>,
 >;
 /// A row tile of a launch, as the work between two attentions passes it on.
 type RowTile<Z> = Live<Owned<Width<Z>, Span>, Capacity<Z>>;
@@ -881,6 +882,7 @@ where
         let call = Call {
             context: &context,
             tokens: &input.tokens,
+            live,
         };
         let ((embedded, (blocks, slots)), ()) = body;
         let range = blocks.tokens.len() / DEPTH;
@@ -917,7 +919,7 @@ where
                 pool: pool.read(),
                 key: &places.stored.retained.0,
                 value: &places.stored.retained.1,
-                read: &stage.read,
+                read: crate::ops::index::gather::Gather,
             };
             let rows = (&places.stored.queries, &history, &context.read);
             // The down projection's first panel lands while the attention's last history is in

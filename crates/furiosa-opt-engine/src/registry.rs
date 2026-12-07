@@ -11,7 +11,7 @@
 //!   a checkpoint read for the other part.
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
-use crate::decoder::{Decoder, Instance, Served};
+use crate::decoder::{Decoder, Gemma4, Instance, Served};
 use crate::diffusion::minimax_h3;
 use crate::encoder::{Builder, Encoder};
 use crate::load::Quantization;
@@ -121,7 +121,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Gemma3nForCausalLM", &[]),
     ("Gemma4AssistantForCausalLM", &[]),
     ("Gemma4DSparkModel", &[]),
-    ("Gemma4ForCausalLM", &[]),
+    ("Gemma4ForCausalLM", &[Implementation::of::<Gemma4>()]),
     ("Gemma4ForConditionalGeneration", &[]),
     ("Gemma4MTPModel", &[]),
     ("Gemma4UnifiedAssistantForCausalLM", &[]),
@@ -484,7 +484,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Gemma3nForConditionalGeneration", &[]),
     (
         "Gemma4UnifiedForConditionalGeneration",
-        &[Implementation::of::<gemma4_unified::Encoder<Hbm>>()],
+        &[
+            Implementation::of::<Gemma4>(),
+            Implementation::of::<gemma4_unified::Encoder<Hbm>>(),
+        ],
     ),
     ("Glm4vForConditionalGeneration", &[]),
     ("Glm4vMoeForConditionalGeneration", &[]),
@@ -1121,6 +1124,8 @@ mod tests {
     use std::collections::HashSet;
     use std::io;
 
+    const GEMMA4_DECODER: &[Implementation] = &[Implementation::of::<super::Gemma4>()];
+
     /// A decoder that serves the checkpoints whose config's `size` is its `SIZE` or `every`: a
     /// hidden-row decoder when large, a token decoder when small.
     struct Fixture<const LARGE: bool>;
@@ -1250,41 +1255,79 @@ mod tests {
         assert_eq!(lone, ("config.json:size".into(), "not small".into()));
     }
 
-    /// A load of the media encoder alone chooses an encoder's implementation, and a whole load a
-    /// decoder's; each refuses a checkpoint read for the other part.
-    #[test]
-    fn chooses_by_the_part_a_load_reads() {
-        let empty = tempfile::tempdir().unwrap();
-        let config = serde_json::json!({
-            "model_type": "gemma4_unified",
-            "text_config": {"hidden_size": 3840},
-            "vision_config": {
-                "mm_embed_dim": 3840, "mm_posemb_size": 1120, "patch_size": 16,
-                "pooling_kernel_size": 3, "rms_norm_eps": 1e-6,
-            },
-            "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
-        });
-        let media = Checkpoint::new(empty.path(), Some(config)).unwrap();
-        let (name, encoders) =
-            Implementation::listed(&["Gemma4UnifiedForConditionalGeneration"]).unwrap();
-        let chosen = Implementation::choose(name, encoders, &media.encoder()).unwrap();
-        assert_eq!(chosen.size(), "12B");
-        let small = Checkpoint::new(empty.path(), Some(serde_json::json!({ "size": "small" })));
-        let small = small.unwrap();
-        assert_eq!(
-            Implementation::choose("Causal", &SIZES[..1], &small)
-                .unwrap()
-                .size(),
-            "small"
-        );
-        for refused in [
-            Implementation::choose(name, encoders, &media),
-            Implementation::choose("Causal", &SIZES[..1], &small.encoder()),
-        ] {
-            assert!(
-                matches!(&refused, Err(LoadError::Unsupported { name, .. }) if name == "encoder"),
-                "{refused:?}"
-            );
+    mod gemma4_unified {
+        use super::*;
+
+        /// A unified Gemma 4 checkpoint exposes one architecture name to both the whole-model decoder
+        /// and the encoder-only producer; its checkpoint part selects the corresponding implementation.
+        #[test]
+        fn chooses_gemma4_unified_by_the_part_a_load_reads() {
+            let empty = tempfile::tempdir().unwrap();
+            let config = serde_json::json!({
+                "model_type": "gemma4_unified",
+                "text_config": {
+                    "model_type": "gemma4_unified_text",
+                    "hidden_size": 3840, "intermediate_size": 15360,
+                    "num_hidden_layers": 48, "num_attention_heads": 16,
+                    "num_key_value_heads": 8, "head_dim": 256, "vocab_size": 262144,
+                    "layer_types": (0..48).map(|layer| if layer % 6 == 5 {
+                        "full_attention"
+                    } else {
+                        "sliding_attention"
+                    }).collect::<Vec<_>>(),
+                    "per_layer_config": {
+                        "05": {"num_key_value_heads": 1, "head_dim": 512},
+                        "11": {"num_key_value_heads": 1, "head_dim": 512},
+                        "17": {"num_key_value_heads": 1, "head_dim": 512},
+                        "23": {"num_key_value_heads": 1, "head_dim": 512},
+                        "29": {"num_key_value_heads": 1, "head_dim": 512},
+                        "35": {"num_key_value_heads": 1, "head_dim": 512},
+                        "41": {"num_key_value_heads": 1, "head_dim": 512},
+                        "47": {"num_key_value_heads": 1, "head_dim": 512},
+                    },
+                    "hidden_activation": "gelu_pytorch_tanh", "attention_bias": false,
+                    "enable_moe_block": false, "use_double_wide_mlp": false,
+                    "num_kv_shared_layers": 0, "hidden_size_per_layer_input": 0,
+                    "attention_k_eq_v": true, "tie_word_embeddings": true,
+                    "rms_norm_eps": 1e-6, "final_logit_softcapping": 30.0,
+                    "max_position_embeddings": 4096, "sliding_window": 512,
+                    "rope_parameters": {
+                        "sliding_attention": {"rope_type": "default", "rope_theta": 1e4},
+                        "full_attention": {
+                            "rope_type": "proportional", "rope_theta": 1e6,
+                            "partial_rotary_factor": 0.25,
+                        },
+                    },
+                },
+                "vision_config": {
+                    "mm_embed_dim": 3840, "mm_posemb_size": 1120, "patch_size": 16,
+                    "pooling_kernel_size": 3, "rms_norm_eps": 1e-6,
+                },
+                "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
+            });
+            let media = Checkpoint::new(empty.path(), Some(config)).unwrap();
+            let (name, implementations) =
+                Implementation::listed(&["Gemma4UnifiedForConditionalGeneration"]).unwrap();
+            let decoder = Implementation::choose(name, implementations, &media).unwrap();
+            assert_eq!(decoder.class().family, "gemma4");
+            assert_eq!(decoder.class().name, "ForCausalLM");
+            let encoder = Implementation::choose(name, implementations, &media.encoder()).unwrap();
+            assert_eq!(encoder.class().name, "Encoder");
+
+            let decoder_only = &implementations[..1];
+            let encoder_only = &implementations[1..];
+            let refused = Implementation::choose(name, decoder_only, &media.encoder()).unwrap_err();
+            assert!(matches!(
+                refused,
+                LoadError::Unsupported { name, reason }
+                    if name == "encoder" && reason == "a decoder holds no media encoder that loads alone"
+            ));
+            let refused = Implementation::choose(name, encoder_only, &media).unwrap_err();
+            assert!(matches!(
+                refused,
+                LoadError::Unsupported { name, reason }
+                    if name == "encoder" && reason == "a media encoder loads alone, so choose the encoder"
+            ));
         }
     }
 

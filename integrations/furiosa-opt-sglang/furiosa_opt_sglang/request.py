@@ -12,7 +12,7 @@ from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 from furiosa_opt_sglang.batch import admit
-from furiosa_opt_sglang.platform import Served, Unset
+from furiosa_opt_sglang.platform import Refused, Served, Unset
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -37,8 +37,9 @@ class Generation(Served):
     token_indices_to_pool: None
     input_embeds: None = Field(description=EMBEDS)
     positional_embed_overrides: None = Field(description=OVERRIDES)
-    image_data: Unset
-    video_data: Unset
+    image_data: object | None = None
+    video_data: object | None = None
+    audio_data: object | None = None
     return_logprob: Unset = Field(description=GREEDY)
     return_sampling_mask: Unset = Field(description=GREEDY)
     custom_logit_processor: Unset = Field(description=GREEDY)
@@ -102,8 +103,15 @@ def validate_request(
         cast("PretrainedConfig", manager.model_config.hf_config),
         "num_mel_bins",
     )
-    if audio and not acoustic:
-        raise ValueError("audio inputs require an acoustic encoder-decoder model")
+    gemma4_media = manager.model_config.hf_config.model_type == "gemma4_unified"
+    images = getattr(obj, "image_data", None)
+    videos = getattr(obj, "video_data", None)
+    if images is not None and not gemma4_media:
+        raise Refused("image_data", "requires the Gemma 4 multimodal decoder")
+    if videos is not None and not gemma4_media:
+        raise Refused("video_data", "requires the Gemma 4 multimodal decoder")
+    if audio and not (acoustic or gemma4_media):
+        raise Refused("audio_data", "requires an acoustic encoder-decoder model")
     if not input_ids and not audio:
         raise ValueError("furiosa-opt-sglang requires token IDs or audio")
     # SGLang admits any token ID, and the engine's own refusal would stop the scheduler while it

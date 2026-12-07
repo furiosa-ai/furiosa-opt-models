@@ -43,8 +43,20 @@ impl<Width: AxisName> AxisName for Chunk<Width> {
     };
 }
 
-/// Feature chunks broadcast across the 256 hardware slices.
-pub type FeatureSlices<Width> = m![Width / ({ Symbol<Chunk<Width>> }) # 256];
+/// The physical feature-slice count used by the model's feature layout.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct PaddedFeatureSlices<Width>(PhantomData<Width>);
+
+impl<Width: AxisName> AxisName for PaddedFeatureSlices<Width> {
+    const NAME: Ident = Ident::new("PaddedFeatureSlices");
+    const SIZE: usize = 256;
+}
+
+/// Logical feature chunks padded across the model's fixed 256-slice layout.
+pub type FeatureSlices<Width> = m![
+    { m![Width / ({ Symbol<Chunk<Width>> })] } # ({ Symbol<PaddedFeatureSlices<Width>> })
+];
 
 /// The chunk of a row's features one feature slice holds, and a feature's place in it.
 pub(crate) type Part<Width> = m![Width / ({ Symbol<Chunk<Width>> })];

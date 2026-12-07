@@ -1,13 +1,14 @@
 """Unsupported serving features stop configuration or loading before device execution."""
 
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 import pytest
-from conftest import refusal
+from conftest import refusal, refused
 from integrations.conftest import INVENTORY
 from pydantic import ValidationError
 from transformers import AutoConfig
+from vllm.config import ECTransferConfig
 from vllm.engine.arg_utils import EngineArgs
 
 import furiosa_opt_engine as engine
@@ -32,18 +33,110 @@ def test_refuses_extension(served: Path) -> None:
     assert refusal(arguments) == "model"
 
 
-@pytest.mark.feature("Multimodal inputs (images, video, audio)", when="unsupported")
-def test_refuses_multimodal(tmp_path: Path) -> None:
-    """A load of a vision-language checkpoint whole is refused before any weight is read, since the
-    engine lists only its media encoder; a load of the media encoder alone is admitted."""
+@pytest.mark.feature("Multimodal inputs (images, video, audio)")
+def test_loads_gemma4_decoder_and_encoder(tmp_path: Path) -> None:
+    """The unified Gemma 4 checkpoint selects its served decoder and existing media encoder."""
     AutoConfig.from_pretrained(
         "unsloth/gemma-4-12b-it-NVFP4",
         revision=INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
     ).save_pretrained(tmp_path)
     checkpoint = engine.Checkpoint(tmp_path)
-    with pytest.raises(NotImplementedError, match="a media encoder loads alone"):
-        engine.DecoderLoadOptions().parse(checkpoint)
+    engine.DecoderLoadOptions().parse(checkpoint)
     engine.EncoderLoadOptions().parse(checkpoint)
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+def test_admits_gemma4_encoder_cache_consumer(tmp_path: Path) -> None:
+    """A Gemma 4 decoder may consume rows written by its encoder through ECExampleConnector."""
+    AutoConfig.from_pretrained(
+        "unsloth/gemma-4-12b-it-NVFP4",
+        revision=INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
+    ).save_pretrained(tmp_path)
+    arguments = EngineArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector",
+            ec_role="ec_consumer",
+            ec_connector_extra_config={"shared_storage_path": str(tmp_path / "cache")},
+        ),
+    )
+
+    configured = arguments.create_engine_config()
+
+    assert configured.ec_transfer_config is not None
+    assert configured.ec_transfer_config.ec_role == "ec_consumer"
+
+
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+def test_gemma4_encoder_cache_consumer_contract_accepts_supported_config() -> None:
+    """The shared EC contract admits the Gemma 4 consumer without loading engine options."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from vllm.config import VllmConfig
+
+    from furiosa_opt_vllm.admission import CONTRACTS
+
+    (contract,) = tuple(item for item in CONTRACTS if item.option == "ec_transfer_config")
+    config = cast(
+        VllmConfig,
+        cast(
+            object,
+            SimpleNamespace(
+                ec_transfer_config=ECTransferConfig(
+                    ec_connector="ECExampleConnector",
+                    ec_role="ec_consumer",
+                ),
+                is_mm_encoder_only=False,
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(model_type="gemma4_unified")
+                ),
+            ),
+        ),
+    )
+
+    assert contract.accepts(config)
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.parametrize(
+    ("connector", "role"),
+    [
+        pytest.param("OtherConnector", "ec_consumer", id="other-connector"),
+        pytest.param("ECExampleConnector", "ec_both", id="producer-and-consumer-role"),
+    ],
+)
+def test_refuses_unsupported_gemma4_encoder_cache_consumer(
+    tmp_path: Path,
+    connector: Literal["OtherConnector", "ECExampleConnector"],
+    role: Literal["ec_consumer", "ec_both"],
+) -> None:
+    """A Gemma 4 consumer must use the example connector's consumer-only role."""
+    AutoConfig.from_pretrained(
+        "unsloth/gemma-4-12b-it-NVFP4",
+        revision=INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
+    ).save_pretrained(tmp_path)
+    arguments = EngineArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        ec_transfer_config=ECTransferConfig(
+            ec_connector=connector,
+            ec_role=role,
+            ec_connector_extra_config={"shared_storage_path": str(tmp_path / "cache")},
+        ),
+    )
+
+    error = refused(arguments)
+
+    assert (error.option, error.requirement) == (
+        "ec_transfer_config",
+        "serves ECExampleConnector producers and Gemma 4 consumers",
+    )
 
 
 @pytest.mark.usefixtures("platform_env")
