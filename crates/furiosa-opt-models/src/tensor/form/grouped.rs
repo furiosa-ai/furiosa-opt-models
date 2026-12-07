@@ -255,23 +255,18 @@ fn pack_bytes<In: AxisName, Out: AxisName>(src: &[u8], chips: usize) -> Vec<u8> 
     assert_eq!(src.len(), chips * chip_bytes);
 
     let mut dst = vec![0_u8; src.len()];
-    let copy = move |start: usize, out: &mut [u8]| {
-        for (offset, target) in out.chunks_exact_mut(block_bytes).enumerate() {
-            let idx = start + offset;
-            let chip = idx / blocks;
-            let block = idx % blocks;
-            let chip_src = &src[chip * chip_bytes..][..chip_bytes];
-            for part in 0..parts {
-                for r in 0..32 {
-                    let from = (block * 32 + r) * row + part * run;
-                    let to = (part * 32 + r) * run;
-                    target[to..][..run].copy_from_slice(&chip_src[from..][..run]);
-                }
+    for (idx, target) in dst.chunks_exact_mut(block_bytes).enumerate() {
+        let chip = idx / blocks;
+        let block = idx % blocks;
+        let chip_src = &src[chip * chip_bytes..][..chip_bytes];
+        for part in 0..parts {
+            for r in 0..32 {
+                let from = (block * 32 + r) * row + part * run;
+                let to = (part * 32 + r) * run;
+                target[to..][..run].copy_from_slice(&chip_src[from..][..run]);
             }
         }
-    };
-
-    Checkpoint::parallel_chunks(&mut dst, block_bytes, copy);
+    }
     dst
 }
 

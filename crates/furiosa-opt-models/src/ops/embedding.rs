@@ -95,9 +95,15 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<Vocabulary, Hid
         }
         Ok(Box::new(move || {
             let view = source.get(&name).expect("declared above");
-            let mut table = vec![0_u8; Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>()];
-            let used = rows * Hidden::SIZE * size_of::<bf16>();
-            Checkpoint::copy_bf16(&mut table[..used], &view, &name)?;
+            let total = Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>();
+            let data = Checkpoint::bf16(&view, &name)?;
+            let table = if data.len() == total {
+                data.into_owned()
+            } else {
+                let mut table = vec![0_u8; total];
+                table[..data.len()].copy_from_slice(&data);
+                table
+            };
             let table = HostTensor::try_from(HostBuffer::from_vec(table));
             table.map_err(|error| LoadError::InvalidData {
                 name: name.clone(),
