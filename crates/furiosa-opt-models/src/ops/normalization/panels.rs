@@ -102,3 +102,114 @@ fn heads<Heads: AxisName, H: AxisName, T: AxisName, C: M>(
     }
     output
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::index::panels::FeatureBlock;
+    use crate::ops::linear::rows::panels::project_heads;
+    use crate::ops::normalization::{EPSILON, UnitRmsNorm};
+    use crate::tensor::form::Weight;
+    use furiosa_opt_std::runtime::launch;
+
+    axes![
+        Capacity = 256,
+        Panel = 128,
+        Width = 1024,
+        Projected = 2048,
+        Heads = 16,
+        Head = 128
+    ];
+    type Chip = m![1];
+    type Input = FeaturePanels<Width, Chunk<Width>, Capacity, Panel, Chip>;
+    type Matrix = HbmTensor<bf16, Chip, m![Projected, Width]>;
+    type Norm = UnitRmsNorm<Head>;
+
+    #[device(chip = 1)]
+    fn project_and_normalize(
+        device: &mut Device,
+        input: HbmTensor<
+            bf16,
+            Chip,
+            m![{ N<Capacity, Panel> }, { FeatureBlock<Width, Chunk<Width>, Panel> }],
+        >,
+        weight: &Matrix,
+        norm: &Norm,
+    ) -> HbmTensor<bf16, Chip, m![Heads, Panel, Head]> {
+        let input: Input = FeaturePanels(input);
+        let work = BlockPrefix::<(), Capacity, Panel>::try_over(Capacity::SIZE).unwrap();
+        let projected =
+            project_heads::<_, _, Chunk<Head>, _, _, _, _>(device, weight, &input, &work);
+        // SAFETY: consecutive feature blocks form whole query heads.
+        let heads: ProjectedHeads<Capacity, Heads, Head, Panel, Chip> =
+            unsafe { projected.0.reshape() };
+        blocked_heads(device, norm, &heads, 1).to_hbm(&mut device.tdma)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn normalizes_each_projected_head_in_the_second_panel() {
+        let sample = |row, feature| {
+            ((row * 17 + feature * 13 + (row ^ feature)) % 61) as f32 / 32.0 - 0.9375
+        };
+        let source = |feature| (feature * 37 + feature / Head::SIZE * 19 + 11) % Width::SIZE;
+        let mut device = crate::tests::open(project_and_normalize.topology());
+        let block = Chunk::<Width>::SIZE;
+        let input = HostTensor::<
+            bf16,
+            m![{ N<Capacity, Panel> }, { FeatureBlock<Width, Chunk<Width>, Panel> }],
+        >::from_vec((0..Capacity::SIZE * Width::SIZE).map(|at| {
+            let panel = at / (Panel::SIZE * Width::SIZE);
+            let feature = at / (Panel::SIZE * block) % (Width::SIZE / block) * block + at % block;
+            let row = panel * Panel::SIZE + at / block % Panel::SIZE;
+            bf16::from_f32(sample(row, feature))
+        }))
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let weight = HostTensor::<bf16, m![Projected, Width]>::from_vec(
+            (0..Projected::SIZE * Width::SIZE).map(|at| {
+                bf16::from_f32(if at % Width::SIZE == source(at / Width::SIZE) {
+                    1.0
+                } else {
+                    0.0
+                })
+            }),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let gain = HostTensor::<bf16, m![Head]>::from_vec(std::iter::repeat_n(
+            bf16::from_f32(1.0),
+            Head::SIZE,
+        ))
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let norm = Norm::new(Weight::new(gain));
+        let output = launch(project_and_normalize, (&mut device, input, &weight, &norm))
+            .await
+            .unwrap()
+            .to_host::<m![Heads, Panel, Head]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (at, head) in output.chunks_exact(Head::SIZE).enumerate() {
+            let row = Panel::SIZE + at % Panel::SIZE;
+            let first = at / Panel::SIZE * Head::SIZE;
+            let expected = |feature| sample(row, source(first + feature));
+            let variance = (0..Head::SIZE)
+                .map(|feature| expected(feature).powi(2))
+                .sum::<f32>()
+                / Head::SIZE as f32;
+            let inverse = (variance + f32::from_bits(EPSILON as u32)).sqrt().recip();
+            for (feature, got) in head.iter().enumerate() {
+                let want = bf16::from_f32(expected(feature) * inverse).to_f32();
+                assert!(
+                    (got.to_f32() - want).abs() <= 1.0 / 64.0,
+                    "row {row}, feature {}: {got:?} != {want}",
+                    first + feature
+                );
+            }
+        }
+    }
+}

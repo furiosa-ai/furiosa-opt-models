@@ -160,7 +160,7 @@ mod tests {
     use crate::tensor::scalar::Value;
     use furiosa_opt_std::runtime::launch;
 
-    axes![Capacity = 96, Width = 1024];
+    axes![Capacity = 96, Width = 5120];
     type Chips = ChipMap<4>;
     type Operand = Hidden<Capacity, Width, 4>;
     type HostRows = m![{ Chips }, Capacity, Width];

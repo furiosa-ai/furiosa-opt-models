@@ -59,13 +59,13 @@ pub struct Layer<'a, 'w: 'a> {
     pub causal: &'a Causal,
 }
 
-impl Module<HiddenChunk, &Chunk, &mut ()> for Layer<'_, '_> {
+impl Module<HiddenChunk, &Tokens, &mut ()> for Layer<'_, '_> {
     type Output = HiddenChunk;
 
     fn forward(
         &self,
         device: &mut Device,
-        chunk: &Chunk,
+        tokens: &Tokens,
         _: &mut (),
         input: HiddenChunk,
     ) -> HiddenChunk {
@@ -85,12 +85,7 @@ impl Module<HiddenChunk, &Chunk, &mut ()> for Layer<'_, '_> {
             ),
             Residual(PanelNorm(mlp_norm), FeedForward(mlp), ReduceAdd),
         );
-        prefill.forward(
-            device,
-            &Work::read(&chunk.tokens.blocks),
-            &mut ((), ()),
-            input,
-        )
+        prefill.forward(device, &Work::read(&tokens.blocks), &mut ((), ()), input)
     }
 }
 
@@ -300,23 +295,11 @@ fn map_panels<W: AxisName>(
     output
 }
 
-/// The replicated vocabulary IDs and live token count of the prompt.
+/// The replicated vocabulary IDs and checked panel count shared by the prompt launches.
 #[derive(DeviceSend)]
 pub struct Tokens {
     pub(crate) ids: Ids<ChunkRows, Chips>,
     pub(crate) blocks: Value<Chips>,
-}
-
-/// Checked device operands shared by all layers of a prompt.
-#[derive(DeviceSend)]
-pub struct Chunk {
-    pub(crate) tokens: Tokens,
-}
-
-impl Chunk {
-    pub fn tokens(&self) -> &Tokens {
-        &self.tokens
-    }
 }
 
 pub type HiddenChunk = Features<text::Hidden>;
@@ -349,3 +332,141 @@ type PanelFeatures<W> = HbmTensor<bf16, Chips, m![KeyPanel, W]>;
 type NormalizedRows = FeaturePanels<Width, NormChunk<Width>, ChunkRows, KeyPanel, Chips>;
 type QueryHeads = Local<text::Queries>;
 type ProjectedQueries = normalization::ProjectedHeads<ChunkRows, QueryHeads, Head, KeyPanel, Chips>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load::{Context, Load};
+    use crate::ops::rotary::PairFrequencies;
+    use crate::tensor::{axis::Rows, form::Weight, memory::alias};
+    use furiosa_opt_std::runtime::launch;
+    use text::request::Prepared;
+
+    #[device(chip = 4)]
+    fn embed_prompt(
+        device: &mut Device,
+        table: &text::Embedding<P, &Hbm>,
+        prompt: &Tokens,
+    ) -> HiddenChunk {
+        Embed(table).forward(device, (), &mut (), prompt)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn embeds_a_prompt_across_panels_and_uses_token_zero_for_padding() {
+        const TABLE_ROWS: usize = 7;
+        const ROW_BYTES: usize = Width::SIZE * size_of::<bf16>();
+        type Padded = Rows<256>;
+        let mut device = crate::tests::open(embed_prompt.topology());
+        let ids: Vec<i32> = (0..KeyPanel::SIZE + 1)
+            .map(|row| ((row * 3 + 1) % (TABLE_ROWS - 1) + 1) as i32)
+            .collect();
+        let prepared = Prepared::new(&ids, DEFAULT_MAX_TEXT).unwrap();
+        let mut request = HbmBuffer::alloc(&device, Prepared::IMAGE_BYTES).unwrap();
+        let image = prepared.image().repeat(Chips::SIZE);
+        device
+            .pdma
+            .to_hbm([(
+                HostBufferSlice::from(&image[..]),
+                request.slice_mut(.., ..).unwrap(),
+            )])
+            .await
+            .unwrap();
+        let (_, prompt) = prepared.bind(&request).unwrap();
+
+        let element = |id: usize, feature: usize| {
+            bf16::from_f32((id * 23 + (feature * 7 + feature / 29) % 109) as f32 / 32.0)
+        };
+        // Only these seven rows are addressed. Allocate the production HBM table without
+        // materializing the rest of its vocabulary on the host.
+        let mut table = HbmBuffer::alloc(&device, text::Vocabulary::SIZE * ROW_BYTES).unwrap();
+        let bytes: Vec<_> = (0..TABLE_ROWS * Width::SIZE)
+            .flat_map(|at| {
+                element(at / Width::SIZE, at % Width::SIZE)
+                    .to_bits()
+                    .to_le_bytes()
+            })
+            .collect();
+        let bytes = bytes.repeat(Chips::SIZE);
+        device
+            .pdma
+            .to_hbm([(
+                HostBufferSlice::from(&bytes[..]),
+                table.slice_mut(.., ..TABLE_ROWS * ROW_BYTES).unwrap(),
+            )])
+            .await
+            .unwrap();
+
+        let table = alias(&table, ..).unwrap();
+        let embedding = text::Embedding::<P, &Hbm>::new(Weight::new(&table));
+        let result = launch(embed_prompt, (&mut device, &embedding, &prompt))
+            .await
+            .unwrap();
+        let prefix: HbmTensor<bf16, Chips, m![Padded, Width]> =
+            alias(&result.into_buffer(), ..Padded::SIZE * ROW_BYTES).unwrap();
+        let actual = prefix
+            .to_host::<m![{ Chips }, Padded, Width]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (index, got) in actual.iter().enumerate() {
+            let row = index / Width::SIZE % Padded::SIZE;
+            let id = ids.get(row).copied().unwrap_or(0) as usize;
+            assert_eq!(
+                got.to_bits(),
+                element(id, index % Width::SIZE).to_bits(),
+                "cell {index}"
+            );
+        }
+    }
+
+    #[device(chip = 4)]
+    fn prepare_positions(
+        device: &mut Device,
+        positions: &text::position::Positions<&Hbm>,
+        coordinates: &Coordinates,
+    ) -> RotationTable {
+        PrepareRotation(positions).forward(device, (), &mut (), coordinates)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepares_absolute_rotary_coefficients_through_the_last_panel() {
+        let mut device = crate::tests::open(prepare_positions.topology());
+        let frequencies = PairFrequencies::<Head>::unscaled::<Head>(10_000.0).unwrap();
+        let positions: text::position::Positions =
+            Load::load(&mut Context::new(&mut device), &frequencies).unwrap();
+        let borrowed: text::position::Positions<&Hbm> =
+            Load::load(&mut Context::new(None), &positions).unwrap();
+        let coordinates = HostTensor::<f32, m![{ Chips }, ChunkRows, Head]>::from_vec(
+            (0..Chips::SIZE * ChunkRows::SIZE * Head::SIZE)
+                .map(|at| (at / Head::SIZE % ChunkRows::SIZE) as f32),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let (low, high) = launch(prepare_positions, (&mut device, &borrowed, &coordinates))
+            .await
+            .unwrap();
+        for (first_half, table) in [(true, low), (false, high)] {
+            let actual = table
+                .to_host::<m![{ Chips }, ChunkRows, Head]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            for (index, got) in actual.iter().enumerate() {
+                let row = index / Head::SIZE % ChunkRows::SIZE;
+                let feature = index % Head::SIZE;
+                let half = Head::SIZE / 2;
+                let angle = row as f32 * frequencies.pairs()[feature % half];
+                let want = match (first_half, feature < half) {
+                    (true, false) => angle.sin(),
+                    (false, true) => -angle.sin(),
+                    _ => angle.cos(),
+                };
+                assert!(
+                    (got.to_f32() - want).abs() <= 1.0 / 128.0,
+                    "cell {index}: {got:?} != {want}"
+                );
+            }
+        }
+    }
+}
