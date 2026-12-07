@@ -101,6 +101,7 @@ Each framework uses one control worker to drive four selected chips; replace the
 The engine owns H3 computation and all four RNGD chips in both examples.
 vLLM-Omni requires eager execution and `--trust-remote-code` to construct component skeletons from this checkpoint.
 Its startup timeouts accommodate observed loading time; they are startup limits, not request latency targets.
+Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower disk; raise both timeouts there.
 
 ### TeaCache
 
@@ -122,6 +123,7 @@ Extra encoder chips and separate resident text stages are also outside scope.
 SGLang refuses multiple workers, request batching, framework compilation, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. The engine serializes active inference on its one H3 pipeline.
 vLLM-Omni refuses sleep/wake, framework weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
 The engine refuses KV-cache options, batch-invariant attention tiling, and partial-layer loading.
+Lifecycle support in other models does not establish H3 support.
 
 ### Weights
 
