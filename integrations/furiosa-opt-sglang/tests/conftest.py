@@ -13,7 +13,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--h3-checkpoint",
         metavar="PATH",
-        help="local MiniMax H3 FL2VA checkpoint directory for --h3 device tests",
+        help="local MiniMax H3 FL2VA checkpoint directory for --h3 tests",
     )
 
 
