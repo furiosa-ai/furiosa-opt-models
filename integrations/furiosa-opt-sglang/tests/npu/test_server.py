@@ -796,7 +796,7 @@ WRITE_BACK: Final = (
 def test_reloads_reallocated_host_pages(
     chips: Chips, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    """Reallocated host pages reload the new prompt, whether prior copies finished or not."""
+    """Reallocated host pages reload the new prompt while an earlier copy is still running."""
     model: str = DEFAULT["id"]
     reloaded_prompt = ask(model, NOTES[0])
     assert 4 * PAGE < len(reloaded_prompt) < 5 * PAGE
@@ -826,7 +826,7 @@ def test_reloads_reallocated_host_pages(
         reloaded = generate(server, reloaded_prompt)
     log = (plugin / "allocations.jsonl").read_text().splitlines()
     allocations = [ALLOCATION.validate_json(line) for line in log]
-    assert any(allocation["reused"] for allocation in allocations), allocations
+    assert any(allocation["running"] > 0 for allocation in allocations), allocations
     assert reloaded["meta_info"].get("cached_tokens_details") == {"device": 0, "host": 4 * PAGE}
     assert reloaded["output_ids"] == resident["output_ids"]
 
