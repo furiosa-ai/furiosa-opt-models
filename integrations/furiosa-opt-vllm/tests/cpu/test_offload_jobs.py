@@ -150,6 +150,4 @@ def test_transfer_submits_adjacent_blocks_in_one_engine_request() -> None:
     ]
 
     assert list(host.transfers(groups, store=False)) == [transfer]
-    assert submissions == [
-        ([(4, [(0, 4)]), (5, [(0, 5)]), (6, [(0, 6)])], host.host_cache)
-    ]
+    assert submissions == [([(4, [(0, 4)]), (5, [(0, 5)]), (6, [(0, 6)])], host.host_cache)]
