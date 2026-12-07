@@ -33,29 +33,13 @@ impl Checkpoint {
         Self::admit_bf16(view.dtype(), name)?;
         Ok(match view.dtype() {
             Dtype::F32 => {
-                let count = view.data().len() / Dtype::F32.size();
-                let mut bytes = vec![0; count * Dtype::BF16.size()];
-                Self::copy_bf16(&mut bytes, view, name)?;
+                let src = view.data();
+                let mut bytes = vec![0; src.len() / Dtype::F32.size() * Dtype::BF16.size()];
+                Self::copy_flat(&mut bytes, src, Dtype::F32, Dtype::BF16);
                 Cow::Owned(bytes)
             }
             _ => Cow::Borrowed(view.data()),
         })
-    }
-
-    /// Writes the BF16 bytes of `view` of `name` directly into `dst`, rounding FP32 as a leaf
-    /// converts it.
-    pub(crate) fn copy_bf16(
-        dst: &mut [u8],
-        view: &TensorView<'_>,
-        name: &str,
-    ) -> Result<(), LoadError> {
-        Self::admit_bf16(view.dtype(), name)?;
-        let from = view.dtype();
-        let src = view.data();
-        assert!(src.len().is_multiple_of(from.size()));
-        assert_eq!(dst.len(), src.len() / from.size() * Dtype::BF16.size());
-        Self::copy_flat(dst, src, from, Dtype::BF16);
-        Ok(())
     }
 
     /// That the float tensor `name`, stored as `dtype`, converts to BF16 as [`Self::bf16`] does:
@@ -273,13 +257,7 @@ impl Checkpoint {
         axes
     }
 
-    /// Splits `dst` into `unit`-element chunks and runs `work(start_unit, slice)` across worker
-    /// threads once the buffer reaches [`PARALLEL_BYTES`].
-    pub(crate) fn parallel_chunks<T: Send>(
-        dst: &mut [T],
-        unit: usize,
-        work: impl Fn(usize, &mut [T]) + Sync,
-    ) {
+    fn parallel_chunks<T: Send>(dst: &mut [T], unit: usize, work: impl Fn(usize, &mut [T]) + Sync) {
         assert!(unit > 0 && dst.len().is_multiple_of(unit));
         let units = dst.len() / unit;
         let threads = if size_of_val(dst) >= PARALLEL_BYTES && units >= 2 {
@@ -300,8 +278,7 @@ impl Checkpoint {
         });
     }
 
-    /// Copies a contiguous run of elements from `src` to `dst`, converting between float dtypes.
-    pub(crate) fn write_run(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
+    fn write_run(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
         debug_assert!(dst.len().is_multiple_of(to.size()));
         debug_assert!(src.len().is_multiple_of(from.size()));
         debug_assert_eq!(dst.len() / to.size(), src.len() / from.size());
@@ -720,8 +697,7 @@ mod tests {
         check_value::<f32, m![ParO, ParI], ParResize>(&f32_view);
     }
 
-    /// `bf16` and `copy_bf16` borrow or copy BF16 verbatim, round FP32 bit-for-bit, and refuse
-    /// other dtypes.
+    /// `bf16` borrows BF16 verbatim, rounds FP32 bit-for-bit, and refuses other dtypes.
     #[test]
     fn bf16_copies_and_converts() {
         for count in [8usize, PARALLEL_BYTES / 2 + 13] {
@@ -739,28 +715,17 @@ mod tests {
             let borrowed = Checkpoint::bf16(&bf16_view, "w").unwrap();
             assert!(matches!(borrowed, Cow::Borrowed(_)));
             assert_eq!(&*borrowed, expected.as_slice());
-            let mut copied = vec![0u8; expected.len()];
-            Checkpoint::copy_bf16(&mut copied, &bf16_view, "w").unwrap();
-            assert_eq!(copied, expected);
 
             let f32_view = TensorView::new(Dtype::F32, vec![count], &f32_bytes).unwrap();
             let owned = Checkpoint::bf16(&f32_view, "w").unwrap();
             assert!(matches!(owned, Cow::Owned(_)));
             assert_eq!(&*owned, expected.as_slice());
-            let mut converted = vec![0u8; expected.len()];
-            Checkpoint::copy_bf16(&mut converted, &f32_view, "w").unwrap();
-            assert_eq!(converted, expected);
         }
 
         let bad_bytes = [0u8; 4];
         let bad_view = TensorView::new(Dtype::F16, vec![2], &bad_bytes).unwrap();
         assert!(matches!(
             Checkpoint::bf16(&bad_view, "w"),
-            Err(LoadError::InvalidData { .. })
-        ));
-        let mut dst = [0u8; 4];
-        assert!(matches!(
-            Checkpoint::copy_bf16(&mut dst, &bad_view, "w"),
             Err(LoadError::InvalidData { .. })
         ));
     }

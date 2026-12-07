@@ -142,11 +142,9 @@ impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
                 .map_err(|error| invalid(error.to_string()));
         }
         let mut joint = vec![0; Chips::SIZE * rows * row];
-        Checkpoint::parallel_chunks(&mut joint, rows * row, |start, slice| {
-            for (offset, image) in slice.chunks_exact_mut(rows * row).enumerate() {
-                fill((start + offset) * heads, image);
-            }
-        });
+        for (chip, image) in joint.chunks_exact_mut(rows * row).enumerate() {
+            fill(chip * heads, image);
+        }
         let image = furiosa_opt_std::runtime::HostBuffer::from_vec(joint);
         HostTensor::try_from(image)
             .map(JointHost::Sharded)
