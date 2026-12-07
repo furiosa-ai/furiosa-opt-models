@@ -65,6 +65,7 @@ def config() -> VllmConfig:
 
 
 # Four drafts' masks fit one of Qwen3-0.6B's 16-row calls; eighteen drafts' masks take two.
+@pytest.mark.feature("Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")
 @pytest.mark.parametrize(
     ("count", "disjoint"),
     [(4, False), (18, False), (4, True)],
@@ -82,6 +83,15 @@ def test_proposes_parallel_drafts(
         pytest.skip("separate draft placement needs two installed NPU chips")
     with Device.open(2 if disjoint else 1) as devices, devices.bind():
         _propose_parallel_drafts(config, greedy, count, disjoint, devices.chips)
+
+
+def _target_forward(target: Decoder) -> None:
+    """Run a real target call while the disjoint draft worker has a submitted proposal."""
+    assert target.model is not None
+    cache = engine.decoder.Cache(target.model.cache, 1)
+    tokens = engine.HostTensor([13], dtype="int32").to_hbm(target.device)
+    output = target.model.forward([engine.decoder.Request([[0]], 0, tokens)], cache)
+    assert output.to_host().numpy().shape == (1,)
 
 
 def _propose_parallel_drafts(
@@ -148,6 +158,7 @@ def _propose_parallel_drafts(
     # Later drafts a drafter that ignored the mask would propose and this oracle refuses.
     sequential: list[tuple[str, int, int]] = []
     # A step's tokens reject a request's first draft, or accept all of its drafts and add one.
+    prefetched = False
     for rejected in [(), ("short",), ("long",)]:
         sampled = {
             req_id: [(proposed[req_id][0] + 1) % VOCABULARY]
@@ -155,6 +166,12 @@ def _propose_parallel_drafts(
             else [*proposed[req_id], 13]
             for req_id in prompts
         }
+        if disjoint and not prefetched:
+            # The first target tokens start an async draft on the separate chip. A real target
+            # forward runs before the next propose collects that job.
+            drafting.prefetch(runner.input_batch, sampled, count)
+            _target_forward(target)
+            prefetched = True
         for req_id, tokens in sampled.items():
             runner.extend(runner.requests[req_id], tokens)
         drafts = drafting.propose(runner.input_batch, list(sampled.values()), count)
