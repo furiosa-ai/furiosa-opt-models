@@ -127,6 +127,14 @@ def test_poll_drains_every_copy_of_a_failed_job() -> None:
     assert all(transfer.waited for transfer in copies)
 
 
+@pytest.mark.parametrize(
+    ("strides", "portable"),
+    [
+        pytest.param((2, 4, 2, 1), True, id="nhd"),
+        pytest.param((2, 4, 4, 1), True, id="hnd"),
+        pytest.param((2, 4, 3, 1), False, id="opaque-fallback"),
+    ],
+)
 def test_canonical_mapping_uses_metadata_views_and_fails_closed(
     strides: tuple[int, int, int, int], portable: bool
 ) -> None:
@@ -267,6 +275,13 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
         worker.Host(cache, 1, spec, SimpleNamespace(), cache_config, (0,))
 
 
+@pytest.mark.parametrize(
+    ("budget_bytes", "fits"),
+    [
+        pytest.param(32, True, id="exact-fit"),
+        pytest.param(31, False, id="one-byte-short"),
+    ],
+)
 def test_vllm_host_requires_budget_for_every_offload_page(
     monkeypatch, budget_bytes: int, fits: bool
 ) -> None:
