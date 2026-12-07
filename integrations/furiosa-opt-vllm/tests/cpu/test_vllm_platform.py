@@ -212,6 +212,8 @@ def drafting(checkpoint: Path, settings: Overrides) -> EngineArgs:
         ),
         (Overrides(use_heterogeneous_vocab=True), "speculative_config.use_heterogeneous_vocab"),
         (Overrides(kv_cache_dtype="fp8_e5m2"), "speculative_config.kv_cache_dtype"),
+        # vLLM accepts this alias, but the engine rejects FP8 KV for its BF16-only decoder.
+        (Overrides(kv_cache_dtype="fp8"), "speculative_config.model"),
         (
             Overrides(draft_load_config=LoadConfig(load_format="safetensors")),
             "speculative_config.draft_load_config",

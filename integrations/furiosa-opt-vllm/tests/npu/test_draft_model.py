@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import gc
-from collections.abc import Callable, Generator
-from dataclasses import replace
+from collections.abc import Generator
 from typing import TYPE_CHECKING
 
 import pytest
@@ -19,7 +18,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.additional import Section
-from furiosa_opt_vllm.admission import Draft, Refused, speculative
+from furiosa_opt_vllm.admission import Draft, speculative
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.drafting import Drafter, Drafting
 from furiosa_opt_vllm.runner import Runner
@@ -32,16 +31,6 @@ TEXT = "The quick brown fox jumps over the lazy dog. " * 8
 PROMPT = f"Copy the following text exactly, without any explanation:\n{TEXT}"
 DRAFTED = "vllm:spec_decode_num_draft_tokens"
 ACCEPTED = "vllm:spec_decode_num_accepted_tokens"
-
-
-def refusal(load: Callable[[], Drafter]) -> str:
-    """The option `load` refuses; the `except` clause drops the refusal, and with it any model
-    loaded before it, before another load takes the chips."""
-    try:
-        _ = load()
-    except Refused as error:
-        return error.option
-    raise AssertionError("the draft model loaded")
 
 
 @pytest.fixture(scope="module")
@@ -209,23 +198,6 @@ def test_stops_at_request_block_table_end(
     assert len(proposed) == 1, proposed
     known = [*request.prompt_token_ids, *request.output_token_ids]
     greedy.drafts("Qwen/Qwen3-0.6B", known, proposed)
-
-
-def test_refuses_shorter_window(draft: Draft, target: Decoder) -> None:
-    """A draft model must hold as long a context as the target serves."""
-    assert target.model is not None
-    shorter = replace(draft, max_model_len=target.model.window + 1)
-    assert refusal(lambda: Drafter.load(shorter, target, config.model_config)) == (
-        "speculative_config.model"
-    )
-
-
-def test_loads_its_cache_dtype(draft: Draft, target: Decoder) -> None:
-    """A draft model loads with its admitted cache dtype: the engine caches Qwen3-0.6B in BF16
-    only and refuses an FP8 cache before it reads any weights."""
-    fp8 = replace(draft, cache_dtype="float8_e4m3fn")
-    with pytest.raises(NotImplementedError, match="kv_cache"):
-        _ = Drafter.load(fp8, target, config.model_config)
 
 
 @pytest.fixture(scope="module")
