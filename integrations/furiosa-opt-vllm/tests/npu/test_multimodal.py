@@ -239,38 +239,40 @@ def test_encoder_cache_serves_gemma4_media_request(
         ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
     )
     params = SamplingParams(temperature=0, max_tokens=1)
-    producer = LLM(
-        model=model,
-        revision=revision,
-        max_num_seqs=1,
-        ec_transfer_config=transfer,
-    )
-    try:
-        _ = producer.generate(
-            {"prompt": text, "multi_modal_data": {medium.modality: medium.served}}, params
+    with Device.open(1) as device, device.bind():
+        producer = LLM(
+            model=model,
+            revision=revision,
+            max_num_seqs=1,
+            ec_transfer_config=transfer,
         )
-    finally:
-        producer.llm_engine.engine_core.shutdown()
+        try:
+            _ = producer.generate(
+                {"prompt": text, "multi_modal_data": {medium.modality: medium.served}}, params
+            )
+        finally:
+            producer.llm_engine.engine_core.shutdown()
     cache_files = tuple(tmp_path.glob("*/encoder_cache.safetensors"))
     assert len(cache_files) == 1
 
-    consumer = LLM(
-        model=model,
-        revision=revision,
-        max_num_seqs=1,
-        max_model_len=4096,
-        ec_transfer_config=ECTransferConfig(
-            ec_connector="ECExampleConnector",
-            ec_role="ec_consumer",
-            ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
-        ),
-    )
-    try:
-        (request,) = consumer.generate(
-            {"prompt": text, "multi_modal_data": {medium.modality: medium.served}}, params
+    with Device.open(1) as device, device.bind():
+        consumer = LLM(
+            model=model,
+            revision=revision,
+            max_num_seqs=1,
+            max_model_len=4096,
+            ec_transfer_config=ECTransferConfig(
+                ec_connector="ECExampleConnector",
+                ec_role="ec_consumer",
+                ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+            ),
         )
-    finally:
-        consumer.llm_engine.engine_core.shutdown()
+        try:
+            (request,) = consumer.generate(
+                {"prompt": text, "multi_modal_data": {medium.modality: medium.served}}, params
+            )
+        finally:
+            consumer.llm_engine.engine_core.shutdown()
 
     assert len(request.outputs[0].token_ids) == 1
 

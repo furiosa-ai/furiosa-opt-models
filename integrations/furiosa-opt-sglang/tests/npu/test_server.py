@@ -104,6 +104,7 @@ CACHE_DTYPE = "--kv-cache-dtype"
 """The one row flag SGLang reads as vLLM does; the others select vLLM's own loading."""
 TOP = 5
 
+
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     """Accuracy tests serve one checkpoint per signature, or every one under `--all-models`."""
     rows = {
@@ -283,16 +284,16 @@ class Chips:
         return self._live is not None and self._live.send is send
 
     def start(
-        self, row: dict[str, Any], log: Path
+        self, row: dict[str, Any], log: Path, device: Device | None = None
     ) -> tuple[subprocess.Popen[bytes], str, ExitStack]:
-        """Stop any live server, lease chips for `row`, and start SGLang logging to `log`."""
+        """Stop any live server, lease or use `device`, and start SGLang logging to `log`."""
         from sglang.srt.utils.network import get_free_port
 
         self.stop()
         flags = list(row.get("flags", []))
         stack = ExitStack()
         try:
-            device = stack.enter_context(Device.open(chips_for_flags(flags)))
+            device = device or stack.enter_context(Device.open(chips_for_flags(flags)))
             embedding = row["task"] == "embedding"
             pooling = embedding or row["task"] == "classification"
             encoder = row["task"] == "encoder"
@@ -434,20 +435,9 @@ def test_gemma4_epd_producer_rows_reach_language_only_consumer(
     encoder = GEMMA4_MEDIA | {
         "task": "encoder",
         "flags": ["--encoder-only", "--encoder-transfer-backend", "zmq_to_scheduler"],
-        "env": {"FURIOSA_VISIBLE_CHIPS": "0"},
     }
-    encoder_process, encoder_url = chips.start(encoder, encoder_log)
-    consumer = GEMMA4_MEDIA | {
-        "flags": [
-            "--language-only",
-            "--encoder-transfer-backend",
-            "zmq_to_scheduler",
-            "--encoder-urls",
-            encoder_url,
-        ],
-        "env": {"FURIOSA_VISIBLE_CHIPS": "1"},
-    }
-    consumer_process: subprocess.Popen[bytes] | None = None
+    consumer_flags = ["--language-only", "--encoder-transfer-backend", "zmq_to_scheduler"]
+    consumer = GEMMA4_MEDIA | {"flags": consumer_flags}
 
     def wait_ready(process: subprocess.Popen[bytes], url: str, log: Path) -> None:
         deadline = time.monotonic() + ENCODER_START_TIMEOUT_SECONDS
@@ -461,35 +451,51 @@ def test_gemma4_epd_producer_rows_reach_language_only_consumer(
             except OSError:
                 time.sleep(0.1)
 
-    try:
-        consumer_process, consumer_url = chips.start(consumer, consumer_log)
-        wait_ready(encoder_process, encoder_url, encoder_log)
-        wait_ready(consumer_process, consumer_url, consumer_log)
-        for field, media, text in MEDIA_REQUESTS:
-            with urlopen(
-                Request(
-                    consumer_url + "/generate",
-                    data=json.dumps(
-                        {
-                            "text": text,
-                            field: media,
-                            "sampling_params": {
-                                "temperature": 0,
-                                "max_new_tokens": 1,
-                                "ignore_eos": True,
-                            },
-                        }
-                    ).encode(),
-                    headers={"Content-Type": "application/json"},
-                ),
-                timeout=600,
-            ) as response:
-                result = json.load(response)
-            assert len(result["output_ids"]) == 1
-    finally:
-        if consumer_process is not None:
-            chips.end(consumer_process)
-        chips.end(encoder_process)
+    with Device.open(2) as lease:
+        encoder_device = Device((lease.chips[0],))
+        consumer_device = Device((lease.chips[1],))
+        encoder_process: subprocess.Popen[bytes] | None = None
+        consumer_process: subprocess.Popen[bytes] | None = None
+        encoder_stack = ExitStack()
+        consumer_stack = ExitStack()
+        try:
+            encoder_process, encoder_url, encoder_stack = chips.start(
+                encoder, encoder_log, encoder_device
+            )
+            consumer_flags.extend(["--encoder-urls", encoder_url])
+            consumer_process, consumer_url, consumer_stack = chips.start(
+                consumer, consumer_log, consumer_device
+            )
+            wait_ready(encoder_process, encoder_url, encoder_log)
+            wait_ready(consumer_process, consumer_url, consumer_log)
+            for field, media, text in MEDIA_REQUESTS:
+                with urlopen(
+                    Request(
+                        consumer_url + "/generate",
+                        data=json.dumps(
+                            {
+                                "text": text,
+                                field: media,
+                                "sampling_params": {
+                                    "temperature": 0,
+                                    "max_new_tokens": 1,
+                                    "ignore_eos": True,
+                                },
+                            }
+                        ).encode(),
+                        headers={"Content-Type": "application/json"},
+                    ),
+                    timeout=600,
+                ) as response:
+                    result = json.load(response)
+                assert len(result["output_ids"]) == 1
+        finally:
+            if consumer_process is not None:
+                chips.end(consumer_process)
+            if encoder_process is not None:
+                chips.end(encoder_process)
+            consumer_stack.close()
+            encoder_stack.close()
 
 
 @pytest.fixture(scope="module")
