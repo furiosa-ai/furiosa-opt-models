@@ -63,7 +63,7 @@ testpaths = ["integrations"]
 markers = [
     "cpu: runs without a framework installation or device",
     "feature(name, when='supported'): covers the named row of the serving feature support table",
-    "h3: opt-in MiniMax H3 tests enabled by --h3",
+    "h3: opt-in MiniMax H3 tests enabled by --h3 PATH",
 ]
 pythonpath = ["."]
 filterwarnings = [
