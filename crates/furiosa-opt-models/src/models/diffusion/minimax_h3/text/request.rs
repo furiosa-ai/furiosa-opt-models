@@ -3,7 +3,7 @@
 use super::super::packing::DEFAULT_MAX_TEXT;
 use super::{
     self as text,
-    launch::{Chunk, ChunkRows, KeyPanel, Tokens},
+    launch::{ChunkRows, KeyPanel, Tokens},
 };
 use crate::tensor::memory::alias;
 use furiosa_opt_std::prelude::*;
@@ -46,14 +46,12 @@ impl Prepared {
     }
 
     /// Bind the launch operands after uploading this prompt's image.
-    pub fn bind(self, storage: &HbmBuffer) -> io::Result<(usize, Chunk)> {
-        let chunk = Chunk {
-            tokens: Tokens {
-                blocks: alias(storage, 0..4)?,
-                ids: alias(storage, IDS..Self::IMAGE_BYTES)?,
-            },
+    pub fn bind(self, storage: &HbmBuffer) -> io::Result<(usize, Tokens)> {
+        let tokens = Tokens {
+            blocks: alias(storage, 0..4)?,
+            ids: alias(storage, IDS..Self::IMAGE_BYTES)?,
         };
-        Ok((self.rows, chunk))
+        Ok((self.rows, tokens))
     }
 }
 

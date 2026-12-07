@@ -78,6 +78,8 @@ impl<
 }
 
 /// Scaled dot-product attention for post-normalization, post-rotary Q/K and projected V.
+/// Each panel uses `attend_precise` with FP32 logits, softmax statistics, and partial sums.
+/// The value contraction uses BF16 weights plus a second BF16 contraction for their rounding residual.
 /// The projected K/V panels are contiguous and initialized through the padded final block.
 #[derive(DeviceSend)]
 pub struct Causal<
