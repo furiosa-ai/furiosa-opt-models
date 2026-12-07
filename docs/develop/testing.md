@@ -86,7 +86,7 @@ The opt-in request uses the same local checkpoint and four-chip selection:
 SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
 FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
 python -m pytest --h3 --h3-checkpoint /path/to/MiniMax-H3/FL2VA \
-  integrations/furiosa-opt-sglang/tests/test_minimax_h3.py
+  integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
 ```
 
 The ordinary plugin test command does not pass `--h3`; the H3 device test therefore remains opt-in, like the vLLM-Omni H3 tests.

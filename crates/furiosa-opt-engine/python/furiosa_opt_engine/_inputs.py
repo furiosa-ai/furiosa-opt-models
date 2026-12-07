@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import cast
+
+import numpy as np
+from numpy.typing import NDArray
 
 
 def field(value: object, name: str) -> object:
@@ -10,23 +13,27 @@ def field(value: object, name: str) -> object:
     if isinstance(value, dict):
         if name not in value:
             raise TypeError(f"missing {name}")
-        return value[name]
-    return getattr(value, name)
+        return cast("object", value[name])
+    return cast("object", getattr(value, name))
 
 
-def tensor(value: object, dtype: object, name: str) -> Any:
-    """Convert a DLPack input to a host tensor of the required dtype."""
-    import torch
-
-    value = value if isinstance(value, torch.Tensor) else torch.from_dlpack(value)
-    if value.device.type != "cpu" or value.dtype != dtype:
+def tensor(value: object, dtype: str, name: str) -> NDArray[np.generic]:
+    """View a host DLPack input as a NumPy array of the required dtype."""
+    try:
+        array = cast(
+            "NDArray[np.generic]",
+            np.from_dlpack(value),  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+        )
+    except (BufferError, TypeError, ValueError) as error:
+        raise ValueError(f"{name} must be a host {dtype} tensor") from error
+    if array.dtype.name != dtype:
         raise ValueError(f"{name} must be a host {dtype} tensor")
-    return value
+    return array
 
 
-def indices(value: object, dtype: object, name: str) -> list[int]:
+def indices(value: object, dtype: str, name: str) -> list[int]:
     """Read a nonnegative integer index list from a host tensor."""
-    data = cast(list[int], tensor(value, dtype, name).flatten().tolist())
+    data = cast(list[int], tensor(value, dtype, name).reshape(-1).tolist())
     if any(index < 0 for index in data):
         raise ValueError(f"{name} row indices must be nonnegative")
     return data
