@@ -14,6 +14,7 @@ from vllm.inputs import TokensPrompt
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    from integrations.conftest import Row
     from vllm import LLM
     from vllm.config.model import ConvertOption, RunnerOption
 
@@ -58,15 +59,15 @@ def llm(request: pytest.FixtureRequest) -> Generator[LLM]:
 
 
 @pytest.fixture(scope="module")
-def nvfp4_llm() -> Generator[LLM]:
+def nvfp4_llm(row: Row) -> Generator[LLM]:
     """Serve the inventory's NVFP4 row with the same deterministic scheduler settings."""
     flags = [
-        *INVENTORY.tasks[NVFP4_ROW["task"]].get("serve", []),
-        *NVFP4_ROW.get("serve", []),
+        *INVENTORY.tasks[row["task"]].get("serve", []),
+        *row.get("serve", []),
         "--revision",
-        NVFP4_ROW["revision"],
+        row["revision"],
     ]
-    options = parse_options(NVFP4_ROW, flags)
+    options = parse_options(row, flags)
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("VLLM_BATCH_INVARIANT", "1")
         with leased_llm(
@@ -108,9 +109,19 @@ def test_tokens_keep_bits(llm: LLM, before: str, after: str) -> None:
     assert outputs[at].outputs[0].token_ids == alone[0].outputs[0].token_ids
 
 
-@pytest.mark.feature("Native quantized checkpoints")
 @pytest.mark.feature("Batch invariance")
 @pytest.mark.feature("Text generation")
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(
+            NVFP4_ROW,
+            marks=pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)"),
+        )
+    ],
+    ids=[NVFP4_ROW["id"]],
+    scope="module",
+)
 @pytest.mark.parametrize(
     "before,after",
     [("long", "short"), ("short", "long"), ("long", "long"), ("short", "short")],
