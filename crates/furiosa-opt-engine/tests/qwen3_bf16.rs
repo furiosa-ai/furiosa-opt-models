@@ -609,6 +609,7 @@ fn a_call_of_requests_returns_each_alone() {
 /// The BF16 catalog launch matches sparse CPU score probes and answer-key greedy IDs, including
 /// partial rows, and advances cache state even when a call keeps no rows.
 #[test]
+#[ignore = "nightly checkpoint coverage for the Qwen3 BF16 signature"]
 fn qwen3_8b_bf16_logits_match_the_answer_key() {
     let checkpoint = checkpoint((QWEN3_8B.repo, QWEN3_8B.revision));
     let mut device = device();
