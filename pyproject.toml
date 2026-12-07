@@ -63,6 +63,7 @@ testpaths = ["integrations"]
 markers = [
     "cpu: runs without a framework installation or device",
     "feature(name, when='supported'): covers the named row of the serving feature support table",
+    "mooncake_contract: live Mooncake Store integration requiring an NPU and Mooncake extra",
 ]
 pythonpath = ["."]
 filterwarnings = [

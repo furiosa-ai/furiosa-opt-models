@@ -7,7 +7,6 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
 import pytest
-
 from conftest import Reference, leased_llm, post
 
 if TYPE_CHECKING:
@@ -16,8 +15,6 @@ if TYPE_CHECKING:
     from integrations.conftest import Row
     from vllm import LLM
     from vllm.entrypoints.pooling.scoring.typing import ScoreInput
-
-    from conftest import Options, Row
 
 TASK = "classification"
 PROMPTS: Final = [

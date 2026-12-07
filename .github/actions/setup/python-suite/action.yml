@@ -78,7 +78,7 @@ runs:
           fi
         fi
 
-        pytest "${flags[@]}" "$target"
+        pytest "${flags[@]}" -m "not mooncake_contract" "$target"
 
         if [[ $FRAMEWORK != engine && $SUITE == npu && $SCOPE == nightly ]]; then
           read -r mooncake_minimum mooncake_latest < <(python - "$FRAMEWORK" <<'PY'
@@ -129,17 +129,11 @@ runs:
           uv pip install --python "$venv/bin/python" \
             "${wheel}[mooncake]" "mooncake-transfer-engine-non-cuda==$mooncake_latest"
 
-          case "$FRAMEWORK" in
-            vllm) contract=test_vllm_tiering.py ;;
-            sglang) contract=test_sglang_hicache.py ;;
-            *) echo "unsupported framework: $FRAMEWORK" >&2; exit 1 ;;
-          esac
-          contract_path="$GITHUB_WORKSPACE/integrations/mooncake-contract-tests/$contract"
-          (cd "$RUNNER_TEMP" && pytest -p no:cacheprovider "$contract_path")
+          (cd "$RUNNER_TEMP" && pytest -c "$GITHUB_WORKSPACE/pyproject.toml" -p no:cacheprovider -m mooncake_contract "$GITHUB_WORKSPACE/$target")
 
           uv pip install --python "$venv/bin/python" --reinstall \
             "mooncake-transfer-engine-non-cuda==$mooncake_minimum"
-          (cd "$RUNNER_TEMP" && pytest -p no:cacheprovider "$contract_path")
+          (cd "$RUNNER_TEMP" && pytest -c "$GITHUB_WORKSPACE/pyproject.toml" -p no:cacheprovider -m mooncake_contract "$GITHUB_WORKSPACE/$target")
         fi
 
         echo "completed=true" >> "$GITHUB_OUTPUT"

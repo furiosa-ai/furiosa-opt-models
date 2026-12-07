@@ -12,9 +12,8 @@ from vllm.sampling_params import RequestOutputKind
 from vllm.v1.metrics.reader import Counter
 
 if TYPE_CHECKING:
-    from transformers import PreTrainedTokenizerBase
-
     from conftest import Options, Row
+    from transformers import PreTrainedTokenizerBase
 
 TASK = "text"
 WITNESS: Final = "Qwen/Qwen3-0.6B"
