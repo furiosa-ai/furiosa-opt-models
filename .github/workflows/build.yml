@@ -106,8 +106,8 @@ jobs:
     container:
       image: ${{ needs.compiler.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
-    # Budgets: warm covers crate-hash invalidations on shared models deps; cold compiles on a compiler bump.
-    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 60 }}
+    # Budgets: warm allows adding several new kernels; cold compiles every kernel on a compiler bump.
+    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 30 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -220,8 +220,7 @@ jobs:
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     env:
       UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/actions/setup/toolchain/constraints.txt
-    # Budgets: warm covers shared-type changes that rebuild a subset of kernels; cold builds all.
-    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 30 }}
+    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 20 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
