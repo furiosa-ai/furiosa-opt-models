@@ -189,8 +189,13 @@ pub(super) mod tests {
         for Leaf<D, C, S>
     {
         fn load(cx: &mut Context<'_>, host: HostTensor<D, E>) -> Result<Self, LoadError> {
-            assert_eq!(E::SIZE, C::SIZE * S::SIZE);
             let bytes = D::to_buf(&host.into_vec());
+            let bytes = if E::SIZE == C::SIZE * S::SIZE {
+                bytes
+            } else {
+                assert_eq!(E::SIZE, S::SIZE);
+                bytes.repeat(C::SIZE)
+            };
             IMAGES.with_borrow_mut(|images| {
                 images.push(Image {
                     path: cx.path(),
