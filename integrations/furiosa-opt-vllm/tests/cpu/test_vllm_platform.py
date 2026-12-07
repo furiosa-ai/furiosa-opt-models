@@ -722,7 +722,6 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
 
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize("named", [None, "modelopt_fp4"], ids=["detected", "native-option"])
-@pytest.mark.feature("Native quantized checkpoints")
 def test_keeps_native_nvfp4(named: str | None, tmp_path: Path) -> None:
     """The NVFP4 checkpoint loads with BF16 KV and cross-request prefix caching enabled."""
     AutoConfig.from_pretrained(
@@ -744,7 +743,6 @@ def test_keeps_native_nvfp4(named: str | None, tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Native quantized checkpoints")
 def test_vllm_rejects_native_nvfp4_option_on_bf16_checkpoint(served: Path) -> None:
     """vLLM rejects its native ModelOpt method before it can leave a BF16 checkpoint unchanged."""
     arguments = EngineArgs(
@@ -761,7 +759,6 @@ def test_vllm_rejects_native_nvfp4_option_on_bf16_checkpoint(served: Path) -> No
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Native quantized checkpoints")
 def test_refuses_modelopt_nvfp4_metadata_fp8_cache(tmp_path: Path) -> None:
     """vLLM's ModelOpt-derived FP8 default is refused for a model compiled with BF16 cache."""
     AutoConfig.from_pretrained(

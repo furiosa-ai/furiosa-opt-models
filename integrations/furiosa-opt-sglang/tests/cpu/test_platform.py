@@ -145,7 +145,6 @@ def test_refuses_native_nvfp4_option_on_bf16_checkpoint(quantization: str) -> No
 @pytest.mark.parametrize(
     "quantization", [None, "modelopt", "modelopt_fp4"], ids=["auto", "modelopt", "native-option"]
 )
-@pytest.mark.feature("Native quantized checkpoints")
 def test_accepts_native_nvfp4_checkpoint(quantization: str | None) -> None:
     """The checkpoint loads with SGLang's native method and default radix cache enabled."""
     flags = [
