@@ -286,20 +286,50 @@ def test_uses_sglangs_fp8_fallback() -> None:
 
 @pytest.mark.feature("Online quantization")
 @pytest.mark.parametrize(
-    ("draft_method", "expected"),
+    ("draft_checkpoint", "target_flags", "draft_flags", "failure"),
     [
-        pytest.param("fp8", "fp8_per_tensor", id="draft-owned-fp8"),
-        pytest.param("unquant", None, id="unquant"),
+        pytest.param(
+            "Qwen/Qwen3-0.6B",
+            (),
+            ("--speculative-draft-model-quantization", "fp8"),
+            None,
+            id="draft-owned-fp8",
+        ),
+        pytest.param(
+            "Qwen/Qwen3-0.6B",
+            FP8,
+            ("--speculative-draft-model-quantization", "unquant"),
+            None,
+            id="unquant",
+        ),
+        pytest.param(
+            "Qwen/Qwen3-8B",
+            FP8,
+            (),
+            "unsupported draft quantization",
+            id="inherited-unserved-fp8",
+        ),
+        pytest.param(
+            "Qwen/Qwen3-8B",
+            (),
+            ("--speculative-draft-model-quantization", "fp8"),
+            "unsupported draft quantization",
+            id="draft-owned-unserved-fp8",
+        ),
     ],
 )
-def test_applies_draft_quantization_to_load_options(
+def test_draft_load_uses_resolved_quantization_and_refuses_unserved_forms(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    draft_method: str,
-    expected: str | None,
+    draft_checkpoint: str,
+    target_flags: tuple[str, ...],
+    draft_flags: tuple[str, ...],
+    failure: str | None,
 ) -> None:
-    """Draft passes its own resolved quantization to the engine load, or leaves weights stored."""
+    """Draft applies SGLang's resolved FP8 choice and surfaces unsupported engine loads."""
     from furiosa_opt_sglang.speculative import standalone
+
+    parsed: list[tuple[str, ...]] = []
 
     class LoadOptions:
         def __init__(self, quantizations: tuple[str, ...] = ()) -> None:
@@ -312,6 +342,9 @@ def test_applies_draft_quantization_to_load_options(
             return LoadOptions((*self.quantizations, name))
 
         def parse(self, _source: object) -> "LoadOptions":
+            parsed.append(self.quantizations)
+            if failure is not None:
+                raise ValueError(failure)
             return self
 
     class Location:
@@ -366,22 +399,46 @@ def test_applies_draft_quantization_to_load_options(
     monkeypatch.setattr(standalone, "checkout", lambda _path, _revision: str(tmp_path))
     (tmp_path / "config.json").write_text('{"vocab_size": 32}', encoding="utf-8")
 
+    draft_revision = INVENTORY.revisions[draft_checkpoint]
+    server_args = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            *target_flags,
+            "--speculative-algorithm",
+            "STANDALONE",
+            "--speculative-draft-model-path",
+            draft_checkpoint,
+            "--speculative-draft-model-revision",
+            draft_revision,
+            *draft_flags,
+        ]
+    )
+    server_args.resolve_once()
+    options = Speculations.parse(pickle.loads(pickle.dumps(server_args)))
+    assert isinstance(options, Standalone)
     target = SimpleNamespace(
         model=SimpleNamespace(chips=1),
         device=object(),
         vocabulary=32,
         pool=SimpleNamespace(block=16),
     )
-    options = SimpleNamespace(
-        speculative_draft_model_path="draft",
-        speculative_draft_model_revision=None,
-        speculative_draft_model_quantization=draft_method,
-    )
-    _ = standalone.Draft(options, target, context=128)
+    if failure is None:
+        _ = standalone.Draft(options, target, context=128)
+    else:
+        with pytest.raises(Refused, match=failure) as error:
+            _ = standalone.Draft(options, target, context=128)
+        assert error.value.option == "speculative_draft_model_path"
 
-    assert [load_options.quantizations for load_options in loads] == [
-        () if expected is None else (expected,)
-    ]
+    quantizations = (
+        () if options.speculative_draft_model_quantization is None else ("fp8_per_tensor",)
+    )
+    assert parsed == [quantizations]
+    assert [load_options.quantizations for load_options in loads] == (
+        [quantizations] if failure is None else []
+    )
 
 
 @pytest.mark.feature("Online quantization")
