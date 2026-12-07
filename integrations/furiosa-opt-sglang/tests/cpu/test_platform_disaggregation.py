@@ -9,23 +9,37 @@ import pytest
 from sglang.srt.server_args import ServerArgs, prepare_server_args
 from test_platform import HIERARCHICAL, NGRAM, STANDALONE
 
-from furiosa_opt_sglang.admission import Refused
+from furiosa_opt_sglang.admission import BACKEND, FAKE, MOONCAKE_TCP, Refused
 
 TRANSFER: Final = ("--disaggregation-transfer-backend", "mooncake_tcp")
 
 
-def disaggregated(mode: str, flags: Sequence[str], monkeypatch: pytest.MonkeyPatch) -> ServerArgs:
+def disaggregated(
+    mode: str,
+    flags: Sequence[str],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    staging: bool = False,
+) -> ServerArgs:
     """The options of a `mode` server of `flags`, in an environment without `MC_FORCE_TCP`, which
     SGLang's `mooncake_tcp` backend sets in the process."""
     monkeypatch.setenv("MC_FORCE_TCP", "")
     monkeypatch.delenv("MC_FORCE_TCP")
-    monkeypatch.delenv("SGLANG_DISAGG_STAGING_BUFFER", raising=False)
-    return prepare_server_args(
+    if staging:
+        monkeypatch.setenv("SGLANG_DISAGG_STAGING_BUFFER", "1")
+    else:
+        monkeypatch.delenv("SGLANG_DISAGG_STAGING_BUFFER", raising=False)
+    arguments = prepare_server_args(
         ["--model-path", "Qwen/Qwen3-1.7B", "--disaggregation-mode", mode, *flags]
     )
+    if "mooncake" in flags:
+        # The upstream `mooncake` backend may set this process variable while resolving options;
+        # this case explicitly checks that the adapter refuses its RDMA transport.
+        monkeypatch.delenv("MC_FORCE_TCP", raising=False)
+    return arguments
 
 
-@pytest.mark.feature("Disaggregated prefill and KV transfer")
+@pytest.mark.feature("Disaggregated prefill and KV transfer (NIXL, Mooncake TCP)")
 @pytest.mark.parametrize(
     ("mode", "flags"),
     [
@@ -63,14 +77,14 @@ def test_accepts_disaggregation(
     """A prefill or a decode server starts with Mooncake's TCP transport, beside the memory saver,
     the caches SGLang keeps with disaggregation, data-parallel replicas, a draft model and role
     switching."""
-    arguments = disaggregated(mode, [*TRANSFER, *flags], monkeypatch)
+    arguments = disaggregated(mode, [*TRANSFER, *flags], monkeypatch, staging=True)
     arguments.resolve_once()
     resolved = arguments.resolved_dict()
     assert resolved["disaggregation_mode"] == mode
     assert resolved["disaggregation_transfer_backend"] == "mooncake"
 
 
-@pytest.mark.feature("Disaggregated prefill and KV transfer")
+@pytest.mark.feature("Disaggregated prefill and KV transfer (NIXL, Mooncake TCP)")
 @pytest.mark.parametrize(
     ("mode", "flags"),
     [("prefill", ()), ("decode", ("--enable-pd-role-switch",))],
@@ -82,19 +96,12 @@ def test_prefills_without_overlap(
     """A server that prefills, or may switch to prefilling, schedules without overlap: SGLang's
     overlapped early send of a cached prefix records a CUDA event, and the scheduler fixes its
     overlap when it starts."""
-    arguments = disaggregated(mode, [*TRANSFER, *flags], monkeypatch)
+    arguments = disaggregated(mode, [*TRANSFER, *flags], monkeypatch, staging=True)
     arguments.resolve_once()
     assert arguments.resolved_dict()["disable_overlap_schedule"]
 
 
-BACKEND: Final = "moves the cache over Mooncake TCP or bounded NIXL staging"
-MOONCAKE_TCP: Final = (
-    "requires SGLang's mooncake_tcp backend: Mooncake RDMA cannot register "
-    "engine-pinned dma-heap staging"
-)
-
-
-@pytest.mark.feature("Disaggregated prefill and KV transfer")
+@pytest.mark.feature("Disaggregated prefill and KV transfer (NIXL, Mooncake TCP)")
 @pytest.mark.parametrize(
     ("mode", "flags", "option", "requirement"),
     [
@@ -102,7 +109,7 @@ MOONCAKE_TCP: Final = (
             "prefill",
             ("--disaggregation-transfer-backend", "nixl"),
             "SGLANG_DISAGG_STAGING_BUFFER",
-            "requires SGLANG_DISAGG_STAGING_BUFFER=1 for bounded NIXL staging",
+            "requires SGLANG_DISAGG_STAGING_BUFFER=1 for bounded engine staging",
         ),
         (
             "decode",
@@ -120,8 +127,7 @@ MOONCAKE_TCP: Final = (
             "decode",
             ("--disaggregation-transfer-backend", "fake"),
             "disaggregation_transfer_backend",
-            "moves no KV over the fake transfer backend, a synthetic decode benchmark; use "
-            + "--disaggregation-transfer-backend mooncake_tcp or nixl",
+            FAKE,
         ),
         (
             "prefill",
@@ -198,7 +204,16 @@ def test_refuses_disaggregation(
 ) -> None:
     """Startup names each disaggregation setting bounded engine staging does not carry, with
     its reason."""
-    arguments = disaggregated(mode, flags, monkeypatch)
+    arguments = disaggregated(
+        mode,
+        flags,
+        monkeypatch,
+        staging=(
+            option != "SGLANG_DISAGG_STAGING_BUFFER"
+            and (option, requirement) != ("disaggregation_transfer_backend", BACKEND)
+            and requirement != FAKE
+        ),
+    )
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert (error.value.option, error.value.requirement) == (option, requirement)

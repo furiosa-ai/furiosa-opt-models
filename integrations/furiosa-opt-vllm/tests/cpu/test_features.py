@@ -1,5 +1,6 @@
 """Documented vLLM serve flags, chip topology sizing, and nightly collection contracts."""
 
+import ast
 import subprocess
 import sys
 from contextlib import suppress
@@ -15,7 +16,7 @@ from conftest import (
     stop,
 )
 from integrations.conftest import INVENTORY, Row
-from integrations.features import Collector
+from integrations.features import Collector, FeatureTable
 from pydantic import ValidationError
 
 
@@ -115,3 +116,63 @@ def test_stops_every_process_a_server_started() -> None:
         stop(server, 1)
     with suppress(psutil.NoSuchProcess):
         assert survivor.status() == psutil.STATUS_ZOMBIE
+
+
+@pytest.mark.parametrize("name", list(FeatureTable.load("vLLM")))
+def test_follows_feature_table(name: str) -> None:
+    """Feature collection skips unsupported rows with the documented reason."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    class Item:
+        def __init__(self) -> None:
+            self.marks: list[pytest.Mark] = []
+
+        def iter_markers(self, _name: str) -> list[SimpleNamespace]:
+            return [SimpleNamespace(args=(name,), kwargs={})]
+
+        def add_marker(self, mark: pytest.MarkDecorator) -> None:
+            self.marks.append(mark.mark)
+
+    item = Item()
+    table = FeatureTable.load("vLLM")
+    support = table[name]
+    table.mark([cast("pytest.Item", cast("object", item))])
+    skip = next((mark for mark in item.marks if mark.name == "skip"), None)
+    assert (skip is None) == support.supported
+    if skip is not None:
+        assert skip.kwargs["reason"] == support.reason
+
+
+def _feature_marks(directory: Path) -> set[str]:
+    """Return literal feature marks declared in test modules and conftests below `directory`."""
+    marks: set[str] = set()
+    paths = sorted((*directory.rglob("test_*.py"), *directory.rglob("conftest.py")))
+    for path in paths:
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "pytest.mark.feature":
+                assert len(node.args) == 1, path
+                argument = node.args[0]
+                assert isinstance(argument, ast.Constant) and isinstance(argument.value, str), path
+                marks.add(argument.value)
+    return marks
+
+
+def test_feature_tests_cover_vllm_table() -> None:
+    """Every documented vLLM feature has a marked test and every mark names a table row."""
+    cells = FeatureTable.load("vLLM")
+    marks = _feature_marks(Path(__file__).resolve().parents[1])
+    missing = [f"vLLM: {name}: {cells[name]}" for name in sorted(cells.keys() - marks)]
+    unknown = [f"Unknown vLLM feature mark: {name}" for name in sorted(marks - cells.keys())]
+    assert not missing + unknown, "\n".join(missing + unknown)
+
+
+def test_sglang_feature_marks_name_table_rows() -> None:
+    """SGLang feature marks cover its table without naming unknown rows."""
+    cells = FeatureTable.load("SGLang")
+    tests = Path(__file__).resolve().parents[3] / "furiosa-opt-sglang" / "tests"
+    marks = _feature_marks(tests)
+    missing = [f"SGLang: {name}: {cells[name]}" for name in sorted(cells.keys() - marks)]
+    unknown = [f"Unknown SGLang feature mark: {name}" for name in sorted(marks - cells.keys())]
+    assert not missing + unknown, "\n".join(missing + unknown)

@@ -21,7 +21,9 @@ def test_advertises_every_vllm_layout() -> None:
 def test_paged_attention_specs_unwraps_uniform_groups() -> None:
     full = FullAttentionSpec(block_size=16, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
     second = FullAttentionSpec(block_size=16, num_kv_heads=2, head_size=16, dtype=torch.bfloat16)
-    uniform = UniformTypeKVCacheSpecs(kv_cache_specs={"layers.0": full, "layers.1": second})
+    uniform = UniformTypeKVCacheSpecs(
+        block_size=16, kv_cache_specs={"layers.0": full, "layers.1": second}
+    )
 
     assert paged_attention_specs(uniform) == (full, second)
 

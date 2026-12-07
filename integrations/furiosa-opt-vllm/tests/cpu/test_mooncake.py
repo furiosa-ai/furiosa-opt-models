@@ -301,7 +301,7 @@ def _segmented_builder_inputs(mooncake, source_blocks, destination_blocks):
         remote_tp_rank=0,
         remote_tp_size=1,
     )
-    local_region = SimpleNamespace(
+    local_region = mooncake.mooncake.TransferRegion(
         layer_name="layers.0",
         layer_index=0,
         group_index=0,
@@ -309,7 +309,7 @@ def _segmented_builder_inputs(mooncake, source_blocks, destination_blocks):
         block_len=8,
         kv_block_len=4,
     )
-    remote_region = SimpleNamespace(
+    remote_region = mooncake.mooncake.TransferRegion(
         layer_name="layers.0",
         layer_index=0,
         group_index=0,
@@ -318,7 +318,7 @@ def _segmented_builder_inputs(mooncake, source_blocks, destination_blocks):
         kv_block_len=4,
     )
     ready = [("request", SimpleNamespace(local_block_ids=[source_blocks]))]
-    return worker, metadata, ready, [local_region], [remote_region]
+    return worker, ready, metadata, [local_region], [remote_region]
 
 
 def test_mooncake_segment_registration_requires_aligned_complete_page_ranges() -> None:

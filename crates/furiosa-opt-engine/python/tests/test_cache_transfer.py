@@ -335,6 +335,8 @@ def test_staging_group_reuses_registered_pools_across_cache_generations(monkeypa
     first = first_group.attach(None, capacity_pages=2)
     second = first_group.attach(None, capacity_pages=1)
     addresses = (first.regions()[0][0], second.regions()[0][0])
+    allocation_count = len(allocations)
+    assert allocation_count == 3
 
     first_group.close()
     next_group = HostStagingGroup(_fake_engine_cache(), chips=1)
@@ -342,7 +344,7 @@ def test_staging_group_reuses_registered_pools_across_cache_generations(monkeypa
     assert next_group.attach(second, capacity_pages=1) is second
     assert first._copier is copiers[1]
     assert second._copier is copiers[1]
-    assert len(allocations) == 2
+    assert len(allocations) == allocation_count
     assert (first.regions()[0][0], second.regions()[0][0]) == addresses
 
     next_group.close()

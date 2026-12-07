@@ -35,7 +35,7 @@ from test_server import plugin as plugin
 if TYPE_CHECKING:
     from pathlib import Path
 
-pytestmark = pytest.mark.feature("Disaggregated prefill and KV transfer")
+pytestmark = pytest.mark.feature("Disaggregated prefill and KV transfer (NIXL, Mooncake TCP)")
 
 
 def test_decodes_a_remote_prefill(

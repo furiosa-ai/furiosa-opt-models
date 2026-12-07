@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Final, cast, final
 import numpy as np
 import pytest
 import torch
+from conftest import post, serve
 from typing_extensions import override
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer import kv_transfer_state
@@ -50,7 +51,6 @@ from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 
 import furiosa_opt_engine as engine
-from conftest import post, serve
 from furiosa_opt_vllm import offload, paging
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.model_runner import FuriosaModelRunner
@@ -727,7 +727,7 @@ def adapter(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return directory
 
 
-@pytest.mark.feature("Disaggregated prefill and KV transfer")
+@pytest.mark.feature("Disaggregated prefill and KV transfer (NIXL, Mooncake TCP)")
 @pytest.mark.parametrize("case", CASES.values(), ids=CASES.keys())
 def test_decodes_a_remote_prefill(
     case: Case, tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
@@ -807,7 +807,7 @@ COMPOSED: Final = {
 }
 
 
-@pytest.mark.feature("Disaggregated prefill and KV transfer")
+@pytest.mark.feature("Disaggregated prefill and KV transfer (NIXL, Mooncake TCP)")
 @pytest.mark.feature("KV cache offloading")
 @pytest.mark.parametrize("composed", COMPOSED.values(), ids=COMPOSED.keys())
 def test_offloads_a_remote_prefill(
