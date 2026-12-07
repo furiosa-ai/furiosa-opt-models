@@ -48,6 +48,17 @@ runs:
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -yqq gh
         fi
+
+        # The wheel runner image has gcc but lacks the cc name maturin's native linker invokes.
+        if ! command -v cc >/dev/null; then
+          if ! gcc=$(command -v gcc); then
+            echo "::error::gcc is required to build the Python wheel." >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -sf "$gcc" "$RUNNER_TEMP/bin/cc"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+        fi
         sdk="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/toolchains/ubuntu-24.04-cross-$TOOLCHAIN"
         mkdir -p "$(dirname "$sdk")"
 
