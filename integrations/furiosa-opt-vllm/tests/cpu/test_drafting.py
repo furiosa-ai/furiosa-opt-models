@@ -185,6 +185,27 @@ class Model:
         return Tensor(tuple(kept))
 
 
+def patch_forward(
+    monkeypatch: pytest.MonkeyPatch,
+    model: Model,
+    forward: Callable[[Sequence[Request], Cache, list[object | None] | None], Tensor],
+) -> None:
+    """Replace one slotted fake model's forward method without changing its siblings."""
+    original = Model.forward
+
+    def dispatch(
+        instance: Model,
+        requests: Sequence[Request],
+        cache: Cache,
+        adapters: list[object | None] | None = None,
+    ) -> Tensor:
+        if instance is model:
+            return forward(requests, cache, adapters)
+        return original(instance, requests, cache, adapters)
+
+    monkeypatch.setattr(Model, "forward", dispatch)
+
+
 @dataclass(frozen=True, slots=True)
 class Session:
     """A drafting of the two `PROMPTS` by the model in memory, and the runner whose batch and
@@ -323,14 +344,18 @@ def test_drafts_one_ready_request_while_verifying_another(
     target_output: list[tuple[int, ...]] = []
     forward = run.model.forward
 
-    def blocked_forward(requests: Sequence[Request], cache: Cache) -> Tensor:
+    def blocked_forward(
+        requests: Sequence[Request],
+        cache: Cache,
+        adapters: list[object | None] | None = None,
+    ) -> Tensor:
         entered.set()
         assert release.wait(5)
-        result = forward(requests, cache)
+        result = forward(requests, cache, adapters)
         finished.set()
         return result
 
-    monkeypatch.setattr(run.model, "forward", blocked_forward)
+    patch_forward(monkeypatch, run.model, blocked_forward)
     run.drafting._drafter = replace(
         run.drafting._drafter,
         device=cast(
@@ -395,7 +420,7 @@ def test_drafts_one_ready_request_while_verifying_another(
         target.join(5)
         assert not target.is_alive()
         assert target_output == [(greedy(PROMPTS["short"]),)]
-        expected = (
+        expected = [
             [
                 greedy([*PROMPTS["short"], 18]),
                 greedy([*PROMPTS["short"], 18, greedy([*PROMPTS["short"], 18])]),
@@ -404,7 +429,7 @@ def test_drafts_one_ready_request_while_verifying_another(
                 greedy([*PROMPTS["long"], 17]),
                 greedy([*PROMPTS["long"], 17, greedy([*PROMPTS["long"], 17])]),
             ],
-        )
+        ]
         assert drafts == expected
         assert [request.tokens.values[0] for request in run.model.calls[0]] == [
             PROMPTS["short"][0],
@@ -425,14 +450,18 @@ def test_serving_loop_prefetches_after_acceptance_during_later_target_calls(
     submitted, target_progress = Event(), Event()
     draft_forward = run.model.forward
 
-    def blocked_draft(requests: Sequence[Request], cache: Cache) -> Tensor:
+    def blocked_draft(
+        requests: Sequence[Request],
+        cache: Cache,
+        adapters: list[object | None] | None = None,
+    ) -> Tensor:
         entered.set()
         assert release.wait(5)
-        result = draft_forward(requests, cache)
+        result = draft_forward(requests, cache, adapters)
         finished.set()
         return result
 
-    monkeypatch.setattr(run.model, "forward", blocked_draft)
+    patch_forward(monkeypatch, run.model, blocked_draft)
     target_model = Model(rows=1)
     target_device = cast(engine.Device, cast(object, SimpleNamespace(placement=object())))
     target_decoder = ServedDecoder(
@@ -513,7 +542,7 @@ def test_serving_loop_prefetches_after_acceptance_during_later_target_calls(
         assert adapters == list(adapter_slots)
         return result
 
-    monkeypatch.setattr(target_model, "forward", verify_target)
+    patch_forward(monkeypatch, target_model, verify_target)
     selection = cast(Speculation, run.runner.selection)
     prefetch = Speculation.prefetch
 
@@ -681,7 +710,7 @@ def test_colocated_drafting_waits_for_target_completion(
         assert target_completed.is_set()
         return forward(requests, cache, adapters)
 
-    monkeypatch.setattr(run.model, "forward", draft_after_target)
+    patch_forward(monkeypatch, run.model, draft_after_target)
     run.drafting._drafter = replace(
         run.drafting._drafter,
         device=run.drafting._drafter.target_device,
@@ -722,7 +751,7 @@ def test_retiring_one_prefetched_request_keeps_its_batched_sibling(
         assert release.wait(5)
         return forward(requests, cache, adapters)
 
-    monkeypatch.setattr(run.model, "forward", blocked_forward)
+    patch_forward(monkeypatch, run.model, blocked_forward)
     try:
         run.drafting.prefetch(run.runner.input_batch, {"short": [11], "long": [12]}, 1)
         job = next(iter(run.drafting._session._pending))
@@ -747,10 +776,10 @@ def test_retiring_one_prefetched_request_keeps_its_batched_sibling(
         run.runner.extend(run.runner.requests["short"], [11])
         run.runner.extend(run.runner.requests["long"], [12])
         proposals = run.drafting.propose(run.runner.input_batch, [[11], [12]], 1)
-        assert proposals == (
+        assert proposals == [
             [greedy([*PROMPTS["short"], 11])],
             [greedy([*PROMPTS["long"], 12])],
-        )
+        ]
     finally:
         release.set()
         run.drafting._session.close()
