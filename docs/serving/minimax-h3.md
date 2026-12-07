@@ -50,6 +50,7 @@ One Omni worker drives all four chips.
 Eager execution is required.
 The framework loads checkpoint code to construct component skeletons, so `--trust-remote-code` is required for this checkpoint.
 The explicit startup timeouts accommodate the observed loading time; they are startup limits, not request latency targets.
+Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower disk; raise both timeouts there.
 
 ### TeaCache
 
