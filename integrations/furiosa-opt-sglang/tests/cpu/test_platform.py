@@ -211,16 +211,23 @@ def test_accepts_online_quantization(flags: tuple[str, ...]) -> None:
         ),
         # The engine names its refusal of the stored form, not of a quantization at load.
         pytest.param(
-            "Qwen/Qwen3-0.6B-FP8",
+            None,
             "quantization_config: the size's lines here read BF16 checkpoints",
             id="quantized",
         ),
     ],
 )
-def test_refuses_unserved_quantization(checkpoint: str, reason: str) -> None:
+def test_refuses_unserved_quantization(checkpoint: str | None, reason: str, tmp_path: Path) -> None:
     """Startup refuses `--quantization fp8` with the engine's reason, before a scheduler starts:
     on a size with no FP8 form, and on a quantized checkpoint whose stored form no line serves,
     which loads as stored, as SGLang loads it."""
+    if checkpoint is None:
+        config = AutoConfig.from_pretrained(
+            "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+        )
+        config.quantization_config = {"quant_method": "fp8"}
+        config.save_pretrained(tmp_path)
+        checkpoint = str(tmp_path)
     flags = ["--model-path", checkpoint]
     if checkpoint in INVENTORY.revisions:
         flags.extend(("--revision", INVENTORY.revisions[checkpoint]))
