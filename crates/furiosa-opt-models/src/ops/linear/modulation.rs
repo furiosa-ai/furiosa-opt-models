@@ -293,17 +293,35 @@ impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B>
     /// The values of a stored tensor of every modality's and chunk's `W` features, `row` values a
     /// feature, as the chips hold them: chip `c` the `c`-th part of each chunk's features when a
     /// chip holds a part (`L` narrower than `W`), every feature on every chip otherwise.
-    fn shares<V: Copy>(stored: &[V], row: usize) -> Vec<V> {
+    fn shares<V: Copy + Default + Send + Sync>(stored: &[V], row: usize) -> Vec<V> {
         const { assert!(L::SIZE == W::SIZE || Chips::SIZE * L::SIZE == W::SIZE) };
-        let first = |chip: usize| match L::SIZE == W::SIZE {
-            true => 0,
-            false => chip * L::SIZE * row,
+        let part = L::SIZE * row;
+        let chip_len = stored.chunks_exact(W::SIZE * row).len() * part;
+        let mut out = vec![V::default(); Chips::SIZE * chip_len];
+        if chip_len == 0 {
+            return out;
+        }
+        let fill = move |chip: usize, dst: &mut [V]| {
+            let start = if L::SIZE == W::SIZE { 0 } else { chip * part };
+            for (src, to) in stored
+                .chunks_exact(W::SIZE * row)
+                .zip(dst.chunks_exact_mut(part))
+            {
+                to.copy_from_slice(&src[start..][..part]);
+            }
         };
-        let chunks = |chip| {
-            let chunks = stored.chunks_exact(W::SIZE * row);
-            chunks.flat_map(move |chunk| &chunk[first(chip)..][..L::SIZE * row])
-        };
-        (0..Chips::SIZE).flat_map(chunks).copied().collect()
+        if out.len() * size_of::<V>() >= 1 << 20 && Chips::SIZE > 1 {
+            std::thread::scope(|scope| {
+                for (chip, dst) in out.chunks_exact_mut(chip_len).enumerate() {
+                    scope.spawn(move || fill(chip, dst));
+                }
+            });
+        } else {
+            for (chip, dst) in out.chunks_exact_mut(chip_len).enumerate() {
+                fill(chip, dst);
+            }
+        }
+        out
     }
 
     /// The BF16 weight at the context's name: its name, dtype and shape checked now, its chips'

@@ -572,15 +572,11 @@ impl<S: M, Chips: M, T> Weight<S, Chips, T> {
 }
 
 /// A parameter whose value is built on host, as a computed one's is, held as its tensor is.
-impl<S: M + 'static, Chips: M + 'static, T> Load<HostTensor<bf16, m![{ Chips }, { S }]>>
-    for Weight<S, Chips, T>
+impl<S: M + 'static, Chips: M + 'static, E: M, T> Load<HostTensor<bf16, E>> for Weight<S, Chips, T>
 where
-    T: Load<HostTensor<bf16, m![{ Chips }, { S }]>>,
+    T: Load<HostTensor<bf16, E>>,
 {
-    fn load(
-        context: &mut Context<'_>,
-        host: HostTensor<bf16, m![{ Chips }, { S }]>,
-    ) -> Result<Self, LoadError> {
+    fn load(context: &mut Context<'_>, host: HostTensor<bf16, E>) -> Result<Self, LoadError> {
         T::load(context, host).map(|tensor| Self {
             tensor,
             shape: PhantomData,
@@ -590,15 +586,14 @@ where
 
 /// A parameter from a function of its host value, held as its tensor is: only a tensor that holds
 /// values calls it.
-impl<'f, S: M + 'static, Chips: M + 'static, T>
-    Load<&'f (dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { S }]>, LoadError> + 'f)>
-    for Weight<S, Chips, T>
+impl<'f, S: M + 'static, Chips: M + 'static, E: M, T>
+    Load<&'f (dyn Fn() -> Result<HostTensor<bf16, E>, LoadError> + 'f)> for Weight<S, Chips, T>
 where
-    T: Load<&'f (dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { S }]>, LoadError> + 'f)>,
+    T: Load<&'f (dyn Fn() -> Result<HostTensor<bf16, E>, LoadError> + 'f)>,
 {
     fn load(
         context: &mut Context<'_>,
-        build: &'f (dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { S }]>, LoadError> + 'f),
+        build: &'f (dyn Fn() -> Result<HostTensor<bf16, E>, LoadError> + 'f),
     ) -> Result<Self, LoadError> {
         T::load(context, build).map(|tensor| Self {
             tensor,

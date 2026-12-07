@@ -55,8 +55,8 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter>
 }
 
 /// A token table checked without its values, which reads them when a leaf calls it.
-pub type Table<'a, Vocabulary, Hidden, Chips> =
-    dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { m![Vocabulary, Hidden] }]>, LoadError> + 'a;
+pub type Table<'a, Vocabulary, Hidden> =
+    dyn Fn() -> Result<HostTensor<bf16, m![Vocabulary, Hidden]>, LoadError> + 'a;
 
 impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<Vocabulary, Hidden, Chips> {
     /// The config's `vocab_size`: the tokens a table holds, at most `Vocabulary`.
@@ -80,7 +80,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<Vocabulary, Hid
     pub fn table<'a>(
         source: &'a Checkpoint,
         context: &mut Context<'_>,
-    ) -> Result<Box<Table<'a, Vocabulary, Hidden, Chips>>, LoadError> {
+    ) -> Result<Box<Table<'a, Vocabulary, Hidden>>, LoadError> {
         let rows = Self::tokens(source, context)?;
         let (name, (dtype, shape)) = context.header(source)?;
         Checkpoint::admit_bf16(dtype, &name)?;
@@ -95,9 +95,10 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<Vocabulary, Hid
         }
         Ok(Box::new(move || {
             let view = source.get(&name).expect("declared above");
-            let mut table = Checkpoint::bf16(&view, &name)?.into_owned();
-            table.resize(Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>(), 0);
-            let table = HostTensor::try_from(HostBuffer::from_vec(table.repeat(Chips::SIZE)));
+            let mut table = vec![0_u8; Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>()];
+            let used = rows * Hidden::SIZE * size_of::<bf16>();
+            Checkpoint::copy_bf16(&mut table[..used], &view, &name)?;
+            let table = HostTensor::try_from(HostBuffer::from_vec(table));
             table.map_err(|error| LoadError::InvalidData {
                 name: name.clone(),
                 reason: error.to_string(),
@@ -111,7 +112,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<Vocabulary, Hid
 impl<'a, Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter> Load<&'a Checkpoint>
     for Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
-    Parameter: for<'t> Load<&'t Table<'t, Vocabulary, Hidden, Chips>>,
+    Parameter: for<'t> Load<&'t Table<'t, Vocabulary, Hidden>>,
 {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
@@ -132,10 +133,7 @@ impl<'t, 's, Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter: 'stati
         &'s Checkpoint,
     )> for &'t mut Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
-    for<'u> &'u mut Parameter: Load<(
-        &'u mut Parameter,
-        HostTensor<bf16, m![{ Chips }, { m![Vocabulary, Hidden] }]>,
-    )>,
+    for<'u> &'u mut Parameter: Load<(&'u mut Parameter, HostTensor<bf16, m![Vocabulary, Hidden]>)>,
 {
     fn load(
         context: &mut Context<'_>,
