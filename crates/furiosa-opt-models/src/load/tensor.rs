@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 
 use furiosa_opt_std::prelude::{
-    AxisTerm, HostTensor, Index, M, Mapping, MappingExt, MappingIter, MaterializableScalar,
+    AxisTerm, HostTensor, Index, M, Mapping, MappingExt, MaterializableScalar,
 };
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
@@ -34,7 +34,11 @@ impl Checkpoint {
             Dtype::F32 => {
                 let src = view.data();
                 let mut bytes = vec![0; src.len() / Dtype::F32.size() * Dtype::BF16.size()];
-                Self::copy_flat(&mut bytes, src, Dtype::F32, Dtype::BF16);
+                let chunk = (CHUNK_BYTES / Dtype::BF16.size()).max(1);
+                bytes
+                    .par_chunks_mut(chunk * Dtype::BF16.size())
+                    .zip(src.par_chunks(chunk * Dtype::F32.size()))
+                    .for_each(|(dst, src)| convert(dst, src, Dtype::F32, Dtype::BF16));
                 Cow::Owned(bytes)
             }
             _ => Cow::Borrowed(view.data()),
@@ -178,11 +182,52 @@ impl Checkpoint {
             Vec::new()
         } else {
             let mut image = vec![0; total * width];
+            let from_width = from.size();
+            let chunk = (CHUNK_BYTES / width).max(1);
             let ordered = Mapping::from_terms(stored.iter().map(|axis| axis.to_term()));
             if layout.normalize() == ordered.normalize() {
-                Self::copy_flat(&mut image, src, from, to);
+                image
+                    .par_chunks_mut(chunk * width)
+                    .zip(src.par_chunks(chunk * from_width))
+                    .for_each(|(dst, src)| convert(dst, src, from, to));
             } else {
-                Self::copy_layout(&mut image, src, &stored, &layout, from, to);
+                let iter = layout.iter(&stored, &Index::new(), true);
+                image
+                    .par_chunks_mut(chunk * width)
+                    .enumerate()
+                    .for_each(|(index, slice)| {
+                        let start = index * chunk;
+                        let count = slice.len() / width;
+                        let mut run: Option<(usize, usize, usize)> = None;
+                        let flush = |dst: &mut [u8], (dst_at, src_at, len)| {
+                            convert(
+                                &mut dst[dst_at * width..][..len * width],
+                                &src[src_at * from_width..][..len * from_width],
+                                from,
+                                to,
+                            );
+                        };
+                        for (cell, at) in iter.range(start, start + count).enumerate() {
+                            match (at, run) {
+                                (Some(off), Some((d, s, len))) if off == s + len => {
+                                    run = Some((d, s, len + 1));
+                                }
+                                (Some(off), Some(prev)) => {
+                                    flush(slice, prev);
+                                    run = Some((cell, off, 1));
+                                }
+                                (Some(off), None) => run = Some((cell, off, 1)),
+                                (None, Some(prev)) => {
+                                    flush(slice, prev);
+                                    run = None;
+                                }
+                                (None, None) => {}
+                            }
+                        }
+                        if let Some(prev) = run {
+                            flush(slice, prev);
+                        }
+                    });
             }
             image
         };
@@ -254,166 +299,6 @@ impl Checkpoint {
             }
         }
         axes
-    }
-
-    fn write_run(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
-        debug_assert!(dst.len().is_multiple_of(to.size()));
-        debug_assert!(src.len().is_multiple_of(from.size()));
-        debug_assert_eq!(dst.len() / to.size(), src.len() / from.size());
-        if from == to {
-            dst.copy_from_slice(src);
-            return;
-        }
-        match (from, to) {
-            (Dtype::F32, Dtype::BF16) => {
-                for (out, &inp) in dst
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(src.as_chunks::<4>().0)
-                {
-                    *out = half::bf16::from_f32(f32::from_le_bytes(inp)).to_le_bytes();
-                }
-            }
-            (Dtype::F32, Dtype::F16) => {
-                for (out, &inp) in dst
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(src.as_chunks::<4>().0)
-                {
-                    *out = half::f16::from_f32(f32::from_le_bytes(inp)).to_le_bytes();
-                }
-            }
-            (Dtype::BF16, Dtype::F32) => {
-                for (out, &inp) in dst
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(src.as_chunks::<2>().0)
-                {
-                    *out = half::bf16::from_le_bytes(inp).to_f32().to_le_bytes();
-                }
-            }
-            (Dtype::F16, Dtype::F32) => {
-                for (out, &inp) in dst
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(src.as_chunks::<2>().0)
-                {
-                    *out = half::f16::from_le_bytes(inp).to_f32().to_le_bytes();
-                }
-            }
-            (Dtype::BF16, Dtype::F16) => {
-                for (out, &inp) in dst
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(src.as_chunks::<2>().0)
-                {
-                    let value = half::bf16::from_le_bytes(inp).to_f32();
-                    *out = half::f16::from_f32(value).to_le_bytes();
-                }
-            }
-            (Dtype::F16, Dtype::BF16) => {
-                for (out, &inp) in dst
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(src.as_chunks::<2>().0)
-                {
-                    let value = half::f16::from_le_bytes(inp).to_f32();
-                    *out = half::bf16::from_f32(value).to_le_bytes();
-                }
-            }
-            _ => unreachable!("`admit` takes another dtype only among float ones"),
-        }
-    }
-
-    fn copy_flat(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
-        let (from_width, to_width) = (from.size(), to.size());
-        assert!(dst.len().is_multiple_of(to_width));
-        assert_eq!(src.len(), dst.len() / to_width * from_width);
-        let chunk = (CHUNK_BYTES / to_width).max(1);
-        dst.par_chunks_mut(chunk * to_width)
-            .zip(src.par_chunks(chunk * from_width))
-            .for_each(|(dst, src)| Self::write_run(dst, src, from, to));
-    }
-
-    fn copy_layout(
-        dst: &mut [u8],
-        src: &[u8],
-        stored: &[AxisTerm],
-        layout: &Mapping,
-        from: Dtype,
-        to: Dtype,
-    ) {
-        let width = to.size();
-        assert_eq!(dst.len(), layout.size() * width);
-        let chunk = (CHUNK_BYTES / width).max(1);
-        let iter = layout.iter(stored, &Index::new(), true);
-        dst.par_chunks_mut(chunk * width)
-            .enumerate()
-            .for_each(|(index, slice)| {
-                let start = index * chunk;
-                let count = slice.len() / width;
-                Self::copy_cells(slice, src, iter.range(start, start + count), from, to);
-            });
-    }
-
-    fn copy_cells(dst: &mut [u8], src: &[u8], cells: MappingIter, from: Dtype, to: Dtype) {
-        #[derive(Clone, Copy)]
-        struct Run {
-            dst: usize,
-            src: usize,
-            len: usize,
-        }
-
-        let from_width = from.size();
-        let to_width = to.size();
-        let flush = |dst: &mut [u8], run: Run| {
-            Self::write_run(
-                &mut dst[run.dst * to_width..][..run.len * to_width],
-                &src[run.src * from_width..][..run.len * from_width],
-                from,
-                to,
-            );
-        };
-        let mut run: Option<Run> = None;
-        for (cell, at) in cells.enumerate() {
-            match (at, run) {
-                (Some(off), Some(prev)) if off == prev.src + prev.len => {
-                    run = Some(Run {
-                        len: prev.len + 1,
-                        ..prev
-                    });
-                }
-                (Some(off), Some(prev)) => {
-                    flush(dst, prev);
-                    run = Some(Run {
-                        dst: cell,
-                        src: off,
-                        len: 1,
-                    });
-                }
-                (Some(off), None) => {
-                    run = Some(Run {
-                        dst: cell,
-                        src: off,
-                        len: 1,
-                    });
-                }
-                (None, Some(prev)) => {
-                    flush(dst, prev);
-                    run = None;
-                }
-                (None, None) => {}
-            }
-        }
-        if let Some(prev) = run {
-            flush(dst, prev);
-        }
     }
 }
 
@@ -630,10 +515,10 @@ mod tests {
         check_value::<u8, m![O, I], SmallResize>(&view_u8);
 
         let mut f16_from_f32 = vec![0u8; f16_bytes.len()];
-        Checkpoint::write_run(&mut f16_from_f32, &f32_bytes, Dtype::F32, Dtype::F16);
+        convert(&mut f16_from_f32, &f32_bytes, Dtype::F32, Dtype::F16);
         assert_eq!(f16_from_f32, f16_bytes);
         let mut f16_from_bf16 = vec![0u8; f16_bytes.len()];
-        Checkpoint::write_run(&mut f16_from_bf16, &bf16_bytes, Dtype::BF16, Dtype::F16);
+        convert(&mut f16_from_bf16, &bf16_bytes, Dtype::BF16, Dtype::F16);
         let expected_f16: Vec<u8> = bf16_bytes
             .as_chunks::<2>()
             .0
@@ -746,5 +631,80 @@ mod tests {
 
     fn sample(i: usize) -> f32 {
         ((i % 257) as f32 - 128.0) * 0.1375 + ((i / 257) as f32) * 0.03125
+    }
+}
+
+fn convert(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
+    debug_assert!(dst.len().is_multiple_of(to.size()));
+    debug_assert!(src.len().is_multiple_of(from.size()));
+    debug_assert_eq!(dst.len() / to.size(), src.len() / from.size());
+    if from == to {
+        dst.copy_from_slice(src);
+        return;
+    }
+    match (from, to) {
+        (Dtype::F32, Dtype::BF16) => {
+            for (out, &inp) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                *out = half::bf16::from_f32(f32::from_le_bytes(inp)).to_le_bytes();
+            }
+        }
+        (Dtype::F32, Dtype::F16) => {
+            for (out, &inp) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                *out = half::f16::from_f32(f32::from_le_bytes(inp)).to_le_bytes();
+            }
+        }
+        (Dtype::BF16, Dtype::F32) => {
+            for (out, &inp) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0)
+            {
+                *out = half::bf16::from_le_bytes(inp).to_f32().to_le_bytes();
+            }
+        }
+        (Dtype::F16, Dtype::F32) => {
+            for (out, &inp) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0)
+            {
+                *out = half::f16::from_le_bytes(inp).to_f32().to_le_bytes();
+            }
+        }
+        (Dtype::BF16, Dtype::F16) => {
+            for (out, &inp) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0)
+            {
+                let value = half::bf16::from_le_bytes(inp).to_f32();
+                *out = half::f16::from_f32(value).to_le_bytes();
+            }
+        }
+        (Dtype::F16, Dtype::BF16) => {
+            for (out, &inp) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0)
+            {
+                let value = half::f16::from_le_bytes(inp).to_f32();
+                *out = half::bf16::from_f32(value).to_le_bytes();
+            }
+        }
+        _ => unreachable!("`admit` takes another dtype only among float ones"),
     }
 }
