@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 from conftest import Reference, post
+from integrations.conftest import Session
 
 if TYPE_CHECKING:
     import torch
@@ -26,6 +27,11 @@ DOCUMENTS: Final[list[ScoreInput]] = [
     "Tokyo is the capital of Japan.",
     "Paris is the capital of France.",
 ]
+
+
+def rows_for(_name: str, rows: list[Row], session: Session) -> list[Row]:
+    """Run one checkpoint per signature in PRs and every classification checkpoint nightly."""
+    return session.select(rows)
 
 
 @pytest.fixture(scope="module")
@@ -127,6 +133,7 @@ def test_scores_pairs(llm: LLM, reference: Reference) -> None:
 
 
 @pytest.mark.feature("Classification and rewards from a score head")
+@pytest.mark.feature("Reranking")
 def test_matches_offline(llm: LLM, server: str, row: Row) -> None:
     import torch
     from vllm.entrypoints.pooling.classify.protocol import (

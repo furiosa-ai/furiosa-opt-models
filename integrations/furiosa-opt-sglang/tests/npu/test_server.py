@@ -69,10 +69,21 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     rows = {
         "test_greedy_matches": TEXT_ALL,
         "test_embeddings_match_transformers": EMBEDDING_ALL,
+        "test_classifies": CLASSIFICATION,
+        "test_refuses_embedding_options_for_score_head": CLASSIFICATION,
+        "test_reranks_with_score_head": CLASSIFICATION,
     }.get(metafunc.function.__name__)
     if rows is not None:
         selected = Session.of(metafunc.config).select(rows)
-        metafunc.parametrize("server", served(selected), indirect=True)
+        if metafunc.function.__name__ == "test_reranks_with_score_head":
+            metafunc.parametrize(
+                ("row", "server"),
+                [(row, row) for row in selected],
+                indirect=["server"],
+                ids=[row["id"] for row in selected],
+            )
+        else:
+            metafunc.parametrize("server", served(selected), indirect=True)
 
 
 def served(rows: Sequence[Mapping[str, Any]]) -> list[Any]:
@@ -975,7 +986,6 @@ def test_detects_watermark(server: Callable[..., HTTPResponse]) -> None:
     assert p_values[True] < 1e-3 <= p_values[False]
 
 
-@pytest.mark.parametrize("server", CLASSIFICATION, indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Classification and rewards from a score head")
 def test_classifies(server: Callable[..., HTTPResponse]) -> None:
     """Compare label scores to the BF16 backbone and FP32 checkpoint projection."""
@@ -1017,7 +1027,6 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
     ],
     ids=["dimensions", "pooled-hidden"],
 )
-@pytest.mark.parametrize("server", CLASSIFICATION, indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Classification and rewards from a score head")
 def test_refuses_embedding_options_for_score_head(
     server: Callable[..., HTTPResponse], path: str, body: dict[str, object], reason: str
@@ -1033,12 +1042,6 @@ def test_refuses_embedding_options_for_score_head(
     assert reason in json.load(error.value)["error"]["message"]
 
 
-@pytest.mark.parametrize(
-    ("row", "server"),
-    [(row, row) for row in CLASSIFICATION],
-    indirect=["server"],
-    ids=[row["id"] for row in CLASSIFICATION],
-)
 @pytest.mark.feature("Reranking")
 def test_reranks_with_score_head(row: dict[str, Any], server: Callable[..., HTTPResponse]) -> None:
     """SGLang's cross-encoder route orders documents by the checkpoint's raw score head."""

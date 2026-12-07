@@ -35,7 +35,12 @@ from vllm.config.model import ConvertOption, ModelDType, RunnerOption
 if TYPE_CHECKING:
     from http.client import HTTPResponse
 
+    from _pytest.mark.structures import ParameterSet
     from pydantic import BaseModel
+    from vllm import LLM
+    from vllm.engine.arg_utils import EngineArgs
+
+    from furiosa_opt_vllm.admission import Refused
 
 
 # Unknown flags fail the row's tests rather than reach `LLM` unchecked.
@@ -215,7 +220,7 @@ def server(row: Row, flags: list[str], serving: list[str]) -> Generator[str]:
     its own."""
     arguments = [
         row["id"],
-        *( ["--revision", row["revision"]] if row.get("revision") else []),
+        *(["--revision", row["revision"]] if row.get("revision") else []),
         *flags,
         *serving,
     ]
