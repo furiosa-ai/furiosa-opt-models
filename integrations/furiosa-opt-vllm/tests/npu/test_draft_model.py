@@ -8,8 +8,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 import torch
-from integrations.conftest import INVENTORY, Device
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from integrations.conftest import INVENTORY, Device, Session
+from integrations.reference import GreedyCache, Reference
+from transformers import AutoConfig, AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
@@ -241,13 +242,25 @@ def counter(llm: LLM, name: str) -> float:
 
 
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
-def test_keeps_greedy(llm: LLM, greedy: Greedy) -> None:
+def test_keeps_greedy(llm: LLM, pytestconfig: pytest.Config) -> None:
     """Drafts keep the target's greedy tokens and exercise the accepted-draft path."""
     drafted, accepted = counter(llm, DRAFTED), counter(llm, ACCEPTED)
     result = llm.generate(PROMPT, SamplingParams(temperature=0, max_tokens=64))[0]
     assert result.prompt_token_ids is not None
     tokens = list(result.outputs[0].token_ids)
-    greedy.continuation(TARGET, list(result.prompt_token_ids), tokens, 64)
+    revision = INVENTORY.revisions[TARGET]
+    eos = AutoTokenizer.from_pretrained(TARGET, revision=revision).eos_token_id
+    stops = [index for index, token in enumerate(tokens) if token == eos]
+    expected = min(64, stops[0] + 1) if stops else 64
+    assert len(tokens) == expected
+    reference_config = AutoConfig.from_pretrained(TARGET, revision=revision)
+    GreedyCache.of(Session.of(pytestconfig)).verify(
+        TARGET,
+        result.prompt_token_ids,
+        tokens,
+        revision=revision,
+        load_reference=lambda: Reference.load(TARGET, reference_config, revision=revision),
+    )
     drafted, accepted = counter(llm, DRAFTED) - drafted, counter(llm, ACCEPTED) - accepted
     assert drafted > 0
     # Exercise acceptance without making a workload-specific acceptance rate a correctness test.

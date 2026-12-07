@@ -379,6 +379,11 @@ def test_accepts_hierarchical_cache_of_given_size(size: tuple[str, str]) -> None
             "requires speculative_eagle_topk=1",
         ),
         (
+            (*STANDALONE, "--speculative-dsa-topk-backend", "flashinfer"),
+            "speculative_dsa_topk_backend",
+            "uses the engine's draft model implementation",
+        ),
+        (
             (*NGRAM, "--speculative-adaptive"),
             "speculative_adaptive",
             "does not support speculative_adaptive",
@@ -399,7 +404,16 @@ def test_accepts_hierarchical_cache_of_given_size(size: tuple[str, str]) -> None
             "releases no memory under speculative decoding yet; omit --enable-memory-saver",
         ),
     ],
-    ids=["max-breadth", "min-breadth", "topk", "adaptive", "corpus", "sam-budget", "sleep"],
+    ids=[
+        "max-breadth",
+        "min-breadth",
+        "topk",
+        "dsa-topk-backend",
+        "adaptive",
+        "corpus",
+        "sam-budget",
+        "sleep",
+    ],
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_refuses_speculation(flags: tuple[str, ...], option: str, requirement: str) -> None:

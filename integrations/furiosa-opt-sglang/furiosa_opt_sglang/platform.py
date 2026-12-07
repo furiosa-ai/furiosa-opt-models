@@ -342,9 +342,10 @@ class Speculations(
                         {None},
                         "uses the engine's draft model implementation",
                     ),
+                    # SGLang 0.5.22 snapshots defaults in raw input; preserve its default backend.
                     (
                         "speculative_dsa_topk_backend",
-                        {None},
+                        {None, "sgl-kernel"},
                         "uses the engine's draft model implementation",
                     ),
                     (

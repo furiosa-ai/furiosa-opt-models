@@ -527,18 +527,6 @@ class Greedy:
         start = len(prefix) - 1
         self.check(self.scores(name, prefix + tokens)[start : start + len(tokens)], tokens)
 
-    def continuation(self, name: str, prompt: list[int], tokens: list[int], length: int) -> None:
-        """`tokens` are greedy decoding of `prompt` by `name`: each a greedy token, ending at the
-        first end-of-sequence token, vLLM's only stop token without a generation config, or after
-        `length` tokens."""
-        from transformers import AutoTokenizer
-
-        self.drafts(name, prompt, tokens)
-        stop = AutoTokenizer.from_pretrained(name, revision=INVENTORY.revisions[name]).eos_token_id
-        ends = [at for at, token in enumerate(tokens) if token == stop]
-        expected = min(length, ends[0] + 1) if ends else length
-        assert len(tokens) == expected, (len(tokens), ends, length)
-
 
 @pytest.fixture(scope="session")
 def greedy() -> Greedy:
