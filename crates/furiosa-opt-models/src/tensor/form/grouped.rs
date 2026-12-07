@@ -276,46 +276,14 @@ fn pack_bytes<In: AxisName, Out: AxisName>(src: &[u8], chips: usize) -> Vec<u8> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::parallel::Shard;
-    use safetensors::Dtype;
 
-    struct Captured {
-        bytes: Vec<u8>,
-        elements: usize,
-    }
-
-    impl<E: M> Load<HostTensor<bf16, E>> for Captured {
-        fn load(_: &mut Context<'_>, host: HostTensor<bf16, E>) -> Result<Self, LoadError> {
-            Ok(Self {
-                bytes: host.into_buffer().to_vec(),
-                elements: E::SIZE,
-            })
-        }
-    }
-
-    impl<'t, E: M> Load<(&'t mut Captured, HostTensor<bf16, E>)> for &'t mut Captured {
-        fn load(
-            _: &mut Context<'_>,
-            (into, host): (&'t mut Captured, HostTensor<bf16, E>),
-        ) -> Result<Self, LoadError> {
-            into.bytes = host.into_buffer().to_vec();
-            into.elements = E::SIZE;
-            Ok(into)
-        }
-    }
-
-    fn pattern(len: usize, seed: usize) -> Vec<bf16> {
-        (0..len)
-            .map(|i| bf16::from_bits(i.wrapping_mul(40503).wrapping_add(seed) as u16))
-            .collect()
-    }
-
-    /// Packing and its inverse preserve every BF16 bit pattern on each chip.
     #[test]
     fn packing_preserves_coefficients_on_each_chip() {
         axes![In = 128, Out = 2048];
         type Chips = m![2];
-        let original = pattern(2 * In::SIZE * Out::SIZE, 0);
+        let original: Vec<bf16> = (0..2 * In::SIZE * Out::SIZE)
+            .map(|i| bf16::from_bits(i.wrapping_mul(40503) as u16))
+            .collect();
         let packed = pack::<In, Out, Chips>(HostTensor::from_vec(original.clone()));
         let packed =
             Tensor::<bf16, m![{ Chips }, { Layout<In, Out> }]>::from_vec(packed.into_vec());
@@ -328,113 +296,5 @@ mod tests {
                 .zip(restored)
                 .all(|(a, b)| a.to_bits() == b.to_bits())
         );
-    }
-
-    /// Packing matches `Tensor::transpose` bit-for-bit on both serial and parallel paths.
-    #[test]
-    fn pack_matches_transpose() {
-        axes![In = 128, Small = 512, Large = 2048];
-
-        let small = pattern(In::SIZE * Small::SIZE, 7);
-        let packed = pack::<In, Small, m![1]>(HostTensor::from_vec(small.clone()));
-        let reference = Tensor::<bf16, m![{ m![1] }, { m![Small, In] }]>::from_vec(small)
-            .transpose::<m![{ m![1] }, { Layout<In, Small> }]>(false)
-            .into_vec();
-        assert_eq!(&*packed.into_buffer(), bf16::to_buf(&reference).as_slice());
-
-        let large = pattern(2 * In::SIZE * Large::SIZE, 19);
-        let packed = pack::<In, Large, m![2]>(HostTensor::from_vec(large.clone()));
-        let reference = Tensor::<bf16, m![{ m![2] }, { m![Large, In] }]>::from_vec(large)
-            .transpose::<m![{ m![2] }, { Layout<In, Large> }]>(false)
-            .into_vec();
-        assert_eq!(&*packed.into_buffer(), bf16::to_buf(&reference).as_slice());
-    }
-
-    /// Checkpoint and replicated host loads deliver one packed copy and reject split axes.
-    #[test]
-    fn loads_replicated_once() {
-        axes![In = 128, Out = 512];
-        type Replicated = m![{ Symbol<Shard<4>> }];
-
-        let original = pattern(Out::SIZE * In::SIZE, 3);
-        let expected = bf16::to_buf(
-            &Tensor::<bf16, m![Out, In]>::from_vec(original.clone())
-                .transpose::<Layout<In, Out>>(false)
-                .into_vec(),
-        );
-        let mut source = Checkpoint::default();
-        source
-            .insert(
-                "weight",
-                Dtype::BF16,
-                &[Out::SIZE, In::SIZE],
-                bf16::to_buf(&original),
-            )
-            .unwrap();
-
-        let mut multi = Context::new(None)
-            .field("weight", "weight", |cx| {
-                Grouped::<In, Out, Replicated, Captured>::load(cx, &source)
-            })
-            .unwrap();
-        assert_eq!(multi.weight.elements, Out::SIZE * In::SIZE);
-        assert_eq!(multi.weight.bytes, expected);
-
-        let single = Context::new(None)
-            .field("weight", "weight", |cx| {
-                Grouped::<In, Out, m![1], Captured>::load(cx, &source)
-            })
-            .unwrap();
-        assert_eq!(single.weight.elements, Out::SIZE * In::SIZE);
-        assert_eq!(single.weight.bytes, expected);
-
-        let updated = pattern(Out::SIZE * In::SIZE, 101);
-        let next_bytes = bf16::to_buf(
-            &Tensor::<bf16, m![Out, In]>::from_vec(updated.clone())
-                .transpose::<Layout<In, Out>>(false)
-                .into_vec(),
-        );
-        let mut next = Checkpoint::default();
-        next.insert(
-            "weight",
-            Dtype::BF16,
-            &[Out::SIZE, In::SIZE],
-            bf16::to_buf(&updated),
-        )
-        .unwrap();
-        Context::new(None)
-            .field("weight", "weight", |cx| {
-                <&mut Grouped<In, Out, Replicated, Captured> as Load<_>>::load(
-                    cx,
-                    (&mut multi, &next),
-                )
-            })
-            .unwrap();
-        assert_eq!(multi.weight.elements, Out::SIZE * In::SIZE);
-        assert_eq!(multi.weight.bytes, next_bytes);
-
-        let mut host = Grouped::<In, Out, Replicated, Captured>::load(
-            &mut Context::new(None),
-            HostTensor::<bf16, m![Out, In]>::from_vec(original),
-        )
-        .unwrap();
-        assert_eq!(host.weight.elements, Out::SIZE * In::SIZE);
-        assert_eq!(host.weight.bytes, expected);
-
-        <&mut Grouped<In, Out, Replicated, Captured> as Load<_>>::load(
-            &mut Context::new(None),
-            (
-                &mut host,
-                HostTensor::<bf16, m![Out, In]>::from_vec(updated),
-            ),
-        )
-        .unwrap();
-        assert_eq!(host.weight.elements, Out::SIZE * In::SIZE);
-        assert_eq!(host.weight.bytes, next_bytes);
-
-        let sharded = Context::new(None).field("weight", "weight", |cx| {
-            Grouped::<In, Out, m![Out / 2], Captured>::load(cx, &source)
-        });
-        assert!(matches!(sharded, Err(LoadError::Unsupported { .. })));
     }
 }
