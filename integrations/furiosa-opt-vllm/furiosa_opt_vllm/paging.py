@@ -143,7 +143,9 @@ def _validate_kv_cache_tensors(
             raise ValueError("vLLM KVCacheTensor strides disagree with its selected layout")
         shape = (len(tensor.layers), *compute_layer_kv_cache_shape_bytes(spec, config.num_blocks))
         last = sum((dim - 1) * stride for dim, stride in zip(shape, expected_strides, strict=True))
-        end = tensor.offset + last + shape[-1]
+        # Shape and strides are bytes. `last` locates the final byte; its exclusive end
+        # is one byte later.
+        end = tensor.offset + last + 1
         if end > tensor.size:
             raise ValueError(
                 "vLLM KVCacheTensor layer pages exceed their backing allocation: "

@@ -206,9 +206,22 @@ class Chips:
         try:
             deadline = time.monotonic() + 180
             while True:
-                if (code := process.poll()) is not None or time.monotonic() >= deadline:
-                    reason = f"exited with status {code}" if code is not None else "did not start"
-                    pytest.fail(f"SGLang {reason}")
+                exit_code = process.poll()
+                if exit_code is not None or time.monotonic() >= deadline:
+                    reason = (
+                        f"server exited with status {exit_code}"
+                        if exit_code is not None
+                        else "server did not become healthy within 180 seconds"
+                    )
+                    with log.open("rb") as output:
+                        size = output.seek(0, os.SEEK_END)
+                        output.seek(max(0, size - 8192))
+                        tail = output.read(8192)
+                    pytest.fail(
+                        f"SGLang {reason}; see {log}\n"
+                        f"last {len(tail)} log bytes:\n"
+                        f"{tail.decode('utf-8', errors='replace').rstrip()}"
+                    )
                 try:
                     with urlopen(url + "/health", timeout=1) as response:
                         if response.status == 200:
