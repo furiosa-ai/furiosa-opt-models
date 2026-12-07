@@ -6,6 +6,7 @@ from typing import Final
 
 import pytest
 import torch
+from integrations.conftest import INVENTORY
 from pydantic import TypeAdapter
 from test_server import NGRAM, STANDALONE, Chips
 from test_server import chips as chips
@@ -14,7 +15,12 @@ from transformers import AutoModelForCausalLM
 from typing_extensions import TypedDict
 
 FP8: Final = ("--quantization", "fp8")
-DRAFT: Final = (*STANDALONE, "Qwen/Qwen3-0.6B")
+DRAFT: Final = (
+    *STANDALONE,
+    "Qwen/Qwen3-0.6B",
+    "--speculative-draft-model-revision",
+    INVENTORY.revisions["Qwen/Qwen3-0.6B"],
+)
 # Prompts exercise the tensor-wise FP8 reference and shared scales for fused projections.
 PROMPTS: Final = (
     "The first rule of programming is",
@@ -58,7 +64,9 @@ def generate(send: Callable[..., HTTPResponse]) -> tuple[list[list[int]], list[l
 
 def assert_quantized(checkpoint: str, prompts: list[list[int]], answers: list[list[int]]) -> None:
     """Each greedy token is within 5% of Transformers with tensor-wise FP8 weights and BF16 acts."""
-    reference = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=torch.bfloat16)
+    reference = AutoModelForCausalLM.from_pretrained(
+        checkpoint, revision=INVENTORY.revisions[checkpoint], dtype=torch.bfloat16
+    )
     head = reference.get_output_embeddings()
     with torch.inference_mode():
         linears = {
@@ -116,7 +124,7 @@ def test_generates_with_sglang_fp8_weights(
     flags: tuple[str, ...],
 ) -> None:
     """Greedy tokens match the BF16 model with SGLang's tensor-wise FP8 fallback on this backend."""
-    row = {"id": checkpoint, "task": "text", "flags": [*FP8, *flags]}
+    row = INVENTORY.row(checkpoint) | {"flags": [*FP8, *flags]}
     with chips.serve(tmp_path_factory, row) as send:
         prompts, answers = generate(send)
     assert_quantized(checkpoint, prompts, answers)
@@ -129,10 +137,10 @@ def test_draft_owned_fp8_keeps_bf16_target_answers(
 ) -> None:
     """A draft's online FP8 leaves its BF16 target's greedy answers unchanged."""
     checkpoint = "Qwen/Qwen3-1.7B"
-    with chips.serve(tmp_path_factory, {"id": checkpoint, "task": "text"}) as send:
+    with chips.serve(tmp_path_factory, INVENTORY.row(checkpoint)) as send:
         expected = generate(send)
     flags = (*DRAFT, "--speculative-draft-model-quantization", "fp8")
-    row = {"id": checkpoint, "task": "text", "flags": flags}
+    row = INVENTORY.row(checkpoint) | {"flags": list(flags)}
     with chips.serve(tmp_path_factory, row) as send:
         actual = generate(send)
     assert actual == expected
@@ -153,10 +161,15 @@ def test_refuses_a_draft_with_unserved_fp8(
     draft_flags: tuple[str, ...],
 ) -> None:
     """An inherited or draft-owned `fp8` refuses a draft size with no FP8 form."""
-    row = {
-        "id": "Qwen/Qwen3-1.7B",
-        "task": "text",
-        "flags": [*target_flags, *STANDALONE, "Qwen/Qwen3-8B", *draft_flags],
+    row = INVENTORY.row("Qwen/Qwen3-1.7B") | {
+        "flags": [
+            *target_flags,
+            *STANDALONE,
+            "Qwen/Qwen3-8B",
+            "--speculative-draft-model-revision",
+            INVENTORY.revisions["Qwen/Qwen3-8B"],
+            *draft_flags,
+        ]
     }
     log = chips.refusal(tmp_path_factory, row)
     assert (
@@ -173,7 +186,7 @@ def test_wakes_to_the_quantized_answers(
     """Weights released by the memory saver resume quantized and preserve the answers."""
     checkpoint = "Qwen/Qwen3-0.6B"
     saver = ("--enable-memory-saver", *(("--enable-weights-cpu-backup",) if backup else ()))
-    row = {"id": checkpoint, "task": "text", "flags": [*FP8, *saver]}
+    row = INVENTORY.row(checkpoint) | {"flags": [*FP8, *saver]}
     with chips.serve(tmp_path_factory, row) as send:
         prompts, before = generate(send)
         for path in ("/release_memory_occupation", "/resume_memory_occupation"):
