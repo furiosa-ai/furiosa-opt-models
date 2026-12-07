@@ -6,11 +6,11 @@ For a walkthrough, see [Using the engine](../engine/python.md).
 
 ## Load a checkpoint
 
-`LoadOptions` checks its choices against a `Checkpoint` before any weight is read, then loads the model the registry selects onto a `Device`.
+`DecoderLoadOptions` checks its choices against a `Checkpoint` before any weight is read, then loads the model the registry selects onto a `Device`.
 
 ::: furiosa_opt_engine.Checkpoint
 
-::: furiosa_opt_engine.LoadOptions
+::: furiosa_opt_engine.DecoderLoadOptions
 
 ## Device memory
 
@@ -37,13 +37,19 @@ Each decoder's `forward` returns its device outputs once the device accepted the
 {% for class in decoder_classes %}
 ::: furiosa_opt_engine.{{ class }}
 {% endfor %}
-A load of a vision-language model's media encoder alone (`LoadOptions.encoder()`) returns an `Encoder`, whatever its model, whose calls turn the media below into rows of the language model's width.
+`EncoderLoadOptions` selects a model's media encoder directly. Its `load()` returns an `Encoder`, whatever the model, whose calls turn media below into rows of the language model's width.
+
+::: furiosa_opt_engine.EncoderLoadOptions
 
 ::: furiosa_opt_engine.Encoder
 
-::: furiosa_opt_engine.vision_language.Image
+::: furiosa_opt_engine.encoder.Image
 
-::: furiosa_opt_engine.vision_language.Audio
+::: furiosa_opt_engine.encoder.Audio
+
+::: furiosa_opt_engine.encoder.image_from_dlpack
+
+::: furiosa_opt_engine.encoder.audio_from_dlpack
 
 ## Diffusion pipelines
 

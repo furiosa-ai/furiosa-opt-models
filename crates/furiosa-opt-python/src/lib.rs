@@ -9,7 +9,7 @@
 //!   class: each model type that loads has a submodule of its own for its classes, such as `qwen3`.
 //!   A load of a model's media encoder alone returns an `Encoder`, whatever its model.
 //! - The submodule `decoder` holds the requests and cache a decoder's calls take, and what they
-//!   return; `vision_language` holds the images and audio a media encoder's calls take.
+//!   return; `encoder` holds the image and audio inputs an `Encoder` takes.
 //! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what the
 //!   engine does not serve, `RuntimeError` for a device failure and `OSError` for a file that
 //!   cannot be read.
@@ -30,10 +30,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use tokio::runtime::Runtime;
 
 mod decoder;
+mod encoder;
 mod model;
 mod stub;
 mod tensor;
-mod vision_language;
 
 pub use stub::stub_info;
 
@@ -43,7 +43,8 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = pyo3_log::try_init();
     // Load
     module.add_class::<model::Checkpoint>()?;
-    module.add_class::<model::LoadOptions>()?;
+    module.add_class::<model::DecoderLoadOptions>()?;
+    module.add_class::<model::EncoderLoadOptions>()?;
     module.add_class::<model::Decoder>()?;
     module.add_class::<model::Encoder>()?;
     module.add_class::<tensor::Placement>()?;
@@ -55,12 +56,13 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<tensor::HostTensor>()?;
     module.add_class::<tensor::HbmTensor>()?;
     // Calls
-    submodule(module, "decoder", decoder::register)?;
-    submodule(module, "vision_language", vision_language::register)?;
+    submodule(module, "decoder", true, decoder::register)?;
+    // The Python `encoder` wrapper adds DLPack helpers around these native classes.
+    submodule(module, "encoder", false, encoder::register)?;
     for (name, register, _) in model::FAMILIES {
-        submodule(module, name, register)?;
+        submodule(module, name, true, register)?;
     }
-    submodule(module, "minimax_h3", model::minimax_h3::register)?;
+    submodule(module, "minimax_h3", true, model::minimax_h3::register)?;
     Ok(())
 }
 
@@ -68,6 +70,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 fn submodule(
     module: &Bound<'_, PyModule>,
     name: &str,
+    package_import: bool,
     classes: impl FnOnce(&Bound<'_, PyModule>) -> PyResult<()>,
 ) -> PyResult<()> {
     let py = module.py();
@@ -83,9 +86,12 @@ fn submodule(
         .map_or(parent, |(package, _)| package);
     let qualified = format!("{package}.{name}");
     child.setattr("__name__", &qualified)?;
-    py.import("sys")?
-        .getattr("modules")?
-        .set_item(qualified, child)
+    if package_import {
+        py.import("sys")?
+            .getattr("modules")?
+            .set_item(qualified, child)?;
+    }
+    Ok(())
 }
 
 /// The opened device and the runtime that drives its transfers and calls.
