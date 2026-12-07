@@ -1,5 +1,7 @@
 """The compatibility module re-exports the engine's shared batch API."""
 
+import pytest
+
 import furiosa_opt_engine.batch as engine_batch
 import furiosa_opt_vllm.batch as vllm_batch
 

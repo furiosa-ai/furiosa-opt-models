@@ -20,7 +20,6 @@ PROMPT = "Explain briefly why the sky is blue."
 TOKENS = 8
 
 
-
 @pytest.fixture(scope="module")
 def llm() -> Generator["LLM"]:
     """Two adapter slots and three loaded adapters, as many as the checkpoints."""

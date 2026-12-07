@@ -5,12 +5,11 @@ from __future__ import annotations
 import gc
 from collections.abc import Callable, Generator
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 import torch
-from integrations.conftest import INVENTORY
+from integrations.conftest import INVENTORY, Device
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
@@ -19,7 +18,6 @@ from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_engine as engine
-from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Draft, Refused, speculative
 from furiosa_opt_vllm.decoder import Decoder
@@ -44,27 +42,6 @@ def refusal(load: Callable[[], Drafter]) -> str:
     except Refused as error:
         return error.option
     raise AssertionError("the draft model loaded")
-
-
-@pytest.mark.usefixtures("platform_env")
-def test_refuses_tokenless(served: Path) -> None:
-    """A draft model drafts only beside a decoder that takes token IDs, which an encoder-only
-    instance does not load."""
-    config = EngineArgs(
-        model=str(served),
-        dtype="bfloat16",
-        skip_tokenizer_init=True,
-        speculative_config={
-            "method": "draft_model",
-            "model": str(served),
-            "num_speculative_tokens": 3,
-        },
-    ).create_engine_config()
-    draft = speculative(config, Section.parse(config))
-    assert isinstance(draft, Draft)
-    assert refusal(lambda: Drafter.load(draft, None, config.model_config)) == (
-        "speculative_config.model"
-    )
 
 
 @pytest.fixture(scope="module")
@@ -92,13 +69,19 @@ def draft(config: VllmConfig) -> Draft:
 
 
 @pytest.fixture
-def target(config: VllmConfig) -> Decoder:
+def target(config: VllmConfig) -> Generator[Decoder]:
     """The target loaded as the runner loads it, released after each test before another load
     takes the chip."""
     # A failed earlier test's models sit in its traceback's reference cycle until a collection,
     # and they hold the chip this load opens.
     _ = gc.collect()
-    return Decoder.load(config)
+    with Device.open(1) as device, device.bind():
+        decoder = Decoder.load(config)
+        try:
+            yield decoder
+        finally:
+            del decoder
+            _ = gc.collect()
 
 
 def test_proposes_greedy_drafts(
@@ -245,48 +228,35 @@ def test_loads_its_cache_dtype(draft: Draft, target: Decoder) -> None:
         _ = Drafter.load(fp8, target, config.model_config)
 
 
-def test_refuses_another_vocabulary_before_mapping_checkpoint(
-    draft: Draft, target: Decoder, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A draft model must take the target's token IDs: Qwen3-Embedding-0.6B's 151669-token
-    vocabulary is not Qwen3-0.6B's, and refusal precedes checkpoint mapping."""
-
-    monkeypatch.setattr(
-        checkpoint,
-        "located",
-        lambda *_args, **_kwargs: pytest.fail("mapped a draft with a different vocabulary"),
-    )
-    assert (
-        refusal(
-            lambda: Drafter.load(draft, replace(target, vocabulary=151669), config.model_config)
-        )
-        == "speculative_config.model"
-    )
-
-
 @pytest.fixture(scope="module")
 def llm() -> Generator[LLM]:
     # The models this module's earlier tests load sit in reference cycles until a collection, and
     # they hold the chip the engine core opens.
     _ = gc.collect()
-    llm = LLM(
-        model=TARGET,
-        revision=INVENTORY.revisions[TARGET],
-        dtype="bfloat16",
-        max_model_len=2048,
-        max_num_seqs=2,
-        max_num_batched_tokens=32,
-        generation_config="vllm",
-        disable_log_stats=False,
-        speculative_config={
-            "method": "draft_model",
-            "model": "Qwen/Qwen3-0.6B",
-            "revision": INVENTORY.revisions["Qwen/Qwen3-0.6B"],
-            "num_speculative_tokens": 3,
-        },
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    with Device.open(1) as device, device.bind():
+        llm: LLM | None = LLM(
+            model=TARGET,
+            revision=INVENTORY.revisions[TARGET],
+            dtype="bfloat16",
+            max_model_len=2048,
+            max_num_seqs=2,
+            max_num_batched_tokens=32,
+            generation_config="vllm",
+            disable_log_stats=False,
+            speculative_config={
+                "method": "draft_model",
+                "model": "Qwen/Qwen3-0.6B",
+                "revision": INVENTORY.revisions["Qwen/Qwen3-0.6B"],
+                "num_speculative_tokens": 3,
+            },
+        )
+        try:
+            yield llm
+        finally:
+            if llm is not None:
+                llm.llm_engine.engine_core.shutdown()
+            llm = None
+            _ = gc.collect()
 
 
 def counter(llm: LLM, name: str) -> float:

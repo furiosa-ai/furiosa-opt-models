@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 from huggingface_hub import hf_hub_download
+from integrations.conftest import INVENTORY
 from numpy.typing import NDArray
 from test_vllm_platform import refused
 from transformers import BambaConfig, MambaConfig, PretrainedConfig
@@ -234,14 +235,17 @@ def session(monkeypatch: pytest.MonkeyPatch) -> Callable[[VllmConfig], Session]:
 
 
 def configuration(draft: str, *, parallel: bool) -> VllmConfig:
+    draft_config = {"revision": INVENTORY.revisions[draft]} if draft in INVENTORY.revisions else {}
     return EngineArgs(
         model=TARGET,
+        revision=INVENTORY.revisions[TARGET],
         dtype="bfloat16",
         max_model_len=2048,
         skip_tokenizer_init=True,
         speculative_config={
             "method": "draft_model",
             "model": draft,
+            **draft_config,
             "num_speculative_tokens": 3,
             "parallel_drafting": parallel,
         },
@@ -329,7 +333,11 @@ def test_drafts_in_parallel(session: Callable[[VllmConfig], Session], count: int
     """A parallel draft model's drafts are its greedy tokens at the last known position and at
     `count - 1` mask tokens after it, which its calls write there: proposed together, after
     rejected and accepted drafts, and for known tokens and masks that take more than one call."""
-    mask = json.loads(Path(hf_hub_download(PARALLEL, "config.json")).read_text())["pard_token"]
+    mask = json.loads(
+        Path(
+            hf_hub_download(PARALLEL, "config.json", revision=INVENTORY.revisions[PARALLEL])
+        ).read_text()
+    )["pard_token"]
     run = session(configuration(PARALLEL, parallel=True))
     proposed: dict[str, list[int]] = {req_id: [] for req_id in PROMPTS}
     for rejected in STEPS:
@@ -363,11 +371,16 @@ def test_drafts_without_adapters(
 def parallel_draft(directory: Path, settings: dict[str, object]) -> EngineArgs:
     """The target drafted in parallel by the parallel draft model's config with `settings` over
     its mask token, saved in `directory`."""
-    config = json.loads(Path(hf_hub_download(PARALLEL, "config.json")).read_text())
+    config = json.loads(
+        Path(
+            hf_hub_download(PARALLEL, "config.json", revision=INVENTORY.revisions[PARALLEL])
+        ).read_text()
+    )
     del config["pard_token"]
     (directory / "config.json").write_text(json.dumps(config | settings))
     return EngineArgs(
         model=TARGET,
+        revision=INVENTORY.revisions[TARGET],
         dtype="bfloat16",
         skip_tokenizer_init=True,
         speculative_config={
@@ -426,6 +439,7 @@ def test_refuses_recurrent_draft(
     error = refused(
         EngineArgs(
             model=TARGET,
+            revision=INVENTORY.revisions[TARGET],
             dtype="bfloat16",
             skip_tokenizer_init=True,
             speculative_config={

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import pytest
+from integrations.conftest import INVENTORY, Device
 from test_draft_model import ACCEPTED, DRAFTED, counter
 from test_lora import MODEL, assert_peft_greedy, generate
 
@@ -14,6 +15,8 @@ if TYPE_CHECKING:
     from vllm import LLM
 
 PARALLEL: Final = "amd/PARD-Qwen3-0.6B"
+MODEL_REVISION: Final = INVENTORY.revisions[MODEL]
+PARALLEL_REVISION: Final = INVENTORY.revisions[PARALLEL]
 
 
 @pytest.fixture(
@@ -29,26 +32,35 @@ def llm(request: pytest.FixtureRequest) -> Generator["LLM"]:
     # collection, and they hold the chip the engine core opens.
     _ = gc.collect()
     draft, parallel = request.param
-    llm = LLM(
-        model=MODEL,
-        dtype="bfloat16",
-        max_model_len=2048,
-        generation_config="vllm",
-        enable_lora=True,
-        max_loras=2,
-        max_cpu_loras=3,
-        max_lora_rank=32,
-        max_num_seqs=4,
-        disable_log_stats=False,
-        speculative_config={
-            "method": "draft_model",
-            "model": draft,
-            "num_speculative_tokens": 3,
-            "parallel_drafting": parallel,
-        },
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    draft_revision = PARALLEL_REVISION if parallel else MODEL_REVISION
+    with Device.open(1) as device, device.bind():
+        llm: LLM | None = LLM(
+            model=MODEL,
+            revision=MODEL_REVISION,
+            dtype="bfloat16",
+            max_model_len=2048,
+            generation_config="vllm",
+            enable_lora=True,
+            max_loras=2,
+            max_cpu_loras=3,
+            max_lora_rank=32,
+            max_num_seqs=4,
+            disable_log_stats=False,
+            speculative_config={
+                "method": "draft_model",
+                "model": draft,
+                "revision": draft_revision,
+                "num_speculative_tokens": 3,
+                "parallel_drafting": parallel,
+            },
+        )
+        try:
+            yield llm
+        finally:
+            if llm is not None:
+                llm.llm_engine.engine_core.shutdown()
+            llm = None
+            _ = gc.collect()
 
 
 @pytest.mark.feature("LoRA")
