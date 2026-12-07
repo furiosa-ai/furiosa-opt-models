@@ -153,3 +153,70 @@ fn widen<W: AxisName, const N: usize>(
         .commit_trim::<Lanes<W>>()
         .commit()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::scalar::Value;
+    use furiosa_opt_std::runtime::launch;
+
+    axes![Capacity = 96, Width = 1024];
+    type Chips = ChipMap<4>;
+    type Operand = Hidden<Capacity, Width, 4>;
+    type HostRows = m![{ Chips }, Capacity, Width];
+
+    #[device(chip = 4)]
+    fn reduce_add(
+        device: &mut Device,
+        residual: &Operand,
+        partial: &Operand,
+        count: &Value<Chips>,
+    ) -> Operand {
+        let work = BlockPrefix::<(), Capacity, Tile>::read(count);
+        PackedAdd.forward(device, &work.with((residual, partial)))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rounds_the_peer_sum_before_adding_the_residual() {
+        let partial = |chip: usize, index: usize| {
+            let large = [0.875, 16.0, -16.0, 0.875][chip];
+            bf16::from_f32(large + ((index * 13 + chip * 5) % 67) as f32 / 256.0)
+        };
+        let residual = |chip: usize, index: usize| {
+            bf16::from_f32(((index + chip * 17) % 43) as f32 / 128.0 - 0.25)
+        };
+        let stride = Capacity::SIZE * Width::SIZE;
+        let host = |sample: &dyn Fn(usize, usize) -> bf16| {
+            HostTensor::<bf16, HostRows>::from_vec(
+                (0..4 * stride).map(|index| sample(index / stride, index % stride)),
+            )
+        };
+        let mut device = crate::tests::open(reduce_add.topology());
+        let partial_rows = host(&partial).to_hbm(&mut device.pdma).await.unwrap();
+        let residual_rows = host(&residual).to_hbm(&mut device.pdma).await.unwrap();
+        let count = HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![2; 4])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let actual = launch(
+            reduce_add,
+            (&mut device, &residual_rows, &partial_rows, &count),
+        )
+        .await
+        .unwrap()
+        .to_host::<HostRows>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+        for (chip, rows) in actual.chunks_exact(stride).enumerate() {
+            for (index, got) in rows.iter().take(2 * Tile::SIZE * Width::SIZE).enumerate() {
+                // The scalar oracle retains the shared reduction's two FP32 pairwise rounds
+                // and narrows to BF16 before adding the residual.
+                let [a, b, c, d] = std::array::from_fn(|peer| partial(peer, index).to_f32());
+                let reduced = bf16::from_f32((a + b) + (c + d));
+                let want = bf16::from_f32(reduced.to_f32() + residual(chip, index).to_f32());
+                assert_eq!(got.to_bits(), want.to_bits(), "chip {chip}, cell {index}");
+            }
+        }
+    }
+}

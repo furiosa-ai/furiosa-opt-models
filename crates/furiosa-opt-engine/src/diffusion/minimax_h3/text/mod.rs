@@ -1,6 +1,7 @@
 //! Four-chip text encoding through independently resident layers of one retained weight tree.
 
 use super::flight::Flight;
+use crate::forward_four;
 use crate::residency::{Cells, Resident, SharedDevice, block_on};
 use furiosa_opt_models::models::decoder::attention::Head;
 use furiosa_opt_models::models::diffusion::minimax_h3::{
@@ -13,11 +14,13 @@ use std::{io, sync::Arc};
 
 use budget::Fit;
 pub(crate) use budget::Limits;
-use text::launch::{Causal, Chunk, ChunkRows, Coordinates, HiddenChunk, RotationTable, Tokens};
+use text::launch::{
+    Causal, Chunk, ChunkRows, Coordinates, Embed, HiddenChunk, Layer, PrepareRotation,
+    RotationTable, Tokens,
+};
 pub(crate) use weights::Weights;
 
 mod budget;
-mod kernel;
 mod request;
 mod weights;
 
@@ -58,30 +61,30 @@ impl Encoder {
         });
         owner.pin()?;
         device.with_device(|device| {
-            Loadable::<(&mut Device, &kernel::Embed<'_, '_>, (), &mut (), &Tokens)>::load(
-                kernel::embedding,
+            Loadable::<(&mut Device, &Embed<'_, '_>, (), &mut (), &Tokens)>::load(
+                forward_four,
                 device,
             )
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
-                &kernel::PrepareRotation<'_, '_>,
+                &PrepareRotation<'_, '_>,
                 (),
                 &mut (),
                 &Coordinates,
-            )>::load(kernel::rotation, device)
+            )>::load(forward_four, device)
             .map_err(io::Error::other)?;
-            Loadable::<(
-                &mut Device,
-                &kernel::Layer<'_, '_>,
-                &Chunk,
-                &mut (),
-                HiddenChunk,
-            )>::load(kernel::layer, device)
+            Loadable::<(&mut Device, &Layer<'_, '_>, &Chunk, &mut (), HiddenChunk)>::load(
+                forward_four,
+                device,
+            )
             .map_err(io::Error::other)?;
             Ok(())
         })?;
         let available = || device.with_device(|device| Ok(device.memory().usage().available));
+        // Loading the entries has already allocated their compiler-generated HBM stacks.
+        // A layer launch reuses its stack for intermediates. Only its input/output banks
+        // and the prompt image need to be reserved beside the resident layers.
         let start = available()?;
         let mask = Causal::mask();
         let causal = device.with_device(|device| {
@@ -98,8 +101,6 @@ impl Encoder {
         device.upload(&layers[0])?;
         device.admit(&layers[0])?.landed().await?;
         let layered = available()?;
-        // Capacity admission reserves the same request layout and indirect-address storage.
-        // No fabricated prompt or numerical layer execution is needed.
         let request_bytes = device.with_device(request::workspace_bytes)?;
         let fixed = start
             .checked_sub(embedded)
@@ -150,8 +151,8 @@ impl Encoder {
         let mut flight = Flight::new(Arc::clone(&request), 1);
         self.device.launch(ready, |launches, embedding| {
             let (output, work) = launches.forward_tracked(
-                kernel::Embed(embedding),
-                kernel::embedding,
+                Embed(embedding),
+                forward_four,
                 (),
                 &mut (),
                 request.chunk().tokens(),
@@ -172,12 +173,12 @@ impl Encoder {
             let mut flight = Flight::new((rows, Arc::clone(&request)), 1);
             self.device.launch(ready, |launches, layer| {
                 let (output, work) = launches.forward_tracked(
-                    kernel::Layer {
+                    Layer {
                         layer,
                         rotation: &self.rotation,
                         causal: &self.causal,
                     },
-                    kernel::layer,
+                    forward_four,
                     request.chunk(),
                     &mut (),
                     input,
@@ -222,8 +223,8 @@ async fn prepare_rotation(
     device.launch(ready, |launches, positions| {
         let (coordinates, result) = flight.held_mut();
         let (rotation, work) = launches.forward_tracked(
-            kernel::PrepareRotation(positions),
-            kernel::rotation,
+            PrepareRotation(positions),
+            forward_four,
             (),
             &mut (),
             &*coordinates,

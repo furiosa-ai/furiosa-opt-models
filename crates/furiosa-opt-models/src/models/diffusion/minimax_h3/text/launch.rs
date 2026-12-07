@@ -26,44 +26,6 @@ use crate::tensor::{
 use crate::{Fork, Module, Op, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 
-pub(super) type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
-
-/// Prompt capacity of one launch, independent of the SRAM key panel.
-#[derive(Clone, Debug)]
-pub struct ChunkRows;
-
-impl AxisName for ChunkRows {
-    const NAME: Ident = Ident::new("ChunkRows");
-    const SIZE: usize = DEFAULT_MAX_TEXT;
-}
-type PanelCount = Count<ChunkRows, KeyPanel>;
-type Panels = m![PanelCount];
-type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
-type Work = BlockPrefix<(), ChunkRows, KeyPanel>;
-pub type Coordinates = HbmTensor<f32, Chips, m![ChunkRows, Head]>;
-pub type RotationTable = (Features<Head>, Features<Head>);
-pub type Causal =
-    gqa::causal::Causal<Chips, ChunkRows, LocalKv, text::Groups, Head, { text::SCALE }>;
-
-/// The replicated vocabulary IDs and live token count of the prompt.
-#[derive(DeviceSend)]
-pub struct Tokens {
-    pub(crate) ids: Ids<ChunkRows, Chips>,
-    pub(crate) blocks: Value<Chips>,
-}
-
-/// Checked device operands shared by all layers of a prompt.
-#[derive(DeviceSend)]
-pub struct Chunk {
-    pub(crate) tokens: Tokens,
-}
-
-impl Chunk {
-    pub fn tokens(&self) -> &Tokens {
-        &self.tokens
-    }
-}
-
 /// Gather the prompt's padded embedding panels. Padding uses a valid vocabulary ID.
 #[derive(DeviceSend)]
 pub struct Embed<'a, 'w: 'a>(pub &'a text::Embedding<P, &'w Hbm>);
@@ -86,42 +48,6 @@ impl Module<&Tokens, (), &mut ()> for Embed<'_, '_> {
             let rows = Module::forward(self.0, device, (), &mut (), (&ids, Live::all()));
             Op::forward(&Store, device, &rows)
         })
-    }
-}
-
-pub type HiddenChunk = Features<text::Hidden>;
-pub type Hidden = HbmTensor<bf16, Chips, m![{ Symbol<text::Hidden> }]>;
-
-type P = Parallel<4>;
-type Chips = <P as Parallelism>::Chip;
-type Local<W> = <P as Parallelism>::Local<W>;
-type LocalKv = Local<KvHeads>;
-type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
-type PanelFeatures<W> = HbmTensor<bf16, Chips, m![KeyPanel, W]>;
-
-/// Prepare the encoder's absolute text positions once at device placement.
-#[derive(DeviceSend)]
-pub struct PrepareRotation<'a, 'w: 'a>(pub &'a text::position::Positions<&'w Hbm>);
-
-impl Module<&Coordinates, (), &mut ()> for PrepareRotation<'_, '_> {
-    type Output = RotationTable;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: (),
-        _: &mut (),
-        input: &Coordinates,
-    ) -> RotationTable {
-        let (mut low, mut high) = (HbmTensor::new(), HbmTensor::new());
-        for panel in 0..PanelCount::SIZE {
-            let rotation = self
-                .0
-                .forward(device, (), &mut (), &read_panel(input, panel));
-            store_panel(device, &mut low, panel, &rotation.low);
-            store_panel(device, &mut high, panel, &rotation.high);
-        }
-        (low, high)
     }
 }
 
@@ -168,8 +94,6 @@ impl Module<HiddenChunk, &Chunk, &mut ()> for Layer<'_, '_> {
     }
 }
 
-type NormalizedRows = FeaturePanels<Width, NormChunk<Width>, ChunkRows, KeyPanel, Chips>;
-
 struct PanelNorm<'a, 'w: 'a>(&'a text::Norm<Width, P, &'w Hbm>);
 
 impl Module<&HiddenChunk, &Work, &mut ()> for PanelNorm<'_, '_> {
@@ -204,9 +128,6 @@ impl Module<(&HiddenChunk, &PartialRows), &Work, &mut ()> for ReduceAdd {
         Op::forward(&PackedAdd, device, &work.with((input, &partial.0)))
     }
 }
-
-type QueryHeads = Local<text::Queries>;
-type ProjectedQueries = normalization::ProjectedHeads<ChunkRows, QueryHeads, Head, KeyPanel, Chips>;
 
 struct Attention<'a, 'w: 'a> {
     weights: &'a text::Attention<P, &'w Hbm>,
@@ -324,6 +245,32 @@ impl Module<&NormalizedRows, &Work, &mut ()> for FeedForward<'_, '_> {
     }
 }
 
+/// Prepare the encoder's absolute text positions once at device placement.
+#[derive(DeviceSend)]
+pub struct PrepareRotation<'a, 'w: 'a>(pub &'a text::position::Positions<&'w Hbm>);
+
+impl Module<&Coordinates, (), &mut ()> for PrepareRotation<'_, '_> {
+    type Output = RotationTable;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: (),
+        _: &mut (),
+        input: &Coordinates,
+    ) -> RotationTable {
+        let (mut low, mut high) = (HbmTensor::new(), HbmTensor::new());
+        for panel in 0..PanelCount::SIZE {
+            let rotation = self
+                .0
+                .forward(device, (), &mut (), &read_panel(input, panel));
+            store_panel(device, &mut low, panel, &rotation.low);
+            store_panel(device, &mut high, panel, &rotation.high);
+        }
+        (low, high)
+    }
+}
+
 fn read_panel<D: MaterializableScalar, W: AxisName>(
     input: &HbmTensor<D, Chips, m![ChunkRows, W]>,
     panel: usize,
@@ -352,3 +299,53 @@ fn map_panels<W: AxisName>(
     }
     output
 }
+
+/// The replicated vocabulary IDs and live token count of the prompt.
+#[derive(DeviceSend)]
+pub struct Tokens {
+    pub(crate) ids: Ids<ChunkRows, Chips>,
+    pub(crate) blocks: Value<Chips>,
+}
+
+/// Checked device operands shared by all layers of a prompt.
+#[derive(DeviceSend)]
+pub struct Chunk {
+    pub(crate) tokens: Tokens,
+}
+
+impl Chunk {
+    pub fn tokens(&self) -> &Tokens {
+        &self.tokens
+    }
+}
+
+pub type HiddenChunk = Features<text::Hidden>;
+pub type Hidden = HbmTensor<bf16, Chips, m![{ Symbol<text::Hidden> }]>;
+
+pub(super) type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
+
+/// Prompt capacity of one launch, independent of the SRAM key panel.
+#[derive(Clone, Debug)]
+pub struct ChunkRows;
+
+impl AxisName for ChunkRows {
+    const NAME: Ident = Ident::new("ChunkRows");
+    const SIZE: usize = DEFAULT_MAX_TEXT;
+}
+type PanelCount = Count<ChunkRows, KeyPanel>;
+type Panels = m![PanelCount];
+type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
+type Work = BlockPrefix<(), ChunkRows, KeyPanel>;
+pub type Coordinates = HbmTensor<f32, Chips, m![ChunkRows, Head]>;
+pub type RotationTable = (Features<Head>, Features<Head>);
+pub type Causal =
+    gqa::causal::Causal<Chips, ChunkRows, LocalKv, text::Groups, Head, { text::SCALE }>;
+type P = Parallel<4>;
+type Chips = <P as Parallelism>::Chip;
+type Local<W> = <P as Parallelism>::Local<W>;
+type LocalKv = Local<KvHeads>;
+type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
+type PanelFeatures<W> = HbmTensor<bf16, Chips, m![KeyPanel, W]>;
+type NormalizedRows = FeaturePanels<Width, NormChunk<Width>, ChunkRows, KeyPanel, Chips>;
+type QueryHeads = Local<text::Queries>;
+type ProjectedQueries = normalization::ProjectedHeads<ChunkRows, QueryHeads, Head, KeyPanel, Chips>;

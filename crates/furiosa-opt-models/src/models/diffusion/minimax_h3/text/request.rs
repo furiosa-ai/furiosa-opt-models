@@ -69,6 +69,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn encodes_panel_count_and_preserves_token_order() {
+        for (rows, panels) in [(1, 1), (128, 1), (129, 2), (DEFAULT_MAX_TEXT, 16)] {
+            let tokens: Vec<i32> = (1..=rows as i32).collect();
+            let prompt = Prepared::new(&tokens, DEFAULT_MAX_TEXT).unwrap();
+            let word =
+                |offset| i32::from_le_bytes(prompt.image()[offset..offset + 4].try_into().unwrap());
+
+            assert_eq!(word(0), panels);
+            for (row, expected) in tokens
+                .iter()
+                .copied()
+                .chain(std::iter::repeat_n(0, DEFAULT_MAX_TEXT - rows))
+                .enumerate()
+            {
+                assert_eq!(word(IDS + row * 4), expected);
+            }
+        }
+    }
+
+    #[test]
     fn validates_formatted_tokens_before_device_allocation() {
         for tokens in [
             vec![0],
