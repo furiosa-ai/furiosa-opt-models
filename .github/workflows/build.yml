@@ -106,8 +106,8 @@ jobs:
     container:
       image: ${{ needs.compiler.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
-    # Budgets: warm allows adding several new kernels; cold compiles every kernel on a compiler bump.
-    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 30 }}
+    # Budgets: warm covers crate-hash invalidations on shared models deps; cold compiles on a compiler bump.
+    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 60 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
