@@ -440,6 +440,9 @@ where
 
 /// Rows a projection reads: row-major, or head-major as heads of `H` features.
 pub(crate) trait Source<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+    /// Capacity in rows of the backing storage.
+    type Envelope: AxisName;
+
     /// The order a block's rows are written in: the order they arrive in.
     type Order: M;
 
@@ -455,6 +458,7 @@ pub(crate) trait Source<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<I, O, R, Chips>
     for HbmTensor<bf16, Chips, m![R, I]>
 {
+    type Envelope = R;
     type Order = Lines<I, O, R>;
 
     fn to_dm(
@@ -473,6 +477,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<I, O, R, Chips>
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Source<I, O, R, Chips>
     for HbmTensor<bf16, Chips, m![I / ({ Symbol<H> }), R, I % ({ Symbol<H> })]>
 {
+    type Envelope = R;
     type Order = Columns<I, O, R, H>;
 
     fn to_dm(
@@ -693,6 +698,9 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
 
 /// Rows a projection writes: row-major, or head-major as heads of `H` features.
 pub(crate) trait Sink<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+    /// Capacity in rows of the backing storage.
+    type Envelope: AxisName;
+
     /// The order a block's projected rows wait in: the order they leave in.
     type Order: M;
 
@@ -708,6 +716,7 @@ pub(crate) trait Sink<D: MaterializableScalar, I: AxisName, O: AxisName, R: Axis
 impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     Sink<D, I, O, R, Chips> for HbmTensor<D, Chips, m![R, O]>
 {
+    type Envelope = R;
     type Order = Rows<I, O, R>;
 
     fn store(
@@ -740,6 +749,7 @@ where
     Chips: M,
     H: AxisName,
 {
+    type Envelope = R;
     type Order = Heads<I, O, R, H>;
 
     fn store(

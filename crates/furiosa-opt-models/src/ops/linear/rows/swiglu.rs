@@ -13,12 +13,12 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
         device: &mut Device,
         up_weight: &HbmTensor<bf16, Chips, m![O, I]>,
         rows: &X,
-        work: &BlockPrefix<(), impl AxisName, U>,
+        work: &BlockPrefix<(), X::Envelope, U>,
         output: &mut Y,
     ) where
         LE: M,
         X: Source<I, O, R, Chips, Order = LE>,
-        Y: Sink<bf16, I, O, R, Chips, Order = Rows<I, O, R>>,
+        Y: Sink<bf16, I, O, R, Chips, Envelope = X::Envelope, Order = Rows<I, O, R>>,
         U: AxisName,
     {
         const { assert!(U::SIZE == RowBlock::<R>::SIZE) };
@@ -132,4 +132,116 @@ fn swiglu<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
         .cast::<bf16, m![O % 8 # 16]>()
         .commit_trim::<m![O % 8]>()
         .commit_view(output.view_mut());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::{
+        index::panels::read,
+        normalization::{UnitRmsNorm, panels::normalize},
+    };
+    use crate::tensor::{form::Weight, scalar::Value};
+    use furiosa_opt_std::runtime::launch;
+
+    axes![Capacity = 256, Tile = 128, Width = 1024, Expansion = 1024];
+    type Chip = m![1];
+    type Norm = UnitRmsNorm<Width>;
+    type Prompt = HbmTensor<bf16, Chip, m![Capacity, Width]>;
+    type GateOrUp = HbmTensor<bf16, Chip, m![Expansion, Width]>;
+    type Down = HbmTensor<bf16, Chip, m![Width, Expansion]>;
+
+    #[device(chip = 1)]
+    fn feed_forward(
+        device: &mut Device,
+        norm: &Norm,
+        rows: &Prompt,
+        gate: &GateOrUp,
+        up: &GateOrUp,
+        down: &Down,
+        count: &Value<Chip>,
+    ) -> Prompt {
+        let work = BlockPrefix::<(), Capacity, Tile>::read(count);
+        let normalized = normalize(device, norm, rows, &work);
+        let product = super::super::panels::swiglu(device, gate, up, &normalized, &work);
+        let projected = super::super::panels::linear_from(device, down, &product, &work);
+        // Copy the second panel back over the first to check both shared panel views.
+        let second = read::<Capacity, Tile, _, _, _>(&projected, 1);
+        let mut result = Prompt::new();
+        crate::ops::index::panels::write(device, &mut result, 0, &second);
+        let first = read::<Capacity, Tile, _, _, _>(&projected, 0);
+        crate::ops::index::panels::write(device, &mut result, 1, &first);
+        result
+    }
+
+    fn matrix<I: AxisName, O: AxisName>(shift: usize, scale: f32) -> HostTensor<bf16, m![O, I]> {
+        HostTensor::from_vec((0..O::SIZE * I::SIZE).map(|at| {
+            let column = (at / I::SIZE + shift) % I::SIZE;
+            bf16::from_f32(if at % I::SIZE == column { scale } else { 0.0 })
+        }))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn projects_normalized_rows_and_rounded_swiglu_products() {
+        let sign = |row: usize, feature: usize| {
+            if (feature * 7 + feature / 11 + row * 3) % 29 < 11 {
+                -1.0
+            } else {
+                1.0
+            }
+        };
+        let mut device = crate::tests::open(feed_forward.topology());
+        let rows = HostTensor::<bf16, m![Capacity, Width]>::from_vec(
+            (0..Capacity::SIZE * Width::SIZE).map(|at| {
+                let row = at / Width::SIZE;
+                bf16::from_f32(sign(row, at % Width::SIZE) * (row % 3 + 1) as f32)
+            }),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let gate = matrix::<Width, Expansion>(19, 0.75)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let up = matrix::<Width, Expansion>(53, 1.25)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let down = matrix::<Expansion, Width>(13, 1.0)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let gain = HostTensor::<bf16, m![Width]>::from_vec(vec![bf16::from_f32(1.0); Width::SIZE])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let norm = Norm::new(Weight::new(gain));
+        let count = HostTensor::<i32, m![1]>::from_vec(vec![2])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let output = launch(
+            feed_forward,
+            (&mut device, &norm, &rows, &gate, &up, &down, &count),
+        )
+        .await
+        .unwrap()
+        .to_host::<m![Capacity, Width]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+        for (at, got) in output.iter().enumerate() {
+            let row = (at / Width::SIZE + Tile::SIZE) % Capacity::SIZE;
+            let feature = (at % Width::SIZE + 13) % Width::SIZE;
+            let gate = 0.75 * sign(row, (feature + 19) % Width::SIZE);
+            let up = 1.25 * sign(row, (feature + 53) % Width::SIZE);
+            let silu = bf16::from_f32(gate / (1.0 + (-gate).exp()));
+            let want = bf16::from_f32(silu.to_f32() * up);
+            assert!(
+                (got.to_f32() - want.to_f32()).abs() <= 1.0 / 256.0,
+                "row {row}, feature {feature}: {got:?} != {want:?}"
+            );
+        }
+    }
 }

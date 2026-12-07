@@ -123,3 +123,84 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
         output.to_hbm(&mut device.tdma)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::normalization::{UnitRmsNorm, panels::row_major_heads};
+    use crate::tensor::form::Weight;
+    use furiosa_opt_std::runtime::launch;
+
+    axes![Panel = 128, Heads = 4, Head = 128, Width = 512];
+    type Chip = m![1];
+    type Input = HbmTensor<bf16, Chip, m![Panel, Width]>;
+    type Norm = UnitRmsNorm<Head>;
+
+    #[device(chip = 1)]
+    fn rotate(
+        device: &mut Device,
+        input: &Input,
+        norm: &Norm,
+        rotation: &Rotation<Head, Chip, Panel>,
+    ) -> HbmTensor<bf16, Chip, m![Panel, Heads, Head]> {
+        let normalized = row_major_heads::<_, Panel, _, _, Heads, Head>(device, norm, input, 0);
+        Rotary::<Head>::new().rotate_normalized_heads(device, &normalized, rotation)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rotates_normalized_heads_with_bf16_product_rounding() {
+        let sign = |at: usize| {
+            if (at * 5 + (at / 13)) % 17 < 7 {
+                -1.0
+            } else {
+                1.0
+            }
+        };
+        let magnitude = |at: usize| if at.is_multiple_of(2) { 1.0 } else { 2.0 };
+        let low = |at: usize| bf16::from_f32(((at * 11 + at / 9) % 101) as f32 / 99.0);
+        let high = |at: usize| bf16::from_f32(((at * 17 + at / 7) % 103) as f32 / -97.0);
+        let mut device = crate::tests::open(rotate.topology());
+        let input =
+            HostTensor::<bf16, m![Panel, Width]>::from_vec((0..Panel::SIZE * Width::SIZE).map(
+                |at| bf16::from_f32(sign(at) * magnitude(at) * (at / Head::SIZE % 3 + 1) as f32),
+            ))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let coefficients = |value: &dyn Fn(usize) -> bf16| {
+            HostTensor::<bf16, m![Panel, Head]>::from_vec((0..Panel::SIZE * Head::SIZE).map(value))
+        };
+        let rotation = Rotation {
+            low: coefficients(&low).to_hbm(&mut device.pdma).await.unwrap(),
+            high: coefficients(&high).to_hbm(&mut device.pdma).await.unwrap(),
+        };
+        let gain = HostTensor::<bf16, m![Head]>::from_vec(vec![bf16::from_f32(1.0); Head::SIZE])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let norm = Norm::new(Weight::new(gain));
+        let actual = launch(rotate, (&mut device, &input, &norm, &rotation))
+            .await
+            .unwrap()
+            .to_host::<m![Panel, Heads, Head]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        // Each head has equal numbers of magnitudes 1 and 2, scaled by an integer in 1..=3.
+        let normalized = |at| {
+            let gain = (at / Head::SIZE % 3 + 1) as f32;
+            let epsilon = f32::from_bits(crate::ops::normalization::EPSILON as u32);
+            bf16::from_f32(sign(at) * magnitude(at) * gain / (2.5 * gain * gain + epsilon).sqrt())
+                .to_f32()
+        };
+        for (at, got) in actual.iter().enumerate() {
+            let pair = at % (Head::SIZE / 2);
+            let head = at / Head::SIZE * Head::SIZE;
+            let coefficient = at / Width::SIZE * Head::SIZE + at % Head::SIZE;
+            let a = low(coefficient).to_f32() * normalized(head + pair);
+            let b = high(coefficient).to_f32() * normalized(head + pair + Head::SIZE / 2);
+            let want = bf16::from_f32(bf16::from_f32(a).to_f32() + bf16::from_f32(b).to_f32());
+            assert_eq!(got.to_bits(), want.to_bits(), "cell {at}");
+        }
+    }
+}

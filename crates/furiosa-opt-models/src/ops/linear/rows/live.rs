@@ -63,14 +63,14 @@ where
         &self,
         device: &mut Device,
         rows: &X,
-        work: BlockPrefix<(), impl AxisName, U>,
+        work: BlockPrefix<(), X::Envelope, U>,
         output: &mut Y,
     ) where
         D: Rounding,
         LE: M,
         RE: M,
         X: Source<I, O, R, Chips, Order = LE>,
-        Y: Sink<D, I, O, R, Chips, Order = RE>,
+        Y: Sink<D, I, O, R, Chips, Envelope = X::Envelope, Order = RE>,
         U: AxisName,
     {
         const {
@@ -500,6 +500,7 @@ struct Window<'a, X> {
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, X: Source<I, O, R, Chips>>
     Source<I, O, R, Chips> for Window<'_, X>
 {
+    type Envelope = X::Envelope;
     type Order = X::Order;
 
     fn to_dm(

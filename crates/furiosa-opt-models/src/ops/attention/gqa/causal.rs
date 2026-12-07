@@ -237,3 +237,125 @@ impl<
         output
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::scalar::Value;
+    use furiosa_opt_std::runtime::launch;
+
+    axes![Capacity = 256, KvHeads = 2, Groups = 8, Head = 128];
+    type Chip = m![1];
+    type Queries = QueryRows<Chip, Capacity, KvHeads, Groups, Head>;
+    type Keys = KvRows<Chip, Capacity, KvHeads, Head>;
+    const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
+    type Attention = Causal<Chip, Capacity, KvHeads, Groups, Head, SCALE>;
+
+    #[device(chip = 1)]
+    fn attend(
+        device: &mut Device,
+        attention: &Attention,
+        queries: &Queries,
+        keys: &Keys,
+        values: &Keys,
+        count: &Value<Chip>,
+    ) -> Queries {
+        let work = BlockPrefix::read(count);
+        attention.forward(device, &work.with((queries, keys, values)))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agrees_with_causal_softmax_across_key_panels() {
+        const VALID: usize = 141;
+        let key = |row: usize, head: usize| {
+            if row >= VALID {
+                2.0
+            } else {
+                ((row * 7 + head * 3) % 23) as f32 / 32.0 - 0.375
+            }
+        };
+        let value = |row: usize, head: usize, dim: usize| {
+            if row >= VALID {
+                32.0
+            } else {
+                ((row * 13 + head * 7 + dim * 3) % 31) as f32 / 32.0
+            }
+        };
+        let query = |group: usize| (group as f32 + 1.0) / 16.0;
+
+        let mut device = crate::tests::open(attend.topology());
+        let mask = Attention::mask().to_hbm(&mut device.pdma).await.unwrap();
+        let attention = Attention::new(mask);
+        let queries = HostTensor::<bf16, m![Capacity, KvHeads, Groups, Head]>::from_vec(
+            (0..Capacity::SIZE * KvHeads::SIZE * Groups::SIZE * Head::SIZE)
+                .map(|at| bf16::from_f32(query(at / Head::SIZE % Groups::SIZE))),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let keys_or_values = |sample: &dyn Fn(usize, usize, usize) -> f32| {
+            HostTensor::<bf16, m![Capacity, KvHeads, Head]>::from_vec(
+                (0..Capacity::SIZE * KvHeads::SIZE * Head::SIZE).map(|at| {
+                    bf16::from_f32(sample(
+                        at / (Head::SIZE * KvHeads::SIZE),
+                        at / Head::SIZE % KvHeads::SIZE,
+                        at % Head::SIZE,
+                    ))
+                }),
+            )
+        };
+        let keys = keys_or_values(&|row, head, _| key(row, head))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let values = keys_or_values(&value)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let count = HostTensor::<i32, m![1]>::from_vec(vec![2])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let actual = launch(
+            attend,
+            (&mut device, &attention, &queries, &keys, &values, &count),
+        )
+        .await
+        .unwrap()
+        .to_host::<m![Capacity, KvHeads, Groups, Head]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+
+        let scale = f64::from(f32::from_bits(SCALE as u32));
+        for row in [0, 63, 64, 127, 128, VALID - 1] {
+            for head in 0..KvHeads::SIZE {
+                for group in 0..Groups::SIZE {
+                    let weights: Vec<_> = (0..=row)
+                        .map(|at| {
+                            (f64::from(query(group) * key(at, head)) * Head::SIZE as f64 * scale)
+                                .exp()
+                        })
+                        .collect();
+                    let total: f64 = weights.iter().sum();
+                    for dim in 0..Head::SIZE {
+                        let want = weights
+                            .iter()
+                            .enumerate()
+                            .map(|(at, weight)| weight * f64::from(value(at, head, dim)))
+                            .sum::<f64>()
+                            / total;
+                        let index = ((row * KvHeads::SIZE + head) * Groups::SIZE + group)
+                            * Head::SIZE
+                            + dim;
+                        let got = f64::from(actual[index].to_f32());
+                        assert!(
+                            (got - want).abs() <= 1.0 / 128.0,
+                            "row {row}, head {head}, group {group}, feature {dim}: {got:?} != {want:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

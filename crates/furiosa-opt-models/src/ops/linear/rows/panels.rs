@@ -15,6 +15,7 @@ type RowPanel<T, W, C> = HbmTensor<bf16, C, m![T, W]>;
 impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Source<I, O, T, C>
     for FeaturePanels<I, H, R, T, C>
 {
+    type Envelope = R;
     type Order = <BlockedPanel<I, H, T, C> as Source<I, O, T, C>>::Order;
 
     fn to_dm(&self, device: &mut Device, panel: usize, landed: &mut InDm<I, O, T, C, Self::Order>) {
@@ -41,6 +42,7 @@ struct Output<'a, R: AxisName, O: AxisName, T: AxisName, C: M>(
 impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Source<I, O, T, C>
     for Input<'_, R, I, T, C>
 {
+    type Envelope = R;
     type Order = <RowPanel<T, I, C> as Source<I, O, T, C>>::Order;
 
     fn to_dm(&self, device: &mut Device, panel: usize, landed: &mut InDm<I, O, T, C, Self::Order>) {
@@ -56,6 +58,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Source<I, O, T, C
 impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Sink<bf16, I, O, T, C>
     for Output<'_, R, O, T, C>
 {
+    type Envelope = R;
     type Order = Rows<I, O, T>;
 
     fn store(
@@ -86,6 +89,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Sink<bf16, I, O, 
 impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Sink<bf16, I, O, T, C>
     for FeaturePanels<O, H, R, T, C>
 {
+    type Envelope = R;
     type Order = Rows<I, O, T>;
 
     fn store(
@@ -141,6 +145,7 @@ struct HeadOutput<'a, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M>(
 impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Sink<bf16, I, O, T, C>
     for HeadOutput<'_, O, H, R, T, C>
 {
+    type Envelope = R;
     type Order = <BlockedPanel<O, H, T, C> as Sink<bf16, I, O, T, C>>::Order;
 
     fn store(
@@ -170,7 +175,7 @@ where
     R: AxisName,
     T: AxisName,
     C: M,
-    X: Source<I, O, T, C>,
+    X: Source<I, O, T, C, Envelope = R>,
 {
     let mut output = FeaturePanels(HbmTensor::new());
     project(device, weight, input, work, &mut HeadOutput(&mut output));
@@ -197,7 +202,7 @@ pub(crate) fn linear_from<
     R: AxisName,
     T: AxisName,
     C: M,
-    X: Source<I, O, T, C>,
+    X: Source<I, O, T, C, Envelope = R>,
 >(
     device: &mut Device,
     weight: &HbmTensor<bf16, C, m![O, I]>,
@@ -227,8 +232,8 @@ fn project<I, O, R, T, C, X, Y>(
     R: AxisName,
     T: AxisName,
     C: M,
-    X: Source<I, O, T, C>,
-    Y: Sink<bf16, I, O, T, C>,
+    X: Source<I, O, T, C, Envelope = R>,
+    Y: Sink<bf16, I, O, T, C, Envelope = R>,
 {
     LiveProjection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
         device,
@@ -244,7 +249,7 @@ pub(crate) fn swiglu<
     R: AxisName,
     T: AxisName,
     C: M,
-    X: Source<I, O, T, C>,
+    X: Source<I, O, T, C, Envelope = R>,
 >(
     device: &mut Device,
     gate: &HbmTensor<bf16, C, m![O, I]>,
