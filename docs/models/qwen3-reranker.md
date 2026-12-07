@@ -4,7 +4,7 @@ hide: [toc]
 
 # Qwen3 Reranker
 
-{% set score_head = benchmarks.models | selectattr("doc", "equalto", page.file.name) | selectattr("task", "equalto", "classification") | first %}
+{% set score_head = inventory.models | selectattr("doc", "equalto", page.file.name) | selectattr("task", "equalto", "classification") | first %}
 {% include "benchmarks.md" %}
 
 ## Supported sequence score head
