@@ -331,7 +331,11 @@ def test_uses_each_cache_group_and_tightest_capacity(
     assert len(proposals[0]) == 4
     assert proposals[1] == []
     assert run.model.calls
-    assert all(request.rows == tables for call in run.model.calls for request in call)
+    assert all(
+        tuple(tuple(row) for row in request.rows) == tables
+        for call in run.model.calls
+        for request in call
+    )
 
 
 @pytest.mark.usefixtures("platform_env")
