@@ -61,6 +61,7 @@ PARSING = INVENTORY.row("Qwen/Qwen3-1.7B") | {
 PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 CACHE_DTYPE = "--kv-cache-dtype"
 """The one row flag SGLang reads as vLLM does; the others select vLLM's own loading."""
+FP8_KV_ROW = INVENTORY.row("Qwen/Qwen3-8B") | {"serve": [CACHE_DTYPE, "fp8_e4m3"]}
 TOP = 5
 
 
@@ -445,6 +446,21 @@ def test_replicas_answer_alike(server: Callable[..., HTTPResponse]) -> None:
         with server("/generate", body) as response:
             answers.append(json.load(response)["output_ids"])
     assert answers[0] == answers[1]
+
+
+@pytest.mark.parametrize("server", [FP8_KV_ROW], indirect=True, ids=["Qwen3-8B-FP8-KV"])
+@pytest.mark.feature("FP8 KV cache")
+@pytest.mark.feature("Text generation")
+def test_fp8_kv_cache_generates(server: Server) -> None:
+    """SGLang serves a request whose decode reads Qwen3-8B's FP8 KV cache."""
+    body = {
+        "text": "The capital of France is",
+        "sampling_params": {"temperature": 0, "max_new_tokens": 2, "ignore_eos": True},
+    }
+    with server("/generate", body) as response:
+        result = json.load(response)
+
+    assert len(result["output_ids"]) == 2
 
 
 NGRAM = ("--speculative-algorithm", "NGRAM", "--speculative-ngram-max-bfs-breadth", "1")

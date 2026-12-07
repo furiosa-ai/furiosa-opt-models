@@ -189,6 +189,7 @@ def test_admits_fp8_cache_for_qwen3_8b(tmp_path: Path) -> None:
         "decode_attention_backend": None,
     }
     Platform().apply_server_args_defaults(arguments)
+    assert Resolved.parse(arguments).kv_cache_dtype == "fp8_e4m3"
 
 
 def test_reads_only_options_sglang_declares() -> None:
