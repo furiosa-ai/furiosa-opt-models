@@ -32,6 +32,8 @@ def test_hierarchical_cache_requires_positive_page_size() -> None:
 
 @pytest.mark.parametrize("coalescing", [False, True], ids=["direct", "coalesced"])
 def test_layer_load_callbacks_submit_one_copy_per_layer(coalescing: bool) -> None:
+    from threading import Lock
+
     import torch
 
     from furiosa_opt_sglang.offload import Host
@@ -54,6 +56,10 @@ def test_layer_load_callbacks_submit_one_copy_per_layer(coalescing: bool) -> Non
 
     host = Host.__new__(Host)
     host.page_size = 2
+    host.page_num = 8
+    host._host_page_locks = [Lock() for _ in range(host.page_num)]
+    host._copier_submit_lock = Lock()
+    host._host_page_copies = [[] for _ in range(host.page_num)]
     host.layer_num = 2
     host.coalescing = coalescing
     host.host_cache = object()
@@ -73,7 +79,7 @@ def test_layer_load_callbacks_submit_one_copy_per_layer(coalescing: bool) -> Non
 
 
 def test_async_layer_copies_can_be_settled_individually() -> None:
-    from threading import local
+    from threading import Lock, local
 
     import torch
 
@@ -92,6 +98,10 @@ def test_async_layer_copies_can_be_settled_individually() -> None:
 
     host = Host.__new__(Host)
     host.page_size = 2
+    host.page_num = 8
+    host._host_page_locks = [Lock() for _ in range(host.page_num)]
+    host._copier_submit_lock = Lock()
+    host._host_page_copies = [[] for _ in range(host.page_num)]
     host.layer_num = 2
     host.coalescing = False
     host.host_cache = object()
@@ -108,6 +118,239 @@ def test_async_layer_copies_can_be_settled_individually() -> None:
     assert host.finish_layer_copy_batch(0) == [host.copier.copies[0]]
     assert host.finish_layer_copy_batch(1) == [host.copier.copies[1]]
     assert host.finish_async_copy_batch() == []
+
+
+def test_host_page_reallocation_waits_for_prior_copy(monkeypatch) -> None:
+    from threading import Event, Lock, Thread
+
+    import torch
+    from sglang.srt.mem_cache.pool_host import HostKVCache
+
+    from furiosa_opt_sglang.offload import Host
+
+    class Copy:
+        def __init__(self) -> None:
+            self.release = Event()
+            self.waiting = Event()
+
+        def done(self) -> bool:
+            return self.release.is_set()
+
+        def wait(self) -> None:
+            self.waiting.set()
+            self.release.wait()
+
+    copy = Copy()
+    host = Host.__new__(Host)
+    host.page_size = 2
+    host.page_num = 4
+    host._host_page_locks = [Lock() for _ in range(host.page_num)]
+    host._copier_submit_lock = Lock()
+    host._host_page_copies = [[] for _ in range(host.page_num)]
+    host._submit_host_page_copy([1], writes_host=False, submit=lambda: copy)
+
+    allocation_started = Event()
+    monkeypatch.setattr(
+        HostKVCache,
+        "alloc",
+        lambda self, need_size: (allocation_started.set(), torch.tensor([2, 3]))[1],
+    )
+    result: list[torch.Tensor | None] = []
+    allocator = Thread(target=lambda: result.append(host.alloc(2)))
+    allocator.start()
+    try:
+        assert allocation_started.wait(timeout=1)
+        assert copy.waiting.wait(timeout=1)
+        assert allocator.is_alive()
+    finally:
+        copy.release.set()
+        allocator.join(timeout=1)
+
+    assert not allocator.is_alive()
+    assert result[0] is not None and result[0].tolist() == [2, 3]
+    assert host._host_page_copies[1] == []
+
+
+def test_host_page_reallocation_drains_all_copies_before_freeing_on_error(monkeypatch) -> None:
+    from threading import Event, Lock, Thread
+
+    import torch
+    from sglang.srt.mem_cache.pool_host import HostKVCache
+
+    from furiosa_opt_sglang.offload import Host
+
+    class Copy:
+        def __init__(self, *, fail: bool = False) -> None:
+            self.fail = fail
+            self.release = Event()
+            self.waiting = Event()
+
+        def done(self) -> bool:
+            return self.fail or self.release.is_set()
+
+        def wait(self) -> None:
+            self.waiting.set()
+            if self.fail:
+                raise RuntimeError("copy failed after completion")
+            assert self.release.wait(timeout=2)
+
+    host = Host.__new__(Host)
+    host.page_size = 2
+    host.page_num = 4
+    host._host_page_locks = [Lock() for _ in range(host.page_num)]
+    host._copier_submit_lock = Lock()
+    failed = Copy(fail=True)
+    pending = Copy()
+    host._host_page_copies = [[], [(False, failed), (True, pending)], [], []]
+
+    allocation_started = Event()
+    monkeypatch.setattr(
+        HostKVCache,
+        "alloc",
+        lambda self, need_size: (allocation_started.set(), torch.tensor([2, 3]))[1],
+    )
+    freed: list[torch.Tensor] = []
+
+    def free(self, indices: torch.Tensor) -> int:
+        freed.append(indices.clone())
+        return len(indices)
+
+    monkeypatch.setattr(HostKVCache, "free", free)
+    errors: list[BaseException] = []
+
+    def allocate() -> None:
+        try:
+            host.alloc(2)
+        except BaseException as error:
+            errors.append(error)
+
+    allocator = Thread(target=allocate)
+    allocator.start()
+    try:
+        assert allocation_started.wait(timeout=1)
+        assert failed.waiting.wait(timeout=1)
+        assert pending.waiting.wait(timeout=1)
+        assert allocator.is_alive()
+        assert freed == []
+    finally:
+        pending.release.set()
+        allocator.join(timeout=1)
+
+    assert not allocator.is_alive()
+    assert len(errors) == 1 and str(errors[0]) == "copy failed after completion"
+    assert len(freed) == 1 and freed[0].tolist() == [2, 3]
+    assert host._host_page_copies[1] == []
+
+
+def test_host_page_copy_waits_do_not_block_an_unrelated_page() -> None:
+    from threading import Event, Lock, Thread
+
+    from furiosa_opt_sglang.offload import Host
+
+    class Copy:
+        def __init__(self) -> None:
+            self.release = Event()
+            self.waiting = Event()
+
+        def done(self) -> bool:
+            return self.release.is_set()
+
+        def wait(self) -> None:
+            self.waiting.set()
+            self.release.wait()
+
+    host = Host.__new__(Host)
+    host.page_size = 2
+    host.page_num = 4
+    host._host_page_locks = [Lock() for _ in range(host.page_num)]
+    host._copier_submit_lock = Lock()
+    host._host_page_copies = [[] for _ in range(host.page_num)]
+    busy = Copy()
+    host._submit_host_page_copy([0], writes_host=True, submit=lambda: busy)
+
+    waiter = Thread(target=lambda: host._wait_host_pages([0]))
+    waiter.start()
+    try:
+        assert busy.waiting.wait(timeout=1)
+
+        independent = host._submit_host_page_copy([1], writes_host=True, submit=lambda: Copy())
+        assert independent is not None
+    finally:
+        busy.release.set()
+        waiter.join(timeout=1)
+    assert not waiter.is_alive()
+
+
+def test_copier_submissions_are_serialized_across_pages() -> None:
+    from threading import Event, Lock, Thread, current_thread
+
+    from furiosa_opt_sglang.offload import Host
+
+    class Copy:
+        def done(self) -> bool:
+            return False
+
+        def wait(self) -> None:
+            pass
+
+    class SubmissionLock:
+        def __init__(self) -> None:
+            self.lock = Lock()
+            self.second_blocked = Event()
+
+        def __enter__(self):
+            if current_thread().name == "second-submitter":
+                if not self.lock.acquire(blocking=False):
+                    self.second_blocked.set()
+                    self.lock.acquire()
+            else:
+                self.lock.acquire()
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.lock.release()
+
+    host = Host.__new__(Host)
+    host.page_num = 2
+    host._host_page_locks = [Lock() for _ in range(host.page_num)]
+    submission_lock = SubmissionLock()
+    host._copier_submit_lock = submission_lock
+    host._host_page_copies = [[] for _ in range(host.page_num)]
+    first_entered = Event()
+    release_first = Event()
+    second_entered = Event()
+
+    def first_submit() -> Copy:
+        first_entered.set()
+        assert release_first.wait(timeout=1)
+        return Copy()
+
+    def second_submit() -> Copy:
+        second_entered.set()
+        return Copy()
+
+    def submit_second_page() -> None:
+        host._submit_host_page_copy([1], writes_host=True, submit=second_submit)
+
+    first = Thread(
+        target=lambda: host._submit_host_page_copy([0], writes_host=True, submit=first_submit)
+    )
+    second = Thread(target=submit_second_page, name="second-submitter")
+    first.start()
+    try:
+        assert first_entered.wait(timeout=1)
+        second.start()
+        assert submission_lock.second_blocked.wait(timeout=1)
+        assert not second_entered.is_set()
+    finally:
+        release_first.set()
+        first.join(timeout=1)
+        if second.ident is not None:
+            second.join(timeout=1)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert second_entered.is_set()
 
 
 def test_transfer_enqueues_layers_before_waiting_and_signals_each_after_its_copy() -> None:
@@ -868,6 +1111,8 @@ def test_umbp_pointer_batch_holds_engine_page_access_until_completion() -> None:
 
 
 def test_mooncake_storage_allows_coalesced_engine_restore() -> None:
+    from threading import Lock
+
     import torch
 
     from furiosa_opt_sglang.offload import (
@@ -905,6 +1150,10 @@ def test_mooncake_storage_allows_coalesced_engine_restore() -> None:
 
     host = Host.__new__(Host)
     host.page_size = 2
+    host.page_num = 8
+    host._host_page_locks = [Lock() for _ in range(host.page_num)]
+    host._copier_submit_lock = Lock()
+    host._host_page_copies = [[] for _ in range(host.page_num)]
     host.layer_num = 1
     host.coalescing = coalescing
     host.host_cache = object()
