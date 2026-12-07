@@ -15,8 +15,8 @@ use std::{io, sync::Arc};
 use budget::Fit;
 pub(crate) use budget::Limits;
 use text::launch::{
-    Causal, Chunk, ChunkRows, Coordinates, Embed, HiddenChunk, Layer, PrepareRotation,
-    RotationTable, Tokens,
+    Causal, ChunkRows, Coordinates, Embed, HiddenChunk, Layer, PrepareRotation, RotationTable,
+    Tokens,
 };
 pub(crate) use weights::Weights;
 
@@ -74,7 +74,7 @@ impl Encoder {
                 &Coordinates,
             )>::load(forward_four, device)
             .map_err(io::Error::other)?;
-            Loadable::<(&mut Device, &Layer<'_, '_>, &Chunk, &mut (), HiddenChunk)>::load(
+            Loadable::<(&mut Device, &Layer<'_, '_>, &Tokens, &mut (), HiddenChunk)>::load(
                 forward_four,
                 device,
             )
@@ -82,9 +82,8 @@ impl Encoder {
             Ok(())
         })?;
         let available = || device.with_device(|device| Ok(device.memory().usage().available));
-        // Loading the entries has already allocated their compiler-generated HBM stacks.
-        // A layer launch reuses its stack for intermediates. Only its input/output banks
-        // and the prompt image need to be reserved beside the resident layers.
+        // The loaded kernels' persistent allocations already hold their intermediates.
+        // The request budget adds the prompt image and two hidden-row buffers.
         let start = available()?;
         let mask = Causal::mask();
         let causal = device.with_device(|device| {
@@ -155,7 +154,7 @@ impl Encoder {
                 forward_four,
                 (),
                 &mut (),
-                request.chunk().tokens(),
+                request.tokens(),
             )?;
             flight.accepted(output.into_buffer(), work);
             Ok(())
@@ -179,7 +178,7 @@ impl Encoder {
                         causal: &self.causal,
                     },
                     forward_four,
-                    request.chunk(),
+                    request.tokens(),
                     &mut (),
                     input,
                 )?;

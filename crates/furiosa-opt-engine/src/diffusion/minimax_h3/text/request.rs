@@ -4,13 +4,13 @@ use super::text;
 use furiosa_opt_models::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_std::prelude::*;
 use std::io;
-use text::launch::{Chunk, HiddenChunk};
+use text::launch::{HiddenChunk, Tokens};
 
 pub(super) use text::request::Prepared;
 
 pub(super) struct Request {
     rows: usize,
-    chunk: Chunk,
+    tokens: Tokens,
     _image: HbmBuffer,
 }
 
@@ -25,10 +25,10 @@ impl Request {
             .to_hbm([(HostBufferSlice::from(&copies[..]), metadata)])
             .await
             .map_err(io::Error::other)?;
-        let (rows, chunk) = prepared.bind(&storage)?;
+        let (rows, tokens) = prepared.bind(&storage)?;
         Ok(Self {
             rows,
-            chunk,
+            tokens,
             _image: storage,
         })
     }
@@ -37,8 +37,8 @@ impl Request {
         self.rows
     }
 
-    pub(super) fn chunk(&self) -> &Chunk {
-        &self.chunk
+    pub(super) fn tokens(&self) -> &Tokens {
+        &self.tokens
     }
 }
 
