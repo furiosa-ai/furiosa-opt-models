@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from math import isfinite
 from numbers import Integral, Real
-from typing import TypeAlias, TypeVar, cast
+from typing import Any, TypeAlias, TypeVar, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -484,25 +484,26 @@ def _philox_uniforms(
             int(context[offset + 2]) & mask if offset + 2 < len(context) else mask - 2,
             int(context[offset + 3]) & mask if offset + 3 < len(context) else mask - 3,
         )
-        counter = (
+        context_counter = (
             state[0] ^ block[0],
             state[1] ^ block[1],
             state[2] ^ block[2],
             state[3] ^ block[3],
         )
-        state = _philox_round(counter, ((key0 ^ offset) & mask, key1))
+        state = _philox_round(context_counter, ((key0 ^ offset) & mask, key1))
     mask64 = np.uint64(mask)
     if groups is None:
         groups = _philox_group_ids(vocabulary_size)
     # Four adjacent token IDs share one counter and select its four output lanes.
-    counter = (
+    # These words begin as mixed scalars/arrays, then NumPy broadcasts them per lane.
+    counter_words: Any = (
         groups,
         state[0],
         state[1],
         state[2],
     )
     keys = ((key0 ^ state[3]) & mask, (key1 ^ _PHILOX_TOKEN_DOMAIN) & mask)
-    c0, c1, c2, c3 = counter
+    c0, c1, c2, c3 = counter_words
     k0, k1 = keys
     for round_index in range(_PHILOX_ROUNDS):
         p0 = np.uint64(_PHILOX_M0) * c0
@@ -555,21 +556,23 @@ def _textseal_token_hashes(
     key: int, context_hash: int, tokens: NDArray[np.uint64]
 ) -> NDArray[np.uint64]:
     mask = np.uint64(_UINT32_MASK)
-    state = 0
+    seed_state = 0
     for word in (key & _UINT32_MASK, (key >> 32) & _UINT32_MASK, context_hash):
-        state = _murmur3_mix(state, word)
+        seed_state = _murmur3_mix(seed_state, word)
     value = (tokens * np.uint64(_MURMUR3_C1)) & mask
     value = ((value << np.uint64(_MURMUR3_R1)) | (value >> np.uint64(32 - _MURMUR3_R1))) & mask
     value = (value * np.uint64(_MURMUR3_C2)) & mask
-    state = value ^ np.uint64(state)
-    state = ((state << np.uint64(_MURMUR3_R2)) | (state >> np.uint64(32 - _MURMUR3_R2))) & mask
-    state = (state * np.uint64(5) + np.uint64(_MURMUR3_BLOCK_C)) & mask
-    state ^= np.uint64(_TEXTSEAL_TOKEN_FINALIZER_BYTES)
-    state ^= state >> np.uint64(_MURMUR3_FINAL_XOR_SHIFT)
-    state = (state * np.uint64(_MURMUR3_FINALIZER_0)) & mask
-    state ^= state >> np.uint64(_MURMUR3_R2)
-    state = (state * np.uint64(_MURMUR3_FINALIZER_1)) & mask
-    return state ^ (state >> np.uint64(_MURMUR3_FINAL_XOR_SHIFT))
+    token_state = value ^ np.uint64(seed_state)
+    token_state = (
+        (token_state << np.uint64(_MURMUR3_R2)) | (token_state >> np.uint64(32 - _MURMUR3_R2))
+    ) & mask
+    token_state = (token_state * np.uint64(5) + np.uint64(_MURMUR3_BLOCK_C)) & mask
+    token_state ^= np.uint64(_TEXTSEAL_TOKEN_FINALIZER_BYTES)
+    token_state ^= token_state >> np.uint64(_MURMUR3_FINAL_XOR_SHIFT)
+    token_state = (token_state * np.uint64(_MURMUR3_FINALIZER_0)) & mask
+    token_state ^= token_state >> np.uint64(_MURMUR3_R2)
+    token_state = (token_state * np.uint64(_MURMUR3_FINALIZER_1)) & mask
+    return token_state ^ (token_state >> np.uint64(_MURMUR3_FINAL_XOR_SHIFT))
 
 
 def _context_tokens(context: Sequence[int]) -> list[int]:
