@@ -112,6 +112,7 @@ def test_encoder_embeds_each_item_as_transformers_does(
     ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """The rows of each of `images`, patches and their positions, from one call, and of each
         of `clips` from another, read before the device objects drop."""
+
         def run() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
             device = engine.Device(engine.Placement.visible([0], range(8)))
             encoder = engine.EncoderLoadOptions().load(engine.Checkpoint(directory), device)
@@ -127,7 +128,10 @@ def test_encoder_embeds_each_item_as_transformers_does(
                 ]
             )
             audio = encoder.audio(
-                [engine.encoder.audio_from_dlpack(frames.to(torch.bfloat16), device) for frames in clips]
+                [
+                    engine.encoder.audio_from_dlpack(frames.to(torch.bfloat16), device)
+                    for frames in clips
+                ]
             )
             return host(vision), host(audio)
 
@@ -173,7 +177,7 @@ def test_encoder_embeds_each_item_as_transformers_does(
         check(rows, model, revision, audio, "audio")
 
 
-@pytest.mark.feature("Disaggregated encoder and encoder caches", when="always")
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
 @pytest.mark.parametrize(("model", "revision"), ENCODERS)
 @pytest.mark.parametrize("name", ["stop_sign", "baby_reading", "mary_had_lamb"])
 def test_encoder_instance_saves_transformers_rows(
