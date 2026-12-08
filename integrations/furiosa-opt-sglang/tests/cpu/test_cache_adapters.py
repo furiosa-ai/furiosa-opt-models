@@ -475,6 +475,7 @@ def transfer_concurrency() -> None:
     import types
     from contextlib import nullcontext
     from pathlib import Path
+    from threading import Event, Thread
     from types import SimpleNamespace
 
     repo = Path(__file__).resolve().parents[3]
@@ -567,6 +568,98 @@ def transfer_concurrency() -> None:
 
     assert events == [("copy-error", 0), ("copy", 1)]
     assert isinstance(operation._failure, RuntimeError)
+
+    events.clear()
+    copy_started = [Event(), Event()]
+    release_copy = [Event(), Event()]
+    layer_ready = [Event(), Event()]
+
+    class GatedCopy:
+        def __init__(self, layer_id: int) -> None:
+            self.layer_id = layer_id
+
+        def wait(self) -> None:
+            events.append(("waiting", self.layer_id))
+            copy_started[self.layer_id].set()
+            assert release_copy[self.layer_id].wait(timeout=2)
+            events.append(("copy", self.layer_id))
+
+    class GatedHost:
+        def __init__(self) -> None:
+            self.pending = {}
+            self.copies = []
+
+        def begin_async_copy_batch(self) -> None:
+            self.pending.clear()
+            self.copies.clear()
+
+        def load_to_device_per_layer_physical(
+            self, device_pool, host_indices, device_indices, layer_id, io_backend, *, is_draft
+        ) -> None:
+            self.pending[layer_id] = [GatedCopy(layer_id)]
+
+        def finish_layer_copy_batch(self, layer_id: int) -> list[GatedCopy]:
+            return self.pending.pop(layer_id, [])
+
+        def finish_async_copy_batch(self) -> list[GatedCopy]:
+            copies = self.copies.copy()
+            copies.extend(copy for layer_copies in self.pending.values() for copy in layer_copies)
+            self.pending.clear()
+            return copies
+
+    gated_host = GatedHost()
+    gated_entry = SimpleNamespace(
+        host_pool=gated_host,
+        layer_mapper=None,
+        device_pool=object(),
+        host_indices=object(),
+        device_indices=object(),
+        is_draft=False,
+    )
+    operation._failure = None
+    operation._layer_copies = []
+    gated_host.begin_async_copy_batch()
+    operation._load_layers([gated_entry])
+    operation.loading = True
+    operation.stream = object()
+    operation.transfers = [gated_entry]
+    operation._prepared = []
+    operation._copies = gated_host.finish_async_copy_batch()
+    assert operation._copies == []
+    operation.engine = SimpleNamespace(
+        io_backend="cpu",
+        _record_stream=lambda _transfers, _stream: events.append(("record-stream",)),
+    )
+
+    class FinishEvent:
+        def record(self) -> None:
+            events.append(("finish",))
+
+    operation.finish_event = FinishEvent()
+    operation._domains = []
+
+    def publish_layer(layer_id: int) -> None:
+        events.append(("ready", layer_id))
+        layer_ready[layer_id].set()
+
+    operation.on_layer_done = publish_layer
+    completion = Thread(target=operation.complete)
+    completion.start()
+    try:
+        assert copy_started[0].wait(timeout=1)
+        release_copy[0].set()
+        assert layer_ready[0].wait(timeout=1)
+        assert copy_started[1].wait(timeout=1)
+        assert not layer_ready[1].is_set()
+    finally:
+        for release in release_copy:
+            release.set()
+        completion.join(timeout=2)
+
+    assert not completion.is_alive()
+    assert layer_ready[1].is_set()
+    assert events.index(("ready", 0)) < events.index(("waiting", 1))
+    assert events.index(("ready", 1)) < events.index(("finish",))
 
 
 def test_host_pages_use_one_pinned_allocation_each(monkeypatch) -> None:
