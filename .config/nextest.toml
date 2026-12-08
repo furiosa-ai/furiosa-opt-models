@@ -4,4 +4,5 @@ test-threads = 10
 
 [profile.ci]
 fail-fast = false
+failure-output = "immediate-final"
 test-threads = 10

@@ -119,17 +119,15 @@ def loaded(url: str) -> float:
 
 
 @pytest.mark.feature("KV cache offloading")
-def test_serves_evicted_prefix_from_host_memory(
-    tokenizer: PreTrainedTokenizerBase, tmp_path_factory: pytest.TempPathFactory
-) -> None:
+def test_serves_evicted_prefix_from_host_memory(tokenizer: PreTrainedTokenizerBase) -> None:
     """An evicted prompt reloads from host memory and matches a resident device cache answer."""
     first, *others = (ask(tokenizer, people) for people in NOTES)
     hit = len(first) // BLOCK * BLOCK
-    with serve(SERVED, tmp_path_factory) as url:
+    with serve(SERVED) as url:
         _ = complete(url, first)
         resident = complete(url, first)
     assert cached(resident) == hit
-    with serve([*SERVED, "--kv-offloading-size", "1"], tmp_path_factory) as url:
+    with serve([*SERVED, "--kv-offloading-size", "1"]) as url:
         _ = complete(url, first)
         for prompt in others:
             _ = complete(url, prompt)

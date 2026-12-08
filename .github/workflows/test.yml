@@ -154,6 +154,7 @@ jobs:
         timeout-minutes: 20
         env:
           FURIOSA_OPT_PROFILE: info
+          RUST_BACKTRACE: '1'
         run: |
           IFS='|' read -r libdir pyhome purelib < <(python -c 'import sys, sysconfig; print(sysconfig.get_config_var("LIBDIR"), sys.base_prefix, sysconfig.get_path("purelib"), sep="|")')
           export LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"

@@ -19,7 +19,7 @@ SLEEPING: Final = TypeAdapter(dict[str, bool])
 
 
 @pytest.fixture(scope="module")
-def server(tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
+def server() -> Generator[str]:
     """`vllm serve` of the checkpoint with sleep mode and vLLM's development endpoints, which serve
     `/sleep`."""
     arguments = [
@@ -34,7 +34,7 @@ def server(tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
     ]
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("VLLM_SERVER_DEV_MODE", "1")
-        with serve(arguments, tmp_path_factory) as url:
+        with serve(arguments) as url:
             yield url
 
 

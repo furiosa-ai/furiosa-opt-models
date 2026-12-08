@@ -250,14 +250,10 @@ def serving() -> list[str]:
 
 
 @pytest.fixture(scope="module")
-def server(
-    row: Row, flags: list[str], serving: list[str], tmp_path_factory: pytest.TempPathFactory
-) -> Generator[str]:
+def server(row: Row, flags: list[str], serving: list[str]) -> Generator[str]:
     """`vllm serve` with the row's documented flags and the module's `serving` ones, on a chip of
     its own."""
-    with serve(
-        [row["id"], "--revision", row["revision"], *flags, *serving], tmp_path_factory
-    ) as url:
+    with serve([row["id"], "--revision", row["revision"], *flags, *serving]) as url:
         yield url
 
 
@@ -319,22 +315,18 @@ def leased_llm(*args: Any, **kwargs: Any) -> Generator[LLM]:
 
 
 @contextmanager
-def serve(arguments: list[str], tmp_path_factory: pytest.TempPathFactory) -> Generator[str]:
+def serve(arguments: list[str]) -> Generator[str]:
     """The URL of `vllm serve` with `arguments`, on leased chips until its process tree exits."""
     with Device.open(chips_for_flags(arguments)) as device:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port: int = probe.getsockname()[1]
-        log = tmp_path_factory.mktemp("serve") / "serve.log"
-        with log.open("wb") as output:
-            # A group of its own reaches the engine core even when it outlives the server.
-            process = subprocess.Popen(
-                ["vllm", "serve", *arguments, "--port", str(port)],
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                process_group=0,
-                env=device.env(),
-            )
+        # A group of its own reaches the engine core even when it outlives the server.
+        process = subprocess.Popen(
+            ["vllm", "serve", *arguments, "--port", str(port)],
+            process_group=0,
+            env=device.env(),
+        )
         url = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + 300
 
@@ -348,9 +340,9 @@ def serve(arguments: list[str], tmp_path_factory: pytest.TempPathFactory) -> Gen
 
         try:
             while not ready():
-                assert process.poll() is None and time.monotonic() < deadline, log.read_text()[
-                    -4000:
-                ]
+                assert process.poll() is None and time.monotonic() < deadline, (
+                    f"vllm serve did not start (exit={process.poll()})"
+                )
                 time.sleep(2)
             yield url
         finally:

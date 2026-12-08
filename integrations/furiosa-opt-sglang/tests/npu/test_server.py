@@ -188,8 +188,7 @@ class Chips:
         self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]
     ) -> Generator[Callable[..., HTTPResponse], None, None]:
         """Serve an inventory row on dynamically leased chips for this scope."""
-        log = tmp_path_factory.mktemp("sglang") / "server.log"
-        process, url, stack = self.start(row, log)
+        process, url, stack = self.start(row, tmp_path_factory.mktemp("sglang"))
 
         def send(
             path: str, body: dict[str, object] | None = None, timeout: float = 60
@@ -207,8 +206,9 @@ class Chips:
         try:
             deadline = time.monotonic() + 180
             while True:
-                if process.poll() is not None or time.monotonic() >= deadline:
-                    pytest.fail(f"SGLang did not start; see {log}")
+                if (code := process.poll()) is not None or time.monotonic() >= deadline:
+                    reason = f"exited with status {code}" if code is not None else "did not start"
+                    pytest.fail(f"SGLang {reason}")
                 try:
                     with urlopen(url + "/health", timeout=1) as response:
                         if response.status == 200:
@@ -222,8 +222,9 @@ class Chips:
 
     def refusal(self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]) -> str:
         """The log of a server for `row` that exits before it serves."""
-        log = tmp_path_factory.mktemp("sglang") / "server.log"
-        process, _, stack = self.start(row, log)
+        cwd = tmp_path_factory.mktemp("sglang")
+        log = cwd / "server.log"
+        process, _, stack = self.start(row, cwd, log)
         try:
             _ = process.wait(timeout=300)
         finally:
@@ -237,9 +238,9 @@ class Chips:
         return self._live is not None and self._live.send is send
 
     def start(
-        self, row: dict[str, Any], log: Path
+        self, row: dict[str, Any], cwd: Path, log: Path | None = None
     ) -> tuple[subprocess.Popen[bytes], str, ExitStack]:
-        """Stop any live server, lease chips for `row`, and start SGLang logging to `log`."""
+        """Stop any live server, lease chips for `row`, and start SGLang in `cwd`."""
         from sglang.srt.utils.network import get_free_port
 
         self.stop()
@@ -250,7 +251,8 @@ class Chips:
             embedding = row["task"] == "embedding"
             pooling = embedding or row["task"] == "classification"
             port = get_free_port()
-            with log.open("w") as output:
+            with ExitStack() as io:
+                output = io.enter_context(log.open("w")) if log is not None else None
                 process = subprocess.Popen(
                     [
                         sys.executable,
@@ -283,8 +285,8 @@ class Chips:
                         *flags,
                     ],
                     stdout=output,
-                    stderr=subprocess.STDOUT,
-                    cwd=log.parent,
+                    stderr=subprocess.STDOUT if output is not None else None,
+                    cwd=cwd,
                     env=device.env(os.environ | row.get("env", {})),
                 )
         except BaseException:
