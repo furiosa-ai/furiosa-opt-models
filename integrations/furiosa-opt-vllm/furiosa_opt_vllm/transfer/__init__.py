@@ -82,6 +82,18 @@ def producer(request: Request) -> tuple[str, str, int] | None:
 NULL = 0
 
 
+def covered(request: Request, reaches: list[int | None]) -> bool:
+    """Whether the producer of `request`'s prompt still holds what the prompt's last position
+    reads in windowed groups of `reaches`: a producer's vLLM releases the blocks its next
+    position's window left, one position ahead of what the consumer computes first."""
+    parameters = request.kv_transfer_params or {}
+    held = parameters.get("remote_held_from")
+    windows = [reach for reach in reaches if reach]
+    if not isinstance(held, int) or not windows:
+        return True
+    return held <= max(0, request.num_prompt_tokens - min(windows))
+
+
 def layer_index(name: str) -> int:
     """The index of the model layer the cache `name` belongs to."""
     numbers = re.findall(r"\d+", name)
@@ -214,6 +226,11 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
         count = request.num_prompt_tokens - 1 - num_computed_tokens
         if producer(request) is None or count <= 0:
             return 0, False
+        if not covered(request, [reach for _, reach in self._groups]):
+            # The producer released what the last position's window still reads: the engine
+            # prefills the prompt itself.
+            logger.info("request %s: its producer holds too little of it", request.request_id)
+            return 0, False
         return count, True
 
     @override
@@ -279,6 +296,7 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
                     start += 1
             parts.append(Part(layers, start * self._block, list(ids[start:last])))
         self._finished.append(Held(request.request_id, prompt, parts))
+        held = max((part.skip for part, (_, reach) in zip(parts, self._groups) if reach), default=0)
         return True, {
             "do_remote_prefill": True,
             "do_remote_decode": False,
@@ -286,6 +304,7 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
             "remote_host": self._host,
             "remote_port": self._port,
             "remote_num_tokens": prompt,
+            "remote_held_from": held,
         }
 
     # The worker side.

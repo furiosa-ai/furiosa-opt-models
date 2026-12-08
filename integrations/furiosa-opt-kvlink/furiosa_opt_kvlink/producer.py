@@ -59,6 +59,8 @@ logger = logging.getLogger(__name__)
 VERSION = 2
 # Seconds a load waits for its prompt to reach the worker.
 ARRIVAL = 5.0
+# The ID of vLLM's null block, which stands for every block a windowed group released.
+NULL = 0
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,10 @@ class RNGDProducerConnector(KVConnectorBase_V1, SupportsHMA):
         groups = [
             [layer_index(name) for name in group.layer_names]
             for group in kv_cache_config.kv_cache_groups
+        ]
+        # The positions a block of each group holds.
+        self._spans = [
+            int(group.kv_cache_spec.block_size) for group in kv_cache_config.kv_cache_groups
         ]
         self._finished: list[Held] = []
         self._server: Server | None = None
@@ -148,6 +154,13 @@ class RNGDProducerConnector(KVConnectorBase_V1, SupportsHMA):
             return False, None
         tokens = request.num_prompt_tokens
         self._finished.append(Held(request.request_id, [list(ids) for ids in block_ids], tokens))
+        # A windowed group released the blocks its next position's window left: the first
+        # position this instance still holds, which a consumer checks against what it reads.
+        held = 0
+        for span, ids in zip(self._spans, block_ids, strict=True):
+            last = -(-tokens // span)
+            first = next((index for index in range(last) if ids[index] != NULL), last)
+            held = max(held, first * span)
         return True, {
             "do_remote_prefill": True,
             "do_remote_decode": False,
@@ -155,6 +168,7 @@ class RNGDProducerConnector(KVConnectorBase_V1, SupportsHMA):
             "remote_host": self._host,
             "remote_port": self._port,
             "remote_num_tokens": tokens,
+            "remote_held_from": held,
         }
 
     # The worker side.

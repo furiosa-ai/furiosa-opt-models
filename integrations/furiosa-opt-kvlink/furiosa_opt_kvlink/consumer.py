@@ -107,6 +107,15 @@ def source(request: Request) -> tuple[str, str, int] | None:
             return None
 
 
+def window(spec: object) -> int | None:
+    """The positions a row of a cache group of `spec` reads back to, if not its whole history."""
+    specs = getattr(spec, "kv_cache_specs", None)
+    if specs:
+        spec = next(iter(specs.values()))
+    reach = getattr(spec, "sliding_window", None)
+    return None if reach is None else int(reach)
+
+
 def layer_index(name: str) -> int:
     numbers = re.findall(r"\d+", name)
     if not numbers:
@@ -202,6 +211,12 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
             [layer_index(name) for name in group.layer_names]
             for group in kv_cache_config.kv_cache_groups
         ]
+        # The positions a row of each windowed group reads back to.
+        self._windows = [
+            reach
+            for group in kv_cache_config.kv_cache_groups
+            if (reach := window(group.kv_cache_spec)) is not None
+        ]
         self._assigned: list[Fetch] = []
         # What vLLM held of a request itself when it asked what the producer holds.
         self._local: dict[str, int] = {}
@@ -218,6 +233,16 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
         # vLLM computes the prompt's last position itself, in the step that loads the others.
         count = request.num_prompt_tokens - 1 - num_computed_tokens
         if source(request) is None or count <= 0:
+            return 0, False
+        held = (request.kv_transfer_params or {}).get("remote_held_from")
+        if (
+            isinstance(held, int)
+            and self._windows
+            and held > max(0, request.num_prompt_tokens - min(self._windows))
+        ):
+            # The producer released what the last position's window still reads: this instance
+            # prefills the prompt itself.
+            logger.info("request %s: its producer holds too little of it", request.request_id)
             return 0, False
         self._local[request.request_id] = num_computed_tokens
         return count, False
