@@ -6,7 +6,9 @@ that decodes a prompt an RNGD instance prefilled.
   the blocks vLLM assigned them to the worker side.
 - The worker side asks the producer where the prompt's keys and values lie in its engine cache,
   reads them over RDMA from device memory into a staging buffer in GPU memory, and moves them
-  from the engine's row format into vLLM's blocks before the step runs.
+  from the engine's row format into vLLM's blocks. It does so on a thread of its own, so a step
+  never waits for a transfer: the request waits for its load while the others decode, and a
+  load that failed gives its blocks back for vLLM to prefill the prompt itself.
 
 The producer side is `furiosa_opt_vllm.transfer.RNGDTransferConnector` with `kv_role` of
 `kv_producer`. Select this side with::
@@ -22,8 +24,10 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import re
 import socket
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, final
@@ -223,6 +227,14 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
         self._layers: dict[int, torch.Tensor] = {}
         self._sessions: dict[tuple[str, int], Session] = {}
         self._codes: torch.Tensor | None = None
+        # The loads a worker's thread runs, and what ended since the last step.
+        self._fetches: queue.SimpleQueue[Fetch | None] = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._ended: set[str] = set()
+        self._lost: set[int] = set()
+        # The requests whose loads failed, until their blocks were reported as lost.
+        self._failed: set[str] = set()
+        self._thread: threading.Thread | None = None
 
     # The scheduler side.
 
@@ -230,7 +242,7 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
-        # vLLM computes the prompt's last position itself, in the step that loads the others.
+        # vLLM computes the prompt's last position itself, once the load of the others ended.
         count = request.num_prompt_tokens - 1 - num_computed_tokens
         if source(request) is None or count <= 0:
             return 0, False
@@ -245,7 +257,7 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
             logger.info("request %s: its producer holds too little of it", request.request_id)
             return 0, False
         self._local[request.request_id] = num_computed_tokens
-        return count, False
+        return count, True
 
     @override
     def update_state_after_alloc(
@@ -296,14 +308,38 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: object) -> None:
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, ConsumerMetadata)
+        if metadata.fetches and self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="kvlink-loader", daemon=True)
+            self._thread.start()
         for fetch in metadata.fetches:
+            self._fetches.put(fetch)
+
+    def _run(self) -> None:
+        """Run the loads in the order vLLM assigned them, until `shutdown`."""
+        while (fetch := self._fetches.get()) is not None:
             key = (fetch.host, fetch.port)
             try:
-                self._pull(self._session(key), fetch)
-            except ConnectionError:
-                # A producer that restarted left its session behind: one more try on a new one.
+                try:
+                    self._pull(self._session(key), fetch)
+                except ConnectionError:
+                    # A producer that restarted left its session behind: one more try on a new one.
+                    self._drop(key)
+                    self._pull(self._session(key), fetch)
+            except Exception:  # noqa: BLE001 - every failure ends the request's wait
+                logger.exception("request %s was not loaded from %s:%d", fetch.request, *key)
                 self._drop(key)
-                self._pull(self._session(key), fetch)
+                with self._lock:
+                    # vLLM recomputes what the request's blocks should have held.
+                    self._lost.update(
+                        block for group in fetch.blocks for block in group if block != NULL
+                    )
+                    self._failed.add(fetch.request)
+            else:
+                with self._lock:
+                    self._ended.add(fetch.request)
+        for session in self._sessions.values():
+            session.close()
+        self._sessions.clear()
 
     def _session(self, key: tuple[str, int]) -> Session:
         session = self._sessions.get(key)
@@ -419,10 +455,22 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
 
     @override
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str] | None, set[str] | None]:
-        return None, None
+        with self._lock:
+            ended, self._ended = self._ended, set()
+        return None, ended or None
+
+    @override
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        # A failed load's blocks are reported no later than its request is as ended: the request
+        # ends its wait only once they were.
+        with self._lock:
+            lost, self._lost = self._lost, set()
+            self._ended |= self._failed
+            self._failed = set()
+        return lost
 
     @override
     def shutdown(self) -> None:
-        for session in self._sessions.values():
-            session.close()
-        self._sessions.clear()
+        if self._thread is not None:
+            self._fetches.put(None)
+            self._thread.join(timeout=self._timeout)
