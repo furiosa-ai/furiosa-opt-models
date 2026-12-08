@@ -73,6 +73,7 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
             marks=pytest.mark.feature("Online quantization", when="unsupported"),
             id="fp8",
         ),
+        (["--quantization-param-path", "/tmp/kv-scales.json"], "quantization_param_path"),
         (["--device", "cuda"], "device"),
         (["--dtype", "float32"], "dtype"),
         (["--kv-cache-dtype", "fp8_e5m2"], "kv_cache_dtype"),
@@ -148,6 +149,47 @@ def test_refuses_unserved_cache(dtype: str) -> None:
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert error.value.option == "model_path"
+
+
+@pytest.mark.feature("FP8 KV cache")
+def test_refuses_quantization_param_path_with_fp8_cache() -> None:
+    """Checkpoint quantization metadata cannot override the pool's unit FP8 scales."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--kv-cache-dtype",
+            "fp8_e4m3",
+            "--quantization-param-path",
+            "/tmp/kv-scales.json",
+        ]
+    )
+    with pytest.raises(Refused) as error:
+        Resolved.parse(arguments)
+    assert error.value.option == "quantization_param_path"
+
+
+@pytest.mark.feature("FP8 KV cache")
+def test_admits_fp8_cache_for_qwen3_8b(tmp_path: Path) -> None:
+    """The native fp8 spelling admits the pinned unquantized Qwen3-8B config."""
+    from transformers import AutoConfig
+
+    AutoConfig.from_pretrained(
+        "Qwen/Qwen3-8B", revision="b968826d9c46dd6066d109eabc6255188de91218"
+    ).save_pretrained(tmp_path)
+    arguments = prepare_server_args(["--model-path", str(tmp_path), "--kv-cache-dtype", "fp8_e4m3"])
+    arguments._raw_input = {
+        "model_path": str(tmp_path),
+        "kv_cache_dtype": "fp8_e4m3",
+        "dtype": "auto",
+        "load_format": "auto",
+        "device": None,
+        "attention_backend": None,
+        "prefill_attention_backend": None,
+        "decode_attention_backend": None,
+    }
+    Platform().apply_server_args_defaults(arguments)
+    assert Resolved.parse(arguments).kv_cache_dtype == "fp8_e4m3"
 
 
 def test_reads_only_options_sglang_declares() -> None:

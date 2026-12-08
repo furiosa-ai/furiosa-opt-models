@@ -1,6 +1,7 @@
 use furiosa_opt_std::prelude::*;
 
 use super::Attention;
+use super::CacheFetch;
 use super::chunks::{Cache, Chunks, Epoch, Record, Run, Runs, SlotTable};
 use crate::ops::index::gather::Gather;
 use crate::tensor::cache::Block;
@@ -762,6 +763,7 @@ impl<
     H,
     S,
     Env: Copy,
+    D,
 >
     Module<
         (
@@ -769,7 +771,7 @@ impl<
                 Input<'_, KvHeads, Groups, Head, All, W>,
                 &Epoch<'_, Sequences, W>,
             ),
-            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+            (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
             &mut Output<KvHeads, Groups, Head, All>,
             ((&H, &mut S), usize),
         ),
@@ -777,6 +779,7 @@ impl<
         &mut (),
     > for Attend
 where
+    D: CacheFetch,
     H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
 {
     type Output = ();
@@ -791,7 +794,7 @@ where
                 Input<'_, KvHeads, Groups, Head, All, W>,
                 &Epoch<'_, Sequences, W>,
             ),
-            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+            (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
             &mut Output<KvHeads, Groups, Head, All>,
             ((&H, &mut S), usize),
         ),
@@ -904,12 +907,13 @@ impl<
     H,
     S,
     Env: Copy,
+    D,
 >
     Module<
         (
             &Input<'_, KvHeads, Groups, Head, All, W>,
             (
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
                 &mut Output<KvHeads, Groups, Head, All>,
             ),
             Committed<'_, KvHeads, Head, W>,
@@ -924,6 +928,7 @@ impl<
         &mut (),
     > for Grouped<T>
 where
+    D: CacheFetch,
     H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
 {
     type Output = ();
@@ -936,7 +941,7 @@ where
         (input, (pool, output), (runs, last), record, boundary, (own, previous)): (
             &Input<'_, KvHeads, Groups, Head, All, W>,
             (
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
                 &mut Output<KvHeads, Groups, Head, All>,
             ),
             Committed<'_, KvHeads, Head, W>,
@@ -1082,12 +1087,13 @@ impl<
     H,
     S,
     Env: Copy,
+    D,
 >
     Module<
         (
             &Input<'_, KvHeads, Groups, Head, All, W>,
             (
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
                 &mut Output<KvHeads, Groups, Head, All>,
             ),
             (Committed<'_, KvHeads, Head, W>, Record),
@@ -1097,6 +1103,7 @@ impl<
         &mut (),
     > for Pairs
 where
+    D: CacheFetch,
     H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
 {
     type Output = ();
@@ -1109,7 +1116,7 @@ where
         (input, (pool, output), ((runs, last), record), (boundary, keeps)): (
             &Input<'_, KvHeads, Groups, Head, All, W>,
             (
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
                 &mut Output<KvHeads, Groups, Head, All>,
             ),
             (Committed<'_, KvHeads, Head, W>, Record),
@@ -1444,10 +1451,18 @@ impl<
 /// into all `T` query tiles at once, then the partial last panel into each tile.
 struct Fold;
 
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: AxisName, W: AxisName>
+impl<
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    T: AxisName,
+    All: AxisName,
+    W: AxisName,
+    D,
+>
     Op<(
         &Input<'_, KvHeads, Groups, Head, All, W>,
-        (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
         (Run, Committed<'_, KvHeads, Head, W>),
         (
             &history::Group<KvHeads, Groups, Head, T>,
@@ -1455,6 +1470,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
             &mut state::Running<KvHeads, Groups, T>,
         ),
     )> for Fold
+where
+    D: CacheFetch,
 {
     type Output = ();
 
@@ -1463,7 +1480,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
         context: &mut Device,
         (input, pool, (wide, (runs, last)), (queries, carry, running)): (
             &Input<'_, KvHeads, Groups, Head, All, W>,
-            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+            (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
             (Run, Committed<'_, KvHeads, Head, W>),
             (
                 &history::Group<KvHeads, Groups, Head, T>,

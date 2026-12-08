@@ -13,6 +13,8 @@
 use super::*;
 use crate::Module;
 use crate::ops::attention;
+use crate::ops::index::gather::Bf16CacheRead;
+use crate::ops::pointwise::cast::CacheStoreScalar;
 use crate::tensor::memory::alias;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::runtime::HbmBuffer;
@@ -24,6 +26,32 @@ mod attend;
 mod packed;
 mod plan;
 mod wide;
+
+pub(crate) trait CacheFetch: Bf16CacheRead + FetchCast<f32> + CacheStoreScalar {
+    fn collect_bf16<'l, Time2: M, Packet2: M, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M>(
+        input: FetchTensor<'l, { Tu::Main }, Self, Chip, Cluster, Slice, Time, Packet>,
+    ) -> CollectTensor<'l, { Tu::Main }, bf16, Chip, Cluster, Slice, Time2, Packet2>
+    where
+        Self: Sized;
+}
+
+impl CacheFetch for bf16 {
+    fn collect_bf16<'l, Time2: M, Packet2: M, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M>(
+        input: FetchTensor<'l, { Tu::Main }, Self, Chip, Cluster, Slice, Time, Packet>,
+    ) -> CollectTensor<'l, { Tu::Main }, bf16, Chip, Cluster, Slice, Time2, Packet2> {
+        input.fetch_cast::<bf16>().collect::<Time2, Packet2>()
+    }
+}
+
+impl CacheFetch for f8e4m3 {
+    fn collect_bf16<'l, Time2: M, Packet2: M, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M>(
+        input: FetchTensor<'l, { Tu::Main }, Self, Chip, Cluster, Slice, Time, Packet>,
+    ) -> CollectTensor<'l, { Tu::Main }, bf16, Chip, Cluster, Slice, Time2, Packet2> {
+        input
+            .fetch_table_lookup::<bf16>()
+            .collect::<Time2, Packet2>()
+    }
+}
 
 /// The `N` waves a domain's items are compiled for.
 #[derive(Clone, Debug)]
@@ -155,6 +183,7 @@ impl<
     H,
     S,
     Env: Copy,
+    D: CacheFetch,
 >
     Module<
         (
@@ -162,7 +191,7 @@ impl<
             (
                 &Items<KvHeads, Groups, Head, Waves>,
                 Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
             ),
             &mut HeadRows<Rows, KvHeads, Q, Head>,
             (&H, &mut S),
@@ -185,7 +214,7 @@ where
             (
                 &Items<KvHeads, Groups, Head, Waves>,
                 Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
             ),
             &mut HeadRows<Rows, KvHeads, Q, Head>,
             (&H, &mut S),
@@ -440,7 +469,7 @@ pub(crate) mod tests {
             let last = firsts[history] + blocks(history) - 1;
             ids.extend((0..used.next_multiple_of(16)).map(|b| (last - b.min(used - 1)) as i32));
         }
-        Plan::new::<H, G, Head, Waves<WAVES>, R>(&segments, &ids, tiling)
+        Plan::new::<H, G, Head, Waves<WAVES>, R, bf16>(&segments, &ids, tiling)
     }
 
     /// The largest distance of row `row`'s attention over its `length` keys for `H` KV heads of `G`
@@ -767,7 +796,7 @@ impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
         const {
             assert!(G::SIZE == 4 && KvHeads::SIZE == 8 && Head::SIZE == 128 && Q::SIZE == 4096);
         }
-        let rounded = attention.run_wide::<Waves, Rows, H, S, Env, true>(
+        let rounded = attention.run_wide::<Waves, Rows, H, S, Env, bf16, true>(
             dev,
             env,
             (query, attended),

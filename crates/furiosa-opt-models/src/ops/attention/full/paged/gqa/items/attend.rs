@@ -52,6 +52,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         Keys: M,
         Limit: M,
         Waves: AxisName,
+        D: CacheFetch,
     >(
         &self,
         context: &mut Device,
@@ -62,7 +63,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             ),
             (
                 &Self::ItemDm<S, i32, Keys>,
-                &Self::ItemDm<S, bf16, m![T, KeyValue, KvHeads % ({ Local<KvHeads> }), Head]>,
+                &Self::ItemDm<S, D, m![T, KeyValue, KvHeads % ({ Local<KvHeads> }), Head]>,
             ),
         ),
         (units, depth): (usize, usize),
@@ -138,15 +139,23 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         // Every row's scores over each slice's first `units` eight-slot units, from one key
         // stream; later slots keep any bits.
         let mut raw = <Self::ItemDm<S, f32, m![T / 8, { R }, T % 8]>>::new();
-        context
+        let keys = context
             .main
             .begin(in_dm.view().tile::<
                 m![KeyValue],
                 1,
                 m![T, KeyValue = 1 # 2, KvHeads % ({ Local<KvHeads> }), Head],
             >(0))
-            .fetch::<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 16], m![Head % 16]>()
-            .collect::<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 16], m![Head % 16]>()
+            .fetch::<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 16], m![Head % 16]>();
+        D::collect_bf16::<
+            m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 16],
+            m![Head % 16],
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(keys)
             .contract_outer::<
                 m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 32],
                 m![Head % 32],

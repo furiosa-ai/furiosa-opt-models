@@ -16,6 +16,9 @@ TASK = "text"
 WITNESS = "Qwen/Qwen3-0.6B"
 BUDGET = 32
 """Tokens per scheduler step; a prompt longer than this is prefilled in chunks."""
+FP8_KV_ROW = INVENTORY.row("Qwen/Qwen3-8B") | {
+    "serve": ["--kv-cache-dtype", "fp8_e4m3", "--max-model-len", "128"]
+}
 
 
 def rows_for(name: str, rows: list[Row], session: Session) -> list[Row]:
@@ -107,7 +110,6 @@ def test_greedy_matches(
     )
 
 
-@pytest.mark.feature("FP8 KV cache")
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_next_token_matches_transformers(
     llm: "LLM",
@@ -145,6 +147,21 @@ def test_next_token_matches_transformers(
             # BF16 rounding can tie the two highest scores; compare the chosen probability.
             assert (expected[token] - expected.max()).exp() >= 0.95
             tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
+
+
+@pytest.mark.parametrize("row", [FP8_KV_ROW], ids=["Qwen3-8B-FP8-KV"])
+@pytest.mark.feature("FP8 KV cache")
+@pytest.mark.feature("Text generation")
+def test_fp8_kv_cache_generates(llm: "LLM") -> None:
+    """vLLM serves a request whose decode reads Qwen3-8B's FP8 KV cache."""
+    from vllm import SamplingParams
+
+    result = llm.generate(
+        "The capital of France is",
+        SamplingParams(temperature=0, max_tokens=2, ignore_eos=True),
+    )[0]
+
+    assert len(result.outputs[0].token_ids) == 2
 
 
 @pytest.mark.feature("Prompt embeddings")

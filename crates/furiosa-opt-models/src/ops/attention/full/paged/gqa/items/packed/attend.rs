@@ -3,7 +3,7 @@ use crate::Module;
 
 /// Attends each packed row of `items` over its history in `pool` into `attended`, 64 columns a wave
 /// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Rows: AxisName, H, S, Env: Copy>
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Rows: AxisName, H, S, Env: Copy, D>
     Module<
         (
             (
@@ -13,7 +13,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Rows: AxisName, H, S, 
             (
                 &Packed<KvHeads, Head>,
                 Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
             ),
             ((&H, &mut S), usize),
         ),
@@ -21,6 +21,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Rows: AxisName, H, S, 
         &mut (),
     > for Attention<KvHeads, Groups, Head>
 where
+    D: CacheFetch,
     H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
 {
     type Output = ();
@@ -38,14 +39,14 @@ where
             (
                 &Packed<KvHeads, Head>,
                 Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
             ),
             ((&H, &mut S), usize),
         ),
     ) {
         // Wave `wave`'s history, in flight: a column's block rounds, each block's 16 tokens four
         // on each of its token slices.
-        let history = |context: &mut Device, wave: usize| -> Self::PackedInDm {
+        let history = |context: &mut Device, wave: usize| -> Self::PackedInDm<D> {
             let tables = &items.tables;
             let indices = &Tables::wave(&tables.entries, wave);
             let read = Read {
@@ -61,7 +62,7 @@ where
                 sparse: PhantomData::<m![Round]>,
             };
             let in_dm: Self::PackedDm<
-                bf16,
+                D,
                 m![Round, Block % 4, KeyValue, KvHeads % ({ Local<KvHeads> }), Head],
             > = pool.0.forward(&mut *context, env, &mut (), prefix);
             // SAFETY: a slice's block rounds of four tokens each are its 64 slots in order.
@@ -156,7 +157,7 @@ where
         let attend = |context: &mut Device,
                       (shape, keys): (Shape, &Self::PackedKeys),
                       (((queries, limits), in_dm), wave): (
-            (&Self::PackedLanes<Waves>, &Self::PackedInDm),
+            (&Self::PackedLanes<Waves>, &Self::PackedInDm<D>),
             usize,
         ),
                       rounded: &mut Self::PackedRounded<Waves>| {
@@ -183,7 +184,7 @@ where
                 .fetch::<m![Pack], m![1 # 8]>()
                 .collect::<m![Pack], m![1 # 8]>()
                 .to_vrf();
-            self.attend::<m![Pack, Groups], m![Pack, Slot / 8], _, _, _, _, _, _>(
+            self.attend::<m![Pack, Groups], m![Pack, Slot / 8], _, _, _, _, _, _, D>(
                 context,
                 ((&heads, &limit), (keys, in_dm)),
                 (shape.units, shape.depth),
@@ -206,7 +207,7 @@ where
             let chain =
                 |context: &mut Device,
                  lanes: &Self::PackedLanes<Waves>,
-                 in_dm: &Self::PackedInDm,
+                 in_dm: &Self::PackedInDm<D>,
                  (wave, rounded): (usize, &mut Self::PackedRounded<Waves>)| {
                     attend(context, (shape, &keys), ((lanes, in_dm), wave), rounded)
                 };

@@ -11,7 +11,9 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{Cache, HbmTensor, Instance, Keep, Request, Rows, Served};
+use furiosa_opt_engine::decoder::{
+    Cache, Encoding, HbmTensor, Instance, Keep, Request, Rows, Served,
+};
 use furiosa_opt_engine::{Checkpoint, Hbm, Load, LoadError, LoadOptions, Tiling};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
@@ -490,6 +492,189 @@ fn qwen3_model_returns_the_body_rows() {
     });
 }
 
+/// Compare FP8 and BF16 hidden rows at selected history-panel boundaries.
+fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[usize]) {
+    fn outputs(
+        cache_dtype: Option<Dtype>,
+        panel_boundaries: &[usize],
+        observed_decode_steps: &[usize],
+    ) -> (Vec<Vec<f32>>, Option<Vec<u8>>) {
+        let checkpoint = checkpoint((QWEN3_8B.repo, QWEN3_8B.revision));
+        let mut device = device();
+        let mut options = LoadOptions::new().architecture("Qwen3Model").unwrap();
+        if let Some(cache_dtype) = cache_dtype {
+            options = options.kv_cache(cache_dtype);
+        }
+        let model = options
+            .load(&mut device, &checkpoint)
+            .unwrap()
+            .decoder()
+            .unwrap();
+        let cache_spec = &model.limits().cache;
+        let page_format = &cache_spec.pools[0].format;
+        match cache_dtype {
+            Some(_) => {
+                assert_eq!(page_format.element_bytes, 1);
+                assert_eq!(page_format.encoding, Encoding::Fp8E4M3UnitScale);
+            }
+            None => {
+                assert_eq!(page_format.element_bytes, 2);
+                assert_eq!(page_format.encoding, Encoding::Native);
+            }
+        }
+
+        // Sample each selected decode step after its history-panel boundary.
+        let observation_ends: Vec<_> = panel_boundaries
+            .iter()
+            .flat_map(|&boundary| {
+                observed_decode_steps
+                    .iter()
+                    .map(move |&step| boundary + step)
+            })
+            .collect();
+        let split_points: Vec<_> = panel_boundaries
+            .iter()
+            .copied()
+            .chain(observation_ends.iter().copied())
+            .collect();
+        let token_count = *observation_ends.last().unwrap();
+        let tokens: Vec<i32> = (0..token_count).map(|at| QWEN[at % QWEN.len()]).collect();
+        let chunk_rows = cache_spec.pools[0].block.min(model.limits().rows);
+        let blocks_needed = tokens.len().div_ceil(cache_spec.pools[0].block);
+        let blocks: Vec<u32> = (0..blocks_needed as u32).collect();
+        let cache = Cache::new(&mut device, cache_spec, blocks.len()).unwrap();
+        runtime().block_on(async {
+            let mut observations = Vec::new();
+            let mut cached = 0;
+            while cached < tokens.len() {
+                let mut next = (cached + chunk_rows).min(tokens.len());
+                for &boundary in &split_points {
+                    if cached < boundary && boundary < next {
+                        next = boundary;
+                    }
+                }
+                let keep = if observation_ends.contains(&next) {
+                    Keep::Last
+                } else {
+                    Keep::None
+                };
+                let input =
+                    request(&mut device, &blocks, (cached, &tokens[cached..next]), keep).await;
+                let output = model
+                    .forward(&mut device, &cache, std::slice::from_ref(&input), &[])
+                    .await
+                    .unwrap();
+                if keep == Keep::Last {
+                    observations.extend(hidden(&mut device, output).await);
+                }
+                cached = next;
+            }
+            let written_cache = if cache_dtype.is_some() {
+                let pool = &cache_spec.pools[0];
+                let complete_blocks = token_count / pool.block;
+                let partial_rows = token_count % pool.block;
+                let bytes = complete_blocks * pool.bytes + partial_rows * pool.format.strides[0];
+                let mut page = vec![0; bytes];
+                cache.layers()[0]
+                    .slice(.., 0..bytes)
+                    .unwrap()
+                    .to_host(&mut device.pdma)
+                    .output(&mut page[..])
+                    .await
+                    .unwrap();
+                Some(page)
+            } else {
+                None
+            };
+            (observations, written_cache)
+        })
+    }
+
+    let (bf16, _) = outputs(None, panel_boundaries, observed_decode_steps);
+    let (fp8, written_fp8_cache) = outputs(
+        Some(Dtype::F8_E4M3),
+        panel_boundaries,
+        observed_decode_steps,
+    );
+    let written_fp8_cache = written_fp8_cache.expect("FP8 output returns its written cache");
+    // E4M3 uses 0x7f and 0xff for NaN; the unit-scale cache should not store either code.
+    let cache_nan_codes = written_fp8_cache
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &code)| ((code & 0x7f) == 0x7f).then_some((index, code)))
+        .take(8)
+        .collect::<Vec<_>>();
+    let cache_nan_count = written_fp8_cache
+        .iter()
+        .filter(|&&code| (code & 0x7f) == 0x7f)
+        .count();
+    assert_eq!(
+        bf16.len(),
+        panel_boundaries.len() * observed_decode_steps.len(),
+        "expected observations at each selected panel boundary"
+    );
+    assert_eq!(fp8.len(), bf16.len());
+    for (step, (actual, reference)) in fp8.iter().zip(&bf16).enumerate() {
+        assert_eq!(actual.len(), reference.len(), "hidden row {step} width");
+        let non_finite = |values: &[f32]| {
+            values
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &value)| (!value.is_finite()).then_some((index, value)))
+                .take(8)
+                .collect::<Vec<_>>()
+        };
+        let actual_non_finite = non_finite(actual);
+        let reference_non_finite = non_finite(reference);
+        assert!(
+            actual_non_finite.is_empty() && reference_non_finite.is_empty(),
+            "hidden row {step}: non-finite FP8 values {actual_non_finite:?}, BF16 values {reference_non_finite:?}; written FP8 cache has {cache_nan_count} NaN codes, first occurrences {cache_nan_codes:?}"
+        );
+        let dot = |left: &[f32], right: &[f32]| -> f64 {
+            left.iter()
+                .zip(right)
+                .map(|(&left, &right)| f64::from(left) * f64::from(right))
+                .sum()
+        };
+        let actual_norm_squared = dot(actual, actual);
+        let reference_norm_squared = dot(reference, reference);
+        assert!(
+            actual_norm_squared.is_finite() && actual_norm_squared > 0.0,
+            "hidden row {step}: FP8 output has invalid squared norm {actual_norm_squared}"
+        );
+        assert!(
+            reference_norm_squared.is_finite() && reference_norm_squared > 0.0,
+            "hidden row {step}: BF16 output has invalid squared norm {reference_norm_squared}"
+        );
+        let error = actual
+            .iter()
+            .zip(reference)
+            .map(|(&actual, &reference)| (f64::from(actual) - f64::from(reference)).powi(2))
+            .sum::<f64>();
+        let cosine = dot(actual, reference) / (actual_norm_squared * reference_norm_squared).sqrt();
+        let relative_l2 = (error / reference_norm_squared).sqrt();
+        assert!(
+            cosine.is_finite() && relative_l2.is_finite() && cosine >= 0.999 && relative_l2 <= 0.05,
+            "hidden row {step}: cosine {cosine}, relative L2 {relative_l2}, FP8 sample {:?}, BF16 sample {:?}",
+            &actual[..actual.len().min(8)],
+            &reference[..reference.len().min(8)]
+        );
+    }
+}
+
+/// Compare the first decoded row after one cached token; the second call must read FP8 KV.
+#[test]
+fn qwen3_8b_fp8_kv_matches_bf16_kv() {
+    compare_fp8_and_bf16_kv(&[1], &[1]);
+}
+
+/// Compare FP8 and BF16 hidden rows around the first two 128-key history panels.
+#[test]
+#[ignore = "opens a device"]
+fn qwen3_8b_fp8_kv_matches_bf16_at_panel_boundaries() {
+    compare_fp8_and_bf16_kv(&[128, 256], &[1, 2]);
+}
+
 /// A layer loads alone from the checkpoint under its own names, as a streamed layer does: strict
 /// within `model.layers.5`, with the checkpoint's values.
 #[test]
@@ -786,9 +971,8 @@ fn refusals_read_no_weight() {
         let checkpoint = Checkpoint::new(directory.path(), Some(edited)).unwrap();
         LoadOptions::new().parse(&checkpoint).map(drop)
     };
-    // Every implementation of the name refuses the checkpoint, the BF16 sizes, the block-FP8
-    // Qwen3-8B line, which refuses the BF16 checkpoint by its quantization before its width, and
-    // then those a load quantizes; the registry reports each refusal in its order.
+    // The registry reports distinct refusal reasons in implementation order: duplicate sizes and
+    // cache-format variants can refuse for the same reason.
     let width =
         |size, width| format!("config.json: hidden_size: 1000, the size {size} holds {width}");
     let widths = [
@@ -797,9 +981,6 @@ fn refusals_read_no_weight() {
         width("4B", 2560),
         width("8B", 4096),
         "config.json: unsupported, quantization_config: dense serving supports only block-scaled E4M3 FP8 Qwen3-8B".into(),
-        width("0.6B", 1024),
-        width("1.7B", 2048),
-        width("4B", 2560),
     ];
     let cases = [
         (
@@ -828,14 +1009,6 @@ fn refusals_read_no_weight() {
                 "unsupported",
                 "chips",
                 "every implementation runs on one chip".into(),
-            ),
-        ),
-        (
-            parse(LoadOptions::new().kv_cache(Dtype::F8_E4M3)),
-            (
-                "unsupported",
-                "kv_cache",
-                "every implementation caches keys and values in BF16".into(),
             ),
         ),
         (
@@ -869,4 +1042,12 @@ fn refusals_read_no_weight() {
     for (result, (kind, name, reason)) in cases {
         assert_eq!(refused(result), (kind, name.to_string(), reason));
     }
+    assert_eq!(
+        refused(parse(LoadOptions::new().kv_cache(Dtype::F8_E4M3))),
+        (
+            "unsupported",
+            "kv_cache".into(),
+            "Qwen3ForCausalLM checkpoint supports KV cache dtype(s) [BF16], not F8_E4M3".into()
+        )
+    );
 }

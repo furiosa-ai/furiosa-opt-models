@@ -286,6 +286,23 @@ def test_refuses_unserved_cache(dtype: CacheDType, served: Path) -> None:
     assert refusal(arguments) == "model"
 
 
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.feature("FP8 KV cache")
+@pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3"])
+def test_admits_fp8_cache_for_qwen3_8b(dtype: CacheDType, tmp_path: Path) -> None:
+    """Both vLLM E4M3 spellings reach the engine's supported Qwen3-8B cache format."""
+    AutoConfig.from_pretrained(
+        "Qwen/Qwen3-8B", revision="b968826d9c46dd6066d109eabc6255188de91218"
+    ).save_pretrained(tmp_path)
+    arguments = EngineArgs(
+        model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, kv_cache_dtype=dtype
+    )
+
+    config = arguments.create_engine_config()
+
+    assert config.cache_config.cache_dtype == dtype
+
+
 @pytest.mark.parametrize(
     ("section", "option", "value"),
     [

@@ -11,7 +11,7 @@
 //!   a checkpoint read for the other part.
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
-use crate::decoder::{Decoder, Instance, Served};
+use crate::decoder::{CacheModel, Decoder, Instance, Served};
 use crate::diffusion::minimax_h3;
 use crate::load::Quantization;
 use crate::vision_language::Encoder;
@@ -23,9 +23,10 @@ use furiosa_opt_models::models::vision_language::gemma4_unified;
 use furiosa_opt_models::models::{Class, Implements};
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_models::tensor::memory::Hbm;
-use furiosa_opt_std::prelude::Placement;
+use furiosa_opt_std::prelude::{Placement, f8e4m3};
 use safetensors::Dtype;
 use std::any::TypeId;
+use std::collections::HashSet;
 
 /// Every upstream architecture name, by family level, with the decoders that implement it; a
 /// refused name has none.
@@ -299,6 +300,8 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
             Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::Affine>>(),
             Implementation::of::<launch::Model<qwen3::Size<"4B">, form::Affine>>(),
             Implementation::of::<launch::Model<qwen3::Size<"8B">, form::Affine>>(),
+            Implementation::of::<CacheModel<launch::Model<qwen3::Size<"8B">, form::Affine>, f8e4m3>>(
+            ),
             Implementation::of::<qwen3::fp8::ForCausalLM>(),
             Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>>(),
             Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled>>(),
@@ -322,6 +325,8 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
             Implementation::of::<launch::Base<qwen3::Size<"1.7B">, form::Affine>>(),
             Implementation::of::<launch::Base<qwen3::Size<"4B">, form::Affine>>(),
             Implementation::of::<launch::Base<qwen3::Size<"8B">, form::Affine>>(),
+            Implementation::of::<CacheModel<launch::Base<qwen3::Size<"8B">, form::Affine>, f8e4m3>>(
+            ),
         ],
     ),
     ("Qwen3MoeForCausalLM", &[]),
@@ -813,6 +818,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
 pub struct Implementation {
     size: &'static str,
     class: Class,
+    kv_cache_dtype: Dtype,
     scope: fn(&Checkpoint) -> Result<&'static str, LoadError>,
     adapters: usize,
     load: Loader,
@@ -853,6 +859,8 @@ impl Model {
 
 /// A type `ARCHITECTURES` lists: the part of a model a load of it reads, and the model it serves.
 pub trait Listed: Implements + for<'a> Load<&'a Checkpoint> + Sized + 'static {
+    /// The KV scalar type the listed implementation serves.
+    const KV_CACHE_DTYPE: Dtype = Dtype::BF16;
     /// Adapters a call of the model runs at most: none for a model whose projections take none.
     const ADAPTERS: usize = 0;
 
@@ -898,6 +906,7 @@ pub trait Pipeline: Implements + 'static {
 
 /// A decoder reads a whole model and serves requests as an instance of the load's tiling.
 impl<D: Implements + for<'a> Load<&'a Checkpoint> + Decoder + 'static> Listed for D {
+    const KV_CACHE_DTYPE: Dtype = <D as Decoder>::KV_CACHE_DTYPE;
     const ADAPTERS: usize = <D as Decoder>::ADAPTERS;
 
     fn reads(part: Part) -> Result<(), LoadError> {
@@ -929,6 +938,7 @@ impl Implementation {
         Self {
             size: A::SIZE,
             class: A::CLASS,
+            kv_cache_dtype: A::KV_CACHE_DTYPE,
             scope: |source| {
                 A::reads(source.part())?;
                 A::scope(source)
@@ -946,6 +956,7 @@ impl Implementation {
         Self {
             size: P::SIZE,
             class: P::CLASS,
+            kv_cache_dtype: Dtype::BF16,
             scope: |source| {
                 P::reads(source.part())?;
                 P::scope(source)
@@ -1025,12 +1036,22 @@ impl Implementation {
         }
     }
 
-    /// The one of `implementations`, those listed for `name`, whose scope serves `source`, from its
-    /// config and names alone; when none serves, a lone refusal is returned as it is.
+    /// The one of `implementations`, those listed for `name`, whose scope serves `source` with
+    /// BF16 KV pages, from config and names alone.
     pub fn choose(
         name: &str,
         implementations: &'static [Self],
         source: &Checkpoint,
+    ) -> Result<&'static Self, LoadError> {
+        Self::choose_for_cache(name, implementations, source, Dtype::BF16)
+    }
+
+    /// The implementation with `cache_dtype` whose scope serves `source`.
+    pub fn choose_for_cache(
+        name: &str,
+        implementations: &'static [Self],
+        source: &Checkpoint,
+        cache_dtype: Dtype,
     ) -> Result<&'static Self, LoadError> {
         let (mut served, mut refused) = (Vec::new(), Vec::new());
         for implementation in implementations {
@@ -1039,21 +1060,48 @@ impl Implementation {
                 Err(refusal) => refused.push(refusal),
             }
         }
+        let matching = served
+            .iter()
+            .copied()
+            .filter(|implementation| implementation.kv_cache_dtype == cache_dtype)
+            .collect::<Vec<_>>();
         let invalid = |reason: String| LoadError::InvalidData {
             name: name.into(),
             reason,
         };
         let joined = |parts: Vec<String>| parts.join("; ");
-        match served.as_slice() {
+        match matching.as_slice() {
             [implementation] => Ok(implementation),
+            [] if !served.is_empty() => {
+                let mut supported = Vec::new();
+                for implementation in served {
+                    if !supported.contains(&implementation.kv_cache_dtype) {
+                        supported.push(implementation.kv_cache_dtype);
+                    }
+                }
+                Err(LoadError::Unsupported {
+                    name: "kv_cache".into(),
+                    reason: format!(
+                        "{name} checkpoint supports KV cache dtype(s) {supported:?}, not {cache_dtype:?}"
+                    ),
+                })
+            }
             [] if refused.len() == 1 => Err(refused.remove(0)),
-            [] => Err(invalid(format!(
-                "no implementation serves the checkpoint: {}",
-                joined(refused.iter().map(ToString::to_string).collect())
-            ))),
+            [] => {
+                let mut seen = HashSet::new();
+                let reasons = refused
+                    .into_iter()
+                    .map(|refusal| refusal.to_string())
+                    .filter(|reason| seen.insert(reason.clone()))
+                    .collect();
+                Err(invalid(format!(
+                    "no implementation serves the checkpoint: {}",
+                    joined(reasons)
+                )))
+            }
             _ => Err(invalid(format!(
                 "implementations of sizes {} all serve the checkpoint",
-                joined(served.iter().map(|chosen| chosen.size.into()).collect())
+                joined(matching.iter().map(|chosen| chosen.size.into()).collect())
             ))),
         }
     }
@@ -1086,6 +1134,11 @@ impl Implementation {
         self.class
     }
 
+    /// The KV scalar type this implementation serves.
+    pub fn kv_cache_dtype(&self) -> Dtype {
+        self.kv_cache_dtype
+    }
+
     /// Adapters a call of the decoder runs at most: none when its projections take none.
     pub fn adapters(&self) -> usize {
         self.adapters
@@ -1095,9 +1148,7 @@ impl Implementation {
 #[cfg(test)]
 mod tests {
     use super::{ARCHITECTURES, Implementation, Tiling};
-    use crate::decoder::{
-        Batch, CacheSpec, Decoder, Group, Kind, Limits, Output, PageFormat, Pool, Rows,
-    };
+    use crate::decoder::{Batch, Decoder, Limits, Output, Rows};
     use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError};
     use furiosa_opt_models::models::{Class, Implements};
     use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, m};
@@ -1231,6 +1282,26 @@ mod tests {
         assert_eq!(refusal(SIZES, "every"), ("Causal".into(), several.into()));
         let lone = refusal(&SIZES[..1], "huge");
         assert_eq!(lone, ("config.json:size".into(), "not small".into()));
+    }
+
+    /// A valid checkpoint with the wrong cache format is refused as a cache choice.
+    #[test]
+    fn refuses_a_cache_dtype_not_served_by_the_checkpoint() {
+        let empty = tempfile::tempdir().unwrap();
+        let source =
+            Checkpoint::new(empty.path(), Some(serde_json::json!({ "size": "small" }))).unwrap();
+        let error = Implementation::choose_for_cache(
+            "Causal",
+            SIZES,
+            &source,
+            furiosa_opt_models::tensor::memory::Dtype::F8_E4M3,
+        );
+        assert!(matches!(
+            error,
+            Err(LoadError::Unsupported { ref name, ref reason })
+                if name == "kv_cache"
+                    && reason == "Causal checkpoint supports KV cache dtype(s) [BF16], not F8_E4M3"
+        ));
     }
 
     /// A load of the media encoder alone chooses an encoder's implementation, and a whole load a

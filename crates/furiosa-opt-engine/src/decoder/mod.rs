@@ -23,10 +23,11 @@ mod cache;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Staged, Table};
-pub use cache::{Cache, CacheSpec, Group, Kind, PageFormat, Pool};
+pub use cache::{Cache, CacheElement, CacheSpec, Encoding, Group, Kind, PageFormat, Pool};
 
 use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
 use furiosa_opt_models::Module;
+use furiosa_opt_models::models::Implements;
 use furiosa_opt_models::models::decoder::attention::qwen3::{LmHead, fp8};
 use furiosa_opt_models::models::decoder::attention::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, llama,
@@ -165,6 +166,8 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
 pub trait Decoder: Send + Sync {
     /// What a call returns of each kept row.
     const OUTPUT: Output;
+    /// The scalar type stored in its key and value cache pages.
+    const KV_CACHE_DTYPE: Dtype = Dtype::BF16;
     /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections
     /// take no adapter terms.
     const ADAPTERS: usize = 0;
@@ -326,9 +329,10 @@ pub trait Root {
     type Place: Place;
     type Row: M;
     type Adapting: Adapting<Self::Size>;
+    type CacheScalar: CacheElement;
 }
 
-/// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
+/// The causal model writes selected token IDs and stores its cache in BF16.
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
     for ForCausalLM<S, launch::Over<S, B, P>, LmHead<S, Hbm>, P>
 {
@@ -336,19 +340,19 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
     type Place = launch::Tokens<S>;
     type Row = m![1];
     type Adapting = P;
+    type CacheScalar = bf16;
 }
 
-/// The base model writes the selected rows' hidden values; its projections' form runs its
-/// adapters.
+/// The base model writes selected hidden rows and stores its cache in BF16.
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for launch::Over<S, B, P> {
     type Size = S;
     type Place = launch::Values<S>;
     type Row = m![{ Symbol<<S as Geometry>::Hidden> }];
     type Adapting = P;
+    type CacheScalar = bf16;
 }
 
-/// The sequence classifier writes the selected rows' scores, label columns first; it runs no
-/// adapter.
+/// The sequence classifier writes selected scores and stores its cache in BF16.
 impl<S: Geometry + Decode + 'static, B, P> Root
     for ForSequenceClassification<S, launch::Over<S, B, P>, Classifier<<S as Geometry>::Hidden>, P>
 {
@@ -356,14 +360,87 @@ impl<S: Geometry + Decode + 'static, B, P> Root
     type Place = launch::Scores<S>;
     type Row = m![{ Symbol<Columns> }];
     type Adapting = Infallible;
+    type CacheScalar = bf16;
 }
 
-/// Block-scaled FP8 Qwen3-8B writes the selected rows' tokens; it runs no adapter.
+/// A cache-format marker around a catalog root; the device model and its weights are unchanged.
+#[derive(DeviceSend)]
+pub(crate) struct CacheModel<R, D> {
+    root: R,
+    cache: PhantomData<fn() -> D>,
+}
+
+impl<R, D> CacheModel<R, D> {
+    pub(crate) fn new(root: R) -> Self {
+        Self {
+            root,
+            cache: PhantomData,
+        }
+    }
+}
+
+impl<R: Implements, D> Implements for CacheModel<R, D> {
+    const SIZE: &'static str = R::SIZE;
+    const CLASS: furiosa_opt_models::models::Class = R::CLASS;
+
+    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
+        R::scope(source)
+    }
+}
+
+impl<'a, R: Load<&'a Checkpoint>, D> Load<&'a Checkpoint> for CacheModel<R, D> {
+    fn load(
+        context: &mut furiosa_opt_models::load::Context<'_>,
+        source: &'a Checkpoint,
+    ) -> Result<Self, LoadError> {
+        Ok(Self::new(R::load(context, source)?))
+    }
+}
+
+impl<R: Root, D: CacheElement> Root for CacheModel<R, D> {
+    type Size = R::Size;
+    type Place = R::Place;
+    type Row = R::Row;
+    type Adapting = R::Adapting;
+    type CacheScalar = D;
+}
+
+impl<'i, 'a, 's, 'b, R, D, L>
+    Module<
+        &'i mut launch::Input<'a, R::Size>,
+        (),
+        launch::State<'s, R::Size, launch::Stack<'b, L, D>, R::Place>,
+    > for CacheModel<R, D>
+where
+    D: Scalar,
+    R: Root
+        + Module<
+            &'i mut launch::Input<'a, R::Size>,
+            (),
+            launch::State<'s, R::Size, launch::Stack<'b, L, D>, R::Place>,
+            Output = (),
+        >,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: (),
+        state: launch::State<'s, R::Size, launch::Stack<'b, L, D>, R::Place>,
+        input: &'i mut launch::Input<'a, R::Size>,
+    ) -> Self::Output {
+        self.root.forward(device, env, state, input)
+    }
+}
+
+/// Block-scaled FP8 Qwen3-8B uses BF16 KV pages; FP8 here describes checkpoint weights.
 impl Root for fp8::ForCausalLM {
     type Size = Size8B;
     type Place = launch::Tokens<Size8B>;
     type Row = m![1];
     type Adapting = Infallible;
+    type CacheScalar = bf16;
 }
 
 /// NVFP4 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
@@ -372,6 +449,7 @@ impl<M: llama::nvfp4::Mode> Root for llama::nvfp4::ForCausalLM<M> {
     type Place = launch::Tokens<llama::nvfp4::Size>;
     type Row = m![1];
     type Adapting = Infallible;
+    type CacheScalar = bf16;
 }
 
 impl Root for llama::fp8::ForCausalLM {
@@ -379,6 +457,7 @@ impl Root for llama::fp8::ForCausalLM {
     type Place = launch::Tokens<llama::fp8::Size>;
     type Row = m![1];
     type Adapting = Infallible;
+    type CacheScalar = bf16;
 }
 
 type Size8B = furiosa_opt_models::models::decoder::attention::qwen3::Size<"8B">;
@@ -536,7 +615,7 @@ where
             launch::State<
                 's,
                 R::Size,
-                launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer>>,
+                launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer>, R::CacheScalar>,
                 R::Place,
             >,
             Output = (),
@@ -547,20 +626,25 @@ where
             launch::State<
                 's,
                 R::Size,
-                launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>>,
+                launch::Stack<
+                    'b,
+                    <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>,
+                    R::CacheScalar,
+                >,
                 R::Place,
             >,
             Output = (),
         >,
 {
     const OUTPUT: Output = <R::Place as Place>::OUTPUT;
+    const KV_CACHE_DTYPE: Dtype = <R::CacheScalar as CacheElement>::DTYPE;
     const ADAPTERS: usize = <R::Adapting as Adapting<R::Size>>::ADAPTERS;
     type Output = Rows<<R::Place as Place>::Scalar, R::Row>;
-    type Layers = Blocks<KvHeads, Head>;
+    type Layers = Blocks<KvHeads, Head, R::CacheScalar>;
     type Adapter = <R::Adapting as Adapting<R::Size>>::Adapter;
 
     fn limits(&self, tiling: Tiling) -> Limits {
-        limits::<R::Size>(Self::ADAPTERS, tiling)
+        limits::<R::Size, R::CacheScalar>(Self::ADAPTERS, tiling)
     }
 
     fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers> {
@@ -594,6 +678,7 @@ where
                 Head,
                 launch::Waves<R::Size>,
                 <R::Size as Decode>::Windows,
+                R::CacheScalar,
             >(0, tiling)?;
             if let Some(binding) = batch.adapters() {
                 reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
@@ -663,11 +748,20 @@ type Held<'t, R> = <<R as Root>::Adapting as Adapting<<R as Root>::Size>>::State
 /// compiled for, one paged group of every layer's blocks, `adapters` adapters, and the launch's
 /// rows; a fixed tiling attends every row as a work item, so it holds the size's call rows, which
 /// its items hold over the whole context.
-fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Limits {
+fn limits<S: Geometry + Decode + 'static, D: CacheElement>(
+    adapters: usize,
+    tiling: Tiling,
+) -> Limits {
     let rows = match tiling {
         Tiling::Fixed => S::Rows::SIZE,
         Tiling::Adaptive => launch::Capacity::<S>::SIZE,
     };
+    let mut format = PageFormat::contiguous(
+        vec![Block::SIZE, 2, KvHeads::SIZE, Head::SIZE],
+        size_of::<D>(),
+    )
+    .expect("decoder cache page dimensions fit usize");
+    format.encoding = D::ENCODING;
     Limits {
         window: launch::Positions::<S>::SIZE,
         rows,
@@ -679,12 +773,8 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             layer_count: S::LAYERS,
             pools: vec![Pool {
                 block: Block::SIZE,
-                bytes: Blocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
-                format: PageFormat::contiguous(
-                    vec![Block::SIZE, 2, KvHeads::SIZE, Head::SIZE],
-                    size_of::<bf16>(),
-                )
-                .expect("decoder cache page dimensions fit usize"),
+                bytes: Blocks::<KvHeads, Head, D>::BLOCK_STRIDE as usize,
+                format,
             }],
             groups: vec![Group {
                 pool: 0,
@@ -700,15 +790,16 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
 /// One launch of `root` over a call's `input`, its layers' cache `blocks` and their `slots`,
 /// writing the selected rows' outputs into `place`, which it returns once the device accepted the
 /// launch.
-fn submit<'i, 'a, 'b, R, L>(
+fn submit<'i, 'a, 'b, R, L, D>(
     device: &mut Device,
     root: &R,
     input: &'i mut launch::Input<'a, R::Size>,
-    (blocks, slots): (&'b mut Blocks<KvHeads, Head>, Vec<L>),
+    (blocks, slots): (&'b mut Blocks<KvHeads, Head, D>, Vec<L>),
     place: R::Place,
 ) -> io::Result<R::Place>
 where
-    R: Root + DeviceSend,
+    R: Root<CacheScalar = D> + DeviceSend,
+    D: CacheElement,
     <R::Size as Geometry>::Layers<L>: TryFrom<Vec<L>> + DeviceSend,
     for<'s> R: Module<
             &'i mut launch::Input<'a, R::Size>,
@@ -716,7 +807,7 @@ where
             launch::State<
                 's,
                 R::Size,
-                launch::Stack<'b, <R::Size as Geometry>::Layers<L>>,
+                launch::Stack<'b, <R::Size as Geometry>::Layers<L>, D>,
                 R::Place,
             >,
             Output = (),
@@ -741,6 +832,23 @@ mod tests {
     use super::*;
     use furiosa_opt_models::models::decoder::attention::qwen3;
     use furiosa_opt_std::prelude::Topology;
+
+    #[test]
+    fn qwen3_8b_fp8_cache_pages_are_half_the_bf16_size() {
+        type S = qwen3::Size<"8B">;
+        let bf16 = limits::<S, bf16>(0, Tiling::Adaptive).cache;
+        let fp8 = limits::<S, f8e4m3>(0, Tiling::Adaptive).cache;
+        bf16.validate().unwrap();
+        fp8.validate().unwrap();
+        let (bf16_page, fp8_page) = (&bf16.pools[0], &fp8.pools[0]);
+        assert_eq!(fp8_page.bytes * 2, bf16_page.bytes);
+        assert_eq!(
+            fp8_page.format.element_bytes * 2,
+            bf16_page.format.element_bytes
+        );
+        assert_eq!(fp8_page.format.element_bytes, 1);
+        assert_eq!(fp8_page.format.encoding, Encoding::Fp8E4M3UnitScale);
+    }
 
     /// A launch of Qwen3-4B admits and plans a call past the 40960 positions a Qwen3 checkpoint
     /// declares, up to the context its size is compiled for: decode rows and a prompt that end at
@@ -771,7 +879,7 @@ mod tests {
             })
         };
         for tiling in [Tiling::Adaptive, Tiling::Fixed] {
-            let limits = limits::<S>(0, tiling);
+            let limits = limits::<S, bf16>(0, tiling);
             let context = limits.window;
             assert!(context > 40960, "{tiling:?}: {context} positions");
             // The rows every row of which the items hold over the whole context.
@@ -791,6 +899,7 @@ mod tests {
                 Head,
                 launch::Waves<S>,
                 <S as Decode>::Windows,
+                bf16,
             >(0, tiling)?;
         }
         Ok(())
