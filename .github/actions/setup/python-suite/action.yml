@@ -11,6 +11,9 @@ inputs:
   scope:
     description: '`pr` or `nightly`.'
     default: pr
+  models:
+    description: Space-separated opt-in inventory aliases or checkpoint IDs to enable.
+    default: ''
 
 outputs:
   completed:
@@ -27,6 +30,7 @@ runs:
         FRAMEWORK: ${{ inputs.framework }}
         SUITE: ${{ inputs.suite }}
         SCOPE: ${{ inputs.scope }}
+        MODELS: ${{ inputs.models }}
         UV_TORCH_BACKEND: cpu
       run: |
         [[ $SUITE =~ ^(cpu|npu)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu or npu)." >&2; exit 1; }
@@ -76,6 +80,9 @@ runs:
           if [[ $SCOPE == nightly ]]; then
             flags+=(--all-models)
           fi
+          for model in $MODELS; do
+            flags+=(--model "$model")
+          done
         fi
 
         pytest "${flags[@]}" "$target"

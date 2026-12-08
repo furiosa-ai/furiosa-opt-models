@@ -3,7 +3,13 @@ description: Download pinned model checkpoints, fixtures, and optional reference
 
 inputs:
   checkpoint:
-    description: Limit the download to this checkpoint when set; downloads every inventory model and fixture otherwise.
+    description: Limit the download to this checkpoint when set; downloads enabled inventory entries otherwise.
+    default: ''
+  scope:
+    description: '`pr` or `nightly`; nightly includes opt-in checkpoints.'
+    default: pr
+  models:
+    description: Space-separated opt-in inventory aliases or checkpoint IDs to include.
     default: ''
 
 runs:
@@ -14,12 +20,20 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         CHECKPOINT: ${{ inputs.checkpoint }}
+        SCOPE: ${{ inputs.scope }}
+        MODELS: ${{ inputs.models }}
       run: |
-        selected=$(jq -c --arg id "$CHECKPOINT" '
+        selected=$(jq -c --arg id "$CHECKPOINT" --arg scope "$SCOPE" --arg models "$MODELS" '
+          ($models | split(" ") | map(select(length > 0))) as $enabled |
           if $id == "" then
-            .models[], (.fixtures // [])[]
+            (.models[], (.fixtures // [])[])
+            | select(
+                (.opt_in // "") == "" or
+                $scope == "nightly" or
+                (.opt_in as $alias | .id as $cid | $enabled | index($alias) != null or index($cid) != null)
+              )
           else
-            .models[] | select(.id == $id)
+            (.models[], (.fixtures // [])[]) | select(.id == $id)
           end
         ' docs/models/inventory.json)
         [[ -n $selected ]] || { echo "::error::No inventory checkpoint matched '$CHECKPOINT'." >&2; exit 1; }

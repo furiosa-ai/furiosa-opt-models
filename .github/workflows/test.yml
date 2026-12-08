@@ -6,6 +6,7 @@ on:
       ref: {type: string, required: true}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
+      models: {description: Space-separated opt-in inventory models to enable., type: string, default: ''}
       run-rust: {description: Run Rust NPU tests., type: boolean, default: true}
       run-vllm: {description: Run vLLM CPU and NPU tests., type: boolean, default: true}
       run-sglang: {description: Run SGLang CPU and NPU tests., type: boolean, default: true}
@@ -92,7 +93,7 @@ jobs:
     container:
       image: ${{ inputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
-    timeout-minutes: 90
+    timeout-minutes: ${{ (inputs.scope == 'nightly' || inputs.models != '') && 120 || 90 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -123,6 +124,7 @@ jobs:
 
       - name: Fetch checkpoints
         uses: ./.github/actions/setup/checkpoints
+        with: {scope: '${{ inputs.scope }}', models: '${{ inputs.models }}'}
 
       - name: Download Rust test archive from S3
         if: inputs.run-rust && inputs.archive-source == 's3'
@@ -165,16 +167,16 @@ jobs:
       - name: Run vLLM NPU tests
         id: vllm
         if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
-        timeout-minutes: 35
+        timeout-minutes: ${{ (inputs.scope == 'nightly' || inputs.models != '') && 60 || 35 }}
         uses: ./.github/actions/setup/python-suite
-        with: {framework: vllm, suite: npu, scope: '${{ inputs.scope }}'}
+        with: {framework: vllm, suite: npu, scope: '${{ inputs.scope }}', models: '${{ inputs.models }}'}
 
       - name: Run SGLang NPU tests
         id: sglang
         if: ${{ !cancelled() && inputs.run-sglang && steps.wheels.outcome == 'success' }}
-        timeout-minutes: 35
+        timeout-minutes: ${{ (inputs.scope == 'nightly' || inputs.models != '') && 60 || 35 }}
         uses: ./.github/actions/setup/python-suite
-        with: {framework: sglang, suite: npu, scope: '${{ inputs.scope }}'}
+        with: {framework: sglang, suite: npu, scope: '${{ inputs.scope }}', models: '${{ inputs.models }}'}
 
       - name: Verify enabled NPU suites completed
         if: ${{ !cancelled() }}

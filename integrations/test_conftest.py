@@ -721,3 +721,57 @@ def test_device_open_serializes_across_processes(tmp_path: Path) -> None:
     results = [queue.get(timeout=1), queue.get(timeout=1)]
     assert results == [(0,), (0,)]
     assert elapsed >= 0.25
+
+
+def test_opt_in_inventory_models_gate_by_session_selection(tmp_path: Path) -> None:
+    """Opt-in checkpoints skip by default and resolve under `--model <alias>` or `--all-models`."""
+    assert INVENTORY.opt_in["MiniMaxAI/MiniMax-H3"] == "h3"
+    assert INVENTORY.resolve("h3") == "MiniMaxAI/MiniMax-H3"
+    assert INVENTORY.resolve("MiniMaxAI/MiniMax-H3") == "MiniMaxAI/MiniMax-H3"
+    assert not Session().enabled("MiniMaxAI/MiniMax-H3")
+    assert Session(models=frozenset({"MiniMaxAI/MiniMax-H3"})).enabled("MiniMaxAI/MiniMax-H3")
+    assert Session(all_models=True).enabled("MiniMaxAI/MiniMax-H3")
+    assert Session().enabled("Qwen/Qwen3-0.6B")
+
+    with pytest.raises(pytest.skip.Exception, match="--model h3"):
+        _ = Session().checkpoint("MiniMaxAI/MiniMax-H3")
+
+    suite = tmp_path / "test_opt_in_probe.py"
+    _ = suite.write_text(
+        dedent(
+            """\
+            import pytest
+            from integrations.conftest import Session
+
+            def test_h3_only(pytestconfig: pytest.Config) -> None:
+                if not Session.of(pytestconfig).enabled("MiniMaxAI/MiniMax-H3"):
+                    pytest.skip("opt-in")
+
+            def test_always() -> None:
+                assert True
+            """
+        )
+    )
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-p",
+                "integrations.conftest",
+                "-o",
+                "addopts=",
+                str(suite),
+                *args,
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert "1 passed, 1 skipped" in run().stdout
+    assert "2 passed" in run("--model", "h3").stdout
+    assert "2 passed" in run("--all-models").stdout
