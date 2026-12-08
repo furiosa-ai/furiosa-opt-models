@@ -258,31 +258,24 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                     (wave, rounded),
                 )
             };
-        // Waves after the first; the whole layer's work of a domain without rows runs no trip.
-        if const { SINGLE } {
-            let mut rounded = <Self::WideRounded<Waves>>::new();
+        let setup = |context: &mut Device| {
+            let rounded = <Self::WideRounded<Waves>>::new();
             let mut queries = <Self::WideQueries<Waves>>::new();
-            // Only while the layer attends: a launch-long table on chip would hold its memory
-            // through every other module.
             let keys: Self::WideKeys = items.keys.to_dm(&mut context.tdma);
-            // Every wave's at once: a transfer queued between two histories delays the second.
             let limits: Self::WideLimits<Waves> = items.limits.to_dm(&mut context.tdma);
             to_dm(context, (&mut queries, 0));
-            let mut in_dm = history(context, 0);
-            let chain =
-                |context: &mut Device,
-                 queries: &Self::WideQueries<Waves>,
-                 in_dm: &Self::WideInDm,
-                 (wave, rounded): (usize, &mut Self::WideRounded<Waves>)| {
-                    attend(
-                        context,
-                        (shape, (&keys, &limits)),
-                        ((queries, in_dm), wave),
-                        rounded,
-                    )
-                };
+            let in_dm = history(context, 0);
+            (rounded, queries, keys, limits, in_dm)
+        };
+        if const { SINGLE } {
+            let (mut rounded, queries, keys, limits, in_dm) = setup(context);
             boundary.forward(&mut *context, env, &mut (), &mut *state);
-            chain(context, &queries, &in_dm, (0, &mut rounded));
+            attend(
+                context,
+                (shape, (&keys, &limits)),
+                ((&queries, &in_dm), 0),
+                &mut rounded,
+            );
             rounded
         } else {
             let (any, rest) = (shape.waves.min(1), shape.waves.max(1) - 1);
@@ -291,15 +284,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                     <Self::WidePartials<Columns>>::new(),
                     <Self::WideScales<Columns>>::new(),
                 );
-                let mut rounded = <Self::WideRounded<Waves>>::new();
-                let mut queries = <Self::WideQueries<Waves>>::new();
-                // Only while the layer attends: a launch-long table on chip would hold its memory
-                // through every other module.
-                let keys: Self::WideKeys = items.keys.to_dm(&mut context.tdma);
-                // Every wave's at once: a transfer queued between two histories delays the second.
-                let limits: Self::WideLimits<Waves> = items.limits.to_dm(&mut context.tdma);
-                to_dm(context, (&mut queries, 0));
-                let mut in_dm = history(context, 0);
+                let (mut rounded, mut queries, keys, limits, mut in_dm) = setup(context);
                 let chain =
                     |context: &mut Device,
                      queries: &Self::WideQueries<Waves>,

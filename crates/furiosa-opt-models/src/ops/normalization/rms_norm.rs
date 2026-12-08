@@ -297,50 +297,17 @@ where
         device: &mut Device,
         input: &HbmTensor<D, Chips, m![R, Width]>,
     ) -> Self::Output {
-        type T<Width> = Symbol<TileRows<Width, VECTORS>>;
-        let tiles = const {
-            assert!(
-                R::SIZE.is_multiple_of(TileRows::<Width, VECTORS>::SIZE),
-                "rows come in whole tiles"
-            );
-            R::SIZE / TileRows::<Width, VECTORS>::SIZE
-        };
-        let to_dm = |device: &mut Device,
-                     at: usize,
-                     tile: &mut Tile<D, R, Width, VECTORS, Chips>| {
-            input
-                .view()
-                .tile::<m![R / ({ T<Width> })], 1, m![R / ({ T<Width> }) = 1 # (R / ({ T<Width> })), R % ({ T<Width> }), Width]>(at)
-                .to_dm_view(&mut device.tdma, tile.view_mut());
-        };
-        let mut output = HbmTensor::new();
-        let mut store = |device: &mut Device,
-                         tile: &Tile<bf16, R, Width, VECTORS, Chips>,
-                         at: usize| {
-            tile.view().to_hbm_view(
-                &mut device.tdma,
-                output
-                    .view_mut()
-                    .tile::<m![R / ({ T<Width> })], 1, m![R / ({ T<Width> }) = 1 #{!} (R / ({ T<Width> })), R % ({ T<Width> }), Width]>(at),
-            );
-        };
-        let weight: Tile<bf16, R, Width, VECTORS, Chips> =
-            self.weight.tensor().view().to_dm(&mut device.tdma);
-        let weight = device
-            .sub
-            .begin(weight.view())
-            .fetch::<m![{ TilePart<Width, VECTORS> } / 16], m![Width % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
-            .to_vrf::<TilePart<Width, VECTORS>>();
-        let normalize =
-            |device: &mut Device,
-             rows: &Tile<D, R, Width, VECTORS, Chips>,
-             normalized: &mut Tile<bf16, R, Width, VECTORS, Chips>| {
+        let weight = super::tile_feature::<R, Width, VECTORS, Chips>(device, self.weight.tensor());
+        super::tile_loop::<D, R, Width, VECTORS, Chips>(
+            device,
+            input,
+            |device, rows, normalized| {
                 let mean: DmTensor<
                 f32,
                 Chips,
-                m![R % ({ Symbol<TileRows<Width, VECTORS>> }) / ({ Symbol<Lines<Width, VECTORS>> })],
+                m![
+                    R % ({ Symbol<TileRows<Width, VECTORS>> }) / ({ Symbol<Lines<Width, VECTORS>> })
+                ],
                 m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
                 m![1 # 8],
             > = Squares::<
@@ -365,33 +332,8 @@ where
                         .to_vrf::<m![1 # 8]>();
                 Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
                     .commit_view(normalized.view_mut());
-            };
-        let (mut first, mut second): (
-            Tile<D, R, Width, VECTORS, Chips>,
-            Tile<D, R, Width, VECTORS, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
-        let (mut kept, mut held): (
-            Tile<bf16, R, Width, VECTORS, Chips>,
-            Tile<bf16, R, Width, VECTORS, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
-        to_dm(&mut *device, 0, &mut first);
-        if const { R::SIZE / TileRows::<Width, VECTORS>::SIZE > 1 } {
-            to_dm(&mut *device, 1, &mut second);
-        }
-        for pair in 0..tiles / 2 {
-            let at = 2 * pair;
-            normalize(&mut *device, &first, &mut kept);
-            to_dm(&mut *device, (at + 2).min(tiles - 1), &mut first);
-            store(&mut *device, &kept, at);
-            normalize(&mut *device, &second, &mut held);
-            to_dm(&mut *device, (at + 3).min(tiles - 1), &mut second);
-            store(&mut *device, &held, at + 1);
-        }
-        if const { R::SIZE / TileRows::<Width, VECTORS>::SIZE % 2 == 1 } {
-            normalize(&mut *device, &first, &mut kept);
-            store(&mut *device, &kept, tiles - 1);
-        }
-        output
+            },
+        )
     }
 }
 

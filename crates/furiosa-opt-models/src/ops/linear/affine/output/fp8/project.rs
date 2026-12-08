@@ -1,6 +1,6 @@
+use super::channel_project::{exchange, input_rows, sum_halves};
 use super::*;
 use crate::Op;
-use crate::ops::linear::affine::output;
 
 /// A launch's attended rows in HBM: `Groups` query heads of `Head` features for each of `KvHeads`.
 type Attended<Reach, KvHeads, Groups, Head> =
@@ -187,24 +187,18 @@ where
             Live<(), Capacity>,
         ),
     ) -> Self::Output {
-        type Rows = Span;
         let rows = tile.rows();
         let staged = &landed.staged;
         if landed.step < 1 {
-            const { assert!(KvHeads::SIZE * Groups::SIZE * Head::SIZE == QWidth::SIZE) };
-            // SAFETY: QWidth is the same contiguous KV-head, query-group and head product.
-            let attended: HbmTensor<bf16, Chip, m![Reach, QWidth]> =
-                unsafe { attended.view().alias() };
-            landed.first = Some(Op::forward(
-                &ToDm::<Hidden>(PhantomData),
-                &mut *context,
-                output::ToDm::<QWidth, Rows, Reach> {
-                    attended: &attended,
-                    start: tile.start(),
-                    live: (tile.count::<crate::tensor::axis::Rows<128>>(), tile.rows()),
-                    capacity: PhantomData,
-                },
-            ));
+            landed.first = Some(input_rows::<
+                Hidden,
+                QWidth,
+                Capacity,
+                Reach,
+                KvHeads,
+                Groups,
+                Head,
+            >(context, attended, tile));
             landed.step = 1;
             return Poll::Pending;
         }
@@ -223,7 +217,6 @@ where
                 );
                 let (whole, tail) = (waves / 4, waves % 4);
                 let first = (whole + 3) / 4;
-                // One pass of eight rows when no whole block exists.
                 let single = if whole < 1 { 1 } else { 0 };
                 let mut partial = tiles::Partial::new();
                 if first > 0 {
@@ -263,94 +256,13 @@ where
                         ),
                     );
                 }
-                let scales = Op::forward(
-                    &scale::Gather::<m![16]>(PhantomData),
-                    &mut *context,
-                    &scales,
-                );
-                let partial = Op::forward(
-                    &scale::Rescale,
-                    &mut *context,
-                    (&partial, (&scales, channels), waves),
-                );
-                let half = |context: &mut Device, indices| -> tiles::Half<Hidden, QWidth, Rows> {
-                    partial
-                        .view()
-                        .asymmetric_cluster_slice::<m![Rows % (Rows / 4) / 64], _>(
-                            &mut context.sub,
-                            indices,
-                        )
-                };
-                let (send, own) = (half(context, &[1, 0]), half(context, &[0, 1]));
-                let few = if rows < 65 { 1 } else { 0 };
-                let mut received = tiles::Half::new();
-                for wave in 0..waves * few {
-                    send.view()
-                        .tile::<m![Rows % 64 / 8], 1, m![
-                            Rows % 64 / 8 = 1 # 8,
-                            Rows / (Rows / 4),
-                            Rows % 8,
-                            Hidden % 16
-                        ]>(wave)
-                        .cluster_swap()
-                        .to_dm_view(
-                            &mut context.tdma,
-                            received.view_mut().tile::<m![Rows % 64 / 8], 1, m![
-                                Rows % 64 / 8 = 1 #{!} 8,
-                                Rows / (Rows / 4),
-                                Rows % 8,
-                                Hidden % 16
-                            ]>(wave),
-                        );
-                }
-                let whole = (rows / 129).min(1);
-                for _ in 0..(rows / 65).min(1) * if whole < 1 { 1 } else { 0 } {
-                    send.view()
-                        .tile::<m![Rows % 64 / 32], 1, m![
-                            Rows % 64 / 32 = 1 # 2,
-                            Rows % 32 / 8,
-                            Rows / (Rows / 4),
-                            Rows % 8,
-                            Hidden % 16
-                        ]>(0)
-                        .cluster_swap()
-                        .to_dm_view(
-                            &mut context.tdma,
-                            received.view_mut().tile::<m![Rows % 64 / 32], 1, m![
-                                Rows % 64 / 32 = 1 #{!} 2,
-                                Rows % 32 / 8,
-                                Rows / (Rows / 4),
-                                Rows % 8,
-                                Hidden % 16
-                            ]>(0),
-                        );
-                }
-                for _ in 0..whole {
-                    send.view()
-                        .cluster_swap()
-                        .to_dm_view(&mut context.tdma, received.view_mut());
-                }
-                landed.second = Some((own, received, waves));
+                landed.second = Some(exchange::<Hidden, QWidth, bf16, f32, m![16]>(
+                    context, &partial, &scales, channels, rows, waves,
+                ));
             }
             return Poll::Pending;
         }
         landed.step = 0;
-        let mut summed = tiles::Half::<Hidden, QWidth, Rows>::new();
-        if let Some((own, received, waves)) = landed.second.take() {
-            let (small, big) = ((rows + 767) / 512 % 2, (rows + 255) / 512);
-            Add::of::<
-                m![Rows % 64 / 8, Rows / (Rows / 4)],
-                m![Rows % 8, Hidden % 16 / 8],
-                m![Hidden % 8],
-                Term,
-                _,
-                _,
-                _,
-                _,
-            >(&mut *context, (&own, &received))
-            .commit_prefix::<m![Rows % 64 / 8], _, _>(summed.view_mut(), waves * small + 8 * big);
-        }
-        // SAFETY: each cluster owns its physical row half in order.
-        Poll::Ready(unsafe { summed.reshape() })
+        Poll::Ready(sum_halves(context, landed.second.take(), rows))
     }
 }
