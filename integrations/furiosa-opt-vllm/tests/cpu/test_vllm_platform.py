@@ -35,7 +35,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
 import furiosa_opt_engine as engine
-from furiosa_opt_vllm import offload
+from furiosa_opt_vllm import offload, transfer
 from furiosa_opt_vllm.additional import Placement, Section
 from furiosa_opt_vllm.admission import Draft, Method, Refused, quantization
 from furiosa_opt_vllm.platform import FuriosaPlatform
@@ -431,6 +431,62 @@ def test_offloads_through_the_rngd_connector(
     assert transfer.kv_connector_extra_config == {"cpu_bytes_to_use": 1 << 30, **options}
 
 
+def consumer(role: str = "kv_consumer") -> KVTransferConfig:
+    """A transfer config naming the plugin's transfer connector, in `role`."""
+    return KVTransferConfig(
+        kv_connector="RNGDTransferConnector",
+        kv_connector_module_path=transfer.__name__,
+        kv_role=role,  # pyright: ignore[reportArgumentType]
+    )
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_receives_through_the_rngd_transfer_connector(served: Path) -> None:
+    """Naming the plugin's transfer connector as a consumer makes vLLM's factory build it."""
+    arguments = EngineArgs(
+        model=str(served), dtype="bfloat16", skip_tokenizer_init=True, kv_transfer_config=consumer()
+    )
+    config = arguments.create_engine_config().kv_transfer_config
+    assert config is not None
+    assert KVConnectorFactory.get_connector_class(config) is transfer.RNGDTransferConnector
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(
+    ("ignored", "option", "requirement"),
+    [
+        (
+            Ignored(kv_transfer_config=consumer("kv_producer")),
+            "kv_role",
+            "receives prefilled prompts through RNGDTransferConnector: kv_role=kv_consumer",
+        ),
+        (
+            Ignored(kv_transfer_config=consumer(), kv_offloading_size=1),
+            "kv_offloading_size",
+            "receives prefilled prompts through RNGDTransferConnector without "
+            + "--kv-offloading-size: one connector serves the cache",
+        ),
+        (
+            Ignored(kv_transfer_config=consumer(), data_parallel_size=2),
+            "data_parallel_size",
+            "receives prefilled prompts at data_parallel_size=1: one worker exports the cache",
+        ),
+        (
+            Ignored(kv_transfer_config=consumer(), enable_sleep_mode=True),
+            "enable_sleep_mode",
+            "receives prefilled prompts without sleep mode, which frees the cache a producer fills",
+        ),
+    ],
+    ids=["producer", "offloading", "dp", "sleep"],
+)
+def test_refuses_transfer(ignored: Ignored, option: str, requirement: str, served: Path) -> None:
+    """Startup refuses the settings under which no producer can fill the engine cache, naming the
+    option and the reason."""
+    arguments = EngineArgs(model=str(served), dtype="bfloat16", skip_tokenizer_init=True, **ignored)
+    refusal = refused(arguments)
+    assert (refusal.option, refusal.requirement) == (option, requirement)
+
+
 # The refusals that name a single worker's ranks.
 RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
 
@@ -454,7 +510,8 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
             Ignored(kv_transfer_config=connector("RNGDOffloadingConnector", "example.offloading")),
             "kv_transfer_config",
             "serves no KV connector but RNGDOffloadingConnector, which --kv-offloading-size "
-            + "selects",
+            + "selects, and RNGDTransferConnector of furiosa_opt_vllm.transfer, a disaggregated "
+            + "prefill's consumer",
         ),
         (
             Ignored(

@@ -12,6 +12,7 @@ from furiosa_opt_vllm.generation import sequence
 from furiosa_opt_vllm.multimodal import Media
 from furiosa_opt_vllm.offload import RNGDOffloadingConnector
 from furiosa_opt_vllm.runner import Runner
+from furiosa_opt_vllm.transfer import RNGDTransferConnector
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -40,9 +41,10 @@ class FuriosaModelRunner(Runner):
         if not has_kv_transfer_group():
             return
         connector = get_kv_transfer_group()
-        # The platform admits only the offloading connector, for the cache of a decoder the engine
-        # holds.
-        assert isinstance(connector, RNGDOffloadingConnector) and self.cache is not None
+        # The platform admits only the offloading connector and the transfer connector, each for
+        # the cache of a decoder the engine holds.
+        assert isinstance(connector, RNGDOffloadingConnector | RNGDTransferConnector)
+        assert self.cache is not None
         assert isinstance(self.model, Decoder) and self.model.model is not None
         connector.register(self.cache, self.model.model.chips)
         # vLLM's attention layers, which the engine replaces, hold no cache tensors to register.

@@ -57,6 +57,9 @@ CACHE_DTYPES: Final[Mapping[str, str | None]] = MappingProxyType(
 # The KV connector `--kv-offloading-size` selects, by the class and module vLLM's factory loads.
 CONNECTOR: Final = "RNGDOffloadingConnector"
 CONNECTOR_MODULE: Final = "furiosa_opt_vllm.offload"
+# The KV connector of a disaggregated prefill's consumer, which `--kv-transfer-config` names.
+TRANSFER: Final = "RNGDTransferConnector"
+TRANSFER_MODULE: Final = "furiosa_opt_vllm.transfer"
 
 
 @final
@@ -88,6 +91,12 @@ def offload(config: VllmConfig) -> None:
     from vllm.config import KVTransferConfig
 
     cache = config.cache_config
+    if transferring(config) and cache.kv_offloading_size is not None:
+        raise Refused(
+            "kv_offloading_size",
+            f"receives prefilled prompts through {TRANSFER} without --kv-offloading-size: one "
+            + "connector serves the cache",
+        )
     if (
         cache.kv_offloading_size is None
         or cache.kv_offloading_backend != "native"
@@ -112,6 +121,16 @@ class Offloading:
     cpu_spec: bool
     canonical_layout: bool
     load_failure_policy: Literal["recompute", "fail"]
+
+
+def transferring(config: VllmConfig) -> bool:
+    """Whether `config` receives prefilled prompts through `TRANSFER`."""
+    transfer = config.kv_transfer_config
+    return (
+        transfer is not None
+        and transfer.kv_connector == TRANSFER
+        and transfer.kv_connector_module_path == TRANSFER_MODULE
+    )
 
 
 def offloading(config: VllmConfig) -> Offloading | None:
@@ -269,8 +288,51 @@ CONTRACTS: Final = (
                 c.kv_transfer_config.kv_connector == CONNECTOR
                 and c.kv_transfer_config.kv_connector_module_path == CONNECTOR_MODULE
             )
+            or transferring(c)
         ),
-        f"serves no KV connector but {CONNECTOR}, which --kv-offloading-size selects",
+        f"serves no KV connector but {CONNECTOR}, which --kv-offloading-size selects, and "
+        + f"{TRANSFER} of {TRANSFER_MODULE}, a disaggregated prefill's consumer",
+    ),
+    # The engine prefills no prompt for another instance: it receives the ones a GPU prefilled.
+    Contract(
+        "kv_role",
+        lambda c: (
+            not transferring(c)
+            or (c.kv_transfer_config is not None and c.kv_transfer_config.kv_role == "kv_consumer")
+        ),
+        f"receives prefilled prompts through {TRANSFER}: kv_role=kv_consumer",
+    ),
+    # A producer writes into the cache storage of one chip, which one worker exports.
+    Contract(
+        "tensor_parallel_size",
+        lambda c: not transferring(c) or c.parallel_config.tensor_parallel_size == 1,
+        "receives prefilled prompts at tensor_parallel_size=1: a producer fills one chip's cache",
+    ),
+    Contract(
+        "pipeline_parallel_size",
+        lambda c: not transferring(c) or c.parallel_config.pipeline_parallel_size == 1,
+        "receives prefilled prompts at pipeline_parallel_size=1: one worker exports the cache",
+    ),
+    Contract(
+        "data_parallel_size",
+        lambda c: not transferring(c) or c.parallel_config.data_parallel_size == 1,
+        "receives prefilled prompts at data_parallel_size=1: one worker exports the cache",
+    ),
+    Contract(
+        "kv_transfer_config",
+        lambda c: not transferring(c) or engine_cache(c.model_config),
+        "receives the attention cache of a decoder, not recurrent state or encoder memory",
+    ),
+    Contract(
+        "kv_transfer_config",
+        lambda c: not transferring(c) or not c.is_mm_encoder_only,
+        "receives the attention cache of a decoder, which an encoder-only instance does not run",
+    ),
+    # Sleep mode frees the cache storage whose export the NIC holds.
+    Contract(
+        "enable_sleep_mode",
+        lambda c: not transferring(c) or not (c.model_config and c.model_config.enable_sleep_mode),
+        "receives prefilled prompts without sleep mode, which frees the cache a producer fills",
     ),
     Contract(
         "kv_connector_extra_config",
