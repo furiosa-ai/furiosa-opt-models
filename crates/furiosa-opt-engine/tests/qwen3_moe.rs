@@ -46,15 +46,15 @@ fn sizes_read_their_published_configs() {
     for (error, reason) in [
         (
             Size::<"30B-A3B">::parse(&large).map(drop).unwrap_err(),
-            "hidden_size: 4096, the size 30B-A3B holds 2048",
+            "hidden_size: found 4096, compiled 2048",
         ),
         (
             Size::<"235B-A22B">::parse(&small).map(drop).unwrap_err(),
-            "hidden_size: 2048, the size 235B-A22B holds 4096",
+            "hidden_size: found 2048, compiled 4096",
         ),
     ] {
         let refusal = (error.kind(), error.to_string());
-        assert_eq!(refusal, (io::ErrorKind::InvalidData, reason.into()));
+        assert_eq!(refusal, (io::ErrorKind::Unsupported, reason.into()));
     }
 }
 
@@ -67,98 +67,98 @@ fn size_refuses_what_it_does_not_serve() {
         (
             "moe_intermediate_size",
             json!(1536),
-            InvalidData,
-            "moe_intermediate_size: 1536, the size 30B-A3B holds 768",
+            Unsupported,
+            "moe_intermediate_size: found 1536, compiled 768",
         ),
         (
             "num_hidden_layers",
             json!(94),
-            InvalidData,
-            "num_hidden_layers: 94, the size 30B-A3B holds 48",
+            Unsupported,
+            "num_hidden_layers: found 94, compiled 48",
         ),
         (
             "num_key_value_heads",
             json!(8),
-            InvalidData,
-            "num_key_value_heads: 8, the size 30B-A3B holds 4",
+            Unsupported,
+            "num_key_value_heads: found 8, compiled 4",
         ),
         (
             "num_attention_heads",
             json!(64),
-            InvalidData,
-            "num_attention_heads: 64, the size 30B-A3B holds 32",
+            Unsupported,
+            "num_attention_heads: found 64, compiled 32",
         ),
         (
             "head_dim",
             json!(64),
-            InvalidData,
-            "head_dim: 64, the size 30B-A3B holds 128",
+            Unsupported,
+            "head_dim: found 64, compiled 128",
         ),
         (
             "num_experts",
             json!(64),
-            InvalidData,
-            "num_experts: 64, the size 30B-A3B holds 128",
+            Unsupported,
+            "num_experts: found 64, compiled 128",
         ),
         (
             "num_experts_per_tok",
             json!(4),
-            InvalidData,
-            "num_experts_per_tok: 4, the size 30B-A3B holds 8",
+            Unsupported,
+            "num_experts_per_tok: found 4, compiled 8",
         ),
         (
             "vocab_size",
             json!(152064),
-            InvalidData,
-            "vocab_size: 152064, the size compiles 151936 rows",
+            Unsupported,
+            "vocab_size: found 152064, compiled maximum 151936",
         ),
         (
             "vocab_size",
             json!(0),
             InvalidData,
-            "vocab_size: 0, the size compiles 151936 rows",
+            "vocab_size: invalid value: integer `0`, expected a nonzero usize",
         ),
         (
             "rms_norm_eps",
             json!(1e-5),
-            InvalidData,
-            "rms_norm_eps: 0.00001, another than the size's",
+            Unsupported,
+            "rms_norm_eps: found 1e-5, compiled 1e-6",
         ),
         (
             "tie_word_embeddings",
             json!(true),
-            InvalidData,
-            "tie_word_embeddings: true, the size ties: false",
+            Unsupported,
+            "tie_word_embeddings: found true, compiled false",
         ),
         (
             "max_position_embeddings",
             json!(131072),
             Unsupported,
-            "max_position_embeddings: past the compiled context of 40960",
+            "max_position_embeddings: found 131072, compiled maximum 40960",
         ),
         (
             "hidden_act",
             json!("gelu"),
             Unsupported,
-            "hidden_act: Qwen3 MoE's experts gate with SiLU",
+            r#"hidden_act: found "gelu", compiled "silu""#,
         ),
         (
             "norm_topk_prob",
             json!(false),
             Unsupported,
-            "norm_topk_prob: Qwen3 MoE renormalizes the selected experts' probabilities",
+            "norm_topk_prob: found false, compiled true",
         ),
         (
             "mlp_only_layers",
             json!([0]),
             Unsupported,
-            "mlp_only_layers: every Qwen3 MoE layer is sparse",
+            "mlp_only_layers: found [0], compiled []",
         ),
         (
             "decoder_sparse_step",
             json!(2),
             Unsupported,
-            "decoder_sparse_step: every Qwen3 MoE layer is sparse",
+            "decoder_sparse_step: found 2, compiled 1",
         ),
         (
             "rope_scaling",
@@ -170,13 +170,13 @@ fn size_refuses_what_it_does_not_serve() {
             "use_sliding_window",
             json!(true),
             Unsupported,
-            "use_sliding_window: Qwen3 MoE attends the whole history",
+            "use_sliding_window: found true, compiled false",
         ),
         (
             "attention_bias",
             json!(true),
             Unsupported,
-            "attention_bias: Qwen3 MoE projects without biases",
+            "attention_bias: found true, compiled false",
         ),
     ];
     for (field, value, kind, reason) in cases {

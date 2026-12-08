@@ -189,12 +189,15 @@ pub fn parse<S: Family>(config: &Value) -> io::Result<()> {
 /// size's own config, with both values.
 pub fn refuses_by_difference(error: &io::Error, config: &Value, own: &Value) {
     let reason = error.to_string();
-    let text = |value: &Value| value.as_str().map_or(value.to_string(), str::to_owned);
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), |s| format!("{s:?}"))
+    };
     let field = reason
         .split_once(": ")
         .map_or(reason.as_str(), |(field, _)| field);
     let (found, held) = (text(&config[field]), text(&own[field]));
     assert_ne!(found, held, "{reason}");
-    let named = reason.starts_with(&format!("{field}: {found}, ")) && reason.ends_with(&held);
-    assert!(named, "{reason}");
+    assert_eq!(reason, format!("{field}: found {found}, compiled {held}"));
 }
