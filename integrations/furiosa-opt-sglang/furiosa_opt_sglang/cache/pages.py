@@ -78,4 +78,4 @@ class Pages:
             raise RuntimeError(RELEASED)
         # PyTorch exposes its named dtypes through an untyped module lookup.
         dtype = cast("torch.dtype", getattr(torch, decoder.model.kv_cache))
-        return cls(decoder.pool, decoder.layers, decoder.model.parallel, dtype, heads, width)
+        return cls(decoder.pool, decoder.layers, decoder.model.chips, dtype, heads, width)

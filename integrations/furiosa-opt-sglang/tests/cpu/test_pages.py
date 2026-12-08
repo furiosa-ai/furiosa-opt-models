@@ -45,6 +45,24 @@ def test_pages_reject_a_directly_constructed_mismatched_layout() -> None:
         Pages(invalid_pool, *fields)
 
 
+def test_pages_parse_uses_engine_decoder_chip_count() -> None:
+    """Parsed SGLang pages use the engine decoder's public chip-count property."""
+    import torch
+
+    from furiosa_opt_sglang.cache.pages import Pages
+
+    decoder = SimpleNamespace(
+        model=SimpleNamespace(kv_cache="bfloat16", chips=2),
+        pool=SimpleNamespace(block=16, bytes=1024),
+        layers=range(3),
+    )
+
+    pages = Pages.parse(decoder, heads=2, width=8)
+
+    assert pages.chips == 2
+    assert pages.dtype is torch.bfloat16
+
+
 @pytest.mark.parametrize(
     ("pool", "layers", "message"),
     [
