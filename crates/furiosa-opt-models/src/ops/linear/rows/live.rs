@@ -1,9 +1,9 @@
 //! Row contractions over checked contiguous prefixes or runtime intervals of a tiled gather.
 
-use super::tiled::{Pending, Strided};
+use super::tiled::{Pending, Strided, trips_into};
 use super::{
-    B, Bs, Hr, InDm, Ks, Lines, Offset, Passes, Projection, Register, Result, Rounding, RowBlock,
-    Sink, Slab, Source,
+    Bs, InDm, Lines, Offset, Passes, Projection, Register, Result, Rounding, RowBlock, Sink, Slab,
+    Source, fill,
 };
 use crate::ops::collective::{Owners, Pieces, TileRows, Tiled};
 use crate::tensor::live::{BlockPrefix, Live};
@@ -51,12 +51,6 @@ where
             let offsets = self.bias.pass(device, pass);
             let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
             let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-            let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
-                device.sub.begin(landed.view())
-                    .fetch::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-                    .collect::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-                    .to_trf()
-            };
             let last = blocks - 1;
             let register = fill(device, &first);
             Bias::contract(device, (&slab, &offsets), &register, &mut kept);
@@ -492,71 +486,6 @@ impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D
     }
 }
 
-/// The reference's fixed paired schedule for a full or head tile. Its final result remains
-/// in caller-owned storage so runtime tile selection does not merge tensor ownership.
-fn trips_into<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contract, Store>(
-    device: &mut Device,
-    (rows, place, _): (&S, Place, PhantomData<Blocks>),
-    (first, second): (&mut InDm<I, O, R, Chips, LE>, &mut InDm<I, O, R, Chips, LE>),
-    last: &mut Result<D, I, O, R, Chips, RE>,
-    pending: P,
-    mut next: Next,
-    mut contract: Contract,
-    store: &mut Store,
-) where
-    Blocks: M,
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    D: Scalar,
-    LE: M,
-    RE: M,
-    S: Source<I, O, R, Chips, Order = LE>,
-    Place: Fn(usize) -> usize,
-    P: Pending<D, I, O, R, Chips, RE>,
-    Next: FnMut(&mut Device, usize, &mut InDm<I, O, R, Chips, LE>),
-    Contract: FnMut(&mut Device, &Register<I, O, R, Chips>, &mut Result<D, I, O, R, Chips, RE>),
-    Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
-{
-    let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
-        device.sub.begin(landed.view())
-            .fetch::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .collect::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .to_trf()
-    };
-    let blocks = Blocks::SIZE;
-    let mut other: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-    let (kept, held) = if const { Blocks::SIZE % 2 == 1 } {
-        (last, &mut other)
-    } else {
-        (&mut other, last)
-    };
-    let end = blocks - 1;
-    let register = fill(device, first);
-    contract(device, &register, kept);
-    pending.store(device, store);
-    rows.to_dm(device, 2.min(end), first);
-    for pair in 0..end / 2 {
-        let block = 2 * pair + 1;
-        let register = fill(device, second);
-        contract(device, &register, held);
-        rows.to_dm(device, (block + 2).min(end), second);
-        store(device, kept, place(block - 1));
-        let register = fill(device, first);
-        contract(device, &register, kept);
-        rows.to_dm(device, (block + 3).min(end), first);
-        store(device, held, place(block));
-    }
-    if const { Blocks::SIZE % 2 == 0 } {
-        let register = fill(device, second);
-        contract(device, &register, held);
-        store(device, kept, place(end - 1));
-    }
-    next(device, 0, first);
-    next(device, 1, second);
-}
-
 /// Contract a nonempty bounded run into fixed destinations. The final result stays in `last`
 /// for the following run to store; intermediate results alternate while stores overlap compute.
 fn trips_partial<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contract, Store>(
@@ -584,12 +513,6 @@ fn trips_partial<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contract,
     Contract: FnMut(&mut Device, &Register<I, O, R, Chips>, &mut Result<D, I, O, R, Chips, RE>),
     Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
 {
-    let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
-        device.sub.begin(landed.view())
-            .fetch::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .collect::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .to_trf()
-    };
     let blocks = blocks.min(Blocks::SIZE);
     let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
     let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();

@@ -9,7 +9,7 @@
 use core::marker::PhantomData;
 
 use super::{
-    B, Blocked, Bs, Cluster, Hr, InDm, Ks, Lines, Np, Offset, Parts, Passes, Projection, Register,
+    B, Blocked, Bs, Cluster, Hr, InDm, Lines, Np, Offset, Parts, Passes, Projection, Register,
     Result, Rounding, RowBlock, Rows, Sink, Slab, Source,
 };
 use crate::ops::collective::{Owners, Pieces, TileRows, Tiled};
@@ -293,6 +293,65 @@ impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D
     }
 }
 
+/// Blocks `0..Blocks` of `rows`, blocks 0 and 1 landed in `first` and `second`, writing the
+/// final result into caller-owned `last` so runtime tile selection does not merge tensor ownership.
+pub(super) fn trips_into<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contract, Store>(
+    device: &mut Device,
+    (rows, place, _): (&S, Place, PhantomData<Blocks>),
+    (first, second): (&mut InDm<I, O, R, Chips, LE>, &mut InDm<I, O, R, Chips, LE>),
+    last: &mut Result<D, I, O, R, Chips, RE>,
+    pending: P,
+    mut next: Next,
+    mut contract: Contract,
+    store: &mut Store,
+) where
+    Blocks: M,
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    D: Scalar,
+    LE: M,
+    RE: M,
+    S: Source<I, O, R, Chips, Order = LE>,
+    Place: Fn(usize) -> usize,
+    P: Pending<D, I, O, R, Chips, RE>,
+    Next: FnMut(&mut Device, usize, &mut InDm<I, O, R, Chips, LE>),
+    Contract: FnMut(&mut Device, &Register<I, O, R, Chips>, &mut Result<D, I, O, R, Chips, RE>),
+    Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
+{
+    let end = Blocks::SIZE - 1;
+    // Two results, so that a block contracts while the block before it is stored.
+    let mut other: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+    let (kept, held) = if const { Blocks::SIZE % 2 == 1 } {
+        (last, &mut other)
+    } else {
+        (&mut other, last)
+    };
+    let register = super::fill(device, first);
+    contract(device, &register, kept);
+    pending.store(device, store);
+    rows.to_dm(device, 2.min(end), first);
+    for pair in 0..end / 2 {
+        let block = 2 * pair + 1;
+        let register = super::fill(device, second);
+        contract(device, &register, held);
+        rows.to_dm(device, (block + 2).min(end), second);
+        store(device, kept, place(block - 1));
+        let register = super::fill(device, first);
+        contract(device, &register, kept);
+        rows.to_dm(device, (block + 3).min(end), first);
+        store(device, held, place(block));
+    }
+    if const { Blocks::SIZE % 2 == 0 } {
+        let register = super::fill(device, second);
+        contract(device, &register, held);
+        store(device, kept, place(end - 1));
+    }
+    next(device, 0, first);
+    next(device, 1, second);
+}
+
 /// Blocks `0..Blocks` of `rows`, blocks 0 and 1 landed in `first` and `second`: each block fills
 /// while the one before it contracts, and is stored at its block of the rows (`place`) while the
 /// one after it contracts. `pending` is stored once the first contraction is issued, and once the
@@ -300,11 +359,11 @@ impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D
 /// and the last result, not yet stored, with its block of the rows.
 pub(super) fn trips<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contract, Store>(
     device: &mut Device,
-    (rows, place, _): (&S, Place, PhantomData<Blocks>),
+    (rows, place, blocks): (&S, Place, PhantomData<Blocks>),
     (mut first, mut second): (InDm<I, O, R, Chips, LE>, InDm<I, O, R, Chips, LE>),
     pending: P,
-    mut next: Next,
-    mut contract: Contract,
+    next: Next,
+    contract: Contract,
     store: &mut Store,
 ) -> (
     (InDm<I, O, R, Chips, LE>, InDm<I, O, R, Chips, LE>),
@@ -326,41 +385,16 @@ where
     Contract: FnMut(&mut Device, &Register<I, O, R, Chips>, &mut Result<D, I, O, R, Chips, RE>),
     Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
 {
-    let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
-        device.sub.begin(landed.view())
-            .fetch::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .collect::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .to_trf()
-    };
-    let last = Blocks::SIZE - 1;
-    // Two results, so that a block contracts while the block before it is stored.
-    let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-    let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-    let register = fill(device, &first);
-    contract(device, &register, &mut kept);
-    pending.store(device, store);
-    rows.to_dm(device, 2.min(last), &mut first);
-    for pair in 0..last / 2 {
-        let block = 2 * pair + 1;
-        let next = fill(device, &second);
-        contract(device, &next, &mut held);
-        rows.to_dm(device, (block + 2).min(last), &mut second);
-        store(device, &kept, place(block - 1));
-        let register = fill(device, &first);
-        contract(device, &register, &mut kept);
-        rows.to_dm(device, (block + 3).min(last), &mut first);
-        store(device, &held, place(block));
-    }
-    if const { Blocks::SIZE % 2 == 0 } {
-        let register = fill(device, &second);
-        contract(device, &register, &mut held);
-        store(device, &kept, place(last - 1));
-        next(device, 0, &mut first);
-        next(device, 1, &mut second);
-        ((first, second), (held, place(last)))
-    } else {
-        next(device, 0, &mut first);
-        next(device, 1, &mut second);
-        ((first, second), (kept, place(last)))
-    }
+    let mut last: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+    trips_into(
+        device,
+        (rows, &place, blocks),
+        (&mut first, &mut second),
+        &mut last,
+        pending,
+        next,
+        contract,
+        store,
+    );
+    ((first, second), (last, place(Blocks::SIZE - 1)))
 }

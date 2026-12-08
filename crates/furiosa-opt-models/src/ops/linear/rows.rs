@@ -15,7 +15,7 @@ use core::marker::PhantomData;
 use super::Matrix;
 use super::kernel::{Contraction, Rounded, Tiling, Unrounded};
 use crate::Op;
-use crate::specialize::contraction;
+use crate::specialize::contraction::{self, RowConfig};
 use furiosa_opt_std::prelude::*;
 
 pub(crate) mod grouped;
@@ -70,51 +70,13 @@ pub(crate) trait Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
         Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize);
 }
 
-/// BF16 elements one register fill holds a slice: one bank, so the next fill takes the other.
-const REGISTER: usize = 16_384;
-
-#[derive(Clone, Copy)]
-struct Config {
-    /// K groups: the slices whose partials one inter-slice reduction sums.
-    parts: usize,
-    /// Outputs one slice holds after the reduction, for each of its rows.
-    kept: usize,
-    passes: usize,
-}
-
-/// The row tile of `(input, output)` at a cluster's rows of `rows`, checked against the register,
-/// slab and slice geometry so a tile that cannot hold fails to compile.
-impl Config {
-    const fn new(input: usize, output: usize, rows: usize) -> Self {
-        let (parts, kept, passes) = contraction::row_tile(input, output, contraction::half(rows));
-        let tiling = Config {
-            parts,
-            kept,
-            passes,
-        };
-        let chunk = input / parts;
-        let outputs = tiling.outputs(rows);
-        assert!(input.is_multiple_of(parts) && chunk.is_multiple_of(4));
-        assert!(contraction::half(rows) * chunk <= REGISTER);
-        assert!(kept.is_multiple_of(8) && outputs * chunk * 2 <= contraction::SLAB);
-        assert!(256 / parts * outputs * passes == output);
-        tiling
-    }
-
-    /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a
-    /// slice.
-    const fn outputs(self, rows: usize) -> usize {
-        self.parts / (contraction::half(rows) / 8) * self.kept
-    }
-}
-
 /// Features of one K group.
 #[derive(Clone, Debug)]
 pub(crate) struct Chunked<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Chunked<I, O, R> {
     const NAME: Ident = Ident::new("RowChunk");
-    const SIZE: usize = I::SIZE / Config::new(I::SIZE, O::SIZE, R::SIZE).parts;
+    const SIZE: usize = I::SIZE / RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts;
 }
 
 /// Each slice keeps its output group's outputs over one K group; tile `at` is pass `at`.
@@ -144,7 +106,7 @@ pub(crate) struct SliceOutputs<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for SliceOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowSliceOutputs");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).outputs(R::SIZE);
+    const SIZE: usize = RowConfig::new(I::SIZE, O::SIZE, R::SIZE).outputs(R::SIZE);
 }
 
 /// Outputs a pass computes.
@@ -154,7 +116,7 @@ pub(crate) struct PassOutputs<I, O, R>(PhantomData<(I, O, R)>);
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PassOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowPassOutputs");
     const SIZE: usize = {
-        let tiling = Config::new(I::SIZE, O::SIZE, R::SIZE);
+        let tiling = RowConfig::new(I::SIZE, O::SIZE, R::SIZE);
         256 / tiling.parts * tiling.outputs(R::SIZE)
     };
 }
@@ -165,7 +127,7 @@ pub(crate) struct KeptOutputs<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for KeptOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowKeptOutputs");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).kept;
+    const SIZE: usize = RowConfig::new(I::SIZE, O::SIZE, R::SIZE).kept;
 }
 
 /// Weight passes.
@@ -174,7 +136,7 @@ pub(crate) struct Passes<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Passes<I, O, R> {
     const NAME: Ident = Ident::new("RowPasses");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).passes;
+    const SIZE: usize = RowConfig::new(I::SIZE, O::SIZE, R::SIZE).passes;
 }
 
 /// Rows a cluster holds of a block.
@@ -284,18 +246,6 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
         S: Source<I, O, R, Chips, Order = SourceOrder>,
         Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
     {
-        let fill = |device: &mut Device, in_dm: &InDm<I, O, R, Chips, SourceOrder>| {
-            device.sub.begin(in_dm.view())
-                .fetch::<
-                    m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32],
-                    m![{ B<R> } % 32 / 8, I % 4],
-                >()
-                .collect::<
-                    m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32],
-                    m![{ B<R> } % 32 / 8, I % 4],
-                >()
-                .to_trf()
-        };
         let blocks = <Bs<R> as M>::SIZE;
         let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
         let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
@@ -671,7 +621,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
             .vector_narrow_split::<m![{ Group<I, O, R> }, O % 8 / 4 % 2], m![O % 4]>()
             .vector_fp_binary(
                 FpBinaryOp::MulF(FpMulAlu::Mul0),
-                const { 1.0 / Config::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 },
+                const { 1.0 / RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 },
             )
             .vector_widen_concat::<Group<I, O, R>, m![O % 8]>()
             .vector_final()
@@ -781,4 +731,22 @@ where
             ]>(block);
         kept.view().to_hbm_view(&mut device.tdma, tile);
     }
+}
+
+fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+    device: &mut Device,
+    landed: &InDm<I, O, R, Chips, E>,
+) -> Register<I, O, R, Chips> {
+    device
+        .sub
+        .begin(landed.view())
+        .fetch::<
+            m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32],
+            m![{ B<R> } % 32 / 8, I % 4],
+        >()
+        .collect::<
+            m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32],
+            m![{ B<R> } % 32 / 8, I % 4],
+        >()
+        .to_trf()
 }
