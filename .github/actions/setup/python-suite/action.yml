@@ -69,10 +69,10 @@ runs:
           python -c 'import cv2'
         fi
 
-        flags=()
+        flags=(-v)
         if [[ $SUITE == npu ]]; then
           export HF_HUB_OFFLINE=1
-          flags=(-n 10 --max-worker-restart=0 --dist loadgroup --durations=15)
+          flags+=(-n 10 --max-worker-restart=0 --dist loadgroup --durations=15 --timeout=600)
           if [[ $SCOPE == nightly ]]; then
             flags+=(--all-models)
           fi
