@@ -113,7 +113,7 @@ def test_encoder_disaggregation_allowlist_bypasses_only_registered_architecture(
     def rejected_by_architecture(_arguments: object) -> None:
         raise ValueError(
             "Model type Gemma4UnifiedForConditionalGeneration is not supported "
-            "for encoder disaggregation."
+            "for encoder disaggregation. Supported architectures: Qwen3VL, Qwen3.5."
         )
 
     assert allow_registered_encoder_disaggregation(rejected_by_architecture, server_args) is None
