@@ -18,30 +18,56 @@ use crate::Op;
 use crate::specialize::contraction;
 use furiosa_opt_std::prelude::*;
 
-pub(crate) use live::Projection as LiveProjection;
-
 pub(crate) mod grouped;
 mod live;
 mod tiled;
 
 /// Rows projected by `weight` plus `bias`, block by block, into `Out` rows.
-pub(crate) struct Projection<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out = bf16>
-{
-    weight: &'a HbmTensor<bf16, Chips, m![O, I]>,
+pub(crate) struct Projection<
+    'a,
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Bias,
+    Out = bf16,
+    W = HbmTensor<bf16, Chips, m![O, I]>,
+> {
+    weight: &'a W,
     bias: &'a Bias,
-    rows: PhantomData<(R, Out)>,
+    rows: PhantomData<(I, O, R, Chips, Out)>,
 }
 
-impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out>
-    Projection<'a, I, O, R, Chips, Bias, Out>
+impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out, W>
+    Projection<'a, I, O, R, Chips, Bias, Out, W>
 {
-    pub(crate) const fn new(weight: &'a HbmTensor<bf16, Chips, m![O, I]>, bias: &'a Bias) -> Self {
+    pub(crate) const fn new(weight: &'a W, bias: &'a Bias) -> Self {
         Self {
             weight,
             bias,
             rows: PhantomData,
         }
     }
+}
+
+/// The storage layout determines how a row projection lands one weight slab and schedules a pass.
+pub(crate) trait Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+    fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips>;
+
+    fn pass<Bias, D, SourceOrder, SinkOrder, S, Store>(
+        &self,
+        device: &mut Device,
+        bias: &Bias,
+        pass: usize,
+        rows: &S,
+        store: Store,
+    ) where
+        Bias: Offset<I, O, R, Chips>,
+        D: Rounding,
+        SourceOrder: M,
+        SinkOrder: M,
+        S: Source<I, O, R, Chips, Order = SourceOrder>,
+        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize);
 }
 
 /// BF16 elements one register fill holds a slice: one bank, so the next fill takes the other.
@@ -236,160 +262,28 @@ type Heads<I, O, R, H> = m![
     O % ({ Symbol<H> })
 ];
 
-impl<'s, 't, I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T> Op<(&'s S, &'t mut T)>
-    for Projection<'_, I, O, R, Chips, Bias, Out>
-where
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    Bias: Offset<I, O, R, Chips>,
-    Out: Rounding,
-    SourceOrder: M,
-    SinkOrder: M,
-    S: Source<I, O, R, Chips, Order = SourceOrder>,
-    T: Sink<Out, I, O, R, Chips, Order = SinkOrder>,
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
+    for HbmTensor<bf16, Chips, m![O, I]>
 {
-    type Output = ();
-
-    fn forward(&self, device: &mut Device, (rows, output): (&'s S, &'t mut T)) {
-        for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
-            Pass::<_, Out, SinkOrder>(self, PhantomData).forward(
-                device,
-                (
-                    pass,
-                    rows,
-                    |device: &mut Device, kept: &Result<Out, I, O, R, Chips, SinkOrder>, block| {
-                        output.store(device, kept, (block, pass))
-                    },
-                ),
-            );
-        }
+    fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips> {
+        self.tile::<Chunked<I, O, R>>(device, pass)
     }
-}
 
-axes![Parts = 3];
-
-impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
-    Op<(
-        &'i HbmTensor<bf16, Chips, m![R, I]>,
-        (
-            &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-            &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-            &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-        ),
-    )> for Projection<'_, I, O, R, Chips, ()>
-{
-    type Output = ();
-
-    fn forward(
+    fn pass<Bias, D, SourceOrder, SinkOrder, S, Store>(
         &self,
         device: &mut Device,
-        (input, (first, second, third)): (
-            &'i HbmTensor<bf16, Chips, m![R, I]>,
-            (
-                &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-                &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-                &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-            ),
-        ),
-    ) {
-        const { assert!(O::SIZE == 3 * W::SIZE) };
-        if const {
-            <Passes<I, O, R> as AxisName>::SIZE == 3
-                && <PassOutputs<I, O, R> as AxisName>::SIZE == W::SIZE
-        } {
-            let store_part = |device: &mut Device,
-                              kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-                              output: &mut HbmTensor<bf16, Chips, m![R, W]>,
-                              block: usize| {
-                // SAFETY: the blocks split the rows in order, and a part's columns are its pass's
-                // outputs.
-                let blocked = unsafe {
-                    output
-                        .view_mut()
-                        .reshape::<Chips, m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })]>()
-                };
-                let tile = blocked.tile::<m![{ Bs<R> }], 1, m![
-                    { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Np<I, O, R> })
-                ]>(block);
-                kept.view().to_hbm_view(&mut device.tdma, tile);
-            };
-            Pass::<_, bf16, Rows<I, O, R>>(self, PhantomData).forward(
-                device,
-                (
-                    0,
-                    input,
-                    |device: &mut Device,
-                     kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-                     block| store_part(device, kept, first, block),
-                ),
-            );
-            Pass::<_, bf16, Rows<I, O, R>>(self, PhantomData).forward(
-                device,
-                (
-                    1,
-                    input,
-                    |device: &mut Device,
-                     kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-                     block| store_part(device, kept, second, block),
-                ),
-            );
-            Pass::<_, bf16, Rows<I, O, R>>(self, PhantomData).forward(
-                device,
-                (
-                    2,
-                    input,
-                    |device: &mut Device,
-                     kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-                     block| store_part(device, kept, third, block),
-                ),
-            );
-        } else {
-            let mut joint: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
-            self.forward(&mut *device, (input, &mut joint));
-            // SAFETY: a row's outputs are its three parts in order.
-            let parts = unsafe { joint.view().reshape::<Chips, m![R, Parts, W]>() };
-            parts
-                .tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(0)
-                .to_hbm_view(&mut device.tdma, first.view_mut());
-            parts
-                .tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(1)
-                .to_hbm_view(&mut device.tdma, second.view_mut());
-            parts
-                .tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(2)
-                .to_hbm_view(&mut device.tdma, third.view_mut());
-        }
-    }
-}
-
-/// Weight pass `pass` over every block of `rows`, each block's result through `store`.
-struct Pass<'a, P, D, E>(&'a P, PhantomData<(D, E)>);
-
-impl<
-    's,
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    Bias: Offset<I, O, R, Chips>,
-    Scalar,
-    D,
-    SourceOrder,
-    SinkOrder,
-    S,
-    Store,
-> Op<(usize, &'s S, Store)> for Pass<'_, Projection<'_, I, O, R, Chips, Bias, Scalar>, D, SinkOrder>
-where
-    D: Rounding,
-    SourceOrder: M,
-    SinkOrder: M,
-    S: Source<I, O, R, Chips, Order = SourceOrder>,
-    Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
-{
-    type Output = ();
-
-    fn forward(&self, device: &mut Device, (pass, rows, mut store): (usize, &'s S, Store)) {
+        bias: &Bias,
+        pass: usize,
+        rows: &S,
+        mut store: Store,
+    ) where
+        Bias: Offset<I, O, R, Chips>,
+        D: Rounding,
+        SourceOrder: M,
+        SinkOrder: M,
+        S: Source<I, O, R, Chips, Order = SourceOrder>,
+        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
+    {
         let fill = |device: &mut Device, in_dm: &InDm<I, O, R, Chips, SourceOrder>| {
             device.sub.begin(in_dm.view())
                 .fetch::<
@@ -414,8 +308,8 @@ where
         if const { <Bs<R> as M>::SIZE > 1 } {
             rows.to_dm(device, 1, &mut second);
         }
-        let slab: Weight<I, O, R, Chips> = self.0.weight.tile::<Chunked<I, O, R>>(device, pass);
-        let offsets = self.0.bias.pass(device, pass);
+        let slab = self.slab(device, pass);
+        let offsets = bias.pass(device, pass);
         // Block b contracts while block b + 1 fills and block b + 2 arrives.
         for pair in 0..blocks / 2 {
             let block = 2 * pair;
@@ -432,6 +326,119 @@ where
             let register = fill(device, &first);
             Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
             store(device, &kept, blocks - 1);
+        }
+    }
+}
+
+impl<'s, 't, I, O, R, Chips, Bias, Out, W, SourceOrder, SinkOrder, S, T> Op<(&'s S, &'t mut T)>
+    for Projection<'_, I, O, R, Chips, Bias, Out, W>
+where
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Bias: Offset<I, O, R, Chips>,
+    Out: Rounding,
+    W: Slab<I, O, R, Chips>,
+    SourceOrder: M,
+    SinkOrder: M,
+    S: Source<I, O, R, Chips, Order = SourceOrder>,
+    T: Sink<Out, I, O, R, Chips, Order = SinkOrder>,
+{
+    type Output = ();
+
+    fn forward(&self, device: &mut Device, (rows, output): (&'s S, &'t mut T)) {
+        for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
+            self.weight.pass::<Bias, Out, SourceOrder, SinkOrder, S, _>(
+                device,
+                self.bias,
+                pass,
+                rows,
+                |device, kept, block| output.store(device, kept, (block, pass)),
+            );
+        }
+    }
+}
+
+axes![Parts = 3];
+
+impl<'i, 'o, I, O, R, Chips, Width, W>
+    Op<(
+        &'i HbmTensor<bf16, Chips, m![R, I]>,
+        (
+            &'o mut HbmTensor<bf16, Chips, m![R, Width]>,
+            &'o mut HbmTensor<bf16, Chips, m![R, Width]>,
+            &'o mut HbmTensor<bf16, Chips, m![R, Width]>,
+        ),
+    )> for Projection<'_, I, O, R, Chips, (), bf16, W>
+where
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Width: AxisName,
+    W: Slab<I, O, R, Chips>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (first, second, third)): (
+            &'i HbmTensor<bf16, Chips, m![R, I]>,
+            (
+                &'o mut HbmTensor<bf16, Chips, m![R, Width]>,
+                &'o mut HbmTensor<bf16, Chips, m![R, Width]>,
+                &'o mut HbmTensor<bf16, Chips, m![R, Width]>,
+            ),
+        ),
+    ) {
+        const { assert!(O::SIZE == 3 * Width::SIZE) };
+        if const {
+            <Passes<I, O, R> as AxisName>::SIZE == 3
+                && <PassOutputs<I, O, R> as AxisName>::SIZE == Width::SIZE
+        } {
+            let run = |device: &mut Device,
+                       pass: usize,
+                       output: &mut HbmTensor<bf16, Chips, m![R, Width]>| {
+                self.weight
+                    .pass::<(), bf16, Lines<I, O, R>, Rows<I, O, R>, _, _>(
+                        device,
+                        &(),
+                        pass,
+                        input,
+                        |device, kept, block| {
+                            // SAFETY: the blocks split the rows in order, and a part's columns are
+                            // its pass's outputs.
+                            let blocked = unsafe {
+                                output.view_mut().reshape::<Chips, m![
+                                    { Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })
+                                ]>()
+                            };
+                            let tile = blocked.tile::<m![{ Bs<R> }], 1, m![
+                                { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Np<I, O, R> })
+                            ]>(block);
+                            kept.view().to_hbm_view(&mut device.tdma, tile);
+                        },
+                    );
+            };
+            run(device, 0, first);
+            run(device, 1, second);
+            run(device, 2, third);
+        } else {
+            let mut joint: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
+            self.forward(&mut *device, (input, &mut joint));
+            // SAFETY: a row's outputs are its three parts in order.
+            let parts = unsafe { joint.view().reshape::<Chips, m![R, Parts, Width]>() };
+            parts
+                .tile::<m![Parts], 1, m![R, Parts = 1 # 3, Width]>(0)
+                .to_hbm_view(&mut device.tdma, first.view_mut());
+            parts
+                .tile::<m![Parts], 1, m![R, Parts = 1 # 3, Width]>(1)
+                .to_hbm_view(&mut device.tdma, second.view_mut());
+            parts
+                .tile::<m![Parts], 1, m![R, Parts = 1 # 3, Width]>(2)
+                .to_hbm_view(&mut device.tdma, third.view_mut());
         }
     }
 }
