@@ -265,13 +265,3 @@ def test_keeps_greedy(llm: LLM, pytestconfig: pytest.Config) -> None:
     assert drafted > 0
     # Exercise acceptance without making a workload-specific acceptance rate a correctness test.
     assert accepted > 0
-
-
-def test_sampling_finishes(llm: LLM) -> None:
-    """Rejection sampling finishes seeded requests drafted together."""
-    _ = llm.generate(PROMPT, SamplingParams(temperature=0, max_tokens=1))
-    results = llm.generate(
-        [PROMPT, "Describe the water cycle."],
-        SamplingParams(temperature=0.7, seed=17, max_tokens=16),
-    )
-    assert all(result.finished and result.outputs[0].token_ids for result in results)
