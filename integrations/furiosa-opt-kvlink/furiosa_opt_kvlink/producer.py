@@ -42,7 +42,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.v1.request import RequestStatus
 
-from furiosa_opt_kvlink import cuda, verbs, wire
+from furiosa_opt_kvlink import codes, cuda, verbs, wire
 from furiosa_opt_kvlink.layout import Copy, Geometry, plan
 
 if TYPE_CHECKING:
@@ -358,7 +358,8 @@ class Server:
                 return f"the producer caches the layers of a group in several shapes: {shapes}"
             for layer in target.layers:
                 _, heads, _, content = self._layers[layer].shape
-                row = heads * content * self._layers[layer].element_size()
+                width = 1 if target.element == "e4m3" else self._layers[layer].element_size()
+                row = heads * content * width
                 if geometry.row != row:
                     return (
                         f"the consumer caches a position of layer {layer} in {geometry.row} "
@@ -415,7 +416,9 @@ class Server:
                     prompt.blocks[group][first // span : -(-end // span)]
                     for group in target.groups
                 ]
-                stage.fill(layers, sources, (first % span, count), geometry, target.base)
+                stage.fill(
+                    layers, sources, (first % span, count), geometry, target.base, target.scales
+                )
                 copies = [
                     Copy(copy.source + target.base, copy.target + target.offset, copy.length)
                     for copy in plan(geometry, blocks, count, target.starts)
@@ -446,6 +449,10 @@ class Target:
     """Where the group starts in that region."""
     window: int | None
     """Positions a row reads back to, if not its whole history."""
+    element: str = "bf16"
+    """What a row holds: `bf16` keys and values, or `e4m3` codes under each layer's `scales`."""
+    scales: list[list[float]] = field(default_factory=list)
+    """Each layer's key and value scale, for codes."""
     base: int = 0
     """Where the group stages in the staging buffer."""
     groups: list[int] = field(default_factory=list)
@@ -469,7 +476,18 @@ class Target:
             _integer(message, "region"),
             _integer(message, "offset"),
             None if window is None else int(window),
+            cls.rows(message),
+            [[float(key), float(value)] for key, value in message.get("scales") or []],
         )
+
+    @staticmethod
+    def rows(message: dict[str, Any]) -> str:
+        element = str(message.get("element", "bf16"))
+        if element not in ("bf16", "e4m3"):
+            raise ValueError(f"a consumer's cache of {element} rows is not one this producer fills")
+        if element == "e4m3" and len(message.get("scales") or []) != len(_list(message, "layers")):
+            raise ValueError("a cache of codes names every layer's scales")
+        return element
 
     def most(self, staging: int) -> int:
         """Positions one transfer stages of the group at most."""
@@ -489,6 +507,7 @@ class Stage:
         start = -self._memory.data_ptr() % cuda.ALIGNMENT
         self._bytes = self._memory[start : start + self.size]
         self.pointer = self._bytes.data_ptr()
+        self._magnitudes: torch.Tensor | None = None
         self.device = device.index or 0
 
     def fill(
@@ -498,6 +517,7 @@ class Stage:
         span: tuple[int, int],
         geometry: Geometry,
         base: int = 0,
+        scales: list[list[float]] | None = None,
     ) -> None:
         """Stage `positions` positions of every one of `layers`, which `blocks` hold layer by
         layer, from the `lead`-th on, for `span = (lead, positions)`: a position's key then its
@@ -510,7 +530,15 @@ class Stage:
             pages = cache.index_select(0, index).transpose(1, 2)
             keys, values = pages.split(pages.shape[-1] // 2, dim=-1)
             rows = torch.stack((keys, values), dim=2).flatten(0, 1)[lead : lead + positions]
-            raw = rows.contiguous().view(torch.uint8).flatten()
+            if scales:
+                # The consumer caches codes: each key over the layer's key scale, each value over
+                # its value scale.
+                if self._magnitudes is None:
+                    self._magnitudes = codes.values()[:127].to(self._bytes.device)
+                scale = torch.tensor(scales[layer], device=rows.device).view(1, 2, 1, 1)
+                raw = codes.encode(rows.float() / scale, self._magnitudes).flatten()
+            else:
+                raw = rows.contiguous().view(torch.uint8).flatten()
             start = base + layer * stride
             self._bytes[start : start + raw.numel()] = raw
         torch.cuda.synchronize(self._bytes.device)

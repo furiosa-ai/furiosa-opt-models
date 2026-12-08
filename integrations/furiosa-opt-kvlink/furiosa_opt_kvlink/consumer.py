@@ -37,7 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     SupportsHMA,
 )
 
-from furiosa_opt_kvlink import cuda, verbs, wire
+from furiosa_opt_kvlink import codes, cuda, verbs, wire
 from furiosa_opt_kvlink.layout import Copy, Geometry, plan
 from furiosa_opt_kvlink.producer import Stage
 
@@ -56,18 +56,6 @@ VERSION = 2
 MTU = 4096
 # The ID of vLLM's null block, which stands for every block a windowed group released.
 NULL = 0
-
-
-def e4m3() -> torch.Tensor:
-    """The value of each E4M3 code, by code."""
-    codes = torch.arange(256)
-    sign = 1 - 2 * (codes >> 7).float()
-    exponent, mantissa = (codes >> 3) & 0xF, (codes & 0x7).float()
-    normal = (1 + mantissa / 8) * torch.exp2(exponent.float() - 7)
-    values = sign * torch.where(exponent == 0, mantissa / 8 * 2.0**-6, normal)
-    # The format's two NaN codes never leave a saturating encoder.
-    values[(exponent == 15) & (mantissa == 7)] = 0
-    return values
 
 
 @dataclass(frozen=True)
@@ -381,7 +369,7 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
         if origin.element != "e4m3":
             raise NotImplementedError(f"the producer caches {origin.element} rows")
         if self._codes is None:
-            self._codes = e4m3().to(raw.device)
+            self._codes = codes.values().to(raw.device)
         values = self._codes[raw.long()].view(count, 2, heads, width)
         scales = torch.tensor(origin.scales[index], device=raw.device).view(1, 2, 1, 1)
         return (values * scales).to(torch.bfloat16)
