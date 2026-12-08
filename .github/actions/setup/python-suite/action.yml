@@ -78,5 +78,62 @@ runs:
           fi
         fi
 
-        pytest "${flags[@]}" "$target"
+        pytest "${flags[@]}" -m "not mooncake_contract" "$target"
+
+        if [[ $FRAMEWORK != engine && $SUITE == npu && $SCOPE == nightly ]]; then
+          read -r mooncake_minimum mooncake_latest < <(python - "$FRAMEWORK" <<'PY'
+        import json
+        import re
+        import sys
+        import tomllib
+        from pathlib import Path
+        from urllib.request import urlopen
+
+        framework = sys.argv[1]
+        path = Path(f"integrations/furiosa-opt-{framework}/pyproject.toml")
+        with path.open("rb") as project_file:
+            project = tomllib.load(project_file)
+        requirements = [
+            requirement
+            for requirement in project["project"]["optional-dependencies"]["mooncake"]
+            if requirement.startswith("mooncake-transfer-engine-non-cuda")
+        ]
+        if len(requirements) != 1:
+            raise SystemExit(f"{path} must declare one Mooncake Transfer Engine requirement")
+        match = re.fullmatch(r"mooncake-transfer-engine-non-cuda>=(0\.3\.\d+),<0\.4\.0", requirements[0])
+        if match is None:
+            raise SystemExit(f"unsupported Mooncake version range in {path}: {requirements[0]}")
+        minimum = match.group(1)
+        minimum_patch = int(minimum.rsplit(".", 1)[1])
+
+        with urlopen("https://pypi.org/pypi/mooncake-transfer-engine-non-cuda/json", timeout=30) as response:
+            releases = json.load(response)["releases"]
+        candidates = []
+        for release, files in releases.items():
+            version = re.fullmatch(r"0\.3\.(\d+)", release)
+            if version is None or int(version.group(1)) < minimum_patch:
+                continue
+            if any(
+                "cp311-cp311-" in file["filename"]
+                and "manylinux" in file["filename"]
+                and file["filename"].endswith("x86_64.whl")
+                and not file["yanked"]
+                for file in files
+            ):
+                candidates.append((int(version.group(1)), release))
+        if not candidates:
+            raise SystemExit("PyPI has no stable Mooncake 0.3.x wheel for this CI runner")
+        print(minimum, max(candidates)[1])
+        PY
+          )
+          uv pip install --python "$venv/bin/python" \
+            "${wheel}[mooncake]" "mooncake-transfer-engine-non-cuda==$mooncake_latest"
+
+          (cd "$RUNNER_TEMP" && pytest -c "$GITHUB_WORKSPACE/pyproject.toml" -p no:cacheprovider -m mooncake_contract "$GITHUB_WORKSPACE/$target")
+
+          uv pip install --python "$venv/bin/python" --reinstall \
+            "mooncake-transfer-engine-non-cuda==$mooncake_minimum"
+          (cd "$RUNNER_TEMP" && pytest -c "$GITHUB_WORKSPACE/pyproject.toml" -p no:cacheprovider -m mooncake_contract "$GITHUB_WORKSPACE/$target")
+        fi
+
         echo "completed=true" >> "$GITHUB_OUTPUT"

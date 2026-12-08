@@ -1,140 +1,129 @@
-"""An SGLang plugin that a test server loads to watch the host pages of the plugin's hierarchical
-cache: each backup waits behind 1 GiB of scratch copies, so its pages stay in flight, and each
-host-pool allocation logs how many of its pages held a copy and how many of those copies still
-run, as a line of `allocations.jsonl` beside this file.
-"""
+"""Watch whether the test server reallocates host pages while their backups are still in flight."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, TypeAlias, final
+from threading import Lock
+from typing import TYPE_CHECKING, cast
 
-import furiosa_opt_engine as engine
+from furiosa_opt_sglang import offload
 
 if TYPE_CHECKING:
-    import torch
-
-    from furiosa_opt_sglang.cache import Cache, Pages
-    from furiosa_opt_sglang.decoder import Decoder
-    from furiosa_opt_sglang.paging import Limits
-    from furiosa_opt_sglang.runner import Runner
-
-SCRATCH: Final = 1 << 30
-# Each copy into host pages, beside the pages it writes.
-Copies: TypeAlias = list[tuple[range, engine.Transfer]]
+    import furiosa_opt_engine as engine
+    from furiosa_opt_sglang.cache import Cache
 
 
-@final
-class View:
-    """A view of a layer's host buffer and the pages it covers."""
+class WatchedCopier:
+    """Hold a host view until reallocation observes its pending backup."""
 
-    def __init__(self, host: engine.HostBuffer, pages: range) -> None:
-        self.host = host
-        self.pages = pages
+    def __init__(self, copier: engine.Copier, written: dict[int, engine.Copy]) -> None:
+        self.copier = copier
+        self.written = written
+        self.held_views: dict[int, memoryview] = {}
+        self.state_lock = Lock()
+        self.copy_in = copier.copy_in
 
+    def release_views(self, copy_ids: set[int] | None = None) -> None:
+        with self.state_lock:
+            if copy_ids is None:
+                views = tuple(self.held_views.values())
+                self.held_views.clear()
+            else:
+                views = tuple(
+                    view
+                    for copy_id in copy_ids
+                    if (view := self.held_views.pop(copy_id, None)) is not None
+                )
+        for view in views:
+            view.release()
 
-@final
-class Buffer:
-    """A layer's host buffer of pages `stride` bytes long, whose views name the pages they cover."""
+    def shutdown(self) -> None:
+        self.release_views()
+        self.copier.shutdown()
 
-    def __init__(self, buffer: engine.HostBuffer, stride: int) -> None:
-        self.buffer = buffer
-        self.stride = stride
-
-    def slice(self, offset: int, size: int) -> View:
-        pages = range(offset // self.stride, (offset + size) // self.stride)
-        return View(self.buffer.slice(offset, size), pages)
-
-
-@final
-class Window:
-    """A view of a layer's device buffer whose copies to host pages record their transfers."""
-
-    def __init__(self, window: engine.HbmBuffer, copies: Copies) -> None:
-        self.window = window
-        self.copies = copies
-
-    def to_host(self, view: View) -> engine.Transfer:
-        transfer = self.window.to_host(view.host)
-        self.copies.append((view.pages, transfer))
-        return transfer
-
-
-@final
-class Layer:
-    """A layer's device buffer whose views record their copies to host pages."""
-
-    def __init__(self, layer: engine.HbmBuffer, copies: Copies) -> None:
-        self.layer = layer
-        self.copies = copies
-
-    def slice(self, offset: int, size: int) -> Window:
-        return Window(self.layer.slice(offset, size), self.copies)
+    def copy_out(
+        self,
+        pages: list[tuple[int, list[tuple[int, int]]]],
+        host: engine.HostBufferPool,
+        *,
+        coalesce: bool = False,
+    ) -> engine.Copy:
+        if not pages:
+            return self.copier.copy_out(pages, host, coalesce=coalesce)
+        view = host.buffer(pages[0][0]).access()
+        try:
+            copy = self.copier.copy_out(pages, host, coalesce=coalesce)
+            with self.state_lock:
+                self.held_views[id(copy)] = view
+                for buffer_index, _ in pages:
+                    self.written[buffer_index] = copy
+        except BaseException:
+            view.release()
+            raise
+        return copy
 
 
 def register() -> None:
-    from furiosa_opt_sglang import offload, paging
-
     log = Path(__file__).with_name("allocations.jsonl")
-    # Host page -> the transfers of the copies into it since it was last allocated.
-    written: dict[int, list[engine.Transfer]] = {}
-    # The device of each token pool lent, which its host tier's scratch copies run on.
-    devices: list[engine.Device] = []
-    scratch: list[tuple[engine.HbmBuffer, engine.HostBuffer]] = []
-    host, tokens = offload.Host, paging.tokens
-    init, alloc, backup = host.__init__, host.alloc, host.backup_from_device_all_layer
-
-    def lend(runner: Runner, limits: Limits, decoder: Decoder, pages: Pages) -> Cache:
-        devices.append(decoder.device)
-        return tokens(runner, limits, decoder, pages)
+    written: dict[int, engine.Copy] = {}
+    host = offload.Host
+    init, destroy, wait_host_pages_locked = (
+        host.__init__,
+        host.destroy,
+        host._wait_host_pages_locked,
+    )
 
     def initialize(
-        self: offload.Host, cache: Cache, ratio: float, size: int, page_size: int
-    ) -> None:
-        init(self, cache, ratio, size, page_size)
-        device = engine.HbmBuffer(devices[-1], SCRATCH)
-        scratch.append((device, engine.HostBuffer(SCRATCH * cache.pages.chips)))
-
-    def watched(
         self: offload.Host,
-        device_pool: Cache,
-        host_indices: torch.Tensor,
-        device_indices: torch.Tensor,
-        io_backend: str,
+        cache: Cache,
+        ratio: float,
+        size: int,
+        page_size: int,
+        *,
+        coalescing: bool = False,
     ) -> None:
-        # The device runs copies in submission order, so this backup's pages wait behind it.
-        source, target = scratch[0]
-        _ = source.to_host(target)
-        copies: Copies = []
-        layers, buffers = self.layers, self.buffers
-        # The backup copies through these views as through the buffers they wrap.
-        self.layers = [Layer(layer, copies) for layer in layers]  # pyright: ignore[reportAttributeAccessIssue]
-        self.kv_buffer = [
-            Buffer(buffer, size * self.chips)
-            for buffer, size in zip(buffers, self.sizes, strict=True)
-        ]
-        try:
-            backup(self, device_pool, host_indices, device_indices, io_backend)
-        finally:
-            self.layers, self.kv_buffer = layers, buffers
-        for pages, transfer in copies:
-            for page in pages:
-                written.setdefault(page, []).append(transfer)
+        init(self, cache, ratio, size, page_size, coalescing=coalescing)
+        watcher = WatchedCopier(self.copier, written)
+        self._watcher_copier = watcher
+        self.copier = cast("engine.Copier", watcher)
 
-    def allocate(self: offload.Host, need_size: int) -> torch.Tensor | None:
-        indices = alloc(self, need_size)
-        if indices is not None:
-            earlier = [written.pop(page, []) for page in offload.pages(indices, self.page_size)]
+    def destroy_and_release(self: offload.Host) -> None:
+        watcher = getattr(self, "_watcher_copier", None)
+        if watcher is not None:
+            watcher.release_views()
+        destroy(self)
+
+    def wait(self: offload.Host, page_ids: tuple[int, ...]) -> None:
+        watcher = self._watcher_copier
+        with watcher.state_lock:
+            earlier = [written.get(page) for page in page_ids]
+            observed = [copy for copy in earlier if copy is not None]
+            pending = sum(not copy.done() for copy in observed)
+            copy_ids = {id(copy) for copy in observed}
+        watcher.release_views(copy_ids)
+
+        def record(phase: str) -> None:
             allocation = {
-                "reused": sum(1 for transfers in earlier if transfers),
-                "running": sum(1 for transfers in earlier if not all(t.done() for t in transfers)),
+                "phase": phase,
+                "reused": len(observed),
+                "pending": pending,
+                "running": sum(not copy.done() for copy in observed),
             }
             with log.open("a") as lines:
-                print(json.dumps(allocation), file=lines)
-        return indices
+                print(json.dumps(allocation), file=lines, flush=True)
 
-    paging.tokens = lend
+        record("waiting")
+        try:
+            wait_host_pages_locked(self, page_ids)
+        except BaseException:
+            record("failed")
+            raise
+        record("finished")
+        with watcher.state_lock:
+            for page in page_ids:
+                written.pop(page, None)
+
     host.__init__ = initialize
-    host.alloc = allocate
-    host.backup_from_device_all_layer = watched
+    host.destroy = destroy_and_release
+    host._wait_host_pages_locked = wait

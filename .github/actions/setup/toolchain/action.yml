@@ -43,6 +43,17 @@ runs:
         COMPILER_SOURCE: ${{ inputs.compiler-source }}
         SDK_SOURCE: ${{ inputs.sdk-source }}
       run: |
+        # Container runners include these tools; host build runners may not.
+        packages=()
+        command -v gh >/dev/null || packages+=(gh)
+        command -v cc >/dev/null || packages+=(build-essential)
+        command -v clang >/dev/null || packages+=(clang)
+        command -v aarch64-linux-gnu-gcc >/dev/null || packages+=(gcc-aarch64-linux-gnu)
+        [[ -d /usr/aarch64-linux-gnu/include ]] || packages+=(libc6-dev-arm64-cross)
+        if ((${#packages[@]})); then
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -yqq "${packages[@]}"
+        fi
         sdk="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/toolchains/ubuntu-24.04-cross-$TOOLCHAIN"
         mkdir -p "$(dirname "$sdk")"
 

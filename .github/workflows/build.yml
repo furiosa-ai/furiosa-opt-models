@@ -122,12 +122,10 @@ jobs:
   rust:
     needs: compiler
     if: inputs.suites || inputs.reference
-    runs-on: furiosa-opt-models-container
-    container:
-      image: ${{ needs.compiler.outputs.image }}
-      credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
-    # Budgets: warm allows adding several new kernels; cold compiles every kernel of a new tree.
-    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 30 }}
+    # The container runner has a 40-minute hard limit, shorter than a cold test-archive build.
+    runs-on: furiosa-opt-models-runner
+    # Warm builds may include new engine code; cold builds compile every kernel.
+    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 60 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -234,13 +232,12 @@ jobs:
   python:
     if: inputs.wheel
     needs: compiler
-    runs-on: furiosa-opt-models-container
-    container:
-      image: ${{ needs.compiler.outputs.image }}
-      credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
+    # The container run reports success without producing the engine wheel.
+    runs-on: furiosa-opt-models-runner
     env:
       UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/actions/setup/toolchain/constraints.txt
-    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 20 }}
+    # The latest host build reached all 53 specializations but hit this budget before wheel verification.
+    timeout-minutes: 60
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -290,6 +287,21 @@ jobs:
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
 
           uv build crates/furiosa-opt-engine --wheel --out-dir products
+
+      - name: Check engine wheel output
+        run: |
+          shopt -s nullglob
+          wheels=("$GITHUB_WORKSPACE"/products/furiosa_opt_engine-*.whl)
+          if ((${#wheels[@]} != 1)); then
+            echo "::error::Expected exactly one engine wheel in products/"
+            find "$GITHUB_WORKSPACE/products" -maxdepth 1 -type f -print
+            if [ -d target/wheels ]; then
+              find target/wheels -maxdepth 1 -type f -print
+            else
+              echo "Maturin target/wheels directory is missing"
+            fi
+            exit 1
+          fi
 
       - name: Build and verify framework wheels
         run: |

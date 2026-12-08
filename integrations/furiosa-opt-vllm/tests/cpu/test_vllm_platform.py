@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Final, Literal, TypedDict, get_args
 
 import pytest
@@ -38,10 +39,36 @@ import furiosa_opt_engine as engine
 from furiosa_opt_vllm import offload
 from furiosa_opt_vllm.additional import Placement, Section
 from furiosa_opt_vllm.admission import Draft, Method, Refused, quantization
+from furiosa_opt_vllm.offload.spec import FuriosaOffloadingSpec
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
 # Every speculative method vLLM names.
 UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
+
+
+@pytest.mark.parametrize(
+    ("budget_mib", "blocks_per_chunk", "expected_chunks"),
+    [(250, 4, 3), (257, 4, 3), (250, 5, 2)],
+)
+def test_vllm_spec_keeps_native_chunk_capacity(
+    budget_mib: int, blocks_per_chunk: int, expected_chunks: int
+) -> None:
+    requested_bytes = budget_mib << 20
+    config = SimpleNamespace(
+        extra_config={"cpu_bytes_to_use": requested_bytes},
+        enable_kv_cache_events=False,
+        replicated_layout=False,
+        parallel=SimpleNamespace(world_size=1),
+        worker_kv_bytes_per_block=20 << 20,
+        cache=SimpleNamespace(tokens_per_hash=16, blocks_per_chunk=blocks_per_chunk),
+        groups=(SimpleNamespace(tokens_per_block=16),),
+    )
+
+    spec = FuriosaOffloadingSpec(config)
+
+    assert spec.num_chunks == expected_chunks
+    assert spec.num_chunks == requested_bytes // spec.kv_bytes_per_chunk
+    assert spec.extra_config["cpu_bytes_to_use"] == requested_bytes
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -414,9 +441,26 @@ def connector(name: str, module: str | None = None) -> KVTransferConfig:
             Ignored(kv_offloading_size=1, kv_transfer_config=extra(blocks_per_chunk=2)),
             {"blocks_per_chunk": 2},
         ),
+        (
+            Ignored(
+                kv_offloading_size=1,
+                kv_transfer_config=extra(
+                    secondary_tiers=[{"type": "fs", "root_dir": "/cache"}],
+                    spec_name=None,
+                ),
+            ),
+            {
+                "secondary_tiers": [{"type": "fs", "root_dir": "/cache"}],
+                "spec_name": "TieringOffloadingSpec",
+            },
+        ),
+        (
+            Ignored(kv_offloading_size=1, kv_transfer_config=extra(canonical_layout=True)),
+            {"canonical_layout": True},
+        ),
         (Ignored(kv_transfer_config=connector("RNGDOffloadingConnector", offload.__name__)), {}),
     ],
-    ids=["size", "size-and-options", "connector"],
+    ids=["size", "size-and-options", "filesystem-tier", "canonical-layout", "connector"],
 )
 @pytest.mark.feature("KV cache offloading")
 def test_offloads_through_the_rngd_connector(
@@ -431,8 +475,32 @@ def test_offloads_through_the_rngd_connector(
     assert transfer.kv_connector_extra_config == {"cpu_bytes_to_use": 1 << 30, **options}
 
 
-# The refusals that name a single worker's ranks.
-RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
+def test_offloading_connector_accepts_its_registered_spec_on_reentry(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+
+    from furiosa_opt_vllm import offload as connector
+
+    spec = object.__new__(connector.FuriosaOffloadingSpec)
+    spec.extra_config = {}
+    monkeypatch.setattr(connector.KVConnectorBase_V1, "__init__", lambda *_args: None)
+    monkeypatch.setattr(connector, "build_offloading_config", lambda *_args: object())
+    monkeypatch.setattr(
+        connector.OffloadingSpecFactory,
+        "create_spec",
+        staticmethod(lambda _config: spec),
+    )
+    transfer = SimpleNamespace(kv_connector_extra_config={})
+    config = SimpleNamespace(kv_transfer_config=transfer)
+
+    for _ in range(2):
+        _ = connector.RNGDOffloadingConnector(config, KVConnectorRole.WORKER, object())
+
+    assert transfer.kv_connector_extra_config == {
+        "spec_name": "FuriosaOffloadingSpec",
+        "spec_module_path": "furiosa_opt_vllm.offload.spec",
+    }
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -453,21 +521,13 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         (
             Ignored(kv_transfer_config=connector("RNGDOffloadingConnector", "example.offloading")),
             "kv_transfer_config",
-            "serves no KV connector but RNGDOffloadingConnector, which --kv-offloading-size "
-            + "selects",
+            "uses no KV connector or configures RNGDOffloadingConnector from furiosa-opt-vllm",
         ),
         (
-            Ignored(
-                kv_offloading_size=1, kv_transfer_config=extra(spec_name="TieringOffloadingSpec")
-            ),
+            Ignored(kv_offloading_size=1, kv_transfer_config=extra(spec_name="ExampleSpec")),
             "kv_connector_extra_config",
-            "keeps offloaded blocks in host memory by vLLM's CPUOffloadingSpec, so it takes no "
-            + "other spec_name or spec_module_path",
-        ),
-        (
-            Ignored(kv_offloading_size=1, kv_transfer_config=extra(canonical_layout=True)),
-            "kv_connector_extra_config",
-            "keeps offloaded blocks in the device's order, so it takes no canonical_layout",
+            "uses vLLM's CPUOffloadingSpec for host offload or TieringOffloadingSpec when "
+            + "secondary_tiers are configured",
         ),
         (
             Ignored(
@@ -480,7 +540,15 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         (
             Ignored(kv_offloading_size=1, tensor_parallel_size=2),
             "tensor_parallel_size",
-            RANKS.format("offloads at tensor_parallel_size=1"),
+            "offloads at tensor_parallel_size=1: vLLM awaits each rank; "
+            "one worker drives all chips",
+        ),
+        pytest.param(
+            Ignored(kv_offloading_size=1, pipeline_parallel_size=2),
+            "pipeline_parallel_size",
+            "offloads at pipeline_parallel_size=1: vLLM awaits each rank; "
+            "one worker drives all chips",
+            marks=pytest.mark.skip(reason="pending: pipeline parallelism, refused for every model"),
         ),
         (
             Ignored(kv_offloading_size=1, data_parallel_size=2),
@@ -497,10 +565,10 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         "lmcache",
         "vllm-connector",
         "module",
-        "tiering",
-        "canonical",
+        "unsupported-spec",
         "recompute",
         "tp",
+        "pp",
         "dp",
         "sleep",
     ],
@@ -535,7 +603,7 @@ def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, ser
             ),
             "kv_transfer_config",
             marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
+                "Disaggregated prefill and KV transfer (NIXL, Mooncake P/D, MoRIIO, LMCache)",
                 when="unsupported",
             ),
         ),
