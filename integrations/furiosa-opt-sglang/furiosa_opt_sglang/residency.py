@@ -94,12 +94,13 @@ def reload(module: Module) -> None:
         raise RuntimeError("resume the weights first")
     model, decoder, _ = served(module)
     mapped = decoder.checkpoint.mapped()
-    copy = mapped.read() if decoder.copy is not None else None
+    source = mapped.source
+    copy = source.read() if decoder.copy is not None else None
     decoder.device.synchronize()
     released = replace(decoder, model=None)
     module.loaded = replace(model, core=released)
     del model, decoder
-    loaded = replace(released, copy=copy).loaded(mapped if copy is None else copy)
+    loaded = replace(released, copy=copy).loaded(source if copy is None else copy)
     module.loaded = replace(module.loaded, core=loaded)
 
 
