@@ -971,9 +971,8 @@ fn refusals_read_no_weight() {
         let checkpoint = Checkpoint::new(directory.path(), Some(edited)).unwrap();
         LoadOptions::new().parse(&checkpoint).map(drop)
     };
-    // Every implementation of the name refuses the checkpoint, the BF16 sizes, the block-FP8
-    // Qwen3-8B line, which refuses the BF16 checkpoint by its quantization before its width, and
-    // then those a load quantizes; the registry reports each refusal in its order.
+    // The registry reports distinct refusal reasons in implementation order: duplicate sizes and
+    // cache-format variants can refuse for the same reason.
     let width =
         |size, width| format!("config.json: hidden_size: 1000, the size {size} holds {width}");
     let widths = [
@@ -982,9 +981,6 @@ fn refusals_read_no_weight() {
         width("4B", 2560),
         width("8B", 4096),
         "config.json: unsupported, quantization_config: dense serving supports only block-scaled E4M3 FP8 Qwen3-8B".into(),
-        width("0.6B", 1024),
-        width("1.7B", 2048),
-        width("4B", 2560),
     ];
     let cases = [
         (

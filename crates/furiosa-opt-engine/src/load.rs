@@ -203,6 +203,13 @@ impl LoadOptions {
         checkpoint: &Checkpoint,
         visit: impl FnOnce(&Checkpoint) -> Result<R, LoadError>,
     ) -> Result<R, LoadError> {
+        if self.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) && self.quantization.is_some() {
+            return Err(LoadError::Unsupported {
+                name: "kv_cache".into(),
+                reason: "a non-BF16 KV cache cannot be combined with online weight quantization"
+                    .into(),
+            });
+        }
         let encoder = (self.part == Part::Encoder).then(|| checkpoint.encoder());
         let checkpoint = encoder.as_ref().unwrap_or(checkpoint);
         let granularity = match self.quantization {
@@ -237,12 +244,6 @@ impl LoadOptions {
             reason: reason.into(),
         };
         let cache_dtype = self.kv_cache.unwrap_or(Dtype::BF16);
-        if cache_dtype != Dtype::BF16 && self.quantization.is_some() {
-            return Err(unsupported(
-                "kv_cache",
-                "a non-BF16 KV cache cannot be combined with online weight quantization",
-            ));
-        }
         bf16_implementation.options(
             self.chips.map(NonZeroUsize::get),
             self.kv_cache,
