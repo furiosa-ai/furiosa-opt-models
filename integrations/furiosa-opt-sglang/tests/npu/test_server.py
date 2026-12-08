@@ -821,7 +821,7 @@ def test_reloads_evicted_prefix(
     with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as server:
         _ = generate(server, first)
         resident = generate(server, first)
-    assert resident["meta_info"]["cached_tokens"] == cached
+        assert resident["meta_info"]["cached_tokens"] == cached, chips.failure_diagnostics()
     plugin = watcher_plugin(tmp_path_factory)
     allocation_log = plugin / "allocations.jsonl"
     path = os.pathsep.join(filter(None, [str(plugin), os.environ.get("PYTHONPATH")]))
@@ -834,10 +834,11 @@ def test_reloads_evicted_prefix(
         for prompt in others:
             _ = generate(server, prompt)
         reloaded = generate(server, first)
-    assert reloaded["meta_info"].get("cached_tokens_details") == {"device": 0, "host": cached}, (
-        chips.failure_diagnostics()
-    )
-    assert reloaded["output_ids"] == resident["output_ids"], chips.failure_diagnostics()
+        assert reloaded["meta_info"].get("cached_tokens_details") == {
+            "device": 0,
+            "host": cached,
+        }, chips.failure_diagnostics()
+        assert reloaded["output_ids"] == resident["output_ids"], chips.failure_diagnostics()
 
 
 # A host tier smaller than the device pool, which SGLang fills only with the prompts it evicts.
@@ -864,7 +865,7 @@ def test_reloads_reallocated_host_pages(
     with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as server:
         _ = generate(server, prefix, tokens=1)
         resident = generate(server, reloaded_prompt)
-    assert resident["meta_info"]["cached_tokens"] == 4 * PAGE
+        assert resident["meta_info"]["cached_tokens"] == 4 * PAGE, chips.failure_diagnostics()
     # SGLang loads the watcher in each server process as the plugin of a distribution here.
     plugin = watcher_plugin(tmp_path_factory)
     path = os.pathsep.join(filter(None, [str(plugin), os.environ.get("PYTHONPATH")]))
@@ -875,19 +876,20 @@ def test_reloads_reallocated_host_pages(
         for prompt in (ask(model, NOTES[1])[: 2 * PAGE], prefix, ask(model, NOTES[2])[: 4 * PAGE]):
             _ = generate(server, prompt, tokens=1)
         reloaded = generate(server, reloaded_prompt)
-    log = allocation_log.read_text().splitlines()
-    allocations = [ALLOCATION.validate_json(line) for line in log]
-    assert any(
-        allocation["phase"] == "finished"
-        and allocation["reused"] > 0
-        and allocation["pending"] == allocation["reused"]
-        and allocation["running"] == 0
-        for allocation in allocations
-    ), chips.failure_diagnostics()
-    assert reloaded["meta_info"].get("cached_tokens_details") == {"device": 0, "host": 4 * PAGE}, (
-        chips.failure_diagnostics()
-    )
-    assert reloaded["output_ids"] == resident["output_ids"], chips.failure_diagnostics()
+        log = allocation_log.read_text().splitlines()
+        allocations = [ALLOCATION.validate_json(line) for line in log]
+        assert any(
+            allocation["phase"] == "finished"
+            and allocation["reused"] > 0
+            and allocation["pending"] == allocation["reused"]
+            and allocation["running"] == 0
+            for allocation in allocations
+        ), chips.failure_diagnostics()
+        assert reloaded["meta_info"].get("cached_tokens_details") == {
+            "device": 0,
+            "host": 4 * PAGE,
+        }, chips.failure_diagnostics()
+        assert reloaded["output_ids"] == resident["output_ids"], chips.failure_diagnostics()
 
 
 # SGLang accepts input embeddings only with the radix cache off.
