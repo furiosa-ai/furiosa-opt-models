@@ -37,6 +37,9 @@ class Machine:
     gather_tbps: float = 1.005
     gather_128k_tbps: float = 0.965
     gather_64k_tbps: float = 0.824
+    random_512b_gather_tbps: float = 0.720
+    sub_strided_factor: float = 4.0
+    bank_conflict_512b_factor: float = 0.50
     burst_tbps: float = 0.512
     burst_fanout_slope: float = 0.3828125
     broadcast_load_start_us: float = 0.50

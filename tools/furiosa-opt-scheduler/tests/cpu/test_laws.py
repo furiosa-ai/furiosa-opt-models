@@ -97,3 +97,21 @@ def test_pcie_p2p_hbm_vs_dm_and_rlir_command_laws_b8_m5() -> None:
     assert price_rlir_command_us(m, cmd_sync) == pytest.approx(m.core_sync_us)
     assert price_rlir_command_us(m, cmd_pdma) > 80.0
     assert price_rlir_command_us(m, cmd_tu) == pytest.approx(m.tu_start_us)
+
+
+def test_silicon_calibrated_512b_gather_bank_conflict_and_sub_strided_laws() -> None:
+    m = Machine()
+    t_stream = laws.gather(m, 20_971_520)
+    t_rand = laws.gather(m, 20_971_520, random_512b=True)
+    assert 28.0 <= t_rand <= 32.0
+    assert t_rand > t_stream * 1.3
+
+    t_base = laws.transpose(m, 5120, 1, 1)
+    t_ppc1 = laws.transpose(m, 5120, 1, 1, inner_stride_bytes=512, fetch_bytes=8, ppc=1)
+    t_ppc2 = laws.transpose(m, 5120, 1, 1, inner_stride_bytes=512, fetch_bytes=8, ppc=2)
+    assert t_ppc1 > t_ppc2 > t_base
+
+    assert laws.sto_trf(m, 1.0, sub_strided=True) == pytest.approx(4.0 * laws.sto_trf(m, 1.0))
+    assert laws.broadcast(m, 100, 1, 1, mode="tiles", sub=True) > 3.5 * laws.broadcast(
+        m, 100, 1, 1, mode="tiles"
+    )

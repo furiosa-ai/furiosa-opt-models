@@ -156,3 +156,18 @@ def test_trace_streaming_launch_cell_and_lost_hits_b9() -> None:
     w, warns = resolve_trip_weights(rlir, trace=tr2)
     assert w["root/3"] == 1.0
     assert any("truncated" in msg for msg in warns)
+
+
+def test_trace_multi_lane_tid_maps_to_cluster_id_b13(tmp_path: Path) -> None:
+    tsv = tmp_path / "multilane.tsv"
+    tsv.write_text(
+        "call\ttid\tbegin\tdur\tname\tindex\tkernel\tkind\trecorded\tattempted\n"
+        "1\t0\t1000\t10000\tTask\t\tk::f\ttask\t2\t2\n"
+        "1\t3\t1000\t4000\tDMA\t0\tk::f\tdma\t\t\n"
+        "1\t11\t2000\t5000\tDMA\t1\tk::f\tdma\t\t\n",
+        encoding="utf-8",
+    )
+    tr = load_trace(tsv, launch=1)
+    assert set(tr.cluster_union_us.keys()) == {0, 1}
+    assert tr.cluster_union_us[0] == pytest.approx(4.0)
+    assert tr.cluster_union_us[1] == pytest.approx(5.0)

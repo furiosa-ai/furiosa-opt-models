@@ -31,7 +31,7 @@ def mac(
     scale = 2.0 if fp8 else (0.5 if fp32 else 1.0)
     dpe = operations / (machine.macs_per_pe_us * machine.engines * scale)
     return (
-        tu_cmds * machine.tu_start_us + (dpe * 2.5 if whole_trf_refill else dpe) + inline_switch_us
+        tu_cmds * machine.tu_start_us + dpe * (2.5 if whole_trf_refill else 1.0) + inline_switch_us
     )
 
 
@@ -56,9 +56,12 @@ def fp4_restore(machine: Machine, elems: int, *, width: float = 8.0) -> float:
     return 0.0 if elems == 0 else elems / (machine.slices_per_chip * width * 1000.0) + 0.23
 
 
-def sto_trf(machine: Machine, slabs: float, *, stationary: bool = False) -> float:
+def sto_trf(
+    machine: Machine, slabs: float, *, stationary: bool = False, sub_strided: bool = False
+) -> float:
     _check_nonneg(slabs)
-    return slabs * (machine.stationary_us if stationary else machine.slab_us)
+    base = slabs * (machine.stationary_us if stationary else machine.slab_us)
+    return base * machine.sub_strided_factor if sub_strided else base
 
 
 def wy_chunk_recurrence(
@@ -73,8 +76,8 @@ def wy_chunk_recurrence(
     ie = (heads / machine.clusters) * chunk_size * chunk_size / cs
     flits = max(1, math.ceil((ce * 2.0) / 32.0))
     aux = (
-        2.0 * (machine.tu_start_us + flits * 4 * machine.broadcast_tick_us)
-        + machine.tu_start_us
+        3.0 * machine.tu_start_us
+        + 8.0 * flits * machine.broadcast_tick_us
         + (ce * 2.0) / (1000.0 * machine.sub_bytes_ns)
         + broadcast(machine, flits, 4, 4)
         + machine.sync_us
@@ -110,21 +113,21 @@ def gather(
     *,
     trusted: bool = True,
     slice_kib: int | None = None,
+    random_512b: bool = False,
 ) -> float:
     _check_nonneg(size, indices)
     if size == 0 and (trusted or indices == 0):
         return 0.0
-    if slice_kib is None:
+    if random_512b:
+        tbps = machine.random_512b_gather_tbps
+    elif slice_kib is None:
         tbps = machine.gather_tbps
     elif slice_kib <= 0:
         raise ValueError("slice_kib must be positive")
     else:
         lo, hi = machine.gather_64k_tbps, machine.gather_128k_tbps
-        tbps = (
-            hi
-            if slice_kib >= 128
-            else (lo if slice_kib <= 64 else lo + ((slice_kib - 64) / 64.0) * (hi - lo))
-        )
+        frac = min(1.0, max(0.0, (slice_kib - 64) / 64.0))
+        tbps = lo + frac * (hi - lo)
     return (
         machine.gather_start_us
         + size / (tbps * 1e6)
@@ -147,101 +150,110 @@ def burst(
         or (run_bytes is not None and run_bytes <= 0)
     ):
         raise ValueError("invalid burst arguments")
-    scale = 1.0 + machine.burst_fanout_slope * (fanout - 1)
-    base = size * scale / (1e6 * machine.burst_tbps * pe_fraction)
+    base = (
+        size
+        * (1.0 + machine.burst_fanout_slope * (fanout - 1))
+        / (1e6 * machine.burst_tbps * pe_fraction)
+    )
     return base + machine.burst_8b_read_us if (size > 0 and run_bytes and run_bytes <= 8) else base
 
 
-def store(machine: Machine, size: int, width: int, *, active_slices: int | None = None) -> float:
+def store(m: Machine, size: int, width: int, *, active_slices: int | None = None) -> float:
     if size < 0 or width <= 0 or (active_slices is not None and active_slices < 1):
         raise ValueError("invalid store arguments")
     if size == 0:
         return 0.0
     if width <= 8:
-        base = machine.burst_8b_write_us + size / 16384.0 * 3.83
+        base = m.burst_8b_write_us + size / 16384.0 * 3.83
     elif width == 128:
-        base = size / 524288.0 * machine.rmw128_us
+        base = size / 524288.0 * m.rmw128_us
     elif width == 256:
-        base = max(size / 1_048_576.0 * 1.35, machine.store_launch_us)
+        base = max(size / 1_048_576.0 * 1.35, m.store_launch_us)
     else:
         base = size / 16384.0 * (3.83 if width <= 64 else 0.51)
-    if active_slices is None or active_slices >= machine.slices_per_chip:
+    if active_slices is None or active_slices >= m.slices_per_chip:
         return base
-    slice_frac = active_slices / machine.slices_per_chip
-    pe_frac = max(1, math.ceil(active_slices / 64)) / machine.engines
-    cliff = machine.burst_8b_write_us * (64 - active_slices) / 64.0 if active_slices < 64 else 0.0
-    narrow = machine.store_launch_us + (size / 1_048_576.0 * 1.35) / slice_frac + cliff
+    pe_frac = max(1, math.ceil(active_slices / 64)) / m.engines
+    cliff = m.burst_8b_write_us * (64 - active_slices) / 64.0 if active_slices < 64 else 0.0
+    narrow = (
+        m.store_launch_us + (size / 1_048_576.0 * 1.35) * m.slices_per_chip / active_slices + cliff
+    )
     return max(base, narrow) if width == 256 else max(base / pe_frac + cliff, narrow)
 
 
 def broadcast(
-    machine: Machine,
+    m: Machine,
     flits: int,
     slice1: int,
     slice0: int,
     *,
     mode: Literal["flits", "tiles"] = "flits",
+    sub: bool = False,
 ) -> float:
     _check_nonneg(flits, slice1 - 1, slice0 - 1)
-    match mode:
-        case "flits":
-            return 1.0 + flits * slice1 * slice0 * machine.broadcast_tick_us
-        case "tiles":
-            return machine.broadcast1_start_us + flits * machine.broadcast1_tile_us
-        case unreachable:
-            _assert_never(unreachable)
+    mult = m.sub_strided_factor if sub else 1.0
+    if mode == "flits":
+        return 1.0 + flits * slice1 * slice0 * m.broadcast_tick_us * mult
+    if mode == "tiles":
+        return m.broadcast1_start_us + flits * m.broadcast1_tile_us * mult
+    _assert_never(mode)
 
 
-def transpose(machine: Machine, flits: int, slice1: int, slice0: int) -> float:
-    _check_nonneg(flits, slice1 - 1, slice0 - 1)
-    return machine.tu_start_us + flits * slice1 * slice0 * machine.transpose_tick_us
+def transpose(
+    m: Machine,
+    flits: int,
+    s1: int,
+    s0: int,
+    *,
+    inner_stride_bytes: int = 0,
+    fetch_bytes: int = 32,
+    ppc: int = 1,
+) -> float:
+    _check_nonneg(flits, s1 - 1, s0 - 1, inner_stride_bytes, fetch_bytes - 1, ppc - 1)
+    hit = fetch_bytes <= 8 and inner_stride_bytes > 0 and inner_stride_bytes % 256 == 0 and ppc < 4
+    bank = 1.0 + m.bank_conflict_512b_factor / ppc if hit else 1.0
+    return m.tu_start_us + flits * s1 * s0 * m.transpose_tick_us * bank
 
 
-def inter_transpose(machine: Machine, blocks: int, slice1: int = 8, slice0: int = 8) -> float:
+def inter_transpose(m: Machine, blocks: int, slice1: int = 8, slice0: int = 8) -> float:
     _check_nonneg(blocks, slice1 - 1, slice0 - 1)
-    return machine.tu_start_us + blocks * slice1 * slice0 * machine.inter_transpose_tick_us
+    return m.tu_start_us + blocks * slice1 * slice0 * m.inter_transpose_tick_us
 
 
-def tdma(machine: Machine, per_slice_bytes: int, *, run_bytes: int | None = None) -> float:
+def tdma(m: Machine, per_slice_bytes: int, *, run_bytes: int | None = None) -> float:
     """TDMA multicast time from per-slice bytes (never whole-chip bytes)."""
     if per_slice_bytes < 0 or (run_bytes is not None and run_bytes <= 0):
         raise ValueError("invalid tdma arguments")
-    aligned = (
-        per_slice_bytes % 64 == 0
-        if run_bytes is None
-        else (run_bytes >= 64 and run_bytes % 64 == 0)
-    )
-    rate = 128_000 if per_slice_bytes <= 2048 and aligned else 62_500
-    return max(0.85, 0.18 + per_slice_bytes * 64 * (machine.engines // machine.clusters) / rate)
+    rb = per_slice_bytes if run_bytes is None else run_bytes
+    rate = 128_000 if per_slice_bytes <= 2048 and rb >= 64 and rb % 64 == 0 else 62_500
+    return max(0.85, 0.18 + per_slice_bytes * 64 * (m.engines // m.clusters) / rate)
 
 
-def custom_broadcast(machine: Machine, size: int, ring_size: int | None = None) -> float:
+def custom_broadcast(m: Machine, size: int, ring_size: int | None = None) -> float:
     if size < 0 or (ring_size is not None and ring_size < 1):
         raise ValueError("invalid custom_broadcast arguments")
     if ring_size is not None:
-        return 0.55 + (machine.custom_broadcast_256_32k_us - 0.55) * (size / 32768.0) * (
+        return 0.55 + (m.custom_broadcast_256_32k_us - 0.55) * (size / 32768.0) * (
             ring_size / 256.0
         )
-    return 0.55 + 4.2 + ((size + 255) // 256) * 64 * machine.switch_hop_us
+    return 4.75 + ((size + 255) // 256) * 64 * m.switch_hop_us
 
 
-def pcie_pair(machine: Machine, size: int) -> float:
+def pcie_pair(m: Machine, size: int) -> float:
     _check_nonneg(size)
-    return 5.0 + machine.pcie_bidir_us_per_mib * size / 1_048_576.0
+    return 5.0 + m.pcie_bidir_us_per_mib * size / 1_048_576.0
 
 
-def pcie_p2p(machine: Machine, size: int, *, to_hbm: bool = True) -> float:
+def pcie_p2p(m: Machine, size: int, *, to_hbm: bool = True) -> float:
     _check_nonneg(size)
-    if size == 0:
-        return 0.0
-    rate = 37.45 if to_hbm else machine.pcie_bidir_us_per_mib * 7.5
-    return 5.0 + rate * size / 1_048_576.0
+    rate = 37.45 if to_hbm else m.pcie_bidir_us_per_mib * 7.5
+    return 0.0 if size == 0 else 5.0 + rate * size / 1_048_576.0
 
 
-def pcie_cross_pair(machine: Machine, size: int, sharing: int) -> float:
+def pcie_cross_pair(m: Machine, size: int, sharing: int) -> float:
     _check_nonneg(size, sharing - 1)
-    upstream = 5.0 + machine.pcie_upstream_us_per_mib * size * sharing / 1_048_576.0
-    return max(pcie_pair(machine, size), upstream)
+    up = 5.0 + m.pcie_upstream_us_per_mib * size * sharing / 1_048_576.0
+    return max(pcie_pair(m, size), up)
 
 
 def chip_reduce(machine: Machine, size: int, inner: int, outer: int, *, scatter: bool) -> float:
@@ -268,16 +280,11 @@ def collective_topology_us(
         return 0.0
     if not to_hbm:
         return pcie_p2p(machine, payload_bytes * 2, to_hbm=False)
-    match topology:
-        case "TP4":
-            return chip_reduce(machine, payload_bytes, 2, 2, scatter=False)
-        case "2xTP2":
-            return pcie_pair(machine, payload_bytes)
-        case "EP4":
-            c_b, l_b = (
-                math.ceil(payload_bytes * top_k * 0.5),
-                math.ceil(payload_bytes * top_k * 0.25),
-            )
-            return pcie_cross_pair(machine, c_b, machine.pair_chips) + pcie_pair(machine, l_b)
-        case unreachable:
-            _assert_never(unreachable)
+    if topology == "TP4":
+        return chip_reduce(machine, payload_bytes, 2, 2, scatter=False)
+    if topology == "2xTP2":
+        return pcie_pair(machine, payload_bytes)
+    if topology == "EP4":
+        c_b, l_b = math.ceil(payload_bytes * top_k * 0.5), math.ceil(payload_bytes * top_k * 0.25)
+        return pcie_cross_pair(machine, c_b, machine.pair_chips) + pcie_pair(machine, l_b)
+    _assert_never(topology)

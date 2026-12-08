@@ -82,8 +82,17 @@ class _Acc:
 
     def build(self, path: str) -> TraceData:
         lost = max(0, self.att - self.rec)
-        u_us = {t: _union_ns(iv) / 1000.0 for t, iv in self.by_tid.items()}
-        st = list(self.starts.values())
+        by_cl: dict[int, list[tuple[int, int]]] = {}
+        cl_starts: dict[int, int] = {}
+        use_div8 = bool(self.by_tid) and max(self.by_tid) >= 2
+        for tid, ivs in self.by_tid.items():
+            cid = tid // 8 if use_div8 else tid
+            by_cl.setdefault(cid, []).extend(ivs)
+            st_t = self.starts[tid]
+            if cid not in cl_starts or st_t < cl_starts[cid]:
+                cl_starts[cid] = st_t
+        u_us = {c: _union_ns(iv) / 1000.0 for c, iv in by_cl.items()}
+        st = list(cl_starts.values())
         skew = (max(st) - min(st)) / 1000.0 if len(st) >= 2 else 0.0
         tns = self.task_ns
         if tns <= 0 and self.by_tid:
