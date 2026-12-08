@@ -1,0 +1,99 @@
+"""Unit tests for RNGD machine spec, calibrated hardware laws, S3, B3, B4, B6, B8."""
+
+from __future__ import annotations
+
+import pytest
+
+from furiosa_opt_scheduler.ir.rlir import RlirCommand, price_rlir_command_us
+from furiosa_opt_scheduler.machine import Machine, laws
+
+
+def test_machine_json_rejects_bool_nonfinite_and_overflow() -> None:
+    m = Machine.from_json({"chips": 4, "pcie_upstream_gbps": 45.9})
+    assert m.chips == 4
+    assert abs(m.pcie_upstream_us_per_mib - 1_048_576.0 / 45_900.0) < 1e-6
+
+    with pytest.raises(ValueError, match="not bool"):
+        Machine.from_json({"chips": True})
+    with pytest.raises(ValueError, match="finite"):
+        Machine.from_json({"gather_tbps": float("nan")})
+    with pytest.raises(ValueError, match="overflow"):
+        Machine.from_json({"gather_tbps": 10**400})
+
+
+def test_fp4_restore_and_fp32_mac_laws() -> None:
+    m = Machine()
+    # 512 slices * 8 vals/cycle * 1000 MHz -> ~3.07 us + 0.23 us for 12.58M elems (M1).
+    t_fp4 = laws.fp4_restore(m, 12_582_912)
+    assert 3.0 < t_fp4 < 3.5
+
+    t_bf16 = laws.mac(m, 1_000_000_000)
+    t_fp8 = laws.mac(m, 1_000_000_000, fp8=True)
+    t_fp32 = laws.mac(m, 1_000_000_000, fp32=True)
+    assert t_fp8 < t_bf16 < t_fp32
+    assert abs((t_fp32 - m.tu_start_us) / (t_bf16 - m.tu_start_us) - 2.0) < 1e-6
+
+
+def test_narrow_slice_hbm_store_penalty_b6() -> None:
+    m = Machine()
+    # 89.6 KB stored from 8 active slices vs 512 slices must apply narrow-slice & cliff penalty.
+    wide = laws.store(m, 89_600, 256, active_slices=512)
+    narrow = laws.store(m, 89_600, 256, active_slices=8)
+    assert wide < 1.0
+    assert narrow > 30.0
+
+
+def test_gdn_decode_step_hbm_state_floor_b3() -> None:
+    m = Machine()
+    # [128, 12, 128, 128] FP32 = 100.66 MB read + 100.66 MB write -> >= 160 us DMA floor.
+    state_b = 128 * 12 * 128 * 128 * 4
+    dma_us, main_us = laws.gdn_decode_step(m, state_b, rows=128, heads=12, head_dim=128, waves=4)
+    assert dma_us > 200.0
+    assert main_us > 10.0
+
+
+def test_tdma_uses_per_slice_bytes_b4() -> None:
+    m = Machine()
+    whole_chip_b = 134_742_016
+    per_slice_b = whole_chip_b // m.slices_per_chip
+    assert laws.tdma(m, per_slice_b, run_bytes=64) < 2000.0
+
+
+def test_dual_switch_4chip_2xtp2_beats_ep4_by_12ms_per_40l_s3() -> None:
+    m = Machine(chips=4)
+    # 4P 1024 rows/chip * 4096 hidden * 1B FP8 = 4 MiB per dispatch/combine per layer (2 legs).
+    payload_b = 1024 * 4096
+    ep4_40l_ms = 2 * laws.collective_topology_us(m, payload_b, "EP4", top_k=8) * 40.0 / 1000.0
+    tp2_40l_ms = 2 * laws.collective_topology_us(m, payload_b, "2xTP2", top_k=8) * 40.0 / 1000.0
+    assert ep4_40l_ms - tp2_40l_ms >= 12.0
+
+
+def test_pcie_p2p_hbm_vs_dm_and_rlir_command_laws_b8_m5() -> None:
+    m = Machine(chips=4)
+    assert laws.pcie_p2p(m, 2_097_152, to_hbm=True) < laws.pcie_p2p(m, 2_097_152, to_hbm=False)
+
+    cmd_sync = RlirCommand(
+        0, "root/0", "CoreSync", "sync", "", 0, 200, (), (), (), (), (), (), "CoreSync(Spm)"
+    )
+    cmd_pdma = RlirCommand(
+        1,
+        "root/1",
+        "PcieDmaDramToDram",
+        "pdma",
+        "",
+        0,
+        34_830,
+        (),
+        (),
+        (),
+        (),
+        (),
+        (),
+        "PdmaDesc { len: 2097152, src_chip: 0, dst_chip: 2 }",
+    )
+    cmd_tu = RlirCommand(
+        2, "root/2", "RenegadeCommand", "main", "", 0, 190, (), (), (), (), (), (), "TuExec"
+    )
+    assert price_rlir_command_us(m, cmd_sync) == pytest.approx(m.core_sync_us)
+    assert price_rlir_command_us(m, cmd_pdma) > 80.0
+    assert price_rlir_command_us(m, cmd_tu) == pytest.approx(m.tu_start_us)

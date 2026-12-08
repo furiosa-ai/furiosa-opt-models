@@ -156,6 +156,7 @@ nav:
               - models/qwen3-embedding.md
   - Developer guide:
       - design/architecture.md
+      - design/scheduler.md
       - develop/compose.md
       - develop/add-model.md
       - develop/kernel.md

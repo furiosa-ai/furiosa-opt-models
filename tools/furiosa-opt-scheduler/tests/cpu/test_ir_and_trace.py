@@ -1,0 +1,158 @@
+"""Unit tests for FrozenMapping, StrEnum, vISA/SSA, RLIR audit (S1/S4/B10/B12), trace (B9)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from furiosa_opt_scheduler.ir.program import FrozenMapping, OpRole, Space
+from furiosa_opt_scheduler.ir.rlir import (
+    audit_rlir,
+    load_rlir,
+    resolve_trip_weights,
+    rlir_to_program,
+)
+from furiosa_opt_scheduler.ir.trace import load_trace
+from furiosa_opt_scheduler.ir.visa import dump_ssa_json, load_program, load_ssa_json
+from furiosa_opt_scheduler.machine.spec import Machine
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+
+
+def test_frozen_mapping_raises_type_error_on_mutation() -> None:
+    fm = FrozenMapping({"a": 1, "b": 2})
+    assert fm["a"] == 1
+    assert len(fm) == 2
+    with pytest.raises(TypeError):
+        fm["a"] = 3  # type: ignore[index]
+    assert str(Space.DM) == "DM"
+
+
+def test_visa_fixture_and_ssa_round_trip() -> None:
+    prog = load_program(FIXTURES / "matmul_4096.visa.json")
+    assert prog.source_kind == "visa"
+    assert len(prog.all_ops()) >= 1
+
+    dumped = dump_ssa_json(prog)
+    reloaded = load_ssa_json(dumped)
+    assert reloaded.name == prog.name
+    assert len(reloaded.all_ops()) == len(prog.all_ops())
+
+
+def test_rlir_bcast1_s1_only_on_dram_to_sram_factor_ge_16() -> None:
+    raw = {
+        "schema": "rlir-structure/v2",
+        "commands": [
+            {
+                "path": "root/0",
+                "kind": "RenegadeCommand",
+                "context": "main",
+                "begin": 0,
+                "end": 10000,
+                "source": ["mod.rs:10"],
+                "detail": "SwitchConfig::CustomBroadcast anonymbroadcast=32",
+            },
+            {
+                "path": "root/1",
+                "kind": "DmaCommand",
+                "context": "dma",
+                "begin": 0,
+                "end": 20000,
+                "source": ["mod.rs:20"],
+                "detail": "DmaCommand: sram -> dram anonymbroadcast=32",
+            },
+            {
+                "path": "root/2",
+                "kind": "DmaCommand",
+                "context": "dma",
+                "begin": 0,
+                "end": 15000,
+                "source": ["mod.rs:30"],
+                "detail": "DmaCommand: dram -> sram anonymbroadcast(7)_1=2:0",
+            },
+            {
+                "path": "root/3",
+                "kind": "DmaCommand",
+                "context": "dma",
+                "begin": 0,
+                "end": 30000,
+                "source": ["mod.rs:40"],
+                "detail": "DmaCommand: dram -> sram anonymbroadcast=16",
+            },
+        ],
+    }
+    aud = audit_rlir(load_rlir(raw), Machine())
+    # Strictly only root/3 is a dram->sram DmaCommand with factor >= 16!
+    assert len(aud.bcast1_candidates) == 1
+    assert aud.bcast1_candidates[0].path == "root/3"
+    assert aud.bcast1_candidates[0].source == "mod.rs:40"
+    assert aud.bcast1_candidates[0].us == pytest.approx(30.0)
+
+
+def test_rlir_symbolic_trip_counts_no_dead_arm_inflation_s4_b12() -> None:
+    raw = {
+        "schema": "rlir-structure/v2",
+        "commands": [
+            {
+                "path": "root/10/then/0",
+                "kind": "RenegadeCommand",
+                "context": "main",
+                "begin": 0,
+                "end": 5000,
+                "source": ["grouped/gate_up.rs:62"],
+                "detail": "TuExec operation_unit: Some(Op) trips=10",
+            },
+            {
+                "path": "root/10/else/0",
+                "kind": "RenegadeCommand",
+                "context": "main",
+                "begin": 0,
+                "end": 5000,
+                "source": ["grouped/gate_up.rs:62"],
+                "detail": "TuExec operation_unit: Some(Op) trips=10",
+            },
+            {
+                "path": "root/20/0",
+                "kind": "RenegadeCommand",
+                "context": "main",
+                "begin": 0,
+                "end": 2000,
+                "source": ["prefix.rs:19"],
+                "detail": "TuExec operation_unit: None, pass_op: Some(Base)",
+            },
+        ],
+    }
+    g = load_rlir(raw)
+    w, _ = resolve_trip_weights(g, trip_counts={"grouped/gate_up.rs": 120.0})
+    # Active arm gets 120 (not 120*10=1200!), dead else arm stays 0.0 (B12).
+    assert w["root/10/then/0"] == 120.0
+    assert w["root/10/else/0"] == 0.0
+
+    # B10: TuExec with operation_unit -> PROJ, pass_op -> VE.
+    prog = rlir_to_program(g)
+    roles = {op.name: op.role for op in prog.all_ops()}
+    assert roles["root/10/then/0"] == OpRole.PROJ
+    assert roles["root/20/0"] == OpRole.VE
+
+
+def test_trace_streaming_launch_cell_and_lost_hits_b9() -> None:
+    tr0 = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=0)
+    assert tr0.selected_call == 0
+    assert tr0.selected_cell == "prefill_64"
+    assert tr0.lost_hits == 0
+    assert not tr0.truncated
+
+    tr1 = load_trace(FIXTURES / "decoder_layer.trace.tsv", cell="decode_128")
+    assert tr1.selected_call == 1
+    assert tr1.task_us == pytest.approx(22.0)
+
+    tr2 = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=2)
+    assert tr2.truncated
+    assert tr2.lost_hits == 98
+
+    # Truncated trace must NOT silently zero out unrecorded RLIR paths!
+    rlir = load_rlir(FIXTURES / "decoder_layer.rlir.json")
+    w, warns = resolve_trip_weights(rlir, trace=tr2)
+    assert w["root/3"] == 1.0
+    assert any("truncated" in msg for msg in warns)

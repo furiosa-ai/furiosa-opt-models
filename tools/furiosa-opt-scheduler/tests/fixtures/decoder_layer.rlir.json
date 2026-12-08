@@ -1,0 +1,60 @@
+{
+  "schema": "rlir-structure/v3",
+  "commands": [
+    {
+      "path": "root/0",
+      "kind": "DmaCommand",
+      "context": "dma",
+      "begin": 0,
+      "end": 4000,
+      "inputs": [],
+      "outputs": [1],
+      "reads": [{"space": "hbm", "range": [0, 262144]}],
+      "writes": [{"space": "dm", "pages": [[0, 0, 8192]]}],
+      "source": ["src/decoder/norm.rs:14:5"],
+      "detail": "Instruction(Operator { name: \"load_x\", option: DmaCommand: dram -> sram }, metadata: {source: \"src/decoder/norm.rs:14:5\"})"
+    },
+    {
+      "path": "root/1",
+      "kind": "RenegadeCommand",
+      "context": "main",
+      "begin": 4000,
+      "end": 12000,
+      "inputs": [1],
+      "outputs": [2],
+      "deps": ["root/0"],
+      "reads": [{"space": "dm", "pages": [[0, 0, 8192]]}],
+      "writes": [{"space": "dm", "pages": [[1, 0, 8192]]}],
+      "source": ["src/decoder/proj.rs:42:5"],
+      "detail": "Instruction(Operator { name: \"proj_up\", option: RenegadeCommand { inner: TuExec { inner: Symmetric(CommandTuExec { operation_unit: Some(OperationUnit { }), trf: Some(T1), pass_op: None }) } } }, metadata: {source: \"src/decoder/proj.rs:42:5\"})"
+    },
+    {
+      "path": "root/2",
+      "kind": "RenegadeCommand",
+      "context": "main",
+      "begin": 12000,
+      "end": 16000,
+      "inputs": [2],
+      "outputs": [3],
+      "deps": ["root/1"],
+      "reads": [{"space": "dm", "pages": [[1, 0, 8192]]}],
+      "writes": [{"space": "dm", "pages": [[2, 0, 8192]]}],
+      "source": ["src/decoder/prefix.rs:19:5"],
+      "detail": "Instruction(Operator { name: \"prefix_ve\", option: RenegadeCommand { inner: TuExec { inner: Symmetric(CommandTuExec { operation_unit: None, trf: None, pass_op: Some(Base) }) } } }, metadata: {source: \"src/decoder/prefix.rs:19:5\"})"
+    },
+    {
+      "path": "root/3",
+      "kind": "DmaCommand",
+      "context": "dma",
+      "begin": 16000,
+      "end": 20000,
+      "inputs": [3],
+      "outputs": [4],
+      "deps": ["root/2"],
+      "reads": [{"space": "dm", "pages": [[2, 0, 8192]]}],
+      "writes": [{"space": "hbm", "range": [262144, 524288]}],
+      "source": ["src/decoder/store.rs:28:5"],
+      "detail": "Instruction(Operator { name: \"store_y\", option: DmaCommand: sram -> dram }, metadata: {source: \"src/decoder/store.rs:28:5\"})"
+    }
+  ]
+}
