@@ -1,8 +1,17 @@
-//! The order a model's leaves run in, kept apart from the tree that holds them and the leaves
-//! themselves: a leaf computes, the schedule says when.
+//! Execution schedules kept apart from the model trees whose leaves they order.
 //!
-//! - [`decoder`]: a decoder's family loops over its layers and its row tiles.
+//! - [`Schedule`]: runs a model's leaves in scheduled order over its state and input.
+//! - [`decoder`]: attention-to-attention schedules for dense, FP8, and NVFP4 decoders.
 
 pub mod decoder;
 
-pub use decoder::{Decoder, Tokenwise};
+use furiosa_opt_std::prelude::Device;
+
+/// An execution order for a model's leaves on a device, separate from its tree traversal.
+pub trait Schedule<I, S> {
+    /// Result produced once the scheduled leaves finish.
+    type Output;
+
+    /// Runs this model's leaves on `device` over `state` and `input` in scheduled order.
+    fn run(&self, device: &mut Device, state: S, input: I) -> Self::Output;
+}

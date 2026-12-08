@@ -42,7 +42,7 @@ Keep two conventions in model and catalog files:
 
 ## Schedule it
 
-A decoder whose layer shape the schedule does not cut yet needs a `Cut` impl in [`schedule/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/schedule/decoder/mod.rs): the steps its leaves take over one row tile, up to its attention's store and from its attention to its next input rows. The `Tokenwise` impls run those steps between the embedded rows and the final norm.
+A decoder that shares the catalog body and introduces a new layer shape needs a `Cut` impl in [`schedule/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/schedule/decoder/mod.rs): the steps its leaves take over one row tile, up to its attention's store and from its attention to its next input rows. The base model's `Schedule` impl runs those steps between the embedded rows and the final norm, and each root's `Module` impl attaches its readout; a decoder family with its own schedule implements `Module::forward` directly.
 Reuse the leaves' own phases (a projection's landing, a cache stage's store and reads); a new phase belongs to the leaf, not to the schedule.
 A shape whose layers differ along the stack, such as a sliding-window layer between full ones, repeats one pattern of layer kinds; the loop runs the pattern unrolled and the periods rolled, so no branch picks a layer's kind at run time.
 

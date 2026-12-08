@@ -125,14 +125,14 @@ A model's weights are the leaves of its tree.
 ## Execution order
 
 `forward` runs a module's whole output before the next module starts.
-A decoder runs instead in the order its family's schedule writes, kept in [`schedule/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/schedule/decoder/mod.rs) apart from the tree and its leaves: a leaf computes, the schedule says when.
+A decoder runs instead in the order its family's schedule writes, kept in [`schedule/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/schedule/mod.rs) apart from the tree and its leaves: a leaf computes, the schedule says when.
 
 Attention is a decoder's only step that reads other tokens' rows, so a launch's row tiles meet only there.
-`Decoder` runs the loops: the first layer's stores over the embedded tiles, then each layer's attention once and, tile by tile, the work up to the next layer's store or the head.
-That work is a `Tokenwise`: the end of one part, a layer after its attention or the embedded rows, then the start of the next, a layer up to its attention's store or the final norm.
-A layer shape is cut at its attention, and its weights' landings are placed, only in its `Cut` impl, whose steps the `Tokenwise` impls run.
+A root's `Module` impl in [`schedule/decoder/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/schedule/decoder/mod.rs) runs those loops directly: the first layer's stores over the embedded tiles, then each layer's attention once and, tile by tile, the work up to the next layer's store or the head.
+When several readouts share one scheduled body, that body implements [`Schedule`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/schedule/mod.rs) and each root's `Module` impl finishes with its own head.
+A catalog layer shape is cut at its attention, and its weights' landings are placed, in its `Cut` impl, which the base model's `Schedule` runs between the embedded rows and the final norm.
 
-- **The order is written, not derived.** A schedule is one `forward` of plain loops, so the scheduler gets the order a reader sees. Polled streams kept the order in node state, and the device compile spent minutes on its branches.
+- **The order is written, not derived.** Each decoder states its issue order in plain loops: the shared catalog body implements `Schedule::run`, and each root's `Module::forward` attaches its readout, so the scheduler gets the order a reader sees. Polled streams kept the order in node state, and the device compile spent minutes on its branches.
 - **A weight lands one part ahead of its use, never during an attention.** A paged attention's fold fills most of data memory: an MLP weight live there is refused at allocation. The next layer's projections land between this layer's MLP steps, the output projection's while the attention's last history is in flight.
 - **A device loop cannot carry a struct whose fields it also reads apart.** A period loop that carries a staging struct and reads the struct's own stored rows is refused with `Loop inputs/outputs contain duplicate tensor indices`; keep the rows in a place of their own.
 - **A capture-free closure is not a value on the device.** Passing one is refused with `unsupported aggregate constant`; split the step around the work instead.

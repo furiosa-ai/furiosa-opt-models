@@ -1,16 +1,15 @@
 //! The channel-scaled Llama front and MLP in the decoder's attention-to-attention schedule.
-//! QKV consumes one shared activation operand; native down panels retain the 32-feature tail.
+//!
+//! - QKV consumes one shared activation operand; native down panels retain the 32-feature tail.
 
-use super::{Decoder, Tokenwise};
+use super::{Context, Gain, KeyRows, KeyValue, QueryRows, prepare, store_period, with_cache};
 use crate::Begin;
 use crate::models::decoder::attention::{Geometry, Head, KvHeads, llama::fp8, qwen3::QueryHeads};
 use crate::models::decoder::form::TokenScaled;
 use crate::models::decoder::launch;
 use crate::modules::attention::{Attention, Positioned, Projection};
-use crate::modules::language::{Backbone, Call};
+use crate::modules::language::Backbone;
 use crate::modules::residual::Residual;
-use crate::ops::attention::full::paged::Retained;
-use crate::ops::embedding;
 use crate::ops::linear::query::{
     self, Tile,
     fp8::channel as qkv,
@@ -18,58 +17,30 @@ use crate::ops::linear::query::{
     launch::Normalized,
 };
 use crate::ops::normalization::span::{Owned, Span, Stage};
-use crate::ops::rotary::{self, group};
+use crate::ops::rotary::group;
 use crate::ops::swiglu::spans::fp8::channel as mlp;
-use crate::tensor::cache::{self, Blocks};
-use crate::tensor::live::Live;
-use crate::tensor::live::{Fill, Spill};
+use crate::tensor::cache::Blocks;
+use crate::tensor::live::{Fill, Live, Spill};
 use crate::{Module, Sequential, Then};
 use core::{marker::PhantomData, task::Poll};
 use furiosa_opt_std::prelude::*;
 
-type S = fp8::Size;
-type Width = super::Width<S>;
-type Queries = <S as Geometry>::Queries;
-type Intermediate = <S as Geometry>::Intermediate;
-type Capacity = super::Capacity<S>;
-type Layer = super::Catalog<TokenScaled, S>;
-type Rows = super::Rows<S>;
-struct Stored {
-    queries: super::QueryRows<S>,
-    retained: (super::KeyRows<S>, super::KeyRows<S>),
-}
-struct Places {
-    stored: Stored,
-    attended: super::Attended<S>,
-}
-type FinalNorm = super::FinalNorm<S>;
-#[derive(Clone, Copy)]
-struct Launched<'c, 'a> {
-    call: super::Launched<'c, 'a, S>,
-    live: Live<(), Capacity>,
-}
-impl<'c, 'a> core::ops::Deref for Launched<'c, 'a> {
-    type Target = super::Launched<'c, 'a, S>;
-    fn deref(&self) -> &Self::Target {
-        &self.call
-    }
-}
+type Size = fp8::Size;
+type Width = super::Width<Size>;
+type Queries = <Size as Geometry>::Queries;
+type Capacity = super::Capacity<Size>;
+type Layer = super::Catalog<TokenScaled, Size>;
+type Rows = super::Rows<Size>;
 type Projecting = crate::ops::linear::output::fp8::Landed<Width, Queries, Span, f32, bf16>;
 type FullPanel = mlp::FullPanel<Width>;
 type RawRow = crate::ops::attention::full::paged::SingleRow<Queries>;
 type AttentionReady = (FullPanel, RawRow);
-type Output<'p> = super::Output<'p, S, Projecting>;
 
 struct Front {
-    gain: <Stage as crate::Op<&'static <S as Geometry>::Norm<Width, crate::tensor::memory::Hbm>>>::Output,
+    gain: Gain<Size>,
     value: qkv::Prepared<Width, KvHeads, Head>,
     key: qkv::Prepared<Width, KvHeads, Head>,
-    query: qkv::Prepared<Width, QueryHeads<S>, Head>,
-}
-struct Staged {
-    product: mlp::Staging<Intermediate, Span>,
-    second: FullPanel,
-    attended: Live<Owned<Width, Span>, Capacity>,
+    query: qkv::Prepared<Width, QueryHeads<Size>, Head>,
 }
 
 fn front<const SPLIT_QUERY: bool>(device: &mut Device, layer: &Layer) -> Front {
@@ -87,50 +58,22 @@ fn front<const SPLIT_QUERY: bool>(device: &mut Device, layer: &Layer) -> Front {
     }
 }
 
-fn short_decode(call: Launched<'_, '_>) -> bool {
-    call.live.rows() <= 8 && call.context.0.read.items().rows() == call.live.rows()
-}
-
-/// Rotate Q immediately, spill it between K and V, then rotate and spill K with V.
-fn store_period<G: Group>(
-    device: &mut Device,
-    positions: &rotary::Rotary<Head>,
-    coefficients: &rotary::SplitHalf<
-        Head,
-        group::Coefficients<
-            query::Cluster<QueryHeads<S>>,
-            query::QuerySlices<G, QueryHeads<S>>,
-            rotary::Row<Head>,
-        >,
-    >,
-    stored: &mut Stored,
-    start: usize,
-    q: query::Queries<G, QueryHeads<S>, Head>,
-    project_key: impl FnOnce(&mut Device) -> query::Pairs<G, KvHeads, Head>,
-    project_value: impl FnOnce(&mut Device) -> query::Pairs<G, KvHeads, Head>,
-) {
-    let qr = crate::Op::forward(&group::Stage, device, coefficients);
-    let q = crate::Op::forward(positions, device, (&q, &qr));
-    let k = project_key(device);
-    stored.queries.spill(device, &q, start);
-    let v = project_value(device);
-    let kr = crate::Op::forward(
-        &group::Stage,
-        device,
-        (coefficients, PhantomData::<KvHeads>),
-    );
-    let k = crate::Op::forward(positions, device, (&k, &kr));
-    stored.retained.spill(device, (&k, &v), start);
+fn short_decode(context: &Context<'_, Size>, live: Live<(), Capacity>) -> bool {
+    live.rows() <= 8 && context.0.read.items().rows() == live.rows()
 }
 
 fn start(
     device: &mut Device,
-    call: Launched<'_, '_>,
+    (context, live): (&Context<'_, Size>, Live<(), Capacity>),
     layer: &Layer,
     front: Front,
     rows: Live<Owned<Width, Span>, Capacity>,
-    (stored, residual): (&mut Stored, &mut Rows),
-    projecting: &mut Projecting,
+    (queries, retained, residual, projecting): (
+        &mut QueryRows<Size>,
+        &mut KeyValue<Size>,
+        &mut Rows,
+        &mut Projecting,
+    ),
 ) {
     let Sequential(Residual(_, attention, _), _) = layer;
     let Attention {
@@ -139,15 +82,17 @@ fn start(
         ..
     } = &attention.0;
     let tile = rows.with(());
-    let normalized = front.gain.normalize_span(device, &rows, short_decode(call));
+    let normalized = front
+        .gain
+        .normalize_span(device, &rows, short_decode(context, live));
     let mut home = Normalized::<Width, Capacity>::new();
     if tile.rows() > 8 && tile.rows() <= 64 {
         query::launch::spill_half_wave(device, &mut home, normalized.value(), tile.start());
     } else {
         home.spill(device, normalized.value(), (tile, tile.rows()));
     }
-    let rotation = &call.context.0.positions;
-    let last_span = tile.start() + tile.rows() == call.live.rows();
+    let rotation = &context.0.positions;
+    let last_span = tile.start() + tile.rows() == live.rows();
     let single = tile.count::<Tile>() % 2 != 0;
     let pairs = tile.count::<Tile>() / 2;
     if pairs > 0 {
@@ -159,12 +104,12 @@ fn start(
                                 prepared: Option<(_, _)>| {
             let at = tile.tile::<<TilePair as Group>::Period>(pair);
             let coefficients = crate::Op::forward(
-                &group::ToDm::<TilePair, QueryHeads<S>>(PhantomData),
+                &group::ToDm::<TilePair, QueryHeads<Size>>(PhantomData),
                 device,
                 (rotation, first + pair),
             );
             if !single && pair + 1 == pairs {
-                super::rows::store::<S>(device, rows.value(), residual, tile);
+                super::rows::store::<Size>(device, rows.value(), residual, tile);
             }
             let (operand, row) = match prepared {
                 Some((operand, row)) => (operand, Some(row)),
@@ -174,17 +119,19 @@ fn start(
             if last_span && !single && pair + 1 == pairs {
                 output.forward(device, (), &mut (), &mut *projecting);
             }
-            let q: query::Queries<TilePair, QueryHeads<S>, Head> =
+            let projected: query::Queries<TilePair, QueryHeads<Size>, Head> =
                 current.project_ready_with_row(device, &front.query, &operand, channels, row);
-            store_period::<TilePair>(
+            store_period::<Size, TilePair, _, _>(
                 device,
-                positions,
-                &coefficients,
-                stored,
+                (positions, &coefficients),
+                (queries, retained, &mut ()),
                 at.start(),
-                q,
-                |device| current.project(device, &front.key, &operand),
-                |device| current.project(device, &front.value, &operand),
+                projected,
+                (
+                    |device, _| current.project(device, &front.key, &operand),
+                    |device, _| current.project(device, &front.value, &operand),
+                    |_, keys| keys,
+                ),
             );
         };
         let current = staged.pair(device, first);
@@ -207,17 +154,17 @@ fn start(
             (&home, (at.start(), Tile::SIZE), groups),
         );
         let coefficients = crate::Op::forward(
-            &group::ToDm::<Tiles<1>, QueryHeads<S>>(PhantomData),
+            &group::ToDm::<Tiles<1>, QueryHeads<Size>>(PhantomData),
             device,
             (rotation, at.start() / Tile::SIZE),
         );
-        super::rows::store::<S>(device, rows.value(), residual, tile);
+        super::rows::store::<Size>(device, rows.value(), residual, tile);
         let period = qkv::Period::quantize(device, &input, groups);
         let operand = period.fill(device);
-        let early = last_span && short_decode(call);
+        let early = last_span && short_decode(context, live);
         let mut key_channels = DmTensor::new();
-        let q: query::Queries<Tiles<1>, QueryHeads<S>, Head> =
-            period.project_with_prefetch(device, &front.query, &operand, |device| {
+        let projected: query::Queries<Tiles<1>, QueryHeads<Size>, Head> = period
+            .project_with_prefetch(device, &front.query, &operand, |device| {
                 if last_span {
                     if early {
                         key_channels = period.channels(device, &front.key);
@@ -225,65 +172,62 @@ fn start(
                     output.forward(device, (), &mut (), &mut *projecting);
                 }
             });
-        store_period::<Tiles<1>>(
+        store_period::<Size, Tiles<1>, _, _>(
             device,
-            positions,
-            &coefficients,
-            stored,
+            (positions, &coefficients),
+            (queries, retained, &mut ()),
             at.start(),
-            q,
-            |device| {
-                if !early {
-                    key_channels = period.channels(device, &front.key);
-                }
-                period.project_ready(device, &front.key, &operand, key_channels)
-            },
-            |device| period.project(device, &front.value, &operand),
+            projected,
+            (
+                |device, _| {
+                    if !early {
+                        key_channels = period.channels(device, &front.key);
+                    }
+                    period.project_ready(device, &front.key, &operand, key_channels)
+                },
+                |device, _| period.project(device, &front.value, &operand),
+                |_, keys| keys,
+            ),
         );
     }
 }
 
-/// A tile through `layer` from its attention to its MLP's second step, given a tile of its
-/// attention output, the `attended` rows and the `landed` output projection, and `input` of its
-/// input rows: the output projection, the attention residual and the MLP's first step on its norm.
-fn end(
+fn finish<F>(
     device: &mut Device,
-    call: Launched<'_, '_>,
+    (context, live): (&Context<'_, Size>, Live<(), Capacity>),
     layer: &Layer,
-    (attended, landed): Output<'_>,
-    residual: &Rows,
-    resident: &RawRow,
-) -> Staged {
-    let Sequential(Residual(_, attention, sum), Residual(norm, mlp, _)) = layer;
+    (attended, landed): (Live<&QueryRows<Size>, Capacity>, &mut Projecting),
+    (residual, (first, resident)): (&Rows, &AttentionReady),
+    front: (
+        impl FnOnce(&mut Device) -> F,
+        impl FnOnce(&mut Device, &mut F),
+    ),
+) -> (Live<Owned<Width, Span>, Capacity>, F) {
+    let Sequential(Residual(_, attention, attention_sum), Residual(norm, mlp, mlp_sum)) = layer;
     let Attention { output, .. } = &attention.0;
     let (gate_up, down) = mlp.0.parts();
     let tile = attended.with(());
     let gain = crate::Op::forward(&Stage, &mut *device, &norm.0);
-    let decode = call.context.0.read.items().rows() == call.live.rows();
+    let decode = context.0.read.items().rows() == live.rows();
     let (input, ahead, projected) = if decode {
         output.0.decode_span(
             device,
             landed,
-            &attended.value().0,
+            *attended.value(),
             tile,
             resident,
-            call.live.rows() == 1 && call.context.0.read.single_wide(),
-            |device| tile.with(super::rows::load::<S>(device, residual, tile)),
+            live.rows() == 1 && context.0.read.single_wide(),
+            |device| tile.with(super::rows::load::<Size>(device, residual, tile)),
             |device| gate_up.forward(device, (), &mut (), Begin(())),
         )
     } else {
         let input = output
             .0
-            .begin_span(device, landed, &attended.value().0, tile, |device| {
-                tile.with(super::rows::load::<S>(device, residual, tile))
+            .begin_span(device, landed, *attended.value(), tile, |device| {
+                tile.with(super::rows::load::<Size>(device, residual, tile))
             });
         let mut step = |device: &mut Device| {
-            output.forward(
-                device,
-                (),
-                &mut (),
-                (&mut *landed, &attended.value().0, tile),
-            )
+            output.forward(device, (), &mut (), (&mut *landed, *attended.value(), tile))
         };
         let ahead = gate_up.forward(&mut *device, (), &mut (), Begin(()));
         let _ = step(&mut *device);
@@ -294,303 +238,31 @@ fn end(
         (input, ahead, projected)
     };
     let projected = tile.with(projected);
-    let attended = sum.forward(&mut *device, (), &mut (), (&input, &projected));
-    let normalized = gain.normalize_span(device, &attended, short_decode(call));
+    let attended = attention_sum.forward(&mut *device, (), &mut (), (&input, &projected));
+    let normalized = gain.normalize_span(device, &attended, short_decode(context, live));
     let rows = tile.with(normalized.value());
     let (projected, second) = mlp::gate_up(device, gate_up, ahead, rows, |device| {
         mlp::down::<_, _, 64>(device, down, 1)
     });
-    // Pure item launches retain product scales in DM at any span size. The MLP also
-    // retains them for spans of at most 256 rows, including prompt and mixed launches.
+    // Pure item launches retain product scales in DM; prompt and mixed retain up to 256 rows.
     let staged = down.forward(
         &mut *device,
         (),
         &mut (),
         Begin((tile.with(projected), decode)),
     );
-    Staged {
-        product: staged,
-        second,
-        attended,
-    }
-}
-
-/// A `staged` tile through the second step of `layer`'s MLP, the down projection, and the MLP
-/// residual; the rows.
-fn update<F>(
-    device: &mut Device,
-    layer: &Layer,
-    staged: Staged,
-    first: &FullPanel,
-    front: (
-        impl FnOnce(&mut Device) -> F,
-        impl FnOnce(&mut Device, &mut F),
-    ),
-) -> (Live<Owned<Width, Span>, Capacity>, F) {
-    let Sequential(_, Residual(_, mlp, sum)) = layer;
-    let (_, down) = mlp.0.parts();
-    let Staged {
-        product,
-        second,
-        attended,
-    } = staged;
-    let tile = attended.with(());
-    let (fed, front) = mlp::project_down(device, down, (tile.with(product), first, second), front);
+    let (fed, front) = mlp::project_down(device, down, (tile.with(staged), first, second), front);
     (
-        sum.forward(device, (), &mut (), (&attended, &tile.with(fed))),
+        mlp_sum.forward(device, (), &mut (), (&attended, &tile.with(fed))),
         front,
     )
 }
 
-/// A tile of the embedded rows through the first layer up to its attention's store; the tile's
-/// rows, the first layer's input.
-impl<'l, 'c, 'a, 's>
-    Module<Live<(), Capacity>, Launched<'c, 'a>, (&'s mut Stored, &'s mut Rows, &'s mut Projecting)>
-    for Tokenwise<&'l Rows, &'l Layer>
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        call: Launched<'c, 'a>,
-        (stored, residual, projecting): (&'s mut Stored, &'s mut Rows, &'s mut Projecting),
-        tile: Live<(), Capacity>,
-    ) -> Self::Output {
-        let Self(embedded, layer) = *self;
-        let front = front::<false>(device, layer);
-        let rows = tile.with(embedded.fill(&mut *device, tile));
-        start(
-            device,
-            call,
-            layer,
-            front,
-            rows,
-            (stored, residual),
-            projecting,
-        )
-    }
-}
-
-/// A tile through a layer from its attention and the next layer up to its attention's store; the
-/// next layer's input rows. The next layer's front lands while this one's MLP projects.
-impl<'l, 'c, 'a, 'p, 's>
-    Module<(Output<'p>, &'s mut Rows), Launched<'c, 'a>, (&'s mut Stored, &'s AttentionReady)>
-    for Tokenwise<&'l Layer, &'l Layer>
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        call: Launched<'c, 'a>,
-        (stored, first): (&'s mut Stored, &'s AttentionReady),
-        (attended, input): (Output<'p>, &'s mut Rows),
-    ) -> Self::Output {
-        let Self(layer, next) = *self;
-        let (attended, projecting) = attended;
-        let staged = end(
-            device,
-            call,
-            layer,
-            (attended, &mut *projecting),
-            input,
-            &first.1,
-        );
-        let Sequential(Residual(_, attention, _), _) = next;
-        let query = &attention.0.qkv.projection.projection.query.0.weight;
-        let (rows, front) = update(
-            device,
-            layer,
-            staged,
-            &first.0,
-            (
-                |device| front::<true>(device, next),
-                |device, front| qkv::finish_query(device, query, &mut front.query),
-            ),
-        );
-        start(device, call, next, front, rows, (stored, input), projecting)
-    }
-}
-
-/// A tile through the last layer from its attention and the final norm; the head's rows.
-impl<'l, 'c, 'a, 'p, 's> Module<(Output<'p>, &'s Rows), Launched<'c, 'a>, &'s AttentionReady>
-    for Tokenwise<&'l Layer, &'l FinalNorm>
-{
-    type Output = Live<Owned<Width, Span>, Capacity>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        call: Launched<'c, 'a>,
-        first: &'s AttentionReady,
-        (attended, input): (Output<'p>, &'s Rows),
-    ) -> Self::Output {
-        let Self(layer, norm) = *self;
-        let staged = end(device, call, layer, attended, input, &first.1);
-        let (rows, ()) = update(device, layer, staged, &first.0, (|_| (), |_, _| ()));
-        norm.forward(device, (), &mut (), &rows)
-    }
-}
-
-/// A launch's rows through the catalog tree's leaves in the family's order: embedded, the first
-/// layer's stores over every tile, then each layer attended and, tile by tile, its work up to the
-/// next layer's store or the head, from whose rows the selected rows' tokens are read. Generic in
-/// its env, so only the launches that run it compile it.
-impl<'m, 'i, 'a, 's, 'b, Env>
-    Module<
-        &'i mut launch::Input<'a, S>,
-        Env,
-        launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
-    > for Decoder<&'m launch::Model<S, TokenScaled>>
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        state: launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
-        input: &'i mut launch::Input<'a, S>,
-    ) {
-        const LAYERS: usize = <S as Geometry>::LAYERS;
-        let causal = self.0;
-        let live = Live::<(), Capacity>::read(&input.count);
-        let context =
-            crate::Op::forward(&causal.model.rotary_emb, device, (live, &mut input.cache));
-        let call = Launched {
-            call: Call {
-                context: &context,
-                tokens: &input.tokens,
-            },
-            live,
-        };
-        let (((embedded, (blocks, _)), ()), tokens) = state;
-        let range = blocks.tokens.len() / LAYERS;
-        let Then(Backbone { embedding, body }, norm) = &causal.model.body;
-        let launch = embedding::Launch {
-            ids: call.tokens,
-            count: live,
-            output: &mut *embedded,
-        };
-        crate::Op::forward(&embedding.0, &mut *device, launch);
-        let layers = &body.layers.0;
-        // A layer's attention once every tile stored its rows: the rows attended as items written
-        // to the cache before, the deferred rows after.
-        let attend = |device: &mut Device,
-                      layer: &Layer,
-                      mut pool: cache::Layer<&mut Blocks<KvHeads, Head>>,
-                      places: &mut Places| {
-            let Sequential(Residual(_, attention, _), Residual(_, mlp, _)) = layer;
-            let (_, down) = mlp.0.parts();
-            let Attention {
-                cache: stage,
-                attend,
-                ..
-            } = &attention.0;
-            let context = &call.context.0;
-            let operands = (&context.write, &context.read);
-            let deferred = stage.forward(
-                &mut *device,
-                (),
-                &mut pool,
-                (&places.stored.retained, operands, live),
-            );
-            let history = Retained {
-                pool: pool.read(),
-                key: &places.stored.retained.0,
-                value: &places.stored.retained.1,
-                read: &stage.read,
-            };
-            let rows = (&places.stored.queries, &history, &context.read);
-            let mut panel = FullPanel::new();
-            let boundary = (down, &mut panel);
-            let rows = (rows.0, rows.1, rows.2, boundary, &mut places.attended.0);
-            let output = if live.rows() == 1 && context.read.single_wide() {
-                context.read.capture::<Queries, _, _, _, _, _>(
-                    device,
-                    (),
-                    attend,
-                    rows.0,
-                    rows.1,
-                    rows.3,
-                    rows.4,
-                )
-            } else {
-                attend.forward(&mut *device, (), &mut (), rows);
-                RawRow::new()
-            };
-            let rows = (deferred, &places.stored.retained, &context.write);
-            stage.forward(&mut *device, (), &mut pool, rows);
-            (panel, output)
-        };
-        let Sequential(Residual(_, attention, _), _) = layers.layer(0);
-        let empty = crate::ops::linear::output::fp8::channel::Stored::<Width, Queries>::empty();
-        let mut projecting = attention
-            .0
-            .output
-            .forward(device, (), &mut (), Begin(empty));
-        run(
-            device,
-            live,
-            LAYERS,
-            &mut projecting,
-            (
-                |device, tile, stored, residual, projecting| {
-                    let first = layers.layer(0);
-                    Tokenwise(&*embedded, &first).forward(
-                        device,
-                        call,
-                        (stored, residual, projecting),
-                        tile,
-                    )
-                },
-                |device, index, places| {
-                    let layer = layers.layer(index);
-                    attend(
-                        device,
-                        &layer,
-                        cache::Layer {
-                            blocks: &mut **blocks,
-                            entry: (index) * range,
-                        },
-                        places,
-                    )
-                },
-                |device, index, (attended, panel), input, stored, projecting| {
-                    let (layer, next) = (layers.layer(index), layers.layer(index + 1));
-                    Tokenwise(&layer, &next).forward(
-                        device,
-                        call,
-                        (stored, &*panel),
-                        ((attended, projecting), input),
-                    )
-                },
-                |device, (attended, panel), input, projecting| {
-                    let last = layers.layer(LAYERS - 1);
-                    Tokenwise(&last, norm).forward(
-                        device,
-                        call,
-                        &*panel,
-                        ((attended, projecting), input),
-                    )
-                },
-                |device, head| {
-                    causal
-                        .lm_head
-                        .read_gathered(device, head, call.context.1, tokens)
-                },
-            ),
-        );
-    }
-}
-
-/// Native channel-scaled FP8 Llama 3.1's launch runs its catalog model by the decoder family's loops.
 impl<'i, 'a, 's, 'b, Env>
     Module<
-        &'i mut launch::Input<'a, S>,
+        &'i mut launch::Input<'a, Size>,
         Env,
-        launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
+        launch::State<'s, Size, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
     > for fp8::ForCausalLM
 {
     type Output = ();
@@ -598,57 +270,161 @@ impl<'i, 'a, 's, 'b, Env>
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
-        input: &'i mut launch::Input<'a, S>,
+        _: Env,
+        state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
+        input: &'i mut launch::Input<'a, Size>,
     ) {
-        Decoder(&self.model).forward(device, env, state, input)
-    }
-}
-
-fn run<P, A>(
-    device: &mut Device,
-    live: Live<(), Capacity>,
-    layers: usize,
-    ahead: &mut A,
-    (mut first, mut attend, mut step, mut last, read): (
-        impl FnMut(&mut Device, Live<(), Capacity>, &mut Stored, &mut Rows, &mut A),
-        impl FnMut(&mut Device, usize, &mut Places) -> P,
-        impl FnMut(&mut Device, usize, super::Output<'_, S, P>, &mut Rows, &mut Stored, &mut A),
-        impl FnMut(&mut Device, super::Output<'_, S, P>, &Rows, &mut A) -> super::RowTile<S>,
-        impl FnOnce(&mut Device, &Rows),
-    ),
-) {
-    let spans = live.count::<Span>();
-    let mut places = Places {
-        stored: Stored {
-            queries: HbmTensor::new(),
-            retained: (HbmTensor::new(), HbmTensor::new()),
-        },
-        attended: super::Attended(HbmTensor::new()),
-    };
-    let mut input = Rows::new();
-    for span in 0..spans {
-        let tile = live.tile::<Span>(span);
-        first(device, tile, &mut places.stored, &mut input, ahead);
-    }
-    for index in 0..layers - 1 {
-        let mut projecting = attend(device, index, &mut places);
-        // Attention has consumed the stored Q/K/V. Each span reads its residual before
-        // overwriting the same rows for the next layer.
+        const LAYERS: usize = <Size as Geometry>::LAYERS;
+        let causal = &self.model;
+        let (((embedded, (blocks, _)), ()), tokens) = state;
+        let range = blocks.tokens.len() / LAYERS;
+        let Then(Backbone { embedding, body }, norm) = &causal.model.body;
+        let (live, context) = prepare::<Size, _, _>(
+            device,
+            &causal.model.rotary_emb,
+            &embedding.0,
+            embedded,
+            input,
+        );
+        let layers = &body.layers.0;
+        let spans = live.count::<Span>();
+        let mut queries = QueryRows::<Size>::new();
+        let mut retained: KeyValue<Size> = (KeyRows::<Size>::new(), KeyRows::<Size>::new());
+        let mut attended = QueryRows::<Size>::new();
+        let mut residual = Rows::new();
+        let attend = |device: &mut Device,
+                      blocks: &mut Blocks<KvHeads, Head>,
+                      layer: &Layer,
+                      index: usize,
+                      queries: &QueryRows<Size>,
+                      retained: &KeyValue<Size>,
+                      attended: &mut QueryRows<Size>| {
+            let Sequential(Residual(_, attention, _), Residual(_, mlp, _)) = layer;
+            let (_, down) = mlp.0.parts();
+            let Attention {
+                cache: stage,
+                attend,
+                ..
+            } = &attention.0;
+            with_cache::<Size, _>(
+                device,
+                stage,
+                (blocks, index * range),
+                retained,
+                &context,
+                live,
+                |device, history| {
+                    let mut panel = FullPanel::new();
+                    let boundary = (down, &mut panel);
+                    let output = if live.rows() == 1 && context.0.read.single_wide() {
+                        context.0.read.capture::<Queries, _, _, _, _, _>(
+                            device,
+                            (),
+                            attend,
+                            queries,
+                            history,
+                            boundary,
+                            attended,
+                        )
+                    } else {
+                        attend.forward(
+                            &mut *device,
+                            (),
+                            &mut (),
+                            (queries, history, &context.0.read, boundary, attended),
+                        );
+                        RawRow::new()
+                    };
+                    (panel, output)
+                },
+            )
+        };
+        let first = layers.layer(0);
+        let Sequential(Residual(_, first_attention, _), _) = &first;
+        let mut projecting = first_attention.0.output.forward(
+            device,
+            (),
+            &mut (),
+            Begin(crate::ops::linear::output::fp8::channel::Stored::<
+                Width,
+                Queries,
+            >::empty()),
+        );
         for span in 0..spans {
             let tile = live.tile::<Span>(span);
-            let output = (tile.with(&places.attended), &mut projecting);
-            step(device, index, output, &mut input, &mut places.stored, ahead);
+            let front = front::<false>(device, &first);
+            let rows = tile.with(embedded.fill(&mut *device, tile));
+            start(
+                device,
+                (&context, live),
+                &first,
+                front,
+                rows,
+                (&mut queries, &mut retained, &mut residual, &mut projecting),
+            );
         }
+        for index in 0..LAYERS - 1 {
+            let (layer, next) = (layers.layer(index), layers.layer(index + 1));
+            let ready = attend(
+                device,
+                blocks,
+                &layer,
+                index,
+                &queries,
+                &retained,
+                &mut attended,
+            );
+            let Sequential(Residual(_, next_attention, _), _) = &next;
+            let query = &next_attention.0.qkv.projection.projection.query.0.weight;
+            for span in 0..spans {
+                let tile = live.tile::<Span>(span);
+                let (rows, front) = finish(
+                    device,
+                    (&context, live),
+                    &layer,
+                    (tile.with(&attended), &mut projecting),
+                    (&residual, &ready),
+                    (
+                        |device| front::<true>(device, &next),
+                        |device, front| qkv::finish_query(device, query, &mut front.query),
+                    ),
+                );
+                start(
+                    device,
+                    (&context, live),
+                    &next,
+                    front,
+                    rows,
+                    (&mut queries, &mut retained, &mut residual, &mut projecting),
+                );
+            }
+        }
+        let last = layers.layer(LAYERS - 1);
+        let ready = attend(
+            device,
+            blocks,
+            &last,
+            LAYERS - 1,
+            &queries,
+            &retained,
+            &mut attended,
+        );
+        let mut head = Rows::new();
+        for span in 0..spans {
+            let tile = live.tile::<Span>(span);
+            let (rows, ()) = finish(
+                device,
+                (&context, live),
+                &last,
+                (tile.with(&attended), &mut projecting),
+                (&residual, &ready),
+                (|_| (), |_, _| ()),
+            );
+            let rows = norm.forward(device, (), &mut (), &rows);
+            head.spill(device, rows.value(), tile);
+        }
+        causal
+            .lm_head
+            .read_gathered(device, &head, context.1, tokens);
     }
-    let mut projecting = attend(device, layers - 1, &mut places);
-    let mut head = Rows::new();
-    for span in 0..spans {
-        let tile = live.tile::<Span>(span);
-        let output = (tile.with(&places.attended), &mut projecting);
-        let rows = last(device, output, &input, ahead);
-        head.spill(device, rows.value(), tile);
-    }
-    read(device, &head);
 }
