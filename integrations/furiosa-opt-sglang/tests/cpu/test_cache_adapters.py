@@ -171,6 +171,120 @@ def test_host_page_reallocation_waits_for_prior_copy(monkeypatch) -> None:
     assert host._host_page_copies[1] == []
 
 
+def test_queued_host_page_transfers_reserve_opposite_lane_order(monkeypatch) -> None:
+    """Opposite worker lanes preserve host-page order from API submission through completion."""
+    from contextlib import contextmanager
+    from threading import Event, Lock, Thread
+    from types import SimpleNamespace
+
+    import torch
+    from sglang.srt.mem_cache.pool_host import HostKVCache
+
+    from furiosa_opt_sglang import transfer
+    from furiosa_opt_sglang.offload import Host
+
+    class DeviceEvent:
+        def record(self) -> None:
+            pass
+
+        def wait(self, stream) -> None:
+            pass
+
+        def synchronize(self) -> None:
+            pass
+
+    class Lane:
+        instances = []
+
+        def __init__(self, name: str) -> None:
+            self.operations = []
+            self.instances.append(self)
+
+        def submit(self, operation) -> None:
+            self.operations.append(operation)
+
+        def shutdown(self) -> None:
+            pass
+
+    class DeviceModule:
+        @staticmethod
+        def Event() -> DeviceEvent:
+            return DeviceEvent()
+
+        @staticmethod
+        @contextmanager
+        def stream(stream):
+            yield
+
+    class L2Engine:
+        io_backend = "kernel"
+        device_to_host_stream = object()
+        host_to_device_stream = object()
+
+        def _start_event(self, event):
+            return event or DeviceEvent()
+
+    monkeypatch.setattr(transfer, "device_module", DeviceModule)
+    monkeypatch.setattr(
+        transfer, "make_timing_event_pair", lambda: (DeviceEvent(), DeviceEvent(), False)
+    )
+    monkeypatch.setattr(transfer, "_TransferLane", Lane)
+    host = Host.__new__(Host)
+    host.page_size = 2
+    host.page_num = 4
+    host._host_page_locks = [Lock() for _ in range(host.page_num)]
+    host._host_page_copies = [[] for _ in range(host.page_num)]
+    host_indices = torch.tensor([2, 3], dtype=torch.int64)
+    async_engine = transfer.AsyncL2TransferEngine(L2Engine())
+    transfer_info = SimpleNamespace(host_pool=host, host_indices=host_indices)
+    async_engine.submit_device_to_host([transfer_info])
+    async_engine.submit_host_to_device([transfer_info], transfer_layer_id_max=1)
+    device_to_host = async_engine._device_to_host_lane.operations[0]
+    host_to_device = async_engine._host_to_device_lane.operations[0]
+    queued_store = device_to_host.reservations[0][1]
+    queued_load = host_to_device.reservations[0][1]
+
+    allocation_started = Event()
+    monkeypatch.setattr(
+        HostKVCache,
+        "alloc",
+        lambda self, need_size: (allocation_started.set(), host_indices)[1],
+    )
+    allocated: list[torch.Tensor | None] = []
+    allocator = Thread(target=lambda: allocated.append(host.alloc(2)))
+    load_waiting = Event()
+    load_finished = Event()
+
+    def wait_for_store() -> None:
+        load_waiting.set()
+        queued_load.wait_dependencies()
+        load_finished.set()
+
+    loader = Thread(target=wait_for_store)
+    allocator.start()
+    loader.start()
+    try:
+        assert allocation_started.wait(timeout=1)
+        assert load_waiting.wait(timeout=1)
+        assert not load_finished.wait(timeout=0.05)
+        assert allocator.is_alive()
+        assert loader.is_alive()
+        queued_store.finish(None)
+        assert load_finished.wait(timeout=1)
+    finally:
+        device_to_host.mark_completed()
+        assert load_finished.wait(timeout=1)
+        host_to_device.mark_completed()
+        allocator.join(timeout=1)
+        loader.join(timeout=1)
+        async_engine.shutdown()
+
+    assert not allocator.is_alive()
+    assert not loader.is_alive()
+    assert load_finished.is_set()
+    assert allocated[0] is not None and allocated[0].tolist() == [2, 3]
+
+
 def test_host_page_reallocation_drains_all_copies_before_freeing_on_error(monkeypatch) -> None:
     from threading import Event, Lock, Thread
 

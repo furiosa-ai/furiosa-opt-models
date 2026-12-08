@@ -134,6 +134,7 @@ class _TransferOperation:
         loading: bool,
         transfer_layer_id_max: int,
         on_layer_done: Callable[[int], None] | None,
+        reservations: list[tuple[Any, Any]],
         on_finish: Callable[[_TransferOperation], None],
     ) -> None:
         self.engine = engine
@@ -145,6 +146,7 @@ class _TransferOperation:
         self.loading = loading
         self.transfer_layer_id_max = transfer_layer_id_max
         self.on_layer_done = on_layer_done
+        self.reservations = reservations
         self._on_finish = on_finish
         self.result = _TransferResult()
         self._completed = Event()
@@ -164,6 +166,8 @@ class _TransferOperation:
     def mark_completed(self) -> None:
         if self._failure is not None:
             self.result.fail(self._failure)
+        for _, reservation in self.reservations:
+            reservation.finish(self._failure)
         self._completed.set()
         self._on_finish(self)
 
@@ -181,6 +185,7 @@ class _TransferOperation:
                 self._domains.append(domain)
             self.ready_event.synchronize()
 
+            reservations = {id(host): reservation for host, reservation in self.reservations}
             seen_hosts = set()
             for transfer in self.transfers:
                 host = transfer.host_pool
@@ -189,7 +194,7 @@ class _TransferOperation:
                 seen_hosts.add(id(host))
                 begin_batch = getattr(host, "begin_async_copy_batch", None)
                 if begin_batch is not None:
-                    begin_batch()
+                    begin_batch(reservations.get(id(host)))
                     opened_batches.append(host)
 
             with device_module.stream(self.stream):
@@ -374,7 +379,21 @@ class AsyncL2TransferEngine:
                 start_event.wait(stream)
                 ready.record()
             operation = None
+            reservations = []
             try:
+                # Publish page ownership before either lane can process this operation.
+                by_host: dict[int, tuple[Any, list[Any]]] = {}
+                for transfer in transfers:
+                    host = transfer.host_pool
+                    reserve = getattr(host, "reserve_async_copy_batch", None)
+                    if reserve is None:
+                        continue
+                    entry = by_host.setdefault(id(host), (host, []))
+                    entry[1].append(transfer.host_indices)
+                for host, host_indices in by_host.values():
+                    reservations.append(
+                        (host, host.reserve_async_copy_batch(host_indices, writes_host=not loading))
+                    )
                 operation = _TransferOperation(
                     self._engine,
                     transfers,
@@ -385,13 +404,16 @@ class AsyncL2TransferEngine:
                     loading=loading,
                     transfer_layer_id_max=transfer_layer_id_max,
                     on_layer_done=on_layer_done,
+                    reservations=reservations,
                     on_finish=self._forget,
                 )
                 self._operations.add(operation)
                 lane.submit(operation)
-            except BaseException:
+            except BaseException as error:
                 if operation is not None:
                     self._operations.discard(operation)
+                for _, reservation in reservations:
+                    reservation.finish(error)
                 raise
         return TransferCompletion(
             _CompletionEvent(start, operation),
