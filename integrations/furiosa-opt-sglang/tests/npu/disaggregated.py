@@ -178,14 +178,15 @@ def stream(
 
 @contextmanager
 def serve(
-    chip: str, flags: Sequence[str], log: Path, env: Mapping[str, str] | None = None
+    chip_count: int, flags: Sequence[str], log: Path, env: Mapping[str, str] | None = None
 ) -> Generator[str, None, None]:
-    """`sglang.launch_server` of `MODEL` on `chip` with `flags` and environment `env`."""
+    """`sglang.launch_server` of `MODEL` on leased chips with `flags` and environment `env`."""
+    from integrations.conftest import Device
     from sglang.srt.utils import kill_process_tree
     from sglang.srt.utils.network import get_free_port
 
     port = get_free_port()
-    with log.open("w") as output:
+    with Device.open(chip_count) as device, log.open("w") as output:
         process = subprocess.Popen(
             [
                 *(sys.executable, "-m", "sglang.launch_server", "--model-path", MODEL),
@@ -197,35 +198,35 @@ def serve(
             stdout=output,
             stderr=subprocess.STDOUT,
             cwd=log.parent,
-            env=os.environ | dict(env or {}) | {"FURIOSA_VISIBLE_CHIPS": chip},
+            env=device.env(os.environ | dict(env or {})),
         )
-    url = f"http://127.0.0.1:{port}"
+        url = f"http://127.0.0.1:{port}"
 
-    def healthy() -> bool:
-        try:
-            response: HTTPResponse = urlopen(f"{url}/health", timeout=1)
-        except OSError:
-            return False
-        with response:
-            return response.status == 200
-
-    try:
-        # SGLang reports readiness only over HTTP, so this polls it until the deadline; the server's
-        # exit ends the wait at once.
-        deadline = time.monotonic() + 600
-        while not healthy():
+        def healthy() -> bool:
             try:
-                code = process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                assert time.monotonic() < deadline, log.read_text()[-4000:]
-            else:
-                raise AssertionError(f"exit {code}: {log.read_text()[-4000:]}")
-        yield url
-    finally:
-        # SGLang waits until every process it kills is gone, and its schedulers end with it.
-        if process.poll() is None:
-            kill_process_tree(process.pid)
-        _ = process.wait(timeout=30)
+                response: HTTPResponse = urlopen(f"{url}/health", timeout=1)
+            except OSError:
+                return False
+            with response:
+                return response.status == 200
+
+        try:
+            # SGLang reports readiness only over HTTP, so this polls it until the deadline; the
+            # server's exit ends the wait at once.
+            deadline = time.monotonic() + 600
+            while not healthy():
+                try:
+                    code = process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    assert time.monotonic() < deadline, log.read_text()[-4000:]
+                else:
+                    raise AssertionError(f"exit {code}: {log.read_text()[-4000:]}")
+            yield url
+        finally:
+            # SGLang waits until every process it kills is gone, and its schedulers end with it.
+            if process.poll() is None:
+                kill_process_tree(process.pid)
+            _ = process.wait(timeout=30)
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,22 +255,15 @@ class Prefill:
 
 
 @pytest.fixture(scope="module")
-def chips() -> list[str]:
-    return os.environ["FURIOSA_VISIBLE_CHIPS"].split(",")
-
-
-@pytest.fixture(scope="module")
-def oracle(
-    chips: list[str], tmp_path_factory: pytest.TempPathFactory
-) -> Generator[str, None, None]:
+def oracle(tmp_path_factory: pytest.TempPathFactory) -> Generator[str, None, None]:
     """A server without disaggregation."""
-    with serve(chips[0], [], tmp_path_factory.mktemp("oracle") / "server.log") as url:
+    with serve(1, [], tmp_path_factory.mktemp("oracle") / "server.log") as url:
         yield url
 
 
 @pytest.fixture(scope="module")
 def prefill(
-    chips: list[str], tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
 ) -> Generator[Prefill, None, None]:
     """A prefill server with the flags of `PREFILLS` a test names as the fixture's parameter, if it
     does. pytest keeps one server while consecutive tests ask for one parameter, and stops it
@@ -297,7 +291,7 @@ def prefill(
         case _:
             raise TypeError(f"the prefill servers are {sorted(PREFILLS)}, not {name!r}")
     with serve(
-        chips[1],
+        1,
         flags,
         tmp_path_factory.mktemp("prefill") / "server.log",
         env=transfer_env(backend),
@@ -306,19 +300,16 @@ def prefill(
 
 
 def decoding(
-    chips: list[str],
     tmp_path: Path,
     flags: Sequence[str] = (),
     env: Mapping[str, str] | None = None,
     transfer_backend: str = "mooncake_tcp",
 ) -> AbstractContextManager[str]:
-    """A decode server with `flags` and environment `env`, on the chips after the prefill
-    server's: one, or one a data-parallel replica."""
+    """A decode server with `flags` and environment `env`, on one chip per replica."""
     replicas = int(flags[flags.index("--dp-size") + 1]) if "--dp-size" in flags else 1
-    assert len(chips) >= 2 + replicas, f"{replicas} decode replicas need {2 + replicas} chips"
     arguments = ["--disaggregation-mode", "decode", *transfer_args(transfer_backend), *flags]
     return serve(
-        ",".join(chips[2 : 2 + replicas]),
+        replicas,
         arguments,
         tmp_path / "decode.log",
         {**transfer_env(transfer_backend), **(env or {})},

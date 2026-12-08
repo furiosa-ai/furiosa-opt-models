@@ -19,7 +19,6 @@ from disaggregated import (
     read,
     tokens,
 )
-from disaggregated import chips as chips
 from disaggregated import oracle as oracle
 from disaggregated import prefill as prefill
 from test_server import plugin as plugin
@@ -30,35 +29,29 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.feature("Disaggregated prefill and KV transfer (NIXL, Mooncake TCP)")
 
 
-def test_decodes_on_data_parallel_replicas(
-    oracle: str, prefill: Prefill, chips: list[str], tmp_path: Path
-) -> None:
+def test_decodes_on_data_parallel_replicas(oracle: str, prefill: Prefill, tmp_path: Path) -> None:
     """Requests that a decode server of two data-parallel replicas receives decode as on a server
     without disaggregation."""
     prompts = [tokens(oracle, prompt(topic)) for topic in ("a valley", "a desert")]
-    with decoding(chips, tmp_path, ["--dp-size", "2"]) as decode:
+    with decoding(tmp_path, ["--dp-size", "2"]) as decode:
         answers = [prefill.decode(decode, ids)[1] for ids in prompts]
     expected = [generate(oracle, ids, greedy(TOKENS))["output_ids"] for ids in prompts]
     assert [answer["output_ids"] for answer in answers] == expected
 
 
 @pytest.mark.parametrize("prefill", ["standalone"], indirect=True)
-def test_decodes_speculatively(
-    oracle: str, prefill: Prefill, chips: list[str], tmp_path: Path
-) -> None:
+def test_decodes_speculatively(oracle: str, prefill: Prefill, tmp_path: Path) -> None:
     """A decode server whose draft model drafts over a remote prefill's cache accepts some drafts
     and decodes as a server without disaggregation."""
     ids = tokens(oracle, prompt("a cup"))
-    with decoding(chips, tmp_path, STANDALONE) as decode:
+    with decoding(tmp_path, STANDALONE) as decode:
         _, answer = prefill.decode(decode, ids, LONG)
     assert answer["meta_info"].get("spec_accept_length", 0) > 1, answer["meta_info"]
     assert answer["output_ids"] == generate(oracle, ids, greedy(LONG))["output_ids"]
 
 
 @pytest.mark.parametrize("prefill", ["role-switch"], indirect=True)
-def test_decodes_after_switching_roles(
-    oracle: str, prefill: Prefill, chips: list[str], tmp_path: Path
-) -> None:
+def test_decodes_after_switching_roles(oracle: str, prefill: Prefill, tmp_path: Path) -> None:
     """A pair whose prefill and decode servers switch roles sends a prompt, and then one whose
     prefix the new prefill server caches, as a server without disaggregation decodes them."""
     from sglang.srt.utils.network import get_free_port
@@ -69,7 +62,7 @@ def test_decodes_after_switching_roles(
     flags += ["--disaggregation-decode-enable-radix-cache"]
     prefix = tokens(oracle, prompt("a bell"))
     prompts = [prefix + tokens(oracle, f" Name bell {n}.") for n in (1, 2)]
-    with decoding(chips, tmp_path, flags) as decode:
+    with decoding(tmp_path, flags) as decode:
         _ = read(f"{decode}/pd_role_switch", {"new_role": "prefill"})
         # SGLang captures no decode graphs here, so it asks the size of a peer's.
         switched = {"new_role": "decode", "decode_cuda_graph_memory_gb": 0}
