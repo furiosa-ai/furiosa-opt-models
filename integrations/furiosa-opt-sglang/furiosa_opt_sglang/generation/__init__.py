@@ -115,7 +115,7 @@ class Sampled(GenerationBatchResult):
         ids = torch.zeros(self.size, dtype=torch.int64)
         for kept, tokens in self.calls:
             rows = torch.tensor([i for i, _ in kept])
-            ids[rows] = torch.as_tensor(tokens.to_host().numpy()[: len(kept)])
+            ids[rows] = torch.as_tensor(tokens.to_host().numpy()[: len(kept)], dtype=ids.dtype)
         self.next_token_ids = ids
         self.calls = ()
 
