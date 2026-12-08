@@ -116,9 +116,9 @@ def test_refuses_tensor_parallel_encoder_only() -> None:
 @pytest.mark.feature("Disaggregated encoder and encoder caches")
 def test_refuses_encoder_only_without_a_registered_adapter(tmp_path: Path) -> None:
     """Encoder-only startup refuses an architecture before checkpoint verification."""
-    from transformers import Qwen3Config
+    from transformers import LlavaConfig
 
-    Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(tmp_path)
+    LlavaConfig(architectures=["LlavaForConditionalGeneration"]).save_pretrained(tmp_path)
     arguments = EngineArgs(
         model=str(tmp_path),
         dtype="bfloat16",

@@ -31,7 +31,11 @@ def test_encoder_model_preserves_adapter_item_order_without_device(
     """The wrapper preserves one rowwise engine input per SGLang item, in order."""
     import furiosa_opt_engine as engine
 
-    monkeypatch.setattr(engine, "HostBuffer", bytearray)
+    class HostBuffer(bytearray):
+        def slice(self, offset: int, size: int) -> memoryview:
+            return memoryview(self)[offset : offset + size]
+
+    monkeypatch.setattr(engine, "HostBuffer", HostBuffer)
 
     class Transfer:
         def wait(self) -> None:
