@@ -546,7 +546,7 @@ fn adapted_rows_match_merged_weights() {
 fn replacement_preserves_submitted_output_and_updates_later_calls() {
     let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = base(&checkpoint, &mut device);
     let served: &dyn Served = &model;
     let loader = served.adapters().unwrap();
@@ -628,7 +628,7 @@ fn replacement_preserves_submitted_output_and_updates_later_calls() {
 fn refuses_unsupported_host_replacements_without_changing_the_held_adapter() {
     let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = base(&checkpoint, &mut device);
     let served: &dyn Served = &model;
     let loader = served.adapters().unwrap();
@@ -667,7 +667,7 @@ fn refuses_unsupported_host_replacements_without_changing_the_held_adapter() {
 fn refuses_host_adapters_from_another_model_before_writing() {
     let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = base(&checkpoint, &mut device);
     let served: &dyn Served = &model;
     let loader = served.adapters().unwrap();

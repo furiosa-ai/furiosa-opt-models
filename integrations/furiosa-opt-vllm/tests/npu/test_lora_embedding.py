@@ -33,7 +33,7 @@ def adapter(tmp_path_factory: pytest.TempPathFactory) -> Path:
         for name, value in model.named_parameters():
             if ".lora_" in name:
                 _ = value.copy_(0.02 * torch.randn(value.shape, generator=generator))
-    model.save_pretrained(str(directory))
+    model.save_pretrained(str(directory), save_embedding_layers=False)
     return directory
 
 
