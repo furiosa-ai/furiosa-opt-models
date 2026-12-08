@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +24,64 @@ def test_gemma4_audio_token_counts_follow_valid_frames() -> None:
     )
     PositionedEncoderAdapter().update_token_counts(result, Modality.AUDIO)
     assert result.token_counts == [2, 1]
+
+
+def test_encoder_load_uses_decoder_checkpoint_location(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The encoder loader uses the same checkpoint location contract as decoder loading."""
+    from sglang.srt import runtime_context
+
+    import furiosa_opt_engine as engine
+    from furiosa_opt_sglang import checkpoint, decoder, encoder
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type": "test"}')
+    settings = SimpleNamespace(model_path="model-id", revision="revision")
+    model_config = SimpleNamespace(model_override_args={"override": True})
+    adapter = object()
+    loaded_encoder = object()
+    calls: dict[str, object] = {}
+
+    class Location:
+        def __init__(self, directory: str, config: dict[str, object]) -> None:
+            calls["location"] = (directory, config)
+
+        def mapped(self) -> object:
+            return "mapped-checkpoint"
+
+    class Placement:
+        @staticmethod
+        def visible(chips: list[int], pes: range) -> object:
+            return chips, pes
+
+    class Device:
+        def __init__(self, placement: object) -> None:
+            self.placement = placement
+            calls["device"] = self
+
+    class LoadOptions:
+        def load(self, checkpoint_value: object, device: object) -> object:
+            calls["load"] = (checkpoint_value, device)
+            return loaded_encoder
+
+    monkeypatch.setattr(runtime_context, "get_model", lambda: settings)
+    monkeypatch.setattr(checkpoint, "checkout", lambda *_args: str(model_dir))
+    monkeypatch.setattr(decoder, "Location", Location)
+    monkeypatch.setattr(engine, "Placement", Placement)
+    monkeypatch.setattr(engine, "Device", Device)
+    monkeypatch.setattr(engine, "EncoderLoadOptions", LoadOptions)
+
+    loaded = encoder._load_encoder_model(model_config, 3, adapter)
+
+    assert calls["location"] == (str(model_dir), {"model_type": "test", "override": True})
+    device = calls["device"]
+    assert isinstance(device, Device)
+    assert device.placement == ([3], decoder.PES)
+    assert calls["load"] == ("mapped-checkpoint", calls["device"])
+    assert loaded.encoder is loaded_encoder
+    assert loaded.adapter is adapter
 
 
 def test_encoder_model_preserves_adapter_item_order_without_device(
