@@ -206,7 +206,7 @@ def copy(
     host_buffers = [host_pool.buffer(index) for index in range(len(block_ids))]
     layer_buffer = storage.layers[layer]
     host_copies = submit(
-        layer_buffer[block : block + 1].to_host(host_buffer)
+        layer_buffer.slice(block * pages.pool.bytes, pages.pool.bytes).to_host(host_buffer)
         for block, host_buffer in zip(block_ids, host_buffers, strict=True)
     )
     failure = settle(host_copies)
@@ -246,7 +246,7 @@ def copy(
 
     if values is not None:
         host_copies = submit(
-            host_buffer.to_hbm(layer_buffer[block : block + 1])
+            host_buffer.to_hbm(layer_buffer.slice(block * pages.pool.bytes, pages.pool.bytes))
             for block, host_buffer in zip(block_ids, host_buffers, strict=True)
         )
         failure = settle(host_copies)

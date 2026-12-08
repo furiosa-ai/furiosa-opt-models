@@ -95,9 +95,9 @@ def transfer_args(backend: str) -> tuple[str, str]:
             raise ValueError(f"unsupported SGLang test transfer backend: {backend}")
 
 
-def transfer_env(backend: str) -> dict[str, str]:
-    """Enable SGLang's bounded host staging for the engine NIXL adapter."""
-    return {"SGLANG_DISAGG_STAGING_BUFFER": "1"} if backend == "nixl" else {}
+def disaggregation_env() -> dict[str, str]:
+    """Enable SGLang's bounded host staging for engine-backed transfers."""
+    return {"SGLANG_DISAGG_STAGING_BUFFER": "1"}
 
 
 class Room(TypedDict):
@@ -222,6 +222,9 @@ def serve(
                 else:
                     raise AssertionError(f"exit {code}: {log.read_text()[-4000:]}")
             yield url
+        except BaseException as error:
+            error.add_note(f"SGLang server log ({log}):\n{log.read_text()[-4000:]}")
+            raise
         finally:
             # SGLang waits until every process it kills is gone, and its schedulers end with it.
             if process.poll() is None:
@@ -235,6 +238,7 @@ class Prefill:
 
     url: str
     bootstrap: int
+    log: str | None = None
 
     def room(self) -> Room:
         """A bootstrap room of its own."""
@@ -251,7 +255,17 @@ class Prefill:
         with ThreadPoolExecutor(2) as pool:
             sent = pool.submit(generate, self.url, ids, greedy(tokens), room)
             decoded = pool.submit(generate, decode, ids, greedy(tokens), room)
-            return sent.result(), decoded.result()
+            try:
+                return sent.result(), decoded.result()
+            except BaseException as error:
+                if self.log is not None:
+                    from pathlib import Path
+
+                    error.add_note(
+                        f"SGLang prefill server log ({self.log}):\n"
+                        f"{Path(self.log).read_text()[-4000:]}"
+                    )
+                raise
 
 
 @pytest.fixture(scope="module")
@@ -290,13 +304,14 @@ def prefill(
             flags += PREFILLS[name]
         case _:
             raise TypeError(f"the prefill servers are {sorted(PREFILLS)}, not {name!r}")
+    log = tmp_path_factory.mktemp("prefill") / "server.log"
     with serve(
         1,
         flags,
-        tmp_path_factory.mktemp("prefill") / "server.log",
-        env=transfer_env(backend),
+        log,
+        env=disaggregation_env(),
     ) as url:
-        yield Prefill(url, bootstrap)
+        yield Prefill(url, bootstrap, str(log))
 
 
 def decoding(
@@ -312,7 +327,7 @@ def decoding(
         replicas,
         arguments,
         tmp_path / "decode.log",
-        {**transfer_env(transfer_backend), **(env or {})},
+        {**disaggregation_env(), **(env or {})},
     )
 
 
