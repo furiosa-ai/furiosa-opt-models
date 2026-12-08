@@ -165,8 +165,8 @@ def _load_encoder_model(
     from sglang.srt.runtime_context import get_model
 
     import furiosa_opt_engine as engine
-    from furiosa_opt_sglang.checkpoint import Location, checkout
-    from furiosa_opt_sglang.decoder import PES
+    from furiosa_opt_sglang.checkpoint import checkout
+    from furiosa_opt_sglang.decoder import PES, Location
 
     settings = get_model()
     directory = checkout(settings.model_path, settings.revision)
