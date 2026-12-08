@@ -238,6 +238,13 @@ impl HbmBuffer {
         self.inner.size()
     }
 
+    /// Where the buffer starts in each chip's device memory, in bytes: the offset a peer device
+    /// addresses it by, such as an RDMA NIC that the chip's memory is registered with.
+    #[getter]
+    fn addr(&self) -> usize {
+        self.inner.addr()
+    }
+
     /// Return a view of a byte range that shares this storage; the range starts and ends on 8-byte
     /// boundaries, as every device operand does.
     ///
