@@ -11,7 +11,7 @@ import logging
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from threading import Lock, local
+from threading import Event, Lock, local
 from typing import TYPE_CHECKING, Final, final
 
 import torch
@@ -65,6 +65,46 @@ class _PageKey:
         return self is other or (
             isinstance(other, _PageKey) and self.device == other.device and self.host == other.host
         )
+
+
+class _HostPageReservation:
+    """Reserve host-page access when SGLang queues a transfer, before a worker submits DMA."""
+
+    def __init__(
+        self,
+        page_ids: tuple[int, ...],
+        writes_host: bool,
+        dependencies: list[engine.Copy | _HostPageReservation],
+    ) -> None:
+        self.page_ids = frozenset(page_ids)
+        self.writes_host = writes_host
+        self.dependencies = dependencies
+        self._finished = Event()
+        self._failure: BaseException | None = None
+        self._dependencies_waited = False
+
+    def covers(self, page_ids: tuple[int, ...], writes_host: bool) -> bool:
+        return writes_host == self.writes_host and set(page_ids) <= self.page_ids
+
+    def wait_dependencies(self) -> None:
+        if not self._dependencies_waited:
+            self._failure = settle_copies(self.dependencies)
+            self._dependencies_waited = True
+        if self._failure is not None:
+            raise self._failure
+
+    def finish(self, failure: BaseException | None) -> None:
+        if self._failure is None:
+            self._failure = failure
+        self._finished.set()
+
+    def done(self) -> bool:
+        return self._finished.is_set()
+
+    def wait(self) -> None:
+        self._finished.wait()
+        if self._failure is not None:
+            raise self._failure
 
 
 def _take_coalescing_option(
@@ -345,6 +385,15 @@ class Host(HostKVCache):
         selected = tuple(sorted(set(page_ids)))
         if any(page < 0 or page >= self.page_num for page in selected):
             raise ValueError("cache transfer names a page outside the engine host pool")
+        batch = getattr(self, "_copy_batch", None)
+        reservation = None if batch is None else getattr(batch, "reservation", None)
+        if reservation is not None:
+            if not reservation.covers(selected, writes_host):
+                raise RuntimeError("asynchronous copy exceeds its reserved host pages")
+            reservation.wait_dependencies()
+            with self._copier_submit_lock:
+                return submit()
+
         with ExitStack() as locks:
             for page in selected:
                 locks.enter_context(self._host_page_locks[page])
@@ -383,6 +432,42 @@ class Host(HostKVCache):
             for page in selected:
                 self._host_page_copies[page].append((writes_host, copy))
             return copy
+
+    def reserve_async_copy_batch(
+        self, host_indices: list[torch.Tensor], *, writes_host: bool
+    ) -> _HostPageReservation:
+        """Track queued page access before the transfer worker can submit its DMA."""
+        selected = tuple(
+            sorted({page for indices in host_indices for page in pages(indices, self.page_size)})
+        )
+        if any(page < 0 or page >= self.page_num for page in selected):
+            raise ValueError("cache transfer names a page outside the engine host pool")
+
+        dependencies: list[engine.Copy | _HostPageReservation] = []
+        dependency_ids: set[int] = set()
+        with ExitStack() as locks:
+            for page in selected:
+                locks.enter_context(self._host_page_locks[page])
+
+            for page in selected:
+                retained = []
+                for previous_writes_host, previous in self._host_page_copies[page]:
+                    if previous.done():
+                        dependency = previous
+                    elif writes_host or previous_writes_host:
+                        dependency = previous
+                    else:
+                        retained.append((previous_writes_host, previous))
+                        continue
+                    if id(dependency) not in dependency_ids:
+                        dependency_ids.add(id(dependency))
+                        dependencies.append(dependency)
+                self._host_page_copies[page] = retained
+
+            reservation = _HostPageReservation(selected, writes_host, dependencies)
+            for page in selected:
+                self._host_page_copies[page].append((writes_host, reservation))
+        return reservation
 
     def _wait_host_pages(self, page_ids: list[int] | tuple[int, ...]) -> None:
         selected = tuple(sorted(set(page_ids)))
@@ -547,12 +632,13 @@ class Host(HostKVCache):
         else:
             copy.wait()
 
-    def begin_async_copy_batch(self) -> None:
+    def begin_async_copy_batch(self, reservation: _HostPageReservation | None = None) -> None:
         if hasattr(self._copy_batch, "copies"):
             raise RuntimeError("nested SGLang cache copy batch")
         self._copy_batch.copies = []
         self._copy_batch.layer_copies = {}
         self._copy_batch.load_routes = {}
+        self._copy_batch.reservation = reservation
 
     def finish_async_copy_batch(self) -> list[engine.Copy]:
         batch = getattr(self, "_copy_batch", None)
@@ -563,6 +649,7 @@ class Host(HostKVCache):
         del batch.copies
         del batch.layer_copies
         del batch.load_routes
+        del batch.reservation
         return copies
 
     def finish_layer_copy_batch(self, layer_id: int) -> list[engine.Copy]:
