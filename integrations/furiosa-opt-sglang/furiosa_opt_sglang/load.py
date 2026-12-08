@@ -113,7 +113,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
         case engine.Decoder(output=engine.decoder.Output.HIDDEN) if model_config.is_generation:
             raise ValueError("the checkpoint has no output head")
         case engine.Decoder(output=output) if (
-            sequence_classifier and output is not engine.decoder.Output.SCORES
+            sequence_classifier and output != engine.decoder.Output.SCORES
         ):
             raise NotImplementedError(
                 "the engine did not load a sequence-classification score head"

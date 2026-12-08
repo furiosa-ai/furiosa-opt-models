@@ -53,7 +53,7 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
     model = decoder.model
     if model is None:
         raise RuntimeError("a load returns its model")
-    if isinstance(runner.classifier, Labels) and model.output is not engine.decoder.Output.SCORES:
+    if isinstance(runner.classifier, Labels) and model.output != engine.decoder.Output.SCORES:
         raise ValueError(f"{config.model_config.architectures} has no score head to classify with")
     match model.output:
         case engine.decoder.Output.HIDDEN if runner.pooler is None:

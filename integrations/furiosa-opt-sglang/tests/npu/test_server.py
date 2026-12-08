@@ -62,6 +62,22 @@ PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 CACHE_DTYPE = "--kv-cache-dtype"
 """The one row flag SGLang reads as vLLM does; the others select vLLM's own loading."""
 TOP = 5
+SERVER_LOG_TAIL_BYTES = 8192
+
+
+def _server_log_tail(path: Path) -> str:
+    """Read only the last 8 KiB of a failed server log for bounded CI diagnostics."""
+    try:
+        with path.open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            size = log.tell()
+            start = max(0, size - SERVER_LOG_TAIL_BYTES)
+            log.seek(start)
+            tail = log.read().decode(errors="replace")
+    except OSError as error:
+        return f"<could not read server log: {error}>"
+    prefix = "[earlier server log output omitted]\n" if start else ""
+    return prefix + tail
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
@@ -200,7 +216,9 @@ class Chips:
         self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]
     ) -> Generator[Callable[..., HTTPResponse], None, None]:
         """Serve an inventory row on dynamically leased chips for this scope."""
-        process, url, stack = self.start(row, tmp_path_factory.mktemp("sglang"))
+        cwd = tmp_path_factory.mktemp("sglang")
+        log = cwd / "server.log"
+        process, url, stack = self.start(row, cwd, log)
 
         def send(
             path: str, body: dict[str, object] | None = None, timeout: float = 60
@@ -220,7 +238,7 @@ class Chips:
             while True:
                 if (code := process.poll()) is not None or time.monotonic() >= deadline:
                     reason = f"exited with status {code}" if code is not None else "did not start"
-                    pytest.fail(f"SGLang {reason}")
+                    pytest.fail(f"SGLang {reason}; see {log}:\n{_server_log_tail(log)}")
                 try:
                     with urlopen(url + "/health", timeout=1) as response:
                         if response.status == 200:
