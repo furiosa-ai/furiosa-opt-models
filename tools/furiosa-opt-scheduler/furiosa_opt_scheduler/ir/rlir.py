@@ -12,11 +12,11 @@ from typing import Any
 from ..machine.laws import pcie_cross_pair, pcie_pair
 from ..machine.spec import Machine
 from .program import Engine, FrozenMapping, Op, OpRole, Program, Space, SsaError, TensorSpec
+from .rlir_branch import aggregate_entries, bcast_factor
 from .trace import TraceData
 
 _PDMA_LEN_RE = re.compile(r"len:\s*(\d+)")
 _PDMA_CHIP_RE = re.compile(r"(?:src|dst)_chip:\s*(\d+)")
-_ANONYM_BCAST_RE = re.compile(r"anonymbroadcast(?:\(\d+\))?[_=:]?(\d+)(?:=(\d+))?")
 _LOOP_TRIP_RE = re.compile(r"(?:trips?|bound|limit|count)[=:\s]+(\d+)", re.IGNORECASE)
 
 
@@ -176,7 +176,7 @@ def resolve_trip_weights(
             weights[c.path] = ov[c.path]
         elif scope in ov:
             weights[c.path] = ov[scope]
-        elif _is_else_arm(c.path):
+        elif ov and _is_else_arm(c.path):
             weights[c.path] = 0.0
         else:
             hay = f"{c.path} {c.name} {' '.join(c.source)} {c.detail[:160]}".lower()
@@ -187,14 +187,6 @@ def resolve_trip_weights(
                 m = _LOOP_TRIP_RE.search(c.detail)
                 weights[c.path] = float(int(m.group(1))) if m and int(m.group(1)) > 0 else 1.0
     return weights, ()
-
-
-def _bcast_factor(cmd: RlirCommand) -> int:
-    low = cmd.detail.lower()
-    if "dma" not in cmd.kind.lower() or ("dram -> sram" not in low and "dram_to_sram" not in low):
-        return 0
-    m = _ANONYM_BCAST_RE.search(cmd.detail)
-    return int(m.group(2) or m.group(1)) if m else 0
 
 
 def audit_rlir(
@@ -209,16 +201,14 @@ def audit_rlir(
     weights, warns = resolve_trip_weights(
         graph, trip_counts=trip_counts, trace=trace, exact_trips=exact_trips
     )
-    eng_tot = {e.value: 0.0 for e in Engine}
-    walls: list[WallFinding] = []
-    bcast1: list[WallFinding] = []
+    static_mode = trip_counts is None and trace is None and exact_trips is None
+    entries: list[tuple[str, Engine, float, WallFinding | None, WallFinding | None]] = []
     for c in graph.commands:
         trips = weights.get(c.path, 0.0)
         if trips <= 0.0:
             continue
         us = price_rlir_command_us(machine, c) * trips
         eng = _command_engine(c)
-        eng_tot[eng.value] += us
         src = c.source[0] if c.source else c.path
         cat = (
             "core_sync_barriers"
@@ -229,13 +219,17 @@ def audit_rlir(
             if (eng == Engine.COLLECTIVE and us > 0.0)
             else ""
         )
-        if cat:
-            walls.append(WallFinding(cat, c.path, src, c.kind, eng, us, trips, c.name))
-        if (bf := _bcast_factor(c)) >= 16:
-            walls_b = WallFinding(
+        wall = WallFinding(cat, c.path, src, c.kind, eng, us, trips, c.name) if cat else None
+        bf = bcast_factor(c.kind, c.detail)
+        bcast = (
+            WallFinding(
                 "pe_local_bcast1", c.path, src, c.kind, Engine.DMA, us, trips, f"factor={bf}"
             )
-            bcast1.append(walls_b)
+            if bf >= 16
+            else None
+        )
+        entries.append((c.path, eng, us, wall, bcast))
+    eng_tot, walls, bcast1 = aggregate_entries(entries, static_mode=static_mode)
     walls.sort(key=lambda w: w.us, reverse=True)
     bcast1.sort(key=lambda w: w.us, reverse=True)
     ov = max(eng_tot["Main"] + eng_tot["Sub"] * 0.15, eng_tot["DMA"], eng_tot["Collective"])

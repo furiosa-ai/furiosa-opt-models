@@ -61,7 +61,6 @@ def test_tdma_uses_per_slice_bytes_b4() -> None:
 
 def test_dual_switch_4chip_2xtp2_beats_ep4_by_12ms_per_40l_s3() -> None:
     m = Machine(chips=4)
-    # 4P 1024 rows/chip * 4096 hidden * 1B FP8 = 4 MiB per dispatch/combine per layer (2 legs).
     payload_b = 1024 * 4096
     ep4_40l_ms = 2 * laws.collective_topology_us(m, payload_b, "EP4", top_k=8) * 40.0 / 1000.0
     tp2_40l_ms = 2 * laws.collective_topology_us(m, payload_b, "2xTP2", top_k=8) * 40.0 / 1000.0

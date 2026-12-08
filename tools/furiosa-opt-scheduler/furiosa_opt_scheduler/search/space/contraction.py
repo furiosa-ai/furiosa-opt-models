@@ -15,6 +15,7 @@ from ...ir.program import (
     dtype_bytes,
 )
 from ...machine.spec import Machine
+from .collective import build_sp_collective_variants, monolithic_allreduce_steps
 from .cuts import CutCandidate
 from .layout import act_broadcast_us, build_contraction_steps, k_reduction_us, split_cuts
 from .topology import TopoMode
@@ -191,21 +192,36 @@ def contraction_candidates(
                             pad = ShapeTemplate(Space.DM, "bf16", (), (), act_sl, 256)
                             in_t = (*in_t, *(pad for _ in range(len(op.inputs) - 2)))
                         out_t = tuple(ot for _ in op.outputs) or (ot,)
-                        cands.append(
-                            CutCandidate(
-                                cn,
-                                op.name,
-                                in_t,
-                                out_t,
-                                st,
-                                tuple(oi for _ in out_t),
-                                sram,
-                                trf,
-                                vrf,
-                                er,
-                                buf,
-                                pkey,
-                                topo_n or ctag,
-                            )
+                        base_st = st
+                        if eff_c >= 2 and tcut is None and ctag == "tp_k":
+                            st, oi = monolithic_allreduce_steps(machine, base_st, o_b, eff_c)
+                        cand = CutCandidate(
+                            cn,
+                            op.name,
+                            in_t,
+                            out_t,
+                            st,
+                            tuple(oi for _ in out_t),
+                            sram,
+                            trf,
+                            vrf,
+                            er,
+                            buf,
+                            pkey,
+                            topo_n or ctag,
                         )
+                        cands.append(cand)
+                        if eff_c >= 2 and tcut is None:
+                            cands.extend(
+                                build_sp_collective_variants(
+                                    machine,
+                                    cand,
+                                    base_st,
+                                    ctag=ctag,
+                                    eff_c=eff_c,
+                                    a_b=a_b,
+                                    o_b=o_b,
+                                    n_c=n_c,
+                                )
+                            )
     return tuple(cands)

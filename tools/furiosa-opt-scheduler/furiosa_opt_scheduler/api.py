@@ -226,5 +226,5 @@ def refine(
 ) -> Refinement:
     s = spec or SearchSpec()
     m = _eff_machine(s)
-    domains, _, _ = populate_all(program, m, chips=m.chips)
-    return classify_counterexample(program, baseline_chosen, edited_config, domains, m)
+    _, raw_domains, _ = populate_all(program, m, chips=m.chips)
+    return classify_counterexample(program, baseline_chosen, edited_config, raw_domains, m)

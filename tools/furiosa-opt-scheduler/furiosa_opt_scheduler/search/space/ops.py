@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 
-from ...ir import program as pr
 from ...ir.program import (
     AxisCut,
     Engine,
@@ -21,6 +20,7 @@ from ...machine.spec import Machine
 from .attend import attend_candidates
 from .contraction import contraction_candidates
 from .cuts import CutCandidate, DominanceWitness, Step, prune_dominated
+from .fusion import detect_fusable_ops, infer_gdn_geom, ve_norm_candidates
 from .layout import infer_rows, make_candidate as _mk, make_tpl
 from .topology import TopoMap, detect_moe_topologies
 
@@ -58,20 +58,27 @@ def _gdn(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...]:
     ins, outs, ip = _io(op, prog)
     st_t = max(ins, key=lambda t: t.nbytes if t else 0, default=None)
     rows = infer_rows(outs[0] if outs else st_t)
-    heads = (st_t.axes.get("V") or st_t.axes.get("Heads") or 12) if st_t else 12
-    st_b = st_t.nbytes if (st_t and st_t.nbytes > 0) else rows * heads * 128 * 128 * 4
+    heads, hdim, st_b = infer_gdn_geom(st_t, rows)
     if st_b <= 1_048_576:
-        st = (
-            Step("wy_chunk", Engine.MAIN, laws.wy_chunk_recurrence(m, rows, heads=heads), (), ip),
+        u = laws.wy_chunk_recurrence(m, rows, heads=heads, head_dim=hdim)
+        st = (Step("wy_chunk", Engine.MAIN, u, (), ip),)
+        return (
+            _mk(
+                "wy_chunk_dm",
+                op,
+                _ioc(op, ins, outs, Space.DM),
+                st,
+                4,
+                (32.0, 8.0),
+                (min(rows, 64), 1),
+            ),
         )
-        io = _ioc(op, ins, outs, Space.DM)
-        return (_mk("wy_chunk_dm", op, io, st, 4, (32.0, 8.0), (min(rows, 64), 1)),)
     ic = tuple(make_tpl(t, Space.HBM if t is st_t else Space.DM) for t in ins)
     oc = tuple(make_tpl(t, Space.DM) for t in outs) or (make_tpl(None, Space.DM),)
     res: list[CutCandidate] = []
     for mode, tr in (("tile32", min(rows, 32)), ("fullpair", min(rows, 64))):
         du, mu = laws.gdn_decode_step(
-            m, st_b, rows, heads=heads, waves=max(1, math.ceil(rows / tr))
+            m, st_b, rows, heads=heads, head_dim=hdim, waves=max(1, math.ceil(rows / tr))
         )
         st = (
             Step("state_dma", Engine.DMA, du, (), ip, hbm_bytes=st_b * 2),
@@ -98,6 +105,7 @@ def _pcie(op: Op, prog: Program, m: Machine, eff_c: int, tmap: TopoMap) -> tuple
     o_t = outs[0] if outs else None
     tmodes = tmap.op_modes.get(op.name)
     comm = 4 if tmodes else (o_t.comm_chips if (o_t and o_t.comm_chips is not None) else eff_c)
+    coll_kind = str(op.attrs.get("collective", ""))
     specs: list[tuple[str, str, AxisCut | None]] = (
         [(tm.name, tm.tag, tm.cut) for tm in tmodes]
         if tmodes
@@ -111,7 +119,10 @@ def _pcie(op: Op, prog: Program, m: Machine, eff_c: int, tmap: TopoMap) -> tuple
     for topo, tag, cut in specs:
         for sp in (Space.HBM, Space.DM):
             hbm = sp == Space.HBM
-            if comm >= 4:
+            if not tmodes and coll_kind in ("reduce_scatter", "all_gather") and comm >= 2:
+                inn = min(comm, m.pair_chips)
+                us = laws.chip_reduce(m, pay_b, inn, max(1, comm // inn), scatter=True)
+            elif comm >= 4:
                 us = laws.collective_topology_us(m, pay_b, topo, to_hbm=hbm)  # type: ignore[arg-type]
             else:
                 us = laws.pcie_pair(m, pay_b) if hbm else laws.pcie_p2p(m, pay_b, to_hbm=False)
@@ -119,39 +130,6 @@ def _pcie(op: Op, prog: Program, m: Machine, eff_c: int, tmap: TopoMap) -> tuple
             io = _ioc(op, ins, outs, sp, cut, tmap.tagged_vids)
             st = (Step(cn, Engine.COLLECTIVE, us, (), ip, pcie_bytes=pay_b),)
             res.append(_mk(cn, op, io, st, 1, (0.0, 0.0), (64, 1), (cn, topo)))
-    return tuple(res)
-
-
-def _ve_norm(op: Op, prog: Program, m: Machine, tmap: TopoMap) -> tuple[CutCandidate, ...]:
-    ins, outs, ip = _io(op, prog)
-    o_t = outs[0] if outs else (ins[0] if ins else None)
-    eb = pr.dtype_bytes(o_t.dtype) if o_t else 2.0
-    nb = max((t.nbytes for t in (*ins, *outs) if t), default=4096)
-    psl = max(1, math.ceil(nb / (m.slices_per_chip * max(0.5, eb))))
-    mu = laws.ve(m, psl, tu_cmds=1)
-    if op.role == OpRole.NORM:
-        mu += laws.custom_broadcast(m, max(64, psl * 2), ring_size=64) * 0.25 + m.sync_us
-    rows = infer_rows(o_t)
-    tmodes = tmap.op_modes.get(op.name)
-    specs: list[tuple[str, str, AxisCut | None]] = (
-        [(tm.name, f"_{tm.tag}", tm.cut) for tm in tmodes] if tmodes else [("", "", None)]
-    )
-    res: list[CutCandidate] = []
-    for sp in (Space.DM, Space.HBM):
-        st = (
-            [Step("ve_load", Engine.DMA, laws.gather(m, nb), (), ip, hbm_bytes=nb)]
-            if (sp == Space.HBM and nb > 0)
-            else []
-        )
-        st.append(Step("ve_main", Engine.MAIN, mu, (0,) if st else (), ip))
-        if sp == Space.HBM and nb > 0:
-            su = laws.store(m, nb, 256, active_slices=512)
-            st.append(Step("ve_store", Engine.DMA, su, (len(st) - 1,), (), hbm_bytes=nb))
-        sram = 1 if sp == Space.HBM else 2
-        for topo, sfx, cut in specs:
-            nm = f"{op.role.value}_{sp.lower()}{sfx}"
-            io = _ioc(op, ins, outs, sp, cut, tmap.tagged_vids)
-            res.append(_mk(nm, op, io, tuple(st), sram, (0.0, 2.0), (min(rows, 64), 1), (nm, topo)))
     return tuple(res)
 
 
@@ -207,6 +185,8 @@ def populate_all(
     ops = program.all_ops()
     has_coll = any(op.role == OpRole.PCIE for op in ops)
     tmap = detect_moe_topologies(program, eff_c)
+    fused_norms, fused_quants = detect_fusable_ops(program)
+    fusable_ops = fused_norms | fused_quants
     pruned: dict[str, tuple[CutCandidate, ...]] = {}
     raw_map: dict[str, tuple[CutCandidate, ...]] = {}
     witnesses: list[DominanceWitness] = []
@@ -234,7 +214,15 @@ def populate_all(
             raw = _pcie(op, program, machine, eff_c, tmap)
         else:
             raw = (
-                _ve_norm(op, program, machine, tmap)
+                ve_norm_candidates(
+                    op,
+                    program,
+                    machine,
+                    tmap,
+                    eff_c=eff_c,
+                    has_coll=has_coll,
+                    fusable=op.name in fusable_ops,
+                )
                 if op.role in ve_r
                 else _misc(op, program, machine)
             )
