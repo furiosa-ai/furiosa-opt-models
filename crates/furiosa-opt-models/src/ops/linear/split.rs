@@ -5,9 +5,7 @@ use crate::Op;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::index::packed::Rows;
 use crate::ops::linear::Linear;
-use crate::ops::normalization::adaptive::{
-    Banded, Feature, Half, Operand, Slices, Strip, Strips, Tile,
-};
+use crate::ops::normalization::adaptive::{Banded, Half, Slices, Strip, Strips, Tile};
 use crate::ops::normalization::{Chunk, FeatureSlices};
 use crate::tensor::form::Weight;
 use crate::tensor::form::split::{Sides, Stacked};
@@ -15,6 +13,31 @@ use crate::tensor::memory::residency::Residency;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+trait SplitOut<Out: AxisName>: MaterializableScalar {
+    fn commit_out<X: M, S: M, E: M, Fetch: M>(
+        vector: VectorFinalTensor<'_, { Tu::Main }, f32, X, Half, S, Fetch, m![Out % 8]>,
+    ) -> DmTensor<Self, X, Half, S, E>;
+}
+
+impl<Out: AxisName> SplitOut<Out> for f32 {
+    fn commit_out<X: M, S: M, E: M, Fetch: M>(
+        vector: VectorFinalTensor<'_, { Tu::Main }, f32, X, Half, S, Fetch, m![Out % 8]>,
+    ) -> DmTensor<Self, X, Half, S, E> {
+        vector.commit_trim::<m![Out % 8]>().commit()
+    }
+}
+
+impl<Out: AxisName> SplitOut<Out> for bf16 {
+    fn commit_out<X: M, S: M, E: M, Fetch: M>(
+        vector: VectorFinalTensor<'_, { Tu::Main }, f32, X, Half, S, Fetch, m![Out % 8]>,
+    ) -> DmTensor<Self, X, Half, S, E> {
+        vector
+            .cast::<bf16, m![Out % 8 # 16]>()
+            .commit_trim::<m![Out % 8]>()
+            .commit()
+    }
+}
 
 /// BF16 rows projected by `weight` with a per-output FP32 `bias`, each FP32 sum plus its offset
 /// rounded once to BF16; both are held owned or borrowed.
@@ -57,26 +80,16 @@ where
             DmTensor<D, X, Half, FeatureSlices<Matrix>, m![Strip % 32, Matrix % ({ C<Matrix> })]>;
         let mut sums: HbmTensor<f32, X, m![R, Out]> = HbmTensor::new();
         self.weight.forward(&mut *device, (input, &mut sums));
-        let bias: &HbmTensor<f32, X, m![Out]> = self.bias.borrow();
-        let bias: DmTensor<f32, X, Half, FeatureSlices<Out>, m![Out % ({ C<Out> })]> =
-            bias.view().to_dm(&mut device.tdma);
-        let bias: VrfTensor<f32, X, Half, FeatureSlices<Out>, m![Out % ({ C<Out> })]> = device
-            .sub
-            .begin(bias.view())
-            .fetch::<m![Out % ({ C<Out> }) / 8], m![Out % 8]>()
-            .collect::<m![Out % ({ C<Out> }) / 8], m![Out % 8]>()
-            .to_vrf();
-        // SAFETY: the tiles split the rows in order.
-        let sums = unsafe { sums.view().reshape::<X, Banded<R, Out>>() };
+        let bias = bias_vrf::<
+            Out,
+            X,
+            FeatureSlices<Out>,
+            m![Out % ({ C<Out> })],
+            m![Out % ({ C<Out> }) / 8],
+        >(device, self.bias.borrow());
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
-            let in_dm: Sums<f32, Out, X> = sums
-                .tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                    { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
-                    Strip,
-                    Out
-                ]>(tile)
-                .to_dm(&mut device.tdma);
+            let in_dm: Sums<f32, Out, X> = strip_load(device, &sums, tile);
             let rounded: Sums<bf16, Out, X> = device
                 .main
                 .begin(in_dm.view())
@@ -89,17 +102,7 @@ where
                 .cast::<bf16, m![Out % 8 # 16]>()
                 .commit_trim::<m![Out % 8]>()
                 .commit();
-            rounded.view().to_hbm_view(
-                &mut device.tdma,
-                // SAFETY: the tiles split the rows in order.
-                unsafe { output.view_mut().reshape::<X, Banded<R, Out>>() }.tile::<m![
-                    { Symbol<Strips<R>> }
-                ], 1, m![
-                    { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
-                    Strip,
-                    Out
-                ]>(tile),
-            );
+            strip_store(device, &rounded, &mut output, tile);
         }
         output
     }
@@ -217,19 +220,11 @@ where
     type Output = HbmTensor<f32, X, m![R, Out]>;
 
     fn forward(&self, device: &mut Device, input: &'x Rows<R, In, X>) -> Self::Output {
-        // A row a slice: an output this narrow spreads over too few slices to share them.
         type Each = m![Strip % 32 # 256];
         type Sums<Out, X> = DmTensor<f32, X, Half, Each, m![Out]>;
         let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]> = HbmTensor::new();
         self.weight.forward(&mut *device, (input, &mut sums));
-        let bias: &HbmTensor<f32, X, m![Out]> = self.bias.borrow();
-        let bias: DmTensor<f32, X, Half, Each, m![Out]> = bias.view().to_dm(&mut device.tdma);
-        let bias: VrfTensor<f32, X, Half, Each, m![Out]> = device
-            .sub
-            .begin(bias.view())
-            .fetch::<m![Out / 8], m![Out % 8]>()
-            .collect::<m![Out / 8], m![Out % 8]>()
-            .to_vrf();
+        let bias = bias_vrf::<Out, X, Each, m![Out], m![Out / 8]>(device, self.bias.borrow());
         // SAFETY: a row's stacked sums are its high parts, then its low parts, and the tiles split
         // the rows in order.
         let sums = unsafe {
@@ -238,53 +233,19 @@ where
         };
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
-            let part = |device: &mut Device, part: usize| -> Sums<Out, X> {
-                sums.tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                    { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
-                    Strip,
-                    Part,
-                    Out
-                ]>(tile)
-                    .tile::<m![Part], 1, m![
-                        { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
-                        Strip,
-                        Part = 1 # 2,
-                        Out
-                    ]>(part)
-                    .to_dm(&mut device.tdma)
-            };
-            let (high, low) = (part(device, 0), part(device, 1));
-            let low: VrfTensor<f32, X, Half, Each, m![Out]> = device
-                .sub
-                .begin(low.view())
-                .fetch::<m![Out / 8], m![Out % 8]>()
-                .collect::<m![Out / 8], m![Out % 8]>()
-                .to_vrf();
-            let sum: Sums<Out, X> = device
-                .main
-                .begin(high.view())
-                .fetch::<m![Out / 8], m![Out % 8]>()
-                .collect::<m![Out / 8], m![Out % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Out / 8, Out % 8 / 4 % 2], m![Out % 4]>()
-                .vector_fp_binary(FpBinaryOp::AddF, &low)
-                .vector_widen_concat::<m![Out / 8], m![Out % 8]>()
-                .vector_clip(ClipBinaryOpF32::Add, &bias)
-                .vector_final()
-                .commit_trim::<m![Out % 8]>()
-                .commit();
-            sum.view().to_hbm_view(
-                &mut device.tdma,
-                // SAFETY: the tiles split the rows in order.
-                unsafe { output.view_mut().reshape::<X, Banded<R, Out>>() }.tile::<m![
-                    { Symbol<Strips<R>> }
-                ], 1, m![
-                    { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
-                    Strip,
-                    Out
-                ]>(tile),
-            );
+            let high: Sums<Out, X> = stacked_part(device, &sums, tile, 0);
+            let low: Sums<Out, X> = stacked_part(device, &sums, tile, 1);
+            let sum: Sums<Out, X> = combine_stacked::<
+                f32,
+                Out,
+                X,
+                Each,
+                m![Out],
+                m![Out],
+                m![Out / 8],
+                m![Out / 8, Out % 8 / 4 % 2],
+            >(device, &high, &low, &bias);
+            strip_store(device, &sum, &mut output, tile);
         }
         output
     }
@@ -451,60 +412,22 @@ where
     ) -> Self::Output {
         type Each = m![Strip % 32 # 256];
         type Wide<Matrix, X> = DmTensor<f32, X, Half, Slices<Matrix>, m![Strip % 8, Matrix % 128]>;
-        // Each row's high and low parts, side by side.
         let mut parts: Rows<R, Sides<In>, X> = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
-            let rows: DmTensor<f32, X, Half, Each, m![In]> =
-                // SAFETY: the tiles split the rows in order.
-                unsafe { input.view().reshape::<X, Banded<R, In>>() }
-                    .tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                        { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
-                        Strip,
-                        In
-                    ]>(tile)
-                    .to_dm(&mut device.tdma);
-            let high: DmTensor<bf16, X, Half, Each, m![In]> = device
-                .main
-                .begin(rows.view())
-                .fetch::<m![In / 8], m![In % 8]>()
-                .collect::<m![In / 8], m![In % 8]>()
-                .cast::<bf16, m![In % 8 # 16]>()
-                .commit_trim::<m![In % 8]>()
-                .commit();
-            let widened: VrfTensor<f32, X, Half, Each, m![In]> = device
-                .sub
-                .begin(high.view())
-                .fetch::<m![In / 8], m![In % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![In / 8], m![In % 8]>()
-                .to_vrf();
-            let low: DmTensor<bf16, X, Half, Each, m![In]> = device
-                .main
-                .begin(rows.view())
-                .fetch::<m![In / 8], m![In % 8]>()
-                .collect::<m![In / 8], m![In % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![In / 8, In % 8 / 4 % 2], m![In % 4]>()
-                .vector_fp_binary(FpBinaryOp::SubF, &widened)
-                .vector_widen_concat::<m![In / 8], m![In % 8]>()
-                .vector_final()
-                .cast::<bf16, m![In % 8 # 16]>()
-                .commit_trim::<m![In % 8]>()
-                .commit();
+            let rows: DmTensor<f32, X, Half, Each, m![In]> = strip_load(device, input, tile);
+            let (high, low) =
+                split_f32_parts::<In, X, Each, m![In], m![In / 8], m![In / 8, In % 8 / 4 % 2]>(
+                    device, &rows,
+                );
             Sides::<In>::new().forward(&mut *device, (&high, &mut parts, (tile, 0)));
             Sides::<In>::new().forward(&mut *device, (&low, &mut parts, (tile, 1)));
         }
         let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]> = HbmTensor::new();
         self.weight.forward(&mut *device, (&parts, &mut sums));
-        let bias: &HbmTensor<f32, X, m![Out]> = self.bias.borrow();
-        let bias: Feature<f32, Out, X> = bias.view().to_dm(&mut device.tdma);
-        let bias: Operand<Out, X> = device
-            .sub
-            .begin(bias.view())
-            .fetch::<m![Out % 128 / 8], m![Out % 8]>()
-            .collect::<m![Out % 128 / 8], m![Out % 8]>()
-            .to_vrf();
+        let bias = bias_vrf::<Out, X, Slices<Out>, m![Out % 128], m![Out % 128 / 8]>(
+            device,
+            self.bias.borrow(),
+        );
         // SAFETY: a row's stacked sums are its first sums, then its second, and the tiles split the
         // rows in order.
         let sums = unsafe {
@@ -513,43 +436,18 @@ where
         };
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
-            let part = |device: &mut Device, part: usize| -> Wide<Out, X> {
-                sums.tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                    { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
-                    Strip,
-                    Part,
-                    Out
-                ]>(tile)
-                    .tile::<m![Part], 1, m![
-                        { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
-                        Strip,
-                        Part = 1 # 2,
-                        Out
-                    ]>(part)
-                    .to_dm(&mut device.tdma)
-            };
-            let (first, second) = (part(device, 0), part(device, 1));
-            let second: VrfTensor<f32, X, Half, Slices<Out>, m![Strip % 8, Out % 128]> = device
-                .sub
-                .begin(second.view())
-                .fetch::<m![Strip % 8, Out % 128 / 8], m![Out % 8]>()
-                .collect::<m![Strip % 8, Out % 128 / 8], m![Out % 8]>()
-                .to_vrf();
-            let sum: Tile<bf16, Out, X> = device
-                .main
-                .begin(first.view())
-                .fetch::<m![Strip % 8, Out % 128 / 8], m![Out % 8]>()
-                .collect::<m![Strip % 8, Out % 128 / 8], m![Out % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Strip % 8, Out % 128 / 8, Out % 8 / 4 % 2], m![Out % 4]>()
-                .vector_fp_binary(FpBinaryOp::AddF, &second)
-                .vector_widen_concat::<m![Strip % 8, Out % 128 / 8], m![Out % 8]>()
-                .vector_clip(ClipBinaryOpF32::Add, &bias)
-                .vector_final()
-                .cast::<bf16, m![Out % 8 # 16]>()
-                .commit_trim::<m![Out % 8]>()
-                .commit();
+            let first: Wide<Out, X> = stacked_part(device, &sums, tile, 0);
+            let second: Wide<Out, X> = stacked_part(device, &sums, tile, 1);
+            let sum: Tile<bf16, Out, X> = combine_stacked::<
+                bf16,
+                Out,
+                X,
+                Slices<Out>,
+                m![Strip % 8, Out % 128],
+                m![Out % 128],
+                m![Strip % 8, Out % 128 / 8],
+                m![Strip % 8, Out % 128 / 8, Out % 8 / 4 % 2],
+            >(device, &first, &second, &bias);
             Strips::<R>::new().forward(&mut *device, (&sum, &mut output, tile));
         }
         output
@@ -636,14 +534,10 @@ where
                     .to_dm(&mut device.tdma)
             };
         let (first, second) = (coefficients(device, 0), coefficients(device, 1));
-        let bias: &HbmTensor<f32, X, m![Out]> = self.bias.borrow();
-        let bias: Feature<f32, Out, X> = bias.view().to_dm(&mut device.tdma);
-        let bias: Operand<Out, X> = device
-            .sub
-            .begin(bias.view())
-            .fetch::<m![Out % 128 / 8], m![Out % 8]>()
-            .collect::<m![Out % 128 / 8], m![Out % 8]>()
-            .to_vrf();
+        let bias = bias_vrf::<Out, X, Slices<Out>, m![Out % 128], m![Out % 128 / 8]>(
+            device,
+            self.bias.borrow(),
+        );
         let sums = |device: &mut Device,
                     coefficients: &Chunked<bf16, Out, X, m![Out % 128, { S<In> }]>,
                     lanes: &Lanes<In, Out, X>|
@@ -666,15 +560,7 @@ where
         };
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
-            let rows: Chunked<f32, Out, X, m![Strip % 8, In]> =
-                // SAFETY: the tiles split the rows in order.
-                unsafe { input.view().reshape::<X, Banded<R, In>>() }
-                    .tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                        { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
-                        Strip,
-                        In
-                    ]>(tile)
-                    .to_dm(&mut device.tdma);
+            let rows: Chunked<f32, Out, X, m![Strip % 8, In]> = strip_load(device, input, tile);
             let mut parts: Chunked<bf16, Out, X, m![Strip % 8, Part, In]> = DmTensor::new();
             device
                 .main
@@ -730,27 +616,16 @@ where
                 .collect::<m![Strip % 8, { S<In> } / 16], m![{ S<In> } % 16]>()
                 .to_trf();
             let (first, second) = (sums(device, &first, &lanes), sums(device, &second, &lanes));
-            let second: VrfTensor<f32, X, Half, Slices<Out>, m![Strip % 8, Out % 128]> = device
-                .sub
-                .begin(second.view())
-                .fetch::<m![Strip % 8, Out % 128 / 8], m![Out % 8]>()
-                .collect::<m![Strip % 8, Out % 128 / 8], m![Out % 8]>()
-                .to_vrf();
-            let sum: Tile<bf16, Out, X> = device
-                .main
-                .begin(first.view())
-                .fetch::<m![Strip % 8, Out % 128 / 8], m![Out % 8]>()
-                .collect::<m![Strip % 8, Out % 128 / 8], m![Out % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Strip % 8, Out % 128 / 8, Out % 8 / 4 % 2], m![Out % 4]>()
-                .vector_fp_binary(FpBinaryOp::AddF, &second)
-                .vector_widen_concat::<m![Strip % 8, Out % 128 / 8], m![Out % 8]>()
-                .vector_clip(ClipBinaryOpF32::Add, &bias)
-                .vector_final()
-                .cast::<bf16, m![Out % 8 # 16]>()
-                .commit_trim::<m![Out % 8]>()
-                .commit();
+            let sum: Tile<bf16, Out, X> = combine_stacked::<
+                bf16,
+                Out,
+                X,
+                Slices<Out>,
+                m![Strip % 8, Out % 128],
+                m![Out % 128],
+                m![Strip % 8, Out % 128 / 8],
+                m![Strip % 8, Out % 128 / 8, Out % 8 / 4 % 2],
+            >(device, &first, &second, &bias);
             Strips::<R>::new().forward(&mut *device, (&sum, &mut output, tile));
         }
         output
@@ -783,15 +658,13 @@ where
         type C<Matrix> = Symbol<Chunk<Matrix>>;
         type Wide<Matrix, X> =
             DmTensor<f32, X, Half, FeatureSlices<Matrix>, m![Strip % 32, Matrix % ({ C<Matrix> })]>;
-        let bias: &HbmTensor<f32, X, m![Out]> = self.bias.borrow();
-        let bias: DmTensor<f32, X, Half, FeatureSlices<Out>, m![Out % ({ C<Out> })]> =
-            bias.view().to_dm(&mut device.tdma);
-        let bias: VrfTensor<f32, X, Half, FeatureSlices<Out>, m![Out % ({ C<Out> })]> = device
-            .sub
-            .begin(bias.view())
-            .fetch::<m![Out % ({ C<Out> }) / 8], m![Out % 8]>()
-            .collect::<m![Out % ({ C<Out> }) / 8], m![Out % 8]>()
-            .to_vrf();
+        let bias = bias_vrf::<
+            Out,
+            X,
+            FeatureSlices<Out>,
+            m![Out % ({ C<Out> })],
+            m![Out % ({ C<Out> }) / 8],
+        >(device, self.bias.borrow());
         // SAFETY: a row's stacked sums are its first sums, then its second, and the tiles split the
         // rows in order.
         let sums = unsafe {
@@ -800,62 +673,19 @@ where
         };
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
-            let part = |device: &mut Device, part: usize| -> Wide<Out, X> {
-                sums.tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                    { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
-                    Strip,
-                    Part,
-                    Out
-                ]>(tile)
-                    .tile::<m![Part], 1, m![
-                        { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
-                        Strip,
-                        Part = 1 # 2,
-                        Out
-                    ]>(part)
-                    .to_dm(&mut device.tdma)
-            };
-            let (first, second) = (part(device, 0), part(device, 1));
-            let second: VrfTensor<
+            let first: Wide<Out, X> = stacked_part(device, &sums, tile, 0);
+            let second: Wide<Out, X> = stacked_part(device, &sums, tile, 1);
+            let sum: Wide<Out, X> = combine_stacked::<
                 f32,
+                Out,
                 X,
-                Half,
                 FeatureSlices<Out>,
                 m![Strip % 32, Out % ({ C<Out> })],
-            > = device
-                .sub
-                .begin(second.view())
-                .fetch::<m![Strip % 32, Out % ({ C<Out> }) / 8], m![Out % 8]>()
-                .collect::<m![Strip % 32, Out % ({ C<Out> }) / 8], m![Out % 8]>()
-                .to_vrf();
-            let sum: Wide<Out, X> = device
-            .main
-            .begin(first.view())
-            .fetch::<m![Strip % 32, Out % ({ C<Out> }) / 8], m![Out % 8]>()
-            .collect::<m![Strip % 32, Out % ({ C<Out> }) / 8], m![Out % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
+                m![Out % ({ C<Out> })],
+                m![Strip % 32, Out % ({ C<Out> }) / 8],
                 m![Strip % 32, Out % ({ C<Out> }) / 8, Out % 8 / 4 % 2],
-                m![Out % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::AddF, &second)
-            .vector_widen_concat::<m![Strip % 32, Out % ({ C<Out> }) / 8], m![Out % 8]>()
-            .vector_clip(ClipBinaryOpF32::Add, &bias)
-            .vector_final()
-            .commit_trim::<m![Out % 8]>()
-            .commit();
-            sum.view().to_hbm_view(
-                &mut device.tdma,
-                // SAFETY: the tiles split the rows in order.
-                unsafe { output.view_mut().reshape::<X, Banded<R, Out>>() }.tile::<m![
-                    { Symbol<Strips<R>> }
-                ], 1, m![
-                    { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
-                    Strip,
-                    Out
-                ]>(tile),
-            );
+            >(device, &first, &second, &bias);
+            strip_store(device, &sum, &mut output, tile);
         }
         output
     }
@@ -871,53 +701,15 @@ impl<In: AxisName, R: AxisName, X: M> Op<&HbmTensor<f32, X, m![R, In]>> for Side
             DmTensor<D, X, Half, FeatureSlices<W>, m![Strip % 32, W % ({ C<W> })]>;
         let mut parts: Rows<R, Sides<In>, X> = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
-            let rows: Values<f32, In, X> =
-            // SAFETY: the tiles split the rows in order.
-            unsafe { input.view().reshape::<X, Banded<R, In>>() }
-                .tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                    { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
-                    Strip,
-                    In
-                ]>(tile)
-                .to_dm(&mut device.tdma);
-            let high: Values<bf16, In, X> = device
-                .main
-                .begin(rows.view())
-                .fetch::<m![Strip % 32, In % ({ C<In> }) / 8], m![In % 8]>()
-                .collect::<m![Strip % 32, In % ({ C<In> }) / 8], m![In % 8]>()
-                .cast::<bf16, m![In % 8 # 16]>()
-                .commit_trim::<m![In % 8]>()
-                .commit();
-            let widened: VrfTensor<
-                f32,
+            let rows: Values<f32, In, X> = strip_load(device, input, tile);
+            let (high, low) = split_f32_parts::<
+                In,
                 X,
-                Half,
                 FeatureSlices<In>,
                 m![Strip % 32, In % ({ C<In> })],
-            > = device
-                .sub
-                .begin(high.view())
-                .fetch::<m![Strip % 32, In % ({ C<In> }) / 8], m![In % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![Strip % 32, In % ({ C<In> }) / 8], m![In % 8]>()
-                .to_vrf();
-            let low: Values<bf16, In, X> = device
-            .main
-            .begin(rows.view())
-            .fetch::<m![Strip % 32, In % ({ C<In> }) / 8], m![In % 8]>()
-            .collect::<m![Strip % 32, In % ({ C<In> }) / 8], m![In % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
+                m![Strip % 32, In % ({ C<In> }) / 8],
                 m![Strip % 32, In % ({ C<In> }) / 8, In % 8 / 4 % 2],
-                m![In % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::SubF, &widened)
-            .vector_widen_concat::<m![Strip % 32, In % ({ C<In> }) / 8], m![In % 8]>()
-            .vector_final()
-            .cast::<bf16, m![In % 8 # 16]>()
-            .commit_trim::<m![In % 8]>()
-            .commit();
+            >(device, &rows);
             self.forward(&mut *device, (&high, &mut parts, (tile, 0)));
             self.forward(&mut *device, (&low, &mut parts, (tile, 1)));
         }
@@ -1145,6 +937,138 @@ where
         );
         crate::Module::forward(&self.second, device, (), &mut (), (&sums,))
     }
+}
+
+fn strip_load<D: MaterializableScalar, R: AxisName, W: AxisName, X: M, S: M, E: M>(
+    device: &mut Device,
+    input: &HbmTensor<D, X, m![R, W]>,
+    tile: usize,
+) -> DmTensor<D, X, Half, S, E> {
+    // SAFETY: the tiles split the rows in order.
+    unsafe { input.view().reshape::<X, Banded<R, W>>() }
+        .tile::<m![{ Symbol<Strips<R>> }], 1, m![
+            { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
+            Strip,
+            W
+        ]>(tile)
+        .to_dm(&mut device.tdma)
+}
+
+fn strip_store<D: MaterializableScalar, R: AxisName, W: AxisName, X: M, S: M, E: M>(
+    device: &mut Device,
+    values: &DmTensor<D, X, Half, S, E>,
+    output: &mut HbmTensor<D, X, m![R, W]>,
+    tile: usize,
+) {
+    values.view().to_hbm_view(
+        &mut device.tdma,
+        // SAFETY: the tiles split the rows in order.
+        unsafe { output.view_mut().reshape::<X, Banded<R, W>>() }.tile::<m![
+            { Symbol<Strips<R>> }
+        ], 1, m![
+            { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
+            Strip,
+            W
+        ]>(tile),
+    );
+}
+
+fn stacked_part<R: AxisName, Out: AxisName, X: M, S: M, E: M>(
+    device: &mut Device,
+    sums: &HbmTensorView<'_, f32, X, m![{ Symbol<Strips<R>> }, Strip, Part, Out]>,
+    tile: usize,
+    part: usize,
+) -> DmTensor<f32, X, Half, S, E> {
+    sums.tile::<m![{ Symbol<Strips<R>> }], 1, m![
+        { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
+        Strip,
+        Part,
+        Out
+    ]>(tile)
+        .tile::<m![Part], 1, m![
+            { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
+            Strip,
+            Part = 1 # 2,
+            Out
+        ]>(part)
+        .to_dm(&mut device.tdma)
+}
+
+fn bias_vrf<Out: AxisName, X: M, S: M, E: M, Fetch: M>(
+    device: &mut Device,
+    bias: &HbmTensor<f32, X, m![Out]>,
+) -> VrfTensor<f32, X, Half, S, E> {
+    let bias: DmTensor<f32, X, Half, S, E> = bias.view().to_dm(&mut device.tdma);
+    device
+        .sub
+        .begin(bias.view())
+        .fetch::<Fetch, m![Out % 8]>()
+        .collect::<Fetch, m![Out % 8]>()
+        .to_vrf()
+}
+
+fn combine_stacked<D: SplitOut<Out>, Out: AxisName, X: M, S: M, E: M, B: M, Fetch: M, Narrow: M>(
+    device: &mut Device,
+    first: &DmTensor<f32, X, Half, S, E>,
+    second: &DmTensor<f32, X, Half, S, E>,
+    bias: &VrfTensor<f32, X, Half, S, B>,
+) -> DmTensor<D, X, Half, S, E> {
+    let second: VrfTensor<f32, X, Half, S, E> = device
+        .sub
+        .begin(second.view())
+        .fetch::<Fetch, m![Out % 8]>()
+        .collect::<Fetch, m![Out % 8]>()
+        .to_vrf();
+    D::commit_out::<X, S, E, Fetch>(
+        device
+            .main
+            .begin(first.view())
+            .fetch::<Fetch, m![Out % 8]>()
+            .collect::<Fetch, m![Out % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<Narrow, m![Out % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &second)
+            .vector_widen_concat::<Fetch, m![Out % 8]>()
+            .vector_clip(ClipBinaryOpF32::Add, bias)
+            .vector_final(),
+    )
+}
+
+fn split_f32_parts<In: AxisName, X: M, S: M, E: M, Fetch: M, Narrow: M>(
+    device: &mut Device,
+    rows: &DmTensor<f32, X, Half, S, E>,
+) -> (DmTensor<bf16, X, Half, S, E>, DmTensor<bf16, X, Half, S, E>) {
+    let high: DmTensor<bf16, X, Half, S, E> = device
+        .main
+        .begin(rows.view())
+        .fetch::<Fetch, m![In % 8]>()
+        .collect::<Fetch, m![In % 8]>()
+        .cast::<bf16, m![In % 8 # 16]>()
+        .commit_trim::<m![In % 8]>()
+        .commit();
+    let widened: VrfTensor<f32, X, Half, S, E> = device
+        .sub
+        .begin(high.view())
+        .fetch::<Fetch, m![In % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<Fetch, m![In % 8]>()
+        .to_vrf();
+    let low: DmTensor<bf16, X, Half, S, E> = device
+        .main
+        .begin(rows.view())
+        .fetch::<Fetch, m![In % 8]>()
+        .collect::<Fetch, m![In % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Narrow, m![In % 4]>()
+        .vector_fp_binary(FpBinaryOp::SubF, &widened)
+        .vector_widen_concat::<Fetch, m![In % 8]>()
+        .vector_final()
+        .cast::<bf16, m![In % 8 # 16]>()
+        .commit_trim::<m![In % 8]>()
+        .commit();
+    (high, low)
 }
 
 #[cfg(test)]
