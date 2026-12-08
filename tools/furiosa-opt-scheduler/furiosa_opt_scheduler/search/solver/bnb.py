@@ -14,27 +14,61 @@ from ..space.cuts import CutCandidate, DominanceWitness
 from .dual import compute_duals
 
 
+def _polish_seed(
+    program: Program,
+    op_names: Sequence[str],
+    seed: dict[str, str],
+    domains: Mapping[str, Sequence[CutCandidate]],
+    machine: Machine,
+    topo: str | None = None,
+) -> tuple[dict[str, str], float] | None:
+    tl, _, errs = replay_program_primal(program, seed, domains, machine)
+    if tl is None or errs:
+        return None
+    cur, best_us = dict(seed), tl.makespan_us
+    for op in op_names:
+        pool = [c for c in domains[op] if topo is None or c.topology in ("", topo)] or list(
+            domains[op]
+        )
+        for cand in sorted(pool, key=lambda c: (c.cp_us(), c.name))[:8]:
+            if cand.name == cur[op]:
+                continue
+            trial = {**cur, op: cand.name}
+            t_tl, _, t_errs = replay_program_primal(program, trial, domains, machine)
+            if t_tl is not None and not t_errs and t_tl.makespan_us < best_us - 1e-6:
+                cur, best_us = trial, t_tl.makespan_us
+    return cur, best_us
+
+
 def _topo_seeds(
     op_names: Sequence[str], domains: Mapping[str, Sequence[CutCandidate]]
-) -> list[dict[str, str]]:
+) -> list[tuple[str, dict[str, str]]]:
     topos = sorted(
         {c.topology for cs in domains.values() for c in cs if c.topology in ("TP4", "2xTP2", "EP4")}
     )
-    out: list[dict[str, str]] = []
+    out: list[tuple[str, dict[str, str]]] = []
     for topo in topos:
         scoped = {
             op: [c for c in domains[op] if c.topology == topo] or list(domains[op])
             for op in op_names
         }
-        out.append({op: min(scoped[op], key=lambda c: (c.cp_us(), c.name)).name for op in op_names})
         out.append(
-            {op: min(scoped[op], key=lambda c: (c.total_us(), c.name)).name for op in op_names}
+            (topo, {op: min(scoped[op], key=lambda c: (c.cp_us(), c.name)).name for op in op_names})
         )
         out.append(
-            {
-                op: min(scoped[op], key=lambda c: (c.sram_pages, c.cp_us(), c.name)).name
-                for op in op_names
-            }
+            (
+                topo,
+                {op: min(scoped[op], key=lambda c: (c.total_us(), c.name)).name for op in op_names},
+            )
+        )
+        out.append(
+            (
+                topo,
+                {
+                    op: min(scoped[op], key=lambda c: (c.sram_pages, c.cp_us(), c.name)).name
+                    for op in op_names
+                },
+            )
         )
     return out
 
@@ -75,15 +109,26 @@ def solve_flat_exact(
         for op in op_names
     }
     seeds.append(low_sram_seed)
-    seeds.extend(_topo_seeds(op_names, domains))
+    topo_seeds = _topo_seeds(op_names, domains)
 
     best_chosen: dict[str, str] | None = None
     best_ub = float("inf")
+    best_by_topo: dict[str, tuple[dict[str, str], float]] = {}
     for seed in seeds:
         tl, _, errs = replay_program_primal(program, seed, domains, machine)
         if tl is not None and not errs and tl.makespan_us < best_ub:
             best_ub = tl.makespan_us
             best_chosen = dict(seed)
+    for topo, seed in topo_seeds:
+        tl, _, errs = replay_program_primal(program, seed, domains, machine)
+        if tl is not None and not errs:
+            prev = best_by_topo.get(topo)
+            if prev is None or tl.makespan_us < prev[1]:
+                best_by_topo[topo] = (dict(seed), tl.makespan_us)
+    for topo, (t_seed, _) in best_by_topo.items():
+        pol = _polish_seed(program, op_names, t_seed, domains, machine, topo=topo)
+        if pol is not None and pol[1] < best_ub:
+            best_chosen, best_ub = pol
 
     idx_of = {op: i for i, op in enumerate(op_names)}
     prod = {v: (idx_of[o.name], oi) for o in ops for oi, v in enumerate(o.outputs)}
