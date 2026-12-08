@@ -10,18 +10,24 @@ jobs:
     timeout-minutes: 5
     permissions: {contents: read, pull-requests: read}
     outputs:
-      core: >-
-        ${{ steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
-        steps.roots.outputs.any != 'true' || steps.roots.outputs.core == 'true' ||
-        steps.other.outputs.other == 'true') }}
+      rust: >-
+        ${{ steps.tree.outputs.same == 'true' && 'none' ||
+        ((github.event_name != 'pull_request' || steps.roots.outputs.any != 'true' ||
+        steps.roots.outputs.models == 'true' || steps.other.outputs.other == 'true') && 'all' ||
+        (steps.roots.outputs.engine == 'true' && 'engine' ||
+        (steps.roots.outputs.python == 'true' && 'python' || 'none'))) }}
       vllm: >-
         ${{ steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
-        steps.roots.outputs.any != 'true' || steps.roots.outputs.core == 'true' ||
-        steps.other.outputs.other == 'true' || steps.roots.outputs.vllm == 'true') }}
+        steps.roots.outputs.any != 'true' || steps.roots.outputs.models == 'true' ||
+        steps.roots.outputs.engine == 'true' || steps.roots.outputs.python == 'true' ||
+        steps.roots.outputs.shared == 'true' || steps.other.outputs.other == 'true' ||
+        steps.roots.outputs.vllm == 'true') }}
       sglang: >-
         ${{ steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
-        steps.roots.outputs.any != 'true' || steps.roots.outputs.core == 'true' ||
-        steps.other.outputs.other == 'true' || steps.roots.outputs.sglang == 'true') }}
+        steps.roots.outputs.any != 'true' || steps.roots.outputs.models == 'true' ||
+        steps.roots.outputs.engine == 'true' || steps.roots.outputs.python == 'true' ||
+        steps.roots.outputs.shared == 'true' || steps.other.outputs.other == 'true' ||
+        steps.roots.outputs.sglang == 'true') }}
     steps:
       # A pull request enters the queue once its head passed, so a merge group with that tree is
       # checked. A failed lookup leaves `same` unset, which runs every stage.
@@ -50,21 +56,30 @@ jobs:
               - 'integrations/furiosa-opt-vllm/**'
             sglang:
               - 'integrations/furiosa-opt-sglang/**'
-            core:
-              - 'crates/**'
+            shared:
+              - 'crates/furiosa-opt-engine/python/**'
+              - 'crates/furiosa-opt-engine/pyproject.toml'
+              - 'integrations/*.py'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - 'docs/models/inventory.json'
+              - 'docs/serving/index.md'
+            python:
+              - 'crates/furiosa-opt-python/**'
+            engine:
+              - 'crates/furiosa-opt-engine/Cargo.toml'
+              - 'crates/furiosa-opt-engine/src/**'
+              - 'crates/furiosa-opt-engine/tests/**'
+            models:
+              - 'crates/furiosa-opt-models/**'
               - 'Cargo.*'
               - 'rust-toolchain.toml'
               - 'clippy.toml'
-              - 'pyproject.toml'
-              - 'uv.lock'
               - '.cargo/**'
               - '.github/**'
               - '.config/**'
-              - 'integrations/*.py'
-              - 'docs/models/inventory.json'
-              - 'docs/serving/index.md'
 
-      # Fail closed on any file outside pure docs and isolated plugin directories.
+      # Fail closed on any file outside pure docs and classified roots.
       - name: Catch unknown non-doc files
         id: other
         if: github.event_name == 'pull_request'
@@ -80,6 +95,16 @@ jobs:
               - '!mkdocs.yml'
               - '!lychee.toml'
               - '!docs/**'
+              - '!pyproject.toml'
+              - '!uv.lock'
+              - '!crates/furiosa-opt-engine/Cargo.toml'
+              - '!crates/furiosa-opt-engine/README.md'
+              - '!crates/furiosa-opt-engine/pyproject.toml'
+              - '!crates/furiosa-opt-engine/python/**'
+              - '!crates/furiosa-opt-engine/src/**'
+              - '!crates/furiosa-opt-engine/tests/**'
+              - '!crates/furiosa-opt-python/**'
+              - '!integrations/*.py'
               - '!integrations/furiosa-opt-vllm/**'
               - '!integrations/furiosa-opt-sglang/**'
 
@@ -89,7 +114,7 @@ jobs:
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      clippy: ${{ needs.changes.outputs.core == 'true' }}
+      clippy: ${{ needs.changes.outputs.rust != 'none' }}
       write: ${{ github.event.pull_request.head.repo.fork != true }}
     secrets:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -97,14 +122,14 @@ jobs:
   build:
     needs: changes
     if: >-
-      needs.changes.outputs.core == 'true' ||
+      needs.changes.outputs.rust != 'none' ||
       needs.changes.outputs.vllm == 'true' ||
       needs.changes.outputs.sglang == 'true'
     uses: ./.github/workflows/build.yml
     permissions: {actions: read, contents: write, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      suites: ${{ needs.changes.outputs.core == 'true' }}
+      suites: ${{ needs.changes.outputs.rust != 'none' }}
       wheel: true
       write: ${{ github.event.pull_request.head.repo.fork != true }}
     secrets:
@@ -113,7 +138,7 @@ jobs:
   test:
     needs: [changes, build]
     if: >-
-      needs.changes.outputs.core == 'true' ||
+      needs.changes.outputs.rust != 'none' ||
       needs.changes.outputs.vllm == 'true' ||
       needs.changes.outputs.sglang == 'true'
     uses: ./.github/workflows/test.yml
@@ -122,7 +147,7 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
-      run-rust: ${{ needs.changes.outputs.core == 'true' }}
+      rust: ${{ needs.changes.outputs.rust }}
       run-vllm: ${{ needs.changes.outputs.vllm == 'true' }}
       run-sglang: ${{ needs.changes.outputs.sglang == 'true' }}
       image: ${{ needs.build.outputs.image }}
@@ -133,14 +158,14 @@ jobs:
     needs: [changes, build]
     if: >-
       contains(github.event.pull_request.labels.*.name, 'bench') &&
-      (needs.changes.outputs.core == 'true' || needs.changes.outputs.vllm == 'true')
+      (needs.changes.outputs.rust != 'none' || needs.changes.outputs.vllm == 'true')
     uses: ./.github/workflows/bench.yml
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
-      run-forward: ${{ needs.changes.outputs.core == 'true' }}
+      run-forward: ${{ needs.changes.outputs.rust != 'none' }}
       run-serving: ${{ needs.changes.outputs.vllm == 'true' }}
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
@@ -160,10 +185,10 @@ jobs:
           BUILD: ${{ needs.build.result }}
           TEST: ${{ needs.test.result }}
           EXPECT_BUILD: >-
-            ${{ (needs.changes.outputs.core == 'true' || needs.changes.outputs.vllm == 'true' ||
+            ${{ (needs.changes.outputs.rust != 'none' || needs.changes.outputs.vllm == 'true' ||
             needs.changes.outputs.sglang == 'true') && 'success' || 'skipped' }}
           EXPECT_TEST: >-
-            ${{ (needs.changes.outputs.core == 'true' || needs.changes.outputs.vllm == 'true' ||
+            ${{ (needs.changes.outputs.rust != 'none' || needs.changes.outputs.vllm == 'true' ||
             needs.changes.outputs.sglang == 'true') && 'success' || 'skipped' }}
         run: |
           for check in \

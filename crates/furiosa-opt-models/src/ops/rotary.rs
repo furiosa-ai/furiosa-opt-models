@@ -1043,47 +1043,67 @@ mod tests {
             }
         }
 
-        #[tokio::test(flavor = "current_thread")]
-        async fn live_hbm_norm_and_rope_match_fp64_and_preserve_unwritten_rows() {
+        async fn check_live_case(start: usize, count: usize) {
             let _lease = DEVICE.lock().await;
             let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
             let module = module(&mut device).await;
             let positions = positions(&mut device).await;
             let oracle = Oracle::new();
-            // One compiled entry: empty, grow/shrink primary work, nonzero origin, and documented
-            // partial-edge behavior. Input NaNs start immediately outside initialized norm tiles.
-            for (start, count) in [
-                (41984, 0),
-                (0, 37888),
-                (0, 39936),
-                (0, 38912),
-                (1024, 1024),
-                (1025, 1),
-            ] {
-                let initialized = touched(start, count, 1024);
-                let query = input(&mut device, 0, initialized.clone()).await;
-                let key = input(&mut device, 1, initialized).await;
-                let origin = scalar(&mut device, start).await;
-                let length = scalar(&mut device, count).await;
-                let mut outputs = (
-                    output(&mut device).await,
-                    output(&mut device).await,
-                    output(&mut device).await,
-                    output(&mut device).await,
-                );
-                launch(
-                    live_qk,
-                    (
-                        &mut device,
-                        &module,
-                        (&query, &key, &positions, &origin, &length),
-                        &mut outputs,
-                    ),
-                )
-                .await
-                .unwrap();
-                check(&mut device, outputs, start, count, &oracle).await;
-            }
+            let initialized = touched(start, count, 1024);
+            let query = input(&mut device, 0, initialized.clone()).await;
+            let key = input(&mut device, 1, initialized).await;
+            let origin = scalar(&mut device, start).await;
+            let length = scalar(&mut device, count).await;
+            let mut outputs = (
+                output(&mut device).await,
+                output(&mut device).await,
+                output(&mut device).await,
+                output(&mut device).await,
+            );
+            launch(
+                live_qk,
+                (
+                    &mut device,
+                    &module,
+                    (&query, &key, &positions, &origin, &length),
+                    &mut outputs,
+                ),
+            )
+            .await
+            .unwrap();
+            check(&mut device, outputs, start, count, &oracle).await;
+        }
+
+        // One compiled entry shared across six independent cases so 4-chip runs overlap on an
+        // 8-chip host: empty, grow/shrink primary work, nonzero origin, and partial-edge behavior.
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_preserves_rows_when_empty() {
+            check_live_case(41984, 0).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_37888_rows() {
+            check_live_case(0, 37888).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_39936_rows() {
+            check_live_case(0, 39936).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_38912_rows() {
+            check_live_case(0, 38912).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_nonzero_origin() {
+            check_live_case(1024, 1024).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_single_edge_row() {
+            check_live_case(1025, 1).await;
         }
     }
 

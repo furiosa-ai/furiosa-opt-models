@@ -31,8 +31,8 @@ A change lands only on the merge queue's promise.
 - **A tree is checked once.**
   A pull request that is up to date with main and first in the queue lands the tree its own run passed, so its merge group runs `lint / source` alone.
 - **A pull request skips only what its diff cannot reach.**
-  A documentation-only diff runs `lint / source` alone, and a diff inside one plugin runs that plugin's tests.
-  Every other path, listed or not, runs the full suite, so a new directory is never skipped by omission.
+  A documentation-only diff runs `lint / source` alone; a Python-only diff skips Rust tests; a diff in `furiosa-opt-engine` or `furiosa-opt-python` skips upstream `furiosa-opt-models` device tests; and a diff inside one plugin runs that plugin's tests.
+  Every unlisted path fails closed and runs the full suite, so a new directory is never skipped by omission.
 - **Measurements do not gate.**
   The merge queue does not measure, and the `bench` label only decides whether a pull request is measured.
 - **One check is required, `pr / run`.**
@@ -50,7 +50,8 @@ The cost is wall time as an author sees it: until a pull request is green, and u
 - **A test that needs no chip runs without one.**
   `test / cpu` runs beside `test / npu` on a runner with no device, so a host-only test never waits for chips and a test that opens one there fails at once.
 - **Device tests run in one pass.**
-  Each test opens the chips its topology needs and waits until they are free, so single- and multi-chip tests share the 8-chip runner without a pass per chip count ([Hardware](testing.md#hardware)).
+  Each test opens the chips its topology needs and waits until they are free, so single- and multi-chip tests — including vLLM and SGLang together — share the 8-chip runner through one host lock pool ([Hardware](testing.md#hardware)).
+  When Rust device tests fail, downstream Python suites stop immediately instead of holding the runner.
 - **A pull request tests one checkpoint per signature.**
   The nightly run tests every checkpoint ([Scope](testing.md#scope)).
 - **Caches live in S3, shared by every run.**

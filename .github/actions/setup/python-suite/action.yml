@@ -3,7 +3,7 @@ description: Install an engine or framework wheel in an isolated venv, run its p
 
 inputs:
   framework:
-    description: Target package name (`engine`, `vllm`, or `sglang`).
+    description: Target package name (`engine`, `vllm`, `sglang`, or space-separated frameworks to run concurrently).
     required: true
   suite:
     description: Suite tier (`cpu` or `npu`).
@@ -14,7 +14,7 @@ inputs:
 
 outputs:
   completed:
-    description: Set to `true` only after pytest exits cleanly.
+    description: Set to `true` only after every pytest suite exits cleanly.
     value: ${{ steps.run.outputs.completed }}
 
 runs:
@@ -24,38 +24,43 @@ runs:
       id: run
       shell: bash
       env:
-        FRAMEWORK: ${{ inputs.framework }}
+        FRAMEWORKS: ${{ inputs.framework }}
         SUITE: ${{ inputs.suite }}
         SCOPE: ${{ inputs.scope }}
         UV_TORCH_BACKEND: cpu
       run: |
         [[ $SUITE =~ ^(cpu|npu)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu or npu)." >&2; exit 1; }
+        read -ra frameworks <<< "$FRAMEWORKS"
+        (( ${#frameworks[@]} > 0 )) || { echo "::error::Expected at least one framework." >&2; exit 1; }
 
-        if [[ $FRAMEWORK == sglang ]]; then
-          export UV_PRERELEASE=allow
-        else
-          export UV_PRERELEASE=if-necessary-or-explicit
-        fi
+        run_framework() {
+          local fw=$1 workers=$2
+          if [[ $fw == sglang ]]; then
+            export UV_PRERELEASE=allow
+          else
+            export UV_PRERELEASE=if-necessary-or-explicit
+          fi
 
-        venv=".venv-$FRAMEWORK"
-        uv venv --python 3.11 "$venv"
+          local venv=".venv-$fw" target packages=()
+          uv venv --python 3.11 "$venv"
 
-        if [[ $FRAMEWORK == engine ]]; then
-          uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
-          uv pip install --python "$venv/bin/python" -c "$RUNNER_TEMP/dev-constraints.txt" \
-            products/furiosa_opt_engine-*.whl numpy pytest
-          target="crates/furiosa-opt-engine/python/tests"
-          packages=(furiosa_opt_engine)
-        else
-          wheel=$(compgen -G "products/furiosa_opt_${FRAMEWORK}-*.whl")
-          [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${FRAMEWORK}-*.whl." >&2; exit 1; }
-          uv pip install --python "$venv/bin/python" products/furiosa_opt_engine-*.whl "${wheel}[test]"
-          target="integrations/furiosa-opt-${FRAMEWORK}/tests/$SUITE"
-          packages=(furiosa_opt_engine "furiosa_opt_${FRAMEWORK}")
-        fi
+          if [[ $fw == engine ]]; then
+            uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints-$fw.txt"
+            uv pip install --python "$venv/bin/python" -c "$RUNNER_TEMP/dev-constraints-$fw.txt" \
+              products/furiosa_opt_engine-*.whl numpy pytest
+            target="crates/furiosa-opt-engine/python/tests"
+            packages=(furiosa_opt_engine)
+          else
+            local wheel
+            wheel=$(compgen -G "products/furiosa_opt_${fw}-*.whl")
+            [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${fw}-*.whl." >&2; exit 1; }
+            uv pip install --python "$venv/bin/python" products/furiosa_opt_engine-*.whl "${wheel}[test]"
+            target="integrations/furiosa-opt-${fw}/tests/$SUITE"
+            packages=(furiosa_opt_engine "furiosa_opt_${fw}")
+          fi
 
-        export PATH="$PWD/$venv/bin:$PATH"
-        python - "$PWD/$venv" "${packages[@]}" <<'PY'
+          export PATH="$PWD/$venv/bin:$PATH"
+          python - "$PWD/$venv" "${packages[@]}" <<'PY'
         import importlib, pathlib, sys
         venv = pathlib.Path(sys.argv[1]).resolve()
         for name in sys.argv[2:]:
@@ -65,18 +70,51 @@ runs:
                 raise SystemExit(f"::error::{name} imported from {path}, outside venv {venv}")
         PY
 
-        if [[ $FRAMEWORK == vllm ]]; then
-          python -c 'import cv2'
-        fi
-
-        flags=(-v)
-        if [[ $SUITE == npu ]]; then
-          export HF_HUB_OFFLINE=1
-          flags+=(-n 10 --max-worker-restart=0 --dist loadgroup --durations=15 --timeout=600)
-          if [[ $SCOPE == nightly ]]; then
-            flags+=(--all-models)
+          if [[ $fw == vllm ]]; then
+            python -c 'import cv2'
           fi
-        fi
 
-        pytest "${flags[@]}" "$target"
+          local flags=(-v)
+          if [[ $SUITE == npu ]]; then
+            export HF_HUB_OFFLINE=1
+            flags+=(-n "$workers" --max-worker-restart=0 --dist loadgroup --durations=15 --timeout=600)
+            if [[ $SCOPE == nightly ]]; then
+              flags+=(--all-models)
+            fi
+          fi
+
+          pytest "${flags[@]}" "$target"
+        }
+
+        if (( ${#frameworks[@]} == 1 )); then
+          run_framework "${frameworks[0]}" 10
+        else
+          # Share the 8-chip host flock pool across concurrent framework suites.
+          while sleep 30 >/dev/null 2>&1; do echo "running ${frameworks[*]} $SUITE suites"; done &
+          heartbeat=$!
+          trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
+
+          declare -A pids=() logs=()
+          for fw in "${frameworks[@]}"; do
+            logs[$fw]="$RUNNER_TEMP/$SUITE-$fw.log"
+            ( run_framework "$fw" 6 ) >"${logs[$fw]}" 2>&1 &
+            pids[$fw]=$!
+          done
+
+          failed=0
+          for fw in "${frameworks[@]}"; do
+            rc=0
+            wait "${pids[$fw]}" || rc=$?
+            if (( rc == 0 )); then
+              echo "::group::$fw $SUITE tests (passed)"
+              cat "${logs[$fw]}"
+              echo "::endgroup::"
+            else
+              echo "::error::$fw $SUITE tests failed (exit $rc)"
+              cat "${logs[$fw]}"
+              failed=1
+            fi
+          done
+          (( failed == 0 )) || exit 1
+        fi
         echo "completed=true" >> "$GITHUB_OUTPUT"
