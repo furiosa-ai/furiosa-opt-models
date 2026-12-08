@@ -128,7 +128,10 @@ def allow_registered_encoder_disaggregation(
             f"Model type {architecture} is not supported for encoder disaggregation."
             for architecture in adapter.architectures
         )
-        if any(str(error) == message for message in refused_architectures):
+        if any(
+            str(error).startswith(f"{message} Supported architectures: ")
+            for message in refused_architectures
+        ):
             # All other transfer/backend checks ran before SGLang's architecture allowlist.
             return None
         raise
