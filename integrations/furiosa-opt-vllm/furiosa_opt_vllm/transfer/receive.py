@@ -189,6 +189,7 @@ class Receiver:
                 )
             )
         self._device = device or verbs.first()
+        self.device = self._device
         self._timeout = timeout
         self._sessions: dict[tuple[str, int], Session] = {}
         self._loads: queue.SimpleQueue[Load | None] = queue.SimpleQueue()

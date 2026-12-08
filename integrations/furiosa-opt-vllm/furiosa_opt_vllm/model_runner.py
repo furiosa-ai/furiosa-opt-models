@@ -46,6 +46,9 @@ class FuriosaModelRunner(Runner):
         assert isinstance(connector, RNGDOffloadingConnector | RNGDTransferConnector)
         assert self.cache is not None
         assert isinstance(self.model, Decoder) and self.model.model is not None
+        if isinstance(connector, RNGDTransferConnector):
+            # A producer tells its consumers what the cache's rows hold.
+            connector.kind = str(getattr(self.model.model, "kv_cache", connector.kind))
         connector.register(self.cache, self.model.model.chips)
         # vLLM's attention layers, which the engine replaces, hold no cache tensors to register.
         self.kv_connector = get_kv_connector(self.vllm_config, {})

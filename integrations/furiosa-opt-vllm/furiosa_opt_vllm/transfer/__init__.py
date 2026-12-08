@@ -10,6 +10,13 @@ instance of vLLM prefilled.
   ended: the engine computes the prompt's last position and decodes.
 
 The producer side is `furiosa_opt_kvlink.producer.RNGDProducerConnector`, on a GPU instance.
+
+With `kv_role` of `kv_producer` the connector serves the other direction: a request that asks for
+`do_remote_decode` keeps its blocks when it finishes and returns `kv_transfer_params` that name
+this instance's side channel, where a GPU instance (`furiosa_opt_kvlink.consumer`) reads the
+prompt's keys and values out of the engine cache (`send.Sender`). `kv_connector_extra_config`
+then needs `host`, the address consumers reach the side channel at, and takes `port` (default
+`kv_port`) and `lease_seconds` (default 60).
 """
 
 from __future__ import annotations
@@ -28,9 +35,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorTransferResults,
 )
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from furiosa_opt_vllm.transfer.receive import Load, Part, Receiver
+from furiosa_opt_vllm.transfer.send import Held, Sender
+
+logger = init_logger("vllm.furiosa_opt_vllm.transfer")
 
 if TYPE_CHECKING:
     import torch
@@ -50,6 +61,8 @@ class TransferMetadata(KVConnectorMetadata):
     """The loads whose blocks vLLM assigned since the last step."""
 
     loads: list[Load] = field(default_factory=list)
+    held: list[Held] = field(default_factory=list)
+    """The prompts that finished since the last step, which a producer serves from now on."""
 
 
 def producer(request: Request) -> tuple[str, str, int] | None:
@@ -86,6 +99,42 @@ def window(spec: object) -> int | None:
     return None if reach is None else int(reach)
 
 
+def scales(model: str, groups: list[list[int]]) -> list[list[list[float]]]:
+    """Each layer's key and value scale of the checkpoint in the directory `model`, group by
+    group: a cached key is its code times the key scale, a value its code times the value scale."""
+    from pathlib import Path
+
+    from safetensors import safe_open
+
+    found: dict[tuple[int, str], float] = {}
+    for file in sorted(Path(model).glob("*.safetensors")):
+        with safe_open(file, "pt") as tensors:  # pyright: ignore[reportUnknownVariableType]
+            for name in tensors.keys():  # noqa: SIM118 - a safetensors file is no mapping
+                match = re.search(r"layers\.(\d+)\.self_attn\.([kv])_scale$", name)
+                if match is not None:
+                    value = tensors.get_tensor(name).float().flatten()
+                    found[int(match[1]), match[2]] = float(value[0])
+    try:
+        return [[[found[layer, "k"], found[layer, "v"]] for layer in group] for group in groups]
+    except KeyError as missing:
+        raise NotImplementedError(
+            f"the checkpoint names no cache scale of layer {missing.args[0][0]}: a consumer "
+            + "reads codes only under their scales"
+        ) from None
+
+
+def rows(
+    kind: str, model: str, receiver: Receiver
+) -> tuple[str, list[list[list[float]]] | None]:
+    """What a row of a cache of `kind` holds, as a consumer reads it: `bf16` keys and values, or
+    `e4m3` codes with each layer's key and value scale, group by group."""
+    if "bf" in kind or kind == "auto":
+        return "bf16", None
+    if "e4m3" in kind or "fp8" in kind or "float8" in kind:
+        return "e4m3", scales(model, [group.layers for group in receiver.groups])
+    raise NotImplementedError(f"a consumer reads no {kind} cache")
+
+
 @final
 class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
     """Loads a prompt's keys and values from the GPU instance that prefilled it."""
@@ -109,6 +158,21 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
         self._timeout = float(transfer.kv_connector_extra_config.get("load_seconds", 30))
         self._assigned: list[Load] = []
         self._receiver: Receiver | None = None
+        # A producer's side channel, which names where consumers read finished prompts.
+        extra = transfer.kv_connector_extra_config
+        self._producing = transfer.kv_role in ("kv_producer", "kv_both")
+        self._host = str(extra.get("host", ""))
+        self._port = int(extra.get("port", transfer.kv_port))
+        self._lease = float(extra.get("lease_seconds", 60))
+        if self._producing and not self._host:
+            raise ValueError(
+                "kv_connector_extra_config needs host, the address consumers reach this instance at"
+            )
+        self._finished: list[Held] = []
+        self._sender: Sender | None = None
+        self._model = str(vllm_config.model_config.model)
+        self.kind = "bfloat16"
+        """The dtype the engine cache stores keys and values in, which the runner sets."""
 
     def register(self, cache: engine.decoder.Cache, chips: int) -> None:
         """Receive into the blocks of `cache`, whose layers lie on one chip, from now on: vLLM
@@ -118,6 +182,18 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
         chip = current_platform.device_id_to_physical_device_id(0)
         device = None if self._device is None else str(self._device)
         self._receiver = Receiver(cache, chip, self._block, device, self._timeout)
+        if self._producing:
+            element, scales = rows(self.kind, self._model, self._receiver)
+            self._sender = Sender(
+                self._receiver.groups,
+                self._host,
+                self._port,
+                self._receiver.device,
+                self._lease,
+                element,
+                scales,
+            )
+            logger.info("kvlink sender serves %s rows", element)
 
     @property
     def receiver(self) -> Receiver:
@@ -170,7 +246,8 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
     @override
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         loads, self._assigned = self._assigned, []
-        return TransferMetadata(loads)
+        held, self._finished = self._finished, []
+        return TransferMetadata(loads, held)
 
     @override
     def request_finished(
@@ -182,7 +259,30 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished_all_groups(
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, object] | None]:
-        return False, None
+        parameters = request.kv_transfer_params
+        asked = bool(parameters and parameters.get("do_remote_decode"))
+        if not self._producing or not asked or not any(block_ids):
+            return False, None
+        prompt = request.num_prompt_tokens
+        last = -(-prompt // self._block)
+        parts: list[Part] = []
+        for (layers, reach), ids in zip(self._groups, block_ids, strict=True):
+            # A windowed group holds no block before its rows' window: its first held block.
+            start = 0
+            if reach is not None:
+                start = max(0, (prompt - reach) // self._block - 1)
+                while start < last - 1 and ids[start] == NULL:
+                    start += 1
+            parts.append(Part(layers, start * self._block, list(ids[start:last])))
+        self._finished.append(Held(request.request_id, prompt, parts))
+        return True, {
+            "do_remote_prefill": True,
+            "do_remote_decode": False,
+            "remote_request_id": request.request_id,
+            "remote_host": self._host,
+            "remote_port": self._port,
+            "remote_num_tokens": prompt,
+        }
 
     # The worker side.
 
@@ -192,6 +292,8 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
         assert isinstance(metadata, TransferMetadata)
         for load in metadata.loads:
             self.receiver.submit(load)
+        if self._sender is not None:
+            self._sender.hold(metadata.held)
 
     @override
     def wait_for_layer_load(self, layer_name: str) -> None:
@@ -218,9 +320,14 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
             return KVConnectorTransferResults()
         loaded, failed = self._receiver.ended()
         # A failed load ends its request's wait too, which the failure policy then decides.
-        return KVConnectorTransferResults(finished_recving=loaded | failed, failed_recving=failed)
+        sent = set() if self._sender is None else self._sender.released()
+        return KVConnectorTransferResults(
+            finished_sending=sent, finished_recving=loaded | failed, failed_recving=failed
+        )
 
     @override
     def shutdown(self) -> None:
         if self._receiver is not None:
             self._receiver.shutdown()
+        if self._sender is not None:
+            self._sender.close()

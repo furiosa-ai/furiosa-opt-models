@@ -456,11 +456,6 @@ def test_receives_through_the_rngd_transfer_connector(served: Path) -> None:
     ("ignored", "option", "requirement"),
     [
         (
-            Ignored(kv_transfer_config=consumer("kv_producer")),
-            "kv_role",
-            "receives prefilled prompts through RNGDTransferConnector: kv_role=kv_consumer",
-        ),
-        (
             Ignored(kv_transfer_config=consumer(), kv_offloading_size=1),
             "kv_offloading_size",
             "receives prefilled prompts through RNGDTransferConnector without "
@@ -477,7 +472,7 @@ def test_receives_through_the_rngd_transfer_connector(served: Path) -> None:
             "receives prefilled prompts without sleep mode, which frees the cache a producer fills",
         ),
     ],
-    ids=["producer", "offloading", "dp", "sleep"],
+    ids=["offloading", "dp", "sleep"],
 )
 def test_refuses_transfer(ignored: Ignored, option: str, requirement: str, served: Path) -> None:
     """Startup refuses the settings under which no producer can fill the engine cache, naming the

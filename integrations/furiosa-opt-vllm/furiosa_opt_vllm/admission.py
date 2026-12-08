@@ -293,14 +293,17 @@ CONTRACTS: Final = (
         f"serves no KV connector but {CONNECTOR}, which --kv-offloading-size selects, and "
         + f"{TRANSFER} of {TRANSFER_MODULE}, a disaggregated prefill's consumer",
     ),
-    # The engine prefills no prompt for another instance: it receives the ones a GPU prefilled.
+    # The engine receives prompts a GPU prefilled, hands the ones it prefilled to a GPU, or both.
     Contract(
         "kv_role",
         lambda c: (
             not transferring(c)
-            or (c.kv_transfer_config is not None and c.kv_transfer_config.kv_role == "kv_consumer")
+            or (
+                c.kv_transfer_config is not None
+                and c.kv_transfer_config.kv_role in ("kv_consumer", "kv_producer", "kv_both")
+            )
         ),
-        f"receives prefilled prompts through {TRANSFER}: kv_role=kv_consumer",
+        f"moves prompts through {TRANSFER} as kv_consumer, kv_producer or kv_both",
     ),
     # A producer writes into the cache storage of one chip, which one worker exports.
     Contract(
