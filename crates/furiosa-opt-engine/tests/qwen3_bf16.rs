@@ -790,16 +790,16 @@ fn refusals_read_no_weight() {
     // Qwen3-8B line, which refuses the BF16 checkpoint by its quantization before its width, and
     // then those a load quantizes; the registry reports each refusal in its order.
     let width =
-        |size, width| format!("config.json: hidden_size: 1000, the size {size} holds {width}");
+        |width| format!("config.json: unsupported, hidden_size: found 1000, compiled {width}");
     let widths = [
-        width("0.6B", 1024),
-        width("1.7B", 2048),
-        width("4B", 2560),
-        width("8B", 4096),
-        "config.json: unsupported, quantization_config: dense serving supports only block-scaled E4M3 FP8 Qwen3-8B".into(),
-        width("0.6B", 1024),
-        width("1.7B", 2048),
-        width("4B", 2560),
+        width(1024),
+        width(2048),
+        width(2560),
+        width(4096),
+        width(4096),
+        width(1024),
+        width(2048),
+        width(2560),
     ];
     let cases = [
         (

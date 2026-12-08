@@ -2,7 +2,10 @@
 //! over a [`Size`], as `Transformer2DModel<Size<"XL-2-256">, f32, Parallel<1>, X>`.
 //!
 //! - The size fixes every value its compiled transformer holds.
-use crate::models::Family;
+use crate::models::{
+    Family,
+    config::{self, Absent, Constant, Disabled, Enabled, Literal},
+};
 use crate::modules::diffusion::{AdaptiveNorm, SplitGates, SplitModulation};
 use crate::modules::vision::{Patch, SinCos};
 use crate::modules::{attention, diffusion, feedforward, language};
@@ -258,139 +261,78 @@ const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 /// A published DiT size, by the hub's model name without its family.
 pub struct Size<const N: &'static str>;
 
-/// What a class-conditioned image transformer's config declares that the size fixes, and the
-/// features the size does not serve.
+/// Checkpoint configuration for DiT XL-2-256.
 #[derive(Deserialize)]
-pub struct Config {
-    num_attention_heads: usize,
-    attention_head_dim: usize,
-    num_layers: usize,
-    in_channels: usize,
+pub struct Hf {
+    num_attention_heads: config::Size<Heads>,
+    attention_head_dim: Constant<{ Hidden::SIZE / Heads::SIZE }>,
+    num_layers: Constant<LAYERS>,
+    in_channels: Constant<IN_CHANNELS>,
     #[serde(default)]
     out_channels: Option<usize>,
-    sample_size: usize,
-    patch_size: usize,
-    num_embeds_ada_norm: usize,
+    sample_size: Constant<SAMPLE_SIZE>,
+    patch_size: Constant<PATCH_SIZE>,
+    num_embeds_ada_norm: Constant<{ Classes::SIZE - 1 }>,
     #[serde(default)]
-    interpolation_scale: Option<f64>,
+    interpolation_scale: Option<f32>,
     #[serde(default)]
-    norm_eps: Option<f64>,
-    norm_type: String,
-    activation_fn: String,
-    norm_elementwise_affine: bool,
-    attention_bias: bool,
+    norm_eps: Option<f32>,
+    norm_type: Literal<"ada_norm_zero">,
+    activation_fn: Literal<"gelu-approximate">,
+    norm_elementwise_affine: Disabled,
+    attention_bias: Enabled,
     #[serde(default)]
-    only_cross_attention: bool,
+    only_cross_attention: Disabled,
     #[serde(default)]
-    double_self_attention: bool,
+    double_self_attention: Disabled,
     #[serde(default)]
-    use_linear_projection: bool,
+    use_linear_projection: Disabled,
     #[serde(default)]
-    cross_attention_dim: Option<usize>,
+    cross_attention_dim: Absent,
     #[serde(default)]
-    num_vector_embeds: Option<usize>,
+    num_vector_embeds: Absent,
 }
 
-/// A config is of the XL-2-256 size when it declares the size's values, Diffusers' defaults
-/// standing for the keys it omits, and none of the features the size does not serve.
-impl TryFrom<Config> for Size<"XL-2-256"> {
+impl TryFrom<Hf> for Size<"XL-2-256"> {
     type Error = io::Error;
 
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let fixed = [
-            (
-                "num_attention_heads",
-                config.num_attention_heads,
-                Heads::SIZE,
-            ),
-            (
-                "attention_head_dim",
-                config.attention_head_dim,
-                Hidden::SIZE / Heads::SIZE,
-            ),
-            ("num_layers", config.num_layers, LAYERS),
-            ("in_channels", config.in_channels, IN_CHANNELS),
-            (
-                "out_channels",
-                config.out_channels.unwrap_or(config.in_channels),
-                OUT_CHANNELS,
-            ),
-            ("sample_size", config.sample_size, SAMPLE_SIZE),
-            ("patch_size", config.patch_size, PATCH_SIZE),
-            (
-                "num_embeds_ada_norm",
-                config.num_embeds_ada_norm,
-                Classes::SIZE - 1,
-            ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size XL-2-256 holds {held}"
-            )));
-        }
-        // Diffusers scales the positions of a sample of 64 rows or fewer by one.
-        let scale = config.interpolation_scale.unwrap_or(1.0);
-        if scale != 1.0 {
-            return Err(invalid(format!(
-                "interpolation_scale: {scale}, the size XL-2-256 holds 1"
-            )));
-        }
-        let epsilon = config.norm_eps.unwrap_or(1e-5);
-        if (epsilon as f32).to_bits() as usize != EPSILON {
-            return Err(invalid(format!(
-                "norm_eps: {epsilon}, another than the size's"
-            )));
-        }
-        let served = [
-            (
-                config.norm_type == "ada_norm_zero",
-                "norm_type: DiT modulates its norms by the time and class embedding",
-            ),
-            (
-                config.activation_fn == "gelu-approximate",
-                "activation_fn: DiT's feed-forward is tanh-approximated GELU",
-            ),
-            (
-                !config.norm_elementwise_affine,
-                "norm_elementwise_affine: DiT's norms hold no weights",
-            ),
-            (
-                config.attention_bias,
-                "attention_bias: DiT projects with biases",
-            ),
-            (
-                !config.only_cross_attention,
-                "only_cross_attention: DiT attends to its own rows",
-            ),
-            (
-                !config.double_self_attention,
-                "double_self_attention: DiT attends once a layer",
-            ),
-            (
-                !config.use_linear_projection,
-                "use_linear_projection: DiT embeds patches",
-            ),
-            (
-                config.cross_attention_dim.is_none(),
-                "cross_attention_dim: DiT attends to no condition rows",
-            ),
-            (
-                config.num_vector_embeds.is_none(),
-                "num_vector_embeds: DiT predicts continuous latents",
-            ),
-        ];
-        match served.into_iter().find(|(served, _)| !served) {
-            Some((_, reason)) => Err(unsupported(reason)),
-            None => Ok(Size),
-        }
+    fn try_from(hf: Hf) -> io::Result<Self> {
+        let Hf {
+            num_attention_heads: config::Size { .. },
+            attention_head_dim: Constant,
+            num_layers: Constant,
+            in_channels: Constant,
+            out_channels,
+            sample_size: Constant,
+            patch_size: Constant,
+            num_embeds_ada_norm: Constant,
+            interpolation_scale,
+            norm_eps,
+            norm_type: Literal,
+            activation_fn: Literal,
+            norm_elementwise_affine: Disabled,
+            attention_bias: Enabled,
+            only_cross_attention: Disabled,
+            double_self_attention: Disabled,
+            use_linear_projection: Disabled,
+            cross_attention_dim: Absent,
+            num_vector_embeds: Absent,
+        } = hf;
+        config::compiled(
+            "out_channels",
+            out_channels.unwrap_or(IN_CHANNELS),
+            OUT_CHANNELS,
+        )?;
+        config::compiled(
+            "interpolation_scale",
+            interpolation_scale.unwrap_or(1.0),
+            1.0,
+        )?;
+        config::epsilon("norm_eps", norm_eps.unwrap_or(1e-5), EPSILON)?;
+        Ok(Size)
     }
 }
 
 impl Family for Size<"XL-2-256"> {
-    type Hf = Config;
+    type Hf = Hf;
 }
