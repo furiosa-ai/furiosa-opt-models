@@ -2,9 +2,9 @@
 //! The catalog tree uses PR #457's resident QKV, tiled MLP and input-partitioned O kernels.
 
 use crate::load::{Checkpoint, Context, Load, LoadError, Named};
-use crate::models::config::{Exclusion, Exclusions, Scheme, compiled, decoder, scaling::Spectrum};
+use crate::models::config::{Exclusion, Exclusions, Scheme};
 use crate::models::decoder::{
-    attention::{self, Geometry, Head, KvHeads, qwen3},
+    attention::{self, Geometry, Head, Hf, KvHeads, qwen3},
     form, launch,
 };
 use crate::models::{Class, Family, Implements};
@@ -95,8 +95,8 @@ pub type Vocabulary = <Original as Geometry>::Vocabulary;
 pub type Groups = <Original as Geometry>::Groups;
 pub type QWidth = <Original as Geometry>::Queries;
 axes![KvWidth = 1024, QueryHeads = 32];
-pub const DEPTH: usize = 32;
-pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+pub const DEPTH: usize = <Original as Geometry>::LAYERS;
+pub const EPSILON: usize = <Original as Geometry>::EPSILON;
 const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
 
 impl Geometry for Size {
@@ -124,12 +124,12 @@ impl Decode for Size {
     type Slots = <Original as Decode>::Slots;
 }
 impl Family for Size {
-    type Hf = decoder::Config<Spectrum>;
+    type Hf = Hf<Self, super::Quantized>;
 }
-impl TryFrom<decoder::Config<Spectrum>> for Size {
+impl TryFrom<Hf<Self, super::Quantized>> for Size {
     type Error = io::Error;
-    fn try_from(config: decoder::Config<Spectrum>) -> io::Result<Self> {
-        let quantization = config.quantization_config.as_ref().ok_or_else(|| {
+    fn try_from(hf: Hf<Self, super::Quantized>) -> io::Result<Self> {
+        let quantization = hf.extra.quantization_config.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
                 "expected NVFP4 quantization_config",
@@ -141,33 +141,11 @@ impl TryFrom<decoder::Config<Spectrum>> for Size {
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "expected NVFP4 projections, an unquantized lm_head, and checkpoint FP8 cache calibration (served with BF16 KV)",
+                "expected NVFP4 projections, an unquantized lm_head, and checkpoint FP8 \
+                 cache calibration (served with BF16 KV)",
             ));
         }
-        let geometry = &config.geometry;
-        for (field, actual, expected) in [
-            ("hidden_size", geometry.hidden_size.get(), 4096),
-            ("intermediate_size", geometry.intermediate_size, 14336),
-            ("num_hidden_layers", geometry.num_hidden_layers.get(), DEPTH),
-            (
-                "num_attention_heads",
-                geometry.num_attention_heads.get(),
-                32,
-            ),
-            ("num_key_value_heads", geometry.num_key_value_heads.get(), 8),
-            ("head_dim", geometry.head_dim(), 128),
-            ("vocab_size", geometry.vocab_size.get(), 128256),
-        ] {
-            compiled(field, actual, expected)?;
-        }
-        compiled("rms_norm_eps", geometry.rms_norm_eps.unwrap_or(1e-5), 1e-5)?;
-        compiled(
-            "tie_word_embeddings",
-            config.tie_word_embeddings.unwrap_or(false),
-            false,
-        )?;
-        compiled("sliding_window", config.sliding_window, None)?;
-        config.rotary.bind::<Head, Head>()?;
+        super::Quantized::check(&hf)?;
         Ok(Self)
     }
 }
@@ -178,14 +156,7 @@ impl<M: Mode> Implements for ForCausalLM<M> {
         name: "ForCausalLM",
     };
     fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        Size::parse(source.config()).map_err(|error| {
-            let name = "config.json".into();
-            let reason = error.to_string();
-            match error.kind() {
-                io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-                _ => LoadError::InvalidData { name, reason },
-            }
-        })?;
+        Size::parse(source.config()).map_err(super::super::super::refusal)?;
         use crate::models::decoder::Form;
         <form::Nvfp4BlockScaled<W4A16> as Form>::REQUIREMENT.admits(source)?;
         Ok("")

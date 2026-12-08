@@ -1,13 +1,16 @@
 //! Qwen3 MoE, by published size: a size's [`Geometry`] is what its checkpoints declare, and its
-//! [`Config`] refuses a value the size does not hold or a feature Qwen3 MoE does not serve.
+//! [`Family`] refuses a value the size does not hold or a feature Qwen3 MoE does not serve.
 //!
 //! - Every layer is sparse: a size's `Intermediate` is its experts' width, and every size routes
 //!   each row to 8 of 128 SwiGLU experts, the row's top eight router probabilities renormalized.
 //! - Every size normalizes its queries and keys head by head, over 128-feature heads.
 //! - [`Model`] and [`Body`] are the catalog's composition, over the [`Qwen3Moe`] template.
 
-use crate::models::decoder::attention::{Chunks, Geometry, mixtral::DbrxForCausalLM};
-use crate::models::{Family, config};
+use crate::models::decoder::attention::{Chunks, Geometry, Hf, mixtral::DbrxForCausalLM};
+use crate::models::{
+    Family,
+    config::{self, Constant, Disabled, Literal},
+};
 use crate::modules::feedforward::moe::Normalize;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
@@ -226,149 +229,60 @@ impl Geometry for Size<"235B-A22B"> {
     const TIED_EMBEDDINGS: bool = false;
 }
 
-/// What a Qwen3 MoE checkpoint's config declares that its size fixes, and the features Qwen3 MoE
-/// does not serve.
+/// Family-specific fields of a Qwen3 MoE checkpoint.
 #[derive(Deserialize)]
-pub struct Config {
-    hidden_size: usize,
-    moe_intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    head_dim: usize,
-    num_experts: usize,
-    num_experts_per_tok: usize,
-    vocab_size: usize,
-    rms_norm_eps: f64,
-    max_position_embeddings: usize,
+#[serde(bound = "G: Geometry")]
+pub struct Extra<G: Geometry> {
+    moe_intermediate_size: config::Size<G::Intermediate>,
+    num_experts: config::Size<ExpertCount<EXPERTS>>,
+    num_experts_per_tok: config::Size<Selected<8>>,
+    #[serde(flatten, deserialize_with = "config::declared")]
+    max_position_embeddings: std::num::NonZeroUsize,
     #[serde(default)]
-    tie_word_embeddings: bool,
-    #[serde(default)]
-    hidden_act: Option<String>,
+    hidden_act: Literal<"silu">,
     #[serde(default)]
     norm_topk_prob: bool,
     #[serde(default)]
     mlp_only_layers: Vec<usize>,
-    /// Transformers reads an absent one as 1.
     #[serde(default)]
-    decoder_sparse_step: Option<usize>,
+    decoder_sparse_step: Constant<1>,
     #[serde(flatten, deserialize_with = "config::flattened")]
-    _rotary: config::decoder::Rotary,
+    rotary: config::decoder::Rotary,
     #[serde(default)]
-    use_sliding_window: bool,
+    use_sliding_window: Disabled,
     #[serde(default)]
-    attention_bias: bool,
+    attention_bias: Disabled,
 }
 
-/// A config is of a size when it declares the size's values, at most its compiled vocabulary rows
-/// and context, and none of the features Qwen3 MoE does not serve.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
+impl<const N: &'static str> TryFrom<Hf<Self, Extra<Self>>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let heads = <Self as Geometry>::KvHeads::SIZE;
-        let fixed = [
-            (
-                "hidden_size",
-                config.hidden_size,
-                <Self as Geometry>::Hidden::SIZE,
-            ),
-            (
-                "moe_intermediate_size",
-                config.moe_intermediate_size,
-                <Self as Geometry>::Intermediate::SIZE,
-            ),
-            ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
-            ("num_key_value_heads", config.num_key_value_heads, heads),
-            (
-                "num_attention_heads",
-                config.num_attention_heads,
-                heads * <Self as Geometry>::Groups::SIZE,
-            ),
-            ("head_dim", config.head_dim, <Self as Geometry>::Head::SIZE),
-            (
-                "num_experts",
-                config.num_experts,
-                ExpertCount::<EXPERTS>::SIZE,
-            ),
-            (
-                "num_experts_per_tok",
-                config.num_experts_per_tok,
-                Selected::<8>::SIZE,
-            ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        let rows = <Self as Geometry>::Vocabulary::SIZE;
-        if !(1..=rows).contains(&config.vocab_size) {
-            return Err(invalid(format!(
-                "vocab_size: {}, the size compiles {rows} rows",
-                config.vocab_size
-            )));
-        }
-        if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
-            return Err(invalid(format!(
-                "rms_norm_eps: {}, another than the size's",
-                config.rms_norm_eps
-            )));
-        }
-        if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
-            return Err(invalid(format!(
-                "tie_word_embeddings: {}, the size ties: {}",
-                config.tie_word_embeddings,
-                Self::TIED_EMBEDDINGS
-            )));
-        }
-        let context = Chunks::SIZE * Cache::SIZE;
-        if config.max_position_embeddings > context {
-            return Err(unsupported(&format!(
-                "max_position_embeddings: past the compiled context of {context}"
-            )));
-        }
-        let features = [
-            (
-                config
-                    .hidden_act
-                    .as_deref()
-                    .is_some_and(|act| act != "silu"),
-                "hidden_act: Qwen3 MoE's experts gate with SiLU",
-            ),
-            (
-                !config.norm_topk_prob,
-                "norm_topk_prob: Qwen3 MoE renormalizes the selected experts' probabilities",
-            ),
-            (
-                !config.mlp_only_layers.is_empty(),
-                "mlp_only_layers: every Qwen3 MoE layer is sparse",
-            ),
-            (
-                config.decoder_sparse_step.is_some_and(|step| step != 1),
-                "decoder_sparse_step: every Qwen3 MoE layer is sparse",
-            ),
-            (
-                config.use_sliding_window,
-                "use_sliding_window: Qwen3 MoE attends the whole history",
-            ),
-            (
-                config.attention_bias,
-                "attention_bias: Qwen3 MoE projects without biases",
-            ),
-        ];
-        match features.into_iter().find(|(declared, _)| *declared) {
-            Some((_, reason)) => Err(unsupported(reason)),
-            None => Ok(Size),
-        }
+    fn try_from(hf: Hf<Self, Extra<Self>>) -> io::Result<Self> {
+        hf.check_core()?;
+        let Extra {
+            moe_intermediate_size: config::Size { .. },
+            num_experts: config::Size { .. },
+            num_experts_per_tok: config::Size { .. },
+            max_position_embeddings,
+            hidden_act: Literal,
+            norm_topk_prob,
+            mlp_only_layers,
+            decoder_sparse_step: Constant,
+            rotary: config::decoder::Rotary(_),
+            use_sliding_window: Disabled,
+            attention_bias: Disabled,
+        } = hf.extra;
+        config::maximum(
+            "max_position_embeddings",
+            max_position_embeddings.get(),
+            Chunks::SIZE * Cache::SIZE,
+        )?;
+        config::compiled("norm_topk_prob", norm_topk_prob, true)?;
+        config::compiled("mlp_only_layers", mlp_only_layers.as_slice(), &[])?;
+        Ok(Size)
     }
 }
 
@@ -376,7 +290,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Config;
+    type Hf = Hf<Self, Extra<Self>>;
 }
 
 /// Source: vLLM `vllm/model_executor/models/qwen3_moe.py`.

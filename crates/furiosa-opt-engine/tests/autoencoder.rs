@@ -50,16 +50,15 @@ fn sizes_read_their_published_config() {
             1024,
         ),
     ] {
-        let reason = format!("sample_size: 256, the size {size} holds {size}");
+        let reason = format!("sample_size: found 256, compiled {size}");
         assert_eq!(
             (error.kind(), error.to_string()),
-            (ErrorKind::InvalidData, reason)
+            (ErrorKind::Unsupported, reason)
         );
     }
 }
 
-/// A value the size does not hold is invalid data and a feature it does not serve is unsupported,
-/// each refused with its reason, which names the key it is read at.
+/// Values outside the compiled size are refused as unsupported, naming the key read.
 #[test]
 fn size_refuses_what_it_does_not_hold() {
     use serde_json::json;
@@ -68,86 +67,96 @@ fn size_refuses_what_it_does_not_hold() {
         (
             "in_channels",
             json!(4),
-            ErrorKind::InvalidData,
-            "in_channels: 4, the size 256 holds 3",
+            ErrorKind::Unsupported,
+            "in_channels: found 4, compiled 3",
         ),
         (
             "out_channels",
             json!(1),
-            ErrorKind::InvalidData,
-            "out_channels: 1, the size 256 holds 3",
+            ErrorKind::Unsupported,
+            "out_channels: found 1, compiled 3",
         ),
         (
             "latent_channels",
             json!(16),
-            ErrorKind::InvalidData,
-            "latent_channels: 16, the size 256 holds 4",
+            ErrorKind::Unsupported,
+            "latent_channels: found 16, compiled 4",
         ),
         (
             "block_out_channels",
             json!([128, 256, 512]),
-            ErrorKind::InvalidData,
-            "block_out_channels: [128, 256, 512], the size 256 holds [128, 256, 512, 512]",
+            ErrorKind::Unsupported,
+            "block_out_channels: found [128, 256, 512], compiled [128, 256, 512, 512]",
         ),
         (
             "layers_per_block",
             json!(1),
-            ErrorKind::InvalidData,
-            "layers_per_block: 1, the size 256 holds 2",
+            ErrorKind::Unsupported,
+            "layers_per_block: found 1, compiled 2",
         ),
         (
             "norm_num_groups",
             json!(16),
-            ErrorKind::InvalidData,
-            "norm_num_groups: 16, the size 256 holds 32",
+            ErrorKind::Unsupported,
+            "norm_num_groups: found 16, compiled 32",
         ),
         (
             "use_quant_conv",
             json!(false),
-            ErrorKind::InvalidData,
-            "use_quant_conv: false, the size 256 holds the moment projection",
+            ErrorKind::Unsupported,
+            "use_quant_conv: found false, compiled true",
         ),
         (
             "use_post_quant_conv",
             json!(false),
-            ErrorKind::InvalidData,
-            "use_post_quant_conv: false, the size 256 holds the latent projection",
+            ErrorKind::Unsupported,
+            "use_post_quant_conv: found false, compiled true",
         ),
         (
             "act_fn",
             json!("gelu"),
             ErrorKind::Unsupported,
-            "act_fn: the encoder and decoder activate by SiLU",
+            r#"act_fn: found "gelu", compiled "silu""#,
         ),
         (
             "mid_block_add_attention",
             json!(false),
             ErrorKind::Unsupported,
-            "mid_block_add_attention: both middle blocks attend",
+            "mid_block_add_attention: found false, compiled true",
         ),
         (
             "down_block_types",
             json!(vec!["AttnDownEncoderBlock2D"; 4]),
             ErrorKind::Unsupported,
-            "down_block_types: every encoder level is a DownEncoderBlock2D",
+            "down_block_types: found [\"AttnDownEncoderBlock2D\", \"AttnDownEncoderBlock2D\", \
+             \"AttnDownEncoderBlock2D\", \"AttnDownEncoderBlock2D\"], compiled \
+             [\"DownEncoderBlock2D\", \"DownEncoderBlock2D\", \"DownEncoderBlock2D\", \
+             \"DownEncoderBlock2D\"]",
         ),
         (
             "up_block_types",
             json!(vec!["AttnUpDecoderBlock2D"; 4]),
             ErrorKind::Unsupported,
-            "up_block_types: every decoder level is an UpDecoderBlock2D",
+            "up_block_types: found [\"AttnUpDecoderBlock2D\", \"AttnUpDecoderBlock2D\", \
+             \"AttnUpDecoderBlock2D\", \"AttnUpDecoderBlock2D\"], compiled \
+             [\"UpDecoderBlock2D\", \"UpDecoderBlock2D\", \"UpDecoderBlock2D\", \
+             \"UpDecoderBlock2D\"]",
         ),
         (
             "down_block_types",
             json!(vec!["DownEncoderBlock2D"; 3]),
             ErrorKind::Unsupported,
-            "down_block_types: every encoder level is a DownEncoderBlock2D",
+            "down_block_types: found [\"DownEncoderBlock2D\", \"DownEncoderBlock2D\", \
+             \"DownEncoderBlock2D\"], compiled [\"DownEncoderBlock2D\", \"DownEncoderBlock2D\", \
+             \"DownEncoderBlock2D\", \"DownEncoderBlock2D\"]",
         ),
         (
             "up_block_types",
             json!(vec!["UpDecoderBlock2D"; 3]),
             ErrorKind::Unsupported,
-            "up_block_types: every decoder level is an UpDecoderBlock2D",
+            "up_block_types: found [\"UpDecoderBlock2D\", \"UpDecoderBlock2D\", \
+             \"UpDecoderBlock2D\"], compiled [\"UpDecoderBlock2D\", \"UpDecoderBlock2D\", \
+             \"UpDecoderBlock2D\", \"UpDecoderBlock2D\"]",
         ),
     ];
     for (key, value, kind, reason) in cases {

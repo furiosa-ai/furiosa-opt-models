@@ -8,7 +8,10 @@
 //!   unscaled.
 
 use super::CrossDecoder;
-use crate::models::Family;
+use crate::models::{
+    Family,
+    config::{self, Disabled, Enabled, Literal},
+};
 pub use crate::models::{Ids, Scalar};
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::ops::attention::Attention;
@@ -191,139 +194,103 @@ impl Geometry for Size<"tiny.en"> {
     const DECODER_LAYERS: usize = 4;
 }
 
-/// What a Whisper checkpoint's config declares that its size fixes, and the features Whisper does
-/// not serve; an absent key holds `WhisperConfig`'s default, whisper-tiny's.
+/// Checkpoint configuration for a Whisper size; absent dimensions hold `WhisperConfig`'s defaults.
 #[derive(Deserialize)]
-#[serde(default)]
-pub struct Config {
-    model_type: String,
-    d_model: usize,
-    encoder_layers: usize,
-    decoder_layers: usize,
-    encoder_attention_heads: usize,
-    decoder_attention_heads: usize,
-    encoder_ffn_dim: usize,
-    decoder_ffn_dim: usize,
-    num_mel_bins: usize,
-    max_source_positions: usize,
-    max_target_positions: usize,
-    vocab_size: usize,
-    tie_word_embeddings: bool,
-    activation_function: String,
-    scale_embedding: bool,
+pub struct Hf {
+    model_type: Literal<"whisper">,
+    d_model: Option<usize>,
+    encoder_layers: Option<usize>,
+    decoder_layers: Option<usize>,
+    encoder_attention_heads: Option<usize>,
+    decoder_attention_heads: Option<usize>,
+    encoder_ffn_dim: Option<usize>,
+    decoder_ffn_dim: Option<usize>,
+    num_mel_bins: Option<usize>,
+    max_source_positions: Option<usize>,
+    max_target_positions: Option<usize>,
+    vocab_size: Option<usize>,
+    #[serde(default)]
+    tie_word_embeddings: Enabled,
+    #[serde(default)]
+    activation_function: Literal<"gelu">,
+    #[serde(default)]
+    scale_embedding: Disabled,
 }
 
-/// `WhisperConfig`'s defaults; a config without its `model_type` names none.
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            model_type: String::new(),
-            d_model: 384,
-            encoder_layers: 4,
-            decoder_layers: 4,
-            encoder_attention_heads: 6,
-            decoder_attention_heads: 6,
-            encoder_ffn_dim: 1536,
-            decoder_ffn_dim: 1536,
-            num_mel_bins: 80,
-            max_source_positions: 1500,
-            max_target_positions: 448,
-            vocab_size: 51865,
-            tie_word_embeddings: true,
-            activation_function: "gelu".into(),
-            scale_embedding: false,
-        }
-    }
-}
-
-/// A config is of a size when it declares the size's values, a head tied to the token table and
-/// none of the features Whisper does not serve.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
+impl<const N: &'static str> TryFrom<Hf> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        if config.model_type != "whisper" {
-            return Err(invalid(format!(
-                "model_type: {}, the size {N} is whisper",
-                config.model_type
-            )));
-        }
-        let fixed = [
-            ("d_model", config.d_model, <Self as Geometry>::Hidden::SIZE),
-            ("encoder_layers", config.encoder_layers, Self::LAYERS),
+    fn try_from(hf: Hf) -> io::Result<Self> {
+        let Hf {
+            model_type: Literal,
+            tie_word_embeddings: Enabled,
+            activation_function: Literal,
+            scale_embedding: Disabled,
+            ..
+        } = hf;
+        for (field, found, expected) in [
+            (
+                "d_model",
+                hf.d_model.unwrap_or(384),
+                <Self as Geometry>::Hidden::SIZE,
+            ),
+            (
+                "encoder_layers",
+                hf.encoder_layers.unwrap_or(4),
+                Self::LAYERS,
+            ),
             (
                 "decoder_layers",
-                config.decoder_layers,
+                hf.decoder_layers.unwrap_or(4),
                 Self::DECODER_LAYERS,
             ),
             (
                 "encoder_attention_heads",
-                config.encoder_attention_heads,
+                hf.encoder_attention_heads.unwrap_or(6),
                 <Self as Geometry>::Heads::SIZE,
             ),
             (
                 "decoder_attention_heads",
-                config.decoder_attention_heads,
+                hf.decoder_attention_heads.unwrap_or(6),
                 <Self as Geometry>::Heads::SIZE,
             ),
             (
                 "encoder_ffn_dim",
-                config.encoder_ffn_dim,
+                hf.encoder_ffn_dim.unwrap_or(1536),
                 <Self as Geometry>::Intermediate::SIZE,
             ),
             (
                 "decoder_ffn_dim",
-                config.decoder_ffn_dim,
+                hf.decoder_ffn_dim.unwrap_or(1536),
                 <Self as Geometry>::Intermediate::SIZE,
             ),
             (
                 "num_mel_bins",
-                config.num_mel_bins,
+                hf.num_mel_bins.unwrap_or(80),
                 <Self as Geometry>::Mels::SIZE,
             ),
             (
                 "max_source_positions",
-                config.max_source_positions,
+                hf.max_source_positions.unwrap_or(1500),
                 <Self as Geometry>::Frames::SIZE,
             ),
             (
                 "max_target_positions",
-                config.max_target_positions,
+                hf.max_target_positions.unwrap_or(448),
                 <Self as Geometry>::Positions::SIZE,
             ),
             (
                 "vocab_size",
-                config.vocab_size,
+                hf.vocab_size.unwrap_or(51865),
                 <Self as Geometry>::Vocabulary::SIZE,
             ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
+        ] {
+            config::compiled(field, found, expected)?;
         }
-        if !config.tie_word_embeddings {
-            return Err(invalid(
-                "tie_word_embeddings: false, the size ties: true".into(),
-            ));
-        }
-        match (config.activation_function.as_str(), config.scale_embedding) {
-            ("gelu", false) => Ok(Size),
-            ("gelu", true) => Err(unsupported(
-                "scale_embedding: Whisper embeds tokens unscaled",
-            )),
-            (_, _) => Err(unsupported(
-                "activation_function: Whisper's feed-forward is GELU",
-            )),
-        }
+        Ok(Size)
     }
 }
 
@@ -331,7 +298,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Config;
+    type Hf = Hf;
 }
 
 /// Source: vLLM `vllm/model_executor/models/whisper.py`.
