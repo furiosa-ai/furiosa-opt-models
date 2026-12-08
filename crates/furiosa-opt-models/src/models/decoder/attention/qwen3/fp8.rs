@@ -3,17 +3,17 @@
 
 use super::{QueryHeads, Size};
 use crate::load::{Checkpoint, Load, LoadError};
-use crate::models::config::decoder::Rotary;
 use crate::models::config::{
-    self, Exclusions, Quantization, Scheme, compiled, decoder, scaling::Spectrum,
+    self, Absent, Disabled, Exclusions, Quantization, Scheme, compiled, decoder,
 };
 use crate::models::decoder::attention::extra_large::QWidth;
-use crate::models::decoder::attention::{Geometry, Head};
+use crate::models::decoder::attention::{Geometry, Head, Hf};
 use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::launch;
-use crate::models::{Class, Implements};
+use crate::models::{Class, Family, Implements};
 use furiosa_opt_std::prelude::*;
-use std::io;
+use serde::Deserialize;
+use std::{io, num::NonZeroUsize};
 
 const _: () = assert!(QueryHeads::<Size<"8B">>::SIZE * Head::SIZE == QWidth::SIZE);
 
@@ -25,51 +25,62 @@ pub struct Config {
     pub window: usize,
 }
 
-impl TryFrom<&decoder::Config<Spectrum>> for Config {
+/// Family-specific fields of a block-scaled FP8 Qwen3-8B checkpoint.
+#[derive(Deserialize)]
+pub struct Extra {
+    #[serde(flatten, deserialize_with = "config::flattened")]
+    rotary: decoder::Rotary,
+    #[serde(flatten, deserialize_with = "config::declared")]
+    max_position_embeddings: NonZeroUsize,
+    #[serde(flatten, deserialize_with = "config::flattened")]
+    activation: decoder::Activation<"silu">,
+    #[serde(default)]
+    attention_bias: Disabled,
+    #[serde(default)]
+    mlp_bias: Disabled,
+    #[serde(default)]
+    sliding_window: Absent,
+    quantization_config: Option<Quantization>,
+}
+
+impl Family for Config {
+    type Hf = Hf<Size<"8B">, Extra>;
+}
+
+impl TryFrom<Hf<Size<"8B">, Extra>> for Config {
     type Error = io::Error;
 
-    fn try_from(config: &decoder::Config<Spectrum>) -> io::Result<Self> {
+    fn try_from(hf: Hf<Size<"8B">, Extra>) -> io::Result<Self> {
+        let Extra {
+            rotary: decoder::Rotary(theta),
+            max_position_embeddings,
+            activation: decoder::Activation,
+            attention_bias: Disabled,
+            mlp_bias: Disabled,
+            sliding_window: Absent,
+            quantization_config,
+        } = &hf.extra;
         if !matches!(
-            &config.quantization_config,
-            Some(Quantization { scheme: Scheme::Block, excluded: Exclusions(excluded), kv_cache: false })
-                if excluded.is_empty()
+            quantization_config,
+            Some(Quantization {
+                scheme: Scheme::Block,
+                excluded: Exclusions(excluded),
+                kv_cache: false,
+            }) if excluded.is_empty()
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "quantization_config: dense serving supports only block-scaled E4M3 FP8 Qwen3-8B",
             ));
         }
-        let Rotary(theta) = Rotary::try_from(config.rotary).map_err(config::refusal)?;
-        let geometry = &config.geometry;
-        for (field, found, expected) in [
-            ("hidden_size", geometry.hidden_size.get(), 4096),
-            ("intermediate_size", geometry.intermediate_size, 12288),
-            (
-                "num_hidden_layers",
-                geometry.num_hidden_layers.get(),
-                <Size<"8B"> as Geometry>::LAYERS,
-            ),
-            (
-                "num_attention_heads",
-                geometry.num_attention_heads.get(),
-                32,
-            ),
-            ("num_key_value_heads", geometry.num_key_value_heads.get(), 8),
-            ("head_dim", geometry.head_dim(), 128),
-            ("vocab_size", geometry.vocab_size.get(), 151936),
-        ] {
-            compiled(field, found, expected)?;
-        }
-        compiled(
-            "rms_norm_eps",
-            config.geometry.rms_norm_eps.unwrap_or(1e-6),
-            1e-6,
-        )?;
-        compiled("sliding_window", config.sliding_window, None)?;
+        hf.check()?;
+        compiled("vocab_size", hf.vocab_size(), 151936)?;
         Ok(Self {
             theta: theta.get(),
-            tied: config.tie_word_embeddings.unwrap_or(false),
-            window: config.capacity(launch::Positions::<Size<"8B">>::SIZE),
+            tied: hf.tied(),
+            window: max_position_embeddings
+                .get()
+                .min(launch::Positions::<Size<"8B">>::SIZE),
         })
     }
 }
@@ -91,22 +102,14 @@ impl Implements for ForCausalLM {
     };
 
     fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        let refused = |error: io::Error| {
-            let (name, reason) = ("config.json".into(), error.to_string());
-            match error.kind() {
-                io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-                _ => LoadError::InvalidData { name, reason },
-            }
-        };
-        let config = crate::models::config::parse::<decoder::Config<Spectrum>>(source.config())
-            .map_err(refused)?;
-        Config::try_from(&config).map(|_| "").map_err(refused)
+        Config::parse(source.config())
+            .map(|_| "")
+            .map_err(super::super::super::refusal)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::Bound;
     use super::*;
     use crate::load::Checkpoint;
     use crate::models::decoder::attention::extra_large::Hidden;
@@ -303,8 +306,7 @@ mod tests {
         let parse = |edit: &dyn Fn(&mut Value)| {
             let mut document = published();
             edit(&mut document);
-            let declared: decoder::Config<Spectrum> = crate::models::config::parse(&document)?;
-            Config::try_from(&declared).map(drop)
+            Config::parse(&document).map(drop)
         };
         parse(&|_| ()).unwrap();
         let quantized =
@@ -340,7 +342,7 @@ mod tests {
             ),
             (
                 Box::new(|document| document["sliding_window"] = json!(4096)),
-                "sliding_window: found Some(4096), compiled None".into(),
+                "sliding_window: found a value, compiled none".into(),
             ),
         ];
         for (field, found, held) in [

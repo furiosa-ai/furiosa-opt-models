@@ -2,6 +2,7 @@
 
 use super::language::Hidden;
 use crate::Then;
+use crate::models::config::{self, Literal, Size};
 use crate::models::encoder::vision;
 use crate::modules::{feedforward::Mlp, language::SelectRow};
 use crate::ops::{
@@ -63,86 +64,63 @@ axes![
 /// `layer_norm_eps` of the tower's norms.
 const EPSILON: f32 = 1e-5;
 
-/// What the image tower's `vision_config` declares that the size fixes, and the features the
-/// tower does not serve; an absent key holds `CLIPVisionConfig`'s default.
+/// Vision half of a LLaVA checkpoint; absent keys hold `CLIPVisionConfig`'s defaults.
 #[derive(Deserialize)]
-#[serde(default)]
-pub struct Config {
-    model_type: String,
-    hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_channels: usize,
-    image_size: usize,
-    patch_size: usize,
-    layer_norm_eps: f64,
-    hidden_act: String,
+pub struct Hf {
+    #[serde(default)]
+    model_type: Literal<"clip_vision_model">,
+    hidden_size: Option<usize>,
+    intermediate_size: Option<usize>,
+    num_hidden_layers: Option<usize>,
+    num_attention_heads: Option<usize>,
+    #[serde(default)]
+    num_channels: Size<Channels>,
+    image_size: Option<usize>,
+    patch_size: Option<usize>,
+    layer_norm_eps: Option<f32>,
+    #[serde(default)]
+    hidden_act: Literal<"quick_gelu">,
 }
 
-/// `CLIPVisionConfig`'s defaults, the model type a LLaVA config's image half names when it names
-/// none.
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            model_type: "clip_vision_model".into(),
-            hidden_size: 768,
-            intermediate_size: 3072,
-            num_hidden_layers: 12,
-            num_attention_heads: 12,
-            num_channels: 3,
-            image_size: 224,
-            patch_size: 32,
-            layer_norm_eps: 1e-5,
-            hidden_act: "quick_gelu".into(),
-        }
-    }
-}
-
-impl Config {
-    /// Refuses a vision config the tower does not serve: a value it does not hold is invalid, an
-    /// activation it does not have unsupported.
+impl Hf {
     pub fn check(&self) -> io::Result<()> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        if self.model_type != "clip_vision_model" {
-            return Err(invalid(format!(
-                "model_type: {}, the tower is clip_vision_model",
-                self.model_type
-            )));
-        }
-        let fixed = [
-            ("hidden_size", self.hidden_size, Embedding::SIZE),
+        let Self {
+            model_type: Literal,
+            num_channels: Size { .. },
+            hidden_act: Literal,
+            ..
+        } = self;
+        for (field, found, expected) in [
+            (
+                "hidden_size",
+                self.hidden_size.unwrap_or(768),
+                Embedding::SIZE,
+            ),
             (
                 "intermediate_size",
-                self.intermediate_size,
+                self.intermediate_size.unwrap_or(3072),
                 Intermediate::SIZE,
             ),
-            ("num_hidden_layers", self.num_hidden_layers, LAYERS),
-            ("num_attention_heads", self.num_attention_heads, Heads::SIZE),
-            ("num_channels", self.num_channels, Channels::SIZE),
-            ("image_size", self.image_size, Height::SIZE),
-            ("patch_size", self.patch_size, Patch::SIZE),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the tower holds {held}"
-            )));
+            (
+                "num_hidden_layers",
+                self.num_hidden_layers.unwrap_or(12),
+                LAYERS,
+            ),
+            (
+                "num_attention_heads",
+                self.num_attention_heads.unwrap_or(12),
+                Heads::SIZE,
+            ),
+            ("image_size", self.image_size.unwrap_or(224), Height::SIZE),
+            ("patch_size", self.patch_size.unwrap_or(32), Patch::SIZE),
+        ] {
+            config::compiled(field, found, expected)?;
         }
-        if self.layer_norm_eps as f32 != EPSILON {
-            return Err(invalid(format!(
-                "layer_norm_eps: {}, the tower holds {EPSILON}",
-                self.layer_norm_eps
-            )));
-        }
-        match self.hidden_act.as_str() {
-            "quick_gelu" => Ok(()),
-            _ => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "hidden_act: the tower's feed-forward is quick GELU",
-            )),
-        }
+        config::compiled(
+            "layer_norm_eps",
+            self.layer_norm_eps.unwrap_or(EPSILON),
+            EPSILON,
+        )?;
+        Ok(())
     }
 }

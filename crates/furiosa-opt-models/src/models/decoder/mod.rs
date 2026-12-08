@@ -1031,6 +1031,15 @@ pub type FeedForward<F, Hidden, Intermediate, Activation, P = Parallel<1>, X = H
     >,
 >;
 
+/// A config parse's refusal as a load's: unsupported, or invalid data.
+pub(super) fn refusal(error: io::Error) -> LoadError {
+    let (name, reason) = ("config.json".into(), error.to_string());
+    match error.kind() {
+        io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
+        _ => LoadError::InvalidData { name, reason },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,8 +4,11 @@
 //! - A size is the sample size it compiles; its [`Geometry`] holds the sample's extent. Every size
 //!   has the one encoder and decoder of RGB pixels and four latent channels.
 
-use crate::models::Family;
 pub use crate::models::Scalar;
+use crate::models::{
+    Family,
+    config::{self, Constant, Enabled},
+};
 use crate::modules::gaussian::{self, Sample};
 use crate::modules::{self, convolution, residual};
 use crate::modules::{attention::Full, language};
@@ -233,102 +236,67 @@ impl Geometry for Size<"1024"> {
     const SIZE: &'static str = "1024";
 }
 
-/// What a KL autoencoder's config declares that its size fixes, and the features the encoder and
-/// decoder do not serve.
+/// Checkpoint configuration for a KL autoencoder size.
 #[derive(Deserialize)]
-pub struct Config {
-    sample_size: usize,
-    in_channels: usize,
-    out_channels: usize,
-    latent_channels: usize,
+#[serde(bound = "G: Geometry")]
+pub struct Hf<G: Geometry> {
+    sample_size: config::Size<G::Height>,
+    in_channels: Constant<PIXELS>,
+    out_channels: Constant<PIXELS>,
+    latent_channels: Constant<LATENTS>,
     block_out_channels: Vec<usize>,
-    layers_per_block: usize,
-    norm_num_groups: usize,
+    layers_per_block: Constant<LAYERS>,
+    norm_num_groups: Constant<GROUPS>,
     act_fn: String,
     down_block_types: Vec<String>,
     up_block_types: Vec<String>,
     #[serde(default)]
-    mid_block_add_attention: Option<bool>,
+    mid_block_add_attention: Enabled,
     #[serde(default)]
-    use_quant_conv: Option<bool>,
+    use_quant_conv: Enabled,
     #[serde(default)]
-    use_post_quant_conv: Option<bool>,
+    use_post_quant_conv: Enabled,
 }
 
-/// A config is of a size when it declares the size's values, Diffusers' defaults standing for the
-/// keys it omits, and none of the features the encoder and decoder do not serve.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
+impl<const N: &'static str> TryFrom<Hf<Self>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let fixed = [
-            (
-                "sample_size",
-                config.sample_size,
-                <Self as Geometry>::Height::SIZE,
-            ),
-            ("in_channels", config.in_channels, PIXELS),
-            ("out_channels", config.out_channels, PIXELS),
-            ("latent_channels", config.latent_channels, LATENTS),
-            ("layers_per_block", config.layers_per_block, LAYERS),
-            ("norm_num_groups", config.norm_num_groups, GROUPS),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
+    fn try_from(hf: Hf<Self>) -> io::Result<Self> {
+        let Hf {
+            sample_size: config::Size { .. },
+            in_channels: Constant,
+            out_channels: Constant,
+            latent_channels: Constant,
+            block_out_channels,
+            layers_per_block: Constant,
+            norm_num_groups: Constant,
+            act_fn,
+            down_block_types,
+            up_block_types,
+            mid_block_add_attention: Enabled,
+            use_quant_conv: Enabled,
+            use_post_quant_conv: Enabled,
+        } = hf;
+        config::compiled("block_out_channels", block_out_channels.as_slice(), &LEVELS)?;
+        if !matches!(act_fn.as_str(), "silu" | "swish") {
+            config::compiled("act_fn", act_fn.as_str(), "silu")?;
         }
-        if config.block_out_channels != LEVELS {
-            return Err(invalid(format!(
-                "block_out_channels: {:?}, the size {N} holds {LEVELS:?}",
-                config.block_out_channels
-            )));
-        }
-        let projections = [
-            ("use_quant_conv", config.use_quant_conv, "moment"),
-            ("use_post_quant_conv", config.use_post_quant_conv, "latent"),
-        ];
-        if let Some((key, _, projection)) = projections
-            .into_iter()
-            .find(|(_, declared, _)| *declared == Some(false))
-        {
-            return Err(invalid(format!(
-                "{key}: false, the size {N} holds the {projection} projection"
-            )));
-        }
-        let plain = |types: &[String], block: &str| {
-            types.len() == LEVELS.len() && types.iter().all(|declared| declared == block)
-        };
-        let served = [
-            (
-                matches!(config.act_fn.as_str(), "silu" | "swish"),
-                "act_fn: the encoder and decoder activate by SiLU",
-            ),
-            (
-                plain(&config.down_block_types, "DownEncoderBlock2D"),
-                "down_block_types: every encoder level is a DownEncoderBlock2D",
-            ),
-            (
-                plain(&config.up_block_types, "UpDecoderBlock2D"),
-                "up_block_types: every decoder level is an UpDecoderBlock2D",
-            ),
-            (
-                config.mid_block_add_attention != Some(false),
-                "mid_block_add_attention: both middle blocks attend",
-            ),
-        ];
-        match served.into_iter().find(|(served, _)| !served) {
-            Some((_, reason)) => Err(unsupported(reason)),
-            None => Ok(Size),
-        }
+        let down: Vec<&str> = down_block_types.iter().map(String::as_str).collect();
+        config::compiled(
+            "down_block_types",
+            down.as_slice(),
+            &["DownEncoderBlock2D"; LEVELS.len()],
+        )?;
+        let up: Vec<&str> = up_block_types.iter().map(String::as_str).collect();
+        config::compiled(
+            "up_block_types",
+            up.as_slice(),
+            &["UpDecoderBlock2D"; LEVELS.len()],
+        )?;
+        Ok(Size)
     }
 }
 
@@ -336,7 +304,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Config;
+    type Hf = Hf<Self>;
 }
 
 /// Normalized spatial attention with a residual sum.

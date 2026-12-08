@@ -12,8 +12,9 @@ use std::io;
 use serde::Deserialize;
 
 use super::qwen3::{self, Front};
-use super::{Geometry, Head, KvHeads};
-use crate::models::{Family, config};
+use super::{Geometry, Head, Hf, KvHeads};
+use crate::models::Family;
+use crate::models::config::{self, Absent, Disabled, Quantization, decoder, scaling::Spectrum};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::swiglu;
@@ -99,106 +100,67 @@ impl<const N: &'static str> Front for Size<N> {
     type HeadNorm<Norm> = ();
 }
 
-/// What a Llama checkpoint's config declares that its size fixes, and the features the sizes do
-/// not serve.
+/// Family-specific fields of a BF16 Llama or Mistral checkpoint.
 #[derive(Deserialize)]
-pub struct Config {
-    hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    head_dim: Option<usize>,
-    vocab_size: usize,
-    rms_norm_eps: f64,
-    #[serde(default)]
-    tie_word_embeddings: bool,
+pub struct Extra {
     #[serde(flatten, deserialize_with = "config::flattened")]
-    _rotary: config::decoder::Rotary,
+    rotary: decoder::Rotary,
     #[serde(default)]
-    attention_bias: bool,
+    attention_bias: Disabled,
     #[serde(default)]
-    mlp_bias: bool,
+    mlp_bias: Disabled,
     #[serde(default)]
-    sliding_window: Option<usize>,
+    sliding_window: Absent,
 }
 
-/// A config is of a size when it declares the size's values, at most its compiled vocabulary rows,
-/// and none of the features the size does not serve. A longer declared context is served up to the
-/// compiled one, the window the paging constants hold.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
+/// Family-specific fields shared by quantized Llama 3.1 checkpoints.
+#[derive(Deserialize)]
+pub struct Quantized {
+    #[serde(flatten, deserialize_with = "config::flattened")]
+    pub(super) rotary: Spectrum,
+    #[serde(flatten, deserialize_with = "config::flattened")]
+    pub(super) activation: decoder::Activation<"silu">,
+    #[serde(default)]
+    pub(super) attention_bias: Disabled,
+    #[serde(default)]
+    pub(super) mlp_bias: Disabled,
+    #[serde(default)]
+    pub(super) sliding_window: Absent,
+    pub(super) quantization_config: Option<Quantization>,
+}
+
+impl Quantized {
+    pub(super) fn check<G: Geometry>(hf: &Hf<G, Self>) -> io::Result<()> {
+        let Self {
+            rotary,
+            activation: decoder::Activation,
+            attention_bias: Disabled,
+            mlp_bias: Disabled,
+            sliding_window: Absent,
+            ..
+        } = &hf.extra;
+        hf.check()?;
+        config::compiled("vocab_size", hf.vocab_size(), 128256)?;
+        rotary.bind::<Head, Head>()?;
+        Ok(())
+    }
+}
+
+impl<const N: &'static str> TryFrom<Hf<Self, Extra>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let heads = <Self as Geometry>::KvHeads::SIZE;
-        // Transformers derives an absent `head_dim` from the hidden width.
-        let head =
-            (config.head_dim).unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
-        let fixed = [
-            (
-                "hidden_size",
-                config.hidden_size,
-                <Self as Geometry>::Hidden::SIZE,
-            ),
-            (
-                "intermediate_size",
-                config.intermediate_size,
-                <Self as Geometry>::Intermediate::SIZE,
-            ),
-            ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
-            ("num_key_value_heads", config.num_key_value_heads, heads),
-            (
-                "num_attention_heads",
-                config.num_attention_heads,
-                heads * <Self as Geometry>::Groups::SIZE,
-            ),
-            ("head_dim", head, <Self as Geometry>::Head::SIZE),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        let rows = <Self as Geometry>::Vocabulary::SIZE;
-        if !(1..=rows).contains(&config.vocab_size) {
-            return Err(invalid(format!(
-                "vocab_size: {}, the size compiles {rows} rows",
-                config.vocab_size
-            )));
-        }
-        if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
-            return Err(invalid(format!(
-                "rms_norm_eps: {}, another than the size's",
-                config.rms_norm_eps
-            )));
-        }
-        if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
-            return Err(invalid(format!(
-                "tie_word_embeddings: {}, the size ties: {}",
-                config.tie_word_embeddings,
-                Self::TIED_EMBEDDINGS
-            )));
-        }
-        match (
-            config.attention_bias || config.mlp_bias,
-            config.sliding_window,
-        ) {
-            (true, _) => Err(unsupported(
-                "attention_bias, mlp_bias: Llama projects without biases",
-            )),
-            (_, Some(_)) => Err(unsupported(
-                "sliding_window: the size attends the whole history",
-            )),
-            (false, None) => Ok(Size),
-        }
+    fn try_from(hf: Hf<Self, Extra>) -> io::Result<Self> {
+        hf.check()?;
+        let Extra {
+            rotary: decoder::Rotary(_),
+            attention_bias: Disabled,
+            mlp_bias: Disabled,
+            sliding_window: Absent,
+        } = hf.extra;
+        Ok(Size)
     }
 }
 
@@ -206,7 +168,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Config;
+    type Hf = Hf<Self, Extra>;
 }
 
 #[cfg(test)]

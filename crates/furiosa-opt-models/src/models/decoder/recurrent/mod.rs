@@ -5,13 +5,13 @@
 //!   here. Fields carry Hugging Face's names, so a checkpoint loads into a class by name.
 //! - A layer's recurrent state, its convolution's and its scan's, is a call input, not a weight.
 
-use std::io;
-use std::marker::PhantomData;
+use std::{io, marker::PhantomData, num::NonZeroUsize};
 
 use crate::load::{Checkpoint, Load, LoadError};
-use crate::models::{Class, Family, Implements};
+use crate::models::{Class, Family, Implements, config};
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
+use serde::{Deserialize, de};
 
 pub mod mamba;
 pub mod mamba2;
@@ -39,6 +39,60 @@ pub trait Geometry {
     const TIED_EMBEDDINGS: bool;
 }
 
+/// Checkpoint fields shared by every recurrent [`Geometry`] size, with family-specific fields in
+/// `X`.
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "G: Geometry, X: de::DeserializeOwned"))]
+pub struct Hf<G: Geometry, X = ()> {
+    hidden_size: config::Size<G::Hidden>,
+    num_hidden_layers: NonZeroUsize,
+    vocab_size: config::AtMost<G::Vocabulary>,
+    #[serde(default)]
+    expand: config::Constant<2>,
+    #[serde(default)]
+    conv_kernel: config::Constant<4>,
+    #[serde(default)]
+    layer_norm_epsilon: Option<f32>,
+    #[serde(default)]
+    tie_word_embeddings: Option<bool>,
+    #[serde(default)]
+    hidden_act: config::Literal<"silu">,
+    #[serde(default)]
+    use_bias: config::Disabled,
+    #[serde(default)]
+    use_conv_bias: config::Enabled,
+    #[serde(default)]
+    residual_in_fp32: config::Enabled,
+    #[serde(flatten, deserialize_with = "config::flattened")]
+    pub extra: X,
+}
+
+impl<G: Geometry, X> Hf<G, X> {
+    pub fn check(&self, default_tied: bool) -> io::Result<()> {
+        let Self {
+            hidden_size: config::Size { .. },
+            expand: config::Constant,
+            conv_kernel: config::Constant,
+            hidden_act: config::Literal,
+            use_bias: config::Disabled,
+            use_conv_bias: config::Enabled,
+            residual_in_fp32: config::Enabled,
+            ..
+        } = self;
+        let _ = self.vocab_size.get();
+        config::compiled("num_hidden_layers", self.num_hidden_layers.get(), G::LAYERS)?;
+        if let Some(eps) = self.layer_norm_epsilon {
+            config::epsilon("layer_norm_epsilon", eps, G::EPSILON)?;
+        }
+        config::compiled(
+            "tie_word_embeddings",
+            self.tie_word_embeddings.unwrap_or(default_tied),
+            G::TIED_EMBEDDINGS,
+        )?;
+        Ok(())
+    }
+}
+
 /// A causal language model of size `G`: the backbone, then the head that reads its rows.
 #[derive(DeviceSend, Load)]
 pub struct ForCausalLM<G: Geometry, Backbone, Head> {
@@ -57,12 +111,8 @@ impl<G: Geometry + Family, Backbone, Head> Implements for ForCausalLM<G, Backbon
     };
 
     fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        G::parse(source.config()).map(|_| "").map_err(|error| {
-            let (name, reason) = ("config.json".into(), error.to_string());
-            match error.kind() {
-                io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-                _ => LoadError::InvalidData { name, reason },
-            }
-        })
+        G::parse(source.config())
+            .map(|_| "")
+            .map_err(super::refusal)
     }
 }

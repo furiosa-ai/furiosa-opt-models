@@ -17,10 +17,10 @@ use std::marker::PhantomData;
 
 use serde::Deserialize;
 
-use super::{Geometry, LlamaEmbeddingModel, Qwen2ForCausalLM};
+use super::{Geometry, Hf, LlamaEmbeddingModel, Qwen2ForCausalLM};
 use crate::load::Named;
 use crate::models::Family;
-use crate::models::config::{self, scaling::Spectrum};
+use crate::models::config::{self, Absent, Disabled, scaling::Spectrum};
 use crate::models::decoder::attention::{Chunks, Head, KvHeads, PaddedVocabulary, Windows};
 use crate::models::decoder::{Form, launch};
 use crate::modules::attention::{self, NormalizedQkv};
@@ -163,107 +163,36 @@ impl Geometry for Size<"8B"> {
     const TIED_EMBEDDINGS: bool = false;
 }
 
-/// What a Qwen3 checkpoint's config declares that its size fixes, and the features Qwen3 does not
-/// serve.
+/// Family-specific fields of a BF16 Qwen3 checkpoint.
 #[derive(Deserialize)]
-pub struct Config {
-    hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    head_dim: usize,
-    vocab_size: usize,
-    rms_norm_eps: f64,
+pub struct Extra {
     #[serde(flatten, deserialize_with = "config::flattened")]
     rope: Spectrum,
     #[serde(default)]
-    tie_word_embeddings: bool,
+    use_sliding_window: Disabled,
     #[serde(default)]
-    use_sliding_window: bool,
+    attention_bias: Disabled,
     #[serde(default)]
-    attention_bias: bool,
-    #[serde(default)]
-    quantization_config: Option<serde_json::Value>,
+    quantization_config: Absent,
 }
 
-/// A config is of a size when it declares the size's values, at most its compiled vocabulary rows,
-/// a spectrum the rotary op holds and none of the features Qwen3 does not serve. A longer declared
-/// context is served up to the compiled one, the window the paging constants hold.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
+impl<const N: &'static str> TryFrom<Hf<Self, Extra>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let heads = <Self as Geometry>::KvHeads::SIZE;
-        let fixed = [
-            (
-                "hidden_size",
-                config.hidden_size,
-                <Self as Geometry>::Hidden::SIZE,
-            ),
-            (
-                "intermediate_size",
-                config.intermediate_size,
-                <Self as Geometry>::Intermediate::SIZE,
-            ),
-            ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
-            ("num_key_value_heads", config.num_key_value_heads, heads),
-            (
-                "num_attention_heads",
-                config.num_attention_heads,
-                heads * <Self as Geometry>::Groups::SIZE,
-            ),
-            ("head_dim", config.head_dim, <Self as Geometry>::Head::SIZE),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        let rows = <Self as Geometry>::Vocabulary::SIZE;
-        if !(1..=rows).contains(&config.vocab_size) {
-            return Err(invalid(format!(
-                "vocab_size: {}, the size compiles {rows} rows",
-                config.vocab_size
-            )));
-        }
-        if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
-            return Err(invalid(format!(
-                "rms_norm_eps: {}, another than the size's",
-                config.rms_norm_eps
-            )));
-        }
-        if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
-            return Err(invalid(format!(
-                "tie_word_embeddings: {}, the size ties: {}",
-                config.tie_word_embeddings,
-                Self::TIED_EMBEDDINGS
-            )));
-        }
-        if config.quantization_config.is_some() {
-            return Err(unsupported(
-                "quantization_config: the size's lines here read BF16 checkpoints",
-            ));
-        }
+    fn try_from(hf: Hf<Self, Extra>) -> io::Result<Self> {
+        hf.check()?;
+        let Extra {
+            rope,
+            use_sliding_window: Disabled,
+            attention_bias: Disabled,
+            quantization_config: Absent,
+        } = hf.extra;
         // The load binds this spectrum, so one it cannot bind is refused before a weight is read.
-        config
-            .rope
-            .bind::<<Self as Geometry>::Head, <Self as Geometry>::Head>()?;
-        match (config.use_sliding_window, config.attention_bias) {
-            (true, _) => Err(unsupported(
-                "use_sliding_window: Qwen3 attends the whole history",
-            )),
-            (_, true) => Err(unsupported("attention_bias: Qwen3 projects without biases")),
-            (false, false) => Ok(Size),
-        }
+        rope.bind::<<Self as Geometry>::Head, <Self as Geometry>::Head>()?;
+        Ok(Size)
     }
 }
 
@@ -271,7 +200,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Config;
+    type Hf = Hf<Self, Extra>;
 }
 
 // The rotary tiles of a launch's 1024 rows.
@@ -714,79 +643,78 @@ pub(in crate::models) mod tests {
         let parse = |document: &Value| <Size<"0.6B"> as Family>::parse(document).map(drop);
         parse(&published()).unwrap();
         use io::ErrorKind::{InvalidData, Unsupported};
-        let rows = "the size compiles 152064 rows";
         for (key, value, kind, reason) in [
             (
                 "hidden_size",
                 json!(1000),
-                InvalidData,
-                "hidden_size: 1000, the size 0.6B holds 1024".to_owned(),
+                Unsupported,
+                "hidden_size: found 1000, compiled 1024",
             ),
             (
                 "intermediate_size",
                 json!(1),
-                InvalidData,
-                "intermediate_size: 1, the size 0.6B holds 3072".into(),
+                Unsupported,
+                "intermediate_size: found 1, compiled 3072",
             ),
             (
                 "num_hidden_layers",
                 json!(1),
-                InvalidData,
-                "num_hidden_layers: 1, the size 0.6B holds 28".into(),
+                Unsupported,
+                "num_hidden_layers: found 1, compiled 28",
             ),
             (
                 "num_key_value_heads",
                 json!(1),
-                InvalidData,
-                "num_key_value_heads: 1, the size 0.6B holds 8".into(),
+                Unsupported,
+                "num_key_value_heads: found 1, compiled 8",
             ),
             (
                 "num_attention_heads",
                 json!(1),
-                InvalidData,
-                "num_attention_heads: 1, the size 0.6B holds 16".into(),
+                Unsupported,
+                "num_attention_heads: found 1, compiled 16",
             ),
             (
                 "head_dim",
                 json!(64),
-                InvalidData,
-                "head_dim: 64, the size 0.6B holds 128".into(),
+                Unsupported,
+                "head_dim: found 64, compiled 128",
             ),
             (
                 "vocab_size",
                 json!(0),
                 InvalidData,
-                format!("vocab_size: 0, {rows}"),
+                "vocab_size: invalid value: integer `0`, expected a nonzero usize",
             ),
             (
                 "vocab_size",
                 json!(152065),
-                InvalidData,
-                format!("vocab_size: 152065, {rows}"),
+                Unsupported,
+                "vocab_size: found 152065, compiled maximum 152064",
             ),
             (
                 "rms_norm_eps",
                 json!(1e-5),
-                InvalidData,
-                "rms_norm_eps: 0.00001, another than the size's".into(),
+                Unsupported,
+                "rms_norm_eps: found 1e-5, compiled 1e-6",
             ),
             (
                 "tie_word_embeddings",
                 json!(false),
-                InvalidData,
-                "tie_word_embeddings: false, the size ties: true".into(),
+                Unsupported,
+                "tie_word_embeddings: found false, compiled true",
             ),
             (
                 "use_sliding_window",
                 json!(true),
                 Unsupported,
-                "use_sliding_window: Qwen3 attends the whole history".into(),
+                "use_sliding_window: found true, compiled false",
             ),
             (
                 "attention_bias",
                 json!(true),
                 Unsupported,
-                "attention_bias: Qwen3 projects without biases".into(),
+                "attention_bias: found true, compiled false",
             ),
         ] {
             let mut document = published();
@@ -794,7 +722,7 @@ pub(in crate::models) mod tests {
             let error = parse(&document).unwrap_err();
             assert_eq!(
                 (error.kind(), error.to_string()),
-                (kind, reason),
+                (kind, reason.into()),
                 "{key}: {value}"
             );
         }

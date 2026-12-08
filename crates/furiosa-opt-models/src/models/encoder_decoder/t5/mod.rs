@@ -8,8 +8,8 @@
 //! - Every size has heads of 64 features, 32 relative-position buckets reaching 128 positions
 //!   and a 1e-6 norm epsilon.
 
-use crate::models::Family;
 use crate::models::encoder::NormalizedEncoder;
+use crate::models::{Family, config};
 pub use crate::models::{Ids, Scalar};
 use crate::modules::attention::relative;
 use crate::modules::multimodal;
@@ -245,20 +245,11 @@ pub const DEFAULTS: Defaults = Defaults {
 };
 
 impl Hf {
-    /// Refuses a config, absent keys read as `defaults`, whose values the size `G` does not hold
-    /// (invalid) or whose feed-forward form [`FORMS`] lacks (unsupported).
+    /// Refuses a config, absent keys read as `defaults`, whose values size `G` does not hold.
     pub fn check<G: Geometry>(&self, defaults: &Defaults) -> io::Result<()> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        if self.model_type != G::MODEL_TYPE {
-            return Err(invalid(format!(
-                "model_type: {}, the size {} is {}",
-                self.model_type,
-                G::SIZE,
-                G::MODEL_TYPE
-            )));
-        }
+        config::compiled("model_type", self.model_type.as_str(), G::MODEL_TYPE)?;
         let layers = self.num_layers.unwrap_or(defaults.num_layers);
-        let fixed = [
+        for (field, found, expected) in [
             (
                 "vocab_size",
                 self.vocab_size.unwrap_or(defaults.vocab_size),
@@ -298,44 +289,21 @@ impl Hf {
                     .unwrap_or(defaults.relative_attention_max_distance),
                 DISTANCE,
             ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {} holds {held}",
-                G::SIZE
-            )));
+        ] {
+            config::compiled(field, found, expected)?;
         }
-        let epsilon = self
-            .layer_norm_epsilon
-            .unwrap_or(defaults.layer_norm_epsilon);
-        if (epsilon as f32).to_bits() as usize != EPSILON {
-            return Err(invalid(format!(
-                "layer_norm_epsilon: {epsilon}, the size {} holds 1e-6",
-                G::SIZE
-            )));
-        }
+        config::epsilon(
+            "layer_norm_epsilon",
+            self.layer_norm_epsilon
+                .unwrap_or(defaults.layer_norm_epsilon) as f32,
+            EPSILON,
+        )?;
         let form = self
             .feed_forward_proj
             .as_deref()
             .unwrap_or(defaults.feed_forward_proj);
-        match (form == G::FEED_FORWARD, FORMS.contains(&form)) {
-            (true, _) => Ok(()),
-            (false, true) => Err(invalid(format!(
-                "feed_forward_proj: {form}, the size {} holds {}",
-                G::SIZE,
-                G::FEED_FORWARD
-            ))),
-            (false, false) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "feed_forward_proj: {form}, T5 serves {}",
-                    FORMS.join(" and ")
-                ),
-            )),
-        }
+        config::compiled("feed_forward_proj", form, G::FEED_FORWARD)?;
+        Ok(())
     }
 }
 
@@ -353,16 +321,8 @@ where
             (Some(scaled), _) => ("scale_decoder_outputs", scaled),
             (None, tied) => ("tie_word_embeddings", tied.unwrap_or(true)),
         };
-        match tied == Self::TIED_EMBEDDINGS {
-            true => Ok(Size),
-            false => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{key}: {tied}, the size {N} ties: {}",
-                    Self::TIED_EMBEDDINGS
-                ),
-            )),
-        }
+        config::compiled(key, tied, Self::TIED_EMBEDDINGS)?;
+        Ok(Size)
     }
 }
 

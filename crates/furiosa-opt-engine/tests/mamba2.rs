@@ -58,110 +58,110 @@ fn size_refuses_what_it_does_not_serve() {
         (
             "hidden_size",
             json!(1024),
-            InvalidData,
-            "hidden_size: 1024, the size 130m holds 768",
+            Unsupported,
+            "hidden_size: found 1024, compiled 768",
         ),
         (
             "num_hidden_layers",
             json!(48),
-            InvalidData,
-            "num_hidden_layers: 48, the size 130m holds 24",
+            Unsupported,
+            "num_hidden_layers: found 48, compiled 24",
         ),
         (
             "expand",
             json!(4),
-            InvalidData,
-            "expand: 4, the size 130m holds 2",
+            Unsupported,
+            "expand: found 4, compiled 2",
         ),
         (
             "num_heads",
             json!(48),
-            InvalidData,
-            "num_heads: 48, the size 130m holds 24",
+            Unsupported,
+            "num_heads: found 48, compiled 24",
         ),
         (
             "head_dim",
             json!(32),
-            InvalidData,
-            "head_dim: 32, the size 130m holds 64",
+            Unsupported,
+            "head_dim: found 32, compiled 64",
         ),
         (
             "n_groups",
             json!(8),
-            InvalidData,
-            "n_groups: 8, the size 130m holds 1",
+            Unsupported,
+            "n_groups: found 8, compiled 1",
         ),
         (
             "state_size",
             json!(64),
-            InvalidData,
-            "state_size: 64, the size 130m holds 128",
+            Unsupported,
+            "state_size: found 64, compiled 128",
         ),
         (
             "conv_kernel",
             json!(3),
-            InvalidData,
-            "conv_kernel: 3, the size 130m holds 4",
+            Unsupported,
+            "conv_kernel: found 3, compiled 4",
         ),
         (
             "vocab_size",
             json!(50304),
-            InvalidData,
-            "vocab_size: 50304, the size compiles 50288 rows",
+            Unsupported,
+            "vocab_size: found 50304, compiled maximum 50288",
         ),
         (
             "vocab_size",
             json!(0),
             InvalidData,
-            "vocab_size: 0, the size compiles 50288 rows",
+            "vocab_size: invalid value: integer `0`, expected a nonzero usize",
         ),
         (
             "layer_norm_epsilon",
             json!(1e-6),
-            InvalidData,
-            "layer_norm_epsilon: 0.000001, another than the size's",
+            Unsupported,
+            "layer_norm_epsilon: found 1e-6, compiled 1e-5",
         ),
         (
             "tie_word_embeddings",
             json!(false),
-            InvalidData,
-            "tie_word_embeddings: false, the size ties: true",
+            Unsupported,
+            "tie_word_embeddings: found false, compiled true",
         ),
         (
             "hidden_act",
             json!("gelu"),
             Unsupported,
-            "hidden_act: Mamba2 gates its mixer with SiLU",
+            r#"hidden_act: found "gelu", compiled "silu""#,
         ),
         (
             "use_bias",
             json!(true),
             Unsupported,
-            "use_bias: Mamba2 projects without biases",
+            "use_bias: found true, compiled false",
         ),
         (
             "use_conv_bias",
             json!(false),
             Unsupported,
-            "use_conv_bias: Mamba2's convolution adds its bias",
+            "use_conv_bias: found false, compiled true",
         ),
         (
             "residual_in_fp32",
             json!(false),
             Unsupported,
-            "residual_in_fp32: Mamba2 keeps its residual rows in FP32",
+            "residual_in_fp32: found false, compiled true",
         ),
         (
             "rms_norm",
             json!(false),
             Unsupported,
-            "rms_norm: Mamba2 normalizes its gated mixer output",
+            "rms_norm: found false, compiled true",
         ),
         (
             "time_step_limit",
             json!([0.0, 0.1]),
             Unsupported,
-            "time_step_limit: Mamba2 clamps no time step",
+            "time_step_limit: found [Some(0.0), Some(0.1)], compiled [Some(0.0), Some(inf)]",
         ),
     ];
     for (field, value, kind, reason) in cases {
@@ -174,7 +174,8 @@ fn size_refuses_what_it_does_not_serve() {
     let mut clamped = published.clone();
     clamped["time_step_limit"][0] = json!(0.5);
     let error = Size::<"130m">::parse(&clamped).map(drop).unwrap_err();
-    let refused = "time_step_limit: Mamba2 clamps no time step".to_owned();
+    let refused =
+        "time_step_limit: found [Some(0.5), Some(inf)], compiled [Some(0.0), Some(inf)]".to_owned();
     assert_eq!((error.kind(), error.to_string()), (Unsupported, refused));
 }
 
@@ -201,14 +202,14 @@ fn scope_reads_the_config_of_its_size() {
     match scope(&[("use_bias", json!(true))]) {
         Err(LoadError::Unsupported { name, reason }) => assert_eq!(
             (name.as_str(), reason.as_str()),
-            ("config.json", "use_bias: Mamba2 projects without biases")
+            ("config.json", "use_bias: found true, compiled false")
         ),
         other => panic!("{other:?}"),
     }
     match scope(&[("hidden_size", json!(1024))]) {
-        Err(LoadError::InvalidData { name, reason }) => assert_eq!(
+        Err(LoadError::Unsupported { name, reason }) => assert_eq!(
             (name.as_str(), reason.as_str()),
-            ("config.json", "hidden_size: 1024, the size 130m holds 768")
+            ("config.json", "hidden_size: found 1024, compiled 768")
         ),
         other => panic!("{other:?}"),
     }

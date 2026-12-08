@@ -58,7 +58,7 @@ fn each_size_reads_its_published_config_alone() {
         for (size, (published, parse)) in SIZES.iter().enumerate() {
             match (size == served, parse(document)) {
                 (true, Ok(())) => {}
-                (false, Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
+                (false, Err(error)) if error.kind() == io::ErrorKind::Unsupported => {
                     refuses_by_difference(&error, document, &configs[size]);
                 }
                 (_, parsed) => panic!("{published:?}'s size on config {served}: {parsed:?}"),
@@ -70,98 +70,98 @@ fn each_size_reads_its_published_config_alone() {
 /// A config the tiny size does not serve is refused, each case by its kind and reason.
 #[test]
 fn refuses_what_the_size_does_not_hold() {
-    use io::ErrorKind::{InvalidData, Unsupported};
+    use io::ErrorKind::Unsupported;
     let published = WHISPER_TINY.config();
     let cases = [
         (
             "model_type",
             json!("t5"),
-            InvalidData,
-            "model_type: t5, the size tiny is whisper",
+            Unsupported,
+            r#"model_type: found "t5", compiled "whisper""#,
         ),
         (
             "d_model",
             json!(512),
-            InvalidData,
-            "d_model: 512, the size tiny holds 384",
+            Unsupported,
+            "d_model: found 512, compiled 384",
         ),
         (
             "encoder_layers",
             json!(6),
-            InvalidData,
-            "encoder_layers: 6, the size tiny holds 4",
+            Unsupported,
+            "encoder_layers: found 6, compiled 4",
         ),
         (
             "decoder_layers",
             json!(6),
-            InvalidData,
-            "decoder_layers: 6, the size tiny holds 4",
+            Unsupported,
+            "decoder_layers: found 6, compiled 4",
         ),
         (
             "encoder_attention_heads",
             json!(8),
-            InvalidData,
-            "encoder_attention_heads: 8, the size tiny holds 6",
+            Unsupported,
+            "encoder_attention_heads: found 8, compiled 6",
         ),
         (
             "decoder_attention_heads",
             json!(8),
-            InvalidData,
-            "decoder_attention_heads: 8, the size tiny holds 6",
+            Unsupported,
+            "decoder_attention_heads: found 8, compiled 6",
         ),
         (
             "encoder_ffn_dim",
             json!(2048),
-            InvalidData,
-            "encoder_ffn_dim: 2048, the size tiny holds 1536",
+            Unsupported,
+            "encoder_ffn_dim: found 2048, compiled 1536",
         ),
         (
             "decoder_ffn_dim",
             json!(2048),
-            InvalidData,
-            "decoder_ffn_dim: 2048, the size tiny holds 1536",
+            Unsupported,
+            "decoder_ffn_dim: found 2048, compiled 1536",
         ),
         (
             "num_mel_bins",
             json!(128),
-            InvalidData,
-            "num_mel_bins: 128, the size tiny holds 80",
+            Unsupported,
+            "num_mel_bins: found 128, compiled 80",
         ),
         (
             "max_source_positions",
             json!(3000),
-            InvalidData,
-            "max_source_positions: 3000, the size tiny holds 1500",
+            Unsupported,
+            "max_source_positions: found 3000, compiled 1500",
         ),
         (
             "max_target_positions",
             json!(896),
-            InvalidData,
-            "max_target_positions: 896, the size tiny holds 448",
+            Unsupported,
+            "max_target_positions: found 896, compiled 448",
         ),
         (
             "vocab_size",
             json!(51866),
-            InvalidData,
-            "vocab_size: 51866, the size tiny holds 51865",
+            Unsupported,
+            "vocab_size: found 51866, compiled 51865",
         ),
         (
             "tie_word_embeddings",
             json!(false),
-            InvalidData,
-            "tie_word_embeddings: false, the size ties: true",
+            Unsupported,
+            "tie_word_embeddings: found false, compiled true",
         ),
         (
             "activation_function",
             json!("relu"),
             Unsupported,
-            "activation_function: Whisper's feed-forward is GELU",
+            r#"activation_function: found "relu", compiled "gelu""#,
         ),
         (
             "scale_embedding",
             json!(true),
             Unsupported,
-            "scale_embedding: Whisper embeds tokens unscaled",
+            "scale_embedding: found true, compiled false",
         ),
     ];
     for (key, value, kind, reason) in cases {

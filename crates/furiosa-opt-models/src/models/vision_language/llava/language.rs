@@ -1,5 +1,6 @@
 //! The language decoder uses the checkpoint's Llama namespace and dense projections.
 
+use crate::models::config::{self, Absent, AtMost, Constant, Disabled, Literal, Size};
 use crate::models::decoder::attention::Qwen2Layer;
 use crate::modules::{attention, feedforward::glu::Glu, language};
 use crate::ops::attention::gqa::Read;
@@ -17,7 +18,6 @@ use crate::tensor::mapping::Reshape;
 use crate::{Module, Sequential};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
-use serde_json::Value;
 use std::io;
 
 /// Token lookup, causal decoder stack, final normalization, and vocabulary head.
@@ -131,163 +131,88 @@ const THETA: f64 = 10000.0;
 /// `max_position_embeddings`: the positions the decoder serves.
 const POSITIONS: usize = 4096;
 
-/// What the language model's `text_config` declares that the size fixes, and the features the
-/// decoder does not serve; an absent key holds `LlamaConfig`'s default.
+/// Language half of a LLaVA checkpoint; absent keys hold `LlamaConfig`'s defaults.
 #[derive(Deserialize)]
-#[serde(default)]
-pub struct Config {
-    model_type: String,
-    hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: Option<usize>,
-    head_dim: Option<usize>,
-    vocab_size: usize,
-    rms_norm_eps: f64,
-    max_position_embeddings: usize,
+pub struct Hf {
+    #[serde(default)]
+    model_type: Literal<"llama">,
+    #[serde(default)]
+    hidden_size: Size<Hidden>,
+    #[serde(default)]
+    intermediate_size: Size<Intermediate>,
+    #[serde(default)]
+    num_hidden_layers: Constant<LAYERS>,
+    #[serde(default)]
+    num_attention_heads: Size<Queries>,
+    #[serde(default)]
+    num_key_value_heads: Size<Heads>,
+    #[serde(default)]
+    head_dim: Size<Head>,
+    #[serde(default)]
+    vocab_size: Option<AtMost<Vocabulary>>,
+    #[serde(default)]
+    rms_norm_eps: Option<f32>,
+    #[serde(default)]
+    max_position_embeddings: Option<usize>,
+    #[serde(default)]
     rope_theta: Option<f64>,
-    rope_scaling: Option<Value>,
+    #[serde(default)]
+    rope_scaling: Absent,
+    #[serde(default)]
     rope_parameters: Option<Rope>,
-    hidden_act: String,
-    attention_bias: bool,
-    mlp_bias: bool,
-    tie_word_embeddings: bool,
+    #[serde(default)]
+    hidden_act: Literal<"silu">,
+    #[serde(default)]
+    attention_bias: Disabled,
+    #[serde(default)]
+    mlp_bias: Disabled,
+    #[serde(default)]
+    tie_word_embeddings: Disabled,
 }
 
-/// A rotation as Transformers 5 writes it: its type and its base.
 #[derive(Deserialize)]
-pub struct Rope {
-    rope_type: String,
+struct Rope {
+    rope_type: Literal<"default">,
     rope_theta: Option<f64>,
 }
 
-/// `LlamaConfig`'s defaults, the model type a LLaVA config's text half names when it names none.
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            model_type: "llama".into(),
-            hidden_size: 4096,
-            intermediate_size: 11008,
-            num_hidden_layers: 32,
-            num_attention_heads: 32,
-            num_key_value_heads: None,
-            head_dim: None,
-            vocab_size: 32000,
-            rms_norm_eps: 1e-6,
-            max_position_embeddings: 2048,
-            rope_theta: None,
-            rope_scaling: None,
-            rope_parameters: None,
-            hidden_act: "silu".into(),
-            attention_bias: false,
-            mlp_bias: false,
-            tie_word_embeddings: false,
-        }
-    }
-}
-
-impl Config {
-    /// Refuses a text config the decoder does not serve: a value it does not hold is invalid, a
-    /// feature it does not have unsupported.
+impl Hf {
     pub fn check(&self) -> io::Result<()> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        if self.model_type != "llama" {
-            return Err(invalid(format!(
-                "model_type: {}, the decoder is llama",
-                self.model_type
-            )));
-        }
-        let heads = self.num_attention_heads;
-        let fixed = [
-            ("hidden_size", self.hidden_size, Hidden::SIZE),
-            (
-                "intermediate_size",
-                self.intermediate_size,
-                Intermediate::SIZE,
-            ),
-            ("num_hidden_layers", self.num_hidden_layers, LAYERS),
-            ("num_attention_heads", heads, Queries::SIZE),
-            (
-                "num_key_value_heads",
-                self.num_key_value_heads.unwrap_or(heads),
-                Heads::SIZE,
-            ),
-            (
-                "head_dim",
-                self.head_dim.unwrap_or(self.hidden_size / heads.max(1)),
-                Head::SIZE,
-            ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the decoder holds {held}"
-            )));
-        }
-        if !(1..=Vocabulary::SIZE).contains(&self.vocab_size) {
-            return Err(invalid(format!(
-                "vocab_size: {}, the decoder compiles {} rows",
-                self.vocab_size,
-                Vocabulary::SIZE
-            )));
-        }
-        if self.rms_norm_eps as f32 != EPSILON {
-            return Err(invalid(format!(
-                "rms_norm_eps: {}, the decoder holds {EPSILON}",
-                self.rms_norm_eps
-            )));
-        }
-        let rope = self.rope_parameters.as_ref();
-        let theta = rope
-            .and_then(|rope| rope.rope_theta)
-            .or(self.rope_theta)
+        let Self {
+            model_type: Literal,
+            hidden_size: Size { .. },
+            intermediate_size: Size { .. },
+            num_hidden_layers: Constant,
+            num_attention_heads: Size { .. },
+            num_key_value_heads: Size { .. },
+            head_dim: Size { .. },
+            vocab_size,
+            rms_norm_eps,
+            max_position_embeddings,
+            rope_theta,
+            rope_scaling: Absent,
+            rope_parameters,
+            hidden_act: Literal,
+            attention_bias: Disabled,
+            mlp_bias: Disabled,
+            tie_word_embeddings: Disabled,
+        } = self;
+        let _ = vocab_size.as_ref().map(AtMost::get);
+        config::compiled("rms_norm_eps", rms_norm_eps.unwrap_or(1e-6), EPSILON)?;
+        let theta = rope_parameters
+            .as_ref()
+            .and_then(|rope| {
+                let Literal = rope.rope_type;
+                rope.rope_theta
+            })
+            .or(*rope_theta)
             .unwrap_or(THETA);
-        if theta != THETA {
-            return Err(invalid(format!(
-                "rope_theta: {theta}, the decoder holds {THETA}"
-            )));
-        }
-        if self.tie_word_embeddings {
-            return Err(invalid(
-                "tie_word_embeddings: true, the decoder's head is its own".into(),
-            ));
-        }
-        if self.max_position_embeddings > POSITIONS {
-            return Err(unsupported(
-                "max_position_embeddings: past the decoder's 4096 positions",
-            ));
-        }
-        match (
-            self.rope_scaling.as_ref(),
-            rope.map(|rope| rope.rope_type.as_str()),
-        ) {
-            (Some(Value::Null) | None, None | Some("default")) => {}
-            (Some(Value::Null) | None, Some(_)) => {
-                return Err(unsupported(
-                    "rope_parameters.rope_type: the decoder rotates without scaling",
-                ));
-            }
-            (Some(_), _) => {
-                return Err(unsupported(
-                    "rope_scaling: the decoder rotates without scaling",
-                ));
-            }
-        }
-        match (self.hidden_act.as_str(), self.attention_bias, self.mlp_bias) {
-            ("silu", false, false) => Ok(()),
-            ("silu", true, _) => Err(unsupported(
-                "attention_bias: the decoder projects without biases",
-            )),
-            ("silu", false, true) => {
-                Err(unsupported("mlp_bias: the decoder projects without biases"))
-            }
-            (_, _, _) => Err(unsupported(
-                "hidden_act: the decoder's feed-forward is SiLU",
-            )),
-        }
+        config::compiled("rope_theta", theta, THETA)?;
+        config::maximum(
+            "max_position_embeddings",
+            max_position_embeddings.unwrap_or(2048),
+            POSITIONS,
+        )?;
+        Ok(())
     }
 }
