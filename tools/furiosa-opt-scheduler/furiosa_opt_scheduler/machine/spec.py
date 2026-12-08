@@ -39,6 +39,7 @@ class Machine:
     gather_64k_tbps: float = 0.824
     random_512b_gather_tbps: float = 0.720
     sub_strided_factor: float = 4.0
+    sub_switch_slowdown: float = 4.0
     bank_conflict_512b_factor: float = 0.50
     burst_tbps: float = 0.512
     burst_fanout_slope: float = 0.3828125
@@ -75,6 +76,12 @@ class Machine:
     pcie_upstream_gbps: float = 45.90
     pcie_hbm_contention_us_per_mib: float = 0.55
     tdma_ring_contention_us_per_mib: float = 0.0
+    tdma_shuffle_start_us: float = 1.0
+    tdma_shuffle_us_per_mib: float = 32.8
+    tdma_shuffle_max_bytes: int = 1_310_720
+    tdma_shuffle_min_slice_bytes: int = 1280
+    tdma_shuffle_unaligned_factor: float = 2.85
+    pdma_hbm_bounce_us: float = 20.0
     burst_8b_read_us: float = 5.7
     burst_8b_write_us: float = 30.4
     dm_prefix_ctrl_us: float = 0.30

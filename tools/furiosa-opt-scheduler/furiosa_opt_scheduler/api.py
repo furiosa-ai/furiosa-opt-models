@@ -38,6 +38,7 @@ class SearchSpec:
     max_expansions: int = 5000
     trip_counts: FrozenMapping[str, float] = field(default_factory=lambda: FrozenMapping())
     exact_trips: FrozenMapping[str, float] | None = None
+    prefix_duty: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +103,12 @@ def estimate(
     m = _eff_machine(s)
     if isinstance(target, RlirGraph):
         aud = audit_rlir(
-            target, m, trip_counts=s.trip_counts or None, trace=trace, exact_trips=s.exact_trips
+            target,
+            m,
+            trip_counts=s.trip_counts or None,
+            trace=trace,
+            exact_trips=s.exact_trips,
+            prefix_duty=s.prefix_duty,
         )
         return Estimate("rlir", aud.schedule_us, aud.engine_us, aud)
     sol = solve(target, s)
@@ -123,7 +129,12 @@ def bound(
     m = _eff_machine(s)
     if isinstance(target, RlirGraph):
         aud = audit_rlir(
-            target, m, trip_counts=s.trip_counts or None, trace=trace, exact_trips=s.exact_trips
+            target,
+            m,
+            trip_counts=s.trip_counts or None,
+            trace=trace,
+            exact_trips=s.exact_trips,
+            prefix_duty=s.prefix_duty,
         )
         bind = max(
             (Engine.MAIN.value, Engine.DMA.value, Engine.COLLECTIVE.value),
@@ -193,7 +204,12 @@ def attribute(
     o = opts or AttributionOptions()
     m = _eff_machine(s)
     aud = audit_rlir(
-        rlir, m, trip_counts=s.trip_counts or None, trace=trace, exact_trips=s.exact_trips
+        rlir,
+        m,
+        trip_counts=s.trip_counts or None,
+        trace=trace,
+        exact_trips=s.exact_trips,
+        prefix_duty=s.prefix_duty,
     )
     if program is not None:
         sol = solve(program, s)

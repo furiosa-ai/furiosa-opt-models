@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,7 +12,8 @@ from typing import Any
 from ..machine.laws import pcie_cross_pair, pcie_pair
 from ..machine.spec import Machine
 from .program import Engine, FrozenMapping, Op, OpRole, Program, Space, SsaError, TensorSpec
-from .rlir_branch import aggregate_entries, bcast_factor
+from .rlir_branch import aggregate_entries, bcast_factor, detect_exclusive_groups, is_prefix_command
+from .rlir_guards import command_role, wall_category
 from .trace import TraceData
 
 _PDMA_LEN_RE = re.compile(r"len:\s*(\d+)")
@@ -75,21 +76,23 @@ def _parse_cmd(idx: int, c: Mapping[str, Any]) -> RlirCommand:
     w_t = (str(rw),) if isinstance(rw, (int, str)) else tuple(str(x) for x in rw)
     ins = tuple(int(x) for x in (c.get("inputs") or ()) if isinstance(x, int))
     outs = tuple(int(x) for x in (c.get("outputs") or ()) if isinstance(x, int))
-    deps = tuple(str(x) for x in (c.get("deps") or ()))
-    p, k, ctx, nm = (
+    return RlirCommand(
+        idx,
         str(c.get("path", f"root/{idx}")),
         str(c.get("kind", "")),
         str(c.get("context", "")),
         str(c.get("name", "")),
-    )
-    b, e, rds, wrs, det = (
         int(c.get("begin", 0)),
         int(c.get("end", 0)),
+        ins,
+        outs,
+        tuple(str(x) for x in (c.get("deps") or ())),
         tuple(c.get("reads") or ()),
         tuple(c.get("writes") or ()),
+        src_t,
         str(c.get("detail", "")),
+        w_t,
     )
-    return RlirCommand(idx, p, k, ctx, nm, b, e, ins, outs, deps, rds, wrs, src_t, det, w_t)
 
 
 def load_rlir(path_or_data: str | Path | Mapping[str, Any]) -> RlirGraph:
@@ -198,29 +201,28 @@ def audit_rlir(
     trip_counts: Mapping[str, float] | None = None,
     trace: TraceData | None = None,
     exact_trips: Mapping[str, float] | None = None,
+    prefix_duty: float | None = None,
+    exclusive_groups: Sequence[Sequence[str]] | None = None,
 ) -> RlirAudit:
     """Compute factual per-engine busy times and exact command-level wall findings."""
+    if prefix_duty is not None and not (0.0 < prefix_duty <= 1.0):
+        raise ValueError("prefix_duty must be in (0, 1]")
     weights, warns = resolve_trip_weights(
         graph, trip_counts=trip_counts, trace=trace, exact_trips=exact_trips
     )
     static_mode = trip_counts is None and trace is None and exact_trips is None
+    groups = (*detect_exclusive_groups(graph.commands), *(exclusive_groups or ()))
     entries: list[tuple[str, Engine, float, WallFinding | None, WallFinding | None]] = []
     for c in graph.commands:
         trips = weights.get(c.path, 0.0)
         if trips <= 0.0:
             continue
         us = price_rlir_command_us(machine, c) * trips
+        if prefix_duty is not None and is_prefix_command(c.kind, c.name, c.detail):
+            us *= prefix_duty
         eng = _command_engine(c)
         src = c.source[0] if c.source else c.path
-        cat = (
-            "core_sync_barriers"
-            if (eng == Engine.SYNC and us > 0.0)
-            else "sub_tuexec_cmds"
-            if (eng == Engine.SUB and "tuexec" in c.detail.lower())
-            else "pcie_dma_transfers"
-            if (eng == Engine.COLLECTIVE and us > 0.0)
-            else ""
-        )
+        cat = wall_category(eng, c.detail, us)
         wall = WallFinding(cat, c.path, src, c.kind, eng, us, trips, c.name) if cat else None
         bf = bcast_factor(c.kind, c.detail)
         bcast = (
@@ -231,7 +233,9 @@ def audit_rlir(
             else None
         )
         entries.append((c.path, eng, us, wall, bcast))
-    eng_tot, walls, bcast1 = aggregate_entries(entries, static_mode=static_mode)
+    eng_tot, walls, bcast1 = aggregate_entries(
+        entries, static_mode=static_mode, exclusive_groups=groups
+    )
     walls.sort(key=lambda w: w.us, reverse=True)
     bcast1.sort(key=lambda w: w.us, reverse=True)
     ov = max(eng_tot["Main"] + eng_tot["Sub"] * 0.15, eng_tot["DMA"], eng_tot["Collective"])
@@ -253,25 +257,22 @@ def rlir_to_program(graph: RlirGraph) -> Program:
     for c in graph.commands:
         if c.context.lower() == "control" and c.kind.lower() == "pages":
             continue
-        det = c.detail
-        role = (
-            OpRole.PCIE
-            if ("PcieDma" in det or "pcie" in c.kind.lower())
-            else OpRole.PROJ
-            if ("operation_unit: Some" in det or "MatMul" in det or "Contraction" in det)
-            else OpRole.VE
-            if "pass_op: Some" in det
-            else OpRole.MULTICAST
-            if ("multicast" in c.name.lower() or "multicast" in det.lower())
-            else OpRole.GATHER
-            if "dma" in c.kind.lower()
-            else (OpRole.SYNC if "sync" in c.kind.lower() else OpRole.OTHER)
-        )
+        role = command_role(c.kind, c.name, c.detail)
         for vid in (*c.inputs, *c.outputs):
             ts.setdefault(vid, TensorSpec(vid, f"r{vid}", Space.DM, "bf16", FrozenMapping(), 0))
         att = FrozenMapping({"from_rlir": True, "source": c.source})
-        eff = role in (OpRole.PCIE, OpRole.SYNC)
-        ops.append(Op(c.path, c.kind, role, c.inputs, c.outputs, eff, None, att))
+        ops.append(
+            Op(
+                c.path,
+                c.kind,
+                role,
+                c.inputs,
+                c.outputs,
+                role in (OpRole.PCIE, OpRole.SYNC),
+                None,
+                att,
+            )
+        )
     nm = Path(graph.source_path).stem if graph.source_path else "rlir_program"
     ins, outs = (ops[0].inputs if ops else ()), (ops[-1].outputs if ops else ())
     return Program(nm, ins, outs, tuple(ops), FrozenMapping(ts), source_kind="rlir")

@@ -8,9 +8,13 @@ from typing import Literal, NoReturn
 from .link_laws import (
     chip_reduce as chip_reduce,
     collective_topology_us as collective_topology_us,
+    intra_node_shuffle_us as intra_node_shuffle_us,
     pcie_cross_pair as pcie_cross_pair,
     pcie_p2p as pcie_p2p,
     pcie_pair as pcie_pair,
+    pdma_hbm_shuffle as pdma_hbm_shuffle,
+    prefer_tdma_chip_shuffle as prefer_tdma_chip_shuffle,
+    tdma_chip_shuffle as tdma_chip_shuffle,
 )
 from .spec import Machine
 
@@ -47,14 +51,27 @@ def ve(
     per_slice: int,
     *,
     sub: bool = False,
+    sfu: bool = False,
     tu_cmds: int = 1,
     repl_factor: int = 1,
     uses_stash: bool = False,
 ) -> float:
     _check_nonneg(per_slice, tu_cmds - 1, repl_factor - 1)
-    rate = machine.sub_bytes_ns if sub else machine.main_values_ns
-    mult = 2.0 if uses_stash else 1.0
+    rate = machine.main_values_ns if (sfu or not sub) else machine.sub_bytes_ns
+    mult = (2.0 if uses_stash else 1.0) * (machine.sub_switch_slowdown if sub else 1.0)
     return tu_cmds * machine.tu_start_us + (per_slice * repl_factor * mult) / (1000.0 * rate)
+
+
+def sfu(
+    machine: Machine,
+    per_slice: int,
+    *,
+    sub: bool = False,
+    tu_cmds: int = 1,
+    repl_factor: int = 1,
+) -> float:
+    """Price SFU (Exp/DivF) ops; Sub executes at 1/sub_switch_slowdown rate."""
+    return ve(machine, per_slice, sub=sub, sfu=True, tu_cmds=tu_cmds, repl_factor=repl_factor)
 
 
 def fp4_restore(machine: Machine, elems: int, *, width: float = 8.0) -> float:

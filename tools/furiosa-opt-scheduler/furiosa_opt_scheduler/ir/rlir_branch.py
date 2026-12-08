@@ -8,18 +8,14 @@ from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
 from .program import Engine
+from .rlir_guards import (
+    bcast_factor as bcast_factor,
+    detect_exclusive_groups as detect_exclusive_groups,
+    is_prefix_command as is_prefix_command,
+)
 
 _ARM_RE = re.compile(r"(?:arm|case|branch)_?\d+")
-_ANONYM_BCAST_RE = re.compile(r"anonymbroadcast(?:\(\d+\))?[_=:]?(\d+)(?:=(\d+))?")
 F = TypeVar("F")
-
-
-def bcast_factor(kind: str, detail: str) -> int:
-    low = detail.lower()
-    if "dma" not in kind.lower() or ("dram -> sram" not in low and "dram_to_sram" not in low):
-        return 0
-    m = _ANONYM_BCAST_RE.search(detail)
-    return int(m.group(2) or m.group(1)) if m else 0
 
 
 def is_branch_arm_token(token: str) -> bool:
@@ -55,10 +51,11 @@ def aggregate_entries(
     entries: Sequence[tuple[str, Engine, float, F | None, F | None]],
     *,
     static_mode: bool,
+    exclusive_groups: Sequence[Sequence[str]] = (),
 ) -> tuple[dict[str, float], list[F], list[F]]:
     """Aggregate RLIR audit entries using per-engine max on static sibling branch arms."""
     if static_mode:
-        return aggregate_branch_max(entries)
+        return aggregate_branch_max(entries, exclusive_groups=exclusive_groups)
     eng_tot = {e.value: 0.0 for e in Engine}
     walls: list[F] = []
     bcast1: list[F] = []
@@ -73,8 +70,16 @@ def aggregate_entries(
 
 def aggregate_branch_max(
     entries: Sequence[tuple[str, Engine, float, F | None, F | None]],
+    *,
+    exclusive_groups: Sequence[Sequence[str]] = (),
 ) -> tuple[dict[str, float], list[F], list[F]]:
     """Aggregate mutually exclusive RLIR sibling branch arms with per-engine max."""
+    alias: dict[str, tuple[str, str]] = {}
+    for gi, grp in enumerate(exclusive_groups):
+        clean = [p[:-5] if p.endswith("/then") else p.rstrip("/") for p in grp]
+        if len(clean) >= 2:
+            for mi, member in enumerate(clean):
+                alias.setdefault(member, (f"__excl_{gi}", f"m{mi}"))
     root: _Scope[F] = _Scope()
     for path, eng, us, wall, bcast in entries:
         parts = path.split("/")
@@ -82,8 +87,13 @@ def aggregate_branch_max(
         start = 0
         for idx, tok in enumerate(parts):
             if is_branch_arm_token(tok):
-                key = "/".join(parts[start:idx])
-                node = node.branches.setdefault(key, {}).setdefault(tok, _Scope())
+                full_parent = "/".join(parts[:idx])
+                if tok == "then" and full_parent in alias:
+                    gkey, marm = alias[full_parent]
+                    node = node.branches.setdefault(gkey, {}).setdefault(marm, _Scope())
+                else:
+                    key = "/".join(parts[start:idx])
+                    node = node.branches.setdefault(key, {}).setdefault(tok, _Scope())
                 start = idx + 1
         node.direct[eng.value] += us
         if wall is not None:

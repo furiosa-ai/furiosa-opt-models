@@ -70,3 +70,43 @@ def collective_topology_us(
         c_b, l_b = math.ceil(payload_bytes * top_k * 0.5), math.ceil(payload_bytes * top_k * 0.25)
         return pcie_cross_pair(machine, c_b, machine.pair_chips) + pcie_pair(machine, l_b)
     _assert_never(topology)
+
+
+def tdma_chip_shuffle(m: Machine, size: int, *, per_slice_bytes: int | None = None) -> float:
+    """Price intra-node in-DM TDMA chip_shuffle (requires >= tdma_shuffle_min_slice_bytes)."""
+    _check_nonneg(size)
+    if per_slice_bytes is not None and per_slice_bytes <= 0:
+        raise ValueError("per_slice_bytes must be positive")
+    if size == 0:
+        return 0.0
+    sl = size // m.slices_per_chip if per_slice_bytes is None else per_slice_bytes
+    base = m.tdma_shuffle_start_us + m.tdma_shuffle_us_per_mib * size / 1_048_576.0
+    return base * m.tdma_shuffle_unaligned_factor if sl < m.tdma_shuffle_min_slice_bytes else base
+
+
+def pdma_hbm_shuffle(m: Machine, size: int) -> float:
+    """Price intra-node PDMA HBM-staged chip_shuffle including HBM bounce overhead."""
+    _check_nonneg(size)
+    return 0.0 if size == 0 else pcie_pair(m, size) + m.pdma_hbm_bounce_us
+
+
+def prefer_tdma_chip_shuffle(m: Machine, size: int, *, per_slice_bytes: int | None = None) -> bool:
+    """Return True when aligned small payload (<= tdma_shuffle_max_bytes) wins on TDMA."""
+    if size <= 0 or size > m.tdma_shuffle_max_bytes:
+        return False
+    sl = size // m.slices_per_chip if per_slice_bytes is None else per_slice_bytes
+    if sl < m.tdma_shuffle_min_slice_bytes:
+        return False
+    return tdma_chip_shuffle(m, size, per_slice_bytes=sl) < pdma_hbm_shuffle(m, size)
+
+
+def intra_node_shuffle_us(
+    m: Machine, size: int, *, per_slice_bytes: int | None = None
+) -> tuple[Literal["tdma", "pdma"], float]:
+    """Select TDMA vs PDMA intra-node chip_shuffle and return (engine, latency_us)."""
+    _check_nonneg(size)
+    if size == 0:
+        return "tdma", 0.0
+    if prefer_tdma_chip_shuffle(m, size, per_slice_bytes=per_slice_bytes):
+        return "tdma", tdma_chip_shuffle(m, size, per_slice_bytes=per_slice_bytes)
+    return "pdma", pdma_hbm_shuffle(m, size)

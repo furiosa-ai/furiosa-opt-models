@@ -185,3 +185,38 @@ def test_broadcast_slice0_ring_stride_subflit_and_tdma_preference() -> None:
         and c.engine_us(Engine.DMA) > laws.gather(m, w_b) + laws.gather(m, a_b)
         for c in act_kb
     )
+
+
+def test_sub_sfu_and_ve_quarter_rate_slowdown() -> None:
+    """Sub SFU (Exp/DivF) and VE ops pay machine.sub_switch_slowdown (4x hardware rate)."""
+    m = Machine()
+    main_sfu = laws.sfu(m, 4096, sub=False)
+    sub_sfu = laws.sfu(m, 4096, sub=True)
+    assert (sub_sfu - m.tu_start_us) == pytest.approx(
+        m.sub_switch_slowdown * (main_sfu - m.tu_start_us)
+    )
+    assert laws.ve(m, 4096, sub=True, sfu=True) == pytest.approx(sub_sfu)
+    assert laws.ve(m, 4096, sub=True) > laws.ve(m, 4096, sub=False)
+
+
+def test_intra_node_tdma_chip_shuffle_vs_pdma_crossover() -> None:
+    """Aligned <= 1.25 MiB payloads prefer TDMA chip_shuffle; > 1.25 MiB or unaligned stay PDMA."""
+    m = Machine(chips=2)
+    small_fp8 = 655_360
+    limit_bf16 = 1_310_720
+    large_2m = 2_097_152
+
+    assert laws.prefer_tdma_chip_shuffle(m, small_fp8)
+    assert laws.prefer_tdma_chip_shuffle(m, limit_bf16)
+    assert not laws.prefer_tdma_chip_shuffle(m, large_2m)
+    assert not laws.prefer_tdma_chip_shuffle(m, limit_bf16, per_slice_bytes=160)
+
+    eng_s, us_s = laws.intra_node_shuffle_us(m, small_fp8)
+    eng_m, us_m = laws.intra_node_shuffle_us(m, limit_bf16)
+    eng_l, us_l = laws.intra_node_shuffle_us(m, large_2m)
+    assert (eng_s, eng_m, eng_l) == ("tdma", "tdma", "pdma")
+    assert 27.0 <= laws.pdma_hbm_shuffle(m, small_fp8) - us_s <= 35.0
+    assert 27.0 <= laws.pdma_hbm_shuffle(m, limit_bf16) - us_m <= 35.0
+    assert us_m == pytest.approx(42.0)
+    assert us_l == pytest.approx(laws.pdma_hbm_shuffle(m, large_2m))
+    assert laws.tdma_chip_shuffle(m, small_fp8, per_slice_bytes=160) > us_s * 2.5
