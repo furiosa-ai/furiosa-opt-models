@@ -1,8 +1,10 @@
 //! A short W4A16 continuation through the engine, with inline input and expected tokens.
-use furiosa_opt_engine::decoder::{Cache, Instance, Keep, Request, Rows, Served};
+use furiosa_opt_engine::decoder::{Cache, HbmTensor, Instance, Keep, Request, Rows, Served};
 use furiosa_opt_engine::{Checkpoint, LoadOptions, Tiling};
-use furiosa_opt_models::models::decoder::attention::llama::nvfp4::ForCausalLM;
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
+use furiosa_opt_models::models::decoder::attention::Geometry;
+use furiosa_opt_models::models::decoder::attention::llama::nvfp4::{self, ForCausalLM};
+use furiosa_opt_std::prelude::{AxisName, Device, HostBufferSlice, Topology, bf16};
+use safetensors::Dtype;
 use std::{
     path::PathBuf,
     process::{Command, Stdio},
@@ -19,6 +21,26 @@ const PROMPT: [i32; 27] = [
 /// Eight greedy tokens from the independent PyTorch W4A16 reference for the pinned checkpoint.
 const CONTINUATION: [i32; 8] = [720, 12465, 1154, 512, 12465, 425, 220, 16];
 
+async fn logit_argmax(device: &mut Device, scores: HbmTensor) -> usize {
+    type Vocabulary = <nvfp4::Size as Geometry>::Vocabulary;
+    assert_eq!(scores.shape, [1, Vocabulary::SIZE]);
+    assert_eq!(scores.dtype, Dtype::BF16);
+    let mut bytes = vec![0; scores.buffer.size()];
+    scores
+        .buffer
+        .to_host(&mut device.pdma)
+        .output(&mut bytes[..])
+        .await
+        .unwrap();
+    bytes
+        .chunks_exact(2)
+        .enumerate()
+        .fold((0, f32::NEG_INFINITY), |best, (token, bits)| {
+            let score = bf16::from_bits(u16::from_le_bytes(bits.try_into().unwrap())).to_f32();
+            if score > best.1 { (token, score) } else { best }
+        })
+        .0
+}
 fn checkpoint() -> Checkpoint {
     let output = Command::new("uvx")
         .args([
@@ -223,5 +245,45 @@ fn batch_invariant_tokens_keep_their_bits() {
             shared.push(selected);
         }
         assert_eq!(shared, alone);
+    });
+}
+
+/// The normalized NVFP4 root writes vocabulary scores through its existing unquantized head.
+#[test]
+#[ignore = "opens a device and loads the pinned checkpoint"]
+fn scores_the_prompt_and_continues_with_w4a16_logits() {
+    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let model = Instance::new(
+        checkpoint().load::<ForCausalLM>(&mut device).unwrap(),
+        Tiling::Adaptive,
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let block_count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
+        let blocks: Vec<u32> = (0..block_count as u32).rev().collect();
+        let cache = Cache::new(&device, &model.limits().cache, block_count).unwrap();
+        let mut cached = 0;
+        let prompt = request(&mut device, &PROMPT, cached, &blocks, Keep::Last).await;
+        let scores = model
+            .logits(&mut device, &cache, &[prompt], &[])
+            .await
+            .unwrap();
+        let mut selected = logit_argmax(&mut device, scores).await;
+        assert_eq!(selected as i32, CONTINUATION[0]);
+        cached += PROMPT.len();
+
+        for &expected in &CONTINUATION[1..] {
+            let step = request(&mut device, &[selected as i32], cached, &blocks, Keep::Last).await;
+            let scores = model
+                .logits(&mut device, &cache, &[step], &[])
+                .await
+                .unwrap();
+            selected = logit_argmax(&mut device, scores).await;
+            assert_eq!(selected as i32, expected);
+            cached += 1;
+        }
     });
 }

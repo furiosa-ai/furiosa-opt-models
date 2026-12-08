@@ -384,26 +384,44 @@ impl<X, R: AxisName> Live<X, R> {
         context: &mut D,
         work: &mut (impl OnTile<D, Large> + OnTile<D, Medium> + OnTile<D, Small>),
     ) {
+        let (large, medium, small) = self.tile_counts::<Large, Medium, Small>();
+        for index in 0..large {
+            OnTile::<D, Large>::run(work, context, index);
+        }
+        for index in 0..medium {
+            OnTile::<D, Medium>::run(
+                work,
+                context,
+                const { Large::SIZE / Medium::SIZE } * large + index,
+            );
+        }
+        for index in 0..small {
+            OnTile::<D, Small>::run(
+                work,
+                context,
+                const { Large::SIZE / Small::SIZE } * large + index,
+            );
+        }
+    }
+
+    /// Counts the same tiles [`Self::tiles`] runs; capacity planning uses these exact counts.
+    pub(crate) fn tile_counts<Large: AxisName, Medium: AxisName, Small: AxisName>(
+        &self,
+    ) -> (usize, usize, usize) {
         const {
             assert!(Large::SIZE == 2 * Medium::SIZE && Small::SIZE < Medium::SIZE);
             assert!(Large::SIZE.is_multiple_of(Small::SIZE));
         };
-        // Spelled without comparisons, as the rows are a runtime count; no step goes negative.
-        let count = (self.rows + const { Medium::SIZE - 1 }) / const { Large::SIZE };
+        // With tiles 32/16/8, 9 rows select one 16-row tile; 8 select one 8-row tile. The
+        // arithmetic spells that schedule without comparisons or a potentially negative step.
+        let large = (self.rows + const { Medium::SIZE - 1 }) / const { Large::SIZE };
         let rest = (self.rows % const { Large::SIZE } + const { Large::SIZE - Small::SIZE - 1 })
             % const { Large::SIZE };
-        for index in 0..count {
-            OnTile::<D, Large>::run(work, context, index);
-        }
-        for _ in 0..(rest + const { Large::SIZE - Medium::SIZE + Small::SIZE })
+        let medium = (rest + const { Large::SIZE - Medium::SIZE + Small::SIZE })
             % const { Large::SIZE }
-            / const { Large::SIZE - Medium::SIZE + Small::SIZE }
-        {
-            OnTile::<D, Medium>::run(work, context, const { Large::SIZE / Medium::SIZE } * count);
-        }
-        for _ in 0..rest / const { Large::SIZE - Small::SIZE } {
-            OnTile::<D, Small>::run(work, context, const { Large::SIZE / Small::SIZE } * count);
-        }
+            / const { Large::SIZE - Medium::SIZE + Small::SIZE };
+        let small = rest / const { Large::SIZE - Small::SIZE };
+        (large, medium, small)
     }
 }
 

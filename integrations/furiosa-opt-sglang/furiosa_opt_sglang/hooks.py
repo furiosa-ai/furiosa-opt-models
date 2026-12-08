@@ -32,7 +32,11 @@ def register() -> None:
     from furiosa_opt_sglang.offload import Strategy
     from furiosa_opt_sglang.paging import assign
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
-    from furiosa_opt_sglang.request import render, validate_request
+    from furiosa_opt_sglang.request import (
+        render,
+        validate_request,
+        validate_sampling_mask_batch,
+    )
     from furiosa_opt_sglang.residency import Adapter
     from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
@@ -118,6 +122,12 @@ def register() -> None:
             "sglang.srt.managers.tokenizer_manager.TokenizerManager._validate_one_request",
             HookType.BEFORE,
             validate_request,
+        ),
+        # Validate per-row support flags after normalization but before SGLang indexes batch rows.
+        (
+            "sglang.srt.managers.io_struct.GenerateReqInput.normalize_batch_and_arguments",
+            HookType.AFTER,
+            validate_sampling_mask_batch,
         ),
         # A rerank query and document render through the checkpoint's chat template.
         (
