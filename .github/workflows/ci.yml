@@ -3,6 +3,8 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
+  issue_comment:
+    types: [created]
   merge_group:
   push:
     branches: [main]
@@ -26,9 +28,12 @@ jobs:
   pr:
     if: >-
       (github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'bench')) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request != null &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+      (github.event.comment.body == '/test' || startsWith(github.event.comment.body, '/test '))) ||
       github.event_name == 'merge_group' || inputs.pipeline == 'pr'
     uses: ./.github/workflows/pr.yml
-    permissions: {actions: read, contents: write, packages: read, pull-requests: read}
+    permissions: {actions: read, contents: write, packages: read, pull-requests: read, statuses: write}
     secrets: inherit
 
   push:

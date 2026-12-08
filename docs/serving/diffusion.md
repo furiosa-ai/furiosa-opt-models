@@ -145,35 +145,28 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
 
 #### vLLM-Omni
 
-Install the `omni` extra and place private reference files in `MiniMaxAI--MiniMax-H3@42ed227/` under the references directory (default `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or pass `--references <dir>`).
-The tag directory contains `manifest.json`, `inputs.safetensors`, and `outputs.safetensors`.
+Install the `omni` extra and enable the opt-in `h3` inventory entry with `--model h3` (or comment `/test --model h3` on a pull request in CI).
+The checkpoint downloads from Hugging Face into the standard Hub cache; pass `--references <dir>` with private capture files under `MiniMaxAI--MiniMax-H3@42ed227/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`) to also run `test_raw_reference`:
 
 ```bash
-FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
-python -m pytest --h3 /path/to/MiniMax-H3/FL2VA \
+python -m pytest --model h3 \
   --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
 ```
 
-`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference.
+`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference (skipped when the private capture is absent).
 It enters after text encoding and calls the Omni components directly.
-Text-encoder numerical comparison and HTTP serving measurements require separate runs.
-The same test file covers callback failure, cache recovery, and queued reset.
-The tests compare media in memory and fail if the local checkpoint or reference files are missing or incompatible.
+The remaining tests in the file cover pipeline loading, callback failure, cache recovery, and queued reset without requiring the private reference.
 Keep reference files and test logs in private storage.
 
 #### SGLang Diffusion
 
-Install the `diffusion` extra and the system `ffmpeg` and `ffprobe` tools.
-The opt-in command uses the same local checkpoint and four-chip selection:
+Install the `diffusion` extra and run the opt-in device test with `--model h3`:
 
 ```bash
-SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
-FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
-python -m pytest --h3 /path/to/MiniMax-H3/FL2VA \
-  integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
+python -m pytest --model h3 integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
 ```
 
-The ordinary plugin test command does not pass `--h3`; the H3 device test therefore remains opt-in, like the vLLM-Omni H3 tests.
+Both suites run automatically in nightly CI and on pull requests when a collaborator comments `/test --model h3`.
 
 ### Checkpoint access
 

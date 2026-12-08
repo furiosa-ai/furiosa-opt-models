@@ -10,25 +10,79 @@ jobs:
     timeout-minutes: 5
     permissions: {contents: read, pull-requests: read}
     outputs:
+      ref: ${{ steps.comment.outputs.sha || github.event.pull_request.head.sha || github.sha }}
+      fork: ${{ steps.comment.outputs.fork == 'true' || github.event.pull_request.head.repo.fork == true }}
+      scope: ${{ steps.comment.outputs.scope || 'pr' }}
+      models: ${{ steps.comment.outputs.models }}
+      context: ${{ steps.comment.outputs.context }}
       rust: >-
         ${{ steps.tree.outputs.same == 'true' && 'none' ||
+        (github.event_name == 'issue_comment' && 'none' ||
         ((github.event_name != 'pull_request' || steps.roots.outputs.any != 'true' ||
         steps.roots.outputs.models == 'true' || steps.other.outputs.other == 'true') && 'all' ||
         (steps.roots.outputs.engine == 'true' && 'engine' ||
-        (steps.roots.outputs.python == 'true' && 'python' || 'none'))) }}
+        (steps.roots.outputs.python == 'true' && 'python' || 'none')))) }}
       vllm: >-
-        ${{ steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
+        ${{ github.event_name == 'issue_comment' || (steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
         steps.roots.outputs.any != 'true' || steps.roots.outputs.models == 'true' ||
         steps.roots.outputs.engine == 'true' || steps.roots.outputs.python == 'true' ||
         steps.roots.outputs.shared == 'true' || steps.other.outputs.other == 'true' ||
-        steps.roots.outputs.vllm == 'true') }}
+        steps.roots.outputs.vllm == 'true')) }}
       sglang: >-
-        ${{ steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
+        ${{ github.event_name == 'issue_comment' || (steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
         steps.roots.outputs.any != 'true' || steps.roots.outputs.models == 'true' ||
         steps.roots.outputs.engine == 'true' || steps.roots.outputs.python == 'true' ||
         steps.roots.outputs.shared == 'true' || steps.other.outputs.other == 'true' ||
-        steps.roots.outputs.sglang == 'true') }}
+        steps.roots.outputs.sglang == 'true')) }}
     steps:
+      - name: Parse /test comment and resolve pull request head
+        id: comment
+        if: github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import argparse, base64, json, os, re, shlex, subprocess
+
+          line = os.environ["COMMENT_BODY"].splitlines()[0].strip()
+          tokens = shlex.split(line)
+          if not tokens or tokens[0] != "/test":
+              raise SystemExit(f"::error::Expected /test command, got {line!r}.")
+          parser = argparse.ArgumentParser(prog="/test", exit_on_error=False)
+          parser.add_argument("--all-models", action="store_true")
+          parser.add_argument("--model", action="append", default=[])
+          args = parser.parse_args(tokens[1:])
+          for name in args.model:
+              if not re.fullmatch(r"[A-Za-z0-9._/-]+", name):
+                  raise SystemExit(f"::error::Invalid model name {name!r}.")
+
+          repository = os.environ["GITHUB_REPOSITORY"]
+          pr = json.loads(subprocess.check_output(
+              ["gh", "api", f"repos/{repository}/pulls/{os.environ['PR_NUMBER']}"], text=True
+          ))
+          sha = pr["head"]["sha"]
+          content = subprocess.check_output(
+              ["gh", "api", f"repos/{repository}/contents/docs/models/inventory.json?ref={sha}", "--jq", ".content"],
+              text=True,
+          )
+          inventory = json.loads(base64.b64decode(content).decode())
+          entries = [*inventory.get("models", []), *inventory.get("fixtures", [])]
+          selectable = {entry["id"] for entry in entries}
+          selectable.update(entry["opt_in"] for entry in entries if entry.get("opt_in"))
+          unknown = sorted(set(args.model) - selectable)
+          if unknown:
+              raise SystemExit(f"::error::Unknown inventory model(s): {', '.join(unknown)}.")
+
+          head_repo = pr["head"].get("repo")
+          fork = head_repo is None or head_repo.get("full_name") != repository
+          print(f"sha={sha}")
+          print(f"fork={str(fork).lower()}")
+          print(f"scope={'nightly' if args.all_models else 'pr'}")
+          print(f"models={' '.join(args.model)}")
+          print("context=manual-test")
+          PY
       # A pull request enters the queue once its head passed, so a merge group with that tree is
       # checked. A failed lookup leaves `same` unset, which runs every stage.
       - name: Compare the merge group's tree with its pull request's
@@ -110,12 +164,13 @@ jobs:
 
   lint:
     needs: changes
+    if: github.event_name != 'issue_comment'
     uses: ./.github/workflows/lint.yml
     permissions: {contents: read, packages: read}
     with:
-      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      ref: ${{ needs.changes.outputs.ref }}
       clippy: ${{ needs.changes.outputs.rust != 'none' }}
-      write: ${{ github.event.pull_request.head.repo.fork != true }}
+      write: ${{ needs.changes.outputs.fork != 'true' }}
     secrets:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
@@ -128,10 +183,10 @@ jobs:
     uses: ./.github/workflows/build.yml
     permissions: {actions: read, contents: write, packages: read}
     with:
-      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      ref: ${{ needs.changes.outputs.ref }}
       suites: ${{ needs.changes.outputs.rust != 'none' }}
       wheel: true
-      write: ${{ github.event.pull_request.head.repo.fork != true }}
+      write: ${{ needs.changes.outputs.fork != 'true' }}
     secrets:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
@@ -144,9 +199,10 @@ jobs:
     uses: ./.github/workflows/test.yml
     permissions: {contents: read, packages: read}
     with:
-      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      ref: ${{ needs.changes.outputs.ref }}
       scope: pr
       rust: ${{ needs.changes.outputs.rust }}
+      models: ${{ needs.changes.outputs.models }}
       run-vllm: ${{ needs.changes.outputs.vllm == 'true' }}
       run-sglang: ${{ needs.changes.outputs.sglang == 'true' }}
       image: ${{ needs.build.outputs.image }}
@@ -163,7 +219,7 @@ jobs:
     uses: ./.github/workflows/bench.yml
     permissions: {contents: read, packages: read}
     with:
-      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      ref: ${{ needs.changes.outputs.ref }}
       scope: pr
       run-forward: ${{ needs.changes.outputs.rust != 'none' }}
       run-serving: ${{ needs.changes.outputs.vllm == 'true' }}
@@ -178,27 +234,43 @@ jobs:
     needs: [changes, lint, build, test]
     if: ${{ always() }}
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions: {statuses: write}
     steps:
       - name: Check PR results
         env:
+          GH_TOKEN: ${{ github.token }}
           CHANGES: ${{ needs.changes.result }}
           LINT: ${{ needs.lint.result }}
           BUILD: ${{ needs.build.result }}
           TEST: ${{ needs.test.result }}
+          EXPECT_LINT: ${{ github.event_name == 'issue_comment' && 'skipped' || 'success' }}
           EXPECT_BUILD: >-
             ${{ (needs.changes.outputs.rust != 'none' || needs.changes.outputs.vllm == 'true' ||
             needs.changes.outputs.sglang == 'true') && 'success' || 'skipped' }}
           EXPECT_TEST: >-
             ${{ (needs.changes.outputs.rust != 'none' || needs.changes.outputs.vllm == 'true' ||
             needs.changes.outputs.sglang == 'true') && 'success' || 'skipped' }}
+          REF: ${{ needs.changes.outputs.ref }}
+          CONTEXT: ${{ needs.changes.outputs.context }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          failed=0
           for check in \
             "changes:$CHANGES:success" \
-            "lint:$LINT:success" \
+            "lint:$LINT:$EXPECT_LINT" \
             "build:$BUILD:$EXPECT_BUILD" \
             "test:$TEST:$EXPECT_TEST"
           do
             IFS=: read -r stage got expect <<< "$check"
-            [[ $got == "$expect" ]] || { echo "::error::$stage: got $got, expected $expect." >&2; exit 1; }
+            if [[ $got != "$expect" ]]; then
+              echo "::error::$stage: got $got, expected $expect." >&2
+              failed=1
+            fi
           done
+
+          if [[ -n $CONTEXT && -n $REF ]]; then
+            state=$([[ $failed == 0 ]] && echo success || echo failure)
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$REF" \
+              -f state="$state" -f context="$CONTEXT" -f target_url="$RUN_URL" >/dev/null
+          fi
+          exit "$failed"
