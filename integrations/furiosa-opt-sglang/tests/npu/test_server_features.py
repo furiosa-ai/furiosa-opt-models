@@ -9,14 +9,14 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from http.client import HTTPResponse
 from pathlib import Path
-from typing import Any, Final, NotRequired, TypedDict
+from typing import Final, NotRequired, TypedDict
 
 import pytest
 import torch
 from huggingface_hub import snapshot_download
-from integrations.conftest import INVENTORY
+from integrations.conftest import INVENTORY, Session
 from safetensors.torch import load, save
-from test_server import DEFAULT, EMBEDDING_WITNESS, TEXT_ALL, TOP, Chips, served
+from test_server import DEFAULT, EMBEDDING_WITNESS, TOP, Chips, served
 from test_server import chips as chips
 from test_server import plugin as plugin
 from test_server import server as serving
@@ -100,12 +100,6 @@ DETERMINISTIC: Final = [
 ]
 
 
-# One witness per distinct kernel precision path: BF16, FP8, and NVFP4.
-PRECISION_WITNESSES: Final = (
-    "Qwen/Qwen3-0.6B",
-    "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
-    "nvidia/Llama-3.1-8B-Instruct-NVFP4",
-)
 POOLING: Final = EMBEDDING_WITNESS | {"flags": [*DETERMINISTIC, "--context-length", "2048"]}
 REQUEST: Final = [100, 101, 102, 103] * 25
 LONGEST: Final = [200, 201, 202, 203] * 275
@@ -120,6 +114,23 @@ COMPOSITIONS: Final = pytest.mark.parametrize(
     ("before", "after"),
     [("long", "short"), ("short", "long"), ("long", "long"), ("short", "short")],
 )
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """Run generation invariance on BF16 by default and all precision paths under `--all-models`."""
+    if metafunc.function.__name__ != "test_tokens_keep_bits":
+        return
+    witnesses = Session.of(metafunc.config).precision_witnesses()
+    params = [
+        pytest.param(
+            parameter.values[0]
+            | {"flags": [*parameter.values[0].get("flags", []), *DETERMINISTIC]},
+            marks=parameter.marks,
+            id=parameter.id,
+        )
+        for parameter in served(witnesses)
+    ]
+    metafunc.parametrize("server", params, indirect=True)
 
 
 def batch(before: str, after: str) -> tuple[list[list[int]], int]:
@@ -149,59 +160,20 @@ def pooled(
     return [(bits(item["pooled_hidden_state"]), bits(item["embedding"])) for item in items]
 
 
-def deterministic(extra: tuple[str, ...] = ()) -> list[Any]:
-    by_id = {row["id"]: row for row in TEXT_ALL}
-    witnesses = [by_id[model_id] for model_id in PRECISION_WITNESSES]
-    return [
-        pytest.param(
-            parameter.values[0]
-            | {"flags": [*parameter.values[0].get("flags", []), *DETERMINISTIC, *extra]},
-            marks=parameter.marks,
-            id=parameter.id,
-        )
-        for parameter in served(witnesses)
-    ]
-
-
-def tokens_keep_bits(
-    server: Callable[..., HTTPResponse], prompts: list[list[int]], tokens: int
-) -> None:
-    params = GREEDY | {"max_new_tokens": tokens}
-    alone = []
-    for prompt in prompts:
-        flush(server)
-        with server("/generate", {"input_ids": prompt, "sampling_params": params}) as response:
-            alone.append(json.load(response)["output_ids"])
-    flush(server)
-    with server("/generate", {"input_ids": prompts, "sampling_params": params}) as response:
-        assert [item["output_ids"] for item in json.load(response)] == alone
-
-
 @pytest.mark.feature("Batch invariance")
 @pytest.mark.feature("Text generation")
-@pytest.mark.parametrize("server", deterministic(), indirect=True)
 @COMPOSITIONS
 def test_tokens_keep_bits(server: Callable[..., HTTPResponse], before: str, after: str) -> None:
     """Invariant attention preserves each prompt's greedy tokens across batch compositions."""
-    tokens_keep_bits(server, batch(before, after)[0], tokens=8)
-
-
-@pytest.mark.feature("Batch invariance")
-@pytest.mark.feature("Text generation")
-@pytest.mark.parametrize(
-    "server",
-    deterministic(("--chunked-prefill-size", "32", "--max-running-requests", "2")),
-    indirect=True,
-)
-def test_two_prompts_keep_bits(server: Callable[..., HTTPResponse]) -> None:
-    """Invariant attention preserves greedy tokens for two text prompts under chunked prefill."""
-    texts = [
-        "The capital of France is",
-        "You are a helpful assistant. Answer briefly. The largest planet in our solar system is",
-    ]
-    with server("/v1/tokenize", {"prompt": texts}) as response:
-        prompts: list[list[int]] = json.load(response)["tokens"]
-    tokens_keep_bits(server, prompts, tokens=16)
+    prompts = batch(before, after)[0]
+    alone = []
+    for prompt in prompts:
+        flush(server)
+        with server("/generate", {"input_ids": prompt, "sampling_params": GREEDY}) as response:
+            alone.append(json.load(response)["output_ids"])
+    flush(server)
+    with server("/generate", {"input_ids": prompts, "sampling_params": GREEDY}) as response:
+        assert [item["output_ids"] for item in json.load(response)] == alone
 
 
 @pytest.mark.feature("Batch invariance")

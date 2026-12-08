@@ -77,24 +77,31 @@ def test_refuses_extension_at_startup(
     assert any('rope_type "dynamic"' in line for line in refusals), refusals
 
 
-@pytest.mark.feature("Context extension past the trained length")
-@pytest.mark.parametrize(
-    ("scaling", "source", "reference_scaling"),
-    [
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """Run `yarn` and `linear` by default, adding the legacy `rope_scaling` case on nightly."""
+    if metafunc.function.__name__ != "test_extended_context_matches_transformers":
+        return
+    cases = [
         pytest.param(YARN, "override", YARN, id="yarn"),
         pytest.param(LINEAR, "override", LINEAR, id="linear"),
-        pytest.param(
-            Scaling(
-                rope_scaling=Rope(
-                    rope_type="yarn", factor=4.0, original_max_position_embeddings=32768
-                )
-            ),
-            "config",
-            YARN,
-            id="declared",
-        ),
-    ],
-)
+    ]
+    if Session.of(metafunc.config).all_models:
+        cases.append(
+            pytest.param(
+                Scaling(
+                    rope_scaling=Rope(
+                        rope_type="yarn", factor=4.0, original_max_position_embeddings=32768
+                    )
+                ),
+                "config",
+                YARN,
+                id="declared",
+            )
+        )
+    metafunc.parametrize(("scaling", "source", "reference_scaling"), cases)
+
+
+@pytest.mark.feature("Context extension past the trained length")
 def test_extended_context_matches_transformers(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
