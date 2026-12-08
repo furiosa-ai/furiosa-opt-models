@@ -15,7 +15,8 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from http.client import HTTPResponse
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, NotRequired, final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple, NotRequired, final
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pytest
@@ -182,25 +183,58 @@ class Chips:
 
     def __init__(self) -> None:
         self._live: Live | None = None
+        self._diagnostic_paths: tuple[Path, ...] = ()
+
+    def failure_diagnostics(self) -> str:
+        """Return bounded tails of the current or last server's logs for a failed assertion."""
+        sections = []
+        for path in self._diagnostic_paths:
+            try:
+                with path.open("rb") as source:
+                    size = source.seek(0, os.SEEK_END)
+                    source.seek(max(0, size - 8192))
+                    tail = source.read(8192)
+            except OSError as error:
+                sections.append(f"--- {path}: unavailable ({error}) ---")
+            else:
+                sections.append(
+                    f"--- {path} (last {len(tail)} bytes) ---\n"
+                    f"{tail.decode('utf-8', errors='replace').rstrip()}"
+                )
+        return "\n".join(sections)
 
     @contextmanager
     def serve(
-        self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]
+        self,
+        tmp_path_factory: pytest.TempPathFactory,
+        row: dict[str, Any],
+        *,
+        diagnostic_paths: Sequence[Path] = (),
     ) -> Generator[Callable[..., HTTPResponse], None, None]:
         """Serve an inventory row on dynamically leased chips for this scope."""
-        process, url, stack = self.start(row, tmp_path_factory.mktemp("sglang"))
+        cwd = tmp_path_factory.mktemp("sglang")
+        log = cwd / "server.log"
+        self._diagnostic_paths = (log, *diagnostic_paths)
+        process, url, stack = self.start(row, cwd, log)
 
         def send(
             path: str, body: dict[str, object] | None = None, timeout: float = 60
         ) -> HTTPResponse:
-            return urlopen(
-                Request(
-                    url + path,
-                    data=json.dumps(body).encode() if body is not None else None,
-                    headers={"Content-Type": "application/json"},
-                ),
-                timeout=timeout,
-            )
+            try:
+                return urlopen(
+                    Request(
+                        url + path,
+                        data=json.dumps(body).encode() if body is not None else None,
+                        headers={"Content-Type": "application/json"},
+                    ),
+                    timeout=timeout,
+                )
+            except HTTPError:
+                raise
+            except OSError as error:
+                raise AssertionError(
+                    f"SGLang request {path!r} failed: {error}\n{self.failure_diagnostics()}"
+                ) from error
 
         self._live = Live(process, send, stack)
         try:
@@ -713,9 +747,9 @@ class Generated(TypedDict):
 
 @with_config(ConfigDict(extra="forbid"))
 class Allocation(TypedDict):
-    """A host-pool allocation: reused pages with a pending copy at the lifetime wait, and copies
-    still running after that wait returned."""
+    """A host-page reuse wait, recorded before and after its pending copies settle."""
 
+    phase: Literal["waiting", "finished", "failed"]
     reused: int
     pending: int
     running: int
@@ -760,6 +794,20 @@ def generate(
         return GENERATED.validate_json(response.read())
 
 
+def watcher_plugin(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Install the server-side watcher used to diagnose host-page reuse failures."""
+    plugin = tmp_path_factory.mktemp("watcher")
+    (plugin / "watcher.py").symlink_to(Path(__file__).with_name("watcher.py"))
+    (plugin / "watcher-0.dist-info").mkdir()
+    _ = (plugin / "watcher-0.dist-info/METADATA").write_text(
+        "Metadata-Version: 2.1\nName: watcher\nVersion: 0\n"
+    )
+    _ = (plugin / "watcher-0.dist-info/entry_points.txt").write_text(
+        "[sglang.srt.plugins]\nwatcher = watcher:register\n"
+    )
+    return plugin
+
+
 @pytest.mark.feature("KV cache offloading")
 def test_reloads_evicted_prefix(
     chips: Chips,
@@ -774,13 +822,22 @@ def test_reloads_evicted_prefix(
         _ = generate(server, first)
         resident = generate(server, first)
     assert resident["meta_info"]["cached_tokens"] == cached
-    with chips.serve(tmp_path_factory, DEFAULT | {"flags": [*flags, *HIERARCHICAL]}) as server:
+    plugin = watcher_plugin(tmp_path_factory)
+    allocation_log = plugin / "allocations.jsonl"
+    path = os.pathsep.join(filter(None, [str(plugin), os.environ.get("PYTHONPATH")]))
+    hierarchical = DEFAULT | {
+        "flags": [*flags, *HIERARCHICAL],
+        "env": {"PYTHONPATH": path},
+    }
+    with chips.serve(tmp_path_factory, hierarchical, diagnostic_paths=(allocation_log,)) as server:
         _ = generate(server, first)
         for prompt in others:
             _ = generate(server, prompt)
         reloaded = generate(server, first)
-    assert reloaded["meta_info"].get("cached_tokens_details") == {"device": 0, "host": cached}
-    assert reloaded["output_ids"] == resident["output_ids"]
+    assert reloaded["meta_info"].get("cached_tokens_details") == {"device": 0, "host": cached}, (
+        chips.failure_diagnostics()
+    )
+    assert reloaded["output_ids"] == resident["output_ids"], chips.failure_diagnostics()
 
 
 # A host tier smaller than the device pool, which SGLang fills only with the prompts it evicts.
@@ -809,32 +866,28 @@ def test_reloads_reallocated_host_pages(
         resident = generate(server, reloaded_prompt)
     assert resident["meta_info"]["cached_tokens"] == 4 * PAGE
     # SGLang loads the watcher in each server process as the plugin of a distribution here.
-    plugin = tmp_path_factory.mktemp("watcher")
-    (plugin / "watcher.py").symlink_to(Path(__file__).with_name("watcher.py"))
-    (plugin / "watcher-0.dist-info").mkdir()
-    _ = (plugin / "watcher-0.dist-info/METADATA").write_text(
-        "Metadata-Version: 2.1\nName: watcher\nVersion: 0\n"
-    )
-    _ = (plugin / "watcher-0.dist-info/entry_points.txt").write_text(
-        "[sglang.srt.plugins]\nwatcher = watcher:register\n"
-    )
+    plugin = watcher_plugin(tmp_path_factory)
     path = os.pathsep.join(filter(None, [str(plugin), os.environ.get("PYTHONPATH")]))
     hierarchical = DEFAULT | {"flags": [*flags, *WRITE_BACK], "env": {"PYTHONPATH": path}}
-    with chips.serve(tmp_path_factory, hierarchical) as server:
+    allocation_log = plugin / "allocations.jsonl"
+    with chips.serve(tmp_path_factory, hierarchical, diagnostic_paths=(allocation_log,)) as server:
         # The last prompt evicts both others: SGLang frees a page beyond a prefill's own pages.
         for prompt in (ask(model, NOTES[1])[: 2 * PAGE], prefix, ask(model, NOTES[2])[: 4 * PAGE]):
             _ = generate(server, prompt, tokens=1)
         reloaded = generate(server, reloaded_prompt)
-    log = (plugin / "allocations.jsonl").read_text().splitlines()
+    log = allocation_log.read_text().splitlines()
     allocations = [ALLOCATION.validate_json(line) for line in log]
     assert any(
-        allocation["reused"] > 0
+        allocation["phase"] == "finished"
+        and allocation["reused"] > 0
         and allocation["pending"] == allocation["reused"]
         and allocation["running"] == 0
         for allocation in allocations
-    ), allocations
-    assert reloaded["meta_info"].get("cached_tokens_details") == {"device": 0, "host": 4 * PAGE}
-    assert reloaded["output_ids"] == resident["output_ids"]
+    ), chips.failure_diagnostics()
+    assert reloaded["meta_info"].get("cached_tokens_details") == {"device": 0, "host": 4 * PAGE}, (
+        chips.failure_diagnostics()
+    )
+    assert reloaded["output_ids"] == resident["output_ids"], chips.failure_diagnostics()
 
 
 # SGLang accepts input embeddings only with the radix cache off.

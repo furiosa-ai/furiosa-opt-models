@@ -102,14 +102,24 @@ def register() -> None:
             pending = sum(not copy.done() for copy in observed)
             copy_ids = {id(copy) for copy in observed}
         watcher.release_views(copy_ids)
-        wait_host_pages_locked(self, page_ids)
-        allocation = {
-            "reused": len(observed),
-            "pending": pending,
-            "running": sum(not copy.done() for copy in observed),
-        }
-        with log.open("a") as lines:
-            print(json.dumps(allocation), file=lines)
+
+        def record(phase: str) -> None:
+            allocation = {
+                "phase": phase,
+                "reused": len(observed),
+                "pending": pending,
+                "running": sum(not copy.done() for copy in observed),
+            }
+            with log.open("a") as lines:
+                print(json.dumps(allocation), file=lines, flush=True)
+
+        record("waiting")
+        try:
+            wait_host_pages_locked(self, page_ids)
+        except BaseException:
+            record("failed")
+            raise
+        record("finished")
         with watcher.state_lock:
             for page in page_ids:
                 written.pop(page, None)
