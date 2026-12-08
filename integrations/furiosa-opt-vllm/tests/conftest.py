@@ -102,22 +102,6 @@ class Options(TypedDict, total=False):
 JSON: Final = TypeAdapter[JsonValue](JsonValue)
 
 
-def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.getgroup("h3").addoption(
-        "--h3",
-        action="store_true",
-        default=False,
-        help="run H3 tests with a local checkpoint and private reference outputs",
-    )
-
-
-def pytest_configure(config: pytest.Config) -> None:
-    config.addinivalue_line(
-        "markers",
-        "h3: requires --h3, four selected chips, a local H3 checkpoint and private references",
-    )
-
-
 def pytest_sessionstart() -> None:
     # A broken OpenCV import can leave its directory shadowing Python's typing module.
     import_module("cv2")
@@ -184,12 +168,6 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     FeatureTable.load("vLLM").mark(items)
-    disabled = pytest.mark.skip(reason="H3 requires explicit --h3 and private local inputs")
-    for item in items:
-        if item.get_closest_marker("h3") is not None and not item.config.getoption(
-            "h3", default=False
-        ):
-            item.add_marker(disabled)
 
 
 @pytest.hookimpl(wrapper=True)

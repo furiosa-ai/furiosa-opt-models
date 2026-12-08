@@ -21,6 +21,7 @@ A change lands only on the merge queue's promise.
 | --- | --- | --- | --- |
 | `pr` | `pull_request` | The change passes on its own | `pr` |
 | `pr` | `merge_group` | The change passes on main as it lands | `pr` |
+| `pr` | `issue_comment` (`/test ...`) | The requested model or full-inventory suites pass on the PR head | chosen |
 | `push` | Push to main | What landed is recorded: measurements and docs | none |
 | `schedule` | `schedule` | The whole inventory passes and is measured | `nightly` |
 | `tag` | Push of a `v*` tag | The release is built from the tag | none |
@@ -106,7 +107,7 @@ A step's data sits beside its action: the dashboard definitions in `metrics/dash
 │   ├── report.yml      # after CI: comments a pull request's measurements
 │   ├── image.yml       # a change to the runner image on main: builds it
 │   # Pipelines: one per event, called by ci.yml
-│   ├── pr.yml          # gates a pull request and a merge group
+│   ├── pr.yml          # gates a pull request, merge group, or `/test` comment
 │   ├── push.yml        # records what landed and deploys the docs
 │   ├── schedule.yml    # tests and measures the whole inventory
 │   ├── tag.yml         # builds and publishes a release

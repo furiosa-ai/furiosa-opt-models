@@ -163,6 +163,12 @@
       "id": "hf-internal-testing/tiny-random-MambaForCausalLM",
       "revision": "37d9497313482d89fc4fdd3f5f12163a1f12be7a",
       "download": ["config.json"]
+    },
+    {
+      "id": "MiniMaxAI/MiniMax-H3",
+      "revision": "42ed227ee7df40d41602854ae760620d6eb651fe",
+      "download": ["FL2VA/**"],
+      "opt_in": "h3"
     }
   ]
 }

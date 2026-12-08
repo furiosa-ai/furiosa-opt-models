@@ -142,6 +142,7 @@ class Row(TypedDict):
     serve: NotRequired[list[str]]
     download: NotRequired[list[str]]
     reference: NotRequired[str]
+    opt_in: NotRequired[str]
     chat: NotRequired[bool]
     thinking: NotRequired[bool]
     tools: NotRequired[str]
@@ -154,6 +155,7 @@ class Fixture(TypedDict):
     id: str
     revision: str
     download: NotRequired[list[str]]
+    opt_in: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -176,9 +178,28 @@ class Inventory:
         )
 
     @cached_property
+    def entries(self) -> Mapping[str, Row | Fixture]:
+        """Every inventory model and fixture keyed by checkpoint ID."""
+        return {entry["id"]: entry for entry in (*self.models, *self.fixtures)}
+
+    @cached_property
     def revisions(self) -> Mapping[str, str]:
         """The commit SHA pinned for each checkpoint, a model or a fixture."""
-        return {entry["id"]: entry["revision"] for entry in (*self.models, *self.fixtures)}
+        return {cid: entry["revision"] for cid, entry in self.entries.items()}
+
+    @cached_property
+    def opt_in(self) -> Mapping[str, str]:
+        """Opt-in checkpoint IDs mapped to their short selector alias."""
+        return {cid: entry["opt_in"] for cid, entry in self.entries.items() if "opt_in" in entry}
+
+    def resolve(self, name: str) -> str:
+        """Resolve an opt-in alias or checkpoint ID to its inventory checkpoint ID."""
+        if name in self.entries:
+            return name
+        for checkpoint, alias in self.opt_in.items():
+            if alias == name:
+                return checkpoint
+        raise KeyError(name)
 
     def row(self, checkpoint: str) -> Row:
         """The model row of `checkpoint`."""
@@ -216,6 +237,7 @@ class Session:
     """The options a pytest run was started with."""
 
     all_models: bool = False
+    models: frozenset[str] = frozenset()
     references: Path = field(
         default_factory=lambda: (
             Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
@@ -226,18 +248,45 @@ class Session:
     @classmethod
     def of(cls, config: pytest.Config) -> Session:
         """The session `config` describes."""
-        session = cls(all_models=bool(config.getoption("--all-models", default=False)))
+        raw_models = cast("Sequence[str]", config.getoption("--model", default=()) or ())
+        models = frozenset(INVENTORY.resolve(name) for name in raw_models)
+        session = cls(
+            all_models=bool(config.getoption("--all-models", default=False)),
+            models=models,
+        )
         references: Path | None = config.getoption("--references", default=None)
         return session if references is None else replace(session, references=references)
 
+    def enabled(self, checkpoint: str) -> bool:
+        """Whether `checkpoint` is active in this session."""
+        return self.all_models or checkpoint not in INVENTORY.opt_in or checkpoint in self.models
+
     def select(self, rows: Sequence[RowT]) -> list[RowT]:
-        """Every row under `--all-models`, else the first row of each signature."""
+        """Every enabled row under `--all-models`, else the first enabled row per signature."""
+        active = [row for row in rows if self.enabled(str(row["id"]))]
         if self.all_models:
-            return list(rows)
+            return active
         first: dict[str, RowT] = {}
-        for row in rows:
+        for row in active:
             _ = first.setdefault(Inventory.signature(row), row)
         return list(first.values())
+
+    def checkpoint(self, name: str) -> Path:
+        """Return the pinned Hub snapshot for `name`, skipping opt-in checkpoints unless enabled."""
+        checkpoint = INVENTORY.resolve(name)
+        if not self.enabled(checkpoint):
+            alias = INVENTORY.opt_in[checkpoint]
+            pytest.skip(f"opt-in model `{alias}` requires --model {alias} or --all-models")
+        from huggingface_hub import snapshot_download
+
+        entry = INVENTORY.entries[checkpoint]
+        return Path(
+            snapshot_download(
+                checkpoint,
+                revision=entry["revision"],
+                allow_patterns=entry.get("download"),
+            )
+        )
 
 
 @final
@@ -350,6 +399,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         default=False,
         help="run inventory accuracy tests across every checkpoint instead of one per signature",
+    )
+    group.addoption(
+        "--model",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="enable an opt-in inventory checkpoint by alias or checkpoint ID",
     )
     group.addoption(
         "--references",

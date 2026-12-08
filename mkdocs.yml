@@ -133,7 +133,7 @@ nav:
       - getting-started/quickstart.md
   - User guide:
       - serving/index.md
-      - serving/minimax-h3.md
+      - serving/diffusion.md
       - engine/python.md
       - concepts.md
       - reference/troubleshooting.md

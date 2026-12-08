@@ -27,7 +27,7 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.registry import initialize_model
 
-from .transformer import prepare_transformer
+from furiosa_opt_engine.minimax_h3_inputs import prepare_transformer
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine

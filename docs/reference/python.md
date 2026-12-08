@@ -47,7 +47,7 @@ A load of a vision-language model's media encoder alone (`LoadOptions.encoder()`
 
 ## Diffusion pipelines
 
-A MiniMax H3 load returns one four-chip `Pipeline` whose component views retain the same pipeline and device.
+The current diffusion component API returns one four-chip `Pipeline` whose component views retain the same pipeline and device.
 A component's `prepare` checks and uploads host operands, and its prepared call's `forward` submits device work and returns an owned result.
 `Transformer.prepare` takes explicit prompt and media tensors, row indices, positions, timesteps and update masks.
 Use `wait` to wait without converting, or `to_host` to consume the result into NumPy arrays; the framework adapter converts those arrays into framework tensors.
@@ -56,7 +56,7 @@ On the thread that prepares a call or receives its result, consume or drop the h
 
 The synchronous callback passed to `PreparedStep.forward_cached` runs while the pipeline holds admission. A call into the same pipeline from the callback thread raises `RuntimeError`. Return from the callback before waiting for a call on another thread, since that call waits for the callback to finish.
 
-See the [H3 profile](../serving/minimax-h3.md) for supported inputs and serving.
+See [Diffusion serving](../serving/diffusion.md) for the supported serving profile.
 
 ::: furiosa_opt_engine.minimax_h3.Component
 
