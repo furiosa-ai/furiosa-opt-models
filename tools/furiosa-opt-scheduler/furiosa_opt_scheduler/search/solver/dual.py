@@ -21,20 +21,12 @@ def _dag_edges(ops: Sequence[Op]) -> list[tuple[str, int, str, int]]:
     ]
 
 
-def _peel_order(op_names: Sequence[str], edges: Sequence[tuple[str, int, str, int]]) -> list[str]:
-    """Peel degree<=1 leaves before hubs so tree factors stay linear (M4)."""
-    adj: dict[str, set[str]] = {n: set() for n in op_names}
-    for u, _, v, _ in edges:
-        if u != v:
-            adj[u].add(v)
-            adj[v].add(u)
-    rem, order = set(op_names), []
-    while rem:
-        leaves = [n for n in op_names if n in rem and len(adj[n] & rem) <= 1]
-        pick = leaves[0] if leaves else min(rem, key=lambda n: len(adj[n] & rem))
-        order.append(pick)
-        rem.remove(pick)
-    return order
+def _group_in_cuts(cands: Sequence[CutCandidate], port: int) -> dict[object, list[str]]:
+    out: dict[object, list[str]] = {}
+    for c in cands:
+        if port < len(c.in_cuts):
+            out.setdefault(c.in_cuts[port], []).append(c.name)
+    return out
 
 
 def _solve_engine_dual(
@@ -48,9 +40,8 @@ def _solve_engine_dual(
     internal = {v for o in ops for v in o.outputs}
     ext_c: dict[int, int] = {}
     for o in ops:
-        for v in set(o.inputs):
-            if v not in internal:
-                ext_c[v] = ext_c.get(v, 0) + 1
+        for v in set(o.inputs) - internal:
+            ext_c[v] = ext_c.get(v, 0) + 1
 
     adj_u: dict[str, dict[str, float]] = {}
     for o in ops:
@@ -70,35 +61,35 @@ def _solve_engine_dual(
                 )
         adj_u[o.name] = u_map
 
-    ec_map: dict[tuple[str, int, str, int], dict[tuple[str, str], float]] = {}
     in_edges: dict[str, list[tuple[str, int, int]]] = {o.name: [] for o in ops}
+    cut_ec: dict[tuple[str, int, str, int], dict[tuple[object, object], float]] = {}
+    u_cuts_m: dict[tuple[str, int], set[object]] = {}
+    v_cuts_m: dict[tuple[str, int], dict[object, list[str]]] = {}
     for u, po, v, pi in edges:
         in_edges[v].append((u, po, pi))
-        ec: dict[tuple[str, str], float] = {}
-        for cu in domains[u]:
-            if po >= len(cu.out_cuts):
-                continue
-            for cv in domains[v]:
-                if pi < len(cv.in_cuts):
-                    bc = price_bridge(cu.out_cuts[po], cv.in_cuts[pi], machine)
-                    if bc is not None:
-                        ec[(cu.name, cv.name)] = bc.engine_us(eng)
-        ec_map[(u, po, v, pi)] = ec
+        if (u, po) not in u_cuts_m:
+            u_cuts_m[(u, po)] = {cu.out_cuts[po] for cu in domains[u] if po < len(cu.out_cuts)}
+        if (v, pi) not in v_cuts_m:
+            v_cuts_m[(v, pi)] = _group_in_cuts(domains[v], pi)
+        cut_ec[(u, po, v, pi)] = {
+            (uc, vc): bc.engine_us(eng)
+            for uc in u_cuts_m[(u, po)]
+            for vc in v_cuts_m[(v, pi)]
+            if (bc := price_bridge(uc, vc, machine)) is not None  # type: ignore[arg-type]
+        }
 
-    _ = _peel_order([o.name for o in ops], edges)
     pots: dict[tuple[str, str], dict[str, float]] = {}
     for o in ops:
         for u, po, pi in in_edges[o.name]:
             if (u, o.name) in pots:
                 continue
-            ec = ec_map[(u, po, o.name, pi)]
-            phi = {
-                cv.name: -min(
-                    (ec[(cu.name, cv.name)] for cu in domains[u] if (cu.name, cv.name) in ec),
-                    default=0.0,
+            cec = cut_ec[(u, po, o.name, pi)]
+            phi: dict[str, float] = {}
+            for vc, ns in v_cuts_m[(o.name, pi)].items():
+                mb = min(
+                    (cec[(uc, vc)] for uc in u_cuts_m[(u, po)] if (uc, vc) in cec), default=0.0
                 )
-                for cv in domains[o.name]
-            }
+                phi.update(dict.fromkeys(ns, -mb))
             pots[(u, o.name)] = phi
             for k, val in phi.items():
                 adj_u[o.name][k] -= val
@@ -110,9 +101,9 @@ def _solve_engine_dual(
         seed[o.name] = best_c.name
         total += adj_u[o.name][best_c.name]
     for u, po, v, pi in edges:
-        phi = pots.get((u, v), {})
-        ec = ec_map[(u, po, v, pi)]
-        total += min((w + phi.get(cvn, 0.0) for (_, cvn), w in ec.items()), default=0.0)
+        phi, cec = pots.get((u, v), {}), cut_ec[(u, po, v, pi)]
+        vc_min = {vc: min(phi.get(n, 0.0) for n in ns) for vc, ns in v_cuts_m[(v, pi)].items()}
+        total += min((w + vc_min[vc] for (_, vc), w in cec.items()), default=0.0)
 
     pot_t = tuple((u, v, FrozenMapping(m)) for (u, v), m in pots.items())
     return DualProof(eng.value, max(0.0, total), pot_t), seed, adj_u
@@ -149,11 +140,10 @@ def _solve_cp_dual(
     while cur is not None:
         chain_ops.append(cur)
         pr = prev.get(cur)
-        if pr is not None:
-            chain_e.append((pr[1], pr[2]))
-            cur = pr[0]
-        else:
-            cur = None
+        if pr is None:
+            break
+        chain_e.append((pr[1], pr[2]))
+        cur = pr[0]
     chain_ops.reverse()
     chain_e.reverse()
 
@@ -180,11 +170,10 @@ def _solve_cp_dual(
                 out_t = max((c.source_to_out(p) + bc.cp_us for p, _, bc in eout), default=0.0)
                 nc[c.name] = max(c.cp_us(), in_t, out_t)
             elif i == 0:
-                val = c.source_to_out(pout)
-                for p, _, bc in ein:
-                    if p == pin:
-                        val = max(val, bc.cp_us + c.io_delay(pin, pout))
-                nc[c.name] = val
+                in_t = max(
+                    (bc.cp_us + c.io_delay(pin, pout) for p, _, bc in ein if p == pin), default=0.0
+                )
+                nc[c.name] = max(c.source_to_out(pout), in_t)
             elif i == n_p - 1:
                 out_t = max((c.io_delay(pin, p) + bc.cp_us for p, _, bc in eout), default=0.0)
                 nc[c.name] = max(c.tail_delay(pin), out_t)
@@ -198,17 +187,25 @@ def _solve_cp_dual(
     for i in range(1, n_p):
         u, v = chain_ops[i - 1], chain_ops[i]
         po, pi = ports[i - 1][1], ports[i][0]
+        best_u: dict[object, tuple[float, str]] = {}
+        for cu in domains[u]:
+            uc = cu.out_cuts[po]
+            dv = dp[i - 1][cu.name]
+            if uc not in best_u or dv < best_u[uc][0]:
+                best_u[uc] = (dv, cu.name)
+        vc_map = _group_in_cuts(domains[v], pi)
         cur_dp, cur_bk, phi = {}, {}, {}
-        u_min = min(dp[i - 1].values())
-        for cv in domains[v]:
-            bv, bu = float("inf"), domains[u][0].name
-            for cu in domains[u]:
-                bc = price_bridge(cu.out_cuts[po], cv.in_cuts[pi], machine)
-                if bc is not None and dp[i - 1][cu.name] + bc.cp_us < bv:
-                    bv, bu = dp[i - 1][cu.name] + bc.cp_us, cu.name
-            phi[cv.name] = -(bv - u_min) if bv < float("inf") else 0.0
-            cur_dp[cv.name] = bv + nc_list[i][cv.name]
-            cur_bk[cv.name] = bu
+        for vc, cv_names in vc_map.items():
+            bv, bu, mbc = float("inf"), domains[u][0].name, float("inf")
+            for uc, (dv, cun) in best_u.items():
+                bc = price_bridge(uc, vc, machine)  # type: ignore[arg-type]
+                if bc is not None:
+                    mbc = min(mbc, bc.cp_us)
+                    if dv + bc.cp_us < bv:
+                        bv, bu = dv + bc.cp_us, cun
+            pv = -mbc if mbc < float("inf") else 0.0
+            for cvn in cv_names:
+                phi[cvn], cur_dp[cvn], cur_bk[cvn] = pv, bv + nc_list[i][cvn], bu
         dp.append(cur_dp)
         back.append(cur_bk)
         pots.append((u, v, FrozenMapping(phi)))
@@ -222,15 +219,19 @@ def _solve_cp_dual(
         for i, on in enumerate(chain_ops)
     )
     for i in range(n_p - 1):
-        u, v = chain_ops[i], chain_ops[i + 1]
-        po, pi = ports[i][1], ports[i + 1][0]
+        u, v, po, pi = chain_ops[i], chain_ops[i + 1], ports[i][1], ports[i + 1][0]
         phi = pot_m[(u, v)]
+        u_cuts = {cu.out_cuts[po] for cu in domains[u]}
+        v_min = {
+            vc: min(phi.get(n, 0.0) for n in ns)
+            for vc, ns in _group_in_cuts(domains[v], pi).items()
+        }
         lb += min(
             (
-                bc.cp_us + phi.get(cv.name, 0.0)
-                for cu in domains[u]
-                for cv in domains[v]
-                if (bc := price_bridge(cu.out_cuts[po], cv.in_cuts[pi], machine)) is not None
+                bc.cp_us + pv
+                for uc in u_cuts
+                for vc, pv in v_min.items()
+                if (bc := price_bridge(uc, vc, machine)) is not None  # type: ignore[arg-type]
             ),
             default=0.0,
         )
@@ -255,8 +256,7 @@ def compute_duals(
 ]:
     edges = _dag_edges(ops)
     engine_lbs: dict[str, float] = {}
-    proofs: list[DualProof] = []
-    seeds: list[dict[str, str]] = []
+    proofs, seeds = [], []
     adj_tables: dict[str, dict[str, dict[str, float]]] = {}
     for eng in (Engine.MAIN, Engine.DMA, Engine.COLLECTIVE):
         dp, seed, adj = _solve_engine_dual(eng, ops, domains, program, machine, edges)

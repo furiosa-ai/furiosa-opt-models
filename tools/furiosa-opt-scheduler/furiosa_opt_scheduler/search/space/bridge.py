@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 
 from ...cost.timeline import TimelineStep
 from ...ir.program import AxisCut, Engine, FetchTopology, Op, ShapeTemplate, Space, TensorSpec
@@ -38,14 +39,23 @@ def tensor_sram_pages(template: ShapeTemplate, machine: Machine) -> int:
     return max(1, math.ceil(per_slice / machine.sram_page_bytes))
 
 
+_TOPO_AXES = frozenset({"TP4", "TP2Pair", "EP4"})
+
+
 def _cuts_by_level(cuts: tuple[AxisCut, ...], level: str) -> tuple[AxisCut, ...]:
     return tuple(c for c in cuts if c.level == level)
+
+
+def _topo_tag(cuts: tuple[AxisCut, ...]) -> tuple[AxisCut, ...]:
+    return tuple(c for c in cuts if c.level == "chip" and c.axis in _TOPO_AXES)
 
 
 def classify_fetch_topology(src: ShapeTemplate, dst: ShapeTemplate) -> FetchTopology:
     """Deterministic finite automaton classifying producer-to-consumer layout transitions."""
     bad = (Space.UNKNOWN, Space.TRF, Space.VRF)
     if src.space in bad or dst.space in bad or src.active_slices < 1 or dst.active_slices < 1:
+        return FetchTopology.INVALID
+    if _topo_tag(src.cuts) != _topo_tag(dst.cuts):
         return FetchTopology.INVALID
     if src.space == dst.space and src.cuts == dst.cuts and src.active_slices == dst.active_slices:
         return FetchTopology.NOOP
@@ -65,10 +75,10 @@ def classify_fetch_topology(src: ShapeTemplate, dst: ShapeTemplate) -> FetchTopo
     return FetchTopology.DIRECT_TU
 
 
-def price_bridge(
-    src: ShapeTemplate, dst: ShapeTemplate, machine: Machine, *, name: str = "bridge"
+@lru_cache(maxsize=65536)
+def _price_bridge_default(
+    src: ShapeTemplate, dst: ShapeTemplate, machine: Machine
 ) -> BridgeCost | None:
-    """Price legal transition between ShapeTemplates; returns None on FetchTopology.INVALID."""
     topo = classify_fetch_topology(src, dst)
     if topo == FetchTopology.INVALID:
         return None
@@ -79,32 +89,48 @@ def price_bridge(
         per_slice = max(32, math.ceil(nbytes / max(1, dst.active_slices)))
         flits = max(1, math.ceil(per_slice / 32.0))
         us = transpose(machine, flits, 1, 1)
-        return BridgeCost(topo, (TimelineStep(name, Engine.MAIN, us),), 0)
+        return BridgeCost(topo, (TimelineStep("bridge", Engine.MAIN, us),), 0)
     if topo == FetchTopology.SLICE_SWITCH:
         per_slice = max(32, math.ceil(nbytes / max(1, dst.active_slices)))
         cross_cl = _cuts_by_level(src.cuts, "cluster") != _cuts_by_level(dst.cuts, "cluster")
         us = custom_broadcast(machine, per_slice, ring_size=256 if cross_cl else 64)
         if cross_cl:
             us += machine.sync_us
-        return BridgeCost(topo, (TimelineStep(name, Engine.MAIN, us),), 0)
+        return BridgeCost(topo, (TimelineStep("bridge", Engine.MAIN, us),), 0)
     if topo == FetchTopology.DMA_TRANSFER:
         if src.space == Space.HBM and dst.space == Space.DM:
             us = gather(machine, nbytes, trusted=True) if nbytes > 0 else 0.0
             pages = tensor_sram_pages(dst, machine)
-            return BridgeCost(topo, (TimelineStep(name, Engine.DMA, us, hbm_bytes=nbytes),), pages)
-        # Validated DM -> HBM leg with narrow-slice store penalty (B6).
+            return BridgeCost(
+                topo, (TimelineStep("bridge", Engine.DMA, us, hbm_bytes=nbytes),), pages
+            )
         us = (
             store(machine, nbytes, src.run_bytes, active_slices=src.active_slices)
             if nbytes > 0
             else 0.0
         )
-        return BridgeCost(topo, (TimelineStep(name, Engine.DMA, us, hbm_bytes=nbytes),), 0)
-    # COLLECTIVE across chips.
+        return BridgeCost(topo, (TimelineStep("bridge", Engine.DMA, us, hbm_bytes=nbytes),), 0)
     if machine.chips >= 4:
         us = chip_reduce(machine, nbytes, 2, 2, scatter=False)
     else:
         us = pcie_p2p(machine, nbytes, to_hbm=(dst.space == Space.HBM))
-    return BridgeCost(topo, (TimelineStep(name, Engine.COLLECTIVE, us, pcie_bytes=nbytes),), 0)
+    return BridgeCost(topo, (TimelineStep("bridge", Engine.COLLECTIVE, us, pcie_bytes=nbytes),), 0)
+
+
+def price_bridge(
+    src: ShapeTemplate, dst: ShapeTemplate, machine: Machine, *, name: str = "bridge"
+) -> BridgeCost | None:
+    """Price legal transition between ShapeTemplates; returns None on FetchTopology.INVALID."""
+    bc = _price_bridge_default(src, dst, machine)
+    if bc is None or name == "bridge" or not bc.steps:
+        return bc
+    renamed = tuple(
+        TimelineStep(
+            name, s.engine, s.us, s.deps, s.pcie_bytes, s.hbm_bytes, s.sram_pages, s.op_index
+        )
+        for s in bc.steps
+    )
+    return BridgeCost(bc.topology, renamed, bc.sram_pages)
 
 
 def external_template(ts: TensorSpec | None) -> ShapeTemplate:

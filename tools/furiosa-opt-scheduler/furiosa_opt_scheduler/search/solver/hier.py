@@ -187,18 +187,25 @@ def solve_hierarchical_exact(
     # Exact expanded original-IR primal replay (16/11 & Window L=2 pro|body invariant!).
     tl, _, errs = replay_program_primal(program, combined_chosen, domains, machine)
     if tl is None or errs:
-        # Low-SRAM legal fallback across all ops (honoring Fold carry_out HBM residency).
-        fallback = {
-            op.name: min(domains[op.name], key=lambda c: (c.sram_pages, c.cp_us(), c.name)).name
-            for op in program.all_ops()
-        }
-        for node in program.nodes:
-            if isinstance(node, Fold):
-                _apply_carry_preference(node, fallback, domains, machine)
-        tl, _, errs = replay_program_primal(program, fallback, domains, machine)
+        # Low-SRAM legal fallback across all ops (honoring Fold carry_out & 4-chip topology).
+        for topo in ("", "TP4", "2xTP2", "EP4"):
+            fallback = {}
+            for op in program.all_ops():
+                scoped = [c for c in domains[op.name] if topo and c.topology == topo] or list(
+                    domains[op.name]
+                )
+                fallback[op.name] = min(
+                    scoped, key=lambda c: (c.sram_pages, c.cp_us(), c.name)
+                ).name
+            for node in program.nodes:
+                if isinstance(node, Fold):
+                    _apply_carry_preference(node, fallback, domains, machine)
+            tl, _, errs = replay_program_primal(program, fallback, domains, machine)
+            if tl is not None and not errs:
+                combined_chosen = fallback
+                break
         if tl is None or errs:
             raise SsaError(f"hierarchical primal illegal for {program.name!r}: {'; '.join(errs)}")
-        combined_chosen = fallback
 
     outer_lb = max(outer_eng.values(), default=0.0)
     if len(regions) == 1 and regions[0].count == 1 and regions[0].kind != "window":

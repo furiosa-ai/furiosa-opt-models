@@ -9,8 +9,34 @@ from ...ir.program import Engine, FrozenMapping, Program, SsaError
 from ...machine.spec import Machine
 from ..proof.cert import LeafRecord, ProofCertificate
 from ..proof.replay import check_duplicate_names, replay_program_primal
+from ..space.bridge import price_bridge
 from ..space.cuts import CutCandidate, DominanceWitness
 from .dual import compute_duals
+
+
+def _topo_seeds(
+    op_names: Sequence[str], domains: Mapping[str, Sequence[CutCandidate]]
+) -> list[dict[str, str]]:
+    topos = sorted(
+        {c.topology for cs in domains.values() for c in cs if c.topology in ("TP4", "2xTP2", "EP4")}
+    )
+    out: list[dict[str, str]] = []
+    for topo in topos:
+        scoped = {
+            op: [c for c in domains[op] if c.topology == topo] or list(domains[op])
+            for op in op_names
+        }
+        out.append({op: min(scoped[op], key=lambda c: (c.cp_us(), c.name)).name for op in op_names})
+        out.append(
+            {op: min(scoped[op], key=lambda c: (c.total_us(), c.name)).name for op in op_names}
+        )
+        out.append(
+            {
+                op: min(scoped[op], key=lambda c: (c.sram_pages, c.cp_us(), c.name)).name
+                for op in op_names
+            }
+        )
+    return out
 
 
 def solve_flat_exact(
@@ -49,6 +75,7 @@ def solve_flat_exact(
         for op in op_names
     }
     seeds.append(low_sram_seed)
+    seeds.extend(_topo_seeds(op_names, domains))
 
     best_chosen: dict[str, str] | None = None
     best_ub = float("inf")
@@ -57,6 +84,33 @@ def solve_flat_exact(
         if tl is not None and not errs and tl.makespan_us < best_ub:
             best_ub = tl.makespan_us
             best_chosen = dict(seed)
+
+    idx_of = {op: i for i, op in enumerate(op_names)}
+    prod = {v: (idx_of[o.name], oi) for o in ops for oi, v in enumerate(o.outputs)}
+    infeas_edges: dict[str, list[tuple[int, dict[str, frozenset[str]]]]] = {}
+    for o in ops:
+        for pi, v in enumerate(o.inputs):
+            if v not in prod or prod[v][0] >= idx_of[o.name]:
+                continue
+            pd, po = prod[v]
+            u_cuts = {cu.out_cuts[po] for cu in domains[op_names[pd]] if po < len(cu.out_cuts)}
+            v_cuts = {cv.in_cuts[pi] for cv in domains[o.name] if pi < len(cv.in_cuts)}
+            bad_cut = {
+                uc: frozenset(vc for vc in v_cuts if price_bridge(uc, vc, machine) is None)
+                for uc in u_cuts
+            }
+            if any(bad_cut.values()):
+                bad_by_u = {
+                    cu.name: frozenset(
+                        cv.name
+                        for cv in domains[o.name]
+                        if pi < len(cv.in_cuts) and cv.in_cuts[pi] in bad_cut[cu.out_cuts[po]]
+                    )
+                    for cu in domains[op_names[pd]]
+                    if po < len(cu.out_cuts) and bad_cut[cu.out_cuts[po]]
+                }
+                if bad_by_u:
+                    infeas_edges.setdefault(o.name, []).append((pd, bad_by_u))
 
     # Precompute sound suffix lower bounds for each engine using exact dual adj_tables.
     eng_keys = (Engine.MAIN.value, Engine.DMA.value, Engine.COLLECTIVE.value)
@@ -117,7 +171,14 @@ def solve_flat_exact(
             continue
 
         op_k = op_names[depth]
+        bad_list = [
+            bm[prefix[pd][1]] for pd, bm in infeas_edges.get(op_k, ()) if prefix[pd][1] in bm
+        ]
         for cand in domains[op_k]:
+            child_pref = (*prefix, (op_k, cand.name))
+            if bad_list and any(cand.name in bs for bs in bad_list):
+                leaves.append(LeafRecord(child_pref, float("inf"), "infeasible"))
+                continue
             # Sound child LB from incremental engine adjusted costs + suffix min + base edge LB.
             n_m = pref_eng[0] + adj_tables[eng_keys[0]][op_k][cand.name]
             n_d = pref_eng[1] + adj_tables[eng_keys[1]][op_k][cand.name]
@@ -129,9 +190,7 @@ def solve_flat_exact(
                 n_c + suffix_min[eng_keys[2]][depth + 1] + base_edge_lb[eng_keys[2]],
             )
             tie += 1
-            heapq.heappush(
-                heap, (c_lb, -(depth + 1), tie, (*prefix, (op_k, cand.name)), (n_m, n_d, n_c))
-            )
+            heapq.heappush(heap, (c_lb, -(depth + 1), tie, child_pref, (n_m, n_d, n_c)))
 
     # Drain remaining frontier into leaves to guarantee 100% complete leaf cover!
     for node_lb, _, _, prefix, _ in heap:

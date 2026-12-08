@@ -143,6 +143,10 @@ class ShapeTemplate:
             elems *= max(1, size)
         return max(1, math.ceil(elems * dtype_bytes(self.dtype))) if self.dims else 0
 
+    @property
+    def chip(self) -> tuple[AxisCut, ...]:
+        return tuple(c for c in self.cuts if c.level == "chip")
+
     def canonical_key(self) -> tuple[Any, ...]:
         return (self.space, self.dtype, self.dims, self.cuts, self.active_slices, self.run_bytes)
 

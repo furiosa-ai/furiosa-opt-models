@@ -1,0 +1,184 @@
+"""Silicon-calibrated attention and indexer cut generator (BF16 PV vs 64-way FP8 PV PPC=2)."""
+
+from __future__ import annotations
+
+import math
+
+from ...ir.program import Engine, Op, Program, ShapeTemplate, Space
+from ...machine import laws
+from ...machine.spec import Machine
+from .cuts import CutCandidate, Step
+from .layout import infer_rows, make_tpl
+
+
+def _key_vrf_handoff_us(machine: Machine, restore_elems: int) -> float:
+    if restore_elems <= 0:
+        return 0.0
+    pass_elems = max(1, int(machine.slices_per_chip * machine.vrf_kib * 1024))
+    passes = max(1, math.ceil(restore_elems / pass_elems))
+    return passes * (machine.tu_start_us + machine.sync_us + machine.core_sync_us)
+
+
+def _mk(
+    name: str,
+    op: Op,
+    ic: tuple[ShapeTemplate, ...],
+    oc: tuple[ShapeTemplate, ...],
+    steps: tuple[Step, ...],
+    sram: int,
+    tile: tuple[int, int],
+) -> CutCandidate:
+    oi = max(0, len(steps) - 1)
+    return CutCandidate(
+        name,
+        op.name,
+        ic,
+        oc,
+        steps,
+        tuple(oi for _ in oc),
+        sram,
+        32.0,
+        8.0,
+        tile[0],
+        tile[1],
+        name,
+        "",
+    )
+
+
+def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...]:
+    """Generate silicon-calibrated attention/indexer cuts with random 512B gather & FP8 PV PPC=2."""
+    ins = [prog.tensors.get(v) for v in op.inputs]
+    outs = [prog.tensors.get(v) for v in op.outputs]
+    ip = tuple(range(len(op.inputs)))
+    o_t = outs[0] if outs else None
+    rows = infer_rows(o_t or (ins[0] if ins else None))
+    kv_b = sum(t.nbytes for t in ins if t and t.space == Space.HBM)
+    ops_c = o_t.macs if (o_t and o_t.macs > 0) else max(1, rows * 4096 * 512)
+    rest = o_t.restore_elems if o_t else 0
+    is_rand = bool(op.attrs.get("random_512b", True))
+    is_idx = bool(o_t and o_t.dtype in ("i32", "u32", "int32"))
+    ic = tuple(make_tpl(t, Space.HBM if (t and t.space == Space.HBM) else Space.DM) for t in ins)
+    vrf_ho = _key_vrf_handoff_us(m, rest)
+    res: list[CutCandidate] = []
+
+    for tr in (32, 64):
+        w = max(1, math.ceil(rows / tr))
+        du = laws.gather(m, kv_b, rows, trusted=True, random_512b=is_rand) if kv_b > 0 else 0.0
+        for sp in (Space.DM, Space.HBM):
+            oc = tuple(make_tpl(t, sp) for t in outs) or (make_tpl(None, sp),)
+            su = (
+                laws.store(m, o_t.nbytes, 256, active_slices=512)
+                if (sp == Space.HBM and o_t and o_t.nbytes > 0)
+                else 0.0
+            )
+            if is_idx:
+                mu = (
+                    laws.mac(m, ops_c, fp8=bool(o_t and o_t.fp8), tu_cmds=w)
+                    + laws.fp4_restore(m, rest)
+                    + vrf_ho
+                )
+                st = [Step("kv_gather", Engine.DMA, du, (), ip, hbm_bytes=kv_b)] if du > 0 else []
+                st.append(Step("attend_idx", Engine.MAIN, mu, (0,) if st else (), ip))
+                if su > 0 and o_t:
+                    st.append(
+                        Step(
+                            "attend_store",
+                            Engine.DMA,
+                            su,
+                            (len(st) - 1,),
+                            (),
+                            hbm_bytes=o_t.nbytes,
+                        )
+                    )
+                res.append(
+                    _mk(
+                        f"attend_idx_t{tr}_{sp.lower()}",
+                        op,
+                        ic,
+                        oc,
+                        tuple(st),
+                        4,
+                        (min(rows, tr), 1),
+                    )
+                )
+                continue
+
+            qk_ops = ops_c // 2
+            pv_ops = ops_c - qk_ops
+            # 1. BF16 PV path with restore_v_bf16 + E2M1 key-restore VRF handoff.
+            mu_bf16 = (
+                laws.mac(m, qk_ops, fp8=bool(o_t and o_t.fp8), tu_cmds=w)
+                + laws.mac(m, pv_ops, fp8=False, tu_cmds=w)
+                + laws.fp4_restore(m, rest)
+                + vrf_ho
+            )
+            st_b = [Step("kv_gather", Engine.DMA, du, (), ip, hbm_bytes=kv_b)] if du > 0 else []
+            st_b.append(Step("attend_bf16_pv", Engine.MAIN, mu_bf16, (0,) if st_b else (), ip))
+            if su > 0 and o_t:
+                st_b.append(
+                    Step("attend_store", Engine.DMA, su, (len(st_b) - 1,), (), hbm_bytes=o_t.nbytes)
+                )
+            res.append(
+                _mk(
+                    f"attend_bf16_pv_t{tr}_{sp.lower()}",
+                    op,
+                    ic,
+                    oc,
+                    tuple(st_b),
+                    4,
+                    (min(rows, tr), 1),
+                )
+            )
+
+            # 2. Native 64-way FP8 PV + PPC=2 transpose_v_fp8 + rec[2] hoisted gather.
+            flits_w = max(1, math.ceil(max(kv_b, 4096) / (w * m.slices_per_chip * 8)))
+            tv_us = w * laws.transpose(
+                m, flits_w, 1, 1, inner_stride_bytes=512, fetch_bytes=8, ppc=2
+            )
+            mu_fp8 = (
+                laws.mac(m, qk_ops, fp8=True, tu_cmds=w)
+                + laws.mac(m, pv_ops, fp8=True, tu_cmds=w)
+                + tv_us
+                + vrf_ho
+            )
+            st_f: list[Step] = []
+            if du > 0 and w > 1:
+                pro_b = math.ceil(kv_b / w)
+                du_pro = laws.gather(
+                    m, pro_b, max(1, math.ceil(rows / w)), trusted=True, random_512b=is_rand
+                )
+                du_body = max(0.0, du - du_pro)
+                st_f.append(Step("kv_gather_pro", Engine.DMA, du_pro, (), ip, hbm_bytes=pro_b))
+                st_f.append(
+                    Step(
+                        "kv_gather_hoist",
+                        Engine.DMA,
+                        du_body,
+                        (0,),
+                        ip,
+                        hbm_bytes=max(0, kv_b - pro_b),
+                    )
+                )
+                st_f.append(Step("attend_fp8_body", Engine.MAIN, mu_fp8 * (w - 1) / w, (0,), ip))
+                st_f.append(Step("attend_fp8_tail", Engine.MAIN, mu_fp8 / w, (1, 2), ip))
+            else:
+                if du > 0:
+                    st_f.append(Step("kv_gather", Engine.DMA, du, (), ip, hbm_bytes=kv_b))
+                st_f.append(Step("attend_fp8_pv", Engine.MAIN, mu_fp8, (0,) if st_f else (), ip))
+            if su > 0 and o_t:
+                st_f.append(
+                    Step("attend_store", Engine.DMA, su, (len(st_f) - 1,), (), hbm_bytes=o_t.nbytes)
+                )
+            res.append(
+                _mk(
+                    f"attend_fp8_pv_ppc2_t{tr}_{sp.lower()}",
+                    op,
+                    ic,
+                    oc,
+                    tuple(st_f),
+                    6 if (du > 0 and w > 1) else 4,
+                    (min(rows, tr), 2 if w > 1 else 1),
+                )
+            )
+    return tuple(res)

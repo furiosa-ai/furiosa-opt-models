@@ -281,7 +281,11 @@ def collective_topology_us(
     if not to_hbm:
         return pcie_p2p(machine, payload_bytes * 2, to_hbm=False)
     if topology == "TP4":
-        return chip_reduce(machine, payload_bytes, 2, 2, scatter=False)
+        mib = payload_bytes / 1_048_576.0
+        lo = min(1.0, max(0.0, (mib - 0.5) * 2.0))
+        hi = min(1.0, max(0.0, mib - 1.0))
+        gbps = 22.3 + 6.2 * lo + 6.6 * hi
+        return 5.0 + (3.0 * payload_bytes) / (gbps * 1000.0)
     if topology == "2xTP2":
         return pcie_pair(machine, payload_bytes)
     if topology == "EP4":

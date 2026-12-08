@@ -115,3 +115,11 @@ def test_silicon_calibrated_512b_gather_bank_conflict_and_sub_strided_laws() -> 
     assert laws.broadcast(m, 100, 1, 1, mode="tiles", sub=True) > 3.5 * laws.broadcast(
         m, 100, 1, 1, mode="tiles"
     )
+
+    m4 = Machine(chips=4)
+    t_512k = laws.collective_topology_us(m4, 524_288, "TP4")
+    t_1m = laws.collective_topology_us(m4, 1_048_576, "TP4")
+    t_4m = laws.collective_topology_us(m4, 4_194_304, "TP4")
+    assert t_512k == pytest.approx(5.0 + 3 * 524_288 / 22_300.0)
+    assert t_1m == pytest.approx(5.0 + 3 * 1_048_576 / 28_500.0)
+    assert t_4m == pytest.approx(5.0 + 3 * 4_194_304 / 35_100.0)
