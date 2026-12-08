@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from conftest import leased_llm
 
 if TYPE_CHECKING:
     import torch
@@ -39,9 +40,7 @@ def adapter(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 @pytest.fixture(scope="module")
 def llm() -> Generator["LLM"]:
-    from vllm import LLM
-
-    llm = LLM(
+    with leased_llm(
         model=MODEL,
         runner="pooling",
         dtype="bfloat16",
@@ -50,9 +49,8 @@ def llm() -> Generator["LLM"]:
         max_loras=2,
         max_cpu_loras=2,
         max_lora_rank=32,
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    ) as llm:
+        yield llm
 
 
 def reference(adapter: Path | None) -> "torch.Tensor":

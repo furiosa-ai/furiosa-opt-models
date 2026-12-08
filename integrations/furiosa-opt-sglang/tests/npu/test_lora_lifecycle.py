@@ -93,7 +93,9 @@ def save(
             for parameter, value in model.named_parameters():
                 if ".lora_" in parameter:
                     _ = value.copy_(scale * torch.randn(value.shape, generator=generator))
-        model.save_pretrained(str(directory / name))
+        # Embeddings are not LoRA targets here. Skip PEFT's Hub config probe: NPU CI runs offline
+        # and promotes its warning about an unavailable config.json to an error.
+        model.save_pretrained(str(directory / name), save_embedding_layers=False)
     return {name: directory / name for name in forms}
 
 
