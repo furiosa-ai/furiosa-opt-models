@@ -147,7 +147,11 @@ class Sender:
                         case "fetch":
                             wire.send(connection, self._fetch(request))
                         case "release":
-                            with self._lock:
+                            # A consumer that declined may ask before the prompt reached here.
+                            with self._arrived:
+                                _ = self._arrived.wait_for(
+                                    lambda request=request: request in self._held, timeout=ARRIVAL
+                                )
                                 if self._held.pop(request, None) is not None:
                                     self._released.add(request)
                             wire.send(connection, {"kind": "released", "request": request})

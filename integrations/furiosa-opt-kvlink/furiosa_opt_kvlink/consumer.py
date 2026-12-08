@@ -80,11 +80,22 @@ class Fetch:
     """The request's blocks in position order, in each of vLLM's cache groups."""
 
 
+@dataclass(frozen=True)
+class Release:
+    """A prompt this instance takes from nowhere: its producer may free it."""
+
+    remote: str
+    host: str
+    port: int
+
+
 @dataclass
 class ConsumerMetadata(KVConnectorMetadata):
     """The prompts whose blocks vLLM assigned since the last step."""
 
     fetches: list[Fetch] = field(default_factory=list)
+    releases: list[Release] = field(default_factory=list)
+    """The prompts this instance takes from nowhere, whose producers may free them."""
 
 
 @dataclass
@@ -226,13 +237,14 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
             if (reach := window(group.kv_cache_spec)) is not None
         ]
         self._assigned: list[Fetch] = []
+        self._declined: list[Release] = []
         # What vLLM held of a request itself when it asked what the producer holds.
         self._local: dict[str, int] = {}
         self._layers: dict[int, torch.Tensor] = {}
         self._sessions: dict[tuple[str, int], Session] = {}
         self._codes: torch.Tensor | None = None
         # The loads a worker's thread runs, and what ended since the last step.
-        self._fetches: queue.SimpleQueue[Fetch | None] = queue.SimpleQueue()
+        self._fetches: queue.SimpleQueue[Fetch | Release | None] = queue.SimpleQueue()
         self._lock = threading.Lock()
         self._ended: set[str] = set()
         self._failed: set[str] = set()
@@ -246,17 +258,23 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[int | None, bool]:
         # vLLM computes the prompt's last position itself, once the load of the others ended.
         count = request.num_prompt_tokens - 1 - num_computed_tokens
-        if source(request) is None or count <= 0:
+        origin = source(request)
+        if origin is None:
             return 0, False
         held = (request.kv_transfer_params or {}).get("remote_held_from")
-        if (
+        uncovered = (
             isinstance(held, int)
-            and self._windows
+            and bool(self._windows)
             and held > max(0, request.num_prompt_tokens - min(self._windows))
-        ):
-            # The producer released what the last position's window still reads: this instance
-            # prefills the prompt itself.
-            logger.info("request %s: its producer holds too little of it", request.request_id)
+        )
+        if count <= 0 or uncovered:
+            # Nothing is loaded: vLLM holds the prompt itself, or the producer released what the
+            # last position's window still reads and this instance prefills the prompt. Either
+            # way the producer's blocks wait for no one.
+            logger.info("request %s: nothing is loaded from its producer", request.request_id)
+            self._declined.append(Release(*origin))
+            assert request.kv_transfer_params is not None
+            request.kv_transfer_params["do_remote_prefill"] = False
             return 0, False
         self._local[request.request_id] = num_computed_tokens
         return count, True
@@ -280,7 +298,8 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
     @override
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         fetches, self._assigned = self._assigned, []
-        return ConsumerMetadata(fetches)
+        declined, self._declined = self._declined, []
+        return ConsumerMetadata(fetches, declined)
 
     @override
     def request_finished(
@@ -310,16 +329,26 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: object) -> None:
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, ConsumerMetadata)
-        if metadata.fetches and self._thread is None:
+        if (metadata.fetches or metadata.releases) and self._thread is None:
             self._thread = threading.Thread(target=self._run, name="kvlink-loader", daemon=True)
             self._thread.start()
         for fetch in metadata.fetches:
             self._fetches.put(fetch)
+        for release in metadata.releases:
+            self._fetches.put(release)
 
     def _run(self) -> None:
         """Run the loads in the order vLLM assigned them, until `shutdown`."""
         while (fetch := self._fetches.get()) is not None:
             key = (fetch.host, fetch.port)
+            if isinstance(fetch, Release):
+                # Best effort: a producer that cannot be told frees the prompt at its lease's end.
+                try:
+                    _ = self._session(key).ask({"kind": "release", "request": fetch.remote})
+                except Exception:  # noqa: BLE001
+                    logger.warning("the producer at %s:%d was not told of a release", *key)
+                    self._drop(key)
+                continue
             try:
                 try:
                     self._pull(self._session(key), fetch)

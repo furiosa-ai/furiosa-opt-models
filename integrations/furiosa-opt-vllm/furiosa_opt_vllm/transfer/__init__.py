@@ -38,7 +38,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
-from furiosa_opt_vllm.transfer.receive import Load, Part, Receiver
+from furiosa_opt_vllm.transfer.receive import Load, Part, Receiver, Release
 from furiosa_opt_vllm.transfer.send import Held, Sender
 
 logger = init_logger("vllm.furiosa_opt_vllm.transfer")
@@ -63,6 +63,8 @@ class TransferMetadata(KVConnectorMetadata):
     loads: list[Load] = field(default_factory=list)
     held: list[Held] = field(default_factory=list)
     """The prompts that finished since the last step, which a producer serves from now on."""
+    releases: list[Release] = field(default_factory=list)
+    """The prompts this instance takes from nowhere, whose producers may free them."""
 
 
 def producer(request: Request) -> tuple[str, str, int] | None:
@@ -169,6 +171,7 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
         self._device: object = transfer.kv_connector_extra_config.get("rdma_device")
         self._timeout = float(transfer.kv_connector_extra_config.get("load_seconds", 30))
         self._assigned: list[Load] = []
+        self._declined: list[Release] = []
         self._receiver: Receiver | None = None
         # A producer's side channel, which names where consumers read finished prompts.
         extra = transfer.kv_connector_extra_config
@@ -224,14 +227,19 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
         # position before it: positions vLLM counts as computed set what a windowed group keeps,
         # and the last position still reads the block a whole prompt's window just left.
         count = request.num_prompt_tokens - 1 - num_computed_tokens
-        if producer(request) is None or count <= 0:
+        source = producer(request)
+        if source is None:
             return 0, False
-        if not covered(request, [reach for _, reach in self._groups]):
-            # The producer released what the last position's window still reads: the engine
-            # prefills the prompt itself.
-            logger.info("request %s: its producer holds too little of it", request.request_id)
-            return 0, False
-        return count, True
+        if count > 0 and covered(request, [reach for _, reach in self._groups]):
+            return count, True
+        # Nothing is loaded: vLLM holds the prompt itself, or the producer released what the
+        # last position's window still reads and the engine prefills the prompt. Either way the
+        # producer's blocks wait for no one.
+        logger.info("request %s: nothing is loaded from its producer", request.request_id)
+        self._declined.append(Release(*source))
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params["do_remote_prefill"] = False
+        return 0, False
 
     @override
     def update_state_after_alloc(
@@ -269,7 +277,8 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         loads, self._assigned = self._assigned, []
         held, self._finished = self._finished, []
-        return TransferMetadata(loads, held)
+        declined, self._declined = self._declined, []
+        return TransferMetadata(loads, held, declined)
 
     @override
     def request_finished(
@@ -316,6 +325,8 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
         assert isinstance(metadata, TransferMetadata)
         for load in metadata.loads:
             self.receiver.submit(load)
+        for release in metadata.releases:
+            self.receiver.release(release)
         if self._sender is not None:
             self._sender.hold(metadata.held)
 

@@ -346,9 +346,21 @@ class Server:
                 logger.info("kvlink consumer %s connected: %d cache groups", peer, len(targets))
                 while True:
                     message = wire.receive(connection)
-                    if message.get("kind") != "load":
-                        raise ValueError(f"unexpected message {message.get('kind')!r}")
-                    wire.send(connection, self._load(message, targets, stage, link, local))
+                    match message.get("kind"):
+                        case "load":
+                            wire.send(connection, self._load(message, targets, stage, link, local))
+                        case "release":
+                            # The consumer takes the prompt from nowhere: its blocks are free.
+                            request = str(message.get("request"))
+                            with self._arrived:
+                                _ = self._arrived.wait_for(
+                                    lambda request=request: request in self._held, timeout=ARRIVAL
+                                )
+                                if self._held.pop(request, None) is not None:
+                                    self._released.add(request)
+                            wire.send(connection, {"kind": "released", "request": request})
+                        case kind:
+                            raise ValueError(f"unexpected message {kind!r}")
         except ConnectionError:
             logger.info("kvlink consumer %s left", peer)
         except Exception:

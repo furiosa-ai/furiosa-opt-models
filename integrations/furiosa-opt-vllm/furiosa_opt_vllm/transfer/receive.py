@@ -50,6 +50,16 @@ class Load:
 
 
 @dataclass(frozen=True)
+class Release:
+    """A prompt this instance takes from nowhere: its producer may free it."""
+
+    remote: str
+    """The request as its producer names it."""
+    host: str
+    port: int
+
+
+@dataclass(frozen=True)
 class Part:
     """A load's blocks in one of vLLM's cache groups."""
 
@@ -158,6 +168,12 @@ class Session:
             case _:
                 raise ConnectionError("the producer answered another request")
 
+    def release(self, remote: str, timeout: float) -> None:
+        """Tell the producer that nothing reads the prompt of its request `remote`."""
+        self.channel.settimeout(timeout)
+        wire.send(self.channel, {"kind": "release", "request": remote})
+        _ = wire.receive(self.channel)
+
     def close(self) -> None:
         channel = getattr(self, "channel", None)
         if channel is not None:
@@ -205,7 +221,7 @@ class Receiver:
         self.scales: list[list[list[float]]] | None = None
         self._timeout = timeout
         self._sessions: dict[tuple[str, int], Session] = {}
-        self._loads: queue.SimpleQueue[Load | None] = queue.SimpleQueue()
+        self._loads: queue.SimpleQueue[Load | Release | None] = queue.SimpleQueue()
         self._lock = threading.Lock()
         self._loaded: set[str] = set()
         self._failed: set[str] = set()
@@ -215,6 +231,10 @@ class Receiver:
     def submit(self, load: Load) -> None:
         """Start `load`; `ended` reports it once."""
         self._loads.put(load)
+
+    def release(self, release: Release) -> None:
+        """Tell a producer, behind the loads already started, that its prompt is not read."""
+        self._loads.put(release)
 
     def ended(self) -> tuple[set[str], set[str]]:
         """The requests whose loads ended since the last call: those written, and those that
@@ -232,6 +252,14 @@ class Receiver:
     def _run(self) -> None:
         while (load := self._loads.get()) is not None:
             key = (load.host, load.port)
+            if isinstance(load, Release):
+                # Best effort: a producer that cannot be told frees the prompt at its lease's end.
+                try:
+                    self._session(key).release(load.remote, self._timeout)
+                except Exception:  # noqa: BLE001
+                    logger.warning("the producer at %s:%d was not told of a release", *key)
+                    self._drop(key)
+                continue
             try:
                 try:
                     self._session(key).load(load, self._timeout)
