@@ -281,6 +281,7 @@ def transformer_kwargs() -> dict[str, object]:
     }
 
 
+@pytest.mark.model("MiniMaxAI/MiniMax-H3")
 def test_transformer_converts_omni_metadata_to_typed_operands(
     transformer_kwargs: dict[str, object],
 ) -> None:
@@ -311,6 +312,7 @@ def test_transformer_converts_omni_metadata_to_typed_operands(
     assert (overridden["video_mask"], overridden["audio_mask"]) == ([True], [True])
 
 
+@pytest.mark.model("MiniMaxAI/MiniMax-H3")
 def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str, object]) -> None:
     import torch
 

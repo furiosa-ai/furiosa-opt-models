@@ -63,7 +63,8 @@ testpaths = ["integrations"]
 markers = [
     "cpu: runs without a framework installation or device",
     "feature(name, when='supported'): covers the named row of the serving feature support table",
-    "h3: opt-in MiniMax H3 tests enabled by --h3 PATH",
+    "model(name): covers model-specific behavior for the named checkpoint",
+    "local_checkpoint: requires a local checkpoint supplied with a test option",
 ]
 pythonpath = ["."]
 filterwarnings = [

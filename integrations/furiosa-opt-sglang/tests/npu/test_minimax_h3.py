@@ -7,7 +7,10 @@ import os
 import numpy as np
 import pytest
 
-pytestmark = pytest.mark.h3
+pytestmark = [
+    pytest.mark.model("MiniMaxAI/MiniMax-H3"),
+    pytest.mark.local_checkpoint,
+]
 
 
 def test_sglang_generates_t2va_on_four_rngd_chips(pytestconfig: pytest.Config) -> None:

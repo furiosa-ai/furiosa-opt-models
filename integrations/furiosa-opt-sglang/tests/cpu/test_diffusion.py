@@ -15,6 +15,8 @@ import torch
 
 from furiosa_opt_sglang.minimax_h3 import _EngineModule, validate_options
 
+pytestmark = pytest.mark.model("MiniMaxAI/MiniMax-H3")
+
 
 def test_external_model_package_routes_original_model_id() -> None:
     script = """
