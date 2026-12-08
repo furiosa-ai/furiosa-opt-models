@@ -38,7 +38,9 @@ ROOTS: Final[dict[str, Path]] = {
 class WitnessScanner:
     """AST scanner for static/dynamic feature-mark declarations in integration test files."""
 
-    SKIP_MARKS: Final = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.h3"})
+    SKIP_MARKS: Final = frozenset(
+        {"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.local_checkpoint"}
+    )
 
     @classmethod
     def scan(

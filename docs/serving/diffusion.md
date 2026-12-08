@@ -14,10 +14,14 @@ Each integration has an optional package extra. Install it from the linked guide
 
 The profile defines the supported checkpoint, task, input shape, and resource limits. Support for one profile does not imply support for every diffusion model or task that a framework can load.
 
+## TeaCache
+
+TeaCache reuses transformer residuals on selected denoising steps. vLLM-Omni selects it with its native `--cache-backend tea_cache` and `--cache-config` options; availability and thresholds depend on the supported model profile.
+
 ## Example: MiniMax H3 FL2VA
 
-MiniMax H3 FL2VA is the currently validated diffusion profile. It uses the framework integrations above and specifies the supported checkpoint revision, request shape, serving commands, and framework-specific limits.
-See [Test MiniMax H3](../develop/testing.md#test-minimax-h3) for engine tests and opt-in framework tests.
+MiniMax H3 FL2VA is the currently validated diffusion profile. It specifies the supported checkpoint revision, request shape, serving commands, model-specific tests, and framework limits.
+See [Testing and benchmarking](../develop/testing.md) for the general test workflow.
 
 ### Selected profile
 
@@ -56,7 +60,13 @@ Each framework uses one control worker to drive four selected chips; replace the
       --host 127.0.0.1 --port 8000
     ```
 
-    The command runs without TeaCache.
+    This example runs without TeaCache by default. The validated H3 setting is:
+
+    ```bash
+    --cache-backend tea_cache --cache-config '{"rel_l1_thresh": 0.17}'
+    ```
+
+    The engine retains H3 probe and residual rows; Omni applies the scalar policy and resets retained rows for each generation.
 
 === "SGLang Diffusion"
 
@@ -103,18 +113,6 @@ vLLM-Omni requires eager execution and `--trust-remote-code` to construct compon
 Its startup timeouts accommodate observed loading time; they are startup limits, not request latency targets.
 Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower disk; raise both timeouts there.
 
-### TeaCache
-
-To enable the H3 TeaCache policy, append these flags to the serving command:
-
-```bash
---cache-backend tea_cache --cache-config '{"rel_l1_thresh": 0.17}'
-```
-
-TeaCache reuses transformer residuals on selected denoising steps.
-The engine retains the probe and residual rows, while Omni applies the scalar policy.
-Each new generation resets the retained rows.
-
 ### Unsupported scope
 
 Only FL2VA text-to-video-and-audio requests without conditioning media are supported. Ref2VA, other H3 tasks, additional resolutions or media shapes, batching or concurrent requests, LoRA, and FastH3 adapter fusion are outside this profile.
@@ -125,7 +123,59 @@ vLLM-Omni refuses sleep/wake, framework weight offloading, quantization override
 The engine refuses KV-cache options, batch-invariant attention tiling, and partial-layer loading.
 Lifecycle support in other models does not establish H3 support.
 
-### Weights
+### Tests
+
+#### Engine tests
+
+The H3 kernel and composition tests use synthetic inputs and run in the normal models test suite on up to four RNGD chips.
+To run the four-chip attention and exchange case, make four free chips available before starting.
+
+```bash
+cargo furiosa-opt test -p furiosa-opt-models --release --lib \
+  ops::collective::prefix::tests::attention::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
+  -- --exact --test-threads 1
+```
+
+Use a host with four free chips and page-locked memory from `/dev/dma_heap/system` to run the full residency group.
+
+```bash
+cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
+  -- --test-threads 1
+```
+
+#### vLLM-Omni
+
+Install the `omni` extra and place private reference files in `MiniMaxAI--MiniMax-H3@42ed227/` under the references directory (default `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or pass `--references <dir>`).
+The tag directory contains `manifest.json`, `inputs.safetensors`, and `outputs.safetensors`.
+
+```bash
+FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
+python -m pytest --h3 /path/to/MiniMax-H3/FL2VA \
+  --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
+```
+
+`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference.
+It enters after text encoding and calls the Omni components directly.
+Text-encoder numerical comparison and HTTP serving measurements require separate runs.
+The same test file covers callback failure, cache recovery, and queued reset.
+The tests compare media in memory and fail if the local checkpoint or reference files are missing or incompatible.
+Keep reference files and test logs in private storage.
+
+#### SGLang Diffusion
+
+Install the `diffusion` extra and the system `ffmpeg` and `ffprobe` tools.
+The opt-in command uses the same local checkpoint and four-chip selection:
+
+```bash
+SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
+FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
+python -m pytest --h3 /path/to/MiniMax-H3/FL2VA \
+  integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
+```
+
+The ordinary plugin test command does not pass `--h3`; the H3 device test therefore remains opt-in, like the vLLM-Omni H3 tests.
+
+### Checkpoint access
 
 MiniMax H3 weights are not included.
 Obtain them from MiniMax under the [MiniMax H3 Community License and Acceptable Use Policy](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE).

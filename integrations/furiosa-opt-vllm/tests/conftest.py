@@ -103,18 +103,10 @@ JSON: Final = TypeAdapter[JsonValue](JsonValue)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    group = parser.getgroup("h3")
-    group.addoption(
+    parser.getgroup("model-specific tests").addoption(
         "--h3",
         metavar="PATH",
         help="run opt-in H3 tests with this local FL2VA checkpoint directory",
-    )
-
-
-def pytest_configure(config: pytest.Config) -> None:
-    config.addinivalue_line(
-        "markers",
-        "h3: requires --h3 PATH, four selected chips and private references",
     )
 
 
@@ -184,10 +176,12 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     FeatureTable.load("vLLM").mark(items)
-    disabled = pytest.mark.skip(reason="H3 tests require --h3 PATH")
+    skip = pytest.mark.skip(reason="H3 tests require --h3 PATH")
     for item in items:
-        if item.get_closest_marker("h3") is not None and not item.config.getoption("h3"):
-            item.add_marker(disabled)
+        if item.get_closest_marker("local_checkpoint") is not None and not item.config.getoption(
+            "h3"
+        ):
+            item.add_marker(skip)
 
 
 @pytest.hookimpl(wrapper=True)

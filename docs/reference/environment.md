@@ -16,4 +16,5 @@ Framework variables, such as vLLM's, keep their framework's meaning.
 
 ## Tests
 
-Model selection (`--all-models`), [reference outputs](../develop/testing.md#reference-outputs) (`--references`, defaulting to `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`), H3 tests (`--h3 PATH`), and the stub generator's formatter (`--ruff`) are CLI options rather than environment variables.
+Pytest options select test coverage (`--all-models`), [reference output location](../develop/testing.md#reference-outputs) (`--references`, defaulting to `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`), and feature-specific inputs documented with each test.
+The stub generator's `--ruff` option formats generated stubs.
