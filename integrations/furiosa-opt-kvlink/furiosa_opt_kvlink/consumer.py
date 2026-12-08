@@ -1,0 +1,415 @@
+"""The consumer side of disaggregated prefill from an RNGD: a vLLM KV connector for a GPU instance
+that decodes a prompt an RNGD instance prefilled.
+
+- A request arrives with the `kv_transfer_params` its producer returned. The scheduler side
+  reports the prompt's positions but the last as loadable, which vLLM computes itself, and names
+  the blocks vLLM assigned them to the worker side.
+- The worker side asks the producer where the prompt's keys and values lie in its engine cache,
+  reads them over RDMA from device memory into a staging buffer in GPU memory, and moves them
+  from the engine's row format into vLLM's blocks before the step runs.
+
+The producer side is `furiosa_opt_vllm.transfer.RNGDTransferConnector` with `kv_role` of
+`kv_producer`. Select this side with::
+
+    --kv-transfer-config '{"kv_connector": "RNGDConsumerConnector",
+        "kv_connector_module_path": "furiosa_opt_kvlink.consumer", "kv_role": "kv_consumer"}'
+
+`kv_connector_extra_config` optionally takes `rdma_device` (default: the first RDMA device) and
+`load_seconds` (how long one read may take, default 30).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import socket
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, final
+
+import torch
+from typing_extensions import override
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorBase_V1,
+    KVConnectorMetadata,
+    KVConnectorRole,
+    SupportsHMA,
+)
+
+from furiosa_opt_kvlink import cuda, verbs, wire
+from furiosa_opt_kvlink.layout import Copy, Geometry, plan
+from furiosa_opt_kvlink.producer import Stage
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.forward_context import ForwardContext
+    from vllm.v1.attention.backend import AttentionMetadata
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.request import Request
+
+logger = logging.getLogger(__name__)
+
+VERSION = 2
+MTU = 4096
+# The ID of vLLM's null block, which stands for every block a windowed group released.
+NULL = 0
+
+
+def e4m3() -> torch.Tensor:
+    """The value of each E4M3 code, by code."""
+    codes = torch.arange(256)
+    sign = 1 - 2 * (codes >> 7).float()
+    exponent, mantissa = (codes >> 3) & 0xF, (codes & 0x7).float()
+    normal = (1 + mantissa / 8) * torch.exp2(exponent.float() - 7)
+    values = sign * torch.where(exponent == 0, mantissa / 8 * 2.0**-6, normal)
+    # The format's two NaN codes never leave a saturating encoder.
+    values[(exponent == 15) & (mantissa == 7)] = 0
+    return values
+
+
+@dataclass(frozen=True)
+class Fetch:
+    """A prompt to read: `positions` positions from `skip` on, into `blocks`."""
+
+    request: str
+    remote: str
+    host: str
+    port: int
+    skip: int
+    positions: int
+    blocks: list[list[int]]
+    """The request's blocks in position order, in each of vLLM's cache groups."""
+
+
+@dataclass
+class ConsumerMetadata(KVConnectorMetadata):
+    """The prompts whose blocks vLLM assigned since the last step."""
+
+    fetches: list[Fetch] = field(default_factory=list)
+
+
+@dataclass
+class Source:
+    """One cache group of a producer: where it lies and what its rows hold."""
+
+    geometry: Geometry
+    layers: list[int]
+    starts: list[int]
+    region: int
+    offset: int
+    element: str
+    """`bf16`, or `e4m3` for codes under each layer's `scales`."""
+    scales: list[list[float]]
+    """Each layer's key and value scale, for codes."""
+
+
+def source(request: Request) -> tuple[str, str, int] | None:
+    """The request and side channel of the producer that holds `request`'s prompt, if its
+    `kv_transfer_params` name one that still holds it."""
+    parameters = request.kv_transfer_params
+    if not parameters or not parameters.get("do_remote_prefill"):
+        return None
+    match parameters:
+        case {"remote_request_id": str(remote), "remote_host": str(host), "remote_port": int(port)}:
+            return remote, host, port
+        case _:
+            return None
+
+
+def layer_index(name: str) -> int:
+    numbers = re.findall(r"\d+", name)
+    if not numbers:
+        raise ValueError(f"cache layer {name!r} names no layer index")
+    return int(numbers[0])
+
+
+@final
+class Session:
+    """One producer: its side channel, the queue pair this side reads through and its staging."""
+
+    def __init__(self, host: str, port: int, device: str, gpu: torch.device, timeout: float) -> None:
+        self.link = verbs.Link(device, verbs.roce_v2(device))
+        self._gpu = gpu
+        self._stage: Stage | None = None
+        self._local: verbs.Region | None = None
+        try:
+            self.channel = socket.create_connection((host, port), timeout=timeout)
+            wire.send(
+                self.channel,
+                {
+                    "kind": "pull",
+                    "version": VERSION,
+                    "gid": self.link.address.gid,
+                    "queue": self.link.address.queue,
+                    "mtu": MTU,
+                },
+            )
+            answer = wire.receive(self.channel)
+            if answer.get("kind") != "hello":
+                raise ConnectionRefusedError(f"the producer refused: {answer.get('reason')}")
+            self.sources = [
+                Source(
+                    Geometry(
+                        layers=len(group["layers"]),
+                        layer_bytes=int(group["layer_bytes"]),
+                        page=int(group["page"]),
+                        block=int(group["block"]),
+                    ),
+                    [int(layer) for layer in group["layers"]],
+                    [int(start) for start in group["starts"]],
+                    int(group["region"]),
+                    int(group["offset"]),
+                    str(group.get("element", "bf16")),
+                    [[float(k), float(v)] for k, v in group.get("scales") or []],
+                )
+                for group in answer["groups"]  # pyright: ignore[reportGeneralTypeIssues]
+            ]
+            self.link.connect(verbs.Address(str(answer["gid"]), int(answer["queue"])), MTU)  # pyright: ignore[reportArgumentType]
+        except BaseException:
+            self.close()
+            raise
+
+    def stage(self, size: int) -> tuple[Stage, verbs.Region]:
+        """A registered staging buffer of at least `size` bytes."""
+        if self._stage is None or self._stage.size < size:
+            stage = Stage(self._gpu, size)
+            dmabuf = cuda.export(stage.device, stage.pointer, stage.size)
+            try:
+                self._local = self.link.register(dmabuf, stage.size)
+            finally:
+                os.close(dmabuf)
+            self._stage = stage
+        assert self._local is not None
+        return self._stage, self._local
+
+    def ask(self, message: wire.Message) -> wire.Message:
+        wire.send(self.channel, message)
+        return wire.receive(self.channel)
+
+    def close(self) -> None:
+        channel = getattr(self, "channel", None)
+        if channel is not None:
+            channel.close()
+        self.link.close()
+
+
+@final
+class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
+    """Loads a prompt's keys and values from the RNGD instance that prefilled it."""
+
+    def __init__(
+        self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig
+    ) -> None:
+        super().__init__(vllm_config, role, kv_cache_config)
+        transfer = vllm_config.kv_transfer_config
+        assert transfer is not None
+        extra: dict[str, Any] = transfer.kv_connector_extra_config
+        self._device: str | None = extra.get("rdma_device")
+        self._timeout = float(extra.get("load_seconds", 30))
+        # The model layers each of vLLM's cache groups holds, by index.
+        self._groups = [
+            [layer_index(name) for name in group.layer_names]
+            for group in kv_cache_config.kv_cache_groups
+        ]
+        self._assigned: list[Fetch] = []
+        # What vLLM held of a request itself when it asked what the producer holds.
+        self._local: dict[str, int] = {}
+        self._layers: dict[int, torch.Tensor] = {}
+        self._sessions: dict[tuple[str, int], Session] = {}
+        self._codes: torch.Tensor | None = None
+
+    # The scheduler side.
+
+    @override
+    def get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int | None, bool]:
+        # vLLM computes the prompt's last position itself, in the step that loads the others.
+        count = request.num_prompt_tokens - 1 - num_computed_tokens
+        if source(request) is None or count <= 0:
+            return 0, False
+        self._local[request.request_id] = num_computed_tokens
+        return count, False
+
+    @override
+    def update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ) -> None:
+        held = source(request)
+        skip = self._local.pop(request.request_id, 0)
+        if held is None or num_external_tokens <= 0:
+            return
+        remote, host, port = held
+        ids = [list(group) for group in blocks.get_block_ids()]
+        self._assigned.append(
+            Fetch(request.request_id, remote, host, port, skip, num_external_tokens, ids)
+        )
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params["do_remote_prefill"] = False
+
+    @override
+    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
+        fetches, self._assigned = self._assigned, []
+        return ConsumerMetadata(fetches)
+
+    @override
+    def request_finished(
+        self, request: Request, block_ids: list[int]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        return False, None
+
+    @override
+    def request_finished_all_groups(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        return False, None
+
+    # The worker side.
+
+    @override
+    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        self._layers = {layer_index(name): cache for name, cache in kv_caches.items()}
+        for name, cache in kv_caches.items():
+            if cache.dim() != 4 or cache.dtype != torch.bfloat16:
+                raise NotImplementedError(
+                    f"cache layer {name} is {tuple(cache.shape)} {cache.dtype}: the consumer fills "
+                    "BF16 layers of [blocks, heads, positions, key and value]"
+                )
+
+    @override
+    def start_load_kv(self, forward_context: ForwardContext, **kwargs: object) -> None:
+        metadata = self._get_connector_metadata()
+        assert isinstance(metadata, ConsumerMetadata)
+        for fetch in metadata.fetches:
+            key = (fetch.host, fetch.port)
+            try:
+                self._pull(self._session(key), fetch)
+            except ConnectionError:
+                # A producer that restarted left its session behind: one more try on a new one.
+                self._drop(key)
+                self._pull(self._session(key), fetch)
+
+    def _session(self, key: tuple[str, int]) -> Session:
+        session = self._sessions.get(key)
+        if session is None:
+            gpu = next(iter(self._layers.values())).device
+            device = self._device or verbs.first()
+            session = Session(*key, device, gpu, self._timeout)
+            self._sessions[key] = session
+        return session
+
+    def _drop(self, key: tuple[str, int]) -> None:
+        broken = self._sessions.pop(key, None)
+        if broken is not None:
+            broken.close()
+
+    def _pull(self, session: Session, fetch: Fetch) -> None:
+        """Read `fetch`'s positions from its producer into vLLM's blocks."""
+        started = time.perf_counter()
+        held = session.ask({"kind": "fetch", "request": fetch.remote})
+        if held.get("kind") != "held":
+            raise RuntimeError(f"the producer holds no prompt {fetch.remote}: {held.get('reason')}")
+        end = fetch.skip + fetch.positions
+        if end > int(held["positions"]):  # pyright: ignore[reportArgumentType]
+            raise ValueError(f"the producer holds {held['positions']} positions, not {end}")
+        parts: list[dict[str, Any]] = held["groups"]  # pyright: ignore[reportAssignmentType]
+        # Where each layer's blocks of the request start: a windowed group holds none before its
+        # window, on either side.
+        plans: list[tuple[Source, int, list[int], int, dict[int, int]]] = []
+        size = 0
+        for origin, part in zip(session.sources, parts, strict=True):
+            theirs, blocks = int(part["skip"]), [int(block) for block in part["blocks"]]
+            firsts: dict[int, int] = {}
+            for layer in origin.layers:
+                cache = self._layers[layer]
+                span = int(cache.shape[2])
+                ids = fetch.blocks[self._owner(layer)]
+                first, last = fetch.skip // span, -(-end // span)
+                while first < last - 1 and ids[first] == NULL:
+                    first += 1
+                firsts[layer] = max(first * span, theirs)
+            first = min(firsts.values())
+            plans.append((origin, first, blocks[(first - theirs) // origin.geometry.block :], size, firsts))
+            size += origin.geometry.layers * origin.geometry.stride(end - first)
+        stage, local = session.stage(size)
+        moved = 0
+        for origin, first, blocks, base, firsts in plans:
+            copies = [
+                Copy(copy.source + base, copy.target + origin.offset, copy.length)
+                for copy in plan(origin.geometry, blocks, end - first, origin.starts)
+            ]
+            moved += session.link.read(local, origin.region, copies, self._timeout)
+        for origin, first, _, base, firsts in plans:
+            count = end - first
+            stride = origin.geometry.stride(count)
+            for index, layer in enumerate(origin.layers):
+                cache = self._layers[layer]
+                _, heads, span, content = cache.shape
+                raw = stage._bytes[base + index * stride :][: count * origin.geometry.row]  # pyright: ignore[reportPrivateUsage]
+                rows = self._rows(raw, origin, index, (count, heads, content // 2))
+                begin = firsts[layer]
+                ids = fetch.blocks[self._owner(layer)][begin // span : -(-end // span)]
+                # Whole blocks of the request's own: the positions before its first held one and
+                # after its last are read by no row, or written by a later step.
+                pages = rows.new_zeros((len(ids) * span, 2, heads, content // 2))
+                lead = begin % span
+                pages[lead : lead + end - begin] = rows[begin - first :]
+                pages = pages.view(len(ids), span, 2, heads, content // 2).transpose(1, 3)
+                # [blocks, heads, key | value, block, head] -> [blocks, heads, block, key and value]
+                filled = torch.cat((pages[:, :, 0], pages[:, :, 1]), dim=-1)
+                cache[torch.tensor(ids, device=cache.device)] = filled
+        seconds = time.perf_counter() - started
+        _ = session.ask({"kind": "release", "request": fetch.remote})
+        logger.info(
+            "request %s: read %d positions (%.1f MB) from %s:%d in %.0f ms",
+            fetch.request, fetch.positions, moved / 1e6, fetch.host, fetch.port, seconds * 1e3,
+        )
+
+    def _owner(self, layer: int) -> int:
+        return next(index for index, held in enumerate(self._groups) if layer in held)
+
+    def _rows(
+        self, raw: torch.Tensor, origin: Source, index: int, shape: tuple[int, int, int]
+    ) -> torch.Tensor:
+        """`raw`, a layer's staged rows, as BF16 `[positions, key | value, heads, head]`."""
+        count, heads, width = shape
+        if origin.element == "bf16":
+            return raw.clone().view(torch.bfloat16).view(count, 2, heads, width)
+        if origin.element != "e4m3":
+            raise NotImplementedError(f"the producer caches {origin.element} rows")
+        if self._codes is None:
+            self._codes = e4m3().to(raw.device)
+        values = self._codes[raw.long()].view(count, 2, heads, width)
+        scales = torch.tensor(origin.scales[index], device=raw.device).view(1, 2, 1, 1)
+        return (values * scales).to(torch.bfloat16)
+
+    @override
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        pass
+
+    @override
+    def save_kv_layer(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        **kwargs: object,
+    ) -> None:
+        pass
+
+    @override
+    def wait_for_save(self) -> None:
+        pass
+
+    @override
+    def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str] | None, set[str] | None]:
+        return None, None
+
+    @override
+    def shutdown(self) -> None:
+        for session in self._sessions.values():
+            session.close()
+        self._sessions.clear()
