@@ -182,8 +182,10 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
         chip = current_platform.device_id_to_physical_device_id(0)
         device = None if self._device is None else str(self._device)
         self._receiver = Receiver(cache, chip, self._block, device, self._timeout)
+        # Either side of a transfer learns what the cache's rows hold.
+        element, scales = rows(self.kind, self._model, self._receiver)
+        self._receiver.element, self._receiver.scales = element, scales
         if self._producing:
-            element, scales = rows(self.kind, self._model, self._receiver)
             self._sender = Sender(
                 self._receiver.groups,
                 self._host,
@@ -206,8 +208,10 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
-        # vLLM computes the prompt's last position itself once the load ended.
-        count = request.num_prompt_tokens - num_computed_tokens
+        # vLLM computes the prompt's last position itself once the load ended. The load ends a
+        # position before it: positions vLLM counts as computed set what a windowed group keeps,
+        # and the last position still reads the block a whole prompt's window just left.
+        count = request.num_prompt_tokens - 1 - num_computed_tokens
         if producer(request) is None or count <= 0:
             return 0, False
         return count, True
@@ -224,7 +228,7 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
         assigned = blocks.get_block_ids()
         # The positions vLLM found in its own cache end at a block boundary; the load fills the
         # blocks after them.
-        prompt = request.num_prompt_tokens
+        prompt = request.num_prompt_tokens - 1
         skip = prompt - num_external_tokens
         last = -(-prompt // self._block)
         parts: list[Part] = []

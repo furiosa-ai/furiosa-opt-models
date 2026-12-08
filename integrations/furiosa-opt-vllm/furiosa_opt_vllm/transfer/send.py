@@ -176,6 +176,9 @@ class Sender:
             next(part for part in prompt.parts if part.layers <= set(group.layers))
             for group in self._groups
         ]
+        logger.info(
+            "request %s: %d positions held from %s", request, prompt.tokens, [p.skip for p in parts]
+        )
         return {
             "kind": "held",
             "request": request,

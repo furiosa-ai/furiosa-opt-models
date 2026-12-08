@@ -78,7 +78,15 @@ class Group:
 class Session:
     """One producer: its side channel and the queue pair it writes through."""
 
-    def __init__(self, host: str, port: int, device: str, groups: list[Group]) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        device: str,
+        groups: list[Group],
+        element: str = "bf16",
+        scales: list[list[list[float]]] | None = None,
+    ) -> None:
         self.groups = groups
         self.link = verbs.Link(device, verbs.roce_v2(device))
         try:
@@ -94,8 +102,10 @@ class Session:
                     ).remote,
                     "offset": group.exported.offset,
                     "window": group.window,
+                    "element": element,
+                    "scales": None if scales is None else scales[index],
                 }
-                for group in groups
+                for index, group in enumerate(groups)
             ]
             self.channel = socket.create_connection((host, port), timeout=10)
             wire.send(
@@ -190,6 +200,9 @@ class Receiver:
             )
         self._device = device or verbs.first()
         self.device = self._device
+        self.element = "bf16"
+        """What a row of the cache holds: `bf16`, or `e4m3` codes under `scales`."""
+        self.scales: list[list[list[float]]] | None = None
         self._timeout = timeout
         self._sessions: dict[tuple[str, int], Session] = {}
         self._loads: queue.SimpleQueue[Load | None] = queue.SimpleQueue()
@@ -241,7 +254,7 @@ class Receiver:
     def _session(self, key: tuple[str, int]) -> Session:
         session = self._sessions.get(key)
         if session is None:
-            session = Session(*key, self._device, self.groups)
+            session = Session(*key, self._device, self.groups, self.element, self.scales)
             self._sessions[key] = session
         return session
 
