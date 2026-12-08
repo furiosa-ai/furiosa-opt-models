@@ -23,7 +23,6 @@ long a finished prompt's blocks wait for their consumer, default 60).
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 import socket
@@ -40,6 +39,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     SupportsHMA,
 )
+from vllm.logger import init_logger
 from vllm.v1.request import RequestStatus
 
 from furiosa_opt_kvlink import codes, cuda, verbs, wire
@@ -54,7 +54,8 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
-logger = logging.getLogger(__name__)
+# vLLM writes the records of its own loggers, so a transfer is reported through one.
+logger = init_logger("vllm.furiosa_opt_kvlink.producer")
 
 VERSION = 2
 # Seconds a load waits for its prompt to reach the worker.
@@ -445,6 +446,10 @@ class Server:
         with self._lock:
             self._held.pop(request, None)
             self._released.add(request)
+        logger.info(
+            "request %s: wrote positions %d..%d (%.1f MB) in %.0f ms",
+            request, skip, end, moved / 1e6, seconds * 1e3,
+        )
         return {"kind": "done", "request": request, "bytes": moved, "seconds": seconds}
 
 

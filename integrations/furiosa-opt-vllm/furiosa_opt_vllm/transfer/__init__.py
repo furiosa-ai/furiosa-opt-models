@@ -261,6 +261,7 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
         self._assigned.append(
             Load(request.request_id, remote, host, port, skip, num_external_tokens, parts)
         )
+        logger.info("request %s: loads positions %d..%d", request.request_id, skip, prompt)
         assert request.kv_transfer_params is not None
         request.kv_transfer_params["do_remote_prefill"] = False
 

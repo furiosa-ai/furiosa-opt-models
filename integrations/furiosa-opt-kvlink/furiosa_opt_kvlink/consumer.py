@@ -17,12 +17,12 @@ The producer side is `furiosa_opt_vllm.transfer.RNGDTransferConnector` with `kv_
         "kv_connector_module_path": "furiosa_opt_kvlink.consumer", "kv_role": "kv_consumer"}'
 
 `kv_connector_extra_config` optionally takes `rdma_device` (default: the first RDMA device) and
-`load_seconds` (how long one read may take, default 30).
+`load_seconds` (how long one read may take, default 30). With `"kv_load_failure_policy":
+"recompute"` beside the connector a prompt whose load failed is prefilled here instead of failed.
 """
 
 from __future__ import annotations
 
-import logging
 import os
 import queue
 import re
@@ -38,8 +38,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorTransferResults,
     SupportsHMA,
 )
+
+from vllm.logger import init_logger
 
 from furiosa_opt_kvlink import codes, cuda, verbs, wire
 from furiosa_opt_kvlink.layout import Copy, Geometry, plan
@@ -54,7 +57,8 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
-logger = logging.getLogger(__name__)
+# vLLM writes the records of its own loggers, so a load is reported through one.
+logger = init_logger("vllm.furiosa_opt_kvlink.consumer")
 
 VERSION = 2
 MTU = 4096
@@ -231,8 +235,6 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
         self._fetches: queue.SimpleQueue[Fetch | None] = queue.SimpleQueue()
         self._lock = threading.Lock()
         self._ended: set[str] = set()
-        self._lost: set[int] = set()
-        # The requests whose loads failed, until their blocks were reported as lost.
         self._failed: set[str] = set()
         self._thread: threading.Thread | None = None
 
@@ -329,10 +331,6 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
                 logger.exception("request %s was not loaded from %s:%d", fetch.request, *key)
                 self._drop(key)
                 with self._lock:
-                    # vLLM recomputes what the request's blocks should have held.
-                    self._lost.update(
-                        block for group in fetch.blocks for block in group if block != NULL
-                    )
                     self._failed.add(fetch.request)
             else:
                 with self._lock:
@@ -379,7 +377,8 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
                 first, last = fetch.skip // span, -(-end // span)
                 while first < last - 1 and ids[first] == NULL:
                     first += 1
-                firsts[layer] = max(first * span, theirs)
+                # Not before what vLLM holds itself: a local hit may end inside a block.
+                firsts[layer] = max(first * span, fetch.skip, theirs)
             first = min(firsts.values())
             plans.append((origin, first, blocks[(first - theirs) // origin.geometry.block :], size, firsts))
             size += origin.geometry.layers * origin.geometry.stride(end - first)
@@ -401,20 +400,22 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
                 rows = self._rows(raw, origin, index, (count, heads, content // 2))
                 begin = firsts[layer]
                 ids = fetch.blocks[self._owner(layer)][begin // span : -(-end // span)]
-                # Whole blocks of the request's own: the positions before its first held one and
-                # after its last are read by no row, or written by a later step.
-                pages = rows.new_zeros((len(ids) * span, 2, heads, content // 2))
+                index = torch.tensor(ids, device=cache.device)
+                # The blocks as they are, so that only the loaded positions change: a block may
+                # hold positions of a local hit before them.
+                held = cache[index].view(len(ids), heads, span, 2, content // 2)
+                # [blocks, heads, block, key | value, head] -> [positions, key | value, heads, head]
+                pages = held.permute(0, 2, 3, 1, 4).reshape(len(ids) * span, 2, heads, content // 2)
                 lead = begin % span
                 pages[lead : lead + end - begin] = rows[begin - first :]
                 pages = pages.view(len(ids), span, 2, heads, content // 2).transpose(1, 3)
                 # [blocks, heads, key | value, block, head] -> [blocks, heads, block, key and value]
-                filled = torch.cat((pages[:, :, 0], pages[:, :, 1]), dim=-1)
-                cache[torch.tensor(ids, device=cache.device)] = filled
+                cache[index] = torch.cat((pages[:, :, 0], pages[:, :, 1]), dim=-1)
         seconds = time.perf_counter() - started
         _ = session.ask({"kind": "release", "request": fetch.remote})
         logger.info(
-            "request %s: read %d positions (%.1f MB) from %s:%d in %.0f ms",
-            fetch.request, fetch.positions, moved / 1e6, fetch.host, fetch.port, seconds * 1e3,
+            "request %s: read positions %d..%d (%.1f MB) from %s:%d in %.0f ms",
+            fetch.request, fetch.skip, end, moved / 1e6, fetch.host, fetch.port, seconds * 1e3,
         )
 
     def _owner(self, layer: int) -> int:
@@ -455,19 +456,18 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
 
     @override
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str] | None, set[str] | None]:
-        with self._lock:
-            ended, self._ended = self._ended, set()
-        return None, ended or None
+        results = self.get_transfer_results(finished_req_ids)
+        return None, results.finished_recving or None
 
     @override
-    def get_block_ids_with_load_errors(self) -> set[int]:
-        # A failed load's blocks are reported no later than its request is as ended: the request
-        # ends its wait only once they were.
+    def get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorTransferResults:
+        # A failed load ends its request's wait too, by name: a model's cache groups number
+        # their blocks each on their own, so lost blocks would name no request. The failure
+        # policy then decides; under `recompute` vLLM prefills the prompt itself.
         with self._lock:
-            lost, self._lost = self._lost, set()
-            self._ended |= self._failed
-            self._failed = set()
-        return lost
+            ended, self._ended = self._ended, set()
+            failed, self._failed = self._failed, set()
+        return KVConnectorTransferResults(finished_recving=ended | failed, failed_recving=failed)
 
     @override
     def shutdown(self) -> None:
