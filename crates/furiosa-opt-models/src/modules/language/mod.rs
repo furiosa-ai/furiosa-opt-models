@@ -38,20 +38,6 @@ impl<R, Tokens, Cache, Chips: M> Input<R, Tokens, Cache, Chips> {
     }
 }
 
-/// What a call's leaves read: the context its preparation computed and its tokens.
-pub struct Call<'c, C, T> {
-    pub(crate) context: &'c C,
-    pub(crate) tokens: &'c T,
-}
-
-impl<C, T> Clone for Call<'_, C, T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<C, T> Copy for Call<'_, C, T> {}
-
 /// The iterations of a loop: one body for every iteration, each followed by its own norm.
 #[derive(DeviceSend)]
 pub struct Loop<Body, Norms> {

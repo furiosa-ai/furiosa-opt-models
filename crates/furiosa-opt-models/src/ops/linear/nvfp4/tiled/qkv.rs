@@ -57,14 +57,6 @@ pub(crate) struct Weight<H: AxisName, O: AxisName> {
     restored: Restored<H, O>,
 }
 type Restored<H, O> = DmTensor<bf16, Chip, Cl, Sl<H>, m![O % (O / 8), H % 64]>;
-impl<H: AxisName, O: AxisName> Weight<H, O> {
-    pub(crate) fn empty() -> Self {
-        Self {
-            packed: (DmTensor::new(), DmTensor::new()),
-            restored: DmTensor::new(),
-        }
-    }
-}
 type Input<H, R, const W: usize> = DmTensor<bf16, Chip, Cl, Sl<H>, m![R % { W }, H % 64]>;
 type Operand<H, R, const W: usize> =
     TrfTensor<bf16, Chip, Cl, Sl<H>, m![R % 8], m![R % { W } / 8, H % 64]>;
