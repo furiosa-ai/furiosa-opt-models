@@ -29,186 +29,6 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
     }
 }
 
-/// The down projection of the live waves' products into the first `rows` rows' partial sums, a
-/// pair of waves' TRF fill one pair ahead.
-pub(super) struct Project;
-
-impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
-        (
-            &'a Down<Hidden, Intermediate>,
-            &'a Activation<Hidden, Intermediate, Rows>,
-        ),
-        (usize, usize),
-    )> for Project
-{
-    type Output = Partial<Hidden, Intermediate, Rows>;
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        ((weight, product), (live, rows)): (
-            (
-                &'a Down<Hidden, Intermediate>,
-                &'a Activation<Hidden, Intermediate, Rows>,
-            ),
-            (usize, usize),
-        ),
-    ) -> Self::Output {
-        const { assert!(Hidden::SIZE / 16 == 256, "written for 16-output slices") };
-        type Batch<Rows> = m![Rows = { WAVE }];
-        let down_lanes = |context: &mut Device,
-                          product: DmTensorView<
-            '_,
-            f8e4m3,
-            Chip,
-            Cluster<Intermediate>,
-            DownSlice<Hidden, Intermediate>,
-            m![Rows = { WAVE }, Intermediate % 64],
-        >,
-                          quarters: usize|
-         -> Operand<Hidden, Intermediate, Rows, Batch<Rows>, WAVE> {
-            context
-                .sub
-                .begin(product)
-                .fetch::<m![
-                    { RowLanes<Rows> },
-                    { Batch<Rows> } % { WAVE } / 32,
-                    { Batch<Rows> } / { WAVE },
-                    Rows % 32 / 8,
-                    Intermediate % 64 / 32
-                ], m![Intermediate % 32]>()
-                .collect::<m![
-                    { RowLanes<Rows> },
-                    { Batch<Rows> } % { WAVE } / 32,
-                    { Batch<Rows> } / { WAVE },
-                    Rows % 32 / 8,
-                    Intermediate % 64 / 32
-                ], m![Intermediate % 32]>()
-                .to_trf_prefix::<m![{ Batch<Rows> } % { WAVE } / 32], _, _>(quarters)
-        };
-        let project = |context: &mut Device,
-                       (weight, lanes): (
-            &Down<Hidden, Intermediate>,
-            &Operand<Hidden, Intermediate, Rows, Batch<Rows>, WAVE>,
-        ),
-                       (output, quarters): (
-            DmTensorViewMut<
-                '_,
-                bf16,
-                Chip,
-                Cluster<Intermediate>,
-                m![Hidden / 16],
-                m![Rows = { WAVE } #{!} Rows, Hidden % 16],
-            >,
-            usize,
-        )| {
-            context
-                .main
-                .begin(weight.view())
-                .fetch::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % (Hidden / 8) / 32,
-                    Hidden % 4,
-                    Intermediate % 64 / 32
-                ], m![Hidden % 32 / 16, Intermediate % 32]>()
-                .collect::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % (Hidden / 8) / 32,
-                    Hidden % 4,
-                    Intermediate % 64 / 32,
-                    Hidden % 32 / 16
-                ], m![Intermediate % 32]>()
-                .contract_outer::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % (Hidden / 8) / 32,
-                    Hidden % 4,
-                    Intermediate % 64 / 32,
-                    Rows % 32 / 8
-                ], m![Hidden % 32 / 16, Intermediate % 32], _, _, _>(lanes)
-                .contract_packet::<m![Hidden % 32 / 16]>()
-                .contract_time::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % (Hidden / 8) / 32,
-                    Hidden % 4,
-                    Rows % 32 / 8
-                ]>()
-                .contract_lane::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % (Hidden / 8) / 32,
-                    Hidden % 4,
-                    Rows % 32 / 8,
-                    Hidden % 32 / 16
-                ], m![{ RowLanes<Rows> } # 8]>(LaneMode::Interleaved)
-                .vector_init()
-                .vector_inter_slice_reduce::<m![Hidden / 16], m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % 4,
-                    Rows % 32 / 8
-                ]>(InterSliceReduceOpF32::Add)
-                .vector_final()
-                .cast::<bf16, m![{ RowLanes<Rows> } # 16]>()
-                .transpose::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Rows % 32
-                ], m![Hidden % 4 # 16]>()
-                .commit_trim::<m![Hidden % 4]>()
-                .commit_prefix::<m![{ Batch<Rows> } % { WAVE } / 32], _, _>(output, quarters);
-        };
-        let mut output: Partial<Hidden, Intermediate, Rows> = DmTensor::new();
-        let quarters = (rows + 31) / 32;
-        let mut lanes = down_lanes(
-            context,
-            product
-                .view()
-                .tile::<m![Rows], WAVE, m![Rows = { WAVE } # Rows, Intermediate % 64]>(0)
-                .unpad::<m![Rows = { WAVE }, Intermediate % 64]>(),
-            quarters,
-        );
-        for pair in 0..(live + 1) / 2 {
-            let upcoming = (pair + 1) % (Rows::SIZE / WAVE);
-            let next = down_lanes(
-                context,
-                product
-                    .view()
-                    .tile::<m![Rows], WAVE, m![Rows = { WAVE } # Rows, Intermediate % 64]>(
-                        upcoming * WAVE,
-                    )
-                    .unpad::<m![Rows = { WAVE }, Intermediate % 64]>(),
-                quarters - WAVE / 32 * (pair + 1),
-            );
-            project(
-                context,
-                (weight, &lanes),
-                (
-                    output
-                        .view_mut()
-                        .tile::<m![Rows], WAVE, m![Rows = { WAVE } #{!} Rows, Hidden % 16]>(
-                            pair * WAVE,
-                        ),
-                    quarters - WAVE / 32 * pair,
-                ),
-            );
-            lanes = next;
-        }
-        output
-    }
-}
-
 pub(super) type ChannelScales<Hidden, Intermediate> =
     VrfTensor<f32, Chip, Cluster<Intermediate>, m![Hidden / 16], m![Hidden % 16]>;
 
@@ -804,35 +624,21 @@ fn projected<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>(
                 (&product, rows, (&mut activation, &mut scale)),
             );
         }
-        let projected = Project.forward(&mut *context, ((weight, &activation), (live, rows)));
+        let projected = channel_down::project::<Hidden, Intermediate, Rows, 64, WAVE, 4>(
+            context,
+            &weight.view(),
+            &activation.view(),
+            rows,
+            None,
+        );
         let row = FetchScales.forward(&mut *context, &scale);
         Rescale::<Rows>(PhantomData).forward(&mut *context, (&projected, (&row, &channels), groups))
-    };
-    let add = |context: &mut Device,
-               (left, right): (
-        &Partial<Hidden, Intermediate, Rows>,
-        &Partial<Hidden, Intermediate, Rows>,
-    )|
-     -> Partial<Hidden, Intermediate, Rows> {
-        let mut sums = Partial::<Hidden, Intermediate, Rows>::new();
-        Add::of::<
-            m![{ Groups<Rows> }],
-            m![{ RowLanes<Rows> }, Hidden % 16 / 8],
-            m![Hidden % 8],
-            Term,
-            _,
-            _,
-            _,
-            _,
-        >(&mut *context, (left, right))
-        .commit_prefix::<m![{ Groups<Rows> }], _, _>(sums.view_mut(), groups);
-        sums
     };
     let d0 = project(context, (first, input0));
     let third = third(&mut *context);
     let d1 = project(context, (&second, input1));
-    let sums = add(context, (&d0, &d1));
+    let sums = channel_down::add(context, &d0, &d1, rows);
     let d2 = project(context, (&third, input2));
-    let partial = add(context, (&sums, &d2));
+    let partial = channel_down::add(context, &sums, &d2, rows);
     Exchange::new(context, partial, rows)
 }

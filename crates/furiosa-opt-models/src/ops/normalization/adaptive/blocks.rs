@@ -11,14 +11,13 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::rows::Narrow;
-use super::rows::Wide;
+use super::rows::{Narrow, Wide};
+use super::{feature_vrf, modulated_gain, norm_pairs, table_row};
 use crate::Op;
-use crate::ops::index::packed::{Group, Join, Packed, Rows, Table};
+use crate::ops::index::packed::{Join, Packed, Rows, Table};
 use crate::ops::normalization::{self, Root, Squares};
 use crate::specialize::diffusion::Run;
 
-/// Rows of a block of packed rows: 512 when the rows come in whole 512-row blocks, else 256.
 #[derive(Clone, Debug)]
 pub(crate) struct Block<R>(PhantomData<R>);
 
@@ -35,7 +34,6 @@ impl<R: AxisName> AxisName for Block<R> {
     };
 }
 
-/// Rows a cluster holds of a block.
 #[derive(Clone, Debug)]
 pub(crate) struct Halves<R>(PhantomData<R>);
 
@@ -44,7 +42,6 @@ impl<R: AxisName> AxisName for Halves<R> {
     const SIZE: usize = Block::<R>::SIZE / 2;
 }
 
-/// Rows a slice holds of a block.
 #[derive(Clone, Debug)]
 pub(crate) struct Lanes<R>(PhantomData<R>);
 
@@ -53,7 +50,6 @@ impl<R: AxisName> AxisName for Lanes<R> {
     const SIZE: usize = Block::<R>::SIZE / 64;
 }
 
-/// The blocks of the rows, in row order.
 #[derive(Clone, Debug)]
 pub(crate) struct Blocks<R>(PhantomData<R>);
 
@@ -76,7 +72,6 @@ type Feature<R, W, X> = DmTensor<bf16, X, Half<R>, Slices<R, W>, m![W % ({ E<W> 
 type Operand<R, W, X> = VrfTensor<f32, X, Half<R>, Slices<R, W>, m![W % ({ E<W> })]>;
 type RowOperand<R, W, X> =
     VrfTensor<f32, X, Half<R>, Slices<R, W>, m![{ Bk<R> } % ({ Ln<R> }), 1 # 8]>;
-/// How a slice's rows of a block move through a norm's statistic pass.
 type BlockLanes<R, W> = normalization::Lanes<
     m![{ Bk<R> } % ({ Ln<R> }), W % ({ E<W> }) / 8],
     m![W % 8],
@@ -84,46 +79,12 @@ type BlockLanes<R, W> = normalization::Lanes<
     m![W % 4],
 >;
 
-/// A span `(first strip, strips, table row)` as its strips before the first whole block, the
-/// whole blocks, and the strips after, each `(first, count)`.
 impl<R: AxisName> Block<R> {
     pub(crate) const fn new() -> Self {
         Self(PhantomData)
     }
-    /// Every span's three regions, each `(first, count, table row)`, in packing order.
-    pub(crate) const fn plan(
-        spans: [(usize, usize, usize); 3],
-        edge: usize,
-    ) -> [[(usize, usize, usize); 3]; 3] {
-        let mut plan = [[(0, 0, 0); 3]; 3];
-        let mut span = 0;
-        while span < 3 {
-            let regions = {
-                let (first, strips, _) = spans[span];
-                let each = Self::SIZE / edge;
-                let end = first + strips;
-                let (start, stop) = (first.div_ceil(each), end / each);
-                if stop <= start {
-                    [(first, strips), (0, 0), (end, 0)]
-                } else {
-                    [
-                        (first, each * start - first),
-                        (start, stop - start),
-                        (each * stop, end - each * stop),
-                    ]
-                }
-            };
-            let mut region = 0;
-            while region < 3 {
-                plan[span][region] = (regions[region].0, regions[region].1, spans[span].2);
-                region += 1;
-            }
-            span += 1;
-        }
-        plan
-    }
 
-    pub(crate) const fn plan_live(
+    pub(crate) const fn plan(
         spans: [(usize, usize, usize); 3],
         edge: usize,
     ) -> [[(usize, usize, usize); 3]; 3] {
@@ -135,7 +96,7 @@ impl<R: AxisName> Block<R> {
     }
 
     // Construct each fixed-size result directly: device MIR cannot write through a runtime
-    // index into the nested plan array. The partition arithmetic is also used at const evaluation.
+    // index into the nested plan array.
     const fn span(
         (first, strips, table): (usize, usize, usize),
         edge: usize,
@@ -171,6 +132,7 @@ impl<R: AxisName, W: AxisName, X: M> Op<(&Rows<R, W, X>, usize, &mut Part<bf16, 
             .to_dm_view(&mut device.tdma, part.view_mut());
     }
 }
+
 impl<R: AxisName, W: AxisName, X: M> Op<(&Part<bf16, R, W, X>, &mut Rows<R, W, X>, usize)>
     for Block<R>
 {
@@ -189,6 +151,7 @@ impl<R: AxisName, W: AxisName, X: M> Op<(&Part<bf16, R, W, X>, &mut Rows<R, W, X
         );
     }
 }
+
 impl<R: AxisName, W: AxisName, X: M> Op<HbmTensorView<'_, bf16, X, m![W]>> for Block<R> {
     type Output = Operand<R, W, X>;
 
@@ -198,30 +161,10 @@ impl<R: AxisName, W: AxisName, X: M> Op<HbmTensorView<'_, bf16, X, m![W]>> for B
         vector: HbmTensorView<'_, bf16, X, m![W]>,
     ) -> Self::Output {
         let in_dm: Feature<R, W, X> = vector.to_dm(&mut device.tdma);
-        device
-            .sub
-            .begin(in_dm.view())
-            .fetch::<m![W % ({ E<W> }) / 8], m![W % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![W % ({ E<W> }) / 8], m![W % 8]>()
-            .to_vrf()
+        feature_vrf::<W, Run<W>, X, Half<R>, Slices<R, W>>(device, in_dm.view())
     }
 }
-impl<R: AxisName> Block<R> {
-    /// Table row `index`.
-    pub(crate) fn row<W: AxisName, X: M>(
-        table: &Table<W, X>,
-        index: usize,
-    ) -> HbmTensorView<'_, bf16, X, m![W]> {
-        // SAFETY: a table row is its features, contiguous.
-        unsafe {
-            table
-                .view()
-                .tile::<m![Group], 1, m![Group = 1 # Group, W]>(index)
-                .reshape::<X, m![W]>()
-        }
-    }
-}
+
 impl<R: AxisName, W: AxisName, X: M, const EPSILON: usize, G>
     Op<(&Part<bf16, R, W, X>, &super::AdaptiveRms<W, EPSILON, X, G>)> for Block<R>
 {
@@ -238,23 +181,17 @@ impl<R: AxisName, W: AxisName, X: M, const EPSILON: usize, G>
             Half<R>,
             m![{ Bk<R> } % ({ Hb<R> }) / ({ Ln<R> }), 8],
             m![{ Bk<R> } % ({ Ln<R> }), 1 # 8],
-        > =
-            Squares::<
-                BlockLanes<R, W>,
-                W,
-                m![{ Bk<R> } % ({ Ln<R> })],
-                m![W / ({ E<W> })],
-                EPSILON,
-            >::of(
-                &mut device.main,
-                part.view(),
-            )
+        > = Squares::<
+            BlockLanes<R, W>,
+            W,
+            m![{ Bk<R> } % ({ Ln<R> })],
+            m![W / ({ E<W> })],
+            EPSILON,
+        >::of(&mut device.main, part.view())
         .vector_inter_slice_reduce::<
             m![{ Bk<R> } % ({ Hb<R> }) / ({ Ln<R> }), 8],
             m![{ Bk<R> } % ({ Ln<R> })],
-        >(
-            InterSliceReduceOpF32::Add,
-        )
+        >(InterSliceReduceOpF32::Add)
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
@@ -269,6 +206,7 @@ impl<R: AxisName, W: AxisName, X: M, const EPSILON: usize, G>
         .to_vrf()
     }
 }
+
 impl<R: AxisName, W: AxisName, X: M>
     Op<(
         &Part<bf16, R, W, X>,
@@ -288,30 +226,28 @@ impl<R: AxisName, W: AxisName, X: M>
         ),
     ) {
         device
-        .main
-        .begin(part.view())
-        .fetch::<m![W % ({ E<W> }) / 8, { Bk<R> } % ({ Ln<R> })], m![W % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![W % ({ E<W> }) / 8, { Bk<R> } % ({ Ln<R> })], m![W % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![W % ({ E<W> }) / 8, { Bk<R> } % ({ Ln<R> }), W % 8 / 4 % 2],
-            m![W % 4],
-        >()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
-        .vector_fp_binary(FpBinaryOp::AddF, shift)
-        .vector_widen_concat::<m![W % ({ E<W> }) / 8, { Bk<R> } % ({ Ln<R> })], m![W % 8]>()
-        .vector_final()
-        .cast::<bf16, m![W % 8 # 16]>()
-        .commit_trim::<m![W % 8]>()
-        .commit_view(output.view_mut());
+            .main
+            .begin(part.view())
+            .fetch::<m![W % ({ E<W> }) / 8, { Bk<R> } % ({ Ln<R> })], m![W % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![W % ({ E<W> }) / 8, { Bk<R> } % ({ Ln<R> })], m![W % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![W % ({ E<W> }) / 8, { Bk<R> } % ({ Ln<R> }), W % 8 / 4 % 2],
+                m![W % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
+            .vector_fp_binary(FpBinaryOp::AddF, shift)
+            .vector_widen_concat::<m![W % ({ E<W> }) / 8, { Bk<R> } % ({ Ln<R> })], m![W % 8]>()
+            .vector_final()
+            .cast::<bf16, m![W % 8 # 16]>()
+            .commit_trim::<m![W % 8]>()
+            .commit_view(output.view_mut());
     }
 }
 
-/// Every span of a packed sequence, RMS-normalized with `weight` and modulated by its rows of
-/// `(shift, scale)`: its edge strips as strips, its whole blocks as blocks.
 impl<T: AxisName, A: AxisName, V: AxisName, Width: AxisName, Chips: M, const EPSILON: usize, G>
     Op<(
         &Rows<Packed<T, A, V>, Width, Chips>,
@@ -332,95 +268,13 @@ where
             &(Table<Width, Chips>, Table<Width, Chips>),
         ),
     ) {
-        let weight = self.weight.tensor();
-        // Each span's strips before its first whole block, its whole blocks, then its strips after;
-        // strips are 64 rows when every span comes in them, else 16.
         let plan = const {
             Block::<Packed<T, A, V>>::plan(Join::spans::<T, A, V>(), Packed::<T, A, V>::STRIP)
         };
-        #[unroll]
-        for span in 0..3 {
-            #[unroll]
-            for region in 0..3 {
-                let (first, count, index) = plan[span][region];
-                if count > 0 {
-                    if region == 1 {
-                        type R<T, A, V> = Packed<T, A, V>;
-                        type B<T, A, V> = Block<R<T, A, V>>;
-                        let (shift, scale) = tables;
-                        let gain = {
-                            let (weight, scale) = (weight.view(), B::<T, A, V>::row(scale, index));
-                            let weight = B::<T, A, V>::new().forward(&mut *device, weight);
-                            let scale: Feature<R<T, A, V>, Width, Chips> =
-                                scale.to_dm(&mut device.tdma);
-                            device.main.begin(scale.view())
-                                .fetch::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                                .fetch_cast::<f32>()
-                                .collect::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                                .vector_init()
-                                .vector_intra_slice_tag(TagMode::Zero)
-                                .vector_narrow_split::<
-                                    m![Width % ({ E<Width> }) / 8, Width % 8 / 4 % 2],
-                                    m![Width % 4],
-                                >()
-                                .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
-                                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
-                                .vector_widen_concat::<
-                                    m![Width % ({ E<Width> }) / 8],
-                                    m![Width % 8],
-                                >()
-                                .vector_final()
-                                .to_vrf(&mut device.sub)
-                        };
-                        let shift = B::<T, A, V>::new()
-                            .forward(&mut *device, B::<T, A, V>::row(shift, index));
-                        let last = first + count - 1;
-                        let (mut current, mut next): (
-                            Part<bf16, R<T, A, V>, Width, Chips>,
-                            Part<bf16, R<T, A, V>, Width, Chips>,
-                        ) = (DmTensor::new(), DmTensor::new());
-                        let (mut kept, mut held): (
-                            Part<bf16, R<T, A, V>, Width, Chips>,
-                            Part<bf16, R<T, A, V>, Width, Chips>,
-                        ) = (DmTensor::new(), DmTensor::new());
-                        B::<T, A, V>::new().forward(&mut *device, (input, first, &mut current));
-                        B::<T, A, V>::new()
-                            .forward(&mut *device, (input, (first + 1).min(last), &mut next));
-                        for pair in 0..(count + 1) / 2 {
-                            let at = first + 2 * pair;
-                            let inverse =
-                                B::<T, A, V>::new().forward(&mut *device, (&current, self));
-                            let following =
-                                B::<T, A, V>::new().forward(&mut *device, (&next, self));
-                            B::<T, A, V>::new().forward(
-                                &mut *device,
-                                (&current, (&inverse, &gain, &shift), &mut kept),
-                            );
-                            B::<T, A, V>::new()
-                                .forward(&mut *device, (input, (at + 2).min(last), &mut current));
-                            B::<T, A, V>::new().forward(&mut *device, (&kept, &mut *output, at));
-                            B::<T, A, V>::new().forward(
-                                &mut *device,
-                                (&next, (&following, &gain, &shift), &mut held),
-                            );
-                            B::<T, A, V>::new()
-                                .forward(&mut *device, (input, (at + 3).min(last), &mut next));
-                            B::<T, A, V>::new()
-                                .forward(&mut *device, (&held, &mut *output, (at + 1).min(last)));
-                        }
-                    } else if const { Packed::<T, A, V>::STRIP == 64 } {
-                        Wide::<Width>::new().forward(
-                            &mut *device,
-                            (input, &mut *output, self, tables, (first, count, index)),
-                        );
-                    } else {
-                        Narrow::<Width>::new().forward(
-                            &mut *device,
-                            (input, &mut *output, self, tables, (first, count, index)),
-                        );
-                    }
-                }
-            }
+        if const { Packed::<T, A, V>::STRIP == 64 } {
+            self.apply_spans::<Packed<T, A, V>, 64>(device, input, output, tables, plan);
+        } else {
+            self.apply_spans::<Packed<T, A, V>, 16>(device, input, output, tables, plan);
         }
     }
 }
@@ -430,7 +284,6 @@ impl<Width: AxisName, Chips: M, const EPSILON: usize, G>
 where
     G: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
 {
-    /// Execute a prepartitioned plan with the same block and strip arithmetic as static packing.
     pub(crate) fn apply_spans<R: AxisName, const EDGE: usize>(
         &self,
         device: &mut Device,
@@ -439,10 +292,9 @@ where
         tables: &(Table<Width, Chips>, Table<Width, Chips>),
         plan: [[(usize, usize, usize); 3]; 3],
     ) {
-        const {
-            assert!(EDGE == 16 || EDGE == 64);
-        }
+        const { assert!(EDGE == 16 || EDGE == 64) };
         let weight = self.weight.tensor();
+        let block = Block::<R>::new();
         #[unroll]
         for span in 0..3 {
             #[unroll]
@@ -451,63 +303,21 @@ where
                 if count > 0 {
                     if region == 1 {
                         let (shift, scale) = tables;
-                        let gain = {
-                            let (weight, scale) = (weight.view(), Block::<R>::row(scale, index));
-                            let weight = Block::<R>::new().forward(&mut *device, weight);
-                            let scale: Feature<R, Width, Chips> = scale.to_dm(&mut device.tdma);
-                            device.main.begin(scale.view())
-                                .fetch::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                                .fetch_cast::<f32>()
-                                .collect::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                                .vector_init()
-                                .vector_intra_slice_tag(TagMode::Zero)
-                                .vector_narrow_split::<
-                                    m![Width % ({ E<Width> }) / 8, Width % 8 / 4 % 2],
-                                    m![Width % 4],
-                                >()
-                                .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
-                                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
-                                .vector_widen_concat::<
-                                    m![Width % ({ E<Width> }) / 8],
-                                    m![Width % 8],
-                                >()
-                                .vector_final()
-                                .to_vrf(&mut device.sub)
-                        };
-                        let shift =
-                            Block::<R>::new().forward(&mut *device, Block::<R>::row(shift, index));
-                        let last = first + count - 1;
-                        let (mut current, mut next): (
-                            Part<bf16, R, Width, Chips>,
-                            Part<bf16, R, Width, Chips>,
-                        ) = (DmTensor::new(), DmTensor::new());
-                        let (mut kept, mut held): (
-                            Part<bf16, R, Width, Chips>,
-                            Part<bf16, R, Width, Chips>,
-                        ) = (DmTensor::new(), DmTensor::new());
-                        Block::<R>::new().forward(&mut *device, (input, first, &mut current));
-                        Block::<R>::new()
-                            .forward(&mut *device, (input, (first + 1).min(last), &mut next));
-                        for pair in 0..(count + 1) / 2 {
-                            let at = first + 2 * pair;
-                            let inverse = Block::<R>::new().forward(&mut *device, (&current, self));
-                            let following = Block::<R>::new().forward(&mut *device, (&next, self));
-                            Block::<R>::new().forward(
-                                &mut *device,
-                                (&current, (&inverse, &gain, &shift), &mut kept),
+                        let gain =
+                            modulated_gain::<Width, Run<Width>, Chips, Half<R>, Slices<R, Width>>(
+                                device,
+                                weight.view(),
+                                table_row(scale, index),
                             );
-                            Block::<R>::new()
-                                .forward(&mut *device, (input, (at + 2).min(last), &mut current));
-                            Block::<R>::new().forward(&mut *device, (&kept, &mut *output, at));
-                            Block::<R>::new().forward(
-                                &mut *device,
-                                (&next, (&following, &gain, &shift), &mut held),
-                            );
-                            Block::<R>::new()
-                                .forward(&mut *device, (input, (at + 3).min(last), &mut next));
-                            Block::<R>::new()
-                                .forward(&mut *device, (&held, &mut *output, (at + 1).min(last)));
-                        }
+                        let shift = block.forward(&mut *device, table_row(shift, index));
+                        norm_pairs(
+                            device,
+                            &block,
+                            (input, output),
+                            (self, &gain, &shift),
+                            (first, count),
+                            || Part::<bf16, R, Width, Chips>::new(),
+                        );
                     } else if const { EDGE == 64 } {
                         Wide::<Width>::new().forward(
                             &mut *device,
@@ -527,7 +337,6 @@ where
 
 axes![Term = 2];
 
-/// `bf16(x + gate * branch)` of a copied block into `output`, in one pass over both terms.
 impl<R: AxisName, W: AxisName, X: M>
     Op<(
         (&Part<bf16, R, W, X>, &Part<bf16, R, W, X>),
@@ -547,51 +356,35 @@ impl<R: AxisName, W: AxisName, X: M>
         ),
     ) {
         device
-        .main
-        .begin_interleaved::<Term, _, _, _, _, _>(input.view(), branch.view())
-        .fetch::<m![W % ({ E<W> }) / 64, { Bk<R> } % ({ Ln<R> }), Term, W % 64 / 8], m![W % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![W % ({ E<W> }) / 64, { Bk<R> } % ({ Ln<R> }), Term, W % 64 / 8], m![W % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<
-            Term,
-            m![W % ({ E<W> }) / 64, { Bk<R> } % ({ Ln<R> }), W % 64 / 8],
-        >()
-        .vector_narrow_split::<
-            m![W % ({ E<W> }) / 64, { Bk<R> } % ({ Ln<R> }), W % 64 / 4],
-            m![W % 4],
-        >()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), (), gate)
-        .vector_fp_zip(FpBinaryOp::AddF)
-        .vector_widen_concat::<
-            m![W % ({ E<W> }) / 64, { Bk<R> } % ({ Ln<R> }), W % 64 / 8],
-            m![W % 8],
-        >()
-        .vector_final()
-        .cast::<bf16, m![W % 8 # 16]>()
-        .commit_trim::<m![W % 8]>()
-        .commit_view(output.view_mut());
-    }
-}
-impl<R: AxisName, W: AxisName, X: M>
-    Op<(
-        (&Rows<R, W, X>, &Rows<R, W, X>),
-        usize,
-        &mut (Part<bf16, R, W, X>, Part<bf16, R, W, X>),
-    )> for Block<R>
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((input, branch), at, (rows, update)): (
-            (&Rows<R, W, X>, &Rows<R, W, X>),
-            usize,
-            &mut (Part<bf16, R, W, X>, Part<bf16, R, W, X>),
-        ),
-    ) {
-        self.forward(&mut *device, (input, at, rows));
-        self.forward(device, (branch, at, update));
+            .main
+            .begin_interleaved::<Term, _, _, _, _, _>(input.view(), branch.view())
+            .fetch::<
+                m![W % ({ E<W> }) / 64, { Bk<R> } % ({ Ln<R> }), Term, W % 64 / 8],
+                m![W % 8],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![W % ({ E<W> }) / 64, { Bk<R> } % ({ Ln<R> }), Term, W % 64 / 8],
+                m![W % 8],
+            >()
+            .vector_init()
+            .vector_intra_slice_unzip::<
+                Term,
+                m![W % ({ E<W> }) / 64, { Bk<R> } % ({ Ln<R> }), W % 64 / 8],
+            >()
+            .vector_narrow_split::<
+                m![W % ({ E<W> }) / 64, { Bk<R> } % ({ Ln<R> }), W % 64 / 4],
+                m![W % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), (), gate)
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<
+                m![W % ({ E<W> }) / 64, { Bk<R> } % ({ Ln<R> }), W % 64 / 8],
+                m![W % 8],
+            >()
+            .vector_final()
+            .cast::<bf16, m![W % 8 # 16]>()
+            .commit_trim::<m![W % 8]>()
+            .commit_view(output.view_mut());
     }
 }

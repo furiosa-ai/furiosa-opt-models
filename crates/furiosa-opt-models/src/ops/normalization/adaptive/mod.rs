@@ -6,7 +6,7 @@
 
 use crate::Op;
 use crate::load::Load;
-use crate::ops::index::packed::{Packed, Rows, Table};
+use crate::ops::index::packed::{Group, Packed, Rows, Table};
 use crate::ops::normalization::{Lanes, Root, Scale, Squares};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::residency::Residency;
@@ -259,6 +259,127 @@ where
             Strips::<R>::new().forward(&mut *device, (&modulated, &mut output, tile));
         }
         output
+    }
+}
+
+pub(crate) fn table_row<W: AxisName, X: M>(
+    table: &Table<W, X>,
+    index: usize,
+) -> HbmTensorView<'_, bf16, X, m![W]> {
+    // SAFETY: a table row is its features, contiguous.
+    unsafe {
+        table
+            .view()
+            .tile::<m![Group], 1, m![Group = 1 # Group, W]>(index)
+            .reshape::<X, m![W]>()
+    }
+}
+
+pub(super) fn feature_vrf<W: AxisName, E: AxisName, X: M, C: M, S: M>(
+    device: &mut Device,
+    in_dm: DmTensorView<'_, bf16, X, C, S, m![W % ({ Symbol<E> })]>,
+) -> VrfTensor<f32, X, C, S, m![W % ({ Symbol<E> })]> {
+    device
+        .sub
+        .begin(in_dm)
+        .fetch::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
+        .to_vrf()
+}
+
+pub(super) fn modulated_gain<W: AxisName, E: AxisName, X: M, C: M, S: M>(
+    device: &mut Device,
+    weight: HbmTensorView<'_, bf16, X, m![W]>,
+    scale: HbmTensorView<'_, bf16, X, m![W]>,
+) -> VrfTensor<f32, X, C, S, m![W % ({ Symbol<E> })]> {
+    let weight_dm: DmTensor<bf16, X, C, S, m![W % ({ Symbol<E> })]> =
+        weight.to_dm(&mut device.tdma);
+    let weight = feature_vrf::<W, E, X, C, S>(device, weight_dm.view());
+    let scale: DmTensor<bf16, X, C, S, m![W % ({ Symbol<E> })]> = scale.to_dm(&mut device.tdma);
+    device
+        .main
+        .begin(scale.view())
+        .fetch::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![W % ({ Symbol<E> }) / 8, W % 8 / 4 % 2], m![W % 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
+        .vector_widen_concat::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
+        .vector_final()
+        .to_vrf(&mut device.sub)
+}
+
+pub(super) fn norm_pairs<R, W, X, T, P, Inv, O, const EPSILON: usize, G>(
+    device: &mut Device,
+    tile: &T,
+    (input, output): (&Rows<R, W, X>, &mut Rows<R, W, X>),
+    (norm, gain, shift): (&AdaptiveRms<W, EPSILON, X, G>, &O, &O),
+    (first, count): (usize, usize),
+    mut alloc: impl FnMut() -> P,
+) where
+    R: AxisName,
+    W: AxisName,
+    X: M,
+    T: for<'a> Op<(&'a Rows<R, W, X>, usize, &'a mut P), Output = ()>
+        + for<'a> Op<(&'a P, &'a mut Rows<R, W, X>, usize), Output = ()>
+        + for<'a> Op<(&'a P, &'a AdaptiveRms<W, EPSILON, X, G>), Output = Inv>
+        + for<'a> Op<(&'a P, (&'a Inv, &'a O, &'a O), &'a mut P), Output = ()>,
+{
+    let last = first + count - 1;
+    let (mut current, mut next) = (alloc(), alloc());
+    let (mut kept, mut held) = (alloc(), alloc());
+    tile.forward(&mut *device, (input, first, &mut current));
+    tile.forward(&mut *device, (input, (first + 1).min(last), &mut next));
+    for pair in 0..(count + 1) / 2 {
+        let at = first + 2 * pair;
+        let inverse = tile.forward(&mut *device, (&current, norm));
+        let following = tile.forward(&mut *device, (&next, norm));
+        tile.forward(&mut *device, (&current, (&inverse, gain, shift), &mut kept));
+        tile.forward(&mut *device, (input, (at + 2).min(last), &mut current));
+        tile.forward(&mut *device, (&kept, &mut *output, at));
+        tile.forward(&mut *device, (&next, (&following, gain, shift), &mut held));
+        tile.forward(&mut *device, (input, (at + 3).min(last), &mut next));
+        tile.forward(&mut *device, (&held, &mut *output, (at + 1).min(last)));
+    }
+}
+
+pub(crate) fn gated_pairs<R, W, X, T, P, O>(
+    device: &mut Device,
+    tile: &T,
+    (input, branch, output): (&Rows<R, W, X>, &Rows<R, W, X>, &mut Rows<R, W, X>),
+    gate: &O,
+    (first, count): (usize, usize),
+    mut alloc: impl FnMut() -> P,
+) where
+    R: AxisName,
+    W: AxisName,
+    X: M,
+    T: for<'a> Op<(&'a Rows<R, W, X>, usize, &'a mut P), Output = ()>
+        + for<'a> Op<(&'a P, &'a mut Rows<R, W, X>, usize), Output = ()>
+        + for<'a> Op<((&'a P, &'a P), &'a O, &'a mut P), Output = ()>,
+{
+    let last = first + count - 1;
+    let mut current = (alloc(), alloc());
+    let mut next = (alloc(), alloc());
+    let (mut kept, mut held) = (alloc(), alloc());
+    tile.forward(&mut *device, (input, first, &mut current.0));
+    tile.forward(&mut *device, (branch, first, &mut current.1));
+    tile.forward(&mut *device, (input, (first + 1).min(last), &mut next.0));
+    tile.forward(&mut *device, (branch, (first + 1).min(last), &mut next.1));
+    for pair in 0..(count + 1) / 2 {
+        let at = first + 2 * pair;
+        tile.forward(&mut *device, ((&current.0, &current.1), gate, &mut kept));
+        tile.forward(&mut *device, (input, (at + 2).min(last), &mut current.0));
+        tile.forward(&mut *device, (branch, (at + 2).min(last), &mut current.1));
+        tile.forward(&mut *device, (&kept, &mut *output, at));
+        tile.forward(&mut *device, ((&next.0, &next.1), gate, &mut held));
+        tile.forward(&mut *device, (input, (at + 3).min(last), &mut next.0));
+        tile.forward(&mut *device, (branch, (at + 3).min(last), &mut next.1));
+        tile.forward(&mut *device, (&held, &mut *output, (at + 1).min(last)));
     }
 }
 

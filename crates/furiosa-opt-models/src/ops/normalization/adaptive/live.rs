@@ -45,7 +45,7 @@ where
             input,
             output,
             modulation,
-            Block::<R>::plan_live(plan.spans(), EDGE),
+            Block::<R>::plan(plan.spans(), EDGE),
         );
         clear_guards(device, output, plan);
     }
@@ -116,7 +116,7 @@ impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_ROWS: [usize
             branch,
             output,
             gate,
-            Block::<R>::plan_live(plan.spans(), EDGE),
+            Block::<R>::plan(plan.spans(), EDGE),
         );
         clear_guards(device, output, plan);
     }

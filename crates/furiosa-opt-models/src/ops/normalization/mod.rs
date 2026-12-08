@@ -104,6 +104,87 @@ pub(crate) type Tile<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = DmTen
     E,
 >;
 
+pub(super) fn tile_feature<R: AxisName, W: AxisName, const V: usize, Chips: M>(
+    device: &mut Device,
+    vector: &HbmTensor<bf16, Chips, m![W]>,
+) -> VrfTensor<
+    f32,
+    Chips,
+    m![R % ({ Symbol<TileRows<W, V>> }) / ({ Symbol<Lines<W, V>> })],
+    m![R % ({ Symbol<Lines<W, V>> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
+    TilePart<W, V>,
+> {
+    let in_dm: Tile<bf16, R, W, V, Chips> = vector.view().to_dm(&mut device.tdma);
+    device
+        .sub
+        .begin(in_dm.view())
+        .fetch::<m![{ TilePart<W, V> } / 16], m![W % 16]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ TilePart<W, V> } / 8], m![W % 8]>()
+        .to_vrf::<TilePart<W, V>>()
+}
+
+pub(super) fn tile_loop<D, R: AxisName, W: AxisName, const V: usize, Chips: M>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, m![R, W]>,
+    mut apply: impl FnMut(&mut Device, &Tile<D, R, W, V, Chips>, &mut Tile<bf16, R, W, V, Chips>),
+) -> HbmTensor<bf16, Chips, m![R, W]>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+{
+    type T<W, const V: usize> = Symbol<TileRows<W, V>>;
+    let tiles = const {
+        assert!(
+            R::SIZE.is_multiple_of(TileRows::<W, V>::SIZE),
+            "rows come in whole tiles"
+        );
+        R::SIZE / TileRows::<W, V>::SIZE
+    };
+    let to_dm = |device: &mut Device, at: usize, tile: &mut Tile<D, R, W, V, Chips>| {
+        input
+            .view()
+            .tile::<m![R / ({ T<W, V> })], 1, m![
+                R / ({ T<W, V> }) = 1 # (R / ({ T<W, V> })),
+                R % ({ T<W, V> }),
+                W
+            ]>(at)
+            .to_dm_view(&mut device.tdma, tile.view_mut());
+    };
+    let mut output = HbmTensor::new();
+    let mut store = |device: &mut Device, tile: &Tile<bf16, R, W, V, Chips>, at: usize| {
+        tile.view().to_hbm_view(
+            &mut device.tdma,
+            output.view_mut().tile::<m![R / ({ T<W, V> })], 1, m![
+                R / ({ T<W, V> }) = 1 #{!} (R / ({ T<W, V> })),
+                R % ({ T<W, V> }),
+                W
+            ]>(at),
+        );
+    };
+    let (mut first, mut second): (Tile<D, R, W, V, Chips>, Tile<D, R, W, V, Chips>) =
+        (DmTensor::new(), DmTensor::new());
+    let (mut kept, mut held): (Tile<bf16, R, W, V, Chips>, Tile<bf16, R, W, V, Chips>) =
+        (DmTensor::new(), DmTensor::new());
+    to_dm(&mut *device, 0, &mut first);
+    if const { R::SIZE / TileRows::<W, V>::SIZE > 1 } {
+        to_dm(&mut *device, 1, &mut second);
+    }
+    for pair in 0..tiles / 2 {
+        let at = 2 * pair;
+        apply(&mut *device, &first, &mut kept);
+        to_dm(&mut *device, (at + 2).min(tiles - 1), &mut first);
+        store(&mut *device, &kept, at);
+        apply(&mut *device, &second, &mut held);
+        to_dm(&mut *device, (at + 3).min(tiles - 1), &mut second);
+        store(&mut *device, &held, at + 1);
+    }
+    if const { R::SIZE / TileRows::<W, V>::SIZE % 2 == 1 } {
+        apply(&mut *device, &first, &mut kept);
+        store(&mut *device, &kept, tiles - 1);
+    }
+    output
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use furiosa_opt_std::prelude::*;

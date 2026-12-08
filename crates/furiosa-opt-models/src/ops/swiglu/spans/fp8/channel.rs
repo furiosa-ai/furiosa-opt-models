@@ -3,7 +3,7 @@
 //! stored separately. Runtime DMA never strides across a complete 224-feature owner.
 
 use super::*;
-use super::{channel_compute as compute, channel_down as down};
+use super::{channel_down as down, compute};
 use crate::ops::vector::{self, Quantization};
 use crate::tensor::form::fp8::{Channel, Rows as StoredRows};
 use crate::tensor::live::Live;
