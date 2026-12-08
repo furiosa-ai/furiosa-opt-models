@@ -30,6 +30,75 @@ def test_hierarchical_cache_requires_positive_page_size() -> None:
         _ = offload.pages(torch.empty(0, dtype=torch.int64), 0)
 
 
+def test_engine_cache_copy_uses_byte_slices(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import torch
+
+    import furiosa_opt_engine as engine
+    from furiosa_opt_sglang.cache import copy
+
+    class Transfer:
+        def wait(self) -> None:
+            pass
+
+    class HbmPage:
+        def __init__(self, offset: int) -> None:
+            self.offset = offset
+
+        def to_host(self, host) -> Transfer:
+            host.data[:] = bytes(len(host.data))
+            return Transfer()
+
+        def write(self, data: bytearray) -> None:
+            copied.append((self.offset, bytes(data)))
+
+    class HbmBuffer:
+        def slice(self, offset: int, size: int) -> HbmPage:
+            slices.append((offset, size))
+            return HbmPage(offset)
+
+    class HostBuffer:
+        def __init__(self, size: int) -> None:
+            self.data = bytearray(size)
+
+        def access(self) -> memoryview:
+            return memoryview(self.data)
+
+        def to_hbm(self, page: HbmPage) -> Transfer:
+            page.write(self.data)
+            return Transfer()
+
+    class HostBufferPool:
+        def __init__(self, buffer_bytes: int, count: int) -> None:
+            pool_sizes.append((buffer_bytes, count))
+            self.buffers = [HostBuffer(buffer_bytes) for _ in range(count)]
+
+        def buffer(self, index: int) -> HostBuffer:
+            return self.buffers[index]
+
+    slices: list[tuple[int, int]] = []
+    copied: list[tuple[int, bytes]] = []
+    pool_sizes: list[tuple[int, int]] = []
+    monkeypatch.setattr(engine, "HostBufferPool", HostBufferPool)
+
+    cache = SimpleNamespace(
+        pages=SimpleNamespace(pool=SimpleNamespace(bytes=16), chips=2, heads=1, width=4),
+        page_size=2,
+        dtype=torch.uint8,
+        storage=SimpleNamespace(layers=[HbmBuffer()]),
+    )
+    indices = torch.tensor([2, 5], dtype=torch.int64)
+    values = torch.arange(32, dtype=torch.uint8).reshape(2, 2, 2, 4)
+
+    copied_values = copy(cache, 0, indices, values)
+
+    torch.testing.assert_close(copied_values, values)
+    assert pool_sizes == [(32, 2)]
+    assert slices == [(16, 16), (32, 16), (16, 16), (32, 16)]
+    assert [offset for offset, _ in copied] == [16, 32]
+
+
 @pytest.mark.parametrize("coalescing", [False, True], ids=["direct", "coalesced"])
 def test_layer_load_callbacks_submit_one_copy_per_layer(coalescing: bool) -> None:
     from threading import Lock

@@ -317,18 +317,27 @@ def leased_llm(*args: Any, **kwargs: Any) -> Generator[LLM]:
 
 
 @contextmanager
-def serve(arguments: list[str]) -> Generator[str]:
-    """The URL of `vllm serve` with `arguments`, on leased chips until its process tree exits."""
+def serve(
+    arguments: list[str],
+    tmp_path_factory: pytest.TempPathFactory,
+    env: Mapping[str, str] | None = None,
+) -> Generator[str]:
+    """The URL of `vllm serve` with `arguments` and extra `env`, on leased chips until its process
+    tree exits."""
     with Device.open(chips_for_flags(arguments)) as device:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port: int = probe.getsockname()[1]
-        # A group of its own reaches the engine core even when it outlives the server.
-        process = subprocess.Popen(
-            ["vllm", "serve", *arguments, "--port", str(port)],
-            process_group=0,
-            env=device.env(),
-        )
+        log = tmp_path_factory.mktemp("serve") / "serve.log"
+        with log.open("wb") as output:
+            # A group of its own reaches the engine core even when it outlives the server.
+            process = subprocess.Popen(
+                ["vllm", "serve", *arguments, "--port", str(port)],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                process_group=0,
+                env=device.env(os.environ | dict(env or {})),
+            )
         url = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + 300
 
@@ -379,11 +388,18 @@ def stop(process: subprocess.Popen[bytes], timeout: float) -> None:
     raise TimeoutError(f"processes of group {process.pid} outlived SIGKILL by {timeout} s")
 
 
-def post(url: str, request: BaseModel, reply: type[Reply]) -> Reply:
+def post(
+    url: str,
+    request: BaseModel,
+    reply: type[Reply],
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> Reply:
     """The server's answer to `request` posted to `url`, parsed as vLLM's `reply`."""
     body = request.model_dump_json(exclude_unset=True).encode()
+    request_headers = {"Content-Type": "application/json", **(headers or {})}
     response: HTTPResponse = urllib.request.urlopen(
-        urllib.request.Request(url, body, {"Content-Type": "application/json"}), timeout=300
+        urllib.request.Request(url, body, request_headers), timeout=300
     )
     with response:
         return reply.model_validate_json(response.read())

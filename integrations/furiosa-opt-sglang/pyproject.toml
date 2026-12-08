@@ -19,7 +19,12 @@ dependencies = [
 
 [project.optional-dependencies]
 # pytest 9.2 reads Node._id instead of _nodeid, breaking pytest-xdist 3.8 loadgroup grouping.
-test = ["pytest>=8,<9.2", "pytest-timeout>=2", "pytest-xdist>=3"]
+test = [
+    "furiosa-opt-sglang[nixl,mooncake]",
+    "pytest>=8,<9.2",
+    "pytest-timeout>=2",
+    "pytest-xdist>=3",
+]
 diffusion = [
     "addict==2.4.0",
     "cache-dit==1.5.1",
@@ -27,6 +32,10 @@ diffusion = [
     "imageio==2.36.0",
     "imageio-ffmpeg==0.5.1",
     "omegaconf==2.4.0",
+]
+nixl = [
+    # SGLang declares no package bound; match the pinned vLLM connector's NIXL requirement.
+    "nixl==1.4.1",
 ]
 mooncake = ["mooncake-transfer-engine-non-cuda>=0.3.12,<0.4.0"]
 

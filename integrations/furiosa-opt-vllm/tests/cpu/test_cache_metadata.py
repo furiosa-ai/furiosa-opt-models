@@ -3,15 +3,34 @@ from __future__ import annotations
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import validate_kv_cache_layout
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from furiosa_opt_vllm.cache import LAYOUTS
+from furiosa_opt_vllm.cache import LAYOUTS, paged_attention_specs
 
 
 def test_advertises_every_vllm_layout() -> None:
     assert set(LAYOUTS) == {layout.name for layout in KVCacheLayout}
     assert len(LAYOUTS) == 6
+
+
+def test_paged_attention_specs_unwraps_uniform_groups() -> None:
+    full = FullAttentionSpec(block_size=16, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
+    second = FullAttentionSpec(block_size=16, num_kv_heads=2, head_size=16, dtype=torch.bfloat16)
+    uniform = UniformTypeKVCacheSpecs(
+        block_size=16, kv_cache_specs={"layers.0": full, "layers.1": second}
+    )
+
+    assert paged_attention_specs(uniform) == (full, second)
+
+
+def test_paged_attention_specs_rejects_non_attention_groups() -> None:
+    with pytest.raises(ValueError, match="Supported cache kinds are Paged full and sliding"):
+        paged_attention_specs(object())
 
 
 @pytest.mark.parametrize("name", LAYOUTS)
