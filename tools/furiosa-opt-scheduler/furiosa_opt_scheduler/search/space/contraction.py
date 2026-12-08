@@ -17,7 +17,13 @@ from ...ir.program import (
 from ...machine.spec import Machine
 from .collective import build_sp_collective_variants, monolithic_allreduce_steps
 from .cuts import CutCandidate
-from .layout import act_broadcast_us, build_contraction_steps, k_reduction_us, split_cuts
+from .layout import (
+    act_broadcast_us,
+    build_contraction_steps,
+    k_reduction_us,
+    prefer_tdma_broadcast,
+    split_cuts,
+)
 from .topology import TopoMode
 
 
@@ -147,12 +153,29 @@ def contraction_candidates(
                         if cn in seen:
                             continue
                         seen.add(cn)
-                        flits = max(1, math.ceil((er * n_l * o_eb) / max(1, pm * pn * 32.0)))
+                        flits = max(
+                            1, math.ceil((er * n_l * o_eb) / max(1, pm * pn * machine.flit_bytes))
+                        )
                         ru = k_reduction_us(machine, pk, cl_ax, cl_f, flits, tw)
+                        use_tdma = False
                         if n_repl > 1 and a_b > 0 and (stat == "act" or a_sp == Space.DM):
-                            ru += act_broadcast_us(
-                                machine, a_eb, er, k_l, (pm, pk, pn), (cl_ax, cl_f), mw
+                            fb = min(machine.flit_bytes, max(1, int((k_l * a_eb) // max(1, pk))))
+                            b_us = act_broadcast_us(
+                                machine,
+                                a_eb,
+                                er,
+                                k_l,
+                                (pm, pk, pn),
+                                (cl_ax, cl_f),
+                                mw,
+                                fetch_bytes=fb,
                             )
+                            if a_sp == Space.HBM and prefer_tdma_broadcast(
+                                machine, b_us, a_b, n_repl, slice0=pk, fetch_bytes=fb
+                            ):
+                                use_tdma = True
+                            else:
+                                ru += b_us
                         vrf = min(
                             machine.vrf_kib,
                             max(1.0, (er * n_l * o_eb) / max(1, pm * pn * 1024.0)),
@@ -170,6 +193,7 @@ def contraction_candidates(
                             (a_b, w_b, o_b),
                             (act_sl, o_act, o_run, mw, tw, rest, n_repl),
                             (stat, buf, a_sp, o_sp, w_hbm, tr, ru, skew),
+                            use_tdma_bcast=use_tdma,
                         )
                         at = ShapeTemplate(
                             a_sp, a_dt, (("Rows", m_c), ("K", k_c)), a_c, act_sl, 256, False, a_b

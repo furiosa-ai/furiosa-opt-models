@@ -54,6 +54,8 @@ class Machine:
     stationary_us: float = 154.0 / 30.0
     switch_hop_us: float = 33.13 / 8192.0
     custom_broadcast_256_32k_us: float = 22.3
+    flit_bytes: int = 32
+    broadcast_start_us: float = 1.0
     broadcast_tick_us: float = 0.001
     broadcast1_start_us: float = 0.33
     broadcast1_tile_us: float = 0.064

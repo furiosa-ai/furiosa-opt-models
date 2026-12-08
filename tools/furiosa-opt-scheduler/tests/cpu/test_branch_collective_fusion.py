@@ -15,7 +15,7 @@ from furiosa_opt_scheduler.ir.program import (
     Space,
     TensorSpec,
 )
-from furiosa_opt_scheduler.ir.rlir import audit_rlir, load_rlir
+from furiosa_opt_scheduler.ir.rlir import RlirCommand, audit_rlir, load_rlir, price_rlir_command_us
 from furiosa_opt_scheduler.machine.spec import Machine
 from furiosa_opt_scheduler.search.space.fusion import detect_fusable_ops
 from furiosa_opt_scheduler.search.space.ops import populate_all, populate_candidates
@@ -205,3 +205,52 @@ def test_add_norm_quant_proj_fusion_and_rank3_rank4_gdn_equivalence() -> None:
     assert [c.engine_us(Engine.DMA) for c in c3] == pytest.approx(
         [c.engine_us(Engine.DMA) for c in c4]
     )
+
+
+def test_rlir_core_imp_cmd_capped_and_nested_branch_arms() -> None:
+    """CoreImpCmd is capped at machine.core_imp_cmd_us and never dominates walls or schedule_us."""
+    m = Machine()
+    big = RlirCommand(0, "root/0", "CoreImpCmd", "core", "", 0, 14_100, (), (), (), (), (), (), "")
+    small = RlirCommand(1, "root/1", "CoreImpCmd", "core", "", 0, 40, (), (), (), (), (), (), "")
+    assert price_rlir_command_us(m, big) == pytest.approx(m.core_imp_cmd_us)
+    assert price_rlir_command_us(m, small) == pytest.approx(0.04)
+
+    raw = {
+        "schema": "rlir-structure/v2",
+        "commands": [
+            {"path": "root/0", "kind": "CoreImpCmd", "context": "core", "begin": 0, "end": 14100},
+            {
+                "path": "root/1",
+                "kind": "RenegadeCommand",
+                "context": "main",
+                "begin": 0,
+                "end": 2000,
+            },
+            {
+                "path": "root/16/2/then/22/2/then/0",
+                "kind": "DmaCommand",
+                "context": "dma",
+                "begin": 0,
+                "end": 3000,
+            },
+            {
+                "path": "root/16/2/then/22/2/else/0",
+                "kind": "DmaCommand",
+                "context": "dma",
+                "begin": 0,
+                "end": 1200,
+            },
+            {
+                "path": "root/16/2/else/0",
+                "kind": "DmaCommand",
+                "context": "dma",
+                "begin": 0,
+                "end": 2500,
+            },
+        ],
+    }
+    aud = audit_rlir(load_rlir(raw), m)
+    assert aud.engine_us["Main"] == pytest.approx(2.0 + m.core_imp_cmd_us)
+    assert aud.engine_us["DMA"] == pytest.approx(3.0)
+    assert aud.schedule_us == pytest.approx(3.0)
+    assert all(w.command_kind != "CoreImpCmd" for w in aud.walls)

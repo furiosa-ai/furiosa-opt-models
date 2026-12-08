@@ -4,8 +4,20 @@ from __future__ import annotations
 
 import pytest
 
+from furiosa_opt_scheduler.ir.program import (
+    ContractionShape,
+    Engine,
+    FrozenMapping,
+    Op,
+    OpRole,
+    Program,
+    Space,
+    TensorSpec,
+)
 from furiosa_opt_scheduler.ir.rlir import RlirCommand, price_rlir_command_us
 from furiosa_opt_scheduler.machine import Machine, laws
+from furiosa_opt_scheduler.search.space.layout import prefer_tdma_broadcast
+from furiosa_opt_scheduler.search.space.ops import populate_candidates
 
 
 def test_machine_json_rejects_bool_nonfinite_and_overflow() -> None:
@@ -122,3 +134,54 @@ def test_silicon_calibrated_512b_gather_bank_conflict_and_sub_strided_laws() -> 
     assert t_512k == pytest.approx(5.0 + 3 * 524_288 / 22_300.0)
     assert t_1m == pytest.approx(5.0 + 3 * 1_048_576 / 28_500.0)
     assert t_4m == pytest.approx(5.0 + 3 * 4_194_304 / 35_100.0)
+
+
+def test_broadcast_slice0_ring_stride_subflit_and_tdma_preference() -> None:
+    """Broadcast1 scales with slice0 and ceil(flit_bytes/fetch_bytes); TDMA wins if faster."""
+    m = Machine()
+    b_stride = laws.broadcast(m, 320, 8, 32)
+    a_b = 320 * 4096 * 2
+    tdma_16 = laws.burst(m, a_b, fanout=16)
+    assert b_stride == pytest.approx(82.92, abs=0.05)
+    assert tdma_16 < 35.4 < b_stride
+    assert laws.broadcast(m, 128, 8, 32) == pytest.approx(33.768, abs=0.05)
+
+    b_32 = laws.broadcast(m, 420, 8, 1, fetch_bytes=32)
+    b_8 = laws.broadcast(m, 420, 8, 1, fetch_bytes=8)
+    assert (b_8 - m.broadcast_start_us) == pytest.approx(4.0 * (b_32 - m.broadcast_start_us))
+    t_32 = laws.broadcast(m, 100, 1, 1, mode="tiles", fetch_bytes=32)
+    t_8 = laws.broadcast(m, 100, 1, 1, mode="tiles", fetch_bytes=8)
+    assert (t_8 - m.broadcast1_start_us) == pytest.approx(4.0 * (t_32 - m.broadcast1_start_us))
+
+    assert prefer_tdma_broadcast(m, b_stride, a_b, 16, slice0=32, fetch_bytes=32)
+    assert prefer_tdma_broadcast(m, b_8, 65_536, 8, slice0=1, fetch_bytes=8)
+    assert not prefer_tdma_broadcast(m, b_32, a_b, 16, slice0=1, fetch_bytes=32)
+
+    sh = ContractionShape(320, 4096, 2560, groups=1)
+    w_b, o_b = 4096 * 2560 * 2, 320 * 2560 * 2
+    ts = {
+        0: TensorSpec(0, "a", Space.HBM, "bf16", FrozenMapping({"Rows": 320, "K": 4096}), a_b),
+        1: TensorSpec(
+            1, "w", Space.HBM, "bf16", FrozenMapping({"K": 4096, "N": 2560}), w_b, weight_bytes=w_b
+        ),
+        2: TensorSpec(
+            2, "y", Space.DM, "bf16", FrozenMapping({"Rows": 320, "N": 2560}), o_b, contraction=sh
+        ),
+    }
+    prog = Program(
+        "bcast_tdma",
+        (0, 1),
+        (2,),
+        (Op("mm", "proj", OpRole.PROJ, (0, 1), (2,), shape=sh),),
+        FrozenMapping(ts),
+    )
+    cands = populate_candidates(prog, m)["mm"]
+    act_kb = [
+        c for c in cands if c.name.startswith("act_") and "_kb_" in c.name and "_hbm_" in c.name
+    ]
+    assert act_kb
+    assert any(
+        any(s.name == "a_dma" and s.hbm_bytes > a_b for s in c.steps)
+        and c.engine_us(Engine.DMA) > laws.gather(m, w_b) + laws.gather(m, a_b)
+        for c in act_kb
+    )

@@ -112,17 +112,42 @@ def act_broadcast_us(
     sl: tuple[int, int, int],
     cl: tuple[str, int],
     mw: int,
+    *,
+    fetch_bytes: int | None = None,
 ) -> float:
     pm, pk, pn = sl
     cl_ax, cl_f = cl
-    a_sl = max(32, math.ceil((er * k_l * a_eb) / max(1, pm * pk)))
+    a_sl = max(m.flit_bytes, math.ceil((er * k_l * a_eb) / max(1, pm * pk)))
+    fb = (
+        min(m.flit_bytes, max(1, int((k_l * a_eb) // max(1, pk))))
+        if fetch_bytes is None
+        else fetch_bytes
+    )
     if pn <= 1:
         us = 0.0
     elif pn <= 8:
-        us = laws.broadcast(m, max(1, math.ceil(a_sl / 32.0)), 1, pn) * mw
+        flits = max(1, math.ceil(a_sl / m.flit_bytes))
+        us = laws.broadcast(m, flits, pn, pk, fetch_bytes=fb) * mw
     else:
-        us = laws.custom_broadcast(m, a_sl, ring_size=min(256, pn * 4)) * mw
+        subflit = max(1, math.ceil(m.flit_bytes / fb))
+        us = laws.custom_broadcast(m, a_sl * pk * subflit, ring_size=min(256, pn * 4)) * mw
     return us + (m.sync_us * mw if (cl_ax == "N" and cl_f > 1) else 0.0)
+
+
+def prefer_tdma_broadcast(
+    m: Machine,
+    onchip_us: float,
+    a_bytes: int,
+    fanout: int,
+    *,
+    slice0: int = 1,
+    fetch_bytes: int | None = None,
+) -> bool:
+    """Prefer non-multicast TDMA when ring stride or sub-flit fetch makes switch slower."""
+    fb = m.flit_bytes if fetch_bytes is None else fetch_bytes
+    if fanout <= 1 or a_bytes <= 0 or (slice0 <= 1 and fb >= m.flit_bytes):
+        return False
+    return onchip_us + laws.gather(m, a_bytes) > laws.burst(m, a_bytes, fanout=fanout)
 
 
 def build_contraction_steps(
@@ -132,6 +157,8 @@ def build_contraction_steps(
     nbytes: tuple[int, int, int],
     geom: tuple[int, int, int, int, int, int, int],
     flags: tuple[str, int, Space, Space, bool, int, float, float],
+    *,
+    use_tdma_bcast: bool = False,
 ) -> tuple[tuple[Step, ...], int]:
     g_c, m_c, k_c, n_c = dims
     a_b, w_b, o_b = nbytes
@@ -155,7 +182,7 @@ def build_contraction_steps(
         )
         deps.append(len(steps) - 1)
     if a_sp == Space.HBM and a_b > 0:
-        if stat == "wei" and n_repl > 1:
+        if (stat == "wei" or use_tdma_bcast) and n_repl > 1:
             a_u, a_hb = laws.burst(m, a_b, fanout=n_repl), a_b * n_repl
         else:
             a_u, a_hb = laws.gather(m, a_b), a_b

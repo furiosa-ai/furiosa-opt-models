@@ -124,7 +124,9 @@ def price_rlir_command_us(machine: Machine, cmd: RlirCommand) -> float:
             return max(static_us, law)
     if cmd.context.lower() == "main" and ("renegade" in low or "tuexec" in cmd.detail.lower()):
         return max(static_us, machine.tu_start_us)
-    return max(static_us, machine.core_imp_cmd_us) if "coreimp" in low else static_us
+    if "coreimp" in low or "coreimp" in cmd.detail.lower():
+        return min(static_us, machine.core_imp_cmd_us)
+    return static_us
 
 
 def _command_engine(cmd: RlirCommand) -> Engine:
