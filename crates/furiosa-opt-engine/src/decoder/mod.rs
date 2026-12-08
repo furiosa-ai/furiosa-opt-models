@@ -461,16 +461,16 @@ impl Decoder {
     /// Select and validate a decoder implementation from `checkpoint`'s config and `options`,
     /// reading no weights and requiring no device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
+        if options.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) && options.quantization.is_some() {
+            return Err(LoadError::Unsupported {
+                name: "kv_cache".into(),
+                reason: "a non-BF16 KV cache cannot be combined with online weight quantization".into(),
+            });
+        }
         load::read_quantized(checkpoint, options.quantization, |checkpoint| {
             let (architecture, implementations) =
                 load::resolve_architecture(checkpoint, options.architecture)?;
             let cache_dtype = options.kv_cache.unwrap_or(Dtype::BF16);
-            if cache_dtype != Dtype::BF16 && options.quantization.is_some() {
-                return Err(LoadError::Unsupported {
-                    name: "kv_cache".into(),
-                    reason: "a non-BF16 KV cache cannot be combined with online weight quantization".into(),
-                });
-            }
             let (implementation, scope) = Implementation::choose_decoder_for_cache(
                 architecture, implementations, checkpoint, cache_dtype,
             )?;
