@@ -179,8 +179,10 @@ def _propose_parallel_drafts(
 
 @pytest.mark.feature("Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")
 @pytest.mark.feature("Sleep mode")
-def test_draft_weights_and_cache_follow_sleep_tags() -> None:
+def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sleep and restore a speculative draft with vLLM's separate weights and KV-cache tags."""
+    # Existing sleep tests use this opt-in for worker callbacks passed to collective_rpc.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     target = "Qwen/Qwen3-0.6B"
 
     def residency(worker: FuriosaWorker) -> tuple[bool, ...]:
