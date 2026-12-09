@@ -22,6 +22,7 @@ RATE_UNCERTAINTY_MAP: dict[str, str] = {
     "macs_per_pe_us": "mac_rel_uncertainty",
     "main_values_ns": "mac_rel_uncertainty",
     "sub_bytes_ns": "mac_rel_uncertainty",
+    "te_f8_bytes_per_cycle": "mac_rel_uncertainty",
     "gather_tbps": "dma_rel_uncertainty",
     "gather_128k_tbps": "dma_rel_uncertainty",
     "gather_64k_tbps": "dma_rel_uncertainty",
@@ -30,6 +31,7 @@ RATE_UNCERTAINTY_MAP: dict[str, str] = {
     "broadcast_load_tbps": "dma_rel_uncertainty",
     "dm_crosscluster_tbps": "dma_rel_uncertainty",
     "cross_cluster_dm_repl_tbps": "dma_rel_uncertainty",
+    "dm_strided_256b_tbps": "dma_rel_uncertainty",
     "sram_tdma_tbps": "dma_rel_uncertainty",
     "pcie_upstream_gbps": "collective_rel_uncertainty",
 }
@@ -41,6 +43,7 @@ LATENCY_UNCERTAINTY_MAP: dict[str, str] = {
     "broadcast_load_start_us": "dma_rel_uncertainty",
     "broadcast_load_slice_64k_us": "dma_rel_uncertainty",
     "gather_start_us": "dma_rel_uncertainty",
+    "gather_issuer_hold_us": "dma_rel_uncertainty",
     "scatter_start_us": "dma_rel_uncertainty",
     "scatter_entry_us": "dma_rel_uncertainty",
     "pert_index_us": "dma_rel_uncertainty",
@@ -106,6 +109,11 @@ class Machine:
     random_512b_gather_tbps: float = 0.720
     sub_strided_factor: float = 4.0
     sub_switch_slowdown: float = 4.0
+    sub_switch_parity: float = 1.0
+    local_to_trf_main_speedup: float = 3.0
+    te_f8_max_in_rows: int = 8
+    te_f8_bytes_per_cycle: float = 8.0
+    ve_i32_reduce_width: int = 4
     bank_conflict_512b_factor: float = 0.50
     burst_tbps: float = 0.512
     burst_fanout_slope: float = 0.3828125
@@ -113,6 +121,7 @@ class Machine:
     broadcast_load_tbps: float = 0.31
     broadcast_load_slice_64k_us: float = 1.4
     gather_start_us: float = 0.9
+    gather_issuer_hold_us: float = 4.5
     scatter_start_us: float = 0.55
     scatter_entry_us: float = 0.019
     pert_index_us: float = 0.020
@@ -137,6 +146,7 @@ class Machine:
     core_imp_cmd_us: float = 0.1
     dm_crosscluster_tbps: float = 0.160
     cross_cluster_dm_repl_tbps: float = 0.19
+    dm_strided_256b_tbps: float = 0.25
     sram_tdma_tbps: float = 0.180
     pair_chips: int = 2
     pcie_bidir_us_per_mib: float = 39.35

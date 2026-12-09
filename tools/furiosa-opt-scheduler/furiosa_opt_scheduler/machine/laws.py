@@ -5,6 +5,22 @@ from __future__ import annotations
 import math
 from typing import Literal, NamedTuple
 
+from .engine_laws import (
+    EngineTransferCost as EngineTransferCost,
+    GatherPlacementCost as GatherPlacementCost,
+    SwitchVsTdmaChoice as SwitchVsTdmaChoice,
+    TransferEngine as TransferEngine,
+    TransferOp as TransferOp,
+    WaveResidencyChoice as WaveResidencyChoice,
+    dm_strided_transpose_us as dm_strided_transpose_us,
+    gather_issuer_stall_us as gather_issuer_stall_us,
+    is_switch_bound_transfer as is_switch_bound_transfer,
+    single_wave_residency_choice as single_wave_residency_choice,
+    switch_vs_tdma_choice as switch_vs_tdma_choice,
+    te_f8_transpose_us as te_f8_transpose_us,
+    transfer_engine_us as transfer_engine_us,
+    ve_i32_intra_reduce_us as ve_i32_intra_reduce_us,
+)
 from .link_laws import (
     ShuffleChoice as ShuffleChoice,
     assert_never,

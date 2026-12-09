@@ -154,7 +154,7 @@ def ve_norm_candidates(
     sub_u = laws.ve(m, psl if sfu else math.ceil(psl * eb), sub=True, sfu=sfu)
     if op.role == OpRole.NORM:
         sub_u += (
-            laws.custom_broadcast(m, max(64, psl * 2), ring_size=64) * 0.25 * m.sub_switch_slowdown
+            laws.custom_broadcast(m, max(64, psl * 2), ring_size=64) * 0.25 * m.sub_switch_parity
             + m.sync_us
         )
     for tp, sfx, cut in specs:

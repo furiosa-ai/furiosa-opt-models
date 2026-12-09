@@ -23,7 +23,7 @@ The package is organized as an eight-layer downward directed acyclic graph (DAG)
 
 ```text
 furiosa_opt_scheduler/
-├── machine/        # Layer 1: hardware spec and physics laws (spec, laws, link_laws)
+├── machine/        # Layer 1: hardware spec and physics laws (spec, laws, link_laws, engine_laws)
 ├── ir/             # Layer 2: frozen IR, networkx DagPoset, unrolling, and parsers (program, dag, unroll, ssa, visa, rlir, trace)
 ├── cost/           # Layer 3: EngineClock monoid, timeline, Interval semiring, and cancellation-free attribution (clock, timeline, interval, refute, attribute)
 ├── search/

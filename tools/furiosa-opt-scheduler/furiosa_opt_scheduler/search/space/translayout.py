@@ -112,7 +112,7 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
         tu = laws.transpose(m, max(1, math.ceil(ps / m.flit_bytes)), 1, 1)
         out = [
             one("direct_tu", Engine.MAIN, tu),
-            one("switch_sub", Engine.SUB, tu * m.sub_switch_slowdown),
+            one("switch_sub", Engine.SUB, tu * m.local_to_trf_main_speedup),
         ]
         if nb > 0:
             out.append(one("sram_tdma", Engine.DMA, laws.sram_tdma_copy(m, nb)))
@@ -123,13 +123,13 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
         cross = src_cl != dst_cl
         repl = dm_repl_factor(dst) if cross else 1
         ssl, dsl = cuts_by_level(src.cuts, "slice"), cuts_by_level(dst.cuts, "slice")
-        diff = [c.factor for c in ssl if c not in dsl and c.factor <= 32]
-        diff += [c.factor for c in dsl if c not in ssl and c.factor <= 32]
+        diff = [c.factor for c in ssl if c not in dsl and c.factor <= 64]
+        diff += [c.factor for c in dsl if c not in ssl and c.factor <= 64]
         s0, fb = max(diff, default=1), min(m.flit_bytes, max(1, min(src.run_bytes, dst.run_bytes)))
         mu = switch_main_us(m, ps, cross, s0, fb)
         opts = [
             one("switch_main", Engine.MAIN, mu),
-            one("switch_sub", Engine.SUB, mu * m.sub_switch_slowdown),
+            one("switch_sub", Engine.SUB, mu * m.sub_switch_parity),
         ]
         if fb < m.flit_bytes:
             p2 = laws.ve(m, max(1, ps // 2)) + switch_main_us(
@@ -145,13 +145,13 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
                 TimelineStep("repack_gather", Engine.DMA, ga_u, (0,), 0, ga_b),
             )
             opts.append(TranslayoutOption("hbm_repack", topo, (s_st, s_ga)))
-            opts.append(
-                one(
-                    "sram_tdma",
-                    Engine.DMA,
-                    laws.sram_tdma_copy(m, nb, cross_cluster=cross, repl_factor=repl),
-                )
+            chunk_b = min(src.run_bytes, dst.run_bytes)
+            tdma_u = (
+                laws.dm_strided_transpose_us(m, nb, chunk_bytes=chunk_b, cross_cluster=False)
+                if (not cross and ssl != dsl and chunk_b <= 256)
+                else laws.sram_tdma_copy(m, nb, cross_cluster=cross, repl_factor=repl)
             )
+            opts.append(one("sram_tdma", Engine.DMA, tdma_u))
         if cross and ssl != dsl:
             sf = max(1, math.ceil(m.flit_bytes / fb))
             s1 = TimelineStep(
