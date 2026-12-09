@@ -29,6 +29,8 @@ from .cost import diagnose, ratchet
 from .cost.attribute import (
     Attribution,
     AttributionStatus,
+    CompFloorCheck,
+    CompFloorStatus,
     DifferentialCheck,
     LawStatus,
     ObservabilityEnvelope,
@@ -40,6 +42,7 @@ from .cost.attribute import (
 from .cost.interval import DeltaInterval, Interval, IntervalBound
 from .ir.program import Program, SsaError
 from .machine.contention_laws import CodeBudgetPlan, LoopCandidate
+from .machine.pipeline_laws import VeStage
 from .machine.spec import Machine, MachineInterval
 from .search.codegen.refine import Refinement, RefinementVerdict
 from .search.proof import liveness
@@ -50,6 +53,8 @@ __all__ = [
     "AttributionStatus",
     "BijectionCheckResult",
     "CodeBudgetPlan",
+    "CompFloorCheck",
+    "CompFloorStatus",
     "DeltaInterval",
     "DifferentialCheck",
     "Interval",
@@ -72,6 +77,7 @@ __all__ = [
     "Source",
     "SpanCheck",
     "SsaError",
+    "VeStage",
     "Verdict",
     "VerdictStatus",
     "WaitStatus",

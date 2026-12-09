@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from ..ir.program import StrEnum
+from ..ir.program import Engine, StrEnum
+from ..ir.rlir import RlirGraph, command_engine
 from .interval import DeltaInterval, Interval, validate_finite_number
 
 
@@ -185,3 +186,75 @@ class DifferentialCheck:
         delta_us = 0.5 * ((b0 + b1) - (a0 + a1))
         noise_us = max(abs(a1 - a0), abs(b1 - b0))
         return cls.evaluate(predicted_delta, delta_us, noise_us)
+
+
+class CompFloorStatus(StrEnum):
+    VALID = "valid"
+    DCE_DETECTED = "dce_detected"
+
+
+@dataclass(frozen=True, slots=True)
+class CompFloorCheck:
+    """DCE guard checking standalone compute-floor Main cycles preserve baseline Main cycles."""
+
+    name: str
+    baseline_main_cycles: float
+    compfloor_main_cycles: float
+    preserved_ratio: float
+    min_preserved_ratio: float
+    status: CompFloorStatus
+
+    @property
+    def passed(self) -> bool:
+        return self.status == CompFloorStatus.VALID
+
+    @classmethod
+    def evaluate(
+        cls,
+        name: str,
+        baseline_main_cycles: float,
+        compfloor_main_cycles: float,
+        *,
+        min_preserved_ratio: float = 0.95,
+    ) -> CompFloorCheck:
+        validate_finite_number(baseline_main_cycles, "baseline_main_cycles")
+        validate_finite_number(compfloor_main_cycles, "compfloor_main_cycles")
+        validate_finite_number(min_preserved_ratio, "min_preserved_ratio")
+        if baseline_main_cycles <= 0.0 or compfloor_main_cycles < 0.0:
+            raise ValueError("baseline_main_cycles must be positive and compfloor nonnegative")
+        if not (0.0 < min_preserved_ratio <= 1.0):
+            raise ValueError("min_preserved_ratio must lie in (0.0, 1.0]")
+        ratio = compfloor_main_cycles / baseline_main_cycles
+        st = (
+            CompFloorStatus.VALID
+            if ratio + 1e-12 >= min_preserved_ratio
+            else CompFloorStatus.DCE_DETECTED
+        )
+        return cls(
+            name, baseline_main_cycles, compfloor_main_cycles, ratio, min_preserved_ratio, st
+        )
+
+    @classmethod
+    def from_rlir(
+        cls,
+        name: str,
+        baseline: RlirGraph,
+        compfloor: RlirGraph,
+        *,
+        min_preserved_ratio: float = 0.95,
+    ) -> CompFloorCheck:
+        base_c = float(
+            sum(
+                max(0, c.end - c.begin)
+                for c in baseline.commands
+                if command_engine(c) == Engine.MAIN
+            )
+        )
+        cf_c = float(
+            sum(
+                max(0, c.end - c.begin)
+                for c in compfloor.commands
+                if command_engine(c) == Engine.MAIN
+            )
+        )
+        return cls.evaluate(name, base_c, cf_c, min_preserved_ratio=min_preserved_ratio)

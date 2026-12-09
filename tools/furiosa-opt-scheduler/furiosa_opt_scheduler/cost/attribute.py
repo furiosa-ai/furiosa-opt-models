@@ -8,6 +8,8 @@ from ..ir.program import FrozenMapping, StrEnum
 from ..ir.rlir import RlirAudit, RlirGraph
 from ..ir.trace import TraceData
 from .refute import (
+    CompFloorCheck as CompFloorCheck,
+    CompFloorStatus as CompFloorStatus,
     DifferentialCheck as DifferentialCheck,
     LawStatus as LawStatus,
     SpanCheck as SpanCheck,

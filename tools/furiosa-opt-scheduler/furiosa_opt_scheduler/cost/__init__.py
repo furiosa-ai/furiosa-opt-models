@@ -4,6 +4,8 @@ from . import diagnose, ratchet
 from .attribute import (
     Attribution,
     AttributionStatus,
+    CompFloorCheck,
+    CompFloorStatus,
     DifferentialCheck,
     LawStatus,
     ObservabilityEnvelope,
@@ -21,6 +23,8 @@ __all__ = [
     "ALL_ENGINES",
     "Attribution",
     "AttributionStatus",
+    "CompFloorCheck",
+    "CompFloorStatus",
     "DeltaInterval",
     "DifferentialCheck",
     "EngineClock",
