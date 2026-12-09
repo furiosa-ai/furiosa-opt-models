@@ -404,6 +404,31 @@ NGRAM = ("--speculative-algorithm", "NGRAM", "--speculative-ngram-max-bfs-breadt
 STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-model-path")
 
 
+SPEC_REPEATED: Final = "Repeat: red blue red blue red blue"
+SPEC_LONG: Final = "Explain briefly. " * 24 + "The capital of France is"
+
+
+@pytest.fixture(scope="module")
+def speculative_baseline(
+    tmp_path_factory: pytest.TempPathFactory, chips: Chips
+) -> tuple[list[tuple[list[str], int]], list[list[list[int]]]]:
+    """Ordinary greedy answers for the speculative parity requests, computed once per module."""
+    with chips.serve(tmp_path_factory, DEFAULT) as send:
+        with send("/v1/tokenize", {"prompt": SPEC_LONG}) as response:
+            length = len(json.load(response)["tokens"])
+        # The context holds 128 tokens; the last request's final chains run out of room.
+        requests = [
+            ([SPEC_REPEATED, "The capital of France is"], 16),
+            ([SPEC_LONG], 128 - length),
+        ]
+        expected: list[list[list[int]]] = []
+        for texts, tokens in requests:
+            body = {"text": texts, "sampling_params": {"temperature": 0, "max_new_tokens": tokens}}
+            with send("/generate", body) as response:
+                expected.append([item["output_ids"] for item in json.load(response)])
+    return requests, expected
+
+
 @pytest.mark.parametrize(
     "flags",
     [
@@ -419,26 +444,20 @@ STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-mode
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_speculative_parity(
-    tmp_path_factory: pytest.TempPathFactory, chips: Chips, flags: tuple[str, ...]
+    tmp_path_factory: pytest.TempPathFactory,
+    chips: Chips,
+    speculative_baseline: tuple[list[tuple[list[str], int]], list[list[list[int]]]],
+    flags: tuple[str, ...],
 ) -> None:
     """Speculation accepts drafts and returns the greedy tokens of ordinary generation, for a batch
     of requests of different lengths and up to the context's last token."""
-    repeated = "Repeat: red blue red blue red blue"
-    long = "Explain briefly. " * 24 + "The capital of France is"
-    with chips.serve(tmp_path_factory, DEFAULT) as send:
-        with send("/v1/tokenize", {"prompt": long}) as response:
-            length = len(json.load(response)["tokens"])
-
-        def generate(texts: list[str], tokens: int) -> list[dict[str, Any]]:
+    requests, expected = speculative_baseline
+    with chips.serve(tmp_path_factory, DEFAULT | {"flags": list(flags)}) as send:
+        answers = []
+        for texts, tokens in requests:
             body = {"text": texts, "sampling_params": {"temperature": 0, "max_new_tokens": tokens}}
             with send("/generate", body) as response:
-                return json.load(response)
-
-        # The context holds 128 tokens; the last request's final chains run out of room.
-        requests = [([repeated, "The capital of France is"], 16), ([long], 128 - length)]
-        expected = [[item["output_ids"] for item in generate(*request)] for request in requests]
-    with chips.serve(tmp_path_factory, DEFAULT | {"flags": list(flags)}) as send:
-        answers = [generate(*request) for request in requests]
+                answers.append(json.load(response))
     assert [[item["output_ids"] for item in answer] for answer in answers] == expected
     assert max(item["meta_info"]["spec_accept_length"] for answer in answers for item in answer) > 1
 

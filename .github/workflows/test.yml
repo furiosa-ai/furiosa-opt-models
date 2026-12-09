@@ -6,7 +6,7 @@ on:
       ref: {type: string, required: true}
       fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
-      run-rust: {description: Run Rust NPU tests., type: boolean, default: true}
+      rust: {description: 'Rust NPU scope (`all`, `engine`, `python`, or `none`).', type: string, default: all}
       run-vllm: {description: Run vLLM CPU and NPU tests., type: boolean, default: true}
       run-sglang: {description: Run SGLang CPU and NPU tests., type: boolean, default: true}
       image: {description: Immutable OCI digest reference of the runner image., type: string, default: ''}
@@ -25,7 +25,7 @@ env:
 
 jobs:
   cpu:
-    if: inputs.run-rust || inputs.run-vllm || inputs.run-sglang
+    if: inputs.rust != 'none' || inputs.run-vllm || inputs.run-sglang
     runs-on: furiosa-opt-models-container
     container:
       image: ${{ inputs.image }}
@@ -87,7 +87,7 @@ jobs:
           done
 
   npu:
-    if: inputs.run-rust || inputs.run-vllm || inputs.run-sglang
+    if: inputs.rust != 'none' || inputs.run-vllm || inputs.run-sglang
     runs-on: furiosa-opt-models-rngd8-container
     container:
       image: ${{ inputs.image }}
@@ -113,7 +113,7 @@ jobs:
           (( ${#devs[@]} >= 8 )) || { echo "::error::Expected at least 8 RNGD devices under /dev/rngd, found ${#devs[@]}." >&2; exit 1; }
 
       - name: Install SDK and nextest
-        if: inputs.run-rust
+        if: inputs.rust != 'none'
         uses: ./.github/actions/setup/toolchain
         with: {sdk-source: '${{ inputs.sdk-source }}', nextest: 'true'}
 
@@ -125,19 +125,19 @@ jobs:
         uses: ./.github/actions/setup/checkpoints
 
       - name: Download Rust test archive from S3
-        if: inputs.run-rust && inputs.archive-source == 's3'
+        if: inputs.rust != 'none' && inputs.archive-source == 's3'
         run: >-
           uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION"
           "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
           rust.tar.zst --only-show-errors
 
       - name: Download Rust test archive
-        if: inputs.run-rust && inputs.archive-source == 'artifact'
+        if: inputs.rust != 'none' && inputs.archive-source == 'artifact'
         uses: actions/download-artifact@v4
         with: {name: build-rust}
 
       - name: Install numpy for Rust binding tests
-        if: inputs.run-rust
+        if: inputs.rust != 'none'
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
           uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" numpy
@@ -150,39 +150,47 @@ jobs:
 
       - name: Run Rust NPU tests
         id: rust
-        if: inputs.run-rust
+        if: inputs.rust != 'none'
         timeout-minutes: 20
         env:
           FURIOSA_OPT_PROFILE: info
           RUST_BACKTRACE: '1'
+          RUST_SCOPE: ${{ inputs.rust }}
         run: |
           IFS='|' read -r libdir pyhome purelib < <(python -c 'import sys, sysconfig; print(sysconfig.get_config_var("LIBDIR"), sys.base_prefix, sysconfig.get_path("purelib"), sep="|")')
           export LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}" PYTHONHOME="$pyhome" PYTHONPATH="$purelib"
 
-          cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . --test-threads 10
+          filter=()
+          case "$RUST_SCOPE" in
+            all) ;;
+            engine) filter=(-E 'package(furiosa-opt-engine) | package(furiosa-opt-python)') ;;
+            python) filter=(-E 'package(furiosa-opt-python)') ;;
+            *) echo "::error::Invalid rust scope '$RUST_SCOPE'." >&2; exit 1 ;;
+          esac
+
+          cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . --test-threads 10 "${filter[@]}"
           echo "completed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Run vLLM NPU tests
-        id: vllm
-        if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
+      # Skip downstream framework suites when Rust failed; run vLLM and SGLang together on the shared chip pool.
+      - name: Run Python NPU tests
+        id: python
+        if: >-
+          ${{ !cancelled() && (inputs.run-vllm || inputs.run-sglang) &&
+          steps.wheels.outcome == 'success' &&
+          (inputs.rust == 'none' || steps.rust.outcome == 'success') }}
         timeout-minutes: 35
         uses: ./.github/actions/setup/python-suite
-        with: {framework: vllm, suite: npu, scope: '${{ inputs.scope }}'}
-
-      - name: Run SGLang NPU tests
-        id: sglang
-        if: ${{ !cancelled() && inputs.run-sglang && steps.wheels.outcome == 'success' }}
-        timeout-minutes: 35
-        uses: ./.github/actions/setup/python-suite
-        with: {framework: sglang, suite: npu, scope: '${{ inputs.scope }}'}
+        with:
+          framework: ${{ format('{0} {1}', inputs.run-vllm && 'vllm' || '', inputs.run-sglang && 'sglang' || '') }}
+          suite: npu
+          scope: ${{ inputs.scope }}
 
       - name: Verify enabled NPU suites completed
         if: ${{ !cancelled() }}
         env:
           CHECKS: >-
-            rust:${{ inputs.run-rust }}:${{ steps.rust.outcome }}:${{ steps.rust.outputs.completed }}
-            vllm:${{ inputs.run-vllm }}:${{ steps.vllm.outcome }}:${{ steps.vllm.outputs.completed }}
-            sglang:${{ inputs.run-sglang }}:${{ steps.sglang.outcome }}:${{ steps.sglang.outputs.completed }}
+            rust:${{ inputs.rust != 'none' }}:${{ steps.rust.outcome }}:${{ steps.rust.outputs.completed }}
+            python:${{ inputs.run-vllm || inputs.run-sglang }}:${{ steps.python.outcome }}:${{ steps.python.outputs.completed }}
         run: |
           for entry in $CHECKS; do
             IFS=: read -r suite enabled outcome completed <<< "$entry"

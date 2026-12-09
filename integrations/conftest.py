@@ -215,6 +215,12 @@ INVENTORY: Final = Inventory.load()
 class Session:
     """The options a pytest run was started with."""
 
+    PRECISION_WITNESSES: ClassVar[tuple[str, ...]] = (
+        "Qwen/Qwen3-0.6B",
+        "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
+        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+    )
+
     all_models: bool = False
     references: Path = field(
         default_factory=lambda: (
@@ -238,6 +244,11 @@ class Session:
         for row in rows:
             _ = first.setdefault(Inventory.signature(row), row)
         return list(first.values())
+
+    def precision_witnesses(self) -> list[Row]:
+        """All precision witnesses (BF16, FP8, NVFP4) under `--all-models`, else BF16 alone."""
+        ids = self.PRECISION_WITNESSES if self.all_models else self.PRECISION_WITNESSES[:1]
+        return [INVENTORY.row(checkpoint) for checkpoint in ids]
 
 
 @final
