@@ -19,6 +19,13 @@ from .algebra import (
     validate_mapping,
     validate_sequence_mapping,
 )
+from .bijection import (
+    BijectionCheckResult,
+    SchemaCheckResult,
+    SchemaDiff,
+    verify_rust_schema,
+    verify_trace_bijection,
+)
 from .contraction import (
     ContractionRow,
     ParsedContractionTables,
@@ -48,6 +55,7 @@ from .rust_emit import emit_tagless_schedule
 
 __all__ = [
     "SCHEMA_MANIFEST",
+    "BijectionCheckResult",
     "ChainSchedule",
     "ContractionRow",
     "ContractionSpec",
@@ -70,6 +78,8 @@ __all__ = [
     "ScheduleBlock",
     "ScheduleExpr",
     "ScheduleStmt",
+    "SchemaCheckResult",
+    "SchemaDiff",
     "SequenceMapping",
     "Transfer",
     "classify_counterexample",
@@ -91,4 +101,6 @@ __all__ = [
     "validate_mapping",
     "validate_row_tile_rows",
     "validate_sequence_mapping",
+    "verify_rust_schema",
+    "verify_trace_bijection",
 ]

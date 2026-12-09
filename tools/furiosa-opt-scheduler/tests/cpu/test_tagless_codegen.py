@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from furiosa_opt_scheduler.ir.program import (
@@ -33,6 +35,10 @@ from furiosa_opt_scheduler.search.codegen.algebra import (
     SequenceMapping,
     Transfer,
     validate_mapping,
+)
+from furiosa_opt_scheduler.search.codegen.bijection import (
+    verify_rust_schema,
+    verify_trace_bijection,
 )
 from furiosa_opt_scheduler.search.codegen.lower import lower_to_schedule, typecheck_schedule
 from furiosa_opt_scheduler.search.codegen.rust_emit import emit_tagless_schedule
@@ -344,3 +350,121 @@ def test_schema_manifest_matches_closed_enums_and_fields() -> None:
         "sram_pages",
     )
     assert tuple(SCHEMA_MANIFEST["Method"]) == ("engine", "quantization")
+
+
+def serialize_trace_block(block: ScheduleBlock) -> dict[str, object]:
+    def ser_map(mp: Mapping) -> dict[str, object]:
+        return {
+            "memory": mp.memory.value,
+            "chip": mp.chip,
+            "cluster": mp.cluster,
+            "pe": mp.pe,
+            "slice_factor": mp.slice_factor,
+            "sequence": {"tile_rows": mp.sequence.tile_rows, "depth": mp.sequence.depth},
+            "sram_pages": mp.sram_pages,
+        }
+
+    def ser_stmt(stmt: RunStmt | ConvertStmt | EachStmt) -> dict[str, object]:
+        match stmt:
+            case RunStmt(bind, op, mp, meth, args):
+                return {
+                    "Run": {
+                        "bind": bind,
+                        "op": op,
+                        "mapping": ser_map(mp),
+                        "method": {
+                            "engine": meth.engine.value,
+                            "quantization": meth.quantization.value,
+                        },
+                        "args": list(args),
+                    }
+                }
+            case ConvertStmt(bind, to_m, transfer, arg):
+                return {
+                    "Convert": {
+                        "bind": bind,
+                        "to_mapping": ser_map(to_m),
+                        "transfer": transfer.value,
+                        "arg": arg,
+                    }
+                }
+            case EachStmt(bind, axis, count, init, idx_v, carry_v, body):
+                return {
+                    "Each": {
+                        "bind": bind,
+                        "axis": axis,
+                        "count": count,
+                        "init": init,
+                        "index_var": idx_v,
+                        "carry_var": carry_v,
+                        "body": serialize_trace_block(body),
+                    }
+                }
+
+    return {
+        "fn_name": block.fn_name,
+        "params": [{"name": p.name, "mapping": ser_map(p.mapping)} for p in block.params],
+        "stmts": [ser_stmt(s) for s in block.stmts],
+        "result": block.result,
+    }
+
+
+def test_verify_rust_schema_exact_match_and_drift_detection() -> None:
+    """verify_rust_schema accepts exact SCHEMA_MANIFEST and reports missing/extra variants."""
+    exact_json = json.dumps({k: list(v) for k, v in SCHEMA_MANIFEST.items()})
+    ok = verify_rust_schema(exact_json)
+    assert ok.matched and not ok.missing_types and not ok.extra_types and not ok.diffs
+
+    drifted = {k: list(v) for k, v in SCHEMA_MANIFEST.items()}
+    drifted["Transfer"] = ["Noop", "Switch", "Tdma", "Pdma", "ExtraBus"]
+    drifted["Mapping"] = [f for f in drifted["Mapping"] if f != "sram_pages"]
+    bad = verify_rust_schema(json.dumps(drifted))
+    assert not bad.matched
+    by_type = {d.type_name: d for d in bad.diffs}
+    assert tuple(by_type["Transfer"].missing) == ("Hbm",)
+    assert tuple(by_type["Transfer"].extra) == ("ExtraBus",)
+    assert tuple(by_type["Mapping"].missing) == ("sram_pages",)
+
+
+def test_verify_trace_bijection_exact_isomorphism_and_mismatches() -> None:
+    """verify_trace_bijection proves Trace(emit(ast)) == ast and pinpoints any structural drift."""
+    prog, chosen, domains = make_multi_family_program()
+    block = lower_to_schedule(
+        prog,
+        chosen,
+        domains,
+        op_order=("proj0", "norm0", "attend0"),
+        edge_bridges={"attend0:0": "switch_main"},
+    )
+    traced = serialize_trace_block(block)
+    ok = verify_trace_bijection(block, json.dumps(traced))
+    assert ok.matched and ok.mismatch_path == ""
+
+    reordered = serialize_trace_block(block)
+    stmts_r = reordered["stmts"]
+    assert isinstance(stmts_r, list)
+    stmts_r[0], stmts_r[1] = stmts_r[1], stmts_r[0]
+    r_res = verify_trace_bijection(block, json.dumps(reordered))
+    assert not r_res.matched and "stmts[0]" in r_res.mismatch_path
+
+    bad_map = serialize_trace_block(block)
+    stmts_m = bad_map["stmts"]
+    assert isinstance(stmts_m, list)
+    stmts_m[0]["Run"]["mapping"]["slice_factor"] = 16
+    m_res = verify_trace_bijection(block, json.dumps(bad_map))
+    assert not m_res.matched and "stmts[0].mapping" in m_res.mismatch_path
+
+    drop_conv = serialize_trace_block(block)
+    stmts_c = drop_conv["stmts"]
+    assert isinstance(stmts_c, list)
+    each_body = stmts_c[2]["Each"]["body"]["stmts"]
+    del each_body[0]
+    c_res = verify_trace_bijection(block, json.dumps(drop_conv))
+    assert not c_res.matched and "stmts[2].body.stmts" in c_res.mismatch_path
+
+    bad_meth = serialize_trace_block(block)
+    stmts_t = bad_meth["stmts"]
+    assert isinstance(stmts_t, list)
+    stmts_t[0]["Run"]["method"]["quantization"] = "Bf16"
+    t_res = verify_trace_bijection(block, json.dumps(bad_meth))
+    assert not t_res.matched and "stmts[0].method" in t_res.mismatch_path
