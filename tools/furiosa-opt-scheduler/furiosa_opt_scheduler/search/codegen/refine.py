@@ -1,16 +1,20 @@
-"""Four-way CEGIS counterexample classifier for edited @generated configs."""
+"""Four-way CEGIS counterexample classifier for edited @generated configs and schedules."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ...ir.program import Program, SsaError, StrEnum
 from ...machine.spec import Machine
 from ..proof.replay import replay_program_primal
 from ..space.cuts import CutCandidate
-from .emit import ParsedEdit
-from .parse import parse_generated_rust
+from . import parse as pr
+
+MSG_G = "Relax or recalibrate the violated hardware capacity/compiler guard."
+MSG_M = "Extend the candidate generator to emit the missing cut/tiling family."
+MSG_R = "Edited schedule violates a whole-program SRAM/fetch/carry guard."
+MSG_O = "Edited schedule matches or improves modeled latency; retain or adopt it."
 
 
 class RefinementVerdict(StrEnum):
@@ -25,41 +29,62 @@ class Refinement:
     verdict: RefinementVerdict
     baseline_us: float
     edited_us: float | None
-    changed_ops: tuple[str, ...]
-    violated_guards: tuple[str, ...]
-    missing_ops: tuple[str, ...]
+    changed_ops: Sequence[str]
+    violated_guards: Sequence[str]
+    missing_ops: Sequence[str]
     guidance: str
 
 
-def edit_matches(e: ParsedEdit, c: CutCandidate) -> bool:
-    return (
-        e.candidate == c.name
-        and e.tile_rows == c.tile_rows
-        and e.buffering == c.buffering
-        and e.sram_pages == c.sram_pages
-        and abs(e.trf_kib - c.trf_kib) <= 0.05
-        and abs(e.vrf_kib - c.vrf_kib) <= 0.05
-    )
+@dataclass(frozen=True, slots=True)
+class RefineContext:
+    program: Program
+    baseline: Mapping[str, str]
+    domains: Mapping[str, Sequence[CutCandidate]]
+    machine: Machine
+    base_us: float
 
 
-def synthetic_guards(e: ParsedEdit, m: Machine) -> list[str]:
+def edit_matches(e: pr.ParsedEdit, c: CutCandidate) -> bool:
+    same_i = (e.tile_rows, e.buffering, e.sram_pages) == (c.tile_rows, c.buffering, c.sram_pages)
+    ok_f = abs(e.trf_kib - c.trf_kib) <= 0.05 and abs(e.vrf_kib - c.vrf_kib) <= 0.05
+    return e.candidate == c.name and same_i and ok_f
+
+
+def synthetic_guards(e: pr.ParsedEdit, m: Machine) -> list[str]:
+    op, tr, bf, pg, tk, vk = e.op_name, e.tile_rows, e.buffering, e.sram_pages, e.trf_kib, e.vrf_kib
     checks = (
-        (e.tile_rows < 1, f"{e.op_name}: TILE_ROWS={e.tile_rows} < 1"),
-        (not (1 <= e.buffering <= 4), f"{e.op_name}: BUFFERING={e.buffering} outside [1, 4]"),
-        (
-            not (0 <= e.sram_pages <= m.sram_pages),
-            f"{e.op_name}: SRAM_PAGES={e.sram_pages} > {m.sram_pages}",
-        ),
-        (
-            not (0.0 <= e.trf_kib <= m.trf_total_kib + 1e-6),
-            f"{e.op_name}: TRF_KIB={e.trf_kib} > {m.trf_total_kib}",
-        ),
-        (
-            not (0.0 <= e.vrf_kib <= m.vrf_kib + 1e-6),
-            f"{e.op_name}: VRF_KIB={e.vrf_kib} > {m.vrf_kib}",
-        ),
+        (tr < 1, f"{op}: TILE_ROWS={tr} < 1"),
+        (not (1 <= bf <= 4), f"{op}: BUFFERING={bf} outside [1, 4]"),
+        (not (0 <= pg <= m.sram_pages), f"{op}: SRAM_PAGES={pg} > {m.sram_pages}"),
+        (not (0.0 <= tk <= m.trf_total_kib + 1e-6), f"{op}: TRF_KIB={tk} > {m.trf_total_kib}"),
+        (not (0.0 <= vk <= m.vrf_kib + 1e-6), f"{op}: VRF_KIB={vk} > {m.vrf_kib}"),
     )
     return [msg for bad, msg in checks if bad]
+
+
+def finalize_refinement(
+    ctx: RefineContext,
+    merged: Mapping[str, str],
+    changed: Sequence[str],
+    violated: Sequence[str],
+    missing: Sequence[str],
+    ed_order: Sequence[str] | None,
+    ed_edges: Mapping[str, str] | None,
+) -> Refinement:
+    c, v, m, b, rv = tuple(changed), tuple(violated), tuple(missing), ctx.base_us, RefinementVerdict
+    if v:
+        return Refinement(rv.OVER_CONSTRAINED, b, None, c, v, m, MSG_G)
+    if m:
+        return Refinement(rv.MISSING_COVERAGE, b, None, c, (), m, MSG_M)
+    p, d, mc = ctx.program, ctx.domains, ctx.machine
+    res = replay_program_primal(p, merged, d, mc, op_order=ed_order, edge_bridges=ed_edges)
+    if res.timeline is None or res.errors:
+        return Refinement(rv.OVER_CONSTRAINED, b, None, c, tuple(res.errors), (), MSG_R)
+    eu = res.timeline.makespan_us
+    if eu <= b + 1e-4:
+        return Refinement(rv.ALREADY_OPTIMAL, b, eu, c, (), (), MSG_O)
+    msg = f"Edited legal schedule modeled {eu:.2f} us > baseline {b:.2f} us; recalibrate law."
+    return Refinement(rv.COST_MODEL_MISRANK, b, eu, c, (), (), msg)
 
 
 def classify_counterexample(
@@ -71,86 +96,45 @@ def classify_counterexample(
     *,
     baseline_op_order: Sequence[str] | None = None,
     baseline_edge_bridges: Mapping[str, str] | None = None,
+    compile_check: Callable[[str], Sequence[str]] | None = None,
 ) -> Refinement:
-    parsed = parse_generated_rust(edited_config_text)
-    edits = parsed.edits
+    bo, be, txt = baseline_op_order, baseline_edge_bridges, edited_config_text
+    base_res = replay_program_primal(
+        program, baseline_chosen, domains, machine, op_order=bo, edge_bridges=be
+    )
+    if base_res.timeline is None or base_res.errors:
+        raise SsaError(f"baseline schedule is illegal: {'; '.join(base_res.errors)}")
+    ctx = RefineContext(program, baseline_chosen, domains, machine, base_res.timeline.makespan_us)
+    comp = [e for e in compile_check(txt) if e and e.strip()] if compile_check else []
+    parsed = pr.parse_generated_rust(txt)
     known = {op.name for op in program.all_ops()}
-    if unk := [e.op_name for e in edits if e.op_name not in known]:
+    if unk := [e.op_name for e in parsed.edits if e.op_name not in known]:
         raise SsaError(f"edited config references unknown op(s): {', '.join(unk)}")
     for ch in parsed.chains:
         if unk_c := [nm for nm in ch.ops if nm not in known]:
             raise SsaError(f"chain {ch.mode!r} references unknown op(s): {', '.join(unk_c)}")
-    base_res = replay_program_primal(
-        program,
-        baseline_chosen,
-        domains,
-        machine,
-        op_order=baseline_op_order,
-        edge_bridges=baseline_edge_bridges,
-    )
-    if base_res.timeline is None or base_res.errors:
-        raise SsaError(f"baseline schedule is illegal: {'; '.join(base_res.errors)}")
-    base_us = base_res.timeline.makespan_us
     by_op = {op: {c.name: c for c in cs} for op, cs in domains.items()}
-    merged, changed, violated, missing = dict(baseline_chosen), [], [], []
-
-    for edit in edits:
-        base_c = by_op.get(edit.op_name, {}).get(baseline_chosen.get(edit.op_name, ""))
-        cand = by_op.get(edit.op_name, {}).get(edit.candidate)
-        if base_c is None or not edit_matches(edit, base_c):
-            changed.append(edit.op_name)
-        if cand is not None and edit_matches(edit, cand):
-            merged[edit.op_name] = cand.name
-        elif g := synthetic_guards(edit, machine):
+    merged, changed, violated, missing = dict(baseline_chosen), [], list(comp), []
+    for e in parsed.edits:
+        op_d = by_op.get(e.op_name, {})
+        base_c, cand = op_d.get(baseline_chosen.get(e.op_name, "")), op_d.get(e.candidate)
+        if base_c is None or not edit_matches(e, base_c):
+            changed.append(e.op_name)
+        if cand is not None and edit_matches(e, cand):
+            merged[e.op_name] = cand.name
+        elif g := synthetic_guards(e, machine):
             violated.extend(g)
         else:
-            missing.append(
-                f"{edit.op_name} ({edit.candidate}, r={edit.tile_rows}, b={edit.buffering})"
-            )
-
-    chg = tuple(changed)
-    if violated:
-        msg = "Relax or recalibrate the violated hardware capacity/liveness guard."
-        return Refinement(
-            RefinementVerdict.OVER_CONSTRAINED,
-            base_us,
-            None,
-            chg,
-            tuple(violated),
-            tuple(missing),
-            msg,
-        )
-    if missing:
-        msg = "Extend the candidate generator to emit the missing cut/tiling family."
-        return Refinement(
-            RefinementVerdict.MISSING_COVERAGE, base_us, None, chg, (), tuple(missing), msg
-        )
-    ed_order = parsed.op_order if parsed.op_order is not None else baseline_op_order
-    raw_edges = parsed.edge_bridges or baseline_edge_bridges
-    if raw_edges and changed:
-        chg_set = set(changed)
-        ed_edges: Mapping[str, str] | None = {
-            ek: md
-            for ek, md in raw_edges.items()
-            if ek.rsplit(":", 1)[0] not in chg_set
-            or (baseline_edge_bridges is not None and baseline_edge_bridges.get(ek) != md)
+            missing.append(f"{e.op_name} ({e.candidate}, r={e.tile_rows}, b={e.buffering})")
+    ed_ord = parsed.op_order if parsed.op_order is not None else bo
+    raw_e, chg_s = parsed.edge_bridges or be, set(changed)
+    ed_e = (
+        {
+            k: v
+            for k, v in raw_e.items()
+            if k.rsplit(":", 1)[0] not in chg_s or (be is not None and be.get(k) != v)
         }
-    else:
-        ed_edges = raw_edges
-    edit_res = replay_program_primal(
-        program, merged, domains, machine, op_order=ed_order, edge_bridges=ed_edges
+        if (raw_e and changed)
+        else raw_e
     )
-    if edit_res.timeline is None or edit_res.errors:
-        msg = "Edited schedule violates a whole-program SRAM/fetch/carry guard."
-        return Refinement(
-            RefinementVerdict.OVER_CONSTRAINED, base_us, None, chg, tuple(edit_res.errors), (), msg
-        )
-    eu = edit_res.timeline.makespan_us
-    if eu <= base_us + 1e-4:
-        msg = "Edited schedule matches or improves modeled latency; retain or adopt it."
-        return Refinement(RefinementVerdict.ALREADY_OPTIMAL, base_us, eu, chg, (), (), msg)
-    msg = (
-        f"Edited schedule is legal and in-domain but modeled {eu:.2f} us > baseline "
-        f"{base_us:.2f} us; recalibrate the differing engine law against silicon."
-    )
-    return Refinement(RefinementVerdict.COST_MODEL_MISRANK, base_us, eu, chg, (), (), msg)
+    return finalize_refinement(ctx, merged, changed, violated, missing, ed_ord, ed_e)

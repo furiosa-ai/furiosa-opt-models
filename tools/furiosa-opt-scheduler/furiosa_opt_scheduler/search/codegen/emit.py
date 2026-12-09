@@ -1,13 +1,16 @@
-"""Editable @generated Rust mapping config and multi-op schedule emitter."""
+"""Editable @generated Rust config, contraction table, and tagless-final Schedule emitter."""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
 
-from ...ir.program import OpRole, Program
+from ...ir.program import Op, OpRole, Program
 from ..space.cuts import CutCandidate
 from ..space.loop_fusion import detect_tile_chains
+from .algebra import collect_level_cuts
+from .contraction import derive_contraction_rows, emit_contraction_generated_rs
+from .lower import lower_to_schedule as lower_to_schedule, typecheck_schedule as typecheck_schedule
 from .parse import (
     ChainSchedule as ChainSchedule,
     ContractionSpec as ContractionSpec,
@@ -16,12 +19,15 @@ from .parse import (
     parse_generated_rust as parse_generated_rust,
     parse_rust_config as parse_rust_config,
 )
+from .rust_emit import emit_tagless_schedule as emit_tagless_schedule
 
-PM_RE = re.compile(r"_pm(\d+)_")
-PK_RE = re.compile(r"_k(\d+)_")
-PN_RE = re.compile(r"_n(\d+)(?:_|$)")
-KT_RE = re.compile(r"_kt(\d+)")
-NT_RE = re.compile(r"_nt(\d+)")
+DERIVE_ATTR = "#[derive(Clone, Copy, Debug, PartialEq, Eq)]"
+CSPEC_FIELDS = (
+    "op: &'static str, pm: usize, pk: usize, pn: usize, slice_order: &'static str, "
+    "tr: usize, k_tile: usize, n_tile: usize, buf: usize, stat: &'static str, "
+    "loop_mode: &'static str"
+).split(", ")
+CHAIN_FIELDS = ("mode: &'static str", "buf: usize", "ops: &'static [&'static str]")
 
 
 def rust_ident(name: str) -> str:
@@ -29,53 +35,61 @@ def rust_ident(name: str) -> str:
     return f"op_{clean}" if (not clean or clean[0].isdigit()) else clean
 
 
-def match_int(pat: re.Pattern[str], text: str, default: int = 1) -> int:
-    m = pat.search(text)
-    return int(m.group(1)) if m else default
+def fmt_struct_decl(name: str, items: Sequence[str]) -> list[str]:
+    return [DERIVE_ATTR, f"pub struct {name} {{", *(f"    pub {it}," for it in items), "}"]
 
 
-def contraction_spec_of(op_name: str, cand: CutCandidate) -> ContractionSpec:
-    nm = cand.name
+def fmt_const_slice(decl: str, items: Sequence[str]) -> list[str]:
+    return [f"pub const {decl} = &[", *(f"    {it}," for it in items), "];"]
+
+
+def contraction_spec_of(op: Op, cand: CutCandidate) -> ContractionSpec:
+    sl_cuts = collect_level_cuts((*cand.in_cuts, *cand.out_cuts), "slice")
+    sl_ax, sl = [c.axis for c in sl_cuts], {c.axis: c.factor for c in sl_cuts}
+    red_in = "K" in sl_ax and ("N" not in sl_ax or sl_ax.index("K") < sl_ax.index("N"))
+    sh = op.shape
+    kt = max(1, sh.k // max(1, sl.get("K", 1))) if sh else 1
+    nt = max(1, sh.n // max(1, sl.get("N", 1))) if sh else 1
+    w_pers = len(cand.in_cuts) >= 2 and cand.in_cuts[1].persistent_dm
+    stat = (
+        "wei"
+        if (op.role == OpRole.PROJ and (w_pers or not cand.name.startswith("act_")))
+        else "act"
+    )
     return ContractionSpec(
-        op=op_name,
-        pm=match_int(PM_RE, nm),
-        pk=match_int(PK_RE, nm),
-        pn=match_int(PN_RE, nm),
-        slice_order="n_inner" if "_ni_" in nm else "k_inner",
-        tr=cand.tile_rows,
-        k_tile=match_int(KT_RE, nm),
-        n_tile=match_int(NT_RE, nm),
-        buf=cand.buffering,
-        stat="act" if nm.startswith("act_") else "wei",
-        loop_mode=cand.loop_mode,
+        op.name,
+        sl.get("M", sl.get("Rows", 1)),
+        sl.get("K", 1),
+        sl.get("N", 1),
+        "k_inner" if red_in else "n_inner",
+        cand.tile_rows,
+        kt,
+        nt,
+        cand.buffering,
+        stat,
+        cand.loop_mode,
     )
 
 
 def detect_active_chains(
-    program: Program,
-    chosen: Mapping[str, str],
-    by_op: Mapping[str, Mapping[str, CutCandidate]],
+    program: Program, chosen: Mapping[str, str], by_op: Mapping[str, Mapping[str, CutCandidate]]
 ) -> list[ChainSchedule]:
-    act = {op.name for op in program.active_ops()}
-    out: list[ChainSchedule] = []
-    seen: set[tuple[str, ...]] = set()
+    act, out, seen = {op.name for op in program.active_ops()}, [], set()
     for ch in detect_tile_chains(program):
         names = tuple(o.name for o in ch)
-        if names in seen or not all(nm in act for nm in names):
+        if (key := "|".join(names)) in seen or not all(nm in act for nm in names):
             continue
         cs = [by_op.get(nm, {}).get(chosen.get(nm, "")) for nm in names]
         if any(c is None for c in cs):
             continue
         modes = {c.loop_mode for c in cs if c is not None}
-        if len(modes) != 1:
-            continue
-        lm = next(iter(modes))
-        if lm not in ("rotated_pipe", "tile_fused"):
+        if len(modes) != 1 or (lm := next(iter(modes))) not in ("rotated_pipe", "tile_fused"):
             continue
         buf = max(c.buffering for c in cs if c is not None)
-        tag = f"rot_b{buf}" if lm == "rotated_pipe" else f"tfuse_b{buf}"
-        seen.add(names)
-        out.append(ChainSchedule(mode=tag, buf=buf, ops=names))
+        seen.add(key)
+        out.append(
+            ChainSchedule(f"{'rot' if lm == 'rotated_pipe' else 'tfuse'}_b{buf}", buf, names)
+        )
     return out
 
 
@@ -84,7 +98,7 @@ def emit_rust_config(
 ) -> str:
     by_op = {op: {c.name: c for c in cs} for op, cs in domains.items()}
     lines = [
-        "// @generated by furiosa-opt-scheduler; edit constants and run `refine`.",
+        "// @generated by furiosa-opt-schedule; edit constants and run refine.",
         f"// program: {program.name}",
         "",
     ]
@@ -123,101 +137,64 @@ def emit_generated_rust(
     act_ops = list(dict.fromkeys(op.name for op in program.active_ops()))
     act_set = set(act_ops)
     order = [nm for nm in op_order if nm in act_set] if op_order else act_ops
-    if len(order) != len(act_ops):
-        order = act_ops
+    order = order if len(order) == len(act_ops) else act_ops
     edges = sorted(
-        (ek, md) for ek, md in (edge_bridges or {}).items() if ek.rsplit(":", 1)[0] in act_set
+        (k, v) for k, v in (edge_bridges or {}).items() if k.rsplit(":", 1)[0] in act_set
     )
     chains = detect_active_chains(program, chosen, by_op)
-    specs: list[ContractionSpec] = []
-    seen_p: set[str] = set()
+    specs, seen_p = [], set()
     for op in program.active_ops():
-        if op.role != OpRole.PROJ or op.shape is None or op.name in seen_p:
-            continue
-        if (cand := by_op.get(op.name, {}).get(chosen.get(op.name, ""))) is None:
-            continue
-        seen_p.add(op.name)
-        specs.append(contraction_spec_of(op.name, cand))
+        if op.role == OpRole.PROJ and op.shape is not None and op.name not in seen_p:
+            if (cand := by_op.get(op.name, {}).get(chosen.get(op.name, ""))) is not None:
+                seen_p.add(op.name)
+                specs.append(contraction_spec_of(op, cand))
+    ch_items = [
+        f'ChainSchedule {{ mode: "{c.mode}", buf: {c.buf}, ops: &['
+        + ", ".join(f'"{nm}"' for nm in c.ops)
+        + "] }"
+        for c in chains
+    ]
+    sp_items = [
+        f'ContractionSpec {{ op: "{s.op}", pm: {s.pm}, pk: {s.pk}, pn: {s.pn}, '
+        f'slice_order: "{s.slice_order}", tr: {s.tr}, k_tile: {s.k_tile}, '
+        f'n_tile: {s.n_tile}, buf: {s.buf}, stat: "{s.stat}", loop_mode: "{s.loop_mode}" }}'
+        for s in specs
+    ]
     lines = [
         base,
         "",
-        "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
-        "pub struct ContractionSpec {",
-        "    pub op: &'static str,",
-        "    pub pm: usize,",
-        "    pub pk: usize,",
-        "    pub pn: usize,",
-        "    pub slice_order: &'static str,",
-        "    pub tr: usize,",
-        "    pub k_tile: usize,",
-        "    pub n_tile: usize,",
-        "    pub buf: usize,",
-        "    pub stat: &'static str,",
-        "    pub loop_mode: &'static str,",
-        "}",
+        *fmt_struct_decl("ContractionSpec", CSPEC_FIELDS),
         "",
-        "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
-        "pub struct ChainSchedule {",
-        "    pub mode: &'static str,",
-        "    pub buf: usize,",
-        "    pub ops: &'static [&'static str],",
-        "}",
+        *fmt_struct_decl("ChainSchedule", CHAIN_FIELDS),
         "",
-        "pub const OP_ORDER: &[&str] = &[",
-        *(f'    "{nm}",' for nm in order),
-        "];",
+        *fmt_const_slice("OP_ORDER: &[&str]", [f'"{nm}"' for nm in order]),
         "",
-        "pub const EDGE_TRANSLAYOUTS: &[(&str, &str)] = &[",
-        *(f'    ("{ek}", "{md}"),' for ek, md in edges),
-        "];",
-        "",
-        "pub const CHAIN_SCHEDULES: &[ChainSchedule] = &[",
-        *(
-            f'    ChainSchedule {{ mode: "{ch.mode}", buf: {ch.buf}, ops: &['
-            + ", ".join(f'"{nm}"' for nm in ch.ops)
-            + "] },"
-            for ch in chains
+        *fmt_const_slice(
+            "EDGE_TRANSLAYOUTS: &[(&str, &str)]", [f'("{k}", "{v}")' for k, v in edges]
         ),
-        "];",
         "",
-        "pub const CONTRACTION_SPECS: &[ContractionSpec] = &[",
-        *(
-            f'    ContractionSpec {{ op: "{s.op}", pm: {s.pm}, pk: {s.pk}, pn: {s.pn}, '
-            f'slice_order: "{s.slice_order}", tr: {s.tr}, k_tile: {s.k_tile}, '
-            f'n_tile: {s.n_tile}, buf: {s.buf}, stat: "{s.stat}", loop_mode: "{s.loop_mode}" }},'
-            for s in specs
-        ),
-        "];",
+        *fmt_const_slice("CHAIN_SCHEDULES: &[ChainSchedule]", ch_items),
+        "",
+        *fmt_const_slice("CONTRACTION_SPECS: &[ContractionSpec]", sp_items),
         "",
     ]
     return "\n".join(lines)
 
 
+def emit_schedule(
+    program: Program,
+    chosen: Mapping[str, str],
+    domains: Mapping[str, Sequence[CutCandidate]],
+    *,
+    op_order: Sequence[str] | None = None,
+    edge_bridges: Mapping[str, str] | None = None,
+) -> str:
+    blk = lower_to_schedule(program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges)
+    return emit_tagless_schedule(blk)
+
+
 def emit_contraction_table(
     program: Program, chosen: Mapping[str, str], domains: Mapping[str, Sequence[CutCandidate]]
 ) -> str:
-    by_op = {op: {c.name: c for c in cs} for op, cs in domains.items()}
-    lines = [
-        "// @generated by furiosa-opt-scheduler (specialize/contraction/generated.rs)",
-        (
-            "pub struct ContractionEntry { pub op: &'static str, pub m: usize, pub k: usize,"
-            " pub n: usize, pub groups: usize, pub tile_rows: usize, pub buffering: usize,"
-            " pub candidate: &'static str }"
-        ),
-        "pub const GENERATED_CONTRACTIONS: &[ContractionEntry] = &[",
-    ]
-    seen: set[str] = set()
-    for op in program.active_ops():
-        if op.role != OpRole.PROJ or op.shape is None or op.name in seen:
-            continue
-        if (cand := by_op.get(op.name, {}).get(chosen.get(op.name, ""))) is None:
-            continue
-        seen.add(op.name)
-        s = op.shape
-        entry = (
-            f'    ContractionEntry {{ op: "{op.name}", m: {s.m}, k: {s.k}, n: {s.n},'
-            f" groups: {s.groups}, tile_rows: {cand.tile_rows}, buffering: {cand.buffering},"
-            f' candidate: "{cand.name}" }},'
-        )
-        lines.append(entry)
-    return "\n".join([*lines, "];"]) + "\n"
+    tables = derive_contraction_rows(program, chosen, domains)
+    return emit_contraction_generated_rs(tables.contractions, tables.row_tiles)

@@ -109,7 +109,7 @@ def test_codegen_emits_active_branch_only_and_strict_parser_rejects_bad_configs(
 def test_refine_four_way_verdicts_and_custom_candidate_s6() -> None:
     prog = _two_op_prog()
     sol = solve(prog)
-    assert "GENERATED_CONTRACTIONS" in emit_contraction_table(
+    assert "CONTRACTIONS: &[Contraction]" in emit_contraction_table(
         prog, sol.chosen, {op.name: () for op in prog.all_ops()}
     )
 
