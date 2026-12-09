@@ -44,6 +44,25 @@ def eval_interval(m: Machine, fn: Callable[[Machine], float]) -> Interval:
     return Interval(min(lo, hi), max(lo, hi))
 
 
+def eval_moe(m: Machine, params: Mapping[str, Any]) -> float:
+    isr = el.InterReduce(int(params.get("isr_ops", 0)), int(params.get("isr_slices", 1)))
+    qb = el.QueueBreak(
+        bcast_breaks=int(params.get("bcast_breaks", 0)),
+        strided_bytes=int(params.get("strided_bytes", 0)),
+    )
+    return kl.SmallMoe.price(
+        m,
+        p1_launches=int(params["p1_launches"]),
+        shared_launches=int(params["shared_launches"]),
+        routed_launches=int(params["routed_launches"]),
+        gather_bytes=int(params["gather_bytes"]),
+        active_slices=int(params.get("active_slices", 512)),
+        dm_syncs=int(params.get("dm_syncs", 3)),
+        isr=isr,
+        qbreak=qb,
+    ).total_us
+
+
 def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
     if law == "grouped_weight":
         return eval_interval(
@@ -74,9 +93,39 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     int(params["gather_bytes"]),
                     int(params["scatter_bytes"]),
                     gather_repl=int(params["gather_repl"]),
+                    random_512b_paged=bool(params.get("random_512b_paged", False)),
                 ).indirect_us
             ),
         )
+    if law == "tu_launch":
+        return eval_interval(m, lambda x: kl.SmallMoe.launch_us(x, int(params["launches"])))
+    if law == "dense_floor":
+        rows, ctx, kv = int(params["rows"]), int(params["ctx"]), int(params["kv_bytes"])
+        ml, rl, al = (
+            int(params["mlp_layers"]),
+            int(params["rec_layers"]),
+            int(params["attn_layers"]),
+        )
+        use_sp = bool(params["sp"])
+
+        def floor_fn(x: Machine) -> float:
+            mlp = ml * kl.fp8_mlp_us(
+                x,
+                rows,
+                5120,
+                9216,
+                gu_bytes=95_551_488,
+                dn_bytes=48_365_568,
+                gu_panels=10,
+                dn_panels=9,
+            )
+            rec = rl * max(laws.gdn_decode_step(x, rows * 24 * 128 * 128 * 2, rows, heads=24))
+            attn = el.WideDecode(rows, ctx, kv, row_tile=16, key_tile=64, layers=al).cost(x)
+            sp_tr = kl.SpTransfer(rows, 5120, layers=ml)
+            coll = sp_tr.sp_us(x) if use_sp else sp_tr.ar_us(x)
+            return mlp + rec + attn + coll
+
+        return eval_interval(m, floor_fn)
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -214,9 +263,12 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     int(params["gather_bytes"]),
                     int(params["scatter_bytes"]),
                     gather_repl=int(params["gather_repl"]),
+                    random_512b_paged=bool(params.get("random_512b_paged", False)),
                 ).indirect_us
             ),
         )
+    if law == "small_moe":
+        return eval_interval(m, lambda x: eval_moe(x, params))
     raise AssertionError(f"unknown window law: {law}")
 
 
@@ -355,6 +407,60 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             float(params["pre_cmd_us"]),
             float(params["post_cmd_us"]),
             has_control_barrier=bool(params["has_control_barrier"]),
+        ).wall_us
+    if law == "small_moe":
+        return eval_moe(m, params)
+    if law == "envelope_tax":
+        env = ratchet.Envelope(
+            rows=int(params["rows"]),
+            live=int(params["live"]),
+            chunk=int(params["chunk"]),
+            chunk_us=float(params["chunk_us"]),
+            host_us=float(params.get("host_us", 0.0)),
+            gated=bool(params["gated"]),
+        )
+        return env.total_us(float(params.get("base_us", 0.0)))
+    if law == "wide_decode":
+        return el.WideDecode(
+            rows=int(params["rows"]),
+            ctx=int(params["ctx"]),
+            kv_bytes=int(params["kv_bytes"]),
+            row_tile=int(params["row_tile"]),
+            key_tile=int(params["key_tile"]),
+            buffering=int(params["buffering"]),
+            hoisted_meta=bool(params["hoisted_meta"]),
+            layers=int(params["layers"]),
+        ).cost(m)
+    if law == "sp_transfer":
+        tr = kl.SpTransfer(int(params["rows"]), int(params["hidden"]), layers=int(params["layers"]))
+        return tr.sp_us(m) if bool(params["sp"]) else tr.ar_us(m)
+    if law == "sotrf_hazard":
+        return laws.sotrf_trf_hazard(
+            m,
+            int(params["sotrf_calls"]),
+            main_trf_live=bool(params["main_trf_live"]),
+            serialize_after_drop=bool(params["serialize_after_drop"]),
+        ).total_penalty_us
+    if law == "cluster_split_prefix":
+        return laws.cluster_split_prefix_penalty_us(
+            m,
+            int(params["total_bytes"]),
+            active_clusters=int(params["active_clusters"]),
+        ).penalty_us
+    if law == "gather_overlap":
+        return laws.gather_overlap_placement(
+            m,
+            float(params["gather_us"]),
+            queued_dma_us=float(params["queued_dma_us"]),
+            active_contraction_us=float(params["active_contraction_us"]),
+        ).exposed_stall_us
+    if law == "switch_bcast_overlap":
+        return laws.switch_broadcast_overlap_us(
+            float(params["main_us"]),
+            float(params["next_dma_us"]),
+            float(params["bcast_us"]),
+            dma_before_bcast=bool(params["dma_before_bcast"]),
+            main_before_bcast=bool(params["main_before_bcast"]),
         ).wall_us
     raise AssertionError(f"unknown ranking law: {law}")
 
@@ -535,11 +641,39 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 13 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 14
-    assert verdict.windows.wape <= 0.02
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 16
+    assert len(spans) == 18 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 19
+    assert verdict.windows.wape <= 0.017
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 28
     assert not verdict.ranking.flips
+
+
+def test_envelope_tax() -> None:
+    """Unfilled static-envelope detector charges zero tax when gated and catches ungated lift."""
+    live256 = ratchet.Envelope(256, 1, 256, 16_210.0, host_us=10_820.0, gated=True)
+    live1024 = ratchet.Envelope(1024, 1, 256, 16_210.0, host_us=10_820.0, gated=True)
+    unlived = ratchet.Envelope(1024, 1, 256, 16_210.0, host_us=10_820.0, gated=False)
+    filled = ratchet.Envelope(1024, 1024, 256, 16_210.0, host_us=10_820.0, gated=False)
+
+    assert live256.tax_us() == 0.0 and not live256.violates
+    assert live1024.tax_us() == 0.0 and not live1024.violates
+    assert live1024.total_us(8_160.0) == pytest.approx(24_370.0)
+    assert unlived.violates and unlived.wasted_chunks == 3
+    assert unlived.tax_us() == pytest.approx(81_090.0)
+    assert unlived.total_us(8_160.0) == pytest.approx(105_460.0)
+    assert filled.tax_us() == 0.0 and not filled.violates
+
+
+def test_envelope_invalid() -> None:
+    """Envelope rejects invalid row bounds, chunk sizes, and negative or non-finite timings."""
+    with pytest.raises(ValueError, match="envelope requires"):
+        ratchet.Envelope(256, 512, 256, 10.0)
+    with pytest.raises(ValueError, match="envelope requires"):
+        ratchet.Envelope(256, 1, 0, 10.0)
+    with pytest.raises(ValueError, match="nonnegative"):
+        ratchet.Envelope(256, 1, 256, -1.0)
+    with pytest.raises(ValueError, match="nonnegative"):
+        ratchet.Envelope(256, 1, 256, 10.0).total_us(-1.0)
 
 
 def test_cli_gates(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

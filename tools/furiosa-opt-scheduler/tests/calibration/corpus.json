@@ -161,6 +161,71 @@
       "span": 39.627,
       "noise": 0.5,
       "wait_free": true
+    },
+    {
+      "name": "moe_gather_12mb",
+      "law": "gather",
+      "params": {
+        "nbytes": 12582912
+      },
+      "span": 13.408,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "moe_p1_launch",
+      "law": "tu_launch",
+      "params": {
+        "launches": 22
+      },
+      "span": 9.631,
+      "noise": 0.4,
+      "wait_free": true
+    },
+    {
+      "name": "dense_b8_1k",
+      "law": "dense_floor",
+      "params": {
+        "rows": 8,
+        "ctx": 1025,
+        "kv_bytes": 16793600,
+        "mlp_layers": 64,
+        "rec_layers": 48,
+        "attn_layers": 16,
+        "sp": false
+      },
+      "span": 17141.0,
+      "noise": 50.0,
+      "wait_free": false
+    },
+    {
+      "name": "dense_b128_1k",
+      "law": "dense_floor",
+      "params": {
+        "rows": 128,
+        "ctx": 1025,
+        "kv_bytes": 268697600,
+        "mlp_layers": 64,
+        "rec_layers": 48,
+        "attn_layers": 16,
+        "sp": true
+      },
+      "span": 50009.0,
+      "noise": 100.0,
+      "wait_free": false
+    },
+    {
+      "name": "paged_512b_gather_20mb",
+      "law": "indirect_dma",
+      "params": {
+        "gather_bytes": 20400000,
+        "scatter_bytes": 0,
+        "gather_repl": 1,
+        "random_512b_paged": true
+      },
+      "span": 25.3,
+      "noise": 0.5,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -347,6 +412,72 @@
       },
       "measured": 39.627,
       "noise": 0.5
+    },
+    {
+      "name": "moe_b1_ovl",
+      "law": "small_moe",
+      "params": {
+        "p1_launches": 22,
+        "shared_launches": 14,
+        "routed_launches": 27,
+        "gather_bytes": 12582912,
+        "active_slices": 512,
+        "dm_syncs": 2
+      },
+      "measured": 42.029,
+      "noise": 0.5
+    },
+    {
+      "name": "moe_b1_512sl",
+      "law": "small_moe",
+      "params": {
+        "p1_launches": 22,
+        "shared_launches": 14,
+        "routed_launches": 27,
+        "gather_bytes": 12582912,
+        "active_slices": 512,
+        "dm_syncs": 3
+      },
+      "measured": 42.427,
+      "noise": 0.5
+    },
+    {
+      "name": "moe_b1_64sl",
+      "law": "small_moe",
+      "params": {
+        "p1_launches": 22,
+        "shared_launches": 14,
+        "routed_launches": 27,
+        "gather_bytes": 12582912,
+        "active_slices": 64,
+        "dm_syncs": 3
+      },
+      "measured": 53.449,
+      "noise": 0.5
+    },
+    {
+      "name": "wy_v24_1024",
+      "law": "wy_chunk",
+      "params": {
+        "seq_len": 1024,
+        "heads": 24,
+        "head_dim": 128,
+        "chunk_size": 32
+      },
+      "measured": 572.30,
+      "noise": 3.0
+    },
+    {
+      "name": "wy_v12_1024",
+      "law": "wy_chunk",
+      "params": {
+        "seq_len": 1024,
+        "heads": 12,
+        "head_dim": 128,
+        "chunk_size": 32
+      },
+      "measured": 560.11,
+      "noise": 3.0
     }
   ],
   "pairs": [
@@ -748,6 +879,348 @@
         }
       },
       "noise": 0.25
+    },
+    {
+      "id": "moe_b1_512sl",
+      "law": "small_moe",
+      "win": {
+        "tag": "r1_512sl",
+        "silicon": 42.427,
+        "params": {
+          "p1_launches": 22,
+          "shared_launches": 14,
+          "routed_launches": 27,
+          "gather_bytes": 12582912,
+          "active_slices": 512,
+          "dm_syncs": 3
+        }
+      },
+      "lose": {
+        "tag": "r8_64sl",
+        "silicon": 53.449,
+        "params": {
+          "p1_launches": 22,
+          "shared_launches": 14,
+          "routed_launches": 27,
+          "gather_bytes": 12582912,
+          "active_slices": 64,
+          "dm_syncs": 3
+        }
+      },
+      "noise": 0.375
+    },
+    {
+      "id": "moe_b1_isr256",
+      "law": "small_moe",
+      "win": {
+        "tag": "r8_1sl",
+        "silicon": 53.771,
+        "params": {
+          "p1_launches": 22,
+          "shared_launches": 14,
+          "routed_launches": 27,
+          "gather_bytes": 12582912,
+          "active_slices": 64,
+          "dm_syncs": 3,
+          "isr_ops": 0,
+          "isr_slices": 1
+        }
+      },
+      "lose": {
+        "tag": "r1_isr256",
+        "silicon": 73.155,
+        "params": {
+          "p1_launches": 22,
+          "shared_launches": 14,
+          "routed_launches": 27,
+          "gather_bytes": 12582912,
+          "active_slices": 64,
+          "dm_syncs": 3,
+          "isr_ops": 8,
+          "isr_slices": 256
+        }
+      },
+      "noise": 0.526
+    },
+    {
+      "id": "tdma_strided_dm",
+      "law": "small_moe",
+      "win": {
+        "tag": "r1_ovl",
+        "silicon": 42.029,
+        "params": {
+          "p1_launches": 22,
+          "shared_launches": 14,
+          "routed_launches": 27,
+          "gather_bytes": 12582912,
+          "active_slices": 512,
+          "dm_syncs": 2,
+          "strided_bytes": 0
+        }
+      },
+      "lose": {
+        "tag": "r1_strided",
+        "silicon": 45.820,
+        "params": {
+          "p1_launches": 22,
+          "shared_launches": 14,
+          "routed_launches": 27,
+          "gather_bytes": 12582912,
+          "active_slices": 512,
+          "dm_syncs": 2,
+          "strided_bytes": 196608
+        }
+      },
+      "noise": 0.524
+    },
+    {
+      "id": "tdma_bcast_break",
+      "law": "small_moe",
+      "win": {
+        "tag": "r1_strided",
+        "silicon": 45.820,
+        "params": {
+          "p1_launches": 22,
+          "shared_launches": 14,
+          "routed_launches": 27,
+          "gather_bytes": 12582912,
+          "active_slices": 512,
+          "dm_syncs": 2,
+          "bcast_breaks": 0,
+          "strided_bytes": 196608
+        }
+      },
+      "lose": {
+        "tag": "r1_bcast",
+        "silicon": 51.133,
+        "params": {
+          "p1_launches": 22,
+          "shared_launches": 14,
+          "routed_launches": 27,
+          "gather_bytes": 12582912,
+          "active_slices": 512,
+          "dm_syncs": 2,
+          "bcast_breaks": 1,
+          "strided_bytes": 0
+        }
+      },
+      "noise": 0.524
+    },
+    {
+      "id": "sparse_r1024_unlived",
+      "law": "envelope_tax",
+      "win": {
+        "tag": "r256_live",
+        "silicon": 24370.0,
+        "params": {
+          "rows": 256,
+          "live": 1,
+          "chunk": 256,
+          "chunk_us": 16210.0,
+          "host_us": 10820.0,
+          "base_us": 8160.0,
+          "gated": true
+        }
+      },
+      "lose": {
+        "tag": "r1024_unlived",
+        "silicon": 105470.0,
+        "params": {
+          "rows": 1024,
+          "live": 1,
+          "chunk": 256,
+          "chunk_us": 16210.0,
+          "host_us": 10820.0,
+          "base_us": 8160.0,
+          "gated": false
+        }
+      },
+      "noise": 100.0
+    },
+    {
+      "id": "decode_key128_trip",
+      "law": "wide_decode",
+      "win": {
+        "tag": "key64_2buf",
+        "silicon": 51730.0,
+        "params": {
+          "rows": 128,
+          "ctx": 1025,
+          "kv_bytes": 268697600,
+          "row_tile": 32,
+          "key_tile": 64,
+          "buffering": 2,
+          "hoisted_meta": false,
+          "layers": 16
+        }
+      },
+      "lose": {
+        "tag": "key128_1trip",
+        "silicon": 52616.0,
+        "params": {
+          "rows": 128,
+          "ctx": 1025,
+          "kv_bytes": 268697600,
+          "row_tile": 32,
+          "key_tile": 128,
+          "buffering": 1,
+          "hoisted_meta": false,
+          "layers": 16
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "tp2_b32_sp",
+      "law": "sp_transfer",
+      "win": {
+        "tag": "b32_ar",
+        "silicon": 29978.0,
+        "params": {
+          "rows": 32,
+          "hidden": 5120,
+          "layers": 64,
+          "sp": false
+        }
+      },
+      "lose": {
+        "tag": "b32_sp",
+        "silicon": 30611.0,
+        "params": {
+          "rows": 32,
+          "hidden": 5120,
+          "layers": 64,
+          "sp": true
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "geom16_hoist_meta",
+      "law": "wide_decode",
+      "win": {
+        "tag": "geom16_hoist",
+        "silicon": 50009.0,
+        "params": {
+          "rows": 128,
+          "ctx": 1025,
+          "kv_bytes": 268697600,
+          "row_tile": 16,
+          "key_tile": 64,
+          "buffering": 2,
+          "hoisted_meta": true,
+          "layers": 16
+        }
+      },
+      "lose": {
+        "tag": "geom16_loop",
+        "silicon": 50801.0,
+        "params": {
+          "rows": 128,
+          "ctx": 1025,
+          "kv_bytes": 268697600,
+          "row_tile": 16,
+          "key_tile": 64,
+          "buffering": 2,
+          "hoisted_meta": false,
+          "layers": 16
+        }
+      },
+      "noise": 30.0
+    },
+    {
+      "id": "sotrf_trf_serialize",
+      "law": "sotrf_hazard",
+      "win": {
+        "tag": "no_sotrf",
+        "silicon": 62.917,
+        "params": {
+          "sotrf_calls": 0,
+          "main_trf_live": true,
+          "serialize_after_drop": true
+        }
+      },
+      "lose": {
+        "tag": "sotrf_5_serialized",
+        "silicon": 67.324,
+        "params": {
+          "sotrf_calls": 5,
+          "main_trf_live": true,
+          "serialize_after_drop": true
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "cluster_split_prefix_40m",
+      "law": "cluster_split_prefix",
+      "win": {
+        "tag": "unified_bulk",
+        "silicon": 62.931,
+        "params": {
+          "total_bytes": 41943040,
+          "active_clusters": 1
+        }
+      },
+      "lose": {
+        "tag": "split_2cluster_prefix",
+        "silicon": 72.452,
+        "params": {
+          "total_bytes": 41943040,
+          "active_clusters": 2
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "gather_overlap_long_contraction",
+      "law": "gather_overlap",
+      "win": {
+        "tag": "hidden_under_49us_main",
+        "silicon": 207.744,
+        "params": {
+          "gather_us": 12.0,
+          "queued_dma_us": 0.0,
+          "active_contraction_us": 49.9
+        }
+      },
+      "lose": {
+        "tag": "stalled_behind_queued_dma",
+        "silicon": 240.679,
+        "params": {
+          "gather_us": 12.0,
+          "queued_dma_us": 21.2,
+          "active_contraction_us": 0.0
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "bcast1_issuer_hold_overlap",
+      "law": "switch_bcast_overlap",
+      "win": {
+        "tag": "main_dma_before_bcast1",
+        "silicon": 18.8,
+        "params": {
+          "main_us": 18.8,
+          "next_dma_us": 10.4,
+          "bcast_us": 8.19,
+          "dma_before_bcast": true,
+          "main_before_bcast": true
+        }
+      },
+      "lose": {
+        "tag": "dma_main_after_bcast1",
+        "silicon": 26.99,
+        "params": {
+          "main_us": 18.8,
+          "next_dma_us": 10.4,
+          "bcast_us": 8.19,
+          "dma_before_bcast": false,
+          "main_before_bcast": false
+        }
+      },
+      "noise": 0.3
     }
   ]
 }
