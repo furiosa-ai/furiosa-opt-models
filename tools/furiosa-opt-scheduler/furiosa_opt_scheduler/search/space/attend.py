@@ -141,17 +141,15 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
             if kv_eff > 0
             else 0.0
         )
-        du_q = w * laws.gather(m, math.ceil(qb * pad_r / w), trusted=True) if qb > 0 else 0.0
-        du_o = (
-            w
-            * (
-                m.scatter_start_us
-                + tr * m.scatter_entry_us
-                + laws.burst(m, math.ceil(ob * pad_r / w))
-            )
-            if ob > 0
-            else 0.0
-        )
+        qb_w, ob_w = math.ceil(qb * pad_r / w), math.ceil(ob * pad_r / w)
+        if qb <= 0:
+            du_q = 0.0
+        elif rows % tr:
+            du_q = w * laws.indirect_dma_floor_overhead(m, qb_w).gather_us
+        else:
+            du_q = w * laws.gather(m, qb_w, trusted=True)
+        sc = m.scatter_start_us + tr * m.scatter_entry_us + laws.burst(m, ob_w)
+        du_o = w * sc if ob > 0 else 0.0
         pro_kv = (
             laws.gather(
                 m, math.ceil(kv_eff / w), math.ceil(kv_pages / w), trusted=False, random_512b=rand

@@ -70,7 +70,10 @@ def six_axis_catalog(machine: Machine) -> Sequence[SearchVarSpec]:
             SearchAxis.MAPPING_TILING_WAVE,
             "slice_order",
             ("k_inner", "n_inner"),
-            "n_inner sets broadcast slice0=1; k_inner keeps K reduction contiguous",
+            (
+                f"n_inner sets slice0=1; VRU keeps reduced K innermost "
+                f"(cross-PE at >={machine.pe_slices})"
+            ),
             ("proj",),
         ),
         SearchVarSpec(
@@ -118,8 +121,18 @@ def six_axis_catalog(machine: Machine) -> Sequence[SearchVarSpec]:
         SearchVarSpec(
             SearchAxis.ENGINE_ORDER_CONTENTION,
             "switch_and_trf_contention_guard",
-            ("disjoint_switch", "disjoint_trf_half", "zero_dma_ahead_gather"),
-            "forbid Main switch || Sub bcast, same-half TRF overlap, and queued DMA before gather",
+            (
+                "disjoint_switch",
+                "disjoint_trf_half",
+                "zero_dma_ahead_gather",
+                "sotrf_after_main_trf_drop",
+                "main_and_dma_before_bcast1",
+                "ve_logic_fxp_clip_order",
+            ),
+            (
+                "forbid Main||Sub switch, StoTrf||Main TRF, gather behind DMA, "
+                "DMA after Broadcast1, VE Clip->Logic"
+            ),
             ("proj", "ve", "norm", "gather", "attend"),
         ),
         SearchVarSpec(
