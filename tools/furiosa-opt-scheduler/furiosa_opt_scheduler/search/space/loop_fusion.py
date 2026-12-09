@@ -108,7 +108,11 @@ def split_proj(base: CutCandidate, w: int, early_out: bool, save_us: float) -> S
     mp = (0, 1) if len(base.in_cuts) >= 2 else (0,)
     st.append(Step("mac_pro", Engine.MAIN, main_u * f0, tuple(pd), mp))
     imp = len(st) - 1
-    st.append(Step("mac_body", Engine.MAIN, main_u * f1, (imp, *bd), mp))
+    if w >= 3 and bd:
+        st.append(Step("mac_body", Engine.MAIN, main_u * (w - 2.0) / w, (imp,), mp))
+        st.append(Step("mac_tail", Engine.MAIN, main_u * f0, (len(st) - 1, *bd), mp))
+    else:
+        st.append(Step("mac_body", Engine.MAIN, main_u * f1, (imp, *bd), mp))
     imb = len(st) - 1
     oi = imp if early_out else imb
     if by_n["o_store"][0] > 0.0:

@@ -170,3 +170,35 @@ def test_main_vs_sub_offload_wins_when_concurrent_and_stays_main_when_serial() -
     )
     sol_s = solve(ser, SearchSpec(machine=m))
     assert sol_s.verdict.verified and "_sub_dm" not in sol_s.chosen["only_ve"]
+
+
+def test_split_proj_overlaps_weight_dma_body_with_mac_body() -> None:
+    """Multi-wave split_proj overlaps weight DMA body with MAC body while conserving work."""
+    from furiosa_opt_scheduler.search.space.cuts import CutCandidate, Step
+    from furiosa_opt_scheduler.search.space.loop_fusion import split_proj
+
+    tpl = ShapeTemplate(Space.DM, "bf16", (("Rows", 256), ("K", 64)))
+    base = CutCandidate(
+        "base",
+        "op",
+        (tpl, tpl),
+        (tpl,),
+        (
+            Step("w_dma", Engine.DMA, 100.0, (), (1,), 0, 100_000),
+            Step("sto_trf", Engine.SUB, 20.0, (0,), (1,)),
+            Step("mac", Engine.MAIN, 200.0, (0,), (0, 1)),
+        ),
+        (2,),
+        4,
+        16.0,
+        8.0,
+    )
+    chain = split_proj(base, w=10, early_out=False, save_us=0.0)
+    cand = CutCandidate(
+        "piped", "op", (tpl, tpl), (tpl,), chain.steps, (chain.out_idx,), 4, 16.0, 8.0
+    )
+    assert abs(cand.engine_us(Engine.DMA) - 100.0) < 1e-6
+    assert abs(cand.engine_us(Engine.SUB) - 20.0) < 1e-6
+    assert abs(cand.engine_us(Engine.MAIN) - 200.0) < 1e-6
+    assert cand.cp_us() < 235.0
+    assert cand.cp_us() < base.cp_us() - 60.0
