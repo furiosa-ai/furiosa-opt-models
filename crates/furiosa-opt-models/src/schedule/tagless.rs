@@ -70,6 +70,71 @@ impl<T, const TO: Mapping, const TRANSFER: Transfer> LeafOp<T> for Convert<T, TO
     }
 }
 
+/// Typed leaf operation carrying its stable name, [`Mapping`], and [`Method`] in const generics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Leaf<T, const NAME: &'static str, const MAPPING: Mapping, const METHOD: Method>(
+    PhantomData<T>,
+);
+
+impl<T, const NAME: &'static str, const MAPPING: Mapping, const METHOD: Method>
+    Leaf<T, NAME, MAPPING, METHOD>
+{
+    /// Constructs a zero-sized scheduled leaf marker.
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T, const NAME: &'static str, const MAPPING: Mapping, const METHOD: Method> Default
+    for Leaf<T, NAME, MAPPING, METHOD>
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, const NAME: &'static str, const MAPPING: Mapping, const METHOD: Method> LeafOp<T>
+    for Leaf<T, NAME, MAPPING, METHOD>
+{
+    type Out = T;
+    const NAME: &'static str = NAME;
+    const MAPPING: Mapping = MAPPING;
+    const METHOD: Method = METHOD;
+
+    #[inline(always)]
+    fn eval(&self, _: &mut Device, input: T) -> T {
+        input
+    }
+}
+
+impl<T, const NAME: &'static str, const MAPPING: Mapping, const METHOD: Method> LeafOp<(T, T)>
+    for Leaf<T, NAME, MAPPING, METHOD>
+{
+    type Out = T;
+    const NAME: &'static str = NAME;
+    const MAPPING: Mapping = MAPPING;
+    const METHOD: Method = METHOD;
+
+    #[inline(always)]
+    fn eval(&self, _: &mut Device, (first, _): (T, T)) -> T {
+        first
+    }
+}
+
+impl<T, const NAME: &'static str, const MAPPING: Mapping, const METHOD: Method> LeafOp<((T, T), T)>
+    for Leaf<T, NAME, MAPPING, METHOD>
+{
+    type Out = T;
+    const NAME: &'static str = NAME;
+    const MAPPING: Mapping = MAPPING;
+    const METHOD: Method = METHOD;
+
+    #[inline(always)]
+    fn eval(&self, _: &mut Device, ((first, _), _): ((T, T), T)) -> T {
+        first
+    }
+}
+
 /// Tagless-final schedule interpreter supporting leaf execution and structured loops.
 pub trait Schedule {
     /// Representation of a scheduled value of type `T`.
@@ -79,6 +144,9 @@ pub trait Schedule {
     fn run<Op, In>(&mut self, op: &Op, input: Self::Val<In>) -> Self::Val<Op::Out>
     where
         Op: LeafOp<In>;
+
+    /// Combines two scheduled values into a multi-operand input for [`Schedule::run`].
+    fn pair<A, B>(first: Self::Val<A>, second: Self::Val<B>) -> Self::Val<(A, B)>;
 
     /// Repeats `body` `count` times along `axis`, threading the loop-carried value from `init`.
     fn each<T>(
@@ -110,6 +178,11 @@ impl Schedule for Eval<'_> {
     }
 
     #[inline(always)]
+    fn pair<A, B>(first: A, second: B) -> (A, B) {
+        (first, second)
+    }
+
+    #[inline(always)]
     fn each<T>(
         &mut self,
         _axis: &'static str,
@@ -127,7 +200,7 @@ impl Schedule for Eval<'_> {
 /// Symbolic SSA value carried through [`Trace`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TracedVal<T> {
-    bind: String,
+    binds: Vec<String>,
     mapping: Mapping,
     marker: PhantomData<T>,
 }
@@ -135,7 +208,7 @@ pub struct TracedVal<T> {
 impl<T> TracedVal<T> {
     fn new(bind: String, mapping: Mapping) -> Self {
         Self {
-            bind,
+            binds: vec![bind],
             mapping,
             marker: PhantomData,
         }
@@ -143,7 +216,7 @@ impl<T> TracedVal<T> {
 
     /// SSA binding name assigned to this value.
     pub fn bind(&self) -> &str {
-        &self.bind
+        &self.binds[0]
     }
 
     /// Current hardware mapping of this value.
@@ -166,15 +239,15 @@ pub enum TraceStmt {
     Run {
         bind: String,
         op: String,
-        input: String,
+        args: Vec<String>,
         mapping: Mapping,
         method: Method,
     },
     Convert {
         bind: String,
-        input: String,
+        arg: String,
         from: Mapping,
-        to: Mapping,
+        to_mapping: Mapping,
         transfer: Transfer,
     },
     Each {
@@ -182,9 +255,9 @@ pub enum TraceStmt {
         axis: String,
         count: usize,
         init: String,
-        carry: String,
-        body: Vec<TraceStmt>,
-        result: String,
+        index_var: String,
+        carry_var: String,
+        body: TraceBlock,
     },
 }
 
@@ -231,7 +304,8 @@ impl Trace {
 
     /// Records `result` as the block's output value and returns the reified [`TraceBlock`].
     pub fn finish<T>(&mut self, result: TracedVal<T>) -> &TraceBlock {
-        self.block.result = Some(result.bind);
+        assert_eq!(result.binds.len(), 1, "block result must be a single value");
+        self.block.result = result.binds.into_iter().next();
         &self.block
     }
 
@@ -253,6 +327,12 @@ impl Trace {
         self.next_id += 1;
         format!("v{id}")
     }
+
+    fn fresh_index(&mut self) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("i{id}")
+    }
 }
 
 impl Schedule for Trace {
@@ -261,15 +341,19 @@ impl Schedule for Trace {
     fn run<Op: LeafOp<In>, In>(&mut self, _op: &Op, input: TracedVal<In>) -> TracedVal<Op::Out> {
         let (bind, from, to) = (self.fresh_bind(), input.mapping, Op::MAPPING);
         let stmt = if let Some(transfer) = Op::TRANSFER {
+            assert_eq!(input.binds.len(), 1, "convert expects one input value");
             assert!(
                 is_legal_convert(from, to, transfer),
                 "illegal convert {from:?} -> {to:?} via {transfer:?}"
             );
+            let Some(arg) = input.binds.into_iter().next() else {
+                unreachable!("asserted single convert input");
+            };
             TraceStmt::Convert {
                 bind: bind.clone(),
-                input: input.bind,
+                arg,
                 from,
-                to,
+                to_mapping: to,
                 transfer,
             }
         } else {
@@ -277,13 +361,23 @@ impl Schedule for Trace {
             TraceStmt::Run {
                 bind: bind.clone(),
                 op: Op::NAME.to_owned(),
-                input: input.bind,
+                args: input.binds,
                 mapping: to,
                 method: Op::METHOD,
             }
         };
         self.block.stmts.push(stmt);
         TracedVal::new(bind, to)
+    }
+
+    fn pair<A, B>(first: TracedVal<A>, second: TracedVal<B>) -> TracedVal<(A, B)> {
+        let mut binds = first.binds;
+        binds.extend(second.binds);
+        TracedVal {
+            binds,
+            mapping: first.mapping,
+            marker: PhantomData,
+        }
     }
 
     fn each<T>(
@@ -293,24 +387,44 @@ impl Schedule for Trace {
         init: TracedVal<T>,
         mut body: impl FnMut(&mut Self, Index, TracedVal<T>) -> TracedVal<T>,
     ) -> TracedVal<T> {
+        assert_eq!(init.binds.len(), 1, "each init must be a single value");
+        let Some(init_arg) = init.binds.into_iter().next() else {
+            unreachable!("asserted single each init");
+        };
         let parent = take(&mut self.block.stmts);
-        let carry = self.fresh_bind();
-        let yielded = body(self, Index(0), TracedVal::new(carry.clone(), init.mapping));
-        let body = replace(&mut self.block.stmts, parent);
+        let index_var = self.fresh_index();
+        let carry_var = self.fresh_bind();
+        let yielded = body(
+            self,
+            Index(0),
+            TracedVal::new(carry_var.clone(), init.mapping),
+        );
+        let body_stmts = replace(&mut self.block.stmts, parent);
         let bind = self.fresh_bind();
         let mapping = if count == 0 {
             init.mapping
         } else {
             yielded.mapping
         };
+        assert_eq!(
+            yielded.binds.len(),
+            1,
+            "each body result must be a single value"
+        );
+        let body_result = yielded.binds.into_iter().next();
         self.block.stmts.push(TraceStmt::Each {
             bind: bind.clone(),
             axis: axis.to_owned(),
             count,
-            init: init.bind,
-            carry,
-            body,
-            result: yielded.bind,
+            init: init_arg,
+            index_var,
+            carry_var,
+            body: TraceBlock {
+                fn_name: axis.to_owned(),
+                params: Vec::new(),
+                stmts: body_stmts,
+                result: body_result,
+            },
         });
         TracedVal::new(bind, mapping)
     }
@@ -443,34 +557,39 @@ mod tests {
                 TraceStmt::Run {
                     bind: "v0".into(),
                     op: "qkv_proj".into(),
-                    input: "x".into(),
+                    args: vec!["x".into()],
                     mapping: M_TRF,
                     method: MAIN_BF16,
                 },
                 TraceStmt::Convert {
                     bind: "v1".into(),
-                    input: "v0".into(),
+                    arg: "v0".into(),
                     from: M_TRF,
-                    to: M_DM,
+                    to_mapping: M_DM,
                     transfer: Transfer::Switch,
                 },
                 TraceStmt::Each {
-                    bind: "v4".into(),
+                    bind: "v5".into(),
                     axis: "layers".into(),
                     count: 3,
                     init: "v1".into(),
-                    carry: "v2".into(),
-                    body: vec![TraceStmt::Run {
-                        bind: "v3".into(),
-                        op: "mlp_step".into(),
-                        input: "v2".into(),
-                        mapping: M_DM,
-                        method: SUB_FP8,
-                    }],
-                    result: "v3".into(),
+                    index_var: "i2".into(),
+                    carry_var: "v3".into(),
+                    body: TraceBlock {
+                        fn_name: "layers".into(),
+                        params: Vec::new(),
+                        stmts: vec![TraceStmt::Run {
+                            bind: "v4".into(),
+                            op: "mlp_step".into(),
+                            args: vec!["v3".into()],
+                            mapping: M_DM,
+                            method: SUB_FP8,
+                        }],
+                        result: Some("v4".into()),
+                    },
                 },
             ],
-            result: Some("v4".into()),
+            result: Some("v5".into()),
         };
 
         assert_eq!(block, expected);

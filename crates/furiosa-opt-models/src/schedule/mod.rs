@@ -2,11 +2,13 @@
 //!
 //! - [`algebra`]: closed schedule vocabulary (`Mapping`, `Method`, `Transfer`) and schema export.
 //! - [`tagless`]: tagless-final `Schedule` algebra with `Eval` and `Trace` interpreters.
+//! - [`generated`]: separated `@generated` tagless-final schedules across model families.
 //! - [`Schedule`]: runs a model's leaves in scheduled order over its state and input.
 //! - [`decoder`]: attention-to-attention schedules for dense, FP8, and NVFP4 decoders.
 
 pub mod algebra;
 pub mod decoder;
+pub mod generated;
 pub mod tagless;
 
 use furiosa_opt_std::prelude::Device;
