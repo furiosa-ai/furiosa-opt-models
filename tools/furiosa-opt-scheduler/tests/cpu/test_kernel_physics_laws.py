@@ -219,7 +219,43 @@ def test_interval_monotonicity_for_kernel_physics_laws() -> None:
         lambda x: kl.grouped_weight_us(x, 419_430_400, groups=128, kc=2560, nc=1280, web=1.0),
         lambda x: kl.attend_softmax_bcast_us(x, 256, 3072, 256, 1024, 4, causal=False),
         lambda x: kl.narrow_proj_dmn_us(x, 40_960, 1_310_720, 320, 10_240, 32, 2),
+        lambda x: laws.chunk_dma_us(x, 7_500_000, 16),
+        lambda x: laws.slice_tdma_us(x, 786_432, 31, branches=8),
+        lambda x: kl.paired_wy_us(x, 256, 16, head_dim=128, chunk_size=32),
+        lambda x: kl.fp8_mlp_us(
+            x,
+            256,
+            5120,
+            9216,
+            gu_bytes=95_551_488,
+            dn_bytes=48_365_568,
+            gu_panels=10,
+            dn_panels=9,
+        ),
     )
     for fn in checks:
         lo_v, mid_v, hi_v = fn(iv.lo), fn(mid), fn(iv.hi)
         assert lo_v <= mid_v + 1e-9 <= hi_v + 2e-9
+
+
+def test_wy_calibration() -> None:
+    """Chunked WY recurrence matches T=32 silicon within 10% across head counts and seq lengths."""
+    m = Machine()
+    iv = m.interval_pair()
+    receipts = (
+        (256, 16, 112.33),
+        (512, 16, 201.62),
+        (256, 24, 170.42),
+        (512, 24, 282.27),
+        (1024, 24, 572.30),
+        (1024, 12, 560.11),
+    )
+    for seq, heads, meas in receipts:
+        lo, nom, hi = (
+            laws.wy_chunk_recurrence(iv.lo, seq, heads, chunk_size=32),
+            laws.wy_chunk_recurrence(m, seq, heads, chunk_size=32),
+            laws.wy_chunk_recurrence(iv.hi, seq, heads, chunk_size=32),
+        )
+        assert lo <= nom <= hi
+        assert abs(nom - meas) / meas <= 0.10
+        assert lo <= meas <= hi

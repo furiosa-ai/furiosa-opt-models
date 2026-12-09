@@ -58,6 +58,18 @@ def dm_repl_factor(tpl: ShapeTemplate) -> int:
     return max(1, tpl.active_slices // max(1, math.prod(spatial)))
 
 
+def dm_fanout(src: ShapeTemplate, dst: ShapeTemplate) -> int:
+    """Cross-cluster/PE broadcast fanout when source (cluster, pe) cuts leave those levels."""
+    src_cl, dst_cl = cuts_by_level(src.cuts, "cluster"), cuts_by_level(dst.cuts, "cluster")
+    if src_cl == dst_cl:
+        return 1
+    repl = dm_repl_factor(dst)
+    src_pe, dst_pe = cuts_by_level(src.cuts, "pe"), cuts_by_level(dst.cuts, "pe")
+    if src_pe != dst_pe:
+        return max(repl, math.prod(c.factor for c in (*src_cl, *src_pe)))
+    return repl
+
+
 def topo_tag(cuts: tuple[AxisCut, ...]) -> tuple[AxisCut, ...]:
     return tuple(c for c in cuts if c.level == "chip" and c.axis in TOPO_AXES)
 
@@ -129,7 +141,7 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
     if topo == FetchTopology.SLICE_SWITCH:
         src_cl, dst_cl = cuts_by_level(src.cuts, "cluster"), cuts_by_level(dst.cuts, "cluster")
         cross = src_cl != dst_cl
-        repl = dm_repl_factor(dst) if cross else 1
+        repl = dm_fanout(src, dst) if cross else 1
         ssl, dsl = cuts_by_level(src.cuts, "slice"), cuts_by_level(dst.cuts, "slice")
         diff = [c.factor for c in ssl if c not in dsl and c.factor <= 64]
         diff += [c.factor for c in dsl if c not in ssl and c.factor <= 64]

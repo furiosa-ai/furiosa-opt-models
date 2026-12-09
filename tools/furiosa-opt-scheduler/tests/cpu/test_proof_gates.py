@@ -22,8 +22,18 @@ from furiosa_opt_scheduler import (
     solve,
 )
 from furiosa_opt_scheduler.cli import main as cli_main
-from furiosa_opt_scheduler.ir.program import FrozenMapping, Op, OpRole, Program, Space, TensorSpec
+from furiosa_opt_scheduler.ir.program import (
+    AxisCut,
+    FrozenMapping,
+    Op,
+    OpRole,
+    Program,
+    ShapeTemplate,
+    Space,
+    TensorSpec,
+)
 from furiosa_opt_scheduler.machine import engine_laws as el, kernel_laws as kl, laws
+from furiosa_opt_scheduler.search.space import translayout
 
 CORPUS_PATH = Path(__file__).resolve().parents[1] / "calibration" / "corpus.json"
 
@@ -49,6 +59,12 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         )
     if law == "gather":
         return eval_interval(m, lambda x: laws.gather(x, int(params["nbytes"])))
+    if law == "gather_512b":
+        return eval_interval(m, lambda x: laws.gather(x, int(params["nbytes"]), random_512b=True))
+    if law == "chunk_dma":
+        return eval_interval(
+            m, lambda x: el.chunk_dma_us(x, int(params["nbytes"]), int(params["chunks"]))
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -152,6 +168,31 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         sol = solve(prog, SearchSpec(machine=m))
         ib = prove_interval_bounds(prog, sol, m)
         return Interval(ib.l_phys_us, ib.u_phys_us)
+    if law == "wy_chunk":
+        return eval_interval(
+            m,
+            lambda x: laws.wy_chunk_recurrence(
+                x,
+                int(params["seq_len"]),
+                int(params["heads"]),
+                head_dim=int(params["head_dim"]),
+                chunk_size=int(params["chunk_size"]),
+            ),
+        )
+    if law == "fp8_mlp":
+        return eval_interval(
+            m,
+            lambda x: kl.fp8_mlp_us(
+                x,
+                int(params["rows"]),
+                int(params["hidden"]),
+                int(params["inter"]),
+                gu_bytes=int(params["gu_bytes"]),
+                dn_bytes=int(params["dn_bytes"]),
+                gu_panels=int(params["gu_panels"]),
+                dn_panels=int(params["dn_panels"]),
+            ),
+        )
     raise AssertionError(f"unknown window law: {law}")
 
 
@@ -219,6 +260,46 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             else 0.0
         )
         return store_us + xp_us
+    if law in ("stage_8way", "switch_pkt"):
+        rows, cols, nb = int(params["rows"]), int(params["cols"]), int(params["nbytes"])
+        run_b = 16 if law == "switch_pkt" else 256
+        src = ShapeTemplate(
+            Space.DM,
+            "fp8",
+            (("Rows", rows), ("K", cols)),
+            (AxisCut("K", 2, "cluster"), AxisCut("K", 4, "pe"), AxisCut("Rows", 64, "slice")),
+            512,
+            run_b,
+            False,
+            nb,
+        )
+        dst = ShapeTemplate(
+            Space.DM,
+            "fp8",
+            (("Rows", rows), ("K", cols)),
+            (AxisCut("K", 4, "slice"), AxisCut("K", 2, "slice"), AxisCut("Rows", 64, "slice")),
+            512,
+            run_b,
+            False,
+            nb,
+        )
+        by_mode = {o.mode: o for o in translayout.options(src, dst, m)}
+        return by_mode[str(params["mode"])].total_us
+    if law == "slice_tdma":
+        return el.slice_tdma_us(
+            m, int(params["nbytes"]), int(params["slices"]), branches=int(params["branches"])
+        )
+    if law == "wy_pair":
+        fn = kl.paired_wy_us if bool(params["paired"]) else laws.wy_chunk_recurrence
+        return fn(
+            m,
+            int(params["seq_len"]),
+            int(params["heads"]),
+            head_dim=int(params["head_dim"]),
+            chunk_size=int(params["chunk_size"]),
+        )
+    if law == "sync_guard":
+        return laws.gather(m, int(params["nbytes"])) + int(params["syncs"]) * m.core_sync_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -398,8 +479,10 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert verdict.windows is not None and verdict.windows.wape < 0.05
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 6
+    assert len(spans) == 9 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 11
+    assert verdict.windows.wape < 0.05
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 12
 
 
 def test_cli_gates(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

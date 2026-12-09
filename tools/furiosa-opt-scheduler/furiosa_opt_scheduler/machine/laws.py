@@ -22,10 +22,12 @@ from .engine_laws import (
     TransferEngine as TransferEngine,
     TransferOp as TransferOp,
     WaveResidencyChoice as WaveResidencyChoice,
+    chunk_dma_us as chunk_dma_us,
     dm_strided_transpose_us as dm_strided_transpose_us,
     gather_issuer_stall_us as gather_issuer_stall_us,
     is_switch_bound_transfer as is_switch_bound_transfer,
     single_wave_residency_choice as single_wave_residency_choice,
+    slice_tdma_us as slice_tdma_us,
     switch_vs_tdma_choice as switch_vs_tdma_choice,
     te_f8_transpose_us as te_f8_transpose_us,
     transfer_engine_us as transfer_engine_us,
@@ -108,24 +110,26 @@ def sto_trf(
 
 
 def wy_chunk_recurrence(
-    m: Machine, seq_len: int, heads: int = 16, *, head_dim: int = 128, chunk_size: int = 64
+    m: Machine, seq_len: int, heads: int = 16, *, head_dim: int = 128, chunk_size: int = 32
 ) -> float:
     if seq_len < 0 or min(heads, head_dim, chunk_size) <= 0:
         raise ValueError("invalid chunk recurrence geometry")
     if seq_len == 0:
         return 0.0
-    chunks, cs = math.ceil(seq_len / chunk_size), m.slices_per_chip // m.clusters
+    chunks, waves = math.ceil(seq_len / chunk_size), max(1, math.ceil(seq_len / 512))
+    odd, cs = heads // (heads & -heads), m.slices_per_chip // m.clusters
     ce = (heads / m.clusters) * chunk_size * head_dim / cs
     ie = (heads / m.clusters) * chunk_size * chunk_size / cs
-    fl = max(1, math.ceil((ce * 2.0) / 32.0))
-    aux = (
-        3.0 * m.tu_start_us
-        + 8.0 * fl * m.broadcast_tick_us
-        + (ce * 2.0) / (1000.0 * m.sub_bytes_ns)
+    fl = max(1, math.ceil((ce * 2.0) / m.flit_bytes))
+    io_b = heads * (head_dim * head_dim * 4 + seq_len * head_dim * 4)
+    dma = chunk_dma_us(m, io_b, chunks, waves=waves)
+    pre = waves * (
+        (15.0 + 16.0 * (odd - 1)) * m.tu_start_us + (15.0 + 10.0 * (odd - 1)) * m.sync_us
     )
-    aux += broadcast(m, fl, 4, 4) + m.sync_us
     ops = heads * chunk_size * head_dim * (4 * chunk_size + 3 * head_dim)
-    return chunks * (mac(m, ops) + ve(m, math.ceil(8.0 * ce + 4.0 * ie)) + aux)
+    body = mac(m, ops, tu_cmds=8 + (odd - 1)) + ve(m, math.ceil(8.0 * ce + 4.0 * ie), tu_cmds=3)
+    body += (2.2 + 0.9 * (odd - 1)) * m.sync_us + broadcast(m, fl, 4, 4)
+    return dma + pre + chunks * (body + (ce * 2.0) / (1000.0 * m.sub_bytes_ns))
 
 
 def gdn_decode_step(

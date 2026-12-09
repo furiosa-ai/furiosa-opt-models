@@ -158,6 +158,30 @@ def dm_strided_transpose_us(
     return m.broadcast_load_start_us + nbytes / (tbps * 1e6)
 
 
+def chunk_dma_us(m: Machine, nbytes: int, chunks: int, *, waves: int = 1) -> float:
+    """Price chunked HBM DMA floor including per-chunk sequential TDMA launch latency."""
+    require_nonneg(nbytes, chunks, waves - 1)
+    if nbytes == 0 and chunks == 0:
+        return 0.0
+    fixed = waves * (2.0 * m.gather_start_us + m.store_launch_us)
+    return (
+        fixed
+        + nbytes / (m.gather_tbps * 1e6)
+        + chunks * (m.gather_start_us + 0.2 * m.store_launch_us)
+    )
+
+
+def slice_tdma_us(m: Machine, nbytes: int, slices: int, *, branches: int = 0) -> float:
+    """Price slice-tiled TDMA with binary-split descriptors for non-power-of-2 widths."""
+    require_nonneg(nbytes, slices - 1, branches)
+    if nbytes == 0:
+        return 0.0
+    splits = int(slices).bit_count()
+    desc_us = splits * (m.broadcast_load_start_us + m.sync_us)
+    data_us = dm_strided_transpose_us(m, nbytes, chunk_bytes=256 if splits == 1 else 64)
+    return data_us + desc_us + branches * (m.dm_prefix_ctrl_us + m.sync_us)
+
+
 def gather_issuer_stall_us(
     m: Machine, queued_dma_us: float, *, active_compute_behind: bool = True
 ) -> GatherPlacementCost:

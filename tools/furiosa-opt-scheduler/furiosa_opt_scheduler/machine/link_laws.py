@@ -129,12 +129,13 @@ def sram_tdma_copy(
     if nbytes == 0:
         return 0.0
     if cross_cluster and repl_factor >= 4:
-        eff = nbytes * repl_factor
-        return (
-            m.broadcast_load_start_us
-            + eff / (m.clusters * m.cross_cluster_dm_repl_tbps * 1e6)
-            + 4 * waves * m.sync_us
+        # Full-chip cross-cluster/PE broadcast serializes on the narrow inter-PE DM NoC.
+        bw = (
+            1.5 * m.dm_crosscluster_tbps
+            if repl_factor >= m.engines
+            else m.clusters * m.cross_cluster_dm_repl_tbps
         )
+        return m.broadcast_load_start_us + nbytes * repl_factor / (bw * 1e6) + 4 * waves * m.sync_us
     tbps = m.dm_crosscluster_tbps if cross_cluster else m.sram_tdma_tbps
     return m.broadcast_load_start_us + nbytes / (tbps * 1e6) + (m.sync_us if cross_cluster else 0.0)
 

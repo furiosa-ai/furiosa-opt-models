@@ -261,3 +261,32 @@ def test_cross_cluster_replicated_split_hbm_beats_dm_to_dm() -> None:
     assert dm_r.timeline is not None and not dm_r.errors
     assert hbm_r.timeline is not None and not hbm_r.errors
     assert hbm_r.timeline.makespan_us < dm_r.timeline.makespan_us - 50.0
+
+
+def test_fanout_stage() -> None:
+    """Eight-way cross-cluster/PE DM broadcast is priced >2.5x slower than HBM3 staging."""
+    m = Machine()
+    for rows, nb in ((128, 1_179_648), (256, 2_359_296)):
+        src = ShapeTemplate(
+            Space.DM,
+            "fp8",
+            (("Rows", rows), ("K", 9216)),
+            (AxisCut("K", 2, "cluster"), AxisCut("K", 4, "pe"), AxisCut("Rows", 64, "slice")),
+            512,
+            256,
+            False,
+            nb,
+        )
+        dst = ShapeTemplate(
+            Space.DM,
+            "fp8",
+            (("Rows", rows), ("K", 9216)),
+            (AxisCut("K", 4, "slice"), AxisCut("K", 2, "slice"), AxisCut("Rows", 64, "slice")),
+            512,
+            256,
+            False,
+            nb,
+        )
+        by_mode = {o.mode: o for o in translayout.options(src, dst, m)}
+        assert translayout.dm_fanout(src, dst) == 8
+        assert by_mode["sram_tdma"].total_us > by_mode["hbm_repack"].total_us * 2.5

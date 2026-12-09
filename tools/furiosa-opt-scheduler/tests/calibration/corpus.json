@@ -53,6 +53,66 @@
       "span": 63.416,
       "noise": 1.0,
       "wait_free": true
+    },
+    {
+      "name": "fp8_mlp_padded_143mb",
+      "law": "grouped_weight",
+      "params": {
+        "wdb0": 142737408,
+        "groups": 19,
+        "kc": 5120,
+        "nc": 9216,
+        "web": 1.0
+      },
+      "span": 126.57,
+      "noise": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "wy_chunked_256",
+      "law": "chunk_dma",
+      "params": {
+        "nbytes": 4300000,
+        "chunks": 8
+      },
+      "span": 14.96,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "wy_chunked_512",
+      "law": "chunk_dma",
+      "params": {
+        "nbytes": 7500000,
+        "chunks": 16
+      },
+      "span": 26.25,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "small_b_moe_15mb",
+      "law": "gather_512b",
+      "params": {
+        "nbytes": 15290000
+      },
+      "span": 20.97,
+      "noise": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "small_b_moe_104mb",
+      "law": "grouped_weight",
+      "params": {
+        "wdb0": 103540000,
+        "groups": 64,
+        "kc": 2048,
+        "nc": 1024,
+        "web": 1.0
+      },
+      "span": 89.59,
+      "noise": 1.0,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -128,6 +188,84 @@
       },
       "measured": 231.5,
       "noise": 1.5
+    },
+    {
+      "name": "wy_t32_v16_256",
+      "law": "wy_chunk",
+      "params": {
+        "seq_len": 256,
+        "heads": 16,
+        "head_dim": 128,
+        "chunk_size": 32
+      },
+      "measured": 112.33,
+      "noise": 1.0
+    },
+    {
+      "name": "wy_t32_v16_512",
+      "law": "wy_chunk",
+      "params": {
+        "seq_len": 512,
+        "heads": 16,
+        "head_dim": 128,
+        "chunk_size": 32
+      },
+      "measured": 201.62,
+      "noise": 1.5
+    },
+    {
+      "name": "wy_t32_v24_256",
+      "law": "wy_chunk",
+      "params": {
+        "seq_len": 256,
+        "heads": 24,
+        "head_dim": 128,
+        "chunk_size": 32
+      },
+      "measured": 170.42,
+      "noise": 1.5
+    },
+    {
+      "name": "wy_t32_v24_512",
+      "law": "wy_chunk",
+      "params": {
+        "seq_len": 512,
+        "heads": 24,
+        "head_dim": 128,
+        "chunk_size": 32
+      },
+      "measured": 282.27,
+      "noise": 2.0
+    },
+    {
+      "name": "fp8_mlp_body_b128",
+      "law": "fp8_mlp",
+      "params": {
+        "rows": 128,
+        "hidden": 5120,
+        "inter": 9216,
+        "gu_bytes": 95551488,
+        "dn_bytes": 48365568,
+        "gu_panels": 10,
+        "dn_panels": 9
+      },
+      "measured": 171.36,
+      "noise": 2.0
+    },
+    {
+      "name": "fp8_mlp_body_c256",
+      "law": "fp8_mlp",
+      "params": {
+        "rows": 256,
+        "hidden": 5120,
+        "inter": 9216,
+        "gu_bytes": 95551488,
+        "dn_bytes": 48365568,
+        "gu_panels": 10,
+        "dn_panels": 9
+      },
+      "measured": 280.12,
+      "noise": 2.5
     }
   ],
   "pairs": [
@@ -281,6 +419,148 @@
         }
       },
       "noise": 0.53
+    },
+    {
+      "id": "hbm_stage_vs_8way_dm_broadcast_c256",
+      "law": "stage_8way",
+      "win": {
+        "tag": "hbm_repack",
+        "silicon": 27.39,
+        "params": {
+          "rows": 256,
+          "cols": 9216,
+          "nbytes": 2359296,
+          "mode": "hbm_repack"
+        }
+      },
+      "lose": {
+        "tag": "sram_tdma",
+        "silicon": 80.31,
+        "params": {
+          "rows": 256,
+          "cols": 9216,
+          "nbytes": 2359296,
+          "mode": "sram_tdma"
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "pkt32_switch_vs_pkt16_switch_c256",
+      "law": "switch_pkt",
+      "win": {
+        "tag": "packed_p2",
+        "silicon": 280.12,
+        "params": {
+          "rows": 256,
+          "cols": 9216,
+          "nbytes": 2359296,
+          "mode": "packed_p2"
+        }
+      },
+      "lose": {
+        "tag": "switch_16b",
+        "silicon": 288.28,
+        "params": {
+          "rows": 256,
+          "cols": 9216,
+          "nbytes": 2359296,
+          "mode": "switch_main"
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "pow2_slice32_vs_slice31_shift_256",
+      "law": "slice_tdma",
+      "win": {
+        "tag": "pow2_slice32",
+        "silicon": 112.33,
+        "params": {
+          "nbytes": 786432,
+          "slices": 32,
+          "branches": 0
+        }
+      },
+      "lose": {
+        "tag": "slice31_shift",
+        "silicon": 122.76,
+        "params": {
+          "nbytes": 786432,
+          "slices": 31,
+          "branches": 8
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "native_t32_wy_vs_paired_t64_wrapper_256",
+      "law": "wy_pair",
+      "win": {
+        "tag": "native_t32",
+        "silicon": 112.33,
+        "params": {
+          "seq_len": 256,
+          "heads": 16,
+          "head_dim": 128,
+          "chunk_size": 32,
+          "paired": false
+        }
+      },
+      "lose": {
+        "tag": "paired_t64",
+        "silicon": 144.59,
+        "params": {
+          "seq_len": 256,
+          "heads": 16,
+          "head_dim": 128,
+          "chunk_size": 32,
+          "paired": true
+        }
+      },
+      "noise": 1.05
+    },
+    {
+      "id": "plain_scale_gather_vs_prefix_spm_b8",
+      "law": "sync_guard",
+      "win": {
+        "tag": "plain_gather",
+        "silicon": 117.24,
+        "params": {
+          "nbytes": 103540000,
+          "syncs": 0
+        }
+      },
+      "lose": {
+        "tag": "prefix_spm",
+        "silicon": 121.12,
+        "params": {
+          "nbytes": 103540000,
+          "syncs": 3
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "straight_line_rowproj_vs_branch_512",
+      "law": "sync_guard",
+      "win": {
+        "tag": "straight_line",
+        "silicon": 47.74,
+        "params": {
+          "nbytes": 8400000,
+          "syncs": 0
+        }
+      },
+      "lose": {
+        "tag": "runtime_branch",
+        "silicon": 50.96,
+        "params": {
+          "nbytes": 8400000,
+          "syncs": 2
+        }
+      },
+      "noise": 0.261
     }
   ]
 }

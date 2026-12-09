@@ -214,3 +214,56 @@ def sram_page_slots(
     work = max(1, rot_pages + stat_pages) if (rot_pages + stat_pages) > 0 else 0
     total = work + back_edge_pages
     return SramSlotCheck(work, back_edge_pages, total, m.sram_pages, total <= m.sram_pages)
+
+
+def paired_wy_us(
+    m: Machine, seq_len: int, heads: int = 16, *, head_dim: int = 128, chunk_size: int = 32
+) -> float:
+    """Price a block-inverse 2x-chunk wrapper layered atop chunk_size setup and output."""
+    base = laws.wy_chunk_recurrence(m, seq_len, heads, head_dim=head_dim, chunk_size=chunk_size)
+    if seq_len == 0:
+        return 0.0
+    pairs = max(1, math.ceil(seq_len / (2 * chunk_size)))
+    saved = pairs * (m.tu_start_us + m.sync_us)
+    coup = el.dm_strided_transpose_us(m, heads * seq_len * head_dim * 2, chunk_bytes=16)
+    return base - saved + coup + pairs * (8.0 * m.tu_start_us + 4.0 * m.sync_us)
+
+
+def fp8_mlp_us(
+    m: Machine,
+    rows: int,
+    hidden: int,
+    inter: int,
+    *,
+    gu_bytes: int,
+    dn_bytes: int,
+    gu_panels: int,
+    dn_panels: int,
+    gu_eff: float = 0.74,
+    dn_eff: float = 0.62,
+    fanout: int = 8,
+) -> float:
+    """Price a block-scaled padded FP8 MLP body with 8-way HBM3 activation staging."""
+    require_nonneg(
+        rows, hidden, inter, gu_bytes, dn_bytes, gu_panels - 1, dn_panels - 1, fanout - 1
+    )
+    if rows == 0:
+        return 0.0
+    gp, dp, sl = max(1, gu_panels - 1), max(1, dn_panels - 1), m.slices_per_chip
+    groups = gu_panels + dn_panels
+    gu_dma = grouped_weight_us(m, gu_bytes, groups=groups, kc=hidden, nc=inter, web=1.0)
+    dn_dma = grouped_weight_us(m, dn_bytes, groups=groups, kc=inter, nc=hidden, web=1.0)
+    gu_mac = laws.mac(m, rows * hidden * 2 * inter, fp8=True, tu_cmds=gu_panels) / gu_eff
+    dn_mac = laws.mac(m, rows * inter * hidden, fp8=True, tu_cmds=dn_panels) / dn_eff
+    gu_add = laws.ve(m, math.ceil((gp * rows * 2 * inter) / sl), tu_cmds=gp)
+    dn_add = laws.ve(m, math.ceil((dp * rows * hidden) / sl), tu_cmds=dp)
+    nb = rows * inter
+    ps = max(m.flit_bytes, math.ceil(nb / sl))
+    stage = (
+        laws.store(m, nb, 256, active_slices=sl)
+        + laws.gather(m, nb * fanout, trusted=True)
+        + laws.ve(m, math.ceil(nb / sl), tu_cmds=2) * 2.0
+        + laws.custom_broadcast(m, ps, ring_size=64)
+        + 2.0 * m.sync_us
+    )
+    return max(gu_dma, gu_mac) + gu_add + stage + max(dn_dma, dn_mac) + dn_add
