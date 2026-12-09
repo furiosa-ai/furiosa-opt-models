@@ -5,6 +5,10 @@
 
 mod generated;
 
+use crate::schedule::algebra::{
+    Engine, Mapping, MemoryLevel, Method, Quantization, SequenceMapping, Transfer,
+};
+
 /// How a projection's input rows reach the slices that hold its contraction parts, and how the
 /// parts' partial sums meet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +21,15 @@ pub(crate) enum Routing {
     Ring,
     /// Each part's slice holds that part of the rows.
     Chunk,
+}
+
+impl Routing {
+    pub(crate) const fn transfer(self) -> Transfer {
+        match self {
+            Self::Replicated => Transfer::Tdma,
+            Self::Transposed | Self::Ring | Self::Chunk => Transfer::Switch,
+        }
+    }
 }
 
 /// A slice's data memory is sixteen pages of 32 KiB.
@@ -131,6 +144,10 @@ const _: () = {
             ),
             "generated contraction entry must satisfy hardware legality",
         );
+        assert!(
+            mapping(entry.input, entry.output).is_legal(),
+            "generated contraction entry must lower to a legal Mapping",
+        );
         let mut prev = 0;
         while prev < at {
             let other = generated::CONTRACTIONS[prev];
@@ -147,6 +164,10 @@ const _: () = {
     while at < generated::ROW_TILES.len() {
         let entry = generated::ROW_TILES[at];
         let _ = RowConfig::from_parts(entry);
+        assert!(
+            row_mapping(entry.input, entry.output, 2 * entry.half).is_legal(),
+            "generated row tile entry must lower to a legal Mapping",
+        );
         let mut prev = 0;
         while prev < at {
             let other = generated::ROW_TILES[prev];
@@ -192,6 +213,52 @@ pub(crate) const fn tiling(input: usize, output: usize) -> (usize, usize, usize,
             "no contraction tiling fits these projection widths"
         );
         unit = 1;
+    }
+}
+
+pub(crate) const fn mapping(input: usize, output: usize) -> Mapping {
+    let (chunk, block, passes, _) = tiling(input, output);
+    let blocks = output / (2 * passes * block);
+    let top = odd(blocks);
+    let slices = (blocks / top) * (input / chunk) * top.next_power_of_two();
+    let depth = if cheap(chunk, block) { 2 } else { 1 };
+    Mapping {
+        memory: MemoryLevel::Dm,
+        chip: 1,
+        cluster: 2,
+        pe: 4,
+        slice_factor: slices.div_ceil(4) as u8,
+        sequence: SequenceMapping {
+            tile_rows: BAND as u16,
+            depth,
+        },
+        sram_pages: (3 * block * chunk).div_ceil(PAGE) as u8,
+    }
+}
+
+pub(crate) const fn row_mapping(input: usize, output: usize, rows: usize) -> Mapping {
+    let half = half(rows);
+    let config = RowConfig::new(input, output, rows);
+    let chunk = input / config.parts;
+    let outputs = config.outputs_for_half(half);
+    Mapping {
+        memory: MemoryLevel::Dm,
+        chip: 1,
+        cluster: 2,
+        pe: 4,
+        slice_factor: (super::SLICES / 4) as u8,
+        sequence: SequenceMapping {
+            tile_rows: (2 * half) as u16,
+            depth: 2,
+        },
+        sram_pages: (outputs * chunk * BF16).div_ceil(PAGE) as u8,
+    }
+}
+
+pub(crate) const fn method(quantization: Quantization) -> Method {
+    Method {
+        engine: Engine::Main,
+        quantization,
     }
 }
 
@@ -548,6 +615,49 @@ mod tests {
             assert_eq!(
                 (config.parts, config.kept, config.passes),
                 (parts, kept, passes)
+            );
+        }
+    }
+
+    /// Routing maps each contraction staging mode to its hardware transfer path.
+    #[test]
+    fn routing_maps_to_hardware_transfer() {
+        assert_eq!(Routing::Replicated.transfer(), Transfer::Tdma);
+        assert_eq!(Routing::Transposed.transfer(), Transfer::Switch);
+        assert_eq!(Routing::Ring.transfer(), Transfer::Switch);
+        assert_eq!(Routing::Chunk.transfer(), Transfer::Switch);
+    }
+
+    /// Every generated contraction and row tile lowers to a legal `Mapping` and main-engine `Method`.
+    #[test]
+    fn generated_tables_lower_to_legal_mappings_and_methods() {
+        for entry in generated::CONTRACTIONS {
+            let map = mapping(entry.input, entry.output);
+            assert!(map.is_legal());
+            assert_eq!(map.memory, MemoryLevel::Dm);
+            assert_eq!((map.chip, map.cluster, map.pe), (1, 2, 4));
+            assert_eq!(map.sequence.tile_rows, BAND as u16);
+        }
+
+        for entry in generated::ROW_TILES {
+            let map = row_mapping(entry.input, entry.output, 2 * entry.half);
+            assert!(map.is_legal());
+            assert_eq!(map.memory, MemoryLevel::Dm);
+            assert_eq!(
+                (map.chip, map.cluster, map.pe, map.slice_factor),
+                (1, 2, 4, 64)
+            );
+            assert_eq!(map.sequence.tile_rows, (2 * entry.half) as u16);
+            assert_eq!(map.sequence.depth, 2);
+        }
+
+        for quantization in Quantization::ALL {
+            assert_eq!(
+                method(quantization),
+                Method {
+                    engine: Engine::Main,
+                    quantization,
+                }
             );
         }
     }
