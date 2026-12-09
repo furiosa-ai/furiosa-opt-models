@@ -20,6 +20,8 @@ class TimelineStep:
     hbm_bytes: int = 0
     sram_pages: int = 0
     op_index: int = -1
+    switch_active: bool = False
+    trf_half: int = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +29,35 @@ class StreamInterval:
     start_us: float
     end_us: float
     nbytes: int = 0
+    trf_half: int = -1
+
+
+def pair_overlap_penalty(
+    lhs: Sequence[StreamInterval],
+    rhs: Sequence[StreamInterval],
+    penalty_us: float,
+    *,
+    match_trf_half: bool = False,
+) -> float:
+    if not lhs or not rhs or penalty_us <= 0.0:
+        return 0.0
+    total = 0.0
+    for a in lhs:
+        adur = a.end_us - a.start_us
+        if adur <= 0.0:
+            continue
+        for b in rhs:
+            bdur = b.end_us - b.start_us
+            if bdur <= 0.0:
+                continue
+            if match_trf_half and not (
+                a.trf_half == b.trf_half or a.trf_half == 2 or b.trf_half == 2
+            ):
+                continue
+            ov = min(a.end_us, b.end_us) - max(a.start_us, b.start_us)
+            if ov > 0.0:
+                total += penalty_us * min(1.0, ov / min(adur, bdur))
+    return total
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +80,10 @@ def simulate_timeline(
     free, busy, prev_issue = ZERO_CLOCK, ZERO_CLOCK, 0.0
     dma_spans: list[StreamInterval] = []
     pcie_spans: list[StreamInterval] = []
+    main_sw: list[StreamInterval] = []
+    sub_sw: list[StreamInterval] = []
+    main_trf: list[StreamInterval] = []
+    sub_trf: list[StreamInterval] = []
     for i, st in enumerate(steps):
         ready = max(free.at(st.engine), prev_issue) if in_order else free.at(st.engine)
         for dep in st.deps:
@@ -60,10 +95,22 @@ def simulate_timeline(
         free, busy = free.with_engine(st.engine, end), busy.add(st.engine, dur)
         if in_order:
             prev_issue = ready
-        if st.engine == Engine.DMA and dur > 0.0 and st.hbm_bytes > 0:
+        if dur <= 0.0:
+            continue
+        if st.engine == Engine.DMA and st.hbm_bytes > 0:
             dma_spans.append(StreamInterval(ready, end, st.hbm_bytes))
-        elif st.engine == Engine.COLLECTIVE and dur > 0.0 and st.pcie_bytes > 0:
+        elif st.engine == Engine.COLLECTIVE and st.pcie_bytes > 0:
             pcie_spans.append(StreamInterval(ready, end, st.pcie_bytes))
+        elif st.engine == Engine.MAIN:
+            if st.switch_active:
+                main_sw.append(StreamInterval(ready, end))
+            if st.trf_half >= 0:
+                main_trf.append(StreamInterval(ready, end, 0, st.trf_half))
+        elif st.engine == Engine.SUB:
+            if st.switch_active:
+                sub_sw.append(StreamInterval(ready, end))
+            if st.trf_half >= 0:
+                sub_trf.append(StreamInterval(ready, end, 0, st.trf_half))
     cont = 0.0
     if dma_spans and pcie_spans and machine.pcie_hbm_contention_us_per_mib > 0.0:
         for p in pcie_spans:
@@ -78,6 +125,10 @@ def simulate_timeline(
                     * (p.nbytes / 1_048_576.0)
                     * min(1.0, ov / pdur)
                 )
+    cont += pair_overlap_penalty(main_sw, sub_sw, machine.switch_ring_contention_us)
+    cont += pair_overlap_penalty(
+        main_trf, sub_trf, machine.trf_write_contention_us, match_trf_half=True
+    )
     peak_sram = max((s.sram_pages for s in steps), default=0)
     return TimelineResult(
         max(ends) + cont, busy.to_mapping(), cont, peak_sram, tuple(starts), tuple(ends)

@@ -94,7 +94,16 @@ def push_bridge(
         d = (cur,) if cur >= 0 else ()
         steps.append(
             TimelineStep(
-                bs.name, bs.engine, bs.us, d, bs.pcie_bytes, bs.hbm_bytes, bs.sram_pages, oi
+                bs.name,
+                bs.engine,
+                bs.us,
+                d,
+                bs.pcie_bytes,
+                bs.hbm_bytes,
+                bs.sram_pages,
+                oi,
+                bs.switch_active,
+                bs.trf_half,
             )
         )
         cur = len(steps) - 1

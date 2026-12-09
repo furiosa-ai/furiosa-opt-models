@@ -9,72 +9,12 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
-UNCERTAINTY_FIELDS = frozenset(
-    {
-        "mac_rel_uncertainty",
-        "dma_rel_uncertainty",
-        "collective_rel_uncertainty",
-        "switch_rel_uncertainty",
-    }
+from .uncertainty import (
+    LATENCY_UNCERTAINTY_MAP as LATENCY_UNCERTAINTY_MAP,
+    NONNEG_FIELDS as NONNEG_FIELDS,
+    RATE_UNCERTAINTY_MAP as RATE_UNCERTAINTY_MAP,
+    UNCERTAINTY_FIELDS as UNCERTAINTY_FIELDS,
 )
-
-RATE_UNCERTAINTY_MAP: dict[str, str] = {
-    "macs_per_pe_us": "mac_rel_uncertainty",
-    "main_values_ns": "mac_rel_uncertainty",
-    "sub_bytes_ns": "mac_rel_uncertainty",
-    "te_f8_bytes_per_cycle": "mac_rel_uncertainty",
-    "gather_tbps": "dma_rel_uncertainty",
-    "grouped_stream_tbps": "dma_rel_uncertainty",
-    "stream_tbps": "dma_rel_uncertainty",
-    "gather_128k_tbps": "dma_rel_uncertainty",
-    "gather_64k_tbps": "dma_rel_uncertainty",
-    "random_512b_gather_tbps": "dma_rel_uncertainty",
-    "burst_tbps": "dma_rel_uncertainty",
-    "broadcast_load_tbps": "dma_rel_uncertainty",
-    "dm_crosscluster_tbps": "dma_rel_uncertainty",
-    "cross_cluster_dm_repl_tbps": "dma_rel_uncertainty",
-    "dm_strided_256b_tbps": "dma_rel_uncertainty",
-    "sram_tdma_tbps": "dma_rel_uncertainty",
-    "pcie_upstream_gbps": "collective_rel_uncertainty",
-}
-
-LATENCY_UNCERTAINTY_MAP: dict[str, str] = {
-    "tu_start_us": "mac_rel_uncertainty",
-    "slab_us": "mac_rel_uncertainty",
-    "stationary_us": "mac_rel_uncertainty",
-    "broadcast_load_start_us": "dma_rel_uncertainty",
-    "broadcast_load_slice_64k_us": "dma_rel_uncertainty",
-    "gather_start_us": "dma_rel_uncertainty",
-    "gather_issuer_hold_us": "dma_rel_uncertainty",
-    "scatter_start_us": "dma_rel_uncertainty",
-    "scatter_entry_us": "dma_rel_uncertainty",
-    "pert_index_us": "dma_rel_uncertainty",
-    "rmw128_us": "dma_rel_uncertainty",
-    "store_launch_us": "dma_rel_uncertainty",
-    "tdma_ring_contention_us_per_mib": "dma_rel_uncertainty",
-    "tdma_shuffle_start_us": "dma_rel_uncertainty",
-    "tdma_shuffle_us_per_mib": "dma_rel_uncertainty",
-    "burst_8b_read_us": "dma_rel_uncertainty",
-    "burst_8b_write_us": "dma_rel_uncertainty",
-    "slice_tile_copy_us": "dma_rel_uncertainty",
-    "pcie_bidir_us_per_mib": "collective_rel_uncertainty",
-    "pcie_hbm_contention_us_per_mib": "collective_rel_uncertainty",
-    "pdma_hbm_bounce_us": "collective_rel_uncertainty",
-    "switch_hop_us": "switch_rel_uncertainty",
-    "custom_broadcast_256_32k_us": "switch_rel_uncertainty",
-    "broadcast_start_us": "switch_rel_uncertainty",
-    "broadcast_tick_us": "switch_rel_uncertainty",
-    "broadcast1_start_us": "switch_rel_uncertainty",
-    "broadcast1_tile_us": "switch_rel_uncertainty",
-    "transpose_tick_us": "switch_rel_uncertainty",
-    "inter_transpose_tick_us": "switch_rel_uncertainty",
-    "sync_us": "switch_rel_uncertainty",
-    "guarded_sync_us": "switch_rel_uncertainty",
-    "cp_cmd_us": "switch_rel_uncertainty",
-    "core_sync_us": "switch_rel_uncertainty",
-    "core_imp_cmd_us": "switch_rel_uncertainty",
-    "dm_prefix_ctrl_us": "switch_rel_uncertainty",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +43,8 @@ class Machine:
     vrf_kib: float = 16.0
     vrf_cache_kib: float = 1.0
     macs_per_pe_us: float = 16_000_000 / 0.97
+    tu_min_m_rows: int = 16
+    tu_min_n_cols: int = 32
     main_values_ns: float = 4.0
     sub_bytes_ns: float = 7.76
     tu_start_us: float = 0.6
@@ -125,6 +67,8 @@ class Machine:
     broadcast_load_start_us: float = 0.50
     broadcast_load_tbps: float = 0.31
     broadcast_load_slice_64k_us: float = 1.4
+    tdma_bcast_all_slices_us: float = 5.71
+    one_slice_load_us: float = 0.52
     gather_start_us: float = 0.9
     gather_issuer_hold_us: float = 4.5
     scatter_start_us: float = 0.55
@@ -135,6 +79,10 @@ class Machine:
     stationary_us: float = 154.0 / 30.0
     switch_hop_us: float = 33.13 / 8192.0
     custom_broadcast_256_32k_us: float = 22.3
+    sub_custom_bcast_256_small_us: float = 2.31
+    exposed_custom_bcast_256_us: float = 3.50
+    switch_ring_contention_us: float = 6.80
+    trf_write_contention_us: float = 5.50
     flit_bytes: int = 32
     broadcast_start_us: float = 1.0
     broadcast_tick_us: float = 0.001
@@ -144,6 +92,8 @@ class Machine:
     inter_transpose_tick_us: float = 0.0077
     rmw128_us: float = 17.5
     store_launch_us: float = 0.50
+    strided_128b_store_64k_us: float = 6.24
+    strided_128b_read_64k_us: float = 0.75
     sync_us: float = 0.75
     guarded_sync_us: float = 5.7
     cp_cmd_us: float = 0.075
@@ -164,9 +114,12 @@ class Machine:
     tdma_shuffle_min_slice_bytes: int = 1280
     tdma_shuffle_unaligned_factor: float = 2.85
     pdma_hbm_bounce_us: float = 20.0
+    multi_chip_sync_us: float = 12.0
     burst_8b_read_us: float = 5.7
     burst_8b_write_us: float = 30.4
     dm_prefix_ctrl_us: float = 0.30
+    loop_barrier_drain_us: float = 2.20
+    pe_code_budget_bytes: int = 2_460_000
     slice_tile_copy_us: float = 12.0
     mac_rel_uncertainty: float = 0.03
     dma_rel_uncertainty: float = 0.05
@@ -198,7 +151,7 @@ class Machine:
                 if not isfinite(val) or not (0.0 <= val < 1.0):
                     raise ValueError(f"{f.name} must lie in [0.0, 1.0)")
                 continue
-            lo_ok = val >= 0.0 if f.name == "tdma_ring_contention_us_per_mib" else val > 0.0
+            lo_ok = val >= 0.0 if f.name in NONNEG_FIELDS else val > 0.0
             if not isfinite(val) or not lo_ok:
                 raise ValueError(f"{f.name} out of valid range")
 

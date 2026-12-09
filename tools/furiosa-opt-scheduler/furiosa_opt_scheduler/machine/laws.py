@@ -5,6 +5,16 @@ from __future__ import annotations
 import math
 from typing import Literal, NamedTuple
 
+from .contention_laws import (
+    check_trf_allocation as check_trf_allocation,
+    in_dm_substep_fold_choice as in_dm_substep_fold_choice,
+    select_loop_unrolls as select_loop_unrolls,
+    small_broadcast_choice as small_broadcast_choice,
+    strided_view_transfer_us as strided_view_transfer_us,
+    switch_ring_contention_us as switch_ring_contention_us,
+    trf_half_contention_us as trf_half_contention_us,
+    weight_packing_choice as weight_packing_choice,
+)
 from .engine_laws import (
     EngineTransferCost as EngineTransferCost,
     GatherPlacementCost as GatherPlacementCost,
@@ -26,6 +36,7 @@ from .link_laws import (
     assert_never,
     chip_reduce as chip_reduce,
     collective_topology_us as collective_topology_us,
+    custom_broadcast as custom_broadcast,
     intra_node_shuffle_us as intra_node_shuffle_us,
     pcie_cross_pair as pcie_cross_pair,
     pcie_p2p as pcie_p2p,
@@ -33,6 +44,7 @@ from .link_laws import (
     pdma_hbm_shuffle as pdma_hbm_shuffle,
     prefer_tdma_chip_shuffle as prefer_tdma_chip_shuffle,
     require_nonneg,
+    sram_tdma_copy as sram_tdma_copy,
     tdma_chip_shuffle as tdma_chip_shuffle,
 )
 from .spec import Machine
@@ -249,35 +261,3 @@ def tdma(m: Machine, per_slice_bytes: int, *, run_bytes: int | None = None) -> f
     rb = per_slice_bytes if run_bytes is None else run_bytes
     rate = 128_000 if per_slice_bytes <= 2048 and rb >= 64 and rb % 64 == 0 else 62_500
     return max(0.85, 0.18 + per_slice_bytes * 64 * (m.engines // m.clusters) / rate)
-
-
-def sram_tdma_copy(
-    m: Machine,
-    nbytes: int,
-    *,
-    cross_cluster: bool = False,
-    repl_factor: int = 1,
-    waves: int = 1,
-) -> float:
-    require_nonneg(nbytes, repl_factor - 1, waves - 1)
-    if nbytes == 0:
-        return 0.0
-    if cross_cluster and repl_factor >= 4:
-        eff = nbytes * repl_factor
-        return (
-            m.broadcast_load_start_us
-            + eff / (m.clusters * m.cross_cluster_dm_repl_tbps * 1e6)
-            + 4 * waves * m.sync_us
-        )
-    tbps = m.dm_crosscluster_tbps if cross_cluster else m.sram_tdma_tbps
-    return m.broadcast_load_start_us + nbytes / (tbps * 1e6) + (m.sync_us if cross_cluster else 0.0)
-
-
-def custom_broadcast(m: Machine, size: int, ring_size: int | None = None) -> float:
-    if size < 0 or (ring_size is not None and ring_size < 1):
-        raise ValueError("invalid custom_broadcast arguments")
-    if ring_size is not None:
-        return 0.55 + (m.custom_broadcast_256_32k_us - 0.55) * (size / 32768.0) * (
-            ring_size / 256.0
-        )
-    return 4.75 + ((size + 255) // 256) * 64 * m.switch_hop_us

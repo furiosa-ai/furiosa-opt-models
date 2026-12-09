@@ -115,3 +115,35 @@ def intra_node_shuffle_us(
     if prefer_tdma_chip_shuffle(m, size, per_slice_bytes=per_slice_bytes):
         return ShuffleChoice("tdma", tdma_chip_shuffle(m, size, per_slice_bytes=per_slice_bytes))
     return ShuffleChoice("pdma", pdma_hbm_shuffle(m, size))
+
+
+def sram_tdma_copy(
+    m: Machine,
+    nbytes: int,
+    *,
+    cross_cluster: bool = False,
+    repl_factor: int = 1,
+    waves: int = 1,
+) -> float:
+    require_nonneg(nbytes, repl_factor - 1, waves - 1)
+    if nbytes == 0:
+        return 0.0
+    if cross_cluster and repl_factor >= 4:
+        eff = nbytes * repl_factor
+        return (
+            m.broadcast_load_start_us
+            + eff / (m.clusters * m.cross_cluster_dm_repl_tbps * 1e6)
+            + 4 * waves * m.sync_us
+        )
+    tbps = m.dm_crosscluster_tbps if cross_cluster else m.sram_tdma_tbps
+    return m.broadcast_load_start_us + nbytes / (tbps * 1e6) + (m.sync_us if cross_cluster else 0.0)
+
+
+def custom_broadcast(m: Machine, size: int, ring_size: int | None = None) -> float:
+    if size < 0 or (ring_size is not None and ring_size < 1):
+        raise ValueError("invalid custom_broadcast arguments")
+    if ring_size is not None:
+        return 0.55 + (m.custom_broadcast_256_32k_us - 0.55) * (size / 32768.0) * (
+            ring_size / 256.0
+        )
+    return 4.75 + ((size + 255) // 256) * 64 * m.switch_hop_us
