@@ -6,13 +6,21 @@ from pathlib import Path
 
 import pytest
 
-from furiosa_opt_scheduler.ir.program import FrozenMapping, OpRole, Space
+from furiosa_opt_scheduler.ir.program import (
+    Branch,
+    ContractionShape,
+    Fold,
+    FrozenMapping,
+    OpRole,
+    Space,
+)
 from furiosa_opt_scheduler.ir.rlir import (
     audit_rlir,
     load_rlir,
     resolve_trip_weights,
     rlir_to_program,
 )
+from furiosa_opt_scheduler.ir.ssa import infer_contraction_shape
 from furiosa_opt_scheduler.ir.trace import load_trace
 from furiosa_opt_scheduler.ir.visa import dump_ssa_json, load_program, load_ssa_json
 from furiosa_opt_scheduler.machine.spec import Machine
@@ -29,15 +37,79 @@ def test_frozen_mapping_raises_type_error_on_mutation() -> None:
     assert str(Space.DM) == "DM"
 
 
-def test_visa_fixture_and_ssa_round_trip() -> None:
-    prog = load_program(FIXTURES / "matmul_4096.visa.json")
-    assert prog.source_kind == "visa"
-    assert len(prog.all_ops()) >= 1
+def test_visa_fixtures_and_ssa_round_trip() -> None:
+    """Both real vISA fixtures preserve metadata, hierarchy, and lossless SSA round-trip."""
+    mm = load_program(FIXTURES / "matmul_4096.visa.json")
+    assert mm.source_kind == "visa"
+    assert mm.chips_hint == 1
+    mm_proj = [op for op in mm.all_ops() if op.role == OpRole.PROJ]
+    assert len(mm_proj) == 1
+    assert mm_proj[0].shape is not None
+    assert (mm_proj[0].shape.m, mm_proj[0].shape.k, mm_proj[0].shape.n) == (4096, 4096, 4096)
 
-    dumped = dump_ssa_json(prog)
-    reloaded = load_ssa_json(dumped)
-    assert reloaded.name == prog.name
-    assert len(reloaded.all_ops()) == len(prog.all_ops())
+    mm_reloaded = load_ssa_json(dump_ssa_json(mm))
+    assert mm_reloaded.name == mm.name
+    assert mm_reloaded.chips_hint == mm.chips_hint == 1
+    assert mm_reloaded.nodes == mm.nodes
+
+    lb = load_program(FIXTURES / "loop_branch_kernel.visa.json")
+    assert lb.source_kind == "visa"
+    assert lb.chips_hint == 4
+    assert lb.has_hierarchy()
+    assert lb.contains_branch()
+    assert any(isinstance(n, Fold) for n in lb.nodes)
+    assert any(isinstance(n, Branch) for n in lb.nodes)
+    lb_proj = [op for op in lb.all_ops() if op.role == OpRole.PROJ]
+    assert len(lb_proj) == 1
+    assert lb_proj[0].shape == ContractionShape(64, 512, 256, 1, False, False, False, False)
+    assert any(
+        op.effectful and op.attrs.get("output_binding") == "write_view" for op in lb.all_ops()
+    )
+
+    lb_reloaded = load_ssa_json(dump_ssa_json(lb))
+    assert lb_reloaded.name == lb.name
+    assert lb_reloaded.chips_hint == lb.chips_hint == 4
+    assert lb_reloaded.has_hierarchy()
+    assert lb_reloaded.contains_branch()
+    assert lb_reloaded.nodes == lb.nodes
+
+
+def test_contraction_shape_prefers_explicit_metadata_over_axis_inference() -> None:
+    """Explicit attrs or shape metadata takes precedence over positional axis inference."""
+    doc = {
+        "schema": "seq-ssa/1",
+        "name": "meta_priority",
+        "chips_hint": 2,
+        "inputs": [{"id": 0, "name": "x"}, {"id": 1, "name": "w"}],
+        "outputs": [2],
+        "tensor_specs": {
+            "0": {"space": "DM", "dtype": "bf16", "axes": {"Rows": 8, "Hidden": 16}, "bytes": 256},
+            "1": {
+                "space": "TRF",
+                "dtype": "bf16",
+                "axes": {"Hidden": 16, "Out": 32},
+                "bytes": 1024,
+            },
+            "2": {"space": "DM", "dtype": "bf16", "axes": {"Rows": 8, "Out": 32}, "bytes": 512},
+        },
+        "nodes": [
+            {
+                "kind": "op",
+                "op": "tu",
+                "module_path": "p.tu_0",
+                "role": "proj",
+                "inputs": [0, 1],
+                "outputs": [2],
+                "attrs": {"contraction": {"m": 64, "k": 512, "n": 256, "sharded": False}},
+            }
+        ],
+    }
+    prog = load_ssa_json(doc)
+    assert prog.chips_hint == 2
+    op = prog.all_ops()[0]
+    assert op.shape == ContractionShape(64, 512, 256, 1, False, False, False, False)
+    direct = infer_contraction_shape(OpRole.PROJ, (0, 1), (2,), prog.tensors, op.attrs)
+    assert direct == ContractionShape(64, 512, 256, 1, False, False, False, False)
 
 
 def test_rlir_bcast1_s1_only_on_dram_to_sram_factor_ge_16() -> None:

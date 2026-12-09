@@ -1,16 +1,21 @@
-"""seq-ssa/1 JSON loader and logical contraction shape inference."""
+"""Internal seq-ssa/1 snapshot loader and logical contraction shape inference.
+
+Compiler ``--dump-visa`` JSON (``ir.visa``) is the primary frontend; ``seq-ssa/1``
+serves as the internal serialized snapshot format for round-trip persistence.
+"""
 
 from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from . import program as pr
 
 TENSOR_TY_RE = re.compile(r"^(Hbm|Dm)?Tensor<\s*([A-Za-z0-9_]+)\s*,\s*\[([^\]]*)\]\s*>$")
+PROJ_HINTS = tuple("proj matmul gemm expand wo_ qkv down up routed shared head dense".split())
 ROLE_HINTS: tuple[tuple[pr.OpRole, tuple[str, ...]], ...] = (
     (pr.OpRole.PCIE, ("pcie", "allreduce", "all_reduce", "reduce_scatter")),
     (pr.OpRole.NORM, ("norm",)),
@@ -20,23 +25,7 @@ ROLE_HINTS: tuple[tuple[pr.OpRole, tuple[str, ...]], ...] = (
     (pr.OpRole.ACT, ("silu", "gelu", "act")),
     (pr.OpRole.ADD, ("inject", "post_attn", "post_moe", "residual", "add")),
     (pr.OpRole.GATHER, ("embed", "gather", "route_pack")),
-    (
-        pr.OpRole.PROJ,
-        (
-            "proj",
-            "matmul",
-            "gemm",
-            "expand",
-            "wo_",
-            "qkv",
-            "down",
-            "up",
-            "routed",
-            "shared",
-            "head",
-            "dense",
-        ),
-    ),
+    (pr.OpRole.PROJ, PROJ_HINTS),
 )
 
 
@@ -86,7 +75,9 @@ def parse_tensor_type(raw: str) -> ParsedTensorType:
 def parse_cshape(
     raw: Any, dt: str = "bf16", f8: bool = False, f4: bool = False
 ) -> pr.ContractionShape | None:
-    if not isinstance(raw, Mapping):
+    if isinstance(raw, pr.ContractionShape):
+        return raw
+    if not isinstance(raw, Mapping) or not all(k in raw for k in ("m", "k", "n")):
         return None
     i8, i4 = bool(raw.get("fp8", f8)), bool(raw.get("fp4", f4))
     i32 = bool(raw.get("fp32", pr.dtype_bytes(dt) == 4.0 and not (i8 or i4)))
@@ -95,15 +86,28 @@ def parse_cshape(
 
 
 def infer_contraction_shape(
-    role: pr.OpRole, ins: tuple[int, ...], outs: tuple[int, ...], ts: Mapping[int, pr.TensorSpec]
+    role: pr.OpRole,
+    ins: Sequence[int],
+    outs: Sequence[int],
+    ts: Mapping[int, pr.TensorSpec],
+    attrs: Mapping[str, Any] | None = None,
 ) -> pr.ContractionShape | None:
-    if role != pr.OpRole.PROJ or not outs:
+    if role != pr.OpRole.PROJ:
         return None
-    o = ts.get(outs[0])
+    o = ts.get(outs[0]) if outs else None
     a, w = (ts.get(ins[0]) if ins else None), (ts.get(ins[1]) if len(ins) > 1 else None)
     wdt = w.dtype if w else (o.dtype if o else "bf16")
     wf8 = bool((o and o.fp8) or (w and w.fp8) or pr.dtype_bytes(wdt) == 1.0)
     wf4 = bool((o and o.fp4) or (w and w.fp4) or pr.dtype_bytes(wdt) == 0.5)
+    if attrs:
+        for cand in (
+            attrs.get("shape"),
+            attrs.get("contraction"),
+            attrs.get("contraction_shape"),
+            attrs,
+        ):
+            if (found := parse_cshape(cand, wdt, wf8, wf4)) is not None:
+                return found
     if o and o.contraction is not None:
         c = o.contraction
         f8, f4 = c.fp8 or wf8, c.fp4 or wf4
@@ -143,9 +147,9 @@ def parse_ssa_nodes(
             nm = str(n.get("module_path") or n.get("op") or f"op_{i}")
             ot = str(n.get("op") or n.get("module_path") or f"op_{i}")
             r = infer_role(n.get("role"), f"{nm} {ot}")
-            sh = parse_cshape(n.get("shape")) or infer_contraction_shape(r, ins, outs, ts)
             raw_a = n.get("attrs")
             attrs = pr.FrozenMapping(raw_a) if isinstance(raw_a, Mapping) else pr.FrozenMapping()
+            sh = parse_cshape(n.get("shape")) or infer_contraction_shape(r, ins, outs, ts, attrs)
             out.append(pr.Op(nm, ot, r, ins, outs, bool(n.get("effectful", False)), sh, attrs))
         elif kind in ("each", "fold"):
             rc = n.get("count", 1)
@@ -237,6 +241,8 @@ def load_ssa_json(data: Mapping[str, Any]) -> pr.Program:
             )
     nodes = parse_ssa_nodes(list(data.get("nodes", ())), ts, counts)
     nm = str(data.get("name", "program"))
+    inferred = max((max(t.comm_chips or 1, t.axes.get("Chip", 1)) for t in ts.values()), default=1)
+    chips = max(1, int(data["chips_hint"])) if data.get("chips_hint") is not None else inferred
     return pr.Program(
         nm,
         tuple(ins),
@@ -244,4 +250,5 @@ def load_ssa_json(data: Mapping[str, Any]) -> pr.Program:
         nodes,
         pr.FrozenMapping(ts),
         pr.FrozenMapping(counts),
+        chips_hint=chips,
     )

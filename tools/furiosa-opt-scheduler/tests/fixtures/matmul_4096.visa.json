@@ -20,7 +20,7 @@
               },
               "element_type": "Int8"
             },
-            "metadata": { "name": "lhs" }
+            "metadata": { "name": "lhs", "shape": "[A=4096, B=4096]", "source": null }
           }
         },
         {
@@ -31,38 +31,361 @@
                 "region": "Dram",
                 "mappings": {
                   "Chip": { "Broadcast": { "size": 1 } },
-                  "InSlice": { "Symbol": { "symbol": "B", "size": 4096 } }
+                  "InSlice": {
+                    "Pair": {
+                      "left": { "Symbol": { "symbol": "B", "size": 4096 } },
+                      "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                    }
+                  }
                 }
               },
               "element_type": "Int8"
             },
-            "metadata": { "name": "rhs" }
+            "metadata": { "name": "rhs", "shape": "[B=4096, C=4096]", "source": null }
           }
         }
       ],
+      "constants": {},
       "body": [
-        { "kind": { "TensorOp": { "Dma": { "inputs": [0] } } } },
-        { "kind": { "TensorOp": { "Dma": { "inputs": [0] } } } },
-        { "kind": { "TensorOp": { "StoTrf": { "inputs": [0] } } } },
-        { "kind": { "TensorOp": { "Tu": { "inputs": [0, 1] } } } },
         {
           "kind": {
-            "Decl": {
-              "var": 18,
-              "shape": {
-                "region": "Dram",
-                "mappings": {
-                  "Chip": { "Broadcast": { "size": 1 } },
-                  "InSlice": { "Symbol": { "symbol": "A", "size": 4096 } }
-                }
-              },
-              "element_type": "Int8"
+            "TensorOp": {
+              "Dma": {
+                "args": {
+                  "input_shape": {
+                    "region": "Dram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "A", "size": 4096 } },
+                          "right": { "Symbol": { "symbol": "B", "size": 4096 } }
+                        }
+                      }
+                    }
+                  },
+                  "input_element_type": "Int8",
+                  "input_buffer_type": "Dram",
+                  "stream_shape": null,
+                  "output_shape": {
+                    "region": "Sram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "Cluster": { "Broadcast": { "size": 8 } },
+                      "Partitioning": {
+                        "Stride": {
+                          "inner": { "Symbol": { "symbol": "B", "size": 4096 } },
+                          "stride": 64
+                        }
+                      },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "A", "size": 4096 } },
+                          "right": {
+                            "Modulo": {
+                              "inner": { "Symbol": { "symbol": "B", "size": 4096 } },
+                              "modulo": 64
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "output_element_type": "Int8",
+                  "output_buffer_type": "Sram"
+                },
+                "input": 0,
+                "output": { "Fresh": { "result": 2 } }
+              }
             }
+          },
+          "metadata": {
+            "operator": { "description": "dma_load_lhs", "source": null },
+            "result": { "name": "lhs_sram", "shape": "[A=4096, B=4096]", "source": null }
           }
         },
-        { "kind": { "TensorOp": { "Dma": { "inputs": [0] } } } },
-        { "kind": { "Return": { "values": [18] } } }
+        {
+          "kind": {
+            "TensorOp": {
+              "Dma": {
+                "args": {
+                  "input_shape": {
+                    "region": "Dram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "B", "size": 4096 } },
+                          "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                        }
+                      }
+                    }
+                  },
+                  "input_element_type": "Int8",
+                  "input_buffer_type": "Dram",
+                  "stream_shape": null,
+                  "output_shape": {
+                    "region": "Sram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "Cluster": { "Broadcast": { "size": 8 } },
+                      "Partitioning": {
+                        "Stride": {
+                          "inner": { "Symbol": { "symbol": "C", "size": 4096 } },
+                          "stride": 64
+                        }
+                      },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "B", "size": 4096 } },
+                          "right": {
+                            "Modulo": {
+                              "inner": { "Symbol": { "symbol": "C", "size": 4096 } },
+                              "modulo": 64
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "output_element_type": "Int8",
+                  "output_buffer_type": "Sram"
+                },
+                "input": 1,
+                "output": { "Fresh": { "result": 3 } }
+              }
+            }
+          },
+          "metadata": {
+            "operator": { "description": "dma_load_rhs", "source": null },
+            "result": { "name": "rhs_sram", "shape": "[B=4096, C=4096]", "source": null }
+          }
+        },
+        {
+          "kind": {
+            "TensorOp": {
+              "StoTrf": {
+                "args": {
+                  "sram_input_shape": {
+                    "region": "Sram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "B", "size": 4096 } },
+                          "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                        }
+                      }
+                    }
+                  },
+                  "sram_input_element_type": "Int8",
+                  "fs_output_shape": {
+                    "region": "Sram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "B", "size": 4096 } },
+                          "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                        }
+                      }
+                    }
+                  },
+                  "broadcast_kind": "None",
+                  "fn_output_shape": {
+                    "region": "Trf",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "B", "size": 4096 } },
+                          "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                        }
+                      }
+                    }
+                  },
+                  "trf_shape": {
+                    "region": "Trf",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "B", "size": 4096 } },
+                          "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                        }
+                      }
+                    }
+                  },
+                  "trf_element_type": "Int9",
+                  "is_main_context": true
+                },
+                "input": 3,
+                "result": 4
+              }
+            }
+          },
+          "metadata": {
+            "operator": { "description": "sto_trf_rhs", "source": null },
+            "result": { "name": "rhs_trf", "shape": "[B=4096, C=4096]", "source": null }
+          }
+        },
+        {
+          "kind": {
+            "TensorOp": {
+              "Tu": {
+                "args": {
+                  "sram_input_shape": {
+                    "region": "Sram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "A", "size": 4096 } },
+                          "right": { "Symbol": { "symbol": "B", "size": 4096 } }
+                        }
+                      }
+                    }
+                  },
+                  "sram_input_element_type": "Int8",
+                  "fetch_args": {},
+                  "contraction_args": {
+                    "input_element_type": "Int9",
+                    "input_shape": {
+                      "region": "Sram",
+                      "mappings": {
+                        "Chip": { "Broadcast": { "size": 1 } },
+                        "InSlice": {
+                          "Pair": {
+                            "left": { "Symbol": { "symbol": "A", "size": 4096 } },
+                            "right": { "Symbol": { "symbol": "B", "size": 4096 } }
+                          }
+                        }
+                      }
+                    },
+                    "trf_element_type": "Int9",
+                    "trf_shape": {
+                      "region": "Trf",
+                      "mappings": {
+                        "Chip": { "Broadcast": { "size": 1 } },
+                        "InSlice": {
+                          "Pair": {
+                            "left": { "Symbol": { "symbol": "B", "size": 4096 } },
+                            "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                          }
+                        }
+                      }
+                    },
+                    "computation_shape": {
+                      "region": "Sram",
+                      "mappings": {
+                        "Chip": { "Broadcast": { "size": 1 } },
+                        "InSlice": {
+                          "Pair": {
+                            "left": {
+                              "Pair": {
+                                "left": { "Symbol": { "symbol": "A", "size": 4096 } },
+                                "right": { "Symbol": { "symbol": "B", "size": 4096 } }
+                              }
+                            },
+                            "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                          }
+                        }
+                      }
+                    },
+                    "output_shape": {
+                      "region": "Sram",
+                      "mappings": {
+                        "Chip": { "Broadcast": { "size": 1 } },
+                        "InSlice": {
+                          "Pair": {
+                            "left": { "Symbol": { "symbol": "A", "size": 4096 } },
+                            "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                          }
+                        }
+                      }
+                    },
+                    "acc_reduce_op": "Add"
+                  },
+                  "ve_args": null,
+                  "transpose_args": null,
+                  "commit_args": null,
+                  "output_shape": {
+                    "region": "Sram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "A", "size": 4096 } },
+                          "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                        }
+                      }
+                    }
+                  },
+                  "output_element_type": "Int8"
+                },
+                "inputs": {
+                  "sram_input": 2,
+                  "interleaved_input": null,
+                  "vrf_inputs": [],
+                  "trf_input": 4
+                },
+                "output": { "Fresh": { "result": 5 } }
+              }
+            }
+          },
+          "metadata": {
+            "operator": { "description": "matmul_4096", "source": null },
+            "result": { "name": "out_sram", "shape": "[A=4096, C=4096]", "source": null }
+          }
+        },
+        {
+          "kind": {
+            "TensorOp": {
+              "Dma": {
+                "args": {
+                  "input_shape": {
+                    "region": "Sram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "A", "size": 4096 } },
+                          "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                        }
+                      }
+                    }
+                  },
+                  "input_element_type": "Int8",
+                  "input_buffer_type": "Sram",
+                  "stream_shape": null,
+                  "output_shape": {
+                    "region": "Dram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 1 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "A", "size": 4096 } },
+                          "right": { "Symbol": { "symbol": "C", "size": 4096 } }
+                        }
+                      }
+                    }
+                  },
+                  "output_element_type": "Int8",
+                  "output_buffer_type": "Dram"
+                },
+                "input": 5,
+                "output": { "Fresh": { "result": 6 } }
+              }
+            }
+          },
+          "metadata": {
+            "operator": { "description": "dma_store_out", "source": null },
+            "result": { "name": "out_dram", "shape": "[A=4096, C=4096]", "source": null }
+          }
+        },
+        { "kind": { "Return": { "values": [6] } }, "metadata": null }
       ]
     }
-  }
+  },
+  "launches": [["matmul::matmul_4096::matmul_4096", { "chip": 1, "pe": 8 }]]
 }
