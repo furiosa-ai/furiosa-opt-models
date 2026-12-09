@@ -11,7 +11,8 @@ from ..proof.bound import compute_engine_lbs, compute_timeline_lb
 from ..proof.replay import check_duplicate_names, replay_program_primal
 from ..space.cuts import CutCandidate, DominanceWitness
 from .cpsat import SolveBudget
-from .polish import fallback_feasible, polish_region, solve_region_cpsat
+from .polish import polish_region, solve_region_cpsat
+from .repair import fallback_feasible, repair_sram_liveness
 
 
 def solve_flat_exact(
@@ -73,6 +74,13 @@ def solve_flat_exact(
         if res.timeline is not None and not res.errors and res.timeline.makespan_us < bu:
             bc, bo, bb, bu = out.chosen, out.op_order, out.edge_bridges, res.timeline.makespan_us
             break
+        if any("peak SRAM liveness" in e for e in res.errors):
+            if rep := repair_sram_liveness(
+                program, ops, out.chosen, out.op_order, domains, machine, carry_limits
+            ):
+                if rep[1] < bu:
+                    bc, bo, bb, bu = rep[0], out.op_order, {}, rep[1]
+                    break
     if bc is None:
         bc, bu = fallback_feasible(program, ops, domains, machine, carry_limits)
     bc, bb, bu = polish_region(

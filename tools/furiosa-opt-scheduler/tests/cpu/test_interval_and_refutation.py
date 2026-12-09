@@ -263,3 +263,51 @@ def test_differential_check_abba_soundness_and_refutation() -> None:
     assert abba_ok.passed
     abba_bad = DifferentialCheck.from_abba(pred_delta, (1020.0, 1005.0, 1010.0, 1025.0))
     assert abba_bad.status == LawStatus.DELTA_REFUTED
+
+
+def test_high_row_sram_liveness_spills_legally_under_page_cap() -> None:
+    """High-row DAG whose DM-only tensors exceed sram_pages still finds a verified legal plan."""
+    rows, dim = 1024, 4096
+    nb = rows * dim * 2
+    sh = ContractionShape(rows, dim, dim)
+    ts = {
+        0: TensorSpec(0, "x", Space.HBM, "bf16", FrozenMapping({"Rows": rows, "K": dim}), nb),
+        1: TensorSpec(
+            1,
+            "w1",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"K": dim, "N": dim}),
+            dim * dim * 2,
+            weight_bytes=dim * dim * 2,
+        ),
+        2: TensorSpec(
+            2,
+            "w2",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"K": dim, "N": dim}),
+            dim * dim * 2,
+            weight_bytes=dim * dim * 2,
+        ),
+        3: TensorSpec(
+            3, "a", Space.DM, "bf16", FrozenMapping({"Rows": rows, "N": dim}), nb, contraction=sh
+        ),
+        4: TensorSpec(
+            4, "b", Space.DM, "bf16", FrozenMapping({"Rows": rows, "N": dim}), nb, contraction=sh
+        ),
+        5: TensorSpec(5, "c", Space.DM, "bf16", FrozenMapping({"Rows": rows, "N": dim}), nb),
+        6: TensorSpec(6, "y", Space.HBM, "bf16", FrozenMapping({"Rows": rows, "N": dim}), nb),
+    }
+    ops = (
+        Op("p1", "proj", OpRole.PROJ, (0, 1), (3,), shape=sh),
+        Op("p2", "proj", OpRole.PROJ, (0, 2), (4,), shape=sh),
+        Op("n1", "norm", OpRole.NORM, (3,), (5,)),
+        Op("add", "add", OpRole.ADD, (4, 5), (6,)),
+    )
+    prog = Program("high_row_spill", (0, 1, 2), (6,), ops, FrozenMapping(ts))
+    m = Machine(chips=4, sram_pages=6)
+    sol = solve(prog, SearchSpec(m))
+    assert sol.verdict.verified
+    iv = prove_interval_bounds(prog, sol, m)
+    assert iv.verified

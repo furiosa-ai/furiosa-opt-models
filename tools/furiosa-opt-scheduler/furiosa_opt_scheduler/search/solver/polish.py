@@ -1,4 +1,4 @@
-"""Fast TCB-replay local polish and guaranteed-feasible primal fallback."""
+"""Fast TCB-replay local polish and Stage-2 CP-SAT hit orchestration."""
 
 from __future__ import annotations
 
@@ -221,29 +221,3 @@ def polish_region(
         if not improved:
             break
     return cur_c, cur_b, best_u
-
-
-def fallback_feasible(
-    prog: pr.Program,
-    ops: Sequence[pr.Op],
-    domains: Mapping[str, Sequence[CutCandidate]],
-    m: Machine,
-    clim: Mapping[int, int] | None = None,
-) -> tuple[dict[str, str], float]:
-    for topo in ("", "TP4", "2xTP2", "EP4"):
-        ch = {}
-        for op in ops:
-            ht = bool(topo) and any(c.topology == topo for c in domains[op.name])
-            pool = [
-                c
-                for c in domains[op.name]
-                if (not ht or c.topology == topo) and c.loop_mode == "sequential"
-            ]
-            pool = [
-                c for c in (pool or list(domains[op.name])) if cf.carry_ok(op, c, clim, m)
-            ] or list(domains[op.name])
-            ch[op.name] = min(pool, key=lambda c: (c.sram_pages, c.cp_us(), c.name)).name
-        res = replay_program_primal(prog, ch, domains, m)
-        if res.timeline is not None and not res.errors:
-            return ch, res.timeline.makespan_us
-    raise pr.SsaError(f"no legal schedule found for {prog.name!r}")
