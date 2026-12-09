@@ -10,9 +10,9 @@ This repository separates mathematical optimality from empirical hardware fideli
 | 2. Certifying search | Is the chosen schedule optimal in the model? | Independent checker verifies primal legality, dual bounds, and leaf cover |
 | 3. Reference inclusion | Does the candidate space miss known mappings? | Reference mappings translate into the unified cut space before pruning |
 | 4. Three-boundary attribution | Which stage caused a latency gap? | Telescoping identity across vISA, RLIR, and silicon under an observability envelope |
-| 5. Bidirectional codegen | How do manual silicon wins improve future models? | Editable `@generated` configs fed back as CEGIS counterexamples through `refine` |
-| 6. Protocol boundary | How does the scheduler stay decoupled from the compiler? | Three versioned data artifacts and `PATH` plugin discovery |
-| 7. Verification by layer | Which proof technique owns each trust boundary? | Zero-dependency runtime checks, test-time SMT and oracles, silicon ABBA ledgers |
+| 5. Bidirectional codegen | How do manual silicon wins improve future models? | 3-pass tagless-final `Schedule` compiler over `(Mapping, Method, Order)`, `Trace(emit(ast)) == ast` bijection check, editable `@generated` configs, and CEGIS `refine` |
+| 6. Protocol boundary | How does the scheduler stay decoupled from the compiler? | Real `--dump-visa` JSON input, hazard-checked VISA transform, RLIR/trace artifacts, and `PATH` plugin discovery |
+| 7. Verification by layer | Which proof technique owns each trust boundary? | Zero-dependency runtime TCB checks, `diagnose`/`admit` gates, test-time SMT and oracles, silicon ABBA ledgers |
 
 Every run isolates at most one faulty component so fixes compound across workloads.
 
@@ -154,10 +154,12 @@ The scheduler therefore emits editable `@generated` mapping configurations paire
 Four mechanisms turn every local silicon win into a permanent generator upgrade:
 
 1. **Generation versus edit asymmetry:** searching a globally legal mapping across tile rows, buffering, stationarity, residency, and cross-operator bridges is combinatorial, whereas editing one emitted constant to test a silicon hypothesis takes seconds.
-   Editable `@generated` configurations let the solver carry the global search burden while preserving fast local experiments.
-2. **CEGIS counterexample classification through `refine`:** when a human or agent edits an emitted configuration and beats the generated schedule on silicon, `refine` parses the edit and classifies why the solver did not emit it into one of four exhaustive verdicts.
-3. **Compounding cross-model learning:** each counterexample upgrades a model-independent guard, candidate family, or engine law rather than patching one kernel in place, so a discovery on one workload upgrades every model compiled afterward.
-4. **Tracked escape hatch:** allowing direct edits inside `@generated` artifacts keeps silicon experiments on the tracked feedback path instead of in unmaintained forks.
+   Editable `@generated` configurations, real `specialize/contraction/generated.rs` tables, and tagless-final Rust `Schedule` functions let the solver carry the global search burden while preserving fast local experiments.
+2. **Three-pass tagless-final `Schedule` compiler and bijection proof:** schedules compile through three pure passes over `(Mapping, Method, Order)`: (a) lowering `Program` and chosen `CutCandidate`s into a four-constructor AST (`RunStmt`, `ConvertStmt`, `EachStmt`, `ScheduleBlock`) inserting `ConvertStmt` only on mismatched mapping edges, (b) SSA and hardware-bound typechecking (`sram_pages <= 16`, `cluster * pe * slice_factor <= 512`, no `Transfer::Noop` on mismatch), and (c) pure pretty-printing to a polymorphic `pub fn <name><S: Schedule>(...)` function.
+   Single-source-of-truth schema parity (`verify_rust_schema`) verifies exact 1:1 agreement with the Rust algebra schema, and `verify_trace_bijection` proves structural AST isomorphism `Trace(emit(ast)) == ast` with zero regex parsing.
+3. **CEGIS counterexample classification through `refine`:** when a human or agent edits an emitted configuration and beats the generated schedule on silicon, `refine` parses the edit and classifies why the solver did not emit it into one of four exhaustive verdicts.
+4. **Compounding cross-model learning:** each counterexample upgrades a model-independent guard, candidate family, or engine law rather than patching one kernel in place, so a discovery on one workload upgrades every model compiled afterward.
+5. **Tracked escape hatch:** allowing direct edits inside `@generated` artifacts keeps silicon experiments on the tracked feedback path instead of in unmaintained forks.
    Once the counterexample upgrades the generator, regeneration reproduces the win automatically and retires the local edit.
 
 ### Counterexample verdicts
@@ -175,12 +177,12 @@ The scheduler package at [`tools/furiosa-opt-scheduler/`](https://github.com/fur
 
 | Artifact | Producer | Consumed by | Carries |
 | --- | --- | --- | --- |
-| Pre-lowering vISA JSON | Schedule front-end or emitted source | Estimator, solver, verifier | Operators, tensor shapes, loop structure, layout bindings |
+| Compiler `--dump-visa` or `seq-ssa/1` JSON | Compiler front-end or schedule IR | Estimator, solver, verifier, VISA transformer | Functions, mappings, tensor ops, control flow, loop hints (lossless hazard-checked reorder and loop-hint emit via `--emit-visa`) |
 | Post-lowering RLIR structure | Compiler lowering stage | Wall auditor, RLIR estimator, attributor | Lowered commands, DMA/compute engines, synchronization edges |
 | Profiler trace | Device runtime profiler | Trace parser, observability gate, attributor | Per-cluster spans, task wall times, lost-hit counters |
 
 Installing the standalone package places `furiosa-opt-schedule` on `PATH`, enabling `kubectl`-style subcommand discovery via `cargo furiosa-opt schedule` without embedding or linking a Python interpreter in the compiler.
-See [`tools/furiosa-opt-scheduler/README.md`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/tools/furiosa-opt-scheduler/README.md) for the eight-layer package ownership tree, functional API, and six-verb CLI.
+See [`tools/furiosa-opt-scheduler/README.md`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/tools/furiosa-opt-scheduler/README.md) for the eight-layer package ownership tree, functional API, and eight-verb CLI (including `diagnose` phase-headroom and `admit` corpus-ratchet gates).
 
 ## 7. Verification by layer
 
@@ -188,7 +190,9 @@ Each proof technique matches one trust boundary and keeps the TCB isolated from 
 
 | Layer | Technique | Dependencies | Catches |
 | --- | --- | --- | --- |
-| Runtime search verification | Independent TCB certificate checker (`search/proof/`) | Zero solver / `ortools` imports | Illegal primals or `edge_bridges`, non-cancelling duals, incomplete leaf covers, bad dominance witnesses |
+| Runtime search verification | Independent TCB certificate and liveness checker (`search/proof/`) | Zero solver / `ortools` imports | Illegal primals, SRAM/code-budget overflows, non-cancelling duals, incomplete leaf covers, bad dominance witnesses |
+| Codegen bijection check | Rust schema parity and `Trace(emit(ast)) == ast` verifier (`search/codegen/bijection.py`) | Standard library only | Enum/field drift against Rust algebra and any AST mismatch after tagless-final emission |
+| Phase and corpus gates | CLI `diagnose` and `admit` gates (`cost/diagnose.py`, `cost/ratchet.py`) | Standard library only | Unattributed Amdahl phase gaps, window/span refutations, and pairwise silicon ranking flips |
 | Runtime lowering audit | Dependency-reachability wait-elision checker (`DagPoset`) | `networkx` only (zero external solvers) | Wait-elision passes that break happens-before ordering over overlapping address intervals |
 | Test-time algebra | Satisfiability modulo theories (SMT) checks | Optional test-only dependency | Broken integer-division or modulo cut bijections; cross-checks reachability validator |
 | Test-time pruning | Unpruned exhaustive oracle | CPU test suite only | Unsound pruning on small multi-port and non-dividing shapes |
