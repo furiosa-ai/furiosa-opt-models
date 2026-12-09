@@ -58,7 +58,10 @@ def parse_tensor_op(raw: Any, meta: str, rnm: str | None, ctx: VisaCtx) -> pr.Op
         sh_k, dt_k, in_ks, bind, role, eff_f, from_a = rule
         src_o = rm(pay.get("args"), f"{tag}.args") if from_a else pay
         if not from_a:
-            _ = pm(pay.get("input_shape")) if tag == "LowLevelReshape" else sv(pay.get("kind"), "K")
+            if tag == "LowLevelReshape":
+                _ = pm(pay.get("input_shape"))
+            else:
+                vm.parse_spm_write_kind(pay.get("kind"))
         elif tag == "DmaGather" and (vl := pay.get("valid_length")) is not None:
             ri(vl, "valid_length")
         out_sh, rdt = pm(src_o.get(sh_k)), (src_o.get(dt_k) if dt_k else None)
@@ -187,7 +190,7 @@ def load_visa_json(data: Mapping[str, Any]) -> pr.Program:
         _ = vm.require_int(attr["pe"], "pe", min_val=1) if attr.get("pe") is not None else 0
     fn, ctx = vm.require_mapping(funcs[fn_name], f"Function[{fn_name}]"), VisaCtx(fn_name)
     for k, cv in vm.require_mapping(fn.get("constants", {}), "constants").items():
-        ctx.consts[int(str(k))] = vm.parse_const(cv)
+        ctx.consts[vm.parse_scalar_key(k)] = vm.parse_const(cv)
     ins, pm, pe = [], vm.parse_mapping_shape, vm.parse_element_type
     for p in vm.require_list(fn.get("params"), "params"):
         pt, pp = vm.single_variant(p, "Param")

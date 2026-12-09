@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from furiosa_opt_scheduler.api import solve
+from furiosa_opt_scheduler.api import solve, transform_visa
 from furiosa_opt_scheduler.ir.program import (
     Branch,
     ContractionShape,
@@ -31,6 +31,10 @@ from furiosa_opt_scheduler.ir.visa_mapping import (
     parse_mapping,
     parse_mapping_shape,
 )
+from furiosa_opt_scheduler.machine.spec import Machine
+from furiosa_opt_scheduler.search.codegen.lower import lower_to_schedule
+from furiosa_opt_scheduler.search.codegen.rust_emit import emit_tagless_schedule
+from furiosa_opt_scheduler.search.space.ops import populate_all
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 
@@ -803,3 +807,377 @@ def test_real_fixtures_load_roundtrip_and_solve() -> None:
     assert {OpRole.PROJ, OpRole.GATHER, OpRole.PCIE}.issubset(roles)
     assert any(isinstance(n, Fold) for n in lb.nodes)
     assert any(isinstance(n, Branch) for n in lb.nodes)
+
+
+def test_authentic_visa_serde_edge_cases_const_spmwrite_loophint_and_constants() -> None:
+    """Parser matches npu-visa-syntax serde for Const, SpmWriteKind, LoopHint, and constant keys."""
+    dram_sh = dram_shape(sym("M", 64))
+    spm_sh = {
+        "region": "Spm",
+        "mappings": {
+            "Chip": {"Broadcast": {"size": 1}},
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Pe": {"Padding": {"inner": {"Broadcast": {"size": 1}}, "padding": 4, "kind": "Top"}},
+            "InSlice": {"Broadcast": {"size": 1}},
+        },
+    }
+    raw_prog = {
+        "functions": {
+            "serde::edge_cases": {
+                "params": [
+                    tensor_param(0, dram_sh, "Bfloat16", "x"),
+                    {"Scalar": 0},
+                ],
+                "constants": {
+                    "1": "Unit",
+                    "2": {"Bool": True},
+                    "3": {"Int": {"Usize": 0}},
+                    "4": {"Int": {"Isize": -1}},
+                    "5": {"Int": {"I32": -4}},
+                    "6": {"Int": {"U32": 4}},
+                    "7": {"Int": {"I64": -8}},
+                    "8": {"Int": {"U64": 8}},
+                    "9": {"Int": {"I8": -2}},
+                    "10": {"Int": {"I16": 16}},
+                    "11": {"Int": {"I4": 3}},
+                    "12": {"Float": {"F32": 1.5}},
+                    "13": {"Float": {"F32": None}},
+                    "14": {"Float": {"Bf16": 16256}},
+                    "15": {"Float": {"F8e4m3": 56}},
+                },
+                "body": [
+                    stmt(
+                        {
+                            "TensorOp": {
+                                "SpmWrite": {
+                                    "shape": spm_sh,
+                                    "element_type": "Int32",
+                                    "kind": "Zero",
+                                    "output": {"Fresh": {"result": 1}},
+                                }
+                            }
+                        }
+                    ),
+                    stmt({"AliasMut": {"var": 2, "src": 1, "tiles": []}}),
+                    stmt(
+                        {
+                            "TensorOp": {
+                                "SpmWrite": {
+                                    "shape": spm_sh,
+                                    "element_type": "Int32",
+                                    "kind": {"Store": {"index": 3, "value": 6}},
+                                    "output": {"WriteView": {"result": 3, "target": 2}},
+                                }
+                            }
+                        }
+                    ),
+                    stmt({"SpmLoad": {"var": 20, "src": 3, "index": 3, "ty": "I32"}}),
+                    stmt(
+                        {
+                            "PerCluster": {
+                                "inner": [
+                                    stmt(
+                                        {
+                                            "For": {
+                                                "variable": 21,
+                                                "variable_type": "U64",
+                                                "loop_hint": "Unroll",
+                                                "begin": 3,
+                                                "end": 8,
+                                                "inner": [stmt({"Panic": {"message": "bounds"}})],
+                                                "loop_carried": [],
+                                            }
+                                        }
+                                    )
+                                ]
+                            }
+                        }
+                    ),
+                    stmt({"Return": {"values": [3]}}),
+                ],
+            }
+        },
+        "launches": [["serde::edge_cases", {"chip": 1, "pe": 8}]],
+    }
+
+    prog = load_visa_json(raw_prog)
+    spm_ops = [op for op in prog.all_ops() if op.op_type == "spmwrite"]
+    assert len(spm_ops) == 2
+    assert spm_ops[1].attrs.get("output_binding") == "write_view"
+    folds = [n for n in prog.nodes if isinstance(n, Fold)]
+    assert len(folds) == 1 and folds[0].count == 8
+
+    for bad_const in (
+        {"Unit": 1},
+        {"Float": {"Bf16": 1.5}},
+        {"Float": {"Bf16": -1}},
+        {"Float": {"F8e4m3": 256}},
+    ):
+        bad = {
+            "functions": {
+                "k": {
+                    "params": [tensor_param(0, dram_sh, "Bfloat16", "x")],
+                    "constants": {"0": bad_const},
+                    "body": [stmt({"Return": {"values": [0]}})],
+                }
+            },
+            "launches": [["k", {"chip": 1}]],
+        }
+        with pytest.raises(SsaError):
+            load_visa_json(bad)
+
+    for bad_key in ("not_int", "-1"):
+        bad = {
+            "functions": {
+                "k": {
+                    "params": [tensor_param(0, dram_sh, "Bfloat16", "x")],
+                    "constants": {bad_key: "Unit"},
+                    "body": [stmt({"Return": {"values": [0]}})],
+                }
+            },
+            "launches": [["k", {"chip": 1}]],
+        }
+        with pytest.raises(SsaError):
+            load_visa_json(bad)
+
+    for bad_kind in ("Bogus", {"Store": {"index": "bad", "value": 0}}):
+        bad = {
+            "functions": {
+                "k": {
+                    "params": [tensor_param(0, dram_sh, "Bfloat16", "x")],
+                    "constants": {},
+                    "body": [
+                        stmt(
+                            {
+                                "TensorOp": {
+                                    "SpmWrite": {
+                                        "shape": spm_sh,
+                                        "element_type": "Int32",
+                                        "kind": bad_kind,
+                                        "output": {"Fresh": {"result": 1}},
+                                    }
+                                }
+                            }
+                        ),
+                        stmt({"Return": {"values": [1]}}),
+                    ],
+                }
+            },
+            "launches": [["k", {"chip": 1}]],
+        }
+        with pytest.raises(SsaError):
+            load_visa_json(bad)
+
+    bad_hint = {
+        "functions": {
+            "k": {
+                "params": [tensor_param(0, dram_sh, "Bfloat16", "x")],
+                "constants": {"0": {"Int": {"U64": 0}}, "1": {"Int": {"U64": 2}}},
+                "body": [
+                    stmt(
+                        {
+                            "For": {
+                                "variable": 2,
+                                "variable_type": "U64",
+                                "loop_hint": {"Unroll": 4},
+                                "begin": 0,
+                                "end": 1,
+                                "inner": [],
+                                "loop_carried": [],
+                            }
+                        }
+                    ),
+                    stmt({"Return": {"values": [0]}}),
+                ],
+            }
+        },
+        "launches": [["k", {"chip": 1}]],
+    }
+    with pytest.raises(SsaError):
+        load_visa_json(bad_hint)
+
+
+def test_authentic_compiler_visa_end_to_end_solve_codegen_and_transform() -> None:
+    """Authentic npu-visa-syntax JSON runs load -> solve -> emit_tagless_schedule -> transform."""
+    src_span = {
+        "file": "kernel.rs",
+        "start": {"line": 12, "character": 4},
+        "end": {"line": 12, "character": 40},
+    }
+    a_dram = dram_shape(pair(sym("M", 128), sym("K", 256)))
+    w_dram = dram_shape(pair(sym("K", 256), sym("N", 256)))
+    a_sram = sram_shape(pair(sym("M", 128), sym("K", 256)))
+    w_sram = sram_shape(pair(sym("K", 256), sym("N", 256)))
+    w_trf = trf_shape(pair(sym("K", 256), sym("N", 256)))
+    c_sram = sram_shape(pair(sym("M", 128), sym("N", 256)))
+    comp_sh = sram_shape(pair(pair(sym("M", 128), sym("K", 256)), sym("N", 256)))
+    c_dram = dram_shape(pair(sym("M", 128), sym("N", 256)))
+
+    def with_meta(kind: dict[str, Any], desc: str, res_name: str) -> dict[str, Any]:
+        return {
+            "kind": kind,
+            "metadata": {
+                "operator": {"description": desc, "source": src_span},
+                "result": {"name": res_name, "shape": desc, "source": src_span},
+            },
+        }
+
+    authentic: dict[str, Any] = {
+        "functions": {
+            "dense::gemm": {
+                "params": [
+                    tensor_param(0, a_dram, "Bfloat16", "lhs"),
+                    tensor_param(1, w_dram, "Bfloat16", "rhs"),
+                ],
+                "constants": {
+                    "0": {"Int": {"U64": 0}},
+                    "1": {"Int": {"U64": 4}},
+                    "2": {"Float": {"F32": None}},
+                },
+                "body": [
+                    with_meta(
+                        {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_shape": a_dram,
+                                        "input_element_type": "Bfloat16",
+                                        "input_buffer_type": "Dram",
+                                        "stream_shape": None,
+                                        "output_shape": a_sram,
+                                        "output_element_type": "Bfloat16",
+                                        "output_buffer_type": "Sram",
+                                    },
+                                    "input": 0,
+                                    "output": {"Fresh": {"result": 2}},
+                                }
+                            }
+                        },
+                        "load_lhs",
+                        "lhs_dm",
+                    ),
+                    with_meta(
+                        {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_shape": w_dram,
+                                        "input_element_type": "Bfloat16",
+                                        "input_buffer_type": "Dram",
+                                        "stream_shape": None,
+                                        "output_shape": w_sram,
+                                        "output_element_type": "Bfloat16",
+                                        "output_buffer_type": "Sram",
+                                    },
+                                    "input": 1,
+                                    "output": {"Fresh": {"result": 3}},
+                                }
+                            }
+                        },
+                        "load_rhs",
+                        "rhs_dm",
+                    ),
+                    with_meta(
+                        {
+                            "TensorOp": {
+                                "StoTrf": {
+                                    "args": {
+                                        "sram_input_shape": w_sram,
+                                        "sram_input_element_type": "Bfloat16",
+                                        "fs_output_shape": w_sram,
+                                        "broadcast_kind": "NoBroadcast",
+                                        "fn_output_shape": w_sram,
+                                        "trf_shape": w_trf,
+                                        "trf_element_type": "Bfloat16",
+                                        "is_main_context": True,
+                                    },
+                                    "input": 3,
+                                    "result": 4,
+                                }
+                            }
+                        },
+                        "sto_trf",
+                        "rhs_trf",
+                    ),
+                    with_meta(
+                        {
+                            "TensorOp": {
+                                "Tu": {
+                                    "args": make_tu_args(
+                                        a_sram,
+                                        c_sram,
+                                        contraction={
+                                            "input_element_type": "Bfloat16",
+                                            "input_shape": a_sram,
+                                            "trf_element_type": "Bfloat16",
+                                            "trf_shape": w_trf,
+                                            "computation_shape": comp_sh,
+                                            "output_shape": c_sram,
+                                            "acc_reduce_op": "Add",
+                                        },
+                                    ),
+                                    "inputs": {
+                                        "sram_input": 2,
+                                        "interleaved_input": None,
+                                        "vrf_inputs": [],
+                                        "trf_input": 4,
+                                    },
+                                    "output": {"Fresh": {"result": 5}},
+                                }
+                            }
+                        },
+                        "gemm_tu",
+                        "out_dm",
+                    ),
+                    with_meta(
+                        {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_shape": c_sram,
+                                        "input_element_type": "Bfloat16",
+                                        "input_buffer_type": "Sram",
+                                        "stream_shape": None,
+                                        "output_shape": c_dram,
+                                        "output_element_type": "Bfloat16",
+                                        "output_buffer_type": "Dram",
+                                    },
+                                    "input": 5,
+                                    "output": {"Fresh": {"result": 6}},
+                                }
+                            }
+                        },
+                        "store_out",
+                        "out_hbm",
+                    ),
+                    stmt({"Return": {"values": [6]}}),
+                ],
+            }
+        },
+        "launches": [["dense::gemm", {"chip": 1, "pe": 8}]],
+    }
+
+    prog = load_program(authentic)
+    assert prog.source_kind == "visa"
+    sol = solve(prog)
+    assert sol.verdict.verified is True
+    assert sol.lower_bound_us > 0.0
+
+    m = Machine(chips=sol.certificate.chips)
+    pack = populate_all(prog, m, chips=m.chips)
+    block = lower_to_schedule(
+        prog,
+        sol.chosen,
+        pack.pruned,
+        op_order=sol.certificate.op_order,
+        edge_bridges=sol.certificate.edge_bridges,
+    )
+    tagless_rs = emit_tagless_schedule(block)
+    assert "pub fn dense_gemm<S: Schedule>(" in tagless_rs
+    assert "s.run(" in tagless_rs
+
+    reordered = transform_visa(authentic, op_order=[1, 0, 2, 3, 4, 5])
+    reloaded = load_program(reordered)
+    assert len(reloaded.all_ops()) == len(prog.all_ops())
+    first_meta = reordered["functions"]["dense::gemm"]["body"][0]["metadata"]
+    assert first_meta["result"]["name"] == "rhs_dm"

@@ -12,7 +12,6 @@ VALID_PADDING_KINDS = frozenset(("Bottom", "Zero", "Top"))
 AX_NAMES = "Chip Cluster Split Partitioning Pe TrfMacRows InSlice Access"
 VALID_AXIS_CLASSES = frozenset(AX_NAMES.split())
 INT_CONST_TAGS = frozenset("Usize Isize I32 U32 I64 U64 I8 I16 I4".split())
-FLOAT_CONST_TAGS = frozenset(("F32", "Bf16", "F8e4m3"))
 RP = "Unknown=UNKNOWN Host=HBM Dram=HBM Spm=DM Sram=DM Trf=TRF Vrf=VRF Acc=TRF VAcc=VRF"
 REGION_TO_SPACE = {k: pr.Space[v] for k, v in (s.split("=") for s in RP.split())}
 EP = (
@@ -108,7 +107,7 @@ def single_variant(raw: Any, ctx: str) -> list[Any]:
 
 def parse_const(raw: Any) -> int | bool | float | None:
     tag, val = single_variant(raw, "Const")
-    if tag == "Unit":
+    if tag == "Unit" and val is None:
         return None
     if tag == "Bool" and isinstance(val, bool):
         return val
@@ -116,9 +115,35 @@ def parse_const(raw: Any) -> int | bool | float | None:
         it, iv = single_variant(val, tag)
         if tag == "Int" and it in INT_CONST_TAGS and type(iv) is int:
             return iv
-        if tag == "Float" and it in FLOAT_CONST_TAGS and type(iv) in (int, float):
-            return float(iv) if it == "F32" else int(iv)
+        if tag == "Float" and it == "F32":
+            if iv is None:
+                return float("nan")
+            if type(iv) in (int, float):
+                return float(iv)
+        if tag == "Float" and it == "Bf16" and type(iv) is int and 0 <= iv <= 65_535:
+            return iv
+        if tag == "Float" and it == "F8e4m3" and type(iv) is int and 0 <= iv <= 255:
+            return iv
     raise pr.SsaError(f"invalid Const: {raw!r}")
+
+
+def parse_scalar_key(raw: Any) -> int:
+    s = str(raw)
+    if not s.isdigit():
+        raise pr.SsaError(f"invalid ScalarVar constant key: {raw!r}")
+    return int(s)
+
+
+def parse_spm_write_kind(raw: Any) -> None:
+    kt, kp = single_variant(raw, "SpmWriteKind")
+    if kt == "Zero" and kp is None:
+        return
+    if kt == "Store":
+        st = require_mapping(kp, "SpmWriteKind::Store")
+        require_int(st.get("index"), "SpmWriteKind::Store.index")
+        require_int(st.get("value"), "SpmWriteKind::Store.value")
+        return
+    raise pr.SsaError(f"invalid SpmWriteKind: {raw!r}")
 
 
 def parse_output_binding(raw: Any, ctx_name: str) -> list[int | None]:
@@ -144,9 +169,9 @@ def parse_loop_hint(raw: Any) -> int | None:
     ht, hp = single_variant(raw, "LoopHint")
     if ht == "Bound":
         return require_int(require_mapping(hp, "Bound").get("max"), "Bound.max", min_val=1)
-    if ht != "Unroll":
-        raise pr.SsaError(f"unknown LoopHint: {ht!r}")
-    return None
+    if ht == "Unroll" and hp is None:
+        return None
+    raise pr.SsaError(f"unknown LoopHint: {raw!r}")
 
 
 def parse_mapping(raw: Any) -> VisaMapping:
