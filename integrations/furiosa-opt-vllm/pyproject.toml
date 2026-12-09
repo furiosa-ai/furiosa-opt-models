@@ -29,7 +29,7 @@ diffusion = ["diffusers==0.40.0"]
 omni = ["vllm-omni==0.31.0rc1"]
 suffix = ["arctic-inference==0.3.0"]
 # pytest 9.2 reads Node._id instead of _nodeid, breaking pytest-xdist 3.8 loadgroup grouping.
-test = ["furiosa-opt-vllm[omni,suffix]", "pytest>=8,<9.2", "pytest-xdist>=3"]
+test = ["furiosa-opt-vllm[omni,suffix]", "pytest>=8,<9.2", "pytest-timeout>=2", "pytest-xdist>=3"]
 
 # --8<-- [start:entry-points]
 [project.entry-points."vllm.platform_plugins"]
