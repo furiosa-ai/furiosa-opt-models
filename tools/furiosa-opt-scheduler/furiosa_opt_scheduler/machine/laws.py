@@ -117,7 +117,14 @@ def wy_chunk_recurrence(
 
 
 def gdn_decode_step(
-    m: Machine, state_bytes: int, rows: int, *, heads: int = 12, head_dim: int = 128, waves: int = 4
+    m: Machine,
+    state_bytes: int,
+    rows: int,
+    *,
+    heads: int = 12,
+    head_dim: int = 128,
+    waves: int = 4,
+    fp32: bool = True,
 ) -> DecodeStepCost:
     if state_bytes < 0 or min(rows, heads, head_dim, waves) < 1:
         raise ValueError("invalid GDN decode geometry")
@@ -125,8 +132,8 @@ def gdn_decode_step(
         m, state_bytes, 256, active_slices=m.slices_per_chip
     )
     ops = rows * heads * head_dim * head_dim * 2
-    per_sl = math.ceil((ops * 2) / m.slices_per_chip)
-    return DecodeStepCost(dma, mac(m, ops, fp32=True, tu_cmds=waves) + ve(m, per_sl, tu_cmds=waves))
+    per_sl = math.ceil((ops * (2 if fp32 else 1)) / m.slices_per_chip)
+    return DecodeStepCost(dma, mac(m, ops, fp32=fp32, tu_cmds=waves) + ve(m, per_sl, tu_cmds=waves))
 
 
 def gather(

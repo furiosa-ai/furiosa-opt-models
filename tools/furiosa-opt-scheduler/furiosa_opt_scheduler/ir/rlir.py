@@ -16,7 +16,6 @@ from .trace import TraceData
 
 PDMA_LEN_RE = re.compile(r"len:\s*(\d+)")
 PDMA_CHIP_RE = re.compile(r"(?:src|dst)_chip:\s*(\d+)")
-LOOP_TRIP_RE = re.compile(r"(?:trips?|bound|limit|count)[=:\s]+(\d+)", re.IGNORECASE)
 ARM_RE = re.compile(r"(?:arm|case|branch)_?\d+")
 
 
@@ -100,8 +99,9 @@ def load_rlir(path_or_data: str | Path | Mapping[str, Any]) -> RlirGraph:
         raise pr.SsaError("expected RLIR structure JSON with 'commands'")
     cmds = []
     for i, c in enumerate(raw["commands"]):
-        rs, rw = c.get("source") or (), c.get("waiter") or ()
+        rs, rw, det = c.get("source") or (), c.get("waiter") or (), str(c.get("detail", ""))
         src_t = (rs,) if isinstance(rs, str) else tuple(str(s) for s in rs)
+        src_t = src_t or rg.extract_sources(det)
         w_t = (str(rw),) if isinstance(rw, (int, str)) else tuple(str(x) for x in rw)
         ins = tuple(int(x) for x in (c.get("inputs") or ()) if isinstance(x, int))
         outs = tuple(int(x) for x in (c.get("outputs") or ()) if isinstance(x, int))
@@ -109,7 +109,7 @@ def load_rlir(path_or_data: str | Path | Mapping[str, Any]) -> RlirGraph:
         b = (str(c.get("name", "")), int(c.get("begin", 0)), int(c.get("end", 0)), ins, outs)
         deps = tuple(str(x) for x in (c.get("deps") or ()))
         rw_t = (tuple(c.get("reads") or ()), tuple(c.get("writes") or ()))
-        cmds.append(RlirCommand(*a, *b, deps, *rw_t, src_t, str(c.get("detail", "")), w_t))
+        cmds.append(RlirCommand(*a, *b, deps, *rw_t, src_t, det, w_t))
     sch = str(raw.get("schema", "rlir-structure/v2"))
     return RlirGraph(sch, tuple(cmds), str(path_or_data) if is_p else "")
 
@@ -151,8 +151,9 @@ def resolve_trip_weights(
     exact_trips: Mapping[str, float] | None = None,
 ) -> TripResolution:
     if exact_trips is not None:
-        ws = {c.path: max(0.0, float(exact_trips.get(c.path, 0.0))) for c in graph.commands}
-        return TripResolution(ws, ())
+        return TripResolution(
+            {c.path: max(0.0, float(exact_trips.get(c.path, 0.0))) for c in graph.commands}, ()
+        )
     warns, weights = [], {}
     if trace is not None:
         matched = 0
@@ -160,29 +161,48 @@ def resolve_trip_weights(
             if (hits := trace.index_hits.get(c.index, 0)) > 0:
                 matched, weights[c.path] = matched + 1, float(hits)
             else:
-                el = "/else/" in c.path or c.path.endswith("/else")
-                weights[c.path] = (0.0 if el else 1.0) if trace.truncated else 0.0
+                weights[c.path] = (
+                    (0.0 if rg.is_else_path(c.path) else 1.0) if trace.truncated else 0.0
+                )
         if trace.truncated:
             warns.append(f"trace truncated (lost_hits={trace.lost_hits}); fallback on gaps")
         if matched == 0 and graph.commands:
             warns.append("trace_mismatch: 0% of trace indices matched RLIR commands")
+            for c in graph.commands:
+                weights[c.path] = 0.0 if rg.is_else_path(c.path) else rg.static_trip(c.detail)
         return TripResolution(weights, tuple(warns))
     ov = {str(k): max(0.0, float(v)) for k, v in (trip_counts or {}).items()}
+    path_ov = {k: v for k, v in ov.items() if k == "root" or k.startswith("root/")}
+    src_ov = {k.lower(): v for k, v in ov.items() if k not in path_ov}
+    loops = sorted(
+        (c.path for c in graph.commands if c.kind.lower() == "loop"), key=len, reverse=True
+    )
+    src_sc: dict[str, set[str]] = {k: set() for k in src_ov}
+    if src_ov:
+        for c in graph.commands:
+            if not rg.is_else_path(c.path):
+                h, sc = (
+                    rg.command_hay(c.name, c.source, c.detail),
+                    c.path.rsplit("/", 1)[0] if "/" in c.path else "root",
+                )
+                for k in src_ov:
+                    if k in h:
+                        src_sc[k].add(sc)
     for c in graph.commands:
         sc = c.path.rsplit("/", 1)[0] if "/" in c.path else "root"
-        if c.path in ov:
-            weights[c.path] = ov[c.path]
-        elif sc in ov:
-            weights[c.path] = ov[sc]
-        elif ov and ("/else/" in c.path or c.path.endswith("/else")):
+        lp = next((h for h in loops if c.path.startswith(f"{h}/")), "")
+        if c.path in path_ov:
+            weights[c.path] = path_ov[c.path]
+        elif sc in path_ov:
+            weights[c.path] = path_ov[sc]
+        elif lp in path_ov:
+            weights[c.path] = path_ov[lp]
+        elif ov and rg.is_else_path(c.path):
             weights[c.path] = 0.0
         else:
-            hay = f"{c.path} {c.name} {' '.join(c.source)} {c.detail[:160]}".lower()
-            if (hit := next((v for k, v in ov.items() if k.lower() in hay), None)) is not None:
-                weights[c.path] = hit
-            else:
-                m = LOOP_TRIP_RE.search(c.detail)
-                weights[c.path] = float(int(m.group(1))) if m and int(m.group(1)) > 0 else 1.0
+            h = rg.command_hay(c.name, c.source, c.detail)
+            hit = next((v / max(1, len(src_sc[k])) for k, v in src_ov.items() if k in h), None)
+            weights[c.path] = hit if hit is not None else rg.static_trip(c.detail)
     return TripResolution(weights, ())
 
 

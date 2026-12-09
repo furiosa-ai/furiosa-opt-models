@@ -167,7 +167,9 @@ def solve_schedule(
             for p, vid in enumerate(op.inputs):
                 if vid in internal or p >= len(c.in_cuts):
                     continue
-                opt = br.price_bridge(br.external_template(prog.tensors.get(vid)), c.in_cuts[p], m)
+                opt = br.price_bridge(
+                    br.external_input_template(prog.tensors.get(vid), c.in_cuts[p]), c.in_cuts[p], m
+                )
                 if opt is None:
                     mdl.add(xv[i][k] == 0)
                 elif opt.steps:

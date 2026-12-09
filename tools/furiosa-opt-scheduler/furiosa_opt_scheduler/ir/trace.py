@@ -123,7 +123,10 @@ def load_trace(
     launch: int | None = None,
     cell: str | None = None,
     kernel: str | None = None,
+    clock_ghz: float = 2.0,
 ) -> TraceData:
+    if clock_ghz <= 0.0:
+        raise SsaError(f"clock_ghz must be positive, got {clock_ghz}")
     p = Path(path)
     if not p.exists():
         raise SsaError(f"trace file not found: {p}")
@@ -165,12 +168,13 @@ def load_trace(
         cid = tid // 8 if div8 else tid
         by_cl.setdefault(cid, []).extend(spans)
         cl_st[cid] = min(cl_st.get(cid, starts[tid]), starts[tid])
-    u_us = {c: union_duration_ns(iv) / 1000.0 for c, iv in by_cl.items()}
+    ticks_per_us = clock_ghz * 1000.0
+    u_us = {c: union_duration_ns(iv) / ticks_per_us for c, iv in by_cl.items()}
     st = list(cl_st.values())
-    skew = (max(st) - min(st)) / 1000.0 if len(st) >= 2 else 0.0
+    skew = (max(st) - min(st)) / ticks_per_us if len(st) >= 2 else 0.0
     if task_ns <= 0 and by_tid:
         all_iv = [iv for spans in by_tid.values() for iv in spans]
         task_ns = max(s.end for s in all_iv) - min(s.begin for s in all_iv)
-    head = (str(p), sel_call, sel_cell, sel_k, task_ns / 1000.0, rec_t, att_t, lost, lost > 0)
-    ix_us = FrozenMapping({k: v / 1000.0 for k, v in idx_ns.items()})
+    head = (str(p), sel_call, sel_cell, sel_k, task_ns / ticks_per_us, rec_t, att_t, lost, lost > 0)
+    ix_us = FrozenMapping({k: v / ticks_per_us for k, v in idx_ns.items()})
     return TraceData(*head, FrozenMapping(u_us), skew, FrozenMapping(hits), ix_us, count)

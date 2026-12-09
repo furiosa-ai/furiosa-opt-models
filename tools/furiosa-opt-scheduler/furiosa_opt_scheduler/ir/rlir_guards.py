@@ -224,3 +224,24 @@ def detect_exclusive_groups(commands: Sequence[RlirCommand]) -> tuple[tuple[str,
                         groups.append((sa.branch_path, sigs[j].branch_path))
                         break
     return tuple(groups)
+
+
+VISA_SRC_RE = re.compile(r"-->\s+([^\s\"'\\]+\.rs(?::\d+(?::\d+)?)?)")
+LOOP_TRIP_RE = re.compile(r"(?:trips?|bound|limit|count)[=:\s]+(\d+)", re.IGNORECASE)
+
+
+def extract_sources(detail: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(VISA_SRC_RE.findall(detail))) if detail else ()
+
+
+def static_trip(detail: str) -> float:
+    m = LOOP_TRIP_RE.search(detail)
+    return float(int(m.group(1))) if m and int(m.group(1)) > 0 else 1.0
+
+
+def command_hay(name: str, source: tuple[str, ...], detail: str) -> str:
+    return f"{name} {' '.join(source) if source else detail[:160]}".lower()
+
+
+def is_else_path(path: str) -> bool:
+    return "/else/" in path or path.endswith("/else")

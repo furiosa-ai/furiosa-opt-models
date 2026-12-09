@@ -90,6 +90,7 @@ class Machine:
     chips: int = 1
     clusters: int = 2
     engines: int = 8
+    clock_ghz: float = 2.0
     slices_per_chip: int = 512
     sram_pages: int = 16
     sram_page_kib: int = 32

@@ -112,3 +112,57 @@ def split_proj(
         )
         oi = len(st) - 1
     return StepChain(tuple(st), oi)
+
+
+def build_contraction_steps(
+    buf: int,
+    tw: int,
+    wdu: float,
+    wdb: int,
+    au: float,
+    adb: int,
+    sub_u: float,
+    mac_u: float,
+    ost_u: float,
+    ob: int,
+    ep_u: float,
+    osp: Space,
+    tr: int,
+    moe_pre: float = 0.0,
+    moe_post: float = 0.0,
+) -> StepChain:
+    st_l: list[Step] = [Step("moe_compact", Engine.MAIN, moe_pre, (), (0,))] if moe_pre > 0 else []
+    pre_d: tuple[int, ...] = (0,) if st_l else ()
+    if buf == 2 and tw >= 2 and (wdb > 0 or adb > 0):
+        f0, f1 = 1.0 / tw, (tw - 1.0) / tw
+        dmas = [x for x in (("w_dma", (1,), wdu, wdb), ("a_dma", (0,), au, adb)) if x[3] > 0]
+        pro: list[int] = []
+        bdy: list[int] = []
+        for nm, port, du, hb in dmas:
+            st_l.append(Step(f"{nm}_pro", Engine.DMA, du * f0, pre_d, port, 0, math.ceil(hb * f0)))
+            pro.append(len(st_l) - 1)
+        for (nm, port, du, hb), pi in zip(dmas, pro, strict=True):
+            b0, deps = math.ceil(hb * f0), (pi, bdy[-1]) if bdy else (pi,)
+            st_l.append(Step(f"{nm}_body", Engine.DMA, du * f1, deps, port, 0, max(0, hb - b0)))
+            bdy.append(len(st_l) - 1)
+        st_l.append(Step("sto_trf", Engine.SUB, sub_u, tuple(pro), (1,)))
+        st_l.append(Step("mac_body", Engine.MAIN, mac_u * f1, tuple(pro), (0, 1)))
+        st_l.append(Step("mac_tail", Engine.MAIN, mac_u * f0, (*bdy, len(st_l) - 1), (0, 1)))
+    else:
+        dp: list[int] = list(pre_d)
+        if wdb > 0:
+            st_l.append(Step("w_dma", Engine.DMA, wdu, pre_d, (1,), 0, wdb))
+            dp.append(len(st_l) - 1)
+        if adb > 0:
+            st_l.append(Step("a_dma", Engine.DMA, au, pre_d, (0,), 0, adb))
+            dp.append(len(st_l) - 1)
+        st_l.append(Step("sto_trf", Engine.SUB, sub_u, tuple(dp), (1,)))
+        md = (len(st_l) - 1,) if buf == 1 else tuple(dp)
+        st_l.append(Step("mac", Engine.MAIN, mac_u, md, (0, 1)))
+    if osp == Space.HBM and ob > 0:
+        st_l.append(Step("o_store", Engine.DMA, ost_u, (len(st_l) - 1,), (), 0, ob))
+    elif osp == Space.DM and buf == 1 and tr == 64:
+        st_l.append(Step("epilogue", Engine.MAIN, ep_u, (len(st_l) - 1,), ()))
+    if moe_post > 0.0:
+        st_l.append(Step("moe_fold", Engine.DMA, moe_post, (len(st_l) - 1,), (), 0, ob))
+    return StepChain(tuple(st_l), len(st_l) - 1)

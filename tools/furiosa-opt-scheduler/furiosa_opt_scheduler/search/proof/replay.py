@@ -165,7 +165,7 @@ def replay_program_primal(
                 if key in ext_ld:
                     pr[p] = ext_ld[key]
                 else:
-                    stpl = br.external_template(tr.tensors.get(vid))
+                    stpl = br.external_input_template(tr.tensors.get(vid), dst)
                     es = br.resolve_external_bridge(
                         stpl, dst, ext_dm.get(vid), machine, mode=req, name=f"ext:{op.name}:{vid}"
                     )
@@ -212,12 +212,23 @@ def replay_program_primal(
         for eb in eout:
             push_bridge(steps, eb.option.steps, prod[eb.vid][0], idx)
 
+    carry_tot: dict[str, tuple[int, int]] = {}
     for cc in tr.carries:
-        if (
-            cc.vid in prod
-            and translayout.tensor_sram_pages(prod[cc.vid][1], machine) > cc.max_pages
-        ):
-            errs.append(f"Fold {cc.fold_name!r} carry back-edge exceeds {cc.max_pages} DM pages")
+        if cc.vid in prod:
+            pg = translayout.tensor_sram_pages(prod[cc.vid][1], machine)
+            if pg > cc.max_pages:
+                errs.append(
+                    f"Fold {cc.fold_name!r} carry back-edge exceeds {cc.max_pages} DM pages"
+                )
+            prev_s, prev_l = carry_tot.get(cc.fold_name, (0, cc.max_pages))
+            carry_tot[cc.fold_name] = (prev_s + pg, max(prev_l, cc.max_pages))
+    for uo, cand in zip(tr.ops, op_cands, strict=True):
+        if cand.buffering >= 3 and cand.loop_mode == "rotated_pipe":
+            dm_in = sum(1 for t in cand.in_cuts if t.space == Space.DM and t.nbytes > 0)
+            dm_out = sum(1 for t in cand.out_cuts if t.space == Space.DM and t.nbytes > 0)
+            min_rot = (dm_in + dm_out) * cand.buffering + 1
+            if max(cand.sram_pages, min_rot) > machine.sram_pages:
+                errs.append(f"{uo.op_name}:{cand.name} exceeds rotated SRAM slot cap")
     peak = peak_sram_liveness(
         [c.sram_pages for c in op_cands],
         [u.op.inputs for u in tr.ops],

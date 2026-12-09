@@ -135,7 +135,7 @@ def add_loop_fused_candidates(
             w = (
                 first.shape.groups
                 if (first.shape and first.shape.groups > 1 and same_g)
-                else max(2, math.ceil(first.shape.m / max(64, bs[0].tile_rows)))
+                else max(w0, math.ceil(first.shape.m / max(1, min(64, bs[0].tile_rows))))
                 if first.shape
                 else w0
             )
@@ -156,7 +156,14 @@ def add_loop_fused_candidates(
                 cap, fac = (0.10, 0.5) if lmode == "rotated_pipe" else (0.05, 0.25)
                 built, prev, ok = [], None, True
                 for i, (op, b) in enumerate(zip(chain, bs, strict=True)):
-                    sr = b.sram_pages + max(0, buf - b.buffering)
+                    dm_n = sum(
+                        1 for t in (*b.in_cuts, *b.out_cuts) if t.space == Space.DM and t.nbytes > 0
+                    )
+                    sr = (
+                        b.sram_pages
+                        + max(1, dm_n) * max(0, buf - b.buffering)
+                        + (1 if buf >= 3 else 0)
+                    )
                     if sr > m.sram_pages:
                         ok = False
                         break

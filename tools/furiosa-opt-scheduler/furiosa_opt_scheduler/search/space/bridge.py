@@ -10,6 +10,7 @@ from ...machine.spec import Machine
 from .translayout import (
     TranslayoutOption,
     classify_fetch_topology as classify_fetch_topology,
+    cuts_by_level,
     resolve as price_bridge,
     tensor_sram_pages as tensor_sram_pages,
 )
@@ -60,6 +61,26 @@ def external_template(ts: TensorSpec | None) -> ShapeTemplate:
     return ShapeTemplate(ts.space, ts.dtype, dims, (), 512, 256, False, ts.nbytes or None)
 
 
+def external_input_template(
+    ts: TensorSpec | None, dst: ShapeTemplate | None = None
+) -> ShapeTemplate:
+    base = external_template(ts)
+    if ts is not None and ts.space == Space.HBM and ts.weight_bytes > 0 and dst is not None:
+        chip_cuts = cuts_by_level(dst.cuts, "chip")
+        if chip_cuts:
+            return ShapeTemplate(
+                base.space,
+                base.dtype,
+                base.dims,
+                chip_cuts,
+                base.active_slices,
+                base.run_bytes,
+                base.persistent_dm,
+                base.nbytes_override,
+            )
+    return base
+
+
 def dedup_bridges(
     vids: tuple[int, ...],
     cuts: tuple[ShapeTemplate, ...],
@@ -79,7 +100,8 @@ def dedup_bridges(
         if (k := (vid, tpl.canonical_key())) in seen:
             continue
         seen.add(k)
-        ext = external_template(tensors.get(vid))
+        ts = tensors.get(vid)
+        ext = external_input_template(ts, tpl) if is_in else external_template(ts)
         src, dst = (ext, tpl) if is_in else (tpl, ext)
         pfx = "ext_in" if is_in else "ext_out"
         if (opt := price_bridge(src, dst, m, name=f"{pfx}:{op_name}:{vid}")) is None:

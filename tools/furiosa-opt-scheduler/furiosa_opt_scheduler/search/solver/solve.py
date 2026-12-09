@@ -209,6 +209,12 @@ def solve_hierarchical_exact(
     out = replay_program_primal(
         program, comb_c, domains, machine, op_order=c_ord, edge_bridges=c_br
     )
+    if (out.timeline is None or out.errors) and any("peak SRAM liveness" in e for e in out.errors):
+        if rep := repair_sram_liveness(
+            program, program.all_ops(), comb_c, c_ord, domains, machine, None
+        ):
+            comb_c, c_br = rep[0], None
+            out = replay_program_primal(program, comb_c, domains, machine, op_order=c_ord)
     if out.timeline is None or out.errors:
         c_ord, c_br = None, None
         comb_c, _ = fallback_feasible(program, program.all_ops(), domains, machine)

@@ -6,7 +6,7 @@ import math
 from typing import NamedTuple
 
 from ...ir.program import Engine, Op, Program, ShapeTemplate, Space, TensorSpec, dtype_bytes
-from ...machine import laws
+from ...machine import kernel_laws as kl, laws
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 
@@ -17,11 +17,9 @@ class AttendDma(NamedTuple):
     kv_b: int
 
 
-def infer_attend_macs(
-    op: Op, ins: list[TensorSpec | None], ot: TensorSpec | None, rows: int, kv_b: int
-) -> int:
-    if ot and ot.macs > 0:
-        return ot.macs
+def infer_attend_geom(
+    op: Op, ins: list[TensorSpec | None], rows: int, kv_b: int
+) -> tuple[int, int, int, bool]:
     qt, qd = (ins[0] if ins else None), 4096
     if qt is not None:
         nr = [v for k, v in qt.axes.items() if k not in ("Rows", "B", "M", "D0")]
@@ -29,8 +27,24 @@ def infer_attend_macs(
             qd = max(1, math.prod(nr))
         elif qt.nbytes > 0:
             qd = max(1, int(qt.nbytes / max(1.0, rows * dtype_bytes(qt.dtype))))
+    kvt = ins[1] if len(ins) >= 2 else None
+    kv_dim = kvt.axes.get("KV", 0) if kvt is not None else 0
     causal, ca = bool(op.attrs.get("causal", False)), op.attrs.get("ctx")
-    ctx = ca if isinstance(ca, int) and ca > 0 else (rows if (causal and kv_b == 0) else 512)
+    if isinstance(ca, int) and ca > 0:
+        ctx = ca
+    elif kvt is not None and kvt.axes.get("Ctx", 0) > 0:
+        ctx = kvt.axes["Ctx"]
+    else:
+        ctx = rows if (causal and kv_b == 0) else 512
+    return qd, ctx, kv_dim, causal
+
+
+def infer_attend_macs(
+    op: Op, ins: list[TensorSpec | None], ot: TensorSpec | None, rows: int, kv_b: int
+) -> int:
+    if ot and ot.macs > 0:
+        return ot.macs
+    qd, ctx, _, causal = infer_attend_geom(op, ins, rows, kv_b)
     return max(1, (1 if causal else 2) * rows * qd * ctx)
 
 
@@ -102,6 +116,7 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
         else 0
     )
     ob, ops_c = (ot.nbytes if ot else 0), infer_attend_macs(op, ins, ot, rows, kv_b)
+    qd, ctx, kv_dim, causal = infer_attend_geom(op, ins, rows, kv_b)
     rest, rand = (ot.restore_elems if ot else 0), bool(op.attrs.get("random_512b", True))
     pkt_raw = op.attrs.get("out_packet_max", 64)
     pkt_max = int(pkt_raw) if isinstance(pkt_raw, (int, float)) else 64
@@ -161,9 +176,11 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
                 emit(f"attend_idx_t{tr}_{s}", with_store(st, su, ot), 4)
                 continue
             qk, pv = ops_c // 2, ops_c - ops_c // 2
+            ve_bc = kl.attend_softmax_bcast_us(m, rows, qd, ctx, kv_dim, w, causal=causal)
             mb = (
                 laws.mac(m, qk, fp8=bool(ot and ot.fp8), tu_cmds=w)
                 + laws.mac(m, pv, tu_cmds=w)
+                + ve_bc
                 + laws.fp4_restore(m, rest)
                 + vho
             )
@@ -180,11 +197,21 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
                     2,
                     "tile_fused",
                 )
-            if dma.total > 0 and w >= 3 and m.sram_pages >= 10:
+            b3_slots = kl.sram_page_slots(
+                m,
+                (
+                    max(1, math.ceil(max(qb, 1) / (w * m.slices_per_chip))),
+                    max(1, math.ceil(max(kv_b, 1) / (w * m.slices_per_chip))),
+                    max(1, math.ceil(max(ob, 1) / (w * m.slices_per_chip))),
+                ),
+                buffering=3,
+                back_edge_pages=1,
+            )
+            if dma.total > 0 and w >= 3 and b3_slots.fits:
                 emit(
                     f"attend_bf16_pv_b3_t{tr}_{s}",
                     rot_steps("attend_bf16", dma, mb, w, ip, su, ot, m.tu_start_us),
-                    10,
+                    max(10, b3_slots.total_pages),
                     3,
                     "rotated_pipe",
                 )
@@ -196,6 +223,7 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
             mf = (
                 laws.mac(m, qk, fp8=True, tu_cmds=w)
                 + laws.mac(m, pv, fp8=True, tu_cmds=w)
+                + ve_bc
                 + tv
                 + p2
                 + vho

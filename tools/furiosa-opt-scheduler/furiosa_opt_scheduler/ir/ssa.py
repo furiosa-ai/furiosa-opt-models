@@ -207,9 +207,19 @@ def load_ssa_json(data: Mapping[str, Any]) -> pr.Program:
         f8, f4 = bool(sp.get("fp8", False)), bool(sp.get("fp4", False))
         cc = int(sp["comm_chips"]) if sp.get("comm_chips") is not None else None
         sh = bool(sp["sharded"]) if sp.get("sharded") is not None else None
+        raw_b = sp.get("bytes")
+        nbytes = (
+            int(raw_b)
+            if raw_b is not None
+            else (
+                max(1, math.ceil(math.prod(max(1, v) for v in ax.values()) * pr.dtype_bytes(dt)))
+                if ax
+                else 0
+            )
+        )
         head = (vid, str(sp.get("name", f"t{vid}")), parse_space(sp.get("space")), dt, ax)
         bs = (
-            int(sp.get("bytes", 0)),
+            nbytes,
             int(sp.get("weight_bytes", 0)),
             parse_cshape(sp.get("contraction"), dt, f8, f4),
         )

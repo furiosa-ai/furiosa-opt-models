@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import NamedTuple
 
-from ...ir.program import AxisCut, Engine, Op, OpRole, Program, Space, SsaError
+from ...ir.program import AxisCut, Engine, Op, OpRole, Program, Space, SsaError, TensorSpec
 from ...machine import laws
 from ...machine.spec import Machine
 from .attend import attend_candidates
@@ -35,10 +35,24 @@ class DomainWithWitnesses(NamedTuple):
     witnesses: tuple[DominanceWitness, ...]
 
 
+def select_state_tensor(ins: list[TensorSpec | None]) -> TensorSpec | None:
+    valid = [t for t in ins if t is not None]
+    if not valid:
+        return None
+    ranked = [
+        t
+        for t in valid
+        if len(t.axes) >= 4
+        or "state" in t.name.lower()
+        or (len(t.axes) == 3 and ("V" in t.axes or "Heads" in t.axes))
+    ]
+    return max(ranked or valid, key=lambda t: (len(t.axes) >= 4, t.nbytes))
+
+
 def gdn_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...]:
     ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
     ip = tuple(range(len(op.inputs)))
-    st_t = max(ins, key=lambda t: t.nbytes if t else 0, default=None)
+    st_t = select_state_tensor(ins)
     rows = infer_rows(outs[0] if outs else st_t)
     g = infer_gdn_geom(st_t, rows)
     if g.state_bytes <= 1_048_576:
@@ -51,17 +65,45 @@ def gdn_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...
             ),
         )
     ic = tuple(make_tpl(t, Space.HBM if t is st_t else Space.DM) for t in ins)
-    oc = tuple(make_tpl(t, Space.DM) for t in outs) or (make_tpl(None, Space.DM),)
+    oc = tuple(
+        make_tpl(
+            t,
+            Space.HBM
+            if (t is not None and t.space == Space.HBM and t.nbytes >= g.state_bytes)
+            else Space.DM,
+        )
+        for t in outs
+    ) or (make_tpl(None, Space.DM),)
+    fp32 = st_t is not None and st_t.dtype in ("f32", "fp32")
+    g_us = laws.gather(m, g.state_bytes, rows * g.heads)
+    s_us = laws.store(m, g.state_bytes, 256, active_slices=m.slices_per_chip)
     res = []
-    for mode, tr in (("tile32", min(rows, 32)), ("fullpair", min(rows, 64))):
-        w = max(1, math.ceil(rows / tr))
+    for mode, tr in (
+        ("tile16", min(rows, 16)),
+        ("tile32", min(rows, 32)),
+        ("fullpair", min(rows, 64)),
+    ):
+        w = max(1, math.ceil(rows / max(1, tr)))
         c = laws.gdn_decode_step(
-            m, g.state_bytes, rows, heads=g.heads, head_dim=g.head_dim, waves=w
+            m, g.state_bytes, rows, heads=g.heads, head_dim=g.head_dim, waves=w, fp32=fp32
         )
-        st = (
-            Step("state_dma", Engine.DMA, c.dma_us, (), ip, 0, g.state_bytes * 2),
-            Step("gdn_rec", Engine.MAIN, c.main_us, (0,), ip),
-        )
+        if w >= 2:
+            b_wave = math.ceil(g.state_bytes / w)
+            b_body = max(0, g.state_bytes * 2 - 2 * b_wave)
+            st = (
+                Step("state_gather_pro", Engine.DMA, g_us / w, (), ip, 0, b_wave),
+                Step(
+                    "state_dma_body", Engine.DMA, (g_us + s_us) * (w - 1) / w, (0,), ip, 0, b_body
+                ),
+                Step("gdn_rec", Engine.MAIN, c.main_us, (0,), ip),
+                Step("state_store_tail", Engine.DMA, s_us / w, (1, 2), ip, 0, b_wave),
+            )
+        else:
+            st = (
+                Step("state_gather", Engine.DMA, g_us, (), ip, 0, g.state_bytes),
+                Step("gdn_rec", Engine.MAIN, c.main_us, (0,), ip),
+                Step("state_store", Engine.DMA, s_us, (1,), ip, 0, g.state_bytes),
+            )
         res.append(
             make_candidate(
                 f"gdn_decode_{mode}_b2", op, ic, oc, st, 8, 32.0, 8.0, tr, 2, f"gdn_{mode}_b2"

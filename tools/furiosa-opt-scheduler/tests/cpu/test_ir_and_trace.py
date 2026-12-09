@@ -137,17 +137,17 @@ def test_rlir_symbolic_trip_counts_no_dead_arm_inflation_s4_b12() -> None:
 
 
 def test_trace_streaming_launch_cell_and_lost_hits_b9() -> None:
-    tr0 = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=0)
+    tr0 = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=0, clock_ghz=1.0)
     assert tr0.selected_call == 0
     assert tr0.selected_cell == "prefill_64"
     assert tr0.lost_hits == 0
     assert not tr0.truncated
 
-    tr1 = load_trace(FIXTURES / "decoder_layer.trace.tsv", cell="decode_128")
+    tr1 = load_trace(FIXTURES / "decoder_layer.trace.tsv", cell="decode_128", clock_ghz=1.0)
     assert tr1.selected_call == 1
     assert tr1.task_us == pytest.approx(22.0)
 
-    tr2 = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=2)
+    tr2 = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=2, clock_ghz=1.0)
     assert tr2.truncated
     assert tr2.lost_hits == 98
 
@@ -167,7 +167,7 @@ def test_trace_multi_lane_tid_maps_to_cluster_id_b13(tmp_path: Path) -> None:
         "1\t11\t2000\t5000\tDMA\t1\tk::f\tdma\t\t\n",
         encoding="utf-8",
     )
-    tr = load_trace(tsv, launch=1)
+    tr = load_trace(tsv, launch=1, clock_ghz=1.0)
     assert set(tr.cluster_union_us.keys()) == {0, 1}
     assert tr.cluster_union_us[0] == pytest.approx(4.0)
     assert tr.cluster_union_us[1] == pytest.approx(5.0)

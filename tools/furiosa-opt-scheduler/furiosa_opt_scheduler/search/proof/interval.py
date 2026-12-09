@@ -77,7 +77,7 @@ def resolve_concrete_bridges(
             key = (vid, dst.canonical_key())
             if key in ext_ld:
                 continue
-            stpl = br.external_template(tr.tensors.get(vid))
+            stpl = br.external_input_template(tr.tensors.get(vid), dst)
             es = br.resolve_external_bridge(
                 stpl, dst, ext_dm.get(vid), machine, mode=existing.get(ek)
             )

@@ -16,7 +16,7 @@ from ...ir.program import (
     TensorSpec,
     dtype_bytes,
 )
-from ...machine import laws
+from ...machine import kernel_laws as kl, laws
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .topology import TopoMap
@@ -100,13 +100,23 @@ def ve_norm_candidates(
     ot = outs[0] if outs else (ins[0] if ins else None)
     eb = dtype_bytes(ot.dtype) if ot else 2.0
     nb = max((t.nbytes for t in (*ins, *outs) if t), default=4096)
+    in_b = max((t.nbytes for t in ins if t), default=0)
+    out_b = max((t.nbytes for t in outs if t), default=0)
+    rows = infer_rows(ot)
+    w_ve = max(1, math.ceil(rows / 64))
     psl = max(1, math.ceil(nb / (m.slices_per_chip * max(0.5, eb))))
     n_add = (
-        laws.custom_broadcast(m, max(64, psl * 2), ring_size=64) * 0.25 + m.sync_us
+        laws.custom_broadcast(m, max(64, psl * 2), ring_size=64) * 0.25 + m.sync_us * w_ve
         if op.role == OpRole.NORM
-        else 0.0
+        else (
+            kl.reduction_axis_placement_us(
+                m, out_b, min(8, max(2, in_b // max(1, out_b))), waves=w_ve
+            )
+            if (op.role == OpRole.VE and out_b > 0 and in_b >= out_b * 2)
+            else 0.0
+        )
     )
-    mu, tr = laws.ve(m, psl) + n_add, min(infer_rows(ot), 64)
+    mu, tr = laws.ve(m, psl) + n_add, min(rows, 64)
     tms = tmap.op_modes.get(op.name)
     specs = [(tm.name, f"_{tm.tag}", tm.cut) for tm in tms] if tms else [("", "", None)]
     res: list[CutCandidate] = []

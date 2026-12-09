@@ -164,7 +164,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         mp, me = getattr(args, "max_plans", 2000), getattr(args, "max_expansions", 5000)
         spec = api.SearchSpec(mach, args.chips, mp, me, parse_trips(args.trip_counts))
         tr = (
-            load_trace(args.trace, launch=args.launch, cell=args.cell, kernel=args.kernel)
+            load_trace(
+                args.trace,
+                launch=args.launch,
+                cell=args.cell,
+                kernel=args.kernel,
+                clock_ghz=mach.clock_ghz,
+            )
             if args.trace
             else None
         )

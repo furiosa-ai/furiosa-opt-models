@@ -15,7 +15,7 @@ FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 def test_telescoping_identity_and_none_for_unmeasured_envelope_terms() -> None:
     m = Machine()
     rlir = load_rlir(FIXTURES / "decoder_layer.rlir.json")
-    tr = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=0)
+    tr = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=0, clock_ghz=1.0)
     aud = audit_rlir(rlir, m, trace=tr)
     att = attribute_boundaries(floor_l_us=18.0, u_visa_us=20.0, rlir_audit=aud, trace=tr, rlir=rlir)
     assert att.status == AttributionStatus.VERIFIED
@@ -31,7 +31,7 @@ def test_telescoping_identity_and_none_for_unmeasured_envelope_terms() -> None:
 def test_lost_hits_marks_trace_untrusted_and_blocks_floor_contradiction() -> None:
     m = Machine()
     rlir = load_rlir(FIXTURES / "decoder_layer.rlir.json")
-    tr = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=2)
+    tr = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=2, clock_ghz=1.0)
     aud = audit_rlir(rlir, m, trace=tr)
     # Even when floor_l_us > t_image_us, lost_hits > 0 MUST report UNTRUSTED_TRACE.
     att = attribute_boundaries(
@@ -46,7 +46,7 @@ def test_zero_percent_match_kernel_mismatch_guard_s6() -> None:
     m = Machine()
     # Verify mismatched kernel name reports KERNEL_MISMATCH rather than FLOOR_CONTRADICTED.
     rlir = load_rlir(FIXTURES / "decoder_layer.rlir.json")
-    tr = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=0)
+    tr = load_trace(FIXTURES / "decoder_layer.trace.tsv", launch=0, clock_ghz=1.0)
     aud = audit_rlir(rlir, m, trace=tr)
     att = attribute_boundaries(
         floor_l_us=500.0,
