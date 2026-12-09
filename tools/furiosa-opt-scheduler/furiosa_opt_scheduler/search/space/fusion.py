@@ -124,6 +124,28 @@ def ve_norm_candidates(
             nm = f"{op.role.value}_{sp.lower()}{sfx}"
             io = _ioc(op, ins, outs, sp, cut, tmap.tagged_vids)
             res.append(_mk(nm, op, io, tuple(st), sram, (0.0, 2.0), (min(rows, 64), 1), (nm, topo)))
+    is_sfu = op.role in (OpRole.NORM, OpRole.ACT)
+    sub_u = laws.ve(m, psl if is_sfu else math.ceil(psl * eb), sub=True, sfu=is_sfu, tu_cmds=1)
+    if op.role == OpRole.NORM:
+        sub_u += (
+            laws.custom_broadcast(m, max(64, psl * 2), ring_size=64) * 0.25 * m.sub_switch_slowdown
+            + m.sync_us
+        )
+    for topo, sfx, cut in specs:
+        snm = f"{op.role.value}_sub_dm{sfx}"
+        io = _ioc(op, ins, outs, Space.DM, cut, tmap.tagged_vids)
+        res.append(
+            _mk(
+                snm,
+                op,
+                io,
+                (Step("ve_sub", Engine.SUB, sub_u, (), ip),),
+                2,
+                (0.0, 2.0),
+                (min(rows, 64), 1),
+                (snm, topo),
+            )
+        )
     if fusable:
         f_mu = (
             max(0.05, 0.5 * psl / (1000.0 * m.main_values_ns))

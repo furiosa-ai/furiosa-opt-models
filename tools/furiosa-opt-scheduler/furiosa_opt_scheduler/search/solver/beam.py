@@ -70,6 +70,17 @@ def _compile_op_groups(
                 pg = tuple(br.tensor_sram_pages(oc, machine) for oc in c.out_cuts)
                 grps[gk] = (in_k, out_k, c.topology, c.in_cuts, c.out_cuts, pg, [])
             grps[gk][6].append((c.name, st, c.output_steps))
+        for g in grps.values():
+            ms = g[6]
+            if len(ms) > 4:
+                picks = [
+                    min(ms, key=lambda m: (sum(s[1] for s in m[1]), m[0])),
+                    min(ms, key=lambda m: (sum(s[1] for s in m[1] if s[0] == 0), m[0])),
+                    min(ms, key=lambda m: (sum(s[1] for s in m[1] if s[0] == 1), m[0])),
+                    min(ms, key=lambda m: (sum(s[1] for s in m[1] if s[0] == 2), m[0])),
+                ]
+                seen_n: set[str] = set()
+                ms[:] = [x for x in picks if not (x[0] in seen_n or seen_n.add(x[0]))]
         out[op.name] = list(grps.values())
     return out
 
@@ -189,10 +200,14 @@ def beam_seeds(
     *,
     carry_limits: Mapping[int, int] | None = None,
     width: int = 24,
+    op_order: Sequence[str] | None = None,
 ) -> list[dict[str, str]]:
     """Generate legal concrete schedule seeds across all present chip topologies."""
     if not ops:
         return []
+    if op_order is not None:
+        rank = {nm: i for i, nm in enumerate(op_order)}
+        ops = sorted(ops, key=lambda o: rank.get(o.name, 10**9))
     clim = carry_limits or {}
     topos = sorted(
         {c.topology for o in ops for c in domains[o.name] if c.topology in ("TP4", "2xTP2", "EP4")}

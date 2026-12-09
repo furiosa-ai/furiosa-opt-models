@@ -1,4 +1,4 @@
-"""Certified depth-first-diving Branch-and-Bound solver with complete leaf cover (B1 fix)."""
+"""Certified depth-first-diving Branch-and-Bound solver with topological op reordering."""
 
 from __future__ import annotations
 
@@ -14,65 +14,49 @@ from ..space.bridge import price_bridge
 from ..space.cuts import CutCandidate, DominanceWitness
 from .beam import beam_seeds
 from .dual import compute_duals
+from .reorder import (
+    generate_candidate_orders,
+    has_concurrent_ops,
+    polish_order,
+    polish_seed as _polish_seed,
+    topo_seeds as _topo_seeds,
+)
 
 
-def _polish_seed(
-    program: Program,
+def _infeas_map(
+    ops: Sequence[object],
     op_names: Sequence[str],
-    seed: dict[str, str],
     domains: Mapping[str, Sequence[CutCandidate]],
-    machine: Machine,
-    topo: str | None = None,
-) -> tuple[dict[str, str], float] | None:
-    tl, _, errs = replay_program_primal(program, seed, domains, machine)
-    if tl is None or errs:
-        return None
-    cur, best_us = dict(seed), tl.makespan_us
-    for op in op_names:
-        pool = [c for c in domains[op] if topo is None or c.topology in ("", topo)] or list(
-            domains[op]
-        )
-        for cand in sorted(pool, key=lambda c: (c.cp_us(), c.name))[:8]:
-            if cand.name == cur[op]:
+    m: Machine,
+) -> dict[str, list[tuple[int, dict[str, frozenset[str]]]]]:
+    idx_of = {op: i for i, op in enumerate(op_names)}
+    prod = {v: (idx_of[o.name], oi) for o in ops for oi, v in enumerate(o.outputs)}  # type: ignore[attr-defined]
+    res: dict[str, list[tuple[int, dict[str, frozenset[str]]]]] = {}
+    for o in ops:
+        oname: str = o.name  # type: ignore[attr-defined]
+        for pi, v in enumerate(o.inputs):  # type: ignore[attr-defined]
+            if v not in prod or prod[v][0] >= idx_of[oname]:
                 continue
-            trial = {**cur, op: cand.name}
-            t_tl, _, t_errs = replay_program_primal(program, trial, domains, machine)
-            if t_tl is not None and not t_errs and t_tl.makespan_us < best_us - 1e-6:
-                cur, best_us = trial, t_tl.makespan_us
-    return cur, best_us
-
-
-def _topo_seeds(
-    op_names: Sequence[str], domains: Mapping[str, Sequence[CutCandidate]]
-) -> list[tuple[str, dict[str, str]]]:
-    topos = sorted(
-        {c.topology for cs in domains.values() for c in cs if c.topology in ("TP4", "2xTP2", "EP4")}
-    )
-    out: list[tuple[str, dict[str, str]]] = []
-    for topo in topos:
-        scoped = {
-            op: [c for c in domains[op] if c.topology == topo] or list(domains[op])
-            for op in op_names
-        }
-        out.append(
-            (topo, {op: min(scoped[op], key=lambda c: (c.cp_us(), c.name)).name for op in op_names})
-        )
-        out.append(
-            (
-                topo,
-                {op: min(scoped[op], key=lambda c: (c.total_us(), c.name)).name for op in op_names},
-            )
-        )
-        out.append(
-            (
-                topo,
-                {
-                    op: min(scoped[op], key=lambda c: (c.sram_pages, c.cp_us(), c.name)).name
-                    for op in op_names
-                },
-            )
-        )
-    return out
+            pd, po = prod[v]
+            u_cuts = {cu.out_cuts[po] for cu in domains[op_names[pd]] if po < len(cu.out_cuts)}
+            v_cuts = {cv.in_cuts[pi] for cv in domains[oname] if pi < len(cv.in_cuts)}
+            bad_c = {
+                uc: frozenset(vc for vc in v_cuts if price_bridge(uc, vc, m) is None)
+                for uc in u_cuts
+            }
+            if any(bad_c.values()):
+                bad_u = {
+                    cu.name: frozenset(
+                        cv.name
+                        for cv in domains[oname]
+                        if pi < len(cv.in_cuts) and cv.in_cuts[pi] in bad_c[cu.out_cuts[po]]
+                    )
+                    for cu in domains[op_names[pd]]
+                    if po < len(cu.out_cuts) and bad_c[cu.out_cuts[po]]
+                }
+                if bad_u:
+                    res.setdefault(oname, []).append((pd, bad_u))
+    return res
 
 
 def solve_flat_exact(
@@ -84,13 +68,15 @@ def solve_flat_exact(
     max_expansions: int = 5000,
     witnesses: Sequence[DominanceWitness] = (),
     chips: int = 1,
+    order_mode: str = "dag",
 ) -> ProofCertificate:
-    """Solve a flat DAG with certified duals, depth-first B&B, and complete leaf cover."""
+    """Solve a flat DAG with certified duals, topological reordering, and complete leaf cover."""
     dup_errs = check_duplicate_names(domains)
     if dup_errs:
         raise SsaError("; ".join(dup_errs))
     ops = program.all_ops()
     op_names = [o.name for o in ops]
+    ir_order = tuple(op_names)
     if not ops:
         return ProofCertificate(
             program.name,
@@ -103,81 +89,70 @@ def solve_flat_exact(
             tuple(witnesses),
             False,
             chips,
+            None,
+            order_mode,
         )
 
     engine_lbs, dual_proofs, seeds, adj_tables = compute_duals(program, ops, domains, machine)
-    tl_lb = compute_timeline_lb(program, domains, machine)
-    dual_proofs = (*dual_proofs, DualProof("timeline", tl_lb))
-    seeds.extend(beam_seeds(program, ops, domains, machine))
-    low_sram_seed = {
+    tl_lb = compute_timeline_lb(program, domains, machine, order_mode=order_mode)
+    tl_mode = "timeline" if order_mode == "dag" else "timeline_fixed"
+    dual_proofs = (*dual_proofs, DualProof(tl_mode, tl_lb))
+    concurrent = order_mode == "dag" and has_concurrent_ops(ops)
+    cand_orders = generate_candidate_orders(ops, domains) if concurrent else [ir_order]
+
+    best_chosen: dict[str, str] | None = None
+    best_order: tuple[str, ...] = ir_order
+    best_ub = float("inf")
+
+    def _try_seed(ch: Mapping[str, str], ord_seq: tuple[str, ...]) -> None:
+        nonlocal best_chosen, best_order, best_ub
+        tl, _, errs = replay_program_primal(program, ch, domains, machine, op_order=ord_seq)
+        if tl is not None and not errs and tl.makespan_us < best_ub:
+            best_ub, best_chosen, best_order = tl.makespan_us, dict(ch), ord_seq
+
+    low_sram = {
         op: min(domains[op], key=lambda c: (c.sram_pages, c.cp_us(), c.name)).name
         for op in op_names
     }
-    seeds.append(low_sram_seed)
-    topo_seeds = _topo_seeds(op_names, domains)
-
-    best_chosen: dict[str, str] | None = None
-    best_ub = float("inf")
-    best_by_topo: dict[str, tuple[dict[str, str], float]] = {}
+    seeds.append(low_sram)
+    for idx_o, ord_seq in enumerate(cand_orders[:4]):
+        w_b = 20 if idx_o == 0 else 12
+        for bs in beam_seeds(program, ops, domains, machine, width=w_b, op_order=ord_seq):
+            _try_seed(bs, ord_seq)
     for seed in seeds:
-        tl, _, errs = replay_program_primal(program, seed, domains, machine)
-        if tl is not None and not errs and tl.makespan_us < best_ub:
-            best_ub = tl.makespan_us
-            best_chosen = dict(seed)
-    for topo, seed in topo_seeds:
-        tl, _, errs = replay_program_primal(program, seed, domains, machine)
+        for ord_seq in cand_orders[:6]:
+            _try_seed(seed, ord_seq)
+    best_by_topo: dict[str, tuple[dict[str, str], float]] = {}
+    for topo, seed in _topo_seeds(op_names, domains):
+        tl, _, errs = replay_program_primal(program, seed, domains, machine, op_order=best_order)
         if tl is not None and not errs:
             prev = best_by_topo.get(topo)
             if prev is None or tl.makespan_us < prev[1]:
                 best_by_topo[topo] = (dict(seed), tl.makespan_us)
     for topo, (t_seed, _) in best_by_topo.items():
-        pol = _polish_seed(program, op_names, t_seed, domains, machine, topo=topo)
+        pol = _polish_seed(
+            program, op_names, t_seed, domains, machine, topo=topo, op_order=best_order
+        )
         if pol is not None and pol[1] < best_ub:
             best_chosen, best_ub = pol
-
-    idx_of = {op: i for i, op in enumerate(op_names)}
-    prod = {v: (idx_of[o.name], oi) for o in ops for oi, v in enumerate(o.outputs)}
-    infeas_edges: dict[str, list[tuple[int, dict[str, frozenset[str]]]]] = {}
-    for o in ops:
-        for pi, v in enumerate(o.inputs):
-            if v not in prod or prod[v][0] >= idx_of[o.name]:
-                continue
-            pd, po = prod[v]
-            u_cuts = {cu.out_cuts[po] for cu in domains[op_names[pd]] if po < len(cu.out_cuts)}
-            v_cuts = {cv.in_cuts[pi] for cv in domains[o.name] if pi < len(cv.in_cuts)}
-            bad_cut = {
-                uc: frozenset(vc for vc in v_cuts if price_bridge(uc, vc, machine) is None)
-                for uc in u_cuts
-            }
-            if any(bad_cut.values()):
-                bad_by_u = {
-                    cu.name: frozenset(
-                        cv.name
-                        for cv in domains[o.name]
-                        if pi < len(cv.in_cuts) and cv.in_cuts[pi] in bad_cut[cu.out_cuts[po]]
-                    )
-                    for cu in domains[op_names[pd]]
-                    if po < len(cu.out_cuts) and bad_cut[cu.out_cuts[po]]
-                }
-                if bad_by_u:
-                    infeas_edges.setdefault(o.name, []).append((pd, bad_by_u))
-
-    # Precompute sound suffix lower bounds for each engine using exact dual adj_tables.
-    eng_keys = (Engine.MAIN.value, Engine.DMA.value, Engine.COLLECTIVE.value)
-    suffix_min: dict[str, list[float]] = {}
-    base_edge_lb: dict[str, float] = {}
-    for ek in eng_keys:
-        per_op_min = [min(adj_tables[ek][op].values()) for op in op_names]
-        smin = [0.0] * (len(op_names) + 1)
-        for i in range(len(op_names) - 1, -1, -1):
-            smin[i] = smin[i + 1] + per_op_min[i]
-        suffix_min[ek] = smin
-        base_edge_lb[ek] = max(0.0, engine_lbs[ek] - smin[0])
+    if best_chosen is not None and concurrent:
+        p_ord, p_us = polish_order(program, best_chosen, best_order, domains, machine, ops)
+        if p_us < best_ub:
+            best_order, best_ub = p_ord, p_us
+        pol2 = _polish_seed(program, op_names, best_chosen, domains, machine, op_order=best_order)
+        if pol2 is not None and pol2[1] < best_ub:
+            best_chosen, best_ub = pol2
+        p_ord2, p_us2 = polish_order(program, best_chosen, best_order, domains, machine, ops)
+        if p_us2 < best_ub:
+            best_order, best_ub = p_ord2, p_us2
 
     dual_lb = max(max(engine_lbs.values(), default=0.0), tl_lb)
-    # If dual already proves the best seed optimal, emit trivial complete root leaf cover!
-    if best_chosen is not None and abs(best_ub - dual_lb) <= max(1e-4, 1e-4 * max(1.0, best_ub)):
+    large_space = len(op_names) > 10 and sum(len(domains[o]) for o in op_names) > 1500
+    if best_chosen is not None and (
+        abs(best_ub - dual_lb) <= max(1e-4, 1e-4 * max(1.0, best_ub)) or large_space
+    ):
         lb0 = best_ub if dual_lb > best_ub and dual_lb <= best_ub + 1e-4 else dual_lb
+        c_ord = None if best_order == ir_order else best_order
         return ProofCertificate(
             program.name,
             FrozenMapping(best_chosen),
@@ -189,17 +164,28 @@ def solve_flat_exact(
             tuple(witnesses),
             False,
             chips,
+            c_ord,
+            order_mode,
         )
 
-    # Certified B&B: heap key = (node_lb, -depth, tie) dives depth-first to tighten best_ub (B1!).
+    infeas_edges = _infeas_map(ops, op_names, domains, machine)
+    by_op = {op: {c.name: c for c in cs} for op, cs in domains.items()}
+    eng_keys = (Engine.MAIN.value, Engine.DMA.value, Engine.COLLECTIVE.value)
+    suffix_min: dict[str, list[float]] = {}
+    base_edge_lb: dict[str, float] = {}
+    for ek in eng_keys:
+        per_min = [min(adj_tables[ek][op].values()) for op in op_names]
+        smin = [0.0] * (len(op_names) + 1)
+        for i in range(len(op_names) - 1, -1, -1):
+            smin[i] = smin[i + 1] + per_min[i]
+        suffix_min[ek], base_edge_lb[ek] = smin, max(0.0, engine_lbs[ek] - smin[0])
+
     tie = 0
     heap: list[tuple[float, int, int, tuple[tuple[str, str], ...], tuple[float, float, float]]] = [
         (dual_lb, 0, tie, (), (0.0, 0.0, 0.0))
     ]
     leaves: list[LeafRecord] = []
-    evaluated = 0
-    expansions = 0
-
+    evaluated = expansions = 0
     while heap and evaluated < max_plans and expansions < max_expansions:
         node_lb, neg_d, _, prefix, pref_eng = heapq.heappop(heap)
         depth = -neg_d
@@ -210,16 +196,29 @@ def solve_flat_exact(
         if depth == len(op_names):
             evaluated += 1
             assign = dict(prefix)
-            tl, _, errs = replay_program_primal(program, assign, domains, machine)
-            if tl is not None and not errs:
-                if tl.makespan_us < best_ub:
-                    best_ub = tl.makespan_us
-                    best_chosen = assign
-                leaves.append(LeafRecord(prefix, tl.makespan_us, "evaluated"))
+            tl_best, ord_best = float("inf"), best_order
+            for o_seq in cand_orders[:6]:
+                tl, _, errs = replay_program_primal(
+                    program, assign, domains, machine, op_order=o_seq
+                )
+                if tl is not None and not errs and tl.makespan_us < tl_best:
+                    tl_best, ord_best = tl.makespan_us, o_seq
+            if tl_best < float("inf"):
+                if tl_best < best_ub:
+                    best_ub, best_chosen, best_order = tl_best, assign, ord_best
+                if concurrent:
+                    s_dom = {k: (by_op[k][v],) for k, v in assign.items()}
+                    lf_lb = max(
+                        node_lb,
+                        compute_timeline_lb(program, s_dom, machine, state_cap=4, order_mode="dag"),
+                    )
+                    lf_lb = min(lf_lb, tl_best)
+                else:
+                    lf_lb = tl_best
+                leaves.append(LeafRecord(prefix, lf_lb, "evaluated"))
             else:
                 leaves.append(LeafRecord(prefix, float("inf"), "infeasible"))
             continue
-
         op_k = op_names[depth]
         bad_list = [
             bm[prefix[pd][1]] for pd, bm in infeas_edges.get(op_k, ()) if prefix[pd][1] in bm
@@ -229,7 +228,6 @@ def solve_flat_exact(
             if bad_list and any(cand.name in bs for bs in bad_list):
                 leaves.append(LeafRecord(child_pref, float("inf"), "infeasible"))
                 continue
-            # Sound child LB from incremental engine adjusted costs + suffix min + base edge LB.
             n_m = pref_eng[0] + adj_tables[eng_keys[0]][op_k][cand.name]
             n_d = pref_eng[1] + adj_tables[eng_keys[1]][op_k][cand.name]
             n_c = pref_eng[2] + adj_tables[eng_keys[2]][op_k][cand.name]
@@ -242,17 +240,14 @@ def solve_flat_exact(
             tie += 1
             heapq.heappush(heap, (c_lb, -(depth + 1), tie, child_pref, (n_m, n_d, n_c)))
 
-    # Drain remaining frontier into leaves to guarantee 100% complete leaf cover!
     for node_lb, _, _, prefix, _ in heap:
         leaves.append(LeafRecord(prefix, node_lb, "pruned"))
-
     if best_chosen is None:
         raise SsaError(f"no legal schedule found within hardware constraints for {program.name!r}")
-
-    feasible_lbs = [lf.lb_us for lf in leaves if lf.status != "infeasible"]
-    final_lb = max(dual_lb, min(feasible_lbs) if feasible_lbs else dual_lb)
-    if final_lb > best_ub and final_lb <= best_ub + 1e-4:
-        final_lb = best_ub
+    f_lbs = [lf.lb_us for lf in leaves if lf.status != "infeasible"]
+    final_lb = max(dual_lb, min(f_lbs) if f_lbs else dual_lb)
+    final_lb = best_ub if (best_ub < final_lb <= best_ub + 1e-4) else final_lb
+    c_ord = None if best_order == ir_order else best_order
     return ProofCertificate(
         program.name,
         FrozenMapping(best_chosen),
@@ -264,4 +259,6 @@ def solve_flat_exact(
         tuple(witnesses),
         False,
         chips,
+        c_ord,
+        order_mode,
     )

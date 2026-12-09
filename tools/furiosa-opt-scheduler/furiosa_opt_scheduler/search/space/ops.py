@@ -22,6 +22,7 @@ from .contraction import contraction_candidates
 from .cuts import CutCandidate, DominanceWitness, Step, prune_dominated
 from .fusion import detect_fusable_ops, infer_gdn_geom, ve_norm_candidates
 from .layout import infer_rows, make_candidate as _mk, make_tpl
+from .loop_fusion import add_loop_fused_candidates
 from .topology import TopoMap, detect_moe_topologies
 
 
@@ -160,15 +161,27 @@ def _misc(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...]:
             for sp in (Space.HBM, Space.DM)
         )
     eng, us = (Engine.SYNC, m.sync_us) if op.role == OpRole.SYNC else (Engine.MAIN, m.tu_start_us)
-    return (
+    out = [
         _mk(
             f"{op.role.value}_dm",
             op,
             _ioc(op, ins, outs, Space.DM),
             (Step(op.role.value, eng, us, (), ip),),
             1,
-        ),
-    )
+        )
+    ]
+    if op.role == OpRole.OTHER:
+        psl = max(1, math.ceil(nb / m.slices_per_chip))
+        out.append(
+            _mk(
+                f"{op.role.value}_sub_dm",
+                op,
+                _ioc(op, ins, outs, Space.DM),
+                (Step(f"{op.role.value}_sub", Engine.SUB, laws.ve(m, psl, sub=True), (), ip),),
+                1,
+            )
+        )
+    return tuple(out)
 
 
 def populate_all(
@@ -187,9 +200,7 @@ def populate_all(
     tmap = detect_moe_topologies(program, eff_c)
     fused_norms, fused_quants = detect_fusable_ops(program)
     fusable_ops = fused_norms | fused_quants
-    pruned: dict[str, tuple[CutCandidate, ...]] = {}
-    raw_map: dict[str, tuple[CutCandidate, ...]] = {}
-    witnesses: list[DominanceWitness] = []
+    raw_lists: dict[str, list[CutCandidate]] = {}
     ve_r = {OpRole.VE, OpRole.NORM, OpRole.ACT, OpRole.ADD, OpRole.QUANT}
     for op in ops:
         t = program.tensors
@@ -226,10 +237,17 @@ def populate_all(
                 if op.role in ve_r
                 else _misc(op, program, machine)
             )
-        kept, wits = prune_dominated(raw)
+        raw_lists[op.name] = list(raw)
+    add_loop_fused_candidates(program, raw_lists, machine)
+    pruned: dict[str, tuple[CutCandidate, ...]] = {}
+    raw_map: dict[str, tuple[CutCandidate, ...]] = {}
+    witnesses: list[DominanceWitness] = []
+    for op in ops:
+        raw_t = tuple(raw_lists[op.name])
+        kept, wits = prune_dominated(raw_t)
         if not kept:
             raise SsaError(f"zero legal cut candidates generated for op {op.name!r}")
-        raw_map[op.name], pruned[op.name] = raw, kept
+        raw_map[op.name], pruned[op.name] = raw_t, kept
         witnesses.extend(wits)
     return pruned, raw_map, tuple(witnesses)
 

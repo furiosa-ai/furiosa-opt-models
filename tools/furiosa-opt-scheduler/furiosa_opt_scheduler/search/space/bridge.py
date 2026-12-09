@@ -57,6 +57,8 @@ def classify_fetch_topology(src: ShapeTemplate, dst: ShapeTemplate) -> FetchTopo
         return FetchTopology.INVALID
     if _topo_tag(src.cuts) != _topo_tag(dst.cuts):
         return FetchTopology.INVALID
+    if _cuts_by_level(src.cuts, "time") != _cuts_by_level(dst.cuts, "time"):
+        return FetchTopology.INVALID
     if src.space == dst.space and src.cuts == dst.cuts and src.active_slices == dst.active_slices:
         return FetchTopology.NOOP
     if _cuts_by_level(src.cuts, "chip") != _cuts_by_level(dst.cuts, "chip"):

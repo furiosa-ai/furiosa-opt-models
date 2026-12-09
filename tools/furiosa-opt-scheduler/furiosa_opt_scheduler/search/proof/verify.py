@@ -9,6 +9,7 @@ from ...machine.spec import Machine
 from ..space import bridge as br
 from ..space.cuts import CutCandidate, check_pointwise_dominance
 from . import cert as ct
+from .dag_order import verify_leaf_cover
 from .replay import check_duplicate_names, replay_program_primal
 from .timeline_lb import compute_timeline_lb, verify_timeline_dual
 
@@ -134,40 +135,6 @@ def _verify_cp_dual(
     return ok, total, "" if ok else f"cp dual claimed {dual.claimed_lb_us:.4f} > {total:.4f}"
 
 
-def _verify_leaf_cover(
-    leaves: Sequence[ct.LeafRecord],
-    op_order: Sequence[str],
-    domains: Mapping[str, Sequence[CutCandidate]],
-    claimed_lb: float,
-) -> tuple[bool, str]:
-    if not leaves:
-        return True, ""
-    dom_names = {op: {c.name for c in domains[op]} for op in op_order}
-    trie: dict[tuple[tuple[str, str], ...], ct.LeafRecord] = {}
-    children: dict[tuple[tuple[str, str], ...], set[str]] = {}
-    for lf in leaves:
-        if lf.status != "infeasible" and lf.lb_us + _TOL < claimed_lb:
-            return False, f"leaf {lf.prefix} lb {lf.lb_us:.4f} < {claimed_lb:.4f}"
-        if lf.prefix in trie:
-            return False, f"duplicate B&B leaf {lf.prefix}"
-        trie[lf.prefix] = lf
-        for k, (op_k, cand_k) in enumerate(lf.prefix):
-            if k >= len(op_order) or op_k != op_order[k] or cand_k not in dom_names[op_k]:
-                return False, f"invalid B&B branch {(op_k, cand_k)}"
-            children.setdefault(lf.prefix[:k], set()).add(cand_k)
-
-    def _cov(pref: tuple[tuple[str, str], ...]) -> bool:
-        if pref in trie:
-            return True
-        if len(pref) >= len(op_order):
-            return False
-        op_k = op_order[len(pref)]
-        kids = dom_names[op_k]
-        return children.get(pref, set()) == kids and all(_cov((*pref, (op_k, c))) for c in kids)
-
-    return (True, "") if _cov(()) else (False, "incomplete B&B leaf cover")
-
-
 def verify_certificate(
     program: Program,
     cert: ct.ProofCertificate | ct.HierarchicalCertificate,
@@ -185,7 +152,13 @@ def verify_certificate(
         wc, lc = by_op.get(w.op_name, {}).get(w.winner), by_op.get(w.op_name, {}).get(w.loser)
         if wc is None or lc is None or check_pointwise_dominance(wc, lc, w.step_map) is None:
             reasons.append(f"invalid dominance witness {w.winner} <= {w.loser} on {w.op_name}")
-    tl, _, p_errs = replay_program_primal(program, cert.chosen, domains, machine)
+    if cert.order_mode == "fixed" and cert.op_order is not None:
+        ir_names = tuple(dict.fromkeys(o.name for o in program.all_ops()))
+        if cert.op_order != ir_names:
+            reasons.append("fixed order_mode certificate cannot reorder op_order")
+    tl, _, p_errs = replay_program_primal(
+        program, cert.chosen, domains, machine, op_order=cert.op_order
+    )
     reasons.extend(p_errs)
     ub = tl.makespan_us if tl is not None else float("inf")
     if tl is not None and abs(ub - cert.upper_bound_us) > max(1e-3, 1e-4 * ub):
@@ -217,16 +190,22 @@ def verify_certificate(
                 ok, d_lb, msg = _verify_engine_dual(
                     dp, ops, domains, program, machine, edges, internal, ext_c
                 )
-            elif dp.mode == "timeline":
-                ok, d_lb, msg = verify_timeline_dual(dp, program, domains, machine)
+            elif dp.mode in ("timeline", "timeline_fixed"):
+                ok, d_lb, msg = (
+                    (False, 0.0, "dag certificate cannot use fixed timeline dual")
+                    if (cert.order_mode == "dag" and dp.mode == "timeline_fixed")
+                    else verify_timeline_dual(
+                        dp, program, domains, machine, order_mode=cert.order_mode
+                    )
+                )
             else:
                 ok, d_lb, msg = False, 0.0, f"unsupported dual mode: {dp.mode!r}"
             if ok:
                 verified_lb = max(verified_lb, d_lb)
             else:
                 reasons.append(msg)
-        ok_c, cov_m = _verify_leaf_cover(
-            cert.leaves, [o.name for o in ops], domains, cert.lower_bound_us
+        ok_c, cov_m = verify_leaf_cover(
+            cert.leaves, [o.name for o in ops], domains, cert.lower_bound_us, _TOL
         )
         if not ok_c:
             reasons.append(cov_m)
@@ -238,7 +217,7 @@ def verify_certificate(
     else:
         engs = ("Main", "DMA", "Collective")
         verified_lb = max(
-            compute_timeline_lb(program, domains, machine),
+            compute_timeline_lb(program, domains, machine, order_mode=cert.order_mode),
             *(sum(r.cert.engine_lbs.get(e, 0.0) * r.count for r in cert.regions) for e in engs),
         )
         if cert.lower_bound_us > verified_lb + max(1e-3, 1e-4 * max(1.0, verified_lb)):

@@ -145,6 +145,74 @@ def _join_states(s1: AbsState, s2: AbsState, live: set[int]) -> AbsState:
     return (t, r, join_loaded(l1, l2))
 
 
+PortRes = tuple[float, tuple[float, ...], tuple[float, ...], tuple[float, ...]]
+
+
+def eval_internal_port(
+    r_vid: Mapping[CutKey, tuple[float, ShapeTemplate]],
+    dst: ShapeTemplate,
+    dk: CutKey,
+    t_anc: tuple[float, ...],
+    machine: Machine,
+    br_cache: dict[tuple[CutKey, CutKey], BridgeSteps | None],
+) -> PortRes | None:
+    """Compute sound minimum ready time and per-engine bridge stats for one input port."""
+    best_p, any_ok = float("inf"), False
+    eb_w, eb_r, eb_e = [float("inf")] * 5, [float("inf")] * 5, [float("inf")] * 5
+    for sk, (rt, s_cut) in r_vid.items():
+        ck = (sk, dk)
+        if ck not in br_cache:
+            bc = br.price_bridge(s_cut, dst, machine)
+            br_cache[ck] = None if bc is None else compile_bridge(bc.steps)
+        bsteps = br_cache[ck]
+        if bsteps is None:
+            continue
+        any_ok = True
+        if not bsteps:
+            if rt < best_p:
+                best_p = rt
+            for e in range(5):
+                eb_w[e] = 0.0
+                if 0.0 < eb_e[e]:
+                    eb_e[e] = 0.0
+            continue
+        if len(bsteps) == 1:
+            ei, us = bsteps[0]
+            rd = t_anc[ei] if t_anc[ei] > rt else rt
+            dep = rd + us
+            if dep < best_p:
+                best_p = dep
+            for e in range(5):
+                if e == ei and us > 0.0:
+                    eb_w[e], eb_r[e], eb_e[e] = (
+                        min(eb_w[e], us),
+                        min(eb_r[e], rd),
+                        min(eb_e[e], dep),
+                    )
+                else:
+                    eb_w[e] = 0.0
+                    eb_e[e] = min(eb_e[e], 0.0)
+            continue
+        t_tmp, dep = list(t_anc), rt
+        sw, sr, se = [0.0] * 5, [float("inf")] * 5, [0.0] * 5
+        for ei, us in bsteps:
+            rd = t_tmp[ei] if t_tmp[ei] > dep else dep
+            end = rd + us
+            t_tmp[ei] = dep = end
+            if us > 0.0:
+                sw[ei] += us
+                sr[ei] = min(sr[ei], rd)
+                se[ei] = max(se[ei], end)
+        best_p = min(best_p, dep)
+        for e in range(5):
+            eb_w[e], eb_r[e], eb_e[e] = (
+                min(eb_w[e], sw[e]),
+                min(eb_r[e], sr[e]),
+                min(eb_e[e], se[e]),
+            )
+    return (best_p, tuple(eb_w), tuple(eb_r), tuple(eb_e)) if any_ok else None
+
+
 def cap_states(states: list[AbsState], live: set[int], cap: int) -> list[AbsState]:
     states.sort(key=lambda s: (max(s[0]), sum(s[0])))
     kept: list[AbsState] = []

@@ -13,6 +13,7 @@ from ..space.bridge import tensor_sram_pages
 from ..space.cuts import CutCandidate, DominanceWitness
 from .beam import beam_seeds
 from .bnb import solve_flat_exact
+from .reorder import apply_carry_preference
 
 
 def _sub_program(
@@ -45,44 +46,9 @@ def _ops_of(nodes: Sequence[Node]) -> list[Op]:
             for a in n.arms:
                 out.extend(_ops_of(a.body))
         elif isinstance(n, Window):
-            out.extend(_ops_of(n.prologue))
-            out.extend(_ops_of(n.body))
-            out.extend(_ops_of(n.epilogue))
+            for part in (n.prologue, n.body, n.epilogue):
+                out.extend(_ops_of(part))
     return out
-
-
-def _apply_carry_preference(
-    fold: Fold,
-    chosen: dict[str, str],
-    domains: Mapping[str, Sequence[CutCandidate]],
-    machine: Machine,
-) -> None:
-    """When fold.count >= 2, ensure carry_out producing ops respect max_back_edge_pages."""
-    if fold.count < 2:
-        return
-    carry_set = set(fold.carry_out)
-    for op in _ops_of(fold.body):
-        carry_ports = [oi for oi, ov in enumerate(op.outputs) if ov in carry_set]
-        if not carry_ports:
-            continue
-        cur = next((c for c in domains[op.name] if c.name == chosen.get(op.name)), None)
-        if cur is not None and all(
-            tensor_sram_pages(cur.out_cuts[p], machine) <= fold.max_back_edge_pages
-            for p in carry_ports
-            if p < len(cur.out_cuts)
-        ):
-            continue
-        legal = [
-            c
-            for c in domains[op.name]
-            if all(
-                tensor_sram_pages(c.out_cuts[p], machine) <= fold.max_back_edge_pages
-                for p in carry_ports
-                if p < len(c.out_cuts)
-            )
-        ]
-        if legal:
-            chosen[op.name] = min(legal, key=lambda c: (c.cp_us(), c.sram_pages, c.name)).name
 
 
 def solve_hierarchical_exact(
@@ -94,6 +60,7 @@ def solve_hierarchical_exact(
     max_expansions: int = 5000,
     witnesses: Sequence[DominanceWitness] = (),
     chips: int = 1,
+    order_mode: str = "dag",
 ) -> HierarchicalCertificate:
     """Certify Fold/Branch/Window hierarchy with full-domain outer LB and exact replay."""
     dup_errs = check_duplicate_names(domains)
@@ -102,6 +69,8 @@ def solve_hierarchical_exact(
 
     regions: list[RegionCertificate] = []
     combined_chosen: dict[str, str] = {}
+    region_order_parts: list[str] = []
+    any_reordered = False
     outer_eng: dict[str, float] = {
         Engine.MAIN.value: 0.0,
         Engine.DMA.value: 0.0,
@@ -110,6 +79,7 @@ def solve_hierarchical_exact(
     top_ops: list[Op] = []
 
     def _flush_top_ops(idx: int) -> None:
+        nonlocal any_reordered
         if not top_ops:
             return
         sub = _sub_program(
@@ -121,10 +91,20 @@ def solve_hierarchical_exact(
         )
         sub_dom = {o.name: domains[o.name] for o in top_ops}
         cert = solve_flat_exact(
-            sub, sub_dom, machine, max_plans=max_plans, max_expansions=max_expansions, chips=chips
+            sub,
+            sub_dom,
+            machine,
+            max_plans=max_plans,
+            max_expansions=max_expansions,
+            chips=chips,
+            order_mode=order_mode,
         )
         regions.append(RegionCertificate(sub.name, "seq", 1, None, cert))
         combined_chosen.update(cert.chosen.to_dict())
+        any_reordered = any_reordered or (cert.op_order is not None)
+        region_order_parts.extend(
+            cert.op_order if cert.op_order is not None else [o.name for o in top_ops]
+        )
         for k in outer_eng:
             outer_eng[k] += cert.engine_lbs.get(k, 0.0)
         top_ops.clear()
@@ -139,15 +119,26 @@ def solve_hierarchical_exact(
         outs: tuple[int, ...],
         fold_ctx: Fold | None = None,
     ) -> None:
+        nonlocal any_reordered
         flat_ops = _ops_of(nodes)
         if not flat_ops:
             return
         sub = _sub_program(reg_name, tuple(flat_ops), program, ins, outs)
         sub_dom = {o.name: domains[o.name] for o in flat_ops}
         cert = solve_flat_exact(
-            sub, sub_dom, machine, max_plans=max_plans, max_expansions=max_expansions, chips=chips
+            sub,
+            sub_dom,
+            machine,
+            max_plans=max_plans,
+            max_expansions=max_expansions,
+            chips=chips,
+            order_mode=order_mode,
         )
         regions.append(RegionCertificate(reg_name, kind, count, active_arm, cert))
+        any_reordered = any_reordered or (cert.op_order is not None)
+        region_order_parts.extend(
+            cert.op_order if cert.op_order is not None else [o.name for o in flat_ops]
+        )
         reg_chosen = cert.chosen.to_dict()
         if fold_ctx is not None and fold_ctx.count >= 2:
             clim = dict.fromkeys(fold_ctx.carry_out, fold_ctx.max_back_edge_pages)
@@ -159,17 +150,20 @@ def solve_hierarchical_exact(
                 for oi, ov in enumerate(o.outputs)
                 if ov in clim and oi < len(by_op[o.name][reg_chosen[o.name]].out_cuts)
             )
-            best_c = reg_chosen if carry_ok else None
-            best_u = cert.upper_bound_us if carry_ok else float("inf")
-            for cand_ch in beam_seeds(sub, flat_ops, sub_dom, machine, carry_limits=clim):
-                ctl, _, cerrs = replay_program_primal(sub, cand_ch, sub_dom, machine)
+            best_c, best_u = (reg_chosen, cert.upper_bound_us) if carry_ok else (None, float("inf"))
+            for ch in beam_seeds(
+                sub, flat_ops, sub_dom, machine, carry_limits=clim, op_order=cert.op_order
+            ):
+                ctl, _, cerrs = replay_program_primal(
+                    sub, ch, sub_dom, machine, op_order=cert.op_order
+                )
                 if ctl is not None and not cerrs and ctl.makespan_us < best_u:
-                    best_c, best_u = cand_ch, ctl.makespan_us
+                    best_c, best_u = ch, ctl.makespan_us
             if best_c is not None:
                 reg_chosen = best_c
         combined_chosen.update(reg_chosen)
         if fold_ctx is not None:
-            _apply_carry_preference(fold_ctx, combined_chosen, domains, machine)
+            apply_carry_preference(fold_ctx, flat_ops, combined_chosen, domains, machine)
         for k in outer_eng:
             outer_eng[k] += cert.engine_lbs.get(k, 0.0) * count
 
@@ -195,40 +189,48 @@ def solve_hierarchical_exact(
                 _solve_region_nodes(
                     f"{node.name}.{arm.name}", "branch", 1, a_idx, arm.body, (), arm.outputs
                 )
-                # Ensure inactive arms also have chosen entries if needed for codegen inspection.
                 for other_i, other in enumerate(node.arms):
                     if other_i != a_idx:
                         for op in _ops_of(other.body):
                             combined_chosen.setdefault(op.name, domains[op.name][0].name)
             elif isinstance(node, Window):
-                all_w = (*node.prologue, *node.body, *node.epilogue)
-                _solve_region_nodes(node.name, "window", 1, None, all_w, (), node.outputs)
+                _solve_region_nodes(
+                    node.name,
+                    "window",
+                    1,
+                    None,
+                    (*node.prologue, *node.body, *node.epilogue),
+                    (),
+                    node.outputs,
+                )
     _flush_top_ops(len(program.nodes))
 
-    # Exact expanded original-IR primal replay (16/11 & Window L=2 pro|body invariant!).
-    tl, _, errs = replay_program_primal(program, combined_chosen, domains, machine)
+    comb_order = tuple(dict.fromkeys(region_order_parts)) if any_reordered else None
+    tl, _, errs = replay_program_primal(
+        program, combined_chosen, domains, machine, op_order=comb_order
+    )
     if tl is None or errs:
-        # Low-SRAM legal fallback across all ops (honoring Fold carry_out & 4-chip topology).
+        comb_order = None
         for topo in ("", "TP4", "2xTP2", "EP4"):
-            fallback = {}
-            for op in program.all_ops():
-                scoped = [c for c in domains[op.name] if topo and c.topology == topo] or list(
-                    domains[op.name]
-                )
-                fallback[op.name] = min(
-                    scoped, key=lambda c: (c.sram_pages, c.cp_us(), c.name)
+            fb = {
+                op.name: min(
+                    [c for c in domains[op.name] if topo and c.topology == topo]
+                    or list(domains[op.name]),
+                    key=lambda c: (c.sram_pages, c.cp_us(), c.name),
                 ).name
+                for op in program.all_ops()
+            }
             for node in program.nodes:
                 if isinstance(node, Fold):
-                    _apply_carry_preference(node, fallback, domains, machine)
-            tl, _, errs = replay_program_primal(program, fallback, domains, machine)
+                    apply_carry_preference(node, _ops_of(node.body), fb, domains, machine)
+            tl, _, errs = replay_program_primal(program, fb, domains, machine)
             if tl is not None and not errs:
-                combined_chosen = fallback
+                combined_chosen = fb
                 break
         if tl is None or errs:
             raise SsaError(f"hierarchical primal illegal for {program.name!r}: {'; '.join(errs)}")
 
-    tl_lb = compute_timeline_lb(program, domains, machine)
+    tl_lb = compute_timeline_lb(program, domains, machine, order_mode=order_mode)
     outer_lb = max(max(outer_eng.values(), default=0.0), tl_lb)
     if len(regions) == 1 and regions[0].count == 1 and regions[0].kind != "window":
         outer_lb = max(outer_lb, regions[0].cert.lower_bound_us)
@@ -245,4 +247,6 @@ def solve_hierarchical_exact(
         tuple(witnesses),
         False,
         chips,
+        comb_order,
+        order_mode,
     )

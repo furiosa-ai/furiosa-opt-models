@@ -35,6 +35,7 @@ class CutCandidate:
     policy_key: str = ""
     topology: str = ""
     source: str = "generated"
+    loop_mode: str = "sequential"
 
     def __post_init__(self) -> None:
         if len(self.output_steps) != len(self.out_cuts):

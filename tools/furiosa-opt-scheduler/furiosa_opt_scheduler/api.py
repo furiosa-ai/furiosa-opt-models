@@ -39,6 +39,7 @@ class SearchSpec:
     trip_counts: FrozenMapping[str, float] = field(default_factory=lambda: FrozenMapping())
     exact_trips: FrozenMapping[str, float] | None = None
     prefix_duty: float | None = None
+    order_mode: str = "dag"
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +165,7 @@ def solve(program: Program, spec: SearchSpec | None = None) -> Solution:
         max_expansions=s.max_expansions,
         witnesses=witnesses,
         chips=m.chips,
+        order_mode=s.order_mode,
     )
     verdict = verify_certificate(program, cert, domains, m, raw_domains=raw_domains)
     return Solution(

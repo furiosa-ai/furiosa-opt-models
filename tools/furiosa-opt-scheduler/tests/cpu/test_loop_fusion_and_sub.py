@@ -1,0 +1,172 @@
+"""Unit tests for Expansion 2 (loop fusion / rotation) and Expansion 4 (Main vs Sub offload)."""
+
+from __future__ import annotations
+
+from furiosa_opt_scheduler.api import SearchSpec, solve
+from furiosa_opt_scheduler.ir.program import (
+    AxisCut,
+    ContractionShape,
+    Engine,
+    FetchTopology,
+    FrozenMapping,
+    Op,
+    OpRole,
+    Program,
+    ShapeTemplate,
+    Space,
+    TensorSpec,
+)
+from furiosa_opt_scheduler.machine.spec import Machine
+from furiosa_opt_scheduler.search.space.attend import attend_candidates
+from furiosa_opt_scheduler.search.space.bridge import classify_fetch_topology
+from furiosa_opt_scheduler.search.space.ops import populate_all, populate_candidates
+
+
+def test_loop_fusion_rotated_pipe_time_cut_coupling_and_attend_b3() -> None:
+    """MLP emits tile_fused/rotated_pipe with TilePipe coupling; attend emits rotated b3."""
+    m = Machine()
+    sh_gu = ContractionShape(m=256, k=4096, n=2048, groups=1)
+    sh_dn = ContractionShape(m=256, k=2048, n=4096, groups=1)
+    ts = {
+        0: TensorSpec(
+            0, "x", Space.DM, "bf16", FrozenMapping({"Rows": 256, "K": 4096}), 256 * 4096 * 2
+        ),
+        1: TensorSpec(
+            1,
+            "w1",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"K": 4096, "N": 2048}),
+            4096 * 2048 * 2,
+            weight_bytes=4096 * 2048 * 2,
+        ),
+        2: TensorSpec(
+            2,
+            "h1",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"Rows": 256, "N": 2048}),
+            256 * 2048 * 2,
+            contraction=sh_gu,
+        ),
+        3: TensorSpec(
+            3, "h2", Space.DM, "bf16", FrozenMapping({"Rows": 256, "N": 2048}), 256 * 2048 * 2
+        ),
+        4: TensorSpec(
+            4,
+            "w2",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"K": 2048, "N": 4096}),
+            2048 * 4096 * 2,
+            weight_bytes=2048 * 4096 * 2,
+        ),
+        5: TensorSpec(
+            5,
+            "y",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"Rows": 256, "N": 4096}),
+            256 * 4096 * 2,
+            contraction=sh_dn,
+        ),
+    }
+    ops = (
+        Op("gu", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh_gu),
+        Op("act", "silu", OpRole.ACT, (2,), (3,)),
+        Op("dn", "mm", OpRole.PROJ, (3, 4), (5,), shape=sh_dn),
+    )
+    prog = Program("mlp_pipe", (0, 1, 4), (5,), ops, FrozenMapping(ts))
+    pruned, raw, _ = populate_all(prog, m)
+    for oname in ("gu", "act", "dn"):
+        assert {"sequential", "tile_fused", "rotated_pipe"} <= {c.loop_mode for c in raw[oname]}
+        assert any(c.buffering == 3 and c.sram_pages <= m.sram_pages for c in raw[oname])
+    t_pipe = ShapeTemplate(
+        Space.DM, "bf16", (("Rows", 256), ("N", 2048)), (AxisCut("TilePipe", 2, "time"),), 512, 256
+    )
+    t_plain = ShapeTemplate(Space.DM, "bf16", (("Rows", 256), ("N", 2048)), (), 512, 256)
+    assert classify_fetch_topology(t_pipe, t_plain) == FetchTopology.INVALID
+    assert classify_fetch_topology(t_pipe, t_pipe) == FetchTopology.NOOP
+    assert solve(prog, SearchSpec(machine=m)).verdict.verified and pruned
+
+    att_ts = {
+        0: TensorSpec(
+            0, "q", Space.DM, "bf16", FrozenMapping({"Rows": 256, "D": 2048}), 256 * 2048 * 2
+        ),
+        1: TensorSpec(1, "kv", Space.HBM, "bf16", FrozenMapping({"Bytes": 33_554_432}), 33_554_432),
+        2: TensorSpec(
+            2,
+            "o",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"Rows": 256, "D": 2048}),
+            256 * 2048 * 2,
+            macs=2 * 256 * 2048 * 4096,
+        ),
+    }
+    att_op = Op("attn", "attend", OpRole.ATTEND, (0, 1), (2,))
+    att_c = attend_candidates(
+        att_op, Program("att", (0, 1), (2,), (att_op,), FrozenMapping(att_ts)), m
+    )
+    assert {"sequential", "tile_fused", "rotated_pipe"} <= {c.loop_mode for c in att_c}
+    assert any(c.buffering == 3 and "_b3_" in c.name for c in att_c)
+
+
+def test_main_vs_sub_offload_wins_when_concurrent_and_stays_main_when_serial() -> None:
+    """Solve offloads VE/quant to Sub under heavy concurrent Main, but keeps Main serially."""
+    m = Machine()
+    sh = ContractionShape(m=256, k=4096, n=4096, groups=1)
+    ts = {
+        0: TensorSpec(
+            0, "x", Space.DM, "bf16", FrozenMapping({"Rows": 256, "K": 4096}), 256 * 4096 * 2
+        ),
+        1: TensorSpec(
+            1,
+            "w",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"K": 4096, "N": 4096}),
+            4096 * 4096 * 2,
+            weight_bytes=4096 * 4096 * 2,
+        ),
+        2: TensorSpec(
+            2,
+            "y1",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"Rows": 256, "N": 4096}),
+            256 * 4096 * 2,
+            contraction=sh,
+        ),
+        3: TensorSpec(
+            3, "y2", Space.DM, "bf16", FrozenMapping({"Rows": 256, "N": 4096}), 256 * 4096 * 2
+        ),
+        4: TensorSpec(
+            4, "out", Space.DM, "bf16", FrozenMapping({"Rows": 256, "N": 4096}), 256 * 4096 * 2
+        ),
+    }
+    conc = Program(
+        "conc_sub",
+        (0, 1),
+        (4,),
+        (
+            Op("heavy", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh),
+            Op("side_q", "quant", OpRole.QUANT, (0,), (3,)),
+            Op("join", "add", OpRole.ADD, (2, 3), (4,)),
+        ),
+        FrozenMapping(ts),
+    )
+    doms = populate_candidates(conc, m)
+    assert any("_sub_dm" in c.name and c.engine_us(Engine.SUB) > 0 for c in doms["side_q"])
+    sol_c = solve(conc, SearchSpec(machine=m))
+    assert sol_c.verdict.verified and "_sub_dm" in sol_c.chosen["side_q"]
+
+    ser = Program(
+        "serial_ve",
+        (0,),
+        (3,),
+        (Op("only_ve", "ve", OpRole.VE, (0,), (3,)),),
+        FrozenMapping({0: ts[0], 3: ts[3]}),
+    )
+    sol_s = solve(ser, SearchSpec(machine=m))
+    assert sol_s.verdict.verified and "_sub_dm" not in sol_s.chosen["only_ve"]
