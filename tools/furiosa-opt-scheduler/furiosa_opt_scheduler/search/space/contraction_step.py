@@ -65,6 +65,57 @@ def build_io(w: SliceWork, cuts: fac.ContractionCuts, asl: int, oact: int, orun:
     return out
 
 
+def build_steps(
+    buf: int,
+    tw: int,
+    wdu: float,
+    wdb: int,
+    au: float,
+    adb: int,
+    sub_u: float,
+    mac_u: float,
+    ost_u: float,
+    ob: int,
+    ep_u: float,
+    osp: pr.Space,
+    tr: int,
+) -> StepChain:
+    st_l: list[Step] = []
+    if buf == 2 and tw >= 2 and (wdb > 0 or adb > 0):
+        f0, f1 = 1.0 / tw, (tw - 1.0) / tw
+        dmas = [x for x in (("w_dma", (1,), wdu, wdb), ("a_dma", (0,), au, adb)) if x[3] > 0]
+        pro: list[int] = []
+        bdy: list[int] = []
+        for nm, port, du, hb in dmas:
+            st_l.append(Step(f"{nm}_pro", pr.Engine.DMA, du * f0, (), port, 0, math.ceil(hb * f0)))
+            pro.append(len(st_l) - 1)
+        for (nm, port, du, hb), pi in zip(dmas, pro, strict=True):
+            b0 = math.ceil(hb * f0)
+            deps = (pi, bdy[-1]) if bdy else (pi,)
+            st_l.append(Step(f"{nm}_body", pr.Engine.DMA, du * f1, deps, port, 0, max(0, hb - b0)))
+            bdy.append(len(st_l) - 1)
+        st_l.append(Step("sto_trf", pr.Engine.SUB, sub_u, tuple(pro), (1,)))
+        st_l.append(Step("mac_body", pr.Engine.MAIN, mac_u * f1, tuple(pro), (0, 1)))
+        mb_i = len(st_l) - 1
+        st_l.append(Step("mac_tail", pr.Engine.MAIN, mac_u * f0, (*bdy, mb_i), (0, 1)))
+    else:
+        dp: list[int] = []
+        if wdb > 0:
+            st_l.append(Step("w_dma", pr.Engine.DMA, wdu, (), (1,), 0, wdb))
+            dp.append(0)
+        if adb > 0:
+            st_l.append(Step("a_dma", pr.Engine.DMA, au, (), (0,), 0, adb))
+            dp.append(len(st_l) - 1)
+        st_l.append(Step("sto_trf", pr.Engine.SUB, sub_u, tuple(dp), (1,)))
+        md = (len(st_l) - 1,) if buf == 1 else tuple(dp)
+        st_l.append(Step("mac", pr.Engine.MAIN, mac_u, md, (0, 1)))
+    if osp == pr.Space.HBM and ob > 0:
+        st_l.append(Step("o_store", pr.Engine.DMA, ost_u, (len(st_l) - 1,), (), 0, ob))
+    elif osp == pr.Space.DM and buf == 1 and tr == 64:
+        st_l.append(Step("epilogue", pr.Engine.MAIN, ep_u, (len(st_l) - 1,), ()))
+    return StepChain(tuple(st_l), len(st_l) - 1)
+
+
 def emit_slice(
     w: SliceWork,
     cl: fac.ClusterSplit,
@@ -159,32 +210,29 @@ def emit_slice(
                     a_on = stat == "act" or asp == pr.Space.DM
                     use_t = bu > 0.0 and a_on and asp == pr.Space.HBM and t_ok
                     badd = 0.0 if use_t else (bu if a_on else 0.0)
-                    st_l: list[Step] = []
-                    dp: list[int] = []
-                    if wdb > 0:
-                        st_l.append(Step("w_dma", pr.Engine.DMA, wdu, (), (1,), 0, wdb))
-                        dp.append(0)
-                    if asp == pr.Space.HBM and ab > 0:
-                        brst = (stat == "wei" or use_t) and nrepl > 1
-                        au = laws.burst(m, ab, fanout=nrepl) if brst else laws.gather(m, ab)
-                        st_l.append(
-                            Step(
-                                "a_dma", pr.Engine.DMA, au, (), (0,), 0, ab * nrepl if brst else ab
-                            )
-                        )
-                        dp.append(len(st_l) - 1)
-                    st_l.append(Step("sto_trf", pr.Engine.SUB, sub_m[stat], tuple(dp), (1,)))
-                    md = (len(st_l) - 1,) if buf == 1 else tuple(dp)
-                    st_l.append(
-                        Step("mac", pr.Engine.MAIN, mac0 + badd + pen.extra_main_us, md, (0, 1))
+                    brst = (stat == "wei" or use_t) and nrepl > 1
+                    has_a = asp == pr.Space.HBM and ab > 0
+                    au = (
+                        (laws.burst(m, ab, fanout=nrepl) if brst else laws.gather(m, ab))
+                        if has_a
+                        else 0.0
                     )
-                    if osp == pr.Space.HBM and ob > 0:
-                        st_l.append(
-                            Step("o_store", pr.Engine.DMA, ost_u, (len(st_l) - 1,), (), 0, ob)
-                        )
-                    elif osp == pr.Space.DM and buf == 1 and tr == 64:
-                        st_l.append(Step("epilogue", pr.Engine.MAIN, ep_u, (len(st_l) - 1,), ()))
-                    bch = StepChain(tuple(st_l), len(st_l) - 1)
+                    adb = (ab * nrepl if brst else ab) if has_a else 0
+                    bch = build_steps(
+                        buf,
+                        tw,
+                        wdu,
+                        wdb,
+                        au,
+                        adb,
+                        sub_m[stat],
+                        mac0 + badd + pen.extra_main_us,
+                        ost_u,
+                        ob,
+                        ep_u,
+                        osp,
+                        tr,
+                    )
                     ch = monolithic_allreduce_steps(m, bch.steps, ob, w.eff_c) if need_ar else bch
                     inc, outc = io_m[(asp, osp)]
                     args = (cn, "__tmpl__", inc, outc, ch.steps, (ch.out_idx,) * len(outc), sram)

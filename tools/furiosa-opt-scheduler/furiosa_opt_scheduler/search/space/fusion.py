@@ -138,6 +138,17 @@ def ve_norm_candidates(
             add(
                 f"{op.role.value}_{sp.lower()}{sfx}", io, tuple(st), 1 if sp == Space.HBM else 2, tp
             )
+    if nb > 0 and op.role in (OpRole.ADD, OpRole.VE, OpRole.NORM):
+        st_dh = (
+            Step("ve_main", Engine.MAIN, mu, (), ip),
+            Step(
+                "ve_store", Engine.DMA, laws.store(m, nb, 256, active_slices=512), (0,), (), 0, nb
+            ),
+        )
+        for tp, sfx, cut in specs:
+            ic = build_io_cuts(op, ins, outs, Space.DM, cut, tmap.tagged_vids).in_cuts
+            oc = build_io_cuts(op, ins, outs, Space.HBM, cut, tmap.tagged_vids).out_cuts
+            add(f"{op.role.value}_dm_hbm{sfx}", IoCuts(ic, oc), st_dh, 2, tp)
 
     sfu = op.role in (OpRole.NORM, OpRole.ACT)
     sub_u = laws.ve(m, psl if sfu else math.ceil(psl * eb), sub=True, sfu=sfu)

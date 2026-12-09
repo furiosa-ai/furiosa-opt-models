@@ -112,15 +112,15 @@ def _moe_chain_prog(m_rows: int) -> Program:
 
 
 def test_weight_coupled_4chip_moe_topology_crossover_tp4_vs_2xtp2_vs_ep4() -> None:
-    """Global solve proves TP4 wins at M=320 and 2xTP2 wins at M=1024 on one 5-op MoE chain."""
+    """Global solve proves TP4 wins at M=128 and 2xTP2 wins at M=1024 on one 5-op MoE chain."""
     m = Machine(chips=4)
-    tp4_cut = ShapeTemplate(Space.HBM, "fp8", (("Rows", 320),), (AxisCut("TP4", 4, "chip"),))
-    tp2_cut = ShapeTemplate(Space.HBM, "fp8", (("Rows", 320),), (AxisCut("TP2Pair", 2, "chip"),))
+    tp4_cut = ShapeTemplate(Space.HBM, "fp8", (("Rows", 128),), (AxisCut("TP4", 4, "chip"),))
+    tp2_cut = ShapeTemplate(Space.HBM, "fp8", (("Rows", 128),), (AxisCut("TP2Pair", 2, "chip"),))
     assert classify_fetch_topology(tp4_cut, tp2_cut) == FetchTopology.INVALID
     assert price_bridge(tp4_cut, tp2_cut, m) is None
     assert classify_fetch_topology(tp4_cut, tp4_cut) == FetchTopology.NOOP
 
-    sol_dec = solve(_moe_chain_prog(320), SearchSpec(machine=m, chips=4))
+    sol_dec = solve(_moe_chain_prog(128), SearchSpec(machine=m, chips=4))
     assert sol_dec.verdict.verified
     assert sol_dec.lower_bound_us <= sol_dec.upper_bound_us + 1e-4
     assert all(

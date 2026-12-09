@@ -29,6 +29,7 @@ RATE_UNCERTAINTY_MAP: dict[str, str] = {
     "burst_tbps": "dma_rel_uncertainty",
     "broadcast_load_tbps": "dma_rel_uncertainty",
     "dm_crosscluster_tbps": "dma_rel_uncertainty",
+    "cross_cluster_dm_repl_tbps": "dma_rel_uncertainty",
     "sram_tdma_tbps": "dma_rel_uncertainty",
     "pcie_upstream_gbps": "collective_rel_uncertainty",
 }
@@ -135,6 +136,7 @@ class Machine:
     core_sync_us: float = 1.56
     core_imp_cmd_us: float = 0.1
     dm_crosscluster_tbps: float = 0.160
+    cross_cluster_dm_repl_tbps: float = 0.19
     sram_tdma_tbps: float = 0.180
     pair_chips: int = 2
     pcie_bidir_us_per_mib: float = 39.35

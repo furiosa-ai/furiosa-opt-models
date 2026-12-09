@@ -142,13 +142,13 @@ def replay_program_primal(
     t_pg: dict[int, int] = {}
     internal = {v for uo in tr.ops for v in uo.op.outputs}
     ext_ld: dict[tuple[int, ShapeKey], int] = {}
+    ext_dm: dict[int, tuple[int, ShapeTemplate]] = {}
 
     for idx, (uo, cand) in enumerate(zip(tr.ops, op_cands, strict=True)):
         op, pr = uo.op, {}
         ein = br.dedup_external_input_bridges(op, cand.in_cuts, internal, tr.tensors, machine)
         if ein is None:
             return ReplayOutcome(None, 0, [*errs, f"{op.name}:{cand.name} INVALID external input"])
-        ext_m = {(eb.vid, cand.in_cuts[eb.port].canonical_key()): eb.option for eb in ein}
         for p, vid in enumerate(op.inputs):
             if p >= len(cand.in_cuts):
                 continue
@@ -162,20 +162,24 @@ def replay_program_primal(
                 pr[p] = push_bridge(steps, opt.steps, si, idx)
             else:
                 key = (vid, dst.canonical_key())
-                if req is not None:
+                if key in ext_ld:
+                    pr[p] = ext_ld[key]
+                else:
                     stpl = br.external_template(tr.tensors.get(vid))
-                    oe = translayout.resolve(
-                        stpl, dst, machine, mode=req, name=f"ext:{op.name}:{vid}"
+                    es = br.resolve_external_bridge(
+                        stpl, dst, ext_dm.get(vid), machine, mode=req, name=f"ext:{op.name}:{vid}"
                     )
-                    if oe is None:
+                    if es is None:
                         return ReplayOutcome(
                             None, 0, [*errs, f"{op.name} illegal ext mode={req!r}"]
                         )
-                    ext_m[key] = oe
-                if key in ext_ld:
-                    pr[p] = ext_ld[key]
-                elif key in ext_m:
-                    ext_ld[key] = pr[p] = push_bridge(steps, ext_m[key].steps, -1, idx)
+                    if es.option.steps:
+                        si_e = push_bridge(steps, es.option.steps, es.dep_step, idx)
+                        ext_ld[key] = pr[p] = si_e
+                        if dst.space == Space.DM and vid not in ext_dm:
+                            ext_dm[vid] = (si_e, dst)
+                    elif es.dep_step >= 0:
+                        ext_ld[key] = pr[p] = es.dep_step
             if dst.space == Space.DM:
                 t_pg[vid] = max(t_pg.get(vid, 0), translayout.tensor_sram_pages(dst, machine))
         base = len(steps)

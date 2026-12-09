@@ -51,6 +51,13 @@ def cuts_by_level(cuts: tuple[AxisCut, ...], lvl: str) -> tuple[AxisCut, ...]:
     return tuple(c for c in cuts if c.level == lvl)
 
 
+def dm_repl_factor(tpl: ShapeTemplate) -> int:
+    spatial = [c.factor for c in tpl.cuts if c.level in ("cluster", "pe", "slice")]
+    if not spatial:
+        return 1
+    return max(1, tpl.active_slices // max(1, math.prod(spatial)))
+
+
 def topo_tag(cuts: tuple[AxisCut, ...]) -> tuple[AxisCut, ...]:
     return tuple(c for c in cuts if c.level == "chip" and c.axis in TOPO_AXES)
 
@@ -112,7 +119,9 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
         return tuple(out)
 
     if topo == FetchTopology.SLICE_SWITCH:
-        cross = cuts_by_level(src.cuts, "cluster") != cuts_by_level(dst.cuts, "cluster")
+        src_cl, dst_cl = cuts_by_level(src.cuts, "cluster"), cuts_by_level(dst.cuts, "cluster")
+        cross = src_cl != dst_cl
+        repl = dm_repl_factor(dst) if cross else 1
         ssl, dsl = cuts_by_level(src.cuts, "slice"), cuts_by_level(dst.cuts, "slice")
         diff = [c.factor for c in ssl if c not in dsl and c.factor <= 32]
         diff += [c.factor for c in dsl if c not in ssl and c.factor <= 32]
@@ -129,14 +138,19 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
             opts.append(one("packed_p2", Engine.MAIN, p2))
         if nb > 0:
             st_u = laws.store(m, nb, src.run_bytes, active_slices=src.active_slices)
-            ga_u = laws.gather(m, nb, trusted=True)
+            ga_b = nb * repl if (cross and not dst_cl and repl >= 4) else nb
+            ga_u = laws.gather(m, ga_b, trusted=True)
             s_st, s_ga = (
                 TimelineStep("repack_store", Engine.DMA, st_u, (), 0, nb),
-                TimelineStep("repack_gather", Engine.DMA, ga_u, (0,), 0, nb),
+                TimelineStep("repack_gather", Engine.DMA, ga_u, (0,), 0, ga_b),
             )
             opts.append(TranslayoutOption("hbm_repack", topo, (s_st, s_ga)))
             opts.append(
-                one("sram_tdma", Engine.DMA, laws.sram_tdma_copy(m, nb, cross_cluster=cross))
+                one(
+                    "sram_tdma",
+                    Engine.DMA,
+                    laws.sram_tdma_copy(m, nb, cross_cluster=cross, repl_factor=repl),
+                )
             )
         if cross and ssl != dsl:
             sf = max(1, math.ceil(m.flit_bytes / fb))

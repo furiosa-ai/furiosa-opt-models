@@ -228,10 +228,24 @@ def tdma(m: Machine, per_slice_bytes: int, *, run_bytes: int | None = None) -> f
     return max(0.85, 0.18 + per_slice_bytes * 64 * (m.engines // m.clusters) / rate)
 
 
-def sram_tdma_copy(m: Machine, nbytes: int, *, cross_cluster: bool = False) -> float:
-    require_nonneg(nbytes)
+def sram_tdma_copy(
+    m: Machine,
+    nbytes: int,
+    *,
+    cross_cluster: bool = False,
+    repl_factor: int = 1,
+    waves: int = 1,
+) -> float:
+    require_nonneg(nbytes, repl_factor - 1, waves - 1)
     if nbytes == 0:
         return 0.0
+    if cross_cluster and repl_factor >= 4:
+        eff = nbytes * repl_factor
+        return (
+            m.broadcast_load_start_us
+            + eff / (m.clusters * m.cross_cluster_dm_repl_tbps * 1e6)
+            + 4 * waves * m.sync_us
+        )
     tbps = m.dm_crosscluster_tbps if cross_cluster else m.sram_tdma_tbps
     return m.broadcast_load_start_us + nbytes / (tbps * 1e6) + (m.sync_us if cross_cluster else 0.0)
 

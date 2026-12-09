@@ -84,7 +84,7 @@ def solve_flat_exact(
     if bc is None:
         bc, bu = fallback_feasible(program, ops, domains, machine, carry_limits)
     bc, bb, bu = polish_region(
-        program, ops, bc, bo, bb, domains, machine, carry_limits, max_iters=1
+        program, ops, bc, bo, bb, domains, machine, carry_limits, max_iters=2
     )
     lb0 = bu if dual_lb > bu and dual_lb <= bu + 1e-4 else dual_lb
     co, cb = (None if bo == ir_ord else bo), (pr.FrozenMapping(bb) if bb else None)

@@ -128,7 +128,9 @@ def select_pool(
         and (
             not seq_only
             or c.loop_mode == "sequential"
-            or all(ax.axis != "TilePipe" for t in c.in_cuts + c.out_cuts for ax in t.cuts)
+            or all(
+                not ax.axis.startswith("TilePipe") for t in c.in_cuts + c.out_cuts for ax in t.cuts
+            )
         )
         and c.trf_kib <= m.trf_total_kib + 1e-6
         and c.vrf_kib <= m.vrf_kib + 1e-6

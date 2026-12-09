@@ -23,6 +23,36 @@ class ExternalBridge(NamedTuple):
     option: TranslayoutOption
 
 
+class ExternalStep(NamedTuple):
+    option: TranslayoutOption
+    dep_step: int
+
+
+def resolve_external_bridge(
+    ext_tpl: ShapeTemplate,
+    dst: ShapeTemplate,
+    dm_copy: tuple[int, ShapeTemplate] | None,
+    m: Machine,
+    *,
+    mode: str | None = None,
+    name: str = "ext",
+) -> ExternalStep | None:
+    dm_opt = (
+        price_bridge(dm_copy[1], dst, m, mode=mode, name=name)
+        if (dm_copy is not None and dst.space == Space.DM)
+        else None
+    )
+    ext_opt = price_bridge(ext_tpl, dst, m, mode=mode, name=name)
+    if mode is not None:
+        if dm_opt is not None and dm_copy is not None:
+            return ExternalStep(dm_opt, dm_copy[0])
+        return ExternalStep(ext_opt, -1) if ext_opt is not None else None
+    if dm_opt is not None and dm_copy is not None:
+        if ext_opt is None or dm_opt.total_us < ext_opt.total_us:
+            return ExternalStep(dm_opt, dm_copy[0])
+    return ExternalStep(ext_opt, -1) if ext_opt is not None else None
+
+
 def external_template(ts: TensorSpec | None) -> ShapeTemplate:
     if ts is None:
         return ShapeTemplate(Space.HBM, "bf16", (), (), 512, 256)

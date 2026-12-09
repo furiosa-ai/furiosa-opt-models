@@ -129,24 +129,24 @@ class BoundRunner:
                                 bw[e] += pw[e]
                                 br_r[e], be[e] = min(br_r[e], prt[e]), max(be[e], pet[e])
                 else:
-                    ek = (vid, dk)
-                    if ek in ctx.st.loaded:
-                        pr[p] = ctx.st.loaded[ek]
-                    elif ek in ein:
-                        uv = ctx.ext_c.get(vid, 0) == 1
-                        cb = bt if ctx.is_s else list(ta if uv else tin)
-                        dep, uq = 0.0, (ek not in loc and uv)
-                        for alt in ein[ek]:
-                            ei = alt.eng_idx
-                            rd = cb[ei] if cb[ei] > dep else dep
-                            cb[ei] = dep = rd + alt.us
-                            if uq and alt.us > 0.0:
-                                bw[ei] += alt.us
-                                br_r[ei], be[ei] = min(br_r[ei], rd), max(be[ei], dep)
-                        loc.add(ek)
-                        pr[p] = dep
-                        if self.luse.get(vid, -1) > ctx.mx:
-                            acc.lout[ek] = min(acc.lout.get(ek, dep), dep) if uv else 0.0
+                    er_e = bf.eval_ext_port(
+                        vid,
+                        dk,
+                        ein,
+                        ta,
+                        bt,
+                        bw,
+                        br_r,
+                        be,
+                        loc,
+                        acc,
+                        ctx,
+                        self.m,
+                        self.it,
+                        self.luse.get(vid, -1),
+                    )
+                    if er_e is not None:
+                        pr[p], bt = er_e
             if not ok:
                 continue
             for mem in g.members:

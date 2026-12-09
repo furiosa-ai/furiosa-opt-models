@@ -57,7 +57,13 @@ def pareto_filter(cands: list[CutCandidate] | tuple[CutCandidate, ...]) -> tuple
         ),
         lambda c: (
             float(c.sram_pages),
-            *(v for s in c.steps for v in (s.us, float(s.pcie_bytes), float(s.hbm_bytes))),
+            c.cp_us(),
+            c.engine_us(pr.Engine.MAIN),
+            c.engine_us(pr.Engine.DMA),
+            c.engine_us(pr.Engine.SUB),
+            c.engine_us(pr.Engine.COLLECTIVE),
+            float(sum(s.hbm_bytes for s in c.steps)),
+            float(sum(s.pcie_bytes for s in c.steps)),
         ),
     )
     return tuple(res)

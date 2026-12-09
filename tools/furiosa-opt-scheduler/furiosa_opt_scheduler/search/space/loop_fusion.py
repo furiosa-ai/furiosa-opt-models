@@ -5,10 +5,16 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
-from ...ir.program import AxisCut, Engine, Op, OpRole, Program, ShapeTemplate, Space
+from ...ir.program import Engine, Op, OpRole, Program, Space
 from ...machine.spec import Machine
-from .collective import StepChain
 from .cuts import CutCandidate, Step, infer_rows
+from .loop_steps import (
+    cross_repl_dma,
+    cross_repl_edge,
+    pipe_cut as pipe_cut,
+    pipe_store_dma,
+    split_proj as split_proj,
+)
 
 
 def detect_tile_chains(program: Program) -> list[tuple[Op, ...]]:
@@ -45,7 +51,14 @@ def detect_tile_chains(program: Program) -> list[tuple[Op, ...]]:
                 and dn.role == OpRole.PROJ
                 and dn.shape
                 and dn.shape.m == op.shape.m
-                and dn.shape.groups == op.shape.groups
+                and (
+                    dn.shape.groups == op.shape.groups
+                    or (
+                        op.shape.groups > 1
+                        and dn.shape.groups == 1
+                        and op.shape.groups * op.shape.n == dn.shape.k
+                    )
+                )
             ):
                 ch = (op, nxt, dn) if nxt.role == OpRole.ACT else (op, dn)
                 chains.append(ch)
@@ -73,56 +86,6 @@ def detect_tile_chains(program: Program) -> list[tuple[Op, ...]]:
     return chains
 
 
-def pipe_cut(tpl: ShapeTemplate, buf: int, w: int) -> ShapeTemplate:
-    rb = min(tpl.nbytes, buf * max(32, math.ceil(tpl.nbytes / max(1, w)))) if tpl.nbytes > 0 else 0
-    cs = (*tuple(c for c in tpl.cuts if c.level != "time"), AxisCut("TilePipe", buf, "time"))
-    return ShapeTemplate(
-        Space.DM, tpl.dtype, tpl.dims, cs, tpl.active_slices, tpl.run_bytes, False, rb or None
-    )
-
-
-def split_proj(base: CutCandidate, w: int, early_out: bool, save_us: float) -> StepChain:
-    by_n = {
-        k: (
-            sum(s.us for s in base.steps if s.engine == Engine.DMA and s.name == k),
-            sum(s.hbm_bytes for s in base.steps if s.engine == Engine.DMA and s.name == k),
-        )
-        for k in ("w_dma", "a_dma", "o_store")
-    }
-    sub_u, main_u = base.engine_us(Engine.SUB), max(0.1, base.engine_us(Engine.MAIN) - save_us)
-    f0, f1 = 1.0 / w, (w - 1.0) / w
-    st, pd, bd = [], [], []
-    for nm, port in (("w_dma", (1,)), ("a_dma", (0,))):
-        du, hb = by_n[nm]
-        if du > 0.0:
-            b0 = math.ceil(hb * f0)
-            st.append(Step(f"{nm}_pro", Engine.DMA, du * f0, (), port, 0, b0))
-            pd.append(len(st) - 1)
-            st.append(Step(f"{nm}_body", Engine.DMA, du * f1, (pd[-1],), port, 0, max(0, hb - b0)))
-            bd.append(len(st) - 1)
-    if sub_u > 0.0:
-        st.append(Step("sto_pro", Engine.SUB, sub_u * f0, tuple(pd), (1,)))
-        pd.append(len(st) - 1)
-        st.append(Step("sto_body", Engine.SUB, sub_u * f1, tuple(bd), (1,)))
-        bd.append(len(st) - 1)
-    mp = (0, 1) if len(base.in_cuts) >= 2 else (0,)
-    st.append(Step("mac_pro", Engine.MAIN, main_u * f0, tuple(pd), mp))
-    imp = len(st) - 1
-    if w >= 3 and bd:
-        st.append(Step("mac_body", Engine.MAIN, main_u * (w - 2.0) / w, (imp,), mp))
-        st.append(Step("mac_tail", Engine.MAIN, main_u * f0, (len(st) - 1, *bd), mp))
-    else:
-        st.append(Step("mac_body", Engine.MAIN, main_u * f1, (imp, *bd), mp))
-    imb = len(st) - 1
-    oi = imp if early_out else imb
-    if by_n["o_store"][0] > 0.0:
-        st.append(
-            Step("o_store", Engine.DMA, by_n["o_store"][0], (imb,), (), 0, by_n["o_store"][1])
-        )
-        oi = len(st) - 1
-    return StepChain(tuple(st), oi)
-
-
 def pick_base(
     cands: Sequence[CutCandidate], topo: str, dm_out: bool, dm_in: bool
 ) -> CutCandidate | None:
@@ -145,15 +108,19 @@ def add_loop_fused_candidates(
 ) -> None:
     for chain in detect_tile_chains(program):
         first, last = chain[0], chain[-1]
+        same_g = bool(first.shape and last.shape and first.shape.groups == last.shape.groups)
         if first.role == OpRole.PROJ and first.shape is not None:
-            w = first.shape.groups if first.shape.groups > 1 else math.ceil(first.shape.m / 64)
+            w0 = (
+                first.shape.groups
+                if (first.shape.groups > 1 and same_g)
+                else math.ceil(first.shape.m / 64)
+            )
         else:
             ts = program.tensors.get(first.outputs[0]) if first.outputs else None
-            w = max(1, math.ceil(infer_rows(ts) / 64))
-        if w < 2:
+            w0 = max(1, math.ceil(infer_rows(ts) / 64))
+        if w0 < 2:
             continue
         is_mlp = first.role == OpRole.PROJ and last.role == OpRole.PROJ
-        modes = [("tile_fused", 2)] + ([("rotated_pipe", 3)] if (is_mlp and w >= 3) else [])
         topos = sorted(
             {c.topology for c in raw_map[first.name]} & {c.topology for c in raw_map[last.name]}
         )
@@ -165,8 +132,27 @@ def add_loop_fused_candidates(
             ]
             if len(bs) != len(chain):
                 continue
-            for lmode, buf in modes:
+            w = (
+                first.shape.groups
+                if (first.shape and first.shape.groups > 1 and same_g)
+                else max(2, math.ceil(first.shape.m / max(64, bs[0].tile_rows)))
+                if first.shape
+                else w0
+            )
+            ce = [
+                cross_repl_edge(bs[i].out_cuts[0], bs[i + 1].in_cuts[0])
+                if (bs[i].out_cuts and bs[i + 1].in_cuts)
+                else 0
+                for i in range(len(chain) - 1)
+            ]
+            modes = [("tile_fused", 2, False)]
+            if is_mlp and w >= 3:
+                modes.append(("rotated_pipe", 3, False))
+                if any(ce):
+                    modes.append(("rotated_pipe", 3, True))
+            for lmode, buf, hbm in modes:
                 tag = "rot" if lmode == "rotated_pipe" else "tfuse"
+                sfx = f"{tag}_b{buf}_hbm" if hbm else f"{tag}_b{buf}"
                 cap, fac = (0.10, 0.5) if lmode == "rotated_pipe" else (0.05, 0.25)
                 built, prev, ok = [], None, True
                 for i, (op, b) in enumerate(zip(chain, bs, strict=True)):
@@ -176,11 +162,37 @@ def add_loop_fused_candidates(
                         break
                     inc = (prev, *b.in_cuts[1:]) if (prev and b.in_cuts) else b.in_cuts
                     mid = i < len(chain) - 1
-                    po = pipe_cut(b.out_cuts[0], buf, w) if (mid and b.out_cuts) else None
+                    r_in, r_out = (ce[i - 1] if i > 0 else 0), (ce[i] if mid else 0)
+                    h_out = hbm and r_out > 0
+                    po = (
+                        pipe_cut(
+                            b.out_cuts[0],
+                            buf,
+                            w,
+                            space=Space.HBM if h_out else Space.DM,
+                            axis="TilePipeHbm" if h_out else "TilePipe",
+                        )
+                        if (mid and b.out_cuts)
+                        else None
+                    )
                     outc = (po, *b.out_cuts[1:]) if po is not None else b.out_cuts
                     if op.role == OpRole.PROJ:
+                        nb_in = (
+                            bs[i - 1].out_cuts[0].nbytes if (i > 0 and bs[i - 1].out_cuts) else 0
+                        )
+                        ex_a = cross_repl_dma(m, nb_in, r_in, w, use_hbm=hbm)
+                        p_st = pipe_store_dma(
+                            m, b.out_cuts[0] if b.out_cuts else None, enabled=h_out
+                        )
                         sv = min(cap * b.engine_us(Engine.MAIN), (w - 1) * fac * m.tu_start_us)
-                        sc = split_proj(b, w, mid, sv)
+                        sc = split_proj(
+                            b,
+                            w,
+                            mid and (hbm or r_out == 0),
+                            sv,
+                            extra_a_dma=ex_a,
+                            pipe_o_store=p_st,
+                        )
                         st, oi = sc.steps, sc.out_idx
                     else:
                         mu, ip = (
@@ -193,9 +205,8 @@ def add_loop_fused_candidates(
                         )
                         oi = 0 if mid else 1
                     ost = tuple(oi for _ in outc)
-                    cn, pk = f"{b.name}_{tag}_b{buf}", f"{b.policy_key}_{tag}_b{buf}"
                     c = CutCandidate(
-                        cn,
+                        f"{b.name}_{sfx}",
                         op.name,
                         inc,
                         outc,
@@ -206,7 +217,7 @@ def add_loop_fused_candidates(
                         b.vrf_kib,
                         b.tile_rows,
                         buf,
-                        pk,
+                        f"{b.policy_key}_{sfx}",
                         b.topology,
                         "generated",
                         lmode,

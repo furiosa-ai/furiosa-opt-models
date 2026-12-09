@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from ...cost.clock import EngineClock, EngineJob
+from ...ir.program import Space
 from ...ir.unroll import UnrollTrace
 from ...machine.spec import Machine
 from . import bound_state as bs
@@ -46,6 +47,76 @@ class BlockCtx:
     ext_c: Mapping[int, int]
     mx: int
     is_s: bool
+
+
+def eval_ext_port(
+    vid: int,
+    dk: int,
+    ein: Mapping[tuple[int, int], tuple[bs.EngineBridgeAlt, ...]],
+    ta: Sequence[float],
+    bt: list[float],
+    bw: list[float],
+    br_r: list[float],
+    be: list[float],
+    loc: set[tuple[int, int]],
+    acc: BlockAcc,
+    ctx: BlockCtx,
+    m: Machine,
+    it: bs.CutInterner,
+    last_use: int,
+) -> tuple[float, list[float]] | None:
+    ek = (vid, dk)
+    if ek in ctx.st.loaded:
+        return ctx.st.loaded[ek], bt
+    if ek not in ein:
+        return None
+    dm_rdy = (
+        {
+            sk: rt
+            for (v0, sk), rt in ctx.st.loaded.items()
+            if v0 == vid and it.templates[sk].space == Space.DM
+        }
+        if it.templates[dk].space == Space.DM
+        else {}
+    )
+    uv = ctx.ext_c.get(vid, 0) == 1
+    if dm_rdy:
+        cb_h = list(bt if ctx.is_s else (ta if uv else ctx.tin))
+        p_h = 0.0
+        for alt in ein[ek]:
+            ei = alt.eng_idx
+            rd = cb_h[ei] if cb_h[ei] > p_h else p_h
+            cb_h[ei] = p_h = rd + alt.us
+        if ctx.is_s:
+            sr = eval_single_port(dm_rdy, dk, bt, m, it)
+            p_out = min(p_h, sr[0]) if sr is not None else p_h
+            nt = [min(cb_h[e], sr[1][e]) for e in range(5)] if sr is not None else cb_h
+            for e in range(5):
+                if nt[e] > ta[e] and nt[e] > be[e]:
+                    be[e] = nt[e]
+            if last_use > ctx.mx:
+                acc.lout[ek] = min(acc.lout.get(ek, p_out), p_out)
+            return p_out, nt
+        pb = bs.eval_internal_port(dm_rdy, dk, tuple(ta), m, it)
+        p_out = min(p_h, pb.ready_us) if pb is not None else p_h
+        if last_use > ctx.mx:
+            acc.lout[ek] = min(acc.lout.get(ek, p_out), p_out) if uv else 0.0
+        return p_out, bt
+    cb = bt if ctx.is_s else list(ta if uv else ctx.tin)
+    dep, uq = 0.0, (ek not in loc and uv)
+    for alt in ein[ek]:
+        ei = alt.eng_idx
+        rd = cb[ei] if cb[ei] > dep else dep
+        cb[ei] = dep = rd + alt.us
+        if uq and alt.us > 0.0:
+            bw[ei] += alt.us
+            br_r[ei], be[ei] = min(br_r[ei], rd), max(be[ei], dep)
+    loc.add(ek)
+    if not uv and it.templates[dk].space == Space.DM:
+        dep = 0.0
+    if last_use > ctx.mx:
+        acc.lout[ek] = min(acc.lout.get(ek, dep), dep) if uv else 0.0
+    return dep, bt
 
 
 def build_fold_table(tr: UnrollTrace, blks: Sequence[tuple[int, ...]]) -> dict[int, FoldEntry]:

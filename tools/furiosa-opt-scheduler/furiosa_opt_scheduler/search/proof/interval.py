@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from ...cost.interval import Interval, IntervalBound
-from ...ir.program import Engine, Program, ShapeTemplate, SsaError
+from ...ir.program import Engine, Program, ShapeKey, ShapeTemplate, Space, SsaError
 from ...ir.unroll import reorder_nodes, unroll_program
 from ...machine.spec import Machine
 from ..space import bridge as br, translayout
@@ -57,6 +57,8 @@ def resolve_concrete_bridges(
     existing = cert.edge_bridges.to_dict() if cert.edge_bridges else {}
     seen_modes: dict[str, set[str]] = {}
     prod: dict[int, ShapeTemplate] = {}
+    ext_ld: set[tuple[int, ShapeKey]] = set()
+    ext_dm: dict[int, tuple[int, ShapeTemplate]] = {}
     for uo in tr.ops:
         op = uo.op
         cand = nom_by_op.get(uo.op_name, {}).get(cert.chosen.get(uo.op_name, ""))
@@ -65,13 +67,28 @@ def resolve_concrete_bridges(
         for p, vid in enumerate(op.inputs):
             if p >= len(cand.in_cuts):
                 continue
-            ek = f"{uo.op_name}:{p}"
-            if ek in existing:
+            dst, ek = cand.in_cuts[p], f"{uo.op_name}:{p}"
+            if vid in prod:
+                if ek not in existing:
+                    opt = translayout.resolve(prod[vid], dst, machine)
+                    if opt is not None:
+                        seen_modes.setdefault(ek, set()).add(opt.mode)
                 continue
-            src = prod[vid] if vid in prod else br.external_template(tr.tensors.get(vid))
-            opt = translayout.resolve(src, cand.in_cuts[p], machine)
-            if opt is not None:
-                seen_modes.setdefault(ek, set()).add(opt.mode)
+            key = (vid, dst.canonical_key())
+            if key in ext_ld:
+                continue
+            stpl = br.external_template(tr.tensors.get(vid))
+            es = br.resolve_external_bridge(
+                stpl, dst, ext_dm.get(vid), machine, mode=existing.get(ek)
+            )
+            if es is not None and es.option.steps:
+                ext_ld.add(key)
+                if dst.space == Space.DM and vid not in ext_dm:
+                    ext_dm[vid] = (0, dst)
+                if ek not in existing:
+                    seen_modes.setdefault(ek, set()).add(es.option.mode)
+            elif es is not None and es.dep_step >= 0:
+                ext_ld.add(key)
         for oi, ov in enumerate(op.outputs):
             if oi < len(cand.out_cuts):
                 prod[ov] = cand.out_cuts[oi]

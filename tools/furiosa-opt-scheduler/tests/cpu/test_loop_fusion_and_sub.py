@@ -202,3 +202,22 @@ def test_split_proj_overlaps_weight_dma_body_with_mac_body() -> None:
     assert abs(cand.engine_us(Engine.MAIN) - 200.0) < 1e-6
     assert cand.cp_us() < 235.0
     assert cand.cp_us() < base.cp_us() - 60.0
+
+
+def test_standalone_buf2_overlaps_weight_dma_and_mac_conserving_work() -> None:
+    """Standalone buf==2 contractions overlap weight-ring DMA with MAC and conserve work."""
+    from furiosa_opt_scheduler.search.space.contraction_step import build_steps
+
+    b1 = build_steps(1, 8, 160.0, 800_000, 0.0, 0, 20.0, 240.0, 0.0, 0, 0.0, Space.DM, 128)
+    b2 = build_steps(2, 8, 160.0, 800_000, 0.0, 0, 20.0, 240.0, 0.0, 0, 0.0, Space.DM, 128)
+    tpl = ShapeTemplate(Space.DM, "bf16", (("Rows", 256), ("K", 64)))
+    from furiosa_opt_scheduler.search.space.cuts import CutCandidate
+
+    c1 = CutCandidate("b1", "mm", (tpl, tpl), (tpl,), b1.steps, (b1.out_idx,), 4, 16.0, 8.0, 64, 1)
+    c2 = CutCandidate("b2", "mm", (tpl, tpl), (tpl,), b2.steps, (b2.out_idx,), 4, 16.0, 8.0, 64, 2)
+    assert abs(c2.engine_us(Engine.DMA) - 160.0) < 1e-6
+    assert abs(c2.engine_us(Engine.SUB) - 20.0) < 1e-6
+    assert abs(c2.engine_us(Engine.MAIN) - 240.0) < 1e-6
+    assert sum(s.hbm_bytes for s in c2.steps) == 800_000
+    assert c2.cp_us() < 265.0
+    assert c2.cp_us() < c1.cp_us() - 120.0

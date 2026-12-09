@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from furiosa_opt_scheduler.ir.program import (
+    AxisCut,
     Engine,
     FetchTopology,
     FrozenMapping,
@@ -14,6 +15,7 @@ from furiosa_opt_scheduler.ir.program import (
     TensorSpec,
 )
 from furiosa_opt_scheduler.machine.spec import Machine
+from furiosa_opt_scheduler.search.proof.bound import compute_timeline_lb
 from furiosa_opt_scheduler.search.proof.replay import replay_program_primal
 from furiosa_opt_scheduler.search.space.bridge import classify_fetch_topology, price_bridge
 from furiosa_opt_scheduler.search.space.cuts import (
@@ -115,6 +117,78 @@ def test_2_64_vs_3_00_add_carry_carry_single_external_bridge() -> None:
     one_load = price_bridge(_tpl(Space.HBM, nbytes), dm_t, m)
     assert one_load is not None
     assert abs(tl.engine_busy_us["DMA"] - one_load.total_us) < 1e-6
+
+
+def test_external_hbm_vid_dedup_across_different_dm_cuts_preserves_lb_soundness() -> None:
+    """Two consumers reading one external HBM vid with different DM cuts pay ONE HBM gather."""
+    m = Machine()
+    nbytes = 33_554_432
+    ts = {
+        0: TensorSpec(
+            0, "x_hbm", Space.HBM, "bf16", FrozenMapping({"Rows": 1024, "K": 16384}), nbytes
+        ),
+        1: TensorSpec(1, "y1", Space.DM, "bf16", FrozenMapping({"Rows": 1024, "N": 24}), 49152),
+        2: TensorSpec(
+            2, "y2", Space.DM, "bf16", FrozenMapping({"Rows": 1024, "N": 4096}), 8_388_608
+        ),
+    }
+    ops = (
+        Op("c1", "proj", OpRole.VE, (0,), (1,)),
+        Op("c2", "ve", OpRole.VE, (0, 1), (2,)),
+    )
+    prog = Program("ext_dedup_cuts", (0,), (2,), ops, FrozenMapping(ts))
+    cut1 = ShapeTemplate(
+        Space.DM,
+        "bf16",
+        (("Rows", 1024), ("K", 16384)),
+        (AxisCut("Rows", 2, "cluster"), AxisCut("Rows", 16, "slice"), AxisCut("K", 8, "slice")),
+        256,
+        256,
+        False,
+        nbytes,
+    )
+    cut2 = ShapeTemplate(
+        Space.DM, "bf16", (("Rows", 1024), ("K", 16384)), (), 512, 256, False, nbytes
+    )
+    out1 = _tpl(Space.DM, 49152)
+    out2 = _tpl(Space.DM, 8_388_608)
+    doms = {
+        "c1": (
+            CutCandidate(
+                "c1_dm",
+                "c1",
+                (cut1,),
+                (out1,),
+                (Step("m", Engine.MAIN, 14.0, (), (0,)),),
+                (0,),
+                4,
+                0.0,
+                2.0,
+            ),
+        ),
+        "c2": (
+            CutCandidate(
+                "c2_dm",
+                "c2",
+                (cut2, out1),
+                (out2,),
+                (Step("v", Engine.MAIN, 8.0, (), (0, 1)),),
+                (0,),
+                2,
+                0.0,
+                2.0,
+            ),
+        ),
+    }
+    tl, _, errs = replay_program_primal(prog, {"c1": "c1_dm", "c2": "c2_dm"}, doms, m)
+    assert tl is not None and not errs
+    one_hbm = price_bridge(_tpl(Space.HBM, nbytes), cut1, m)
+    assert one_hbm is not None
+    assert abs(tl.engine_busy_us["DMA"] - one_hbm.total_us) < 1e-6
+    lb = compute_timeline_lb(prog, doms, m, order_mode="dag")
+    assert lb <= tl.makespan_us + 1e-4
+    lb_fix = compute_timeline_lb(prog, doms, m, order_mode="fixed")
+    assert lb_fix <= tl.makespan_us + 1e-4
 
 
 def test_reference_mapping_inclusion_preserves_3port_candidate() -> None:
