@@ -91,7 +91,6 @@ class Requested(Served):
     )
 
 
-LORA: Final = "serves no LoRA adapter; omit --enable-lora and --lora-paths"
 QUANTIZATION: Final = "loads each checkpoint's own weights and quantizes none; omit --quantization"
 
 
@@ -106,8 +105,8 @@ class Resolved(Served):
     dcp_size: Literal[1] = Field(description="requires dcp_size=1")
     attn_cp_size: Literal[1] = Field(description="requires attn_cp_size=1")
     attn_dp_size: Literal[1] = Field(description="requires attn_dp_size=1")
-    enable_lora: Unset = Field(description=LORA)
-    lora_paths: Unset = Field(description=LORA)
+    enable_lora: bool | None
+    lora_paths: object
     quantization: Unset = Field(description=QUANTIZATION)
     quantization_param_path: Unset
     enable_hisparse: Unset
@@ -145,6 +144,11 @@ class Resolved(Served):
     disable_overlap_schedule: bool
     enable_deterministic_inference: bool
     enable_hierarchical_cache: bool
+
+    @property
+    def lora(self) -> bool:
+        """Whether SGLang resolves LoRA as enabled by a flag or initial adapter paths."""
+        return bool(self.enable_lora) or (self.enable_lora is None and bool(self.lora_paths))
 
 
 class Hierarchical(Served):
@@ -328,6 +332,10 @@ class Platform(SRTPlatform):
         server_args.device = "cpu"
         server_args.dtype = "bfloat16"
         model_config = model_config_of(server_args)
+        if resolved.lora:
+            from furiosa_opt_sglang.lora.options import admit
+
+            admit(server_args)
         # The engine refuses from the config alone, before a scheduler starts or a weight downloads,
         # what the scheduler's load of these options would.
         from furiosa_opt_sglang.checkpoint import configured
@@ -340,6 +348,7 @@ class Platform(SRTPlatform):
                 tensor,
                 resolved.kv_cache_dtype,
                 deterministic=resolved.enable_deterministic_inference,
+                adapters=resolved.lora,
             ).parse(configured(server_args.model_path, server_args.revision, overrides))
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None

@@ -59,6 +59,14 @@ impl<'a, const NAME: &'static str, T: Load<&'a U>, U> Load<&'a Named<NAME, U>> f
     }
 }
 
+impl<const NAME: &'static str, T: Load<U>, U> Load<Named<NAME, U>> for Named<NAME, T> {
+    fn load(context: &mut Context<'_>, from: Named<NAME, U>) -> Result<Self, LoadError> {
+        context
+            .field(NAME, NAME, |cx| T::load(cx, from.0))
+            .map(Named)
+    }
+}
+
 impl<'t, const NAME: &'static str, T> Load<(&'t mut Named<NAME, T>, Named<NAME, T>)>
     for &'t mut Named<NAME, T>
 where
@@ -70,6 +78,22 @@ where
     ) -> Result<Self, LoadError> {
         context.field(NAME, NAME, |cx| {
             <&mut T as Load<_>>::load(cx, (&mut into.0, from.0))
+        })?;
+        Ok(into)
+    }
+}
+
+impl<'t, 'h, const NAME: &'static str, T, U> Load<(&'t mut Named<NAME, T>, &'h Named<NAME, U>)>
+    for &'t mut Named<NAME, T>
+where
+    for<'u> &'u mut T: Load<(&'u mut T, &'u U)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut Named<NAME, T>, &'h Named<NAME, U>),
+    ) -> Result<Self, LoadError> {
+        context.field(NAME, NAME, |cx| {
+            <&mut T as Load<(&mut T, &U)>>::load(cx, (&mut into.0, &from.0))
         })?;
         Ok(into)
     }

@@ -359,8 +359,9 @@ impl Decoder {
     /// that slot of `adapters`, a list of at most `AdapterSpec.SLOTS`.
     ///
     /// Raises:
-    ///     ValueError: A request breaks a rule of the call, names an empty slot, or a tensor or an
-    ///         adapter lies on another device or belongs to another model.
+    ///     ValueError: A request breaks a rule of the call, names an empty slot, or repeats an
+    ///         adapter object in multiple slots, or a tensor or adapter lies on another device or
+    ///         belongs to another model.
     ///     NotImplementedError: A request asks for what the model does not serve.
     ///     RuntimeError: The device refuses the call.
     #[pyo3(signature = (requests, cache, adapters=None))]

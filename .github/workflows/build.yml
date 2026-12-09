@@ -127,7 +127,7 @@ jobs:
       image: ${{ needs.compiler.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     # Budgets: warm allows adding several new kernels; cold compiles every kernel of a new tree.
-    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 30 }}
+    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 40 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -240,7 +240,7 @@ jobs:
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     env:
       UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/actions/setup/toolchain/constraints.txt
-    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 20 }}
+    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 25 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
