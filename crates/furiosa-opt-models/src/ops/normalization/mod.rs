@@ -10,6 +10,7 @@ pub use rms_norm::{EPSILON, InDm, Learned, Rms, RmsNorm, Scaled, UnitRmsNorm};
 pub(crate) use rms_norm::{Lanes, Root, Scale, Squares};
 pub use rows::PerRow;
 
+use crate::schedule::algebra::{Engine, Mapping, MemoryLevel, Method};
 use crate::specialize;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -185,6 +186,21 @@ where
     output
 }
 
+pub(crate) const fn mapping(tile_rows: u16, memory: MemoryLevel) -> Mapping {
+    specialize::normalization::mapping(tile_rows, memory)
+}
+
+pub(crate) const fn method(engine: Engine) -> Method {
+    specialize::normalization::method(engine)
+}
+
+const _: () = {
+    assert!(mapping(64, MemoryLevel::Dm).is_legal());
+    assert!(mapping(64, MemoryLevel::Hbm).is_legal());
+    assert!(matches!(method(Engine::Main).engine, Engine::Main));
+    assert!(matches!(method(Engine::Sub).engine, Engine::Sub));
+};
+
 #[cfg(test)]
 pub(crate) mod tests {
     use furiosa_opt_std::prelude::*;
@@ -228,5 +244,19 @@ pub(crate) mod tests {
             }
         }
         output
+    }
+
+    /// Normalization op delegates its mapping and Main/Sub method bounds cleanly.
+    #[test]
+    fn standard_form_mapping_and_method() {
+        use crate::schedule::algebra::{Engine, MemoryLevel, Quantization};
+
+        for memory in MemoryLevel::ALL {
+            assert!(super::mapping(64, memory).is_legal());
+            assert!(!super::mapping(0, memory).is_legal());
+        }
+        assert_eq!(super::method(Engine::Main).engine, Engine::Main);
+        assert_eq!(super::method(Engine::Sub).engine, Engine::Sub);
+        assert_eq!(super::method(Engine::Sub).quantization, Quantization::Bf16);
     }
 }

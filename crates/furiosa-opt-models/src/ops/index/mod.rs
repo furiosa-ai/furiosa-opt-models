@@ -2,6 +2,7 @@
 
 pub use copy::copy;
 
+pub(crate) mod convert;
 mod copy;
 pub mod gather;
 pub mod packed;
