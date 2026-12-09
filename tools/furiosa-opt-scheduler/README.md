@@ -25,10 +25,10 @@ The package is organized as an eight-layer downward directed acyclic graph (DAG)
 furiosa_opt_scheduler/
 ├── machine/        # Layer 1: hardware spec and physics laws (spec, laws, link_laws)
 ├── ir/             # Layer 2: frozen IR, networkx DagPoset, unrolling, and parsers (program, dag, unroll, ssa, visa, rlir, trace)
-├── cost/           # Layer 3: EngineClock monoid, overlap timeline, and attribution (clock, timeline, attribute)
+├── cost/           # Layer 3: EngineClock monoid, timeline, Interval semiring, and cancellation-free attribution (clock, timeline, interval, refute, attribute)
 ├── search/
 │   ├── space/      # Layer 4: multi-path translayout algebra, ParetoFrontier, dominance, and op cut spaces
-│   ├── proof/      # Layer 5: independent TCB checker (cert, replay, bound, dual, verify, waits; zero solver/ortools imports)
+│   ├── proof/      # Layer 5: independent TCB checker (cert, replay, bound, interval, dual, verify, waits; zero solver/ortools imports)
 │   ├── solver/     # Layer 6: two-stage OR-Tools CP-SAT MM-RCPSP solver (cpsat_flow, cpsat, polish, solve, multicell)
 │   └── codegen/    # Layer 7: editable @generated config emission and 4-way CEGIS refinement (emit, refine)
 ├── api.py          # Layer 8: pure functional Python API over frozen value types

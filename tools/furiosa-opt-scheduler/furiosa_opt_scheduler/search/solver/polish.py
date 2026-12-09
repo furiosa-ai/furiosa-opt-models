@@ -8,10 +8,21 @@ from ...ir import program as pr
 from ...ir.dag import DagPoset
 from ...machine.spec import Machine
 from ..proof.replay import replay_program_primal
-from ..space import translayout
+from ..space import loop_fusion, translayout
 from ..space.cuts import CutCandidate
 from . import cpsat_flow as cf
 from .cpsat import CpSatOutcome, SolveBudget, solve_schedule
+
+
+def stage2_pool(winner: CutCandidate, pool: Sequence[CutCandidate]) -> tuple[CutCandidate, ...]:
+    wbk = winner.boundary_key()
+    if "_sub_" not in winner.name:
+        if subs := [c for c in pool if "_sub_" in c.name and c.boundary_key() == wbk]:
+            return (winner, min(subs, key=lambda c: (c.cp_us(), c.name)))
+    if winner.loop_mode == "sequential" and winner.sram_pages > 6:
+        if low := [c for c in pool if c.sram_pages < winner.sram_pages and c.boundary_key() == wbk]:
+            return (winner, min(low, key=lambda c: (c.cp_us(), c.sram_pages, c.name)))
+    return (winner,)
 
 
 def solve_region_cpsat(
@@ -60,27 +71,45 @@ def solve_region_cpsat(
                 all(pools)
                 and (fl := cf.solve_flow(program, ops, pools, dag, machine, b)) is not None
             ):
-                hits.append((fl[0], fl[1], pools))
+                hits.append((fl[0], sq, fl[1], pools))
     hits.sort(key=lambda x: x[0])
-    best, seen = None, set()
-    for fo, fc, pools in hits:
-        if len(seen) >= 3 or (best is not None and fo > hits[0][0] * 1.10):
-            break
+    chosen_hits = []
+    for sq_want, cap_n in ((False, 1), (True, 2)):
+        sq_h = [h for h in hits if h[1] == sq_want]
+        for h in sq_h[:cap_n]:
+            if h[0] <= sq_h[0][0] * 1.15:
+                chosen_hits.append(h)
+    best, best_u, seen = None, float("inf"), set()
+    for _, _, fc, pools in chosen_hits:
         if (sig := tuple(sorted(fc.items()))) in seen:
             continue
         seen.add(sig)
-        nar: list[tuple[CutCandidate, ...]] = []
-        for op, p in zip(ops, pools, strict=True):
-            w = next((c for c in p if c.name == fc.get(op.name)), p[0])
-            subs = (
-                []
-                if "_sub_" in w.name
-                else [c for c in p if "_sub_" in c.name and c.boundary_key() == w.boundary_key()]
-            )
-            nar.append((w, min(subs, key=lambda c: c.cp_us())) if subs else (w,))
+        nar = [
+            stage2_pool(next((c for c in p if c.name == fc.get(op.name)), p[0]), p)
+            for op, p in zip(ops, pools, strict=True)
+        ]
         out = solve_schedule(program, ops, nar, dag, machine, order_mode, b, eff)
-        if out is not None and (best is None or out.objective_us < best.objective_us):
-            best = out
+        if out is None:
+            continue
+        pc, pb, pu = polish_region(
+            program,
+            ops,
+            out.chosen,
+            out.op_order,
+            out.edge_bridges,
+            domains,
+            machine,
+            carry_limits,
+            max_iters=1,
+        )
+        score = pu if pu < float("inf") else out.objective_us
+        if best is None or score < best_u:
+            cand_out = (
+                CpSatOutcome(pc, out.op_order, pb, out.status_name, pu)
+                if pu < float("inf")
+                else out
+            )
+            best, best_u = cand_out, score
     return best
 
 
@@ -97,6 +126,9 @@ def replay_mini(
     return res.timeline.makespan_us if res.timeline is not None and not res.errors else float("inf")
 
 
+POLISH_TAGS = tuple("act_ _b1_ _b2_ _b3_ _fp8_ _rot_ _rt_ _pm _t64 _t256 _t512 _sub_".split())
+
+
 def polish_region(
     prog: pr.Program,
     ops: Sequence[pr.Op],
@@ -106,6 +138,8 @@ def polish_region(
     domains: Mapping[str, Sequence[CutCandidate]],
     m: Machine,
     clim: Mapping[int, int] | None,
+    *,
+    max_iters: int = 2,
 ) -> tuple[dict[str, str], dict[str, str], float]:
     cur_c, cur_b = dict(chosen), dict(bridges)
     by_op = {o.name: {c.name: c for c in domains[o.name]} for o in ops}
@@ -120,19 +154,21 @@ def polish_region(
     out_k = {
         o.name: {f"{e.dst_op}:{e.dst_port}" for e in dag.edges if e.src_op == o.name} for o in ops
     }
-    for _ in range(2):
+    chains = loop_fusion.detect_tile_chains(prog)
+
+    def legal_cands(o: pr.Op, topo: str) -> list[CutCandidate]:
+        return [
+            c
+            for c in domains[o.name]
+            if c.topology == topo and c.sram_pages <= m.sram_pages and cf.carry_ok(o, c, clim, m)
+        ]
+
+    for _ in range(max_iters):
         improved = False
         for op in ops:
             cur_cand = by_op[op.name][cur_c[op.name]]
-            elig = [
-                c
-                for c in domains[op.name]
-                if c.name != cur_cand.name
-                and c.topology == cur_cand.topology
-                and c.sram_pages <= m.sram_pages
-                and cf.carry_ok(op, c, clim, m)
-            ]
-            picks = cf.diverse_picks(elig, ("_b2_", "_pm", "_t256", "_t512", "_sub_"))
+            elig = [c for c in legal_cands(op, cur_cand.topology) if c.name != cur_cand.name]
+            picks = cf.diverse_picks(elig, POLISH_TAGS)
             dk = out_k[op.name]
             for cand in picks.values():
                 tc = {**cur_c, op.name: cand.name}
@@ -158,6 +194,30 @@ def polish_region(
                         uv := replay_mini(prog, cur_c, by_op, m, order, tb or None)
                     ) < best_u - 1e-6:
                         cur_b, best_u, improved = tb, uv, True
+        for ch_ops in chains:
+            if not all(o.name in cur_c for o in ch_ops):
+                continue
+            topo = by_op[ch_ops[0].name][cur_c[ch_ops[0].name]].topology
+            ch_names = {o.name for o in ch_ops}
+            drop_k = {k for o in ch_ops for k in out_k.get(o.name, ())}
+            for lmode in ("sequential", "tile_fused", "rotated_pipe"):
+                upd: dict[str, str] = {}
+                for o in ch_ops:
+                    cands = [c for c in legal_cands(o, topo) if c.loop_mode == lmode]
+                    if not cands:
+                        upd.clear()
+                        break
+                    upd[o.name] = min(cands, key=lambda c: (c.cp_us(), c.sram_pages, c.name)).name
+                if not upd or all(cur_c[k] == v for k, v in upd.items()):
+                    continue
+                tc = {**cur_c, **upd}
+                tb = {
+                    k: v
+                    for k, v in cur_b.items()
+                    if k.split(":", 1)[0] not in ch_names and k not in drop_k
+                }
+                if (uv := replay_mini(prog, tc, by_op, m, order, tb or None)) < best_u - 1e-6:
+                    cur_c, cur_b, best_u, improved = tc, tb, uv, True
         if not improved:
             break
     return cur_c, cur_b, best_u

@@ -50,6 +50,18 @@ T_silicon(x*) <= T_silicon(x_opt) + 2δ
 
 Shrinking empirical error `δ` therefore drives every certified schedule toward the physical silicon floor.
 
+### Interval physics semiring
+
+Point-valued law error can mask opposite-sign errors across compute, memory, switch, and collective engines.
+To eliminate cancellation across primitives, `Machine` carries calibrated relative uncertainty bands per hardware subsystem (`mac`, `dma`, `collective`, and `switch`) and expands into a monotone endpoint pair `Machine.interval_pair() -> (Machine.lo, Machine.hi)`.
+Under the nonnegative max-plus semiring `Interval(lo, hi)` (closed under `add`, `max_with`, and nonnegative `scale`), evaluating the independent TCB timeline lower bound under `Machine.lo` and replaying the certified schedule `x*` under `Machine.hi` yields an end-to-end silicon enclosure:
+
+```text
+L_phys(Machine.lo) <= min_x T_silicon(x) <= T_silicon(x*) <= U_phys(Machine.hi)
+```
+
+Because five-engine overlap replay is max-plus monotone in step durations, every physical law holding inside `[Machine.lo, Machine.hi]` preserves this enclosure without allowing opposite-sign errors to cancel.
+
 ## 2. Certifying search
 
 A certifying solver pairs each chosen schedule with a compact certificate checked by an independent verifier whose trusted computing base (TCB) shares no search logic with the solver.
@@ -109,6 +121,17 @@ Every silicon attribution is gated by an explicit observability envelope:
 | Unobserved blind spots | Rolled loops, hidden DMA FIFO stalls, and firmware waits vanish between spans | Reports `blind_spot = T_task - union(visible_spans)` so hidden latency is not blamed on visible operators. |
 | Clock origin and host skew | Per-cluster origin subtraction hides launch skew and host queuing | Separates `cluster_skew` and `host_gap = T_wall - T_task` from on-device execution latency. |
 | Run-to-run jitter | Small deltas fall inside thermal or scheduling noise | Bounds noise with mirrored ABBA drift (`max(|A1 - A0|, |B1 - B0|)`); deltas inside noise stay unresolved. |
+
+### Cancellation-free refutation
+
+Aggregate whole-step error hides opposing sub-step misses, and raw hardware spans include queue wait time (`span = wait + exec`).
+Three explicit interval checks enforce cancellation-free falsification on silicon evidence:
+
+| Check | Input | Sound rule | Refutation signal |
+| --- | --- | --- | --- |
+| Per-window (`WindowCheck`) | Disjoint barrier-delimited windows `W_1..W_P` | Verify `lo - noise <= measured <= hi + noise` on every window independently and report non-cancelling L1 residual and WAPE. | `LOWER_LAW_REFUTED` or `UPPER_LAW_REFUTED` on any failing window |
+| Wait-free span (`SpanCheck`) | Hardware span `span_us` and `wait_free` flag | Always enforce `lo - noise <= span_us`; enforce `span_us <= hi + noise` only when `wait_free=True`. | `LOWER_LAW_REFUTED`, or `UPPER_LAW_REFUTED` when wait-free |
+| ABBA delta (`DifferentialCheck`) | Uninstrumented ABBA delta, noise, and `cand.diff(base)` | Verify `delta_lo - noise <= delta_silicon <= delta_hi + noise` over the exact signed differential interval. | `DELTA_REFUTED` |
 
 ### Fault isolation
 

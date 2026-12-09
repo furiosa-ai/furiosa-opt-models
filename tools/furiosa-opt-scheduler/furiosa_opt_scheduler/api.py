@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .cost.attribute import Attribution, attribute_boundaries
+from .cost.interval import IntervalBound
 from .ir.program import Engine, FrozenMapping, Program, SsaError
 from .ir.rlir import RlirAudit, RlirGraph, audit_rlir, load_rlir
 from .ir.trace import TraceData
@@ -17,6 +18,7 @@ from .machine.spec import Machine
 from .search.codegen.emit import emit_contraction_table, emit_rust_config
 from .search.codegen.refine import Refinement, classify_counterexample
 from .search.proof.cert import HierarchicalCertificate, ProofCertificate, Verdict, WaitVerdict
+from .search.proof.interval import prove_certificate_interval
 from .search.proof.verify import verify_certificate
 from .search.proof.waits import verify_wait_elision
 from .search.solver.solve import solve_flat_exact, solve_hierarchical_exact
@@ -217,3 +219,18 @@ def refine(
     m = (spec or SearchSpec()).effective_machine()
     raw = populate_all(program, m, chips=m.chips).raw
     return classify_counterexample(program, baseline_chosen, edited_config, raw, m)
+
+
+def prove_interval_bounds(
+    program: Program,
+    solution: Solution,
+    machine: Machine | SearchSpec | None = None,
+) -> IntervalBound:
+    """Prove l_phys <= min_x T_silicon(x) <= T_silicon(x*) <= u_phys under Machine.interval_pair."""
+    if isinstance(machine, SearchSpec):
+        m = machine.effective_machine()
+    elif isinstance(machine, Machine):
+        m = machine
+    else:
+        m = Machine(chips=solution.certificate.chips)
+    return prove_certificate_interval(program, solution.certificate, m)

@@ -21,7 +21,7 @@ TIME_SCALE = 10
 class SolveBudget:
     time_limit_s: float = 0.25
     workers: int = min(8, os.cpu_count() or 4)
-    pool_cap: int = 20
+    pool_cap: int = 28
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +87,7 @@ def carry_ok(op: Op, c: CutCandidate, clim: Mapping[int, int] | None, m: Machine
 
 def diverse_picks(
     cands: Sequence[CutCandidate],
-    tags: tuple[str, ...] = ("_pm", "_t256", "_t512", "_ni_", "_sub_"),
+    tags: tuple[str, ...] = ("_pm", "_rt_", "_b1_", "_t256", "_t512", "_ni_", "_sub_"),
 ) -> dict[str, CutCandidate]:
     bks: dict[tuple[object, ...], list[CutCandidate]] = {}
     for c in cands:
@@ -125,7 +125,11 @@ def select_pool(
         c
         for c in cands
         if (not ht or c.topology == topo)
-        and (not seq_only or c.loop_mode == "sequential")
+        and (
+            not seq_only
+            or c.loop_mode == "sequential"
+            or all(ax.axis != "TilePipe" for t in c.in_cuts + c.out_cuts for ax in t.cuts)
+        )
         and c.trf_kib <= m.trf_total_kib + 1e-6
         and c.vrf_kib <= m.vrf_kib + 1e-6
         and c.sram_pages <= m.sram_pages
@@ -162,10 +166,10 @@ def build_edge_polytope(
                 bu[ui].append(bv)
                 bv_l[vi].append(bv)
                 pairs.append((bv, opt))
-    for ui in range(len(u_cls)):
-        mdl.add(sum(bu[ui]) == uh[ui])
-    for vi in range(len(v_cls)):
-        mdl.add(sum(bv_l[vi]) == vh[vi])
+    for ui, b_row in enumerate(bu):
+        mdl.add(sum(b_row) == uh[ui])
+    for vi, b_row in enumerate(bv_l):
+        mdl.add(sum(b_row) == vh[vi])
     return pairs
 
 
@@ -199,15 +203,13 @@ def solve_flow(
         in_c: dict[tuple[ShapeTemplate, ...], tuple[br.ExternalBridge, ...] | None] = {}
         out_c: dict[tuple[ShapeTemplate, ...], tuple[br.ExternalBridge, ...] | None] = {}
         for k, c in enumerate(pool):
-            if c.in_cuts not in in_c:
-                in_c[c.in_cuts] = br.dedup_external_input_bridges(
-                    op, c.in_cuts, internal, prog.tensors, m
-                )
-            if c.out_cuts not in out_c:
-                out_c[c.out_cuts] = br.dedup_external_output_bridges(
-                    op, c.out_cuts, prog.outputs, prog.tensors, m
-                )
-            ein, eout = in_c[c.in_cuts], out_c[c.out_cuts]
+            ein = in_c.setdefault(
+                c.in_cuts, br.dedup_external_input_bridges(op, c.in_cuts, internal, prog.tensors, m)
+            )
+            eout = out_c.setdefault(
+                c.out_cuts,
+                br.dedup_external_output_bridges(op, c.out_cuts, prog.outputs, prog.tensors, m),
+            )
             if ein is None or eout is None:
                 mdl.add(xv[i][k] == 0)
                 continue

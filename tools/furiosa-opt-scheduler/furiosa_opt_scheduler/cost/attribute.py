@@ -7,6 +7,14 @@ from dataclasses import dataclass
 from ..ir.program import FrozenMapping, StrEnum
 from ..ir.rlir import RlirAudit, RlirGraph
 from ..ir.trace import TraceData
+from .refute import (
+    DifferentialCheck as DifferentialCheck,
+    LawStatus as LawStatus,
+    SpanCheck as SpanCheck,
+    WindowCheck as WindowCheck,
+    WindowSample as WindowSample,
+    WindowViolation as WindowViolation,
+)
 
 
 class AttributionStatus(StrEnum):

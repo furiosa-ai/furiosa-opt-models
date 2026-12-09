@@ -47,7 +47,7 @@ def solve_flat_exact(
     if not skip_timeline_lb:
         duals = (*duals, ct.DualProof(tlm, tl_lb))
     dual_lb = max(max(elbs.values(), default=0.0), tl_lb)
-    budget = SolveBudget(time_limit_s=0.50 if len(ops) > 8 else 0.6)
+    budget = SolveBudget(time_limit_s=0.35 if len(ops) > 8 else 0.5)
     bc, bo, bb, bu = None, ir_ord, {}, float("inf")
     for slim in (machine.sram_pages, max(1, machine.sram_pages - 4)):
         out = solve_region_cpsat(
@@ -75,7 +75,9 @@ def solve_flat_exact(
             break
     if bc is None:
         bc, bu = fallback_feasible(program, ops, domains, machine, carry_limits)
-    bc, bb, bu = polish_region(program, ops, bc, bo, bb, domains, machine, carry_limits)
+    bc, bb, bu = polish_region(
+        program, ops, bc, bo, bb, domains, machine, carry_limits, max_iters=1
+    )
     lb0 = bu if dual_lb > bu and dual_lb <= bu + 1e-4 else dual_lb
     co, cb = (None if bo == ir_ord else bo), (pr.FrozenMapping(bb) if bb else None)
     head = (program.name, pr.FrozenMapping(bc), lb0, bu, pr.FrozenMapping(elbs), duals)
