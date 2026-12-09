@@ -1,5 +1,6 @@
-"""Cost layer exports: EngineClock monoid, timeline, Interval semiring, and attribution."""
+"""Cost layer exports: EngineClock monoid, timeline, Interval semiring, attribution, and gates."""
 
+from . import diagnose, ratchet
 from .attribute import (
     Attribution,
     AttributionStatus,
@@ -13,46 +14,13 @@ from .attribute import (
     attribute_boundaries,
 )
 from .clock import ALL_ENGINES, INF_CLOCK, ZERO_CLOCK, EngineClock, EngineJob, jackson_engine_lb
-from .diagnose import (
-    ActionKind,
-    AdmissionStatus,
-    PhaseDecomposition,
-    PhaseDiagnosis,
-    PhaseEvidence,
-    ProposalVerdict,
-    StepDiagnosis,
-    admit_proposal,
-    diagnose_phase,
-    diagnose_step,
-)
 from .interval import DeltaInterval, Interval, IntervalBound
-from .ratchet import (
-    CampaignGrade,
-    CampaignStatus,
-    CellGrade,
-    CorpusVerdict,
-    MeasuredCell,
-    RankingCheck,
-    RankingPair,
-    RankingStatus,
-    RankingViolation,
-    TargetCellSpec,
-    classify_ranking_pair,
-    grade_campaign,
-    verify_corpus,
-)
 from .timeline import TimelineResult, TimelineStep, peak_sram_liveness, simulate_timeline
 
 __all__ = [
     "ALL_ENGINES",
-    "ActionKind",
-    "AdmissionStatus",
     "Attribution",
     "AttributionStatus",
-    "CampaignGrade",
-    "CampaignStatus",
-    "CellGrade",
-    "CorpusVerdict",
     "DeltaInterval",
     "DifferentialCheck",
     "EngineClock",
@@ -61,33 +29,18 @@ __all__ = [
     "Interval",
     "IntervalBound",
     "LawStatus",
-    "MeasuredCell",
     "ObservabilityEnvelope",
-    "PhaseDecomposition",
-    "PhaseDiagnosis",
-    "PhaseEvidence",
-    "ProposalVerdict",
-    "RankingCheck",
-    "RankingPair",
-    "RankingStatus",
-    "RankingViolation",
     "SpanCheck",
-    "StepDiagnosis",
-    "TargetCellSpec",
     "TimelineResult",
     "TimelineStep",
     "WindowCheck",
     "WindowSample",
     "WindowViolation",
     "ZERO_CLOCK",
-    "admit_proposal",
     "attribute_boundaries",
-    "classify_ranking_pair",
-    "diagnose_phase",
-    "diagnose_step",
-    "grade_campaign",
+    "diagnose",
     "jackson_engine_lb",
     "peak_sram_liveness",
+    "ratchet",
     "simulate_timeline",
-    "verify_corpus",
 ]
