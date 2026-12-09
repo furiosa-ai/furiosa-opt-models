@@ -54,6 +54,7 @@ class Machine:
     gather_128k_tbps: float = 0.965
     gather_64k_tbps: float = 0.824
     random_512b_gather_tbps: float = 0.720
+    random_512b_paged_gather_tbps: float = 0.83
     sub_strided_factor: float = 4.0
     sub_switch_slowdown: float = 4.0
     sub_switch_parity: float = 1.0
@@ -91,6 +92,10 @@ class Machine:
     broadcast_tick_us: float = 0.001
     broadcast1_start_us: float = 0.33
     broadcast1_tile_us: float = 0.064
+    sotrf_lowering_overhead_us: float = 0.32
+    sotrf_hazard_exposed_bcast_us: float = 4.87
+    cluster_split_prefix_penalty_40m_us: float = 9.52
+    long_contraction_hide_min_us: float = 40.0
     transpose_tick_us: float = 0.001
     inter_transpose_tick_us: float = 0.0077
     rmw128_us: float = 17.5
@@ -140,6 +145,10 @@ class Machine:
     @property
     def sram_page_bytes(self) -> int:
         return self.sram_page_kib * 1024
+
+    @property
+    def pe_slices(self) -> int:
+        return self.slices_per_chip // self.engines
 
     def __post_init__(self) -> None:
         if self.chips < 1 or self.clusters < 1 or self.engines % self.clusters != 0:

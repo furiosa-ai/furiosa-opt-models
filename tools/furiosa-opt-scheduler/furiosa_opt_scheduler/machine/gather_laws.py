@@ -42,6 +42,7 @@ def indirect_dma_floor_overhead(
     scatter_bytes: int = 0,
     *,
     gather_repl: int = 1,
+    random_512b_paged: bool = False,
 ) -> IndirectDmaFloor:
     """Price indirect indexed gather/scatter DMA floor over contiguous bulk HBM bandwidth."""
     require_nonneg(gather_bytes, scatter_bytes, gather_repl - 1)
@@ -52,7 +53,14 @@ def indirect_dma_floor_overhead(
         (m.scatter_start_us + scatter_bytes / (m.gather_tbps * 1e6)) if scatter_bytes > 0 else 0.0
     )
     repl_scale = 1.0 + m.indirect_gather_repl_slope * (gather_repl - 1)
-    g_ind = g_bulk * m.indirect_dma_overhead_factor * repl_scale if gather_bytes > 0 else 0.0
+    if gather_bytes == 0:
+        g_ind = 0.0
+    elif random_512b_paged:
+        g_ind = m.gather_start_us + (gather_bytes * repl_scale) / (
+            m.random_512b_paged_gather_tbps * 1e6
+        )
+    else:
+        g_ind = g_bulk * m.indirect_dma_overhead_factor * repl_scale
     s_ind = s_bulk * m.indirect_dma_overhead_factor if scatter_bytes > 0 else 0.0
     bulk_us = g_bulk + s_bulk
     indirect_us = g_ind + s_ind
