@@ -24,6 +24,8 @@ RATE_UNCERTAINTY_MAP: dict[str, str] = {
     "sub_bytes_ns": "mac_rel_uncertainty",
     "te_f8_bytes_per_cycle": "mac_rel_uncertainty",
     "gather_tbps": "dma_rel_uncertainty",
+    "grouped_stream_tbps": "dma_rel_uncertainty",
+    "stream_tbps": "dma_rel_uncertainty",
     "gather_128k_tbps": "dma_rel_uncertainty",
     "gather_64k_tbps": "dma_rel_uncertainty",
     "random_512b_gather_tbps": "dma_rel_uncertainty",
@@ -105,6 +107,8 @@ class Machine:
     sub_bytes_ns: float = 7.76
     tu_start_us: float = 0.6
     gather_tbps: float = 1.005
+    grouped_stream_tbps: float = 1.11
+    stream_tbps: float = 1.40
     gather_128k_tbps: float = 0.965
     gather_64k_tbps: float = 0.824
     random_512b_gather_tbps: float = 0.720

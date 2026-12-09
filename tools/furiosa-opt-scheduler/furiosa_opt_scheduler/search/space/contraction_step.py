@@ -116,13 +116,24 @@ def emit_slice(
         wm = rb.restore_mult if g_rm else (rb.m_waves if stat == "act" else 1)
         wdb0 = round(wb * wm) if w.whbm else 0
         wdb, wdu, w_bc = kl_laws.weight_repl_fetch_us(
-            m, wdb0, wb, wrepl, sl.pk, sl.pn, asl, grouped=w.sh.groups > 1
+            m,
+            wdb0,
+            wb,
+            wrepl,
+            sl.pk,
+            sl.pn,
+            asl,
+            grouped=w.sh.groups > 1,
+            groups=gc,
+            kc=kc,
+            nc=nc,
+            web=web,
         )
         sot, s0 = ("_ni", 1) if so == "n_inner" else ("", sl.pk)
         kbt = "_kb" if (sl.pk >= 16 and sl.pk > sl.pn and so == "k_inner") else ""
         io_m = io_by[so]
         moe_pre, moe_post = kl_laws.moe_stage_costs(
-            m, w.sh.groups, mc, kc, nc, ab, ob, aeb, oeb, sl.pn, w.rskew
+            m, w.sh.groups, mc, kc, nc, ab, ob, aeb, oeb, sl.pn, w.rskew, web=web
         )
         for kn in fac.kn_tiles(rb.eff_rows, kl, nl, sl, aeb, oeb, stat, wpg, gt, m):
             kt, nt = kn.k_tiles, kn.n_tiles

@@ -57,6 +57,58 @@ def test_moe_dynamic_compaction_fold_and_256b_scatter_alignment_penalty() -> Non
     assert unaligned.total_us > aligned.total_us + 100.0
 
 
+def test_compact_blockwise_moe_routing_and_contiguous_weight_streaming() -> None:
+    """Compact <=1 MiB 256-B-aligned grouped experts avoid large-bank compaction and stream fast."""
+    m = Machine()
+    assert kl.is_compact_blockwise(256, 2048, 512, 1.0)
+    assert kl.is_compact_blockwise(256, 256, 2048, 1.0)
+    assert not kl.is_compact_blockwise(128, 2560, 1280, 1.0)
+
+    c64 = kl.moe_dynamic_routing_us(
+        m,
+        64,
+        222,
+        2048,
+        per_slice_scatter_bytes=512,
+        tile_k_bytes=2048,
+        expert_inner_dim=512,
+    )
+    c256 = kl.moe_dynamic_routing_us(
+        m,
+        256,
+        256,
+        2048,
+        per_slice_scatter_bytes=512,
+        tile_k_bytes=2048,
+        expert_inner_dim=512,
+    )
+    c512 = kl.moe_dynamic_routing_us(
+        m,
+        512,
+        256,
+        2048,
+        per_slice_scatter_bytes=512,
+        tile_k_bytes=2048,
+        expert_inner_dim=512,
+    )
+    large = kl.moe_dynamic_routing_us(m, 256, 256, 2560, per_slice_scatter_bytes=1280)
+    assert c64.total_us < 15.0
+    assert c64.total_us < c256.total_us < c512.total_us
+    assert c256.compaction_us < large.compaction_us * 0.5
+
+    skewed = kl.moe_dynamic_routing_us(
+        m, 1024, 128, 2560, per_slice_scatter_bytes=1280, routing_skew=4.5
+    )
+    balanced = kl.moe_dynamic_routing_us(
+        m, 1024, 128, 2560, per_slice_scatter_bytes=1280, routing_skew=1.0
+    )
+    assert skewed.compaction_us > balanced.compaction_us + 150.0
+
+    w_compact = kl.grouped_weight_us(m, 268_435_456, groups=256, kc=2048, nc=512, web=1.0)
+    w_large = kl.grouped_weight_us(m, 268_435_456, groups=128, kc=2560, nc=1280, web=1.0)
+    assert w_compact < w_large < laws.gather(m, 268_435_456)
+
+
 def test_causal_gqa_prefill_includes_softmax_ve_and_broadcast1() -> None:
     """Grouped-query prefill attention prices VE/SFU softmax and intra-DMN Broadcast1."""
     m = Machine()
@@ -152,6 +204,19 @@ def test_interval_monotonicity_for_kernel_physics_laws() -> None:
         lambda x: (
             kl.moe_dynamic_routing_us(x, 1024, 128, 2560, per_slice_scatter_bytes=640).total_us
         ),
+        lambda x: (
+            kl.moe_dynamic_routing_us(
+                x,
+                512,
+                256,
+                2048,
+                per_slice_scatter_bytes=512,
+                tile_k_bytes=2048,
+                expert_inner_dim=512,
+            ).total_us
+        ),
+        lambda x: kl.grouped_weight_us(x, 268_435_456, groups=256, kc=2048, nc=512, web=1.0),
+        lambda x: kl.grouped_weight_us(x, 419_430_400, groups=128, kc=2560, nc=1280, web=1.0),
         lambda x: kl.attend_softmax_bcast_us(x, 256, 3072, 256, 1024, 4, causal=False),
         lambda x: kl.narrow_proj_dmn_us(x, 40_960, 1_310_720, 320, 10_240, 32, 2),
     )

@@ -8,20 +8,17 @@ from typing import NamedTuple
 
 from . import engine_laws as el, laws
 from .link_laws import require_nonneg
+from .moe_laws import (
+    TDMA_SCATTER_ALIGN_BYTES as TDMA_SCATTER_ALIGN_BYTES,
+    MoeDynamicCost as MoeDynamicCost,
+    grouped_weight_us as grouped_weight_us,
+    is_compact_blockwise as is_compact_blockwise,
+    moe_dynamic_routing_us as moe_dynamic_routing_us,
+    moe_stage_costs as moe_stage_costs,
+)
 from .spec import Machine
 
 DMN_SLICES = 128
-TDMA_SCATTER_ALIGN_BYTES = 256
-
-
-class MoeDynamicCost(NamedTuple):
-    compaction_us: float
-    fold_us: float
-    scatter_align_penalty_us: float
-
-    @property
-    def total_us(self) -> float:
-        return self.compaction_us + self.fold_us + self.scatter_align_penalty_us
 
 
 class SramSlotCheck(NamedTuple):
@@ -111,41 +108,6 @@ def reduction_axis_placement_us(
     return bcast + dm_xp + dmn + sync
 
 
-def moe_dynamic_routing_us(
-    m: Machine,
-    total_rows: int,
-    groups: int,
-    out_dim: int,
-    *,
-    per_slice_scatter_bytes: int = 1280,
-    routing_skew: float = 1.0,
-) -> MoeDynamicCost:
-    """Price dynamic expert compaction, weighted Fold, and 256-B per-slice scatter alignment."""
-    require_nonneg(total_rows, groups, out_dim, per_slice_scatter_bytes)
-    if groups < 16 or total_rows <= 0 or out_dim <= 0:
-        return MoeDynamicCost(0.0, 0.0, 0.0)
-    sk = max(1.0, float(routing_skew))
-    chunks = max(1, math.ceil(total_rows / 256))
-    g_scale = groups / 128.0
-    pass1 = chunks * (groups * m.tu_start_us * 0.75 + 16.0 * m.sync_us * g_scale) * sk
-    pass3 = (
-        chunks * (groups * m.dm_prefix_ctrl_us * 0.08 + 12.0 * m.broadcast1_start_us * g_scale) * sk
-    )
-    compaction = pass1 + pass3
-    fold_bytes = total_rows * out_dim * 2
-    fold = (
-        m.scatter_start_us
-        + total_rows * m.scatter_entry_us * 4.0
-        + fold_bytes / (m.burst_tbps * 1e6) * 4.0
-        + chunks * 18.0 * m.tu_start_us
-    ) * sk
-    unaligned = per_slice_scatter_bytes > 0 and (
-        per_slice_scatter_bytes % TDMA_SCATTER_ALIGN_BYTES != 0
-    )
-    penalty = fold_bytes / (m.dm_strided_256b_tbps * 1e6) * 6.0 * sk if unaligned else 0.0
-    return MoeDynamicCost(compaction, fold, penalty)
-
-
 def attend_softmax_bcast_us(
     m: Machine,
     rows: int,
@@ -190,47 +152,29 @@ def attend_softmax_bcast_us(
 
 
 def weight_repl_fetch_us(
-    m: Machine, wdb0: int, wb: int, wrepl: int, pk: int, pn: int, asl: int, *, grouped: bool = False
+    m: Machine,
+    wdb0: int,
+    wb: int,
+    wrepl: int,
+    pk: int,
+    pn: int,
+    asl: int,
+    *,
+    grouped: bool = False,
+    groups: int = 1,
+    kc: int = 0,
+    nc: int = 0,
+    web: float = 1.0,
 ) -> tuple[int, float, float]:
-    """Price TDMA m![N] HBM weight slice replication as N independent HBM reads."""
+    """Price TDMA m![N] HBM weight slice replication and grouped expert weight streaming."""
     _ = (wb, pk, pn, asl)
     if wdb0 <= 0:
         return 0, 0.0, 0.0
-    if wrepl <= 1 or grouped:
+    if grouped:
+        return wdb0, grouped_weight_us(m, wdb0, groups=groups, kc=kc, nc=nc, web=web), 0.0
+    if wrepl <= 1:
         return wdb0, laws.gather(m, wdb0), 0.0
     return wdb0 * wrepl, tdma_slice_repl_read_us(m, wdb0, wrepl), 0.0
-
-
-def moe_stage_costs(
-    m: Machine,
-    groups: int,
-    mc: int,
-    kc: int,
-    nc: int,
-    ab: int,
-    ob: int,
-    aeb: float,
-    oeb: float,
-    pn: int,
-    routing_skew: float,
-) -> tuple[float, float]:
-    """Return (pre_compaction_us, post_fold_us) for dynamically routed grouped projections."""
-    if groups < 16:
-        return 0.0, 0.0
-    in_r = max(mc, round(ab / max(1.0, kc * aeb))) if ab > 0 else mc
-    out_r = max(mc, round(ob / max(1.0, nc * oeb))) if ob > 0 else mc
-    exp_rows = groups * mc
-    pre = 0.0
-    if mc * 2 < in_r < exp_rows:
-        pre = moe_dynamic_routing_us(m, in_r, groups, nc, routing_skew=routing_skew).compaction_us
-    post = 0.0
-    if kc < nc and out_r < exp_rows:
-        ps_sc = math.ceil(nc * oeb / max(1, pn))
-        md = moe_dynamic_routing_us(
-            m, out_r, groups, nc, per_slice_scatter_bytes=ps_sc, routing_skew=routing_skew
-        )
-        post = md.fold_us + md.scatter_align_penalty_us
-    return pre, post
 
 
 def narrow_proj_dmn_us(
