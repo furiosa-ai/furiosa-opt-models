@@ -146,8 +146,38 @@ def lower_to_schedule(
             sq = alg.SequenceMapping(max(1, cand.tile_rows), min(3, max(1, cand.buffering)))
             for vid in op.inputs:
                 first_seq.setdefault(vid, sq)
+    produced: set[int] = set()
+    used_ext: list[int] = list(program.inputs)
+    seen_ext: set[int] = set(used_ext)
+
+    def collect_ext(nodes: Sequence[Node]) -> None:
+        for node in nodes:
+            if isinstance(node, Op):
+                for vid in node.inputs:
+                    if vid not in produced and vid not in seen_ext:
+                        used_ext.append(vid)
+                        seen_ext.add(vid)
+                produced.update(node.outputs)
+            elif isinstance(node, Fold):
+                for vid in node.init:
+                    if vid not in produced and vid not in seen_ext:
+                        used_ext.append(vid)
+                        seen_ext.add(vid)
+                produced.update(node.carry_in)
+                collect_ext(node.body)
+                produced.update(node.outputs)
+            elif isinstance(node, Branch):
+                arm = node.arms[node.active_arm if node.active_arm is not None else 0]
+                collect_ext(arm.body)
+                produced.update(node.outputs)
+            elif isinstance(node, Window):
+                for blk in (node.prologue, node.body, node.epilogue):
+                    collect_ext(blk)
+                produced.update(node.outputs)
+
+    collect_ext(program.nodes)
     params, env = [], {}
-    for vid in program.inputs:
+    for vid in used_ext:
         ts = program.tensors.get(vid)
         pn = st.fresh(ts.name if ts is not None else f"in_{vid}")
         tpl = (

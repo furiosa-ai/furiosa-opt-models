@@ -311,14 +311,15 @@ def test_emit_tagless_schedule_pretty_prints_clean_rust() -> None:
     )
     rs = emit_tagless_schedule(block)
 
-    assert "use crate::schedule::{" in rs
+    assert "use furiosa_opt_models::schedule::algebra::{" in rs
+    assert "use furiosa_opt_models::schedule::tagless::{" in rs
     assert "pub fn decoder_step<S: Schedule>(s: &mut S," in rs
-    assert "s.run(proj0::<" in rs
-    assert "s.run(norm0::<" in rs
-    assert "s.run(Convert::<" in rs
+    assert 's.run(&Leaf::<(), "proj0",' in rs
+    assert 's.run(&Leaf::<(), "norm0",' in rs
+    assert "s.run(&Convert::<()," in rs
     assert "Transfer::Switch" in rs
-    assert "s.each(4," in rs
-    assert "s.run(attend0::<" in rs
+    assert 's.each("kv_block", 4,' in rs
+    assert 's.run(&Leaf::<(), "attend0",' in rs
 
     for banned in ("OpSchedule", "RegimeRow", "SpaceMap", "UnrollPolicy", "kill_before_reuse"):
         assert banned not in rs
