@@ -25,6 +25,7 @@ mod decode;
 pub(crate) mod experts;
 pub(crate) mod fp8;
 mod grouped;
+pub mod grouped_moe;
 pub(crate) mod kernel;
 pub mod modulation;
 pub mod nvfp4;
