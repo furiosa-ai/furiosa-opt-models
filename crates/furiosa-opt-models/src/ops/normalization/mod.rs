@@ -22,6 +22,7 @@ mod layer_norm;
 mod normalize;
 mod rms_norm;
 mod rows;
+pub mod sandwich;
 pub(crate) mod span;
 
 /// Feature slices retain every row in both clusters for the projections that consume them.

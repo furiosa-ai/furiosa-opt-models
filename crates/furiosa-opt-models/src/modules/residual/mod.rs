@@ -6,6 +6,7 @@ use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 pub use merge::{Gated, Scaled, Shortcut};
 
+pub mod hyper;
 mod merge;
 
 /// `x + branch(norm(x))`; state belongs to the branch, weights to the modules.

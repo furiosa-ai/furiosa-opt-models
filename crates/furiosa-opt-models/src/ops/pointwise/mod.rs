@@ -19,6 +19,7 @@ pub mod guidance;
 pub mod multiply;
 mod prefix;
 pub mod rescale;
+pub mod snake;
 pub mod softplus;
 pub mod subtract;
 pub mod sum;
