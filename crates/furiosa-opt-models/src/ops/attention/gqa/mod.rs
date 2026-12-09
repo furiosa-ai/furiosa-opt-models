@@ -4,6 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Attention, Chip, KeyValue, TileGroups};
 use crate::ops::index::table::{BlockCounts, BlockIndex};
+use crate::schedule::algebra::{Engine, Mapping, Method, Quantization};
 use crate::specialize::attention::Strategy;
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::scalar::{F32, Value};
@@ -514,6 +515,22 @@ fn attend<
     }
     (partial, lse)
 }
+
+pub(crate) const fn mapping(tile_rows: u16, depth: u8, sram_pages: u8) -> Mapping {
+    crate::specialize::attention::mapping(tile_rows, depth, sram_pages)
+}
+
+pub(crate) const fn method(engine: Engine, quantization: Quantization) -> Method {
+    crate::specialize::attention::method(engine, quantization)
+}
+
+const _: () = {
+    assert!(mapping(32, 1, Mapping::MAX_SRAM_PAGES).is_legal());
+    assert!(matches!(
+        method(Engine::Main, Quantization::Bf16).engine,
+        Engine::Main
+    ));
+};
 
 #[cfg(test)]
 mod tests {
@@ -1662,5 +1679,24 @@ mod tests {
                 .any(|(one, other)| (one - other).abs() > 4.0 / 128.0),
             "the two scales must attend apart by more than the agreement tolerance"
         );
+    }
+
+    /// GQA delegates its canonical mapping and method bounds to attention specialization.
+    #[test]
+    fn standard_form_mapping_and_method_bounds() {
+        use crate::schedule::algebra::{
+            Engine, Mapping, MemoryLevel, Quantization, SequenceMapping,
+        };
+
+        let valid = super::mapping(32, 2, Mapping::MAX_SRAM_PAGES);
+        assert!(valid.is_legal());
+        assert_eq!(valid.memory, MemoryLevel::Dm);
+        assert!(!super::mapping(0, 1, 8).is_legal());
+        assert!(!super::mapping(32, SequenceMapping::MAX_DEPTH + 1, 8).is_legal());
+        assert!(!super::mapping(32, 1, Mapping::MAX_SRAM_PAGES + 1).is_legal());
+
+        let exec = super::method(Engine::Main, Quantization::Bf16);
+        assert_eq!(exec.engine, Engine::Main);
+        assert_eq!(exec.quantization, Quantization::Bf16);
     }
 }
