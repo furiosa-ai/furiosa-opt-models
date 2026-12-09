@@ -55,7 +55,23 @@ from .link_laws import (
     prefer_tdma_chip_shuffle as prefer_tdma_chip_shuffle,
     require_nonneg,
     sram_tdma_copy as sram_tdma_copy,
+    tdma as tdma,
     tdma_chip_shuffle as tdma_chip_shuffle,
+)
+from .pipeline_laws import (
+    ClusterSplitReport as ClusterSplitReport,
+    GatherOverlapReport as GatherOverlapReport,
+    SotrfHazardReport as SotrfHazardReport,
+    SwitchBroadcastOverlap as SwitchBroadcastOverlap,
+    VeStage as VeStage,
+    VeStageFusionResult as VeStageFusionResult,
+    check_ve_stage_fusion as check_ve_stage_fusion,
+    cluster_split_prefix_penalty_us as cluster_split_prefix_penalty_us,
+    gather_overlap_placement as gather_overlap_placement,
+    sotrf_trf_hazard as sotrf_trf_hazard,
+    sto_trf as sto_trf,
+    switch_broadcast_overlap_us as switch_broadcast_overlap_us,
+    ve_stage_rank as ve_stage_rank,
 )
 from .spec import Machine
 
@@ -107,14 +123,6 @@ def fp4_restore(m: Machine, elems: int, *, width: float = 8.0) -> float:
     if elems < 0 or width <= 0.0:
         raise ValueError("elems must be nonnegative and width positive")
     return 0.0 if elems == 0 else elems / (m.slices_per_chip * width * 1000.0) + 0.23
-
-
-def sto_trf(
-    m: Machine, slabs: float, *, stationary: bool = False, sub_strided: bool = False
-) -> float:
-    require_nonneg(slabs)
-    base = slabs * (m.stationary_us if stationary else m.slab_us)
-    return base * m.sub_strided_factor if sub_strided else base
 
 
 def wy_chunk_recurrence(
@@ -265,11 +273,3 @@ def transpose(
 def inter_transpose(m: Machine, blocks: int, slice1: int = 8, slice0: int = 8) -> float:
     require_nonneg(blocks, slice1 - 1, slice0 - 1)
     return m.tu_start_us + blocks * slice1 * slice0 * m.inter_transpose_tick_us
-
-
-def tdma(m: Machine, per_slice_bytes: int, *, run_bytes: int | None = None) -> float:
-    if per_slice_bytes < 0 or (run_bytes is not None and run_bytes <= 0):
-        raise ValueError("invalid tdma arguments")
-    rb = per_slice_bytes if run_bytes is None else run_bytes
-    rate = 128_000 if per_slice_bytes <= 2048 and rb >= 64 and rb % 64 == 0 else 62_500
-    return max(0.85, 0.18 + per_slice_bytes * 64 * (m.engines // m.clusters) / rate)
