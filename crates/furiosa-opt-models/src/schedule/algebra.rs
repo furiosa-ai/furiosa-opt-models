@@ -220,7 +220,7 @@ impl Method {
 }
 
 #[derive(Serialize)]
-struct EnumSchema {
+struct Schema {
     #[serde(rename = "MemoryLevel")]
     memory_level: [&'static str; 4],
     #[serde(rename = "Engine")]
@@ -229,22 +229,12 @@ struct EnumSchema {
     quantization: [&'static str; 3],
     #[serde(rename = "Transfer")]
     transfer: [&'static str; 5],
-}
-
-#[derive(Serialize)]
-struct StructSchema {
     #[serde(rename = "SequenceMapping")]
     sequence_mapping: &'static [&'static str],
     #[serde(rename = "Mapping")]
     mapping: &'static [&'static str],
     #[serde(rename = "Method")]
     method: &'static [&'static str],
-}
-
-#[derive(Serialize)]
-struct Schema {
-    enums: EnumSchema,
-    structs: StructSchema,
 }
 
 /// Returns whether converting from `from` to `to` over `transfer` is legal.
@@ -255,17 +245,13 @@ pub const fn is_legal_convert(from: Mapping, to: Mapping, transfer: Transfer) ->
 /// Deterministic JSON schema describing all closed enum variants and struct field names.
 pub fn schema_json() -> String {
     let schema = Schema {
-        enums: EnumSchema {
-            memory_level: MemoryLevel::ALL.map(MemoryLevel::name),
-            engine: Engine::ALL.map(Engine::name),
-            quantization: Quantization::ALL.map(Quantization::name),
-            transfer: Transfer::ALL.map(Transfer::name),
-        },
-        structs: StructSchema {
-            sequence_mapping: SequenceMapping::FIELDS,
-            mapping: Mapping::FIELDS,
-            method: Method::FIELDS,
-        },
+        memory_level: MemoryLevel::ALL.map(MemoryLevel::name),
+        engine: Engine::ALL.map(Engine::name),
+        quantization: Quantization::ALL.map(Quantization::name),
+        transfer: Transfer::ALL.map(Transfer::name),
+        sequence_mapping: SequenceMapping::FIELDS,
+        mapping: Mapping::FIELDS,
+        method: Method::FIELDS,
     };
     match serde_json::to_string_pretty(&schema) {
         Ok(json) => json,
@@ -394,27 +380,27 @@ mod tests {
 
         let parsed: Value = serde_json::from_str(&first).expect("valid schema JSON");
         assert_eq!(
-            parsed["enums"]["MemoryLevel"],
+            parsed["MemoryLevel"],
             serde_json::json!(["Hbm", "Dm", "Trf", "Vrf"])
         );
         assert_eq!(
-            parsed["enums"]["Engine"],
+            parsed["Engine"],
             serde_json::json!(["Main", "Sub", "Tdma", "Pdma"])
         );
         assert_eq!(
-            parsed["enums"]["Quantization"],
+            parsed["Quantization"],
             serde_json::json!(["Bf16", "Fp8", "Nvfp4"])
         );
         assert_eq!(
-            parsed["enums"]["Transfer"],
+            parsed["Transfer"],
             serde_json::json!(["Noop", "Switch", "Tdma", "Pdma", "Hbm"])
         );
         assert_eq!(
-            parsed["structs"]["SequenceMapping"],
+            parsed["SequenceMapping"],
             serde_json::json!(["tile_rows", "depth"])
         );
         assert_eq!(
-            parsed["structs"]["Mapping"],
+            parsed["Mapping"],
             serde_json::json!([
                 "memory",
                 "chip",
@@ -426,7 +412,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            parsed["structs"]["Method"],
+            parsed["Method"],
             serde_json::json!(["engine", "quantization"])
         );
 
