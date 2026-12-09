@@ -40,6 +40,7 @@ pub mod input;
 pub mod output;
 pub mod residual;
 pub mod transpose;
+pub mod windowed;
 
 axes![Term = 2, Lag = 8, Lane = 8, Reach = 16, Split = 2];
 

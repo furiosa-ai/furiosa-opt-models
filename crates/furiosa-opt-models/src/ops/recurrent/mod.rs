@@ -3,6 +3,8 @@
 use crate::Op;
 use furiosa_opt_std::prelude::*;
 
+pub mod gated_delta;
+
 /// Rows of features, a row a token.
 pub(crate) type Rows<Width, Count, D = bf16> = HbmTensor<D, m![1], m![Count, Width]>;
 
