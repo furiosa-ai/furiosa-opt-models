@@ -4,6 +4,9 @@
 
 use std::marker::PhantomData;
 
+use crate::schedule::algebra::{
+    Engine, Mapping, MemoryLevel, Method, Quantization, SequenceMapping, Transfer,
+};
 use crate::specialize::collective;
 use crate::{
     Op,
@@ -17,6 +20,25 @@ pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled
 
 mod gather;
 pub mod prefix;
+
+/// Payload size at which cross-chip transfers switch from TDMA to PDMA over PCIe (2 MiB).
+pub(crate) const PCIE_THRESHOLD: usize = 2 * 1024 * 1024;
+
+const _: () = {
+    assert!(mapping(4, 64).is_legal());
+    assert!(!mapping(0, 64).is_legal());
+    assert!(!mapping(4, 0).is_legal());
+    assert!(matches!(transfer(PCIE_THRESHOLD - 1), Transfer::Tdma));
+    assert!(matches!(transfer(PCIE_THRESHOLD), Transfer::Pdma));
+    assert!(matches!(
+        method(PCIE_THRESHOLD - 1, Quantization::Bf16).engine,
+        Engine::Tdma
+    ));
+    assert!(matches!(
+        method(PCIE_THRESHOLD, Quantization::Bf16).engine,
+        Engine::Pdma
+    ));
+};
 
 /// Sum chip-local vectors in a fixed pairwise f32 order and replicate the result on every chip.
 #[derive(DeviceSend)]
@@ -461,6 +483,36 @@ impl OutputScalar for bf16 {
     }
 }
 
+pub(crate) const fn mapping(chips: u8, tile_rows: u16) -> Mapping {
+    Mapping {
+        memory: MemoryLevel::Hbm,
+        chip: chips,
+        cluster: Mapping::MAX_CLUSTER,
+        pe: Mapping::MAX_PE,
+        slice_factor: Mapping::MAX_SLICE_FACTOR,
+        sequence: SequenceMapping {
+            tile_rows,
+            depth: 1,
+        },
+        sram_pages: 0,
+    }
+}
+
+pub(crate) const fn transfer(payload_bytes: usize) -> Transfer {
+    if payload_bytes < PCIE_THRESHOLD {
+        Transfer::Tdma
+    } else {
+        Transfer::Pdma
+    }
+}
+
+pub(crate) const fn method(payload_bytes: usize, quantization: Quantization) -> Method {
+    Method {
+        engine: transfer(payload_bytes).engine(),
+        quantization,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -797,5 +849,32 @@ pub(crate) mod tests {
             axis::Rows<9984>,
         >()
         .await;
+    }
+
+    /// Collective mapping checks chip/row bounds and switches from TDMA to PDMA at 2 MiB.
+    #[test]
+    fn standard_form_mapping_transfer_and_method() {
+        assert_eq!(PCIE_THRESHOLD, 2 * 1024 * 1024);
+
+        let valid = super::mapping(4, 64);
+        assert!(valid.is_legal());
+        assert_eq!(valid.memory, MemoryLevel::Hbm);
+        assert_eq!(valid.chip, 4);
+        assert_eq!(valid.sram_pages, 0);
+        assert!(!super::mapping(0, 64).is_legal());
+        assert!(!super::mapping(4, 0).is_legal());
+
+        assert_eq!(super::transfer(0), Transfer::Tdma);
+        assert_eq!(super::transfer(PCIE_THRESHOLD - 1), Transfer::Tdma);
+        assert_eq!(super::transfer(PCIE_THRESHOLD), Transfer::Pdma);
+        assert_eq!(super::transfer(PCIE_THRESHOLD * 2), Transfer::Pdma);
+
+        let small = super::method(PCIE_THRESHOLD - 1, Quantization::Bf16);
+        assert_eq!(small.engine, Engine::Tdma);
+        assert_eq!(small.quantization, Quantization::Bf16);
+
+        let large = super::method(PCIE_THRESHOLD, Quantization::Fp8);
+        assert_eq!(large.engine, Engine::Pdma);
+        assert_eq!(large.quantization, Quantization::Fp8);
     }
 }
