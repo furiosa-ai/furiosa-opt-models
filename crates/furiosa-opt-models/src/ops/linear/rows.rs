@@ -15,6 +15,7 @@ use core::marker::PhantomData;
 use super::Matrix;
 use super::kernel::{Contraction, Rounded, Tiling, Unrounded};
 use crate::Op;
+use crate::schedule::algebra::{Mapping, Method, Quantization, Transfer};
 use crate::specialize::contraction::{self, RowConfig};
 use furiosa_opt_std::prelude::*;
 
@@ -42,11 +43,30 @@ impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out, W>
     Projection<'a, I, O, R, Chips, Bias, Out, W>
 {
     pub(crate) const fn new(weight: &'a W, bias: &'a Bias) -> Self {
+        const {
+            assert!(Self::mapping().is_legal());
+            let _ = (Self::method(), Self::transfer());
+        }
         Self {
             weight,
             bias,
             rows: PhantomData,
         }
+    }
+
+    pub(crate) const fn mapping() -> Mapping {
+        Mapping {
+            chip: Chips::SIZE as u8,
+            ..contraction::row_mapping(I::SIZE, O::SIZE, R::SIZE)
+        }
+    }
+
+    pub(crate) const fn method() -> Method {
+        contraction::method(Quantization::Bf16)
+    }
+
+    pub(crate) const fn transfer() -> Transfer {
+        Transfer::Tdma
     }
 }
 
@@ -749,4 +769,25 @@ fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
             m![{ B<R> } % 32 / 8, I % 4],
         >()
         .to_trf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    axes![Rows = 256, Input = 2048, Output = 6144];
+
+    /// `Projection` exposes legal algebra `Mapping`, main-engine `Method`, and TDMA `Transfer`.
+    #[test]
+    fn projection_exposes_schedule_algebra() {
+        type Proj = Projection<'static, Input, Output, Rows, m![1], ()>;
+        let map = Proj::mapping();
+        assert!(map.is_legal());
+        assert_eq!(
+            map,
+            contraction::row_mapping(Input::SIZE, Output::SIZE, Rows::SIZE)
+        );
+        assert_eq!(Proj::method(), contraction::method(Quantization::Bf16));
+        assert_eq!(Proj::transfer(), Transfer::Tdma);
+    }
 }
