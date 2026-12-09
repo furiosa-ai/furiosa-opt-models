@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
-from ...ir.program import AxisCut, Engine, ShapeTemplate
+from ...ir.program import AxisCut, Engine, Op, Program, ShapeTemplate, Space
 from ...machine import laws
 from ...machine.spec import Machine
-from .cuts import CutCandidate, Step
+from .cuts import CutCandidate, Step, make_candidate
+from .fusion import build_io_cuts
+from .topology import TopoMap
 
 
 class StepChain(NamedTuple):
@@ -132,3 +134,52 @@ def build_sp_collective_variants(
             )
         )
     return out
+
+
+def pcie_candidates(
+    op: Op, prog: Program, m: Machine, eff_c: int, tmap: TopoMap
+) -> tuple[CutCandidate, ...]:
+    ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
+    ip = tuple(range(len(op.inputs)))
+    in0_b = ins[0].nbytes if (ins and ins[0]) else 0
+    ot = outs[0] if outs else None
+    out0_b = ot.nbytes if ot else 0
+    pay = (
+        max(in0_b, out0_b)
+        if (in0_b or out0_b)
+        else max((t.nbytes for t in (*ins, *outs) if t), default=0)
+    )
+    tms = tmap.op_modes.get(op.name)
+    comm = 4 if tms else (ot.comm_chips if (ot and ot.comm_chips is not None) else eff_c)
+    ck = str(op.attrs.get("collective", ""))
+    if tms:
+        specs: list[tuple[str, str, AxisCut | None]] = [(t.name, t.tag, t.cut) for t in tms]
+    elif comm >= 4:
+        specs = [("2xTP2", "2xtp2", None), ("TP4", "tp4", None), ("EP4", "ep4", None)]
+    else:
+        specs = [("2xTP2", "pair", None)]
+    res = []
+    for topo, tag, cut in specs:
+        for sp in (Space.HBM, Space.DM):
+            hbm = sp == Space.HBM
+            if not tms and ck in ("reduce_scatter", "all_gather") and comm >= 2:
+                inn = min(comm, m.pair_chips)
+                us = laws.chip_reduce(m, pay, inn, max(1, comm // inn), scatter=True)
+            elif comm >= 4:
+                us = laws.collective_topology_us(m, pay, topo, to_hbm=hbm)  # type: ignore[arg-type]
+            else:
+                us = laws.pcie_pair(m, pay) if hbm else laws.pcie_p2p(m, pay, to_hbm=False)
+            if hbm and comm >= 2 and pay > 0:
+                small_extra = (
+                    (m.pdma_hbm_bounce_us + m.multi_chip_sync_us)
+                    * max(0.0, (2_097_152 - pay) / 2_097_152.0)
+                    * 1.5
+                )
+                us += m.pdma_hbm_bounce_us + m.multi_chip_sync_us + small_extra
+            cn = f"pcie_{tag}_{sp.lower()}"
+            io = build_io_cuts(op, ins, outs, sp, cut, tmap.tagged_vids)
+            st = (Step(cn, Engine.COLLECTIVE, us, (), ip, pay),)
+            res.append(
+                make_candidate(cn, op, io.in_cuts, io.out_cuts, st, 1, 0.0, 0.0, 64, 1, cn, topo)
+            )
+    return tuple(res)

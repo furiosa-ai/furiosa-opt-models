@@ -116,7 +116,13 @@ def ve_norm_candidates(
             else 0.0
         )
     )
-    mu, tr = laws.ve(m, psl) + n_add, min(rows, 64)
+    is_narrow_int = bool(ot and ot.dtype.lower() in ("u8", "i8", "i32", "u32", "int32"))
+    ve_base = (
+        laws.ve_i32_intra_reduce_us(m, psl, lane_width=1) + m.core_sync_us
+        if (op.role == OpRole.VE and is_narrow_int)
+        else laws.ve(m, psl)
+    )
+    mu, tr = ve_base + n_add, min(rows, 64)
     tms = tmap.op_modes.get(op.name)
     specs = [(tm.name, f"_{tm.tag}", tm.cut) for tm in tms] if tms else [("", "", None)]
     res: list[CutCandidate] = []
@@ -162,6 +168,8 @@ def ve_norm_candidates(
 
     sfu = op.role in (OpRole.NORM, OpRole.ACT)
     sub_u = laws.ve(m, psl if sfu else math.ceil(psl * eb), sub=True, sfu=sfu)
+    if op.role == OpRole.VE and is_narrow_int:
+        sub_u = max(sub_u, ve_base)
     if op.role == OpRole.NORM:
         sub_u += (
             laws.custom_broadcast(m, max(64, psl * 2), ring_size=64) * 0.25 * m.sub_switch_parity
@@ -170,6 +178,21 @@ def ve_norm_candidates(
     for tp, sfx, cut in specs:
         io = build_io_cuts(op, ins, outs, Space.DM, cut, tmap.tagged_vids)
         add(f"{op.role.value}_sub_dm{sfx}", io, (Step("ve_sub", Engine.SUB, sub_u, (), ip),), 2, tp)
+
+    if bool(op.attrs.get("in_dm_fold", False)):
+        fold_c = laws.in_dm_substep_fold_choice(
+            m, nb, mu, working_bytes_per_slice=max(1, math.ceil(nb / m.slices_per_chip))
+        )
+        if fold_c.fold_in_dm:
+            for tp, sfx, cut in specs:
+                io = build_io_cuts(op, ins, outs, Space.DM, cut, tmap.tagged_vids)
+                add(
+                    f"{op.role.value}_in_dm_fold{sfx}",
+                    io,
+                    (Step("ve_fold", Engine.MAIN, fold_c.folded_us, (), ip),),
+                    1,
+                    tp,
+                )
 
     if fusable:
         fmu = (

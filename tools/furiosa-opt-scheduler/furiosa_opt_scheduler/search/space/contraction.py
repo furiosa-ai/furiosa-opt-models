@@ -24,21 +24,36 @@ class PrecisionMode(NamedTuple):
     a_dtype: str
     w_dtype: str
     inline_quant: bool
+    w_scale: float = 1.0
+    scale_bcast: bool = False
 
 
 def precision_modes(
     op: pr.Op, sh: pr.ContractionShape, adt: str, wdt: str
 ) -> tuple[PrecisionMode, ...]:
     rp = op.attrs.get("precisions")
+    allow_wp = bool(op.attrs.get("allow_weight_packing", False))
+    wp_attr = str(op.attrs.get("weight_packing", "")).lower()
     if not bool(op.attrs.get("allow_mixed_precision", False)) and not isinstance(rp, (list, tuple)):
-        return (PrecisionMode("", sh, adt, wdt, False),)
+        base = [
+            PrecisionMode(
+                "", sh, adt, wdt, False, 0.5 if wp_attr == "folded" else 1.0, wp_attr == "two_part"
+            )
+        ]
+        if allow_wp:
+            base.append(PrecisionMode("_folded", sh, adt, wdt, False, 0.5, False))
+        return tuple(base)
     ms = tuple(str(p).lower() for p in rp) if isinstance(rp, (list, tuple)) else ("bf16", "fp8")
     out: list[PrecisionMode] = []
     for md in dict.fromkeys(ms):
-        if md in ("fp8", "bf16"):
-            is8 = md == "fp8"
+        if md in ("fp8", "bf16", "grp_fp8"):
+            is8 = md in ("fp8", "grp_fp8")
+            tag = "_grpfp8" if md == "grp_fp8" else f"_{md}"
+            dt = "fp8" if is8 else "bf16"
             ns = pr.ContractionShape(sh.m, sh.k, sh.n, sh.groups, is8, False, False, sh.sharded)
-            out.append(PrecisionMode(f"_{md}", ns, md, md, is8 and adt.lower() != "fp8"))
+            out.append(PrecisionMode(tag, ns, dt, dt, is8 and adt.lower() != "fp8"))
+    if allow_wp:
+        out.append(PrecisionMode("_folded", sh, adt, wdt, False, 0.5, False))
     return tuple(out) or (PrecisionMode("", sh, adt, wdt, False),)
 
 
@@ -84,12 +99,18 @@ def cached_contractions(
     mixed: bool,
     rprec: tuple[str, ...] | None,
     rskew: float = 1.0,
+    allow_wp: bool = False,
+    wp_mode: str = "",
 ) -> tuple[CutCandidate, ...]:
     attrs: dict[str, object] = {}
     if mixed:
         attrs["allow_mixed_precision"] = True
     if rprec:
         attrs["precisions"] = rprec
+    if allow_wp:
+        attrs["allow_weight_packing"] = True
+    if wp_mode:
+        attrs["weight_packing"] = wp_mode
     dum = pr.Op(
         "__tmpl__",
         "mm",
@@ -142,7 +163,9 @@ def cached_contractions(
             if pm.inline_quant
             else 0.0
         )
-        nbs = (ab, max(1, round(wb0 * tm.weight_scale)), ob)
+        if pm.scale_bcast:
+            qu += 2.0 * (m.one_slice_load_us + m.sub_custom_bcast_256_small_us)
+        nbs = (ab, max(1, round(wb0 * tm.weight_scale * pm.w_scale)), ob)
         dts = (pm.a_dtype, pm.w_dtype, odt)
         w = SliceWork(
             m,
@@ -207,6 +230,8 @@ def contraction_candidates(
     mixed = bool(op.attrs.get("allow_mixed_precision", False))
     raw_sk = op.attrs.get("routing_skew", 1.0)
     rskew = max(1.0, float(raw_sk)) if isinstance(raw_sk, (int, float)) else 1.0
+    allow_wp = bool(op.attrs.get("allow_weight_packing", False))
+    wp_mode = str(op.attrs.get("weight_packing", "")).lower()
     n_io = (len(op.inputs), len(op.outputs))
     base = cached_contractions(
         shape,
@@ -222,5 +247,7 @@ def contraction_candidates(
         mixed,
         rprec,
         rskew,
+        allow_wp,
+        wp_mode,
     )
     return tuple(replace(c, op_name=op.name) for c in base)

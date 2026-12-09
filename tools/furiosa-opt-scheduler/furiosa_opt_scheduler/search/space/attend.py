@@ -132,20 +132,40 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
     res: list[CutCandidate] = []
     for tr in (32, 64):
         w, er = max(1, math.ceil(rows / tr)), min(rows, tr)
-        rw = max(1, math.ceil(rows / w))
-        du_kv = laws.gather(m, kv_b, rows, trusted=True, random_512b=rand) if kv_b > 0 else 0.0
-        du_q = w * laws.gather(m, math.ceil(qb / w), trusted=True) if qb > 0 else 0.0
+        pad_r = (w * tr) / max(1, rows) if rows >= tr else 1.0
+        wave_sync = (w - 1) * (m.gather_issuer_hold_us + m.sync_us) if (kv_b > 0 and w > 1) else 0.0
+        kv_eff = round(kv_b * (1.0 + 0.5 * (pad_r - 1.0))) if kv_b > 0 else 0
+        kv_pages = math.ceil(kv_eff / m.sram_page_bytes) if kv_eff > 0 else 0
+        du_kv = (
+            laws.gather(m, kv_eff, kv_pages, trusted=False, random_512b=rand) + wave_sync
+            if kv_eff > 0
+            else 0.0
+        )
+        du_q = w * laws.gather(m, math.ceil(qb * pad_r / w), trusted=True) if qb > 0 else 0.0
         du_o = (
-            w * (m.scatter_start_us + rw * m.scatter_entry_us + laws.burst(m, math.ceil(ob / w)))
+            w
+            * (
+                m.scatter_start_us
+                + tr * m.scatter_entry_us
+                + laws.burst(m, math.ceil(ob * pad_r / w))
+            )
             if ob > 0
             else 0.0
         )
         pro_kv = (
-            laws.gather(m, math.ceil(kv_b / w), rw, trusted=True, random_512b=rand)
-            if kv_b > 0
+            laws.gather(
+                m, math.ceil(kv_eff / w), math.ceil(kv_pages / w), trusted=False, random_512b=rand
+            )
+            if kv_eff > 0
             else 0.0
         )
-        dma = AttendDma(du_kv + du_q + du_o, pro_kv + (du_q + du_o) / w, kv_b)
+        dma = AttendDma(du_kv + du_q + du_o, pro_kv + (du_q + du_o) / w, kv_eff)
+        ops_eff = round(ops_c * pad_r)
+        te_rest = (
+            laws.te_f8_transpose_us(m, math.ceil(rest / m.slices_per_chip), in_rows=8)
+            if rest > 0
+            else 0.0
+        )
         for sp in (Space.DM, Space.HBM):
             oc = tuple(make_tpl(t, sp) for t in outs) or (make_tpl(None, sp),)
             su = laws.store(m, ob, 256, active_slices=512) if (sp == Space.HBM and ob > 0) else 0.0
@@ -167,21 +187,23 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
 
             if is_idx:
                 mu = (
-                    laws.mac(m, ops_c, fp8=bool(ot and ot.fp8), tu_cmds=w)
+                    laws.mac(m, ops_eff, fp8=bool(ot and ot.fp8), tu_cmds=w)
                     + laws.fp4_restore(m, rest)
+                    + te_rest
                     + vho
                 )
                 st = [Step("kv_gather", Engine.DMA, du_kv, (), ip, 0, kv_b)] if du_kv > 0 else []
                 st.append(Step("attend_idx", Engine.MAIN, mu, (0,) if st else (), ip))
                 emit(f"attend_idx_t{tr}_{s}", with_store(st, su, ot), 4)
                 continue
-            qk, pv = ops_c // 2, ops_c - ops_c // 2
+            qk, pv = ops_eff // 2, ops_eff - ops_eff // 2
             ve_bc = kl.attend_softmax_bcast_us(m, rows, qd, ctx, kv_dim, w, causal=causal)
             mb = (
                 laws.mac(m, qk, fp8=bool(ot and ot.fp8), tu_cmds=w)
                 + laws.mac(m, pv, tu_cmds=w)
                 + ve_bc
                 + laws.fp4_restore(m, rest)
+                + te_rest
                 + vho
             )
             s1 = (
@@ -197,16 +219,10 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
                     2,
                     "tile_fused",
                 )
-            b3_slots = kl.sram_page_slots(
-                m,
-                (
-                    max(1, math.ceil(max(qb, 1) / (w * m.slices_per_chip))),
-                    max(1, math.ceil(max(kv_b, 1) / (w * m.slices_per_chip))),
-                    max(1, math.ceil(max(ob, 1) / (w * m.slices_per_chip))),
-                ),
-                buffering=3,
-                back_edge_pages=1,
+            b3_ps = tuple(
+                max(1, math.ceil(max(b, 1) / (w * m.slices_per_chip))) for b in (qb, kv_b, ob)
             )
+            b3_slots = kl.sram_page_slots(m, b3_ps, buffering=3, back_edge_pages=1)
             if dma.total > 0 and w >= 3 and b3_slots.fits:
                 emit(
                     f"attend_bf16_pv_b3_t{tr}_{s}",
@@ -217,14 +233,17 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
                 )
             if not allow_fp8_pv:
                 continue
-            fw = max(1, math.ceil(max(kv_b, 4096) / (w * m.slices_per_chip * 8)))
-            tv = w * laws.transpose(m, fw, 1, 1, inner_stride_bytes=512, fetch_bytes=8, ppc=2)
+            te_q = laws.te_f8_transpose_us(
+                m, math.ceil(max(qb, ob, 4096) / m.slices_per_chip), in_rows=8, tu_cmds=w
+            )
             p2 = w * m.bank_conflict_512b_factor * (m.tu_start_us + m.core_sync_us)
             mf = (
                 laws.mac(m, qk, fp8=True, tu_cmds=w)
                 + laws.mac(m, pv, fp8=True, tu_cmds=w)
                 + ve_bc
-                + tv
+                + laws.fp4_restore(m, rest)
+                + te_rest
+                + te_q
                 + p2
                 + vho
             )

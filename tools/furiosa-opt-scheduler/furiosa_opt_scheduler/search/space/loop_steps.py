@@ -3,13 +3,64 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
+from ...ir import program as pr
 from ...ir.program import AxisCut, Engine, ShapeTemplate, Space
 from ...machine import laws
 from ...machine.spec import Machine
-from . import translayout
+from . import factorize as fac, translayout
 from .collective import StepChain
 from .cuts import CutCandidate, Step
+from .topology import TopoMode
+
+SP_PAIRS = (
+    (Space.DM, Space.DM),
+    (Space.DM, Space.HBM),
+    (Space.HBM, Space.DM),
+    (Space.HBM, Space.HBM),
+)
+IoMap = dict[tuple[Space, Space], tuple[tuple[ShapeTemplate, ...], tuple[ShapeTemplate, ...]]]
+
+
+@dataclass(frozen=True, slots=True)
+class SliceWork:
+    m: Machine
+    sh: pr.ContractionShape
+    tm: TopoMode
+    tcut: AxisCut | None
+    topo: str
+    eff_c: int
+    n_io: tuple[int, int]
+    tag_io: tuple[bool, bool]
+    whbm: bool
+    dims: tuple[int, int, int, int]
+    nbs: tuple[int, int, int]
+    dts: tuple[str, str, str]
+    rest: int
+    qus: float
+    ptag: str
+    rskew: float = 1.0
+
+
+def build_io(w: SliceWork, cuts: fac.ContractionCuts, asl: int, oact: int, orun: int) -> IoMap:
+    _, mc, kc, nc = w.dims
+    ab, wb, ob = w.nbs
+    adt, wdt, odt = w.dts
+    wc = () if w.whbm else tuple(c for c in cuts.weight if c.level != "chip")
+    wsp, wsl = (Space.HBM, 512) if w.whbm else (Space.DM, asl)
+    wt = ShapeTemplate(wsp, wdt, (("K", kc), ("N", nc)), wc, wsl, 256, not w.whbm, wb)
+    pad = (ShapeTemplate(Space.DM, "bf16", (), (), asl, 256),) * max(0, w.n_io[0] - 2)
+    out: IoMap = {}
+    for asp, osp in SP_PAIRS:
+        ha, ho = asp == Space.HBM, osp == Space.HBM
+        ac, asl_a = (fac.chip_only(cuts.act), 512) if ha else (cuts.act, asl)
+        oc, osl, oru = (fac.chip_only(cuts.out), 512, 256) if ho else (cuts.out, oact, orun)
+        at = ShapeTemplate(asp, adt, (("Rows", mc), ("K", kc)), ac, asl_a, 256, False, ab)
+        ot = ShapeTemplate(osp, odt, (("Rows", mc), ("N", nc)), oc, osl, oru, False, ob)
+        ins: tuple[ShapeTemplate, ...] = (at, wt, *pad) if w.n_io[0] >= 2 else (at,)
+        out[(asp, osp)] = (ins, (ot,) * max(1, w.n_io[1]))
+    return out
 
 
 def pipe_cut(
@@ -130,6 +181,7 @@ def build_contraction_steps(
     tr: int,
     moe_pre: float = 0.0,
     moe_post: float = 0.0,
+    sync_sto: bool = False,
 ) -> StepChain:
     st_l: list[Step] = [Step("moe_compact", Engine.MAIN, moe_pre, (), (0,))] if moe_pre > 0 else []
     pre_d: tuple[int, ...] = (0,) if st_l else ()
@@ -146,8 +198,11 @@ def build_contraction_steps(
             st_l.append(Step(f"{nm}_body", Engine.DMA, du * f1, deps, port, 0, max(0, hb - b0)))
             bdy.append(len(st_l) - 1)
         st_l.append(Step("sto_trf", Engine.SUB, sub_u, tuple(pro), (1,)))
+        sto_i = len(st_l) - 1
         st_l.append(Step("mac_body", Engine.MAIN, mac_u * f1, tuple(pro), (0, 1)))
-        st_l.append(Step("mac_tail", Engine.MAIN, mac_u * f0, (*bdy, len(st_l) - 1), (0, 1)))
+        mb_i = len(st_l) - 1
+        tail_d = (*bdy, mb_i, sto_i) if sync_sto else (*bdy, mb_i)
+        st_l.append(Step("mac_tail", Engine.MAIN, mac_u * f0, tail_d, (0, 1)))
     else:
         dp: list[int] = list(pre_d)
         if wdb > 0:

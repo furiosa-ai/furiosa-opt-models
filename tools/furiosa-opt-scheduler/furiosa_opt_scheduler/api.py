@@ -25,6 +25,14 @@ from .search.proof.verify import verify_certificate
 from .search.proof.waits import verify_wait_elision
 from .search.solver.solve import solve_flat_exact, solve_hierarchical_exact
 from .search.space.ops import populate_all
+from .search.space.search_vars import (
+    OpSearchBinding as OpSearchBinding,
+    SearchAxis as SearchAxis,
+    SearchVarSpec as SearchVarSpec,
+    SixAxisProgramSpace as SixAxisProgramSpace,
+    describe_program_search_space,
+    six_axis_catalog as six_axis_catalog,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,3 +261,8 @@ def prove_interval_bounds(
     else:
         m = Machine(chips=solution.certificate.chips)
     return prove_certificate_interval(program, solution.certificate, m)
+
+
+def describe_search_space(program: Program, spec: SearchSpec | None = None) -> SixAxisProgramSpace:
+    """Return the six-axis hardware search variable catalog and per-op bindings for a Program."""
+    return describe_program_search_space(program, (spec or SearchSpec()).effective_machine())

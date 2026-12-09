@@ -102,9 +102,17 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
         return (TranslayoutOption("noop", topo, ()),)
 
     def one(
-        md: str, eng: Engine, us: float, hbm: int = 0, pcie: int = 0, pg: int = 0
+        md: str,
+        eng: Engine,
+        us: float,
+        hbm: int = 0,
+        pcie: int = 0,
+        pg: int = 0,
+        sw: bool = False,
     ) -> TranslayoutOption:
-        return TranslayoutOption(md, topo, (TimelineStep(md, eng, us, (), pcie, hbm),), pg)
+        return TranslayoutOption(
+            md, topo, (TimelineStep(md, eng, us, (), pcie, hbm, 0, -1, sw),), pg
+        )
 
     nb = max(src.nbytes, dst.nbytes)
     ps = max(m.flit_bytes, math.ceil(nb / max(1, dst.active_slices)))
@@ -168,9 +176,25 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
 
     if topo == FetchTopology.DMA_TRANSFER:
         if src.space == Space.HBM and dst.space == Space.DM:
+            pg = tensor_sram_pages(dst, m)
+            if 0 < nb <= 4096 and dst.active_slices >= 256:
+                ch = laws.small_broadcast_choice(m, nb, active_slices=dst.active_slices)
+                s_ld = TimelineStep("load_1sl", Engine.DMA, m.one_slice_load_us, (), 0, nb, pg)
+                s_bc = TimelineStep(
+                    "sub_bcast_256", Engine.SUB, ch.sub_bcast_us, (0,), 0, 0, pg, -1, True
+                )
+                return (
+                    TranslayoutOption("one_slice_sub_bcast", topo, (s_ld, s_bc), pg),
+                    one("tdma_broadcast", Engine.DMA, ch.tdma_us, nb, 0, pg),
+                )
             u = laws.gather(m, nb, trusted=True) if nb > 0 else 0.0
-            return (one("dma_gather", Engine.DMA, u, nb, 0, tensor_sram_pages(dst, m)),)
-        u = laws.store(m, nb, src.run_bytes, active_slices=src.active_slices) if nb > 0 else 0.0
+            return (one("dma_gather", Engine.DMA, u, nb, 0, pg),)
+        if nb > 0 and src.run_bytes == 128 and nb <= 131_072:
+            u = laws.strided_view_transfer_us(
+                m, nb, slice_stride_bytes=128, is_store=True
+            ).latency_us
+        else:
+            u = laws.store(m, nb, src.run_bytes, active_slices=src.active_slices) if nb > 0 else 0.0
         return (one("dma_store", Engine.DMA, u, nb),)
 
     u = (

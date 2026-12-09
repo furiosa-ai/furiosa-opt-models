@@ -5,10 +5,11 @@ from __future__ import annotations
 import math
 from typing import NamedTuple
 
-from ...ir.program import AxisCut, Engine, Op, OpRole, Program, Space, SsaError, TensorSpec
+from ...ir.program import Engine, Op, OpRole, Program, Space, SsaError, TensorSpec
 from ...machine import laws
 from ...machine.spec import Machine
 from .attend import attend_candidates
+from .collective import pcie_candidates
 from .contraction import contraction_candidates
 from .cuts import (
     CutCandidate,
@@ -21,7 +22,7 @@ from .cuts import (
 )
 from .fusion import build_io_cuts, detect_fusable_ops, infer_gdn_geom, ve_norm_candidates
 from .loop_fusion import add_loop_fused_candidates
-from .topology import TopoMap, detect_moe_topologies
+from .topology import detect_moe_topologies
 
 
 class DomainPack(NamedTuple):
@@ -112,40 +113,6 @@ def gdn_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...
     return tuple(res)
 
 
-def pcie_candidates(
-    op: Op, prog: Program, m: Machine, eff_c: int, tmap: TopoMap
-) -> tuple[CutCandidate, ...]:
-    ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
-    ip, pay = tuple(range(len(op.inputs))), max((t.nbytes for t in (*ins, *outs) if t), default=0)
-    ot, tms = (outs[0] if outs else None), tmap.op_modes.get(op.name)
-    comm = 4 if tms else (ot.comm_chips if (ot and ot.comm_chips is not None) else eff_c)
-    ck = str(op.attrs.get("collective", ""))
-    if tms:
-        specs: list[tuple[str, str, AxisCut | None]] = [(t.name, t.tag, t.cut) for t in tms]
-    elif comm >= 4:
-        specs = [("2xTP2", "2xtp2", None), ("TP4", "tp4", None), ("EP4", "ep4", None)]
-    else:
-        specs = [("2xTP2", "pair", None)]
-    res = []
-    for topo, tag, cut in specs:
-        for sp in (Space.HBM, Space.DM):
-            hbm = sp == Space.HBM
-            if not tms and ck in ("reduce_scatter", "all_gather") and comm >= 2:
-                inn = min(comm, m.pair_chips)
-                us = laws.chip_reduce(m, pay, inn, max(1, comm // inn), scatter=True)
-            elif comm >= 4:
-                us = laws.collective_topology_us(m, pay, topo, to_hbm=hbm)  # type: ignore[arg-type]
-            else:
-                us = laws.pcie_pair(m, pay) if hbm else laws.pcie_p2p(m, pay, to_hbm=False)
-            cn = f"pcie_{tag}_{sp.lower()}"
-            io = build_io_cuts(op, ins, outs, sp, cut, tmap.tagged_vids)
-            st = (Step(cn, Engine.COLLECTIVE, us, (), ip, pay),)
-            res.append(
-                make_candidate(cn, op, io.in_cuts, io.out_cuts, st, 1, 0.0, 0.0, 64, 1, cn, topo)
-            )
-    return tuple(res)
-
-
 def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...]:
     ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
     ip, nb = tuple(range(len(op.inputs))), max((t.nbytes for t in (*ins, *outs) if t), default=4096)
@@ -162,12 +129,25 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
             ),
         )
     if op.role == OpRole.GATHER:
-        us = laws.gather(m, nb) if nb > 0 else m.gather_start_us
+        us = (laws.gather(m, nb) + m.gather_issuer_hold_us) if nb > 0 else m.gather_start_us
+        out_b = outs[0].nbytes if (outs and outs[0]) else nb
         ic = tuple(make_tpl(t, Space.HBM) for t in ins)
         out_g = []
         for sp in (Space.HBM, Space.DM):
             oc = build_io_cuts(op, ins, outs, sp).out_cuts
-            st = (Step(f"gather_{sp.lower()}", Engine.DMA, us, (), ip, 0, nb),)
+            st_u = (
+                laws.store(m, out_b, 256, active_slices=512)
+                if (sp == Space.HBM and out_b > 0)
+                else 0.0
+            )
+            st = (
+                (
+                    Step("gather_hbm", Engine.DMA, us, (), ip, 0, nb),
+                    Step("gather_store", Engine.DMA, st_u, (0,), (), 0, out_b),
+                )
+                if st_u > 0.0
+                else (Step(f"gather_{sp.lower()}", Engine.DMA, us, (), ip, 0, nb),)
+            )
             out_g.append(
                 make_candidate(f"gather_{sp.lower()}", op, ic, oc, st, 1 if sp == Space.HBM else 2)
             )

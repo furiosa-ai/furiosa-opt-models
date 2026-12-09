@@ -154,7 +154,7 @@ def moe_row_block_law(
     sk = max(1.0, float(routing_skew)) if gl > 1 else 1.0
     if lockstep <= 1 or gl <= 1:
         er, mw = min(ml, tr), max(1, math.ceil(ml / max(1, min(ml, tr))))
-        pad = ((mw * er) / max(1, ml) if er < tr else 1.0) * sk
+        pad = ((mw * er) / max(1, ml)) if gl <= 1 else sk
         rm_s = 1.0 + (sk - 1.0) * (1.0 if tr < ml * sk else 0.5)
         return RowBlockSpec(er, mw, pad, (float(mw) if stat == "act" else 1.0) * rm_s)
     ql, qr = min(gl, lockstep), min(gl, lockstep) * ml

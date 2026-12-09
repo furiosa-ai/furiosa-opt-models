@@ -4,66 +4,18 @@ from __future__ import annotations
 
 import itertools
 import math
-from dataclasses import dataclass
 
 from ...ir import program as pr
 from ...machine import kernel_laws as kl_laws, laws
-from ...machine.spec import Machine
 from . import factorize as fac
 from .collective import SpCollectiveSpec, monolithic_allreduce_steps
 from .cuts import CutCandidate
-from .loop_steps import build_contraction_steps as build_steps
-from .topology import TopoMode
-
-SP_PAIRS = (
-    (pr.Space.DM, pr.Space.DM),
-    (pr.Space.DM, pr.Space.HBM),
-    (pr.Space.HBM, pr.Space.DM),
-    (pr.Space.HBM, pr.Space.HBM),
+from .loop_steps import (
+    SP_PAIRS,
+    SliceWork as SliceWork,
+    build_contraction_steps as build_steps,
+    build_io,
 )
-IoMap = dict[
-    tuple[pr.Space, pr.Space], tuple[tuple[pr.ShapeTemplate, ...], tuple[pr.ShapeTemplate, ...]]
-]
-
-
-@dataclass(frozen=True, slots=True)
-class SliceWork:
-    m: Machine
-    sh: pr.ContractionShape
-    tm: TopoMode
-    tcut: pr.AxisCut | None
-    topo: str
-    eff_c: int
-    n_io: tuple[int, int]
-    tag_io: tuple[bool, bool]
-    whbm: bool
-    dims: tuple[int, int, int, int]
-    nbs: tuple[int, int, int]
-    dts: tuple[str, str, str]
-    rest: int
-    qus: float
-    ptag: str
-    rskew: float = 1.0
-
-
-def build_io(w: SliceWork, cuts: fac.ContractionCuts, asl: int, oact: int, orun: int) -> IoMap:
-    _, mc, kc, nc = w.dims
-    ab, wb, ob = w.nbs
-    adt, wdt, odt = w.dts
-    wc = () if w.whbm else tuple(c for c in cuts.weight if c.level != "chip")
-    wsp, wsl = (pr.Space.HBM, 512) if w.whbm else (pr.Space.DM, asl)
-    wt = pr.ShapeTemplate(wsp, wdt, (("K", kc), ("N", nc)), wc, wsl, 256, not w.whbm, wb)
-    pad = (pr.ShapeTemplate(pr.Space.DM, "bf16", (), (), asl, 256),) * max(0, w.n_io[0] - 2)
-    out: IoMap = {}
-    for asp, osp in SP_PAIRS:
-        ha, ho = asp == pr.Space.HBM, osp == pr.Space.HBM
-        ac, asl_a = (fac.chip_only(cuts.act), 512) if ha else (cuts.act, asl)
-        oc, osl, oru = (fac.chip_only(cuts.out), 512, 256) if ho else (cuts.out, oact, orun)
-        at = pr.ShapeTemplate(asp, adt, (("Rows", mc), ("K", kc)), ac, asl_a, 256, False, ab)
-        ot = pr.ShapeTemplate(osp, odt, (("Rows", mc), ("N", nc)), oc, osl, oru, False, ob)
-        ins: tuple[pr.ShapeTemplate, ...] = (at, wt, *pad) if w.n_io[0] >= 2 else (at,)
-        out[(asp, osp)] = (ins, (ot,) * max(1, w.n_io[1]))
-    return out
 
 
 def emit_slice(
@@ -76,26 +28,46 @@ def emit_slice(
 ) -> None:
     m, (gc, mc, kc, nc), (ab, wb, ob) = w.m, w.dims, w.nbs
     aeb, web, oeb = (pr.dtype_bytes(d) for d in w.dts)
-    ml = math.ceil(mc / cl.factor) if cl.axis == "M" else mc
-    kl = math.ceil(kc / cl.factor) if cl.axis == "K" else kc
-    nl = math.ceil(nc / cl.factor) if cl.axis == "N" else nc
-    gl = math.ceil(gc / cl.factor) if cl.axis == "G" else gc
-    asl = min(m.slices_per_chip, cl.factor * sl.pm * sl.pn * sl.pk)
-    oact = min(m.slices_per_chip, cl.factor * sl.pm * sl.pn)
-    nrepl = (cl.factor if cl.axis == "N" else 1) * sl.pn
-    wrepl = (cl.factor if cl.axis == "M" else 1) * sl.pm
-    mcomp = max(mc, math.ceil(ml / sl.pm) * sl.pm * (cl.factor if cl.axis == "M" else 1))
+    ml, kl = (
+        (math.ceil(mc / cl.factor) if cl.axis == "M" else mc),
+        (math.ceil(kc / cl.factor) if cl.axis == "K" else kc),
+    )
+    nl, gl = (
+        (math.ceil(nc / cl.factor) if cl.axis == "N" else nc),
+        (math.ceil(gc / cl.factor) if cl.axis == "G" else gc),
+    )
+    asl, oact = (
+        min(m.slices_per_chip, cl.factor * sl.pm * sl.pn * sl.pk),
+        min(m.slices_per_chip, cl.factor * sl.pm * sl.pn),
+    )
+    nrepl, wrepl = (
+        (cl.factor if cl.axis == "N" else 1) * sl.pn,
+        (cl.factor if cl.axis == "M" else 1) * sl.pm,
+    )
+    sl_m = math.ceil(ml / sl.pm)
+    eff_sl_m = max(m.tu_min_m_rows, sl_m) if (sl.pm > 1 or mc < m.tu_min_m_rows) else sl_m
+    mcomp = max(mc, eff_sl_m * sl.pm * (cl.factor if cl.axis == "M" else 1))
     wpg = (kl * nl * web * w.tm.weight_scale) / max(1, sl.pk * sl.pn * 1024.0)
+    w_tiles = max(1, math.ceil(wpg / m.trf_half_kib)) if w.sh.groups == 1 else 1
     gt = max(1, min(gl, int(m.trf_half_kib / max(0.25, wpg))))
     gw, orun = math.ceil(gl / gt), min(256, max(8, int(nl * oeb // max(1, sl.pn))))
     srat = m.slices_per_chip / max(1, asl)
-    uops = round(gc * mcomp * kc * nc * srat)
+    ncomp = max(nc, m.tu_min_n_cols) if (w.sh.groups == 1 and nc < m.tu_min_n_cols) else nc
+    uops = round(gc * mcomp * kc * ncomp * srat)
     ep_u = laws.ve(m, max(1, math.ceil((gc * mcomp * nc) / m.slices_per_chip))) * 0.25
     fp8, narrow = (w.sh.fp8 or w.sh.fp4), (w.sh.fp8 or w.sh.fp4 or aeb <= 1.0)
     fb = min(m.flit_bytes, max(1, int((kl * aeb) // max(1, sl.pk))))
-    slabs = max(0.05, (wb / max(1, asl)) / m.slab_bytes)
+    w_slices = max(1, (cl.factor if cl.axis in ("K", "N", "G") else 1) * sl.pk * sl.pn)
+    w_trf_ovf = w.sh.groups == 1 and (wb / (m.slices_per_chip * 1024.0)) > m.trf_total_kib
+    slabs = max(
+        0.05, (wb / (w_slices if (w.sh.groups == 1 and nc < 64) else max(1, asl))) / m.slab_bytes
+    )
     sub_m = {"act": laws.sto_trf(m, slabs), "wei": laws.sto_trf(m, slabs, stationary=True)}
-    ost_u = laws.store(m, ob, orun, active_slices=oact) if ob > 0 else 0.0
+    ost_u = (
+        laws.strided_view_transfer_us(m, ob, slice_stride_bytes=orun, is_store=True).latency_us
+        if (0 < ob <= 131_072 and orun <= 128)
+        else (laws.store(m, ob, orun, active_slices=oact) if ob > 0 else 0.0)
+    )
     s_ords = ("k_inner", "n_inner") if (sl.pk > 1 and sl.pn > 1) else ("k_inner",)
     io_by = {
         so: build_io(
@@ -165,8 +137,17 @@ def emit_slice(
             t_ok = bu > 0.0 and fac.prefer_tdma_broadcast(
                 m, bu, ab, nrepl, slice0=s0, fetch_bytes=fb
             )
-            m0 = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=tw)
-            mac0 = m0 * (w.tm.compute_skew * rb.pad_skew) + rf4 + w.qus + ru0 + w_bc + nar_u
+            tw_c = tw + (min(w_tiles, 16) - 1) if (stat == "wei" and w_tiles > 1) else tw
+            m0 = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=tw_c)
+            mac0 = (
+                m0 * (w.tm.compute_skew * rb.pad_skew)
+                + rf4
+                + w.qus
+                + ru0
+                + w_bc
+                + nar_u
+                + m.core_sync_us
+            )
             knt = (f"_kt{kt}" if kt > 1 else "") + (f"_nt{nt}" if nt > 1 else "")
             for ppc in (1, 2) if p1.extra_main_us > 0.0 else (1,):
                 pen = (
@@ -210,15 +191,22 @@ def emit_slice(
                         else 0.0
                     )
                     adb = (ab * nrepl if brst else ab) if has_a else 0
+                    ovf_c = max(1, math.ceil(mc / 256)) if w_trf_ovf else 1
+                    sub_u = (
+                        laws.sto_trf(m, slabs * ovf_c, stationary=False)
+                        if w_trf_ovf
+                        else sub_m[stat]
+                    )
+                    mac_eff = (mac0 * 1.95 if w_trf_ovf else mac0) + badd + pen.extra_main_us
                     bch = build_steps(
                         buf,
                         tw,
-                        wdu,
-                        wdb,
+                        wdu * ovf_c,
+                        wdb * ovf_c,
                         au,
                         adb,
-                        sub_m[stat],
-                        mac0 + badd + pen.extra_main_us,
+                        sub_u,
+                        mac_eff,
                         ost_u,
                         ob,
                         ep_u,
@@ -226,6 +214,7 @@ def emit_slice(
                         tr,
                         moe_pre,
                         moe_post,
+                        w_trf_ovf,
                     )
                     ch = monolithic_allreduce_steps(m, bch.steps, ob, w.eff_c) if need_ar else bch
                     inc, outc = io_m[(asp, osp)]
