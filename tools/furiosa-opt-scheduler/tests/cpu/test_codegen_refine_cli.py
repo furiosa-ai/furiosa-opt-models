@@ -21,7 +21,12 @@ from furiosa_opt_scheduler.ir.program import (
     SsaError,
     TensorSpec,
 )
-from furiosa_opt_scheduler.search.codegen.emit import emit_contraction_table, parse_rust_config
+from furiosa_opt_scheduler.search.codegen.emit import (
+    emit_contraction_table,
+    emit_generated_rust,
+    parse_generated_rust,
+    parse_rust_config,
+)
 from furiosa_opt_scheduler.search.codegen.refine import RefinementVerdict
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
@@ -197,7 +202,120 @@ def test_cli_six_verbs_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[
 
     assert cli_main(["refine", visa, "--edited", str(rust_p), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["verdict"] == "already_optimal"
-
-    # Ensure load() handles both fixtures via Source.
     assert isinstance(load(Source(Path(visa))), Program)
     assert solve(load(Source(Path(visa))), SearchSpec()).verdict.verified  # type: ignore[arg-type]
+
+
+def test_generated_rust_roundtrip_rot_b3_chain_op_order_and_edge_bridges() -> None:
+    """Bidirectional @generated Rust round-trips ContractionSpec, rot_b3, OP_ORDER, and edges."""
+    from furiosa_opt_scheduler.machine.spec import Machine
+    from furiosa_opt_scheduler.search.space.ops import populate_all
+
+    rows = 512
+    sh_a = ContractionShape(rows, 4096, 8192, fp8=True)
+    sh_b = ContractionShape(rows, 8192, 4096, fp8=True)
+    ts = {
+        0: TensorSpec(
+            0, "x", Space.DM, "bf16", FrozenMapping({"Rows": rows, "K": 4096}), rows * 8192
+        ),
+        1: TensorSpec(
+            1,
+            "w_oa",
+            Space.HBM,
+            "fp8",
+            FrozenMapping({"K": 4096, "N": 8192}),
+            4096 * 8192,
+            weight_bytes=4096 * 8192,
+            fp8=True,
+        ),
+        2: TensorSpec(
+            2,
+            "mid",
+            Space.DM,
+            "fp8",
+            FrozenMapping({"Rows": rows, "Mid": 8192}),
+            rows * 8192,
+            contraction=sh_a,
+            fp8=True,
+        ),
+        3: TensorSpec(
+            3,
+            "w_ob",
+            Space.HBM,
+            "fp8",
+            FrozenMapping({"K": 8192, "N": 4096}),
+            8192 * 4096,
+            weight_bytes=8192 * 4096,
+            fp8=True,
+        ),
+        4: TensorSpec(
+            4,
+            "y",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"Rows": rows, "Hidden": 4096}),
+            rows * 8192,
+            contraction=sh_b,
+        ),
+        5: TensorSpec(
+            5, "side_in", Space.DM, "bf16", FrozenMapping({"Rows": rows, "H": 4096}), rows * 8192
+        ),
+        6: TensorSpec(
+            6, "side_out", Space.DM, "bf16", FrozenMapping({"Rows": rows, "H": 4096}), rows * 8192
+        ),
+    }
+    ops = (
+        Op("a_oa", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh_a),
+        Op("a_ob", "mm", OpRole.PROJ, (2, 3), (4,), shape=sh_b),
+        Op("side_norm", "norm", OpRole.NORM, (5,), (6,)),
+    )
+    prog = Program("chain_rt", (0, 1, 3, 5), (4, 6), ops, FrozenMapping(ts))
+    m = Machine()
+    sol = solve(prog, SearchSpec(machine=m))
+    assert sol.verdict.verified
+
+    pack = populate_all(prog, m)
+    rot_a = next(c for c in pack.raw["a_oa"] if c.loop_mode == "rotated_pipe")
+    rot_b = next(c for c in pack.raw["a_ob"] if c.loop_mode == "rotated_pipe")
+    chosen = {"a_oa": rot_a.name, "a_ob": rot_b.name, "side_norm": sol.chosen["side_norm"]}
+    order = ("side_norm", "a_oa", "a_ob")
+    edges = {"a_ob:0": "noop"}
+
+    rust_txt = emit_generated_rust(prog, chosen, pack.raw, op_order=order, edge_bridges=edges)
+    assert "pub struct ContractionSpec" in rust_txt
+    assert "pub struct ChainSchedule" in rust_txt
+    assert "pub const OP_ORDER: &[&str]" in rust_txt
+    assert "pub const EDGE_TRANSLAYOUTS: &[(&str, &str)]" in rust_txt
+
+    parsed = parse_generated_rust(rust_txt)
+    assert parsed.op_order == order
+    assert parsed.edge_bridges.to_dict() == edges
+    assert len(parsed.contractions) == 2
+    assert {s.op for s in parsed.contractions} == {"a_oa", "a_ob"}
+    assert all(s.loop_mode == "rotated_pipe" and s.buf == 3 for s in parsed.contractions)
+    assert len(parsed.chains) == 1
+    assert parsed.chains[0].mode == "rot_b3"
+    assert parsed.chains[0].buf == 3
+    assert tuple(parsed.chains[0].ops) == ("a_oa", "a_ob")
+
+    ref_ok = refine(
+        prog,
+        chosen,
+        rust_txt,
+        SearchSpec(machine=m),
+        baseline_op_order=order,
+        baseline_edge_bridges=edges,
+    )
+    assert ref_ok.verdict == RefinementVerdict.ALREADY_OPTIMAL
+
+    bad_ord = rust_txt.replace('"a_oa",\n    "a_ob",', '"a_ob",\n    "a_oa",')
+    ref_bad = refine(
+        prog,
+        chosen,
+        bad_ord,
+        SearchSpec(machine=m),
+        baseline_op_order=order,
+        baseline_edge_bridges=edges,
+    )
+    assert ref_bad.verdict == RefinementVerdict.OVER_CONSTRAINED
+    assert any("non-topological" in g for g in ref_bad.violated_guards)

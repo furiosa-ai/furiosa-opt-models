@@ -9,7 +9,8 @@ from ...ir.program import Program, SsaError, StrEnum
 from ...machine.spec import Machine
 from ..proof.replay import replay_program_primal
 from ..space.cuts import CutCandidate
-from .emit import ParsedEdit, parse_rust_config
+from .emit import ParsedEdit
+from .parse import parse_generated_rust
 
 
 class RefinementVerdict(StrEnum):
@@ -67,12 +68,26 @@ def classify_counterexample(
     edited_config_text: str,
     domains: Mapping[str, Sequence[CutCandidate]],
     machine: Machine,
+    *,
+    baseline_op_order: Sequence[str] | None = None,
+    baseline_edge_bridges: Mapping[str, str] | None = None,
 ) -> Refinement:
-    edits = parse_rust_config(edited_config_text)
+    parsed = parse_generated_rust(edited_config_text)
+    edits = parsed.edits
     known = {op.name for op in program.all_ops()}
     if unk := [e.op_name for e in edits if e.op_name not in known]:
         raise SsaError(f"edited config references unknown op(s): {', '.join(unk)}")
-    base_res = replay_program_primal(program, baseline_chosen, domains, machine)
+    for ch in parsed.chains:
+        if unk_c := [nm for nm in ch.ops if nm not in known]:
+            raise SsaError(f"chain {ch.mode!r} references unknown op(s): {', '.join(unk_c)}")
+    base_res = replay_program_primal(
+        program,
+        baseline_chosen,
+        domains,
+        machine,
+        op_order=baseline_op_order,
+        edge_bridges=baseline_edge_bridges,
+    )
     if base_res.timeline is None or base_res.errors:
         raise SsaError(f"baseline schedule is illegal: {'; '.join(base_res.errors)}")
     base_us = base_res.timeline.makespan_us
@@ -110,7 +125,21 @@ def classify_counterexample(
         return Refinement(
             RefinementVerdict.MISSING_COVERAGE, base_us, None, chg, (), tuple(missing), msg
         )
-    edit_res = replay_program_primal(program, merged, domains, machine)
+    ed_order = parsed.op_order if parsed.op_order is not None else baseline_op_order
+    raw_edges = parsed.edge_bridges or baseline_edge_bridges
+    if raw_edges and changed:
+        chg_set = set(changed)
+        ed_edges: Mapping[str, str] | None = {
+            ek: md
+            for ek, md in raw_edges.items()
+            if ek.rsplit(":", 1)[0] not in chg_set
+            or (baseline_edge_bridges is not None and baseline_edge_bridges.get(ek) != md)
+        }
+    else:
+        ed_edges = raw_edges
+    edit_res = replay_program_primal(
+        program, merged, domains, machine, op_order=ed_order, edge_bridges=ed_edges
+    )
     if edit_res.timeline is None or edit_res.errors:
         msg = "Edited schedule violates a whole-program SRAM/fetch/carry guard."
         return Refinement(

@@ -1,33 +1,82 @@
-"""Editable @generated Rust mapping config and contraction table emitter + strict parser."""
+"""Editable @generated Rust mapping config and multi-op schedule emitter."""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 
-from ...ir.program import OpRole, Program, SsaError
+from ...ir.program import OpRole, Program
 from ..space.cuts import CutCandidate
+from ..space.loop_fusion import detect_tile_chains
+from .parse import (
+    ChainSchedule as ChainSchedule,
+    ContractionSpec as ContractionSpec,
+    ParsedEdit as ParsedEdit,
+    ParsedSchedule as ParsedSchedule,
+    parse_generated_rust as parse_generated_rust,
+    parse_rust_config as parse_rust_config,
+)
 
-MOD_RE = re.compile(r"pub\s+mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}", re.DOTALL)
-CONST_RE = re.compile(r"pub\s+const\s+([A-Z0-9_]+)\s*:\s*[^=]+=\s*([^;]+);")
-REQ_KEYS = ("OP", "CANDIDATE", "TILE_ROWS", "BUFFERING", "SRAM_PAGES", "TRF_KIB", "VRF_KIB")
-
-
-@dataclass(frozen=True, slots=True)
-class ParsedEdit:
-    op_name: str
-    candidate: str
-    tile_rows: int
-    buffering: int
-    sram_pages: int
-    trf_kib: float
-    vrf_kib: float
+PM_RE = re.compile(r"_pm(\d+)_")
+PK_RE = re.compile(r"_k(\d+)_")
+PN_RE = re.compile(r"_n(\d+)(?:_|$)")
+KT_RE = re.compile(r"_kt(\d+)")
+NT_RE = re.compile(r"_nt(\d+)")
 
 
 def rust_ident(name: str) -> str:
-    clean = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    clean = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_").lower()
     return f"op_{clean}" if (not clean or clean[0].isdigit()) else clean
+
+
+def match_int(pat: re.Pattern[str], text: str, default: int = 1) -> int:
+    m = pat.search(text)
+    return int(m.group(1)) if m else default
+
+
+def contraction_spec_of(op_name: str, cand: CutCandidate) -> ContractionSpec:
+    nm = cand.name
+    return ContractionSpec(
+        op=op_name,
+        pm=match_int(PM_RE, nm),
+        pk=match_int(PK_RE, nm),
+        pn=match_int(PN_RE, nm),
+        slice_order="n_inner" if "_ni_" in nm else "k_inner",
+        tr=cand.tile_rows,
+        k_tile=match_int(KT_RE, nm),
+        n_tile=match_int(NT_RE, nm),
+        buf=cand.buffering,
+        stat="act" if nm.startswith("act_") else "wei",
+        loop_mode=cand.loop_mode,
+    )
+
+
+def detect_active_chains(
+    program: Program,
+    chosen: Mapping[str, str],
+    by_op: Mapping[str, Mapping[str, CutCandidate]],
+) -> list[ChainSchedule]:
+    act = {op.name for op in program.active_ops()}
+    out: list[ChainSchedule] = []
+    seen: set[tuple[str, ...]] = set()
+    for ch in detect_tile_chains(program):
+        names = tuple(o.name for o in ch)
+        if names in seen or not all(nm in act for nm in names):
+            continue
+        cs = [by_op.get(nm, {}).get(chosen.get(nm, "")) for nm in names]
+        if any(c is None for c in cs):
+            continue
+        modes = {c.loop_mode for c in cs if c is not None}
+        if len(modes) != 1:
+            continue
+        lm = next(iter(modes))
+        if lm not in ("rotated_pipe", "tile_fused"):
+            continue
+        buf = max(c.buffering for c in cs if c is not None)
+        tag = f"rot_b{buf}" if lm == "rotated_pipe" else f"tfuse_b{buf}"
+        seen.add(names)
+        out.append(ChainSchedule(mode=tag, buf=buf, ops=names))
+    return out
 
 
 def emit_rust_config(
@@ -61,6 +110,89 @@ def emit_rust_config(
     return "\n".join(lines)
 
 
+def emit_generated_rust(
+    program: Program,
+    chosen: Mapping[str, str],
+    domains: Mapping[str, Sequence[CutCandidate]],
+    *,
+    op_order: Sequence[str] | None = None,
+    edge_bridges: Mapping[str, str] | None = None,
+) -> str:
+    by_op = {op: {c.name: c for c in cs} for op, cs in domains.items()}
+    base = emit_rust_config(program, chosen, domains).rstrip("\n")
+    act_ops = list(dict.fromkeys(op.name for op in program.active_ops()))
+    act_set = set(act_ops)
+    order = [nm for nm in op_order if nm in act_set] if op_order else act_ops
+    if len(order) != len(act_ops):
+        order = act_ops
+    edges = sorted(
+        (ek, md) for ek, md in (edge_bridges or {}).items() if ek.rsplit(":", 1)[0] in act_set
+    )
+    chains = detect_active_chains(program, chosen, by_op)
+    specs: list[ContractionSpec] = []
+    seen_p: set[str] = set()
+    for op in program.active_ops():
+        if op.role != OpRole.PROJ or op.shape is None or op.name in seen_p:
+            continue
+        if (cand := by_op.get(op.name, {}).get(chosen.get(op.name, ""))) is None:
+            continue
+        seen_p.add(op.name)
+        specs.append(contraction_spec_of(op.name, cand))
+    lines = [
+        base,
+        "",
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
+        "pub struct ContractionSpec {",
+        "    pub op: &'static str,",
+        "    pub pm: usize,",
+        "    pub pk: usize,",
+        "    pub pn: usize,",
+        "    pub slice_order: &'static str,",
+        "    pub tr: usize,",
+        "    pub k_tile: usize,",
+        "    pub n_tile: usize,",
+        "    pub buf: usize,",
+        "    pub stat: &'static str,",
+        "    pub loop_mode: &'static str,",
+        "}",
+        "",
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
+        "pub struct ChainSchedule {",
+        "    pub mode: &'static str,",
+        "    pub buf: usize,",
+        "    pub ops: &'static [&'static str],",
+        "}",
+        "",
+        "pub const OP_ORDER: &[&str] = &[",
+        *(f'    "{nm}",' for nm in order),
+        "];",
+        "",
+        "pub const EDGE_TRANSLAYOUTS: &[(&str, &str)] = &[",
+        *(f'    ("{ek}", "{md}"),' for ek, md in edges),
+        "];",
+        "",
+        "pub const CHAIN_SCHEDULES: &[ChainSchedule] = &[",
+        *(
+            f'    ChainSchedule {{ mode: "{ch.mode}", buf: {ch.buf}, ops: &['
+            + ", ".join(f'"{nm}"' for nm in ch.ops)
+            + "] },"
+            for ch in chains
+        ),
+        "];",
+        "",
+        "pub const CONTRACTION_SPECS: &[ContractionSpec] = &[",
+        *(
+            f'    ContractionSpec {{ op: "{s.op}", pm: {s.pm}, pk: {s.pk}, pn: {s.pn}, '
+            f'slice_order: "{s.slice_order}", tr: {s.tr}, k_tile: {s.k_tile}, '
+            f'n_tile: {s.n_tile}, buf: {s.buf}, stat: "{s.stat}", loop_mode: "{s.loop_mode}" }},'
+            for s in specs
+        ),
+        "];",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def emit_contraction_table(
     program: Program, chosen: Mapping[str, str], domains: Mapping[str, Sequence[CutCandidate]]
 ) -> str:
@@ -89,54 +221,3 @@ def emit_contraction_table(
         )
         lines.append(entry)
     return "\n".join([*lines, "];"]) + "\n"
-
-
-def parse_rust_config(text: str) -> tuple[ParsedEdit, ...]:
-    if not text or not text.strip():
-        raise SsaError("empty mapping config")
-    blocks = list(MOD_RE.finditer(text))
-    if not blocks:
-        raise SsaError("mapping config contains no `pub mod` entries")
-
-    def p_str(raw: str, k: str) -> str:
-        s = raw.strip()
-        if len(s) < 2 or not (s.startswith('"') and s.endswith('"')) or not s[1:-1]:
-            raise SsaError(f"expected non-empty quoted string literal for {k}, got {raw!r}")
-        return s[1:-1]
-
-    def p_int(raw: str, k: str) -> int:
-        s = raw.strip().replace("_", "")
-        if not re.fullmatch(r"-?\d+", s):
-            raise SsaError(f"expected integer literal for {k}, got {raw!r}")
-        return int(s)
-
-    def p_flt(raw: str, k: str) -> float:
-        try:
-            v = float(raw.strip().replace("_", ""))
-        except ValueError as exc:
-            raise SsaError(f"expected float literal for {k}, got {raw!r}") from exc
-        if not (-1e300 < v < 1e300):
-            raise SsaError(f"non-finite float literal for {k}")
-        return v
-
-    edits, seen = [], set()
-    for blk in blocks:
-        mod_nm, kv = blk.group(1), {}
-        for m in CONST_RE.finditer(blk.group(2)):
-            if m.group(1) in kv:
-                raise SsaError(f"duplicate or conflicting constant {m.group(1)} in mod {mod_nm}")
-            kv[m.group(1)] = m.group(2).strip()
-        if miss := [k for k in REQ_KEYS if k not in kv]:
-            raise SsaError(f"mod {mod_nm} missing required constants: {', '.join(miss)}")
-        op_nm = p_str(kv["OP"], "OP")
-        if op_nm in seen:
-            raise SsaError(f"duplicate OP entry {op_nm!r} in mapping config")
-        seen.add(op_nm)
-        args = (op_nm, p_str(kv["CANDIDATE"], "CANDIDATE"), p_int(kv["TILE_ROWS"], "TILE_ROWS"))
-        nums = (p_int(kv["BUFFERING"], "BUFFERING"), p_int(kv["SRAM_PAGES"], "SRAM_PAGES"))
-        edits.append(
-            ParsedEdit(
-                *args, *nums, p_flt(kv["TRF_KIB"], "TRF_KIB"), p_flt(kv["VRF_KIB"], "VRF_KIB")
-            )
-        )
-    return tuple(edits)

@@ -42,6 +42,7 @@ class SliceWork:
     rest: int
     qus: float
     ptag: str
+    rskew: float = 1.0
 
 
 def build_io(w: SliceWork, cuts: fac.ContractionCuts, asl: int, oact: int, orun: int) -> IoMap:
@@ -104,7 +105,7 @@ def emit_slice(
     need_ar, tp = (w.eff_c >= 2 and w.tcut is None and w.tm.tag == "tp_k"), (w.topo or w.tm.tag)
     for so, topt, stat, buf in itertools.product(s_ords, tlocks, ("act", "wei"), (1, 2)):
         tr, lk = topt.tile_rows, topt.lockstep
-        rb = fac.moe_row_block_law(ml, gl, tr, stat, lockstep=lk)
+        rb = fac.moe_row_block_law(ml, gl, tr, stat, lockstep=lk, routing_skew=w.rskew)
         btw = math.ceil(gl / min(gl, lk)) * rb.m_waves if lk > 1 else rb.m_waves * gw
         if buf == 2 and btw < 2:
             continue

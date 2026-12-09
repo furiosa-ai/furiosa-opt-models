@@ -77,6 +77,7 @@ def cached_contractions(
     tag_io: tuple[bool, bool],
     mixed: bool,
     rprec: tuple[str, ...] | None,
+    rskew: float = 1.0,
 ) -> tuple[CutCandidate, ...]:
     attrs: dict[str, object] = {}
     if mixed:
@@ -153,6 +154,7 @@ def cached_contractions(
             round(rest0 * tm.restore_scale),
             qu,
             pm.tag,
+            rskew,
         )
         for cl in cl_opts:
             if {"M": mc, "K": kc, "N": nc, "G": gc}[cl.axis] < cl.factor:
@@ -197,6 +199,8 @@ def contraction_candidates(
     )
     rprec = tuple(str(x) for x in rp) if isinstance(rp, (list, tuple)) else None
     mixed = bool(op.attrs.get("allow_mixed_precision", False))
+    raw_sk = op.attrs.get("routing_skew", 1.0)
+    rskew = max(1.0, float(raw_sk)) if isinstance(raw_sk, (int, float)) else 1.0
     n_io = (len(op.inputs), len(op.outputs))
     base = cached_contractions(
         shape,
@@ -211,5 +215,6 @@ def contraction_candidates(
         tio,
         mixed,
         rprec,
+        rskew,
     )
     return tuple(replace(c, op_name=op.name) for c in base)

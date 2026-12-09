@@ -15,7 +15,7 @@ from .ir.rlir import RlirAudit, RlirGraph, audit_rlir, load_rlir
 from .ir.trace import TraceData
 from .ir.visa import load_program
 from .machine.spec import Machine
-from .search.codegen.emit import emit_contraction_table, emit_rust_config
+from .search.codegen.emit import emit_contraction_table, emit_generated_rust
 from .search.codegen.refine import Refinement, classify_counterexample
 from .search.proof.cert import HierarchicalCertificate, ProofCertificate, Verdict, WaitVerdict
 from .search.proof.interval import prove_certificate_interval
@@ -152,7 +152,13 @@ def solve(program: Program, spec: SearchSpec | None = None) -> Solution:
         order_mode=s.order_mode,
     )
     verdict = verify_certificate(program, cert, pack.pruned, m, raw_domains=pack.raw)
-    rust = emit_rust_config(program, cert.chosen, pack.pruned)
+    rust = emit_generated_rust(
+        program,
+        cert.chosen,
+        pack.pruned,
+        op_order=cert.op_order,
+        edge_bridges=cert.edge_bridges,
+    )
     tbl = emit_contraction_table(program, cert.chosen, pack.pruned)
     return Solution(
         program.name,
@@ -215,10 +221,21 @@ def refine(
     baseline_chosen: Mapping[str, str],
     edited_config: str,
     spec: SearchSpec | None = None,
+    *,
+    baseline_op_order: tuple[str, ...] | None = None,
+    baseline_edge_bridges: Mapping[str, str] | None = None,
 ) -> Refinement:
     m = (spec or SearchSpec()).effective_machine()
     raw = populate_all(program, m, chips=m.chips).raw
-    return classify_counterexample(program, baseline_chosen, edited_config, raw, m)
+    return classify_counterexample(
+        program,
+        baseline_chosen,
+        edited_config,
+        raw,
+        m,
+        baseline_op_order=baseline_op_order,
+        baseline_edge_bridges=baseline_edge_bridges,
+    )
 
 
 def prove_interval_bounds(

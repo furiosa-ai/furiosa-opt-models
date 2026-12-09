@@ -84,7 +84,7 @@ def load_visa_json(data: Mapping[str, Any]) -> pr.Program:
 
 def serialize_node(n: pr.Node) -> dict[str, Any]:
     if isinstance(n, pr.Op):
-        return dict(
+        d: dict[str, Any] = dict(
             kind="op",
             op=n.op_type,
             module_path=n.name,
@@ -92,6 +92,9 @@ def serialize_node(n: pr.Node) -> dict[str, Any]:
             outputs=list(n.outputs),
             role=str(n.role),
         )
+        if n.attrs:
+            d["attrs"] = n.attrs.to_dict()
+        return d
     if isinstance(n, pr.Fold):
         return dict(
             kind="each",

@@ -131,3 +131,68 @@ def test_moe_roww_256_vs_512_quartet_skew_tradeoff() -> None:
     if c256:
         assert min(c.cp_us() for c in c512) < min(c.cp_us() for c in c256)
     assert solve(prog, SearchSpec(machine=m)).verdict.verified
+
+
+def test_moe_routing_skew_increases_lockstep_pad_restore_and_cost() -> None:
+    """Empirical routing_skew > 1.0 strictly prices lockstep E4/E8 heavy-tail pad and restores."""
+    rb_uni = moe_row_block_law(128, 64, 256, "wei", lockstep=4, routing_skew=1.0)
+    rb_skw = moe_row_block_law(128, 64, 256, "wei", lockstep=4, routing_skew=1.24)
+    assert rb_skw.pad_skew > rb_uni.pad_skew * 1.2
+    assert rb_skw.restore_mult > rb_uni.restore_mult
+    assert rb_skw.m_waves >= rb_uni.m_waves
+
+    m = Machine()
+    sh = ContractionShape(m=128, k=4096, n=2048, groups=64, fp4=True)
+    ts = {
+        0: TensorSpec(
+            0, "a", Space.HBM, "bf16", FrozenMapping({"Rows": 8192, "K": 4096}), 8192 * 4096 * 2
+        ),
+        1: TensorSpec(
+            1,
+            "w",
+            Space.HBM,
+            "fp4",
+            FrozenMapping({"G": 64, "K": 4096, "N": 2048}),
+            64 * 4096 * 1024,
+            weight_bytes=64 * 4096 * 1024,
+            fp4=True,
+        ),
+        2: TensorSpec(
+            2,
+            "y",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"Rows": 8192, "N": 2048}),
+            8192 * 2048 * 2,
+            contraction=sh,
+            restore_elems=64 * 4096 * 2048,
+        ),
+    }
+    p_uni = Program(
+        "moe_uni",
+        (0, 1),
+        (2,),
+        (Op("moe_gu", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh),),
+        FrozenMapping(ts),
+    )
+    p_skw = Program(
+        "moe_skw",
+        (0, 1),
+        (2,),
+        (
+            Op(
+                "moe_gu",
+                "mm",
+                OpRole.PROJ,
+                (0, 1),
+                (2,),
+                shape=sh,
+                attrs=FrozenMapping({"routing_skew": 1.24}),
+            ),
+        ),
+        FrozenMapping(ts),
+    )
+    s_uni = solve(p_uni, SearchSpec(machine=m))
+    s_skw = solve(p_skw, SearchSpec(machine=m))
+    assert s_uni.verdict.verified and s_skw.verdict.verified
+    assert s_skw.upper_bound_us > s_uni.upper_bound_us * 1.10

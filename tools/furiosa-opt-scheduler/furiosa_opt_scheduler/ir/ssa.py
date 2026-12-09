@@ -144,7 +144,9 @@ def parse_ssa_nodes(
             ot = str(n.get("op") or n.get("module_path") or f"op_{i}")
             r = infer_role(n.get("role"), f"{nm} {ot}")
             sh = parse_cshape(n.get("shape")) or infer_contraction_shape(r, ins, outs, ts)
-            out.append(pr.Op(nm, ot, r, ins, outs, bool(n.get("effectful", False)), sh))
+            raw_a = n.get("attrs")
+            attrs = pr.FrozenMapping(raw_a) if isinstance(raw_a, Mapping) else pr.FrozenMapping()
+            out.append(pr.Op(nm, ot, r, ins, outs, bool(n.get("effectful", False)), sh, attrs))
         elif kind in ("each", "fold"):
             rc = n.get("count", 1)
             cnt = int(counts[rc]) if isinstance(rc, str) and rc in counts else int(rc)

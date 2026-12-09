@@ -247,3 +247,67 @@ def test_contraction_weight_stationary_charges_tdma_non_multicast_fanout() -> No
     assert wei_hbm
     stream_min = laws.gather(m, w_b) + laws.gather(m, a_b)
     assert any(c.engine_us(Engine.DMA) > stream_min + 15.0 for c in wei_hbm)
+
+
+def test_attend_respects_out_packet_max_and_allow_fp8_pv_attrs() -> None:
+    """Attention ops with out_packet_max < 64 or allow_fp8_pv=False never emit fp8 PV cuts."""
+    from furiosa_opt_scheduler.ir.ssa import load_ssa_json
+
+    m = Machine()
+    kv_b = 32 * 1024 * 1024
+    base_doc = {
+        "schema": "seq-ssa/1",
+        "name": "att_pkt",
+        "counts": {"B": 256},
+        "inputs": [
+            {"id": 0, "name": "q", "ty": "DmTensor<bf16,[256,4096]>"},
+            {"id": 1, "name": "kv", "ty": f"HbmTensor<u8,[{kv_b}]>"},
+        ],
+        "outputs": [2],
+        "tensor_specs": {
+            "0": {
+                "space": "DM",
+                "dtype": "bf16",
+                "axes": {"Rows": 256, "D": 4096},
+                "bytes": 2097152,
+            },
+            "1": {
+                "space": "HBM",
+                "dtype": "u8",
+                "axes": {"Rows": 256, "KV": kv_b // 256},
+                "bytes": kv_b,
+            },
+            "2": {
+                "space": "DM",
+                "dtype": "bf16",
+                "axes": {"Rows": 256, "Out": 4096},
+                "bytes": 2097152,
+                "macs": 2 * 256 * 256 * 64 * 512,
+                "restore_elems": 33_554_432,
+            },
+        },
+        "nodes": [
+            {
+                "kind": "op",
+                "op": "attend",
+                "module_path": "attn_core",
+                "inputs": [0, 1],
+                "outputs": [2],
+                "role": "attend",
+            }
+        ],
+    }
+    p_def = load_ssa_json(base_doc)
+    assert any("attend_fp8_pv_ppc2" in c.name for c in populate_all(p_def, m).raw["attn_core"])
+
+    for attrs in (
+        {"out_packet_max": 32},
+        {"allow_fp8_pv": False},
+        {"out_packet_max": 32, "allow_fp8_pv": False},
+    ):
+        doc = {**base_doc, "nodes": [{**base_doc["nodes"][0], "attrs": attrs}]}
+        prog = load_ssa_json(doc)
+        cands = populate_all(prog, m).raw["attn_core"]
+        assert cands and all("attend_fp8_pv_ppc2" not in c.name for c in cands)
+        sol = solve(prog, SearchSpec(machine=m))
+        assert sol.verdict.verified and sol.chosen["attn_core"].startswith("attend_bf16_pv_")

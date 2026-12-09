@@ -103,6 +103,9 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
     )
     ob, ops_c = (ot.nbytes if ot else 0), infer_attend_macs(op, ins, ot, rows, kv_b)
     rest, rand = (ot.restore_elems if ot else 0), bool(op.attrs.get("random_512b", True))
+    pkt_raw = op.attrs.get("out_packet_max", 64)
+    pkt_max = int(pkt_raw) if isinstance(pkt_raw, (int, float)) else 64
+    allow_fp8_pv = bool(op.attrs.get("allow_fp8_pv", True)) and pkt_max >= 64
     is_idx = bool(ot and ot.dtype in ("i32", "u32", "int32"))
     ic = tuple(make_tpl(t, Space.HBM if (t and t.space == Space.HBM) else Space.DM) for t in ins)
     v_cap = max(1, int(m.slices_per_chip * m.vrf_kib * 1024))
@@ -185,6 +188,8 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
                     3,
                     "rotated_pipe",
                 )
+            if not allow_fp8_pv:
+                continue
             fw = max(1, math.ceil(max(kv_b, 4096) / (w * m.slices_per_chip * 8)))
             tv = w * laws.transpose(m, fw, 1, 1, inner_stride_bytes=512, fetch_bytes=8, ppc=2)
             p2 = w * m.bank_conflict_512b_factor * (m.tu_start_us + m.core_sync_us)

@@ -148,19 +148,22 @@ def kn_tiles(
     return (KnTileSpec(kt, nt, min(float(m.trf_total_kib), max(2.0, tv)), vrf),)
 
 
-def moe_row_block_law(ml: int, gl: int, tr: int, stat: str, *, lockstep: int = 1) -> RowBlockSpec:
+def moe_row_block_law(
+    ml: int, gl: int, tr: int, stat: str, *, lockstep: int = 1, routing_skew: float = 1.0
+) -> RowBlockSpec:
+    sk = max(1.0, float(routing_skew)) if gl > 1 else 1.0
     if lockstep <= 1 or gl <= 1:
-        er = min(ml, tr)
-        mw = max(1, math.ceil(ml / max(1, er)))
-        pad = (mw * er) / max(1, ml) if er < tr else 1.0
-        return RowBlockSpec(er, mw, pad, float(mw) if stat == "act" else 1.0)
-    ql = min(gl, lockstep)
-    qr = ql * ml
-    qw = max(1, math.ceil(qr / tr))
-    rm = 1.0 + (qw - 1) / max(1, ql)
+        er, mw = min(ml, tr), max(1, math.ceil(ml / max(1, min(ml, tr))))
+        pad = ((mw * er) / max(1, ml) if er < tr else 1.0) * sk
+        rm_s = 1.0 + (sk - 1.0) * (1.0 if tr < ml * sk else 0.5)
+        return RowBlockSpec(er, mw, pad, (float(mw) if stat == "act" else 1.0) * rm_s)
+    ql, qr = min(gl, lockstep), min(gl, lockstep) * ml
+    eff_qr, qw_nom = math.ceil(qr * sk), max(1, math.ceil(qr / tr))
+    qw = max(1, math.ceil(eff_qr / tr))
+    rm = 1.0 + max(float(qw_nom - 1), (qr * sk) / tr - 1.0) / max(1, ql)
     if stat == "act" and tr < ml:
-        rm = max(rm, float(math.ceil(ml / tr)))
-    return RowBlockSpec(min(qr, tr), qw, (qw * tr) / max(1, qr), rm)
+        rm = max(rm, float(math.ceil((ml * sk) / tr)))
+    return RowBlockSpec(min(eff_qr, tr), qw, ((qw_nom * tr) / max(1, qr)) * sk, rm)
 
 
 def ppc_bank_penalty_us(
