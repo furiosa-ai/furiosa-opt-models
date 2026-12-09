@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import fields, is_dataclass
 from math import isfinite
 from typing import Any
 
@@ -18,204 +19,171 @@ from .cert import (
 )
 
 
-def _int(val: Any, name: str) -> int:
-    if isinstance(val, bool) or type(val) is not int:
-        raise SsaError(f"{name} must be int, got {type(val).__name__}")
-    return val
+def to_plain(obj: Any) -> Any:
+    if isinstance(obj, FrozenMapping):
+        return {k: to_plain(v) for k, v in obj.items()}
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return {f.name: to_plain(getattr(obj, f.name)) for f in fields(obj)}
+    if isinstance(obj, tuple):
+        return [to_plain(x) for x in obj]
+    return obj
 
 
-def _flt(val: Any, name: str) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise SsaError(f"{name} must be finite number, got {type(val).__name__}")
+def s_int(v: Any, nm: str) -> int:
+    if isinstance(v, bool) or type(v) is not int:
+        raise SsaError(f"{nm} must be int, got {type(v).__name__}")
+    return v
+
+
+def s_flt(v: Any, nm: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise SsaError(f"{nm} must be finite number, got {type(v).__name__}")
     try:
-        out = float(val)
+        out = float(v)
     except OverflowError as exc:
-        raise SsaError(f"{name} overflows IEEE-754 float") from exc
+        raise SsaError(f"{nm} overflows IEEE-754 float") from exc
     if not isfinite(out):
-        raise SsaError(f"{name} must be finite")
+        raise SsaError(f"{nm} must be finite")
     return out
 
 
-def _bool(val: Any, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise SsaError(f"{name} must be bool, got {type(val).__name__}")
-    return val
+def s_bool(v: Any, nm: str) -> bool:
+    if not isinstance(v, bool):
+        raise SsaError(f"{nm} must be bool, got {type(v).__name__}")
+    return v
 
 
-def _opt_order(val: Any) -> tuple[str, ...] | None:
-    if val is None:
-        return None
-    if not isinstance(val, list) or any(not isinstance(x, str) for x in val):
-        raise SsaError("op_order must be list of strings or null")
-    return tuple(val)
+def flt_map(raw: Mapping[str, Any], pfx: str) -> FrozenMapping[str, float]:
+    return FrozenMapping({str(k): s_flt(v, f"{pfx}.{k}") for k, v in raw.items()})
 
 
-def _omode(val: Any) -> str:
-    s = "dag" if val is None else str(val)
-    if s not in ("dag", "fixed"):
-        raise SsaError(f"unknown order_mode: {s!r}")
-    return s
-
-
-def _map_flt(raw: Mapping[str, Any], prefix: str) -> FrozenMapping[str, float]:
-    return FrozenMapping({str(k): _flt(v, f"{prefix}.{k}") for k, v in raw.items()})
-
-
-def _wits_out(wits: tuple[DominanceWitness, ...]) -> list[dict[str, Any]]:
-    return [
-        {"op_name": w.op_name, "loser": w.loser, "winner": w.winner, "step_map": list(w.step_map)}
-        for w in wits
-    ]
-
-
-def _wits_in(raw: Any) -> tuple[DominanceWitness, ...]:
-    return tuple(
+def decode_tail(
+    raw: Mapping[str, Any],
+) -> tuple[
+    tuple[DominanceWitness, ...],
+    bool,
+    int,
+    tuple[str, ...] | None,
+    str,
+    FrozenMapping[str, str] | None,
+]:
+    wits = tuple(
         DominanceWitness(
             str(w["op_name"]),
             str(w["loser"]),
             str(w["winner"]),
-            tuple(_int(x, "step_map") for x in w["step_map"]),
+            tuple(s_int(x, "step_map") for x in w["step_map"]),
         )
-        for w in raw
+        for w in raw.get("dominance_witnesses", ())
     )
-
-
-def _base_out(c: ProofCertificate | HierarchicalCertificate, kind: str) -> dict[str, Any]:
-    return {
-        "kind": kind,
-        "program_name": c.program_name,
-        "chosen": c.chosen.to_dict(),
-        "lower_bound_us": c.lower_bound_us,
-        "upper_bound_us": c.upper_bound_us,
-        "dominance_witnesses": _wits_out(c.dominance_witnesses),
-        "domain_bounded": c.domain_bounded,
-        "chips": c.chips,
-        "op_order": None if c.op_order is None else list(c.op_order),
-        "order_mode": c.order_mode,
-    }
-
-
-def _cert_out(c: ProofCertificate) -> dict[str, Any]:
-    return {
-        **_base_out(c, "flat"),
-        "engine_lbs": c.engine_lbs.to_dict(),
-        "dual_proofs": [
-            {
-                "mode": d.mode,
-                "claimed_lb_us": d.claimed_lb_us,
-                "potentials": [[u, v, m.to_dict()] for u, v, m in d.potentials],
-                "path_ops": list(d.path_ops),
-                "path_ports": [list(p) for p in d.path_ports],
-            }
-            for d in c.dual_proofs
-        ],
-        "leaves": [
-            {"prefix": [list(p) for p in lf.prefix], "lb_us": lf.lb_us, "status": lf.status}
-            for lf in c.leaves
-        ],
-    }
-
-
-def _tail_in(
-    raw: Mapping[str, Any],
-) -> tuple[tuple[DominanceWitness, ...], bool, int, tuple[str, ...] | None, str]:
+    oo = raw.get("op_order")
+    if oo is not None and (not isinstance(oo, list) or any(not isinstance(x, str) for x in oo)):
+        raise SsaError("op_order must be list of strings or null")
+    eb = raw.get("edge_bridges")
+    if eb is not None:
+        if not isinstance(eb, Mapping) or any(
+            not isinstance(k, str) or not isinstance(v, str) for k, v in eb.items()
+        ):
+            raise SsaError("edge_bridges must be object of string pairs or null")
+    md = "dag" if raw.get("order_mode") is None else str(raw["order_mode"])
+    if md not in ("dag", "fixed"):
+        raise SsaError(f"unknown order_mode: {md!r}")
+    bm = None if eb is None else FrozenMapping({str(k): str(v) for k, v in eb.items()})
     return (
-        _wits_in(raw.get("dominance_witnesses", ())),
-        _bool(raw.get("domain_bounded", False), "domain_bounded"),
-        _int(raw.get("chips", 1), "chips"),
-        _opt_order(raw.get("op_order")),
-        _omode(raw.get("order_mode")),
+        wits,
+        s_bool(raw.get("domain_bounded", False), "domain_bounded"),
+        s_int(raw.get("chips", 1), "chips"),
+        None if oo is None else tuple(oo),
+        md,
+        bm,
     )
 
 
-def _cert_in(raw: Mapping[str, Any]) -> ProofCertificate:
+def decode_flat(raw: Mapping[str, Any]) -> ProofCertificate:
     if not isinstance(raw.get("chosen"), Mapping) or not isinstance(raw.get("engine_lbs"), Mapping):
         raise SsaError("certificate missing chosen or engine_lbs object")
-    duals = tuple(
+    duals = [
         DualProof(
             str(d["mode"]),
-            _flt(d["claimed_lb_us"], "claimed_lb_us"),
-            tuple((str(u), str(v), _map_flt(m, "phi")) for u, v, m in d.get("potentials", ())),
+            s_flt(d["claimed_lb_us"], "claimed_lb_us"),
+            tuple((str(u), str(v), flt_map(mp, "phi")) for u, v, mp in d.get("potentials", ())),
             tuple(str(x) for x in d.get("path_ops", ())),
-            tuple((_int(a, "in_port"), _int(b, "out_port")) for a, b in d.get("path_ports", ())),
+            tuple((s_int(a, "in_port"), s_int(b, "out_port")) for a, b in d.get("path_ports", ())),
         )
         for d in raw.get("dual_proofs", ())
-    )
-    leaves = tuple(
+    ]
+    lvs = tuple(
         LeafRecord(
             tuple((str(k), str(v)) for k, v in lf["prefix"]),
-            _flt(lf["lb_us"], "leaf.lb_us"),
+            s_flt(lf["lb_us"], "leaf.lb_us"),
             str(lf["status"]),
         )
         for lf in raw.get("leaves", ())
     )
+    ch = FrozenMapping({str(k): str(v) for k, v in raw["chosen"].items()})
+    lb, ub = (
+        s_flt(raw["lower_bound_us"], "lower_bound_us"),
+        s_flt(raw["upper_bound_us"], "upper_bound_us"),
+    )
     return ProofCertificate(
         str(raw["program_name"]),
-        FrozenMapping({str(k): str(v) for k, v in raw["chosen"].items()}),
-        _flt(raw["lower_bound_us"], "lower_bound_us"),
-        _flt(raw["upper_bound_us"], "upper_bound_us"),
-        _map_flt(raw["engine_lbs"], "engine_lbs"),
-        duals,
-        leaves,
-        *_tail_in(raw),
+        ch,
+        lb,
+        ub,
+        flt_map(raw["engine_lbs"], "engine_lbs"),
+        tuple(duals),
+        lvs,
+        *decode_tail(raw),
     )
 
 
 def certificate_to_json(cert: ProofCertificate | HierarchicalCertificate) -> str:
-    if isinstance(cert, ProofCertificate):
-        return json.dumps(_cert_out(cert), indent=2, allow_nan=False)
-    regs = [
-        {
-            "region_name": r.region_name,
-            "kind": r.kind,
-            "count": r.count,
-            "active_arm": r.active_arm,
-            "cert": _cert_out(r.cert),
-        }
-        for r in cert.regions
-    ]
-    return json.dumps(
-        {
-            **_base_out(cert, "hierarchical"),
-            "outer_engine_lbs": cert.outer_engine_lbs.to_dict(),
-            "regions": regs,
-        },
-        indent=2,
-        allow_nan=False,
-    )
+    kind = "flat" if isinstance(cert, ProofCertificate) else "hierarchical"
+    payload = {"kind": kind, **to_plain(cert)}
+    if kind == "hierarchical":
+        for reg in payload["regions"]:
+            reg["cert"]["kind"] = "flat"
+    return json.dumps(payload, indent=2, allow_nan=False)
 
 
 def certificate_from_json(text: str) -> ProofCertificate | HierarchicalCertificate:
-    def _no_nf(tok: str) -> Any:
+    def reject(tok: str) -> Any:
         raise SsaError(f"non-finite JSON constant: {tok}")
 
     try:
-        raw: Any = json.loads(text, parse_constant=_no_nf)
+        raw: Any = json.loads(text, parse_constant=reject)
     except json.JSONDecodeError as exc:
         raise SsaError(f"invalid certificate JSON: {exc}") from exc
     if not isinstance(raw, Mapping):
         raise SsaError("certificate JSON must be an object")
     kind = raw.get("kind", "flat")
     if kind == "flat":
-        return _cert_in(raw)
+        return decode_flat(raw)
     if kind != "hierarchical":
         raise SsaError(f"unknown certificate kind: {kind!r}")
     regs = tuple(
         RegionCertificate(
             str(r["region_name"]),
             str(r["kind"]),
-            _int(r["count"], "region.count"),
-            _int(r["active_arm"], "region.active_arm") if r.get("active_arm") is not None else None,
-            _cert_in(r["cert"]),
+            s_int(r["count"], "region.count"),
+            s_int(r["active_arm"], "region.active_arm")
+            if r.get("active_arm") is not None
+            else None,
+            decode_flat(r["cert"]),
         )
         for r in raw.get("regions", ())
     )
+    ch = FrozenMapping({str(k): str(v) for k, v in raw["chosen"].items()})
+    lb, ub = (
+        s_flt(raw["lower_bound_us"], "lower_bound_us"),
+        s_flt(raw["upper_bound_us"], "upper_bound_us"),
+    )
     return HierarchicalCertificate(
         str(raw["program_name"]),
-        FrozenMapping({str(k): str(v) for k, v in raw["chosen"].items()}),
-        _flt(raw["lower_bound_us"], "lower_bound_us"),
-        _flt(raw["upper_bound_us"], "upper_bound_us"),
-        _map_flt(raw["outer_engine_lbs"], "outer_engine_lbs"),
+        ch,
+        lb,
+        ub,
+        flt_map(raw["outer_engine_lbs"], "outer_engine_lbs"),
         regs,
-        *_tail_in(raw),
+        *decode_tail(raw),
     )

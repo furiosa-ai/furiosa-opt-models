@@ -58,10 +58,9 @@ A certifying solver pairs each chosen schedule with a compact certificate checke
 
 The checker validates three claims using elementary arithmetic without running combinatorial search:
 
-1. **Primal upper bound (`U`):** checks every hardware constraint independently (per-slice SRAM page ceiling, register-file capacity, fetch topology legality, and cross-layer loop residency invariants) and evaluates the multi-engine overlap makespan.
-2. **Dual lower bound (`L`):** verifies a dual re-parameterization where potentials transfer across adjacent operator boundaries in exact `(+φ, -φ)` cancelling pairs, leaving every schedule's total cost invariant, and sums the independent per-piece minima across engine projections.
-   When multi-engine overlap leaves a gap between the single dual bound and the primal makespan, the certificate carries a complete branch-and-bound (B&B) leaf partition.
-   The checker verifies that those leaves cover 100% of the search space with zero missing branches and that every pruned or evaluated leaf meets the claimed lower bound.
+1. **Primal upper bound (`U`):** checks every hardware constraint independently (per-slice SRAM page ceiling, register-file capacity, multi-path `translayout` legality on `edge_bridges`, and cross-layer loop residency invariants) and evaluates the multi-engine overlap makespan.
+2. **Dual and timeline lower bound (`L`):** verifies `(+φ, -φ)` engine dual projections, critical-path potentials, and the DAG-order timeline lower bound minimized across all legal `translayout` modes (accelerated by exact translation-invariant `Fold` fixed-point detection).
+   When certificates include branch-and-bound leaf partitions, the checker verifies 100% space coverage with zero missing branches and checks that every pruned or evaluated leaf meets the claimed lower bound.
 3. **Pruning dominance witnesses:** every candidate discarded before global search carries a witness pointing to a retained candidate with identical boundary cuts that is no worse on every engine and memory metric.
 
 ### Inner verdict rules
@@ -158,16 +157,16 @@ The scheduler package at [`tools/furiosa-opt-scheduler/`](https://github.com/fur
 | Profiler trace | Device runtime profiler | Trace parser, observability gate, attributor | Per-cluster spans, task wall times, lost-hit counters |
 
 Installing the standalone package places `furiosa-opt-schedule` on `PATH`, enabling `kubectl`-style subcommand discovery via `cargo furiosa-opt schedule` without embedding or linking a Python interpreter in the compiler.
-See [`tools/furiosa-opt-scheduler/README.md`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/tools/furiosa-opt-scheduler/README.md) for the five-layer package ownership tree, functional API, and six-verb CLI.
+See [`tools/furiosa-opt-scheduler/README.md`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/tools/furiosa-opt-scheduler/README.md) for the eight-layer package ownership tree, functional API, and six-verb CLI.
 
 ## 7. Verification by layer
 
-Each proof technique matches one trust boundary and remains decoupled from production runtime dependencies (see [Testing principles](testing.md) for repository-wide verification rules):
+Each proof technique matches one trust boundary and keeps the TCB isolated from the CP-SAT search engine (see [Testing principles](testing.md) for repository-wide verification rules):
 
 | Layer | Technique | Dependencies | Catches |
 | --- | --- | --- | --- |
-| Runtime search | Independent certificate checker | Zero external solvers | Illegal primals, non-cancelling duals, incomplete B&B leaf covers, bad dominance witnesses |
-| Runtime lowering audit | Dependency-reachability wait-elision checker | Zero external solvers | Wait-elision passes that break happens-before ordering over overlapping address intervals |
+| Runtime search verification | Independent TCB certificate checker (`search/proof/`) | Zero solver / `ortools` imports | Illegal primals or `edge_bridges`, non-cancelling duals, incomplete leaf covers, bad dominance witnesses |
+| Runtime lowering audit | Dependency-reachability wait-elision checker (`DagPoset`) | `networkx` only (zero external solvers) | Wait-elision passes that break happens-before ordering over overlapping address intervals |
 | Test-time algebra | Satisfiability modulo theories (SMT) checks | Optional test-only dependency | Broken integer-division or modulo cut bijections; cross-checks reachability validator |
 | Test-time pruning | Unpruned exhaustive oracle | CPU test suite only | Unsound pruning on small multi-port and non-dividing shapes |
 | Empirical hardware | Silicon ABBA calibration ledger | Real accelerator runs | Wrong or pessimistic machine laws that deductive proofs cannot detect |

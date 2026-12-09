@@ -1,24 +1,23 @@
-"""RLIR structure parser, scoped trip weighting, and factual per-command wall audit."""
+"""RLIR structure parser, branch-max aggregation, trip weighting, and factual wall audit."""
 
 from __future__ import annotations
 
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..machine.laws import pcie_cross_pair, pcie_pair
 from ..machine.spec import Machine
-from .program import Engine, FrozenMapping, Op, OpRole, Program, Space, SsaError, TensorSpec
-from .rlir_branch import aggregate_entries, bcast_factor, detect_exclusive_groups, is_prefix_command
-from .rlir_guards import command_role, wall_category
+from . import program as pr, rlir_guards as rg
 from .trace import TraceData
 
-_PDMA_LEN_RE = re.compile(r"len:\s*(\d+)")
-_PDMA_CHIP_RE = re.compile(r"(?:src|dst)_chip:\s*(\d+)")
-_LOOP_TRIP_RE = re.compile(r"(?:trips?|bound|limit|count)[=:\s]+(\d+)", re.IGNORECASE)
+PDMA_LEN_RE = re.compile(r"len:\s*(\d+)")
+PDMA_CHIP_RE = re.compile(r"(?:src|dst)_chip:\s*(\d+)")
+LOOP_TRIP_RE = re.compile(r"(?:trips?|bound|limit|count)[=:\s]+(\d+)", re.IGNORECASE)
+ARM_RE = re.compile(r"(?:arm|case|branch)_?\d+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +52,7 @@ class WallFinding:
     path: str
     source: str
     command_kind: str
-    engine: Engine
+    engine: pr.Engine
     us: float
     trips: float
     detail: str
@@ -63,88 +62,85 @@ class WallFinding:
 class RlirAudit:
     schema: str
     total_commands: int
-    engine_us: FrozenMapping[str, float]
+    engine_us: pr.FrozenMapping[str, float]
     schedule_us: float
     walls: tuple[WallFinding, ...]
     bcast1_candidates: tuple[WallFinding, ...]
     warnings: tuple[str, ...]
 
 
-def _parse_cmd(idx: int, c: Mapping[str, Any]) -> RlirCommand:
-    rs, rw = c.get("source") or (), c.get("waiter") or ()
-    src_t = (rs,) if isinstance(rs, str) else tuple(str(s) for s in rs)
-    w_t = (str(rw),) if isinstance(rw, (int, str)) else tuple(str(x) for x in rw)
-    ins = tuple(int(x) for x in (c.get("inputs") or ()) if isinstance(x, int))
-    outs = tuple(int(x) for x in (c.get("outputs") or ()) if isinstance(x, int))
-    return RlirCommand(
-        idx,
-        str(c.get("path", f"root/{idx}")),
-        str(c.get("kind", "")),
-        str(c.get("context", "")),
-        str(c.get("name", "")),
-        int(c.get("begin", 0)),
-        int(c.get("end", 0)),
-        ins,
-        outs,
-        tuple(str(x) for x in (c.get("deps") or ())),
-        tuple(c.get("reads") or ()),
-        tuple(c.get("writes") or ()),
-        src_t,
-        str(c.get("detail", "")),
-        w_t,
-    )
+class TripResolution(NamedTuple):
+    weights: dict[str, float]
+    warnings: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class BranchScope:
+    direct: dict[str, float] = field(default_factory=lambda: {e.value: 0.0 for e in pr.Engine})
+    walls: list[WallFinding] = field(default_factory=list)
+    bcast1: list[WallFinding] = field(default_factory=list)
+    branches: dict[str, dict[str, BranchScope]] = field(default_factory=dict)
+
+    def fold(self) -> tuple[dict[str, float], list[WallFinding], list[WallFinding]]:
+        tot, ws, b1 = dict(self.direct), list(self.walls), list(self.bcast1)
+        for arms in self.branches.values():
+            fld = {a: ch.fold() for a, ch in arms.items()}
+            for eng in tot:
+                tot[eng] += max(ft[0][eng] for ft in fld.values())
+            dom = max(fld.items(), key=lambda kv: (sum(kv[1][0].values()), kv[0] == "then", kv[0]))
+            ws.extend(dom[1][1])
+            b1.extend(dom[1][2])
+        return tot, ws, b1
 
 
 def load_rlir(path_or_data: str | Path | Mapping[str, Any]) -> RlirGraph:
-    is_path = isinstance(path_or_data, (str, Path))
-    raw = json.loads(Path(path_or_data).read_text(encoding="utf-8")) if is_path else path_or_data
+    is_p = isinstance(path_or_data, (str, Path))
+    raw = json.loads(Path(path_or_data).read_text(encoding="utf-8")) if is_p else path_or_data
     if not isinstance(raw, Mapping) or "commands" not in raw:
-        raise SsaError("expected RLIR structure JSON with 'commands'")
-    cmds = tuple(_parse_cmd(i, c) for i, c in enumerate(raw["commands"]))
-    return RlirGraph(
-        str(raw.get("schema", "rlir-structure/v2")), cmds, str(path_or_data) if is_path else ""
-    )
+        raise pr.SsaError("expected RLIR structure JSON with 'commands'")
+    cmds = []
+    for i, c in enumerate(raw["commands"]):
+        rs, rw = c.get("source") or (), c.get("waiter") or ()
+        src_t = (rs,) if isinstance(rs, str) else tuple(str(s) for s in rs)
+        w_t = (str(rw),) if isinstance(rw, (int, str)) else tuple(str(x) for x in rw)
+        ins = tuple(int(x) for x in (c.get("inputs") or ()) if isinstance(x, int))
+        outs = tuple(int(x) for x in (c.get("outputs") or ()) if isinstance(x, int))
+        a = (i, str(c.get("path", f"root/{i}")), str(c.get("kind", "")), str(c.get("context", "")))
+        b = (str(c.get("name", "")), int(c.get("begin", 0)), int(c.get("end", 0)), ins, outs)
+        deps = tuple(str(x) for x in (c.get("deps") or ()))
+        rw_t = (tuple(c.get("reads") or ()), tuple(c.get("writes") or ()))
+        cmds.append(RlirCommand(*a, *b, deps, *rw_t, src_t, str(c.get("detail", "")), w_t))
+    sch = str(raw.get("schema", "rlir-structure/v2"))
+    return RlirGraph(sch, tuple(cmds), str(path_or_data) if is_p else "")
 
 
-def price_rlir_command_us(machine: Machine, cmd: RlirCommand) -> float:
-    """Price one lowered RLIR command with PdmaDesc, CoreSync, and TU startup laws."""
-    static_us = max(0, cmd.end - cmd.begin) / 1000.0
-    low = cmd.kind.lower()
+def price_rlir_command_us(m: Machine, cmd: RlirCommand) -> float:
+    st_us, low = max(0, cmd.end - cmd.begin) / 1000.0, cmd.kind.lower()
     if "coresync" in low or "CoreSync" in cmd.detail:
-        return max(static_us, machine.core_sync_us)
+        return max(st_us, m.core_sync_us)
     if "sync" in low or "barrier" in low or "Sync(" in cmd.detail:
-        return max(static_us, machine.sync_us)
+        return max(st_us, m.sync_us)
     if "pcie" in low or "PdmaDesc" in cmd.detail or "PcieDma" in cmd.detail:
-        total_b = sum(int(m) for m in _PDMA_LEN_RE.findall(cmd.detail))
-        if total_b > 0:
-            ch = [int(m) for m in _PDMA_CHIP_RE.findall(cmd.detail)]
-            cross = len(ch) >= 2 and (ch[0] // machine.pair_chips) != (ch[1] // machine.pair_chips)
-            law = (
-                pcie_cross_pair(machine, total_b, machine.pair_chips)
-                if cross
-                else pcie_pair(machine, total_b)
-            )
-            return max(static_us, law)
+        if tot_b := sum(int(x) for x in PDMA_LEN_RE.findall(cmd.detail)):
+            ch = [int(x) for x in PDMA_CHIP_RE.findall(cmd.detail)]
+            cross = len(ch) >= 2 and (ch[0] // m.pair_chips) != (ch[1] // m.pair_chips)
+            p_us = pcie_cross_pair(m, tot_b, m.pair_chips) if cross else pcie_pair(m, tot_b)
+            return max(st_us, p_us)
     if cmd.context.lower() == "main" and ("renegade" in low or "tuexec" in cmd.detail.lower()):
-        return max(static_us, machine.tu_start_us)
-    if "coreimp" in low or "coreimp" in cmd.detail.lower():
-        return min(static_us, machine.core_imp_cmd_us)
-    return static_us
+        return max(st_us, m.tu_start_us)
+    imp = "coreimp" in low or "coreimp" in cmd.detail.lower()
+    return min(st_us, m.core_imp_cmd_us) if imp else st_us
 
 
-def _command_engine(cmd: RlirCommand) -> Engine:
+def command_engine(cmd: RlirCommand) -> pr.Engine:
     ctx, low = cmd.context.lower(), cmd.kind.lower()
     if "pcie" in low or "pdma" in low or "PcieDma" in cmd.detail:
-        return Engine.COLLECTIVE
+        return pr.Engine.COLLECTIVE
     if "sync" in low or "barrier" in low:
-        return Engine.SYNC
+        return pr.Engine.SYNC
     if "dma" in ctx or "dma" in low:
-        return Engine.DMA
-    return Engine.SUB if "sub" in ctx else Engine.MAIN
-
-
-def _is_else_arm(path: str) -> bool:
-    return "/else/" in path or path.endswith("/else")
+        return pr.Engine.DMA
+    return pr.Engine.SUB if "sub" in ctx else pr.Engine.MAIN
 
 
 def resolve_trip_weights(
@@ -153,45 +149,41 @@ def resolve_trip_weights(
     trip_counts: Mapping[str, float] | None = None,
     trace: TraceData | None = None,
     exact_trips: Mapping[str, float] | None = None,
-) -> tuple[dict[str, float], tuple[str, ...]]:
-    """Compute per-command trips without multiplying dead arms or zeroing truncated traces."""
+) -> TripResolution:
     if exact_trips is not None:
-        return {c.path: max(0.0, float(exact_trips.get(c.path, 0.0))) for c in graph.commands}, ()
-    warns: list[str] = []
-    weights: dict[str, float] = {}
+        ws = {c.path: max(0.0, float(exact_trips.get(c.path, 0.0))) for c in graph.commands}
+        return TripResolution(ws, ())
+    warns, weights = [], {}
     if trace is not None:
         matched = 0
         for c in graph.commands:
-            hits = trace.index_hits.get(c.index, 0)
-            if hits > 0:
-                matched += 1
-                weights[c.path] = float(hits)
+            if (hits := trace.index_hits.get(c.index, 0)) > 0:
+                matched, weights[c.path] = matched + 1, float(hits)
             else:
-                weights[c.path] = (0.0 if _is_else_arm(c.path) else 1.0) if trace.truncated else 0.0
+                el = "/else/" in c.path or c.path.endswith("/else")
+                weights[c.path] = (0.0 if el else 1.0) if trace.truncated else 0.0
         if trace.truncated:
             warns.append(f"trace truncated (lost_hits={trace.lost_hits}); fallback on gaps")
         if matched == 0 and graph.commands:
             warns.append("trace_mismatch: 0% of trace indices matched RLIR commands")
-        return weights, tuple(warns)
-
+        return TripResolution(weights, tuple(warns))
     ov = {str(k): max(0.0, float(v)) for k, v in (trip_counts or {}).items()}
     for c in graph.commands:
-        scope = c.path.rsplit("/", 1)[0] if "/" in c.path else "root"
+        sc = c.path.rsplit("/", 1)[0] if "/" in c.path else "root"
         if c.path in ov:
             weights[c.path] = ov[c.path]
-        elif scope in ov:
-            weights[c.path] = ov[scope]
-        elif ov and _is_else_arm(c.path):
+        elif sc in ov:
+            weights[c.path] = ov[sc]
+        elif ov and ("/else/" in c.path or c.path.endswith("/else")):
             weights[c.path] = 0.0
         else:
             hay = f"{c.path} {c.name} {' '.join(c.source)} {c.detail[:160]}".lower()
-            hit = next((v for k, v in ov.items() if k.lower() in hay), None)
-            if hit is not None:
+            if (hit := next((v for k, v in ov.items() if k.lower() in hay), None)) is not None:
                 weights[c.path] = hit
             else:
-                m = _LOOP_TRIP_RE.search(c.detail)
+                m = LOOP_TRIP_RE.search(c.detail)
                 weights[c.path] = float(int(m.group(1))) if m and int(m.group(1)) > 0 else 1.0
-    return weights, ()
+    return TripResolution(weights, ())
 
 
 def audit_rlir(
@@ -204,75 +196,64 @@ def audit_rlir(
     prefix_duty: float | None = None,
     exclusive_groups: Sequence[Sequence[str]] | None = None,
 ) -> RlirAudit:
-    """Compute factual per-engine busy times and exact command-level wall findings."""
     if prefix_duty is not None and not (0.0 < prefix_duty <= 1.0):
         raise ValueError("prefix_duty must be in (0, 1]")
-    weights, warns = resolve_trip_weights(
-        graph, trip_counts=trip_counts, trace=trace, exact_trips=exact_trips
-    )
-    static_mode = trip_counts is None and trace is None and exact_trips is None
-    groups = (*detect_exclusive_groups(graph.commands), *(exclusive_groups or ()))
-    entries: list[tuple[str, Engine, float, WallFinding | None, WallFinding | None]] = []
+    tr = resolve_trip_weights(graph, trip_counts=trip_counts, trace=trace, exact_trips=exact_trips)
+    weights, warns = tr
+    static = trip_counts is None and trace is None and exact_trips is None
+    alias: dict[str, tuple[str, str]] = {}
+    if static:
+        all_g = (*rg.detect_exclusive_groups(graph.commands), *(exclusive_groups or ()))
+        for gi, grp in enumerate(all_g):
+            clean = [p[:-5] if p.endswith("/then") else p.rstrip("/") for p in grp]
+            if len(clean) >= 2:
+                for mi, mem in enumerate(clean):
+                    alias.setdefault(mem, (f"__excl_{gi}", f"m{mi}"))
+    root = BranchScope()
     for c in graph.commands:
-        trips = weights.get(c.path, 0.0)
-        if trips <= 0.0:
+        if (trips := weights.get(c.path, 0.0)) <= 0.0:
             continue
         us = price_rlir_command_us(machine, c) * trips
-        if prefix_duty is not None and is_prefix_command(c.kind, c.name, c.detail):
+        if prefix_duty is not None and rg.is_prefix_command(c.kind, c.name, c.detail):
             us *= prefix_duty
-        eng = _command_engine(c)
-        src = c.source[0] if c.source else c.path
-        cat = wall_category(eng, c.detail, us)
-        wall = WallFinding(cat, c.path, src, c.kind, eng, us, trips, c.name) if cat else None
-        bf = bcast_factor(c.kind, c.detail)
-        bcast = (
-            WallFinding(
-                "pe_local_bcast1", c.path, src, c.kind, Engine.DMA, us, trips, f"factor={bf}"
+        eng, src = command_engine(c), c.source[0] if c.source else c.path
+        node = root
+        if static:
+            parts, start = c.path.split("/"), 0
+            for idx, tok in enumerate(parts):
+                if tok in ("then", "else") or ARM_RE.fullmatch(tok):
+                    fp = "/".join(parts[:idx])
+                    hit = tok == "then" and fp in alias
+                    gk, arm = alias[fp] if hit else ("/".join(parts[start:idx]), tok)
+                    node = node.branches.setdefault(gk, {}).setdefault(arm, BranchScope())
+                    start = idx + 1
+        node.direct[eng.value] += us
+        if cat := rg.wall_category(eng, c.detail, us):
+            node.walls.append(WallFinding(cat, c.path, src, c.kind, eng, us, trips, c.name))
+        if (bf := rg.bcast_factor(c.kind, c.detail)) >= 16:
+            wf = WallFinding(
+                "pe_local_bcast1", c.path, src, c.kind, pr.Engine.DMA, us, trips, f"factor={bf}"
             )
-            if bf >= 16
-            else None
-        )
-        entries.append((c.path, eng, us, wall, bcast))
-    eng_tot, walls, bcast1 = aggregate_entries(
-        entries, static_mode=static_mode, exclusive_groups=groups
-    )
+            node.bcast1.append(wf)
+    et, walls, bcast1 = root.fold()
     walls.sort(key=lambda w: w.us, reverse=True)
     bcast1.sort(key=lambda w: w.us, reverse=True)
-    ov = max(eng_tot["Main"] + eng_tot["Sub"] * 0.15, eng_tot["DMA"], eng_tot["Collective"])
-    return RlirAudit(
-        graph.schema,
-        len(graph.commands),
-        FrozenMapping(eng_tot),
-        ov + eng_tot["Sync"],
-        tuple(walls[:32]),
-        tuple(bcast1),
-        warns,
-    )
+    ov = max(et["Main"] + et["Sub"] * 0.15, et["DMA"], et["Collective"]) + et["Sync"]
+    em, ws, b1 = pr.FrozenMapping(et), tuple(walls[:32]), tuple(bcast1)
+    return RlirAudit(graph.schema, len(graph.commands), em, ov, ws, b1, warns)
 
 
-def rlir_to_program(graph: RlirGraph) -> Program:
-    """Convert RLIR commands into an unshaped Program (shape=None so solve --exact fails fast)."""
-    ops: list[Op] = []
-    ts: dict[int, TensorSpec] = {}
+def rlir_to_program(graph: RlirGraph) -> pr.Program:
+    ops, ts = [], {}
     for c in graph.commands:
         if c.context.lower() == "control" and c.kind.lower() == "pages":
             continue
-        role = command_role(c.kind, c.name, c.detail)
-        for vid in (*c.inputs, *c.outputs):
-            ts.setdefault(vid, TensorSpec(vid, f"r{vid}", Space.DM, "bf16", FrozenMapping(), 0))
-        att = FrozenMapping({"from_rlir": True, "source": c.source})
-        ops.append(
-            Op(
-                c.path,
-                c.kind,
-                role,
-                c.inputs,
-                c.outputs,
-                role in (OpRole.PCIE, OpRole.SYNC),
-                None,
-                att,
-            )
-        )
+        role = rg.command_role(c.kind, c.name, c.detail)
+        for v in (*c.inputs, *c.outputs):
+            ts.setdefault(v, pr.TensorSpec(v, f"r{v}", pr.Space.DM, "bf16", pr.FrozenMapping(), 0))
+        eff = role in (pr.OpRole.PCIE, pr.OpRole.SYNC)
+        attrs = pr.FrozenMapping({"from_rlir": True, "source": c.source})
+        ops.append(pr.Op(c.path, c.kind, role, c.inputs, c.outputs, eff, None, attrs))
     nm = Path(graph.source_path).stem if graph.source_path else "rlir_program"
     ins, outs = (ops[0].inputs if ops else ()), (ops[-1].outputs if ops else ())
-    return Program(nm, ins, outs, tuple(ops), FrozenMapping(ts), source_kind="rlir")
+    return pr.Program(nm, ins, outs, tuple(ops), pr.FrozenMapping(ts), source_kind="rlir")

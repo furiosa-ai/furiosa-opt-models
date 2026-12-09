@@ -1,14 +1,20 @@
-"""Layer 4b: dual projections, bounded depth-first B&B, hierarchical and multicell solvers."""
+"""Solver layer: OR-Tools CP-SAT MM-RCPSP, flat/hierarchical certification, and multicell."""
 
-from .bnb import solve_flat_exact
-from .dual import compute_duals
-from .hier import solve_hierarchical_exact
+from . import cpsat, multicell, solve
+from .cpsat import CpSatOutcome, SolveBudget
 from .multicell import MulticellResult, prove_multicell_optimal
+from .polish import solve_region_cpsat
+from .solve import solve_flat_exact, solve_hierarchical_exact
 
 __all__ = [
+    "CpSatOutcome",
     "MulticellResult",
-    "compute_duals",
+    "SolveBudget",
+    "cpsat",
+    "multicell",
     "prove_multicell_optimal",
+    "solve",
     "solve_flat_exact",
     "solve_hierarchical_exact",
+    "solve_region_cpsat",
 ]

@@ -3,39 +3,44 @@
 from __future__ import annotations
 
 import math
-from typing import Literal, NoReturn
+from typing import Literal, NamedTuple, NoReturn
 
 from .spec import Machine
 
 
-def _assert_never(val: NoReturn) -> NoReturn:
+class ShuffleChoice(NamedTuple):
+    engine: Literal["tdma", "pdma"]
+    latency_us: float
+
+
+def assert_never(val: NoReturn) -> NoReturn:
     raise AssertionError(f"unhandled variant: {val!r}")
 
 
-def _check_nonneg(*vals: float) -> None:
+def require_nonneg(*vals: float) -> None:
     if any(v < 0 for v in vals):
         raise ValueError("law argument must be nonnegative")
 
 
 def pcie_pair(m: Machine, size: int) -> float:
-    _check_nonneg(size)
+    require_nonneg(size)
     return 5.0 + m.pcie_bidir_us_per_mib * size / 1_048_576.0
 
 
 def pcie_p2p(m: Machine, size: int, *, to_hbm: bool = True) -> float:
-    _check_nonneg(size)
+    require_nonneg(size)
     rate = 37.45 if to_hbm else m.pcie_bidir_us_per_mib * 7.5
     return 0.0 if size == 0 else 5.0 + rate * size / 1_048_576.0
 
 
 def pcie_cross_pair(m: Machine, size: int, sharing: int) -> float:
-    _check_nonneg(size, sharing - 1)
+    require_nonneg(size, sharing - 1)
     up = 5.0 + m.pcie_upstream_us_per_mib * size * sharing / 1_048_576.0
     return max(pcie_pair(m, size), up)
 
 
 def chip_reduce(machine: Machine, size: int, inner: int, outer: int, *, scatter: bool) -> float:
-    _check_nonneg(size, inner - 1, outer - 1)
+    require_nonneg(size, inner - 1, outer - 1)
     stages = 1 if scatter else 2
     cost = pcie_pair(machine, math.ceil(stages * size * (inner - 1) / inner)) if inner > 1 else 0.0
     if outer > 1:
@@ -52,8 +57,8 @@ def collective_topology_us(
     top_k: int = 8,
     to_hbm: bool = True,
 ) -> float:
-    """Price 4-chip collective under dual-switch 45.90 GB/s PCIe upstream bisection."""
-    _check_nonneg(payload_bytes, top_k - 1)
+    """Price 4-chip collective under dual-switch PCIe upstream bisection."""
+    require_nonneg(payload_bytes, top_k - 1)
     if payload_bytes == 0:
         return 0.0
     if not to_hbm:
@@ -69,12 +74,12 @@ def collective_topology_us(
     if topology == "EP4":
         c_b, l_b = math.ceil(payload_bytes * top_k * 0.5), math.ceil(payload_bytes * top_k * 0.25)
         return pcie_cross_pair(machine, c_b, machine.pair_chips) + pcie_pair(machine, l_b)
-    _assert_never(topology)
+    assert_never(topology)
 
 
 def tdma_chip_shuffle(m: Machine, size: int, *, per_slice_bytes: int | None = None) -> float:
     """Price intra-node in-DM TDMA chip_shuffle (requires >= tdma_shuffle_min_slice_bytes)."""
-    _check_nonneg(size)
+    require_nonneg(size)
     if per_slice_bytes is not None and per_slice_bytes <= 0:
         raise ValueError("per_slice_bytes must be positive")
     if size == 0:
@@ -86,7 +91,7 @@ def tdma_chip_shuffle(m: Machine, size: int, *, per_slice_bytes: int | None = No
 
 def pdma_hbm_shuffle(m: Machine, size: int) -> float:
     """Price intra-node PDMA HBM-staged chip_shuffle including HBM bounce overhead."""
-    _check_nonneg(size)
+    require_nonneg(size)
     return 0.0 if size == 0 else pcie_pair(m, size) + m.pdma_hbm_bounce_us
 
 
@@ -102,11 +107,11 @@ def prefer_tdma_chip_shuffle(m: Machine, size: int, *, per_slice_bytes: int | No
 
 def intra_node_shuffle_us(
     m: Machine, size: int, *, per_slice_bytes: int | None = None
-) -> tuple[Literal["tdma", "pdma"], float]:
-    """Select TDMA vs PDMA intra-node chip_shuffle and return (engine, latency_us)."""
-    _check_nonneg(size)
+) -> ShuffleChoice:
+    """Select TDMA vs PDMA intra-node chip_shuffle and return ShuffleChoice(engine, latency_us)."""
+    require_nonneg(size)
     if size == 0:
-        return "tdma", 0.0
+        return ShuffleChoice("tdma", 0.0)
     if prefer_tdma_chip_shuffle(m, size, per_slice_bytes=per_slice_bytes):
-        return "tdma", tdma_chip_shuffle(m, size, per_slice_bytes=per_slice_bytes)
-    return "pdma", pdma_hbm_shuffle(m, size)
+        return ShuffleChoice("tdma", tdma_chip_shuffle(m, size, per_slice_bytes=per_slice_bytes))
+    return ShuffleChoice("pdma", pdma_hbm_shuffle(m, size))

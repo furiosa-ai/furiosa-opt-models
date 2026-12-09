@@ -10,10 +10,6 @@ from pathlib import Path
 from typing import Any
 
 
-def _reject_nonfinite(token: str) -> Any:
-    raise ValueError(f"non-finite JSON constant not allowed: {token}")
-
-
 @dataclass(frozen=True, slots=True)
 class Machine:
     """Calibrated single-chip and multi-chip RNGD hardware parameters."""
@@ -70,9 +66,9 @@ class Machine:
     core_sync_us: float = 1.56
     core_imp_cmd_us: float = 0.1
     dm_crosscluster_tbps: float = 0.160
+    sram_tdma_tbps: float = 0.180
     pair_chips: int = 2
     pcie_bidir_us_per_mib: float = 39.35
-    # Dual-switch Gen5 x16 shared upstream bisection: 45.90 GB/s per {0,1}/{2,3} chip pair.
     pcie_upstream_gbps: float = 45.90
     pcie_hbm_contention_us_per_mib: float = 0.55
     tdma_ring_contention_us_per_mib: float = 0.0
@@ -108,11 +104,9 @@ class Machine:
             val = getattr(self, f.name)
             if isinstance(val, bool):
                 raise ValueError(f"{f.name} must be numeric, not bool")
-            if f.name == "tdma_ring_contention_us_per_mib":
-                if not isfinite(val) or val < 0.0:
-                    raise ValueError(f"{f.name} must be finite and nonnegative")
-            elif not isfinite(val) or val <= 0.0:
-                raise ValueError(f"{f.name} must be finite and positive")
+            lo_ok = val >= 0.0 if f.name == "tdma_ring_contention_us_per_mib" else val > 0.0
+            if not isfinite(val) or not lo_ok:
+                raise ValueError(f"{f.name} out of valid range")
 
     def with_chips(self, chips: int) -> Machine:
         return Machine(**{**self.to_dict(), "chips": chips})
@@ -122,18 +116,18 @@ class Machine:
 
     @classmethod
     def from_json(cls, path_or_data: str | Path | Mapping[str, Any]) -> Machine:
-        if isinstance(path_or_data, (str, Path)):
-            raw: Any = json.loads(
-                Path(path_or_data).read_text(encoding="utf-8"),
-                parse_constant=_reject_nonfinite,
-            )
-        else:
-            raw = path_or_data
+        def reject(tok: str) -> Any:
+            raise ValueError(f"non-finite JSON constant not allowed: {tok}")
+
+        raw: Any = (
+            json.loads(Path(path_or_data).read_text(encoding="utf-8"), parse_constant=reject)
+            if isinstance(path_or_data, (str, Path))
+            else path_or_data
+        )
         if not isinstance(raw, Mapping):
             raise ValueError("machine profile must be a JSON object")
         known = {f.name: f for f in fields(cls)}
-        unknown = sorted(set(raw) - set(known))
-        if unknown:
+        if unknown := sorted(set(raw) - set(known)):
             raise ValueError(f"unknown machine fields: {', '.join(unknown)}")
         parsed: dict[str, Any] = {}
         for name, val in raw.items():
@@ -147,10 +141,10 @@ class Machine:
                 if not isinstance(val, (int, float)):
                     raise ValueError(f"{name} must be a number")
                 try:
-                    fval = float(val)
+                    fv = float(val)
                 except OverflowError as exc:
                     raise ValueError(f"{name} overflows float range") from exc
-                if not isfinite(fval):
+                if not isfinite(fv):
                     raise ValueError(f"{name} must be finite")
-                parsed[name] = fval
+                parsed[name] = fv
         return cls(**parsed)

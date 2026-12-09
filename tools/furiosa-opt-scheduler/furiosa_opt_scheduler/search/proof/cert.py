@@ -52,6 +52,7 @@ class ProofCertificate:
     chips: int = 1
     op_order: tuple[str, ...] | None = None
     order_mode: str = "dag"
+    edge_bridges: FrozenMapping[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +77,7 @@ class HierarchicalCertificate:
     chips: int = 1
     op_order: tuple[str, ...] | None = None
     order_mode: str = "dag"
+    edge_bridges: FrozenMapping[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)

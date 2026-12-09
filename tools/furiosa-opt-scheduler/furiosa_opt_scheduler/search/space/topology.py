@@ -1,16 +1,16 @@
-"""4-chip grouped-MoE topology discovery and weight/restore conservation specs."""
+"""4-chip grouped-MoE topology discovery backed by networkx graph reachability."""
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
 from typing import Literal
+
+import networkx as nx
 
 from ...ir.program import AxisCut, Op, OpRole, Program
 
 TopoName = Literal["TP4", "2xTP2", "EP4"]
-
-_CHAIN_ROLES = frozenset({OpRole.PROJ, OpRole.ACT, OpRole.QUANT, OpRole.ADD})
+CHAIN_ROLES = frozenset({OpRole.PROJ, OpRole.ACT, OpRole.QUANT, OpRole.ADD})
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,155 +30,92 @@ class TopoMap:
     pcie_ops: frozenset[str]
 
 
-def _make_modes(base_shards: int) -> tuple[TopoMode, ...]:
-    s4 = base_shards / 4.0
-    s2 = base_shards / 2.0
-    return (
-        TopoMode("TP4", "tp4", AxisCut("TP4", 4, "chip"), s4, s4, 1.0),
-        TopoMode("2xTP2", "2xtp2", AxisCut("TP2Pair", 2, "chip"), s2, s2, 1.0),
-        TopoMode("EP4", "ep4", AxisCut("EP4", 4, "chip"), s4, s4, 1.20),
-    )
-
-
-def _is_grouped_proj(op: Op) -> bool:
+def is_grouped(op: Op) -> bool:
     return op.role == OpRole.PROJ and op.shape is not None and op.shape.groups > 1
 
 
-def _is_chain_op(op: Op) -> bool:
-    return op.role in _CHAIN_ROLES and (op.role != OpRole.PROJ or _is_grouped_proj(op))
-
-
-def _region_base_shards(pcies: set[Op], program: Program) -> int:
-    for p in pcies:
-        for vid in p.outputs:
-            ts = program.tensors.get(vid)
-            if ts is not None and ts.comm_chips == 2:
-                return 2
-    return 4
+def is_chain(op: Op) -> bool:
+    return op.role in CHAIN_ROLES and (op.role != OpRole.PROJ or is_grouped(op))
 
 
 def detect_moe_topologies(program: Program, eff_c: int) -> TopoMap:
-    """Detect 4-chip grouped-MoE regions coupled to PCIE collectives by graph structure."""
-    if eff_c < 4:
-        return TopoMap({}, frozenset(), frozenset())
     ops = program.all_ops()
-    grouped = [o for o in ops if _is_grouped_proj(o)]
-    if not grouped:
+    if eff_c < 4 or not any(is_grouped(o) for o in ops):
         return TopoMap({}, frozenset(), frozenset())
-
-    prod: dict[int, Op] = {v: o for o in ops for v in o.outputs}
+    by_n = {o.name: o for o in ops}
+    prod = {v: o for o in ops for v in o.outputs}
     cons: dict[int, list[Op]] = {}
     for o in ops:
         for v in o.inputs:
             cons.setdefault(v, []).append(o)
 
-    visited_g: set[str] = set()
+    chain_ug: nx.Graph = nx.Graph()
+    flow_dg: nx.DiGraph = nx.DiGraph()
+    for o in ops:
+        if is_chain(o):
+            chain_ug.add_node(o.name)
+        if is_chain(o) or o.role == OpRole.PCIE:
+            flow_dg.add_node(o.name)
+    for o in ops:
+        for v in o.outputs:
+            for nxt in cons.get(v, ()):
+                if is_chain(o) and is_chain(nxt):
+                    chain_ug.add_edge(o.name, nxt.name)
+                if o.name in flow_dg and nxt.name in flow_dg:
+                    if not (o.role == OpRole.PCIE and nxt.role == OpRole.PCIE):
+                        flow_dg.add_edge(o.name, nxt.name)
+
+    chain_dg = flow_dg.subgraph([n for n in flow_dg if is_chain(by_n[n])])
+    ext_out = set(program.outputs)
     op_modes: dict[str, tuple[TopoMode, ...]] = {}
-    tagged_vids: set[int] = set()
-    pcie_ops: set[str] = set()
+    tagged, pcies = set(), set()
 
-    for seed in grouped:
-        if seed.name in visited_g:
+    for comp in nx.connected_components(chain_ug):
+        cg = [n for n in comp if is_grouped(by_n[n])]
+        if not cg:
             continue
-        # Collect connected component of grouped PROJ ops via chain ops (stopping at PCIE).
-        comp_ops: dict[str, Op] = {seed.name: seed}
-        q_c: deque[Op] = deque([seed])
-        while q_c:
-            cur = q_c.popleft()
-            for v in cur.outputs:
-                for nxt in cons.get(v, ()):
-                    if _is_chain_op(nxt) and nxt.name not in comp_ops:
-                        comp_ops[nxt.name] = nxt
-                        q_c.append(nxt)
-            for v in cur.inputs:
-                p = prod.get(v)
-                if p is not None and _is_chain_op(p) and p.name not in comp_ops:
-                    comp_ops[p.name] = p
-                    q_c.append(p)
-        comp_g = [o for o in comp_ops.values() if _is_grouped_proj(o)]
-        visited_g.update(o.name for o in comp_g)
-
-        # Forward reach from grouped PROJs to exit PCIEs.
-        fwd_ops: dict[str, Op] = {o.name: o for o in comp_g}
-        fwd_v: set[int] = set()
-        exit_p: set[Op] = set()
-        qf: deque[int] = deque(v for o in comp_g for v in o.outputs)
-        while qf:
-            v = qf.popleft()
-            if v in fwd_v:
-                continue
-            fwd_v.add(v)
-            for nxt in cons.get(v, ()):
-                if nxt.role == OpRole.PCIE:
-                    exit_p.add(nxt)
-                elif _is_chain_op(nxt) and nxt.name not in fwd_ops:
-                    fwd_ops[nxt.name] = nxt
-                    qf.extend(nxt.outputs)
-
-        # Backward reach from grouped PROJs to entry PCIEs.
-        bwd_ops: dict[str, Op] = {o.name: o for o in comp_g}
-        bwd_v: set[int] = set()
-        entry_p: set[Op] = set()
-        qb: deque[int] = deque(v for o in comp_g for v in o.inputs if v in prod)
-        while qb:
-            v = qb.popleft()
-            if v in bwd_v:
-                continue
-            bwd_v.add(v)
-            p = prod.get(v)
-            if p is None:
-                continue
-            if p.role == OpRole.PCIE:
-                entry_p.add(p)
-            elif _is_chain_op(p) and p.name not in bwd_ops:
-                bwd_ops[p.name] = p
-                qb.extend(iv for iv in p.inputs if iv in prod)
-
-        if not entry_p and not exit_p:
+        fwd = set(cg).union(*(nx.descendants(chain_dg, g) for g in cg))
+        bwd = set(cg).union(*(nx.ancestors(chain_dg, g) for g in cg))
+        xp = {by_n[x] for n in fwd for x in flow_dg.successors(n) if by_n[x].role == OpRole.PCIE}
+        ep = {by_n[x] for n in bwd for x in flow_dg.predecessors(n) if by_n[x].role == OpRole.PCIE}
+        if not ep and not xp:
             continue
-
-        # Exact vids on paths from entry_p -> comp_g and comp_g -> exit_p (plus internal comp_g).
-        from_entry: set[int] = set()
-        qe: deque[int] = deque(v for p in entry_p for v in p.outputs)
-        while qe:
-            v = qe.popleft()
-            if v in from_entry or v not in bwd_v:
-                continue
-            from_entry.add(v)
-            for nxt in cons.get(v, ()):
-                if nxt.name in bwd_ops and nxt.name not in {o.name for o in comp_g}:
-                    qe.extend(nxt.outputs)
-
-        to_exit: set[int] = set()
-        qx: deque[int] = deque(v for p in exit_p for v in p.inputs if v in fwd_v)
-        for o in comp_g:
-            qx.extend(v for v in o.inputs if v in fwd_v)
-        while qx:
-            v = qx.popleft()
-            if v in to_exit or v not in fwd_v:
-                continue
-            to_exit.add(v)
-            p = prod.get(v)
-            if p is not None and p.name in fwd_ops:
-                qx.extend(iv for iv in p.inputs if iv in fwd_v)
-
-        reg_vids = from_entry | to_exit
-        modes = _make_modes(_region_base_shards(entry_p | exit_p, program))
-        reg_ops: set[str] = {o.name for o in (*comp_g, *entry_p, *exit_p)}
-        for o in (*fwd_ops.values(), *bwd_ops.values()):
-            if any(v in reg_vids for v in (*o.inputs, *o.outputs)):
-                reg_ops.add(o.name)
-        # Only tag vids whose producer and every consumer live inside the coupled region.
-        safe_vids = {
+        fe = set(cg)
+        for p in ep:
+            for mid in flow_dg.successors(p.name):
+                if mid in bwd:
+                    fe.add(mid)
+                    fe |= set(nx.descendants(chain_dg, mid)) & bwd
+        tx = set(cg)
+        for p in xp:
+            for mid in flow_dg.predecessors(p.name):
+                if mid in fwd:
+                    tx.add(mid)
+                    tx |= set(nx.ancestors(chain_dg, mid)) & fwd
+        reg = fe | tx | {p.name for p in (ep | xp)}
+        has_c2 = any(
+            (t := program.tensors.get(v)) is not None and t.comm_chips == 2
+            for p in (ep | xp)
+            for v in p.outputs
+        )
+        base = 2 if has_c2 else 4
+        s4, s2 = base / 4.0, base / 2.0
+        modes = (
+            TopoMode("TP4", "tp4", AxisCut("TP4", 4, "chip"), s4, s4, 1.0),
+            TopoMode("2xTP2", "2xtp2", AxisCut("TP2Pair", 2, "chip"), s2, s2, 1.0),
+            TopoMode("EP4", "ep4", AxisCut("EP4", 4, "chip"), s4, s4, 1.20),
+        )
+        for nm in reg:
+            op_modes[nm] = modes
+        tagged.update(
             v
-            for v in reg_vids
+            for nm in reg
+            for v in (*by_n[nm].inputs, *by_n[nm].outputs)
             if v in prod
-            and prod[v].name in reg_ops
-            and all(c.name in reg_ops for c in cons.get(v, ()))
-        }
-        for name in reg_ops:
-            op_modes[name] = modes
-        tagged_vids.update(safe_vids)
-        pcie_ops.update(p.name for p in (entry_p | exit_p))
-
-    return TopoMap(op_modes, frozenset(tagged_vids), frozenset(pcie_ops))
+            and v not in ext_out
+            and prod[v].name in reg
+            and bool(cons.get(v))
+            and all(c.name in reg for c in cons[v])
+        )
+        pcies.update(p.name for p in (ep | xp))
+    return TopoMap(op_modes, frozenset(tagged), frozenset(pcies))

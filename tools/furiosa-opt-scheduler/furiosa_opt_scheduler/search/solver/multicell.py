@@ -1,16 +1,15 @@
-"""Single-function §2a multicell solver with policy-key alignment and per-cell SRAM checks."""
+"""Single-function multicell solver with policy-key alignment and per-cell SRAM checks."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from ...ir.program import Branch, Fold, FrozenMapping, Node, Program, SsaError, Window
+from ...ir.program import FrozenMapping, Program, SsaError
 from ...machine.spec import Machine
 from ..proof.replay import replay_program_primal
-from ..space.cuts import CutCandidate
-from ..space.layout import infer_rows
-from .bnb import solve_flat_exact
+from ..space.cuts import CutCandidate, infer_rows
+from .solve import solve_flat_exact
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,24 +24,14 @@ class MulticellResult:
     regimes: tuple[tuple[str, ...], ...] = ()
 
 
-def _contains_branch(nodes: Sequence[Node]) -> bool:
-    for n in nodes:
-        if isinstance(n, Branch):
-            return True
-        if isinstance(n, Fold) and _contains_branch(n.body):
-            return True
-        if isinstance(n, Window) and (
-            _contains_branch(n.prologue) or _contains_branch(n.body) or _contains_branch(n.epilogue)
-        ):
-            return True
-    return False
+@dataclass(frozen=True, slots=True)
+class PolicyEval:
+    weighted_us: float
+    ubs: dict[str, float]
+    chosen_all: dict[str, dict[str, str]]
 
 
-def _policy_of(cand: CutCandidate) -> str:
-    return cand.policy_key if cand.policy_key else cand.name
-
-
-def _solve_single_regime(
+def solve_single_regime(
     cells: Sequence[Program],
     domains_per_cell: Sequence[Mapping[str, Sequence[CutCandidate]]],
     machine: Machine,
@@ -51,97 +40,69 @@ def _solve_single_regime(
     max_plans: int,
     max_expansions: int,
 ) -> MulticellResult:
-    shared_policies: dict[str, list[str]] = {}
-    policy_lookup: list[dict[str, dict[str, CutCandidate]]] = []
+    lookup: list[dict[str, dict[str, CutCandidate]]] = []
     for dom in domains_per_cell:
-        cell_map: dict[str, dict[str, CutCandidate]] = {}
+        cm: dict[str, dict[str, CutCandidate]] = {}
         for op in op_names:
-            by_pol: dict[str, CutCandidate] = {}
+            bp: dict[str, CutCandidate] = {}
             for c in dom[op]:
-                pk = _policy_of(c)
-                if pk not in by_pol or c.cp_us() < by_pol[pk].cp_us():
-                    by_pol[pk] = c
-            cell_map[op] = by_pol
-        policy_lookup.append(cell_map)
-
+                pk = c.policy_key or c.name
+                if pk not in bp or c.cp_us() < bp[pk].cp_us():
+                    bp[pk] = c
+            cm[op] = bp
+        lookup.append(cm)
+    shared: dict[str, list[str]] = {}
     for op in op_names:
-        common = set(policy_lookup[0][op].keys())
-        for cm in policy_lookup[1:]:
-            common &= set(cm[op].keys())
+        common = set.intersection(*(set(cm[op]) for cm in lookup))
         if not common:
-            raise SsaError(f"no shared §2a policy_key across all cells for op {op!r}")
-        shared_policies[op] = sorted(common)
+            raise SsaError(f"no shared policy_key across all cells for op {op!r}")
+        shared[op] = sorted(common)
+    lbs = {}
+    for p, cm in zip(cells, lookup, strict=True):
+        sub_d = {o: tuple(cm[o][pk] for pk in shared[o]) for o in op_names}
+        lbs[p.name] = solve_flat_exact(
+            p, sub_d, machine, max_plans=max_plans, max_expansions=max_expansions
+        ).lower_bound_us
 
-    per_cell_lb: dict[str, float] = {}
-    for prog, cm in zip(cells, policy_lookup, strict=True):
-        sub_dom = {op: tuple(cm[op][pk] for pk in shared_policies[op]) for op in op_names}
-        cert = solve_flat_exact(
-            prog, sub_dom, machine, max_plans=max_plans, max_expansions=max_expansions
-        )
-        per_cell_lb[prog.name] = cert.lower_bound_us
-
-    def _eval_policy(
-        pol_assign: Mapping[str, str],
-    ) -> tuple[float, dict[str, float], dict[str, dict[str, str]]] | None:
-        w_sum = 0.0
-        ubs: dict[str, float] = {}
-        chosen_all: dict[str, dict[str, str]] = {}
-        for prog, dom, cm, w in zip(cells, domains_per_cell, policy_lookup, w_vec, strict=True):
-            c_chosen = {op: cm[op][pol_assign[op]].name for op in op_names}
-            tl, _, errs = replay_program_primal(prog, c_chosen, dom, machine)
-            if tl is None or errs:
+    def eval_pol(pa: Mapping[str, str]) -> PolicyEval | None:
+        w_sum, ubs, ch_all = 0.0, {}, {}
+        for p, dom, cm, w in zip(cells, domains_per_cell, lookup, w_vec, strict=True):
+            cc = {o: cm[o][pa[o]].name for o in op_names}
+            res = replay_program_primal(p, cc, dom, machine)
+            if res.timeline is None or res.errors:
                 return None
-            ubs[prog.name] = tl.makespan_us
-            chosen_all[prog.name] = c_chosen
-            w_sum += w * tl.makespan_us
-        return w_sum, ubs, chosen_all
+            ubs[p.name], ch_all[p.name] = res.timeline.makespan_us, cc
+            w_sum += w * res.timeline.makespan_us
+        return PolicyEval(w_sum, ubs, ch_all)
 
-    init_pol = {
-        op: min(
-            shared_policies[op],
-            key=lambda pk: sum(
-                w * cm[op][pk].cp_us() for cm, w in zip(policy_lookup, w_vec, strict=True)
-            ),
+    init = {
+        o: min(
+            shared[o],
+            key=lambda pk: sum(w * cm[o][pk].cp_us() for cm, w in zip(lookup, w_vec, strict=True)),
         )
-        for op in op_names
+        for o in op_names
     }
-    best = _eval_policy(init_pol)
-    if best is None:
-        init_pol = {
-            op: min(
-                shared_policies[op],
-                key=lambda pk: max(cm[op][pk].sram_pages for cm in policy_lookup),
-            )
-            for op in op_names
+    if (best := eval_pol(init)) is None:
+        init = {
+            o: min(shared[o], key=lambda pk: max(cm[o][pk].sram_pages for cm in lookup))
+            for o in op_names
         }
-        best = _eval_policy(init_pol)
+        best = eval_pol(init)
     if best is None:
-        raise SsaError("no shared §2a policy satisfies per-cell SRAM liveness across all cells")
-
-    best_pol = dict(init_pol)
-    best_w, best_ubs, best_chosen = best
+        raise SsaError("no shared policy satisfies per-cell SRAM liveness across all cells")
+    bpol = dict(init)
     for op in op_names:
-        for pk in shared_policies[op]:
-            if pk == best_pol[op]:
-                continue
-            trial = {**best_pol, op: pk}
-            res = _eval_policy(trial)
-            if res is not None and res[0] < best_w - 1e-6:
-                best_pol = trial
-                best_w, best_ubs, best_chosen = res
-
-    w_lb = min(best_w, sum(w * per_cell_lb[p.name] for p, w in zip(cells, w_vec, strict=True)))
-    per_c = FrozenMapping({k: FrozenMapping(v) for k, v in best_chosen.items()})
-    return MulticellResult(
-        FrozenMapping(best_pol),
-        per_c,
-        FrozenMapping(best_ubs),
-        FrozenMapping(per_cell_lb),
-        best_w,
-        w_lb,
-        True,
-        (tuple(p.name for p in cells),),
-    )
+        for pk in shared[op]:
+            if (
+                pk != bpol[op]
+                and (r := eval_pol({**bpol, op: pk})) is not None
+                and r.weighted_us < best.weighted_us - 1e-6
+            ):
+                bpol, best = {**bpol, op: pk}, r
+    w_lb = min(best.weighted_us, sum(w * lbs[p.name] for p, w in zip(cells, w_vec, strict=True)))
+    per_c = FrozenMapping({k: FrozenMapping(v) for k, v in best.chosen_all.items()})
+    maps = (FrozenMapping(bpol), per_c, FrozenMapping(best.ubs), FrozenMapping(lbs))
+    return MulticellResult(*maps, best.weighted_us, w_lb, True, (tuple(p.name for p in cells),))
 
 
 def prove_multicell_optimal(
@@ -154,17 +115,15 @@ def prove_multicell_optimal(
     max_expansions: int = 1500,
     max_regimes: int = 1,
 ) -> MulticellResult:
-    """Select shared §2a policy (or 2-regime hardware threshold when max_regimes >= 2)."""
     if not cells or len(cells) != len(domains_per_cell) or max_regimes < 1:
         raise SsaError(
             "multicell solver requires non-empty matching cells, domains, and regimes>=1"
         )
-    for prog in cells:
-        if _contains_branch(prog.nodes):
+    for p in cells:
+        if p.contains_branch():
             raise SsaError(
-                f"multicell solver rejects Branch in {prog.name!r}; use a single-function kernel"
+                f"multicell solver rejects Branch in {p.name!r}; use a single-function kernel"
             )
-
     w_vec = (
         tuple(1.0 / len(cells) for _ in cells)
         if weights is None
@@ -172,70 +131,46 @@ def prove_multicell_optimal(
     )
     if len(w_vec) != len(cells) or any(w <= 0.0 for w in w_vec):
         raise SsaError("multicell weights must be positive and match cell count")
-
     op_names = [o.name for o in cells[0].all_ops()]
-    for prog in cells[1:]:
-        if [o.name for o in prog.all_ops()] != op_names:
-            raise SsaError(f"cell {prog.name!r} op list does not match {cells[0].name!r}")
+    for p in cells[1:]:
+        if [o.name for o in p.all_ops()] != op_names:
+            raise SsaError(f"cell {p.name!r} op list does not match {cells[0].name!r}")
 
+    def run(ix: Sequence[int]) -> MulticellResult:
+        cs, ds, ws = (
+            [cells[i] for i in ix],
+            [domains_per_cell[i] for i in ix],
+            tuple(w_vec[i] for i in ix),
+        )
+        return solve_single_regime(cs, ds, machine, ws, op_names, max_plans, max_expansions)
+
+    all_ix = list(range(len(cells)))
     if max_regimes == 1 or len(cells) < 2:
-        return _solve_single_regime(
-            cells, domains_per_cell, machine, w_vec, op_names, max_plans, max_expansions
-        )
-
-    best_res: MulticellResult | None = None
+        return run(all_ix)
     try:
-        best_res = _solve_single_regime(
-            cells, domains_per_cell, machine, w_vec, op_names, max_plans, max_expansions
-        )
+        best: MulticellResult | None = run(all_ix)
     except SsaError:
-        best_res = None
-
+        best = None
     order = sorted(
-        range(len(cells)),
+        all_ix,
         key=lambda i: (
             infer_rows(cells[i].tensors.get(cells[i].inputs[0])) if cells[i].inputs else 0
         ),
     )
     for k in range(1, len(order)):
-        left_i, right_i = order[:k], order[k:]
         try:
-            l_res = _solve_single_regime(
-                [cells[i] for i in left_i],
-                [domains_per_cell[i] for i in left_i],
-                machine,
-                tuple(w_vec[i] for i in left_i),
-                op_names,
-                max_plans,
-                max_expansions,
-            )
-            r_res = _solve_single_regime(
-                [cells[i] for i in right_i],
-                [domains_per_cell[i] for i in right_i],
-                machine,
-                tuple(w_vec[i] for i in right_i),
-                op_names,
-                max_plans,
-                max_expansions,
-            )
+            lr, rr = run(order[:k]), run(order[k:])
         except SsaError:
             continue
-        comb_ub = l_res.weighted_ub_us + r_res.weighted_ub_us
-        comb_lb = min(comb_ub, l_res.weighted_lb_us + r_res.weighted_lb_us)
-        if best_res is None or comb_ub < best_res.weighted_ub_us - 1e-6:
-            merged_c = {**l_res.per_cell_chosen.to_dict(), **r_res.per_cell_chosen.to_dict()}
-            merged_u = {**l_res.per_cell_ub_us.to_dict(), **r_res.per_cell_ub_us.to_dict()}
-            merged_l = {**l_res.per_cell_lb_us.to_dict(), **r_res.per_cell_lb_us.to_dict()}
-            best_res = MulticellResult(
-                r_res.policy_chosen,
-                FrozenMapping(merged_c),
-                FrozenMapping(merged_u),
-                FrozenMapping(merged_l),
-                comb_ub,
-                comb_lb,
-                True,
-                (l_res.regimes[0], r_res.regimes[0]),
+        cub = lr.weighted_ub_us + rr.weighted_ub_us
+        clb = min(cub, lr.weighted_lb_us + rr.weighted_lb_us)
+        if best is None or cub < best.weighted_ub_us - 1e-6:
+            mc = FrozenMapping({**lr.per_cell_chosen.to_dict(), **rr.per_cell_chosen.to_dict()})
+            mu = FrozenMapping({**lr.per_cell_ub_us.to_dict(), **rr.per_cell_ub_us.to_dict()})
+            ml = FrozenMapping({**lr.per_cell_lb_us.to_dict(), **rr.per_cell_lb_us.to_dict()})
+            best = MulticellResult(
+                rr.policy_chosen, mc, mu, ml, cub, clb, True, (lr.regimes[0], rr.regimes[0])
             )
-    if best_res is None:
-        raise SsaError("no single- or two-regime §2a policy satisfies per-cell legality")
-    return best_res
+    if best is None:
+        raise SsaError("no single- or two-regime policy satisfies per-cell legality")
+    return best

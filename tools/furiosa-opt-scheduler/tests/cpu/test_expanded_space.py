@@ -13,8 +13,12 @@ from furiosa_opt_scheduler.ir.program import (
     TensorSpec,
 )
 from furiosa_opt_scheduler.machine.spec import Machine
-from furiosa_opt_scheduler.search.space.factorize import enumerate_slice_factors, moe_row_block_law
-from furiosa_opt_scheduler.search.space.layout import act_broadcast_us, k_reduction_us
+from furiosa_opt_scheduler.search.space.factorize import (
+    act_broadcast_us,
+    enumerate_slice_factors,
+    k_reduction_us,
+    moe_row_block_law,
+)
 from furiosa_opt_scheduler.search.space.ops import populate_candidates
 
 

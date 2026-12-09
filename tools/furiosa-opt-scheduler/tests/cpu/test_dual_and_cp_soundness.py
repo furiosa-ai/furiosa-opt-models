@@ -17,7 +17,7 @@ from furiosa_opt_scheduler.ir.program import (
 from furiosa_opt_scheduler.machine.spec import Machine
 from furiosa_opt_scheduler.search.proof.replay import replay_program_primal
 from furiosa_opt_scheduler.search.proof.verify import verify_certificate
-from furiosa_opt_scheduler.search.solver.bnb import solve_flat_exact
+from furiosa_opt_scheduler.search.solver.solve import solve_flat_exact
 from furiosa_opt_scheduler.search.space.cuts import CutCandidate, Step
 
 

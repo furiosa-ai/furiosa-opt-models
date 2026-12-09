@@ -6,29 +6,30 @@ import re
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, NamedTuple
 
 from .program import Engine, OpRole
 
-_ANONYM_BCAST_RE = re.compile(r"anonymbroadcast(?:\(\d+\))?[_=:]?(\d+)(?:=(\d+))?")
-_GUARD_TID_RE = re.compile(r"guard\s*=\s*T(\d+)")
-_OUTPUTS_RE = re.compile(r"outputs:\s*\[([^\]]+)\]")
-_INPUTS_RE = re.compile(r"inputs:\s*\[([^\]]*)\]")
-_TID_RE = re.compile(r"T(\d+)")
-_TERM_IF_RE = re.compile(
-    r"(?:Declare\s*\{\s*ty:\s*Scalar\([^)]+\),\s*name:\s*\"(__scalar_tmp\d+)\","
-    r"\s*init:\s*None\s*\},\s*)?"
+if TYPE_CHECKING:
+    from .rlir import RlirCommand
+
+ANONYM_BCAST_RE = re.compile(r"anonymbroadcast(?:\(\d+\))?[_=:]?(\d+)(?:=(\d+))?")
+GUARD_TID_RE = re.compile(r"guard\s*=\s*T(\d+)")
+OUTPUTS_RE = re.compile(r"outputs:\s*\[([^\]]+)\]")
+INPUTS_RE = re.compile(r"inputs:\s*\[([^\]]*)\]")
+TID_RE = re.compile(r"T(\d+)")
+TERM_IF_RE = re.compile(
+    r"(?:Declare\s*\{\s*ty:\s*Scalar\([^)]+\),\s*name:\s*\"(__scalar_tmp\d+)\",\s*init:\s*None\s*\},\s*)?"
     r"If\s*\{\s*cond:\s*Unary\s*\{\s*op:\s*Copy,\s*operand:\s*Var\(\"(__scalar_tmp\d+)\"\)\s*\},"
-    r"\s*then_body:\s*\[Assign\s*\{\s*target:\s*Var\(\"(__scalar_tmp\d+)\"\),"
-    r"\s*value:\s*Unary\s*\{\s*op:\s*Copy,\s*operand:\s*Const\((?:Int|UInt)\(B\d+,\s*([01])\)\)\s*\}\s*\}\],"
-    r"\s*else_body:\s*\[Assign\s*\{\s*target:\s*Var\(\"\3\"\),"
-    r"\s*value:\s*Unary\s*\{\s*op:\s*Copy,\s*operand:\s*Const\((?:Int|UInt)\(B\d+,\s*([01])\)\)\s*\}\s*\}\]\s*\}"
+    r"\s*then_body:\s*\[Assign\s*\{\s*target:\s*Var\(\"(__scalar_tmp\d+)\"\),\s*value:\s*Unary\s*\{\s*op:\s*Copy,\s*operand:\s*Const\((?:Int|UInt)\(B\d+,\s*([01])\)\)\s*\}\s*\}\],"
+    r"\s*else_body:\s*\[Assign\s*\{\s*target:\s*Var\(\"\3\"\),\s*value:\s*Unary\s*\{\s*op:\s*Copy,\s*operand:\s*Const\((?:Int|UInt)\(B\d+,\s*([01])\)\)\s*\}\s*\}\]\s*\}"
 )
-_BIN_OP_RE = re.compile(
+BIN_OP_RE = re.compile(
     r"Binary\s*\{\s*op:\s*(\w+),\s*lhs:\s*([^,}]+(?:\([^)]*\))?),\s*rhs:\s*([^}]+)\}"
 )
-_DIRECT_CMP_RE = re.compile(r"^\s*([A-Za-z0-9_.]+)\s*(==|!=|<=|>=|<|>)\s*([A-Za-z0-9_.]+)\s*$")
-_PREFIX_TOKENS = (
+DIRECT_CMP_RE = re.compile(r"^\s*([A-Za-z0-9_.]+)\s*(==|!=|<=|>=|<|>)\s*([A-Za-z0-9_.]+)\s*$")
+CONST_INT_RE = re.compile(r"Const\((?:Int|UInt)\(B\d+,\s*(\d+)\)\)")
+PREFIX_TOKS = (
     "commit_prefix",
     "to_trf_prefix",
     "to_dm_prefix",
@@ -38,53 +39,42 @@ _PREFIX_TOKENS = (
     " below t",
     "validlen: some",
 )
-_OPPOSITE_CMP = frozenset(
-    {
-        ("Eq", "Ne"),
-        ("Ne", "Eq"),
-        ("Lt", "Ge"),
-        ("Ge", "Lt"),
-        ("Le", "Gt"),
-        ("Gt", "Le"),
-        ("==", "!="),
-        ("!=", "=="),
-        ("<", ">="),
-        (">=", "<"),
-        ("<=", ">"),
-        (">", "<="),
-    }
+OPPOSITE_CMP = frozenset(
+    p
+    for a, b in (("Eq", "Ne"), ("Lt", "Ge"), ("Le", "Gt"), ("==", "!="), ("<", ">="), ("<=", ">"))
+    for p in ((a, b), (b, a))
 )
 
 
-class RlirCmdLike(Protocol):
-    @property
-    def path(self) -> str: ...
-    @property
-    def kind(self) -> str: ...
-    @property
-    def name(self) -> str: ...
-    @property
-    def begin(self) -> int: ...
-    @property
-    def end(self) -> int: ...
-    @property
-    def outputs(self) -> tuple[int, ...]: ...
-    @property
-    def detail(self) -> str: ...
+class ComparisonExpr(NamedTuple):
+    op: str
+    lhs: str
+    rhs: str
+
+
+@dataclass(frozen=True, slots=True)
+class GuardSignature:
+    branch_path: str
+    in_ids: tuple[str, ...] = ()
+    prefix: str = ""
+    cond_var: str = ""
+    polarity: int = 0
+    body: str = ""
+    cmp_op: ComparisonExpr | None = None
+    direct_expr: str = ""
 
 
 def bcast_factor(kind: str, detail: str) -> int:
     low = detail.lower()
     if "dma" not in kind.lower() or ("dram -> sram" not in low and "dram_to_sram" not in low):
         return 0
-    m = _ANONYM_BCAST_RE.search(detail)
+    m = ANONYM_BCAST_RE.search(detail)
     return int(m.group(2) or m.group(1)) if m else 0
 
 
 def is_prefix_command(kind: str, name: str, detail: str) -> bool:
-    """Return True when an RLIR command executes a runtime-length prefix transfer or commit."""
     hay = f"{kind} {name} {detail}".lower()
-    return any(tok in hay for tok in _PREFIX_TOKENS)
+    return any(tok in hay for tok in PREFIX_TOKS)
 
 
 def wall_category(eng: Engine, detail: str, us: float) -> str:
@@ -92,9 +82,7 @@ def wall_category(eng: Engine, detail: str, us: float) -> str:
         return "core_sync_barriers"
     if eng == Engine.SUB and "tuexec" in detail.lower():
         return "sub_tuexec_cmds"
-    if eng == Engine.COLLECTIVE and us > 0.0:
-        return "pcie_dma_transfers"
-    return ""
+    return "pcie_dma_transfers" if eng == Engine.COLLECTIVE and us > 0.0 else ""
 
 
 def command_role(kind: str, name: str, detail: str) -> OpRole:
@@ -107,59 +95,28 @@ def command_role(kind: str, name: str, detail: str) -> OpRole:
         return OpRole.VE
     if "multicast" in name.lower() or "multicast" in detail.lower():
         return OpRole.MULTICAST
-    if "dma" in kl:
-        return OpRole.GATHER
-    return OpRole.SYNC if "sync" in kl else OpRole.OTHER
+    return OpRole.GATHER if "dma" in kl else (OpRole.SYNC if "sync" in kl else OpRole.OTHER)
 
 
-@dataclass(frozen=True, slots=True)
-class _GuardSig:
-    branch_path: str
-    in_ids: tuple[str, ...] = ()
-    prefix: str = ""
-    cond_var: str = ""
-    polarity: int = 0
-    body: str = ""
-    cmp_op: tuple[str, str, str] | None = None
-    direct_expr: str = ""
-
-
-def _parse_direct_guard(detail: str) -> str:
-    txt = detail.strip()
-    for pfx in ("guard=", "cond=", "cond:"):
-        if txt.lower().startswith(pfx):
-            txt = txt[len(pfx) :].strip()
-            break
-    return "" if re.fullmatch(r"T\d+", txt) else txt
-
-
-def _zero_complementary(a: tuple[str, str, str], b: tuple[str, str, str]) -> bool:
-    for (op1, l1, r1), (op2, l2, r2) in ((a, b), (b, a)):
-        pos1 = (op1 in ("Lt", "<") and l1 == "0") or (op1 in ("Gt", ">", "Ne", "!=") and r1 == "0")
-        var1 = r1 if op1 in ("Lt", "<") and l1 == "0" else l1
-        zero2 = (op2 in ("Eq", "==", "Le", "<=") and r2 == "0" and l2 == var1) or (
-            op2 in ("Eq", "==") and l2 == "0" and r2 == var1
-        )
-        if pos1 and zero2:
+def comparisons_complementary(a: ComparisonExpr, b: ComparisonExpr) -> bool:
+    if (a.op, b.op) in OPPOSITE_CMP and (
+        (a.lhs, a.rhs) == (b.lhs, b.rhs)
+        or (a.op in ("Eq", "Ne", "==", "!=") and (a.lhs, a.rhs) == (b.rhs, b.lhs))
+    ):
+        return True
+    for x, y in ((a, b), (b, a)):
+        lt0 = x.op in ("Lt", "<") and x.lhs == "0"
+        pos = lt0 or (x.op in ("Gt", ">", "Ne", "!=") and x.rhs == "0")
+        var = x.rhs if lt0 else x.lhs
+        if pos and (
+            (y.op in ("Eq", "==", "Le", "<=") and y.rhs == "0" and y.lhs == var)
+            or (y.op in ("Eq", "==") and y.lhs == "0" and y.rhs == var)
+        ):
             return True
     return False
 
 
-def _cmp_complementary(a: tuple[str, str, str], b: tuple[str, str, str]) -> bool:
-    if (a[0], b[0]) in _OPPOSITE_CMP and (a[1], a[2]) == (b[1], b[2]):
-        return True
-    if a[0] in ("Eq", "Ne", "==", "!=") and (a[0], b[0]) in _OPPOSITE_CMP:
-        if (a[1], a[2]) == (b[2], b[1]):
-            return True
-    return _zero_complementary(a, b)
-
-
-def _norm_atom(tok: str) -> str:
-    m = re.search(r"Const\((?:Int|UInt)\(B\d+,\s*(\d+)\)\)", tok)
-    return m.group(1) if m else tok.strip()
-
-
-def _guards_complementary(a: _GuardSig, b: _GuardSig) -> bool:
+def guards_complementary(a: GuardSignature, b: GuardSignature) -> bool:
     if a.in_ids and a.in_ids == b.in_ids:
         if (
             a.polarity
@@ -173,100 +130,97 @@ def _guards_complementary(a: _GuardSig, b: _GuardSig) -> bool:
                 rest = y.body[len(x.prefix) : len(x.prefix) + 320]
                 if f'operand: Var("{x.cond_var}")' in rest and "Const(Bool(false))" in rest:
                     return True
-        if a.polarity == 1 and b.polarity == 1 and a.cmp_op and b.cmp_op:
-            if _cmp_complementary(a.cmp_op, b.cmp_op):
-                return True
+        if (
+            a.polarity == 1
+            and b.polarity == 1
+            and a.cmp_op
+            and b.cmp_op
+            and comparisons_complementary(a.cmp_op, b.cmp_op)
+        ):
+            return True
     if a.direct_expr and b.direct_expr:
         ea, eb = a.direct_expr.strip(), b.direct_expr.strip()
         if ea == f"!{eb}" or eb == f"!{ea}":
             return True
-        ma, mb = _DIRECT_CMP_RE.match(ea), _DIRECT_CMP_RE.match(eb)
+        ma, mb = DIRECT_CMP_RE.match(ea), DIRECT_CMP_RE.match(eb)
         if ma and mb:
-            return _cmp_complementary(
-                (ma.group(2), ma.group(1), ma.group(3)),
-                (mb.group(2), mb.group(1), mb.group(3)),
+            return comparisons_complementary(
+                ComparisonExpr(ma.group(2), ma.group(1), ma.group(3)),
+                ComparisonExpr(mb.group(2), mb.group(1), mb.group(3)),
             )
     return False
 
 
-def _extract_imp_sig(br_path: str, cmd: RlirCmdLike) -> _GuardSig:
+def extract_imp_sig(br_path: str, cmd: RlirCommand) -> GuardSignature:
     det = cmd.detail
-    end = det.find(", metadata:")
-    stmt = det[:end] if end != -1 else det
-    in_m = _INPUTS_RE.search(stmt)
-    in_ids = tuple(_TID_RE.findall(in_m.group(1))) if in_m else ()
-    b_idx = stmt.find("body:")
-    body = stmt[b_idx:] if b_idx != -1 else ""
-    matches = list(_TERM_IF_RE.finditer(body))
-    if not matches:
-        return _GuardSig(br_path, in_ids=in_ids, body=body)
+    stmt = det[:end] if (end := det.find(", metadata:")) != -1 else det
+    in_m = INPUTS_RE.search(stmt)
+    in_ids = tuple(TID_RE.findall(in_m.group(1))) if in_m else ()
+    body = stmt[bi:] if (bi := stmt.find("body:")) != -1 else ""
+    if not (matches := list(TERM_IF_RE.finditer(body))):
+        return GuardSignature(br_path, in_ids=in_ids, body=body)
     m = matches[-1]
-    pol = (
-        1
-        if (m.group(4), m.group(5)) == ("1", "0")
-        else (-1 if (m.group(4), m.group(5)) == ("0", "1") else 0)
-    )
+    pair = (m.group(4), m.group(5))
+    pol = 1 if pair == ("1", "0") else (-1 if pair == ("0", "1") else 0)
     prefix = body[: m.start()]
-    bops = list(_BIN_OP_RE.finditer(prefix))
-    cmp_op: tuple[str, str, str] | None = None
-    if len(bops) == 1:
-        bm = bops[0]
-        cmp_op = (bm.group(1), _norm_atom(bm.group(2)), _norm_atom(bm.group(3)))
-    return _GuardSig(br_path, in_ids, prefix, m.group(2), pol, body, cmp_op)
+    bops = list(BIN_OP_RE.finditer(prefix))
+
+    def norm(s: str) -> str:
+        return mm.group(1) if (mm := CONST_INT_RE.search(s)) else s.strip()
+
+    cmp_op = (
+        ComparisonExpr(bops[0].group(1), norm(bops[0].group(2)), norm(bops[0].group(3)))
+        if len(bops) == 1
+        else None
+    )
+    return GuardSignature(br_path, in_ids, prefix, m.group(2), pol, body, cmp_op)
 
 
-def detect_exclusive_groups(commands: Sequence[RlirCmdLike]) -> tuple[tuple[str, ...], ...]:
-    """Pair mutually exclusive sibling if-only guards from RLIR branch/CoreImpCmd metadata."""
-    by_out: dict[int, RlirCmdLike] = {}
-    loop_one: set[str] = set()
-    timed_else: set[str] = set()
+def detect_exclusive_groups(commands: Sequence[RlirCommand]) -> tuple[tuple[str, ...], ...]:
+    by_out: dict[int, RlirCommand] = {}
+    loop_one, timed_else = set(), set()
     for c in commands:
         for o in c.outputs:
             by_out[o] = c
-        om = _OUTPUTS_RE.search(c.detail)
-        if om:
-            for tid in _TID_RE.findall(om.group(1)):
+        if om := OUTPUTS_RE.search(c.detail):
+            for tid in TID_RE.findall(om.group(1)):
                 by_out[int(tid)] = c
         if c.kind.lower() == "loop" and ("limit: 1," in c.detail or "limit: 1 }" in c.detail):
             loop_one.add(c.path)
         if c.end > c.begin and "/else/" in c.path:
-            parts = c.path.split("/")
-            for i, tok in enumerate(parts):
-                if tok == "else":
-                    timed_else.add("/".join(parts[:i]))
-
-    by_scope: dict[str, list[_GuardSig]] = defaultdict(list)
+            ps = c.path.split("/")
+            timed_else.update("/".join(ps[:i]) for i, t in enumerate(ps) if t == "else")
+    by_scope: dict[str, list[GuardSignature]] = defaultdict(list)
     for c in commands:
         if c.kind.lower() != "branch" or c.path in timed_else:
             continue
         is_l1 = c.path.endswith("/2") and c.path[:-2] in loop_one
-        scope_src = c.path[:-2] if is_l1 else c.path
-        scope = scope_src.rsplit("/", 1)[0] if "/" in scope_src else ""
-        gm = _GUARD_TID_RE.search(c.detail)
-        if gm:
-            prod = by_out.get(int(gm.group(1)))
-            if prod is None:
+        src = c.path[:-2] if is_l1 else c.path
+        scope = src.rsplit("/", 1)[0] if "/" in src else ""
+        if gm := GUARD_TID_RE.search(c.detail):
+            if (prod := by_out.get(int(gm.group(1)))) is None:
                 continue
-            in_m = _INPUTS_RE.search(prod.detail)
-            ins = [int(x) for x in _TID_RE.findall(in_m.group(1))] if in_m else []
+            in_m = INPUTS_RE.search(prod.detail)
+            ins = [int(x) for x in TID_RE.findall(in_m.group(1))] if in_m else []
             rhs = by_out.get(ins[1]) if (is_l1 and len(ins) >= 2) else prod
             if rhs is not None and rhs.kind.lower() == "coreimpcmd":
-                by_scope[scope].append(_extract_imp_sig(c.path, rhs))
+                by_scope[scope].append(extract_imp_sig(c.path, rhs))
         else:
-            expr = _parse_direct_guard(c.detail)
-            if expr:
-                by_scope[scope].append(_GuardSig(c.path, direct_expr=expr))
-
+            txt = c.detail.strip()
+            for pfx in ("guard=", "cond=", "cond:"):
+                if txt.lower().startswith(pfx):
+                    txt = txt[len(pfx) :].strip()
+                    break
+            if txt and not re.fullmatch(r"T\d+", txt):
+                by_scope[scope].append(GuardSignature(c.path, direct_expr=txt))
     groups: list[tuple[str, ...]] = []
     for sigs in by_scope.values():
         used: set[int] = set()
         for i, sa in enumerate(sigs):
-            if i in used:
-                continue
-            for j in range(i + 1, len(sigs)):
-                if j not in used and _guards_complementary(sa, sigs[j]):
-                    used.add(i)
-                    used.add(j)
-                    groups.append((sa.branch_path, sigs[j].branch_path))
-                    break
+            if i not in used:
+                for j in range(i + 1, len(sigs)):
+                    if j not in used and guards_complementary(sa, sigs[j]):
+                        used.update((i, j))
+                        groups.append((sa.branch_path, sigs[j].branch_path))
+                        break
     return tuple(groups)

@@ -19,35 +19,38 @@ Read [Scheduler principles](../../docs/design/scheduler.md) for the full formal 
 
 ## Component ownership tree
 
-The package is organized as a five-layer downward directed acyclic graph (DAG) where no lower layer imports an upper layer:
+The package is organized as an eight-layer downward directed acyclic graph (DAG) enforced by AST tests (`tests/cpu/test_architecture.py`), where no lower layer imports an upper layer:
 
 ```text
 furiosa_opt_scheduler/
-├── machine/        # Layer 1: hardware spec and physics laws (spec, laws)
-├── ir/             # Layer 2: parsed boundary representations (program, ssa, visa, rlir, trace)
-├── cost/           # Layer 3: multi-engine overlap pricing and attribution (timeline, attribute)
-├── search/         # Layer 4: candidate generation, solving, verification, and codegen
-│   ├── space/      #   FetchTopology bridges, pointwise dominance, contraction & op cut spaces
-│   ├── solver/     #   certifying search (dual, bnb, hier, multicell)
-│   ├── proof/      #   independent TCB checker (cert, replay, verify, waits; zero solver imports)
-│   └── codegen/    #   editable @generated config emission and 4-way CEGIS refinement (emit, refine)
-├── api.py          # Layer 5: pure functional Python API over frozen value types
-└── cli.py          # Layer 5: six-verb CLI entrypoint
+├── machine/        # Layer 1: hardware spec and physics laws (spec, laws, link_laws)
+├── ir/             # Layer 2: frozen IR, networkx DagPoset, unrolling, and parsers (program, dag, unroll, ssa, visa, rlir, trace)
+├── cost/           # Layer 3: EngineClock monoid, overlap timeline, and attribution (clock, timeline, attribute)
+├── search/
+│   ├── space/      # Layer 4: multi-path translayout algebra, ParetoFrontier, dominance, and op cut spaces
+│   ├── proof/      # Layer 5: independent TCB checker (cert, replay, bound, dual, verify, waits; zero solver/ortools imports)
+│   ├── solver/     # Layer 6: two-stage OR-Tools CP-SAT MM-RCPSP solver (cpsat_flow, cpsat, polish, solve, multicell)
+│   └── codegen/    # Layer 7: editable @generated config emission and 4-way CEGIS refinement (emit, refine)
+├── api.py          # Layer 8: pure functional Python API over frozen value types
+└── cli.py          # Layer 8: six-verb CLI entrypoint
 ```
 
 | Layer | Owns | Depends on |
 | --- | --- | --- |
-| 1. `machine/` | Hardware `spec` and engine physics `laws` | Standard library, `numpy` |
-| 2. `ir/` | Frozen `program` IR and boundary parsers for `ssa`, `visa`, `rlir`, and `trace` | `machine/` |
-| 3. `cost/` | Overlap `timeline`, SRAM liveness, and three-boundary `attribute` envelope | `machine/`, `ir/` |
-| 4. `search/` | `space`, `solver`, isolated `proof` TCB, and bidirectional `codegen` | `machine/`, `ir/`, `cost/` |
-| 5. `api.py`, `cli.py` | Public functional pipeline and CLI verb dispatch | Layers 1 to 4 |
+| 1. `machine/` | Hardware `spec` and engine/link physics `laws` | Standard library, `numpy` |
+| 2. `ir/` | Frozen `program` IR, `networkx` `DagPoset`, `unroll`, and boundary parsers | `machine/`, `networkx` |
+| 3. `cost/` | `EngineClock` monoid, overlap `timeline`, SRAM liveness, and `attribute` envelope | `machine/`, `ir/` |
+| 4. `search/space/` | 6-path `translayout` algebra, `ParetoFrontier`, dominance, and op cut generators | Layers 1 to 3 |
+| 5. `search/proof/` | Independent TCB `replay`, `bound` (with exact `Fold` fixed-point), `dual`, `verify`, `waits` | Layers 1 to 4 (zero `solver`/`ortools`) |
+| 6. `search/solver/` | Two-stage OR-Tools CP-SAT MM-RCPSP (`cpsat_flow`, `cpsat`), `polish`, `solve`, `multicell` | Layers 1 to 5, `ortools` |
+| 7. `search/codegen/` | Editable `@generated` Rust config `emit` and 4-way CEGIS `refine` | Layers 1 to 5 |
+| 8. `api.py`, `cli.py` | Public functional pipeline and CLI verb dispatch | Layers 1 to 7 |
 
-Strict TCB isolation enforces zero imports from `search/solver/` inside `search/proof/`, guaranteeing that certificate validation shares no search heuristics or pruning logic with the solver.
+Strict TCB isolation enforces zero imports from `search/solver/` and zero `ortools` imports inside `search/proof/`, guaranteeing that certificate validation shares no search heuristics or external solver state with the solver.
 
 ## Install and plugin discovery
 
-Install the standalone package with its minimal runtime dependencies (`numpy` and `zstandard` only):
+Install the standalone package with its runtime dependencies (`numpy`, `zstandard`, `networkx`, and `ortools`):
 
 ```bash
 uv pip install -e ./tools/furiosa-opt-scheduler
@@ -89,8 +92,8 @@ Source -> Program -> estimate  -> latency breakdown and wall audit
 
 Verification follows [Testing principles](../../docs/design/testing.md): every contract lives at the lowest observable host boundary with no accelerator required.
 
-- **Host-only contract suite (`tests/cpu/`):** tests certificate soundness and tamper rejection, unpruned exhaustive small-shape oracles, reference-mapping inclusion, profiler observability gating, and bidirectional `refine` classification on zero-chip CPU runners.
-- **Zero-dependency runtime verification:** production execution requires only `numpy` and `zstandard`; both the certificate checker and the wait-elision dependency-reachability validator run in milliseconds with zero external solver dependencies.
+- **Host-only contract suite (`tests/cpu/`):** tests architectural invariants (layer DAG, TCB isolation, pure-LOC ceiling), certificate soundness and tamper rejection, multi-path `translayout` offload, CP-SAT exactness against exhaustive oracles, reference-mapping inclusion, profiler observability gating, and bidirectional `refine` classification on zero-chip CPU runners.
+- **Isolated TCB runtime verification:** certificate verification and wait-elision dependency-reachability validation live under `search/proof/` with zero `search/solver/` and zero `ortools` imports, running independently of the CP-SAT search engine.
 - **Optional test-time SMT proofs:** `z3-solver` lives strictly in `[project.optional-dependencies].dev` to prove integer cut bijections and cross-check wait-elision reachability during testing without adding runtime overhead or packaging weight.
 
 Run the suite with:

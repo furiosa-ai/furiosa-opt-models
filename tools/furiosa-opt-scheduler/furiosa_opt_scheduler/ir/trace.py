@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from .program import FrozenMapping, SsaError
+
+
+class TimeSpan(NamedTuple):
+    begin: int
+    end: int
+
+
+TraceRow = tuple[int, str, str, int, int, int, bool, int | None, int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,93 +37,84 @@ class TraceData:
     span_count: int
 
 
-def _union_ns(ivs: list[tuple[int, int]]) -> int:
-    if not ivs:
+def union_duration_ns(spans: list[TimeSpan]) -> int:
+    if not spans:
         return 0
-    ivs.sort()
-    tot, cs, ce = 0, ivs[0][0], ivs[0][1]
-    for s, e in ivs[1:]:
-        if s <= ce:
-            ce = e if e > ce else ce
+    ordered = sorted(spans)
+    tot, cs, ce = 0, ordered[0].begin, ordered[0].end
+    for sp in ordered[1:]:
+        if sp.begin <= ce:
+            ce = max(ce, sp.end)
         else:
-            tot += ce - cs
-            cs, ce = s, e
-    return tot + (ce - cs)
+            tot, cs, ce = tot + ce - cs, sp.begin, sp.end
+    return tot + ce - cs
 
 
-class _Acc:
-    __slots__ = (
-        "by_tid",
-        "starts",
-        "hits",
-        "idx_ns",
-        "call",
-        "cell",
-        "kernel",
-        "task_ns",
-        "rec",
-        "att",
-        "n",
-    )
-
-    def __init__(self, call: int | None, cell: str | None, kernel: str | None) -> None:
-        self.by_tid: dict[int, list[tuple[int, int]]] = {}
-        self.starts: dict[int, int] = {}
-        self.hits: dict[int, int] = {}
-        self.idx_ns: dict[int, int] = {}
-        self.call, self.cell, self.kernel = call, cell, kernel or ""
-        self.task_ns = self.rec = self.att = self.n = 0
-
-    def add(
-        self, tid: int, beg: int, dur: int, is_task: bool, idx: int | None, rec: int, att: int
-    ) -> None:
-        if is_task:
-            self.task_ns = max(self.task_ns, dur)
-            self.rec = max(self.rec, rec)
-            self.att = max(self.att, att)
-            return
-        self.by_tid.setdefault(tid, []).append((beg, beg + dur))
-        if tid not in self.starts or beg < self.starts[tid]:
-            self.starts[tid] = beg
-        self.n += 1
-        if idx is not None:
-            self.hits[idx] = self.hits.get(idx, 0) + 1
-            self.idx_ns[idx] = self.idx_ns.get(idx, 0) + dur
-
-    def build(self, path: str) -> TraceData:
-        lost = max(0, self.att - self.rec)
-        by_cl: dict[int, list[tuple[int, int]]] = {}
-        cl_starts: dict[int, int] = {}
-        use_div8 = bool(self.by_tid) and max(self.by_tid) >= 2
-        for tid, ivs in self.by_tid.items():
-            cid = tid // 8 if use_div8 else tid
-            by_cl.setdefault(cid, []).extend(ivs)
-            st_t = self.starts[tid]
-            if cid not in cl_starts or st_t < cl_starts[cid]:
-                cl_starts[cid] = st_t
-        u_us = {c: _union_ns(iv) / 1000.0 for c, iv in by_cl.items()}
-        st = list(cl_starts.values())
-        skew = (max(st) - min(st)) / 1000.0 if len(st) >= 2 else 0.0
-        tns = self.task_ns
-        if tns <= 0 and self.by_tid:
-            all_iv = [iv for ivs in self.by_tid.values() for iv in ivs]
-            tns = max(e for _, e in all_iv) - min(s for s, _ in all_iv)
-        return TraceData(
-            path,
-            self.call,
-            self.cell,
-            self.kernel,
-            tns / 1000.0,
-            self.rec,
-            self.att,
-            lost,
-            lost > 0,
-            FrozenMapping(u_us),
-            skew,
-            FrozenMapping(self.hits),
-            FrozenMapping({k: v / 1000.0 for k, v in self.idx_ns.items()}),
-            self.n,
+def iter_trace_rows(p: Path) -> Iterator[TraceRow]:
+    if p.suffix.lower() == ".jsonl":
+        with p.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not (s := line.strip()):
+                    continue
+                o = json.loads(s)
+                ri = o.get("index", o.get("instruction_index"))
+                ix = int(ri) if ri is not None and str(ri).isdigit() else None
+                it = o.get("kind") == "task" or o.get("name") == "Task"
+                yield (
+                    int(o.get("call", o.get("launch", 0))),
+                    str(o.get("cell") or ""),
+                    str(o.get("kernel") or ""),
+                    int(o.get("tid", 0)),
+                    int(o.get("begin", 0)),
+                    int(o.get("dur", 0)),
+                    it,
+                    ix,
+                    int(o.get("recorded", 0) or 0),
+                    int(o.get("attempted", 0) or 0),
+                )
+        return
+    with p.open("r", encoding="utf-8", buffering=1 << 20) as fh:
+        if not (hdr := fh.readline()):
+            raise SsaError(f"empty trace file: {p}")
+        cols = {nm: i for i, nm in enumerate(hdr.rstrip("\r\n").split("\t"))}
+        g = cols.get
+        ic, it, ib, idu = g("call", g("launch", -1)), g("tid", -1), g("begin", -1), g("dur", -1)
+        inm, iix = g("name", -1), g("index", g("instruction_index", -1))
+        ik, ikd, ice, irec, iatt = (
+            g("kernel", -1),
+            g("kind", -1),
+            g("cell", -1),
+            g("recorded", -1),
+            g("attempted", -1),
         )
+        if min(ib, idu) < 0:
+            raise SsaError(f"trace TSV missing begin/dur columns: {p}")
+        for line in fh:
+            if not line or line == "\n":
+                continue
+            ps = line.rstrip("\r\n").split("\t")
+            np = len(ps)
+            s_ic = ps[ic] if 0 <= ic < np else ""
+            cv = int(s_ic) if s_ic else 0
+            s_kd = ps[ikd] if 0 <= ikd < np else ""
+            s_nm = ps[inm] if 0 <= inm < np else ""
+            is_t = s_kd == "task" or s_nm == "Task"
+            rx = ps[iix] if 0 <= iix < np else ""
+            s_it = ps[it] if 0 <= it < np else ""
+            s_rec = ps[irec] if is_t and 0 <= irec < np else ""
+            s_att = ps[iatt] if is_t and 0 <= iatt < np else ""
+            yield (
+                cv,
+                ps[ice] if 0 <= ice < np else "",
+                ps[ik] if 0 <= ik < np else "",
+                int(s_it) if s_it else 0,
+                int(ps[ib]),
+                int(ps[idu]),
+                is_t,
+                int(rx) if rx.isdigit() else None,
+                int(s_rec) if s_rec else 0,
+                int(s_att) if s_att else 0,
+            )
 
 
 def load_trace(
@@ -123,83 +124,53 @@ def load_trace(
     cell: str | None = None,
     kernel: str | None = None,
 ) -> TraceData:
-    """Stream spans.tsv or spans.jsonl in one pass with optional launch/cell/kernel filters."""
     p = Path(path)
     if not p.exists():
         raise SsaError(f"trace file not found: {p}")
-    acc = _Acc(launch, cell, kernel)
-    if p.suffix.lower() == ".jsonl":
-        with p.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                obj = json.loads(s)
-                cv = int(obj.get("call", obj.get("launch", 0)))
-                if (launch is not None and cv != launch) or (cell and obj.get("cell") != cell):
-                    continue
-                if kernel and obj.get("kernel") != kernel:
-                    continue
-                if acc.call is None:
-                    acc.call = cv
-                elif cv != acc.call:
-                    continue
-                if not acc.kernel and obj.get("kernel"):
-                    acc.kernel = str(obj["kernel"])
-                raw_i = obj.get("index", obj.get("instruction_index"))
-                is_t = obj.get("kind") == "task" or obj.get("name") == "Task"
-                idx_v = int(raw_i) if (raw_i is not None and str(raw_i).isdigit()) else None
-                acc.add(
-                    int(obj.get("tid", 0)),
-                    int(obj.get("begin", 0)),
-                    int(obj.get("dur", 0)),
-                    is_t,
-                    idx_v,
-                    int(obj.get("recorded", 0) or 0),
-                    int(obj.get("attempted", 0) or 0),
-                )
-        return acc.build(str(p))
-
-    l_str = str(launch) if launch is not None else None
-    with p.open("r", encoding="utf-8", buffering=1 << 20) as fh:
-        hdr = fh.readline()
-        if not hdr:
-            raise SsaError(f"empty trace file: {p}")
-        cols = {nm: i for i, nm in enumerate(hdr.rstrip("\r\n").split("\t"))}
-        ic = cols.get("call", cols.get("launch", -1))
-        it, ib, idu = cols.get("tid", -1), cols.get("begin", -1), cols.get("dur", -1)
-        inm, iix = cols.get("name", -1), cols.get("index", cols.get("instruction_index", -1))
-        ik, ikd, ice = cols.get("kernel", -1), cols.get("kind", -1), cols.get("cell", -1)
-        irec, iatt = cols.get("recorded", -1), cols.get("attempted", -1)
-        if min(ib, idu) < 0:
-            raise SsaError(f"trace TSV missing begin/dur columns: {p}")
-        for line in fh:
-            if not line or line == "\n":
-                continue
-            parts = line.rstrip("\r\n").split("\t")
-            np = len(parts)
-            if l_str is not None and 0 <= ic < np and parts[ic] != l_str:
-                continue
-            if cell is not None and 0 <= ice < np and parts[ice] != cell:
-                continue
-            if kernel is not None and 0 <= ik < np and parts[ik] != kernel:
-                continue
-            cv = int(parts[ic]) if (0 <= ic < np and parts[ic]) else 0
-            if acc.call is None:
-                acc.call, l_str = cv, str(cv)
-            elif cv != acc.call:
-                continue
-            if acc.cell is None and 0 <= ice < np and parts[ice]:
-                acc.cell = parts[ice]
-            if not acc.kernel and 0 <= ik < np and parts[ik]:
-                acc.kernel = parts[ik]
-            is_t = (0 <= ikd < np and parts[ikd] == "task") or (
-                0 <= inm < np and parts[inm] == "Task"
-            )
-            tid = int(parts[it]) if (0 <= it < np and parts[it]) else 0
-            raw_ix = parts[iix] if 0 <= iix < np else ""
-            idx_v = int(raw_ix) if raw_ix.isdigit() else None
-            rec = int(parts[irec]) if (is_t and 0 <= irec < np and parts[irec]) else 0
-            att = int(parts[iatt]) if (is_t and 0 <= iatt < np and parts[iatt]) else 0
-            acc.add(tid, int(parts[ib]), int(parts[idu]), is_t, idx_v, rec, att)
-    return acc.build(str(p))
+    by_tid: dict[int, list[TimeSpan]] = {}
+    starts: dict[int, int] = {}
+    hits: dict[int, int] = {}
+    idx_ns: dict[int, int] = {}
+    sel_call, sel_cell, sel_k = launch, cell, kernel or ""
+    task_ns = rec_t = att_t = count = 0
+    for cv, cl, kn, tid, beg, dur, is_t, ix, rec, att in iter_trace_rows(p):
+        if (
+            (launch is not None and cv != launch)
+            or (cell and cl != cell)
+            or (kernel and kn != kernel)
+        ):
+            continue
+        if sel_call is None:
+            sel_call = cv
+        elif cv != sel_call:
+            continue
+        if sel_cell is None and cl:
+            sel_cell = cl
+        if not sel_k and kn:
+            sel_k = kn
+        if is_t:
+            task_ns, rec_t, att_t = max(task_ns, dur), max(rec_t, rec), max(att_t, att)
+            continue
+        by_tid.setdefault(tid, []).append(TimeSpan(beg, beg + dur))
+        starts[tid] = min(starts.get(tid, beg), beg)
+        count += 1
+        if ix is not None:
+            hits[ix] = hits.get(ix, 0) + 1
+            idx_ns[ix] = idx_ns.get(ix, 0) + dur
+    lost = max(0, att_t - rec_t)
+    by_cl: dict[int, list[TimeSpan]] = {}
+    cl_st: dict[int, int] = {}
+    div8 = bool(by_tid) and max(by_tid) >= 2
+    for tid, spans in by_tid.items():
+        cid = tid // 8 if div8 else tid
+        by_cl.setdefault(cid, []).extend(spans)
+        cl_st[cid] = min(cl_st.get(cid, starts[tid]), starts[tid])
+    u_us = {c: union_duration_ns(iv) / 1000.0 for c, iv in by_cl.items()}
+    st = list(cl_st.values())
+    skew = (max(st) - min(st)) / 1000.0 if len(st) >= 2 else 0.0
+    if task_ns <= 0 and by_tid:
+        all_iv = [iv for spans in by_tid.values() for iv in spans]
+        task_ns = max(s.end for s in all_iv) - min(s.begin for s in all_iv)
+    head = (str(p), sel_call, sel_cell, sel_k, task_ns / 1000.0, rec_t, att_t, lost, lost > 0)
+    ix_us = FrozenMapping({k: v / 1000.0 for k, v in idx_ns.items()})
+    return TraceData(*head, FrozenMapping(u_us), skew, FrozenMapping(hits), ix_us, count)

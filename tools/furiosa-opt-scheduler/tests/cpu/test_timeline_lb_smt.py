@@ -23,8 +23,8 @@ from furiosa_opt_scheduler.ir.program import (
     Window,
 )
 from furiosa_opt_scheduler.machine.spec import Machine
+from furiosa_opt_scheduler.search.proof.bound import compute_timeline_lb
 from furiosa_opt_scheduler.search.proof.replay import replay_program_primal
-from furiosa_opt_scheduler.search.proof.timeline_lb import compute_timeline_lb
 from furiosa_opt_scheduler.search.space.cuts import CutCandidate, Step
 
 

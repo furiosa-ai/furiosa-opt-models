@@ -1,120 +1,100 @@
-"""Exact original-IR unrolling, primal legality checks, and multi-engine replay (TCB)."""
+"""Exact original-IR primal legality, translayout checks, and replay (TCB)."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import NamedTuple
 
 from ...cost.timeline import TimelineResult, TimelineStep, peak_sram_liveness, simulate_timeline
-from ...ir.program import Branch, Fold, Node, Op, Program, ShapeTemplate, Space, Window
-from ...machine.spec import Machine
-from ..space.bridge import (
-    dedup_external_input_bridges,
-    dedup_external_output_bridges,
-    price_bridge,
-    tensor_sram_pages,
+from ...ir.program import Branch, Fold, Node, Op, Program, ShapeKey, ShapeTemplate, Space
+from ...ir.unroll import (
+    CarryConstraint,
+    UnrolledOp,
+    UnrollTrace,
+    reorder_nodes,
+    unroll_program,
+    validate_op_order,
 )
+from ...machine.spec import Machine
+from ..space import bridge as br, translayout
 from ..space.cuts import CutCandidate
-from .dag_order import check_nested_carry, reorder_nodes, validate_op_order
+
+__all__ = [
+    "CarryConstraint",
+    "ReplayOutcome",
+    "UnrolledOp",
+    "UnrollTrace",
+    "check_duplicate_names",
+    "check_nested_carry",
+    "reorder_nodes",
+    "replay_program_primal",
+    "unroll_program",
+    "validate_op_order",
+]
+
+
+class ReplayOutcome(NamedTuple):
+    timeline: TimelineResult | None
+    peak_sram: int
+    errors: list[str]
 
 
 def check_duplicate_names(domains: Mapping[str, Sequence[CutCandidate]]) -> list[str]:
     errs: list[str] = []
-    for op_name, cands in domains.items():
+    for nm, cs in domains.items():
         seen: set[str] = set()
-        for c in cands:
+        for c in cs:
             if c.name in seen:
-                errs.append(f"duplicate candidate name {c.name!r} in op {op_name!r}")
+                errs.append(f"duplicate candidate name {c.name!r} in op {nm!r}")
             seen.add(c.name)
     return errs
 
 
-def unroll_nodes(
+def check_nested_carry(
     nodes: Sequence[Node],
-    vmap: dict[int, int],
-    nvid: list[int],
-    orig_of: dict[int, int],
-    out_ops: list[tuple[Op, str]],
-    cross: list[tuple[int, int]],
-    carries: list[tuple[int, int, str]],
-    spans: list[tuple[int, int]] | None = None,
+    chosen: Mapping[str, str],
+    by_name: Mapping[str, Mapping[str, CutCandidate]],
+    m: Machine,
+    limit: int | None,
+    errs: list[str],
 ) -> None:
-    run_s: int | None = None
-
-    def _end_run() -> None:
-        nonlocal run_s
-        if run_s is not None and spans is not None and len(out_ops) > run_s:
-            spans.append((run_s, len(out_ops)))
-        run_s = None
-
-    for node in nodes:
-        if isinstance(node, Op):
-            if run_s is None:
-                run_s = len(out_ops)
-            ins = tuple(vmap.get(v, v) for v in node.inputs)
-            outs = []
-            for v in node.outputs:
-                nv = nvid[0]
-                nvid[0] += 1
-                vmap[v] = nv
-                orig_of[nv] = v
-                outs.append(nv)
-            cloned = Op(
-                node.name,
-                node.op_type,
-                node.role,
-                ins,
-                tuple(outs),
-                node.effectful,
-                node.shape,
-                node.attrs,
-            )
-            out_ops.append((cloned, node.name))
-        else:
-            _end_run()
-            if isinstance(node, Fold):
-                cur = [vmap.get(v, v) for v in node.init]
-                for it in range(node.count):
-                    inner = dict(vmap)
-                    for ci, val in zip(node.carry_in, cur, strict=True):
-                        inner[ci] = val
-                    unroll_nodes(node.body, inner, nvid, orig_of, out_ops, cross, carries, spans)
-                    nxt = [inner.get(co, co) for co in node.carry_out]
-                    if node.count >= 2 and it + 1 < node.count:
-                        for co_v in nxt:
-                            carries.append((co_v, node.max_back_edge_pages, node.name))
-                    cur = nxt
-                for ov, val in zip(node.outputs, cur, strict=True):
-                    vmap[ov] = val
-                    orig_of[val] = ov
-            elif isinstance(node, Branch):
-                arm = node.arms[node.active_arm if node.active_arm is not None else 0]
-                inner = dict(vmap)
-                unroll_nodes(arm.body, inner, nvid, orig_of, out_ops, cross, carries, spans)
-                for ov, av in zip(node.outputs, arm.outputs, strict=True):
-                    val = inner.get(av, av)
-                    vmap[ov] = val
-                    orig_of[val] = ov
-            elif isinstance(node, Window):
-                p0 = len(out_ops)
-                unroll_nodes(node.prologue, vmap, nvid, orig_of, out_ops, cross, carries, spans)
-                b0 = len(out_ops)
-                unroll_nodes(node.body, vmap, nvid, orig_of, out_ops, cross, carries, spans)
-                e0 = len(out_ops)
-                unroll_nodes(node.epilogue, vmap, nvid, orig_of, out_ops, cross, carries, spans)
-                if node.depth >= 2:
-                    cross.extend((pi, bi) for pi in range(p0, b0) for bi in range(b0, e0))
-    _end_run()
+    for n in nodes:
+        if isinstance(n, Fold):
+            lim = n.max_back_edge_pages if n.count >= 2 else None
+            check_nested_carry(n.body, chosen, by_name, m, lim, errs)
+        elif isinstance(n, Branch) and limit is not None:
+            ak: list[tuple[ShapeKey, ...]] = []
+            for arm in n.arms:
+                if not arm.active:
+                    continue
+                ks: list[ShapeKey] = []
+                for o in arm.body:
+                    if not isinstance(o, Op):
+                        continue
+                    c = by_name.get(o.name, {}).get(chosen.get(o.name, ""))
+                    if c is None:
+                        continue
+                    for oi, ov in enumerate(o.outputs):
+                        if ov in arm.outputs and oi < len(c.out_cuts):
+                            oc = c.out_cuts[oi]
+                            if translayout.tensor_sram_pages(oc, m) > limit:
+                                errs.append(f"Fold->Branch {arm.name!r} carry > {limit} pages")
+                            ks.append(oc.canonical_key())
+                if ks:
+                    ak.append(tuple(ks))
+            if len(ak) >= 2 and any(k != ak[0] for k in ak[1:]):
+                errs.append(f"Fold->Branch {n.name!r} active arms disagree on carry cut")
 
 
-def _append_bridge(
-    steps: list[TimelineStep], bsteps: tuple[TimelineStep, ...], dep: int, idx: int
+def push_bridge(
+    steps: list[TimelineStep], bs_all: tuple[TimelineStep, ...], dep: int, oi: int
 ) -> int:
     cur = dep
-    for bs in bsteps:
+    for bs in bs_all:
         d = (cur,) if cur >= 0 else ()
         steps.append(
             TimelineStep(
-                bs.name, bs.engine, bs.us, d, bs.pcie_bytes, bs.hbm_bytes, bs.sram_pages, idx
+                bs.name, bs.engine, bs.us, d, bs.pcie_bytes, bs.hbm_bytes, bs.sram_pages, oi
             )
         )
         cur = len(steps) - 1
@@ -128,128 +108,120 @@ def replay_program_primal(
     machine: Machine,
     *,
     op_order: Sequence[str] | None = None,
-) -> tuple[TimelineResult | None, int, list[str]]:
-    """Independently verify primal legality, topological op_order, and multi-engine makespan."""
-    errs = check_duplicate_names(domains)
-    if errs:
-        return None, 0, errs
+    edge_bridges: Mapping[str, str] | None = None,
+) -> ReplayOutcome:
+    if errs := check_duplicate_names(domains):
+        return ReplayOutcome(None, 0, errs)
     by_name = {op: {c.name: c for c in cs} for op, cs in domains.items()}
     check_nested_carry(program.nodes, chosen, by_name, machine, None, errs)
-
     nodes = reorder_nodes(program.nodes, op_order) if op_order is not None else program.nodes
-    nvid = [max(program.tensors, default=0) + 1000]
-    vmap = {v: v for v in program.inputs}
-    orig_of: dict[int, int] = {}
-    unrolled: list[tuple[Op, str]] = []
-    cross: list[tuple[int, int]] = []
-    carries: list[tuple[int, int, str]] = []
-    unroll_nodes(nodes, vmap, nvid, orig_of, unrolled, cross, carries)
+    tr = unroll_program(program, nodes)
     if op_order is not None:
-        ir_eff = [o.name for o in program.all_ops() if o.effectful]
-        o_errs = validate_op_order(nodes, unrolled, op_order, ir_eff)
-        if o_errs:
-            return None, 0, o_errs
-    ext_outs = tuple(vmap.get(v, v) for v in program.outputs)
-    u_tensors = {
-        **program.tensors,
-        **{nv: program.tensors[ov] for nv, ov in orig_of.items() if ov in program.tensors},
-    }
-
+        eff = [o.name for o in program.all_ops() if o.effectful]
+        if o_errs := validate_op_order(nodes, tr.ops, op_order, eff):
+            return ReplayOutcome(None, 0, o_errs)
     op_cands: list[CutCandidate] = []
-    for _, oname in unrolled:
-        cn = chosen.get(oname)
-        cand = by_name.get(oname, {}).get(cn or "")
-        if cand is None:
-            return None, 0, [*errs, f"missing or unknown chosen candidate for op {oname!r}"]
+    vkeys: set[str] = set()
+    for uo in tr.ops:
+        cn = chosen.get(uo.op_name)
+        if (cand := by_name.get(uo.op_name, {}).get(cn or "")) is None:
+            return ReplayOutcome(None, 0, [*errs, f"missing candidate for op {uo.op_name!r}"])
         if cand.trf_kib > machine.trf_total_kib + 1e-6:
-            errs.append(f"{oname}:{cn} exceeds TRF {cand.trf_kib} > {machine.trf_total_kib}")
+            errs.append(f"{uo.op_name}:{cn} exceeds TRF")
         if cand.vrf_kib > machine.vrf_kib + 1e-6:
-            errs.append(f"{oname}:{cn} exceeds VRF {cand.vrf_kib} > {machine.vrf_kib}")
+            errs.append(f"{uo.op_name}:{cn} exceeds VRF")
         if cand.sram_pages > machine.sram_pages:
-            errs.append(f"{oname}:{cn} exceeds SRAM {cand.sram_pages} > {machine.sram_pages}")
+            errs.append(f"{uo.op_name}:{cn} exceeds SRAM")
         op_cands.append(cand)
+        vkeys.update(f"{uo.op_name}:{p}" for p in range(min(len(uo.op.inputs), len(cand.in_cuts))))
+    if edge_bridges and (unk := sorted(set(edge_bridges) - vkeys)):
+        return ReplayOutcome(None, 0, [*errs, f"unknown edge_bridges key(s): {unk[:4]}"])
 
     steps: list[TimelineStep] = []
-    prod_step: dict[int, tuple[int, ShapeTemplate]] = {}
-    t_pages: dict[int, int] = {}
-    internal = {v for op, _ in unrolled for v in op.outputs}
-    ext_loaded: dict[tuple[int, tuple[object, ...]], int] = {}
+    prod: dict[int, tuple[int, ShapeTemplate]] = {}
+    t_pg: dict[int, int] = {}
+    internal = {v for uo in tr.ops for v in uo.op.outputs}
+    ext_ld: dict[tuple[int, ShapeKey], int] = {}
 
-    for idx, ((op, _), cand) in enumerate(zip(unrolled, op_cands, strict=True)):
-        p_ready: dict[int, int] = {}
-        ext_in = dedup_external_input_bridges(op, cand.in_cuts, internal, u_tensors, machine)
-        if ext_in is None:
-            return (
-                None,
-                0,
-                [*errs, f"{op.name}:{cand.name} has FetchTopology.INVALID external input"],
-            )
-        ext_in_m = {(vid, cand.in_cuts[p].canonical_key()): bc for p, vid, bc in ext_in}
+    for idx, (uo, cand) in enumerate(zip(tr.ops, op_cands, strict=True)):
+        op, pr = uo.op, {}
+        ein = br.dedup_external_input_bridges(op, cand.in_cuts, internal, tr.tensors, machine)
+        if ein is None:
+            return ReplayOutcome(None, 0, [*errs, f"{op.name}:{cand.name} INVALID external input"])
+        ext_m = {(eb.vid, cand.in_cuts[eb.port].canonical_key()): eb.option for eb in ein}
         for p, vid in enumerate(op.inputs):
             if p >= len(cand.in_cuts):
                 continue
-            dst = cand.in_cuts[p]
-            if vid in prod_step:
-                s_idx, s_cut = prod_step[vid]
-                bc = price_bridge(s_cut, dst, machine, name=f"edge:{vid}:{op.name}")
-                if bc is None:
-                    return None, 0, [*errs, f"{op.name}:{cand.name} has FetchTopology.INVALID edge"]
-                p_ready[p] = _append_bridge(steps, bc.steps, s_idx, idx)
+            dst, ek = cand.in_cuts[p], f"{uo.op_name}:{p}"
+            req = edge_bridges.get(ek) if edge_bridges else None
+            if vid in prod:
+                si, sc = prod[vid]
+                opt = translayout.resolve(sc, dst, machine, mode=req, name=f"edge:{vid}:{op.name}")
+                if opt is None:
+                    return ReplayOutcome(None, 0, [*errs, f"{op.name} illegal mode={req!r}"])
+                pr[p] = push_bridge(steps, opt.steps, si, idx)
             else:
                 key = (vid, dst.canonical_key())
-                if key in ext_loaded:
-                    p_ready[p] = ext_loaded[key]
-                elif key in ext_in_m:
-                    cur = _append_bridge(steps, ext_in_m[key].steps, -1, idx)
-                    ext_loaded[key] = p_ready[p] = cur
+                if req is not None:
+                    stpl = br.external_template(tr.tensors.get(vid))
+                    oe = translayout.resolve(
+                        stpl, dst, machine, mode=req, name=f"ext:{op.name}:{vid}"
+                    )
+                    if oe is None:
+                        return ReplayOutcome(
+                            None, 0, [*errs, f"{op.name} illegal ext mode={req!r}"]
+                        )
+                    ext_m[key] = oe
+                if key in ext_ld:
+                    pr[p] = ext_ld[key]
+                elif key in ext_m:
+                    ext_ld[key] = pr[p] = push_bridge(steps, ext_m[key].steps, -1, idx)
             if dst.space == Space.DM:
-                t_pages[vid] = max(t_pages.get(vid, 0), tensor_sram_pages(dst, machine))
-
+                t_pg[vid] = max(t_pg.get(vid, 0), translayout.tensor_sram_pages(dst, machine))
         base = len(steps)
         for si, st in enumerate(cand.steps):
-            deps = [base + d for d in st.deps if 0 <= d < si]
-            ports = st.input_ports if st.input_ports else (() if st.deps else (0,))
-            deps.extend(p_ready[p] for p in ports if p in p_ready)
-            steps.append(
-                TimelineStep(
-                    f"{op.name}.{st.name}",
-                    st.engine,
-                    st.us,
-                    tuple(deps),
-                    st.pcie_bytes,
-                    st.hbm_bytes,
-                    cand.sram_pages,
-                    idx,
-                )
+            pts = st.input_ports or (() if st.deps else (0,))
+            d_i = [base + d for d in st.deps if 0 <= d < si] + [pr[p] for p in pts if p in pr]
+            ts = TimelineStep(
+                f"{op.name}.{st.name}",
+                st.engine,
+                st.us,
+                tuple(d_i),
+                st.pcie_bytes,
+                st.hbm_bytes,
+                cand.sram_pages,
+                idx,
             )
+            steps.append(ts)
         for oi, ov in enumerate(op.outputs):
             if oi < len(cand.out_cuts):
                 oc = cand.out_cuts[oi]
-                os_i = base + cand.output_steps[oi] if cand.steps else max(0, len(steps) - 1)
-                prod_step[ov] = (os_i, oc)
+                si_o = base + cand.output_steps[oi] if cand.steps else max(0, len(steps) - 1)
+                prod[ov] = (si_o, oc)
                 if oc.space == Space.DM:
-                    t_pages[ov] = max(t_pages.get(ov, 0), tensor_sram_pages(oc, machine))
-        ext_out = dedup_external_output_bridges(op, cand.out_cuts, ext_outs, u_tensors, machine)
-        if ext_out is None:
-            return (
-                None,
-                0,
-                [*errs, f"{op.name}:{cand.name} has FetchTopology.INVALID external output"],
-            )
-        for _, vid, bc in ext_out:
-            _append_bridge(steps, bc.steps, prod_step[vid][0], idx)
+                    t_pg[ov] = max(t_pg.get(ov, 0), translayout.tensor_sram_pages(oc, machine))
+        eout = br.dedup_external_output_bridges(
+            op, cand.out_cuts, tr.ext_outputs, tr.tensors, machine
+        )
+        if eout is None:
+            return ReplayOutcome(None, 0, [*errs, f"{op.name}:{cand.name} INVALID external output"])
+        for eb in eout:
+            push_bridge(steps, eb.option.steps, prod[eb.vid][0], idx)
 
-    for co_v, max_p, fname in carries:
-        if co_v in prod_step and tensor_sram_pages(prod_step[co_v][1], machine) > max_p:
-            errs.append(f"Fold {fname!r} carry back-edge exceeds {max_p} DM pages")
+    for cc in tr.carries:
+        if (
+            cc.vid in prod
+            and translayout.tensor_sram_pages(prod[cc.vid][1], machine) > cc.max_pages
+        ):
+            errs.append(f"Fold {cc.fold_name!r} carry back-edge exceeds {cc.max_pages} DM pages")
     peak = peak_sram_liveness(
         [c.sram_pages for c in op_cands],
-        [op.inputs for op, _ in unrolled],
-        [op.outputs for op, _ in unrolled],
-        t_pages,
-        external_outputs=ext_outs,
-        cross_stage_pairs=cross,
+        [u.op.inputs for u in tr.ops],
+        [u.op.outputs for u in tr.ops],
+        t_pg,
+        external_outputs=tr.ext_outputs,
+        cross_stage_pairs=tr.cross_pairs,
     )
     if peak > machine.sram_pages:
         errs.append(f"peak SRAM liveness {peak} exceeds {machine.sram_pages} pages")
-    return simulate_timeline(steps, machine), peak, errs
+    return ReplayOutcome(simulate_timeline(steps, machine), peak, errs)

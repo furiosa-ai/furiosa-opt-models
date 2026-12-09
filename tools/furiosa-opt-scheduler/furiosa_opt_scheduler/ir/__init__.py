@@ -1,5 +1,5 @@
-"""Layer 2: frozen IR, SSA/vISA loader, RLIR auditor, and trace parser."""
+"""IR layer exports: frozen Program AST, networkx DagPoset, and boundary parsers."""
 
-from . import program, rlir, ssa, trace, visa
+from . import dag, program, rlir, trace, visa
 
-__all__ = ["program", "rlir", "ssa", "trace", "visa"]
+__all__ = ["dag", "program", "rlir", "trace", "visa"]

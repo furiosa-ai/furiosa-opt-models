@@ -2,188 +2,133 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+from typing import NamedTuple
+
 from ...ir.program import AxisCut, Engine, ShapeTemplate
 from ...machine import laws
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step
 
 
-def _chip_grid(machine: Machine, chips: int) -> tuple[int, int]:
-    inner = min(chips, machine.pair_chips)
-    return inner, max(1, chips // inner)
+class StepChain(NamedTuple):
+    steps: tuple[Step, ...]
+    out_idx: int
 
 
-def _reattach_tail(
-    steps: list[Step], tail: tuple[Step, ...], old_mac_idx: int, new_dep: int
-) -> tuple[tuple[Step, ...], int]:
-    shift = new_dep - old_mac_idx
-    for st in tail:
-        deps = tuple(new_dep if d == old_mac_idx else d + shift for d in st.deps)
-        steps.append(
-            Step(st.name, st.engine, st.us, deps, st.input_ports, st.pcie_bytes, st.hbm_bytes)
-        )
-    return tuple(steps), len(steps) - 1
+@dataclass(frozen=True, slots=True)
+class SpCollectiveSpec:
+    base_steps: tuple[Step, ...]
+    ctag: str
+    eff_c: int
+    a_bytes: int
+    o_bytes: int
+    n_c: int
 
 
-def _mac_index(base_steps: tuple[Step, ...]) -> int:
-    for i, st in enumerate(base_steps):
-        if st.name == "mac" and st.engine == Engine.MAIN:
-            return i
-    return len(base_steps) - 1
+def reattach_tail(steps: list[Step], tail: tuple[Step, ...], old_i: int, new_d: int) -> StepChain:
+    sh = new_d - old_i
+    for s in tail:
+        deps = tuple(new_d if d == old_i else d + sh for d in s.deps)
+        steps.append(replace(s, deps=deps))
+    return StepChain(tuple(steps), len(steps) - 1)
+
+
+def mac_idx(steps: tuple[Step, ...]) -> int:
+    return next(
+        (i for i, s in enumerate(steps) if s.name == "mac" and s.engine == Engine.MAIN),
+        len(steps) - 1,
+    )
+
+
+def reduce_us(m: Machine, nbytes: int, chips: int, scatter: bool) -> float:
+    if nbytes <= 0:
+        return 0.0
+    inn = min(chips, m.pair_chips)
+    return laws.chip_reduce(m, nbytes, inn, max(1, chips // inn), scatter=scatter)
 
 
 def monolithic_allreduce_steps(
-    machine: Machine,
-    base_steps: tuple[Step, ...],
-    o_bytes: int,
-    chips: int,
-) -> tuple[tuple[Step, ...], int]:
-    mac_i = _mac_index(base_steps)
-    inner, outer = _chip_grid(machine, chips)
-    ar_u = laws.chip_reduce(machine, o_bytes, inner, outer, scatter=False) if o_bytes > 0 else 0.0
-    steps = list(base_steps[: mac_i + 1])
-    steps.append(Step("allreduce", Engine.COLLECTIVE, ar_u, (mac_i,), (), pcie_bytes=o_bytes))
-    return _reattach_tail(steps, base_steps[mac_i + 1 :], mac_i, len(steps) - 1)
+    m: Machine, base: tuple[Step, ...], ob: int, chips: int
+) -> StepChain:
+    mi = mac_idx(base)
+    st = list(base[: mi + 1])
+    st.append(Step("allreduce", Engine.COLLECTIVE, reduce_us(m, ob, chips, False), (mi,), (), ob))
+    return reattach_tail(st, base[mi + 1 :], mi, len(st) - 1)
 
 
 def panel_reduce_scatter_steps(
-    machine: Machine,
-    base_steps: tuple[Step, ...],
-    o_bytes: int,
-    chips: int,
-    panels: int,
-) -> tuple[tuple[Step, ...], int]:
-    """Overlap output panels 1..P-1 compute with ReduceScatter of panels 0..P-2."""
-    mac_i = _mac_index(base_steps)
-    mac_st = base_steps[mac_i]
-    inner, outer = _chip_grid(machine, chips)
-    rs_u = laws.chip_reduce(machine, o_bytes, inner, outer, scatter=True) if o_bytes > 0 else 0.0
-    p = max(2, panels)
-    pipe_b = round(o_bytes * (p - 1) / p)
-    tail_b = max(0, o_bytes - pipe_b)
-    steps = list(base_steps[:mac_i])
-    p0_i = len(steps)
-    steps.append(Step("mac_p0", Engine.MAIN, mac_st.us / p, mac_st.deps, mac_st.input_ports))
-    rest_i = len(steps)
-    steps.append(
-        Step("mac_rest", Engine.MAIN, mac_st.us * (p - 1) / p, (p0_i,), mac_st.input_ports)
-    )
-    pipe_i = len(steps)
-    steps.append(
-        Step("rs_pipe", Engine.COLLECTIVE, rs_u * (p - 1) / p, (p0_i,), (), pcie_bytes=pipe_b)
-    )
-    tail_i = len(steps)
-    steps.append(
-        Step("rs_tail", Engine.COLLECTIVE, rs_u / p, (rest_i, pipe_i), (), pcie_bytes=tail_b)
-    )
-    return _reattach_tail(steps, base_steps[mac_i + 1 :], mac_i, tail_i)
+    m: Machine, base: tuple[Step, ...], ob: int, chips: int, panels: int
+) -> StepChain:
+    mi, p = mac_idx(base), max(2, panels)
+    ms = base[mi]
+    rs_u = reduce_us(m, ob, chips, True)
+    pb = round(ob * (p - 1) / p)
+    st = list(base[:mi])
+    p0 = len(st)
+    st.append(Step("mac_p0", Engine.MAIN, ms.us / p, ms.deps, ms.input_ports))
+    st.append(Step("mac_rest", Engine.MAIN, ms.us * (p - 1) / p, (p0,), ms.input_ports))
+    st.append(Step("rs_pipe", Engine.COLLECTIVE, rs_u * (p - 1) / p, (p0,), (), pb))
+    st.append(Step("rs_tail", Engine.COLLECTIVE, rs_u / p, (p0 + 1, p0 + 2), (), max(0, ob - pb)))
+    return reattach_tail(st, base[mi + 1 :], mi, p0 + 3)
 
 
 def overlapped_allgather_steps(
-    machine: Machine,
-    base_steps: tuple[Step, ...],
-    a_bytes: int,
-    chips: int,
-) -> tuple[tuple[Step, ...], int]:
-    """Overlap remote-shard AllGather with local-shard GEMM compute."""
-    mac_i = _mac_index(base_steps)
-    mac_st = base_steps[mac_i]
-    inner, outer = _chip_grid(machine, chips)
-    ag_u = laws.chip_reduce(machine, a_bytes, inner, outer, scatter=True) if a_bytes > 0 else 0.0
-    steps = list(base_steps[:mac_i])
-    a_deps = tuple(i for i, s in enumerate(steps) if 0 in s.input_ports)
-    ag_i = len(steps)
-    steps.append(Step("ag_remote", Engine.COLLECTIVE, ag_u, a_deps, (0,), pcie_bytes=a_bytes))
-    loc_i = len(steps)
-    steps.append(Step("mac_local", Engine.MAIN, mac_st.us / chips, mac_st.deps, mac_st.input_ports))
-    rem_i = len(steps)
-    steps.append(
-        Step(
-            "mac_remote",
-            Engine.MAIN,
-            mac_st.us * (chips - 1) / chips,
-            (loc_i, ag_i),
-            mac_st.input_ports,
-        )
+    m: Machine, base: tuple[Step, ...], ab: int, chips: int
+) -> StepChain:
+    mi = mac_idx(base)
+    ms = base[mi]
+    st = list(base[:mi])
+    ad = tuple(i for i, s in enumerate(st) if 0 in s.input_ports)
+    ag = len(st)
+    st.append(Step("ag_remote", Engine.COLLECTIVE, reduce_us(m, ab, chips, True), ad, (0,), ab))
+    st.append(Step("mac_local", Engine.MAIN, ms.us / chips, ms.deps, ms.input_ports))
+    st.append(
+        Step("mac_remote", Engine.MAIN, ms.us * (chips - 1) / chips, (ag + 1, ag), ms.input_ports)
     )
-    return _reattach_tail(steps, base_steps[mac_i + 1 :], mac_i, rem_i)
+    return reattach_tail(st, base[mi + 1 :], mi, ag + 2)
+
+
+def add_sp_cut(tpl: ShapeTemplate, chips: int) -> ShapeTemplate:
+    return replace(tpl, cuts=(AxisCut("Rows", chips, "chip"), *tpl.cuts))
 
 
 def build_sp_collective_variants(
-    machine: Machine,
-    base: CutCandidate,
-    base_steps: tuple[Step, ...],
-    *,
-    ctag: str,
-    eff_c: int,
-    a_b: int,
-    o_b: int,
-    n_c: int,
+    m: Machine, base: CutCandidate, sp: SpCollectiveSpec
 ) -> list[CutCandidate]:
-    """Emit panel-pipelined ReduceScatter (tp_k) or overlapped AllGather (tp_n) variants."""
-    if eff_c < 2 or base.sram_pages + 1 > machine.sram_pages:
+    if sp.eff_c < 2 or base.sram_pages + 1 > m.sram_pages:
         return []
     out: list[CutCandidate] = []
-    if ctag == "tp_k" and n_c >= 512:
-        panels = min(5, max(2, n_c // 1024))
-        p_st, p_oi = panel_reduce_scatter_steps(machine, base_steps, o_b, eff_c, panels)
-        ot = base.out_cuts[0]
-        ot_sp = ShapeTemplate(
-            ot.space,
-            ot.dtype,
-            ot.dims,
-            (AxisCut("Rows", eff_c, "chip"), *ot.cuts),
-            ot.active_slices,
-            ot.run_bytes,
-            ot.persistent_dm,
-            ot.nbytes_override,
+    if sp.ctag == "tp_k" and sp.n_c >= 512:
+        ch = panel_reduce_scatter_steps(
+            m, sp.base_steps, sp.o_bytes, sp.eff_c, min(5, max(2, sp.n_c // 1024))
         )
-        out_sp = tuple(ot_sp for _ in base.out_cuts)
+        oc = tuple(add_sp_cut(base.out_cuts[0], sp.eff_c) for _ in base.out_cuts)
         out.append(
-            CutCandidate(
-                f"{base.policy_key}_pipe_r{base.tile_rows}",
-                base.op_name,
-                base.in_cuts,
-                out_sp,
-                p_st,
-                tuple(p_oi for _ in out_sp),
-                base.sram_pages + 1,
-                base.trf_kib,
-                base.vrf_kib,
-                base.tile_rows,
-                base.buffering,
-                f"{base.policy_key}_pipe",
-                "sp_rs",
+            replace(
+                base,
+                name=f"{base.policy_key}_pipe_r{base.tile_rows}",
+                out_cuts=oc,
+                steps=ch.steps,
+                output_steps=tuple(ch.out_idx for _ in oc),
+                sram_pages=base.sram_pages + 1,
+                policy_key=f"{base.policy_key}_pipe",
+                topology="sp_rs",
             )
         )
-    elif ctag == "tp_n" and a_b > 0:
-        ag_st, ag_oi = overlapped_allgather_steps(machine, base_steps, a_b, eff_c)
-        at = base.in_cuts[0]
-        at_sp = ShapeTemplate(
-            at.space,
-            at.dtype,
-            at.dims,
-            (AxisCut("Rows", eff_c, "chip"), *at.cuts),
-            at.active_slices,
-            at.run_bytes,
-            at.persistent_dm,
-            at.nbytes_override,
-        )
+    elif sp.ctag == "tp_n" and sp.a_bytes > 0:
+        ch = overlapped_allgather_steps(m, sp.base_steps, sp.a_bytes, sp.eff_c)
+        ic = (add_sp_cut(base.in_cuts[0], sp.eff_c), *base.in_cuts[1:])
         out.append(
-            CutCandidate(
-                f"{base.policy_key}_spag_r{base.tile_rows}",
-                base.op_name,
-                (at_sp, *base.in_cuts[1:]),
-                base.out_cuts,
-                ag_st,
-                tuple(ag_oi for _ in base.out_cuts),
-                base.sram_pages + 1,
-                base.trf_kib,
-                base.vrf_kib,
-                base.tile_rows,
-                base.buffering,
-                f"{base.policy_key}_spag",
-                "sp_ag",
+            replace(
+                base,
+                name=f"{base.policy_key}_spag_r{base.tile_rows}",
+                in_cuts=ic,
+                steps=ch.steps,
+                output_steps=tuple(ch.out_idx for _ in base.out_cuts),
+                sram_pages=base.sram_pages + 1,
+                policy_key=f"{base.policy_key}_spag",
+                topology="sp_ag",
             )
         )
     return out

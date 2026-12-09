@@ -28,7 +28,7 @@ from furiosa_opt_scheduler.search.proof.cert import (
     certificate_to_json,
 )
 from furiosa_opt_scheduler.search.proof.verify import verify_certificate
-from furiosa_opt_scheduler.search.solver.bnb import solve_flat_exact
+from furiosa_opt_scheduler.search.solver.solve import solve_flat_exact
 from furiosa_opt_scheduler.search.space.cuts import CutCandidate, DominanceWitness, Step
 
 PKG_ROOT = Path(__file__).resolve().parents[2] / "furiosa_opt_scheduler"

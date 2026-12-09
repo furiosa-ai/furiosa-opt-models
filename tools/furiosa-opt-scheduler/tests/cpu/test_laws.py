@@ -16,7 +16,7 @@ from furiosa_opt_scheduler.ir.program import (
 )
 from furiosa_opt_scheduler.ir.rlir import RlirCommand, price_rlir_command_us
 from furiosa_opt_scheduler.machine import Machine, laws
-from furiosa_opt_scheduler.search.space.layout import prefer_tdma_broadcast
+from furiosa_opt_scheduler.search.space.factorize import prefer_tdma_broadcast
 from furiosa_opt_scheduler.search.space.ops import populate_candidates
 
 

@@ -1,11 +1,13 @@
-"""CutCandidate representation, pointwise ordered-step DAG dominance, and reference inclusion."""
+"""CutCandidate ADT, generic ParetoFrontier, pointwise step-DAG dominance, and ref inclusion."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import NamedTuple
 
-from ...ir.program import Engine, ShapeTemplate
+from ...ir.program import AxisCut, Engine, Op, ShapeKey, ShapeTemplate, Space, TensorSpec
+from .pareto import ParetoFrontier as ParetoFrontier
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,6 +19,12 @@ class Step:
     input_ports: tuple[int, ...] = ()
     pcie_bytes: int = 0
     hbm_bytes: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class BoundaryKey:
+    in_keys: tuple[ShapeKey, ...]
+    out_keys: tuple[ShapeKey, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,10 +48,15 @@ class CutCandidate:
     def __post_init__(self) -> None:
         if len(self.output_steps) != len(self.out_cuts):
             raise ValueError(f"{self.name}: output_steps length must match out_cuts")
-        if self.steps:
-            for idx in self.output_steps:
-                if not (0 <= idx < len(self.steps)):
-                    raise ValueError(f"{self.name}: output_steps index {idx} out of range")
+        if self.steps and any(not (0 <= i < len(self.steps)) for i in self.output_steps):
+            raise ValueError(f"{self.name}: output_steps index out of range")
+
+    def boundary_key(self) -> BoundaryKey:
+        ik = tuple(c.canonical_key() for c in self.in_cuts)
+        return BoundaryKey(ik, tuple(c.canonical_key() for c in self.out_cuts))
+
+    def step_skeleton(self) -> tuple[tuple[Engine, tuple[int, ...], tuple[int, ...]], ...]:
+        return tuple((s.engine, s.deps, s.input_ports) for s in self.steps)
 
     def engine_us(self, engine: Engine) -> float:
         return sum(s.us for s in self.steps if s.engine == engine)
@@ -51,37 +64,21 @@ class CutCandidate:
     def total_us(self) -> float:
         return sum(s.us for s in self.steps)
 
-    def cp_us(self) -> float:
-        if not self.steps:
-            return 0.0
+    def step_dp(self) -> list[float]:
         dp = [0.0] * len(self.steps)
         for i, st in enumerate(self.steps):
-            best = max((dp[d] for d in st.deps if 0 <= d < i), default=0.0)
-            dp[i] = best + st.us
-        return max(dp)
+            dp[i] = max((dp[d] for d in st.deps if 0 <= d < i), default=0.0) + st.us
+        return dp
+
+    def cp_us(self) -> float:
+        return max(self.step_dp()) if self.steps else 0.0
 
     def source_to_out(self, out_port: int) -> float:
         if not self.steps or not (0 <= out_port < len(self.output_steps)):
             return 0.0
-        target = self.output_steps[out_port]
-        dp = [0.0] * len(self.steps)
-        for i, st in enumerate(self.steps):
-            dp[i] = max((dp[d] for d in st.deps if 0 <= d < i), default=0.0) + st.us
-        return dp[target]
+        return self.step_dp()[self.output_steps[out_port]]
 
-    def io_delay(self, in_port: int, out_port: int) -> float:
-        """Exact longest step-DAG path from in_port consumers to output_steps[out_port]."""
-        if not self.steps or not (0 <= out_port < len(self.output_steps)):
-            return 0.0
-        res = self._reach_from(in_port)[self.output_steps[out_port]]
-        return res if res is not None else 0.0
-
-    def tail_delay(self, in_port: int) -> float:
-        """Exact longest step-DAG path from in_port consumers to any sink step."""
-        vals = [v for v in self._reach_from(in_port) if v is not None]
-        return max(vals) if vals else 0.0
-
-    def _reach_from(self, in_port: int) -> list[float | None]:
+    def reach_from(self, in_port: int) -> list[float | None]:
         reach: list[float | None] = [None] * len(self.steps)
         for i, st in enumerate(self.steps):
             preds = [reach[d] for d in st.deps if 0 <= d < i and reach[d] is not None]
@@ -92,6 +89,16 @@ class CutCandidate:
                 reach[i] = best + st.us
         return reach
 
+    def io_delay(self, in_port: int, out_port: int) -> float:
+        if not self.steps or not (0 <= out_port < len(self.output_steps)):
+            return 0.0
+        res = self.reach_from(in_port)[self.output_steps[out_port]]
+        return res if res is not None else 0.0
+
+    def tail_delay(self, in_port: int) -> float:
+        vals = [v for v in self.reach_from(in_port) if v is not None]
+        return max(vals) if vals else 0.0
+
 
 @dataclass(frozen=True, slots=True)
 class DominanceWitness:
@@ -101,154 +108,162 @@ class DominanceWitness:
     step_map: tuple[int, ...]
 
 
-def _reach_matrix(steps: tuple[Step, ...]) -> list[set[int]]:
-    n = len(steps)
-    anc: list[set[int]] = [{i} for i in range(n)]
-    for i, st in enumerate(steps):
-        for d in st.deps:
-            if 0 <= d < i:
-                anc[i] |= anc[d]
-    return anc
+class PruneResult(NamedTuple):
+    kept: tuple[CutCandidate, ...]
+    witnesses: tuple[DominanceWitness, ...]
 
 
-def _effective_ports(steps: tuple[Step, ...], anc: list[set[int]]) -> list[set[int]]:
-    eff: list[set[int]] = []
-    for i, _ in enumerate(steps):
-        ports: set[int] = set()
-        for k in anc[i]:
-            st = steps[k]
-            if st.input_ports:
-                ports.update(st.input_ports)
-            elif not st.deps:
-                ports.add(0)
-        eff.append(ports)
-    return eff
+def make_candidate(
+    name: str,
+    op: Op,
+    ic: tuple[ShapeTemplate, ...],
+    oc: tuple[ShapeTemplate, ...],
+    steps: tuple[Step, ...],
+    sram: int = 2,
+    trf: float = 0.0,
+    vrf: float = 0.0,
+    tr: int = 64,
+    buf: int = 1,
+    pkey: str = "",
+    topo: str = "",
+    lmode: str = "sequential",
+) -> CutCandidate:
+    ost = (max(0, len(steps) - 1),) * len(oc)
+    head = (name, op.name, ic, oc, steps, ost, sram, trf, vrf)
+    return CutCandidate(*head, tr, buf, pkey or name, topo, "generated", lmode)
+
+
+def make_tpl(ts: TensorSpec | None, sp: Space, cuts: tuple[AxisCut, ...] = ()) -> ShapeTemplate:
+    if ts is None:
+        return ShapeTemplate(sp, "bf16", (), cuts, 512, 256)
+    return ShapeTemplate(
+        sp, ts.dtype, tuple(ts.axes.items()), cuts, 512, 256, False, ts.nbytes or None
+    )
+
+
+def infer_rows(ts: TensorSpec | None) -> int:
+    if ts is None or not ts.axes:
+        return 64
+    return max(
+        1,
+        next(
+            (ts.axes[k] for k in ("Rows", "B", "M", "D0") if k in ts.axes),
+            next(iter(ts.axes.values())),
+        ),
+    )
 
 
 def check_pointwise_dominance(
-    winner: CutCandidate,
-    loser: CutCandidate,
+    w: CutCandidate,
+    lo: CutCandidate,
     step_map: tuple[int, ...] | None = None,
+    *,
+    same_b: bool = False,
 ) -> tuple[int, ...] | None:
-    """Verify or find an order-preserving injective step-DAG map proving winner <= loser."""
-    if tuple(c.canonical_key() for c in winner.in_cuts) != tuple(
-        c.canonical_key() for c in loser.in_cuts
+    if not same_b and w.boundary_key() != lo.boundary_key():
+        return None
+    if w.sram_pages > lo.sram_pages or w.trf_kib > lo.trf_kib + 1e-9:
+        return None
+    if w.vrf_kib > lo.vrf_kib + 1e-9:
+        return None
+    nw, nl = len(w.steps), len(lo.steps)
+    if len(w.output_steps) != len(lo.output_steps) or nw > nl:
+        return None
+    if step_map is None and (
+        w.cp_us() > lo.cp_us() + 1e-12 or w.total_us() > lo.total_us() + 1e-12
     ):
         return None
-    if tuple(c.canonical_key() for c in winner.out_cuts) != tuple(
-        c.canonical_key() for c in loser.out_cuts
-    ):
-        return None
-    if (
-        winner.sram_pages > loser.sram_pages
-        or winner.trf_kib > loser.trf_kib + 1e-9
-        or winner.vrf_kib > loser.vrf_kib + 1e-9
-    ):
-        return None
-    if len(winner.output_steps) != len(loser.output_steps):
-        return None
-    nw, nl = len(winner.steps), len(loser.steps)
-    if nw > nl:
-        return None
-    l_anc = _reach_matrix(loser.steps)
-    l_ports = _effective_ports(loser.steps, l_anc)
+    if step_map is None and nw == nl and w.output_steps == lo.output_steps:
+        if all(
+            a.engine == b.engine
+            and a.deps == b.deps
+            and a.input_ports == b.input_ports
+            and a.us <= b.us + 1e-12
+            and a.pcie_bytes <= b.pcie_bytes
+            and a.hbm_bytes <= b.hbm_bytes
+            for a, b in zip(w.steps, lo.steps, strict=True)
+        ):
+            return tuple(range(nw))
+    anc: list[set[int]] = [{i} for i in range(nl)]
+    for i, st in enumerate(lo.steps):
+        for d in st.deps:
+            if 0 <= d < i:
+                anc[i] |= anc[d]
+    lp = [
+        {p for k in anc[i] for p in (lo.steps[k].input_ports or (() if lo.steps[k].deps else (0,)))}
+        for i in range(nl)
+    ]
 
-    def _valid_pair(i: int, j: int) -> bool:
-        ws, ls = winner.steps[i], loser.steps[j]
-        if ws.engine != ls.engine:
+    def ok_pair(i: int, j: int) -> bool:
+        a, b = w.steps[i], lo.steps[j]
+        if a.engine != b.engine or a.us > b.us + 1e-12 or a.pcie_bytes > b.pcie_bytes:
             return False
-        if ws.us > ls.us + 1e-12 or ws.pcie_bytes > ls.pcie_bytes or ws.hbm_bytes > ls.hbm_bytes:
+        if a.hbm_bytes > b.hbm_bytes:
             return False
-        w_ports = set(ws.input_ports) if ws.input_ports else ({0} if not ws.deps else set())
-        return w_ports <= l_ports[j]
+        return (set(a.input_ports) if a.input_ports else ({0} if not a.deps else set())) <= lp[j]
 
-    def _check_map(smap: tuple[int, ...]) -> bool:
-        if len(smap) != nw or len(set(smap)) != nw:
+    def ok_map(sm: tuple[int, ...]) -> bool:
+        if len(sm) != nw or len(set(sm)) != nw:
             return False
-        for i, j in enumerate(smap):
-            if not (0 <= j < nl) or not _valid_pair(i, j):
+        for i, j in enumerate(sm):
+            if not (0 <= j < nl) or not ok_pair(i, j):
                 return False
-            for d in winner.steps[i].deps:
-                if smap[d] not in l_anc[j]:
-                    return False
-        # Exact ordered output_steps contract (20/11 invariant: tuple order preserved!).
-        for p_idx in range(len(winner.output_steps)):
-            wj = smap[winner.output_steps[p_idx]]
-            lj = loser.output_steps[p_idx]
-            if wj not in l_anc[lj]:
+            if any(sm[d] not in anc[j] for d in w.steps[i].deps):
                 return False
-        return True
+        return all(
+            sm[wo] in anc[lo_o] for wo, lo_o in zip(w.output_steps, lo.output_steps, strict=True)
+        )
 
     if step_map is not None:
-        return step_map if _check_map(step_map) else None
-
+        return step_map if ok_map(step_map) else None
     if nw == 0:
         return ()
-    options = [[j for j in range(nl) if _valid_pair(i, j)] for i in range(nw)]
-    if any(not opt for opt in options):
+    opts = [[j for j in range(nl) if ok_pair(i, j)] for i in range(nw)]
+    if any(not o for o in opts):
         return None
+    ch, used = [-1] * nw, [False] * nl
 
-    chosen = [-1] * nw
-    used = [False] * nl
-
-    def _dfs(i: int) -> bool:
+    def dfs(i: int) -> bool:
         if i == nw:
-            return _check_map(tuple(chosen))
-        for j in options[i]:
-            if used[j]:
+            return ok_map(tuple(ch))
+        for j in opts[i]:
+            if used[j] or any(ch[d] not in anc[j] for d in w.steps[i].deps if d < i):
                 continue
-            if any(chosen[d] not in l_anc[j] for d in winner.steps[i].deps if d < i):
-                continue
-            chosen[i] = j
-            used[j] = True
-            if _dfs(i + 1):
+            ch[i], used[j] = j, True
+            if dfs(i + 1):
                 return True
             used[j] = False
-        chosen[i] = -1
+        ch[i] = -1
         return False
 
-    return tuple(chosen) if _dfs(0) else None
+    return tuple(ch) if dfs(0) else None
 
 
-def prune_dominated(
-    candidates: Sequence[CutCandidate],
-) -> tuple[tuple[CutCandidate, ...], tuple[DominanceWitness, ...]]:
-    """Prune strictly dominated candidates, emitting verifiable pointwise DominanceWitnesses."""
-    by_boundary: dict[tuple[object, ...], list[CutCandidate]] = {}
+def prune_dominated(candidates: Sequence[CutCandidate]) -> PruneResult:
+    bks: dict[BoundaryKey, list[CutCandidate]] = {}
     for c in candidates:
-        key = (
-            tuple(x.canonical_key() for x in c.in_cuts),
-            tuple(x.canonical_key() for x in c.out_cuts),
-        )
-        by_boundary.setdefault(key, []).append(c)
-
-    kept: list[CutCandidate] = []
-    witnesses: list[DominanceWitness] = []
-    for group in by_boundary.values():
-        ordered = sorted(group, key=lambda c: (c.cp_us(), c.total_us(), c.sram_pages, c.name))
-        survivors: list[CutCandidate] = []
-        for cand in ordered:
-            dom_by: tuple[CutCandidate, tuple[int, ...]] | None = None
-            for surv in survivors:
-                smap = check_pointwise_dominance(surv, cand)
-                if smap is not None:
-                    dom_by = (surv, smap)
+        bks.setdefault(c.boundary_key(), []).append(c)
+    kept, wits = [], []
+    for grp in bks.values():
+        if len(grp) == 1:
+            kept.append(grp[0])
+            continue
+        survs: list[CutCandidate] = []
+        for c in sorted(grp, key=lambda x: (x.cp_us(), x.total_us(), x.sram_pages, x.name)):
+            hit = None
+            for s in survs:
+                if (sm := check_pointwise_dominance(s, c, same_b=True)) is not None:
+                    hit = (s, sm)
                     break
-            if dom_by is not None:
-                witnesses.append(
-                    DominanceWitness(cand.op_name, cand.name, dom_by[0].name, dom_by[1])
-                )
+            if hit is not None:
+                wits.append(DominanceWitness(c.op_name, c.name, hit[0].name, hit[1]))
             else:
-                survivors.append(cand)
-        kept.extend(survivors)
-    return tuple(kept), tuple(witnesses)
+                survs.append(c)
+        kept.extend(survs)
+    return PruneResult(tuple(kept), tuple(wits))
 
 
 def include_reference_mapping(
     candidates: Sequence[CutCandidate], ref: CutCandidate
 ) -> tuple[CutCandidate, ...]:
-    """Ensure a legal 3-port reference ShapeTemplate mapping is present before pruning."""
-    existing = {c.name for c in candidates}
-    if ref.name in existing:
-        return tuple(candidates)
-    return (*candidates, ref)
+    return tuple(candidates) if any(c.name == ref.name for c in candidates) else (*candidates, ref)

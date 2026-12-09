@@ -1,0 +1,195 @@
+"""Multi-path hardware translayout algebra enumerating all legal (src, dst) transitions."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+from functools import lru_cache
+
+from ...cost.timeline import TimelineStep
+from ...ir.program import AxisCut, Engine, FetchTopology, ShapeTemplate, Space
+from ...machine import laws
+from ...machine.spec import Machine
+
+TOPO_AXES = frozenset({"TP4", "TP2Pair", "EP4"})
+
+
+@dataclass(frozen=True, slots=True)
+class TranslayoutOption:
+    mode: str
+    topology: FetchTopology
+    steps: tuple[TimelineStep, ...]
+    sram_pages: int = 0
+
+    @property
+    def total_us(self) -> float:
+        return sum(s.us for s in self.steps)
+
+    @property
+    def cp_us(self) -> float:
+        return sum(s.us for s in self.steps)
+
+    def engine_us(self, engine: Engine) -> float:
+        return sum(s.us for s in self.steps if s.engine == engine)
+
+    def with_name(self, name: str) -> TranslayoutOption:
+        if not self.steps or name == "bridge":
+            return self
+        one = len(self.steps) == 1
+        ren = tuple(replace(s, name=f"{name}:{self.mode if one else s.name}") for s in self.steps)
+        return TranslayoutOption(self.mode, self.topology, ren, self.sram_pages)
+
+
+def tensor_sram_pages(tpl: ShapeTemplate, m: Machine) -> int:
+    if tpl.space != Space.DM or tpl.nbytes <= 0:
+        return 0
+    ps = math.ceil(tpl.nbytes / max(1, min(tpl.active_slices, m.slices_per_chip)))
+    return max(1, math.ceil(ps / m.sram_page_bytes))
+
+
+def cuts_by_level(cuts: tuple[AxisCut, ...], lvl: str) -> tuple[AxisCut, ...]:
+    return tuple(c for c in cuts if c.level == lvl)
+
+
+def topo_tag(cuts: tuple[AxisCut, ...]) -> tuple[AxisCut, ...]:
+    return tuple(c for c in cuts if c.level == "chip" and c.axis in TOPO_AXES)
+
+
+def classify_fetch_topology(src: ShapeTemplate, dst: ShapeTemplate) -> FetchTopology:
+    bad = (Space.UNKNOWN, Space.TRF, Space.VRF)
+    if src.space in bad or dst.space in bad or src.active_slices < 1 or dst.active_slices < 1:
+        return FetchTopology.INVALID
+    if topo_tag(src.cuts) != topo_tag(dst.cuts):
+        return FetchTopology.INVALID
+    if cuts_by_level(src.cuts, "time") != cuts_by_level(dst.cuts, "time"):
+        return FetchTopology.INVALID
+    if src.space == dst.space and src.cuts == dst.cuts and src.active_slices == dst.active_slices:
+        return FetchTopology.NOOP
+    if cuts_by_level(src.cuts, "chip") != cuts_by_level(dst.cuts, "chip"):
+        return FetchTopology.COLLECTIVE
+    if src.space != dst.space:
+        ok = {src.space, dst.space} == {Space.HBM, Space.DM}
+        return FetchTopology.DMA_TRANSFER if ok else FetchTopology.INVALID
+    if src.space == Space.HBM:
+        return FetchTopology.NOOP
+    for lvl in ("cluster", "pe", "slice"):
+        if cuts_by_level(src.cuts, lvl) != cuts_by_level(dst.cuts, lvl):
+            return FetchTopology.SLICE_SWITCH
+    return FetchTopology.DIRECT_TU
+
+
+def switch_main_us(m: Machine, ps: int, cross: bool, s0: int, fb: int) -> float:
+    sf, fl = max(1, math.ceil(m.flit_bytes / fb)), max(1, math.ceil(ps / m.flit_bytes))
+    base = laws.custom_broadcast(m, ps * sf, ring_size=256 if cross else 64)
+    if s0 >= 32:
+        base = max(base, laws.inter_transpose(m, max(1, (fl * sf) // 8), 8, s0))
+    return base + (m.sync_us if cross else 0.0)
+
+
+@lru_cache(maxsize=65536)
+def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[TranslayoutOption, ...]:
+    topo = classify_fetch_topology(src, dst)
+    if topo == FetchTopology.INVALID:
+        return ()
+    if topo == FetchTopology.NOOP:
+        return (TranslayoutOption("noop", topo, ()),)
+
+    def one(
+        md: str, eng: Engine, us: float, hbm: int = 0, pcie: int = 0, pg: int = 0
+    ) -> TranslayoutOption:
+        return TranslayoutOption(md, topo, (TimelineStep(md, eng, us, (), pcie, hbm),), pg)
+
+    nb = max(src.nbytes, dst.nbytes)
+    ps = max(m.flit_bytes, math.ceil(nb / max(1, dst.active_slices)))
+    if topo == FetchTopology.DIRECT_TU:
+        tu = laws.transpose(m, max(1, math.ceil(ps / m.flit_bytes)), 1, 1)
+        out = [
+            one("direct_tu", Engine.MAIN, tu),
+            one("switch_sub", Engine.SUB, tu * m.sub_switch_slowdown),
+        ]
+        if nb > 0:
+            out.append(one("sram_tdma", Engine.DMA, laws.sram_tdma_copy(m, nb)))
+        return tuple(out)
+
+    if topo == FetchTopology.SLICE_SWITCH:
+        cross = cuts_by_level(src.cuts, "cluster") != cuts_by_level(dst.cuts, "cluster")
+        ssl, dsl = cuts_by_level(src.cuts, "slice"), cuts_by_level(dst.cuts, "slice")
+        diff = [c.factor for c in ssl if c not in dsl and c.factor <= 32]
+        diff += [c.factor for c in dsl if c not in ssl and c.factor <= 32]
+        s0, fb = max(diff, default=1), min(m.flit_bytes, max(1, min(src.run_bytes, dst.run_bytes)))
+        mu = switch_main_us(m, ps, cross, s0, fb)
+        opts = [
+            one("switch_main", Engine.MAIN, mu),
+            one("switch_sub", Engine.SUB, mu * m.sub_switch_slowdown),
+        ]
+        if fb < m.flit_bytes:
+            p2 = laws.ve(m, max(1, ps // 2)) + switch_main_us(
+                m, ps, cross, s0, min(m.flit_bytes, fb * 2)
+            )
+            opts.append(one("packed_p2", Engine.MAIN, p2))
+        if nb > 0:
+            st_u = laws.store(m, nb, src.run_bytes, active_slices=src.active_slices)
+            ga_u = laws.gather(m, nb, trusted=True)
+            s_st, s_ga = (
+                TimelineStep("repack_store", Engine.DMA, st_u, (), 0, nb),
+                TimelineStep("repack_gather", Engine.DMA, ga_u, (0,), 0, nb),
+            )
+            opts.append(TranslayoutOption("hbm_repack", topo, (s_st, s_ga)))
+            opts.append(
+                one("sram_tdma", Engine.DMA, laws.sram_tdma_copy(m, nb, cross_cluster=cross))
+            )
+        if cross and ssl != dsl:
+            sf = max(1, math.ceil(m.flit_bytes / fb))
+            s1 = TimelineStep(
+                "switch_intra", Engine.MAIN, laws.custom_broadcast(m, ps * sf, ring_size=64)
+            )
+            s2 = TimelineStep(
+                "switch_cross",
+                Engine.MAIN,
+                laws.custom_broadcast(m, ps, ring_size=64) + m.sync_us,
+                (0,),
+            )
+            opts.append(TranslayoutOption("two_step_switch", topo, (s1, s2)))
+        return tuple(opts)
+
+    if topo == FetchTopology.DMA_TRANSFER:
+        if src.space == Space.HBM and dst.space == Space.DM:
+            u = laws.gather(m, nb, trusted=True) if nb > 0 else 0.0
+            return (one("dma_gather", Engine.DMA, u, nb, 0, tensor_sram_pages(dst, m)),)
+        u = laws.store(m, nb, src.run_bytes, active_slices=src.active_slices) if nb > 0 else 0.0
+        return (one("dma_store", Engine.DMA, u, nb),)
+
+    u = (
+        laws.chip_reduce(m, nb, 2, 2, scatter=False)
+        if m.chips >= 4
+        else laws.pcie_p2p(m, nb, to_hbm=(dst.space == Space.HBM))
+    )
+    return (one("collective", Engine.COLLECTIVE, u, 0, nb),)
+
+
+def resolve(
+    src: ShapeTemplate,
+    dst: ShapeTemplate,
+    m: Machine,
+    *,
+    mode: str | None = None,
+    name: str = "bridge",
+) -> TranslayoutOption | None:
+    legal = options(src, dst, m)
+    if not legal:
+        return None
+    if mode is not None:
+        hit = next((o for o in legal if o.mode == mode), None)
+        return hit.with_name(name) if hit is not None else None
+    if len(legal) == 1:
+        return legal[0].with_name(name)
+    mains = [o for o in legal if o.steps and o.steps[0].engine == Engine.MAIN]
+    best_m = min(mains, key=lambda o: o.total_us) if mains else None
+    repack = next((o for o in legal if o.mode == "hbm_repack"), None)
+    if best_m is None:
+        pick = min(legal, key=lambda o: (o.total_us, o.mode))
+    elif repack is not None and repack.total_us < best_m.total_us * 0.5:
+        pick = repack
+    else:
+        pick = best_m
+    return pick.with_name(name)

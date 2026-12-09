@@ -18,6 +18,7 @@ from furiosa_opt_scheduler.ir.program import (
     TensorSpec,
 )
 from furiosa_opt_scheduler.machine.spec import Machine
+from furiosa_opt_scheduler.search.proof.bound import compute_timeline_lb
 from furiosa_opt_scheduler.search.proof.cert import (
     DualProof,
     VerdictStatus,
@@ -25,10 +26,8 @@ from furiosa_opt_scheduler.search.proof.cert import (
     certificate_to_json,
 )
 from furiosa_opt_scheduler.search.proof.replay import replay_program_primal
-from furiosa_opt_scheduler.search.proof.timeline_lb import compute_timeline_lb
 from furiosa_opt_scheduler.search.proof.verify import verify_certificate
-from furiosa_opt_scheduler.search.solver.bnb import solve_flat_exact
-from furiosa_opt_scheduler.search.solver.hier import solve_hierarchical_exact
+from furiosa_opt_scheduler.search.solver.solve import solve_flat_exact, solve_hierarchical_exact
 from furiosa_opt_scheduler.search.space.cuts import CutCandidate, Step
 
 

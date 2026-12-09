@@ -1,4 +1,4 @@
-"""Layer 5: six-verb CLI entrypoint (estimate, bound, solve, verify, attribute, refine)."""
+"""Six-verb CLI entrypoint (estimate, bound, solve, verify, attribute, refine)."""
 
 from __future__ import annotations
 
@@ -9,33 +9,25 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .api import (
-    AttributionOptions,
-    SearchSpec,
-    Source,
-    attribute,
-    bound,
-    estimate,
-    load,
-    refine,
-    solve,
-    verify,
-)
+from . import api
 from .ir.program import FrozenMapping, Program, SsaError
 from .ir.rlir import RlirGraph, load_rlir, rlir_to_program
 from .ir.trace import TraceData, load_trace
 from .machine.spec import Machine
-from .search.proof.cert import (
-    Verdict,
-    VerdictStatus,
-    WaitStatus,
-    WaitVerdict,
-    certificate_from_json,
-    certificate_to_json,
+from .search.proof import cert as ct
+
+COMMON_OPTS = (
+    ("--chips", int),
+    ("--machine", str),
+    ("--trip-counts", str),
+    ("--trace", str),
+    ("--launch", int),
+    ("--cell", str),
+    ("--kernel", str),
 )
 
 
-def _parse_trips(raw: str | None) -> FrozenMapping[str, float]:
+def parse_trips(raw: str | None) -> FrozenMapping[str, float]:
     if not raw:
         return FrozenMapping()
     p = Path(raw)
@@ -45,61 +37,54 @@ def _parse_trips(raw: str | None) -> FrozenMapping[str, float]:
     return FrozenMapping({str(k): float(v) for k, v in obj.items()})
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="furiosa-opt-schedule")
     sub = root.add_subparsers(dest="verb", required=True)
-    common = argparse.ArgumentParser(add_help=False)
-    for flag, kw in (
-        ("--chips", {"type": int, "default": None}),
-        ("--machine", {"type": str, "default": None}),
-        ("--trip-counts", {"type": str, "default": None}),
-        ("--trace", {"type": str, "default": None}),
-        ("--launch", {"type": int, "default": None}),
-        ("--cell", {"type": str, "default": None}),
-        ("--kernel", {"type": str, "default": None}),
-        ("--json", {"action": "store_true"}),
-    ):
-        common.add_argument(flag, **kw)  # type: ignore[arg-type]
-
-    for verb in ("estimate", "bound"):
-        sp = sub.add_parser(verb, parents=[common])
+    com = argparse.ArgumentParser(add_help=False)
+    for fl, ty in COMMON_OPTS:
+        com.add_argument(fl, type=ty, default=None)
+    com.add_argument("--json", action="store_true")
+    for v in ("estimate", "bound"):
+        sp = sub.add_parser(v, parents=[com])
         sp.add_argument("input")
         sp.add_argument("--measured-us", type=float, default=None)
-    sp_s = sub.add_parser("solve", parents=[common])
-    sp_s.add_argument("input")
-    sp_s.add_argument("--exact", action="store_true")
-    sp_s.add_argument("--step", action="store_true")
-    sp_s.add_argument("--max-plans", type=int, default=2000)
-    sp_s.add_argument("--max-expansions", type=int, default=5000)
-    sp_s.add_argument("--emit-rust", type=str, default=None)
-    sp_s.add_argument("--emit-cert", type=str, default=None)
-    sp_v = sub.add_parser("verify", parents=[common])
-    sp_v.add_argument("input")
-    sp_v.add_argument("--cert", type=str, default=None)
-    sp_v.add_argument("--wait-elision", action="store_true")
-    sp_a = sub.add_parser("attribute", parents=[common])
-    sp_a.add_argument("rlir")
-    sp_a.add_argument("--visa", type=str, default=None)
-    sp_a.add_argument("--untraced-us", type=float, default=None)
-    sp_a.add_argument("--host-wall-us", type=float, default=None)
-    sp_r = sub.add_parser("refine", parents=[common])
-    sp_r.add_argument("input")
-    sp_r.add_argument("--edited", type=str, required=True)
+    s = sub.add_parser("solve", parents=[com])
+    s.add_argument("input")
+    for fl in ("--exact", "--step"):
+        s.add_argument(fl, action="store_true")
+    s.add_argument("--max-plans", type=int, default=2000)
+    s.add_argument("--max-expansions", type=int, default=5000)
+    s.add_argument("--emit-rust", type=str, default=None)
+    s.add_argument("--emit-cert", type=str, default=None)
+    v_p = sub.add_parser("verify", parents=[com])
+    v_p.add_argument("input")
+    v_p.add_argument("--cert", type=str, default=None)
+    v_p.add_argument("--wait-elision", action="store_true")
+    a_p = sub.add_parser("attribute", parents=[com])
+    a_p.add_argument("rlir")
+    for fl, ty in (("--visa", str), ("--untraced-us", float), ("--host-wall-us", float)):
+        a_p.add_argument(fl, type=ty, default=None)
+    r_p = sub.add_parser("refine", parents=[com])
+    r_p.add_argument("input")
+    r_p.add_argument("--edited", type=str, required=True)
     return root
 
 
-def _emit(obj: dict[str, Any], as_json: bool) -> None:
-    print(json.dumps(obj, indent=2) if as_json else "\n".join(f"{k}: {v}" for k, v in obj.items()))
+def emit_out(obj: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(obj, indent=2))
+    else:
+        print("\n".join(f"{k}: {v}" for k, v in obj.items()))
 
 
-def _run_solve(args: argparse.Namespace, spec: SearchSpec, trace: TraceData | None) -> int:
-    loaded = load(Source(Path(args.input)))
+def run_solve(args: argparse.Namespace, spec: api.SearchSpec, trace: TraceData | None) -> int:
+    loaded = api.load(api.Source(Path(args.input)))
     if isinstance(loaded, RlirGraph):
         if args.exact:
-            solve(rlir_to_program(loaded), spec)
-        res = estimate(loaded, spec, trace)
+            api.solve(rlir_to_program(loaded), spec)
+        res = api.estimate(loaded, spec, trace)
         aud = res.rlir_audit
-        top_w = [
+        ws = [
             {"category": w.category, "path": w.path, "source": w.source, "us": round(w.us, 3)}
             for w in (aud.walls[:10] if aud else ())
         ]
@@ -107,158 +92,117 @@ def _run_solve(args: argparse.Namespace, spec: SearchSpec, trace: TraceData | No
             {"path": w.path, "source": w.source, "us": round(w.us, 3), "detail": w.detail}
             for w in (aud.bcast1_candidates if aud else ())
         ]
-        _emit(
-            {
-                "mode": "factual_rlir_audit",
-                "schedule_us": round(res.total_us, 4),
-                "engine_us": res.engine_us.to_dict(),
-                "top_walls": top_w,
-                "bcast1_candidates": b1,
-            },
-            args.json,
+        eng = res.engine_us.to_dict()
+        out: dict[str, Any] = dict(
+            mode="factual_rlir_audit", schedule_us=round(res.total_us, 4), engine_us=eng
         )
+        out.update(top_walls=ws, bcast1_candidates=b1)
+        emit_out(out, args.json)
         return 0
-    sol = solve(loaded, spec)
+    sol = api.solve(loaded, spec)
     if args.emit_rust:
         Path(args.emit_rust).write_text(sol.generated_rust, encoding="utf-8")
     if args.emit_cert:
-        Path(args.emit_cert).write_text(certificate_to_json(sol.certificate), encoding="utf-8")
-    _emit(
-        {
-            "program": sol.program_name,
-            "lower_bound_us": round(sol.lower_bound_us, 4),
-            "upper_bound_us": round(sol.upper_bound_us, 4),
-            "gap_ratio": round(sol.verdict.gap_ratio, 4),
-            "status": str(sol.verdict.status),
-            "verified": sol.verdict.verified,
-        },
-        args.json,
+        Path(args.emit_cert).write_text(ct.certificate_to_json(sol.certificate), encoding="utf-8")
+    lb, ub = round(sol.lower_bound_us, 4), round(sol.upper_bound_us, 4)
+    out = dict(program=sol.program_name, lower_bound_us=lb, upper_bound_us=ub)
+    out.update(
+        gap_ratio=round(sol.verdict.gap_ratio, 4),
+        status=str(sol.verdict.status),
+        verified=sol.verdict.verified,
     )
+    emit_out(out, args.json)
     return 0 if sol.verdict.verified else 1
 
 
-def _run_verify(args: argparse.Namespace, spec: SearchSpec) -> int:
-    loaded = load(Source(Path(args.input)))
+def run_verify(args: argparse.Namespace, spec: api.SearchSpec) -> int:
+    loaded = api.load(api.Source(Path(args.input)))
     if args.wait_elision or isinstance(loaded, RlirGraph):
         if not isinstance(loaded, RlirGraph):
             raise SsaError("--wait-elision requires an RLIR structure JSON")
-        wv = verify(loaded, None, spec)
-        assert isinstance(wv, WaitVerdict)
-        out = {
-            "wait_status": str(wv.status),
-            "checked_pairs": wv.checked_pairs,
-            "races": len(wv.races),
-            "reasons": list(wv.reasons),
-        }
-        _emit(out, args.json)
-        return 0 if wv.status in (WaitStatus.SAFE, WaitStatus.INCOMPLETE) else 1
+        wv = api.verify(loaded, None, spec)
+        assert isinstance(wv, ct.WaitVerdict)
+        out: dict[str, Any] = dict(wait_status=str(wv.status), checked_pairs=wv.checked_pairs)
+        out.update(races=len(wv.races), reasons=list(wv.reasons))
+        emit_out(out, args.json)
+        return 0 if wv.status in (ct.WaitStatus.SAFE, ct.WaitStatus.INCOMPLETE) else 1
     if not args.cert:
         raise SsaError("verify on a Program requires --cert <path>")
-    cert = certificate_from_json(Path(args.cert).read_text(encoding="utf-8"))
-    v = verify(loaded, cert, spec)
-    assert isinstance(v, Verdict)
-    out = {
-        "status": str(v.status),
-        "verified": v.verified,
-        "lower_bound_us": round(v.lower_bound_us, 4),
-        "upper_bound_us": round(v.upper_bound_us, 4),
-        "reasons": list(v.reasons),
-    }
-    _emit(out, args.json)
-    return (
-        0
-        if v.verified and v.status in (VerdictStatus.PROVEN_OPTIMAL, VerdictStatus.VALID_GAP)
-        else 1
-    )
+    cert = ct.certificate_from_json(Path(args.cert).read_text(encoding="utf-8"))
+    v = api.verify(loaded, cert, spec)
+    assert isinstance(v, ct.Verdict)
+    lb, ub = round(v.lower_bound_us, 4), round(v.upper_bound_us, 4)
+    out = dict(status=str(v.status), verified=v.verified, lower_bound_us=lb, upper_bound_us=ub)
+    out["reasons"] = list(v.reasons)
+    emit_out(out, args.json)
+    ok_s = (ct.VerdictStatus.PROVEN_OPTIMAL, ct.VerdictStatus.VALID_GAP)
+    return 0 if v.verified and v.status in ok_s else 1
 
 
-def _run_attr(args: argparse.Namespace, spec: SearchSpec, trace: TraceData | None) -> int:
+def run_attr(args: argparse.Namespace, spec: api.SearchSpec, trace: TraceData | None) -> int:
     if trace is None:
         raise SsaError("attribute requires --trace <spans.tsv|spans.jsonl>")
-    rlir = load_rlir(args.rlir)
-    prog = load(Source(Path(args.visa))) if args.visa else None
+    prog = api.load(api.Source(Path(args.visa))) if args.visa else None
     if prog is not None and not isinstance(prog, Program):
         raise SsaError("--visa must point to a seq-ssa/1 or --dump-visa JSON")
-    opts = AttributionOptions(args.untraced_us, args.host_wall_us, expected_kernel=args.kernel)
-    att = attribute(rlir, trace, prog, spec, opts)
-    out = {
-        "status": str(att.status),
-        "floor_l_us": round(att.floor_l_us, 4),
-        "u_visa_us": round(att.u_visa_us, 4),
-        "w_wall_us": round(att.w_wall_us, 4),
-        "t_rlir_us": round(att.t_rlir_us, 4),
-        "t_image_us": round(att.t_image_us, 4),
-        "lost_hits": att.envelope.lost_hits,
-        "blind_spot_us": round(att.envelope.blind_spot_us, 4),
-        "kernel_mismatch": att.envelope.kernel_mismatch,
-        "warnings": list(att.warnings),
-    }
-    _emit(out, args.json)
+    opts = api.AttributionOptions(args.untraced_us, args.host_wall_us, expected_kernel=args.kernel)
+    a = api.attribute(load_rlir(args.rlir), trace, prog, spec, opts)
+    e = a.envelope
+    out: dict[str, Any] = dict(status=str(a.status), floor_l_us=round(a.floor_l_us, 4))
+    out.update(u_visa_us=round(a.u_visa_us, 4), w_wall_us=round(a.w_wall_us, 4))
+    out.update(t_rlir_us=round(a.t_rlir_us, 4), t_image_us=round(a.t_image_us, 4))
+    out.update(lost_hits=e.lost_hits, blind_spot_us=round(e.blind_spot_us, 4))
+    out.update(kernel_mismatch=e.kernel_mismatch, warnings=list(a.warnings))
+    emit_out(out, args.json)
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    args = build_parser().parse_args(argv)
     try:
         mach = Machine.from_json(args.machine) if args.machine else Machine()
-        spec = SearchSpec(
-            mach,
-            args.chips,
-            getattr(args, "max_plans", 2000),
-            getattr(args, "max_expansions", 5000),
-            _parse_trips(args.trip_counts),
-        )
-        trace = (
+        mp, me = getattr(args, "max_plans", 2000), getattr(args, "max_expansions", 5000)
+        spec = api.SearchSpec(mach, args.chips, mp, me, parse_trips(args.trip_counts))
+        tr = (
             load_trace(args.trace, launch=args.launch, cell=args.cell, kernel=args.kernel)
             if args.trace
             else None
         )
         if args.verb == "estimate":
-            res = estimate(load(Source(Path(args.input))), spec, trace)
-            out: dict[str, Any] = {
-                "kind": res.kind,
-                "total_us": round(res.total_us, 4),
-                "engine_us": res.engine_us.to_dict(),
-            }
-            if res.rlir_audit:
-                out["walls"] = len(res.rlir_audit.walls)
-                out["bcast1_candidates"] = len(res.rlir_audit.bcast1_candidates)
-                out["warnings"] = list(res.rlir_audit.warnings)
-            _emit(out, args.json)
+            r = api.estimate(api.load(api.Source(Path(args.input))), spec, tr)
+            eng = r.engine_us.to_dict()
+            out: dict[str, Any] = dict(kind=r.kind, total_us=round(r.total_us, 4), engine_us=eng)
+            if r.rlir_audit:
+                aud = r.rlir_audit
+                out.update(walls=len(aud.walls), bcast1_candidates=len(aud.bcast1_candidates))
+                out["warnings"] = list(aud.warnings)
+            emit_out(out, args.json)
             return 0
         if args.verb == "bound":
-            rb = bound(load(Source(Path(args.input))), spec, trace)
-            out = {
-                "lower_bound_us": round(rb.lower_bound_us, 4),
-                "binding_engine": rb.binding_engine,
-                "engine_lbs": rb.engine_lbs.to_dict(),
-            }
+            rb = api.bound(api.load(api.Source(Path(args.input))), spec, tr)
+            lb, elbs = round(rb.lower_bound_us, 4), rb.engine_lbs.to_dict()
+            out = dict(lower_bound_us=lb, binding_engine=rb.binding_engine, engine_lbs=elbs)
             if args.measured_us:
                 out["ratio_to_measured"] = round(rb.lower_bound_us / args.measured_us, 4)
-            _emit(out, args.json)
+            emit_out(out, args.json)
             return 0
         if args.verb == "solve":
-            return _run_solve(args, spec, trace)
+            return run_solve(args, spec, tr)
         if args.verb == "verify":
-            return _run_verify(args, spec)
+            return run_verify(args, spec)
         if args.verb == "attribute":
-            return _run_attr(args, spec, trace)
+            return run_attr(args, spec, tr)
         if args.verb == "refine":
-            prog = load(Source(Path(args.input)))
+            prog = api.load(api.Source(Path(args.input)))
             if not isinstance(prog, Program):
                 raise SsaError("refine requires a vISA or seq-ssa/1 Program JSON")
-            sol = solve(prog, spec)
-            ref = refine(prog, sol.chosen, Path(args.edited).read_text(encoding="utf-8"), spec)
-            out = {
-                "verdict": str(ref.verdict),
-                "baseline_us": round(ref.baseline_us, 4),
-                "edited_us": round(ref.edited_us, 4) if ref.edited_us is not None else None,
-                "changed_ops": list(ref.changed_ops),
-                "violated_guards": list(ref.violated_guards),
-                "missing_ops": list(ref.missing_ops),
-                "guidance": ref.guidance,
-            }
-            _emit(out, args.json)
+            ed = Path(args.edited).read_text(encoding="utf-8")
+            rf = api.refine(prog, api.solve(prog, spec).chosen, ed, spec)
+            eu = round(rf.edited_us, 4) if rf.edited_us is not None else None
+            out = dict(verdict=str(rf.verdict), baseline_us=round(rf.baseline_us, 4), edited_us=eu)
+            out.update(changed_ops=list(rf.changed_ops), violated_guards=list(rf.violated_guards))
+            out.update(missing_ops=list(rf.missing_ops), guidance=rf.guidance)
+            emit_out(out, args.json)
             return 0
     except SsaError as exc:
         print(f"error: {exc}", file=sys.stderr)
