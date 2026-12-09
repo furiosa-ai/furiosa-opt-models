@@ -7,10 +7,16 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from . import engine_laws as el, laws
-from .link_laws import require_nonneg
+from .engine_laws import (
+    InterReduce as InterReduce,
+    QueueBreak as QueueBreak,
+    WideDecode as WideDecode,
+)
+from .link_laws import SpTransfer as SpTransfer, require_nonneg
 from .moe_laws import (
     TDMA_SCATTER_ALIGN_BYTES as TDMA_SCATTER_ALIGN_BYTES,
     MoeDynamicCost as MoeDynamicCost,
+    SmallMoe as SmallMoe,
     grouped_weight_us as grouped_weight_us,
     is_compact_blockwise as is_compact_blockwise,
     moe_dynamic_routing_us as moe_dynamic_routing_us,

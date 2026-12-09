@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import NamedTuple
 
 from . import laws
+from .engine_laws import InterReduce, QueueBreak
 from .link_laws import require_nonneg
 from .spec import Machine
 
@@ -14,6 +16,7 @@ COMPACT_EXPERT_MAX_GROUPS = 256
 COMPACT_EXPERT_MAX_INNER = 512
 COMPACT_EXPERT_MAX_OUTER = 2048
 COMPACT_EXPERT_MAX_BYTES = 1_048_576
+TU_LAUNCH_SCALE = 0.72
 
 
 class MoeDynamicCost(NamedTuple):
@@ -163,3 +166,68 @@ def moe_stage_costs(
         )
         post = md.fold_us + md.scatter_align_penalty_us
     return pre, post
+
+
+@dataclass(frozen=True, slots=True)
+class SmallMoe:
+    """Small-batch MoE pricing separating Main TuExec launch saturation from HBM gather floor."""
+
+    main_us: float
+    gather_us: float
+    sync_us: float
+    total_us: float
+    main_bound: bool
+
+    @staticmethod
+    def launch_us(m: Machine, launches: int) -> float:
+        """Price back-to-back Main TuExec launch floor (~0.43 us/launch)."""
+        require_nonneg(launches)
+        return launches * m.tu_start_us * TU_LAUNCH_SCALE
+
+    @classmethod
+    def price(
+        cls,
+        m: Machine,
+        *,
+        p1_launches: int,
+        shared_launches: int,
+        routed_launches: int,
+        gather_bytes: int,
+        active_slices: int = 512,
+        routed_bytes: int = 12_582_912,
+        shared_bytes: int = 3_145_728,
+        shared_slices: int = 32,
+        shared_reduces: int = 3,
+        epilogue_launches: int = 7,
+        dm_syncs: int = 3,
+        isr: InterReduce | None = None,
+        qbreak: QueueBreak | None = None,
+    ) -> SmallMoe:
+        """Return Main-launch-floor vs HBM-gather pricing for small-batch sparse MoE."""
+        require_nonneg(
+            p1_launches,
+            shared_launches,
+            routed_launches,
+            gather_bytes,
+            active_slices - 1,
+            routed_bytes,
+            shared_bytes,
+            shared_slices - 1,
+            shared_reduces,
+            epilogue_launches,
+            dm_syncs,
+        )
+        pipe = 4.0 * m.main_values_ns * 1000.0
+        p1 = cls.launch_us(m, p1_launches) + (isr.cost(m) if isr is not None else 0.0)
+        sh_isr = InterReduce(shared_reduces, 16).cost(m) + (
+            InterReduce(1, 2).cost(m) if shared_reduces > 0 else 0.0
+        )
+        shared = cls.launch_us(m, shared_launches) + shared_bytes / (shared_slices * pipe) + sh_isr
+        routed = cls.launch_us(m, routed_launches) + routed_bytes / (active_slices * pipe)
+        main_us = p1 + shared + routed + cls.launch_us(m, epilogue_launches)
+        gather_us = laws.gather(m, gather_bytes)
+        sync_us = dm_syncs * m.sync_us + (qbreak.cost(m) if qbreak is not None else 0.0)
+        dma_path = p1 + gather_us
+        return cls(
+            main_us, gather_us, sync_us, max(dma_path, main_us) + sync_us, main_us > dma_path
+        )

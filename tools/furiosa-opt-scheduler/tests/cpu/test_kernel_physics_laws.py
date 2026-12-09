@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from furiosa_opt_scheduler.api import SearchSpec, solve
 from furiosa_opt_scheduler.ir.program import (
     Engine,
@@ -232,6 +234,20 @@ def test_interval_monotonicity_for_kernel_physics_laws() -> None:
             gu_panels=10,
             dn_panels=9,
         ),
+        lambda x: kl.InterReduce(8, 256).cost(x),
+        lambda x: kl.QueueBreak(bcast_breaks=1, strided_bytes=196_608).cost(x),
+        lambda x: (
+            kl.SmallMoe.price(
+                x,
+                p1_launches=22,
+                shared_launches=14,
+                routed_launches=27,
+                gather_bytes=12_582_912,
+            ).total_us
+        ),
+        lambda x: kl.WideDecode(128, 1025, 268_697_600, layers=16).cost(x),
+        lambda x: kl.SpTransfer(32, 5120, layers=64).ar_us(x),
+        lambda x: kl.SpTransfer(32, 5120, layers=64).sp_us(x),
     )
     for fn in checks:
         lo_v, mid_v, hi_v = fn(iv.lo), fn(mid), fn(iv.hi)
@@ -259,3 +275,135 @@ def test_wy_calibration() -> None:
         assert lo <= nom <= hi
         assert abs(nom - meas) / meas <= 0.10
         assert lo <= meas <= hi
+
+
+def test_small_moe() -> None:
+    """Small-batch MoE prices Main launch floor (~0.43 us) above gather when Main saturates."""
+    m = Machine()
+    assert 7.0 <= kl.SmallMoe.launch_us(m, 17) <= 7.6
+    r1 = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        gather_bytes=12_582_912,
+        active_slices=512,
+        dm_syncs=3,
+    )
+    r8 = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        gather_bytes=12_582_912,
+        active_slices=64,
+        dm_syncs=3,
+    )
+    assert r1.main_bound and r8.main_bound
+    assert 41.0 <= r1.total_us <= 44.0
+    assert 52.0 <= r8.total_us <= 55.0
+    assert r8.total_us - r1.total_us >= 9.0
+
+
+def test_moe_saturation() -> None:
+    """SmallMoe switches from Main-launch-bound to HBM-gather-bound when gather bytes dominate."""
+    m = Machine()
+    dma_heavy = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        gather_bytes=80_000_000,
+        active_slices=512,
+    )
+    assert not dma_heavy.main_bound
+    assert dma_heavy.total_us > dma_heavy.main_us + dma_heavy.sync_us
+    with pytest.raises(ValueError, match="nonnegative"):
+        kl.SmallMoe.launch_us(m, -1)
+
+
+def test_inter_reduce() -> None:
+    """Cross-PE 256-slice InterReduce costs ~2.4 us/op while 1-slice intra-reduce costs zero."""
+    m = Machine()
+    assert kl.InterReduce(8, 1).cost(m) == 0.0
+    intra16 = kl.InterReduce(3, 16).cost(m)
+    cross256 = kl.InterReduce(8, 256).cost(m)
+    assert 1.5 <= intra16 <= 3.0
+    assert 18.0 <= cross256 <= 20.5
+    assert cross256 > intra16 * 6.0
+
+
+def test_queue_break() -> None:
+    """Interleaved DM->DM broadcasts (+7.3 us barrier) and strided DM copies penalize TDMA."""
+    m = Machine()
+    assert kl.QueueBreak().cost(m) == 0.0
+    bcast = kl.QueueBreak(bcast_breaks=1).cost(m)
+    strided = kl.QueueBreak(strided_bytes=196_608).cost(m)
+    assert 6.5 <= bcast <= 8.5
+    assert 2.0 <= strided <= 4.5
+    assert bcast > strided
+
+
+def test_wide_decode() -> None:
+    """WideDecode penalizes 1-buf Key128 serialization over 2-buf Key64 and prices hoisted meta."""
+    m = Machine()
+    kv = 128 * 1025 * 2 * 2 * 256 * 2
+    k64 = kl.WideDecode(
+        128, 1025, kv, row_tile=32, key_tile=64, buffering=2, hoisted_meta=False, layers=16
+    )
+    k128 = kl.WideDecode(
+        128, 1025, kv, row_tile=32, key_tile=128, buffering=1, hoisted_meta=False, layers=16
+    )
+    g16_loop = kl.WideDecode(
+        128, 1025, kv, row_tile=16, key_tile=64, buffering=2, hoisted_meta=False, layers=16
+    )
+    g16_hoist = kl.WideDecode(
+        128, 1025, kv, row_tile=16, key_tile=64, buffering=2, hoisted_meta=True, layers=16
+    )
+    assert k128.cost(m) > k64.cost(m) + 500.0
+    assert g16_hoist.cost(m) + 600.0 < g16_loop.cost(m)
+
+
+def test_sp_transfer() -> None:
+    """Two-chip SP loses to AR at B=32/64 from 3 extra PCIe barriers and wins at B=128/256."""
+    m = Machine()
+    b32 = kl.SpTransfer(32, 5120, layers=64)
+    b64 = kl.SpTransfer(64, 5120, layers=64)
+    b128 = kl.SpTransfer(128, 5120, layers=64)
+    b256 = kl.SpTransfer(256, 5120, layers=64)
+    assert not b32.prefer_sp(m) and (b32.sp_us(m) - b32.ar_us(m)) >= 600.0
+    assert not b64.prefer_sp(m)
+    assert b128.prefer_sp(m) and b256.prefer_sp(m)
+
+
+def test_decode_zero() -> None:
+    """WideDecode and SpTransfer return zero on empty rows and reject invalid dimensions."""
+    m = Machine()
+    assert kl.WideDecode(0, 1025, 0).cost(m) == 0.0
+    assert kl.SpTransfer(0, 5120).ar_us(m) == 0.0
+    assert kl.SpTransfer(0, 5120).sp_us(m) == 0.0
+    with pytest.raises(ValueError, match="nonnegative"):
+        kl.WideDecode(16, 1025, 0, row_tile=0)
+    with pytest.raises(ValueError, match="nonnegative"):
+        kl.SpTransfer(32, 0)
+
+
+def test_reduce_bounds() -> None:
+    """InterReduce and QueueBreak reject invalid slice counts, negative ops, and zero chunks."""
+    with pytest.raises(ValueError, match="nonnegative"):
+        kl.InterReduce(1, 0)
+    with pytest.raises(ValueError, match="nonnegative"):
+        kl.InterReduce(-1, 16)
+    with pytest.raises(ValueError, match="nonnegative"):
+        kl.QueueBreak(bcast_breaks=-1)
+    with pytest.raises(ValueError, match="nonnegative"):
+        kl.QueueBreak(chunk_bytes=0)
+
+
+def test_wy_large() -> None:
+    """REP=3 R=1024 WY chunk recurrence stays within 3% of silicon for V=24 and V=12."""
+    m = Machine()
+    v24 = laws.wy_chunk_recurrence(m, 1024, 24, chunk_size=32)
+    v12 = laws.wy_chunk_recurrence(m, 1024, 12, chunk_size=32)
+    assert abs(v24 - 572.30) / 572.30 <= 0.02
+    assert abs(v12 - 560.11) / 560.11 <= 0.03

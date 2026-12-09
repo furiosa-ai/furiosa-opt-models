@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Literal, NamedTuple, NoReturn
 
 from .spec import Machine
@@ -117,6 +118,14 @@ def intra_node_shuffle_us(
     return ShuffleChoice("pdma", pdma_hbm_shuffle(m, size))
 
 
+def tdma(m: Machine, per_slice_bytes: int, *, run_bytes: int | None = None) -> float:
+    if per_slice_bytes < 0 or (run_bytes is not None and run_bytes <= 0):
+        raise ValueError("invalid tdma arguments")
+    rb = per_slice_bytes if run_bytes is None else run_bytes
+    rate = 128_000 if per_slice_bytes <= 2048 and rb >= 64 and rb % 64 == 0 else 62_500
+    return max(0.85, 0.18 + per_slice_bytes * 64 * (m.engines // m.clusters) / rate)
+
+
 def sram_tdma_copy(
     m: Machine,
     nbytes: int,
@@ -148,3 +157,41 @@ def custom_broadcast(m: Machine, size: int, ring_size: int | None = None) -> flo
             ring_size / 256.0
         )
     return 4.75 + ((size + 255) // 256) * 64 * m.switch_hop_us
+
+
+@dataclass(frozen=True, slots=True)
+class SpTransfer:
+    """Two-chip PCIe crossover between 2-barrier AllReduce and 5-barrier sequence parallelism."""
+
+    rows: int
+    hidden: int
+    layers: int = 1
+    min_sp_rows: int = 64
+
+    def __post_init__(self) -> None:
+        require_nonneg(self.rows, self.hidden - 1, self.layers - 1, self.min_sp_rows - 1)
+
+    def ar_us(self, m: Machine) -> float:
+        """Price 2-barrier BF16 AllReduce (AR_out + AR_down) across layers."""
+        if self.rows == 0:
+            return 0.0
+        return self.layers * 2.0 * chip_reduce(m, self.rows * self.hidden * 2, 2, 1, scatter=False)
+
+    def sp_us(self, m: Machine) -> float:
+        """Price 5-barrier FP8 sequence parallelism plus HBM staging bounce across layers."""
+        if self.rows == 0:
+            return 0.0
+        pad_r = max(self.rows, self.min_sp_rows)
+        sp_bytes = (self.rows * 5 + pad_r) * self.hidden // 2
+        wire_u = 5.0 * 5.0 + m.pcie_bidir_us_per_mib * sp_bytes / 1_048_576.0
+        bounce_u = (
+            max(sp_bytes / 1_048_576.0 * 1.35, m.store_launch_us)
+            + m.gather_start_us
+            + sp_bytes / (m.gather_tbps * 1e6)
+            + 2.0 * m.sync_us
+        )
+        return self.layers * (wire_u + bounce_u)
+
+    def prefer_sp(self, m: Machine) -> bool:
+        """True when SP bandwidth savings amortize the 3 extra PCIe barriers and HBM bounce."""
+        return self.sp_us(m) < self.ar_us(m)

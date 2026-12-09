@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from enum import Enum
 from typing import Literal, NamedTuple
 
@@ -213,3 +214,83 @@ def single_wave_residency_choice(
         return WaveResidencyChoice("single_wave_resident", 1, 0.0, multi_us, multi_us)
     waves = max(2, math.ceil(rows / m.slices_per_chip))
     return WaveResidencyChoice("multi_tile_hbm", waves, multi_us, multi_us, 0.0)
+
+
+@dataclass(frozen=True, slots=True)
+class InterReduce:
+    """Inter-slice reduction pricing separating intra-PE trees from cross-PE cluster sync."""
+
+    ops: int
+    slices: int
+
+    def __post_init__(self) -> None:
+        require_nonneg(self.ops, self.slices - 1)
+
+    def cost(self, m: Machine) -> float:
+        """Price inter-slice reduction hops; 1-slice reductions pay zero inter-slice sync."""
+        if self.ops == 0 or self.slices <= 1:
+            return 0.0
+        pe_sl = m.slices_per_chip // m.engines
+        if self.slices <= pe_sl:
+            stages = math.ceil(math.log2(self.slices))
+            return self.ops * (m.tu_start_us * 0.4 + stages * m.sync_us * 0.16)
+        hops = math.ceil(math.log2(math.ceil(self.slices / pe_sl)))
+        return self.ops * (m.core_sync_us + hops * m.sync_us * 0.56)
+
+
+@dataclass(frozen=True, slots=True)
+class QueueBreak:
+    """TDMA queue-break barrier from interleaved DM->DM broadcasts and strided DM compaction."""
+
+    bcast_breaks: int = 0
+    strided_bytes: int = 0
+    chunk_bytes: int = 64
+
+    def __post_init__(self) -> None:
+        require_nonneg(self.bcast_breaks, self.strided_bytes, self.chunk_bytes - 1)
+
+    def cost(self, m: Machine) -> float:
+        """Price TDMA sync barriers between gathers plus strided DM->DM compaction overhead."""
+        b = self.bcast_breaks * (m.guarded_sync_us + m.core_sync_us)
+        return b + dm_strided_transpose_us(m, self.strided_bytes, chunk_bytes=self.chunk_bytes)
+
+
+@dataclass(frozen=True, slots=True)
+class WideDecode:
+    """Paged multi-trip decode pricing 2-buf overlap, 1-buf serialization, and meta hoist."""
+
+    rows: int
+    ctx: int
+    kv_bytes: int
+    row_tile: int = 16
+    key_tile: int = 64
+    q_dim: int = 2048
+    buffering: int = 2
+    hoisted_meta: bool = True
+    layers: int = 1
+
+    def __post_init__(self) -> None:
+        require_nonneg(self.rows, self.ctx, self.kv_bytes, self.row_tile - 1, self.key_tile - 1)
+        require_nonneg(self.q_dim - 1, self.buffering - 1, self.layers - 1)
+
+    def cost(self, m: Machine) -> float:
+        """Price wide paged decode across passes and trips, penalizing 1-buf and unhoisted meta."""
+        if self.rows == 0 or self.ctx == 0:
+            return 0.0
+        passes = max(1, math.ceil(self.rows / self.row_tile))
+        trip_tok = self.key_tile * (32 if self.row_tile <= 16 else 16)
+        trips = max(1, math.ceil(self.ctx / trip_tok))
+        gather_u = m.gather_start_us + self.kv_bytes / (m.gather_tbps * 1e6)
+        elems = passes * trips * trip_tok * self.row_tile * max(1, self.q_dim // 256)
+        mac_u = (elems * 512) / (m.macs_per_pe_us * m.engines)
+        sc_psl = max(1, math.ceil(elems / m.slices_per_chip))
+        ve_u = passes * trips * (3.0 * m.tu_start_us + 2.0 * m.broadcast1_start_us)
+        attend_u = mac_u + ve_u + sc_psl * 6.0 / (1000.0 * m.main_values_ns)
+        if self.buffering <= 1:
+            mem_u = passes * (2.0 * m.tu_start_us + self.key_tile / 16.0 * m.sync_us)
+            core = gather_u + attend_u + mem_u
+        else:
+            merge_u = passes * (trips - 1) * (2.0 * m.tu_start_us + m.sync_us)
+            core = max(gather_u, attend_u) + min(gather_u, attend_u) / (passes * trips) + merge_u
+        meta_u = passes * (m.store_launch_us + m.sync_us + 5.0 * m.tu_start_us + m.core_sync_us)
+        return self.layers * (core + (0.0 if self.hoisted_meta else meta_u))
