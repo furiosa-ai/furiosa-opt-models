@@ -318,3 +318,52 @@ def test_proof3_five_model_families_trace_bijection_and_red_checks(probe_env: Pr
     mut_meth["stmts"][1]["body"]["stmts"][0]["method"]["quantization"] = "Bf16"
     bad_meth = verify_trace_bijection(EXPECTED_FAMILIES["nvfp4_decoder"], json.dumps(mut_meth))
     assert bad_meth.matched is False and "method" in bad_meth.mismatch_path
+
+
+def test_proof4_real_module_bridge_trace_bijection_and_red_checks(
+    probe_env: ProbeEnv, tmp_path: Path
+) -> None:
+    """Proof 4: Scheduled + TransferStep over real Module ops reifies identically to AST."""
+    expected = ScheduleBlock(
+        "catalog_bridge",
+        (ParamBinding("x", M_HBM_IO),),
+        (
+            EachStmt(
+                "v5",
+                "layers",
+                2,
+                "x",
+                "i0",
+                "v1",
+                ScheduleBlock(
+                    "layers",
+                    (),
+                    (
+                        RunStmt("v2", "rms_residual_proj", M_DM_ACT, MAIN_BF16, ("v1",)),
+                        RunStmt("v3", "out_proj", M_TRF_PROJ, MAIN_FP8, ("v2",)),
+                        ConvertStmt("v4", M_HBM_IO, Transfer.Tdma, "v3"),
+                    ),
+                    "v4",
+                ),
+            ),
+        ),
+        "v5",
+    )
+    assert typecheck_schedule(expected) == expected
+
+    traced_json = _run_probe(probe_env.probe_bin, "--trace-bridge")
+    parsed = parse_block(parse_json_object(traced_json, "catalog_bridge"), "root")
+    assert typecheck_schedule(parsed) == expected
+    res = verify_trace_bijection(expected, traced_json)
+    assert res.matched is True and res.mismatch_path == "", res.reason
+
+    emitted = emit_tagless_schedule(expected)
+    assert all(banned not in emitted for banned in BANNED_NAMES)
+    rs_path = tmp_path / "catalog_bridge.rs"
+    rs_path.write_text(emitted, encoding="utf-8")
+    _compile_emitted_rust(probe_env, rs_path, tmp_path / "libcatalog_bridge.rlib")
+
+    mut_transfer = json.loads(traced_json)
+    mut_transfer["stmts"][0]["body"]["stmts"][2]["transfer"] = "Switch"
+    bad = verify_trace_bijection(expected, json.dumps(mut_transfer))
+    assert bad.matched is False and "transfer" in bad.mismatch_path
