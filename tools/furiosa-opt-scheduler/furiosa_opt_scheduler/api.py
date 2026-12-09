@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -15,8 +15,15 @@ from .ir.program import Engine, FrozenMapping, Program, SsaError
 from .ir.rlir import RlirAudit, RlirGraph, audit_rlir, load_rlir
 from .ir.trace import TraceData
 from .ir.visa import load_program
+from .ir.visa_transform import transform_visa_program
 from .machine.spec import Machine
-from .search.codegen.emit import emit_contraction_table, emit_generated_rust
+from .search.codegen.bijection import (
+    BijectionCheckResult as BijectionCheckResult,
+    SchemaCheckResult as SchemaCheckResult,
+    verify_rust_schema as verify_rust_schema,
+    verify_trace_bijection as verify_trace_bijection,
+)
+from .search.codegen.emit import emit_contraction_table, emit_generated_rust, emit_schedule
 from .search.codegen.refine import Refinement, classify_counterexample
 from .search.proof import liveness as liveness
 from .search.proof.cert import HierarchicalCertificate, ProofCertificate, Verdict, WaitVerdict
@@ -82,6 +89,7 @@ class Solution:
     verdict: Verdict
     generated_rust: str
     contraction_table: str
+    tagless_schedule_rust: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,23 +171,14 @@ def solve(program: Program, spec: SearchSpec | None = None) -> Solution:
     )
     verdict = verify_certificate(program, cert, pack.pruned, m, raw_domains=pack.raw)
     rust = emit_generated_rust(
-        program,
-        cert.chosen,
-        pack.pruned,
-        op_order=cert.op_order,
-        edge_bridges=cert.edge_bridges,
+        program, cert.chosen, pack.pruned, op_order=cert.op_order, edge_bridges=cert.edge_bridges
+    )
+    sched = emit_schedule(
+        program, cert.chosen, pack.pruned, op_order=cert.op_order, edge_bridges=cert.edge_bridges
     )
     tbl = emit_contraction_table(program, cert.chosen, pack.pruned)
-    return Solution(
-        program.name,
-        cert.chosen,
-        cert.lower_bound_us,
-        cert.upper_bound_us,
-        cert,
-        verdict,
-        rust,
-        tbl,
-    )
+    lb, ub = cert.lower_bound_us, cert.upper_bound_us
+    return Solution(program.name, cert.chosen, lb, ub, cert, verdict, rust, tbl, sched)
 
 
 def verify(
@@ -266,3 +265,15 @@ def prove_interval_bounds(
 def describe_search_space(program: Program, spec: SearchSpec | None = None) -> SixAxisProgramSpace:
     """Return the six-axis hardware search variable catalog and per-op bindings for a Program."""
     return describe_program_search_space(program, (spec or SearchSpec()).effective_machine())
+
+
+def transform_visa(
+    raw_visa: Mapping[str, Any],
+    *,
+    fn_name: str | None = None,
+    op_order: Sequence[int] | None = None,
+    loop_hints: Mapping[str, str | int | None] | None = None,
+) -> dict[str, Any]:
+    return transform_visa_program(
+        raw_visa, fn_name=fn_name, op_order=op_order, loop_hints=loop_hints
+    )

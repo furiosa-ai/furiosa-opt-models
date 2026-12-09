@@ -2,7 +2,9 @@
 
 from . import api, cost, ir, machine, search
 from .api import (
+    BijectionCheckResult,
     OpSearchBinding,
+    SchemaCheckResult,
     SearchAxis,
     SearchSpec,
     SearchVarSpec,
@@ -18,7 +20,10 @@ from .api import (
     refine,
     six_axis_catalog,
     solve,
+    transform_visa,
     verify,
+    verify_rust_schema,
+    verify_trace_bijection,
 )
 from .cost import diagnose, ratchet
 from .cost.attribute import (
@@ -43,6 +48,7 @@ from .search.proof.cert import Verdict, VerdictStatus, WaitStatus, WaitVerdict
 __all__ = [
     "Attribution",
     "AttributionStatus",
+    "BijectionCheckResult",
     "CodeBudgetPlan",
     "DeltaInterval",
     "DifferentialCheck",
@@ -57,6 +63,7 @@ __all__ = [
     "Program",
     "Refinement",
     "RefinementVerdict",
+    "SchemaCheckResult",
     "SearchAxis",
     "SearchSpec",
     "SearchVarSpec",
@@ -89,5 +96,8 @@ __all__ = [
     "search",
     "six_axis_catalog",
     "solve",
+    "transform_visa",
     "verify",
+    "verify_rust_schema",
+    "verify_trace_bijection",
 ]

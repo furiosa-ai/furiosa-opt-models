@@ -319,3 +319,70 @@ def test_generated_rust_roundtrip_rot_b3_chain_op_order_and_edge_bridges() -> No
     )
     assert ref_bad.verdict == RefinementVerdict.OVER_CONSTRAINED
     assert any("non-topological" in g for g in ref_bad.violated_guards)
+
+
+def test_api_exposes_tagless_schedule_visa_transform_and_bijection() -> None:
+    """Solution carries tagless_schedule_rust and api exposes transform/schema/bijection."""
+    from furiosa_opt_scheduler import api
+    from furiosa_opt_scheduler.search.codegen.algebra import SCHEMA_MANIFEST
+
+    sol = solve(_two_op_prog())
+    assert "pub fn two_op<S: Schedule>(" in sol.tagless_schedule_rust
+    assert "CONTRACTIONS: &[Contraction]" in sol.contraction_table
+    assert api.verify_rust_schema(
+        json.dumps({k: list(v) for k, v in SCHEMA_MANIFEST.items()})
+    ).matched
+    assert callable(api.transform_visa)
+    assert callable(api.verify_trace_bijection)
+
+
+def test_cli_solve_emit_schedule_contractions_visa_and_rlir_exact(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI solve writes emit flags and reports RlirGraph --exact bounds."""
+    import furiosa_opt_scheduler.cli as cli_mod
+
+    visa = str(FIXTURES / "matmul_4096.visa.json")
+    rlir = str(FIXTURES / "decoder_layer.rlir.json")
+    sched_p = tmp_path / "sched.rs"
+    contr_p = tmp_path / "generated.rs"
+    visa_out = tmp_path / "out.visa.json"
+
+    rc = cli_main(
+        [
+            "solve",
+            visa,
+            "--emit-schedule",
+            str(sched_p),
+            "--emit-contractions",
+            str(contr_p),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    assert "pub fn " in sched_p.read_text(encoding="utf-8")
+    assert "<S: Schedule>(" in sched_p.read_text(encoding="utf-8")
+    assert "CONTRACTIONS: &[Contraction]" in contr_p.read_text(encoding="utf-8")
+
+    from furiosa_opt_scheduler.ir.visa import dump_ssa_json
+
+    ssa_p = tmp_path / "two_op.ssa.json"
+    ssa_p.write_text(json.dumps(dump_ssa_json(_two_op_prog())), encoding="utf-8")
+    assert cli_main(["solve", str(ssa_p), "--emit-visa", str(visa_out), "--json"]) == 2
+    capsys.readouterr()
+
+    assert cli_main(["solve", visa, "--emit-visa", str(visa_out), "--json"]) == 0
+    capsys.readouterr()
+    raw_visa = json.loads(Path(visa).read_text(encoding="utf-8"))
+    emitted_visa = json.loads(visa_out.read_text(encoding="utf-8"))
+    assert emitted_visa["launches"] == raw_visa["launches"]
+    assert set(emitted_visa["functions"]) == set(raw_visa["functions"])
+
+    monkeypatch.setattr(cli_mod, "rlir_to_program", lambda _g: _two_op_prog())
+    assert cli_main(["solve", rlir, "--exact", "--json"]) == 0
+    exact_out = json.loads(capsys.readouterr().out)
+    assert exact_out["exact_lower_bound_us"] > 0.0
+    assert exact_out["exact_upper_bound_us"] >= exact_out["exact_lower_bound_us"]
+    assert exact_out["exact_verified"] is True
+    assert exact_out["exact_status"] in ("proven_optimal", "valid_gap")

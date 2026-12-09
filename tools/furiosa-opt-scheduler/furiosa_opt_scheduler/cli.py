@@ -55,8 +55,14 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument(fl, action="store_true")
     s.add_argument("--max-plans", type=int, default=2000)
     s.add_argument("--max-expansions", type=int, default=5000)
-    s.add_argument("--emit-rust", type=str, default=None)
-    s.add_argument("--emit-cert", type=str, default=None)
+    for fl in (
+        "--emit-rust",
+        "--emit-cert",
+        "--emit-schedule",
+        "--emit-contractions",
+        "--emit-visa",
+    ):
+        s.add_argument(fl, type=str, default=None)
     v_p = sub.add_parser("verify", parents=[com])
     v_p.add_argument("input")
     v_p.add_argument("--cert", type=str, default=None)
@@ -82,8 +88,7 @@ def emit_out(obj: dict[str, Any], as_json: bool) -> None:
 def run_solve(args: argparse.Namespace, spec: api.SearchSpec, trace: TraceData | None) -> int:
     loaded = api.load(api.Source(Path(args.input)))
     if isinstance(loaded, RlirGraph):
-        if args.exact:
-            api.solve(rlir_to_program(loaded), spec)
+        exact_sol = api.solve(rlir_to_program(loaded), spec) if args.exact else None
         res = api.estimate(loaded, spec, trace)
         aud = res.rlir_audit
         ws = [
@@ -99,13 +104,36 @@ def run_solve(args: argparse.Namespace, spec: api.SearchSpec, trace: TraceData |
             mode="factual_rlir_audit", schedule_us=round(res.total_us, 4), engine_us=eng
         )
         out.update(top_walls=ws, bcast1_candidates=b1)
+        if exact_sol is not None:
+            out.update(
+                exact_lower_bound_us=round(exact_sol.lower_bound_us, 4),
+                exact_upper_bound_us=round(exact_sol.upper_bound_us, 4),
+                exact_verified=exact_sol.verdict.verified,
+                exact_status=str(exact_sol.verdict.status),
+            )
         emit_out(out, args.json)
         return 0
     sol = api.solve(loaded, spec)
     if args.emit_rust:
         Path(args.emit_rust).write_text(sol.generated_rust, encoding="utf-8")
+    if args.emit_schedule:
+        Path(args.emit_schedule).write_text(sol.tagless_schedule_rust, encoding="utf-8")
+    if args.emit_contractions:
+        Path(args.emit_contractions).write_text(sol.contraction_table, encoding="utf-8")
     if args.emit_cert:
         Path(args.emit_cert).write_text(ct.certificate_to_json(sol.certificate), encoding="utf-8")
+    if args.emit_visa:
+        raw_in: Any = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        if not isinstance(raw_in, dict) or not isinstance(raw_in.get("functions"), dict):
+            raise SsaError("--emit-visa requires a --dump-visa Program JSON")
+        fn_obj = raw_in["functions"].get(loaded.name)
+        n_stmts = (
+            len(fn_obj["body"])
+            if isinstance(fn_obj, dict) and isinstance(fn_obj.get("body"), list)
+            else 0
+        )
+        transformed = api.transform_visa(raw_in, fn_name=loaded.name, op_order=list(range(n_stmts)))
+        Path(args.emit_visa).write_text(json.dumps(transformed, indent=2), encoding="utf-8")
     lb, ub = round(sol.lower_bound_us, 4), round(sol.upper_bound_us, 4)
     out = dict(program=sol.program_name, lower_bound_us=lb, upper_bound_us=ub)
     out.update(
