@@ -9,7 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from .cost.attribute import Attribution, attribute_boundaries
+from .cost.diagnose import (
+    admit_proposal as admit_proposal,
+    diagnose_phase as diagnose_phase,
+    diagnose_step as diagnose_step,
+)
 from .cost.interval import IntervalBound
+from .cost.ratchet import grade_campaign as grade_campaign, verify_corpus as verify_corpus
 from .ir.program import Engine, FrozenMapping, Program, SsaError
 from .ir.rlir import RlirAudit, RlirGraph, audit_rlir, load_rlir
 from .ir.trace import TraceData
@@ -19,6 +25,7 @@ from .search.codegen.emit import emit_contraction_table, emit_generated_rust
 from .search.codegen.refine import Refinement, classify_counterexample
 from .search.proof.cert import HierarchicalCertificate, ProofCertificate, Verdict, WaitVerdict
 from .search.proof.interval import prove_certificate_interval
+from .search.proof.liveness import verify_compilability as verify_compilability
 from .search.proof.verify import verify_certificate
 from .search.proof.waits import verify_wait_elision
 from .search.solver.solve import solve_flat_exact, solve_hierarchical_exact

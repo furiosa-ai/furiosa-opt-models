@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import api
+from .cli_commands import register_gate_subcommands, run_admit_proposal, run_diagnose
 from .ir.program import FrozenMapping, Program, SsaError
 from .ir.rlir import RlirGraph, load_rlir, rlir_to_program
 from .ir.trace import TraceData, load_trace
@@ -67,6 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     r_p = sub.add_parser("refine", parents=[com])
     r_p.add_argument("input")
     r_p.add_argument("--edited", type=str, required=True)
+    register_gate_subcommands(sub, com)
     return root
 
 
@@ -198,6 +200,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_verify(args, spec)
         if args.verb == "attribute":
             return run_attr(args, spec, tr)
+        if args.verb == "diagnose":
+            return run_diagnose(args)
+        if args.verb == "admit-proposal":
+            return run_admit_proposal(args)
         if args.verb == "refine":
             prog = api.load(api.Source(Path(args.input)))
             if not isinstance(prog, Program):

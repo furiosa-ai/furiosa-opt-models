@@ -1,0 +1,262 @@
+{
+  "schema": "calibration-corpus/1",
+  "description": "Anonymized pure-geometry silicon receipts for SpanCheck, WindowCheck, and RankingCheck ratchets.",
+  "spans": [
+    {
+      "name": "grouped_bulk_655mb_dmafloor",
+      "law": "grouped_weight_us",
+      "params": {
+        "wdb0": 655360000,
+        "groups": 128,
+        "kc": 2560,
+        "nc": 1280,
+        "web": 1.0
+      },
+      "span_us": 590.766,
+      "noise_us": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "recurrent_state_201mb_dmafloor",
+      "law": "laws_gather",
+      "params": {
+        "nbytes": 201326592
+      },
+      "span_us": 194.276,
+      "noise_us": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "kv_stream_1074mb_dmafloor",
+      "law": "grouped_weight_us",
+      "params": {
+        "wdb0": 1073741824,
+        "groups": 32,
+        "kc": 1024,
+        "nc": 2048,
+        "web": 1.0
+      },
+      "span_us": 942.501,
+      "noise_us": 1.5,
+      "wait_free": true
+    },
+    {
+      "name": "kv_stream_67mb_dmafloor",
+      "law": "grouped_weight_us",
+      "params": {
+        "wdb0": 67108864,
+        "groups": 32,
+        "kc": 1024,
+        "nc": 2048,
+        "web": 1.0
+      },
+      "span_us": 63.416,
+      "noise_us": 1.0,
+      "wait_free": true
+    }
+  ],
+  "windows": [
+    {
+      "name": "compact_grouped_r256_g256",
+      "law": "compact_grouped_total",
+      "params": {
+        "total_rows": 256,
+        "groups": 256,
+        "out_dim": 2048,
+        "per_slice_scatter_bytes": 512,
+        "tile_k_bytes": 2048,
+        "expert_inner_dim": 512,
+        "wdb0": 402653184,
+        "kc": 2048,
+        "nc": 512,
+        "web": 1.0
+      },
+      "measured_us": 365.1,
+      "noise_us": 2.0
+    },
+    {
+      "name": "compact_grouped_r512_g256",
+      "law": "compact_grouped_total",
+      "params": {
+        "total_rows": 512,
+        "groups": 256,
+        "out_dim": 2048,
+        "per_slice_scatter_bytes": 512,
+        "tile_k_bytes": 2048,
+        "expert_inner_dim": 512,
+        "wdb0": 402653184,
+        "kc": 2048,
+        "nc": 512,
+        "web": 1.0
+      },
+      "measured_us": 497.5,
+      "noise_us": 2.0
+    },
+    {
+      "name": "causal_gqa_prefill_r256_h256",
+      "law": "solve_attend_p256",
+      "params": {
+        "rows": 256,
+        "q_dim": 3072,
+        "ctx": 256,
+        "kv_dim": 1024,
+        "kv_bytes": 524288
+      },
+      "measured_us": 61.0,
+      "noise_us": 1.0
+    },
+    {
+      "name": "recurrent_decode_b32_v24_d128",
+      "law": "solve_recurrent_decode",
+      "params": {
+        "batch": 32,
+        "v_heads": 24,
+        "k_dim": 128,
+        "d_dim": 128
+      },
+      "measured_us": 59.0,
+      "noise_us": 1.0
+    },
+    {
+      "name": "recurrent_decode_b128_v24_d128",
+      "law": "solve_recurrent_decode",
+      "params": {
+        "batch": 128,
+        "v_heads": 24,
+        "k_dim": 128,
+        "d_dim": 128
+      },
+      "measured_us": 231.5,
+      "noise_us": 1.5
+    }
+  ],
+  "ranking_pairs": [
+    {
+      "pair_id": "innermost_vru_vs_outer_bcast1",
+      "law": "reduction_axis_placement",
+      "winner_tag": "innermost_vru_stride1",
+      "loser_tag": "outer_bcast1_stride4",
+      "winner_params": {
+        "payload_bytes": 1310720,
+        "reduce_slices": 16,
+        "outer_stride": 1,
+        "waves": 2
+      },
+      "loser_params": {
+        "payload_bytes": 1310720,
+        "reduce_slices": 16,
+        "outer_stride": 4,
+        "waves": 2
+      },
+      "winner_silicon_us": 46.537,
+      "loser_silicon_us": 73.273,
+      "abba_noise_us": 0.755
+    },
+    {
+      "pair_id": "split_wave_hbm_vs_dm_rot_b3",
+      "law": "sram_slot_feasibility_cost",
+      "winner_tag": "split_wave_2buf_6pages",
+      "loser_tag": "dm_rot_b3_21pages_spill",
+      "winner_params": {
+        "rotating_bytes": [16384, 16384],
+        "buffering": 2,
+        "static_bytes": [],
+        "back_edge_pages": 2,
+        "tile_bytes": 262144
+      },
+      "loser_params": {
+        "rotating_bytes": [65536, 65536, 65536],
+        "buffering": 3,
+        "static_bytes": [32768],
+        "back_edge_pages": 2,
+        "tile_bytes": 262144
+      },
+      "winner_silicon_us": 107.274,
+      "loser_silicon_us": 192.642,
+      "abba_noise_us": 0.519
+    },
+    {
+      "pair_id": "aligned_1280b_scatter_vs_640b_scatter",
+      "law": "moe_scatter_alignment",
+      "winner_tag": "scatter_1280b_aligned",
+      "loser_tag": "scatter_640b_unaligned",
+      "winner_params": {
+        "total_rows": 1024,
+        "groups": 128,
+        "out_dim": 2560,
+        "per_slice_scatter_bytes": 1280
+      },
+      "loser_params": {
+        "total_rows": 1024,
+        "groups": 128,
+        "out_dim": 2560,
+        "per_slice_scatter_bytes": 640
+      },
+      "winner_silicon_us": 1266.389,
+      "loser_silicon_us": 1520.0,
+      "abba_noise_us": 1.0
+    },
+    {
+      "pair_id": "bcast1_32x4_vs_tdma_m256_repl",
+      "law": "dmn_bcast_vs_tdma_repl",
+      "winner_tag": "bcast1_32x4_intra_dmn",
+      "loser_tag": "tdma_m256_slice_repl",
+      "winner_params": {
+        "payload_bytes": 32768,
+        "span_slices": 128,
+        "tiles": 4
+      },
+      "loser_params": {
+        "nbytes": 262144,
+        "repl_factor": 256
+      },
+      "winner_silicon_us": 16.5,
+      "loser_silicon_us": 125.0,
+      "abba_noise_us": 0.5
+    },
+    {
+      "pair_id": "gqa_row32_in_dm_vs_hbm_spill",
+      "law": "gqa_dm_vs_hbm_spill",
+      "winner_tag": "row32_2buf_in_dm",
+      "loser_tag": "hbm_spilled_decode",
+      "winner_params": {
+        "kv_bytes": 1073741824,
+        "rows": 128,
+        "q_dim": 3072,
+        "ctx": 4096,
+        "kv_dim": 1024,
+        "spill_bytes": 0
+      },
+      "loser_params": {
+        "kv_bytes": 1073741824,
+        "rows": 128,
+        "q_dim": 3072,
+        "ctx": 4096,
+        "kv_dim": 1024,
+        "spill_bytes": 1073741824
+      },
+      "winner_silicon_us": 1220.344,
+      "loser_silicon_us": 2860.046,
+      "abba_noise_us": 1.695
+    },
+    {
+      "pair_id": "wy_hoisted_out_vs_serial_trip",
+      "law": "chunked_out_hoist_vs_serial",
+      "winner_tag": "hoisted_parallel_out",
+      "loser_tag": "serial_per_chunk_trip_out",
+      "winner_params": {
+        "out_bytes": 2097152,
+        "chunks": 1,
+        "extra_dm_transpose": false
+      },
+      "loser_params": {
+        "out_bytes": 2097152,
+        "chunks": 8,
+        "extra_dm_transpose": true
+      },
+      "winner_silicon_us": 108.86,
+      "loser_silicon_us": 138.46,
+      "abba_noise_us": 0.53
+    }
+  ]
+}
