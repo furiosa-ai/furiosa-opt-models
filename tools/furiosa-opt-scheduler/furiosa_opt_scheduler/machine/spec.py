@@ -71,6 +71,9 @@ class Machine:
     one_slice_load_us: float = 0.52
     gather_start_us: float = 0.9
     gather_issuer_hold_us: float = 4.5
+    indirect_dma_overhead_factor: float = 1.35
+    indirect_gather_repl_slope: float = 0.55
+    cross_pe_bcast_us_per_mb: float = 4.50
     scatter_start_us: float = 0.55
     scatter_entry_us: float = 0.019
     pert_index_us: float = 0.020

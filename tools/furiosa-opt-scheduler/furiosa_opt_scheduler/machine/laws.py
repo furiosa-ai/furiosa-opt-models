@@ -33,6 +33,14 @@ from .engine_laws import (
     transfer_engine_us as transfer_engine_us,
     ve_i32_intra_reduce_us as ve_i32_intra_reduce_us,
 )
+from .gather_laws import (
+    GatherCpHoldCost as GatherCpHoldCost,
+    IndirectDmaFloor as IndirectDmaFloor,
+    VruReplicationChoice as VruReplicationChoice,
+    gather_cp_hold_asymmetry as gather_cp_hold_asymmetry,
+    indirect_dma_floor_overhead as indirect_dma_floor_overhead,
+    vru_innermost_replication_conservation as vru_innermost_replication_conservation,
+)
 from .link_laws import (
     ShuffleChoice as ShuffleChoice,
     assert_never,

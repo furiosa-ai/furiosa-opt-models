@@ -113,6 +113,54 @@
       "span": 89.59,
       "noise": 1.0,
       "wait_free": true
+    },
+    {
+      "name": "indirect_gather_scatter_1x_21mb",
+      "law": "indirect_dma",
+      "params": {
+        "gather_bytes": 10485760,
+        "scatter_bytes": 10485760,
+        "gather_repl": 1
+      },
+      "span": 30.65,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "indirect_gather_scatter_2x_21mb",
+      "law": "indirect_dma",
+      "params": {
+        "gather_bytes": 10485760,
+        "scatter_bytes": 10485760,
+        "gather_repl": 2
+      },
+      "span": 38.192,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "indirect_gather_scatter_1x_22mb",
+      "law": "indirect_dma",
+      "params": {
+        "gather_bytes": 11010048,
+        "scatter_bytes": 11010048,
+        "gather_repl": 1
+      },
+      "span": 32.738,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "indirect_gather_scatter_2x_22mb",
+      "law": "indirect_dma",
+      "params": {
+        "gather_bytes": 11010048,
+        "scatter_bytes": 11010048,
+        "gather_repl": 2
+      },
+      "span": 39.627,
+      "noise": 0.5,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -266,6 +314,39 @@
       },
       "measured": 280.12,
       "noise": 2.5
+    },
+    {
+      "name": "indirect_dma_1x_21mb",
+      "law": "indirect_dma",
+      "params": {
+        "gather_bytes": 10485760,
+        "scatter_bytes": 10485760,
+        "gather_repl": 1
+      },
+      "measured": 30.65,
+      "noise": 0.5
+    },
+    {
+      "name": "indirect_dma_2x_21mb",
+      "law": "indirect_dma",
+      "params": {
+        "gather_bytes": 10485760,
+        "scatter_bytes": 10485760,
+        "gather_repl": 2
+      },
+      "measured": 38.192,
+      "noise": 0.5
+    },
+    {
+      "name": "indirect_dma_2x_22mb",
+      "law": "indirect_dma",
+      "params": {
+        "gather_bytes": 11010048,
+        "scatter_bytes": 11010048,
+        "gather_repl": 2
+      },
+      "measured": 39.627,
+      "noise": 0.5
     }
   ],
   "pairs": [
@@ -561,6 +642,112 @@
         }
       },
       "noise": 0.261
+    },
+    {
+      "id": "vru_act_repl_vs_cross_pe_bcast_r336",
+      "law": "vru_replication",
+      "win": {
+        "tag": "replicate_activation",
+        "silicon": 109.027,
+        "params": {
+          "activation_bytes": 11010048,
+          "weight_bytes": 16777216,
+          "reduce_slices": 64,
+          "outer_slices": 2,
+          "pre_quant_us": 4.6,
+          "strategy": "replicate_activation"
+        }
+      },
+      "lose": {
+        "tag": "cross_pe_broadcast",
+        "silicon": 157.08,
+        "params": {
+          "activation_bytes": 11010048,
+          "weight_bytes": 16777216,
+          "reduce_slices": 64,
+          "outer_slices": 2,
+          "pre_quant_us": 4.6,
+          "strategy": "cross_pe_broadcast"
+        }
+      },
+      "noise": 0.25
+    },
+    {
+      "id": "vru_act_repl_vs_weight_repl_streaming_r336",
+      "law": "vru_replication",
+      "win": {
+        "tag": "replicate_activation",
+        "silicon": 131.333,
+        "params": {
+          "activation_bytes": 11010048,
+          "weight_bytes": 16777216,
+          "reduce_slices": 64,
+          "outer_slices": 2,
+          "pre_quant_us": 4.6,
+          "strategy": "replicate_activation"
+        }
+      },
+      "lose": {
+        "tag": "replicate_weight",
+        "silicon": 135.343,
+        "params": {
+          "activation_bytes": 11010048,
+          "weight_bytes": 16777216,
+          "reduce_slices": 64,
+          "outer_slices": 2,
+          "pre_quant_us": 4.6,
+          "strategy": "replicate_weight"
+        }
+      },
+      "noise": 0.222
+    },
+    {
+      "id": "indirect_dma_1x_vs_2x_gather_21mb",
+      "law": "indirect_dma",
+      "win": {
+        "tag": "indirect_1x",
+        "silicon": 30.65,
+        "params": {
+          "gather_bytes": 10485760,
+          "scatter_bytes": 10485760,
+          "gather_repl": 1
+        }
+      },
+      "lose": {
+        "tag": "indirect_2x",
+        "silicon": 38.192,
+        "params": {
+          "gather_bytes": 10485760,
+          "scatter_bytes": 10485760,
+          "gather_repl": 2
+        }
+      },
+      "noise": 0.25
+    },
+    {
+      "id": "gather_cp_hold_pre_vs_post_launch",
+      "law": "gather_cp_hold",
+      "win": {
+        "tag": "pre_gather_overlap",
+        "silicon": 31.147,
+        "params": {
+          "gather_us": 31.147,
+          "pre_cmd_us": 3.5,
+          "post_cmd_us": 0.0,
+          "has_control_barrier": false
+        }
+      },
+      "lose": {
+        "tag": "post_gather_serial",
+        "silicon": 34.647,
+        "params": {
+          "gather_us": 31.147,
+          "pre_cmd_us": 0.0,
+          "post_cmd_us": 3.5,
+          "has_control_barrier": false
+        }
+      },
+      "noise": 0.25
     }
   ]
 }

@@ -202,7 +202,136 @@ def test_new_laws_preserve_machine_interval_monotonicity() -> None:
             ).hbm_roundtrip_us
         ),
         lambda x: laws.weight_packing_choice(x, 1_572_864, allow_prepack=False).total_us,
+        lambda x: (
+            laws.indirect_dma_floor_overhead(x, 11_010_048, 11_010_048, gather_repl=1).indirect_us
+        ),
+        lambda x: (
+            laws.indirect_dma_floor_overhead(x, 11_010_048, 11_010_048, gather_repl=2).indirect_us
+        ),
+        lambda x: (
+            laws.vru_innermost_replication_conservation(
+                x, 11_010_048, 16_777_216, reduce_slices=64, outer_slices=2, pre_quant_us=4.6
+            ).min_overhead_us
+        ),
+        lambda x: (
+            laws.vru_innermost_replication_conservation(
+                x, 11_010_048, 16_777_216, reduce_slices=64, outer_slices=2, pre_quant_us=4.6
+            ).cross_pe_broadcast_us
+        ),
+        lambda x: (
+            laws.gather_cp_hold_asymmetry(
+                x,
+                laws.indirect_dma_floor_overhead(x, 11_010_048, 0, gather_repl=2).gather_us,
+                3.5,
+                2.0,
+                has_control_barrier=False,
+            ).wall_us
+        ),
+        lambda x: (
+            laws.gather_cp_hold_asymmetry(x, 20.7, 12.6, 0.0, has_control_barrier=True).wall_us
+        ),
     )
     for fn in checks:
         assert fn(pair.lo) <= fn(m) + 1e-12
         assert fn(m) <= fn(pair.hi) + 1e-12
+
+
+def test_vru_innermost_replication_conservation_law() -> None:
+    """VRU innermost reduction forces cross-PE replication conservation across act/weight/switch."""
+    m = Machine()
+    streaming = laws.vru_innermost_replication_conservation(
+        m,
+        11_010_048,
+        16_777_216,
+        reduce_slices=64,
+        outer_slices=2,
+        pre_quant_us=4.6,
+    )
+    assert streaming.cross_pe is True
+    assert streaming.strategy == "replicate_activation"
+    assert streaming.cross_pe_broadcast_us == pytest.approx(49.545, abs=0.2)
+    assert streaming.replicate_activation_us < streaming.replicate_weight_us
+    assert streaming.replicate_weight_us < streaming.cross_pe_broadcast_us
+
+    resident = laws.vru_innermost_replication_conservation(
+        m,
+        11_010_048,
+        0,
+        reduce_slices=64,
+        outer_slices=2,
+        pre_quant_us=4.6,
+    )
+    assert resident.cross_pe is True
+    assert resident.strategy == "replicate_weight"
+    assert resident.replicate_weight_us == 0.0
+
+    intra = laws.vru_innermost_replication_conservation(
+        m,
+        11_010_048,
+        16_777_216,
+        reduce_slices=32,
+        outer_slices=2,
+        pre_quant_us=4.6,
+    )
+    assert intra.cross_pe is False
+    assert intra.strategy == "cross_pe_broadcast"
+    assert intra.cross_pe_broadcast_us == pytest.approx(
+        streaming.cross_pe_broadcast_us / 15.0, abs=1e-6
+    )
+
+    noop = laws.vru_innermost_replication_conservation(
+        m, 11_010_048, 16_777_216, reduce_slices=128, outer_slices=1
+    )
+    assert noop.strategy == "none" and noop.min_overhead_us == 0.0
+
+    with pytest.raises(ValueError):
+        laws.vru_innermost_replication_conservation(m, 1024, 1024, reduce_slices=0, outer_slices=2)
+
+
+def test_indirect_dma_floor_overhead_law() -> None:
+    """Indirect indexed gather+scatter incurs ~1.35x bulk BW overhead and scales with repl."""
+    m = Machine()
+    d1 = laws.indirect_dma_floor_overhead(m, 10_485_760, 10_485_760, gather_repl=1)
+    d2 = laws.indirect_dma_floor_overhead(m, 10_485_760, 10_485_760, gather_repl=2)
+    assert d1.overhead_ratio == pytest.approx(m.indirect_dma_overhead_factor, abs=1e-6)
+    assert d1.indirect_us > d1.bulk_us * 1.3
+    assert 29.0 <= d1.indirect_us <= 31.5
+    assert 37.0 <= d2.indirect_us <= 40.0
+    assert d2.gather_us > d1.gather_us
+    assert d2.scatter_us == pytest.approx(d1.scatter_us, abs=1e-9)
+    assert d2.indirect_us - d1.indirect_us == pytest.approx(d2.gather_us - d1.gather_us, abs=1e-9)
+
+    zero = laws.indirect_dma_floor_overhead(m, 0, 0)
+    assert zero.indirect_us == 0.0 and zero.overhead_ratio == 1.0
+
+    with pytest.raises(ValueError):
+        laws.indirect_dma_floor_overhead(m, 1024, 0, gather_repl=0)
+
+
+def test_gather_cp_hold_asymmetry_law() -> None:
+    """Gather holds CP until completion: pre-gather overlaps, post-gather serializes."""
+    m = Machine()
+    before = laws.gather_cp_hold_asymmetry(m, gather_us=20.7, pre_cmd_us=12.6, post_cmd_us=0.0)
+    shrunk = laws.gather_cp_hold_asymmetry(m, gather_us=20.7, pre_cmd_us=3.5, post_cmd_us=0.0)
+    assert before.pre_overlapped and before.hidden_pre_us == pytest.approx(12.6)
+    assert before.wall_us == pytest.approx(20.7)
+    assert shrunk.wall_us == pytest.approx(20.7)
+    assert before.wall_us - shrunk.wall_us == pytest.approx(0.0)
+
+    pre_ok = laws.gather_cp_hold_asymmetry(m, gather_us=31.15, pre_cmd_us=3.5, post_cmd_us=0.0)
+    post_bad = laws.gather_cp_hold_asymmetry(m, gather_us=31.15, pre_cmd_us=0.0, post_cmd_us=3.5)
+    assert post_bad.wall_us == pytest.approx(31.15 + 3.5)
+    assert post_bad.wall_us > pre_ok.wall_us
+    assert post_bad.asymmetry_penalty_us == pytest.approx(3.5)
+
+    bar_before = laws.gather_cp_hold_asymmetry(
+        m, gather_us=20.7, pre_cmd_us=12.6, post_cmd_us=0.0, has_control_barrier=True
+    )
+    bar_shrunk = laws.gather_cp_hold_asymmetry(
+        m, gather_us=20.7, pre_cmd_us=3.5, post_cmd_us=0.0, has_control_barrier=True
+    )
+    assert not bar_before.pre_overlapped
+    assert bar_before.wall_us - bar_shrunk.wall_us == pytest.approx(9.1)
+
+    with pytest.raises(ValueError):
+        laws.gather_cp_hold_asymmetry(m, gather_us=-1.0, pre_cmd_us=0.0)

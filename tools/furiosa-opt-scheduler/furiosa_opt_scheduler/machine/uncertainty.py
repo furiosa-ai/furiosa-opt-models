@@ -70,6 +70,7 @@ LATENCY_UNCERTAINTY_MAP: dict[str, str] = {
     "multi_chip_sync_us": "collective_rel_uncertainty",
     "switch_hop_us": "switch_rel_uncertainty",
     "custom_broadcast_256_32k_us": "switch_rel_uncertainty",
+    "cross_pe_bcast_us_per_mb": "switch_rel_uncertainty",
     "sub_custom_bcast_256_small_us": "switch_rel_uncertainty",
     "exposed_custom_bcast_256_us": "switch_rel_uncertainty",
     "switch_ring_contention_us": "switch_rel_uncertainty",

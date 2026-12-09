@@ -65,6 +65,18 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         return eval_interval(
             m, lambda x: el.chunk_dma_us(x, int(params["nbytes"]), int(params["chunks"]))
         )
+    if law == "indirect_dma":
+        return eval_interval(
+            m,
+            lambda x: (
+                laws.indirect_dma_floor_overhead(
+                    x,
+                    int(params["gather_bytes"]),
+                    int(params["scatter_bytes"]),
+                    gather_repl=int(params["gather_repl"]),
+                ).indirect_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -193,6 +205,18 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 dn_panels=int(params["dn_panels"]),
             ),
         )
+    if law == "indirect_dma":
+        return eval_interval(
+            m,
+            lambda x: (
+                laws.indirect_dma_floor_overhead(
+                    x,
+                    int(params["gather_bytes"]),
+                    int(params["scatter_bytes"]),
+                    gather_repl=int(params["gather_repl"]),
+                ).indirect_us
+            ),
+        )
     raise AssertionError(f"unknown window law: {law}")
 
 
@@ -300,6 +324,38 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
         )
     if law == "sync_guard":
         return laws.gather(m, int(params["nbytes"])) + int(params["syncs"]) * m.core_sync_us
+    if law == "vru_replication":
+        ch = laws.vru_innermost_replication_conservation(
+            m,
+            int(params["activation_bytes"]),
+            int(params["weight_bytes"]),
+            reduce_slices=int(params["reduce_slices"]),
+            outer_slices=int(params["outer_slices"]),
+            pre_quant_us=float(params["pre_quant_us"]),
+        )
+        strat = str(params["strategy"])
+        if strat == "replicate_activation":
+            return ch.replicate_activation_us
+        if strat == "replicate_weight":
+            return ch.replicate_weight_us
+        if strat == "cross_pe_broadcast":
+            return ch.cross_pe_broadcast_us
+        raise AssertionError(f"unknown vru_replication strategy: {strat}")
+    if law == "indirect_dma":
+        return laws.indirect_dma_floor_overhead(
+            m,
+            int(params["gather_bytes"]),
+            int(params["scatter_bytes"]),
+            gather_repl=int(params["gather_repl"]),
+        ).indirect_us
+    if law == "gather_cp_hold":
+        return laws.gather_cp_hold_asymmetry(
+            m,
+            float(params["gather_us"]),
+            float(params["pre_cmd_us"]),
+            float(params["post_cmd_us"]),
+            has_control_barrier=bool(params["has_control_barrier"]),
+        ).wall_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -479,10 +535,11 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 9 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 11
-    assert verdict.windows.wape < 0.05
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 12
+    assert len(spans) == 13 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 14
+    assert verdict.windows.wape <= 0.02
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 16
+    assert not verdict.ranking.flips
 
 
 def test_cli_gates(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
