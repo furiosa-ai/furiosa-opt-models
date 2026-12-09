@@ -27,7 +27,7 @@ def check_duplicate_names(domains: Mapping[str, Sequence[CutCandidate]]) -> list
     return errs
 
 
-def _unroll(
+def unroll_nodes(
     nodes: Sequence[Node],
     vmap: dict[int, int],
     nvid: list[int],
@@ -63,7 +63,7 @@ def _unroll(
                 inner = dict(vmap)
                 for ci, val in zip(node.carry_in, cur, strict=True):
                     inner[ci] = val
-                _unroll(node.body, inner, nvid, orig_of, out_ops, cross, carries)
+                unroll_nodes(node.body, inner, nvid, orig_of, out_ops, cross, carries)
                 nxt = [inner.get(co, co) for co in node.carry_out]
                 if node.count >= 2 and it + 1 < node.count:
                     for co_v in nxt:
@@ -75,18 +75,18 @@ def _unroll(
         elif isinstance(node, Branch):
             arm = node.arms[node.active_arm if node.active_arm is not None else 0]
             inner = dict(vmap)
-            _unroll(arm.body, inner, nvid, orig_of, out_ops, cross, carries)
+            unroll_nodes(arm.body, inner, nvid, orig_of, out_ops, cross, carries)
             for ov, av in zip(node.outputs, arm.outputs, strict=True):
                 val = inner.get(av, av)
                 vmap[ov] = val
                 orig_of[val] = ov
         elif isinstance(node, Window):
             p0 = len(out_ops)
-            _unroll(node.prologue, vmap, nvid, orig_of, out_ops, cross, carries)
+            unroll_nodes(node.prologue, vmap, nvid, orig_of, out_ops, cross, carries)
             b0 = len(out_ops)
-            _unroll(node.body, vmap, nvid, orig_of, out_ops, cross, carries)
+            unroll_nodes(node.body, vmap, nvid, orig_of, out_ops, cross, carries)
             e0 = len(out_ops)
-            _unroll(node.epilogue, vmap, nvid, orig_of, out_ops, cross, carries)
+            unroll_nodes(node.epilogue, vmap, nvid, orig_of, out_ops, cross, carries)
             if node.depth >= 2:
                 cross.extend((pi, bi) for pi in range(p0, b0) for bi in range(b0, e0))
 
@@ -161,7 +161,7 @@ def replay_program_primal(
     unrolled: list[tuple[Op, str]] = []
     cross: list[tuple[int, int]] = []
     carries: list[tuple[int, int, str]] = []
-    _unroll(program.nodes, vmap, nvid, orig_of, unrolled, cross, carries)
+    unroll_nodes(program.nodes, vmap, nvid, orig_of, unrolled, cross, carries)
     ext_outs = tuple(vmap.get(v, v) for v in program.outputs)
     u_tensors = {
         **program.tensors,

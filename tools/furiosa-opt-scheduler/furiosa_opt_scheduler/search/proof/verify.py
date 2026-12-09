@@ -10,6 +10,7 @@ from ..space import bridge as br
 from ..space.cuts import CutCandidate, check_pointwise_dominance
 from . import cert as ct
 from .replay import check_duplicate_names, replay_program_primal
+from .timeline_lb import compute_timeline_lb, verify_timeline_dual
 
 _TOL = 1e-4
 
@@ -59,11 +60,8 @@ def _verify_engine_dual(
             return False, 0.0, f"dual {dual.mode}: infeasible edge {u}->{v}"
         total += best_e
     ok = total + _TOL >= dual.claimed_lb_us
-    return (
-        ok,
-        total,
-        "" if ok else f"dual {dual.mode} claimed {dual.claimed_lb_us:.4f} > {total:.4f}",
-    )
+    msg = "" if ok else f"dual {dual.mode} claimed {dual.claimed_lb_us:.4f} > {total:.4f}"
+    return ok, total, msg
 
 
 def _verify_cp_dual(
@@ -119,12 +117,8 @@ def _verify_cp_dual(
             return False, 0.0, f"cp dual empty domain on {oname}"
         total += best
     for i in range(n_p - 1):
-        u, v, po, pi = (
-            dual.path_ops[i],
-            dual.path_ops[i + 1],
-            dual.path_ports[i][1],
-            dual.path_ports[i + 1][0],
-        )
+        u, v = dual.path_ops[i], dual.path_ops[i + 1]
+        po, pi = dual.path_ports[i][1], dual.path_ports[i + 1][0]
         if (u, po, v, pi) not in edge_set:
             return False, 0.0, f"cp dual edge {u}:{po}->{v}:{pi} not in DAG"
         phi, best_e = pots.get((u, v), {}), float("inf")
@@ -223,6 +217,8 @@ def verify_certificate(
                 ok, d_lb, msg = _verify_engine_dual(
                     dp, ops, domains, program, machine, edges, internal, ext_c
                 )
+            elif dp.mode == "timeline":
+                ok, d_lb, msg = verify_timeline_dual(dp, program, domains, machine)
             else:
                 ok, d_lb, msg = False, 0.0, f"unsupported dual mode: {dp.mode!r}"
             if ok:
@@ -242,8 +238,8 @@ def verify_certificate(
     else:
         engs = ("Main", "DMA", "Collective")
         verified_lb = max(
-            (sum(r.cert.engine_lbs.get(e, 0.0) * r.count for r in cert.regions) for e in engs),
-            default=0.0,
+            compute_timeline_lb(program, domains, machine),
+            *(sum(r.cert.engine_lbs.get(e, 0.0) * r.count for r in cert.regions) for e in engs),
         )
         if cert.lower_bound_us > verified_lb + max(1e-3, 1e-4 * max(1.0, verified_lb)):
             reasons.append(

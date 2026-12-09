@@ -8,8 +8,10 @@ from ...ir.program import Branch, Engine, Fold, FrozenMapping, Node, Op, Program
 from ...machine.spec import Machine
 from ..proof.cert import HierarchicalCertificate, RegionCertificate
 from ..proof.replay import check_duplicate_names, replay_program_primal
+from ..proof.timeline_lb import compute_timeline_lb
 from ..space.bridge import tensor_sram_pages
 from ..space.cuts import CutCandidate, DominanceWitness
+from .beam import beam_seeds
 from .bnb import solve_flat_exact
 
 
@@ -146,7 +148,26 @@ def solve_hierarchical_exact(
             sub, sub_dom, machine, max_plans=max_plans, max_expansions=max_expansions, chips=chips
         )
         regions.append(RegionCertificate(reg_name, kind, count, active_arm, cert))
-        combined_chosen.update(cert.chosen.to_dict())
+        reg_chosen = cert.chosen.to_dict()
+        if fold_ctx is not None and fold_ctx.count >= 2:
+            clim = dict.fromkeys(fold_ctx.carry_out, fold_ctx.max_back_edge_pages)
+            by_op = {o.name: {c.name: c for c in sub_dom[o.name]} for o in flat_ops}
+            carry_ok = all(
+                tensor_sram_pages(by_op[o.name][reg_chosen[o.name]].out_cuts[oi], machine)
+                <= clim[ov]
+                for o in flat_ops
+                for oi, ov in enumerate(o.outputs)
+                if ov in clim and oi < len(by_op[o.name][reg_chosen[o.name]].out_cuts)
+            )
+            best_c = reg_chosen if carry_ok else None
+            best_u = cert.upper_bound_us if carry_ok else float("inf")
+            for cand_ch in beam_seeds(sub, flat_ops, sub_dom, machine, carry_limits=clim):
+                ctl, _, cerrs = replay_program_primal(sub, cand_ch, sub_dom, machine)
+                if ctl is not None and not cerrs and ctl.makespan_us < best_u:
+                    best_c, best_u = cand_ch, ctl.makespan_us
+            if best_c is not None:
+                reg_chosen = best_c
+        combined_chosen.update(reg_chosen)
         if fold_ctx is not None:
             _apply_carry_preference(fold_ctx, combined_chosen, domains, machine)
         for k in outer_eng:
@@ -207,10 +228,12 @@ def solve_hierarchical_exact(
         if tl is None or errs:
             raise SsaError(f"hierarchical primal illegal for {program.name!r}: {'; '.join(errs)}")
 
-    outer_lb = max(outer_eng.values(), default=0.0)
+    tl_lb = compute_timeline_lb(program, domains, machine)
+    outer_lb = max(max(outer_eng.values(), default=0.0), tl_lb)
     if len(regions) == 1 and regions[0].count == 1 and regions[0].kind != "window":
         outer_lb = max(outer_lb, regions[0].cert.lower_bound_us)
-    outer_lb = min(outer_lb, tl.makespan_us)
+    if outer_lb > tl.makespan_us and outer_lb <= tl.makespan_us + 1e-4:
+        outer_lb = tl.makespan_us
 
     return HierarchicalCertificate(
         program.name,

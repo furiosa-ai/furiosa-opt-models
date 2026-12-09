@@ -7,10 +7,12 @@ from collections.abc import Mapping, Sequence
 
 from ...ir.program import Engine, FrozenMapping, Program, SsaError
 from ...machine.spec import Machine
-from ..proof.cert import LeafRecord, ProofCertificate
+from ..proof.cert import DualProof, LeafRecord, ProofCertificate
 from ..proof.replay import check_duplicate_names, replay_program_primal
+from ..proof.timeline_lb import compute_timeline_lb
 from ..space.bridge import price_bridge
 from ..space.cuts import CutCandidate, DominanceWitness
+from .beam import beam_seeds
 from .dual import compute_duals
 
 
@@ -104,6 +106,9 @@ def solve_flat_exact(
         )
 
     engine_lbs, dual_proofs, seeds, adj_tables = compute_duals(program, ops, domains, machine)
+    tl_lb = compute_timeline_lb(program, domains, machine)
+    dual_proofs = (*dual_proofs, DualProof("timeline", tl_lb))
+    seeds.extend(beam_seeds(program, ops, domains, machine))
     low_sram_seed = {
         op: min(domains[op], key=lambda c: (c.sram_pages, c.cp_us(), c.name)).name
         for op in op_names
@@ -169,10 +174,10 @@ def solve_flat_exact(
         suffix_min[ek] = smin
         base_edge_lb[ek] = max(0.0, engine_lbs[ek] - smin[0])
 
-    dual_lb = max(engine_lbs.values(), default=0.0)
+    dual_lb = max(max(engine_lbs.values(), default=0.0), tl_lb)
     # If dual already proves the best seed optimal, emit trivial complete root leaf cover!
     if best_chosen is not None and abs(best_ub - dual_lb) <= max(1e-4, 1e-4 * max(1.0, best_ub)):
-        lb0 = min(dual_lb, best_ub)
+        lb0 = best_ub if dual_lb > best_ub and dual_lb <= best_ub + 1e-4 else dual_lb
         return ProofCertificate(
             program.name,
             FrozenMapping(best_chosen),
@@ -246,7 +251,8 @@ def solve_flat_exact(
 
     feasible_lbs = [lf.lb_us for lf in leaves if lf.status != "infeasible"]
     final_lb = max(dual_lb, min(feasible_lbs) if feasible_lbs else dual_lb)
-    final_lb = min(final_lb, best_ub)
+    if final_lb > best_ub and final_lb <= best_ub + 1e-4:
+        final_lb = best_ub
     return ProofCertificate(
         program.name,
         FrozenMapping(best_chosen),
