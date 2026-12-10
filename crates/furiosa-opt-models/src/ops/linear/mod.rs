@@ -8,7 +8,9 @@ pub use grouped::{GroupedFp8, PackedTile};
 pub use grouped_moe::MoeGroupMap;
 pub use kernel::ContractionMap;
 pub(crate) use rows::Projection;
-pub use rows::{Half, KeptDm, KeptOutputs, PassOutputs, Passes, RowBlock, RowDm, SliceOutputs};
+pub use rows::{
+    Half, KeptDm, KeptOutputs, PassOutputs, Passes, RowBlock, RowDm, SliceOutputs, Split3,
+};
 
 use core::borrow::Borrow;
 use core::marker::PhantomData;

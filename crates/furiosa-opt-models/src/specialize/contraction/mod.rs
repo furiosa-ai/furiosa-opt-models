@@ -60,9 +60,6 @@ const BF16: usize = 2;
 /// slab and its staged rows hold less than half of it and a second live layer fits beside them.
 const DERIVED_SLAB: usize = 4 * PAGE;
 
-/// BF16 elements one register fill holds a slice: one bank, so the next fill takes the other.
-const REGISTER: usize = 16_384;
-
 /// A shape `input` by `output` and its listed contraction tiling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Contraction {
@@ -439,7 +436,7 @@ impl RowConfig {
         let chunk = tile.input / tile.parts;
         let outputs = tiling.outputs_for_half(tile.half);
         assert!(tile.input.is_multiple_of(tile.parts) && chunk.is_multiple_of(4));
-        assert!(tile.half * chunk <= REGISTER);
+        assert!(tile.half * chunk * BF16 <= super::TRF);
         assert!(tile.kept.is_multiple_of(8) && outputs * chunk * BF16 <= SLAB);
         assert!(super::SLICES / tile.parts * outputs * tile.passes == tile.output);
         tiling
@@ -456,29 +453,64 @@ impl RowConfig {
     }
 }
 
-/// The row tile of the fewest weight passes, then the fewest K groups, whose slab fits
-/// [`DERIVED_SLAB`]: a K group's rows of a block fill one of the two TRF banks, and each slice's
-/// outputs are whole groups of eight kept outputs over the K groups the reduction spreads them on.
-const fn derived(input: usize, output: usize, half: usize) -> (usize, usize, usize) {
-    let mut passes = 1;
+const fn derived_with(
+    input: usize,
+    output: usize,
+    half: usize,
+    align: usize,
+    trf_limit: usize,
+    min_passes: usize,
+) -> Option<(usize, usize, usize)> {
+    let mut passes = min_passes;
     while passes <= output {
         let mut parts = half / 8;
         while parts <= super::SLICES {
             let chunk = input / parts;
             let groups = parts / (half / 8);
             if input.is_multiple_of(parts)
-                && chunk.is_multiple_of(4)
-                && half * chunk * BF16 <= super::TRF / 2
+                && chunk.is_multiple_of(align)
+                && half * chunk * BF16 <= trf_limit
                 && output.is_multiple_of(super::SLICES / parts * passes)
             {
                 let outputs = output / (super::SLICES / parts * passes);
-                if outputs.is_multiple_of(8 * groups) && outputs * chunk * BF16 <= DERIVED_SLAB {
-                    return (parts, outputs / groups, passes);
+                let pass_out = super::SLICES / parts * outputs;
+                if outputs.is_multiple_of(8 * groups)
+                    && outputs * chunk * BF16 <= DERIVED_SLAB
+                    && (passes == 1 || (pass_out * BF16).is_multiple_of(256))
+                {
+                    return Some((parts, outputs / groups, passes));
                 }
             }
             parts *= 2;
         }
         passes += 1;
+    }
+    None
+}
+
+/// The row tile of the fewest weight passes, then the fewest K groups, whose slab fits
+/// [`DERIVED_SLAB`]: prefers 8-element K chunks (native FP8 fetch packets) and at least two passes
+/// on large projections (>= 8M weights) so weight loads overlap contraction.
+const fn derived(input: usize, output: usize, half: usize) -> (usize, usize, usize) {
+    let min_passes = if input * output >= 8 * 1024 * 1024 {
+        2
+    } else {
+        1
+    };
+    if let Some(t) = derived_with(input, output, half, 8, super::TRF / 2, min_passes) {
+        return t;
+    }
+    if let Some(t) = derived_with(input, output, half, 8, super::TRF, min_passes) {
+        return t;
+    }
+    if let Some(t) = derived_with(input, output, half, 8, super::TRF / 2, 1) {
+        return t;
+    }
+    if let Some(t) = derived_with(input, output, half, 4, super::TRF / 2, 1) {
+        return t;
+    }
+    if let Some(t) = derived_with(input, output, half, 4, super::TRF, 1) {
+        return t;
     }
     panic!("no row tile fits this projection")
 }

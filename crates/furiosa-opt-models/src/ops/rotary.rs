@@ -1442,6 +1442,26 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Rotary<Head, Rotate
     }
 }
 
+impl<'q, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
+    crate::Op<(
+        &'q HbmTensor<bf16, Chips, m![R, Width]>,
+        &Rotation<Head, Chips, R>,
+    )> for Rotary<Head, Head, bf16, Chips>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, rotation): (
+            &'q HbmTensor<bf16, Chips, m![R, Width]>,
+            &Rotation<Head, Chips, R>,
+        ),
+    ) -> Self::Output {
+        Heads::<Width, R, Head, Chips, _>(PhantomData).forward(device, (input, rotation))
+    }
+}
+
 impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
     crate::Op<(
         (

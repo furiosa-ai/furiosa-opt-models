@@ -398,3 +398,60 @@ impl<
         ))
     }
 }
+
+/// Full-envelope HBM row-major queries attended over paged multi-chip KV blocks.
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    Chips: M,
+    const SCALE: usize,
+>
+    Op<(
+        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+        &Blocks<Heads, Head, bf16, Chips>,
+        &Pages<Rows, Windows, Chips>,
+    )> for Windowed<Heads, Groups, Head, SCALE>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, blocks, read): (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<Rows, Windows, Chips>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE * Head::SIZE);
+        }
+        let mut heads: super::Heads<Rows, Heads, Groups, Head, Chips> = DmTensor::new();
+        // SAFETY: `Queries == Heads * Groups * Head`, so reshaping preserves row-major cell order.
+        unsafe {
+            query
+                .view()
+                .reshape::<Chips, m![Rows, Heads, Groups, Head]>()
+        }
+        .to_dm_view(&mut device.tdma, heads.view_mut());
+        let history = Paged {
+            blocks,
+            table: &read.table,
+            lengths: &read.lengths,
+        };
+        let attended = self.forward(
+            device,
+            (&heads, &history, &read.bias, &read.rest, Live::all()),
+        );
+        let mut out: HbmTensor<bf16, Chips, m![Rows, Heads, Groups, Head]> = HbmTensor::new();
+        attended
+            .view()
+            .to_hbm_view(&mut device.tdma, out.view_mut());
+        // SAFETY: inverse of the row-major head reshaping above.
+        unsafe { out.reshape() }
+    }
+}

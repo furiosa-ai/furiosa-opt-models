@@ -638,6 +638,126 @@ where
     }
 }
 
+#[derive(Clone, Debug)]
+struct SplitUnits<Total, Unit>(PhantomData<(Total, Unit)>);
+
+impl<Total: AxisName, Unit: AxisName> AxisName for SplitUnits<Total, Unit> {
+    const NAME: Ident = Ident::new("SplitUnits");
+    const SIZE: usize = Total::SIZE / Unit::SIZE;
+}
+
+/// Splits a row-major fused projection `[R, (F + S + T) * Unit]` into three contiguous outputs.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct Split3<First, Second, Third, Unit, const F: usize, const S: usize, const T: usize>(
+    PhantomData<(First, Second, Third, Unit)>,
+);
+
+impl<First, Second, Third, Unit, const F: usize, const S: usize, const T: usize>
+    Split3<First, Second, Third, Unit, F, S, T>
+{
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SplitCount<const N: usize>;
+
+impl<const N: usize> AxisName for SplitCount<N> {
+    const NAME: Ident = Ident::new("SplitCount");
+    const SIZE: usize = N;
+}
+
+impl<
+    R: AxisName,
+    Total: AxisName,
+    First: AxisName,
+    Second: AxisName,
+    Third: AxisName,
+    Unit: AxisName,
+    Chips: M,
+    const F: usize,
+    const S: usize,
+    const T: usize,
+> Op<&HbmTensor<bf16, Chips, m![R, Total]>> for Split3<First, Second, Third, Unit, F, S, T>
+{
+    type Output = (
+        HbmTensor<bf16, Chips, m![R, First]>,
+        HbmTensor<bf16, Chips, m![R, Second]>,
+        HbmTensor<bf16, Chips, m![R, Third]>,
+    );
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        joint: &HbmTensor<bf16, Chips, m![R, Total]>,
+    ) -> Self::Output {
+        type U<Total, Unit> = Symbol<SplitUnits<Total, Unit>>;
+        type Cf<const N: usize> = Symbol<SplitCount<N>>;
+        const {
+            assert!(Total::SIZE == (F + S + T) * Unit::SIZE);
+            assert!(First::SIZE == F * Unit::SIZE);
+            assert!(Second::SIZE == S * Unit::SIZE);
+            assert!(Third::SIZE == T * Unit::SIZE);
+        }
+        // SAFETY: `Total == (F + S + T) * Unit`, preserving row-major cell order.
+        let units = unsafe {
+            joint
+                .view()
+                .reshape::<Chips, m![R, { U<Total, Unit> }, Unit]>()
+        };
+        let mut first: HbmTensor<bf16, Chips, m![R, First]> = HbmTensor::new();
+        let mut second: HbmTensor<bf16, Chips, m![R, Second]> = HbmTensor::new();
+        let mut third: HbmTensor<bf16, Chips, m![R, Third]> = HbmTensor::new();
+        #[unroll]
+        for i in 0..F {
+            // SAFETY: `First == F * Unit`, matching the tiled unit slice.
+            let dst = unsafe { first.view_mut().reshape::<Chips, m![R, { Cf<F> }, Unit]>() };
+            units
+                .tile::<m![{ U<Total, Unit> }], 1, m![
+                    R,
+                    { U<Total, Unit> } = 1 # ({ U<Total, Unit> }),
+                    Unit
+                ]>(i)
+                .to_hbm_view(
+                    &mut device.tdma,
+                    dst.tile::<m![{ Cf<F> }], 1, m![R, { Cf<F> } = 1 #{!} ({ Cf<F> }), Unit]>(i),
+                );
+        }
+        #[unroll]
+        for i in 0..S {
+            // SAFETY: `Second == S * Unit`, matching the tiled unit slice.
+            let dst = unsafe { second.view_mut().reshape::<Chips, m![R, { Cf<S> }, Unit]>() };
+            units
+                .tile::<m![{ U<Total, Unit> }], 1, m![
+                    R,
+                    { U<Total, Unit> } = 1 # ({ U<Total, Unit> }),
+                    Unit
+                ]>(F + i)
+                .to_hbm_view(
+                    &mut device.tdma,
+                    dst.tile::<m![{ Cf<S> }], 1, m![R, { Cf<S> } = 1 #{!} ({ Cf<S> }), Unit]>(i),
+                );
+        }
+        #[unroll]
+        for i in 0..T {
+            // SAFETY: `Third == T * Unit`, matching the tiled unit slice.
+            let dst = unsafe { third.view_mut().reshape::<Chips, m![R, { Cf<T> }, Unit]>() };
+            units
+                .tile::<m![{ U<Total, Unit> }], 1, m![
+                    R,
+                    { U<Total, Unit> } = 1 # ({ U<Total, Unit> }),
+                    Unit
+                ]>(F + S + i)
+                .to_hbm_view(
+                    &mut device.tdma,
+                    dst.tile::<m![{ Cf<T> }], 1, m![R, { Cf<T> } = 1 #{!} ({ Cf<T> }), Unit]>(i),
+                );
+        }
+        (first, second, third)
+    }
+}
+
 /// Rows a projection reads: row-major, or head-major as heads of `H` features.
 pub(crate) trait Source<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     /// The order a block's rows are written in: the order they arrive in.

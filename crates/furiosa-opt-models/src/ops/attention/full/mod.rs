@@ -1427,7 +1427,13 @@ pub(crate) mod heads {
 
         impl<Width: AxisName, Head: AxisName> AxisName for Depth<Width, Head> {
             const NAME: Ident = Ident::new("HeadDepth");
-            const SIZE: usize = if Head::SIZE <= 64 { 8 } else { 4 };
+            const SIZE: usize = if Head::SIZE <= 64 {
+                8
+            } else if Head::SIZE <= 128 {
+                4
+            } else {
+                2
+            };
         }
 
         /// The rows of a tile.
