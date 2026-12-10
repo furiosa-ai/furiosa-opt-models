@@ -219,6 +219,12 @@ class HbmBuffer:
         r"""
         Size in bytes per chip.
         """
+    @property
+    def addr(self) -> builtins.int:
+        r"""
+        Where the buffer starts in each chip's device memory, in bytes: the offset a peer device
+        addresses it by, such as an RDMA NIC that the chip's memory is registered with.
+        """
     def slice(self, offset: builtins.int, size: builtins.int) -> HbmBuffer:
         r"""
         Return a view of a byte range that shares this storage; the range starts and ends on 8-byte

@@ -11,6 +11,7 @@ license = "Apache-2.0"
 requires-python = ">=3.11,<3.15"
 dependencies = [
     "furiosa-opt-engine",
+    "furiosa-opt-kvlink",
     "huggingface-hub>=0.34",
     "typing-extensions>=4.12",
     "numpy>=1.26",
@@ -43,3 +44,4 @@ module-root = ""
 
 [tool.uv.sources]
 furiosa-opt-engine = { path = "../../crates/furiosa-opt-engine" }
+furiosa-opt-kvlink = { path = "../furiosa-opt-kvlink" }
