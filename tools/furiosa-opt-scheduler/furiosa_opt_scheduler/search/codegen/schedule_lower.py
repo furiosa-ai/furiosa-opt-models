@@ -1,239 +1,266 @@
-"""Lower solved Program + CutCandidates into furiosa-opt-core ScheduleIr."""
+"""Hierarchical Program-to-ScheduleIr lowering for the furiosa-opt-core CLI."""
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 
-from ...ir.program import (
-    AxisCut,
-    Engine as IrEngine,
-    Op,
-    OpRole,
-    Program,
-    ShapeTemplate,
-    Space,
-    SsaError,
-)
+from ...ir import program as ir
 from ..space.cuts import CutCandidate, infer_rows
-from .schedule_ir import (
-    BeginStmt,
-    ConvertStmt,
-    RunStmt,
-    ScheduleContext,
-    ScheduleIr,
-    ScheduleMapping,
-    ScheduleParam,
-    ScheduleQuant,
-    ScheduleStmt,
-    ScheduleTransfer,
-    sanitize_ident,
-)
-
-BRIDGE_TO_TRANSFER: dict[str, ScheduleTransfer] = {
-    "noop": "Noop",
-    "switch": "Switch",
-    "switchmain": "Switch",
-    "switchsub": "Switch",
-    "directtu": "Switch",
-    "packedp2": "Switch",
-    "twostepswitch": "Switch",
-    "tdma": "Tdma",
-    "sramtdma": "Tdma",
-    "dmagather": "Tdma",
-    "dmastore": "Tdma",
-    "pdma": "Pdma",
-    "collective": "Pdma",
-    "hbm": "Hbm",
-    "hbmrepack": "Hbm",
-}
+from . import schedule_ir as si
 
 
-def collect_level_cuts(templates: Sequence[ShapeTemplate], level: str) -> list[AxisCut]:
-    by_axis: dict[str, AxisCut] = {}
-    for tpl in templates:
-        for cut in tpl.cuts:
-            prev = by_axis.get(cut.axis)
-            if cut.level == level and (prev is None or cut.factor > prev.factor):
-                by_axis[cut.axis] = cut
-    return list(by_axis.values())
-
-
-def mapping_levels(tpl: ShapeTemplate, tile_rows: int) -> list[str]:
-    active = max(1, min(512, tpl.active_slices))
-    chip = max(1, math.prod((c.factor for c in collect_level_cuts((tpl,), "chip")), start=1))
-    cl_p = math.prod((c.factor for c in collect_level_cuts((tpl,), "cluster")), start=1)
-    pe = max(1, min(4, math.prod((c.factor for c in collect_level_cuts((tpl,), "pe")), start=1)))
-    sl = max(1, math.prod((c.factor for c in collect_level_cuts((tpl,), "slice")), start=1))
-    cluster = 2 if (cl_p >= 2 or active > 256) else 1
-    slices = min(512 // cluster, max(1, pe * sl))
-    return [
-        str(max(1, tile_rows)),
-        str(chip),
-        str(cluster),
-        str(slices),
-        str(max(1, tpl.run_bytes)),
-    ]
-
-
-def op_context_and_quant(op: Op, cand: CutCandidate) -> tuple[ScheduleContext, ScheduleQuant]:
+def op_context_and_quant(op: ir.Op, cand: CutCandidate) -> si.OpMethod:
     engs = {s.engine for s in cand.steps}
-    if IrEngine.MAIN in engs:
-        ctx: ScheduleContext = "Main"
-    elif IrEngine.SUB in engs:
-        ctx = "Sub"
-    elif IrEngine.COLLECTIVE in engs or op.role == OpRole.PCIE:
-        ctx = "Pdma"
-    else:
-        ctx = "Tdma" if IrEngine.DMA in engs else "Main"
+    ctx: si.ScheduleContext = "Main"
+    if ir.Engine.MAIN not in engs:
+        if ir.Engine.SUB in engs:
+            ctx = "Sub"
+        elif ir.Engine.COLLECTIVE in engs or op.role == ir.OpRole.PCIE:
+            ctx = "Pdma"
+        elif ir.Engine.DMA in engs:
+            ctx = "Tdma"
     ref = cand.in_cuts[1] if len(cand.in_cuts) >= 2 else (cand.in_cuts[0] if cand.in_cuts else None)
     dt, sh = ref.dtype.lower().strip() if ref else "bf16", op.shape
+    quant: si.ScheduleQuant = "Bf16"
     if (sh and sh.fp4) or dt in ("fp4", "f4", "e2m1"):
-        quant: ScheduleQuant = "Nvfp4"
+        quant = "Nvfp4"
     elif (sh and sh.fp8) or dt in ("fp8", "f8", "e4m3", "e5m2"):
         quant = "Fp8"
-    else:
-        quant = "Bf16"
-    return ctx, quant
+    return si.OpMethod(ctx, quant)
 
 
-def edge_transfer(
-    op_name: str,
-    n_inputs: int,
-    edge_bridges: Mapping[str, str],
-    in_tpls: Sequence[ShapeTemplate],
-    out_tpl: ShapeTemplate,
-) -> ScheduleTransfer:
-    for port in range(n_inputs):
-        raw = edge_bridges.get(f"{op_name}:{port}")
-        if raw is not None:
-            key = raw.strip().lower().replace("_", "").replace("-", "")
-            if key in BRIDGE_TO_TRANSFER and BRIDGE_TO_TRANSFER[key] != "Noop":
-                return BRIDGE_TO_TRANSFER[key]
-    out_ch = max(1, math.prod((c.factor for c in collect_level_cuts((out_tpl,), "chip")), start=1))
-    for src in in_tpls:
-        if src.canonical_key() == out_tpl.canonical_key():
-            continue
-        src_ch = max(1, math.prod((c.factor for c in collect_level_cuts((src,), "chip")), start=1))
-        if src_ch != out_ch:
-            return "Pdma"
-        if Space.HBM in (src.space, out_tpl.space):
-            return "Hbm" if src.space != out_tpl.space else "Tdma"
-        return "Switch" if src.space == out_tpl.space == Space.DM else "Tdma"
-    return "Noop"
+class SpecLowerer:
+    def __init__(
+        self,
+        program: ir.Program,
+        chosen: Mapping[str, str],
+        domains: Mapping[str, Sequence[CutCandidate]],
+        *,
+        op_order: Sequence[str] | None = None,
+        edge_bridges: Mapping[str, str] | None = None,
+    ) -> None:
+        self.program, self.chosen = program, chosen
+        self.by_op = {nm: {c.name: c for c in cs} for nm, cs in domains.items()}
+        self.rank = {nm: i for i, nm in enumerate(op_order or ())}
+        self.bridges = edge_bridges or {}
+        self.mappings: dict[str, si.ScheduleMapping] = {}
+        self.params: list[si.ScheduleParam] = []
+        self.used_names: set[str] = set()
+        self.used_vids = si.collect_used_vids(program)
+        self.top_outs = set(program.outputs)
+        self.scoped = False
 
+    def intern(self, spec: si.ScheduleMapping) -> si.ScheduleMapping:
+        return self.mappings.setdefault(spec.name, spec)
 
-def lower_program_to_schedule_ir(
-    program: Program,
-    chosen: Mapping[str, str],
-    domains: Mapping[str, Sequence[CutCandidate]],
-    *,
-    op_order: Sequence[str] | None = None,
-    edge_bridges: Mapping[str, str] | None = None,
-) -> ScheduleIr:
-    by_op = {nm: {c.name: c for c in cs} for nm, cs in domains.items()}
-    bridges = edge_bridges or {}
-    rank = {nm: i for i, nm in enumerate(op_order or ())}
-    ordered = sorted(program.active_ops(), key=lambda o: rank.get(o.name, len(rank)))
-    mappings: list[ScheduleMapping] = []
-    map_idx: dict[object, str] = {}
-    env_name: dict[int, str] = {}
-    env_tpl: dict[int, ShapeTemplate] = {}
-    env_map: dict[int, str] = {}
-    params: list[ScheduleParam] = []
-    used_names: set[str] = set()
+    def fresh(self, raw: str, fallback: str, *, unused: bool = False) -> str:
+        base = si.sanitize_ident(raw, fallback)
+        cand = f"_{base}" if unused and not base.startswith("_") else base
+        name, idx = cand, 2
+        while name in self.used_names:
+            name, idx = f"{cand}_{idx}", idx + 1
+        self.used_names.add(name)
+        return name
 
-    def intern_map(tpl: ShapeTemplate, tile_rows: int) -> str:
-        lvls = mapping_levels(tpl, tile_rows)
-        key = tuple(lvls)
-        if key not in map_idx:
-            name = f"Map{len(mappings)}"
-            map_idx[key] = name
-            mappings.append(
-                ScheduleMapping(
-                    name=name,
-                    sequence=lvls[0],
-                    chip=lvls[1],
-                    cluster=lvls[2],
-                    slice=lvls[3],
-                    in_slice=lvls[4],
-                )
-            )
-        return map_idx[key]
-
-    def fresh(raw: str, pfx: str) -> str:
-        base = sanitize_ident(raw, pfx)
-        nm, k = base, 1
-        while nm in used_names:
-            nm, k = f"{base}_{k}", k + 1
-        used_names.add(nm)
-        return nm
-
-    for vid in program.inputs:
-        ts = program.tensors.get(vid)
-        p_name = fresh(ts.name if ts is not None else f"in_{vid}", "in")
-        tpl = (
-            ShapeTemplate(
-                ts.space, ts.dtype, tuple(ts.axes.items()), (), 512, 256, False, ts.nbytes or None
-            )
-            if ts is not None
-            else ShapeTemplate(Space.HBM)
-        )
-        params.append(ScheduleParam(name=p_name, ty="Tensor"))
-        env_name[vid], env_tpl[vid], env_map[vid] = p_name, tpl, intern_map(tpl, infer_rows(ts))
-
-    stmts: list[ScheduleStmt] = []
-    for op in ordered:
-        if (cand := by_op.get(op.name, {}).get(chosen.get(op.name, ""))) is None:
-            raise SsaError(f"missing chosen candidate for op {op.name!r}")
+    def lower_op(
+        self, op: ir.Op, env_name: dict[int, str], env_map: dict[int, si.ScheduleMapping]
+    ) -> list[si.ScheduleStmt]:
+        if (cand := self.by_op.get(op.name, {}).get(self.chosen.get(op.name, ""))) is None:
+            raise ir.SsaError(f"missing chosen candidate for op {op.name!r}")
         tr = max(1, cand.tile_rows)
-        out_tpl = cand.out_cuts[0] if cand.out_cuts else ShapeTemplate(Space.DM)
-        in_tpls = [env_tpl[v] for v in op.inputs if v in env_tpl]
-        ctx, quant = op_context_and_quant(op, cand)
-        xfer = edge_transfer(op.name, len(op.inputs), bridges, in_tpls, out_tpl)
+        out_tpl = cand.out_cuts[0] if cand.out_cuts else ir.ShapeTemplate(ir.Space.DM)
+        out_ts = self.program.tensors.get(op.outputs[0]) if op.outputs else None
+        out_m = self.intern(si.mapping_spec(out_tpl, tr, out_ts))
+        stmts: list[si.ScheduleStmt] = []
         args: list[str] = []
-        for p, vid in enumerate(op.inputs):
-            aname = env_name.get(vid, f"v{vid}")
-            if vid in env_map and p < len(cand.in_cuts):
-                dst_m = intern_map(cand.in_cuts[p], tr)
-                if env_map[vid] != dst_m and xfer != "Noop":
-                    cname = fresh(f"{aname}_c", "c")
-                    stmts.append(
-                        ConvertStmt(
-                            bind=cname,
-                            from_map=env_map[vid],
-                            to_map=dst_m,
-                            transfer=xfer,
-                            arg=aname,
-                        )
+        for port, vid in enumerate(op.inputs):
+            src_var = env_name.get(vid, f"v_{vid}")
+            in_tpl = cand.in_cuts[port] if port < len(cand.in_cuts) else out_tpl
+            dst_m = self.intern(si.mapping_spec(in_tpl, tr, self.program.tensors.get(vid)))
+            src_m = env_map.get(vid)
+            raw_b = self.bridges.get(f"{op.name}:{port}")
+            xfer = si.resolve_transfer(raw_b, src_m, dst_m) if src_m is not None else "Noop"
+            if src_m is not None and (src_m.name != dst_m.name or xfer != "Noop"):
+                cvar = self.fresh(f"{op.name}_in{port}", "conv")
+                stmts.append(
+                    si.ConvertStmt(
+                        bind=cvar,
+                        from_map=src_m.name,
+                        to_map=dst_m.name,
+                        transfer=xfer,
+                        arg=src_var,
                     )
-                    aname = cname
-            args.append(aname)
-        bind = fresh(op.name, "op")
-        path = ".".join(sanitize_ident(seg, "op") for seg in op.name.split("."))
+                )
+                args.append(cvar)
+            else:
+                args.append(src_var)
+        ctx, quant = op_context_and_quant(op, cand)
+        op_xfer: si.ScheduleTransfer = (
+            "Tdma" if ctx == "Tdma" else ("Pdma" if ctx == "Pdma" else "Noop")
+        )
+        live = self.used_vids if self.scoped else (self.used_vids | self.top_outs)
+        bind = self.fresh(op.name, "op", unused=not any(v in live for v in op.outputs))
+        st_expr = "&mut *state" if op.role in (ir.OpRole.ATTEND, ir.OpRole.WY) else "&mut ()"
         stmts.append(
-            RunStmt(
+            si.RunStmt(
                 bind=bind,
-                path=path,
+                path=si.sanitize_path(op.name),
                 context=ctx,
-                transfer=xfer,
+                transfer=op_xfer,
                 quantization=quant,
-                state_expr="&mut *state",
+                state_expr=st_expr,
                 args=args,
             )
         )
         for port, vid in enumerate(op.outputs):
-            ot = cand.out_cuts[port] if port < len(cand.out_cuts) else out_tpl
-            env_name[vid], env_tpl[vid], env_map[vid] = bind, ot, intern_map(ot, tr)
-    res_name = next((env_name[v] for v in reversed(program.outputs) if v in env_name), "")
-    if not res_name and stmts and isinstance(stmts[-1], (RunStmt, ConvertStmt, BeginStmt)):
-        res_name = stmts[-1].bind
-    return ScheduleIr(
-        fn_name=sanitize_ident(program.name, "run"),
-        model_type="Model",
-        state_type="State",
-        params=params,
-        mappings=mappings,
-        stmts=stmts,
-        result=res_name,
-    )
+            ot = cand.out_cuts[port] if port < len(cand.out_cuts) else None
+            pm = (
+                out_m
+                if ot is None
+                else self.intern(si.mapping_spec(ot, tr, self.program.tensors.get(vid)))
+            )
+            env_name[vid], env_map[vid] = (bind if len(op.outputs) == 1 else f"{bind}.{port}"), pm
+        return stmts
+
+    def lower_scoped(
+        self,
+        nodes: Sequence[ir.Node],
+        env_name: dict[int, str],
+        env_map: dict[int, si.ScheduleMapping],
+    ) -> list[si.ScheduleStmt]:
+        prev, self.scoped = self.scoped, True
+        try:
+            return self.lower_nodes(nodes, env_name, env_map)
+        finally:
+            self.scoped = prev
+
+    def lower_fold(
+        self, node: ir.Fold, env_name: dict[int, str], env_map: dict[int, si.ScheduleMapping]
+    ) -> si.ForStmt:
+        in_n, in_m = dict(env_name), dict(env_map)
+        for iv, cv in zip(node.init, node.carry_in, strict=True):
+            in_n[cv] = env_name.get(iv, f"v_{iv}")
+            if iv in env_map:
+                in_m[cv] = env_map[iv]
+        body = self.lower_scoped(node.body, in_n, in_m)
+        for iv, cov, ov in zip(node.init, node.carry_out, node.outputs, strict=True):
+            cm, im = in_m.get(cov), env_map.get(iv)
+            if cm is not None and im is not None and cm.name != im.name:
+                body.append(
+                    si.ConvertStmt(
+                        bind=self.fresh(f"{node.name}_carry", "carry", unused=True),
+                        from_map=cm.name,
+                        to_map=im.name,
+                        transfer=si.resolve_transfer(None, cm, im),
+                        arg=in_n.get(cov, env_name.get(iv, f"v_{iv}")),
+                    )
+                )
+                env_map[ov] = im
+            elif cm is not None:
+                env_map[ov] = cm
+            env_name[ov] = env_name.get(iv, f"v_{iv}")
+        return si.ForStmt(
+            var=self.fresh(node.name, "layer", unused=True), bound=str(node.count), body=body
+        )
+
+    def lower_branch(
+        self, node: ir.Branch, env_name: dict[int, str], env_map: dict[int, si.ScheduleMapping]
+    ) -> list[si.ScheduleStmt]:
+        arms: list[list[si.ScheduleStmt]] = []
+        first_arm: ir.BranchArm | None = None
+        first_map: dict[int, si.ScheduleMapping] = {}
+        for arm in node.arms:
+            if arm.active and all(op.name in self.chosen for op in ir.collect_ops(arm.body)):
+                dn, dm = dict(env_name), dict(env_map)
+                arms.append(self.lower_scoped(arm.body, dn, dm))
+                if first_arm is None:
+                    first_arm, first_map = arm, dm
+        out: list[si.ScheduleStmt] = []
+        if arms:
+            else_b = arms[1] if len(arms) > 1 else []
+            cond = self.fresh(f"{node.name}_cond", "cond") if else_b else "true"
+            if else_b:
+                self.params.append(si.ScheduleParam(name=cond, ty="bool"))
+            out.append(si.BranchStmt(cond=cond, then_body=arms[0], else_body=else_b))
+        fb = next(iter(env_name.values()), "()")
+        for i, ov in enumerate(node.outputs):
+            av = first_arm.outputs[i] if (first_arm and i < len(first_arm.outputs)) else None
+            if av is not None and av in first_map:
+                env_map[ov] = first_map[av]
+            env_name.setdefault(ov, fb)
+        return out
+
+    def lower_nodes(
+        self,
+        nodes: Sequence[ir.Node],
+        env_name: dict[int, str],
+        env_map: dict[int, si.ScheduleMapping],
+    ) -> list[si.ScheduleStmt]:
+        out: list[si.ScheduleStmt] = []
+        run: list[ir.Op] = []
+
+        def flush() -> None:
+            key = (lambda o: self.rank[o.name]) if all(o.name in self.rank for o in run) else None
+            for op in sorted(run, key=key) if key else run:
+                out.extend(self.lower_op(op, env_name, env_map))
+            run.clear()
+
+        for node in nodes:
+            match node:
+                case ir.Op():
+                    run.append(node)
+                case ir.Fold():
+                    flush()
+                    out.append(self.lower_fold(node, env_name, env_map))
+                case ir.Branch():
+                    flush()
+                    out.extend(self.lower_branch(node, env_name, env_map))
+                case ir.Window():
+                    flush()
+                    out.extend(self.lower_nodes(node.prologue, env_name, env_map))
+                    body = self.lower_scoped(node.body, dict(env_name), dict(env_map))
+                    var = self.fresh(node.name, "win", unused=True)
+                    out.append(si.ForStmt(var=var, bound=str(node.depth), body=body))
+                    out.extend(self.lower_nodes(node.epilogue, env_name, env_map))
+        flush()
+        return out
+
+    def build(self) -> si.ScheduleIr:
+        env_name: dict[int, str] = {}
+        env_map: dict[int, si.ScheduleMapping] = {}
+        for vid in self.program.inputs:
+            ts = self.program.tensors.get(vid)
+            tpl = (
+                ir.ShapeTemplate(ir.Space.HBM)
+                if ts is None
+                else ir.ShapeTemplate(
+                    ts.space, ts.dtype, tuple(ts.axes.items()), nbytes_override=ts.nbytes or None
+                )
+            )
+            pm = self.intern(si.mapping_spec(tpl, infer_rows(ts), ts))
+            raw = ts.name if ts is not None else f"in_{vid}"
+            p_name = self.fresh(raw, f"in_{vid}", unused=vid not in self.used_vids)
+            dt = ts.dtype.lower() if ts is not None else "bf16"
+            sc = "f32" if dt in ("fp32", "f32") else ("i32" if dt in ("i32", "int32") else "bf16")
+            m = f"<{pm.name} as Mapping>"
+            ty = (
+                f"&HbmTensor<{sc}, {m}::Chip, {m}::InSlice>"
+                if tpl.space == ir.Space.HBM
+                else f"&DmTensor<{sc}, {m}::Chip, {m}::Cluster, {m}::Slice, {m}::InSlice>"
+            )
+            self.params.append(si.ScheduleParam(name=p_name, ty=ty))
+            env_name[vid], env_map[vid] = p_name, pm
+        stmts = self.lower_nodes(self.program.nodes, env_name, env_map)
+        fn = si.sanitize_ident(self.program.name, "schedule")
+        pascal = "".join(part.capitalize() for part in fn.split("_") if part) or "Program"
+        outs = [env_name.get(v, "()") for v in self.program.outputs]
+        res = "" if not outs else (outs[0] if len(outs) == 1 else f"({', '.join(outs)})")
+        return si.ScheduleIr(
+            fn_name=fn,
+            model_type=f"{pascal}Model",
+            state_type=f"{pascal}State",
+            params=self.params,
+            mappings=list(self.mappings.values()),
+            stmts=stmts,
+            result=res,
+        )

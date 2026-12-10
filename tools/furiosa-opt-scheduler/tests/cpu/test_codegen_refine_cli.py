@@ -324,22 +324,35 @@ def test_generated_rust_roundtrip_rot_b3_chain_op_order_and_edge_bridges() -> No
 def test_api_exposes_schedule_ir_json_and_core_cli_bridge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Solution carries furiosa-opt-core ScheduleSpec JSON and bridges stdin->stdout Rust."""
+    """Solution carries furiosa-opt-core ScheduleIr JSON (For/Branch/Window/Convert) and CLI."""
     import os
     import shutil
+    import subprocess
+    from typing import get_args
 
     from furiosa_opt_scheduler import api
-    from furiosa_opt_scheduler.search.codegen.schedule_ir import RunStmt
+    from furiosa_opt_scheduler.ir.program import Fold, Window
+    from furiosa_opt_scheduler.search.codegen.schedule_ir import (
+        BranchStmt,
+        ConvertStmt,
+        ForStmt,
+        RunStmt,
+        ScheduleContext,
+        ScheduleQuant,
+        ScheduleTransfer,
+    )
 
     env_core_bin = os.environ.get("FURIOSA_OPT_CORE_BIN")
     sol = solve(_two_op_prog())
     ir = api.parse_schedule_json(sol.schedule_json)
     assert ir.fn_name == "two_op"
-    assert ir.model_type == "Model" and ir.state_type == "State"
+    assert ir.model_type == "TwoOpModel" and ir.state_type == "TwoOpState"
     run_stmts = [s for s in ir.stmts if isinstance(s, RunStmt)]
+    converts = [s for s in ir.stmts if isinstance(s, ConvertStmt)]
     assert [s.path for s in run_stmts] == ["proj0", "norm0"]
     assert run_stmts[0].context == "Main"
     assert run_stmts[0].quantization == "Bf16"
+    assert len(ir.mappings) >= 2 and any(c.transfer != "Noop" for c in converts)
     assert ir.result == "norm0"
     assert "CONTRACTIONS: &[Contraction]" in sol.contraction_table
     assert callable(api.transform_visa)
@@ -352,7 +365,10 @@ def test_api_exposes_schedule_ir_json_and_core_cli_bridge(
         api.parse_schedule_json(bad_json)
 
     fake_cli = tmp_path / "fake-core-cli.sh"
-    fake_cli.write_text("#!/bin/sh\necho '// emitted-from-core-cli'\ncat\n", encoding="utf-8")
+    fake_cli.write_text(
+        '#!/bin/sh\ntest "$#" -eq 0 || exit 2\necho "// emitted-from-core-cli"\ncat\n',
+        encoding="utf-8",
+    )
     fake_cli.chmod(0o755)
     rs = api.emit_rust_via_core_cli(ir, core_cli=fake_cli)
     assert rs.startswith("// emitted-from-core-cli")
@@ -365,6 +381,78 @@ def test_api_exposes_schedule_ir_json_and_core_cli_bridge(
     with pytest.raises(SsaError, match="not found"):
         api.emit_rust_via_core_cli(ir, core_cli="")
 
+    sh = ContractionShape(64, 512, 512)
+    ts = {
+        0: TensorSpec(0, "x", Space.DM, "bf16", FrozenMapping({"Rows": 64, "K": 512}), 65536),
+        1: TensorSpec(1, "h", Space.DM, "bf16", FrozenMapping({"Rows": 64, "K": 512}), 65536),
+        2: TensorSpec(
+            2,
+            "w",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"K": 512, "N": 512}),
+            524288,
+            weight_bytes=524288,
+        ),
+        3: TensorSpec(
+            3, "o", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 512}), 65536, contraction=sh
+        ),
+        4: TensorSpec(4, "n", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 512}), 65536),
+        5: TensorSpec(5, "y", Space.HBM, "bf16", FrozenMapping({"Rows": 64, "N": 512}), 65536),
+        6: TensorSpec(6, "b0", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 512}), 65536),
+        7: TensorSpec(7, "b1", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 512}), 65536),
+        8: TensorSpec(8, "bo", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 512}), 65536),
+        9: TensorSpec(9, "wo", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 512}), 65536),
+    }
+    struct_prog = Program(
+        "folded_branched_window",
+        (0, 2),
+        (9,),
+        (
+            Fold(
+                "Layers",
+                "Layers",
+                4,
+                (0,),
+                (1,),
+                (4,),
+                (5,),
+                (
+                    Op("blk.proj", "mm", OpRole.PROJ, (1, 2), (3,), shape=sh),
+                    Op("blk.norm", "norm", OpRole.NORM, (3,), (4,)),
+                ),
+            ),
+            Branch(
+                "Route",
+                (
+                    BranchArm("fast", (Op("route.a", "ve", OpRole.VE, (5,), (6,)),), (6,), True),
+                    BranchArm("alt", (Op("route.b", "ve", OpRole.VE, (5,), (7,)),), (7,), True),
+                ),
+                (8,),
+                active_arm=0,
+            ),
+            Window(
+                "Stage",
+                2,
+                (),
+                (Op("win.step", "ve", OpRole.VE, (8,), (9,)),),
+                (),
+                (9,),
+            ),
+        ),
+        FrozenMapping(ts),
+    )
+    struct_spec = api.parse_schedule_json(solve(struct_prog).schedule_json)
+    loops = [s for s in struct_spec.stmts if isinstance(s, ForStmt)]
+    branches = [s for s in struct_spec.stmts if isinstance(s, BranchStmt)]
+    assert len(loops) == 2 and loops[0].bound == "4" and loops[1].bound == "2"
+    assert len(branches) == 1
+    assert any(isinstance(s, RunStmt) and s.path == "blk.proj" for s in loops[0].body)
+    assert any(
+        isinstance(s, ConvertStmt) and s.from_map != s.to_map and s.transfer != "Noop"
+        for s in loops[0].body
+    )
+
     repo_bin = Path(__file__).resolve().parents[4] / "target" / "debug" / "furiosa-opt-core"
     found = (
         env_core_bin
@@ -372,12 +460,29 @@ def test_api_exposes_schedule_ir_json_and_core_cli_bridge(
         or (str(repo_bin) if repo_bin.is_file() else None)
     )
     if found is not None:
+        schema = json.loads(
+            subprocess.run([found, "--schema"], text=True, capture_output=True, check=True).stdout
+        )
+        assert schema["Context"] == list(get_args(ScheduleContext))
+        assert schema["Transfer"] == list(get_args(ScheduleTransfer))
+        assert schema["Quantization"] == list(get_args(ScheduleQuant))
+        assert schema["Mapping"] == ["Sequence", "Chip", "Cluster", "Slice", "InSlice"]
+
         live_rs = api.emit_rust_via_core_cli(ir, core_cli=found)
         assert live_rs.startswith("// @generated by furiosa-opt-core")
+        assert "impl Mapping for " in live_rs
         assert "pub fn two_op(" in live_rs
+        assert "is_legal_convert::<" in live_rs
         assert "model.proj0.forward(" in live_rs
         assert "model.norm0.forward(" in live_rs
         assert "Method::<{ Context::Main }" in live_rs
+
+        struct_rs = api.emit_rust_via_core_cli(struct_spec, core_cli=found)
+        assert "for _layers in 0..4 {" in struct_rs
+        assert "model.blk.proj.forward(" in struct_rs
+        assert "if " in struct_rs
+        assert "for _stage in 0..2 {" in struct_rs
+
         monkeypatch.setenv("FURIOSA_OPT_CORE_BIN", found)
         rs_path = tmp_path / "emitted.rs"
         assert (
