@@ -135,7 +135,7 @@ pub fn forward_joint_block(
     block: &super::denoiser::Block<&Hbm>,
     condition: &Condition,
     context: &Context<'_, '_, LocalRows, Spans>,
-    hidden: JointHidden,
+    hidden: impl Borrow<JointHidden>,
 ) -> JointHidden {
     let view = JointBlock::from_block(block);
     let mut state = JointState {
