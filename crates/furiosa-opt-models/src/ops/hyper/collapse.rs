@@ -1,8 +1,8 @@
 //! Weighted FP32 stream collapse `bf16(sum_s pre_s * x_s)` over single-wave and tiled layouts.
 
 use super::{
-    ChunkDm, ChunkVrf, RowVecHbm, RowsHbm, SliceWidth, StreamsHbm, TileCluster, TileHeight,
-    TiledSlice, WAVE_MAX_ROWS, WaveCluster, WaveDm, WaveRows, WaveSlice, WaveVrf,
+    ChunkDm, ChunkVrf, RowVecDm, RowVecHbm, RowsDm, RowsHbm, SliceWidth, StreamsDm, StreamsHbm,
+    TileCluster, TileHeight, TiledSlice, WAVE_MAX_ROWS, WaveDm, WaveRows,
 };
 use crate::Op;
 use crate::load::Load;
@@ -12,7 +12,7 @@ use crate::tensor::scalar::Value;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-type StreamScalarVrf<Chips, Rows, Streams> = WaveVrf<f32, Chips, Rows, m![Streams, 1 # 8]>;
+type StreamScalarVrf<Chips, Cl, Sl, Streams> = VrfTensor<f32, Chips, Cl, Sl, m![Streams, 1 # 8]>;
 type ChunkScalarVrf<Chips, Rows, Hidden, Streams> =
     ChunkVrf<f32, Chips, Rows, Hidden, m![Streams, 1 # 8]>;
 
@@ -29,6 +29,49 @@ impl<Streams> StreamCollapse<Streams> {
         Self(PhantomData)
     }
 
+    fn collapse_dm<Chips: M, Cl: M, Sl: M, Hidden: AxisName, WeightPad: AxisName>(
+        device: &mut Device,
+        streams: &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+        weights: &RowVecDm<Chips, Cl, Sl, WeightPad>,
+    ) -> RowsDm<Chips, Cl, Sl, Hidden>
+    where
+        Streams: AxisName,
+    {
+        const {
+            assert!(WeightPad::SIZE >= Streams::SIZE);
+            assert!(Hidden::SIZE.is_multiple_of(8));
+        }
+
+        let w: StreamScalarVrf<Chips, Cl, Sl, Streams> = device
+            .sub
+            .begin(unsafe {
+                weights
+                    .view()
+                    .reshape::<Chips, Cl, Sl, m![Streams # ({ Symbol<WeightPad> })]>()
+            })
+            .fetch::<m![Streams], m![1 # 8]>()
+            .collect::<m![Streams], m![1 # 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(streams.view())
+            .fetch::<m![Hidden / 8, Streams], m![Hidden % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Hidden / 8, Streams], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Hidden / 8, Streams, Hidden % 8 / 4], m![Hidden % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &w)
+            .vector_intra_slice_reduce::<Streams, m![Hidden / 8, Hidden % 8 / 4], m![Hidden % 4]>(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_widen_concat::<m![Hidden / 8], m![Hidden % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Hidden % 8 # 16]>()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit()
+    }
+
     fn single_wave<Chips: M, Rows: AxisName, Hidden: AxisName, WeightPad: AxisName>(
         device: &mut Device,
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
@@ -38,11 +81,6 @@ impl<Streams> StreamCollapse<Streams> {
         Streams: AxisName,
     {
         type Wr<R> = Symbol<WaveRows<R>>;
-
-        const {
-            assert!(WeightPad::SIZE >= Streams::SIZE);
-            assert!(Hidden::SIZE.is_multiple_of(8));
-        }
 
         let x: WaveDm<bf16, Chips, Rows, m![Streams, Hidden]> = streams
             .view()
@@ -61,37 +99,7 @@ impl<Streams> StreamCollapse<Streams> {
                 WeightPad
             ]>(0)
             .to_dm(&mut device.tdma);
-        let w: StreamScalarVrf<Chips, Rows, Streams> = device
-            .sub
-            .begin(unsafe {
-                w.view().reshape::<
-                    Chips,
-                    WaveCluster<Rows>,
-                    WaveSlice<Rows>,
-                    m![Streams # ({ Symbol<WeightPad> })],
-                >()
-            })
-            .fetch::<m![Streams], m![1 # 8]>()
-            .collect::<m![Streams], m![1 # 8]>()
-            .to_vrf();
-        let y: WaveDm<bf16, Chips, Rows, m![Hidden]> = device
-            .main
-            .begin(x.view())
-            .fetch::<m![Hidden / 8, Streams], m![Hidden % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Hidden / 8, Streams], m![Hidden % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Hidden / 8, Streams, Hidden % 8 / 4], m![Hidden % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &w)
-            .vector_intra_slice_reduce::<Streams, m![Hidden / 8, Hidden % 8 / 4], m![Hidden % 4]>(
-                IntraSliceReduceOpF32::Add,
-            )
-            .vector_widen_concat::<m![Hidden / 8], m![Hidden % 8]>()
-            .vector_final()
-            .cast::<bf16, m![Hidden % 8 # 16]>()
-            .commit_trim::<m![Hidden % 8]>()
-            .commit();
+        let y = Self::collapse_dm(device, &x, &w);
         let mut out: RowsHbm<Chips, Rows, Hidden> = HbmTensor::new();
         y.view().to_hbm_view(
             &mut device.tdma,
@@ -214,6 +222,26 @@ impl<Streams> StreamCollapse<Streams> {
 impl<Streams> Default for StreamCollapse<Streams> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl<Chips: M, Cl: M, Sl: M, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName>
+    Op<(
+        &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+        &RowVecDm<Chips, Cl, Sl, WeightPad>,
+    )> for StreamCollapse<Streams>
+{
+    type Output = RowsDm<Chips, Cl, Sl, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, weights): (
+            &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            &RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+    ) -> Self::Output {
+        Self::collapse_dm(device, streams, weights)
     }
 }
 

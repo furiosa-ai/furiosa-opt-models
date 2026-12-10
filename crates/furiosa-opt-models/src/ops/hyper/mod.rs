@@ -250,6 +250,19 @@ pub type RowVecHbm<Chips, Rows, Width> = HbmTensor<f32, Chips, m![Rows, Width]>;
 /// Per-row FP32 mixing matrix `[Rows, Source, Target]` in HBM.
 pub type MatrixHbm<Chips, Rows, Source, Target> = HbmTensor<f32, Chips, m![Rows, Source, Target]>;
 
+/// Contiguous BF16 hidden row `[Hidden]` resident in DM.
+pub type RowsDm<Chips, Cl, Sl, Hidden> = DmTensor<bf16, Chips, Cl, Sl, m![Hidden]>;
+
+/// Multi-stream BF16 residual tensor `[Streams, Hidden]` resident in DM.
+pub type StreamsDm<Chips, Cl, Sl, Streams, Hidden> =
+    DmTensor<bf16, Chips, Cl, Sl, m![Streams, Hidden]>;
+
+/// Per-row FP32 vector `[Width]` resident in DM.
+pub type RowVecDm<Chips, Cl, Sl, Width> = DmTensor<f32, Chips, Cl, Sl, m![Width]>;
+
+/// Per-row FP32 mixing matrix `[Source, Target]` resident in DM.
+pub type MatrixDm<Chips, Cl, Sl, Source, Target> = DmTensor<f32, Chips, Cl, Sl, m![Source, Target]>;
+
 pub(crate) type TileCluster<Rows> =
     m![Rows % ({ Symbol<TileHeight<Rows>> }) / ({ Symbol<TileHalf<Rows>> }) # 2];
 pub(crate) type WaveCluster<Rows> =

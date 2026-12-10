@@ -1,9 +1,9 @@
 //! Manifold hyper-connection stream mixing `bf16(sum_s m[s][t] * x_s + post_t * branch)` in FP32.
 
 use super::{
-    ChunkDm, ChunkVrf, MatrixHbm, RowVecHbm, RowsHbm, SiteWeights, SliceWidth, StreamsHbm, Terms,
-    TermsPad, TileCluster, TileHeight, TiledSlice, WAVE_MAX_ROWS, WaveCluster, WaveDm, WaveRows,
-    WaveSlice, WaveVrf,
+    ChunkDm, ChunkVrf, MatrixDm, MatrixHbm, RowVecDm, RowVecHbm, RowsDm, RowsHbm, SiteWeights,
+    SliceWidth, StreamsDm, StreamsHbm, Terms, TermsPad, TileCluster, TileHeight, TiledSlice,
+    WAVE_MAX_ROWS, WaveCluster, WaveDm, WaveRows, WaveSlice, WaveVrf, WeightPart,
 };
 use crate::Op;
 use crate::load::Load;
@@ -21,6 +21,9 @@ type WaveFactorsDm<Chips, Rows, Streams, Target> =
 type WaveCoeffVrf<Chips, Rows, Streams, Target> =
     WaveVrf<f32, Chips, Rows, m![{ Symbol<Terms<Streams>> }, Target, 1 # 8]>;
 type WaveOutDm<Chips, Rows, Target, Hidden> = WaveDm<bf16, Chips, Rows, m![Target, Hidden]>;
+type ResCoeffVrf<Chips, Cl, Sl, Streams, Target> =
+    VrfTensor<f32, Chips, Cl, Sl, m![Streams, Target, 1 # 8]>;
+type PostCoeffVrf<Chips, Cl, Sl, Target> = VrfTensor<f32, Chips, Cl, Sl, m![Target, 1 # 8]>;
 
 type ChunkTermsDm<Chips, Rows, Streams, Hidden> = ChunkDm<
     bf16,
@@ -218,6 +221,95 @@ impl<Streams, Params> ManifoldMix<Streams, Params> {
         unsafe { out.reshape() }
     }
 
+    fn mix_dm<Chips: M, Cl: M, Sl: M, Hidden: AxisName, Target: AxisName, WeightPad: AxisName>(
+        device: &mut Device,
+        streams: &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+        branch: &RowsDm<Chips, Cl, Sl, Hidden>,
+        residual: &MatrixDm<Chips, Cl, Sl, Streams, Target>,
+        post: &RowVecDm<Chips, Cl, Sl, WeightPad>,
+    ) -> StreamsDm<Chips, Cl, Sl, Streams, Hidden>
+    where
+        Streams: AxisName,
+    {
+        const {
+            assert!(Target::SIZE == Streams::SIZE);
+            assert!((Streams::SIZE * Target::SIZE).is_multiple_of(8));
+            assert!(WeightPad::SIZE >= Target::SIZE && WeightPad::SIZE.is_multiple_of(8));
+            assert!(Hidden::SIZE.is_multiple_of(8));
+        }
+
+        let res_coeff: ResCoeffVrf<Chips, Cl, Sl, Streams, Target> = device
+            .sub
+            .begin(residual.view())
+            .fetch::<m![Streams, Target], m![1 # 8]>()
+            .collect::<m![Streams, Target], m![1 # 8]>()
+            .to_vrf();
+        let post_coeff: PostCoeffVrf<Chips, Cl, Sl, Target> = device
+            .sub
+            .begin(unsafe {
+                post.view()
+                    .reshape::<Chips, Cl, Sl, m![Target # ({ Symbol<WeightPad> })]>()
+            })
+            .fetch::<m![Target], m![1 # 8]>()
+            .collect::<m![Target], m![1 # 8]>()
+            .to_vrf();
+
+        let res_f32: DmTensor<f32, Chips, Cl, Sl, m![Target, Hidden]> = device
+            .main
+            .begin(streams.view())
+            .fetch::<m![Target, Hidden / 8, Streams], m![Hidden % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Target, Hidden / 8, Streams], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![Target, Hidden / 8, Streams, Hidden % 8 / 4],
+                m![Hidden % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &res_coeff)
+            .vector_intra_slice_reduce::<
+                Streams,
+                m![Target, Hidden / 8, Hidden % 8 / 4],
+                m![Hidden % 4],
+            >(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .vector_final()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit();
+
+        let branch_f32: DmTensor<f32, Chips, Cl, Sl, m![Target, Hidden]> = device
+            .main
+            .begin(branch.view())
+            .fetch::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Target, Hidden / 8, Hidden % 8 / 4], m![Hidden % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &post_coeff)
+            .vector_widen_concat::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .vector_final()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit();
+
+        let next: DmTensor<bf16, Chips, Cl, Sl, m![Target, Hidden]> = device
+            .main
+            .begin_interleaved::<WeightPart, _, _, _, _, _>(res_f32.view(), branch_f32.view())
+            .fetch::<m![Target, Hidden / 8, WeightPart], m![Hidden % 8]>()
+            .collect::<m![Target, Hidden / 8, WeightPart], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<WeightPart, m![Target, Hidden / 8]>()
+            .vector_narrow_split::<m![Target, Hidden / 4], m![Hidden % 4]>()
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Hidden % 8 # 16]>()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit();
+        // SAFETY: `Target::SIZE == Streams::SIZE`.
+        unsafe { next.reshape() }
+    }
+
     fn tiled<Chips: M, Rows: AxisName, Hidden: AxisName, Target: AxisName>(
         device: &mut Device,
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
@@ -381,6 +473,38 @@ impl<Streams, Params> ManifoldMix<Streams, Params> {
         } else {
             Self::tiled(device, streams, branch, residual, post, tiles)
         }
+    }
+}
+
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Target: AxisName,
+    WeightPad: AxisName,
+>
+    Op<(
+        &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+        &RowsDm<Chips, Cl, Sl, Hidden>,
+        &MatrixDm<Chips, Cl, Sl, Streams, Target>,
+        &RowVecDm<Chips, Cl, Sl, WeightPad>,
+    )> for ManifoldMix<Streams, ()>
+{
+    type Output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, branch, residual, post): (
+            &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            &RowsDm<Chips, Cl, Sl, Hidden>,
+            &MatrixDm<Chips, Cl, Sl, Streams, Target>,
+            &RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+    ) -> Self::Output {
+        Self::mix_dm(device, streams, branch, residual, post)
     }
 }
 
