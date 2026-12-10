@@ -127,6 +127,10 @@ impl<R: AxisName, S: AxisName, const N: usize> PackPlan<R, S, N> {
     pub fn key_count(&self) -> usize {
         self.keys
     }
+
+    pub(crate) fn placements(&self) -> [(usize, usize, usize); N] {
+        self.runs.map(|run| (run.source, run.destination, run.rows))
+    }
     /// Host inspection of the exact source/destination runs in their transfer order.
     pub fn runs(&self) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
         self.runs.iter().take(self.count).map(|run| {
@@ -289,6 +293,158 @@ impl<S> Default for PackKeys<S> {
 }
 
 impl<S: AxisName> PackKeys<S> {
+    /// Clears trailing key spans from `plan.keys / Span::SIZE` to `S::SIZE` with finite zeros.
+    pub(crate) fn clear_trailing<R: AxisName, W: AxisName, C: M, const N: usize>(
+        &self,
+        device: &mut Device,
+        plan: &PackPlan<R, S, N>,
+        output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
+    ) {
+        self.clear::<W, C>(device, output, plan.keys / flash::Span::SIZE);
+    }
+
+    /// Writes a head-major DM rotary strip (`Columns`) directly into `output` at `dest_row`.
+    pub(crate) fn store_dm_strip<W: AxisName, C: M>(
+        &self,
+        device: &mut Device,
+        tile: &super::heads::tiles::Tile<bf16, W, Head, C, super::heads::tiles::Columns<W, Head>>,
+        output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
+        dest_row: usize,
+    ) {
+        use super::heads::tiles;
+        type P<W> = Symbol<flash::HeadPairs<W>>;
+        type K<S> = Symbol<KeyRows<S>>;
+        const {
+            assert!(tiles::Kept::<W, Head>::SIZE == Duo::SIZE);
+            assert!(tiles::Strip::<W, Head>::SIZE == 256);
+            assert!(KeyRows::<S>::SIZE >= 256);
+        }
+        let to = dest_row.min(KeyRows::<S>::SIZE - 256);
+        // SAFETY: `Kept == Duo`, so splitting `H` by `Kept` matches `(HeadPairs, Duo)` bit for bit.
+        let source = unsafe {
+            tile.view().reshape::<
+                C,
+                tiles::Half<W, Head>,
+                m![
+                    { P<W> } # ({ tiles::P<W, Head> }),
+                    { tiles::T<W, Head> } % ({ tiles::G<W, Head> }) / ({ tiles::D<W, Head> })
+                ],
+                m![Duo, { tiles::T<W, Head> } % ({ tiles::D<W, Head> }), Head],
+            >()
+        };
+        type L = Symbol<super::Run<256>>;
+        // SAFETY: a head's keys across all spans are its keys in order.
+        let target = unsafe {
+            output
+                .view_mut()
+                .reshape::<C, m![{ P<W> }, Duo, { K<S> }, Head]>()
+        }
+        .tile::<m![{ K<S> }], 256, m![
+            { P<W> },
+            Duo,
+            { K<S> } = ({ L }) #{!} ({ K<S> }),
+            Head
+        ]>(to);
+        // SAFETY: `Strip::SIZE == 256`, so renaming `L` to `T` preserves every coordinate.
+        let target = unsafe {
+            target.reshape::<C, m![
+                { P<W> },
+                Duo,
+                { tiles::T<W, Head> } #{!} ({ K<S> }),
+                Head
+            ]>()
+        };
+        source.to_hbm_view(&mut device.tdma, target);
+    }
+
+    /// Copies only each run's non-strip-aligned prefix and suffix rows (`< strip`) from `input`
+    /// into `output`, assuming interior `strip`-aligned strips were written directly from DM.
+    pub(crate) fn write_boundaries<R: AxisName, W: AxisName, C: M, const N: usize>(
+        &self,
+        device: &mut Device,
+        input: Source<'_, R, W, C>,
+        plan: &PackPlan<R, S, N>,
+        strip: usize,
+        output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
+    ) {
+        const {
+            assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(flash::Duo::SIZE * flash::Head::SIZE));
+            assert!(flash::Span::SIZE == 2048);
+        }
+        let mut idx = 0usize;
+        let _ = plan.runs.map(|run| {
+            let start = run.source.min(R::SIZE);
+            let end = (start + run.rows).min(R::SIZE);
+            if idx < 4 {
+                let first_full = ((start + strip - 1) / strip * strip).min(end);
+                let last_full = (end / strip * strip).max(first_full);
+                if first_full > start {
+                    self.copy_short_run(
+                        device,
+                        input.value(),
+                        output,
+                        start,
+                        run.destination,
+                        first_full - start,
+                    );
+                }
+                if end > last_full {
+                    self.copy_short_run(
+                        device,
+                        input.value(),
+                        output,
+                        last_full,
+                        run.destination + (last_full - start),
+                        end - last_full,
+                    );
+                }
+            } else if end > start {
+                self.copy_run(device, input.value(), output, start, run.destination, end - start);
+            }
+            idx += 1;
+        });
+    }
+
+    fn placements_of<R: AxisName, const N: usize>(
+        &self,
+        plan: &PackPlan<R, S, N>,
+    ) -> [(usize, usize, usize); N] {
+        plan.placements()
+    }
+
+    fn copy_short_run<R: AxisName, W: AxisName, C: M>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, C, m![R, W]>,
+        output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
+        from: usize,
+        to: usize,
+        rows: usize,
+    ) {
+        let from = from.min(R::SIZE);
+        let to = to.min(KeyRows::<S>::SIZE);
+        let rows = rows.min(R::SIZE - from).min(KeyRows::<S>::SIZE - to);
+        macro_rules! tail {
+            ($length:literal) => {
+                if const { R::SIZE >= $length && KeyRows::<S>::SIZE >= $length } {
+                    let first = rows / (2 * $length) * (2 * $length);
+                    for _ in 0..rows % (2 * $length) / $length {
+                        CopyRows::<S, $length>(PhantomData)
+                            .forward(device, ((input, from + first), (&mut *output, to + first)));
+                    }
+                }
+            };
+        }
+        tail!(128);
+        tail!(64);
+        tail!(32);
+        tail!(16);
+        tail!(8);
+        tail!(4);
+        tail!(2);
+        tail!(1);
+    }
+
     /// Writes a DM-resident key/value tile directly into head-major `output` at destination `span`.
     pub fn write_dm_tile<W: AxisName, C: M, Cluster: M, Slice: M, InSlice: M>(
         &self,

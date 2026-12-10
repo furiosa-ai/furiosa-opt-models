@@ -108,30 +108,19 @@ where
                 .forward(device, (), proj_state, &prefix.with(input.value()));
         let rows = projected.with(());
         let (raw_query, raw_key, value) = projected.into_value();
-        let q_norm = self
-            .qkv
-            .0
-            .query_norm
-            .0
-            .strip_normalize::<Part<A, PARTS>>(device);
-        let k_norm = self
-            .qkv
-            .0
-            .key_norm
-            .0
-            .strip_normalize::<Part<A, PARTS>>(device);
         let mut query: Split<R, A> = HbmTensor::new();
         let mut key: Split<R, A> = HbmTensor::new();
-        Rotary::<flash::Head, flash::Head, bf16, Chips>::new().norm_and_rotate_live(
+        let mut keys: flash::Tokens<K, flash::HeadPairs<Part<A, PARTS>>, Chips> = HbmTensor::new();
+        Rotary::<flash::Head, flash::Head, bf16, Chips>::new().norm_and_rotate_and_pack_live(
             device,
             rows.with((&raw_query, &raw_key)),
-            (&q_norm, &k_norm),
+            (&self.qkv.0.query_norm.0, &self.qkv.0.key_norm.0),
             context.rotation,
-            (&mut query, &mut key),
+            context.call.keys(),
+            (&mut query, &mut key, &mut keys),
         );
-        drop((raw_query, raw_key));
+        drop((raw_query, raw_key, key));
         let pack = PackKeys::<K>::default();
-        let keys = Op::forward(&pack, device, (rows.with(&key), context.call.keys()));
         let values = Op::forward(&pack, device, (rows.with(&value), context.call.keys()));
         // SAFETY: the contiguous local attended width is pairs of consecutive 128-wide heads.
         // Splitting only that axis preserves the compact row order and allocation capacity.
