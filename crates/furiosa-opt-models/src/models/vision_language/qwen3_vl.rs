@@ -53,7 +53,7 @@ impl Geometry for Size<"32B"> {
 #[derive(Deserialize)]
 #[serde(bound = "G: Geometry")]
 pub struct Hf<G: Geometry> {
-    text_config: decoder::attention::Hf<G, Text>,
+    text_config: decoder::attention::Config<G, Text>,
     #[serde(default)]
     tie_word_embeddings: bool,
 }

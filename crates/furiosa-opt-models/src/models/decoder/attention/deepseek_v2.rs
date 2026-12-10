@@ -7,7 +7,7 @@
 //!   experts, weighed by their router probabilities as they are, beside two shared experts.
 //! - [`Model`] is the catalog's composition, over the [`AXK1ForCausalLM`] template.
 
-use crate::models::decoder::attention::{Geometry, Hf};
+use crate::models::decoder::attention::{Config, Geometry};
 use crate::models::{
     Family,
     config::{self, Absent, Constant, Disabled, Literal},
@@ -293,13 +293,13 @@ pub struct Extra {
     rope_scaling: Option<serde_json::Value>,
 }
 
-impl<const N: &'static str> TryFrom<Hf<Self, Extra>> for Size<N>
+impl<const N: &'static str> TryFrom<Config<Self, Extra>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(hf: Hf<Self, Extra>) -> io::Result<Self> {
+    fn try_from(hf: Config<Self, Extra>) -> io::Result<Self> {
         hf.check()?;
         let Extra {
             moe_intermediate_size: config::Size { .. },
@@ -366,7 +366,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Hf<Self, Extra>;
+    type Hf = Config<Self, Extra>;
 }
 
 type LatentLayer<Projection, Write, Attend, Project, FeedForward, Norm, Add> = transformer::PreNorm<

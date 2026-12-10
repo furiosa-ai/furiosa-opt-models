@@ -7,7 +7,7 @@ use crate::models::config::{
     self, Absent, Disabled, Exclusions, Quantization, Scheme, compiled, decoder,
 };
 use crate::models::decoder::attention::extra_large::QWidth;
-use crate::models::decoder::attention::{Geometry, Head, Hf};
+use crate::models::decoder::attention::{self, Geometry, Head};
 use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::launch;
 use crate::models::{Class, Family, Implements};
@@ -44,13 +44,13 @@ pub struct Extra {
 }
 
 impl Family for Config {
-    type Hf = Hf<Size<"8B">, Extra>;
+    type Hf = attention::Config<Size<"8B">, Extra>;
 }
 
-impl TryFrom<Hf<Size<"8B">, Extra>> for Config {
+impl TryFrom<attention::Config<Size<"8B">, Extra>> for Config {
     type Error = io::Error;
 
-    fn try_from(hf: Hf<Size<"8B">, Extra>) -> io::Result<Self> {
+    fn try_from(hf: attention::Config<Size<"8B">, Extra>) -> io::Result<Self> {
         let Extra {
             rotary: decoder::Rotary(theta),
             max_position_embeddings,

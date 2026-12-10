@@ -7,7 +7,7 @@
 
 pub use super::Head;
 use super::mixtral::{Common, HeadProjection, Linear, MoeModel, Projection, RawRouter, WeightNorm};
-use super::{Geometry, Hf};
+use super::{Config, Geometry};
 use crate::models::{
     Family,
     config::{self, Absent, Disabled},
@@ -105,13 +105,13 @@ pub struct Extra {
     common: Common,
 }
 
-impl<const N: &'static str> TryFrom<Hf<Self, Extra>> for Size<N>
+impl<const N: &'static str> TryFrom<Config<Self, Extra>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(hf: Hf<Self, Extra>) -> io::Result<Self> {
+    fn try_from(hf: Config<Self, Extra>) -> io::Result<Self> {
         hf.check()?;
         let Extra {
             num_experts: config::Size { .. },
@@ -130,7 +130,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Hf<Self, Extra>;
+    type Hf = Config<Self, Extra>;
 }
 
 /// Execution context for OLMoE grouped MoE.
