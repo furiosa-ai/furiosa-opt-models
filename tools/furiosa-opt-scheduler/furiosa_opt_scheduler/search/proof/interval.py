@@ -81,14 +81,15 @@ def resolve_concrete_bridges(
             es = br.resolve_external_bridge(
                 stpl, dst, ext_dm.get(vid), machine, mode=existing.get(ek)
             )
-            if es is not None and es.option.steps:
-                ext_ld.add(key)
-                if dst.space == Space.DM and vid not in ext_dm:
-                    ext_dm[vid] = (0, dst)
+            if es is not None:
                 if ek not in existing:
                     seen_modes.setdefault(ek, set()).add(es.option.mode)
-            elif es is not None and es.dep_step >= 0:
-                ext_ld.add(key)
+                if es.option.steps:
+                    ext_ld.add(key)
+                    if dst.space == Space.DM and vid not in ext_dm:
+                        ext_dm[vid] = (0, dst)
+                elif es.dep_step >= 0:
+                    ext_ld.add(key)
         for oi, ov in enumerate(op.outputs):
             if oi < len(cand.out_cuts):
                 prod[ov] = cand.out_cuts[oi]
@@ -109,7 +110,11 @@ def select_endpoint_candidate(
     upper: bool,
 ) -> CutCandidate:
     hit = end_by_name.get(nom_cand.name)
-    if hit is None or hit.step_skeleton() != nom_cand.step_skeleton():
+    if (
+        hit is None
+        or hit.step_skeleton() != nom_cand.step_skeleton()
+        or hit.boundary_key() != nom_cand.boundary_key()
+    ):
         return scale_candidate(nom_cand, machine, upper=upper)
     bounded = tuple(
         replace(st, us=max(st.us, ns.us) if upper else min(st.us, ns.us))

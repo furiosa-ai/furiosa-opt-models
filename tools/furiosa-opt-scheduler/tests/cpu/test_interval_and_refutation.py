@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from furiosa_opt_scheduler import (
@@ -28,6 +30,9 @@ from furiosa_opt_scheduler.ir.program import (
     TensorSpec,
 )
 from furiosa_opt_scheduler.machine import laws
+from furiosa_opt_scheduler.search.proof.replay import replay_program_primal
+from furiosa_opt_scheduler.search.proof.verify import verify_certificate
+from furiosa_opt_scheduler.search.space.ops import populate_all
 
 
 def test_interval_semiring_invariants_and_max_plus_monotonicity() -> None:
@@ -311,3 +316,71 @@ def test_high_row_sram_liveness_spills_legally_under_page_cap() -> None:
     assert sol.verdict.verified
     iv = prove_interval_bounds(prog, sol, m)
     assert iv.verified
+
+
+def test_prove_interval_bounds_handles_heterogeneous_fold_entry_and_backedge_bridges() -> None:
+    """Fold entry noop plus back-edge DMA bridge on the same op port verifies on lo/hi."""
+    rows, dim = 64, 1024
+    nb = rows * dim * 2
+    sh = ContractionShape(rows, dim, dim)
+    for init_space, carry_space in ((Space.DM, Space.HBM), (Space.HBM, Space.DM)):
+        ts = {
+            0: TensorSpec(
+                0, "x_init", init_space, "bf16", FrozenMapping({"Rows": rows, "H": dim}), nb
+            ),
+            1: TensorSpec(
+                1,
+                "w",
+                Space.HBM,
+                "bf16",
+                FrozenMapping({"K": dim, "N": dim}),
+                dim * dim * 2,
+                weight_bytes=dim * dim * 2,
+            ),
+            2: TensorSpec(2, "ci", init_space, "bf16", FrozenMapping({"Rows": rows, "H": dim}), nb),
+            3: TensorSpec(
+                3, "normed", Space.DM, "bf16", FrozenMapping({"Rows": rows, "K": dim}), nb
+            ),
+            4: TensorSpec(
+                4,
+                "co",
+                carry_space,
+                "bf16",
+                FrozenMapping({"Rows": rows, "N": dim}),
+                nb,
+                contraction=sh,
+            ),
+            5: TensorSpec(5, "y", carry_space, "bf16", FrozenMapping({"Rows": rows, "N": dim}), nb),
+        }
+        body = (
+            Op("blk.norm", "norm", OpRole.NORM, (2,), (3,)),
+            Op("blk.proj", "proj", OpRole.PROJ, (3, 1), (4,), shape=sh),
+        )
+        fold = Fold("layers", "L", 3, (0,), (2,), (4,), (5,), body, max_back_edge_pages=4)
+        prog = Program(
+            f"hetero_fold_{init_space.value.lower()}",
+            (0, 1),
+            (5,),
+            (fold,),
+            FrozenMapping(ts),
+        )
+        m = Machine(chips=1)
+        sol = solve(prog, SearchSpec(m))
+        pack = populate_all(prog, m, chips=1)
+        norm_c = next(c for c in pack.raw["blk.norm"] if c.in_cuts[0].space == init_space)
+        proj_c = next(c for c in pack.raw["blk.proj"] if c.out_cuts[0].space == carry_space)
+        chosen = FrozenMapping({"blk.norm": norm_c.name, "blk.proj": proj_c.name})
+        rep = replay_program_primal(prog, chosen, pack.raw, m)
+        assert rep.timeline is not None and not rep.errors
+        cert = replace(
+            sol.certificate,
+            chosen=chosen,
+            upper_bound_us=rep.timeline.makespan_us,
+            edge_bridges=FrozenMapping(),
+        )
+        assert verify_certificate(prog, cert, pack.raw, m).verified
+        iv = prove_interval_bounds(prog, replace(sol, certificate=cert), m)
+        assert iv.verified
+        assert iv.l_phys_us <= iv.x_interval.lo + 1e-4
+        assert iv.x_interval.lo <= cert.upper_bound_us + 1e-4
+        assert cert.upper_bound_us <= iv.u_phys_us + 1e-4
