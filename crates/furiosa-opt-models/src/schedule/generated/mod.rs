@@ -10,8 +10,11 @@ pub use mappings::{
 };
 
 pub mod catalog;
+pub mod deepseek_v4;
 mod dispatch;
 mod mappings;
+#[allow(clippy::let_and_return)]
+pub mod qwen3_block;
 
 #[cfg(test)]
 mod tests {

@@ -47,6 +47,7 @@ use crate::tensor::scalar::F32;
 use catalog::Depth;
 use furiosa_opt_std::prelude::*;
 
+pub mod block;
 pub mod fp8;
 
 /// A published Qwen3 checkpoint size, by its hub spelling.
