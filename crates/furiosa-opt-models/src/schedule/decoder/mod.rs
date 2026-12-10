@@ -43,7 +43,7 @@ use crate::{Sequential, Then};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-pub(crate) mod block;
+pub mod block;
 mod channel;
 pub(crate) mod nvfp4;
 mod rows;
