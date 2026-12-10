@@ -176,7 +176,7 @@ const _: () = {
 };
 
 /// The `(chunk, block, passes, routing)` of `(input, output)`: a listed shape's entry, else the
-/// widest legal replicated tiling of fewest passes, preferring parts of whole E2M1 scale blocks.
+/// widest legal tiling of fewest passes, preferring parts of whole E2M1 scale blocks.
 pub(crate) const fn tiling(input: usize, output: usize) -> (usize, usize, usize, Routing) {
     let mut at = 0;
     while at < generated::CONTRACTIONS.len() {
@@ -212,14 +212,16 @@ pub(crate) const fn context() -> Context {
     Context::Main
 }
 
-/// The legal replicated tiling of `passes` slabs, parts a multiple of `unit` inputs, with the most
-/// active slices, then cheap row staging, then fewest parts; none if no tiling is legal.
+/// The legal tiling of `passes` slabs, parts a multiple of `unit` inputs, with the most active
+/// slices, then cheap row staging, then fewest parts; routes via [`Routing::Ring`] while inputs
+/// fit one 16-element packet per slice, else halves large replicated block fanout when legal.
 const fn widest(
     input: usize,
     output: usize,
     passes: usize,
     unit: usize,
 ) -> Option<(usize, usize, usize, Routing)> {
+    const RING_PACKET: usize = 16;
     if !output.is_multiple_of(2 * passes) {
         return None;
     }
@@ -242,7 +244,7 @@ const fn widest(
                         && legal(input, output, (chunk, block, passes))
                     {
                         rank = (active, cheap);
-                        best = Some((chunk, block, passes, Routing::Replicated));
+                        best = Some((chunk, block));
                     }
                 }
                 top += 2;
@@ -251,7 +253,17 @@ const fn widest(
         }
         parts *= 2;
     }
-    best
+    let Some((chunk, block)) = best else {
+        return None;
+    };
+    if input <= RING_PACKET * super::SLICES && input.is_multiple_of(RING_PACKET) {
+        return Some((chunk, block, passes, Routing::Ring));
+    }
+    let blocks = output / (2 * passes * block);
+    if blocks >= 8 && blocks.is_multiple_of(2) && legal(input, output, (chunk, block, passes * 2)) {
+        return Some((chunk, block, passes * 2, Routing::Replicated));
+    }
+    Some((chunk, block, passes, Routing::Replicated))
 }
 
 /// Whether a part's eight-lane fill ping-pongs in half the tensor registers and a band of staged
@@ -530,22 +542,39 @@ mod tests {
         assert_eq!(generated::ROW_TILES.len(), 22);
     }
 
-    /// Unlisted contraction shapes fall back to the widest legal replicated tiling.
+    /// Unlisted shapes with `input <= 4096` select `Ring`, and shapes with `input > 4096` halve
+    /// wide replicated block fanout when legal.
     #[test]
     fn unlisted_shape_falls_back_to_widest_contraction() {
-        for (input, output) in [(512, 512), (1024, 2048), (768, 3072)] {
+        for (input, output) in [(512, 512), (1024, 2048), (768, 3072), (3840, 30720)] {
             assert!(
                 generated::CONTRACTIONS
                     .iter()
                     .all(|entry| (entry.input, entry.output) != (input, output)),
             );
             let (chunk, block, passes, routing) = tiling(input, output);
-            assert_eq!(routing, Routing::Replicated);
+            assert_eq!(routing, Routing::Ring);
             assert!(legal(input, output, (chunk, block, passes)));
             let expected = widest(input, output, passes, SCALED)
                 .or_else(|| widest(input, output, passes, 1))
                 .expect("unlisted shape has a widest legal tiling");
             assert_eq!((chunk, block, passes, routing), expected);
+        }
+
+        assert_eq!(tiling(4096, 28672), (1024, 112, 2, Routing::Ring));
+        assert_eq!(tiling(14336, 4096), (896, 128, 2, Routing::Replicated));
+        assert_eq!(tiling(5120, 28672), (1280, 56, 8, Routing::Replicated));
+        assert_eq!(tiling(14336, 5120), (1792, 40, 4, Routing::Replicated));
+        for (input, output) in [
+            (4096, 28672),
+            (14336, 4096),
+            (5120, 28672),
+            (14336, 5120),
+            (3840, 30720),
+            (15360, 3840),
+        ] {
+            let (chunk, block, passes, _) = tiling(input, output);
+            assert!(legal(input, output, (chunk, block, passes)));
         }
     }
 
