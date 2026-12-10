@@ -42,6 +42,13 @@ from .engine_laws import (
     transfer_engine_us as transfer_engine_us,
     ve_i32_intra_reduce_us as ve_i32_intra_reduce_us,
 )
+from .fifo_laws import (
+    ChunkedSendLoop as ChunkedSendLoop,
+    CollectiveEngine as CollectiveEngine,
+    CollectiveEngineOverlap as CollectiveEngineOverlap,
+    GatherFifoWindow as GatherFifoWindow,
+    RuntimeIfDrain as RuntimeIfDrain,
+)
 from .gather_laws import (
     BlockTile as BlockTile,
     GatherCpHoldCost as GatherCpHoldCost,
@@ -106,6 +113,20 @@ from .pipeline_laws import (
     ve_stage_rank as ve_stage_rank,
 )
 from .spec import Machine
+from .tile_laws import (
+    AttentionMassChoice as AttentionMassChoice,
+    AttentionMassMode as AttentionMassMode,
+    DmSlabBoundary as DmSlabBoundary,
+    LoopWarAlias as LoopWarAlias,
+    RowTileFloor as RowTileFloor,
+    ShadowSplitTile as ShadowSplitTile,
+)
+from .vpu_laws import (
+    StoTrfArbitration as StoTrfArbitration,
+    SubBroadcast01Fill as SubBroadcast01Fill,
+    TailHeadAccounting as TailHeadAccounting,
+    VpuNarrowReduce as VpuNarrowReduce,
+)
 
 
 class DecodeStepCost(NamedTuple):

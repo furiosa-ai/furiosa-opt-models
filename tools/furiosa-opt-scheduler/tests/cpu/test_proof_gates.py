@@ -14,6 +14,7 @@ from furiosa_opt_scheduler import (
     Machine,
     SearchSpec,
     SpanCheck,
+    WindowCheck,
     WindowSample,
     diagnose,
     liveness,
@@ -32,7 +33,14 @@ from furiosa_opt_scheduler.ir.program import (
     Space,
     TensorSpec,
 )
-from furiosa_opt_scheduler.machine import engine_laws as el, kernel_laws as kl, laws
+from furiosa_opt_scheduler.machine import (
+    engine_laws as el,
+    fifo_laws as fl,
+    kernel_laws as kl,
+    laws,
+    tile_laws as tl,
+    vpu_laws as vl,
+)
 from furiosa_opt_scheduler.search.space import translayout
 
 CORPUS_PATH = Path(__file__).resolve().parents[1] / "calibration" / "corpus.json"
@@ -173,6 +181,44 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
             chunks=int(params.get("chunks", 1)),
         )
         return eval_interval(m, rl.drain_us)
+    if law == "chunked_send":
+        cs = fl.ChunkedSendLoop(
+            chunk_bytes=int(params["chunk_bytes"]),
+            chunks_per_layer=int(params["chunks_per_layer"]),
+            main_chunk_us=float(params.get("main_chunk_us", 0.0)),
+            coalesce_chunks=int(params.get("coalesce_chunks", 1)),
+            layers=int(params.get("layers", 1)),
+        )
+        return eval_interval(m, cs.cost)
+    if law == "vpu_narrow_reduce":
+        vn = vl.VpuNarrowReduce(
+            per_slice_vecs=int(params["per_slice_vecs"]),
+            reduce_passes=int(params["reduce_passes"]),
+            logic_chain_ops=int(params.get("logic_chain_ops", 3)),
+            narrow_lanes=int(params.get("narrow_lanes", 4)),
+            setup_us_per_pass=float(params.get("setup_us_per_pass", 0.0)),
+        )
+        return eval_interval(m, vn.cost)
+    if law == "pcie_allgather_4chip":
+        return eval_interval(
+            m,
+            lambda x: (
+                laws.chip_reduce(x, int(params["payload_bytes"]), 2, 2, scatter=True)
+                + x.pdma_hbm_bounce_us
+            ),
+        )
+    if law == "attn_mass_trip":
+        am = tl.AttentionMassChoice(
+            qk_us=float(params["qk_us"]),
+            pv_base_us=float(params["pv_base_us"]),
+            ve_exp_us=float(params["ve_exp_us"]),
+            mode=tl.AttentionMassMode(str(params["mode"])),
+            head_dim=int(params.get("head_dim", 128)),
+            extra_tu_channels=int(params.get("extra_tu_channels", 8)),
+            sub_extra_us=float(params.get("sub_extra_us", 2.2)),
+            trf_fill_us=float(params.get("trf_fill_us", 1.37)),
+        )
+        return eval_interval(m, am.cost)
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -316,6 +362,20 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         )
     if law == "small_moe":
         return eval_interval(m, lambda x: eval_moe(x, params).total_us)
+    if law == "row_tile_floor":
+        rf = tl.RowTileFloor(
+            rows=int(params["rows"]),
+            chips=int(params.get("chips", 4)),
+            tile_rows=int(params.get("tile_rows", 64)),
+            base_tiles_per_chip=int(params.get("base_tiles_per_chip", 5)),
+            base_us=float(params.get("base_us", 81_550.0)),
+            half_tile_us=float(params.get("half_tile_us", 6_710.0)),
+            full_tile_us=float(params.get("full_tile_us", 10_240.0)),
+            pass_threshold_rows=int(params.get("pass_threshold_rows", 384)),
+            extra_pass_us=float(params.get("extra_pass_us", 0.0)),
+            cliff_penalty_us=float(params.get("cliff_penalty_us", 0.0)),
+        )
+        return eval_interval(m, rf.cost)
     raise AssertionError(f"unknown window law: {law}")
 
 
@@ -552,6 +612,121 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             base_us=float(params.get("base_us", 0.0)),
             chunks=int(params.get("chunks", 1)),
         ).cost(m)
+    if law == "chunked_send":
+        return fl.ChunkedSendLoop(
+            chunk_bytes=int(params["chunk_bytes"]),
+            chunks_per_layer=int(params["chunks_per_layer"]),
+            main_chunk_us=float(params.get("main_chunk_us", 0.0)),
+            coalesce_chunks=int(params.get("coalesce_chunks", 1)),
+            prologue_chunk_us=(
+                float(params["prologue_chunk_us"]) if "prologue_chunk_us" in params else None
+            ),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).cost(m)
+    if law == "gather_fifo_window":
+        return fl.GatherFifoWindow(
+            queued_us=tuple(float(v) for v in params["queued_us"]),
+            urgent_us=float(params["urgent_us"]),
+            window_tail_us=float(params["window_tail_us"]),
+            hoisted_us=float(params.get("hoisted_us", 0.0)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).cost(m)
+    if law == "runtime_if_drain":
+        return fl.RuntimeIfDrain(
+            cross_branch_overlap_us=float(params["cross_branch_overlap_us"]),
+            branch_boundaries=int(params["branch_boundaries"]),
+            if_branch_drains_dma=bool(params.get("if_branch_drains_dma", True)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).cost(m)
+    if law == "row_tile_floor":
+        return tl.RowTileFloor(
+            rows=int(params["rows"]),
+            chips=int(params.get("chips", 4)),
+            tile_rows=int(params.get("tile_rows", 64)),
+            base_tiles_per_chip=int(params.get("base_tiles_per_chip", 5)),
+            base_us=float(params.get("base_us", 81_550.0)),
+            half_tile_us=float(params.get("half_tile_us", 6_710.0)),
+            full_tile_us=float(params.get("full_tile_us", 10_240.0)),
+            pass_threshold_rows=int(params.get("pass_threshold_rows", 384)),
+            extra_pass_us=float(params.get("extra_pass_us", 0.0)),
+            cliff_penalty_us=float(params.get("cliff_penalty_us", 0.0)),
+        ).cost(m)
+    if law == "shadow_split_tile":
+        return tl.ShadowSplitTile(
+            tile0_us=float(params["tile0_us"]),
+            tile1_us=float(params["tile1_us"]),
+            shadow_budget_us=float(params["shadow_budget_us"]),
+            pdma_us=float(params["pdma_us"]),
+            second_pass_overhead_us=float(params.get("second_pass_overhead_us", 0.0)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).cost(m)
+    if law == "sub_broadcast01_fill":
+        return vl.SubBroadcast01Fill(
+            main_fill_us=float(params["main_fill_us"]),
+            on_sub=bool(params.get("on_sub", False)),
+            tiles=int(params.get("tiles", 1)),
+            early_gather_tiles=int(params.get("early_gather_tiles", 0)),
+            early_gather_cp_hold_us=float(params.get("early_gather_cp_hold_us", 18.4)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).cost(m)
+    if law == "tail_head":
+        return vl.TailHeadAccounting(
+            core_work_us=float(params["core_work_us"]),
+            vpu_candidates_us=float(params["vpu_candidates_us"]),
+            select_allgather_us=float(params["select_allgather_us"]),
+            aux_tail_ops_us=float(params["aux_tail_ops_us"]),
+            sto_trf_slabs=float(params.get("sto_trf_slabs", 0.0)),
+            hbm_spill_bytes=int(params.get("hbm_spill_bytes", 0)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).cost(m)
+    if law == "collective_engine":
+        return fl.CollectiveEngineOverlap(
+            collective_us=float(params["collective_us"]),
+            gemm_us=float(params["gemm_us"]),
+            engine=fl.CollectiveEngine(str(params["engine"])),
+            tiles=int(params.get("tiles", 1)),
+            tile_prologue_us=float(params.get("tile_prologue_us", 0.0)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).cost(m)
+    if law == "loop_war_alias":
+        return tl.LoopWarAlias(
+            producer_us=float(params["producer_us"]),
+            consumer_us=float(params["consumer_us"]),
+            other_trip_us=float(params["other_trip_us"]),
+            trips=int(params.get("trips", 1)),
+            producer_before_drop=bool(params.get("producer_before_drop", True)),
+            trf_fill_on_sub=bool(params.get("trf_fill_on_sub", False)),
+            sub_trf_penalty_us=float(params.get("sub_trf_penalty_us", 1.43)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).cost(m)
+    if law == "attn_mass_choice":
+        return tl.AttentionMassChoice(
+            qk_us=float(params["qk_us"]),
+            pv_base_us=float(params["pv_base_us"]),
+            ve_exp_us=float(params["ve_exp_us"]),
+            mode=tl.AttentionMassMode(str(params["mode"])),
+            head_dim=int(params.get("head_dim", 128)),
+            extra_tu_channels=int(params.get("extra_tu_channels", 8)),
+            ve_sum_read_us=float(params.get("ve_sum_read_us", 8.9)),
+            sub_extra_us=float(params.get("sub_extra_us", 2.2)),
+            trf_fill_us=float(params.get("trf_fill_us", 1.37)),
+            online_raise_us=float(params.get("online_raise_us", 0.0)),
+            online_post_us=float(params.get("online_post_us", 0.0)),
+            trips=int(params.get("trips", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).cost(m)
+    if law == "dm_slab_boundary":
+        return tl.DmSlabBoundary(
+            slab_bytes_per_slice=int(params["slab_bytes_per_slice"]),
+            store_us=float(params["store_us"]),
+            next_slab_load_us=float(params["next_slab_load_us"]),
+            drop_slab_before_store=bool(params.get("drop_slab_before_store", False)),
+            boundaries=int(params.get("boundaries", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).cost(m)
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -731,10 +906,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 24 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 23
+    assert len(spans) == 28 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 26
     assert verdict.windows.wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 46
+    # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
+    assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 59
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

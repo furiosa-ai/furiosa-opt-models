@@ -4,12 +4,15 @@ from . import (
     contention_laws,
     decode_laws,
     dma_laws,
+    fifo_laws,
     gather_laws,
     group_laws,
     laws,
     lowering_laws,
     overlap_laws,
     pipeline_laws,
+    tile_laws,
+    vpu_laws,
 )
 from .spec import Machine, MachineInterval
 
@@ -19,10 +22,13 @@ __all__ = [
     "contention_laws",
     "decode_laws",
     "dma_laws",
+    "fifo_laws",
     "gather_laws",
     "group_laws",
     "laws",
     "lowering_laws",
     "overlap_laws",
     "pipeline_laws",
+    "tile_laws",
+    "vpu_laws",
 ]

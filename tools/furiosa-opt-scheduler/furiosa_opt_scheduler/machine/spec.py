@@ -122,6 +122,7 @@ class Machine:
     pair_chips: int = 2
     pcie_bidir_us_per_mib: float = 39.35
     pcie_upstream_gbps: float = 45.90
+    pcie_send_dir_gbps: float = 16.3
     pcie_hbm_contention_us_per_mib: float = 0.55
     tdma_ring_contention_us_per_mib: float = 0.0
     tdma_shuffle_start_us: float = 1.0
@@ -131,6 +132,12 @@ class Machine:
     tdma_shuffle_unaligned_factor: float = 2.85
     pdma_hbm_bounce_us: float = 20.0
     multi_chip_sync_us: float = 12.0
+    multi_chip_once_us: float = 5.4
+    sub_broadcast01_slowdown: float = 2.6
+    sto_trf_dm_arb_us_per_slab: float = 3.6
+    vpu_narrow_reduce_cy: float = 2.0
+    vpu_logic_chain_cy: float = 2.0
+    if_branch_dma_drain_us: float = 11.0
     burst_8b_read_us: float = 5.7
     burst_8b_write_us: float = 30.4
     dm_prefix_ctrl_us: float = 0.30

@@ -23,7 +23,10 @@ NONNEG_FIELDS = frozenset(
         "gather_cp_hold_us",
         "scalar_to_spm_us",
         "branch_exit_drain_us",
+        "if_branch_dma_drain_us",
         "multi_chip_sync_us",
+        "multi_chip_once_us",
+        "sto_trf_dm_arb_us_per_slab",
         "micro_tile_loop_overhead_us",
         "loop_barrier_drain_us",
     }
@@ -48,6 +51,7 @@ RATE_UNCERTAINTY_MAP: dict[str, str] = {
     "dm_strided_256b_tbps": "dma_rel_uncertainty",
     "sram_tdma_tbps": "dma_rel_uncertainty",
     "pcie_upstream_gbps": "collective_rel_uncertainty",
+    "pcie_send_dir_gbps": "collective_rel_uncertainty",
 }
 
 LATENCY_UNCERTAINTY_MAP: dict[str, str] = {
@@ -77,10 +81,13 @@ LATENCY_UNCERTAINTY_MAP: dict[str, str] = {
     "burst_8b_write_us": "dma_rel_uncertainty",
     "slice_tile_copy_us": "dma_rel_uncertainty",
     "cluster_split_prefix_penalty_40m_us": "dma_rel_uncertainty",
+    "sto_trf_dm_arb_us_per_slab": "dma_rel_uncertainty",
+    "if_branch_dma_drain_us": "dma_rel_uncertainty",
     "pcie_bidir_us_per_mib": "collective_rel_uncertainty",
     "pcie_hbm_contention_us_per_mib": "collective_rel_uncertainty",
     "pdma_hbm_bounce_us": "collective_rel_uncertainty",
     "multi_chip_sync_us": "collective_rel_uncertainty",
+    "multi_chip_once_us": "collective_rel_uncertainty",
     "switch_hop_us": "switch_rel_uncertainty",
     "custom_broadcast_256_32k_us": "switch_rel_uncertainty",
     "cross_pe_bcast_us_per_mb": "switch_rel_uncertainty",
