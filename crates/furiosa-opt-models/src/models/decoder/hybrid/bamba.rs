@@ -5,7 +5,7 @@
 //!   checkpoint order ([`ORDER`]); its attention rotates the first half of each head's features.
 //! - [`Model`] is the catalog's composition, a call's attention and recurrent state as its input.
 
-use crate::models::decoder::attention::{Chunks, Geometry, Hf};
+use crate::models::decoder::attention::{Chunks, Config, Geometry};
 use crate::models::decoder::recurrent::mamba::{self, Ids, Rows};
 use crate::models::decoder::recurrent::mamba2;
 use crate::models::{
@@ -250,13 +250,13 @@ pub struct Extra {
     rope_scaling: Absent,
 }
 
-impl<const N: &'static str> TryFrom<Hf<Self, Extra>> for Size<N>
+impl<const N: &'static str> TryFrom<Config<Self, Extra>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(hf: Hf<Self, Extra>) -> io::Result<Self> {
+    fn try_from(hf: Config<Self, Extra>) -> io::Result<Self> {
         hf.check()?;
         let Extra {
             attn_layer_indices,
@@ -292,5 +292,5 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Hf<Self, Extra>;
+    type Hf = Config<Self, Extra>;
 }

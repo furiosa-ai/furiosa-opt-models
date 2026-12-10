@@ -43,7 +43,7 @@ pub trait Geometry {
 /// `X`.
 #[derive(Deserialize)]
 #[serde(bound(deserialize = "G: Geometry, X: de::DeserializeOwned"))]
-pub struct Hf<G: Geometry, X = ()> {
+pub struct Config<G: Geometry, X = ()> {
     hidden_size: config::Size<G::Hidden>,
     num_hidden_layers: NonZeroUsize,
     vocab_size: config::AtMost<G::Vocabulary>,
@@ -67,7 +67,7 @@ pub struct Hf<G: Geometry, X = ()> {
     pub extra: X,
 }
 
-impl<G: Geometry, X> Hf<G, X> {
+impl<G: Geometry, X> Config<G, X> {
     pub fn check(&self, default_tied: bool) -> io::Result<()> {
         let Self {
             hidden_size: config::Size { .. },

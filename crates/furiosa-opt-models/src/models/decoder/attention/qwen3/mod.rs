@@ -17,7 +17,7 @@ use std::marker::PhantomData;
 
 use serde::Deserialize;
 
-use super::{Geometry, Hf, LlamaEmbeddingModel, Qwen2ForCausalLM};
+use super::{Config, Geometry, LlamaEmbeddingModel, Qwen2ForCausalLM};
 use crate::load::Named;
 use crate::models::Family;
 use crate::models::config::{self, Absent, Disabled, scaling::Spectrum};
@@ -176,13 +176,13 @@ pub struct Extra {
     quantization_config: Absent,
 }
 
-impl<const N: &'static str> TryFrom<Hf<Self, Extra>> for Size<N>
+impl<const N: &'static str> TryFrom<Config<Self, Extra>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(hf: Hf<Self, Extra>) -> io::Result<Self> {
+    fn try_from(hf: Config<Self, Extra>) -> io::Result<Self> {
         hf.check()?;
         let Extra {
             rope,
@@ -200,7 +200,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Hf<Self, Extra>;
+    type Hf = Config<Self, Extra>;
 }
 
 // The rotary tiles of a launch's 1024 rows.

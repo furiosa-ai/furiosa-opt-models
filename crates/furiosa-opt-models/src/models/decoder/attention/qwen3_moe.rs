@@ -10,7 +10,7 @@ pub use super::Head;
 use super::mixtral::{
     Attend, Common, DbrxForCausalLM, ExpertMlp, HeadProjection, Linear, Qkv, Router, WeightNorm,
 };
-use super::{Geometry, Hf};
+use super::{Config, Geometry};
 use crate::models::{
     Family,
     config::{self, Constant, Disabled},
@@ -213,13 +213,13 @@ pub struct Extra<G: Geometry> {
     common: Common,
 }
 
-impl<const N: &'static str> TryFrom<Hf<Self, Extra<Self>>> for Size<N>
+impl<const N: &'static str> TryFrom<Config<Self, Extra<Self>>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(hf: Hf<Self, Extra<Self>>) -> io::Result<Self> {
+    fn try_from(hf: Config<Self, Extra<Self>>) -> io::Result<Self> {
         hf.check_core()?;
         let Extra {
             moe_intermediate_size: config::Size { .. },
@@ -243,7 +243,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Hf<Self, Extra<Self>>;
+    type Hf = Config<Self, Extra<Self>>;
 }
 
 /// Execution context for Qwen3 MoE grouped execution.

@@ -12,7 +12,7 @@ use std::io;
 use serde::Deserialize;
 
 use super::qwen3::{self, Front};
-use super::{Geometry, Head, Hf, KvHeads};
+use super::{Config, Geometry, Head, KvHeads};
 use crate::models::Family;
 use crate::models::config::{self, Absent, Disabled, Quantization, decoder, scaling::Spectrum};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
@@ -130,7 +130,7 @@ pub struct Quantized {
 }
 
 impl Quantized {
-    pub(super) fn check<G: Geometry>(hf: &Hf<G, Self>) -> io::Result<()> {
+    pub(super) fn check<G: Geometry>(hf: &Config<G, Self>) -> io::Result<()> {
         let Self {
             rotary,
             activation: decoder::Activation,
@@ -146,13 +146,13 @@ impl Quantized {
     }
 }
 
-impl<const N: &'static str> TryFrom<Hf<Self, Extra>> for Size<N>
+impl<const N: &'static str> TryFrom<Config<Self, Extra>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(hf: Hf<Self, Extra>) -> io::Result<Self> {
+    fn try_from(hf: Config<Self, Extra>) -> io::Result<Self> {
         hf.check()?;
         let Extra {
             rotary: decoder::Rotary(_),
@@ -168,7 +168,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Hf<Self, Extra>;
+    type Hf = Config<Self, Extra>;
 }
 
 #[cfg(test)]

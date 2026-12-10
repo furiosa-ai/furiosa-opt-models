@@ -4,7 +4,7 @@
 use crate::load::{Checkpoint, Context, Load, LoadError, Named};
 use crate::models::config::{Exclusion, Exclusions, Scheme};
 use crate::models::decoder::{
-    attention::{self, Geometry, Head, Hf, KvHeads, qwen3},
+    attention::{self, Config, Geometry, Head, KvHeads, qwen3},
     form, launch,
 };
 use crate::models::{Class, Family, Implements};
@@ -124,11 +124,11 @@ impl Decode for Size {
     type Slots = <Original as Decode>::Slots;
 }
 impl Family for Size {
-    type Hf = Hf<Self, super::Quantized>;
+    type Hf = Config<Self, super::Quantized>;
 }
-impl TryFrom<Hf<Self, super::Quantized>> for Size {
+impl TryFrom<Config<Self, super::Quantized>> for Size {
     type Error = io::Error;
-    fn try_from(hf: Hf<Self, super::Quantized>) -> io::Result<Self> {
+    fn try_from(hf: Config<Self, super::Quantized>) -> io::Result<Self> {
         let quantization = hf.extra.quantization_config.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,

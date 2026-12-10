@@ -94,7 +94,7 @@ pub trait Geometry {
 /// Checkpoint fields shared by every [`Geometry`] size, with family-specific fields in `X`.
 #[derive(Deserialize)]
 #[serde(bound(deserialize = "G: Geometry, X: de::DeserializeOwned"))]
-pub struct Hf<G: Geometry, X = ()> {
+pub struct Config<G: Geometry, X = ()> {
     hidden_size: config::Size<G::Hidden>,
     intermediate_size: Option<NonZeroUsize>,
     num_hidden_layers: NonZeroUsize,
@@ -109,7 +109,7 @@ pub struct Hf<G: Geometry, X = ()> {
     pub extra: X,
 }
 
-impl<G: Geometry, X> Hf<G, X> {
+impl<G: Geometry, X> Config<G, X> {
     pub fn check(&self) -> io::Result<()> {
         self.check_core()?;
         let intermediate = self.intermediate_size.ok_or_else(|| {

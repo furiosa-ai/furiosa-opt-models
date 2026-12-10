@@ -8,7 +8,7 @@
 
 use super::mamba::{Body, Head};
 use crate::Then;
-use crate::models::decoder::recurrent::{Geometry, Hf};
+use crate::models::decoder::recurrent::{Config, Geometry};
 use crate::models::{
     Family, Scalar,
     config::{self, Enabled},
@@ -232,13 +232,13 @@ pub struct Extra {
     time_step_limit: Option<[serde_json::Number; 2]>,
 }
 
-impl<const N: &'static str> TryFrom<Hf<Self, Extra>> for Size<N>
+impl<const N: &'static str> TryFrom<Config<Self, Extra>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(hf: Hf<Self, Extra>) -> io::Result<Self> {
+    fn try_from(hf: Config<Self, Extra>) -> io::Result<Self> {
         hf.check(false)?;
         let Extra {
             num_heads: config::Size { .. },
@@ -263,7 +263,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Hf<Self, Extra>;
+    type Hf = Config<Self, Extra>;
 }
 
 /// Source: vLLM `vllm/model_executor/models/mamba2.py`.

@@ -6,7 +6,7 @@
 //! - [`Model`] is the catalog's composition, over the [`DbrxForCausalLM`] template; MoE decoder
 //!   families share its projection, router, expert MLP, config, and [`grouped_moe`] helpers.
 
-use super::{Chunks, Geometry, Hf, Qwen2ForCausalLM};
+use super::{Chunks, Config, Geometry, Qwen2ForCausalLM};
 pub use super::{Head, KvHeads};
 use crate::models::{
     Family,
@@ -198,13 +198,13 @@ pub struct Extra {
     common: Common,
 }
 
-impl<const N: &'static str> TryFrom<Hf<Self, Extra>> for Size<N>
+impl<const N: &'static str> TryFrom<Config<Self, Extra>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(hf: Hf<Self, Extra>) -> io::Result<Self> {
+    fn try_from(hf: Config<Self, Extra>) -> io::Result<Self> {
         hf.check()?;
         let Extra {
             num_local_experts: config::Size { .. },
@@ -221,7 +221,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Hf<Self, Extra>;
+    type Hf = Config<Self, Extra>;
 }
 
 /// Execution context for Mixtral grouped MoE.

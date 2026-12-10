@@ -7,7 +7,7 @@
 //! - [`Model`] is the catalog's composition, over the [`MambaForCausalLM`] template.
 
 pub use crate::models::Ids;
-use crate::models::decoder::recurrent::{Geometry, Hf};
+use crate::models::decoder::recurrent::{Config, Geometry};
 use crate::models::{
     Family, Scalar,
     config::{self, Auto},
@@ -202,13 +202,13 @@ pub struct Extra<G: Geometry> {
     time_step_rank: Auto<axis::Rank<G::Hidden>>,
 }
 
-impl<const N: &'static str> TryFrom<Hf<Self, Extra<Self>>> for Size<N>
+impl<const N: &'static str> TryFrom<Config<Self, Extra<Self>>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(hf: Hf<Self, Extra<Self>>) -> io::Result<Self> {
+    fn try_from(hf: Config<Self, Extra<Self>>) -> io::Result<Self> {
         hf.check(true)?;
         let Extra {
             state_size: config::Size { .. },
@@ -222,7 +222,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Hf<Self, Extra<Self>>;
+    type Hf = Config<Self, Extra<Self>>;
 }
 
 /// Source: vLLM `vllm/model_executor/models/mamba.py`.
