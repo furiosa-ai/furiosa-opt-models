@@ -145,9 +145,10 @@ def inter_slice_reduce_main_us(
     *,
     active_slices: int = 512,
     rows: int = 8,
+    base_mac_us: float = 0.0,
 ) -> InterSliceReduceCost:
     """Price inter-slice reduce depth (K=1..128) and sparse active-slice Main slowdown."""
-    require_nonneg(reduce_slices - 1, active_slices - 1, rows - 1)
+    require_nonneg(reduce_slices - 1, active_slices - 1, rows - 1, base_mac_us)
     s_sc = m.sync_us / 0.75
     m_sc = (16_000_000.0 / 0.97) / m.macs_per_pe_us
     intra = 0.032 * (min(reduce_slices, 16) - 1)
@@ -155,7 +156,7 @@ def inter_slice_reduce_main_us(
     xpe = (0.84 + 0.155 * math.log2(reduce_slices / 16.0)) if cross_pe else 0.0
     red_u = (0.26 + intra + xpe) * s_sc
     sl_ratio = m.slices_per_chip / min(m.slices_per_chip, active_slices)
-    sparse_u = 0.538 * (sl_ratio - 1.0) * (rows / 8.0) * m_sc
+    sparse_u = (base_mac_us + 0.538 * (sl_ratio - 1.0)) * (rows / 8.0) * m_sc
     return InterSliceReduceCost(red_u, sparse_u, red_u + sparse_u, cross_pe)
 
 
@@ -257,3 +258,27 @@ def windowed_gqa_head_slice_us(
     live_tot = base + live_windows * attn_u
     extra_win = max(0, static_windows - live_windows) * (396.92 * hd_scale * d_sc)
     return WindowedGqaCost(util, gather_p, per_pass, attn_u, live_tot, live_tot + extra_win)
+
+
+def batched_vau_swiglu_us(
+    m: Machine,
+    rows: int,
+    active_slices_per_cluster: int,
+    *,
+    invocations: int = 1,
+) -> float:
+    """Price batched in-slice VAU SwiGLU amortizing TU startup across a super-group."""
+    require_nonneg(rows - 1, active_slices_per_cluster - 1, invocations - 1)
+    m_sc = (16_000_000.0 / 0.97) / m.macs_per_pe_us
+    s_sc = m.sync_us / 0.75
+    work = 0.357 * (rows / 64.0) * (8.0 / active_slices_per_cluster) * m_sc
+    return invocations * (m.tu_start_us + (0.60 * s_sc if invocations > 1 else 0.0)) + work
+
+
+def dm_xcluster_exchange_us(m: Machine, bytes_per_dir: int, *, static_us: float = 0.0) -> float:
+    """Price 1-to-1 cross-cluster DM->DM partial-sum exchange (~82.6 GB/s per direction)."""
+    require_nonneg(bytes_per_dir, static_us)
+    if bytes_per_dir == 0:
+        return 0.0
+    gbps = 82.6 * (m.dm_crosscluster_tbps / 0.160)
+    return max(static_us, bytes_per_dir / (gbps * 1000.0))

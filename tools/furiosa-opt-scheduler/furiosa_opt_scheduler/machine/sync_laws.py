@@ -1,4 +1,4 @@
-"""Sync-merge loop DramReuse penalty and small inline prefix-gather critical-path laws."""
+"""Sync-merge DramReuse, inline prefix-gather, scatter burst cliff, source-order sync, wave laws."""
 
 from __future__ import annotations
 
@@ -26,6 +26,28 @@ class InlinePrefixGatherCost(NamedTuple):
     exposed_saving_us: float
     off_critical_path: bool
     inline_eligible: bool
+
+
+class DmaScatterBurstCost(NamedTuple):
+    effective_gbps: float
+    scatter_us: float
+    exposed_us: float
+    cliff_ratio: float
+    hidden_under_tu: bool
+
+
+class SourceOrderSyncStallCost(NamedTuple):
+    stall_per_group_us: float
+    total_stall_us: float
+    total_us: float
+    stall_hidden: bool
+
+
+class WaveOffsetsExtractCost(NamedTuple):
+    extract_us: float
+    wave_compaction_us: float
+    experts_us: float
+    total_us: float
 
 
 def merge_pending_sync_penalty_us(
@@ -100,3 +122,72 @@ def inline_prefix_gather_us(
         off_crit = False
     saving = max(0.0, base_wall - wall)
     return InlinePrefixGatherCost(gather_path, crit, wall, saving, off_crit, eligible)
+
+
+def dma_scatter_burst_cliff_us(
+    m: Machine,
+    payload_bytes: int,
+    burst_bytes: int,
+    *,
+    overlap_tu_us: float = 0.0,
+) -> DmaScatterBurstCost:
+    """Price DmaCommandScatter 32x sub-128B burst cliff (256B: 272 GB/s, 128B: 30.7, 64B: 8.5)."""
+    require_nonneg(payload_bytes, burst_bytes - 1, overlap_tu_us)
+    if payload_bytes == 0:
+        return DmaScatterBurstCost(0.0, 0.0, 0.0, 1.0, True)
+    s_sc = m.stream_tbps / 1.40
+    m_sc = (16_000_000.0 / 0.97) / m.macs_per_pe_us
+    if burst_bytes >= 256:
+        base_gbps = 272.2
+    elif burst_bytes >= 128:
+        base_gbps = 30.72 + (272.2 - 30.72) * (burst_bytes - 128) / 128.0
+    elif burst_bytes >= 64:
+        base_gbps = 8.52 + (30.72 - 8.52) * (burst_bytes - 64) / 64.0
+    else:
+        base_gbps = 8.52 * (burst_bytes / 64.0)
+    gbps = base_gbps * s_sc
+    scat_u = payload_bytes / (gbps * 1000.0)
+    base_256 = payload_bytes / (272.2 * s_sc * 1000.0)
+    tu_u = overlap_tu_us * m_sc
+    exposed = max(0.0, scat_u - tu_u) if tu_u > 0.0 else scat_u
+    return DmaScatterBurstCost(
+        gbps, scat_u, exposed, scat_u / base_256, tu_u > 0.0 and scat_u <= tu_u
+    )
+
+
+def source_order_cluster_sync_stall_us(
+    m: Machine,
+    preceding_dma_us: float,
+    interleaved_tu_us: float,
+    *,
+    groups: int = 1,
+    base_us: float = 0.0,
+) -> SourceOrderSyncStallCost:
+    """Price global ClusterSync TU stall under source-graph order when DMA2 precedes TU work."""
+    require_nonneg(preceding_dma_us, interleaved_tu_us, groups - 1, base_us)
+    d_sc = 1.005 / m.gather_tbps
+    s_sc = m.sync_us / 0.75
+    stall_grp = max(0.0, preceding_dma_us - interleaved_tu_us) * d_sc
+    tot_stall = groups * stall_grp
+    base = base_us * s_sc
+    return SourceOrderSyncStallCost(stall_grp, tot_stall, base + tot_stall, stall_grp == 0.0)
+
+
+def wave_offsets_extract_us(
+    m: Machine,
+    waves: int,
+    *,
+    active_experts: int = 256,
+    per_expert_us: float = 5.15,
+    wave_compaction_us: float = 66.3,
+    fixed_base_us: float = 0.0,
+) -> WaveOffsetsExtractCost:
+    """Price linear extract_wave_offsets (~73 us/wave) and super-group pipelined expert waves."""
+    require_nonneg(waves - 1, active_experts, per_expert_us, wave_compaction_us, fixed_base_us)
+    s_sc = m.sync_us / 0.75
+    d_sc = 1.005 / m.gather_tbps
+    extract_u = waves * 73.0 * s_sc
+    comp_u = waves * wave_compaction_us * s_sc
+    exp_u = active_experts * waves * per_expert_us * d_sc
+    base_u = fixed_base_us * d_sc
+    return WaveOffsetsExtractCost(extract_u, comp_u, exp_u, extract_u + comp_u + exp_u + base_u)

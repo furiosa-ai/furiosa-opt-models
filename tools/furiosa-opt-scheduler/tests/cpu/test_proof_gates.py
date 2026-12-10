@@ -374,6 +374,7 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 int(params["act_bytes"]),
                 int(params["blocks"]),
                 chunk_spread=int(params.get("chunk_spread", 16)),
+                source_slices=int(params.get("source_slices", 256)),
             ),
         )
     if law == "contiguous_dma":
@@ -623,6 +624,7 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     int(params["reduce_slices"]),
                     active_slices=int(params.get("active_slices", 512)),
                     rows=int(params.get("rows", 8)),
+                    base_mac_us=float(params.get("base_mac_us", 0.0)),
                 ).total_us
             ),
         )
@@ -707,6 +709,68 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     static_windows=int(params.get("static_windows", 4)),
                 ).attention_us
             ),
+        )
+    if law == "custom_broadcast_ring":
+        return eval_interval(
+            m,
+            lambda x: (
+                rlaws.custom_broadcast_ring_us(
+                    x,
+                    int(params["ring_size"]),
+                    int(params["rows"]),
+                    source_slices=int(params.get("source_slices", 8)),
+                    pre_copy_bytes=int(params.get("pre_copy_bytes", 0)),
+                ).switch_us
+            ),
+        )
+    if law == "dma_scatter_burst_cliff":
+        return eval_interval(
+            m,
+            lambda x: (
+                slaws.dma_scatter_burst_cliff_us(
+                    x,
+                    int(params["payload_bytes"]),
+                    int(params["burst_bytes"]),
+                    overlap_tu_us=float(params.get("overlap_tu_us", 0.0)),
+                ).scatter_us
+            ),
+        )
+    if law == "batched_vau_swiglu":
+        return eval_interval(
+            m,
+            lambda x: claws.batched_vau_swiglu_us(
+                x,
+                int(params["rows"]),
+                int(params["active_slices_per_cluster"]),
+                invocations=int(params.get("invocations", 1)),
+            ),
+        )
+    if law == "dm_xcluster_exchange":
+        return eval_interval(
+            m,
+            lambda x: claws.dm_xcluster_exchange_us(
+                x,
+                int(params["bytes_per_dir"]),
+                static_us=float(params.get("static_us", 0.0)),
+            ),
+        )
+    if law == "source_order_cluster_sync_stall":
+        return eval_interval(
+            m,
+            lambda x: (
+                slaws.source_order_cluster_sync_stall_us(
+                    x,
+                    float(params["preceding_dma_us"]),
+                    float(params["interleaved_tu_us"]),
+                    groups=int(params.get("groups", 1)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_stall_us
+            ),
+        )
+    if law == "wave_offsets_extract":
+        return eval_interval(
+            m,
+            lambda x: slaws.wave_offsets_extract_us(x, int(params["waves"])).extract_us,
         )
     raise AssertionError(f"unknown span law: {law}")
 
@@ -1064,6 +1128,20 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     static_windows=int(params.get("static_windows", 4)),
                     layer_base_us=float(params.get("layer_base_us", 0.0)),
                 ).live_total_us
+            ),
+        )
+    if law == "wave_offsets_moe_window":
+        return eval_interval(
+            m,
+            lambda x: (
+                slaws.wave_offsets_extract_us(
+                    x,
+                    int(params["waves"]),
+                    active_experts=int(params.get("active_experts", 256)),
+                    per_expert_us=float(params.get("per_expert_us", 5.15)),
+                    wave_compaction_us=float(params.get("wave_compaction_us", 66.3)),
+                    fixed_base_us=float(params.get("fixed_base_us", 0.0)),
+                ).total_us
             ),
         )
     raise AssertionError(f"unknown window law: {law}")
@@ -2091,6 +2169,44 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             live_windows=int(params.get("live_windows", 1)),
             layer_base_us=float(params["layer_base_us"]),
         ).live_total_us
+    if law == "wave_offsets_moe_window":
+        return slaws.wave_offsets_extract_us(
+            m,
+            int(params["waves"]),
+            active_experts=int(params.get("active_experts", 256)),
+            per_expert_us=float(params.get("per_expert_us", 5.15)),
+            wave_compaction_us=float(params.get("wave_compaction_us", 66.3)),
+            fixed_base_us=float(params.get("fixed_base_us", 0.0)),
+        ).total_us
+    if law == "source_order_cluster_sync_stall":
+        return slaws.source_order_cluster_sync_stall_us(
+            m,
+            float(params["preceding_dma_us"]),
+            float(params["interleaved_tu_us"]),
+            groups=int(params.get("groups", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "dma_scatter_overlap_window":
+        sc = slaws.dma_scatter_burst_cliff_us(
+            m,
+            int(params["payload_bytes"]),
+            int(params["burst_bytes"]),
+            overlap_tu_us=float(params.get("overlap_tu_us", 0.0)),
+        )
+        groups = int(params.get("groups", 32))
+        vau_delta = float(params.get("finish_vau_delta_us", 0.0)) * (
+            (16_000_000.0 / 0.97) / m.macs_per_pe_us
+        )
+        base = float(params.get("base_us", 0.0)) * (1.005 / m.gather_tbps)
+        return base + groups * (sc.exposed_us + vau_delta)
+    if law == "custom_broadcast_ring":
+        return rlaws.custom_broadcast_ring_us(
+            m,
+            int(params["ring_size"]),
+            int(params["rows"]),
+            source_slices=int(params.get("source_slices", 8)),
+            pre_copy_bytes=int(params.get("pre_copy_bytes", 0)),
+        ).switch_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -2270,12 +2386,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 116 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 66
+    assert len(spans) == 127 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 72
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 128
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 136
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

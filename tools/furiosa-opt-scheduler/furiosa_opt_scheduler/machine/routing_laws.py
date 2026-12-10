@@ -27,6 +27,13 @@ class MainTdmaContentionCost(NamedTuple):
     stretch_ratio: float
 
 
+class CustomBroadcastRingCost(NamedTuple):
+    switch_us: float
+    pre_copy_us: float
+    total_us: float
+    intra_pe_ring: bool
+
+
 def spread_chunk(width: int) -> int:
     """Return smallest multiple of 16 dividing width into at most 256 slices."""
     require_nonneg(width - 1)
@@ -38,27 +45,58 @@ def spread_chunk(width: int) -> int:
     return chunk
 
 
-def dm_to_dm_fanout_us(m: Machine, act_bytes: int, blocks: int, *, chunk_spread: int = 16) -> float:
-    """Price DM->DM Spread->Replicated TDMA fanout (~24.85 GB/s * min(4, chunk/16) up to 128 B)."""
-    require_nonneg(act_bytes, blocks - 1, chunk_spread - 1)
+def dm_to_dm_fanout_us(
+    m: Machine,
+    act_bytes: int,
+    blocks: int,
+    *,
+    chunk_spread: int = 16,
+    source_slices: int = 256,
+) -> float:
+    """Price DM->DM Spread->Replicated TDMA fanout by Chunk and source-slice occupancy."""
+    require_nonneg(act_bytes, blocks - 1, chunk_spread - 1, source_slices - 1)
     if act_bytes == 0 or blocks <= 1:
         return 0.0
     scale = min(4.0, chunk_spread / 16.0)
     is_aligned = chunk_spread >= 64 or (chunk_spread & (chunk_spread - 1)) == 0
     chunk_gain = scale if is_aligned else max(min(1.0, scale), 0.80 * scale)
-    gbps = 24.85 * chunk_gain * (m.sram_tdma_tbps / 0.180)
+    src_occ = min(1.0, (source_slices / 160.0) ** 0.55)
+    gbps = 24.85 * chunk_gain * src_occ * (m.sram_tdma_tbps / 0.180)
     return (act_bytes * blocks) / (gbps * 1000.0)
 
 
 def ring_broadcast_us(
-    m: Machine, chunk: int, *, rows: int = 64, weight_dma_us: float = 0.0
+    m: Machine,
+    chunk: int,
+    *,
+    rows: int = 64,
+    source_slices: int = 256,
+    weight_dma_us: float = 0.0,
 ) -> float:
-    """Price SwitchConfig CustomBroadcast(ring_size=256) for In <= 4096 (~2.6 us * chunk/16)."""
-    require_nonneg(chunk, rows - 1, weight_dma_us)
+    """Price SwitchConfig CustomBroadcast(ring_size=256) for In <= 4096 by source-slice count."""
+    require_nonneg(chunk, rows - 1, source_slices - 1, weight_dma_us)
     if chunk == 0:
         return 0.0
-    raw = 2.6 * (m.broadcast_tick_us / 0.001) * (rows / 64.0) * (chunk / 16.0)
+    src_scale = min(1.0, source_slices / 256.0)
+    raw = 2.6 * (m.broadcast_tick_us / 0.001) * (rows / 64.0) * (chunk / 16.0) * src_scale
     return max(0.0, raw - weight_dma_us) if weight_dma_us > 0.0 else raw
+
+
+def custom_broadcast_ring_us(
+    m: Machine,
+    ring_size: int,
+    rows: int,
+    *,
+    source_slices: int = 8,
+    pre_copy_bytes: int = 0,
+) -> CustomBroadcastRingCost:
+    """Price SwitchConfig CustomBroadcast by ring hop diameter (ring=256 vs intra-PE ring=32)."""
+    require_nonneg(ring_size - 1, rows - 1, source_slices - 1, pre_copy_bytes)
+    b_sc = m.broadcast_tick_us / 0.001
+    d_sc = 0.180 / m.sram_tdma_tbps
+    switch_u = (0.101 + 0.01123 * ring_size) * (rows / 8.0) * b_sc
+    pre_u = (pre_copy_bytes / (180.0 * 1000.0)) * d_sc
+    return CustomBroadcastRingCost(switch_u, pre_u, switch_u + pre_u, ring_size <= 32)
 
 
 def contraction_routing_cost(
@@ -79,6 +117,7 @@ def contraction_routing_cost(
         return ContractionRoutingCost(0.0, float("inf"), 0.0, float("inf"), False)
     act_b, wt_b = rows * inp * dtype_bytes, inp * out * dtype_bytes
     chunk, cs = max(1, inp // parts), spread_chunk(inp)
+    src_sl = max(1, inp // cs)
     active_sl = min(256, parts * blocks)
     wt_us = gather(m, wt_b)
     mac_us = (rows * inp * out) / (
@@ -90,16 +129,18 @@ def contraction_routing_cost(
         else passes * (m.tu_start_us + 0.12 * parts * (m.broadcast_tick_us / 0.001))
     )
     if routing == "Ring":
-        ring_us = ring_broadcast_us(m, chunk, rows=rows)
+        ring_us = ring_broadcast_us(m, chunk, rows=rows, source_slices=src_sl)
         pass_us = (passes - 1) * 18.0 * (m.sync_us / 0.75)
         comp = max(wt_us, mac_us, ring_us) + k_red + pass_us
         return ContractionRoutingCost(0.0, ring_us, comp, comp, True)
     if routing == "Chunk":
-        ring_us = ring_broadcast_us(m, chunk, rows=rows)
+        ring_us = ring_broadcast_us(m, chunk, rows=rows, source_slices=src_sl)
         comp = max(wt_us, mac_us, ring_us) + k_red
         return ContractionRoutingCost(0.0, ring_us, comp, comp, True)
     fan_us = (
-        dm_to_dm_fanout_us(m, act_b, blocks, chunk_spread=cs) if routing == "Replicated" else 0.0
+        dm_to_dm_fanout_us(m, act_b, blocks, chunk_spread=cs, source_slices=src_sl)
+        if routing == "Replicated"
+        else 0.0
     )
     half_pass_us = 22.0 * passes * max(0.0, 1.0 - active_sl / 256.0)
     pass_us = ((passes - 1) * 5.0 if inp <= RING_MAX_IN else (passes - 1) * 20.0 + half_pass_us) * (

@@ -1487,6 +1487,133 @@
       "span": 1133.4,
       "noise": 60.0,
       "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_fanout_128k_b128_cs16_src64",
+      "law": "dm_to_dm_fanout",
+      "params": {
+        "act_bytes": 131072,
+        "blocks": 128,
+        "chunk_spread": 16,
+        "source_slices": 64
+      },
+      "span": 1121.0,
+      "noise": 20.0,
+      "wait_free": true
+    },
+    {
+      "name": "custom_broadcast_ring256_8src_8rows",
+      "law": "custom_broadcast_ring",
+      "params": {
+        "ring_size": 256,
+        "rows": 8,
+        "source_slices": 8
+      },
+      "span": 2.977,
+      "noise": 0.15,
+      "wait_free": true
+    },
+    {
+      "name": "custom_broadcast_ring32_8src_8rows",
+      "law": "custom_broadcast_ring",
+      "params": {
+        "ring_size": 32,
+        "rows": 8,
+        "source_slices": 8
+      },
+      "span": 0.461,
+      "noise": 0.05,
+      "wait_free": true
+    },
+    {
+      "name": "dma_scatter_256kib_256b_bursts",
+      "law": "dma_scatter_burst_cliff",
+      "params": {
+        "payload_bytes": 262144,
+        "burst_bytes": 256
+      },
+      "span": 0.963,
+      "noise": 0.08,
+      "wait_free": true
+    },
+    {
+      "name": "dma_scatter_256kib_128b_bursts",
+      "law": "dma_scatter_burst_cliff",
+      "params": {
+        "payload_bytes": 262144,
+        "burst_bytes": 128
+      },
+      "span": 8.533,
+      "noise": 0.4,
+      "wait_free": true
+    },
+    {
+      "name": "dma_scatter_256kib_64b_bursts_cliff",
+      "law": "dma_scatter_burst_cliff",
+      "params": {
+        "payload_bytes": 262144,
+        "burst_bytes": 64
+      },
+      "span": 30.773,
+      "noise": 1.5,
+      "wait_free": true
+    },
+    {
+      "name": "fp8_lut_down_512slices_k8_reduce",
+      "law": "inter_slice_reduce_main",
+      "params": {
+        "reduce_slices": 8,
+        "active_slices": 512,
+        "rows": 8,
+        "base_mac_us": 0.386
+      },
+      "span": 0.87,
+      "noise": 0.06,
+      "wait_free": true
+    },
+    {
+      "name": "vau_swiglu_batched_64rows_8slices",
+      "law": "batched_vau_swiglu",
+      "params": {
+        "rows": 64,
+        "active_slices_per_cluster": 8,
+        "invocations": 1
+      },
+      "span": 0.957,
+      "noise": 0.06,
+      "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_xcluster_exchange_128kib_per_dir",
+      "law": "dm_xcluster_exchange",
+      "params": {
+        "bytes_per_dir": 131072
+      },
+      "span": 1.587,
+      "noise": 0.1,
+      "wait_free": true
+    },
+    {
+      "name": "source_order_cluster_sync_tu_stall_per_group",
+      "law": "source_order_cluster_sync_stall",
+      "params": {
+        "preceding_dma_us": 14.24,
+        "interleaved_tu_us": 0.0,
+        "groups": 1
+      },
+      "span": 14.24,
+      "noise": 0.6,
+      "wait_free": true
+    },
+    {
+      "name": "extract_wave_offsets_32waves_linear",
+      "law": "wave_offsets_extract",
+      "params": {
+        "waves": 32
+      },
+      "span": 2336.0,
+      "noise": 60.0,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -2601,6 +2728,96 @@
       },
       "measured": 1960.82,
       "noise": 10.0
+    },
+    {
+      "name": "postnorm_encoder_1l_m64_w1024_i4096_ring_1chip",
+      "law": "decoder_contraction_block",
+      "params": {
+        "projections": [
+          [1024, 1024, 2, 128, 1, "Ring"],
+          [1024, 1024, 2, 128, 1, "Ring"],
+          [1024, 1024, 2, 128, 1, "Ring"],
+          [1024, 1024, 2, 128, 1, "Ring"]
+        ],
+        "base_us": 800.14
+      },
+      "measured": 886.3,
+      "noise": 10.0
+    },
+    {
+      "name": "postnorm_encoder_1l_m64_w1024_i4096_replicated_1chip",
+      "law": "decoder_contraction_block",
+      "params": {
+        "projections": [
+          [1024, 1024, 2, 128, 1, "Replicated"],
+          [1024, 1024, 2, 128, 1, "Replicated"],
+          [1024, 1024, 2, 128, 1, "Replicated"],
+          [1024, 1024, 2, 128, 1, "Replicated"]
+        ],
+        "base_us": 800.14
+      },
+      "measured": 5282.3,
+      "noise": 25.0
+    },
+    {
+      "name": "cross_attn_encdec_1l_m64_w1024_i4096_ring_1chip",
+      "law": "decoder_contraction_block",
+      "params": {
+        "projections": [
+          [1024, 1024, 2, 128, 1, "Ring"],
+          [1024, 1024, 2, 128, 1, "Ring"],
+          [1024, 1024, 2, 128, 1, "Ring"],
+          [1024, 1024, 2, 128, 1, "Ring"],
+          [1024, 1024, 2, 128, 1, "Ring"],
+          [1024, 1024, 2, 128, 1, "Ring"]
+        ],
+        "base_us": 1419.56
+      },
+      "measured": 1548.8,
+      "noise": 15.0
+    },
+    {
+      "name": "cross_attn_encdec_1l_m64_w1024_i4096_replicated_1chip",
+      "law": "decoder_contraction_block",
+      "params": {
+        "projections": [
+          [1024, 1024, 2, 128, 1, "Replicated"],
+          [1024, 1024, 2, 128, 1, "Replicated"],
+          [1024, 1024, 2, 128, 1, "Replicated"],
+          [1024, 1024, 2, 128, 1, "Replicated"],
+          [1024, 1024, 2, 128, 1, "Replicated"],
+          [1024, 1024, 2, 128, 1, "Replicated"]
+        ],
+        "base_us": 1419.56
+      },
+      "measured": 8146.8,
+      "noise": 35.0
+    },
+    {
+      "name": "tp2_stacked_moe_256e_k8_supergroup8_balanced",
+      "law": "wave_offsets_moe_window",
+      "params": {
+        "waves": 1,
+        "active_experts": 256,
+        "per_expert_us": 5.15,
+        "wave_compaction_us": 66.3,
+        "fixed_base_us": 518.93
+      },
+      "measured": 1976.63,
+      "noise": 20.0
+    },
+    {
+      "name": "tp2_stacked_moe_8e_k8_32waves_uniform",
+      "law": "wave_offsets_moe_window",
+      "params": {
+        "waves": 32,
+        "active_experts": 8,
+        "per_expert_us": 5.15,
+        "wave_compaction_us": 66.3,
+        "fixed_base_us": 518.93
+      },
+      "measured": 6294.96,
+      "noise": 50.0
     }
   ],
   "pairs": [
@@ -6579,6 +6796,232 @@
         }
       },
       "noise": 10.0
+    },
+    {
+      "id": "postnorm_encoder_1l_m64_w1024_ring_beats_replicated",
+      "law": "decoder_contraction_block",
+      "win": {
+        "tag": "postnorm_encoder_ring_w1024",
+        "silicon": 886.3,
+        "params": {
+          "projections": [
+            [1024, 1024, 2, 128, 1, "Ring"],
+            [1024, 1024, 2, 128, 1, "Ring"],
+            [1024, 1024, 2, 128, 1, "Ring"],
+            [1024, 1024, 2, 128, 1, "Ring"]
+          ],
+          "base_us": 800.14
+        }
+      },
+      "lose": {
+        "tag": "postnorm_encoder_replicated_w1024",
+        "silicon": 5282.3,
+        "params": {
+          "projections": [
+            [1024, 1024, 2, 128, 1, "Replicated"],
+            [1024, 1024, 2, 128, 1, "Replicated"],
+            [1024, 1024, 2, 128, 1, "Replicated"],
+            [1024, 1024, 2, 128, 1, "Replicated"]
+          ],
+          "base_us": 800.14
+        }
+      },
+      "noise": 15.0
+    },
+    {
+      "id": "cross_attn_encdec_1l_m64_w1024_ring_beats_replicated",
+      "law": "decoder_contraction_block",
+      "win": {
+        "tag": "cross_attn_encdec_ring_w1024",
+        "silicon": 1548.8,
+        "params": {
+          "projections": [
+            [1024, 1024, 2, 128, 1, "Ring"],
+            [1024, 1024, 2, 128, 1, "Ring"],
+            [1024, 1024, 2, 128, 1, "Ring"],
+            [1024, 1024, 2, 128, 1, "Ring"],
+            [1024, 1024, 2, 128, 1, "Ring"],
+            [1024, 1024, 2, 128, 1, "Ring"]
+          ],
+          "base_us": 1419.56
+        }
+      },
+      "lose": {
+        "tag": "cross_attn_encdec_replicated_w1024",
+        "silicon": 8146.8,
+        "params": {
+          "projections": [
+            [1024, 1024, 2, 128, 1, "Replicated"],
+            [1024, 1024, 2, 128, 1, "Replicated"],
+            [1024, 1024, 2, 128, 1, "Replicated"],
+            [1024, 1024, 2, 128, 1, "Replicated"],
+            [1024, 1024, 2, 128, 1, "Replicated"],
+            [1024, 1024, 2, 128, 1, "Replicated"]
+          ],
+          "base_us": 1419.56
+        }
+      },
+      "noise": 20.0
+    },
+    {
+      "id": "tp2_moe_supergroup8_pipelined_beats_serial_balanced",
+      "law": "wave_offsets_moe_window",
+      "win": {
+        "tag": "supergroup8_isplit_ring32_interleaved",
+        "silicon": 1976.63,
+        "params": {
+          "waves": 1,
+          "active_experts": 256,
+          "per_expert_us": 5.15,
+          "wave_compaction_us": 66.3,
+          "fixed_base_us": 518.93
+        }
+      },
+      "lose": {
+        "tag": "serial_hsplit_xcluster_mid",
+        "silicon": 4776.89,
+        "params": {
+          "waves": 1,
+          "active_experts": 256,
+          "per_expert_us": 16.83,
+          "wave_compaction_us": 66.3,
+          "fixed_base_us": 329.11
+        }
+      },
+      "noise": 20.0
+    },
+    {
+      "id": "tp2_moe_interleaved_gather_beats_pre_gateup_gather",
+      "law": "source_order_cluster_sync_stall",
+      "win": {
+        "tag": "gather_interleaved_after_gateup_0_5",
+        "silicon": 2026.83,
+        "params": {
+          "preceding_dma_us": 14.25,
+          "interleaved_tu_us": 18.0,
+          "groups": 26,
+          "base_us": 2026.83
+        }
+      },
+      "lose": {
+        "tag": "gather_placed_before_gateup_0",
+        "silicon": 2397.33,
+        "params": {
+          "preceding_dma_us": 14.25,
+          "interleaved_tu_us": 0.0,
+          "groups": 26,
+          "base_us": 2026.83
+        }
+      },
+      "noise": 10.0
+    },
+    {
+      "id": "tp2_moe_128b_hidden_scatter_beats_64b_cliff",
+      "law": "dma_scatter_overlap_window",
+      "win": {
+        "tag": "down_out_64_16sl_128b_hidden_scatter",
+        "silicon": 1976.63,
+        "params": {
+          "payload_bytes": 262144,
+          "burst_bytes": 128,
+          "overlap_tu_us": 12.6,
+          "groups": 32,
+          "finish_vau_delta_us": 0.0,
+          "base_us": 1976.63
+        }
+      },
+      "lose": {
+        "tag": "down_out_32_32sl_64b_scatter_cliff",
+        "silicon": 2639.1,
+        "params": {
+          "payload_bytes": 262144,
+          "burst_bytes": 64,
+          "overlap_tu_us": 12.6,
+          "groups": 32,
+          "finish_vau_delta_us": 1.57,
+          "base_us": 1976.63
+        }
+      },
+      "noise": 15.0
+    },
+    {
+      "id": "tp2_moe_128b_hidden_scatter_beats_256b_full_vau",
+      "law": "dma_scatter_overlap_window",
+      "win": {
+        "tag": "down_out_64_16sl_128b_halved_vau",
+        "silicon": 1976.63,
+        "params": {
+          "payload_bytes": 262144,
+          "burst_bytes": 128,
+          "overlap_tu_us": 12.6,
+          "groups": 32,
+          "finish_vau_delta_us": 0.0,
+          "base_us": 1976.63
+        }
+      },
+      "lose": {
+        "tag": "down_out_128_8sl_256b_full_vau",
+        "silicon": 2026.83,
+        "params": {
+          "payload_bytes": 262144,
+          "burst_bytes": 256,
+          "overlap_tu_us": 12.6,
+          "groups": 32,
+          "finish_vau_delta_us": 1.57,
+          "base_us": 1976.63
+        }
+      },
+      "noise": 5.0
+    },
+    {
+      "id": "tp2_moe_ring32_supergroup8_beats_ring256_single_exp",
+      "law": "wave_offsets_moe_window",
+      "win": {
+        "tag": "supergroup8_ring32",
+        "silicon": 1976.63,
+        "params": {
+          "waves": 1,
+          "active_experts": 256,
+          "per_expert_us": 5.15,
+          "wave_compaction_us": 66.3,
+          "fixed_base_us": 518.93
+        }
+      },
+      "lose": {
+        "tag": "single_exp_pingpong_ring256",
+        "silicon": 3312.66,
+        "params": {
+          "waves": 1,
+          "active_experts": 256,
+          "per_expert_us": 10.37,
+          "wave_compaction_us": 66.3,
+          "fixed_base_us": 518.93
+        }
+      },
+      "noise": 20.0
+    },
+    {
+      "id": "custom_broadcast_ring32_beats_ring256_8src_8rows",
+      "law": "custom_broadcast_ring",
+      "win": {
+        "tag": "intra_pe_ring32_8src_8rows",
+        "silicon": 0.461,
+        "params": {
+          "ring_size": 32,
+          "rows": 8,
+          "source_slices": 8
+        }
+      },
+      "lose": {
+        "tag": "cross_pe_ring256_8src_8rows",
+        "silicon": 2.977,
+        "params": {
+          "ring_size": 256,
+          "rows": 8,
+          "source_slices": 8
+        }
+      },
+      "noise": 0.05
     }
   ]
 }
