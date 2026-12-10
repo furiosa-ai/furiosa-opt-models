@@ -278,9 +278,8 @@ impl<'s, 'c, 'a, E> Module<(), E, &'s mut JointState<'c, 'a>> for ModulationStag
     }
 }
 
-impl<'x, 'm, 's, 'c, 'a, E>
-    Module<(&'x JointHidden, &'m NormSlot<Width>), E, &'s mut JointState<'c, 'a>>
-    for NormStage<'_, '_>
+impl<'x, 'm, 's, 'c, 'a, E, X: Borrow<JointHidden>>
+    Module<(&'x X, &'m NormSlot<Width>), E, &'s mut JointState<'c, 'a>> for NormStage<'_, '_>
 {
     type Output = JointHidden;
 
@@ -289,14 +288,14 @@ impl<'x, 'm, 's, 'c, 'a, E>
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        (input, modulation): (&'x JointHidden, &'m NormSlot<Width>),
+        (input, modulation): (&'x X, &'m NormSlot<Width>),
     ) -> Self::Output {
         Module::forward(
             self.0,
             device,
             (),
             &mut (),
-            (input.value(), modulation, state.call.spans()),
+            (input.borrow().value(), modulation, state.call.spans()),
         )
     }
 }
@@ -410,8 +409,8 @@ impl<'x, 's, 'c, 'a, E> Module<&'x Split<LocalRows, Attended>, E, &'s mut JointS
     }
 }
 
-impl<'x, 'b, 'g, 's, 'c, 'a, E>
-    Module<(&'x JointHidden, &'b JointHidden, &'g GateSlot<Width>), E, &'s mut JointState<'c, 'a>>
+impl<'x, 'b, 'g, 's, 'c, 'a, E, X: Borrow<JointHidden>>
+    Module<(&'x X, &'b JointHidden, &'g GateSlot<Width>), E, &'s mut JointState<'c, 'a>>
     for GateStage<'_>
 {
     type Output = JointHidden;
@@ -421,14 +420,19 @@ impl<'x, 'b, 'g, 's, 'c, 'a, E>
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        (hidden, branch, gate): (&'x JointHidden, &'b JointHidden, &'g GateSlot<Width>),
+        (hidden, branch, gate): (&'x X, &'b JointHidden, &'g GateSlot<Width>),
     ) -> Self::Output {
         Module::forward(
             self.0,
             device,
             (),
             &mut (),
-            (hidden.value(), branch.value(), gate, state.call.spans()),
+            (
+                hidden.borrow().value(),
+                branch.value(),
+                gate,
+                state.call.spans(),
+            ),
         )
     }
 }

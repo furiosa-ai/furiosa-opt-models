@@ -57,7 +57,7 @@ pub fn minimax_h3_joint_step(
     device: &mut Device,
     model: &crate::schedule::diffusion::minimax_h3::JointBlock<'_, '_>,
     state: &mut crate::schedule::diffusion::minimax_h3::JointState<'_, '_>,
-    x: crate::schedule::diffusion::minimax_h3::JointHidden,
+    x: impl std::borrow::Borrow<crate::schedule::diffusion::minimax_h3::JointHidden>,
 ) -> crate::schedule::diffusion::minimax_h3::JointHidden {
     let mods = model.modulation.forward(
         device,
