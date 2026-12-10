@@ -15,13 +15,78 @@ use furiosa_opt_std::prelude::*;
 use super::DIRECT_SMALL_MAX_ROWS;
 use crate::Op;
 use crate::load::Load;
+use crate::ops::linear::{Linear, PackedTile};
 use crate::ops::normalization::{Chunk, FeatureSlices};
+use crate::ops::pointwise::SwiGlu;
 use crate::ops::routing::{Compaction, Routes};
+use crate::ops::swiglu::GateUp;
 use crate::ops::vector::Silu as _;
+use crate::tensor::form::{fp8, grouped::Packets};
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::{self, Value};
+
+axes![Lane = 2];
+
+#[derive(Clone, Debug)]
+struct BatchHalf<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for BatchHalf<Rows> {
+    const NAME: Ident = Ident::new("BatchHalf");
+    const SIZE: usize = if Rows::SIZE >= 2 && Rows::SIZE.is_multiple_of(2) {
+        Rows::SIZE / 2
+    } else {
+        Rows::SIZE
+    };
+}
+
+#[derive(Clone, Debug)]
+struct BatchParts<Rows, Hidden>(PhantomData<(Rows, Hidden)>);
+
+impl<Rows: AxisName, Hidden: AxisName> AxisName for BatchParts<Rows, Hidden> {
+    const NAME: Ident = Ident::new("BatchParts");
+    const SIZE: usize = {
+        let row_slices = BatchHalf::<Rows>::SIZE;
+        assert!(row_slices > 0 && row_slices <= 256);
+        assert!(Hidden::SIZE > 0 && Hidden::SIZE.is_multiple_of(8));
+        let max_parts = 256 / row_slices;
+        let units = Hidden::SIZE / 8;
+        let mut parts = if max_parts < units { max_parts } else { units };
+        while parts > 1 && !units.is_multiple_of(parts) {
+            parts -= 1;
+        }
+        parts
+    };
+}
+
+#[derive(Clone, Debug)]
+struct BatchWidth<Rows, Hidden>(PhantomData<(Rows, Hidden)>);
+
+impl<Rows: AxisName, Hidden: AxisName> AxisName for BatchWidth<Rows, Hidden> {
+    const NAME: Ident = Ident::new("BatchWidth");
+    const SIZE: usize = Hidden::SIZE / BatchParts::<Rows, Hidden>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct BatchMaxParts<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for BatchMaxParts<Rows> {
+    const NAME: Ident = Ident::new("BatchMaxParts");
+    const SIZE: usize = 256 / BatchHalf::<Rows>::SIZE;
+}
+
+type Bh<R> = Symbol<BatchHalf<R>>;
+type Bw<R, H> = Symbol<BatchWidth<R, H>>;
+type Bmp<R> = Symbol<BatchMaxParts<R>>;
+type BatchCluster<R> = m![R / ({ Bh<R> }) # 2];
+type BatchSlice<R, H> = m![R % ({ Bh<R> }), H / ({ Bw<R, H> }) # ({ Bmp<R> })];
+type BatchDm<D, R, H, C> =
+    DmTensor<D, C, BatchCluster<R>, BatchSlice<R, H>, m![H % ({ Bw<R, H> })]>;
+type BatchVrf<D, R, H, C> =
+    VrfTensor<D, C, BatchCluster<R>, BatchSlice<R, H>, m![H % ({ Bw<R, H> })]>;
+type BatchWeightDm<R, H, C> = DmTensor<f32, C, BatchCluster<R>, BatchSlice<R, H>, m![1 # 2]>;
+type BatchWeightVrf<R, H, C> = VrfTensor<f32, C, BatchCluster<R>, BatchSlice<R, H>, m![1 # 8]>;
 
 type FeatureDm<D, W, C> = DmTensor<D, C, Cluster, FeatureSlices<W>, m![W % ({ Symbol<Chunk<W>> })]>;
 type FeatureVrf<D, W, C> =
@@ -116,6 +181,59 @@ where
             .commit();
         let product = product.to_hbm(&mut device.tdma);
         self.down.forward(device, &product)
+    }
+}
+
+/// Batched SwiGLU expert (`down(swiglu(gate_up(x)))`) over a packed row-projection form.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(GateUpProj, DownProj))]
+pub struct ExpertBatched<
+    GateUpProj,
+    DownProj,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    Chips: M = Chip,
+> {
+    pub gate_up: GateUpProj,
+    pub down: DownProj,
+    shape: ProjShape<Hidden, Intermediate, Chips>,
+}
+
+impl<GateUpProj, DownProj, Hidden: AxisName, Intermediate: AxisName, Chips: M>
+    ExpertBatched<GateUpProj, DownProj, Hidden, Intermediate, Chips>
+{
+    pub const fn new(gate_up: GateUpProj, down: DownProj) -> Self {
+        Self {
+            gate_up,
+            down,
+            shape: PhantomData,
+        }
+    }
+}
+
+impl<GateUpProj, DownProj, Rows: AxisName, Hidden: AxisName, Intermediate: AxisName, Chips: M>
+    Op<&HbmTensor<bf16, Chips, m![Rows, Hidden]>>
+    for ExpertBatched<GateUpProj, DownProj, Hidden, Intermediate, Chips>
+where
+    GateUpProj: for<'a> Op<
+            &'a HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            Output = HbmTensor<bf16, Chips, m![Rows, { Symbol<GateUp<Intermediate>> }]>,
+        >,
+    DownProj: for<'a> Op<
+            &'a HbmTensor<bf16, Chips, m![Rows, Intermediate]>,
+            Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        >,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    ) -> Self::Output {
+        let gate_up = self.gate_up.forward(&mut *device, input);
+        let mid = SwiGlu.forward(&mut *device, &gate_up);
+        self.down.forward(device, &mid)
     }
 }
 
@@ -650,7 +768,9 @@ where
 }
 
 impl<
-    WeightForm,
+    Gate,
+    Up,
+    Down,
     LocalExperts: AxisName,
     Rows: AxisName,
     Hidden: AxisName,
@@ -664,10 +784,19 @@ impl<
         &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
         &Compaction<LocalExperts, Rows, TopK, Chips>,
         &Value<Chips>,
-    )> for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
+    )>
+    for GroupedSwiGlu<
+        ExpertProj<Gate, Up, Down, Hidden, Intermediate, Chips>,
+        Hidden,
+        Intermediate,
+        LOCAL_EXPERTS,
+        TopK,
+        Chips,
+        First,
+    >
 where
     First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
-    WeightForm: for<'a> Op<
+    ExpertProj<Gate, Up, Down, Hidden, Intermediate, Chips>: for<'a> Op<
             &'a HbmTensor<bf16, Chips, m![Hidden]>,
             Output = HbmTensor<bf16, Chips, m![Hidden]>,
         >,
@@ -685,6 +814,132 @@ where
     ) -> Self::Output {
         let live_rows = count.extent::<m![Rows]>();
         self.eval_compacted(device, activations, compaction, live_rows)
+    }
+}
+
+impl<
+    W,
+    S,
+    Tile: AxisName,
+    DownProj,
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    const LOCAL_EXPERTS: usize,
+    TopK: AxisName,
+    Chips: M,
+    First,
+>
+    Op<(
+        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        &Compaction<LocalExperts, Rows, TopK, Chips>,
+        &Value<Chips>,
+    )>
+    for GroupedSwiGlu<
+        ExpertBatched<
+            Linear<
+                Hidden,
+                GateUp<Intermediate>,
+                Chips,
+                fp8::Rows<m![Hidden], m![{ Symbol<GateUp<Intermediate>> }], W, S, PackedTile<Tile>>,
+            >,
+            DownProj,
+            Hidden,
+            Intermediate,
+            Chips,
+        >,
+        Hidden,
+        Intermediate,
+        LOCAL_EXPERTS,
+        TopK,
+        Chips,
+        First,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<Hidden, GateUp<Intermediate>, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<Intermediate>> }]>>,
+    DownProj: for<'a> Op<
+            &'a HbmTensor<bf16, Chips, m![Rows, Intermediate]>,
+            Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        >,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (activations, compaction, _): (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Compaction<LocalExperts, Rows, TopK, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        type GuLinear<H, I, C, W, S, T> = Linear<
+            H,
+            GateUp<I>,
+            C,
+            fp8::Rows<m![H], m![{ Symbol<GateUp<I>> }], W, S, PackedTile<T>>,
+        >;
+        const {
+            assert!(LocalExperts::SIZE == LOCAL_EXPERTS);
+            assert!(LOCAL_EXPERTS > 0 && TopK::SIZE > 0);
+            assert!(BatchWidth::<Rows, Hidden>::SIZE * 4 <= crate::specialize::VRF);
+        }
+        let active = compaction.active_count.extent::<m![LocalExperts]>();
+        if active == 0 {
+            let x_dm: BatchDm<bf16, Rows, Hidden, Chips> = activations.to_dm(&mut device.tdma);
+            let zeros: BatchDm<bf16, Rows, Hidden, Chips> = device
+                .main
+                .begin(x_dm.view())
+                .fetch::<m![Hidden % ({ Bw<Rows, Hidden> }) / 16], m![Hidden % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_logic(LogicBinaryOpF32::BitAnd, 0.0_f32)
+                .vector_final()
+                .cast::<bf16, m![Hidden % 8 # 16]>()
+                .commit_trim::<m![Hidden % 8]>()
+                .commit();
+            return zeros.to_hbm(&mut device.tdma);
+        }
+
+        let reg = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::load_register::<Rows>(
+            device,
+            activations,
+        );
+        let e0 = read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
+        let gu0 = self.experts[e0]
+            .gate_up
+            .forward_with_register::<Rows>(&mut *device, &reg);
+        let mid0 = SwiGlu.forward(&mut *device, &gu0);
+        let out0 = self.experts[e0].down.forward(&mut *device, &mid0);
+        let mut accum = scale_to_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
+            device,
+            &out0,
+            &compaction.row_weights,
+            e0,
+        );
+
+        for idx in 1..active {
+            let e =
+                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, idx);
+            let gu = self.experts[e]
+                .gate_up
+                .forward_with_register::<Rows>(&mut *device, &reg);
+            let mid = SwiGlu.forward(&mut *device, &gu);
+            let out = self.experts[e].down.forward(&mut *device, &mid);
+            accum = fma_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
+                device,
+                &out,
+                &compaction.row_weights,
+                e,
+                &accum,
+            );
+        }
+
+        round_accum_dm_to_bf16::<Rows, Hidden, Chips>(device, &accum)
     }
 }
 
@@ -724,6 +979,118 @@ where
         let live_rows = count.extent::<m![Rows]>();
         self.eval_compacted(device, activations, compaction, live_rows)
     }
+}
+
+fn read_active_expert<LocalExperts: AxisName, Chips: M>(
+    device: &mut Device,
+    active_experts: &HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>,
+    idx: usize,
+) -> usize {
+    let mut e_hbm = HbmTensor::<i32, Chips, m![1]>::new();
+    active_experts
+        .view()
+        .tile::<m![LocalExperts], 1, m![LocalExperts = 1 # (LocalExperts), 1 # 2]>(idx)
+        .to_hbm_view(&mut device.tdma, e_hbm.view_mut());
+    e_hbm.view().to_spm(&mut device.tdma) as usize
+}
+
+fn load_expert_weights_vrf<LocalExperts: AxisName, Rows: AxisName, Hidden: AxisName, Chips: M>(
+    device: &mut Device,
+    row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
+    expert: usize,
+) -> BatchWeightVrf<Rows, Hidden, Chips> {
+    // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM and DM.
+    let wt_pair: DmTensor<f32, Chips, BatchCluster<Rows>, BatchSlice<Rows, Hidden>, m![Lane]> = unsafe {
+        row_weights
+            .view()
+            .reshape::<Chips, m![LocalExperts, Rows, Lane]>()
+            .tile::<m![LocalExperts], 1, m![LocalExperts = 1 # (LocalExperts), Rows, Lane]>(expert)
+            .to_dm(&mut device.tdma)
+    };
+    // SAFETY: Inverse of the contiguous pair reshape above; lane 0 holds each row's weight.
+    let wt_dm: BatchWeightDm<Rows, Hidden, Chips> = unsafe { wt_pair.reshape() };
+    device
+        .sub
+        .begin(wt_dm.view())
+        .fetch::<m![1], m![1 # 2]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf()
+}
+
+fn scale_to_accum_dm<LocalExperts: AxisName, Rows: AxisName, Hidden: AxisName, Chips: M>(
+    device: &mut Device,
+    expert_out: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
+    expert: usize,
+) -> BatchDm<f32, Rows, Hidden, Chips> {
+    let out_dm: BatchDm<bf16, Rows, Hidden, Chips> = expert_out.to_dm(&mut device.tdma);
+    let wt_vrf =
+        load_expert_weights_vrf::<LocalExperts, Rows, Hidden, Chips>(device, row_weights, expert);
+    device
+        .main
+        .begin(out_dm.view())
+        .fetch::<m![Hidden % ({ Bw<Rows, Hidden> }) / 16], m![Hidden % 16]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden % ({ Bw<Rows, Hidden> }) / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wt_vrf)
+        .vector_widen_concat::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+        .vector_final()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+fn fma_accum_dm<LocalExperts: AxisName, Rows: AxisName, Hidden: AxisName, Chips: M>(
+    device: &mut Device,
+    expert_out: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
+    expert: usize,
+    prev_dm: &BatchDm<f32, Rows, Hidden, Chips>,
+) -> BatchDm<f32, Rows, Hidden, Chips> {
+    let out_dm: BatchDm<bf16, Rows, Hidden, Chips> = expert_out.to_dm(&mut device.tdma);
+    let wt_vrf =
+        load_expert_weights_vrf::<LocalExperts, Rows, Hidden, Chips>(device, row_weights, expert);
+    let prev_vrf: BatchVrf<f32, Rows, Hidden, Chips> = device
+        .sub
+        .begin(prev_dm.view())
+        .fetch::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+        .collect::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(out_dm.view())
+        .fetch::<m![Hidden % ({ Bw<Rows, Hidden> }) / 16], m![Hidden % 16]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden % ({ Bw<Rows, Hidden> }) / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wt_vrf)
+        .vector_fp_binary(FpBinaryOp::AddF, &prev_vrf)
+        .vector_widen_concat::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+        .vector_final()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+fn round_accum_dm_to_bf16<Rows: AxisName, Hidden: AxisName, Chips: M>(
+    device: &mut Device,
+    acc_dm: &BatchDm<f32, Rows, Hidden, Chips>,
+) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
+    let rounded: BatchDm<bf16, Rows, Hidden, Chips> = device
+        .main
+        .begin(acc_dm.view())
+        .fetch::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+        .collect::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    rounded.to_hbm(&mut device.tdma)
 }
 
 #[cfg(test)]

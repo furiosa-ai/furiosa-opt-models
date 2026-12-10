@@ -4,7 +4,7 @@ pub use stacked::{
     StackedFp8, StackedSwiGlu, pack_down_fp8, pack_down_scales, pack_gate_up_fp8,
     pack_gate_up_scales,
 };
-pub use swiglu::{ExpertProj, GroupedSwiGlu};
+pub use swiglu::{ExpertBatched, ExpertProj, GroupedSwiGlu};
 
 use crate::Module;
 use crate::load::Load;

@@ -23,6 +23,8 @@ pub mod group_score;
 pub mod softmax;
 pub mod table;
 
+axes![Lane = 2];
+
 /// Per-row, per-choice routing tensor with each value in the first word of an eight-byte pair.
 pub type RouteSlots<D, Rows, TopK, Chips = Chip> = HbmTensor<D, Chips, m![Rows, TopK, 1 # 2]>;
 
@@ -66,9 +68,27 @@ impl<Rows: AxisName, TopK: AxisName, Chips: M> DmRoutes<Rows, TopK, Chips> {
 
     /// Commits DM-resident routing outputs to HBM via TDMA.
     pub fn to_hbm(&self, device: &mut Device) -> Routes<Rows, TopK, Chips> {
+        let mut indices_hbm: HbmTensor<i32, Chips, m![Rows, TopK, Lane]> = HbmTensor::new();
+        let mut weights_hbm: HbmTensor<f32, Chips, m![Rows, TopK, Lane]> = HbmTensor::new();
+        // SAFETY: `1 # 2` and `Lane` (= 2) occupy identical 8-byte slots in DM and HBM.
+        unsafe {
+            self.indices
+                .view()
+                .reshape::<Chips, BroadcastClusters, m![Rows # 256], m![TopK, Lane]>()
+        }
+        .to_hbm_view(&mut device.tdma, indices_hbm.view_mut());
+        // SAFETY: `1 # 2` and `Lane` (= 2) occupy identical 8-byte slots in DM and HBM.
+        unsafe {
+            self.weights
+                .view()
+                .reshape::<Chips, BroadcastClusters, m![Rows # 256], m![TopK, Lane]>()
+        }
+        .to_hbm_view(&mut device.tdma, weights_hbm.view_mut());
         Routes::new(
-            self.indices.to_hbm(&mut device.tdma),
-            self.weights.to_hbm(&mut device.tdma),
+            // SAFETY: Inverse of the contiguous pair view above; lane 0 holds each valid element.
+            unsafe { indices_hbm.reshape() },
+            // SAFETY: Inverse of the contiguous pair view above; lane 0 holds each valid element.
+            unsafe { weights_hbm.reshape() },
         )
     }
 }
