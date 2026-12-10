@@ -133,6 +133,23 @@ def add_contention_constraints(
     return penalties
 
 
+def make_solver(
+    time_limit_s: float, workers: int = 1, *, interleave: bool = False
+) -> cp_model.CpSolver:
+    slv = cp_model.CpSolver()
+    w = max(1, workers)
+    slv.parameters.num_search_workers = w
+    slv.parameters.random_seed = 42
+    slv.parameters.max_deterministic_time = max(
+        2.5 if interleave else 1.0, time_limit_s * (3.0 if interleave else 2.0)
+    )
+    if interleave and w > 1:
+        slv.parameters.interleave_search = True
+        slv.parameters.interleave_batch_size = min(4, w)
+        slv.parameters.ignore_subsolvers.append("core")
+    return slv
+
+
 def enforce_global_code_budget(
     ops: Sequence[Op],
     chosen: Mapping[str, str],
@@ -179,9 +196,7 @@ def enforce_global_code_budget(
             ]
         )
     )
-    slv = cp_model.CpSolver()
-    slv.parameters.max_time_in_seconds = 0.25
-    slv.parameters.random_seed = 42
+    slv = make_solver(0.25, 1)
     if slv.solve(mdl) not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return dict(chosen)
     out = dict(chosen)

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -29,6 +33,8 @@ from furiosa_opt_scheduler.ir.visa_mapping import (
 from furiosa_opt_scheduler.machine.spec import Machine
 from furiosa_opt_scheduler.search.proof.replay import replay_program_primal
 from furiosa_opt_scheduler.search.proof.verify import verify_certificate
+from furiosa_opt_scheduler.search.solver.cpsat_constraints import make_solver
+from furiosa_opt_scheduler.search.solver.cpsat_flow import SolveBudget
 from furiosa_opt_scheduler.search.space.ops import populate_all
 from furiosa_opt_scheduler.search.space.translayout import classify_fetch_topology, resolve
 
@@ -546,3 +552,187 @@ def test_internal_stotrf_stovrf_to_tu_pipeline_solves_and_proves() -> None:
     assert sol.verdict.verified is True
     iv = prove_interval_bounds(prog, sol, m)
     assert iv.verified is True
+
+
+def test_unit_extent_stride_does_not_leak_symbol_into_axes_or_groups() -> None:
+    """StrideMapping with mapping_size <= 1 never leaks its inner symbol into nbytes or groups."""
+    unit_eq = parse_mapping({"Stride": {"inner": sym("D", 4096), "stride": 4096}})
+    unit_gt = parse_mapping({"Stride": {"inner": sym("Qr", 64), "stride": 40}})
+    non_unit = parse_mapping({"Stride": {"inner": sym("M", 512), "stride": 8}})
+    assert abstract_limits(unit_eq) == {}
+    assert abstract_limits(unit_gt) == {}
+    assert abstract_limits(non_unit) == {"M": 512}
+
+    part = pair(
+        {"Modulo": {"inner": sym("R", 1024), "modulo": 256}},
+        {"Stride": {"inner": sym("D", 4096), "stride": 4096}},
+    )
+    clust = {"Stride": {"inner": sym("R", 1024), "stride": 256}}
+    in_sh = {
+        "region": "Sram",
+        "mappings": {
+            "Chip": sym("Chips", 4),
+            "Cluster": clust,
+            "Partitioning": part,
+            "InSlice": pair(
+                pair({"Stride": {"inner": sym("D", 4096), "stride": 32}}, sym("Terms", 5)),
+                {
+                    "Stride": {
+                        "inner": {"Modulo": {"inner": sym("D", 4096), "modulo": 32}},
+                        "stride": 16,
+                    }
+                },
+            ),
+            "Access": {"Modulo": {"inner": sym("D", 4096), "modulo": 16}},
+        },
+    }
+    trf_sh = {
+        "region": "Trf",
+        "mappings": {
+            "Chip": sym("Chips", 4),
+            "Cluster": clust,
+            "Partitioning": part,
+            "TrfMacRows": sym("G", 64),
+            "InSlice": {"Padding": {"inner": sym("Terms", 5), "padding": 16, "kind": "Zero"}},
+        },
+    }
+    out_sh = {
+        "region": "Sram",
+        "mappings": {
+            "Chip": sym("Chips", 4),
+            "Cluster": clust,
+            "Partitioning": part,
+            "InSlice": pair(
+                pair({"Stride": {"inner": sym("D", 4096), "stride": 32}}, sym("G", 64)),
+                {
+                    "Stride": {
+                        "inner": {"Modulo": {"inner": sym("D", 4096), "modulo": 32}},
+                        "stride": 8,
+                    }
+                },
+            ),
+            "Access": {"Modulo": {"inner": sym("D", 4096), "modulo": 8}},
+        },
+    }
+    comp_sh = {"region": "Sram", "mappings": {"Chip": sym("Chips", 4)}}
+    spec = make_tensor_spec(0, "unit_stride_trf", parse_mapping_shape(trf_sh), "bf16")
+    assert spec.nbytes == 1024 * 64 * 5 * 2
+    cs = contraction_shape_from_args(
+        {
+            "input_element_type": "Bfloat16",
+            "input_shape": in_sh,
+            "trf_element_type": "Bfloat16",
+            "trf_shape": trf_sh,
+            "computation_shape": comp_sh,
+            "output_shape": out_sh,
+        }
+    )
+    assert cs == ContractionShape(4096, 5, 64, 1, fp8=False, fp4=False, fp32=False, sharded=True)
+
+
+def test_spatial_cluster_partitioning_excluded_from_groups_and_split_axes_recovered() -> None:
+    """Spatial Cluster/Partitioning axes never inflate groups; split axes keep exact extents."""
+    clust = {"Stride": {"inner": sym("Grp", 16), "stride": 8}}
+    part = pair({"Modulo": {"inner": sym("Grp", 16), "modulo": 8}}, sym("D_o", 32))
+    in_sh = {
+        "region": "Sram",
+        "mappings": {
+            "Chip": sym("Chips", 4),
+            "Cluster": clust,
+            "Partitioning": part,
+            "InSlice": pair(sym("Tr", 64), {"Stride": {"inner": sym("D_i", 128), "stride": 16}}),
+            "Access": {"Modulo": {"inner": sym("D_i", 128), "modulo": 16}},
+        },
+    }
+    trf_sh = {
+        "region": "Trf",
+        "mappings": {
+            "Chip": sym("Chips", 4),
+            "Cluster": clust,
+            "Partitioning": part,
+            "TrfMacRows": {"Modulo": {"inner": sym("Out", 512), "modulo": 8}},
+            "InSlice": pair({"Stride": {"inner": sym("Out", 512), "stride": 8}}, sym("D_i", 128)),
+        },
+    }
+    out_sh = {
+        "region": "Sram",
+        "mappings": {
+            "Chip": sym("Chips", 4),
+            "Cluster": clust,
+            "Partitioning": part,
+            "InSlice": pair(sym("Tr", 64), {"Stride": {"inner": sym("Out", 512), "stride": 8}}),
+            "Access": {"Modulo": {"inner": sym("Out", 512), "modulo": 8}},
+        },
+    }
+    comp_sh = {"region": "Sram", "mappings": {"Chip": sym("Chips", 4)}}
+    cs = contraction_shape_from_args(
+        {
+            "input_element_type": "Bfloat16",
+            "input_shape": in_sh,
+            "trf_element_type": "Bfloat16",
+            "trf_shape": trf_sh,
+            "computation_shape": comp_sh,
+            "output_shape": out_sh,
+        }
+    )
+    assert cs == ContractionShape(64, 128, 512, 1, fp8=False, fp4=False, fp32=False, sharded=True)
+
+    split_in = sharded_shape("Sram", sym("D", 4096))
+    split_trf = sharded_shape(
+        "Trf", pair(sym("Out", 64), {"Modulo": {"inner": sym("D", 4096), "modulo": 4}})
+    )
+    split_out = sharded_shape(
+        "Sram", pair({"Stride": {"inner": sym("D", 4096), "stride": 4}}, sym("Out", 64))
+    )
+    split_comp = sharded_shape("Sram", pair(sym("D", 4096), sym("Out", 64)))
+    cs_split = contraction_shape_from_args(
+        {
+            "input_element_type": "Bfloat16",
+            "input_shape": split_in,
+            "trf_element_type": "Bfloat16",
+            "trf_shape": split_trf,
+            "computation_shape": split_comp,
+            "output_shape": split_out,
+        }
+    )
+    assert cs_split == ContractionShape(
+        1024, 4, 64, 1, fp8=False, fp4=False, fp32=False, sharded=True
+    )
+
+
+def test_cpsat_solver_parameters_and_multi_op_primal_are_deterministic() -> None:
+    """Deterministic CP-SAT settings yield bit-exact L, U, and choices across PYTHONHASHSEED."""
+    slv_sched = make_solver(0.75, SolveBudget().workers, interleave=True)
+    assert slv_sched.parameters.interleave_search is True
+    assert slv_sched.parameters.num_search_workers == 4
+    assert slv_sched.parameters.random_seed == 42
+    assert slv_sched.parameters.max_deterministic_time >= 2.5
+
+    slv_flow = make_solver(0.75, 1)
+    assert slv_flow.parameters.num_search_workers == 1
+    assert slv_flow.parameters.random_seed == 42
+    assert slv_flow.parameters.max_deterministic_time >= 1.0
+
+    probe = (
+        "import json; from furiosa_opt_scheduler import api; "
+        "from furiosa_opt_scheduler.ir.program import ("
+        "ContractionShape, FrozenMapping, Op, OpRole, Program, Space, TensorSpec); "
+        "from furiosa_opt_scheduler.machine.spec import Machine; "
+        "m = Machine(chips=4); "
+        "ts = {i: TensorSpec(i, f't{i}', Space.HBM if i in (0, 2, 4) else Space.DM, 'bf16', "
+        "FrozenMapping({'M': 128, 'K': 256}), 128 * 256 * 2) for i in range(6)}; "
+        "ops = ("
+        "Op('p0', 'mm', OpRole.PROJ, (0, 2), (1,), False, ContractionShape(128, 256, 256, 1)), "
+        "Op('v0', 've', OpRole.ACT, (1,), (3,), False, None), "
+        "Op('p1', 'mm', OpRole.PROJ, (3, 4), (5,), False, ContractionShape(128, 256, 256, 1))); "
+        "p = Program('det_probe', (0, 2, 4), (5,), ops, FrozenMapping(ts), chips_hint=4); "
+        "s = api.solve(p, api.SearchSpec(machine=m, chips=4)); "
+        "print(json.dumps([repr(s.lower_bound_us), repr(s.upper_bound_us), "
+        "dict(s.chosen), list(s.certificate.op_order or ())]))"
+    )
+    results = []
+    for seed in ("1", "2"):
+        env = dict(os.environ, PYTHONHASHSEED=seed)
+        out = subprocess.check_output([sys.executable, "-c", probe], env=env, text=True)
+        results.append(json.loads(out.strip().splitlines()[-1]))
+    assert results[0] == results[1]

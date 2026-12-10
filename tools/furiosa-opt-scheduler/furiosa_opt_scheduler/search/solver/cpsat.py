@@ -11,8 +11,7 @@ from ...ir.program import Engine, Op, Program, ShapeKey
 from ...machine.spec import Machine
 from ..space import bridge as br
 from ..space.cuts import CutCandidate
-from . import cpsat_flow as cf
-from .cpsat_constraints import SpanRef, add_code_budget_constraint, add_contention_constraints
+from . import cpsat_constraints as cc, cpsat_flow as cf
 from .cpsat_flow import CpSatOutcome as CpSatOutcome, SolveBudget as SolveBudget
 
 
@@ -43,7 +42,8 @@ def encode_order(
             anc = DagPoset.from_edges(len(blk), sub_e).ancestor_map()
             for ap in range(len(blk)):
                 for bp in range(ap + 1, len(blk)):
-                    ia, ib, sh = blk[ap], blk[bp], op_es[blk[ap]] & op_es[blk[bp]]
+                    ia, ib = blk[ap], blk[bp]
+                    sh = sorted(op_es[ia] & op_es[ib], key=lambda e: e.value)
                     if ap in anc[bp] or bp in anc[ap]:
                         a, b = (ia, ib) if ap in anc[bp] else (ib, ia)
                         mdl.add(op_pos[a] < op_pos[b])
@@ -90,9 +90,9 @@ def solve_schedule(
     xv = [[mdl.new_bool_var(f"x_{i}_{k}") for k in range(len(p))] for i, p in enumerate(pools)]
     for xs in xv:
         mdl.add_exactly_one(xs)
-    add_code_budget_constraint(mdl, pools, xv, m.pe_code_budget_bytes)
+    cc.add_code_budget_constraint(mdl, pools, xv, m.pe_code_budget_bytes)
     e_ivs: dict[Engine, list[cp_model.IntervalVar]] = {e: [] for e in Engine}
-    spans: list[SpanRef] = []
+    spans: list[cc.SpanRef] = []
     in_r = {
         (i, p): mdl.new_int_var(0, hor, f"ir_{i}_{p}")
         for i, o in enumerate(ops)
@@ -135,7 +135,7 @@ def solve_schedule(
         )
         e_ivs[eng].append(iv)
         if sw or th >= 0:
-            spans.append(SpanRef(i, eng, sv, ev, iv, lit, sw, th))
+            spans.append(cc.SpanRef(i, eng, sv, ev, iv, lit, sw, th))
         bi = blk_of[i]
         if bi > 0:
             add_opt(mdl, sv >= blk_end[(bi - 1, eng)], lit)
@@ -238,7 +238,7 @@ def solve_schedule(
             mdl.add_no_overlap(ivs)
     if cum_ivs:
         mdl.add_cumulative(cum_ivs, cum_dems, eff_sram)
-    cont_pen = add_contention_constraints(mdl, spans, m, time_scale=cf.TIME_SCALE)
+    cont_pen = cc.add_contention_constraints(mdl, spans, m, time_scale=cf.TIME_SCALE)
     mk = mdl.new_int_var(0, hor, "mk")
     for i in range(n):
         mdl.add(mk >= op_end[i])
@@ -251,10 +251,7 @@ def solve_schedule(
         mdl.minimize(eff_mk * sc + wt)
     else:
         mdl.minimize(eff_mk)
-    slv = cp_model.CpSolver()
-    slv.parameters.max_time_in_seconds = b.time_limit_s
-    slv.parameters.num_search_workers = b.workers
-    slv.parameters.random_seed = 42
+    slv = cc.make_solver(b.time_limit_s, b.workers, interleave=True)
     if (st := slv.solve(mdl)) not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return None
     ch = {

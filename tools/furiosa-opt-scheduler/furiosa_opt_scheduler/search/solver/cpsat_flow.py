@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -13,7 +12,7 @@ from ...ir.program import Engine, Op, Program, ShapeKey, ShapeTemplate
 from ...machine.spec import Machine
 from ..space import bridge as br, translayout
 from ..space.cuts import CutCandidate
-from .cpsat_constraints import DIVERSE_TAGS, add_code_budget_constraint
+from .cpsat_constraints import DIVERSE_TAGS, add_code_budget_constraint, make_solver
 
 TIME_SCALE = 10
 
@@ -21,7 +20,7 @@ TIME_SCALE = 10
 @dataclass(frozen=True, slots=True)
 class SolveBudget:
     time_limit_s: float = 0.75
-    workers: int = min(8, os.cpu_count() or 4)
+    workers: int = 4
     pool_cap: int = 28
 
 
@@ -250,10 +249,7 @@ def solve_flow(
         mdl.add(obj >= ot[i])
     wt = sum(round(c.total_us()) * xv[i][k] for i, p in enumerate(pools) for k, c in enumerate(p))
     mdl.minimize(obj * 100 + wt)
-    slv = cp_model.CpSolver()
-    slv.parameters.max_time_in_seconds = b.time_limit_s
-    slv.parameters.num_search_workers = b.workers
-    slv.parameters.random_seed = 42
+    slv = make_solver(b.time_limit_s, 1)
     if slv.solve(mdl) not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return None
     ch = {

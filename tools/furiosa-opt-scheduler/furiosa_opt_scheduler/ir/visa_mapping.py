@@ -18,6 +18,7 @@ from .visa_scalar import (
 VALID_PADDING_KINDS = frozenset(("Bottom", "Zero", "Top"))
 AX_NAMES = "Chip Cluster Split Partitioning Pe TrfMacRows InSlice Access"
 VALID_AXIS_CLASSES = frozenset(AX_NAMES.split())
+SPATIAL_AXIS_CLASSES = frozenset(("Chip", "Cluster", "Split", "Partitioning", "Pe"))
 RP = "Unknown=UNKNOWN Host=HBM Dram=HBM Spm=DM Sram=DM Trf=TRF Vrf=VRF Acc=TRF VAcc=VRF"
 REGION_TO_SPACE = {k: pr.Space[v] for k, v in (s.split("=") for s in RP.split())}
 EP = (
@@ -118,6 +119,9 @@ def collect_raw_limits(node: VisaMapping, raw: dict[str, int]) -> None:
     if isinstance(node, SymbolMapping):
         if raw.setdefault(node.symbol, node.size) != node.size:
             raise pr.SsaError(f"inconsistent symbol size for {node.symbol!r}")
+    elif isinstance(node, StrideMapping):
+        if mapping_size(node) > 1:
+            collect_raw_limits(node.inner, raw)
     elif isinstance(node, PairMapping):
         collect_raw_limits(node.left, raw)
         collect_raw_limits(node.right, raw)
@@ -127,29 +131,18 @@ def collect_raw_limits(node: VisaMapping, raw: dict[str, int]) -> None:
 
 def apply_resize_clamps(node: VisaMapping, clamped: dict[str, int], *, clamp_stride: bool) -> None:
     if isinstance(node, ResizeMapping):
-        if isinstance(node.inner, SymbolMapping):
-            sym = node.inner
-            clamped[sym.symbol] = min(clamped.get(sym.symbol, sym.size), node.resize)
+        inn = node.inner
+        if isinstance(inn, SymbolMapping):
+            if inn.symbol in clamped:
+                clamped[inn.symbol] = min(clamped[inn.symbol], node.resize)
             return
-        if (
-            clamp_stride
-            and isinstance(node.inner, StrideMapping)
-            and isinstance(node.inner.inner, SymbolMapping)
-        ):
-            sym = node.inner.inner
-            clamped[sym.symbol] = min(
-                clamped.get(sym.symbol, sym.size), node.resize * node.inner.stride
-            )
-            return
-        if (
-            clamp_stride
-            and isinstance(node.inner, ModuloMapping)
-            and isinstance(node.inner.inner, SymbolMapping)
-        ):
-            sym = node.inner.inner
-            clamped[sym.symbol] = min(clamped.get(sym.symbol, sym.size), node.resize)
-            return
-        apply_resize_clamps(node.inner, clamped, clamp_stride=clamp_stride)
+        if clamp_stride and isinstance(inn, (StrideMapping, ModuloMapping)):
+            if isinstance(sym := inn.inner, SymbolMapping):
+                lim = node.resize * inn.stride if isinstance(inn, StrideMapping) else node.resize
+                if sym.symbol in clamped:
+                    clamped[sym.symbol] = min(clamped[sym.symbol], lim)
+                return
+        apply_resize_clamps(inn, clamped, clamp_stride=clamp_stride)
     elif isinstance(node, PairMapping):
         apply_resize_clamps(node.left, clamped, clamp_stride=clamp_stride)
         apply_resize_clamps(node.right, clamped, clamp_stride=clamp_stride)
@@ -158,10 +151,7 @@ def apply_resize_clamps(node: VisaMapping, clamped: dict[str, int], *, clamp_str
 
 
 def abstract_limits(
-    node: VisaMapping,
-    out: dict[str, int] | None = None,
-    *,
-    clamp_stride: bool = False,
+    node: VisaMapping, out: dict[str, int] | None = None, *, clamp_stride: bool = False
 ) -> dict[str, int]:
     raw: dict[str, int] = {}
     collect_raw_limits(node, raw)
@@ -170,46 +160,53 @@ def abstract_limits(
     if out is None:
         return clamped
     for k, v in clamped.items():
-        if k in out:
-            out[k] = min(out[k], v)
-        else:
-            out[k] = v
+        out[k] = min(out[k], v) if k in out else v
     return out
 
 
-def chip_sym_factors(node: VisaMapping) -> dict[str, int]:
+def effective_sym_extents(node: VisaMapping) -> dict[str, int]:
     if isinstance(node, SymbolMapping):
-        return {node.symbol: node.size}
+        return {node.symbol: node.size} if node.size > 1 else {}
     if isinstance(node, BroadcastMapping):
         return {}
-    if isinstance(node, StrideMapping):
-        return {k: max(1, v // node.stride) for k, v in chip_sym_factors(node.inner).items()}
-    if isinstance(node, ModuloMapping):
-        return {k: min(v, node.modulo) for k, v in chip_sym_factors(node.inner).items()}
-    if isinstance(node, ResizeMapping):
-        return {k: min(v, node.resize) for k, v in chip_sym_factors(node.inner).items()}
     if isinstance(node, PaddingMapping):
-        return chip_sym_factors(node.inner)
-    out = chip_sym_factors(node.left)
-    for k, v in chip_sym_factors(node.right).items():
-        out[k] = out.get(k, 1) * v
-    return out
+        return effective_sym_extents(node.inner)
+    if isinstance(node, PairMapping):
+        out = effective_sym_extents(node.left)
+        for k, v in effective_sym_extents(node.right).items():
+            out[k] = out.get(k, 1) * v
+        return out
+    inner = effective_sym_extents(node.inner)
+    if isinstance(node, StrideMapping):
+        if mapping_size(node) <= 1:
+            return {}
+        return {k: q for k, v in inner.items() if (q := v // node.stride) > 1}
+    cap = node.modulo if isinstance(node, ModuloMapping) else node.resize
+    return {k: q for k, v in inner.items() if (q := min(v, cap)) > 1} if cap > 1 else {}
 
 
 def non_chip_axes(sh: ParsedMappingShape) -> dict[str, int]:
+    ms = [m for cls, m in sh.mappings.items() if cls != "Chip"]
     raw: dict[str, int] = {}
-    for cls, m in sh.mappings.items():
-        if cls != "Chip":
-            collect_raw_limits(m, raw)
+    for m in ms:
+        collect_raw_limits(m, raw)
     axes = dict(raw)
-    for cls, m in sh.mappings.items():
-        if cls != "Chip":
-            apply_resize_clamps(m, axes, clamp_stride=True)
+    for m in ms:
+        apply_resize_clamps(m, axes, clamp_stride=True)
     if (cm := sh.mappings.get("Chip")) is not None:
-        for sym, fac in chip_sym_factors(cm).items():
+        for sym, fac in effective_sym_extents(cm).items():
             if sym in axes and fac > 1:
                 axes[sym] = max(1, math.ceil(axes[sym] / fac))
     return axes
+
+
+def in_slice_axes(sh: ParsedMappingShape) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for cls, m in sh.mappings.items():
+        if cls not in SPATIAL_AXIS_CLASSES:
+            for sym, ext in effective_sym_extents(m).items():
+                out[sym] = out.get(sym, 1) * ext
+    return out
 
 
 def parse_element_type(raw: Any) -> str:
@@ -263,8 +260,7 @@ def apply_tiles(
 def parse_extent_attr(raw: Any, consts: Mapping[int, Any] | None = None) -> int | str:
     if isinstance(raw, Mapping) and "count" in raw and "axis" in raw:
         parse_mapping(raw.get("axis"))
-        ev = eval_scalar_expr(raw.get("count"), consts)
-        return ev if ev is not None else "dynamic"
+        raw = raw.get("count")
     ev = eval_scalar_expr(raw, consts)
     return ev if ev is not None else "dynamic"
 
@@ -281,15 +277,27 @@ def make_tensor_spec(
 
 
 def contraction_shape_from_args(raw: Any) -> pr.ContractionShape:
-    ca, ps, p = require_mapping(raw, "ContractionArgs"), parse_mapping_shape, math.prod
+    ca, ps = require_mapping(raw, "ContractionArgs"), parse_mapping_shape
     ish, tsh = ps(ca.get("input_shape")), ps(ca.get("trf_shape"))
-    osh, _ = ps(ca.get("output_shape")), ps(ca.get("computation_shape"))
-    ia, ta, oa = non_chip_axes(ish), non_chip_axes(tsh), non_chip_axes(osh)
+    osh, csh = ps(ca.get("output_shape")), ps(ca.get("computation_shape"))
+    ia, ta, oa, cpa = (in_slice_axes(s) for s in (ish, tsh, osh, csh))
     _ = parse_element_type(ca.get("input_element_type"))
     wb = pr.dtype_bytes(parse_element_type(ca.get("trf_element_type")))
-    g = p(ia[a] for a in ia if a in ta and a in oa)
-    m = p(ia[a] for a in ia if a in oa and a not in ta)
-    k = p(ia[a] for a in ia if a in ta and a not in oa)
-    n = p(ta[a] for a in ta if a in oa and a not in ia)
+    g = m = k = n = 1
+    for a in sorted(set(ia) | set(ta) | set(oa)):
+        ei, et, eo = ia.get(a, 1), ta.get(a, 1), oa.get(a, 1)
+        if ei > 1 and et > 1 and eo > 1:
+            ec = max(cpa.get(a, 1), ei, et, eo)
+            if ei * et * eo >= ec * ec:
+                n, m, k = n * max(1, ec // ei), m * max(1, ec // et), k * max(1, ec // eo)
+                g *= max(1, (ei * et * eo) // (ec * ec))
+            else:
+                g *= min(ei, et, eo)
+        elif ei > 1 and eo > 1:
+            m *= max(ei, eo)
+        elif eo == 1:
+            k *= max(ei, et)
+        else:
+            n *= max(et, eo)
     f8, f4, sh = wb == 1.0, wb == 0.5, osh.sharded or osh.chip_count == 1
     return pr.ContractionShape(m, k, n, g, f8, f4, wb == 4.0 and not (f8 or f4), sh)
