@@ -13,6 +13,11 @@ import pytest
 from furiosa_opt_scheduler import api
 from furiosa_opt_scheduler.cli import main as cli_main
 from furiosa_opt_scheduler.search.codegen.schedule_ir import (
+    ConvertStmt,
+    RunStmt,
+    ScheduleIr,
+    ScheduleMapping,
+    ScheduleParam,
     emit_rust_via_core_cli,
     parse_schedule_json,
 )
@@ -230,7 +235,7 @@ def test_proof2_visa_fixtures_solve_and_schedule_ir_pipes_to_core_cli(
         assert solve_out["verified"] is True and solve_out["lower_bound_us"] > 0.0
 
         sched_ir = parse_schedule_json(sched_path.read_text(encoding="utf-8"))
-        emitted_rust = emit_rust_via_core_cli(sched_ir, cli_path=probe_env.core_bin)
+        emitted_rust = emit_rust_via_core_cli(sched_ir, core_cli=probe_env.core_bin)
         assert "impl Mapping for " in emitted_rust
         assert ".forward(device, Method::<{" in emitted_rust
         assert "Val<" not in emitted_rust and "Leaf<" not in emitted_rust
@@ -268,46 +273,50 @@ def test_proof3_ten_catalog_families_and_deepseek_v4_under_loc_ceiling(
     assert len(DEEPSEEK_V4_RS.read_text(encoding="utf-8").splitlines()) < 500
 
 
-def test_proof4_furiosa_opt_core_cli_emits_schema_and_plain_rust(probe_env: ProbeEnv) -> None:
-    """Proof 4: furiosa-opt-core CLI accepts both ScheduleSpec and ScheduleIr JSON."""
+def test_proof4_furiosa_opt_core_cli_emits_schema_and_plain_rust(
+    probe_env: ProbeEnv, tmp_path: Path
+) -> None:
+    """Proof 4: furiosa-opt-core CLI accepts canonical ScheduleSpec JSON via stdin or file."""
     assert json.loads(_run_bin(probe_env.core_bin, "--schema")) == EXPECTED_SCHEMA
 
-    payload = json.dumps(
-        {
-            "fn_name": "cli_step",
-            "model_type": "Model",
-            "state_type": "State",
-            "params": [{"name": "x", "ty": "H"}],
-            "mappings": [
-                {
-                    "name": "DmAct",
-                    "sequence": "1",
-                    "chip": "1",
-                    "cluster": "2",
-                    "slice": "256",
-                    "in_slice": "256",
-                }
-            ],
-            "stmts": [
-                {
-                    "kind": "Run",
-                    "bind": "y",
-                    "path": "attn",
-                    "context": "Main",
-                    "transfer": "Noop",
-                    "quantization": "Fp8",
-                    "state_expr": "state",
-                    "args": ["x"],
-                }
-            ],
-            "result": "y",
-        }
+    spec = ScheduleIr(
+        fn_name="cli_step",
+        model_type="Model",
+        state_type="State",
+        params=[ScheduleParam(name="x", ty="H")],
+        mappings=[
+            ScheduleMapping(
+                name="DmAct",
+                sequence="1",
+                chip="1",
+                cluster="2",
+                slice="256",
+                in_slice="256",
+            )
+        ],
+        stmts=[
+            RunStmt(
+                bind="y",
+                path="attn",
+                context="Main",
+                transfer="Noop",
+                quantization="Fp8",
+                state_expr="state",
+                args=["x"],
+            )
+        ],
+        result="y",
     )
-    out_default = _run_bin(probe_env.core_bin, stdin=payload)
-    out_subcmd = _run_bin(probe_env.core_bin, "schedule-rust", stdin=payload)
-    assert out_default == out_subcmd
-    assert "impl Mapping for DmAct" in out_default
-    assert "Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>" in out_default
+    payload = spec.model_dump_json(exclude_none=True)
+    spec_path = tmp_path / "cli_step.schedule.json"
+    spec_path.write_text(payload, encoding="utf-8")
+
+    out_stdin = _run_bin(probe_env.core_bin, stdin=payload)
+    out_file = _run_bin(probe_env.core_bin, str(spec_path))
+    out_bridge = emit_rust_via_core_cli(spec, core_cli=probe_env.core_bin)
+    assert out_stdin == out_file == out_bridge
+    assert "impl Mapping for DmAct" in out_stdin
+    assert "Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>" in out_stdin
 
 
 def test_proof5_vertical_slice_real_catalog_block_zero_dummy_leaf(
@@ -335,115 +344,110 @@ def test_proof5_vertical_slice_real_catalog_block_zero_dummy_leaf(
     assert solve_out["verified"] is True
 
     sched_ir = parse_schedule_json(sched_path.read_text(encoding="utf-8"))
-    tu_op = next(op for op in sched_ir.ops if op.context == "Main" and op.quantization == "Fp8")
-    dma_op = next(op for op in sched_ir.ops if op.context == "Tdma")
+    run_stmts = [stmt for stmt in sched_ir.stmts if isinstance(stmt, RunStmt)]
+    tu_op = next(op for op in run_stmts if op.context == "Main" and op.quantization == "Fp8")
+    dma_op = next(op for op in run_stmts if op.context == "Tdma")
+    hbm_map = sched_ir.mappings[0]
+    tu_map = next(m for m in sched_ir.mappings if int(m.slice) > 1)
 
-    catalog_spec = {
-        "fn_name": "transformer_mlp_block",
-        "model_type": "CatalogBlock",
-        "state_type": "()",
-        "result_type": "HbmHidden",
-        "params": [{"name": "x", "ty": "&HbmHidden"}],
-        "mappings": [
-            {
-                "name": "HbmHiddenMap",
-                "sequence": str(dma_op.mapping.tile_rows),
-                "chip": str(dma_op.mapping.chip),
-                "cluster": "1",
-                "slice": "1",
-                "in_slice": "64",
-            },
-            {
-                "name": "DmContractionMap",
-                "sequence": str(tu_op.mapping.tile_rows),
-                "chip": str(tu_op.mapping.chip),
-                "cluster": str(tu_op.mapping.cluster),
-                "slice": str(tu_op.mapping.pe * tu_op.mapping.slice_factor),
-                "in_slice": str(max(1, tu_op.mapping.sram_pages) * 64),
-            },
+    catalog_spec = ScheduleIr(
+        fn_name="transformer_mlp_block",
+        model_type="CatalogBlock",
+        state_type="()",
+        result_type="HbmHidden",
+        params=[ScheduleParam(name="x", ty="&HbmHidden")],
+        mappings=[
+            ScheduleMapping(
+                name="HbmHiddenMap",
+                sequence=hbm_map.sequence,
+                chip=hbm_map.chip,
+                cluster="1",
+                slice="1",
+                in_slice="64",
+            ),
+            ScheduleMapping(
+                name="DmContractionMap",
+                sequence=tu_map.sequence,
+                chip=tu_map.chip,
+                cluster=tu_map.cluster,
+                slice=tu_map.slice,
+                in_slice=tu_map.in_slice,
+            ),
         ],
-        "stmts": [
-            {
-                "kind": "Run",
-                "bind": "normed",
-                "path": "norm",
-                "context": "Sub",
-                "transfer": "Noop",
-                "quantization": "Bf16",
-                "state_expr": "state",
-                "args": ["x"],
-            },
-            {
-                "kind": "Convert",
-                "bind": "staged",
-                "from_map": "HbmHiddenMap",
-                "to_map": "DmContractionMap",
-                "transfer": dma_op.transfer,
-                "arg": "&normed",
-            },
-            {
-                "kind": "Run",
-                "bind": "up_out",
-                "path": "up",
-                "context": tu_op.context,
-                "transfer": tu_op.transfer,
-                "quantization": tu_op.quantization,
-                "state_expr": "state",
-                "args": ["staged"],
-            },
-            {
-                "kind": "Run",
-                "bind": "act_out",
-                "path": "act",
-                "context": "Sub",
-                "transfer": "Noop",
-                "quantization": "Bf16",
-                "state_expr": "state",
-                "args": ["&up_out"],
-            },
-            {
-                "kind": "Run",
-                "bind": "down_out",
-                "path": "down",
-                "context": tu_op.context,
-                "transfer": tu_op.transfer,
-                "quantization": tu_op.quantization,
-                "state_expr": "state",
-                "args": ["&act_out"],
-            },
-            {
-                "kind": "Run",
-                "bind": "residual",
-                "path": "add",
-                "context": "Sub",
-                "transfer": "Noop",
-                "quantization": "Bf16",
-                "state_expr": "state",
-                "args": ["x", "&down_out"],
-            },
-            {
-                "kind": "Convert",
-                "bind": "to_hbm",
-                "from_map": "DmContractionMap",
-                "to_map": "HbmHiddenMap",
-                "transfer": "Tdma",
-                "arg": "residual",
-            },
-            {
-                "kind": "Run",
-                "bind": "synced",
-                "path": "sync",
-                "context": "Pdma",
-                "transfer": "Pdma",
-                "quantization": "Bf16",
-                "state_expr": "state",
-                "args": ["to_hbm"],
-            },
+        stmts=[
+            RunStmt(
+                bind="normed",
+                path="norm",
+                context="Sub",
+                transfer="Noop",
+                quantization="Bf16",
+                state_expr="state",
+                args=["x"],
+            ),
+            ConvertStmt(
+                bind="staged",
+                from_map="HbmHiddenMap",
+                to_map="DmContractionMap",
+                transfer=dma_op.transfer,
+                arg="&normed",
+            ),
+            RunStmt(
+                bind="up_out",
+                path="up",
+                context=tu_op.context,
+                transfer=tu_op.transfer,
+                quantization=tu_op.quantization,
+                state_expr="state",
+                args=["staged"],
+            ),
+            RunStmt(
+                bind="act_out",
+                path="act",
+                context="Sub",
+                transfer="Noop",
+                quantization="Bf16",
+                state_expr="state",
+                args=["&up_out"],
+            ),
+            RunStmt(
+                bind="down_out",
+                path="down",
+                context=tu_op.context,
+                transfer=tu_op.transfer,
+                quantization=tu_op.quantization,
+                state_expr="state",
+                args=["&act_out"],
+            ),
+            RunStmt(
+                bind="residual",
+                path="add",
+                context="Sub",
+                transfer="Noop",
+                quantization="Bf16",
+                state_expr="state",
+                args=["x", "&down_out"],
+            ),
+            ConvertStmt(
+                bind="to_hbm",
+                from_map="DmContractionMap",
+                to_map="HbmHiddenMap",
+                transfer="Tdma",
+                arg="residual",
+            ),
+            RunStmt(
+                bind="synced",
+                path="sync",
+                context="Pdma",
+                transfer="Pdma",
+                quantization="Bf16",
+                state_expr="state",
+                args=["to_hbm"],
+            ),
         ],
-        "result": "synced",
-    }
+        result="synced",
+    )
 
-    emitted_rust = _run_bin(probe_env.core_bin, stdin=json.dumps(catalog_spec))
+    emitted_rust = emit_rust_via_core_cli(catalog_spec, core_cli=probe_env.core_bin)
     assert "impl Mapping for HbmHiddenMap" in emitted_rust
     assert "impl Mapping for DmContractionMap" in emitted_rust
     assert "is_legal_convert::<HbmHiddenMap, DmContractionMap>" in emitted_rust

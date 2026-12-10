@@ -1,11 +1,9 @@
 //! Boundary parser and plain-ANF Rust emitter locked directly to [`furiosa_opt_core`](crate).
 
 use crate::{Context, Quantization, Transfer};
-pub use ir::{ScheduleIr, ScheduleMapping, ScheduleMemory, ScheduleOp, ScheduleParam};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-mod ir;
 mod render;
 
 /// Failure parsing a JSON schedule or validating its emitted Rust tokens.
@@ -113,15 +111,9 @@ pub enum Stmt {
 }
 
 impl ScheduleSpec {
-    /// Parses either a [`ScheduleSpec`] or scheduler [`ScheduleIr`] JSON into a validated spec.
+    /// Parses a canonical [`ScheduleSpec`] JSON into a validated spec.
     pub fn from_json(input: &str) -> Result<Self, EmitError> {
-        let spec = match serde_json::from_str::<Self>(input) {
-            Ok(spec) => spec,
-            Err(spec_err) => match serde_json::from_str::<ScheduleIr>(input) {
-                Ok(ir) => ir.into_spec()?,
-                Err(_) => return Err(spec_err.into()),
-            },
-        };
+        let spec: Self = serde_json::from_str(input)?;
         spec.validate()?;
         Ok(spec)
     }
