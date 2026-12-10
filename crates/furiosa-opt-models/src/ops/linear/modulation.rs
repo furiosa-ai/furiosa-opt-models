@@ -295,15 +295,20 @@ impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B>
     /// chip holds a part (`L` narrower than `W`), every feature on every chip otherwise.
     fn shares<V: Copy>(stored: &[V], row: usize) -> Vec<V> {
         const { assert!(L::SIZE == W::SIZE || Chips::SIZE * L::SIZE == W::SIZE) };
-        let first = |chip: usize| match L::SIZE == W::SIZE {
-            true => 0,
-            false => chip * L::SIZE * row,
-        };
-        let chunks = |chip| {
-            let chunks = stored.chunks_exact(W::SIZE * row);
-            chunks.flat_map(move |chunk| &chunk[first(chip)..][..L::SIZE * row])
-        };
-        (0..Chips::SIZE).flat_map(chunks).copied().collect()
+        let chunk_len = L::SIZE * row;
+        let num_chunks = stored.len() / (W::SIZE * row);
+        let mut out = Vec::with_capacity(Chips::SIZE * num_chunks * chunk_len);
+        for chip in 0..Chips::SIZE {
+            let offset = if L::SIZE == W::SIZE {
+                0
+            } else {
+                chip * chunk_len
+            };
+            for chunk in stored.chunks_exact(W::SIZE * row) {
+                out.extend_from_slice(&chunk[offset..][..chunk_len]);
+            }
+        }
+        out
     }
 
     /// The BF16 weight at the context's name: its name, dtype and shape checked now, its chips'
