@@ -221,6 +221,9 @@ def test_interval_monotonicity_for_kernel_physics_laws() -> None:
         lambda x: kl.grouped_weight_us(x, 419_430_400, groups=128, kc=2560, nc=1280, web=1.0),
         lambda x: kl.attend_softmax_bcast_us(x, 256, 3072, 256, 1024, 4, causal=False),
         lambda x: kl.narrow_proj_dmn_us(x, 40_960, 1_310_720, 320, 10_240, 32, 2),
+        lambda x: (
+            (r := kl.weight_repl_fetch_us(x, 33_554_432, 33_554_432, 16, 1, 16, 512))[1] + r[2]
+        ),
         lambda x: laws.chunk_dma_us(x, 7_500_000, 16),
         lambda x: laws.slice_tdma_us(x, 786_432, 31, branches=8),
         lambda x: kl.paired_wy_us(x, 256, 16, head_dim=128, chunk_size=32),
@@ -581,3 +584,46 @@ def test_wide_seam() -> None:
     assert pingpong.cost(m) + 2_000.0 < hoist4.cost(m)
     with pytest.raises(ValueError, match="nonnegative"):
         kl.WideDecode(32, 1025, kv, hoist_pages=-1)
+
+
+def test_moe_stage_costs_skips_pre_compaction_on_already_expanded_down_projections() -> None:
+    """Rounded-up per-group row counts on routed down projections must not charge pre-compaction."""
+    m = Machine(chips=4)
+    in_4032 = 4032 * 1024 * 2
+    out_336 = 336 * 4096 * 2
+    pre_55, post_55 = kl.moe_stage_costs(
+        m, 55, 73, 1024, 4096, in_4032, out_336, 2.0, 2.0, 16, 1.2, web=0.5
+    )
+    pre_58, post_58 = kl.moe_stage_costs(
+        m, 58, 70, 1024, 4096, in_4032, out_336, 2.0, 2.0, 16, 1.2, web=0.5
+    )
+    pre_256, post_256 = kl.moe_stage_costs(
+        m, 256, 32, 512, 4096, 8064 * 512 * 2, out_336, 2.0, 2.0, 16, 1.0, web=0.5
+    )
+    assert pre_55 == 0.0 and post_55 > 0.0
+    assert pre_58 == 0.0 and post_58 == pytest.approx(post_55)
+    assert pre_256 == 0.0 and post_256 > 0.0
+
+    pre_gu, post_gu = kl.moe_stage_costs(
+        m, 58, 70, 4096, 2048, 336 * 4096 * 2, 4032 * 2048 * 2, 2.0, 2.0, 16, 1.2, web=0.5
+    )
+    assert pre_gu > 0.0 and post_gu == 0.0
+    pre_gu_m1, post_gu_m1 = kl.moe_stage_costs(
+        m, 57, 1, 2048, 512, 8 * 2048 * 2, 57 * 512 * 2, 2.0, 2.0, 16, 1.0, web=1.0
+    )
+    assert pre_gu_m1 > 0.0 and post_gu_m1 == 0.0
+
+
+def test_weight_repl_uses_onchip_broadcast_when_cheaper_and_narrow_proj_skips_reductions() -> None:
+    """Large replicated weights use 1x gather + on-chip DMN broadcast; narrow_proj skips K>>N."""
+    m = Machine()
+    wdb, dma_u, bc_u = kl.weight_repl_fetch_us(m, 33_554_432, 33_554_432, 16, 1, 16, 512)
+    assert wdb == 33_554_432
+    assert bc_u > 0.0
+    assert dma_u + bc_u < kl.tdma_slice_repl_read_us(m, 33_554_432, 16) * 0.25
+
+    tiny_b, tiny_dma, tiny_bc = kl.weight_repl_fetch_us(m, 4096, 4096, 2, 1, 1, 512)
+    assert tiny_b == 8192 and tiny_bc == 0.0 and tiny_dma > 0.0
+
+    assert kl.narrow_proj_dmn_us(m, 11_010_048, 32_256, 16_384, 24, 1, 4) == 0.0
+    assert kl.narrow_proj_dmn_us(m, 40_960, 1_310_720, 320, 10_240, 32, 2) > 10.0

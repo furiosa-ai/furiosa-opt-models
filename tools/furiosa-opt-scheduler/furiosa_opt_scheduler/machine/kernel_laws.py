@@ -174,30 +174,28 @@ def weight_repl_fetch_us(
     nc: int = 0,
     web: float = 1.0,
 ) -> tuple[int, float, float]:
-    """Price TDMA m![N] HBM weight slice replication and grouped expert weight streaming."""
-    _ = (wb, pk, pn, asl)
+    """Price HBM weight replication via cheaper of TDMA m![N] or 1x gather + on-chip broadcast."""
+    _ = (wb, pk, pn)
     if wdb0 <= 0:
         return 0, 0.0, 0.0
     if grouped:
         return wdb0, grouped_weight_us(m, wdb0, groups=groups, kc=kc, nc=nc, web=web), 0.0
     if wrepl <= 1:
         return wdb0, laws.gather(m, wdb0), 0.0
-    return wdb0 * wrepl, tdma_slice_repl_read_us(m, wdb0, wrepl), 0.0
+    tdma_u, gath_u = tdma_slice_repl_read_us(m, wdb0, wrepl), laws.gather(m, wdb0)
+    ps_b = max(m.flit_bytes, math.ceil(wdb0 / max(1, asl // wrepl)))
+    bc_u = dmn_broadcast_us(m, ps_b, wrepl)
+    return (wdb0, gath_u, bc_u) if gath_u + bc_u < tdma_u else (wdb0 * wrepl, tdma_u, 0.0)
 
 
 def narrow_proj_dmn_us(
     m: Machine, ab: int, ob: int, kc: int, nc: int, nrepl: int, waves: int, *, grouped: bool = False
 ) -> float:
-    """Price cross-DMN broadcast and intra-PE DM->DM landing on narrow-aspect projections."""
-    if grouped or min(kc, nc) > 512 or max(kc, nc) < 4096:
+    """Price cross-DMN broadcast and intra-PE DM->DM landing on narrow-input wide projections."""
+    if grouped or nc <= kc or kc > 512 or nc < 4096:
         return 0.0
-    wide_b = max(ab, ob)
-    dmn_u = (
-        dmn_broadcast_us(m, ab, max(1, nrepl), tiles=max(1, waves))
-        if (nrepl > 1 and nc > kc)
-        else 0.0
-    )
-    xp_u = el.dm_strided_transpose_us(m, wide_b, chunk_bytes=256, cross_cluster=False) * 0.8
+    dmn_u = dmn_broadcast_us(m, ab, max(1, nrepl), tiles=max(1, waves)) if nrepl > 1 else 0.0
+    xp_u = el.dm_strided_transpose_us(m, ob, chunk_bytes=256, cross_cluster=False) * 0.8
     return dmn_u + xp_u + (m.tu_start_us + m.sync_us) * (5.0 + 0.45 * waves)
 
 

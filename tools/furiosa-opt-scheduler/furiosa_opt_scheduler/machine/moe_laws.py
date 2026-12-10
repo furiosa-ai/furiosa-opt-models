@@ -138,11 +138,12 @@ def moe_stage_costs(
     in_r = max(mc, round(ab / max(1.0, kc * aeb))) if ab > 0 else mc
     out_r = max(mc, round(ob / max(1.0, nc * oeb))) if ob > 0 else mc
     exp_rows = groups * mc
+    unexp_lim = groups * (mc - 1) if mc >= 2 else exp_rows - 1
     compact_ok = is_compact_blockwise(groups, kc, nc, web)
     tile_k = round(kc * aeb) if compact_ok else max(2560, round(kc * aeb))
     inner = min(kc, nc) if compact_ok else max(640, min(kc, nc))
     pre = 0.0
-    if mc * 2 < in_r < exp_rows:
+    if mc * 2 < in_r <= unexp_lim and not (kc < nc and out_r < in_r):
         pre = moe_dynamic_routing_us(
             m,
             in_r,
@@ -153,7 +154,7 @@ def moe_stage_costs(
             expert_inner_dim=inner,
         ).compaction_us
     post = 0.0
-    if kc < nc and out_r < exp_rows:
+    if kc < nc and out_r <= unexp_lim:
         ps_sc = math.ceil(nc * oeb / max(1, pn))
         md = moe_dynamic_routing_us(
             m,
