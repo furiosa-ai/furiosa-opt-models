@@ -251,7 +251,7 @@ def solve_flow(
     wt = sum(round(c.total_us()) * xv[i][k] for i, p in enumerate(pools) for k, c in enumerate(p))
     mdl.minimize(obj * 100 + wt)
     slv = cp_model.CpSolver()
-    slv.parameters.max_time_in_seconds = min(0.18, b.time_limit_s)
+    slv.parameters.max_time_in_seconds = min(0.4, b.time_limit_s)
     slv.parameters.num_search_workers = b.workers
     slv.parameters.random_seed = 42
     if slv.solve(mdl) not in (cp_model.OPTIMAL, cp_model.FEASIBLE):

@@ -14,9 +14,11 @@ from furiosa_opt_scheduler.ir.program import (
 )
 from furiosa_opt_scheduler.machine.spec import Machine
 from furiosa_opt_scheduler.search.space.factorize import (
+    SliceFactor,
     act_broadcast_us,
     enumerate_slice_factors,
     k_reduction_us,
+    kn_tiles,
     moe_row_block_law,
 )
 from furiosa_opt_scheduler.search.space.ops import populate_candidates
@@ -196,3 +198,56 @@ def test_moe_routing_skew_increases_lockstep_pad_restore_and_cost() -> None:
     s_skw = solve(p_skw, SearchSpec(machine=m))
     assert s_uni.verdict.verified and s_skw.verdict.verified
     assert s_skw.upper_bound_us > s_uni.upper_bound_us * 1.10
+
+
+def test_full_slice_factors_and_deep_n_tiling_cover_wide_projections() -> None:
+    """Slice enumeration keeps balanced (pk, pn) pairs and kn_tiles exposes nt=4..16 on large W."""
+    m = Machine()
+    sfs = enumerate_slice_factors(64, 1024, 12288, 256, 2, m, 2.0, 2.0)
+    assert SliceFactor(1, 8, 32) in sfs
+    assert SliceFactor(1, 4, 64) in sfs
+
+    kns = kn_tiles(16, 2048, 32768, SliceFactor(1, 4, 64), 2.0, 2.0, "wei", 512.0, 1, m)
+    assert {spec.n_tiles for spec in kns} >= {2, 4, 8, 16}
+
+    for k, n, target_us in (
+        (2048, 12288, 141.1),
+        (4096, 32768, 410.0),
+        (5120, 51200, 782.0),
+    ):
+        sh = ContractionShape(m=64, k=k, n=n)
+        ts = {
+            0: TensorSpec(
+                0, "a", Space.HBM, "bf16", FrozenMapping({"Rows": 64, "K": k}), 64 * k * 2
+            ),
+            1: TensorSpec(
+                1,
+                "w",
+                Space.HBM,
+                "bf16",
+                FrozenMapping({"K": k, "N": n}),
+                k * n * 2,
+                weight_bytes=k * n * 2,
+            ),
+            2: TensorSpec(
+                2,
+                "y",
+                Space.HBM,
+                "bf16",
+                FrozenMapping({"Rows": 64, "N": n}),
+                64 * n * 2,
+                contraction=sh,
+            ),
+        }
+        prog = Program(
+            f"wide_{k}x{n}",
+            (0, 1),
+            (2,),
+            (Op("proj", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh),),
+            FrozenMapping(ts),
+        )
+        sol = solve(prog, SearchSpec(machine=m))
+        assert sol.verdict.verified
+        assert sol.upper_bound_us <= target_us, (
+            f"({k}, {n}): {sol.upper_bound_us:.2f} us > {target_us:.2f} us ({sol.chosen['proj']})"
+        )

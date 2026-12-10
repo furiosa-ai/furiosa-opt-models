@@ -48,7 +48,8 @@ def solve_flat_exact(
     if not skip_timeline_lb:
         duals = (*duals, ct.DualProof(tlm, tl_lb))
     dual_lb = max(max(elbs.values(), default=0.0), tl_lb)
-    budget = SolveBudget(time_limit_s=0.35 if len(ops) > 8 else 0.5)
+    tl_s = 1.0 if len(ops) > 20 else (0.35 if len(ops) > 8 else 0.5)
+    budget = SolveBudget(time_limit_s=tl_s)
     bc, bo, bb, bu = None, ir_ord, {}, float("inf")
     for slim in (machine.sram_pages, max(1, machine.sram_pages - 4)):
         out = solve_region_cpsat(

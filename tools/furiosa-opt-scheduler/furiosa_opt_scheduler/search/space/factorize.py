@@ -91,10 +91,8 @@ def enumerate_slice_factors(
             sc.append((mr + k1 + a1, mr + k2 + a2, -orun, -asl, sf))
         b1 = min(sc, key=lambda x: (x[0], x[2], x[3]))[4]
         b2 = min(sc, key=lambda x: (x[1], x[2], x[3]))[4]
-        pnh, pkh = pow2_divs(nu, rem)[-1], pks[-1]
-        s3 = SliceFactor(pm, pow2_divs(ku, min(32, max(1, rem // pnh)))[-1], pnh)
-        s4 = SliceFactor(pm, pkh, pow2_divs(nu, max(1, rem // pkh))[-1])
-        kept.extend(dict.fromkeys((b1, b2, s3, s4) if pm == 1 else (b1,)))
+        full = tuple(SliceFactor(pm, pk, pow2_divs(nu, max(1, rem // pk))[-1]) for pk in pks)
+        kept.extend((b1, b2, *full) if pm == 1 else (b1,))
     return tuple(dict.fromkeys(kept))
 
 
@@ -126,18 +124,26 @@ def kn_tiles(
     m: Machine,
 ) -> tuple[KnTileSpec, ...]:
     kts = tuple(t for t in (1, 2, 4) if t == 1 or t <= max(1, kl // max(1, 16 * sl.pk)))
-    nts = tuple(t for t in (1, 2) if t == 1 or t <= max(1, nl // max(1, 8 * sl.pn)))
+    nts = tuple(t for t in (1, 2, 4, 8, 16) if t == 1 or t <= max(1, nl // max(1, 8 * sl.pn)))
+    out: list[KnTileSpec] = []
+    multi_n = stat == "wei" and sl.pm == 1 and wpg > m.trf_total_kib * 4.0
     for kt in kts:
         for nt in nts:
             vr = (er * (nl / nt) * oeb) / max(1, sl.pm * sl.pn * 1024.0)
+            if vr > m.vrf_kib + 1e-6:
+                continue
             vrf = min(m.vrf_kib, max(1.0, vr))
             if stat == "act":
                 tr = (er * (kl / kt) * aeb) / max(1, sl.pm * sl.pk * 1024.0)
-                if tr <= m.trf_total_kib + 1e-6 and vr <= m.vrf_kib + 1e-6:
+                if tr <= m.trf_total_kib + 1e-6:
                     return (KnTileSpec(kt, nt, max(2.0, tr), vrf),)
-            elif vr <= m.vrf_kib + 1e-6:
+            else:
                 trf = min(float(m.trf_total_kib), max(2.0, (wpg * gt) / (kt * nt)))
-                return (KnTileSpec(kt, nt, trf, vrf),)
+                out.append(KnTileSpec(kt, nt, trf, vrf))
+                if not multi_n:
+                    return tuple(out)
+        if out:
+            return tuple(out)
     kt, nt = (kts[-1], nts[-1]) if stat == "act" else (1, nts[-1])
     vrf = min(m.vrf_kib, max(1.0, (er * (nl / nt) * oeb) / max(1, sl.pm * sl.pn * 1024.0)))
     tv = (
