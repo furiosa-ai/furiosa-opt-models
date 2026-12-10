@@ -93,8 +93,11 @@ def six_axis_catalog(machine: Machine) -> Sequence[SearchVarSpec]:
         SearchVarSpec(
             SearchAxis.RESIDENCY_FOLD,
             "tensor_residency",
-            ("DM", "HBM"),
-            f"peak live SRAM pages <= {machine.sram_pages}; cross-cut external HBM loads deduped",
+            ("DM", "HBM", "separate_weight_scatter_overlap"),
+            (
+                f"peak live SRAM pages <= {machine.sram_pages}; preserve DM headroom for "
+                "output+sums scatter overlap over fused weight buffers"
+            ),
             ("proj", "ve", "norm", "act", "add", "quant", "attend", "gather", "pcie"),
         ),
         SearchVarSpec(
@@ -128,10 +131,18 @@ def six_axis_catalog(machine: Machine) -> Sequence[SearchVarSpec]:
                 "sotrf_after_main_trf_drop",
                 "main_and_dma_before_bcast1",
                 "ve_logic_fxp_clip_order",
+                "ve_fp_before_fpdiv_order",
+                "batch_stores_outside_reduce_burst",
+                "main_before_sub_disjoint_trf",
+                "urgent_bulk_before_gather",
+                "early_gather_small_before_large",
+                "early_gather_short_contraction",
+                "scalar_to_spm_before_gather",
+                "hoist_if_outside_sub_closure",
             ),
             (
-                "forbid Main||Sub switch, StoTrf||Main TRF, gather behind DMA, "
-                "DMA after Broadcast1, VE Clip->Logic"
+                "forbid Main||Sub switch, StoTrf||Main TRF, gather behind DMA, FpDiv->Fp VE "
+                "fusion, scalar to_spm behind gather, or delayed gather on short contractions"
             ),
             ("proj", "ve", "norm", "gather", "attend"),
         ),
@@ -168,8 +179,17 @@ def six_axis_catalog(machine: Machine) -> Sequence[SearchVarSpec]:
         SearchVarSpec(
             SearchAxis.LOOP_CODE_BUDGET,
             "loop_unroll_mode",
-            ("unrolled_hot", "rolled_cold"),
-            f"total PE code-region bytes <= {budget}; unroll hot small loops to drop barrier drain",
+            (
+                "unrolled_hot",
+                "rolled_cold",
+                "unified_even_odd_tail",
+                "single_var_loop_bound",
+                "outer_axis_prefix_pass",
+            ),
+            (
+                f"total PE code-region bytes <= {budget}; prefer single outer-axis prefix pass "
+                "over rolled micro-tile loops and unified even/odd pipelined loops"
+            ),
             ("proj", "attend", "ve", "norm"),
         ),
     )
