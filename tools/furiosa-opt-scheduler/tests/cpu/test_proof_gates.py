@@ -34,6 +34,7 @@ from furiosa_opt_scheduler.ir.program import (
     TensorSpec,
 )
 from furiosa_opt_scheduler.machine import (
+    collective_laws as claws,
     dispatch_laws as dlaws,
     engine_laws as el,
     fifo_laws as fl,
@@ -390,6 +391,7 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 int(params["total_bytes"]),
                 int(params["burst_bytes"]),
                 aligned_256b=bool(params["aligned_256b"]) if "aligned_256b" in params else None,
+                active_slices=int(params["active_slices"]) if "active_slices" in params else None,
                 static_us=float(params.get("static_us", 0.0)),
             ),
         )
@@ -500,6 +502,7 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 int(params["src_bytes"]),
                 int(params["fanout"]),
                 clusters=int(params.get("clusters", 2)),
+                run_bytes=int(params["run_bytes"]) if "run_bytes" in params else None,
                 static_us=float(params.get("static_us", 0.0)),
             ),
         )
@@ -584,6 +587,125 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     if "extra_reuse_dma_waits" in params
                     else None,
                 ).penalty_us
+            ),
+        )
+    if law == "feature_split_stride_dma":
+        return eval_interval(
+            m,
+            lambda x: (
+                claws.feature_split_stride_dma_us(
+                    x,
+                    int(params["total_bytes"]),
+                    int(params["burst_bytes"]),
+                    int(params["feature_slices"]),
+                    main_single_wave_us=float(params.get("main_single_wave_us", 13.0)),
+                ).dma_us
+            ),
+        )
+    if law == "dual_cluster_pointwise_add":
+        return eval_interval(
+            m,
+            lambda x: (
+                claws.dual_cluster_pointwise_add_us(
+                    x,
+                    int(params["elements"]),
+                    dual_cluster=bool(params.get("dual_cluster", True)),
+                    dtype_bytes=int(params.get("dtype_bytes", 2)),
+                ).latency_us
+            ),
+        )
+    if law == "inter_slice_reduce_main":
+        return eval_interval(
+            m,
+            lambda x: (
+                claws.inter_slice_reduce_main_us(
+                    x,
+                    int(params["reduce_slices"]),
+                    active_slices=int(params.get("active_slices", 512)),
+                    rows=int(params.get("rows", 8)),
+                ).total_us
+            ),
+        )
+    if law == "dma_gather_dest_rate":
+        return eval_interval(
+            m,
+            lambda x: (
+                claws.dma_gather_dest_rate_us(
+                    x,
+                    int(params["dest_bytes"]),
+                    int(params["burst_bytes"]),
+                    static_us=float(params.get("static_us", 0.0)),
+                ).latency_us
+            ),
+        )
+    if law == "sub_custom_broadcast_256":
+        return eval_interval(
+            m,
+            lambda x: (
+                claws.sub_custom_broadcast_vs_dm_us(
+                    x,
+                    int(params["source_slices"]),
+                    int(params["rows"]),
+                    dm_source_bytes=int(params.get("dm_source_bytes", 4096)),
+                    dm_fanout=int(params.get("dm_fanout", 8)),
+                ).custom_bcast_us
+            ),
+        )
+    if law == "hbm_strided_row_read":
+        return eval_interval(
+            m,
+            lambda x: (
+                claws.hbm_strided_row_read_us(
+                    x,
+                    int(params["rows_per_cluster"]),
+                    int(params["slices"]),
+                    int(params["run_bytes"]),
+                    static_us=float(params.get("static_us", 0.0)),
+                ).latency_us
+            ),
+        )
+    if law == "w8a8_main_tdma_stretch":
+        return eval_interval(
+            m,
+            lambda x: (
+                rlaws.w8a8_main_tdma_stretch_us(
+                    x,
+                    float(params["isolated_main_us"]),
+                    concurrent_wt_dma=bool(params.get("concurrent_wt_dma", False)),
+                    concurrent_store_dma=bool(params.get("concurrent_store_dma", False)),
+                    concurrent_dma_us=float(params.get("concurrent_dma_us", 0.0)),
+                ).stretched_main_us
+            ),
+        )
+    if law == "chunk_wy_recurrence":
+        return eval_interval(
+            m,
+            lambda x: (
+                claws.chunk_wy_recurrence_us(
+                    x,
+                    int(params["chunks"]),
+                    int(params.get("chunk_len", 32)),
+                    k_heads=int(params.get("k_heads", 8)),
+                    groups=int(params.get("groups", 3)),
+                    dk=int(params.get("dk", 128)),
+                    dv=int(params.get("dv", 128)),
+                    hbm_multicast=bool(params.get("hbm_multicast", True)),
+                ).recurrence_us
+            ),
+        )
+    if law == "windowed_gqa_head_slice":
+        return eval_interval(
+            m,
+            lambda x: (
+                claws.windowed_gqa_head_slice_us(
+                    x,
+                    int(params["kv_heads"]),
+                    int(params["groups"]),
+                    int(params["head_dim"]),
+                    int(params["passes"]),
+                    live_windows=int(params.get("live_windows", 1)),
+                    static_windows=int(params.get("static_windows", 4)),
+                ).attention_us
             ),
         )
     raise AssertionError(f"unknown span law: {law}")
@@ -907,6 +1029,43 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).wall_us
             ),
         )
+    if law == "sparse_loop_hybrid_window":
+        return eval_interval(m, lambda x: _eval_sparse_loop_hybrid_window(x, params))
+    if law == "w8a8_core_burstdm_vs_slicedm_block":
+        return eval_interval(m, lambda x: _eval_w8a8_core_burstdm_vs_slicedm_block(x, params))
+    if law == "chunk_wy_recurrence_layer":
+        return eval_interval(
+            m,
+            lambda x: (
+                claws.chunk_wy_recurrence_us(
+                    x,
+                    int(params["chunks"]),
+                    int(params.get("chunk_len", 32)),
+                    k_heads=int(params.get("k_heads", 8)),
+                    groups=int(params.get("groups", 3)),
+                    dk=int(params.get("dk", 128)),
+                    dv=int(params.get("dv", 128)),
+                    hbm_multicast=bool(params.get("hbm_multicast", True)),
+                    layer_base_us=float(params.get("layer_base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "windowed_gqa_layer":
+        return eval_interval(
+            m,
+            lambda x: (
+                claws.windowed_gqa_head_slice_us(
+                    x,
+                    int(params["kv_heads"]),
+                    int(params["groups"]),
+                    int(params["head_dim"]),
+                    int(params["passes"]),
+                    live_windows=int(params.get("live_windows", 1)),
+                    static_windows=int(params.get("static_windows", 4)),
+                    layer_base_us=float(params.get("layer_base_us", 0.0)),
+                ).live_total_us
+            ),
+        )
     raise AssertionError(f"unknown window law: {law}")
 
 
@@ -969,6 +1128,66 @@ def _eval_stacked_moe_active_window(x: Machine, params: Mapping[str, Any]) -> fl
         compaction_per_wave_us=float(params.get("compaction_per_wave_us", 409.30)),
         aux_us=float(params.get("aux_us", 0.0)),
     ).total_us
+
+
+def _eval_sparse_loop_hybrid_window(x: Machine, params: Mapping[str, Any]) -> float:
+    if bool(params.get("unpacked_tospm", False)):
+        rd = dlaws.route_dispatch_coalesced_us(
+            x,
+            int(params.get("experts", 128)),
+            coalesced_lane2=False,
+            dm_vrf_dispatch=False,
+            cp_outer_trips=int(params.get("cp_outer_trips", 128)),
+            cp_inner_trips=int(params.get("cp_inner_trips", 128)),
+        ).total_us
+        ex = dlaws.unpacked_fp8_block_expert_us(
+            x,
+            int(params.get("hidden", 2560)),
+            int(params.get("inter", 768)),
+            active_experts=int(params.get("active_experts", 312)),
+        ).total_us
+        return rd + ex + float(params.get("envelope_us", 1039.0)) * (x.sync_us / 0.75)
+    sp = dlaws.sparse_loop_expected_us(
+        x,
+        int(params["static_limit"]),
+        int(params["expected_trips"]),
+        float(params["body_us"]),
+        fixed_base_us=float(params.get("fixed_base_us", 0.0)),
+    ).expected_total_us
+    rd = dlaws.route_dispatch_coalesced_us(
+        x,
+        int(params.get("experts", 128)),
+        coalesced_lane2=bool(params.get("coalesced_lane2", True)),
+        dm_vrf_dispatch=bool(params.get("dm_vrf_dispatch", True)),
+    ).total_us
+    return sp + rd
+
+
+def _eval_w8a8_core_burstdm_vs_slicedm_block(x: Machine, params: Mapping[str, Any]) -> float:
+    mode = str(params["mode"])
+    if mode == "w8a8_keptdm":
+        return _eval_w8a8_rowtile_9op_block(x, {"mode": "w8a8_keptdm"})
+    d_sc = 1.005 / x.gather_tbps
+    s_sc = 1.40 / x.stream_tbps
+    qo_main = (
+        rlaws.w8a8_main_tdma_stretch_us(x, 8.89, concurrent_wt_dma=True).stretched_main_us
+        + rlaws.w8a8_main_tdma_stretch_us(x, 8.60, concurrent_wt_dma=True).stretched_main_us
+    )
+    dn_main = (
+        rlaws.w8a8_main_tdma_stretch_us(x, 12.09, concurrent_wt_dma=True).stretched_main_us
+        + 2.0
+        * rlaws.w8a8_main_tdma_stretch_us(
+            x, 12.09, concurrent_wt_dma=True, concurrent_store_dma=True
+        ).stretched_main_us
+        + rlaws.w8a8_main_tdma_stretch_us(x, 12.09).stretched_main_us
+    )
+    if mode == "slicedm_4x_bcast":
+        act_path = xdlaws.dm_cross_pe_redistribute_us(
+            x, 2_228_224, 4, 64, 8704, static_us=19.15
+        ).latency_us + 1.65 * (x.sync_us / 0.75)
+    else:
+        act_path = 9.64 * s_sc + claws.hbm_strided_row_read_us(x, 128, 256, 272).latency_us
+    return qo_main + dn_main + act_path + 515.0 * d_sc
 
 
 def _eval_w8a8_rowtile_9op_block(x: Machine, params: Mapping[str, Any]) -> float:
@@ -1795,6 +2014,83 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             critical_path_us=float(params.get("critical_path_us", 0.0)),
             aux_base_us=float(params.get("aux_base_us", 0.0)),
         ).wall_us
+    if law == "sparse_loop_hybrid_window":
+        return _eval_sparse_loop_hybrid_window(m, params)
+    if law == "direct_hbm_bcast_vs_dmtodm_16x":
+        sites = int(params.get("sites", 9))
+        base = float(params.get("base_us", 0.0)) * (m.sync_us / 0.75)
+        if bool(params.get("direct_hbm", True)):
+            per = xdlaws.hbm_multicast_load_us(
+                m, int(params["src_bytes"]), int(params["fanout"]), clusters=2, run_bytes=2560
+            )
+        else:
+            per = xdlaws.dm_cross_pe_redistribute_us(
+                m, int(params["src_bytes"]), int(params["fanout"]), 16, 2560, clusters=2
+            ).latency_us
+        return base + sites * per
+    if law == "feature_split_stride_dma":
+        sites = int(params.get("sites", 4))
+        base = float(params.get("base_us", 0.0)) * (m.sync_us / 0.75)
+        per = claws.feature_split_stride_dma_us(
+            m, int(params["total_bytes"]), int(params["burst_bytes"]), int(params["feature_slices"])
+        ).total_us
+        return base + sites * per
+    if law == "dual_cluster_pointwise_add":
+        sites = int(params.get("sites", 2))
+        base = float(params.get("base_us", 0.0)) * (m.sync_us / 0.75)
+        per = claws.dual_cluster_pointwise_add_us(
+            m, int(params["elements"]), dual_cluster=bool(params.get("dual_cluster", True))
+        ).latency_us
+        return base + sites * per
+    if law == "active_slice_fp8_gate_up":
+        dma = rlaws.packets_fp8_hbm_read_us(
+            m,
+            int(params["total_bytes"]),
+            int(params["burst_bytes"]),
+            aligned_256b=True,
+            active_slices=int(params["active_slices"]),
+        )
+        main = claws.inter_slice_reduce_main_us(
+            m,
+            int(params["reduce_slices"]),
+            active_slices=int(params["active_slices"]),
+            rows=int(params.get("rows", 8)),
+        ).total_us
+        return dma + main
+    if law == "sub_custom_broadcast_vs_dm":
+        ch = claws.sub_custom_broadcast_vs_dm_us(
+            m, int(params["source_slices"]), int(params["rows"])
+        )
+        experts = int(params.get("experts", 72))
+        base = float(params.get("base_us", 0.0)) * (1.005 / m.gather_tbps)
+        if bool(params.get("use_dm_copy", True)):
+            return base + experts * ch.dm_total_us
+        inter_xp = float(params.get("inter_transpose_us", 0.60)) * (m.sync_us / 0.75)
+        return base + experts * (ch.custom_total_us + inter_xp)
+    if law == "dma_gather_dest_rate":
+        return claws.dma_gather_dest_rate_us(
+            m, int(params["dest_bytes"]), int(params["burst_bytes"])
+        ).latency_us
+    if law == "w8a8_core_burstdm_vs_slicedm_block":
+        return _eval_w8a8_core_burstdm_vs_slicedm_block(m, params)
+    if law == "chunkwy_vs_windowed_gqa_layer":
+        if bool(params.get("is_chunkwy", True)):
+            return claws.chunk_wy_recurrence_us(
+                m,
+                int(params["chunks"]),
+                int(params.get("chunk_len", 32)),
+                hbm_multicast=True,
+                layer_base_us=float(params["layer_base_us"]),
+            ).total_us
+        return claws.windowed_gqa_head_slice_us(
+            m,
+            int(params["kv_heads"]),
+            int(params["groups"]),
+            int(params["head_dim"]),
+            int(params["passes"]),
+            live_windows=int(params.get("live_windows", 1)),
+            layer_base_us=float(params["layer_base_us"]),
+        ).live_total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -1974,12 +2270,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 95 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 57
+    assert len(spans) == 116 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 66
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 116
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 128
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

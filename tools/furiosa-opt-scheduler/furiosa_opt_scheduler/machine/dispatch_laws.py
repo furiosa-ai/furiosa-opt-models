@@ -51,6 +51,18 @@ class DynamicLoopCost(NamedTuple):
     total_us: float
 
 
+class SparseLoopBoundCost(NamedTuple):
+    static_total_us: float
+    expected_total_us: float
+    overestimate_ratio: float
+
+
+class RouteDispatchCost(NamedTuple):
+    router_store_us: float
+    dispatch_us: float
+    total_us: float
+
+
 def broadcast4_pdma_us(m: Machine, tx_bytes: int, *, static_us: float = 0.0) -> float:
     """Price 4-chip Broadcast PDMA (~27.5 GB/s wire plus launch overhead)."""
     require_nonneg(tx_bytes, static_us)
@@ -238,3 +250,39 @@ def dynamic_loop_tospm_us(
     iters = outer_trips * inner_trips
     per_it = us_per_iter * (m.scalar_to_spm_us / 0.48) + body_us * (m.sync_us / 0.75)
     return DynamicLoopCost(iters, per_it, iters * per_it)
+
+
+def sparse_loop_expected_us(
+    m: Machine,
+    static_limit: int,
+    expected_trips: int,
+    body_us: float,
+    *,
+    fixed_base_us: float = 0.0,
+) -> SparseLoopBoundCost:
+    """Price expected active-trip loop cost versus static upper-bound overestimation."""
+    require_nonneg(static_limit, expected_trips, body_us, fixed_base_us)
+    base, body = fixed_base_us * (m.sync_us / 0.75), body_us * (1.005 / m.gather_tbps)
+    static_tot, exp_tot = base + static_limit * body, base + expected_trips * body
+    return SparseLoopBoundCost(static_tot, exp_tot, static_tot / exp_tot if exp_tot > 0.0 else 1.0)
+
+
+def route_dispatch_coalesced_us(
+    m: Machine,
+    experts: int,
+    *,
+    coalesced_lane2: bool = True,
+    dm_vrf_dispatch: bool = True,
+    cp_outer_trips: int = 128,
+    cp_inner_trips: int = 128,
+) -> RouteDispatchCost:
+    """Price coalesced Lane=2 router store (3.5 vs 48.1 us) and DM/VRF RouteDispatch (70 us)."""
+    require_nonneg(experts - 1, cp_outer_trips, cp_inner_trips)
+    store_u = (3.5 if coalesced_lane2 else 48.1) * (1.40 / m.stream_tbps)
+    m_sc = (16_000_000.0 / 0.97) / m.macs_per_pe_us
+    disp_u = (
+        70.0 * (experts / 128.0) * m_sc
+        if dm_vrf_dispatch
+        else dynamic_loop_tospm_us(m, cp_outer_trips, cp_inner_trips).total_us
+    )
+    return RouteDispatchCost(store_u, disp_u, store_u + disp_u)

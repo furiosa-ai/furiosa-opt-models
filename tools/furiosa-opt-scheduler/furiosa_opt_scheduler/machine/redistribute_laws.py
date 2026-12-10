@@ -59,10 +59,13 @@ def hbm_multicast_load_us(
     fanout: int = 1,
     *,
     clusters: int = 2,
+    run_bytes: int | None = None,
     static_us: float = 0.0,
 ) -> float:
     """Price direct HBM->DM hardware multicast/broadcast load across fanout and cluster counts."""
     require_nonneg(src_bytes, fanout - 1, clusters - 1, static_us)
+    if run_bytes is not None:
+        require_nonneg(run_bytes - 1)
     if src_bytes == 0:
         return 0.0
     if fanout == 1:
@@ -70,6 +73,9 @@ def hbm_multicast_load_us(
     elif fanout < 16:
         eff_bytes = src_bytes * (1.0 + m.burst_fanout_slope * (fanout - 1)) * clusters
         raw = eff_bytes / (1.04 * m.burst_tbps * 1e6)
+    elif run_bytes is not None and run_bytes >= 256:
+        gbps = 336.75 * clusters * (m.burst_tbps / 0.512)
+        raw = m.broadcast_load_start_us + (src_bytes * fanout) / (gbps * 1000.0)
     else:
         bcast_setup = m.tdma_bcast_all_slices_us + (fanout / 16.0 - 1.0) * 1.48 * (
             m.broadcast_load_slice_64k_us / 1.4
@@ -94,20 +100,26 @@ def dm_cross_pe_redistribute_us(
         return DmRedistributeCost(0, 0.0, 0.0, 0.0, False)
     dest_bytes = src_bytes * fanout
     if fanout >= 16:
-        active_clusters = 2 if fanout >= 64 else 1
-        gbps = 25.5 * active_clusters * (m.sram_tdma_tbps / 0.180)
+        if run_bytes >= 256:
+            gbps = 121.2 * clusters * (m.sram_tdma_tbps / 0.180)
+        else:
+            active_clusters = 2 if fanout >= 64 else 1
+            gbps = 25.5 * active_clusters * (m.sram_tdma_tbps / 0.180)
         raw = dest_bytes / (gbps * 1000.0)
     else:
         dm_scale = m.dm_crosscluster_tbps / 0.160
-        bw_us = dest_bytes / (260.0 * dm_scale * 1000.0)
+        wide_bcast = fanout >= 4 and run_bytes >= 256
+        bw_gbps = 204.0 if wide_bcast else 260.0
+        bw_us = dest_bytes / (bw_gbps * dm_scale * 1000.0)
         if run_bytes < 256:
             arb = 1.34 if (fanout >= 8 or k_slices >= 128) else 1.0
             burst_us = (dest_bytes / run_bytes) * (0.000745 * arb) / dm_scale
         else:
-            burst_us = 0.0
+            burst_us = 2.25 * static_us / dm_scale if (wide_bcast and static_us > 0.0) else 0.0
         raw = max(bw_us, burst_us)
     lat = max(static_us, raw)
-    hbm_us = hbm_multicast_load_us(m, src_bytes, fanout, clusters=clusters)
+    hbm_run = run_bytes if (fanout >= 16 and run_bytes >= 256) else None
+    hbm_us = hbm_multicast_load_us(m, src_bytes, fanout, clusters=clusters, run_bytes=hbm_run)
     eff_gbps = dest_bytes / (lat * 1000.0) if lat > 0.0 else 0.0
     return DmRedistributeCost(dest_bytes, eff_gbps, lat, hbm_us, hbm_us < lat)
 

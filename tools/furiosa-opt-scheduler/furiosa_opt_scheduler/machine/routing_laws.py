@@ -125,16 +125,26 @@ def packets_fp8_hbm_read_us(
     burst_bytes: int,
     *,
     aligned_256b: bool | None = None,
+    active_slices: int | None = None,
     static_us: float = 0.0,
 ) -> float:
-    """Price Packets FP8 HBM->DM reads (~602 GB/s 256-B aligned vs ~408 GB/s 128-B half-burst)."""
+    """Price Packets FP8 HBM->DM reads with 256-B alignment and optional active-slice scaling."""
     require_nonneg(total_bytes, burst_bytes - 1, static_us)
+    if active_slices is not None:
+        require_nonneg(active_slices - 1)
     if total_bytes == 0:
         return 0.0
     is_aligned = (
         burst_bytes >= 256 and burst_bytes % 256 == 0 if aligned_256b is None else aligned_256b
     )
-    gbps = (602.0 if is_aligned else 408.0) * (m.gather_tbps / 1.005)
+    if active_slices is not None:
+        sl_frac = min(1.0, active_slices / m.slices_per_chip)
+        base_gbps = 352.3 + 381.7 * sl_frac
+        if not is_aligned:
+            base_gbps *= 408.0 / 602.0
+    else:
+        base_gbps = 602.0 if is_aligned else 408.0
+    gbps = base_gbps * (m.gather_tbps / 1.005)
     return max(static_us, total_bytes / (gbps * 1000.0))
 
 
@@ -153,6 +163,31 @@ def main_tdma_dm_contention_us(
     overlap_dma = min(concurrent_dma_us, 1.45 * isolated_main_us)
     stretch = 0.268 * overlap_dma * dma_scale
     stretched = base_main + stretch
+    wall = max(stretched, dma_scaled)
+    hidden = max(0.0, dma_scaled - (wall - base_main))
+    return MainTdmaContentionCost(stretched, wall, hidden, stretched / base_main)
+
+
+def w8a8_main_tdma_stretch_us(
+    m: Machine,
+    isolated_main_us: float,
+    *,
+    concurrent_wt_dma: bool = False,
+    concurrent_store_dma: bool = False,
+    concurrent_dma_us: float = 0.0,
+) -> MainTdmaContentionCost:
+    """Price W8A8 FP8 Main stretch under concurrent weight DMA (1.67x) and store+weight (1.94x)."""
+    require_nonneg(isolated_main_us, concurrent_dma_us)
+    m_sc = (16_000_000.0 / 0.97) / m.macs_per_pe_us
+    d_sc = 1.005 / m.gather_tbps
+    s_sc = 1.40 / m.stream_tbps
+    base_main = isolated_main_us * m_sc
+    dma_scaled = concurrent_dma_us * d_sc
+    if isolated_main_us == 0.0:
+        return MainTdmaContentionCost(0.0, dma_scaled, 0.0, 1.0)
+    wt_pen = (0.67 * isolated_main_us * d_sc) if concurrent_wt_dma else 0.0
+    st_pen = (0.27 * isolated_main_us * s_sc) if concurrent_store_dma else 0.0
+    stretched = base_main + wt_pen + st_pen
     wall = max(stretched, dma_scaled)
     hidden = max(0.0, dma_scaled - (wall - base_main))
     return MainTdmaContentionCost(stretched, wall, hidden, stretched / base_main)
