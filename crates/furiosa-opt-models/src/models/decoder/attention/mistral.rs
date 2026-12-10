@@ -184,6 +184,22 @@ pub mod stages {
     >;
 }
 
+/// Mistral-12B BF16 single-layer block (`Hidden = 5120, Intermediate = 14336`) executed by
+/// `@generated` schedule.
+pub type Block = crate::schedule::decoder::block::DecoderBlock<Intermediate, NORM_EPSILON, Hidden>;
+
+impl Block {
+    /// Runs this Mistral decoder layer through the `furiosa-opt-core` `@generated` schedule.
+    pub fn forward_scheduled(
+        &self,
+        device: &mut Device,
+        state: &mut crate::schedule::decoder::block::BlockState<'_>,
+        x: &crate::schedule::decoder::block::BlockRows<Hidden>,
+    ) -> crate::schedule::decoder::block::BlockRows<Hidden> {
+        crate::schedule::generated::mistral_block::mistral_block_step(device, self, state, x)
+    }
+}
+
 /// Decoder layer count in checkpoint order.
 pub const LAYERS: usize = 40;
 
