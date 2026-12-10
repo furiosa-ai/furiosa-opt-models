@@ -5,25 +5,24 @@ from __future__ import annotations
 import math
 from typing import NamedTuple
 
-from ...ir.program import Engine, Op, OpRole, Program, Space, SsaError, TensorSpec
+from ...ir.program import Engine, Op, OpRole, Program, Space, SsaError
 from ...machine import laws
 from ...machine.spec import Machine
 from .attend import attend_candidates
 from .collective import pcie_candidates
 from .contraction import contraction_candidates
-from .cuts import (
-    CutCandidate,
-    DominanceWitness,
-    Step,
-    infer_rows,
-    make_candidate,
-    make_tpl,
-    prune_dominated,
+from .cuts import CutCandidate, DominanceWitness, Step, make_candidate, make_tpl, prune_dominated
+from .fusion import (
+    build_io_cuts,
+    detect_fusable_ops,
+    detect_lowrank_ops,
+    hypermix_candidate,
+    ve_norm_candidates,
 )
-from .fusion import build_io_cuts, detect_fusable_ops, infer_gdn_geom, ve_norm_candidates
 from .loop_fusion import add_loop_fused_candidates
 from .loop_mapping import add_loop_mapping_candidates
 from .loop_steps import select_weight_spec
+from .recurrent import gdn_candidates as gdn_candidates
 from .topology import detect_moe_topologies
 
 
@@ -36,85 +35,6 @@ class DomainPack(NamedTuple):
 class DomainWithWitnesses(NamedTuple):
     pruned: dict[str, tuple[CutCandidate, ...]]
     witnesses: tuple[DominanceWitness, ...]
-
-
-def select_state_tensor(ins: list[TensorSpec | None]) -> TensorSpec | None:
-    valid = [t for t in ins if t is not None]
-    if not valid:
-        return None
-    ranked = [
-        t
-        for t in valid
-        if len(t.axes) >= 4
-        or "state" in t.name.lower()
-        or (len(t.axes) == 3 and ("V" in t.axes or "Heads" in t.axes))
-    ]
-    return max(ranked or valid, key=lambda t: (len(t.axes) >= 4, t.nbytes))
-
-
-def gdn_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...]:
-    ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
-    ip = tuple(range(len(op.inputs)))
-    st_t = select_state_tensor(ins)
-    rows = infer_rows(outs[0] if outs else st_t)
-    g = infer_gdn_geom(st_t, rows)
-    res: list[CutCandidate] = []
-    if g.state_bytes <= 1_048_576:
-        u = laws.wy_chunk_recurrence(m, rows, heads=g.heads, head_dim=g.head_dim)
-        io = build_io_cuts(op, ins, outs, Space.DM)
-        st = (Step("wy_chunk", Engine.MAIN, u, (), ip),)
-        res.append(
-            make_candidate(
-                "wy_chunk_dm", op, io.in_cuts, io.out_cuts, st, 4, 32.0, 8.0, min(rows, 64)
-            )
-        )
-        if rows > 8:
-            return tuple(res)
-    ic = tuple(make_tpl(t, Space.HBM if t is st_t else Space.DM) for t in ins)
-    oc = tuple(
-        make_tpl(
-            t,
-            Space.HBM
-            if (t is not None and t.space == Space.HBM and t.nbytes >= g.state_bytes)
-            else Space.DM,
-        )
-        for t in outs
-    ) or (make_tpl(None, Space.DM),)
-    fp32 = st_t is not None and st_t.dtype in ("f32", "fp32")
-    g_us = laws.gather(m, g.state_bytes, rows * g.heads)
-    s_us = laws.store(m, g.state_bytes, 256, active_slices=m.slices_per_chip)
-    for mode, tr in (
-        ("tile16", min(rows, 16)),
-        ("tile32", min(rows, 32)),
-        ("fullpair", min(rows, 64)),
-    ):
-        w = max(1, math.ceil(rows / max(1, tr)))
-        c = laws.gdn_decode_step(
-            m, g.state_bytes, rows, heads=g.heads, head_dim=g.head_dim, waves=w, fp32=fp32
-        )
-        if w >= 2:
-            b_wave = math.ceil(g.state_bytes / w)
-            b_body = max(0, g.state_bytes * 2 - 2 * b_wave)
-            st = (
-                Step("state_gather_pro", Engine.DMA, g_us / w, (), ip, 0, b_wave),
-                Step(
-                    "state_dma_body", Engine.DMA, (g_us + s_us) * (w - 1) / w, (0,), ip, 0, b_body
-                ),
-                Step("gdn_rec", Engine.MAIN, c.main_us, (0,), ip),
-                Step("state_store_tail", Engine.DMA, s_us / w, (1, 2), ip, 0, b_wave),
-            )
-        else:
-            st = (
-                Step("state_gather", Engine.DMA, g_us, (), ip, 0, g.state_bytes),
-                Step("gdn_rec", Engine.MAIN, c.main_us, (0,), ip),
-                Step("state_store", Engine.DMA, s_us, (1,), ip, 0, g.state_bytes),
-            )
-        res.append(
-            make_candidate(
-                f"gdn_decode_{mode}_b2", op, ic, oc, st, 8, 32.0, 8.0, tr, 2, f"gdn_{mode}_b2"
-            )
-        )
-    return tuple(res)
 
 
 def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...]:
@@ -181,7 +101,7 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
     eff_c = chips if chips is not None else max(1, machine.chips, program.chips_hint)
     ops = program.all_ops()
     has_c, tmap = any(op.role == OpRole.PCIE for op in ops), detect_moe_topologies(program, eff_c)
-    f = detect_fusable_ops(program)
+    f, lowrank = detect_fusable_ops(program), detect_lowrank_ops(program)
     f_ops, raw_l, t = f.norms | f.quants, {}, program.tensors
     ve_r = {OpRole.VE, OpRole.NORM, OpRole.ACT, OpRole.ADD, OpRole.QUANT}
     for op in ops:
@@ -215,6 +135,8 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
         else:
             raw = misc_candidates(op, program, machine)
         raw_l[op.name] = list(raw)
+        if op.name in lowrank and (hm := hypermix_candidate(op, program, machine)) is not None:
+            raw_l[op.name].append(hm)
     add_loop_fused_candidates(program, raw_l, machine)
     add_loop_mapping_candidates(program, raw_l, machine)
     pruned, raw_m, wits = {}, {}, []

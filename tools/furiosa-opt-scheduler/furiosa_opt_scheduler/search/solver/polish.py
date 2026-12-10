@@ -50,7 +50,7 @@ def solve_region_cpsat(
     dag = DagPoset.from_ops(ops)
     found = [
         t
-        for t in ("TP4", "2xTP2", "EP4")
+        for t in ("TP4", "2xTP2", "EP4", "TEP4")
         if any(c.topology == t for o in ops for c in domains[o.name])
     ]
     topos = tuple(found) if len(found) > 1 else ("",)
@@ -96,6 +96,8 @@ def solve_region_cpsat(
             for op, p in zip(ops, pools, strict=True)
         ]
         out = solve_schedule(program, ops, nar, dag, machine, order_mode, b, eff)
+        if out is None and order_mode == "dag":
+            out = solve_schedule(program, ops, nar, dag, machine, "fixed", b, eff)
         if out is None:
             continue
         pc, pb, pu = polish_region(

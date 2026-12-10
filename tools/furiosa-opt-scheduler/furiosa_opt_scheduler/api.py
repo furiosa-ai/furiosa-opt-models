@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,11 @@ from .search.proof.verify import verify_certificate
 from .search.proof.waits import verify_wait_elision
 from .search.solver.solve import solve_flat_exact, solve_hierarchical_exact
 from .search.space.ops import populate_all
+from .search.space.overlap import (
+    microbatch_program as microbatch_program,
+    prepare_program,
+    sequence_parallel_program as sequence_parallel_program,
+)
 from .search.space.search_vars import (
     OpSearchBinding as OpSearchBinding,
     SearchAxis as SearchAxis,
@@ -58,9 +63,28 @@ class SearchSpec:
     exact_trips: FrozenMapping[str, float] | None = None
     prefix_duty: float | None = None
     order_mode: str = "dag"
+    time_limit_s: float | None = None
+    microbatch_factor: int = 1
+    share_moe_weights: bool = True
+    sequence_parallel: bool = False
+
+    def __post_init__(self) -> None:
+        if self.microbatch_factor not in (1, 2):
+            raise ValueError(f"microbatch_factor must be 1 or 2, got {self.microbatch_factor}")
+        if self.time_limit_s is not None and self.time_limit_s <= 0.0:
+            raise ValueError("time_limit_s must be positive")
 
     def effective_machine(self) -> Machine:
         return self.machine.with_chips(self.chips) if self.chips is not None else self.machine
+
+    def prepare(self, program: Program) -> Program:
+        return prepare_program(
+            program,
+            chips=self.effective_machine().chips,
+            sequence_parallel=self.sequence_parallel,
+            microbatch_factor=self.microbatch_factor,
+            share_moe_weights=self.share_moe_weights,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,11 +180,11 @@ def bound(
 
 def solve(program: Program, spec: SearchSpec | None = None) -> Solution:
     s = spec or SearchSpec()
-    m = s.effective_machine()
-    pack = populate_all(program, m, chips=m.chips)
-    fn = solve_hierarchical_exact if program.has_hierarchy() else solve_flat_exact
+    m, prog = s.effective_machine(), s.prepare(program)
+    pack = populate_all(prog, m, chips=m.chips)
+    fn = solve_hierarchical_exact if prog.has_hierarchy() else solve_flat_exact
     cert = fn(
-        program,
+        prog,
         pack.pruned,
         m,
         max_plans=s.max_plans,
@@ -168,17 +192,15 @@ def solve(program: Program, spec: SearchSpec | None = None) -> Solution:
         witnesses=pack.witnesses,
         chips=m.chips,
         order_mode=s.order_mode,
+        time_limit_s=s.time_limit_s,
     )
-    verdict = verify_certificate(program, cert, pack.pruned, m, raw_domains=pack.raw)
-    rust = emit_generated_rust(
-        program, cert.chosen, pack.pruned, op_order=cert.op_order, edge_bridges=cert.edge_bridges
-    )
-    sched = emit_schedule(
-        program, cert.chosen, pack.pruned, op_order=cert.op_order, edge_bridges=cert.edge_bridges
-    )
-    tbl = emit_contraction_table(program, cert.chosen, pack.pruned)
+    verdict = verify_certificate(prog, cert, pack.pruned, m, raw_domains=pack.raw)
+    ord_, br_ = cert.op_order, cert.edge_bridges
+    rust = emit_generated_rust(prog, cert.chosen, pack.pruned, op_order=ord_, edge_bridges=br_)
+    sched = emit_schedule(prog, cert.chosen, pack.pruned, op_order=ord_, edge_bridges=br_)
+    tbl = emit_contraction_table(prog, cert.chosen, pack.pruned)
     lb, ub = cert.lower_bound_us, cert.upper_bound_us
-    return Solution(program.name, cert.chosen, lb, ub, cert, verdict, rust, tbl, sched)
+    return Solution(prog.name, cert.chosen, lb, ub, cert, verdict, rust, tbl, sched)
 
 
 def verify(
@@ -190,9 +212,10 @@ def verify(
         return verify_wait_elision(target)
     if certificate is None:
         raise SsaError("verifying a Program requires a ProofCertificate or HierarchicalCertificate")
-    m = (spec or SearchSpec()).effective_machine()
-    pack = populate_all(target, m, chips=certificate.chips)
-    return verify_certificate(target, certificate, pack.pruned, m, raw_domains=pack.raw)
+    s = spec or SearchSpec()
+    m, prog = s.effective_machine(), s.prepare(target)
+    pack = populate_all(prog, m, chips=certificate.chips)
+    return verify_certificate(prog, certificate, pack.pruned, m, raw_domains=pack.raw)
 
 
 def attribute(
@@ -254,12 +277,12 @@ def prove_interval_bounds(
 ) -> IntervalBound:
     """Prove l_phys <= min_x T_silicon(x) <= T_silicon(x*) <= u_phys under Machine.interval_pair."""
     if isinstance(machine, SearchSpec):
-        m = machine.effective_machine()
+        m, prog = machine.effective_machine(), machine.prepare(program)
     elif isinstance(machine, Machine):
-        m = machine
+        m, prog = machine, program
     else:
-        m = Machine(chips=solution.certificate.chips)
-    return prove_certificate_interval(program, solution.certificate, m)
+        m, prog = Machine(chips=solution.certificate.chips), program
+    return prove_certificate_interval(prog, solution.certificate, m)
 
 
 def describe_search_space(program: Program, spec: SearchSpec | None = None) -> SixAxisProgramSpace:
@@ -267,13 +290,4 @@ def describe_search_space(program: Program, spec: SearchSpec | None = None) -> S
     return describe_program_search_space(program, (spec or SearchSpec()).effective_machine())
 
 
-def transform_visa(
-    raw_visa: Mapping[str, Any],
-    *,
-    fn_name: str | None = None,
-    op_order: Sequence[int] | None = None,
-    loop_hints: Mapping[str, str | int | None] | None = None,
-) -> dict[str, Any]:
-    return transform_visa_program(
-        raw_visa, fn_name=fn_name, op_order=op_order, loop_hints=loop_hints
-    )
+transform_visa = transform_visa_program

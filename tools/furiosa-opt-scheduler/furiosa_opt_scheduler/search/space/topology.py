@@ -9,7 +9,7 @@ import networkx as nx
 
 from ...ir.program import AxisCut, Op, OpRole, Program
 
-TopoName = Literal["TP4", "2xTP2", "EP4"]
+TopoName = Literal["TP4", "2xTP2", "EP4", "TEP4"]
 CHAIN_ROLES = frozenset({OpRole.PROJ, OpRole.ACT, OpRole.QUANT, OpRole.ADD})
 
 
@@ -77,7 +77,12 @@ def detect_moe_topologies(program: Program, eff_c: int) -> TopoMap:
         fwd = set(cg).union(*(nx.descendants(chain_dg, g) for g in cg))
         bwd = set(cg).union(*(nx.ancestors(chain_dg, g) for g in cg))
         xp = {by_n[x] for n in fwd for x in flow_dg.successors(n) if by_n[x].role == OpRole.PCIE}
-        ep = {by_n[x] for n in bwd for x in flow_dg.predecessors(n) if by_n[x].role == OpRole.PCIE}
+        ep = {
+            by_n[x]
+            for n in bwd
+            for x in flow_dg.predecessors(n)
+            if by_n[x].role == OpRole.PCIE and by_n[x].attrs.get("collective") != "all_gather"
+        }
         if not ep and not xp:
             continue
         fe = set(cg)
@@ -100,11 +105,14 @@ def detect_moe_topologies(program: Program, eff_c: int) -> TopoMap:
         )
         base = 2 if has_c2 else 4
         s4, s2 = base / 4.0, base / 2.0
-        modes = (
+        modes_l = [
             TopoMode("TP4", "tp4", AxisCut("TP4", 4, "chip"), s4, s4, 1.0),
             TopoMode("2xTP2", "2xtp2", AxisCut("TP2Pair", 2, "chip"), s2, s2, 1.0),
             TopoMode("EP4", "ep4", AxisCut("EP4", 4, "chip"), s4, s4, 1.20),
-        )
+        ]
+        if not ep:
+            modes_l.append(TopoMode("TEP4", "tep4", AxisCut("TEP4", 4, "chip"), s4, s4, 1.0))
+        modes = tuple(modes_l)
         for nm in reg:
             op_modes[nm] = modes
         tagged.update(

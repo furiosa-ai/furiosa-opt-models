@@ -28,6 +28,7 @@ def solve_flat_exact(
     order_mode: str = "dag",
     carry_limits: Mapping[int, int] | None = None,
     skip_timeline_lb: bool = False,
+    time_limit_s: float | None = None,
 ) -> ct.ProofCertificate:
     _ = (max_plans, max_expansions)
     if errs := check_duplicate_names(domains):
@@ -49,7 +50,11 @@ def solve_flat_exact(
     if not skip_timeline_lb:
         duals = (*duals, ct.DualProof(tlm, tl_lb))
     dual_lb = max(max(elbs.values(), default=0.0), tl_lb)
-    tl_s = 1.0 if len(ops) > 20 else (0.8 if len(ops) > 8 else 0.5)
+    tl_s = (
+        time_limit_s
+        if time_limit_s is not None
+        else (1.0 if len(ops) > 20 else (0.8 if len(ops) > 8 else 0.5))
+    )
     budget = SolveBudget(time_limit_s=tl_s)
     bc, bo, bb, bu = None, ir_ord, {}, float("inf")
     for slim in (machine.sram_pages, max(1, machine.sram_pages - 4)):
@@ -113,6 +118,7 @@ def solve_hierarchical_exact(
     witnesses: Sequence[DominanceWitness] = (),
     chips: int = 1,
     order_mode: str = "dag",
+    time_limit_s: float | None = None,
 ) -> ct.HierarchicalCertificate:
     if errs := check_duplicate_names(domains):
         raise pr.SsaError("; ".join(errs))
@@ -158,6 +164,7 @@ def solve_hierarchical_exact(
             order_mode=order_mode,
             carry_limits=clim,
             skip_timeline_lb=multi,
+            time_limit_s=time_limit_s,
         )
         regions.append(ct.RegionCertificate(rname, kind, cnt, arm, c))
         comb_c.update(c.chosen.to_dict())
@@ -214,6 +221,10 @@ def solve_hierarchical_exact(
     out = replay_program_primal(
         program, comb_c, domains, machine, op_order=c_ord, edge_bridges=c_br
     )
+    if (out.timeline is None or out.errors) and c_ord is not None:
+        fixed_out = replay_program_primal(program, comb_c, domains, machine, edge_bridges=c_br)
+        if fixed_out.timeline is not None and not fixed_out.errors:
+            c_ord, out = None, fixed_out
     if (out.timeline is None or out.errors) and any("peak SRAM liveness" in e for e in out.errors):
         if rep := repair_sram_liveness(
             program, program.all_ops(), comb_c, c_ord, domains, machine, None

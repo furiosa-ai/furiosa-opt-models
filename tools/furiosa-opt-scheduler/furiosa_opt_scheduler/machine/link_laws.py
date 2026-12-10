@@ -53,15 +53,19 @@ def chip_reduce(machine: Machine, size: int, inner: int, outer: int, *, scatter:
 def collective_topology_us(
     machine: Machine,
     payload_bytes: int,
-    topology: Literal["TP4", "2xTP2", "EP4"],
+    topology: Literal["TP4", "2xTP2", "EP4", "TEP4"],
     *,
     top_k: int = 8,
     to_hbm: bool = True,
+    dedup_dispatch: bool = False,
 ) -> float:
     """Price 4-chip collective under dual-switch PCIe upstream bisection."""
     require_nonneg(payload_bytes, top_k - 1)
     if payload_bytes == 0:
         return 0.0
+    if topology == "TEP4":
+        inn = min(4, machine.pair_chips)
+        return chip_reduce(machine, payload_bytes, inn, max(1, 4 // inn), scatter=True)
     if not to_hbm:
         return pcie_p2p(machine, payload_bytes * 2, to_hbm=False)
     if topology == "TP4":
@@ -73,7 +77,13 @@ def collective_topology_us(
     if topology == "2xTP2":
         return pcie_pair(machine, payload_bytes)
     if topology == "EP4":
-        c_b, l_b = math.ceil(payload_bytes * top_k * 0.5), math.ceil(payload_bytes * top_k * 0.25)
+        if dedup_dispatch:
+            c_b, l_b = math.ceil(payload_bytes * 0.75), math.ceil(payload_bytes * 0.375)
+        else:
+            c_b, l_b = (
+                math.ceil(payload_bytes * top_k * 0.5),
+                math.ceil(payload_bytes * top_k * 0.25),
+            )
         return pcie_cross_pair(machine, c_b, machine.pair_chips) + pcie_pair(machine, l_b)
     assert_never(topology)
 

@@ -153,6 +153,7 @@ def pcie_candidates(
     tms = tmap.op_modes.get(op.name)
     comm = 4 if tms else (ot.comm_chips if (ot and ot.comm_chips is not None) else eff_c)
     ck = str(op.attrs.get("collective", ""))
+    dedup_ep = bool(op.attrs.get("dedup_ep", False)) or ck == "all_to_all"
     if tms:
         specs: list[tuple[str, str, AxisCut | None]] = [(t.name, t.tag, t.cut) for t in tms]
     elif comm >= 4:
@@ -163,22 +164,26 @@ def pcie_candidates(
     for topo, tag, cut in specs:
         for sp in (Space.HBM, Space.DM):
             hbm = sp == Space.HBM
-            if not tms and ck in ("reduce_scatter", "all_gather") and comm >= 2:
+            if ck in ("reduce_scatter", "all_gather") and comm >= 2 and topo != "EP4":
                 inn = min(comm, m.pair_chips)
                 us = laws.chip_reduce(m, pay, inn, max(1, comm // inn), scatter=True)
+                if hbm and pay > 0:
+                    us += m.pdma_hbm_bounce_us
             elif comm >= 4:
-                us = laws.collective_topology_us(m, pay, topo, to_hbm=hbm)  # type: ignore[arg-type]
+                us = laws.collective_topology_us(m, pay, topo, to_hbm=hbm, dedup_dispatch=dedup_ep)  # type: ignore[arg-type]
+                if hbm and pay > 0:
+                    if topo == "TEP4":
+                        us += m.pdma_hbm_bounce_us
+                    else:
+                        small_extra = (
+                            (m.pdma_hbm_bounce_us + m.multi_chip_sync_us)
+                            * max(0.0, (2_097_152 - pay) / 2_097_152.0)
+                            * 1.5
+                        )
+                        us += m.pdma_hbm_bounce_us + m.multi_chip_sync_us + small_extra
             else:
                 us = laws.pcie_pair(m, pay) if hbm else laws.pcie_p2p(m, pay, to_hbm=False)
-            if hbm and comm >= 2 and pay > 0:
-                if comm >= 4:
-                    small_extra = (
-                        (m.pdma_hbm_bounce_us + m.multi_chip_sync_us)
-                        * max(0.0, (2_097_152 - pay) / 2_097_152.0)
-                        * 1.5
-                    )
-                    us += m.pdma_hbm_bounce_us + m.multi_chip_sync_us + small_extra
-                else:
+                if hbm and comm >= 2 and pay > 0:
                     us += m.pdma_hbm_bounce_us
             cn = f"pcie_{tag}_{sp.lower()}"
             io = build_io_cuts(op, ins, outs, sp, cut, tmap.tagged_vids)

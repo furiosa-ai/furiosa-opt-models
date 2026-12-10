@@ -27,12 +27,6 @@ class FusableOps(NamedTuple):
     quants: frozenset[str]
 
 
-class GdnGeometry(NamedTuple):
-    heads: int
-    head_dim: int
-    state_bytes: int
-
-
 class IoCuts(NamedTuple):
     in_cuts: tuple[ShapeTemplate, ...]
     out_cuts: tuple[ShapeTemplate, ...]
@@ -56,21 +50,53 @@ def detect_fusable_ops(program: Program) -> FusableOps:
     return FusableOps(frozenset(norms), frozenset(quants))
 
 
-def infer_gdn_geom(st_t: TensorSpec | None, rows: int) -> GdnGeometry:
-    if st_t is None:
-        return GdnGeometry(12, 128, rows * 12 * 128 * 128 * 4)
-    vals = list(st_t.axes.values())
-    heads = st_t.axes.get("V") or st_t.axes.get("Heads") or (vals[1] if len(vals) >= 3 else 12)
-    hdim = 128
-    if len(vals) >= 4:
-        hdim = max(1, vals[-1])
-    elif len(vals) == 3:
-        last = vals[-1]
-        rt = math.isqrt(last)
-        hdim = rt if (last > 256 and rt * rt == last) else (last if last > 0 else 128)
-    elif st_t.axes.get("D", 0) > 0:
-        hdim = st_t.axes["D"]
-    return GdnGeometry(max(1, heads), max(1, hdim), st_t.nbytes or rows * heads * hdim * hdim * 4)
+def detect_lowrank_ops(program: Program) -> frozenset[str]:
+    ops = program.all_ops()
+    prod = {v: o for o in ops for v in o.outputs}
+    out: set[str] = set()
+    for o in ops:
+        p = prod.get(o.inputs[0]) if o.inputs else None
+        sh, psh = o.shape, (p.shape if p is not None else None)
+        if o.role == OpRole.PROJ and p and p.role == OpRole.PROJ and sh and psh:
+            if sh.groups == 1 == psh.groups and sh.k <= 512 and sh.n >= max(2048, 4 * sh.k):
+                if psh.k == sh.n and psh.n == sh.k:
+                    out.add(o.name)
+    return frozenset(out)
+
+
+def hypermix_candidate(op: Op, prog: Program, m: Machine) -> CutCandidate | None:
+    """Emit a DM-resident fused low-rank residual mix candidate avoiding cross-DMN bounce."""
+    sh = op.shape
+    if sh is None or sh.groups != 1:
+        return None
+    ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
+    w_t = ins[1] if len(ins) > 1 else None
+    web = dtype_bytes(w_t.dtype) if w_t else (1.0 if sh.fp8 else 2.0)
+    wb = w_t.weight_bytes if (w_t and w_t.weight_bytes > 0) else math.ceil(sh.k * sh.n * web)
+    whbm, waves = (w_t is None or w_t.space == Space.HBM), max(1, math.ceil(sh.m / 64))
+    psl = max(1, math.ceil((sh.m * sh.n) / m.slices_per_chip))
+    main_u = laws.mac(m, sh.m * sh.k * sh.n, fp8=(sh.fp8 or sh.fp4), fp32=sh.fp32, tu_cmds=waves)
+    main_u += laws.ve(m, psl, tu_cmds=waves) * 0.5
+    sto_u = laws.sto_trf(m, max(0.05, (wb / m.slices_per_chip) / m.slab_bytes), stationary=True)
+    w_dma = laws.gather(m, wb) if (whbm and wb > 0) else 0.0
+    ic = tuple(make_tpl(t, Space.HBM if (i == 1 and whbm) else Space.DM) for i, t in enumerate(ins))
+    oc = tuple(make_tpl(t, Space.DM) for t in outs) or (make_tpl(None, Space.DM),)
+    if w_dma > 0.0 and waves >= 2:
+        f0, f1, b0 = 1.0 / waves, (waves - 1.0) / waves, math.ceil(wb / waves)
+        st = (
+            Step("hm_wdma_pro", Engine.DMA, w_dma * f0, (), (1,), 0, b0),
+            Step("hm_wdma_body", Engine.DMA, w_dma * f1, (0,), (1,), 0, max(0, wb - b0)),
+            Step("hm_sto", Engine.SUB, sto_u, (0,), (1,)),
+            Step("hm_body", Engine.MAIN, main_u * f1, (0,), (0, 1)),
+            Step("hm_tail", Engine.MAIN, main_u * f0, (1, 3), (0, 1)),
+        )
+        return make_candidate("hypermix_dm", op, ic, oc, st, 6, 32.0, 8.0, min(sh.m, 64), 2)
+    st_l = [Step("hm_wdma", Engine.DMA, w_dma, (), (1,), 0, wb)] if w_dma > 0.0 else []
+    d0, mp = ((0,) if st_l else ()), ((0, 1) if len(ins) > 1 else (0,))
+    st_l.extend(
+        (Step("hm_sto", Engine.SUB, sto_u, d0, (1,)), Step("hm_main", Engine.MAIN, main_u, d0, mp))
+    )
+    return make_candidate("hypermix_dm", op, ic, oc, tuple(st_l), 6, 32.0, 8.0, min(sh.m, 64), 1)
 
 
 def build_io_cuts(
@@ -84,17 +110,13 @@ def build_io_cuts(
     res = (Space.TRF, Space.VRF)
     ic = tuple(
         make_tpl(
-            t,
-            t.space if (t is not None and t.space in res) else sp,
-            (cut,) if (cut and v in tagged) else (),
+            t, t.space if (t and t.space in res) else sp, (cut,) if (cut and v in tagged) else ()
         )
         for v, t in zip(op.inputs, ins, strict=True)
     )
     oc = tuple(
         make_tpl(
-            t,
-            t.space if (t is not None and t.space in res) else sp,
-            (cut,) if (cut and v in tagged) else (),
+            t, t.space if (t and t.space in res) else sp, (cut,) if (cut and v in tagged) else ()
         )
         for v, t in zip(op.outputs, outs, strict=True)
     )
