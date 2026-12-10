@@ -44,7 +44,8 @@ jobs:
       compiler-source: ${{ steps.compiler.outputs.compiler-source }}
       sdk-source: ${{ steps.compiler.outputs.sdk-source }}
       archive-source: ${{ steps.store.outputs.archive-source }}
-      cold: ${{ steps.store.outputs.cold }}
+      cold-rust: ${{ steps.store.outputs.cold-rust }}
+      cold-python: ${{ steps.store.outputs.cold-python }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -81,23 +82,36 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # A compiler revision whose kernel store is empty compiles every kernel: the cold path.
+      # A compiler revision whose build has not completed yet compiles every kernel: the cold path.
       - name: Probe kernel store and archive transport
         id: store
         env:
           REVISION: ${{ steps.compiler.outputs.revision }}
           WRITE: ${{ inputs.write }}
         run: |
-          cold=true
+          cold_rust=true
+          cold_python=true
           if [[ -n $CACHE_URI ]]; then
+            bucket_prefix="${CACHE_URI#s3://}"
+            bucket_prefix="${bucket_prefix%/}"
+            bucket="${bucket_prefix%%/*}"
+            prefix="${bucket_prefix#*/}"
+            [[ $prefix == "$bucket_prefix" ]] && prefix="" || prefix="$prefix/"
             auth=()
             [[ $WRITE == true ]] || auth=(--no-sign-request)
-            listing=$(aws s3 ls "${CACHE_URI%/}/kernels/$REVISION/" --region "$AWS_REGION" "${auth[@]}") || true
-            [[ -z $listing ]] || cold=false
+
+            is_warm() {
+              aws s3api head-object --bucket "$bucket" \
+                --key "${prefix}kernels/$REVISION/warm/$1" \
+                --region "$AWS_REGION" "${auth[@]}" >/dev/null 2>&1
+            }
+            is_warm rust && cold_rust=false
+            is_warm python && cold_python=false
           fi
 
           archive=$([[ $WRITE == true && -n $CACHE_URI ]] && echo s3 || echo artifact)
-          printf 'cold=%s\narchive-source=%s\n' "$cold" "$archive" >> "$GITHUB_OUTPUT"
+          printf 'cold-rust=%s\ncold-python=%s\narchive-source=%s\n' \
+            "$cold_rust" "$cold_python" "$archive" >> "$GITHUB_OUTPUT"
 
   rust:
     needs: compiler
@@ -107,7 +121,7 @@ jobs:
       image: ${{ needs.compiler.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     # Budgets: warm allows adding several new kernels; cold compiles every kernel on a compiler bump.
-    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 90 || 30 }}
+    timeout-minutes: ${{ needs.compiler.outputs.cold-rust == 'true' && 90 || 30 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -153,7 +167,7 @@ jobs:
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Archive Rust device tests
         if: inputs.suites
-        timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 75 || 20 }}
+        timeout-minutes: ${{ needs.compiler.outputs.cold-rust == 'true' && 75 || 20 }}
         run: |
           while sleep 30 >/dev/null 2>&1; do echo "building the Rust test archive"; done &
           heartbeat=$!
@@ -199,6 +213,15 @@ jobs:
         uses: ./.github/actions/cache/kernels
         with: {mode: save, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
 
+      - name: Mark Rust kernel store warm
+        if: inputs.suites && inputs.write && env.CACHE_URI != ''
+        env:
+          REVISION: ${{ needs.compiler.outputs.revision }}
+        run: >-
+          uvx --from awscli aws s3 cp /dev/null
+          "${CACHE_URI%/}/kernels/$REVISION/warm/rust"
+          --region "$AWS_REGION" --only-show-errors
+
       - name: Upload Rust test archive to S3
         if: inputs.suites && needs.compiler.outputs.archive-source == 's3'
         run: >-
@@ -222,7 +245,7 @@ jobs:
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     env:
       UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/actions/setup/toolchain/constraints.txt
-    timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 40 || 20 }}
+    timeout-minutes: ${{ needs.compiler.outputs.cold-python == 'true' && 45 || 20 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -262,7 +285,7 @@ jobs:
 
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Build engine wheel
-        timeout-minutes: ${{ needs.compiler.outputs.cold == 'true' && 35 || 15 }}
+        timeout-minutes: ${{ needs.compiler.outputs.cold-python == 'true' && 35 || 15 }}
         env:
           CARGO: cargo-furiosa-opt
           # PyPI takes only manylinux wheels; maturin reads the tag here and verifies glibc 2.34.
@@ -295,6 +318,15 @@ jobs:
         if: ${{ !cancelled() }}
         uses: ./.github/actions/cache/kernels
         with: {mode: save, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
+
+      - name: Mark Python kernel store warm
+        if: inputs.write && env.CACHE_URI != ''
+        env:
+          REVISION: ${{ needs.compiler.outputs.revision }}
+        run: >-
+          uvx --from awscli aws s3 cp /dev/null
+          "${CACHE_URI%/}/kernels/$REVISION/warm/python"
+          --region "$AWS_REGION" --only-show-errors
 
       - name: Upload wheels
         uses: actions/upload-artifact@v4

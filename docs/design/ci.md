@@ -46,7 +46,7 @@ The cost is wall time as an author sees it: until a pull request is green, and u
 
 - **A timeout is a budget, not a safety net.**
   Each job's `timeout-minutes` is its expected time on warm caches, so a slower job fails and raising the number is a reviewed change.
-  The one allowance is a compiler revision whose kernel store is empty, which compiles every kernel.
+  The one allowance is a compiler revision that has not completed a build yet, which compiles every kernel.
 - **A test that needs no chip runs without one.**
   `test / cpu` runs beside `test / npu` on a runner with no device, so a host-only test never waits for chips and a test that opens one there fails at once.
 - **Device tests run in one pass.**

@@ -22,29 +22,29 @@ runs:
         REVISION: ${{ inputs.revision }}
         WRITE: ${{ inputs.write }}
       run: |
-        uri="${CACHE_URI:+${CACHE_URI%/}/kernels/$REVISION/}"
+        uri="${CACHE_URI:+${CACHE_URI%/}/kernels/$REVISION/shared/}"
 
         case "$MODE" in
           restore)
             dir="$RUNNER_TEMP/kernel"
-            echo "FURIOSA_OPT_OUT_DIR=$dir" >> "$GITHUB_ENV"
-            mkdir -p "$dir"
+            mkdir -p "$dir/shared"
 
             if [[ -n $uri ]]; then
               if [[ $WRITE == true ]]; then
-                uvx --from awscli aws s3 sync "$uri" "$dir/" --region "$AWS_REGION" --only-show-errors
-              elif ! uvx --from awscli aws s3 sync "$uri" "$dir/" --region "$AWS_REGION" \
+                uvx --from awscli aws s3 sync "$uri" "$dir/shared/" --region "$AWS_REGION" --only-show-errors
+              elif ! uvx --from awscli aws s3 sync "$uri" "$dir/shared/" --region "$AWS_REGION" \
                   --no-sign-request --only-show-errors > "$RUNNER_TEMP/kernel-sync.log" 2>&1; then
                 cat "$RUNNER_TEMP/kernel-sync.log" >&2
                 grep -qiE 'AccessDenied|Forbidden|\(403\)' "$RUNNER_TEMP/kernel-sync.log"
               fi
             fi
+            echo "FURIOSA_OPT_OUT_DIR=$dir" >> "$GITHUB_ENV"
             ;;
 
           save)
-            [[ $WRITE == true && -n $uri && -d ${FURIOSA_OPT_OUT_DIR:-} ]] || exit 0
-            uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$uri" --region "$AWS_REGION" \
-              --exclude '*.lock' --only-show-errors
+            [[ $WRITE == true && -n $uri && -d ${FURIOSA_OPT_OUT_DIR:-}/shared ]] || exit 0
+            uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/shared/" "$uri" --region "$AWS_REGION" \
+              --exclude '*' --include '*.bin' --only-show-errors
             ;;
 
           *)
