@@ -18,9 +18,11 @@ from .contention_laws import (
 from .decode_laws import (
     ChunkPenalty as ChunkPenalty,
     ChunkTileCost as ChunkTileCost,
+    DmCastPassCost as DmCastPassCost,
     DmSpillCost as DmSpillCost,
     PrefillWindowCost as PrefillWindowCost,
     chunk_tile_cost as chunk_tile_cost,
+    dm_cast_pass_us as dm_cast_pass_us,
     dm_spill_cost as dm_spill_cost,
     prefill_window_cost as prefill_window_cost,
     stationary_chunk_penalties as stationary_chunk_penalties,
@@ -132,10 +134,12 @@ from .step_laws import (
     BranchSeamSpillCost as BranchSeamSpillCost,
     CollectiveSplitCost as CollectiveSplitCost,
     MicrobatchBarrierCost as MicrobatchBarrierCost,
+    RolledChunkPrefixCost as RolledChunkPrefixCost,
     TiledTdmaPipelineCost as TiledTdmaPipelineCost,
     branch_seam_spill_us as branch_seam_spill_us,
     collective_split_us as collective_split_us,
     microbatch_branch_barrier_cost as microbatch_branch_barrier_cost,
+    rolled_chunk_prefix_cost as rolled_chunk_prefix_cost,
     tiled_tdma_pipeline_us as tiled_tdma_pipeline_us,
 )
 from .tile_laws import (

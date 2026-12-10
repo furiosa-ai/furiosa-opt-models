@@ -239,14 +239,20 @@ def sp_collective_us(
     slab_min_rows: int | None = None,
     scatter: bool = True,
     to_hbm: bool = False,
+    same_socket: bool = False,
 ) -> float:
     """Price SP collective under contiguous slab quantization (Q_min) and partial wire dtype."""
     eb = 4.0 if partial_dtype == "f32" else 2.0
     pay = sp_slab_bytes(rows, width, chips, elem_bytes=eb, slab_min_rows=slab_min_rows)
     if pay == 0 or chips < 2:
         return 0.0
-    inn = min(chips, m.pair_chips)
-    us = chip_reduce(m, pay, inn, max(1, chips // inn), scatter=scatter)
+    if same_socket:
+        wire = (1 if scatter else 2) * pay * (chips - 1) / chips
+        start = 2.0 * m.tdma_shuffle_start_us if wire <= 524_288 else 5.0 + 3.0 * m.sync_us
+        us = start + 1.05 * m.pcie_upstream_us_per_mib * wire / 1_048_576.0
+    else:
+        inn = min(chips, m.pair_chips)
+        us = chip_reduce(m, pay, inn, max(1, chips // inn), scatter=scatter)
     return us + m.pdma_hbm_bounce_us if to_hbm else us
 
 

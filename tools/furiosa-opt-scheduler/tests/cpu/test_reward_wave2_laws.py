@@ -308,3 +308,131 @@ def test_sub_dm_bandwidth_guard_register_sub_vs_loadscore_sub_red_to_green() -> 
 
     law = laws.SubDmBandwidthGuard(compute_a_us=16.94, compute_b_us=18.21, register_on_sub=True)
     assert law.cost(iv.lo) <= law.cost(m) <= law.cost(iv.hi)
+
+
+def test_rolled_chunk_prefix_tdma_loop_regression_red_to_green() -> None:
+    """Rolled commit_prefix + 48 split TDMA loops regress +6.64 ms vs static Chunk256."""
+    m = Machine(chips=4)
+    iv = m.interval_pair()
+    red = ratchet.Pair(
+        "rolled_prefix_red",
+        ratchet.Arm("static_chunk256", 97_800.0, 97_800.0),
+        ratchet.Arm("rolled_commit_prefix_48tdma", 104_440.0, 87_800.0),
+        noise=200.0,
+    )
+    assert red.status() == ratchet.RankStatus.FLIPPED
+
+    static_pf = laws.rolled_chunk_prefix_cost(
+        m,
+        1024,
+        compute_tiles=4,
+        tdma_iters=12,
+        static_tdma_iters=12,
+        rolled_prefix_ops=0,
+        dm_store_barrier=False,
+        layers=48,
+        base_us=97_800.0,
+    )
+    rolled_pf = laws.rolled_chunk_prefix_cost(
+        m,
+        1024,
+        compute_tiles=4,
+        tdma_iters=48,
+        static_tdma_iters=12,
+        rolled_prefix_ops=5,
+        dm_store_barrier=True,
+        layers=48,
+        base_us=97_800.0,
+    )
+    assert static_pf.overhead_us == 0.0 and static_pf.recommended_chunk_rows == 256
+    assert rolled_pf.extra_tdma_drains == 36 and rolled_pf.prefer_static_chunk
+    assert 6_400.0 <= rolled_pf.overhead_us <= 6_800.0
+    green = ratchet.Pair(
+        "rolled_prefix_green",
+        ratchet.Arm("static_chunk256", 97_800.0, static_pf.total_us),
+        ratchet.Arm("rolled_commit_prefix_48tdma", 104_440.0, rolled_pf.total_us),
+        noise=200.0,
+    )
+    assert green.status() == ratchet.RankStatus.OK
+
+    rolled_b64 = laws.rolled_chunk_prefix_cost(
+        m,
+        64,
+        compute_tiles=1,
+        tdma_iters=3,
+        static_tdma_iters=3,
+        rolled_prefix_ops=5,
+        dm_store_barrier=True,
+        layers=48,
+        base_us=16_630.0,
+    )
+    assert rolled_b64.recommended_chunk_rows == 64
+    assert 550.0 <= rolled_b64.overhead_us <= 660.0
+
+    lo = laws.rolled_chunk_prefix_cost(
+        iv.lo,
+        1024,
+        compute_tiles=4,
+        tdma_iters=48,
+        static_tdma_iters=12,
+        rolled_prefix_ops=5,
+        dm_store_barrier=True,
+        layers=48,
+    )
+    hi = laws.rolled_chunk_prefix_cost(
+        iv.hi,
+        1024,
+        compute_tiles=4,
+        tdma_iters=48,
+        static_tdma_iters=12,
+        rolled_prefix_ops=5,
+        dm_store_barrier=True,
+        layers=48,
+    )
+    assert lo.overhead_us <= rolled_pf.overhead_us <= hi.overhead_us
+
+
+def test_standalone_dm_f32_to_bf16_cast_and_same_socket_sp_collectives() -> None:
+    """Standalone DM f32->bf16 cast adds 14..17 us/site while same-socket RS_bf16 halves PCIe."""
+    m = Machine(chips=4)
+    iv = m.interval_pair()
+    fused = laws.dm_cast_pass_us(m, 64, 2560, fused_epilogue=True, sites=36, base_us=45_580.0)
+    standalone_b1 = laws.dm_cast_pass_us(m, 1, 2560, fused_epilogue=False, sites=36)
+    standalone_b64 = laws.dm_cast_pass_us(
+        m, 64, 2560, fused_epilogue=False, sites=36, base_us=45_580.0
+    )
+    assert not fused.prefer_fused and fused.per_site_us == 0.0
+    assert standalone_b1.prefer_fused and 13.0 <= standalone_b1.per_site_us <= 15.0
+    assert 480.0 <= standalone_b1.total_us <= 520.0
+    assert 15.5 <= standalone_b64.per_site_us <= 17.5
+    assert 570.0 <= (standalone_b64.total_us - 45_580.0) <= 630.0
+    assert (
+        laws.dm_cast_pass_us(iv.lo, 64, 2560, fused_epilogue=False, sites=36).total_us
+        <= standalone_b64.total_us - 45_580.0
+        <= laws.dm_cast_pass_us(iv.hi, 64, 2560, fused_epilogue=False, sites=36).total_us
+    )
+
+    rs_bf16 = laws.sp_collective_us(
+        m, 1024, 2560, 4, partial_dtype="bf16", slab_min_rows=8, same_socket=True
+    )
+    rs_f32 = laws.sp_collective_us(
+        m, 1024, 2560, 4, partial_dtype="f32", slab_min_rows=8, same_socket=True
+    )
+    rs_q2_b1 = laws.sp_collective_us(
+        m, 1, 2560, 4, partial_dtype="bf16", slab_min_rows=8, same_socket=True
+    )
+    rs_q8_b1 = laws.sp_collective_us(
+        m, 1, 2560, 4, partial_dtype="f32", slab_min_rows=32, same_socket=True
+    )
+    assert 93.0 <= rs_bf16 <= 103.0 and 180.0 <= rs_f32 <= 196.0
+    assert 1.85 <= (rs_f32 / rs_bf16) <= 2.05
+    assert 2.2 <= rs_q2_b1 <= 3.4 and rs_q2_b1 < rs_q8_b1
+    assert (
+        laws.sp_collective_us(
+            iv.lo, 1024, 2560, 4, partial_dtype="bf16", slab_min_rows=8, same_socket=True
+        )
+        <= rs_bf16
+        <= laws.sp_collective_us(
+            iv.hi, 1024, 2560, 4, partial_dtype="bf16", slab_min_rows=8, same_socket=True
+        )
+    )

@@ -262,6 +262,38 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).total_us
             ),
         )
+    if law == "sp_collective":
+        return eval_interval(
+            m,
+            lambda x: laws.sp_collective_us(
+                x,
+                int(params["rows"]),
+                int(params["width"]),
+                int(params["chips"]),
+                partial_dtype="f32"
+                if str(params.get("partial_dtype", "bf16")) == "f32"
+                else "bf16",
+                slab_min_rows=int(params["slab_min_rows"]) if "slab_min_rows" in params else None,
+                scatter=bool(params.get("scatter", True)),
+                to_hbm=bool(params.get("to_hbm", False)),
+                same_socket=bool(params.get("same_socket", False)),
+            ),
+        )
+    if law == "dm_cast_pass":
+        return eval_interval(
+            m,
+            lambda x: (
+                laws.dm_cast_pass_us(
+                    x,
+                    int(params["rows"]),
+                    int(params["cols"]),
+                    fused_epilogue=bool(params.get("fused_epilogue", False)),
+                    min_prefix_rows=int(params.get("min_prefix_rows", 128)),
+                    sites=int(params.get("sites", 1)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -451,6 +483,38 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     overlap_work_us=float(params.get("overlap_work_us", 0.0)),
                     prefix_credit_us=float(params.get("prefix_credit_us", 0.0)),
                     layers=int(params.get("layers", 1)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "rolled_chunk_prefix":
+        return eval_interval(
+            m,
+            lambda x: (
+                laws.rolled_chunk_prefix_cost(
+                    x,
+                    int(params["live_rows"]),
+                    compute_tiles=int(params.get("compute_tiles", 1)),
+                    tdma_iters=int(params.get("tdma_iters", 1)),
+                    static_tdma_iters=int(params.get("static_tdma_iters", 1)),
+                    rolled_prefix_ops=int(params.get("rolled_prefix_ops", 0)),
+                    dm_store_barrier=bool(params.get("dm_store_barrier", False)),
+                    layers=int(params.get("layers", 1)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "dm_cast_pass":
+        return eval_interval(
+            m,
+            lambda x: (
+                laws.dm_cast_pass_us(
+                    x,
+                    int(params["rows"]),
+                    int(params["cols"]),
+                    fused_epilogue=bool(params.get("fused_epilogue", False)),
+                    min_prefix_rows=int(params.get("min_prefix_rows", 128)),
+                    sites=int(params.get("sites", 1)),
                     base_us=float(params.get("base_us", 0.0)),
                 ).total_us
             ),
@@ -889,6 +953,40 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             trips=int(params.get("trips", 1)),
             base_us=float(params.get("base_us", 0.0)),
         ).cost(m)
+    if law == "rolled_chunk_prefix":
+        return laws.rolled_chunk_prefix_cost(
+            m,
+            int(params["live_rows"]),
+            compute_tiles=int(params.get("compute_tiles", 1)),
+            tdma_iters=int(params.get("tdma_iters", 1)),
+            static_tdma_iters=int(params.get("static_tdma_iters", 1)),
+            rolled_prefix_ops=int(params.get("rolled_prefix_ops", 0)),
+            dm_store_barrier=bool(params.get("dm_store_barrier", False)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "sp_collective":
+        return int(params.get("sites", 1)) * laws.sp_collective_us(
+            m,
+            int(params["rows"]),
+            int(params["width"]),
+            int(params["chips"]),
+            partial_dtype="f32" if str(params.get("partial_dtype", "bf16")) == "f32" else "bf16",
+            slab_min_rows=int(params["slab_min_rows"]) if "slab_min_rows" in params else None,
+            scatter=bool(params.get("scatter", True)),
+            to_hbm=bool(params.get("to_hbm", False)),
+            same_socket=bool(params.get("same_socket", False)),
+        )
+    if law == "dm_cast_pass":
+        return laws.dm_cast_pass_us(
+            m,
+            int(params["rows"]),
+            int(params["cols"]),
+            fused_epilogue=bool(params.get("fused_epilogue", False)),
+            min_prefix_rows=int(params.get("min_prefix_rows", 128)),
+            sites=int(params.get("sites", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -1068,12 +1166,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 32 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 33
+    assert len(spans) == 36 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 35
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 69
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 74
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

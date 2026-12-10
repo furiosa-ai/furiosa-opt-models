@@ -42,6 +42,17 @@ class TiledTdmaPipelineCost(NamedTuple):
     prefer_hoisted: bool
 
 
+class RolledChunkPrefixCost(NamedTuple):
+    extra_tdma_drains: int
+    tdma_drain_us: float
+    prefix_loop_us: float
+    dm_barrier_us: float
+    overhead_us: float
+    total_us: float
+    prefer_static_chunk: bool
+    recommended_chunk_rows: int
+
+
 def collective_split_us(
     m: Machine,
     payload_bytes: int,
@@ -193,4 +204,46 @@ def tiled_tdma_pipeline_us(
         inter_tot,
         0.0 if hoist_shuffles else layers * gap_l,
         hoist_tot < inter_tot,
+    )
+
+
+def rolled_chunk_prefix_cost(
+    m: Machine,
+    live_rows: int,
+    *,
+    compute_tiles: int = 1,
+    tdma_iters: int = 1,
+    static_tdma_iters: int = 1,
+    rolled_prefix_ops: int = 0,
+    dm_store_barrier: bool = False,
+    layers: int = 1,
+    base_us: float = 0.0,
+) -> RolledChunkPrefixCost:
+    """Price rolled dynamic-prefix loops and split TDMA drains vs static chunk tiers."""
+    require_nonneg(
+        live_rows,
+        compute_tiles - 1,
+        tdma_iters,
+        static_tdma_iters,
+        rolled_prefix_ops,
+        layers - 1,
+        base_us,
+    )
+    extra_drains = max(0, tdma_iters - static_tdma_iters)
+    tdma_l = extra_drains * m.loop_barrier_drain_us
+    prefix_l = rolled_prefix_ops * compute_tiles * m.micro_tile_loop_overhead_us
+    barrier_l = (
+        (m.if_branch_dma_drain_us if compute_tiles > 1 else m.sync_us) if dm_store_barrier else 0.0
+    )
+    oh_l = tdma_l + prefix_l + barrier_l
+    rec_chunk = 64 if live_rows <= 128 else 256
+    return RolledChunkPrefixCost(
+        extra_drains,
+        layers * tdma_l,
+        layers * prefix_l,
+        layers * barrier_l,
+        layers * oh_l,
+        base_us + layers * oh_l,
+        oh_l > 0.0,
+        rec_chunk,
     )

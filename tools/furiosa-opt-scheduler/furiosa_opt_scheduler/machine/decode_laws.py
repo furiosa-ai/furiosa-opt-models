@@ -45,6 +45,14 @@ class PrefillWindowCost(NamedTuple):
     prefer_multi: bool
 
 
+class DmCastPassCost(NamedTuple):
+    launch_us: float
+    work_us: float
+    per_site_us: float
+    total_us: float
+    prefer_fused: bool
+
+
 def dm_spill_cost(m: Machine, live_bytes: int, *, active_slices: int = 512) -> DmSpillCost:
     """Price HBM evict/reload spill when stationary per-slice DM exceeds m.dm_slice_bytes."""
     require_nonneg(live_bytes, active_slices - 1)
@@ -135,6 +143,28 @@ def prefill_window_cost(
     multi_u = shared_gather + merge_u
     saved_u = max(0.0, single_u - multi_u)
     return PrefillWindowCost(wins, single_u, multi_u, merge_u, saved_u, multi_u < single_u)
+
+
+def dm_cast_pass_us(
+    m: Machine,
+    rows: int,
+    cols: int,
+    *,
+    fused_epilogue: bool = False,
+    min_prefix_rows: int = 128,
+    sites: int = 1,
+    base_us: float = 0.0,
+) -> DmCastPassCost:
+    """Price standalone DM f32->bf16 prefix cast pass vs zero-tax fused producer epilogue."""
+    require_nonneg(rows, cols, min_prefix_rows - 1, sites - 1, base_us)
+    if fused_epilogue or rows == 0 or cols == 0:
+        return DmCastPassCost(0.0, 0.0, 0.0, base_us, False)
+    launch_u = m.if_branch_dma_drain_us + m.core_sync_us + 4.0 * m.dm_prefix_ctrl_us
+    ve_u = (max(rows, min_prefix_rows) * cols) / (m.slices_per_chip * 1000.0 * m.main_values_ns)
+    ctrl_u = (rows / 64.0) * (m.micro_tile_loop_overhead_us + m.dm_prefix_ctrl_us)
+    work_u = ve_u + ctrl_u
+    site_u = launch_u + work_u
+    return DmCastPassCost(launch_u, work_u, site_u, base_us + sites * site_u, True)
 
 
 @dataclass(frozen=True, slots=True)
