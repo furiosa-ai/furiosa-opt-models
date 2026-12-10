@@ -13,11 +13,15 @@ use crate::{
         parallel::{Parallel, Part, Shard},
     },
 };
+pub use alltoall::AllToAll;
 use furiosa_opt_std::prelude::*;
 pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};
+pub use scatter::ReduceScatter;
 
+mod alltoall;
 mod gather;
 pub mod prefix;
+mod scatter;
 
 /// Payload size at which cross-chip transfers switch from TDMA to PDMA over PCIe (2 MiB).
 pub(crate) const PCIE_THRESHOLD: usize = 2 * 1024 * 1024;
