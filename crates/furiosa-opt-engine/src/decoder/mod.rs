@@ -17,6 +17,8 @@
 //!   the rows' positions, cache slots, attention work and selected rows, and the launch writes the
 //!   selected rows' outputs in kept order.
 
+pub mod packing;
+
 mod adapters;
 mod batch;
 mod cache;

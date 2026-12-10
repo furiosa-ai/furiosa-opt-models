@@ -22,7 +22,7 @@ use pyo3_stub_gen::derive::{
     gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pyclass_enum, gen_stub_pymethods,
 };
 use pyo3_stub_gen::{PyStubType, TypeInfo};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 /// Adds the request and cache classes to `module`.
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -65,7 +65,7 @@ pub(super) fn forward(
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let rows = py.detach(|| {
-        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut shared = context.lock();
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(model.forward(device, &cache.inner, &requests, &adapters))
     })?;
@@ -501,7 +501,7 @@ impl Adapter {
     #[new]
     fn new(py: Python<'_>, spec: &AdapterSpec, checkpoint: &Checkpoint) -> Result<Self, Error> {
         let inner = py.detach(|| {
-            let mut context = spec.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut context = spec.context.lock();
             (spec.load)(&checkpoint.0, &mut context.device)
         })?;
         Ok(Self {
