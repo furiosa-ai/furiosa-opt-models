@@ -1,6 +1,6 @@
 //! Expanding `[Rows, Hidden]` BF16 rows into `[Rows, Streams, Hidden]` across chips.
 
-use super::{RowsHbm, StreamsHbm, TileHeight};
+use super::{PrefixRows, RowsHbm, StreamsHbm, TileHeight};
 use crate::Op;
 use crate::load::Load;
 use crate::tensor::live::Live;
@@ -121,11 +121,44 @@ impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
         device: &mut Device,
         (rows, count): (&RowsHbm<Chips, Rows, Hidden>, &Value<Chips>),
     ) -> Self::Output {
-        let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
-        if tiles == const { Rows::SIZE / TileHeight::<Rows>::SIZE } {
-            self.forward(device, rows)
+        let live = count.extent::<m![Rows]>();
+        if const { Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(8) } && live <= 8 {
+            type Pr = Symbol<PrefixRows<8>>;
+            let mut output: StreamsHbm<Chips, Rows, Streams, Hidden> = HbmTensor::new();
+            #[unroll]
+            for stream in 0..Streams::SIZE {
+                rows.view()
+                    .tile::<m![Rows / ({ Pr })], 1, m![
+                        Rows / ({ Pr }) = 1 # (Rows / ({ Pr })),
+                        Rows % ({ Pr }),
+                        Hidden
+                    ]>(0)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        output
+                            .view_mut()
+                            .tile::<m![Rows / ({ Pr })], 1, m![
+                                Rows / ({ Pr }) = 1 #{!} (Rows / ({ Pr })),
+                                Rows % ({ Pr }),
+                                Streams,
+                                Hidden
+                            ]>(0)
+                            .tile::<m![Streams], 1, m![
+                                Rows / ({ Pr }) = 1 #{!} (Rows / ({ Pr })),
+                                Rows % ({ Pr }),
+                                Streams = 1 #{!} Streams,
+                                Hidden
+                            ]>(stream),
+                    );
+            }
+            output
         } else {
-            Self::tiled(device, rows, tiles)
+            let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
+            if tiles == const { Rows::SIZE / TileHeight::<Rows>::SIZE } {
+                self.forward(device, rows)
+            } else {
+                Self::tiled(device, rows, tiles)
+            }
         }
     }
 }

@@ -11,6 +11,7 @@ use crate::{
     tensor::{
         live::Live,
         parallel::{Parallel, Part, Shard},
+        scalar::Value,
     },
 };
 pub use alltoall::AllToAll;
@@ -117,7 +118,57 @@ impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
     }
 }
 
+#[derive(Clone, Debug)]
+struct PrefixRows<const P: usize>;
+
+impl<const P: usize> AxisName for PrefixRows<P> {
+    const NAME: Ident = Ident::new("CollectivePrefixRows");
+    const SIZE: usize = P;
+}
+
+impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
+    Op<(HbmTensor<D, ChipMap<N>, m![R, W]>, &Value<ChipMap<N>>)> for AllReduce<Parallel<N>>
+{
+    type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, count): (HbmTensor<D, ChipMap<N>, m![R, W]>, &Value<ChipMap<N>>),
+    ) -> Self::Output {
+        let live = count.extent::<m![R]>();
+        if const { R::SIZE > 8 && R::SIZE.is_multiple_of(8) } && live <= 8 {
+            self.reduce_prefix::<D, R, W, 8>(device, input)
+        } else if const { R::SIZE > 64 && R::SIZE.is_multiple_of(64) } && live <= 64 {
+            self.reduce_prefix::<D, R, W, 64>(device, input)
+        } else {
+            self.forward(device, input)
+        }
+    }
+}
+
 impl<const N: usize> AllReduce<Parallel<N>> {
+    fn reduce_prefix<D: OutputScalar, R: AxisName, W: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        mut input: HbmTensor<D, ChipMap<N>, m![R, W]>,
+    ) -> HbmTensor<D, ChipMap<N>, m![R, W]> {
+        type Pr<const P: usize> = Symbol<PrefixRows<P>>;
+        let mut slice: HbmTensor<D, ChipMap<N>, m![{ Pr<P> }, W]> = HbmTensor::new();
+        // SAFETY: padded outer `R` selects the first `P` contiguous rows.
+        let src = unsafe { input.view().reshape::<ChipMap<N>, m![{ Pr<P> } # R, W]>() };
+        src.to_hbm_view(&mut device.tdma, slice.view_mut());
+        let reduced = self.forward(device, slice);
+        // SAFETY: padded outer `R` targets the first `P` contiguous rows in place.
+        let dst = unsafe {
+            input
+                .view_mut()
+                .reshape::<ChipMap<N>, m![{ Pr<P> } # R, W]>()
+        };
+        reduced.view().to_hbm_view(&mut device.tdma, dst);
+        input
+    }
+
     /// Each chip's partner in each round: round `r` pairs the chips whose indices differ in bit
     /// `r`. The first `rounds(N)` of the `N` rows are the rounds.
     const fn partners() -> [[usize; N]; N] {

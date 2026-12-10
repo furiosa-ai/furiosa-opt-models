@@ -137,6 +137,14 @@ pub struct RouteDispatch<
     shape: PhantomData<fn() -> (LocalExperts, Chips)>,
 }
 
+#[derive(Clone, Debug)]
+struct PrefixRows<const P: usize>;
+
+impl<const P: usize> AxisName for PrefixRows<P> {
+    const NAME: Ident = Ident::new("DispatchPrefixRows");
+    const SIZE: usize = P;
+}
+
 impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
     RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
 {
@@ -149,7 +157,520 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
         }
     }
 
+    fn dispatch_prefix<Rows: AxisName, TopK: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        routes: &Routes<Rows, TopK, Chips>,
+        live_rows: usize,
+        live_hbm: Option<&Value<Chips>>,
+    ) -> Compaction<LocalExperts, Rows, TopK, Chips>
+    where
+        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+        LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+    {
+        type Pr<const P: usize> = Symbol<PrefixRows<P>>;
+        let mut s_ids: HbmTensor<i32, Chips, m![{ Pr<P> }, TopK, Lane]> = HbmTensor::new();
+        let mut s_wts: HbmTensor<f32, Chips, m![{ Pr<P> }, TopK, Lane]> = HbmTensor::new();
+        // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM.
+        let small_routes: Routes<PrefixRows<P>, TopK, Chips> = unsafe {
+            routes
+                .indices
+                .view()
+                .reshape::<Chips, m![{ Pr<P> } # Rows, TopK, Lane]>()
+                .to_hbm_view(&mut device.tdma, s_ids.view_mut());
+            routes
+                .weights
+                .view()
+                .reshape::<Chips, m![{ Pr<P> } # Rows, TopK, Lane]>()
+                .to_hbm_view(&mut device.tdma, s_wts.view_mut());
+            Routes::new(s_ids.reshape(), s_wts.reshape())
+        };
+        let mut row_weights = HbmTensor::<f32, Chips, m![LocalExperts, Rows, 1 # 2]>::new();
+        let (counts, offsets, active_count, active_experts) = self
+            .dispatch_core::<PrefixRows<P>, TopK, _>(
+                device,
+                &small_routes,
+                live_rows,
+                live_hbm,
+                |device, wt| {
+                    // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in DM and HBM.
+                    unsafe {
+                        wt.view()
+                            .reshape::<Chips, Cluster, m![LocalExperts # ({ Sp<LocalExperts> })], m![{ Pr<P> }, Lane]>()
+                            .to_hbm_view(
+                                &mut device.tdma,
+                                row_weights
+                                    .view_mut()
+                                    .reshape::<Chips, m![LocalExperts, { Pr<P> } # Rows, Lane]>(),
+                            );
+                    }
+                },
+            );
+        Compaction {
+            counts,
+            offsets,
+            gather_indices: HbmTensor::new(),
+            combine_weights: HbmTensor::new(),
+            active_count,
+            active_experts,
+            row_weights,
+            direct_indices: HbmTensor::new(),
+            direct_weights: HbmTensor::new(),
+        }
+    }
+
+    fn dispatch_core<Rows: AxisName, TopK: AxisName, StoreWt>(
+        &self,
+        device: &mut Device,
+        routes: &Routes<Rows, TopK, Chips>,
+        live_rows: usize,
+        live_hbm: Option<&Value<Chips>>,
+        store_wt: StoreWt,
+    ) -> (
+        ExpertCounts<i32, LocalExperts, Chips>,
+        ExpertCounts<i32, LocalExperts, Chips>,
+        Value<Chips>,
+        ExpertCounts<i32, LocalExperts, Chips>,
+    )
+    where
+        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+        LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+        StoreWt: FnOnce(&mut Device, &RowTable<f32, LocalExperts, Rows, Chips>),
+    {
+        let mut counts = HbmTensor::<i32, Chips, m![LocalExperts, 1 # 2]>::new();
+        let offsets = HbmTensor::<i32, Chips, m![LocalExperts, 1 # 2]>::new();
+        let mut active_count = Value::<Chips>::new();
+        let mut active_experts = HbmTensor::<i32, Chips, m![LocalExperts, 1 # 2]>::new();
+
+        let first_dm: DmTensor<
+            i32,
+            Chips,
+            Cluster,
+            m![LocalExperts # ({ Sp<LocalExperts> })],
+            m![1 # 8],
+        > = self.first.borrow().to_dm(&mut device.tdma);
+        let first_vrf = scalar::register(device, &first_dm);
+
+        let local_dm: ExpertLane<i32, LocalExperts, Chips> =
+            load_pairs_dm(device, self.local_ids.borrow());
+        let target_dm: ExpertSlice<i32, LocalExperts, Chips> = device
+            .main
+            .begin(local_dm.view())
+            .fetch::<m![1], m![1 # 2]>()
+            .collect::<m![1], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::AddFxp, &first_vrf)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let target_vrf: ExpertOp<i32, LocalExperts, Chips> = device
+            .sub
+            .begin(target_dm.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .to_vrf();
+
+        let ids_dm: AllChoices<i32, LocalExperts, Rows, TopK, Chips> =
+            load_routes_broadcast_dm(device, &routes.indices);
+        let wts_dm: AllChoices<f32, LocalExperts, Rows, TopK, Chips> =
+            load_routes_broadcast_dm(device, &routes.weights);
+
+        type CView<R, K> =
+            m![R / ({ Mc<R, K> }) = 1 # (R / ({ Mc<R, K> })), R % ({ Mc<R, K> }), K, 1 # 2];
+        type RMut<R, K> =
+            m![R / ({ Mc<R, K> }) = 1 #{!} (R / ({ Mc<R, K> })), R % ({ Mc<R, K> }), 1 # 2];
+        let mut hit_raw: RowTable<i32, LocalExperts, Rows, Chips> = DmTensor::new();
+        let mut wt_raw: RowTable<f32, LocalExperts, Rows, Chips> = DmTensor::new();
+        #[unroll]
+        for chunk in 0..(Rows::SIZE / MatchChunk::<Rows, TopK>::SIZE) {
+            let ids_chunk = ids_dm
+                .view()
+                .tile::<m![Rows / ({ Mc<Rows, TopK> })], 1, CView<Rows, TopK>>(chunk);
+            let wts_chunk = wts_dm
+                .view()
+                .tile::<m![Rows / ({ Mc<Rows, TopK> })], 1, CView<Rows, TopK>>(chunk);
+            let wts_vrf: ChunkChoiceOp<f32, LocalExperts, Rows, TopK, Chips> = device
+                .sub
+                .begin(wts_chunk)
+                .fetch::<m![Rows % ({ Mc<Rows, TopK> }), TopK], m![1 # 2]>()
+                .collect::<m![Rows % ({ Mc<Rows, TopK> }), TopK], m![1 # 8]>()
+                .to_vrf();
+            let diff: ChunkChoices<i32, LocalExperts, Rows, TopK, Chips> = device
+                .main
+                .begin(ids_chunk)
+                .fetch::<m![Rows % ({ Mc<Rows, TopK> }), TopK], m![1 # 2]>()
+                .collect::<m![Rows % ({ Mc<Rows, TopK> }), TopK], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::SubFxpSat, &target_vrf)
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit();
+            device
+                .main
+                .begin(diff.view())
+                .fetch::<m![Rows % ({ Mc<Rows, TopK> }), TopK], m![1 # 2]>()
+                .collect::<m![Rows % ({ Mc<Rows, TopK> }), TopK], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Equal(0),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]))
+                .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                .vector_logic(LogicBinaryOpI32::BitOr, Branched::imm(MATCHED, 1))
+                .vector_narrow_trim::<m![1 # 4]>()
+                .vector_intra_slice_reduce::<TopK, m![Rows % ({ Mc<Rows, TopK> })], m![1 # 4]>(
+                    IntraSliceReduceOpI32::AddSat,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit_view(
+                    hit_raw
+                        .view_mut()
+                        .tile::<m![Rows / ({ Mc<Rows, TopK> })], 1, RMut<Rows, TopK>>(chunk),
+                );
+            device
+                .main
+                .begin(diff.view())
+                .fetch::<m![Rows % ({ Mc<Rows, TopK> }), TopK], m![1 # 2]>()
+                .collect::<m![Rows % ({ Mc<Rows, TopK> }), TopK], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Equal(0),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]))
+                .vector_reinterpret::<f32>()
+                .vector_logic(LogicBinaryOpF32::BitAnd, 0.0_f32)
+                .vector_logic(LogicBinaryOpF32::BitOr, Branched::rf(MATCHED, &wts_vrf))
+                .vector_narrow_trim::<m![1 # 4]>()
+                .vector_intra_slice_reduce::<TopK, m![Rows % ({ Mc<Rows, TopK> })], m![1 # 4]>(
+                    IntraSliceReduceOpF32::Add,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit_view(
+                    wt_raw
+                        .view_mut()
+                        .tile::<m![Rows / ({ Mc<Rows, TopK> })], 1, RMut<Rows, TopK>>(chunk),
+                );
+        }
+
+        let (hit, wt) = if let Some(count) = live_hbm {
+            if live_rows == Rows::SIZE {
+                (hit_raw, wt_raw)
+            } else {
+                let row_ids = build_iota::<Rows, m![LocalExperts # ({ Sp<LocalExperts> })], Chips>(
+                    device, &hit_raw,
+                );
+                let live_hbm_pkt: HbmTensor<i32, Chips, m![1 # 8]> = count.to_hbm(&mut device.tdma);
+                let live_dm: ExpertSlice<i32, LocalExperts, Chips> =
+                    live_hbm_pkt.to_dm(&mut device.tdma);
+                let live_vrf = scalar::register(device, &live_dm);
+                let row_diff: RowTable<i32, LocalExperts, Rows, Chips> = device
+                    .main
+                    .begin(row_ids.view())
+                    .fetch::<m![Rows], m![1 # 2]>()
+                    .collect::<m![Rows], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::SubFxpSat, &live_vrf)
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit();
+                let valid_mask: RowTable<i32, LocalExperts, Rows, Chips> = device
+                    .main
+                    .begin(row_diff.view())
+                    .fetch::<m![Rows], m![1 # 2]>()
+                    .collect::<m![Rows], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Comparison([
+                        Cmp::Less(0),
+                        Cmp::False,
+                        Cmp::False,
+                        Cmp::False,
+                    ]))
+                    .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                    .vector_logic(LogicBinaryOpI32::BitOr, Branched::imm(MATCHED, -1))
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit();
+                let valid_vrf: VrfTensor<
+                    i32,
+                    Chips,
+                    Cluster,
+                    m![LocalExperts # ({ Sp<LocalExperts> })],
+                    m![Rows, 1 # 8],
+                > = device
+                    .sub
+                    .begin(valid_mask.view())
+                    .fetch::<m![Rows], m![1 # 2]>()
+                    .collect::<m![Rows], m![1 # 8]>()
+                    .to_vrf();
+                let masked_hit: RowTable<i32, LocalExperts, Rows, Chips> = device
+                    .main
+                    .begin(hit_raw.view())
+                    .fetch::<m![Rows], m![1 # 2]>()
+                    .collect::<m![Rows], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_logic(LogicBinaryOpI32::BitAnd, &valid_vrf)
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit();
+                let masked_wt: RowTable<f32, LocalExperts, Rows, Chips> = device
+                    .main
+                    .begin(wt_raw.view())
+                    .fetch::<m![Rows], m![1 # 2]>()
+                    .collect::<m![Rows], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_reinterpret::<i32>()
+                    .vector_logic(LogicBinaryOpI32::BitAnd, &valid_vrf)
+                    .vector_reinterpret::<f32>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit();
+                (masked_hit, masked_wt)
+            }
+        } else {
+            (hit_raw, wt_raw)
+        };
+
+        store_wt(device, &wt);
+
+        let counts_dm: ExpertSlice<i32, LocalExperts, Chips> = device
+            .main
+            .begin(hit.view())
+            .fetch::<m![Rows], m![1 # 2]>()
+            .collect::<m![Rows], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_intra_slice_reduce::<Rows, m![1], m![1 # 4]>(IntraSliceReduceOpI32::AddSat)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let counts_pair: ExpertLane<i32, LocalExperts, Chips> = device
+            .main
+            .begin(counts_dm.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_final()
+            .commit_trim::<m![1 # 2]>()
+            .commit();
+        store_pairs_hbm(device, &counts_pair, &mut counts);
+
+        let active_sum: DmTensor<i32, Chips, Cluster, m![1 # ({ Sp<LocalExperts> })], m![1 # 2]> =
+            device
+                .main
+                .begin(counts_dm.view())
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Greater(0),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]))
+                .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                .vector_logic(LogicBinaryOpI32::BitOr, Branched::imm(MATCHED, 1))
+                .vector_inter_slice_reduce::<m![1 # ({ Sp<LocalExperts> })], m![1]>(
+                    InterSliceReduceOpI32::AddSat,
+                )
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit();
+        let active_hbm: HbmTensor<i32, Chips, m![1 # 2]> = active_sum.to_hbm(&mut device.tdma);
+        active_hbm
+            .view()
+            .to_hbm_view(&mut device.tdma, active_count.view_mut());
+        let num_active = active_count.extent::<m![LocalExperts]>();
+
+        let counts_vec: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 2]> = {
+            // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM and DM.
+            let dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, Lane]> = unsafe {
+                counts
+                    .view()
+                    .reshape::<Chips, m![LocalExperts, Lane]>()
+                    .to_dm(&mut device.tdma)
+            };
+            // SAFETY: Inverse of the contiguous pair reshape above.
+            unsafe { dm.reshape() }
+        };
+        let ids_vec: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 2]> = {
+            // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM and DM.
+            let dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, Lane]> = unsafe {
+                self.local_ids
+                    .borrow()
+                    .view()
+                    .reshape::<Chips, m![LocalExperts, Lane]>()
+                    .to_dm(&mut device.tdma)
+            };
+            // SAFETY: Inverse of the contiguous pair reshape above.
+            unsafe { dm.reshape() }
+        };
+        let ids_vec_vrf: VrfTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 8]> =
+            device
+                .sub
+                .begin(ids_vec.view())
+                .fetch::<m![LocalExperts], m![1 # 2]>()
+                .collect::<m![LocalExperts], m![1 # 8]>()
+                .to_vrf();
+        let not_matched = TagGuard::matches([BitReq::Zero, Ignore, Ignore, Ignore]);
+        let mut eligible: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 2]> =
+            device
+                .main
+                .begin(counts_vec.view())
+                .fetch::<m![LocalExperts], m![1 # 2]>()
+                .collect::<m![LocalExperts], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Greater(0),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]))
+                .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                .vector_logic(
+                    LogicBinaryOpI32::BitOr,
+                    Branched::imm(not_matched, LocalExperts::SIZE as i32),
+                )
+                .vector_fxp(FxpBinaryOp::AddFxp, &ids_vec_vrf)
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit();
+        let mut active_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 2]> =
+            DmTensor::new();
+        for slot in 0..num_active {
+            let best: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 8]> = device
+                .main
+                .begin(eligible.view())
+                .fetch::<m![LocalExperts], m![1 # 2]>()
+                .collect::<m![LocalExperts], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_trim::<m![1 # 4]>()
+                .vector_intra_slice_reduce::<LocalExperts, m![1], m![1 # 4]>(
+                    IntraSliceReduceOpI32::Min,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            device
+                .main
+                .begin(best.view())
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit_view(
+                    active_dm
+                        .view_mut()
+                        .tile::<m![LocalExperts], 1, m![LocalExperts = 1 #{!} (LocalExperts), 1 # 2]>(
+                            slot,
+                        ),
+                );
+            let best_vrf: VrfTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 8]> = device
+                .sub
+                .begin(best.view())
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
+                .to_vrf();
+            let diff: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 2]> = device
+                .main
+                .begin(eligible.view())
+                .fetch::<m![LocalExperts], m![1 # 2]>()
+                .collect::<m![LocalExperts], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::SubFxpSat, &best_vrf)
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit();
+            let prev_vrf: VrfTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 8]> =
+                device
+                    .sub
+                    .begin(eligible.view())
+                    .fetch::<m![LocalExperts], m![1 # 2]>()
+                    .collect::<m![LocalExperts], m![1 # 8]>()
+                    .to_vrf();
+            eligible = device
+                .main
+                .begin(diff.view())
+                .fetch::<m![LocalExperts], m![1 # 2]>()
+                .collect::<m![LocalExperts], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Equal(0),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]))
+                .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                .vector_logic(
+                    LogicBinaryOpI32::BitOr,
+                    Branched::imm(MATCHED, LocalExperts::SIZE as i32).rf(not_matched, &prev_vrf),
+                )
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit();
+        }
+        // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in DM and HBM.
+        unsafe {
+            active_dm
+                .view()
+                .reshape::<Chips, Cluster, m![1 # 256], m![LocalExperts, Lane]>()
+                .to_hbm_view(
+                    &mut device.tdma,
+                    active_experts
+                        .view_mut()
+                        .reshape::<Chips, m![LocalExperts, Lane]>(),
+                );
+        }
+        (counts, offsets, active_count, active_experts)
+    }
+
     fn dispatch<Rows: AxisName, TopK: AxisName>(
+        &self,
+        device: &mut Device,
+        routes: &Routes<Rows, TopK, Chips>,
+        live_rows: usize,
+        live_hbm: Option<&Value<Chips>>,
+    ) -> Compaction<LocalExperts, Rows, TopK, Chips>
+    where
+        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+        LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+    {
+        if const { !PACK_SLOTS && Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(8) }
+            && live_rows > 0
+            && live_rows <= 8
+        {
+            self.dispatch_prefix::<Rows, TopK, 8>(device, routes, live_rows, live_hbm)
+        } else if const { !PACK_SLOTS && Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64) }
+            && live_rows > 0
+            && live_rows <= 64
+        {
+            self.dispatch_prefix::<Rows, TopK, 64>(device, routes, live_rows, live_hbm)
+        } else {
+            self.dispatch_full(device, routes, live_rows, live_hbm)
+        }
+    }
+
+    fn dispatch_full<Rows: AxisName, TopK: AxisName>(
         &self,
         device: &mut Device,
         routes: &Routes<Rows, TopK, Chips>,
@@ -854,12 +1375,18 @@ fn load_routes_broadcast_dm<
     src: &RouteSlots<D, Rows, TopK, Chips>,
 ) -> AllChoices<D, LocalExperts, Rows, TopK, Chips> {
     // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM and DM.
-    let dm: DmTensor<D, Chips, Cluster, m![{ Sp<LocalExperts> }], m![Rows, TopK, Lane]> = unsafe {
+    let dm: DmTensor<
+        D,
+        Chips,
+        Cluster,
+        m![LocalExperts # ({ Sp<LocalExperts> })],
+        m![Rows, TopK, Lane],
+    > = unsafe {
         src.view()
             .reshape::<Chips, m![Rows, TopK, Lane]>()
             .to_dm(&mut device.tdma)
     };
-    // SAFETY: Every slice holds all `[Rows, TopK]` slots; relabel slice axis and restore `1 # 2`.
+    // SAFETY: Inverse of the contiguous pair reshape above.
     unsafe { dm.reshape() }
 }
 

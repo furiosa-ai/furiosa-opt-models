@@ -8,7 +8,7 @@ use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::linear::rows::{Half, RowDm};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::{Dm, residency::Residency};
-use crate::tensor::{axis::Single, live::Live, scalar};
+use crate::tensor::{axis::Single, live::Live, scalar, scalar::Value};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::stage::{Standalone, VeOrder::IntraFirst, Way::Way4};
@@ -390,6 +390,144 @@ where
                     .commit_view(normalized.view_mut());
             },
         )
+    }
+}
+
+impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
+    Op<(&HbmTensor<D, Chips, m![R, Width]>, &Value<Chips>)>
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, count): (&HbmTensor<D, Chips, m![R, Width]>, &Value<Chips>),
+    ) -> Self::Output {
+        let live = count.extent::<m![R]>();
+        if const { R::SIZE > 8 && R::SIZE.is_multiple_of(8) && Lines::<Width, VECTORS>::SIZE >= 4 }
+            && live <= 8
+        {
+            self.forward_prefix::<D, R, 8>(device, input)
+        } else if const {
+            R::SIZE > 64 && R::SIZE.is_multiple_of(64) && Lines::<Width, VECTORS>::SIZE >= 32
+        } && live <= 64
+        {
+            self.forward_prefix::<D, R, 64>(device, input)
+        } else {
+            self.forward(device, input)
+        }
+    }
+}
+
+impl<Width: AxisName, const EPSILON: usize, Chips: M, T>
+    RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    fn forward_prefix<D, R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<D, Chips, m![R, Width]>,
+    ) -> HbmTensor<bf16, Chips, m![R, Width]>
+    where
+        D: MaterializableScalar + FetchCast<f32>,
+    {
+        #[derive(Clone, Debug)]
+        struct PrefixRows<const N: usize>;
+        impl<const N: usize> AxisName for PrefixRows<N> {
+            const NAME: Ident = Ident::new("NormPrefixRows");
+            const SIZE: usize = N;
+        }
+        #[derive(Clone, Debug)]
+        struct PrefixHalf<const N: usize>;
+        impl<const N: usize> AxisName for PrefixHalf<N> {
+            const NAME: Ident = Ident::new("NormPrefixHalf");
+            const SIZE: usize = if N <= 8 { N } else { N / 2 };
+        }
+        type Pr<const N: usize> = Symbol<PrefixRows<N>>;
+        type Ph<const N: usize> = Symbol<PrefixHalf<N>>;
+        type PrefixTile<E, D2, R2, W2, C2, const N: usize> = DmTensor<
+            D2,
+            C2,
+            m![R2 % ({ Pr<N> }) / ({ Ph<N> }) # 2],
+            m![
+                R2 % ({ Ph<N> }) # ({ Symbol<Lines<W2, VECTORS>> }),
+                W2 / (W2 / ({ Symbol<TileParts<W2, VECTORS>> }))
+            ],
+            E,
+        >;
+
+        let w_dm: PrefixTile<TilePart<Width, VECTORS>, bf16, R, Width, Chips, P> =
+            self.weight.tensor().view().to_dm(&mut device.tdma);
+        let weight: VrfTensor<
+            f32,
+            Chips,
+            m![R % ({ Pr<P> }) / ({ Ph<P> }) # 2],
+            m![
+                R % ({ Ph<P> }) # ({ Symbol<Lines<Width, VECTORS>> }),
+                Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))
+            ],
+            TilePart<Width, VECTORS>,
+        > = device
+            .sub
+            .begin(w_dm.view())
+            .fetch::<m![{ TilePart<Width, VECTORS> } / 16], m![Width % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+            .to_vrf::<TilePart<Width, VECTORS>>();
+
+        let rows: PrefixTile<TilePart<Width, VECTORS>, D, R, Width, Chips, P> = input
+            .view()
+            .tile::<m![R / ({ Pr<P> })], 1, m![
+                R / ({ Pr<P> }) = 1 # (R / ({ Pr<P> })),
+                R % ({ Pr<P> }),
+                Width
+            ]>(0)
+            .to_dm(&mut device.tdma);
+        let mean: DmTensor<
+            f32,
+            Chips,
+            m![R % ({ Pr<P> }) / ({ Ph<P> }) # 2],
+            m![
+                R % ({ Ph<P> }) # ({ Symbol<Lines<Width, VECTORS>> }),
+                { Symbol<TileParts<Width, VECTORS>> }
+            ],
+            m![1 # 8],
+        > = Squares::<
+            TileLanes<Width>,
+            Width,
+            m![1],
+            m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
+            EPSILON,
+        >::of(&mut device.main, rows.view())
+        .vector_inter_slice_reduce::<m![
+            R % ({ Ph<P> }) # ({ Symbol<Lines<Width, VECTORS>> }),
+            { Symbol<TileParts<Width, VECTORS>> }
+        ], m![1]>(InterSliceReduceOpF32::Add)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+        // SAFETY: every slice of a row holds the same statistic.
+        let mean: PrefixTile<m![1 # 8], f32, R, Width, Chips, P> = unsafe { mean.reshape() };
+        let inverse = Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+            .to_vrf::<m![1 # 8]>();
+        let normalized: PrefixTile<TilePart<Width, VECTORS>, bf16, R, Width, Chips, P> =
+            Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
+                .commit();
+        let mut output = HbmTensor::new();
+        normalized.view().to_hbm_view(
+            &mut device.tdma,
+            output.view_mut().tile::<m![R / ({ Pr<P> })], 1, m![
+                R / ({ Pr<P> }) = 1 #{!} (R / ({ Pr<P> })),
+                R % ({ Pr<P> }),
+                Width
+            ]>(0),
+        );
+        output
     }
 }
 

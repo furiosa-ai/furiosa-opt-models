@@ -149,7 +149,7 @@ impl<Rows: AxisName> AxisName for TileHalf<Rows> {
     const NAME: Ident = Ident::new("TileHalf");
     const SIZE: usize = {
         let h = TileHeight::<Rows>::SIZE;
-        if h >= 2 && h.is_multiple_of(2) {
+        if h > 8 && h.is_multiple_of(2) {
             h / 2
         } else {
             h
@@ -263,12 +263,67 @@ pub type RowVecDm<Chips, Cl, Sl, Width> = DmTensor<f32, Chips, Cl, Sl, m![Width]
 /// Per-row FP32 mixing matrix `[Source, Target]` resident in DM.
 pub type MatrixDm<Chips, Cl, Sl, Source, Target> = DmTensor<f32, Chips, Cl, Sl, m![Source, Target]>;
 
+/// Power-of-two row prefix extent for hardware-constrained small-batch slicing (`8` or `64`).
+#[derive(Clone, Debug)]
+pub(crate) struct PrefixRows<const P: usize>;
+
+impl<const P: usize> AxisName for PrefixRows<P> {
+    const NAME: Ident = Ident::new("HyperPrefixRows");
+    const SIZE: usize = P;
+}
+
+/// Largest feature-slice factor `p` fitting `WaveSlices * p <= 256` with 256-byte HBM burst
+/// alignment (`(Hidden / p) * 2 % 256 == 0`), falling back to `1` when `Hidden * 2 < 256`.
+#[derive(Clone, Debug)]
+pub(crate) struct BurstParts<Rows, Hidden>(PhantomData<(Rows, Hidden)>);
+
+impl<Rows: AxisName, Hidden: AxisName> AxisName for BurstParts<Rows, Hidden> {
+    const NAME: Ident = Ident::new("BurstParts");
+    const SIZE: usize = {
+        assert!(Hidden::SIZE > 0 && Hidden::SIZE.is_multiple_of(8));
+        let max_by_slices = 256 / WaveSlices::<Rows>::SIZE;
+        let max_p = if max_by_slices < 4 { max_by_slices } else { 4 };
+        let units = Hidden::SIZE / 8;
+        let mut p = if max_p < units { max_p } else { units };
+        while p > 1 && (!units.is_multiple_of(p) || !((Hidden::SIZE / p) * 2).is_multiple_of(256)) {
+            p -= 1;
+        }
+        p
+    };
+}
+
+/// Contiguous features per slice in a 256-byte-burst-aligned single wave.
+#[derive(Clone, Debug)]
+pub(crate) struct BurstWidth<Rows, Hidden>(PhantomData<(Rows, Hidden)>);
+
+impl<Rows: AxisName, Hidden: AxisName> AxisName for BurstWidth<Rows, Hidden> {
+    const NAME: Ident = Ident::new("BurstWidth");
+    const SIZE: usize = Hidden::SIZE / BurstParts::<Rows, Hidden>::SIZE;
+}
+
+/// Slice-padding stride per row in a burst-aligned single wave (`256 / WaveSlices`).
+#[derive(Clone, Debug)]
+pub(crate) struct BurstMaxParts<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for BurstMaxParts<Rows> {
+    const NAME: Ident = Ident::new("BurstMaxParts");
+    const SIZE: usize = 256 / WaveSlices::<Rows>::SIZE;
+}
+
+/// Single-wave slice mapping splitting `Hidden` into 256-byte-aligned [`BurstWidth`] segments.
+pub(crate) type BurstSlice<Rows, Hidden> = m![
+    Rows % ({ Symbol<WaveRows<Rows>> }) % ({ Symbol<WaveSlices<Rows>> }),
+    Hidden / ({ Symbol<BurstWidth<Rows, Hidden>> }) # ({ Symbol<BurstMaxParts<Rows>> })
+];
+pub(crate) type BurstDm<D, Chips, Rows, Hidden, E> =
+    DmTensor<D, Chips, WaveCluster<Rows>, BurstSlice<Rows, Hidden>, E>;
+pub(crate) type BurstVrf<D, Chips, Rows, Hidden, E> =
+    VrfTensor<D, Chips, WaveCluster<Rows>, BurstSlice<Rows, Hidden>, E>;
+
 pub(crate) type TileCluster<Rows> =
     m![Rows % ({ Symbol<TileHeight<Rows>> }) / ({ Symbol<TileHalf<Rows>> }) # 2];
 pub(crate) type WaveCluster<Rows> =
     m![Rows % ({ Symbol<WaveRows<Rows>> }) / ({ Symbol<WaveSlices<Rows>> }) # 2];
-pub(crate) type WaveSlice<Rows> =
-    m![Rows % ({ Symbol<WaveRows<Rows>> }) % ({ Symbol<WaveSlices<Rows>> }) # 256];
 pub(crate) type TiledSlice<Rows, Hidden> =
     m![Rows % ({ Symbol<TileHalf<Rows>> }), Hidden / ({ Symbol<SliceWidth<Hidden>> }) # 8];
 
@@ -276,10 +331,6 @@ pub(crate) type TileDm<D, Chips, Rows, Slices, E> =
     DmTensor<D, Chips, TileCluster<Rows>, Slices, E>;
 pub(crate) type TileVrf<D, Chips, Rows, Slices, E> =
     VrfTensor<D, Chips, TileCluster<Rows>, Slices, E>;
-pub(crate) type WaveDm<D, Chips, Rows, E> =
-    DmTensor<D, Chips, WaveCluster<Rows>, WaveSlice<Rows>, E>;
-pub(crate) type WaveVrf<D, Chips, Rows, E> =
-    VrfTensor<D, Chips, WaveCluster<Rows>, WaveSlice<Rows>, E>;
 pub(crate) type ChunkDm<D, Chips, Rows, Hidden, E> =
     DmTensor<D, Chips, TileCluster<Rows>, TiledSlice<Rows, Hidden>, E>;
 pub(crate) type ChunkVrf<D, Chips, Rows, Hidden, E> =

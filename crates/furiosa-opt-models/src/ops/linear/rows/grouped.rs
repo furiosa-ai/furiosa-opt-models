@@ -7,10 +7,12 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+use super::super::kernel::Rounded;
 use super::{
-    B, Blocked, Bs, Chunked, Cluster, Fp8FillBlock, Fp8Register, Fp8Weight, Hr, InDm, Kept, KeptDm,
-    KeptOutputs, Ks, Lines, Np, Nr, Ns, Offset, PassOutputs, Passes, Register, Result, Rounding,
-    Rows, Sink, Slab, SliceOutputs, Slices, Source, Weight, fill, tiled,
+    B, Blocked, Bs, BurstChunk, BurstPeRows, Chunked, Cluster, Fp8FetchRows, Fp8FillBlock,
+    Fp8Register, Fp8Weight, HBM_UNIT, Half, Hr, InDm, Kept, KeptDm, KeptOutputs, Ks, Lines, Np, Nr,
+    Ns, Offset, PassOutputs, Passes, Register, Result, Rounding, Rows, Sink, Slab, SliceOutputs,
+    Slices, Source, Weight, fill, tiled,
 };
 use crate::ops::swiglu::GateUp;
 use crate::ops::vector::{Quantization, Silu as _, Zip as _};
@@ -19,12 +21,17 @@ use crate::tensor::form::grouped::{Block, DefaultTile, Layout, PacketBlock, Pack
 
 type ScaleDm<I, O, R, Chips> =
     DmTensor<f32, Chips, Cluster<R>, Kept<I, O, R>, m![O % ({ Nr<I, O, R> })]>;
-type ActScaleDm<I, O, R, Chips> = DmTensor<f32, Chips, Cluster<R>, Kept<I, O, R>, m![{ B<R> } % 8]>;
+pub(crate) type ActScaleDm<I, O, R, Chips> =
+    DmTensor<f32, Chips, Cluster<R>, Kept<I, O, R>, m![{ B<R> } % 8]>;
+pub(crate) type W8A8Operand<I, O, R, Chips, Tile = DefaultTile> = (
+    Fp8Register<I, O, R, Chips, Tile>,
+    ActScaleDm<I, O, R, Chips>,
+);
 type Pb<I, O, Tile> = Symbol<PacketBlock<I, O, Tile>>;
 type Pk<I, O, Tile> = Symbol<PacketK<I, O, Tile>>;
 
 #[derive(Clone, Debug)]
-struct CopyParts<I, O, R>(PhantomData<(I, O, R)>);
+pub(crate) struct CopyParts<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for CopyParts<I, O, R> {
     const NAME: Ident = Ident::new("RowCopyParts");
@@ -289,6 +296,191 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
             contract_w8a16_view(device, &slab, &register, dst);
         }
         output
+    }
+
+    pub(crate) fn forward_w8a8_kept_dm<R: AxisName>(
+        &self,
+        device: &mut Device,
+        operand: &W8A8Operand<I, O, R, Chips, Tile>,
+    ) -> KeptDm<bf16, I, O, R, Chips> {
+        const {
+            assert!(<Bs<R> as M>::SIZE == 1, "KeptDm holds a single row block");
+            assert!(PacketK::<I, O, Tile>::SIZE == 8);
+            assert!(<Passes<I, O, R> as AxisName>::SIZE == 1);
+        }
+        let slab = <Self as Slab<I, O, R, Chips>>::slab(self, device, 0);
+        let mut output: KeptDm<bf16, I, O, R, Chips> = DmTensor::new();
+        let dst = output.view_mut().tile::<m![O / ({ Np<I, O, R> })], 1, m![
+            O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
+            { B<R> } % 8,
+            O % ({ Nr<I, O, R> })
+        ]>(0);
+        contract_w8a8_view(device, &slab, operand, dst);
+        output
+    }
+
+    fn slab_c0<R: AxisName, const C0: usize>(
+        &self,
+        device: &mut Device,
+    ) -> (
+        C0Fp8Weight<I, O, R, Chips, Tile>,
+        C0ScaleDm<I, O, R, Chips, C0>,
+    ) {
+        const {
+            assert!(<Passes<I, O, R> as AxisName>::SIZE == 1);
+            assert!(
+                <Chunked<I, O, R> as AxisName>::SIZE == <Chunked<I, O, Tile> as AxisName>::SIZE
+            );
+            assert!(PacketK::<I, O, Tile>::SIZE == 8);
+        }
+        let codes: C0Fp8Weight<I, O, R, Chips, Tile> = self
+            .codes
+            .view()
+            .tile::<m![O / ({ Np<I, O, R> })], 1, m![
+                O / ({ Np<I, O, R> }) = 1 # (O / ({ Np<I, O, R> })),
+                O % ({ Np<I, O, R> }) / ({ Pb<I, O, Tile> }),
+                I / ({ Ks<I, O, Tile> }),
+                O % ({ Pb<I, O, Tile> }) / 8,
+                I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                O % 8,
+                I % ({ Pk<I, O, Tile> })
+            ]>(0)
+            .to_dm(&mut device.tdma);
+        let scales: C0ScaleDm<I, O, R, Chips, C0> = self
+            .scales
+            .view()
+            .tile::<m![O / ({ Np<I, O, R> })], 1, m![O % ({ Np<I, O, R> }) # O]>(0)
+            .to_dm(&mut device.tdma);
+        (codes, scales)
+    }
+
+    pub(crate) fn forward_w8a8_c0_kept_dm<R: AxisName, const C0: usize>(
+        &self,
+        device: &mut Device,
+        operand: &C0W8A8Operand<I, O, R, Chips, Tile, C0>,
+    ) -> C0KeptDm<I, O, R, Chips, C0> {
+        let slab = self.slab_c0::<R, C0>(device);
+        let mut kept: C0KeptDm<I, O, R, Chips, C0> = DmTensor::new();
+        contract_w8a8_c0(device, &slab, operand, &mut kept);
+        kept
+    }
+
+    fn store_c0_hbm<R: AxisName, const C0: usize>(
+        device: &mut Device,
+        kept: &C0KeptDm<I, O, R, Chips, C0>,
+    ) -> HbmTensor<bf16, Chips, m![R, O]> {
+        type Bc<I, O, R> = Symbol<BurstChunk<bf16, R, PassOutputs<I, O, R>>>;
+        type Bp<I, O, R> = Symbol<BurstPeRows<bf16, R, PassOutputs<I, O, R>>>;
+        let mut output: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
+        // SAFETY: padded outer `R` targets the first `C0` contiguous output rows.
+        let dst = unsafe {
+            output
+                .view_mut()
+                .reshape::<Chips, m![{ Symbol<C0Rows<C0>> } # R, O]>()
+        };
+        if const {
+            !(KeptOutputs::<I, O, R>::SIZE * 2).is_multiple_of(HBM_UNIT)
+                && (PassOutputs::<I, O, R>::SIZE * 2).is_multiple_of(HBM_UNIT)
+        } {
+            let mut staged: DmTensor<
+                bf16,
+                Chips,
+                C0Cluster,
+                m![
+                    O % ({ Np<I, O, R> }) / ({ Bc<I, O, R> }),
+                    { Symbol<C0Rows<C0>> } % ({ Bp<I, O, R> }),
+                    { Symbol<C0Rows<C0>> } / ({ Bp<I, O, R> }) # 64
+                ],
+                m![O % ({ Bc<I, O, R> })],
+            > = DmTensor::new();
+            kept.view().to_dm_view(&mut device.tdma, staged.view_mut());
+            staged.view().to_hbm_view(&mut device.tdma, dst);
+        } else {
+            kept.view().to_hbm_view(&mut device.tdma, dst);
+        }
+        output
+    }
+
+    pub(crate) fn forward_w8a8_c0<R: AxisName, const C0: usize>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![R, I]>,
+    ) -> HbmTensor<bf16, Chips, m![R, O]> {
+        let mut in_dm: C0InDm<I, O, R, Chips, C0> = DmTensor::new();
+        // SAFETY: padded outer `R` selects the first `C0` contiguous rows.
+        unsafe {
+            input
+                .view()
+                .reshape::<Chips, m![{ Symbol<C0Rows<C0>> } # R, I]>()
+        }
+        .to_dm_view(&mut device.tdma, in_dm.view_mut());
+        let qscales = c0_row_max::<I, O, R, Chips, Tile, C0>(device, &in_dm);
+        let slab = self.slab_c0::<R, C0>(device);
+        let operand = c0_finish::<I, O, R, Chips, Tile, C0>(device, &in_dm, &qscales);
+        let mut kept: C0KeptDm<I, O, R, Chips, C0> = DmTensor::new();
+        contract_w8a8_c0(device, &slab, &operand, &mut kept);
+        Self::store_c0_hbm::<R, C0>(device, &kept)
+    }
+
+    pub(crate) fn forward_w8a8_c0_heads<R: AxisName, H: AxisName, const C0: usize>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![R, I]>,
+    ) -> HbmTensor<bf16, Chips, m![O / ({ Symbol<H> }), R, O % ({ Symbol<H> })]> {
+        const {
+            assert!(H::SIZE == KeptOutputs::<I, O, R>::SIZE);
+        }
+        let mut in_dm: C0InDm<I, O, R, Chips, C0> = DmTensor::new();
+        // SAFETY: padded outer `R` selects the first `C0` contiguous rows.
+        unsafe {
+            input
+                .view()
+                .reshape::<Chips, m![{ Symbol<C0Rows<C0>> } # R, I]>()
+        }
+        .to_dm_view(&mut device.tdma, in_dm.view_mut());
+        let qscales = c0_row_max::<I, O, R, Chips, Tile, C0>(device, &in_dm);
+        let slab = self.slab_c0::<R, C0>(device);
+        let operand = c0_finish::<I, O, R, Chips, Tile, C0>(device, &in_dm, &qscales);
+        let mut kept: C0KeptDm<I, O, R, Chips, C0> = DmTensor::new();
+        contract_w8a8_c0(device, &slab, &operand, &mut kept);
+        let mut output: HbmTensor<bf16, Chips, m![O / ({ Symbol<H> }), R, O % ({ Symbol<H> })]> =
+            HbmTensor::new();
+        // SAFETY: `H == KeptOutputs`; padded `C0 # R` targets each K-group's first `C0` contiguous rows.
+        let dst = unsafe {
+            output.view_mut().reshape::<Chips, m![
+                O / ({ Symbol<H> }),
+                { Symbol<C0Rows<C0>> } # R,
+                O % ({ Symbol<H> })
+            ]>()
+        };
+        kept.view().to_hbm_view(&mut device.tdma, dst);
+        output
+    }
+
+    pub(crate) fn forward_w8a8_c0_grouped<R: AxisName, H: AxisName, const C0: usize>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![I / ({ Symbol<H> }), R, I % ({ Symbol<H> })]>,
+    ) -> HbmTensor<bf16, Chips, m![R, O]> {
+        const {
+            assert!(H::SIZE == Chunked::<I, O, R>::SIZE);
+        }
+        let mut in_dm: C0InDm<I, O, R, Chips, C0> = DmTensor::new();
+        // SAFETY: `H == Ks`; padded `C0 # R` selects each K-group's first `C0` contiguous rows.
+        unsafe {
+            input.view().reshape::<Chips, m![
+                I / ({ Symbol<H> }),
+                { Symbol<C0Rows<C0>> } # R,
+                I % ({ Symbol<H> })
+            ]>()
+        }
+        .to_dm_view(&mut device.tdma, in_dm.view_mut());
+        let qscales = c0_row_max::<I, O, R, Chips, Tile, C0>(device, &in_dm);
+        let slab = self.slab_c0::<R, C0>(device);
+        let operand = c0_finish::<I, O, R, Chips, Tile, C0>(device, &in_dm, &qscales);
+        let mut kept: C0KeptDm<I, O, R, Chips, C0> = DmTensor::new();
+        contract_w8a8_c0(device, &slab, &operand, &mut kept);
+        Self::store_c0_hbm::<R, C0>(device, &kept)
     }
 }
 
@@ -868,6 +1060,98 @@ impl<I: AxisName, F: AxisName, R: AxisName, Chips: M> Sink<bf16, I, GateUp<F>, R
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct C0Rows<const C0: usize>;
+
+impl<const C0: usize> AxisName for C0Rows<C0> {
+    const NAME: Ident = Ident::new("C0Rows");
+    const SIZE: usize = C0;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct C0RowGroupsPad<R>(PhantomData<R>);
+
+impl<R: AxisName> AxisName for C0RowGroupsPad<R> {
+    const NAME: Ident = Ident::new("C0RowGroupsPad");
+    const SIZE: usize = Half::<R>::SIZE / 8;
+}
+
+pub(crate) type C0Cluster = m![1 # 2];
+pub(crate) type C0Kept<I, O, R, const C0: usize> = m![
+    O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }),
+    O % ({ Ns<I, O, R> }) / ({ Nr<I, O, R> }),
+    { Symbol<C0Rows<C0>> } / 8 # ({ Symbol<C0RowGroupsPad<R>> })
+];
+pub(crate) type C0KeptDm<I, O, R, Chips, const C0: usize> = DmTensor<
+    bf16,
+    Chips,
+    C0Cluster,
+    C0Kept<I, O, R, C0>,
+    m![{ Symbol<C0Rows<C0>> } % 8, O % ({ Nr<I, O, R> })],
+>;
+type C0Fp8Weight<I, O, R, Chips, Tile = DefaultTile> = DmTensor<
+    f8e4m3,
+    Chips,
+    C0Cluster,
+    Slices<I, O, R>,
+    m![
+        O % ({ Ns<I, O, R> }) / 8,
+        I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+        O % 8,
+        I % ({ Pk<I, O, Tile> })
+    ],
+>;
+type C0ScaleDm<I, O, R, Chips, const C0: usize> =
+    DmTensor<f32, Chips, C0Cluster, C0Kept<I, O, R, C0>, m![O % ({ Nr<I, O, R> })]>;
+pub(crate) type C0ActScaleDm<I, O, R, Chips, const C0: usize> =
+    DmTensor<f32, Chips, C0Cluster, C0Kept<I, O, R, C0>, m![{ Symbol<C0Rows<C0>> } % 8]>;
+pub(crate) type C0Fp8Register<I, O, R, Chips, Tile, const C0: usize> = TrfTensor<
+    f8e4m3,
+    Chips,
+    C0Cluster,
+    Slices<I, O, R>,
+    m![{ Symbol<C0Rows<C0>> } % 8],
+    m![
+        I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+        { Symbol<C0Rows<C0>> } / ({ Symbol<Fp8FillBlock<I, O, Tile>> }),
+        { Symbol<C0Rows<C0>> } % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8,
+        I % ({ Pk<I, O, Tile> })
+    ],
+>;
+pub(crate) type C0W8A8Operand<I, O, R, Chips, Tile, const C0: usize> = (
+    C0Fp8Register<I, O, R, Chips, Tile, C0>,
+    C0ActScaleDm<I, O, R, Chips, C0>,
+);
+type C0InDm<I, O, R, Chips, const C0: usize> = DmTensor<
+    bf16,
+    Chips,
+    C0Cluster,
+    Slices<I, O, R>,
+    m![{ Symbol<C0Rows<C0>> }, I % ({ Ks<I, O, R> })],
+>;
+type C0Quant<I, O, R, Tile, const C0: usize> = Quantization<
+    m![{ Symbol<C0Rows<C0>> }, I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> })],
+    m![{ Symbol<C0Rows<C0>> }, I % ({ Ks<I, O, R> }) / 4],
+    I,
+    m![{ Symbol<C0Rows<C0>> }],
+    m![O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }), { Cp<I, O, R> }],
+    m![{ Symbol<C0Rows<C0>> } / 4],
+    m![{ Symbol<C0Rows<C0>> } % 4],
+>;
+type C0QuantScalesDm<I, O, R, Chips, const C0: usize> = DmTensor<
+    f32,
+    Chips,
+    C0Cluster,
+    m![O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }), { Cp<I, O, R> }],
+    m![{ Symbol<C0Rows<C0>> }],
+>;
+type C0Folded<I, O, R, const C0: usize> = m![
+    O % ({ Ns<I, O, R> }) / ({ Nr<I, O, R> }),
+    O % ({ Nr<I, O, R> }) / 8,
+    { Symbol<C0Rows<C0>> } / 8,
+    O % 8
+];
+
 /// Whether `(I, GateUp<F>, R)` supports in-DM paired gate/up loading and SwiGLU output fusion.
 pub(crate) const fn can_fuse_swiglu<I: AxisName, F: AxisName, R: AxisName>() -> bool {
     let ns = <SliceOutputs<I, GateUp<F>, R> as AxisName>::SIZE;
@@ -979,14 +1263,18 @@ fn contract_w8a8_view<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: Axi
     D::to_dm_view(sums, kept);
 }
 
-fn finish_w8a8<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName, SourceOrder: M>(
+pub(crate) fn finish_w8a8<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    SourceOrder: M,
+>(
     device: &mut Device,
     landed: &InDm<I, O, R, Chips, SourceOrder>,
     scales: &QuantScalesDm<I, O, R, Chips>,
-) -> (
-    Fp8Register<I, O, R, Chips, Tile>,
-    ActScaleDm<I, O, R, Chips>,
-) {
+) -> W8A8Operand<I, O, R, Chips, Tile> {
     // SAFETY: every K-group slice holds the same reduced per-row dynamic scale.
     let broadcast = unsafe {
         scales
@@ -1031,7 +1319,14 @@ fn finish_w8a8<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName, 
     (register, row_scales)
 }
 
-fn row_max_w8a8<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName, SourceOrder: M>(
+pub(crate) fn row_max_w8a8<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    SourceOrder: M,
+>(
     device: &mut Device,
     landed: &InDm<I, O, R, Chips, SourceOrder>,
 ) -> QuantScalesDm<I, O, R, Chips> {
@@ -1039,4 +1334,194 @@ fn row_max_w8a8<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName,
     RowQuant::<I, O, R, Tile>::scales_f32(&mut device.main, landed.view())
         .commit_view(scales.view_mut());
     scales
+}
+
+fn c0_row_max<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName, const C0: usize>(
+    device: &mut Device,
+    landed: &C0InDm<I, O, R, Chips, C0>,
+) -> C0QuantScalesDm<I, O, R, Chips, C0> {
+    let mut scales: C0QuantScalesDm<I, O, R, Chips, C0> = DmTensor::new();
+    C0Quant::<I, O, R, Tile, C0>::scales_f32(&mut device.main, landed.view())
+        .commit_view(scales.view_mut());
+    scales
+}
+
+fn c0_finish<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName, const C0: usize>(
+    device: &mut Device,
+    landed: &C0InDm<I, O, R, Chips, C0>,
+    scales: &C0QuantScalesDm<I, O, R, Chips, C0>,
+) -> C0W8A8Operand<I, O, R, Chips, Tile, C0> {
+    // SAFETY: every K-group slice holds the same reduced per-row dynamic scale.
+    let broadcast = unsafe {
+        scales
+            .view()
+            .reshape::<Chips, C0Cluster, Slices<I, O, R>, m![{ Symbol<C0Rows<C0>> }]>()
+    };
+    let factors: VrfTensor<f32, Chips, C0Cluster, Slices<I, O, R>, m![{ Symbol<C0Rows<C0>> }]> =
+        device
+            .sub
+            .begin(broadcast)
+            .fetch::<m![{ Symbol<C0Rows<C0>> } / 8], m![{ Symbol<C0Rows<C0>> } % 8]>()
+            .collect::<m![{ Symbol<C0Rows<C0>> } / 8], m![{ Symbol<C0Rows<C0>> } % 8]>()
+            .to_vrf();
+    let mut coded: DmTensor<
+        f8e4m3,
+        Chips,
+        C0Cluster,
+        Slices<I, O, R>,
+        m![{ Symbol<C0Rows<C0>> }, I % ({ Ks<I, O, R> })],
+    > = DmTensor::new();
+    C0Quant::<I, O, R, Tile, C0>::rows(&mut device.main, landed.view(), &factors)
+        .commit_view(coded.view_mut());
+    let register: C0Fp8Register<I, O, R, Chips, Tile, C0> = device
+        .sub
+        .begin(coded.view())
+        .fetch::<m![
+            { Symbol<C0Rows<C0>> } % 8,
+            I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+            { Symbol<C0Rows<C0>> } / ({ Symbol<Fp8FillBlock<I, O, Tile>> })
+        ], m![
+            { Symbol<C0Rows<C0>> } % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8,
+            I % ({ Pk<I, O, Tile> })
+        ]>()
+        .collect::<m![
+            { Symbol<C0Rows<C0>> } % 8,
+            I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+            { Symbol<C0Rows<C0>> } / ({ Symbol<Fp8FillBlock<I, O, Tile>> })
+        ], m![
+            { Symbol<C0Rows<C0>> } % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8,
+            I % ({ Pk<I, O, Tile> })
+        ]>()
+        .to_trf();
+    let mut row_scales: C0ActScaleDm<I, O, R, Chips, C0> = DmTensor::new();
+    scales
+        .view()
+        .slice_tile::<m![{ Cp<I, O, R> }], 1, m![
+            O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }),
+            { Cp<I, O, R> } = 1 # ({ Cp<I, O, R> })
+        ]>(0)
+        .to_dm_view(&mut device.tdma, row_scales.view_mut());
+    (register, row_scales)
+}
+
+pub(crate) fn load_w8a8_c0<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    const C0: usize,
+>(
+    device: &mut Device,
+    input: &HbmTensor<bf16, Chips, m![R, I]>,
+) -> C0W8A8Operand<I, O, R, Chips, Tile, C0> {
+    const {
+        assert!(<Bs<R> as M>::SIZE == 1);
+        assert!(PacketK::<I, O, Tile>::SIZE == 8);
+        assert!(C0 <= Half::<R>::SIZE && C0.is_multiple_of(32));
+    }
+    let mut in_dm: C0InDm<I, O, R, Chips, C0> = DmTensor::new();
+    // SAFETY: padded outer `R` selects the first `C0` contiguous rows.
+    unsafe {
+        input
+            .view()
+            .reshape::<Chips, m![{ Symbol<C0Rows<C0>> } # R, I]>()
+    }
+    .to_dm_view(&mut device.tdma, in_dm.view_mut());
+    let qscales = c0_row_max::<I, O, R, Chips, Tile, C0>(device, &in_dm);
+    c0_finish::<I, O, R, Chips, Tile, C0>(device, &in_dm, &qscales)
+}
+
+fn contract_w8a8_c0<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    const C0: usize,
+>(
+    device: &mut Device,
+    (codes, scale_dm): &(
+        C0Fp8Weight<I, O, R, Chips, Tile>,
+        C0ScaleDm<I, O, R, Chips, C0>,
+    ),
+    (register, row_scales): &C0W8A8Operand<I, O, R, Chips, Tile, C0>,
+    kept: &mut C0KeptDm<I, O, R, Chips, C0>,
+) {
+    type Fr<I, O, T> = Symbol<Fp8FetchRows<I, O, T>>;
+    let weight_scale: VrfTensor<
+        f32,
+        Chips,
+        C0Cluster,
+        C0Kept<I, O, R, C0>,
+        m![O % ({ Nr<I, O, R> }) / 8, O % 8],
+    > = device
+        .sub
+        .begin(scale_dm.view())
+        .fetch::<m![O % ({ Nr<I, O, R> }) / 8], m![O % 8]>()
+        .collect::<m![O % ({ Nr<I, O, R> }) / 8], m![O % 8]>()
+        .to_vrf();
+    let act_scale: VrfTensor<
+        f32,
+        Chips,
+        C0Cluster,
+        C0Kept<I, O, R, C0>,
+        m![{ Symbol<C0Rows<C0>> } % 8],
+    > = device
+        .sub
+        .begin(row_scales.view())
+        .fetch::<m![1], m![{ Symbol<C0Rows<C0>> } % 8]>()
+        .collect::<m![1], m![{ Symbol<C0Rows<C0>> } % 8]>()
+        .to_vrf();
+    let sums = device
+        .main
+        .begin(codes.view())
+        .fetch::<
+            m![O % ({ Ns<I, O, R> }) / 8, I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }), O % 8 / ({ Fr<I, O, Tile> })],
+            m![O % ({ Fr<I, O, Tile> }), I % ({ Pk<I, O, Tile> })],
+        >()
+        .collect::<
+            m![(O % ({ Ns<I, O, R> }) / 8, I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> })), O % 8 / ({ Fr<I, O, Tile> })],
+            m![O % ({ Fr<I, O, Tile> }), I % ({ Pk<I, O, Tile> })],
+        >()
+        .contract_outer::<
+            m![
+                O % ({ Ns<I, O, R> }) / 8,
+                I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+                { Symbol<C0Rows<C0>> } / 8
+            ],
+            m![O % 8, I % ({ Pk<I, O, Tile> })],
+            _,
+            _,
+            _,
+        >(register)
+        .contract_packet::<m![O % 8]>()
+        .contract_time::<m![O % ({ Ns<I, O, R> }) / 8, { Symbol<C0Rows<C0>> } / 8]>()
+        .contract_lane::<C0Folded<I, O, R, C0>, m![{ Symbol<C0Rows<C0>> } % 8]>(
+            LaneMode::Interleaved,
+        )
+        .vector_init()
+        .vector_inter_slice_reduce::<C0Kept<I, O, R, C0>, m![O % ({ Nr<I, O, R> }) / 8, O % 8]>(
+            InterSliceReduceOpF32::Add,
+        )
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<
+            m![O % ({ Nr<I, O, R> }) / 8, O % 8, { Symbol<C0Rows<C0>> } % 8 / 4],
+            m![{ Symbol<C0Rows<C0>> } % 4],
+        >()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight_scale)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &act_scale)
+        .vector_widen_concat::<m![O % ({ Nr<I, O, R> }) / 8, O % 8], m![{ Symbol<C0Rows<C0>> } % 8]>()
+        .vector_final();
+    Rounded::tail::<
+        _,
+        _,
+        _,
+        _,
+        m![{ Symbol<C0Rows<C0>> } % 8],
+        m![O % ({ Nr<I, O, R> }) / 4, { Symbol<C0Rows<C0>> } % 8],
+        m![O % 4],
+        _,
+        _,
+    >(sums, kept.view_mut());
 }

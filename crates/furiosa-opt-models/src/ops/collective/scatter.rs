@@ -11,6 +11,7 @@ use crate::Op;
 use crate::tensor::{
     live::Live,
     parallel::{Parallel, Part, Shard},
+    scalar::Value,
 };
 use furiosa_opt_core::{Context, Transfer};
 use furiosa_opt_std::prelude::*;
@@ -146,6 +147,54 @@ impl<D: OutputScalar, S: AxisName, W: AxisName, const N: usize> Op<Rows<D, N, Pi
         let reduced = self.reduce_gathered::<D, Flat<S, W>>(device, flat);
         // SAFETY: inverse of the row-major flattening above.
         unsafe { reduced.reshape::<ChipMap<N>, m![S, W]>() }
+    }
+}
+
+impl<D: OutputScalar, S: AxisName, W: AxisName, const N: usize>
+    Op<(Rows<D, N, Pieces<S, N>, W>, &Value<ChipMap<N>>)> for ReduceScatter<Parallel<N>>
+{
+    type Output = Rows<D, N, S, W>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, count): (Rows<D, N, Pieces<S, N>, W>, &Value<ChipMap<N>>),
+    ) -> Self::Output {
+        let live = count.extent::<m![{ Symbol<Pieces<S, N>> }]>();
+        if const { S::SIZE > 8 && S::SIZE.is_multiple_of(8) } && live <= 8 {
+            type Pr = Symbol<super::PrefixRows<8>>;
+            type Gathered<D, W, const N: usize> =
+                HbmTensor<D, m![{ O<N> }], m![{ Symbol<Shard<N>> }, { Pr }, W]>;
+            const {
+                assert!(N > 0);
+                assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(512) && W::SIZE <= 32768);
+            }
+            // SAFETY: `Pieces<S, N>` splits into `N` contiguous `S`-row blocks; `Pr # S` selects each block's first 8 rows.
+            let parts = unsafe {
+                input
+                    .view()
+                    .reshape::<ChipMap<N>, m![{ O<N> }, { Pr } # S, W]>()
+            };
+            let mut gathered: Gathered<D, W, N> = HbmTensor::new();
+            parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
+            // SAFETY: flattening `[8, W]` preserves contiguous row-major element order per chip.
+            let flat = unsafe {
+                gathered.reshape::<
+                    m![{ O<N> }],
+                    m![{ Symbol<Shard<N>> }, { Symbol<Flat<super::PrefixRows<8>, W>> }],
+                >()
+            };
+            let reduced = self.reduce_gathered::<D, Flat<super::PrefixRows<8>, W>>(device, flat);
+            let mut output: Rows<D, N, S, W> = HbmTensor::new();
+            // SAFETY: inverse of the row-major flattening above.
+            let reduced_rows = unsafe { reduced.reshape::<ChipMap<N>, m![{ Pr }, W]>() };
+            // SAFETY: padded outer `S` targets each chip's first 8 contiguous output rows.
+            let dst = unsafe { output.view_mut().reshape::<ChipMap<N>, m![{ Pr } # S, W]>() };
+            reduced_rows.view().to_hbm_view(&mut device.tdma, dst);
+            output
+        } else {
+            self.forward(device, input)
+        }
     }
 }
 
