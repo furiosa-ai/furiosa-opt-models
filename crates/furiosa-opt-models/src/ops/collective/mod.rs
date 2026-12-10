@@ -17,7 +17,7 @@ use crate::{
 pub use alltoall::AllToAll;
 use furiosa_opt_std::prelude::*;
 pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};
-pub use scatter::{ReduceScatter, ReduceScatterNorm};
+pub use scatter::{ReduceScatter, ReduceScatterNorm, ReduceScatterRms};
 
 mod alltoall;
 mod gather;
@@ -154,10 +154,10 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         mut input: HbmTensor<D, ChipMap<N>, m![R, W]>,
     ) -> HbmTensor<D, ChipMap<N>, m![R, W]> {
         type Pr<const P: usize> = Symbol<PrefixRows<P>>;
-        let mut slice: HbmTensor<D, ChipMap<N>, m![{ Pr<P> }, W]> = HbmTensor::new();
-        // SAFETY: padded outer `R` selects the first `P` contiguous rows.
-        let src = unsafe { input.view().reshape::<ChipMap<N>, m![{ Pr<P> } # R, W]>() };
-        src.to_hbm_view(&mut device.tdma, slice.view_mut());
+        // SAFETY: aliasing outer `R` as `P # R` and then compact `P` views the first `P` rows without copying.
+        let src_pad: HbmTensor<D, ChipMap<N>, m![{ Pr<P> } # R, W]> =
+            unsafe { input.view().alias() };
+        let slice: HbmTensor<D, ChipMap<N>, m![{ Pr<P> }, W]> = unsafe { src_pad.view().alias() };
         let reduced = self.forward(device, slice);
         // SAFETY: padded outer `R` targets the first `P` contiguous rows in place.
         let dst = unsafe {
@@ -454,6 +454,18 @@ pub(crate) trait OutputScalar: MaterializableScalar + FetchCast<f32> {
         device: &mut Device,
         input: Local<f32, Chips, F>,
     ) -> Local<Self, Chips, F>;
+
+    /// Sum `N` gathered shards per slice in FP32 and convert back to `Self` in one pass.
+    fn sum_shards<Chips: M, F: AxisName, const N: usize>(
+        device: &mut Device,
+        shards: DmTensor<
+            Self,
+            Chips,
+            LocalClusters<F>,
+            LocalSlices<F>,
+            m![{ Symbol<Shard<N>> }, { Win<F> } % ({ C<F> })],
+        >,
+    ) -> Local<Self, Chips, F>;
 }
 
 impl OutputScalar for f32 {
@@ -462,6 +474,38 @@ impl OutputScalar for f32 {
         input: Local<f32, Chips, F>,
     ) -> Local<Self, Chips, F> {
         input
+    }
+
+    fn sum_shards<Chips: M, F: AxisName, const N: usize>(
+        device: &mut Device,
+        shards: DmTensor<
+            Self,
+            Chips,
+            LocalClusters<F>,
+            LocalSlices<F>,
+            m![{ Symbol<Shard<N>> }, { Win<F> } % ({ C<F> })],
+        >,
+    ) -> Local<Self, Chips, F> {
+        device
+            .main
+            .begin(shards.view())
+            .fetch::<m![{ Win<F> } % ({ C<F> }) / 8, { Symbol<Shard<N>> }], m![{ Win<F> } % 8]>()
+            .collect::<m![{ Win<F> } % ({ C<F> }) / 8, { Symbol<Shard<N>> }], m![{ Win<F> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![{ Win<F> } % ({ C<F> }) / 8, { Symbol<Shard<N>> }, { Win<F> } % 8 / 4],
+                m![{ Win<F> } % 4],
+            >()
+            .vector_intra_slice_reduce::<
+                Shard<N>,
+                m![{ Win<F> } % ({ C<F> }) / 8, { Win<F> } % 8 / 4],
+                m![{ Win<F> } % 4],
+            >(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+            .vector_final()
+            .commit_trim::<m![{ Win<F> } % 8]>()
+            .commit()
     }
 }
 
@@ -475,6 +519,40 @@ impl OutputScalar for bf16 {
             .begin(input.view())
             .fetch::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
             .collect::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+            .cast::<bf16, m![{ Win<F> } % 8 # 16]>()
+            .commit_trim::<m![{ Win<F> } % 8]>()
+            .commit()
+    }
+
+    fn sum_shards<Chips: M, F: AxisName, const N: usize>(
+        device: &mut Device,
+        shards: DmTensor<
+            Self,
+            Chips,
+            LocalClusters<F>,
+            LocalSlices<F>,
+            m![{ Symbol<Shard<N>> }, { Win<F> } % ({ C<F> })],
+        >,
+    ) -> Local<Self, Chips, F> {
+        device
+            .main
+            .begin(shards.view())
+            .fetch::<m![{ Win<F> } % ({ C<F> }) / 8, { Symbol<Shard<N>> }], m![{ Win<F> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Win<F> } % ({ C<F> }) / 8, { Symbol<Shard<N>> }], m![{ Win<F> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![{ Win<F> } % ({ C<F> }) / 8, { Symbol<Shard<N>> }, { Win<F> } % 8 / 4],
+                m![{ Win<F> } % 4],
+            >()
+            .vector_intra_slice_reduce::<
+                Shard<N>,
+                m![{ Win<F> } % ({ C<F> }) / 8, { Win<F> } % 8 / 4],
+                m![{ Win<F> } % 4],
+            >(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+            .vector_final()
             .cast::<bf16, m![{ Win<F> } % 8 # 16]>()
             .commit_trim::<m![{ Win<F> } % 8]>()
             .commit()

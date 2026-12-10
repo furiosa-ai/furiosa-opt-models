@@ -14,7 +14,7 @@ use crate::ops::linear::GroupedOut;
 use crate::ops::linear::rows::{
     BurstDm, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes, Quantized, QuantizedRows,
     RowBlock, RowDm, SliceOutputs,
-    grouped::{C0Cluster, C0KeptDm, C0RowGroupsPad, C0Rows},
+    grouped::{C0KeptDm, C0RowGroupsPad, C0Rows, PeOutGroupsPad, PeOutputs},
 };
 use crate::specialize::contraction::BAND;
 use crate::tensor::scalar::Value;
@@ -141,6 +141,13 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M>
         load(device, &rows, 0, (&mut gate, &mut up));
         if const { <Ts<R, RowBlock<R>> as M>::SIZE > 1 } {
             load(device, &rows, 1, (&mut next_gate, &mut next_up));
+        }
+        if const { <Ts<R, RowBlock<R>> as M>::SIZE == 2 } {
+            multiply(device, (&gate, &up), &mut kept);
+            store(device, &kept, output, 0);
+            multiply(device, (&next_gate, &next_up), &mut held);
+            store(device, &held, output, 1);
+            return;
         }
         // Tile t computes while tile t + 1 is written and tile t - 1 is stored.
         for pair in 0..tiles / 2 {
@@ -521,17 +528,19 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M, const C0: usize>
     ) -> Self::Output {
         type Ns<In, I, R> = Symbol<SliceOutputs<In, GateUp<I>, R>>;
         type Nr<In, I, R> = Symbol<KeptOutputs<In, GateUp<I>, R>>;
+        type Peo<In, I, R> = Symbol<PeOutputs<In, GateUp<I>, R>>;
+        type Pgp<In, I, R> = Symbol<PeOutGroupsPad<In, GateUp<I>, R>>;
         type Rpad<R> = Symbol<C0RowGroupsPad<R>>;
         type HalfSlice<In, I, R, const C0: usize> = m![
-            Term = 1 # 2,
-            I / ({ Ns<In, I, R> }),
+            I / ({ Peo<In, I, R> }),
+            I % ({ Peo<In, I, R> }) / ({ Ns<In, I, R> }) # ({ Pgp<In, I, R> }),
             I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
             { Symbol<C0Rows<C0>> } / 8 # ({ Rpad<R> })
         ];
         type HalfDm<In, I, R, Chips, const C0: usize> = DmTensor<
             bf16,
             Chips,
-            C0Cluster,
+            m![Term = 1 # 2],
             HalfSlice<In, I, R, C0>,
             m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Nr<In, I, R> })],
         >;
@@ -548,17 +557,17 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M, const C0: usize>
             );
         }
 
-        // SAFETY: single-pass `GateUp<I>` splits output groups into `Term = 2` halves of `I`.
+        // SAFETY: 2-cluster output-sharded `GateUp<I>` places Gate on Cluster 0 and Up on Cluster 1.
         let paired = unsafe {
-            input.view().reshape::<Chips, C0Cluster, m![
-                Term,
-                I / ({ Ns<In, I, R> }),
-                I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
-                { Symbol<C0Rows<C0>> } / 8 # ({ Rpad<R> })
-            ], m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Nr<In, I, R> })]>()
+            input.view().reshape::<
+                Chips,
+                m![Term],
+                HalfSlice<In, I, R, C0>,
+                m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Nr<In, I, R> })],
+            >()
         };
-        let gate = paired.slice_tile::<m![Term], 1, HalfSlice<In, I, R, C0>>(0);
-        let up = paired.slice_tile::<m![Term], 1, HalfSlice<In, I, R, C0>>(1);
+        let gate = paired.cluster_tile::<m![Term], 1, m![Term = 1 # 2]>(0);
+        let up = paired.cluster_tile::<m![Term], 1, m![Term = 1 # 2]>(1);
         let mut up_buf: HalfDm<In, I, R, Chips, C0> = DmTensor::new();
         up.to_dm_view(&mut device.tdma, up_buf.view_mut());
         let activated: HalfDm<In, I, R, Chips, C0> = device
@@ -611,7 +620,7 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M, const C0: usize>
         let mut staged: DmTensor<
             bf16,
             Chips,
-            C0Cluster,
+            m![Term = 1 # 2],
             m![
                 I / ({ Ns<In, I, R> }),
                 { Symbol<C0Rows<C0>> } / 8 # ({ Symbol<C0RowGroupPad<In, I, R>> })
@@ -1218,6 +1227,12 @@ impl<'x, I: AxisName, R: AxisName, const K: usize, Chips: M>
         if const { <Ts<R, U<R>> as M>::SIZE == 1 } {
             quantize_tile(device, &gate, &up, &mut staged_a, &mut scales_a);
             store_tile(device, &staged_a, &scales_a, 0);
+        } else if const { <Ts<R, U<R>> as M>::SIZE == 2 } {
+            load(device, &rows, 1, (&mut next_gate, &mut next_up));
+            quantize_tile(device, &gate, &up, &mut staged_a, &mut scales_a);
+            store_tile(device, &staged_a, &scales_a, 0);
+            quantize_tile(device, &next_gate, &next_up, &mut staged_b, &mut scales_b);
+            store_tile(device, &staged_b, &scales_b, 1);
         } else {
             load(device, &rows, 1, (&mut next_gate, &mut next_up));
             for pair in 0..tiles / 2 {
@@ -1461,7 +1476,7 @@ fn prefix_swiglu<I: AxisName, R: AxisName, Chips: M, const N: usize>(
     }
     type Pr<const K: usize> = Symbol<SwiGluPrefix<K>>;
     type PartDm<I, Chips, const K: usize> =
-        DmTensor<bf16, Chips, C0Cluster, m![{ Pr<K> } # 64, I / (I / 2) # 4], m![I % (I / 2)]>;
+        DmTensor<bf16, Chips, m![1 # 2], m![{ Pr<K> } # 64, I / (I / 2) # 4], m![I % (I / 2)]>;
 
     // SAFETY: `GateUp<I>` holds `Term = 2` halves of `I`; `Pr # R` selects the first `N` rows.
     let paired = unsafe { input.view().reshape::<Chips, m![{ Pr<N> } # R, Term, I]>() };

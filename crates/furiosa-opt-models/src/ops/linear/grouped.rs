@@ -305,12 +305,7 @@ where
             codes: self.0.affine.weight.0.borrow(),
             scales: self.0.affine.weight.1.borrow(),
         };
-        if const {
-            <super::rows::RowBlocks<R> as AxisName>::SIZE == 1
-                && <super::rows::Passes<In, Out, R> as AxisName>::SIZE == 1
-                && crate::tensor::form::grouped::PacketK::<In, Out, Tile>::SIZE == 8
-                && <super::rows::Half<R> as AxisName>::SIZE >= 64
-        } {
+        if const { super::rows::grouped::can_c0_shard::<In, Out, R, Tile>() } {
             if live <= 32 {
                 weight.forward_w8a8_c0_heads::<R, super::KeptOutputs<In, Out, R>, 32>(device, input)
             } else if live <= 64 {
@@ -349,12 +344,7 @@ where
             codes: self.affine.weight.0.borrow(),
             scales: self.affine.weight.1.borrow(),
         };
-        if const {
-            <super::rows::RowBlocks<R> as AxisName>::SIZE == 1
-                && <super::rows::Passes<In, Out, R> as AxisName>::SIZE == 1
-                && crate::tensor::form::grouped::PacketK::<In, Out, Tile>::SIZE == 8
-                && <super::rows::Half<R> as AxisName>::SIZE >= 64
-        } {
+        if const { super::rows::grouped::can_c0_shard::<In, Out, R, Tile>() } {
             if live <= 32 {
                 weight.forward_w8a8_c0::<R, 32>(device, input)
             } else if live <= 64 {
@@ -392,12 +382,7 @@ where
             codes: self.affine.weight.0.borrow(),
             scales: self.affine.weight.1.borrow(),
         };
-        if const {
-            <super::rows::RowBlocks<R> as AxisName>::SIZE == 1
-                && <super::rows::Passes<In, Out, R> as AxisName>::SIZE == 1
-                && crate::tensor::form::grouped::PacketK::<In, Out, Tile>::SIZE == 8
-                && <super::rows::Half<R> as AxisName>::SIZE >= 64
-        } {
+        if const { super::rows::grouped::can_c0_shard::<In, Out, R, Tile>() } {
             if live <= 32 {
                 weight.forward_w8a8_c0_grouped::<R, H, 32>(device, input)
             } else if live <= 64 {
@@ -532,6 +517,39 @@ where
             scales: self.0.affine.weight.1.borrow(),
         };
         weight.forward_kept_dm(device, input)
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
+    Op<(&'x HbmTensor<bf16, Chips, m![R, In]>, &Value<Chips>)>
+    for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = KeptDm<bf16, In, Out, R, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, count): (&'x HbmTensor<bf16, Chips, m![R, In]>, &Value<Chips>),
+    ) -> KeptDm<bf16, In, Out, R, Chips> {
+        let live = count.extent::<m![R]>();
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.affine.weight.0.borrow(),
+            scales: self.0.affine.weight.1.borrow(),
+        };
+        if const { super::rows::grouped::can_c0_shard::<In, Out, R, Tile>() } {
+            if live <= 32 {
+                weight.forward_w8a8_c0_into_kept_dm::<R, 32>(device, input)
+            } else if live <= 64 {
+                weight.forward_w8a8_c0_into_kept_dm::<R, 64>(device, input)
+            } else {
+                weight.forward_kept_dm(device, input)
+            }
+        } else {
+            weight.forward_kept_dm(device, input)
+        }
     }
 }
 

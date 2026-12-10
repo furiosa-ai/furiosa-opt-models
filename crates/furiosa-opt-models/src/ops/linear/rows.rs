@@ -788,6 +788,15 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
         }
         let slab = self.slab(device, pass);
         let offsets = bias.pass(device, pass);
+        if const { <Bs<R> as M>::SIZE == 2 } {
+            let register = fill(device, &first);
+            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
+            let next = fill(device, &second);
+            store(device, &kept, 0);
+            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &next, &mut held);
+            store(device, &held, 1);
+            return;
+        }
         // Block b contracts while block b + 1 fills and block b + 2 arrives.
         for pair in 0..blocks / 2 {
             let block = 2 * pair;

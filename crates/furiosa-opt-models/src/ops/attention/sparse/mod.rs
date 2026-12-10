@@ -1,10 +1,13 @@
 //! Sparse Top-K index selection and unified paged multi-head latent attention leaves.
 
 pub use attend::{
-    DenseHistory, HistorySource, LatentQuery, LocalWindow, OnlineState, PagedLatent, RowQuery,
-    SparseAttendMap, SparseHistory, SparseLatentAttend, WindowOnly,
+    DenseHistory, HistorySource, LatentQuery, LocalWindow, OnlineState, PagedGqa, PagedGqaBlocks,
+    PagedLatent, RowQuery, SparseAttendMap, SparseHistory, SparseLatentAttend, WindowOnly,
 };
-pub use index::{IndexMap, IndexQuery, IndexSelect, IndexTable, PagedKeys, Selection, TopK};
+pub use index::{
+    BlockIndexTable, BlockSelection, IndexMap, IndexQuery, IndexSelect, IndexTable, PagedKeyBlocks,
+    PagedKeys, Selection, TopK, TopKBlocks,
+};
 
 pub mod attend;
 pub mod index;

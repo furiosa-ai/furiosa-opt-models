@@ -53,7 +53,7 @@ impl<Streams, const ITERS: usize, const EPSILON: usize> Sinkhorn<Streams, ITERS,
         OutE: M,
     >(
         device: &mut Device,
-        logits: &LogitsDm<Chips, Cluster, Slice, LocalRows, Source, Target>,
+        logits: DmTensorView<'_, f32, Chips, Cluster, Slice, m![{ LocalRows }, Source, Target]>,
         into: DmTensorViewMut<'_, f32, Chips, Cluster, Slice, OutE>,
     ) where
         Streams: AxisName,
@@ -71,7 +71,7 @@ impl<Streams, const ITERS: usize, const EPSILON: usize> Sinkhorn<Streams, ITERS,
 
         let top: RowScale<Chips, Cluster, Slice, LocalRows, Source> = device
             .main
-            .begin(logits.view())
+            .begin(logits.clone())
             .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
             .fetch_cast::<f32>()
             .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
@@ -87,7 +87,7 @@ impl<Streams, const ITERS: usize, const EPSILON: usize> Sinkhorn<Streams, ITERS,
 
         let total: RowScale<Chips, Cluster, Slice, LocalRows, Source> = device
             .main
-            .begin(logits.view())
+            .begin(logits.clone())
             .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
             .fetch_cast::<f32>()
             .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
@@ -105,7 +105,7 @@ impl<Streams, const ITERS: usize, const EPSILON: usize> Sinkhorn<Streams, ITERS,
 
         let matrix: LogitsDm<Chips, Cluster, Slice, LocalRows, Source, Target> = device
             .main
-            .begin(logits.view())
+            .begin(logits)
             .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
             .fetch_cast::<f32>()
             .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
@@ -140,7 +140,6 @@ impl<Streams, const ITERS: usize, const EPSILON: usize> Sinkhorn<Streams, ITERS,
             .main
             .begin(matrix.view())
             .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
-            .fetch_cast::<f32>()
             .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
@@ -159,7 +158,6 @@ impl<Streams, const ITERS: usize, const EPSILON: usize> Sinkhorn<Streams, ITERS,
                 .main
                 .begin(matrix.view())
                 .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
-                .fetch_cast::<f32>()
                 .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Zero)
@@ -176,7 +174,6 @@ impl<Streams, const ITERS: usize, const EPSILON: usize> Sinkhorn<Streams, ITERS,
             .main
             .begin(matrix.view())
             .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
-            .fetch_cast::<f32>()
             .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
@@ -203,7 +200,6 @@ impl<Streams, const ITERS: usize, const EPSILON: usize> Sinkhorn<Streams, ITERS,
             .main
             .begin(matrix.view())
             .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
-            .fetch_cast::<f32>()
             .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
@@ -234,7 +230,6 @@ impl<Streams, const ITERS: usize, const EPSILON: usize> Sinkhorn<Streams, ITERS,
             .main
             .begin(matrix.view())
             .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
-            .fetch_cast::<f32>()
             .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
@@ -269,7 +264,6 @@ impl<Streams, const ITERS: usize, const EPSILON: usize> Sinkhorn<Streams, ITERS,
             .main
             .begin(matrix.view())
             .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
-            .fetch_cast::<f32>()
             .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
@@ -325,7 +319,7 @@ impl<
             Source,
             Target,
             _,
-        >(device, &dm, balanced.view_mut());
+        >(device, dm.view(), balanced.view_mut());
         balanced.to_hbm(&mut device.tdma)
     }
 }

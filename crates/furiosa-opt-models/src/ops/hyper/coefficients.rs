@@ -17,6 +17,8 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
+axes![Six = 6];
+
 type PostHbm<Chips, Rows, Streams> = RowVecHbm<Chips, Rows, Dest<Streams>>;
 type ResidualHbm<Chips, Rows, Streams> = MatrixHbm<Chips, Rows, Streams, Dest<Streams>>;
 type JoinedElem<Rows, Streams, Hidden> = m![
@@ -100,6 +102,72 @@ pub struct SiteWeights<Chips: M, Rows: AxisName, Streams: AxisName> {
 
 /// Packing width for FP32 transpose output (`2` for even stream counts, `1` for odd).
 #[derive(Clone, Debug)]
+struct BatchHalf<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for BatchHalf<Rows> {
+    const NAME: Ident = Ident::new("BatchHalf");
+    const SIZE: usize = if Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(2) {
+        Rows::SIZE / 2
+    } else {
+        Rows::SIZE
+    };
+}
+
+#[derive(Clone, Debug)]
+struct MixGroups<Streams>(PhantomData<Streams>);
+
+impl<Streams: AxisName> AxisName for MixGroups<Streams> {
+    const NAME: Ident = Ident::new("MixGroups");
+    const SIZE: usize = Streams::SIZE + 1;
+}
+
+#[derive(Clone, Debug)]
+struct ContrJoinChunk<Streams, Hidden>(PhantomData<(Streams, Hidden)>);
+
+impl<Streams: AxisName, Hidden: AxisName> AxisName for ContrJoinChunk<Streams, Hidden> {
+    const NAME: Ident = Ident::new("ContrJoinChunk");
+    const SIZE: usize = {
+        let j = Joined::<Streams, Hidden>::SIZE;
+        if j.is_multiple_of(64 * 32) {
+            j / 64
+        } else {
+            JoinChunk::<Streams, Hidden>::SIZE
+        }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct ContrRowGroups<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for ContrRowGroups<Rows> {
+    const NAME: Ident = Ident::new("ContrRowGroups");
+    const SIZE: usize = {
+        let ch = BatchHalf::<Rows>::SIZE;
+        if ch >= 4 && ch.is_multiple_of(4) {
+            4
+        } else {
+            1
+        }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct ContrLocalRows<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for ContrLocalRows<Rows> {
+    const NAME: Ident = Ident::new("ContrLocalRows");
+    const SIZE: usize = BatchHalf::<Rows>::SIZE / ContrRowGroups::<Rows>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct WeightOutputs<Ag, Streams>(PhantomData<(Ag, Streams)>);
+
+impl<Ag: AxisName, Streams: AxisName> AxisName for WeightOutputs<Ag, Streams> {
+    const NAME: Ident = Ident::new("WeightOutputs");
+    const SIZE: usize = Ag::SIZE * Dest::<Streams>::SIZE * WeightPart::SIZE;
+}
+
+#[derive(Clone, Debug)]
 struct PackWidth<Streams>(PhantomData<Streams>);
 
 impl<Streams: AxisName> AxisName for PackWidth<Streams> {
@@ -109,6 +177,14 @@ impl<Streams: AxisName> AxisName for PackWidth<Streams> {
     } else {
         1
     };
+}
+
+#[derive(Clone, Debug)]
+struct BatchRows<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for BatchRows<Rows> {
+    const NAME: Ident = Ident::new("BatchRows");
+    const SIZE: usize = if Rows::SIZE <= 128 { Rows::SIZE } else { 128 };
 }
 
 /// Projects RMS-normalized joined streams with hi/lo BF16 weight parts into per-row `pre`, `post`,
@@ -206,6 +282,35 @@ where
         streams: HbmTensorView<'_, bf16, Chips, m![Rows, Streams, Hidden]>,
         tiles: usize,
     ) -> SiteWeights<Chips, Rows, Streams> {
+        if const { can_batch_groups::<Rows, Streams, Hidden>() }
+            && (tiles == Rows::SIZE / TileHeight::<Rows>::SIZE || Rows::SIZE <= 128)
+        {
+            type Br<R> = Symbol<BatchRows<R>>;
+            // SAFETY: `can_batch_groups` guarantees `Rows <= 128`, so `BatchRows<Rows> == Rows`
+            // and aliasing through `Br # Rows` is a zero-copy identity.
+            let padded: HbmTensor<bf16, Chips, m![{ Br<Rows> } # Rows, Streams, Hidden]> =
+                unsafe { streams.alias() };
+            let capped: HbmTensor<bf16, Chips, m![{ Br<Rows> }, Streams, Hidden]> =
+                unsafe { padded.view().alias() };
+            let out = self.run_groups_batched::<BatchRows<Rows>, WITH_PRE>(device, capped.view());
+            let pre_pad: HbmTensor<f32, Chips, m![{ Br<Rows> } # Rows, Eight]> =
+                unsafe { out.pre.view().alias() };
+            let post_pad: HbmTensor<
+                f32,
+                Chips,
+                m![{ Br<Rows> } # Rows, { Symbol<Dest<Streams>> }],
+            > = unsafe { out.post.view().alias() };
+            let res_pad: HbmTensor<
+                f32,
+                Chips,
+                m![{ Br<Rows> } # Rows, Streams, { Symbol<Dest<Streams>> }],
+            > = unsafe { out.residual.view().alias() };
+            return SiteWeights {
+                pre: unsafe { pre_pad.view().alias() },
+                post: unsafe { post_pad.view().alias() },
+                residual: unsafe { res_pad.view().alias() },
+            };
+        }
         type D<S> = Symbol<Dest<S>>;
         type G<S> = Symbol<Groups<S>>;
         type J<S, H> = Symbol<Joined<S, H>>;
@@ -553,6 +658,630 @@ where
             residual,
         }
     }
+
+    fn run_groups_batched<Rows: AxisName, const WITH_PRE: bool>(
+        &self,
+        device: &mut Device,
+        streams: HbmTensorView<'_, bf16, Chips, m![Rows, Streams, Hidden]>,
+    ) -> SiteWeights<Chips, Rows, Streams> {
+        type D<S> = Symbol<Dest<S>>;
+        type Mg<S> = Symbol<MixGroups<S>>;
+        type J<S, H> = Symbol<Joined<S, H>>;
+        type Cj<S, H> = Symbol<ContrJoinChunk<S, H>>;
+        type Ch<R> = Symbol<BatchHalf<R>>;
+        type Rg<R> = Symbol<ContrRowGroups<R>>;
+        type Lr<R> = Symbol<ContrLocalRows<R>>;
+        type Bcl<R> = m![R / ({ Ch<R> }) # 2];
+        type Cjs<R, S, H> =
+            m![R % ({ Ch<R> }) / ({ Lr<R> }) # 4, { J<S, H> } / ({ Cj<S, H> }) # 64];
+        type RedSl<R> = m![R % ({ Ch<R> }) / ({ Lr<R> }) # 4, 1 # 64];
+
+        let eps = const { decode_eps::<EPSILON>() };
+        let total = const { Joined::<Streams, Hidden>::SIZE as f32 };
+        let active_slices = const {
+            (Joined::<Streams, Hidden>::SIZE / ContrJoinChunk::<Streams, Hidden>::SIZE) as f32
+        };
+        let eps_part = eps / active_slices;
+
+        // SAFETY: a row's streams in order are its joined features.
+        let joined = unsafe { streams.reshape::<Chips, m![Rows, { J<Streams, Hidden> }]>() };
+        let x: DmTensor<
+            bf16,
+            Chips,
+            Bcl<Rows>,
+            Cjs<Rows, Streams, Hidden>,
+            m![Rows % ({ Lr<Rows> }), { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> })],
+        > = joined.to_dm(&mut device.tdma);
+
+        let squares: DmTensor<f32, Chips, Bcl<Rows>, RedSl<Rows>, m![Rows % ({ Lr<Rows> }), 1 # 8]> =
+            device
+                .main
+                .begin(x.view())
+                .fetch::<
+                    m![Rows % ({ Lr<Rows> }), { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 8],
+                    m![{ J<Streams, Hidden> } % 8],
+                >()
+                .fetch_cast::<f32>()
+                .collect::<
+                    m![Rows % ({ Lr<Rows> }), { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 8],
+                    m![{ J<Streams, Hidden> } % 8],
+                >()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![Rows % ({ Lr<Rows> }), { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 4],
+                    m![{ J<Streams, Hidden> } % 4],
+                >()
+                .vector_fp_binary_with_mode(
+                    FpBinaryOp::MulF(FpMulAlu::Mul0),
+                    BinaryArgMode::Mode00,
+                    0.0f32,
+                )
+                .vector_intra_slice_reduce::<
+                    Joined<Streams, Hidden>,
+                    m![Rows % ({ Lr<Rows> })],
+                    m![1 # 4],
+                >(IntraSliceReduceOpF32::Add)
+                .vector_fp_div(total)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_clip(ClipBinaryOpF32::Add, eps_part)
+                .vector_inter_slice_reduce::<RedSl<Rows>, m![Rows % ({ Lr<Rows> })]>(
+                    InterSliceReduceOpF32::Add,
+                )
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+        // SAFETY: inter-slice add leaves every row's statistic broadcast across all 64 feature slices.
+        let squares_bc: DmTensor<
+            f32,
+            Chips,
+            Bcl<Rows>,
+            Cjs<Rows, Streams, Hidden>,
+            m![Rows % ({ Lr<Rows> }), 1 # 8],
+        > = unsafe { squares.reshape() };
+        let inv: VrfTensor<
+            f32,
+            Chips,
+            Bcl<Rows>,
+            Cjs<Rows, Streams, Hidden>,
+            m![Rows % ({ Lr<Rows> }), 1 # 8],
+        > = device
+            .sub
+            .begin(squares_bc.view())
+            .fetch::<m![Rows % ({ Lr<Rows> })], m![1 # 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Rows % ({ Lr<Rows> })], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_unary(FpUnaryOp::Sqrt)
+            .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .to_vrf();
+
+        let normed: DmTensor<
+            bf16,
+            Chips,
+            Bcl<Rows>,
+            Cjs<Rows, Streams, Hidden>,
+            m![Rows % ({ Lr<Rows> }), { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> })],
+        > = device
+            .main
+            .begin(x.view())
+            .fetch::<
+                m![Rows % ({ Lr<Rows> }), { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 8],
+                m![{ J<Streams, Hidden> } % 8],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![Rows % ({ Lr<Rows> }), { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 8],
+                m![{ J<Streams, Hidden> } % 8],
+            >()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![Rows % ({ Lr<Rows> }), { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 4],
+                m![{ J<Streams, Hidden> } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inv)
+            .vector_widen_concat::<
+                m![Rows % ({ Lr<Rows> }), { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 8],
+                m![{ J<Streams, Hidden> } % 8],
+            >()
+            .vector_final()
+            .cast::<bf16, m![{ J<Streams, Hidden> } % 8 # 16]>()
+            .commit_trim::<m![{ J<Streams, Hidden> } % 8]>()
+            .commit();
+
+        if !WITH_PRE && const { Streams::SIZE == 4 } {
+            // SAFETY: `Streams == 4` implies `Groups == 6` and `MixGroups == 5`; offset 1 skips unused `pre`.
+            let parts_5: DmTensor<
+                bf16,
+                Chips,
+                Bcl<Rows>,
+                m![{ Rg<Rows> } # 4, { J<Streams, Hidden> } / ({ Cj<Streams, Hidden> }) # 64],
+                m![
+                    WeightPart,
+                    Six = 5,
+                    { D<Streams> },
+                    { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> })
+                ],
+            > = unsafe {
+                self.parts
+                    .borrow()
+                    .view()
+                    .reshape::<Chips, m![Six, { D<Streams> }, WeightPart, { J<Streams, Hidden> }]>()
+            }
+            .tile::<m![Six], 5, m![Six = 5 # 6, { D<Streams> }, WeightPart, { J<Streams, Hidden> }]>(
+                1,
+            )
+            .to_dm(&mut device.tdma);
+            let scale_5: DmTensor<
+                f32,
+                Chips,
+                Bcl<Rows>,
+                m![{ Rg<Rows> } # 4, 1 # 64],
+                m![Six = 5, { D<Streams> }],
+            > = unsafe {
+                self.scale
+                    .borrow()
+                    .view()
+                    .reshape::<Chips, m![Six, { D<Streams> }]>()
+            }
+            .tile::<m![Six], 5, m![Six = 5 # 6, { D<Streams> }]>(1)
+            .to_dm(&mut device.tdma);
+            let base_5: DmTensor<
+                f32,
+                Chips,
+                Bcl<Rows>,
+                m![{ Rg<Rows> } # 4, 1 # 64],
+                m![Six = 5, { D<Streams> }],
+            > = unsafe {
+                self.base
+                    .borrow()
+                    .view()
+                    .reshape::<Chips, m![Six, { D<Streams> }]>()
+            }
+            .tile::<m![Six], 5, m![Six = 5 # 6, { D<Streams> }]>(1)
+            .to_dm(&mut device.tdma);
+            let parts_dm: DmTensor<
+                bf16,
+                Chips,
+                Bcl<Rows>,
+                Cjs<Rows, Streams, Hidden>,
+                m![
+                    WeightPart,
+                    { Mg<Streams> },
+                    { D<Streams> },
+                    { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> })
+                ],
+            > = unsafe { parts_5.reshape() };
+            let scale_dm: DmTensor<
+                f32,
+                Chips,
+                Bcl<Rows>,
+                RedSl<Rows>,
+                m![{ Mg<Streams> }, { D<Streams> }],
+            > = unsafe { scale_5.reshape() };
+            let base_dm: DmTensor<
+                f32,
+                Chips,
+                Bcl<Rows>,
+                RedSl<Rows>,
+                m![{ Mg<Streams> }, { D<Streams> }],
+            > = unsafe { base_5.reshape() };
+            self.project_active_groups::<Rows, MixGroups<Streams>, false>(
+                device, &normed, parts_dm, scale_dm, base_dm,
+            )
+        } else {
+            let parts_bc: DmTensor<
+                bf16,
+                Chips,
+                Bcl<Rows>,
+                m![{ Rg<Rows> } # 4, { J<Streams, Hidden> } / ({ Cj<Streams, Hidden> }) # 64],
+                m![
+                    WeightPart,
+                    { Symbol<Groups<Streams>> },
+                    { D<Streams> },
+                    { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> })
+                ],
+            > = self.parts.borrow().view().to_dm(&mut device.tdma);
+            let scale_bc: DmTensor<
+                f32,
+                Chips,
+                Bcl<Rows>,
+                m![{ Rg<Rows> } # 4, 1 # 64],
+                m![{ Symbol<Groups<Streams>> }, { D<Streams> }],
+            > = self.scale.borrow().view().to_dm(&mut device.tdma);
+            let base_bc: DmTensor<
+                f32,
+                Chips,
+                Bcl<Rows>,
+                m![{ Rg<Rows> } # 4, 1 # 64],
+                m![{ Symbol<Groups<Streams>> }, { D<Streams> }],
+            > = self.base.borrow().view().to_dm(&mut device.tdma);
+            // SAFETY: broadcast weight and affine copies match across all row-group slices.
+            let parts_dm: DmTensor<
+                bf16,
+                Chips,
+                Bcl<Rows>,
+                Cjs<Rows, Streams, Hidden>,
+                m![
+                    WeightPart,
+                    { Symbol<Groups<Streams>> },
+                    { D<Streams> },
+                    { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> })
+                ],
+            > = unsafe { parts_bc.reshape() };
+            let scale_dm: DmTensor<
+                f32,
+                Chips,
+                Bcl<Rows>,
+                RedSl<Rows>,
+                m![{ Symbol<Groups<Streams>> }, { D<Streams> }],
+            > = unsafe { scale_bc.reshape() };
+            let base_dm: DmTensor<
+                f32,
+                Chips,
+                Bcl<Rows>,
+                RedSl<Rows>,
+                m![{ Symbol<Groups<Streams>> }, { D<Streams> }],
+            > = unsafe { base_bc.reshape() };
+            self.project_active_groups::<Rows, Groups<Streams>, WITH_PRE>(
+                device, &normed, parts_dm, scale_dm, base_dm,
+            )
+        }
+    }
+
+    fn project_active_groups<Rows: AxisName, Ag: AxisName, const HAS_PRE: bool>(
+        &self,
+        device: &mut Device,
+        normed: &DmTensor<
+            bf16,
+            Chips,
+            m![Rows / ({ Symbol<BatchHalf<Rows>> }) # 2],
+            m![
+                Rows % ({ Symbol<BatchHalf<Rows>> }) / ({ Symbol<ContrLocalRows<Rows>> }) # 4,
+                { Symbol<Joined<Streams, Hidden>> } / ({ Symbol<ContrJoinChunk<Streams, Hidden>> }) # 64
+            ],
+            m![
+                Rows % ({ Symbol<ContrLocalRows<Rows>> }),
+                { Symbol<Joined<Streams, Hidden>> } % ({ Symbol<ContrJoinChunk<Streams, Hidden>> })
+            ],
+        >,
+        parts_dm: DmTensor<
+            bf16,
+            Chips,
+            m![Rows / ({ Symbol<BatchHalf<Rows>> }) # 2],
+            m![
+                Rows % ({ Symbol<BatchHalf<Rows>> }) / ({ Symbol<ContrLocalRows<Rows>> }) # 4,
+                { Symbol<Joined<Streams, Hidden>> } / ({ Symbol<ContrJoinChunk<Streams, Hidden>> }) # 64
+            ],
+            m![
+                WeightPart,
+                Ag,
+                { Symbol<Dest<Streams>> },
+                { Symbol<Joined<Streams, Hidden>> } % ({ Symbol<ContrJoinChunk<Streams, Hidden>> })
+            ],
+        >,
+        scale_dm: DmTensor<
+            f32,
+            Chips,
+            m![Rows / ({ Symbol<BatchHalf<Rows>> }) # 2],
+            m![
+                Rows % ({ Symbol<BatchHalf<Rows>> }) / ({ Symbol<ContrLocalRows<Rows>> }) # 4,
+                1 # 64
+            ],
+            m![Ag, { Symbol<Dest<Streams>> }],
+        >,
+        base_dm: DmTensor<
+            f32,
+            Chips,
+            m![Rows / ({ Symbol<BatchHalf<Rows>> }) # 2],
+            m![
+                Rows % ({ Symbol<BatchHalf<Rows>> }) / ({ Symbol<ContrLocalRows<Rows>> }) # 4,
+                1 # 64
+            ],
+            m![Ag, { Symbol<Dest<Streams>> }],
+        >,
+    ) -> SiteWeights<Chips, Rows, Streams> {
+        type D<S> = Symbol<Dest<S>>;
+        type J<S, H> = Symbol<Joined<S, H>>;
+        type Cj<S, H> = Symbol<ContrJoinChunk<S, H>>;
+        type Ch<R> = Symbol<BatchHalf<R>>;
+        type Lr<R> = Symbol<ContrLocalRows<R>>;
+        type Bcl<R> = m![R / ({ Ch<R> }) # 2];
+        type Cjs<R, S, H> =
+            m![R % ({ Ch<R> }) / ({ Lr<R> }) # 4, { J<S, H> } / ({ Cj<S, H> }) # 64];
+        type RedSl<R> = m![R % ({ Ch<R> }) / ({ Lr<R> }) # 4, 1 # 64];
+        type Wo<A, S> = Symbol<WeightOutputs<A, S>>;
+
+        let eps = const { decode_eps::<EPSILON>() };
+        let post_idx: usize = if const { Ag::SIZE == Streams::SIZE + 2 } {
+            1
+        } else {
+            0
+        };
+        let res_start: usize = post_idx + 1;
+
+        // SAFETY: `Ag * Dest * WeightPart == WeightOutputs` in contiguous output-row order.
+        let parts_flat = unsafe {
+            parts_dm.view().reshape::<
+                Chips,
+                Bcl<Rows>,
+                Cjs<Rows, Streams, Hidden>,
+                m![{ Wo<Ag, Streams> }, { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> })],
+            >()
+        };
+        let w_trf: TrfTensor<
+            bf16,
+            Chips,
+            Bcl<Rows>,
+            Cjs<Rows, Streams, Hidden>,
+            m![{ Wo<Ag, Streams> } % 8],
+            m![{ Wo<Ag, Streams> } / 8, { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> })],
+        > = device
+            .sub
+            .begin(parts_flat)
+            .fetch::<m![
+                { Wo<Ag, Streams> } % 8,
+                { Wo<Ag, Streams> } / 8,
+                { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 16
+            ], m![{ J<Streams, Hidden> } % 16]>()
+            .collect::<m![
+                { Wo<Ag, Streams> } % 8,
+                { Wo<Ag, Streams> } / 8,
+                { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 16
+            ], m![{ J<Streams, Hidden> } % 16]>()
+            .to_trf();
+
+        // Contract `[Lr, 160]` x `[WeightOutputs, 160]` on the Tensor Unit and reduce across 64 unpadded slices.
+        let sum_w: DmTensor<
+            f32,
+            Chips,
+            Bcl<Rows>,
+            RedSl<Rows>,
+            m![Rows % ({ Lr<Rows> }), { Wo<Ag, Streams> }],
+        > = device
+            .main
+            .begin(normed.view())
+            .fetch::<
+                m![Rows % ({ Lr<Rows> }), { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 16],
+                m![{ J<Streams, Hidden> } % 16],
+            >()
+            .collect::<
+                m![Rows % ({ Lr<Rows> }), { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 16],
+                m![{ J<Streams, Hidden> } % 16],
+            >()
+            .contract_outer::<
+                m![
+                    Rows % ({ Lr<Rows> }),
+                    { J<Streams, Hidden> } % ({ Cj<Streams, Hidden> }) / 32,
+                    { Wo<Ag, Streams> } / 8
+                ],
+                m![{ J<Streams, Hidden> } % 32],
+                _,
+                _,
+                _,
+            >(&w_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![Rows % ({ Lr<Rows> }), { Wo<Ag, Streams> } / 8]>()
+            .contract_lane::<
+                m![Rows % ({ Lr<Rows> }), { Wo<Ag, Streams> } / 8],
+                m![{ Wo<Ag, Streams> } % 8],
+            >(LaneMode::Interleaved)
+            .vector_init()
+            .vector_inter_slice_reduce::<RedSl<Rows>, m![Rows % ({ Lr<Rows> }), { Wo<Ag, Streams> } / 8]>(
+                InterSliceReduceOpF32::Add,
+            )
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_final()
+            .commit_trim::<m![{ Wo<Ag, Streams> } % 8]>()
+            .commit();
+
+        // SAFETY: `WeightOutputs == WeightPart * Ag * Dest` in contiguous row order.
+        let sum_parts = unsafe {
+            sum_w.view().reshape::<
+                Chips,
+                Bcl<Rows>,
+                RedSl<Rows>,
+                m![Rows % ({ Lr<Rows> }), WeightPart, Ag, { D<Streams> }],
+            >()
+        };
+        let sum_d: DmTensor<
+            f32,
+            Chips,
+            Bcl<Rows>,
+            RedSl<Rows>,
+            m![Rows % ({ Lr<Rows> }), Ag, { D<Streams> }],
+        > = device
+            .main
+            .begin(sum_parts)
+            .fetch::<m![Rows % ({ Lr<Rows> }), Ag, WeightPart], m![{ D<Streams> } # 8]>()
+            .collect::<m![Rows % ({ Lr<Rows> }), Ag, WeightPart], m![{ D<Streams> } # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![{ D<Streams> } # 4]>()
+            .vector_intra_slice_reduce::<
+                WeightPart,
+                m![Rows % ({ Lr<Rows> }), Ag],
+                m![{ D<Streams> } # 4],
+            >(IntraSliceReduceOpF32::Add)
+            .vector_widen_pad::<m![{ D<Streams> } # 8]>()
+            .vector_final()
+            .commit_trim::<m![{ D<Streams> }]>()
+            .commit();
+
+        let g_scale: VrfTensor<f32, Chips, Bcl<Rows>, RedSl<Rows>, m![Ag, { D<Streams> } # 8]> =
+            device
+                .sub
+                .begin(scale_dm.view())
+                .fetch::<m![Ag], m![{ D<Streams> } # 8]>()
+                .collect::<m![Ag], m![{ D<Streams> } # 8]>()
+                .to_vrf();
+        let g_base: VrfTensor<f32, Chips, Bcl<Rows>, RedSl<Rows>, m![Ag, { D<Streams> } # 8]> =
+            device
+                .sub
+                .begin(base_dm.view())
+                .fetch::<m![Ag], m![{ D<Streams> } # 8]>()
+                .collect::<m![Ag], m![{ D<Streams> } # 8]>()
+                .to_vrf();
+        let linear_rg: DmTensor<
+            f32,
+            Chips,
+            Bcl<Rows>,
+            RedSl<Rows>,
+            m![Rows % ({ Lr<Rows> }), Ag, { D<Streams> }],
+        > = device
+            .main
+            .begin(sum_d.view())
+            .fetch::<m![Rows % ({ Lr<Rows> }), Ag], m![{ D<Streams> } # 8]>()
+            .collect::<m![Rows % ({ Lr<Rows> }), Ag], m![{ D<Streams> } # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![{ D<Streams> } # 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &g_scale)
+            .vector_fp_binary(FpBinaryOp::AddF, &g_base)
+            .vector_widen_pad::<m![{ D<Streams> } # 8]>()
+            .vector_final()
+            .commit_trim::<m![{ D<Streams> }]>()
+            .commit();
+
+        let mut pre: RowVecHbm<Chips, Rows, Eight> = HbmTensor::new();
+        if HAS_PRE {
+            let g0 = linear_rg
+                .view()
+                .tile::<m![Ag], 1, m![Rows % ({ Lr<Rows> }), Ag = 1 # Ag, { D<Streams> }]>(0);
+            let pre_rg: DmTensor<
+                f32,
+                Chips,
+                Bcl<Rows>,
+                RedSl<Rows>,
+                m![Rows % ({ Lr<Rows> }), Eight],
+            > = device
+                .main
+                .begin(g0)
+                .fetch::<m![Rows % ({ Lr<Rows> })], m![{ D<Streams> } # 8]>()
+                .collect::<m![Rows % ({ Lr<Rows> })], m![{ D<Streams> } # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_trim::<m![{ D<Streams> } # 4]>()
+                .vector_fp_unary(FpUnaryOp::Sigmoid)
+                .vector_widen_pad::<m![{ D<Streams> } # 8]>()
+                .vector_clip(ClipBinaryOpF32::Add, eps)
+                .vector_final()
+                .commit_trim::<m![Eight]>()
+                .commit();
+            let pre_staged: DmTensor<
+                f32,
+                Chips,
+                Bcl<Rows>,
+                m![1 # 256],
+                m![Rows % ({ Ch<Rows> }), Eight],
+            > = pre_rg.to_dm(&mut device.tdma);
+            pre_staged
+                .view()
+                .to_hbm_view(&mut device.tdma, pre.view_mut());
+        }
+
+        let g_post = linear_rg
+            .view()
+            .tile::<m![Ag], 1, m![Rows % ({ Lr<Rows> }), Ag = 1 # Ag, { D<Streams> }]>(post_idx);
+        let post_rg: DmTensor<
+            f32,
+            Chips,
+            Bcl<Rows>,
+            RedSl<Rows>,
+            m![Rows % ({ Lr<Rows> }), { D<Streams> }],
+        > = device
+            .main
+            .begin(g_post)
+            .fetch::<m![Rows % ({ Lr<Rows> })], m![{ D<Streams> } # 8]>()
+            .collect::<m![Rows % ({ Lr<Rows> })], m![{ D<Streams> } # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![{ D<Streams> } # 4]>()
+            .vector_fp_unary(FpUnaryOp::Sigmoid)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 2.0f32)
+            .vector_widen_pad::<m![{ D<Streams> } # 8]>()
+            .vector_final()
+            .commit_trim::<m![{ D<Streams> }]>()
+            .commit();
+        let post_staged: DmTensor<
+            f32,
+            Chips,
+            Bcl<Rows>,
+            m![1 # 256],
+            m![Rows % ({ Ch<Rows> }), { D<Streams> }],
+        > = post_rg.to_dm(&mut device.tdma);
+        let post: PostHbm<Chips, Rows, Streams> = post_staged.to_hbm(&mut device.tdma);
+
+        let mut raw_dm: DmTensor<
+            f32,
+            Chips,
+            Bcl<Rows>,
+            RedSl<Rows>,
+            m![Rows % ({ Lr<Rows> }), Streams, { D<Streams> }],
+        > = DmTensor::new();
+        #[unroll]
+        for src in 0..Streams::SIZE {
+            linear_rg
+                .view()
+                .tile::<m![Ag], 1, m![Rows % ({ Lr<Rows> }), Ag = 1 # Ag, { D<Streams> }]>(
+                    res_start + src,
+                )
+                .to_dm_view(
+                    &mut device.tdma,
+                    raw_dm.view_mut().tile::<
+                        m![Streams],
+                        1,
+                        m![Rows % ({ Lr<Rows> }), Streams = 1 #{!} Streams, { D<Streams> }],
+                    >(src),
+                );
+        }
+        let mut bal_out: DmTensor<
+            f32,
+            Chips,
+            Bcl<Rows>,
+            RedSl<Rows>,
+            m![Rows % ({ Lr<Rows> }), Streams, { D<Streams> }],
+        > = DmTensor::new();
+        Sinkhorn::<Streams, ITERS, EPSILON>::balance_dm::<
+            Chips,
+            Bcl<Rows>,
+            RedSl<Rows>,
+            m![Rows % ({ Lr<Rows> })],
+            Streams,
+            Dest<Streams>,
+            _,
+        >(device, raw_dm.view(), bal_out.view_mut());
+        let residual: ResidualHbm<Chips, Rows, Streams> = if const {
+            ContrRowGroups::<Rows>::SIZE > 1
+                && (BatchHalf::<Rows>::SIZE / ContrRowGroups::<Rows>::SIZE)
+                    * Streams::SIZE
+                    * Dest::<Streams>::SIZE
+                    * 4
+                    < 256
+        } {
+            let bal_staged: DmTensor<
+                f32,
+                Chips,
+                Bcl<Rows>,
+                m![1 # 256],
+                m![Rows % ({ Ch<Rows> }), Streams, { D<Streams> }],
+            > = bal_out.to_dm(&mut device.tdma);
+            bal_staged.to_hbm(&mut device.tdma)
+        } else {
+            bal_out.to_hbm(&mut device.tdma)
+        };
+
+        SiteWeights {
+            pre,
+            post,
+            residual,
+        }
+    }
 }
 
 impl<
@@ -867,6 +1596,19 @@ enum Activation {
     SigmoidPlusEps(f32),
     TwoSigmoid,
     Linear,
+}
+
+const fn can_batch_groups<Rows: AxisName, Streams: AxisName, Hidden: AxisName>() -> bool {
+    let j = Joined::<Streams, Hidden>::SIZE;
+    let cj = ContrJoinChunk::<Streams, Hidden>::SIZE;
+    Rows::SIZE <= 128
+        && (Rows::SIZE <= 8 || Rows::SIZE.is_multiple_of(2))
+        && Streams::SIZE.is_multiple_of(2)
+        && Dest::<Streams>::SIZE <= 4
+        && j.is_multiple_of(64 * 32)
+        && j / cj == 64
+        && Groups::<Streams>::SIZE * Dest::<Streams>::SIZE * WeightPart::SIZE * cj * 2 <= 32 * 1024
+        && (Groups::<Streams>::SIZE * Dest::<Streams>::SIZE * WeightPart::SIZE).is_multiple_of(8)
 }
 
 fn load_affine<Chips: M, Rows: AxisName, Streams: AxisName, E: M>(

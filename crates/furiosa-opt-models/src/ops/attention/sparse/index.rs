@@ -8,11 +8,10 @@
 
 use crate::Op;
 use crate::load::Load;
-use crate::ops::index::gather::Gather;
 use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
-use crate::tensor::scalar;
+use crate::tensor::scalar::Value;
 use furiosa_opt_core::{Context, Mapping};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -44,13 +43,149 @@ impl<Rows: AxisName, IndexHeads: AxisName, IndexDim: AxisName, Chips: M> Mapping
     type InSlice = m![IndexHeads, IndexDim];
 }
 
-type Dm<D, Chips, E> = DmTensor<D, Chips, Cluster, Slices, E>;
-type Vrf<D, Chips, E> = VrfTensor<D, Chips, Cluster, Slices, E>;
-type TrfTile<Chips, Outer, Inner> =
-    TrfTensor<bf16, Chips, Cluster, Slices, m![Outer % 8], m![Outer / 8, Inner]>;
+#[derive(Clone, Debug)]
+struct IndexHeadsPad<H>(PhantomData<H>);
+
+impl<H: AxisName> AxisName for IndexHeadsPad<H> {
+    const NAME: Ident = Ident::new("IndexHeadsPad");
+    const SIZE: usize = H::SIZE.div_ceil(8) * 8;
+}
+
+#[derive(Clone, Debug)]
+struct EntryChunk<Entries>(PhantomData<Entries>);
+
+impl<Entries: AxisName> AxisName for EntryChunk<Entries> {
+    const NAME: Ident = Ident::new("IndexEntryChunk");
+    const SIZE: usize = {
+        assert!(Entries::SIZE > 0 && Entries::SIZE.is_multiple_of(8));
+        let mut c = if Entries::SIZE < 512 {
+            Entries::SIZE
+        } else {
+            512
+        };
+        while c > 8 && !Entries::SIZE.is_multiple_of(c) {
+            c -= 8;
+        }
+        c
+    };
+}
+
+#[derive(Clone, Debug)]
+struct EntryChunks<Entries>(PhantomData<Entries>);
+
+impl<Entries: AxisName> AxisName for EntryChunks<Entries> {
+    const NAME: Ident = Ident::new("IndexEntryChunks");
+    const SIZE: usize = Entries::SIZE / EntryChunk::<Entries>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct RowWave<Rows, Entries>(PhantomData<(Rows, Entries)>);
+
+impl<Rows: AxisName, Entries: AxisName> AxisName for RowWave<Rows, Entries> {
+    const NAME: Ident = Ident::new("IndexRowWave");
+    const SIZE: usize = {
+        let chunks = EntryChunks::<Entries>::SIZE;
+        assert!(chunks > 0 && chunks <= 256);
+        let max_half = 256 / chunks;
+        let max_wave = max_half * 2;
+        let mut w = if Rows::SIZE < max_wave {
+            Rows::SIZE
+        } else {
+            max_wave
+        };
+        while w > 1 && !Rows::SIZE.is_multiple_of(w) {
+            w -= 1;
+        }
+        w
+    };
+}
+
+#[derive(Clone, Debug)]
+struct WaveHalf<W>(PhantomData<W>);
+
+impl<W: AxisName> AxisName for WaveHalf<W> {
+    const NAME: Ident = Ident::new("IndexWaveHalf");
+    const SIZE: usize = {
+        if W::SIZE >= 2 && W::SIZE.is_multiple_of(2) {
+            W::SIZE / 2
+        } else {
+            W::SIZE
+        }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct ChunkPad<W>(PhantomData<W>);
+
+impl<W: AxisName> AxisName for ChunkPad<W> {
+    const NAME: Ident = Ident::new("IndexChunkPad");
+    const SIZE: usize = 256 / WaveHalf::<W>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct WaveClusters<W>(PhantomData<W>);
+
+impl<W: AxisName> AxisName for WaveClusters<W> {
+    const NAME: Ident = Ident::new("IndexWaveClusters");
+    const SIZE: usize = W::SIZE / WaveHalf::<W>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct PrefixWave<const W: usize>;
+
+impl<const W: usize> AxisName for PrefixWave<W> {
+    const NAME: Ident = Ident::new("IndexPrefixWave");
+    const SIZE: usize = W;
+}
+
+#[derive(Clone, Debug)]
+struct SelectRatio<Entries, const TOP_K: usize>(PhantomData<Entries>);
+
+impl<Entries: AxisName, const TOP_K: usize> AxisName for SelectRatio<Entries, TOP_K> {
+    const NAME: Ident = Ident::new("IndexSelectRatio");
+    const SIZE: usize = {
+        assert!(Entries::SIZE >= TOP_K && Entries::SIZE.is_multiple_of(TOP_K));
+        Entries::SIZE / TOP_K
+    };
+}
+
+#[derive(Clone, Debug)]
+struct PickedChunk<Entries, const TOP_K: usize>(PhantomData<Entries>);
+
+impl<Entries: AxisName, const TOP_K: usize> AxisName for PickedChunk<Entries, TOP_K> {
+    const NAME: Ident = Ident::new("IndexPickedChunk");
+    const SIZE: usize = {
+        let ratio = SelectRatio::<Entries, TOP_K>::SIZE;
+        let chunk = EntryChunk::<Entries>::SIZE;
+        assert!(chunk.is_multiple_of(ratio) && (chunk / ratio).is_multiple_of(8));
+        chunk / ratio
+    };
+}
+
+type WaveCl<W> = m![W / ({ Symbol<WaveHalf<W>> }) # 2];
+type ChunkSl<W, Entries> = m![
+    W % ({ Symbol<WaveHalf<W>> }),
+    Entries / ({ Symbol<EntryChunk<Entries>> }) # ({ Symbol<ChunkPad<W>> })
+];
+type PickedSl<W, Entries, const TOP_K: usize> = m![
+    W % ({ Symbol<WaveHalf<W>> }),
+    { Symbol<TopK<TOP_K>> } / ({ Symbol<PickedChunk<Entries, TOP_K>> }) # ({ Symbol<ChunkPad<W>> })
+];
+type RowSl<W> = m![W % ({ Symbol<WaveHalf<W>> }), 1 # ({ Symbol<ChunkPad<W>> })];
+type ChunkDm<D, Chips, W, Entries, E> = DmTensor<D, Chips, WaveCl<W>, ChunkSl<W, Entries>, E>;
+type ChunkVrf<D, Chips, W, Entries, E> = VrfTensor<D, Chips, WaveCl<W>, ChunkSl<W, Entries>, E>;
+type RowDm<D, Chips, W, E> = DmTensor<D, Chips, WaveCl<W>, RowSl<W>, E>;
+type TrfTile<Chips, W, Entries, Outer, Inner> =
+    TrfTensor<bf16, Chips, WaveCl<W>, ChunkSl<W, Entries>, m![Outer % 8], m![Outer / 8, Inner]>;
 type QueryRows<Rows, IndexHeads, IndexDim, Chips> =
     HbmTensor<bf16, Chips, m![Rows, IndexHeads, IndexDim]>;
-type PickedHbm<D, Chips, const TOP_K: usize> = HbmTensor<D, Chips, m![{ Symbol<TopK<TOP_K>> }]>;
+type PickedDm<D, Chips, W, Entries, const TOP_K: usize> = DmTensor<
+    D,
+    Chips,
+    WaveCl<W>,
+    PickedSl<W, Entries, TOP_K>,
+    m![{ Symbol<TopK<TOP_K>> } % ({ Symbol<PickedChunk<Entries, TOP_K>> })],
+>;
 
 /// Axis carrying the `K` selected history entries per query row.
 #[derive(Clone, Debug)]
@@ -59,6 +194,45 @@ pub struct TopK<const K: usize>;
 impl<const K: usize> AxisName for TopK<K> {
     const NAME: Ident = Ident::new("TopK");
     const SIZE: usize = K;
+}
+
+/// Axis carrying the `TOP_K / Block` selected physical page blocks per query row.
+#[derive(Clone, Debug)]
+pub struct TopKBlocks<const TOP_K: usize, Block>(PhantomData<Block>);
+
+impl<const TOP_K: usize, Block: AxisName> AxisName for TopKBlocks<TOP_K, Block> {
+    const NAME: Ident = Ident::new("TopKBlocks");
+    const SIZE: usize = {
+        assert!(
+            Block::SIZE > 0 && TOP_K > 0 && TOP_K.is_multiple_of(Block::SIZE),
+            "TOP_K must be a positive multiple of Block"
+        );
+        TOP_K / Block::SIZE
+    };
+}
+
+/// Contiguous block-paged index key pool storing `Block` consecutive tokens per physical page.
+#[derive(DeviceSend)]
+pub struct PagedKeyBlocks<Pages: AxisName, Block: AxisName, IndexDim: AxisName, Chips: M = Chip> {
+    pub blocks: HbmTensor<bf16, Chips, m![Pages, Block, IndexDim]>,
+}
+
+/// Candidate physical block page indices, ordinal block positions, and valid block counts per row.
+#[derive(DeviceSend)]
+pub struct BlockIndexTable<Rows: AxisName, RowBlocks: AxisName, Chips: M = Chip> {
+    /// Physical page indices (`0..Pages::SIZE`) per query row and candidate block slot.
+    pub pages: HbmTensor<i32, Chips, m![Rows, RowBlocks]>,
+    /// Ordinal candidate block positions `0, 1, ..., RowBlocks::SIZE - 1` for visibility and tie-breaking.
+    pub positions: HbmTensor<i32, Chips, m![RowBlocks]>,
+    /// Number of visible candidate blocks per query row (`<= RowBlocks::SIZE`).
+    pub lengths: HbmTensor<i32, Chips, m![Rows]>,
+}
+
+/// Selected Top-K physical block page indices and per-block additive visibility masks (`0.0` / `-inf`).
+#[derive(DeviceSend)]
+pub struct BlockSelection<Rows: AxisName, const TOP_K: usize, Block: AxisName, Chips: M = Chip> {
+    pub pages: HbmTensor<i32, Chips, m![Rows, { Symbol<TopKBlocks<TOP_K, Block>> }]>,
+    pub mask: HbmTensor<f32, Chips, m![Rows, { Symbol<TopKBlocks<TOP_K, Block>> }]>,
 }
 
 /// Paged index key storage, one contiguous `IndexDim` vector per physical entry slot.
@@ -113,6 +287,188 @@ impl<const TOP_K: usize, IndexHeads, IndexDim> Default
     }
 }
 
+impl<const TOP_K: usize, IndexHeads: AxisName, IndexDim: AxisName>
+    IndexSelect<TOP_K, IndexHeads, IndexDim>
+{
+    fn run_live<Rows: AxisName, Entries: AxisName, Chips: M + 'static>(
+        device: &mut Device,
+        query: &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+        keys: &PagedKeys<IndexDim, Chips>,
+        table: &IndexTable<Rows, Entries, Chips>,
+        live: usize,
+    ) -> Selection<Rows, TOP_K, Chips> {
+        const {
+            assert!(
+                TOP_K > 0 && TOP_K.is_multiple_of(8),
+                "TOP_K must be a positive multiple of 8"
+            );
+            assert!(
+                Entries::SIZE >= TOP_K
+                    && Entries::SIZE.is_multiple_of(8)
+                    && Entries::SIZE <= (1 << 14),
+                "Entries must be a multiple of 8 in TOP_K..=16384"
+            );
+            assert!(IndexHeads::SIZE > 0, "IndexHeads must be positive");
+            assert!(
+                IndexDim::SIZE > 0 && IndexDim::SIZE.is_multiple_of(32),
+                "IndexDim must be a positive multiple of 32"
+            );
+        }
+
+        let mut indices: HbmTensor<i32, Chips, m![Rows, { Symbol<TopK<TOP_K>> }]> =
+            HbmTensor::new();
+        let mut mask: HbmTensor<f32, Chips, m![Rows, { Symbol<TopK<TOP_K>> }]> = HbmTensor::new();
+
+        if const { Rows::SIZE > 1 } && live <= 1 {
+            type W = PrefixWave<1>;
+            select_prefix::<TOP_K, IndexHeads, IndexDim, Rows, Entries, W, Chips>(
+                device,
+                query,
+                keys,
+                table,
+                &mut indices,
+                &mut mask,
+            );
+        } else if const {
+            Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(8) && 8 <= RowWave::<Rows, Entries>::SIZE
+        } && live <= 8
+        {
+            type W = PrefixWave<8>;
+            select_prefix::<TOP_K, IndexHeads, IndexDim, Rows, Entries, W, Chips>(
+                device,
+                query,
+                keys,
+                table,
+                &mut indices,
+                &mut mask,
+            );
+        } else {
+            type W<Rows, Entries> = RowWave<Rows, Entries>;
+            type Ws<Rows, Entries> = Symbol<W<Rows, Entries>>;
+            let waves = live.div_ceil(W::<Rows, Entries>::SIZE);
+            for wave in 0..waves {
+                let mut q_buf: HbmTensor<
+                    bf16,
+                    Chips,
+                    m![Rows % ({ Ws<Rows, Entries> }), IndexHeads, IndexDim],
+                > = HbmTensor::new();
+                query
+                    .queries
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, Entries> })], 1, m![
+                        Rows / ({ Ws<Rows, Entries> }) = 1 # (Rows / ({ Ws<Rows, Entries> })),
+                        Rows % ({ Ws<Rows, Entries> }),
+                        IndexHeads,
+                        IndexDim
+                    ]>(wave)
+                    .to_hbm_view(&mut device.tdma, q_buf.view_mut());
+                let mut w_buf: HbmTensor<
+                    f32,
+                    Chips,
+                    m![Rows % ({ Ws<Rows, Entries> }), IndexHeads],
+                > = HbmTensor::new();
+                query
+                    .weights
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, Entries> })], 1, m![
+                        Rows / ({ Ws<Rows, Entries> }) = 1 # (Rows / ({ Ws<Rows, Entries> })),
+                        Rows % ({ Ws<Rows, Entries> }),
+                        IndexHeads
+                    ]>(wave)
+                    .to_hbm_view(&mut device.tdma, w_buf.view_mut());
+                let mut e_buf: HbmTensor<i32, Chips, m![Rows % ({ Ws<Rows, Entries> }), Entries]> =
+                    HbmTensor::new();
+                table
+                    .entries
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, Entries> })], 1, m![
+                        Rows / ({ Ws<Rows, Entries> }) = 1 # (Rows / ({ Ws<Rows, Entries> })),
+                        Rows % ({ Ws<Rows, Entries> }),
+                        Entries
+                    ]>(wave)
+                    .to_hbm_view(&mut device.tdma, e_buf.view_mut());
+                let mut l_buf: HbmTensor<i32, Chips, m![Rows % ({ Ws<Rows, Entries> })]> =
+                    HbmTensor::new();
+                table
+                    .lengths
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, Entries> })], 1, m![
+                        Rows / ({ Ws<Rows, Entries> }) = 1 # (Rows / ({ Ws<Rows, Entries> })),
+                        Rows % ({ Ws<Rows, Entries> })
+                    ]>(wave)
+                    .to_hbm_view(&mut device.tdma, l_buf.view_mut());
+                let (picked_idx, picked_mask) =
+                    select_wave::<TOP_K, IndexHeads, IndexDim, Entries, W<Rows, Entries>, Chips>(
+                        device,
+                        // SAFETY: `Rows % W` and `W` have identical contiguous row count `W::SIZE`.
+                        unsafe {
+                            q_buf
+                                .view()
+                                .reshape::<Chips, m![{ Ws<Rows, Entries> }, IndexHeads, IndexDim]>()
+                        },
+                        unsafe {
+                            w_buf
+                                .view()
+                                .reshape::<Chips, m![{ Ws<Rows, Entries> }, IndexHeads]>()
+                        },
+                        keys,
+                        unsafe {
+                            e_buf
+                                .view()
+                                .reshape::<Chips, m![{ Ws<Rows, Entries> }, Entries]>()
+                        },
+                        &table.positions,
+                        unsafe { l_buf.view().reshape::<Chips, m![{ Ws<Rows, Entries> }]>() },
+                    );
+                let idx_hbm: HbmTensor<
+                    i32,
+                    Chips,
+                    m![{ Ws<Rows, Entries> }, { Symbol<TopK<TOP_K>> }],
+                > = picked_idx.to_hbm(&mut device.tdma);
+                let mask_hbm: HbmTensor<
+                    f32,
+                    Chips,
+                    m![{ Ws<Rows, Entries> }, { Symbol<TopK<TOP_K>> }],
+                > = picked_mask.to_hbm(&mut device.tdma);
+                // SAFETY: `W` and `Rows % W` have identical contiguous row count `W::SIZE`.
+                unsafe {
+                    idx_hbm
+                        .view()
+                        .reshape::<Chips, m![Rows % ({ Ws<Rows, Entries> }), { Symbol<TopK<TOP_K>> }]>()
+                }
+                .to_hbm_view(
+                    &mut device.tdma,
+                    indices
+                        .view_mut()
+                        .tile::<m![Rows / ({ Ws<Rows, Entries> })], 1, m![
+                            Rows / ({ Ws<Rows, Entries> }) = 1
+                                #{!} (Rows / ({ Ws<Rows, Entries> })),
+                            Rows % ({ Ws<Rows, Entries> }),
+                            { Symbol<TopK<TOP_K>> }
+                        ]>(wave),
+                );
+                unsafe {
+                    mask_hbm
+                        .view()
+                        .reshape::<Chips, m![Rows % ({ Ws<Rows, Entries> }), { Symbol<TopK<TOP_K>> }]>()
+                }
+                .to_hbm_view(
+                    &mut device.tdma,
+                    mask.view_mut()
+                        .tile::<m![Rows / ({ Ws<Rows, Entries> })], 1, m![
+                            Rows / ({ Ws<Rows, Entries> }) = 1
+                                #{!} (Rows / ({ Ws<Rows, Entries> })),
+                            Rows % ({ Ws<Rows, Entries> }),
+                            { Symbol<TopK<TOP_K>> }
+                        ]>(wave),
+                );
+            }
+        }
+
+        Selection { indices, mask }
+    }
+}
+
 impl<
     const TOP_K: usize,
     IndexHeads: AxisName,
@@ -138,114 +494,417 @@ impl<
             &IndexTable<Rows, Entries, Chips>,
         ),
     ) -> Self::Output {
+        Self::run_live(device, query, keys, table, Rows::SIZE)
+    }
+}
+
+impl<
+    const TOP_K: usize,
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Rows: AxisName,
+    Entries: AxisName,
+    Chips: M + 'static,
+>
+    Op<(
+        &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+        &PagedKeys<IndexDim, Chips>,
+        &IndexTable<Rows, Entries, Chips>,
+        &Value<Chips>,
+    )> for IndexSelect<TOP_K, IndexHeads, IndexDim>
+{
+    type Output = Selection<Rows, TOP_K, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, keys, table, live): (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeys<IndexDim, Chips>,
+            &IndexTable<Rows, Entries, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        let count = live.extent::<m![Rows]>();
+        Self::run_live(device, query, keys, table, count)
+    }
+}
+
+/// Number of low bits reserved to distinguish `entries` positions (`1..=14`).
+#[derive(Clone, Debug)]
+struct BlockChunk<RowBlocks, Block>(PhantomData<(RowBlocks, Block)>);
+
+impl<RowBlocks: AxisName, Block: AxisName> AxisName for BlockChunk<RowBlocks, Block> {
+    const NAME: Ident = Ident::new("IndexBlockChunk");
+    const SIZE: usize = {
+        assert!(RowBlocks::SIZE > 0 && Block::SIZE > 0);
+        let target = 512 / Block::SIZE;
+        let mut c = if RowBlocks::SIZE < target {
+            RowBlocks::SIZE
+        } else if target < 8 {
+            8
+        } else {
+            target
+        };
+        while c > 8 && !RowBlocks::SIZE.is_multiple_of(c) {
+            c -= 8;
+        }
+        assert!(
+            c > 0 && RowBlocks::SIZE.is_multiple_of(c) && c.is_multiple_of(8),
+            "BlockChunk must divide RowBlocks and be a multiple of 8"
+        );
+        c
+    };
+}
+
+#[derive(Clone, Debug)]
+struct BlockChunks<RowBlocks, Block>(PhantomData<(RowBlocks, Block)>);
+
+impl<RowBlocks: AxisName, Block: AxisName> AxisName for BlockChunks<RowBlocks, Block> {
+    const NAME: Ident = Ident::new("IndexBlockChunks");
+    const SIZE: usize = RowBlocks::SIZE / BlockChunk::<RowBlocks, Block>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct BlockChunkTokens<RowBlocks, Block>(PhantomData<(RowBlocks, Block)>);
+
+impl<RowBlocks: AxisName, Block: AxisName> AxisName for BlockChunkTokens<RowBlocks, Block> {
+    const NAME: Ident = Ident::new("IndexBlockChunkTokens");
+    const SIZE: usize = BlockChunk::<RowBlocks, Block>::SIZE * Block::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct BlockRowWave<Rows, RowBlocks, Block>(PhantomData<(Rows, RowBlocks, Block)>);
+
+impl<Rows: AxisName, RowBlocks: AxisName, Block: AxisName> AxisName
+    for BlockRowWave<Rows, RowBlocks, Block>
+{
+    const NAME: Ident = Ident::new("IndexBlockRowWave");
+    const SIZE: usize = {
+        let chunks = BlockChunks::<RowBlocks, Block>::SIZE;
+        assert!(chunks > 0 && chunks <= 256);
+        let max_wave = (256 / chunks) * 2;
+        let mut w = if Rows::SIZE < max_wave {
+            Rows::SIZE
+        } else {
+            max_wave
+        };
+        while w > 1 && !Rows::SIZE.is_multiple_of(w) {
+            w -= 1;
+        }
+        w
+    };
+}
+
+#[derive(Clone, Debug)]
+struct BlockSelectRatio<RowBlocks, Block, const TOP_K: usize>(PhantomData<(RowBlocks, Block)>);
+
+impl<RowBlocks: AxisName, Block: AxisName, const TOP_K: usize> AxisName
+    for BlockSelectRatio<RowBlocks, Block, TOP_K>
+{
+    const NAME: Ident = Ident::new("IndexBlockSelectRatio");
+    const SIZE: usize = {
+        let top_blocks = TopKBlocks::<TOP_K, Block>::SIZE;
+        assert!(
+            RowBlocks::SIZE >= top_blocks && RowBlocks::SIZE.is_multiple_of(top_blocks),
+            "RowBlocks must be a multiple of TopKBlocks"
+        );
+        RowBlocks::SIZE / top_blocks
+    };
+}
+
+#[derive(Clone, Debug)]
+struct PickedBlockChunk<RowBlocks, Block, const TOP_K: usize>(PhantomData<(RowBlocks, Block)>);
+
+impl<RowBlocks: AxisName, Block: AxisName, const TOP_K: usize> AxisName
+    for PickedBlockChunk<RowBlocks, Block, TOP_K>
+{
+    const NAME: Ident = Ident::new("IndexPickedBlockChunk");
+    const SIZE: usize = {
+        let chunk = BlockChunk::<RowBlocks, Block>::SIZE;
+        let ratio = BlockSelectRatio::<RowBlocks, Block, TOP_K>::SIZE;
+        assert!(chunk.is_multiple_of(ratio) && (chunk / ratio).is_multiple_of(4));
+        chunk / ratio
+    };
+}
+
+type BChunkSl<W, RowBlocks, Block> = m![
+    W % ({ Symbol<WaveHalf<W>> }),
+    RowBlocks / ({ Symbol<BlockChunk<RowBlocks, Block>> }) # ({ Symbol<ChunkPad<W>> })
+];
+type BChunkDm<D, Chips, W, RowBlocks, Block, E> =
+    DmTensor<D, Chips, WaveCl<W>, BChunkSl<W, RowBlocks, Block>, E>;
+type BChunkVrf<D, Chips, W, RowBlocks, Block, E> =
+    VrfTensor<D, Chips, WaveCl<W>, BChunkSl<W, RowBlocks, Block>, E>;
+type BTrfTile<Chips, W, RowBlocks, Block, Outer, Inner> = TrfTensor<
+    bf16,
+    Chips,
+    WaveCl<W>,
+    BChunkSl<W, RowBlocks, Block>,
+    m![Outer % 8],
+    m![Outer / 8, Inner],
+>;
+type BPickedSl<W, RowBlocks, Block, const TOP_K: usize> = m![
+    W % ({ Symbol<WaveHalf<W>> }),
+    { Symbol<TopKBlocks<TOP_K, Block>> } / ({ Symbol<PickedBlockChunk<RowBlocks, Block, TOP_K>> })
+        # ({ Symbol<ChunkPad<W>> })
+];
+type BPickedDm<D, Chips, W, RowBlocks, Block, const TOP_K: usize> = DmTensor<
+    D,
+    Chips,
+    WaveCl<W>,
+    BPickedSl<W, RowBlocks, Block, TOP_K>,
+    m![{ Symbol<TopKBlocks<TOP_K, Block>> } % ({ Symbol<PickedBlockChunk<RowBlocks, Block, TOP_K>> })],
+>;
+
+impl<
+    const TOP_K: usize,
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Rows: AxisName,
+    Pages: AxisName,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    Chips: M + 'static,
+>
+    Op<(
+        &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+        &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+        &BlockIndexTable<Rows, RowBlocks, Chips>,
+        &Value<Chips>,
+    )> for IndexSelect<TOP_K, IndexHeads, IndexDim>
+{
+    type Output = BlockSelection<Rows, TOP_K, Block, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, keys, table, live): (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+            &BlockIndexTable<Rows, RowBlocks, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
         const {
             assert!(
-                TOP_K > 0 && TOP_K.is_multiple_of(8),
-                "TOP_K must be a positive multiple of 8"
+                Block::SIZE >= 16 && Block::SIZE.is_multiple_of(16),
+                "Block must be a positive multiple of 16"
             );
             assert!(
-                Entries::SIZE >= TOP_K
-                    && Entries::SIZE.is_multiple_of(8)
-                    && Entries::SIZE <= (1 << 14),
-                "Entries must be a multiple of 8 in TOP_K..=16384"
+                TOP_K > 0 && TOP_K.is_multiple_of(Block::SIZE),
+                "TOP_K must be a positive multiple of Block"
             );
             assert!(
-                IndexHeads::SIZE > 0 && IndexHeads::SIZE.is_multiple_of(8),
-                "IndexHeads must be a positive multiple of 8"
+                RowBlocks::SIZE >= TopKBlocks::<TOP_K, Block>::SIZE
+                    && RowBlocks::SIZE.is_multiple_of(8)
+                    && RowBlocks::SIZE <= (1 << 14),
+                "RowBlocks must be a multiple of 8 in TopKBlocks..=16384"
             );
+            assert!(IndexHeads::SIZE > 0, "IndexHeads must be positive");
             assert!(
                 IndexDim::SIZE > 0 && IndexDim::SIZE.is_multiple_of(32),
                 "IndexDim must be a positive multiple of 32"
             );
         }
 
-        let pos_dm: Dm<i32, Chips, m![Entries]> = table.positions.to_dm(&mut device.tdma);
-        let rank_vrf = build_ranks::<Entries, Chips>(device, &pos_dm);
-
-        let mut indices: HbmTensor<i32, Chips, m![Rows, { Symbol<TopK<TOP_K>> }]> =
+        let count = live.extent::<m![Rows]>();
+        let mut pages: HbmTensor<i32, Chips, m![Rows, { Symbol<TopKBlocks<TOP_K, Block>> }]> =
             HbmTensor::new();
-        let mut mask: HbmTensor<f32, Chips, m![Rows, { Symbol<TopK<TOP_K>> }]> = HbmTensor::new();
+        let mut mask: HbmTensor<f32, Chips, m![Rows, { Symbol<TopKBlocks<TOP_K, Block>> }]> =
+            HbmTensor::new();
 
-        for row in 0..Rows::SIZE {
-            let mut row_entries: HbmTensor<i32, Chips, m![Entries]> = HbmTensor::new();
-            table
-                .entries
-                .view()
-                .tile::<m![Rows], 1, m![Rows = 1 # Rows, Entries]>(row)
-                .to_hbm_view(&mut device.tdma, row_entries.view_mut());
-
-            let row_offsets = scale_offsets::<Entries, IndexDim, Chips>(device, &row_entries);
-            let gathered = Gather.forward(device, (&keys.entries, &row_offsets));
-            let k_dm: Dm<bf16, Chips, m![Entries, IndexDim]> = gathered.to_dm(&mut device.tdma);
-
-            let mut q_dm: Dm<bf16, Chips, m![IndexHeads, IndexDim]> = DmTensor::new();
-            query
-                .queries
-                .view()
-                .tile::<m![Rows], 1, m![Rows = 1 # Rows, IndexHeads, IndexDim]>(row)
-                .to_dm_view(&mut device.tdma, q_dm.view_mut());
-
-            let mut w_dm: Dm<f32, Chips, m![IndexHeads]> = DmTensor::new();
-            query
-                .weights
-                .view()
-                .tile::<m![Rows], 1, m![Rows = 1 # Rows, IndexHeads]>(row)
-                .to_dm_view(&mut device.tdma, w_dm.view_mut());
-
-            let scores =
-                score_keys::<IndexHeads, IndexDim, Entries, Chips>(device, &q_dm, &w_dm, &k_dm);
-
-            let row_len = scalar::read(
-                device,
+        if const { Rows::SIZE > 1 } && count <= 1 {
+            select_block_prefix::<
+                TOP_K,
+                IndexHeads,
+                IndexDim,
+                Rows,
+                Pages,
+                RowBlocks,
+                Block,
+                PrefixWave<1>,
+                Chips,
+            >(device, query, keys, table, &mut pages, &mut mask);
+        } else if const {
+            Rows::SIZE > 8
+                && Rows::SIZE.is_multiple_of(8)
+                && 8 <= BlockRowWave::<Rows, RowBlocks, Block>::SIZE
+        } && count <= 8
+        {
+            select_block_prefix::<
+                TOP_K,
+                IndexHeads,
+                IndexDim,
+                Rows,
+                Pages,
+                RowBlocks,
+                Block,
+                PrefixWave<8>,
+                Chips,
+            >(device, query, keys, table, &mut pages, &mut mask);
+        } else {
+            type W<Rows, Rb, Bk> = BlockRowWave<Rows, Rb, Bk>;
+            type Ws<Rows, Rb, Bk> = Symbol<W<Rows, Rb, Bk>>;
+            let waves = count.div_ceil(W::<Rows, RowBlocks, Block>::SIZE);
+            for wave in 0..waves {
+                let mut q_buf: HbmTensor<
+                    bf16,
+                    Chips,
+                    m![Rows % ({ Ws<Rows, RowBlocks, Block> }), IndexHeads, IndexDim],
+                > = HbmTensor::new();
+                query
+                    .queries
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, RowBlocks, Block> })], 1, m![
+                        Rows / ({ Ws<Rows, RowBlocks, Block> }) = 1
+                            # (Rows / ({ Ws<Rows, RowBlocks, Block> })),
+                        Rows % ({ Ws<Rows, RowBlocks, Block> }),
+                        IndexHeads,
+                        IndexDim
+                    ]>(wave)
+                    .to_hbm_view(&mut device.tdma, q_buf.view_mut());
+                let mut w_buf: HbmTensor<
+                    f32,
+                    Chips,
+                    m![Rows % ({ Ws<Rows, RowBlocks, Block> }), IndexHeads],
+                > = HbmTensor::new();
+                query
+                    .weights
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, RowBlocks, Block> })], 1, m![
+                        Rows / ({ Ws<Rows, RowBlocks, Block> }) = 1
+                            # (Rows / ({ Ws<Rows, RowBlocks, Block> })),
+                        Rows % ({ Ws<Rows, RowBlocks, Block> }),
+                        IndexHeads
+                    ]>(wave)
+                    .to_hbm_view(&mut device.tdma, w_buf.view_mut());
+                let mut p_buf: HbmTensor<
+                    i32,
+                    Chips,
+                    m![Rows % ({ Ws<Rows, RowBlocks, Block> }), RowBlocks],
+                > = HbmTensor::new();
+                table
+                    .pages
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, RowBlocks, Block> })], 1, m![
+                        Rows / ({ Ws<Rows, RowBlocks, Block> }) = 1
+                            # (Rows / ({ Ws<Rows, RowBlocks, Block> })),
+                        Rows % ({ Ws<Rows, RowBlocks, Block> }),
+                        RowBlocks
+                    ]>(wave)
+                    .to_hbm_view(&mut device.tdma, p_buf.view_mut());
+                let mut l_buf: HbmTensor<i32, Chips, m![Rows % ({ Ws<Rows, RowBlocks, Block> })]> =
+                    HbmTensor::new();
                 table
                     .lengths
                     .view()
-                    .tile::<m![Rows], 1, m![Rows = 1 # Rows]>(row),
-            );
-            let len_packet = scalar::packet(device, &row_len);
-            let len_vrf = scalar::register(device, &len_packet);
-
-            let valid_tag = visible_tags::<Entries, Chips>(device, &pos_dm, &len_vrf);
-            let order_keys = pack_keys::<Entries, Chips>(device, &scores, &valid_tag, &rank_vrf);
-            let threshold = find_threshold::<TOP_K, Entries, Chips>(device, &order_keys);
-
-            let entries_dm: Dm<i32, Chips, m![Entries]> = row_entries.to_dm(&mut device.tdma);
-            let fallback = scalar::read(
-                device,
-                row_entries
-                    .view()
-                    .tile::<m![Entries], 1, m![Entries = 1 # Entries]>(0),
-            );
-            let fallback_packet = scalar::packet(device, &fallback);
-            let fallback_vrf = scalar::register(device, &fallback_packet);
-
-            let (picked_idx, picked_mask) = filter_selected::<TOP_K, Entries, Chips>(
-                device,
-                &order_keys,
-                &threshold,
-                &entries_dm,
-                &valid_tag,
-                &fallback_vrf,
-            );
-
-            picked_idx.view().to_hbm_view(
-                &mut device.tdma,
-                indices
-                    .view_mut()
-                    .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, { Symbol<TopK<TOP_K>> }]>(row),
-            );
-            picked_mask.view().to_hbm_view(
-                &mut device.tdma,
-                mask.view_mut()
-                    .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, { Symbol<TopK<TOP_K>> }]>(row),
-            );
+                    .tile::<m![Rows / ({ Ws<Rows, RowBlocks, Block> })], 1, m![
+                        Rows / ({ Ws<Rows, RowBlocks, Block> }) = 1
+                            # (Rows / ({ Ws<Rows, RowBlocks, Block> })),
+                        Rows % ({ Ws<Rows, RowBlocks, Block> })
+                    ]>(wave)
+                    .to_hbm_view(&mut device.tdma, l_buf.view_mut());
+                let (picked_pages, picked_mask) = select_block_wave::<
+                    TOP_K,
+                    IndexHeads,
+                    IndexDim,
+                    Pages,
+                    RowBlocks,
+                    Block,
+                    W<Rows, RowBlocks, Block>,
+                    Chips,
+                >(
+                    device,
+                    // SAFETY: contiguous `Rows % W` buffer carries `W::SIZE` rows.
+                    unsafe {
+                        q_buf.view().reshape::<
+                            Chips,
+                            m![{ Ws<Rows, RowBlocks, Block> }, IndexHeads, IndexDim],
+                        >()
+                    },
+                    unsafe {
+                        w_buf
+                            .view()
+                            .reshape::<Chips, m![{ Ws<Rows, RowBlocks, Block> }, IndexHeads]>()
+                    },
+                    keys,
+                    unsafe {
+                        p_buf
+                            .view()
+                            .reshape::<Chips, m![{ Ws<Rows, RowBlocks, Block> }, RowBlocks]>()
+                    },
+                    &table.positions,
+                    unsafe {
+                        l_buf
+                            .view()
+                            .reshape::<Chips, m![{ Ws<Rows, RowBlocks, Block> }]>()
+                    },
+                );
+                let mut pages_buf: HbmTensor<
+                    i32,
+                    Chips,
+                    m![{ Ws<Rows, RowBlocks, Block> }, { Symbol<TopKBlocks<TOP_K, Block>> }],
+                > = HbmTensor::new();
+                let mut mask_buf: HbmTensor<
+                    f32,
+                    Chips,
+                    m![{ Ws<Rows, RowBlocks, Block> }, { Symbol<TopKBlocks<TOP_K, Block>> }],
+                > = HbmTensor::new();
+                store_block_selection_wave::<
+                    TOP_K,
+                    RowBlocks,
+                    Block,
+                    W<Rows, RowBlocks, Block>,
+                    Chips,
+                >(
+                    device,
+                    &picked_pages,
+                    &picked_mask,
+                    pages_buf.view_mut(),
+                    mask_buf.view_mut(),
+                );
+                // SAFETY: `W` and `Rows % W` have identical contiguous row count `W::SIZE`.
+                unsafe {
+                    pages_buf.view().reshape::<Chips, m![
+                        Rows % ({ Ws<Rows, RowBlocks, Block> }),
+                        { Symbol<TopKBlocks<TOP_K, Block>> }
+                    ]>()
+                }
+                .to_hbm_view(
+                    &mut device.tdma,
+                    pages
+                        .view_mut()
+                        .tile::<m![Rows / ({ Ws<Rows, RowBlocks, Block> })], 1, m![
+                            Rows / ({ Ws<Rows, RowBlocks, Block> }) = 1
+                                #{!} (Rows / ({ Ws<Rows, RowBlocks, Block> })),
+                            Rows % ({ Ws<Rows, RowBlocks, Block> }),
+                            { Symbol<TopKBlocks<TOP_K, Block>> }
+                        ]>(wave),
+                );
+                unsafe {
+                    mask_buf.view().reshape::<Chips, m![
+                        Rows % ({ Ws<Rows, RowBlocks, Block> }),
+                        { Symbol<TopKBlocks<TOP_K, Block>> }
+                    ]>()
+                }
+                .to_hbm_view(
+                    &mut device.tdma,
+                    mask.view_mut()
+                        .tile::<m![Rows / ({ Ws<Rows, RowBlocks, Block> })], 1, m![
+                            Rows / ({ Ws<Rows, RowBlocks, Block> }) = 1
+                                #{!} (Rows / ({ Ws<Rows, RowBlocks, Block> })),
+                            Rows % ({ Ws<Rows, RowBlocks, Block> }),
+                            { Symbol<TopKBlocks<TOP_K, Block>> }
+                        ]>(wave),
+                );
+            }
         }
 
-        Selection { indices, mask }
+        BlockSelection { pages, mask }
     }
 }
 
-/// Number of low bits reserved to distinguish `entries` positions (`1..=14`).
 pub const fn rank_bits(entries: usize) -> u32 {
     assert!(
         entries > 0 && entries <= (1 << 14),
@@ -269,16 +928,92 @@ pub const fn context(context: Context) -> Context {
     context
 }
 
-fn scale_offsets<Entries: AxisName, IndexDim: AxisName, Chips: M>(
+fn select_prefix<
+    const TOP_K: usize,
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Rows: AxisName,
+    Entries: AxisName,
+    W: AxisName,
+    Chips: M + 'static,
+>(
     device: &mut Device,
-    entries: &HbmTensor<i32, Chips, m![Entries]>,
-) -> HbmTensor<i32, Chips, m![Entries]> {
-    let entries_dm: Dm<i32, Chips, m![Entries]> = entries.to_dm(&mut device.tdma);
-    let offsets: Dm<i32, Chips, m![Entries]> = device
+    query: &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+    keys: &PagedKeys<IndexDim, Chips>,
+    table: &IndexTable<Rows, Entries, Chips>,
+    indices: &mut HbmTensor<i32, Chips, m![Rows, { Symbol<TopK<TOP_K>> }]>,
+    mask: &mut HbmTensor<f32, Chips, m![Rows, { Symbol<TopK<TOP_K>> }]>,
+) {
+    // SAFETY: padded outer `W # Rows` views the first `W::SIZE` contiguous rows without copying.
+    let q_pad: HbmTensor<bf16, Chips, m![W # Rows, IndexHeads, IndexDim]> =
+        unsafe { query.queries.view().alias() };
+    let q_view: HbmTensor<bf16, Chips, m![W, IndexHeads, IndexDim]> =
+        unsafe { q_pad.view().alias() };
+    let w_pad: HbmTensor<f32, Chips, m![W # Rows, IndexHeads]> =
+        unsafe { query.weights.view().alias() };
+    let w_view: HbmTensor<f32, Chips, m![W, IndexHeads]> = unsafe { w_pad.view().alias() };
+    let e_pad: HbmTensor<i32, Chips, m![W # Rows, Entries]> =
+        unsafe { table.entries.view().alias() };
+    let e_view: HbmTensor<i32, Chips, m![W, Entries]> = unsafe { e_pad.view().alias() };
+    let l_pad: HbmTensor<i32, Chips, m![W # Rows]> = unsafe { table.lengths.view().alias() };
+    let l_view: HbmTensor<i32, Chips, m![W]> = unsafe { l_pad.view().alias() };
+
+    let (picked_idx, picked_mask) = select_wave::<TOP_K, IndexHeads, IndexDim, Entries, W, Chips>(
+        device,
+        q_view.view(),
+        w_view.view(),
+        keys,
+        e_view.view(),
+        &table.positions,
+        l_view.view(),
+    );
+    // SAFETY: padded outer `W # Rows` targets the first `W::SIZE` contiguous output rows.
+    let idx_dst = unsafe {
+        indices
+            .view_mut()
+            .reshape::<Chips, m![W # Rows, { Symbol<TopK<TOP_K>> }]>()
+    };
+    let mask_dst = unsafe {
+        mask.view_mut()
+            .reshape::<Chips, m![W # Rows, { Symbol<TopK<TOP_K>> }]>()
+    };
+    picked_idx.view().to_hbm_view(&mut device.tdma, idx_dst);
+    picked_mask.view().to_hbm_view(&mut device.tdma, mask_dst);
+}
+
+fn select_wave<
+    const TOP_K: usize,
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Entries: AxisName,
+    W: AxisName,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    q_wave: HbmTensorView<'_, bf16, Chips, m![W, IndexHeads, IndexDim]>,
+    w_wave: HbmTensorView<'_, f32, Chips, m![W, IndexHeads]>,
+    keys: &PagedKeys<IndexDim, Chips>,
+    entries_wave: HbmTensorView<'_, i32, Chips, m![W, Entries]>,
+    positions: &HbmTensor<i32, Chips, m![Entries]>,
+    lengths_wave: HbmTensorView<'_, i32, Chips, m![W]>,
+) -> (
+    PickedDm<i32, Chips, W, Entries, TOP_K>,
+    PickedDm<f32, Chips, W, Entries, TOP_K>,
+) {
+    type Hp<H> = Symbol<IndexHeadsPad<H>>;
+    type Ec<E> = Symbol<EntryChunk<E>>;
+    type Ecs<E> = Symbol<EntryChunks<E>>;
+    type Wh<W> = Symbol<WaveHalf<W>>;
+    type Wc<W> = Symbol<WaveClusters<W>>;
+    type Cp<W> = Symbol<ChunkPad<W>>;
+
+    let entries_dm: ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Ec<Entries> })]> =
+        entries_wave.clone().to_dm(&mut device.tdma);
+    let offsets_dm: ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Ec<Entries> })]> = device
         .main
         .begin(entries_dm.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
+        .fetch::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
+        .collect::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(
@@ -288,18 +1023,120 @@ fn scale_offsets<Entries: AxisName, IndexDim: AxisName, Chips: M>(
         .vector_final()
         .commit_trim::<m![Entries % 8]>()
         .commit();
-    offsets.to_hbm(&mut device.tdma)
+    let offsets_hbm: HbmTensor<i32, Chips, m![W, Entries]> = offsets_dm.to_hbm(&mut device.tdma);
+
+    let k_dm: ChunkDm<bf16, Chips, W, Entries, m![Entries % ({ Ec<Entries> }), IndexDim]> = keys
+        .entries
+        .gather::<m![1], m![IndexDim]>()
+        .by_byte_offsets(&offsets_hbm)
+        .to_dm(&mut device.tdma);
+
+    let mut q_bc: DmTensor<
+        bf16,
+        Chips,
+        WaveCl<W>,
+        m![W % ({ Wh<W> }), { Ecs<Entries> } # ({ Cp<W> })],
+        m![{ Hp<IndexHeads> }, IndexDim],
+    > = DmTensor::new();
+    let mut w_bc: DmTensor<
+        f32,
+        Chips,
+        WaveCl<W>,
+        m![W % ({ Wh<W> }), { Ecs<Entries> } # ({ Cp<W> })],
+        m![{ Hp<IndexHeads> }],
+    > = DmTensor::new();
+    if const { IndexHeads::SIZE < IndexHeadsPad::<IndexHeads>::SIZE } {
+        q_bc.view_mut()
+            .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+        w_bc.view_mut().memset(0.0f32, &mut device.sub);
+    }
+    q_wave.to_dm_view(&mut device.tdma, unsafe {
+        q_bc.view_mut().reshape::<
+            Chips,
+            WaveCl<W>,
+            m![W % ({ Wh<W> }), { Ecs<Entries> } # ({ Cp<W> })],
+            m![IndexHeads # ({ Hp<IndexHeads> }), IndexDim],
+        >()
+    });
+    w_wave.to_dm_view(&mut device.tdma, unsafe {
+        w_bc.view_mut().reshape::<
+            Chips,
+            WaveCl<W>,
+            m![W % ({ Wh<W> }), { Ecs<Entries> } # ({ Cp<W> })],
+            m![IndexHeads # ({ Hp<IndexHeads> })],
+        >()
+    });
+    // SAFETY: replicated copies across entry-chunk slices share identical per-row query and weights.
+    let q_dm: ChunkDm<bf16, Chips, W, Entries, m![{ Hp<IndexHeads> }, IndexDim]> =
+        unsafe { q_bc.reshape() };
+    let w_dm: ChunkDm<f32, Chips, W, Entries, m![{ Hp<IndexHeads> }]> = unsafe { w_bc.reshape() };
+
+    let scores = score_keys::<IndexHeadsPad<IndexHeads>, IndexDim, Entries, W, Chips>(
+        device, &q_dm, &w_dm, &k_dm,
+    );
+
+    let pos_bc: DmTensor<
+        i32,
+        Chips,
+        m![{ Wc<W> } # 2],
+        m![{ Wh<W> }, Entries / ({ Ec<Entries> }) # ({ Cp<W> })],
+        m![Entries % ({ Ec<Entries> })],
+    > = positions.to_dm(&mut device.tdma);
+    // SAFETY: replicated ordinal positions match across all rows in the wave.
+    let pos_dm: ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Ec<Entries> })]> =
+        unsafe { pos_bc.reshape() };
+    let rank_vrf = build_ranks::<Entries, W, Chips>(device, &pos_dm);
+
+    let len_bc: DmTensor<
+        i32,
+        Chips,
+        WaveCl<W>,
+        m![W % ({ Wh<W> }), { Ecs<Entries> } # ({ Cp<W> })],
+        m![1 # 8],
+    > = lengths_wave.to_dm(&mut device.tdma);
+    let len_dm: ChunkDm<i32, Chips, W, Entries, m![1 # 8]> = unsafe { len_bc.reshape() };
+    let len_vrf: ChunkVrf<i32, Chips, W, Entries, m![1 # 8]> = device
+        .sub
+        .begin(len_dm.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+
+    let valid_tag = visible_tags::<Entries, W, Chips>(device, &pos_dm, &len_vrf);
+    let order_keys = pack_keys::<Entries, W, Chips>(device, &scores, &valid_tag, &rank_vrf);
+    let fallback_bc: DmTensor<
+        i32,
+        Chips,
+        WaveCl<W>,
+        m![W % ({ Wh<W> }), { Ecs<Entries> } # ({ Cp<W> })],
+        m![1 # 8],
+    > = entries_wave
+        .tile::<m![Entries], 1, m![W, Entries = 1 # Entries]>(0)
+        .to_dm(&mut device.tdma);
+    let fallback_dm: ChunkDm<i32, Chips, W, Entries, m![1 # 8]> = unsafe { fallback_bc.reshape() };
+    let fallback_vrf: ChunkVrf<i32, Chips, W, Entries, m![1 # 8]> = device
+        .sub
+        .begin(fallback_dm.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+
+    let (safe_chunks, mask_chunks) =
+        prepare_candidates::<Entries, W, Chips>(device, &entries_dm, &valid_tag, &fallback_vrf);
+
+    filter_selected::<TOP_K, Entries, W, Chips>(device, &order_keys, &safe_chunks, &mask_chunks)
 }
 
-fn build_ranks<Entries: AxisName, Chips: M>(
+fn build_ranks<Entries: AxisName, W: AxisName, Chips: M>(
     device: &mut Device,
-    positions: &Dm<i32, Chips, m![Entries]>,
-) -> Vrf<i32, Chips, m![Entries]> {
+    positions: &ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+) -> ChunkVrf<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]> {
+    type Ec<E> = Symbol<EntryChunk<E>>;
     device
         .main
         .begin(positions.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
+        .fetch::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
+        .collect::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(FxpBinaryOp::MulInt, -1i32)
@@ -311,16 +1148,17 @@ fn build_ranks<Entries: AxisName, Chips: M>(
         .to_vrf(&mut device.sub)
 }
 
-fn visible_tags<Entries: AxisName, Chips: M>(
+fn visible_tags<Entries: AxisName, W: AxisName, Chips: M>(
     device: &mut Device,
-    positions: &Dm<i32, Chips, m![Entries]>,
-    length: &Vrf<i32, Chips, m![1 # 8]>,
-) -> Vrf<i4, Chips, m![Entries]> {
-    let diff: Dm<i32, Chips, m![Entries]> = device
+    positions: &ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+    length: &ChunkVrf<i32, Chips, W, Entries, m![1 # 8]>,
+) -> ChunkVrf<i4, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]> {
+    type Ec<E> = Symbol<EntryChunk<E>>;
+    let diff: ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Ec<Entries> })]> = device
         .main
         .begin(positions.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
+        .fetch::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
+        .collect::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(FxpBinaryOp::SubFxp, length)
@@ -330,8 +1168,8 @@ fn visible_tags<Entries: AxisName, Chips: M>(
     device
         .main
         .begin(diff.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
+        .fetch::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
+        .collect::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([
             Cmp::Less(0),
@@ -342,19 +1180,32 @@ fn visible_tags<Entries: AxisName, Chips: M>(
         .vector_log(&mut device.sub)
 }
 
-fn score_keys<IndexHeads: AxisName, IndexDim: AxisName, Entries: AxisName, Chips: M>(
+fn score_keys<
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Entries: AxisName,
+    W: AxisName,
+    Chips: M,
+>(
     device: &mut Device,
-    q_dm: &Dm<bf16, Chips, m![IndexHeads, IndexDim]>,
-    w_dm: &Dm<f32, Chips, m![IndexHeads]>,
-    k_dm: &Dm<bf16, Chips, m![Entries, IndexDim]>,
-) -> Dm<bf16, Chips, m![Entries]> {
-    let q_trf: TrfTile<Chips, IndexHeads, IndexDim> = device
+    q_dm: &ChunkDm<bf16, Chips, W, Entries, m![IndexHeads, IndexDim]>,
+    w_dm: &ChunkDm<f32, Chips, W, Entries, m![IndexHeads]>,
+    k_dm: &ChunkDm<
+        bf16,
+        Chips,
+        W,
+        Entries,
+        m![Entries % ({ Symbol<EntryChunk<Entries>> }), IndexDim],
+    >,
+) -> ChunkDm<bf16, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]> {
+    type Ec<E> = Symbol<EntryChunk<E>>;
+    let q_trf: TrfTile<Chips, W, Entries, IndexHeads, IndexDim> = device
         .sub
         .begin(q_dm.view())
         .fetch::<m![IndexHeads % 8, IndexHeads / 8, IndexDim / 16], m![IndexDim % 16]>()
         .collect::<m![IndexHeads % 8, IndexHeads / 8, IndexDim / 16], m![IndexDim % 16]>()
         .to_trf();
-    let w_vrf: Vrf<f32, Chips, m![IndexHeads]> = device
+    let w_vrf: ChunkVrf<f32, Chips, W, Entries, m![IndexHeads]> = device
         .sub
         .begin(w_dm.view())
         .fetch::<m![IndexHeads / 8], m![IndexHeads % 8]>()
@@ -363,14 +1214,20 @@ fn score_keys<IndexHeads: AxisName, IndexDim: AxisName, Entries: AxisName, Chips
     device
         .main
         .begin(k_dm.view())
-        .fetch::<m![Entries, IndexDim / 16], m![IndexDim % 16]>()
-        .collect::<m![Entries, IndexDim / 16], m![IndexDim % 16]>()
-        .contract_outer::<m![Entries, IndexDim / 32, IndexHeads / 8], m![IndexDim % 32], _, _, _>(
-            &q_trf,
-        )
+        .fetch::<m![Entries % ({ Ec<Entries> }), IndexDim / 16], m![IndexDim % 16]>()
+        .collect::<m![Entries % ({ Ec<Entries> }), IndexDim / 16], m![IndexDim % 16]>()
+        .contract_outer::<
+            m![Entries % ({ Ec<Entries> }), IndexDim / 32, IndexHeads / 8],
+            m![IndexDim % 32],
+            _,
+            _,
+            _,
+        >(&q_trf)
         .contract_packet::<m![1]>()
-        .contract_time::<m![Entries, IndexHeads / 8]>()
-        .contract_lane::<m![Entries, IndexHeads / 8], m![IndexHeads % 8]>(LaneMode::Interleaved)
+        .contract_time::<m![Entries % ({ Ec<Entries> }), IndexHeads / 8]>()
+        .contract_lane::<m![Entries % ({ Ec<Entries> }), IndexHeads / 8], m![IndexHeads % 8]>(
+            LaneMode::Interleaved,
+        )
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([
             Cmp::Less(0.0f32),
@@ -378,34 +1235,39 @@ fn score_keys<IndexHeads: AxisName, IndexDim: AxisName, Entries: AxisName, Chips
             Cmp::False,
             Cmp::False,
         ]))
-        .vector_narrow_split::<m![Entries, IndexHeads / 8, IndexHeads % 8 / 4], m![IndexHeads % 4]>(
-        )
+        .vector_narrow_split::<
+            m![Entries % ({ Ec<Entries> }), IndexHeads / 8, IndexHeads % 8 / 4],
+            m![IndexHeads % 4],
+        >()
         .vector_fp_binary(
             FpBinaryOp::MulF(FpMulAlu::Mul0),
             Branched::imm(BIT0_ONE, 0.0f32).rf(BIT0_ZERO, &w_vrf),
         )
-        .vector_intra_slice_reduce::<IndexHeads, m![Entries], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_intra_slice_reduce::<IndexHeads, m![Entries % ({ Ec<Entries> })], m![1 # 4]>(
+            IntraSliceReduceOpF32::Add,
+        )
         .vector_widen_pad::<m![1 # 8]>()
         .vector_final()
         .cast::<bf16, m![1 # 16]>()
-        .transpose::<m![Entries / 4], m![Entries % 4 # 16]>()
+        .transpose::<m![Entries % ({ Ec<Entries> }) / 4], m![Entries % 4 # 16]>()
         .commit_trim::<m![Entries % 4]>()
         .commit()
 }
 
-fn pack_keys<Entries: AxisName, Chips: M>(
+fn pack_keys<Entries: AxisName, W: AxisName, Chips: M>(
     device: &mut Device,
-    scores: &Dm<bf16, Chips, m![Entries]>,
-    valid_tag: &Vrf<i4, Chips, m![Entries]>,
-    rank: &Vrf<i32, Chips, m![Entries]>,
-) -> Dm<i32, Chips, m![Entries]> {
+    scores: &ChunkDm<bf16, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+    valid_tag: &ChunkVrf<i4, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+    rank: &ChunkVrf<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+) -> ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]> {
+    type Ec<E> = Symbol<EntryChunk<E>>;
     let shift = const { rank_bits(Entries::SIZE) as i32 };
-    let ordered: Dm<i32, Chips, m![Entries]> = device
+    let ordered: ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Ec<Entries> })]> = device
         .main
         .begin(scores.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
+        .fetch::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
         .fetch_cast::<f32>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
+        .collect::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([
             Cmp::Less(0.0f32),
@@ -429,8 +1291,8 @@ fn pack_keys<Entries: AxisName, Chips: M>(
     device
         .main
         .begin(ordered.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
+        .fetch::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
+        .collect::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
         .vector_init()
         .vector_tagged(valid_tag)
         .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(BIT0_ZERO, 0i32))
@@ -440,41 +1302,86 @@ fn pack_keys<Entries: AxisName, Chips: M>(
         .commit()
 }
 
-fn find_threshold<const TOP_K: usize, Entries: AxisName, Chips: M>(
+#[allow(dead_code)]
+fn find_threshold<const TOP_K: usize, Entries: AxisName, W: AxisName, Chips: M>(
     device: &mut Device,
-    keys: &Dm<i32, Chips, m![Entries]>,
-) -> Vrf<i32, Chips, m![1 # 8]> {
-    let bits = const { key_bits(Entries::SIZE) };
+    keys: &ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+) -> RowDm<i32, Chips, W, m![1 # 8]> {
+    type Ec<E> = Symbol<EntryChunk<E>>;
+    type Ecs<E> = Symbol<EntryChunks<E>>;
+    type Wh<W> = Symbol<WaveHalf<W>>;
+    type Cp<W> = Symbol<ChunkPad<W>>;
+
     let top_bit = const { 1i32 << (key_bits(Entries::SIZE) - 1) };
-    let mut init: Dm<i32, Chips, m![1 # 8]> = DmTensor::new();
+    let mut init: ChunkDm<i32, Chips, W, Entries, m![1 # 8]> = DmTensor::new();
     init.view_mut().memset(top_bit, &mut device.sub);
-    let mut cand = scalar::register(device, &init);
+    let mut cand: ChunkVrf<i32, Chips, W, Entries, m![1 # 8]> = device
+        .sub
+        .begin(init.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
     let mut step = top_bit as usize;
     let cutoff = const { TOP_K as i32 - Entries::SIZE as i32 };
 
     #[unroll]
-    for _ in 0..bits {
-        let below: Dm<i32, Chips, m![1 # 8]> = device
-            .main
-            .begin(keys.view())
-            .fetch::<m![Entries / 8], m![Entries % 8]>()
-            .collect::<m![Entries / 8], m![Entries % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxpSat, &cand)
-            .vector_fxp(FxpBinaryOp::ArithRightShift, 31)
-            .vector_narrow_split::<m![Entries / 4], m![Entries % 4]>()
-            .vector_intra_slice_reduce::<Entries, m![1], m![1 # 4]>(IntraSliceReduceOpI32::AddSat)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+    for _ in 0..const { key_bits(Entries::SIZE) } {
+        let below_dm: ChunkDm<i32, Chips, W, Entries, m![1 # 8]> =
+            if const { EntryChunks::<Entries>::SIZE > 1 } {
+                let reduced: DmTensor<
+                    i32,
+                    Chips,
+                    WaveCl<W>,
+                    m![W % ({ Wh<W> }), { Ecs<Entries> } # ({ Cp<W> })],
+                    m![1 # 8],
+                > = device
+                    .main
+                    .begin(keys.view())
+                    .fetch::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
+                    .collect::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::SubFxpSat, &cand)
+                    .vector_fxp(FxpBinaryOp::ArithRightShift, 31)
+                    .vector_narrow_split::<m![Entries % ({ Ec<Entries> }) / 4], m![Entries % 4]>()
+                    .vector_intra_slice_reduce::<Entries, m![1], m![1 # 4]>(
+                        IntraSliceReduceOpI32::AddSat,
+                    )
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_inter_slice_reduce::<
+                        m![W % ({ Wh<W> }), { Ecs<Entries> } # ({ Cp<W> })],
+                        m![1],
+                    >(InterSliceReduceOpI32::AddSat)
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
+                // SAFETY: inter-slice add leaves every chunk slice of a row holding the full sum.
+                unsafe { reduced.reshape() }
+            } else {
+                device
+                    .main
+                    .begin(keys.view())
+                    .fetch::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
+                    .collect::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::SubFxpSat, &cand)
+                    .vector_fxp(FxpBinaryOp::ArithRightShift, 31)
+                    .vector_narrow_split::<m![Entries % ({ Ec<Entries> }) / 4], m![Entries % 4]>()
+                    .vector_intra_slice_reduce::<Entries, m![1], m![1 # 4]>(
+                        IntraSliceReduceOpI32::AddSat,
+                    )
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit()
+            };
 
         let half = (step / 2) as i32;
         let down = half - step as i32;
         cand = device
             .main
-            .begin(below.view())
+            .begin(below_dm.view())
             .fetch::<m![1], m![1 # 8]>()
             .collect::<m![1], m![1 # 8]>()
             .vector_init()
@@ -494,36 +1401,48 @@ fn find_threshold<const TOP_K: usize, Entries: AxisName, Chips: M>(
             .to_vrf(&mut device.sub);
         step /= 2;
     }
-    cand
-}
 
-fn filter_selected<const TOP_K: usize, Entries: AxisName, Chips: M>(
-    device: &mut Device,
-    keys: &Dm<i32, Chips, m![Entries]>,
-    threshold: &Vrf<i32, Chips, m![1 # 8]>,
-    entries: &Dm<i32, Chips, m![Entries]>,
-    valid_tag: &Vrf<i4, Chips, m![Entries]>,
-    fallback: &Vrf<i32, Chips, m![1 # 8]>,
-) -> (PickedHbm<i32, Chips, TOP_K>, PickedHbm<f32, Chips, TOP_K>) {
-    let diff: Dm<i32, Chips, m![Entries]> = device
+    let final_dm: ChunkDm<i32, Chips, W, Entries, m![1 # 8]> = device
         .main
-        .begin(keys.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
+        .begin(init.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_fxp(FxpBinaryOp::SubFxpSat, threshold)
-        .vector_fxp(FxpBinaryOp::ArithRightShift, 31)
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+        .vector_clip(ClipBinaryOpI32::AddFxp, &cand)
         .vector_final()
-        .commit_trim::<m![Entries % 8]>()
+        .commit_trim::<m![1 # 8]>()
         .commit();
 
+    let mut row_threshold: RowDm<i32, Chips, W, m![1 # 8]> = DmTensor::new();
+    final_dm
+        .view()
+        .slice_tile::<m![Entries / ({ Ec<Entries> })], 1, m![
+            W % ({ Wh<W> }),
+            Entries / ({ Ec<Entries> }) = 1 # ({ Cp<W> })
+        ]>(0)
+        .to_dm_view(&mut device.tdma, row_threshold.view_mut());
+    row_threshold
+}
+
+fn prepare_candidates<Entries: AxisName, W: AxisName, Chips: M>(
+    device: &mut Device,
+    entries: &ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+    valid_tag: &ChunkVrf<i4, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+    fallback: &ChunkVrf<i32, Chips, W, Entries, m![1 # 8]>,
+) -> (
+    ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+    ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+) {
+    type Ec<E> = Symbol<EntryChunk<E>>;
+
     // Replace invalid candidate indices with a safe readable fallback so downstream gather stays valid.
-    let safe_entries: Dm<i32, Chips, m![Entries]> = device
+    let safe_entries: ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Ec<Entries> })]> = device
         .main
         .begin(entries.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
+        .fetch::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
+        .collect::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
         .vector_init()
         .vector_tagged(valid_tag)
         .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(BIT0_ZERO, 0i32))
@@ -532,11 +1451,11 @@ fn filter_selected<const TOP_K: usize, Entries: AxisName, Chips: M>(
         .commit_trim::<m![Entries % 8]>()
         .commit();
 
-    let mask_vals: Dm<f32, Chips, m![Entries]> = device
+    let mask_bits: ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Ec<Entries> })]> = device
         .main
         .begin(entries.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
+        .fetch::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
+        .collect::<m![Entries % ({ Ec<Entries> }) / 8], m![Entries % 8]>()
         .vector_init()
         .vector_tagged(valid_tag)
         .vector_logic(LogicBinaryOpI32::BitAnd, 0i32)
@@ -544,72 +1463,940 @@ fn filter_selected<const TOP_K: usize, Entries: AxisName, Chips: M>(
             LogicBinaryOpI32::BitOr,
             Branched::imm(BIT0_ZERO, f32::NEG_INFINITY.to_bits() as i32),
         )
-        .vector_reinterpret::<f32>()
         .vector_final()
         .commit_trim::<m![Entries % 8]>()
         .commit();
 
-    let diff_hbm: HbmTensor<i32, Chips, m![Entries]> = diff.to_hbm(&mut device.tdma);
-    let safe_hbm: HbmTensor<i32, Chips, m![Entries]> = safe_entries.to_hbm(&mut device.tdma);
-    let mask_hbm: HbmTensor<f32, Chips, m![Entries]> = mask_vals.to_hbm(&mut device.tdma);
-    let mut picked_indices: PickedHbm<i32, Chips, TOP_K> = HbmTensor::new();
-    let mut picked_mask: PickedHbm<f32, Chips, TOP_K> = HbmTensor::new();
-    let mut slot_init: Dm<i32, Chips, m![1 # 8]> = DmTensor::new();
-    slot_init.view_mut().memset(0i32, &mut device.sub);
-    let mut slot_hbm = HbmTensor::<i32, Chips, m![1]>::new();
-    slot_init
+    (safe_entries, mask_bits)
+}
+
+fn filter_selected<const TOP_K: usize, Entries: AxisName, W: AxisName, Chips: M>(
+    device: &mut Device,
+    keys: &ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+    safe_entries: &ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+    mask_bits: &ChunkDm<i32, Chips, W, Entries, m![Entries % ({ Symbol<EntryChunk<Entries>> })]>,
+) -> (
+    PickedDm<i32, Chips, W, Entries, TOP_K>,
+    PickedDm<f32, Chips, W, Entries, TOP_K>,
+) {
+    type Sr<E, const K: usize> = Symbol<SelectRatio<E, K>>;
+    type Pc<E, const K: usize> = Symbol<PickedChunk<E, K>>;
+
+    // ponytail: pinned compiler lacks `vector_filter`; group-max compaction over `Entries / TOP_K` stays slice-local.
+    // SAFETY: `SelectRatio * PickedChunk == EntryChunk` in contiguous entry order.
+    let keys_grp = unsafe {
+        keys.view().reshape::<
+            Chips,
+            WaveCl<W>,
+            ChunkSl<W, Entries>,
+            m![{ Sr<Entries, TOP_K> }, { Pc<Entries, TOP_K> }],
+        >()
+    };
+    let safe_grp = unsafe {
+        safe_entries.view().reshape::<
+            Chips,
+            WaveCl<W>,
+            ChunkSl<W, Entries>,
+            m![{ Sr<Entries, TOP_K> }, { Pc<Entries, TOP_K> }],
+        >()
+    };
+    let mask_grp = unsafe {
+        mask_bits.view().reshape::<
+            Chips,
+            WaveCl<W>,
+            ChunkSl<W, Entries>,
+            m![{ Sr<Entries, TOP_K> }, { Pc<Entries, TOP_K> }],
+        >()
+    };
+
+    let best_key: ChunkVrf<i32, Chips, W, Entries, m![{ Pc<Entries, TOP_K> }]> = device
+        .main
+        .begin(keys_grp.clone())
+        .fetch::<m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }], m![{ Pc<Entries, TOP_K> } % 8]>()
+        .collect::<m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }], m![{ Pc<Entries, TOP_K> } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<
+            m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }, { Pc<Entries, TOP_K> } % 8 / 4],
+            m![{ Pc<Entries, TOP_K> } % 4],
+        >()
+        .vector_intra_slice_reduce::<
+            SelectRatio<Entries, TOP_K>,
+            m![{ Pc<Entries, TOP_K> } / 8, { Pc<Entries, TOP_K> } % 8 / 4],
+            m![{ Pc<Entries, TOP_K> } % 4],
+        >(IntraSliceReduceOpI32::Max)
+        .vector_widen_concat::<m![{ Pc<Entries, TOP_K> } / 8], m![{ Pc<Entries, TOP_K> } % 8]>()
+        .vector_final()
+        .to_vrf(&mut device.sub);
+
+    let diff: ChunkDm<i32, Chips, W, Entries, m![{ Sr<Entries, TOP_K> }, { Pc<Entries, TOP_K> }]> =
+        device
+            .main
+            .begin(keys_grp)
+            .fetch::<m![{ Sr<Entries, TOP_K> }, { Pc<Entries, TOP_K> } / 8], m![{ Pc<Entries, TOP_K> } % 8]>()
+            .collect::<m![{ Sr<Entries, TOP_K> }, { Pc<Entries, TOP_K> } / 8], m![{ Pc<Entries, TOP_K> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::SubFxpSat, &best_key)
+            .vector_final()
+            .commit_trim::<m![{ Pc<Entries, TOP_K> } % 8]>()
+            .commit();
+
+    let win_tag: ChunkVrf<
+        i4,
+        Chips,
+        W,
+        Entries,
+        m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }, { Pc<Entries, TOP_K> } % 8],
+    > = device
+        .main
+        .begin(diff.view())
+        .fetch::<m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }], m![{ Pc<Entries, TOP_K> } % 8]>()
+        .collect::<m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }], m![{ Pc<Entries, TOP_K> } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Equal(0),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_log(&mut device.sub);
+
+    let picked_idx_chunk: ChunkDm<i32, Chips, W, Entries, m![{ Pc<Entries, TOP_K> }]> = device
+        .main
+        .begin(safe_grp)
+        .fetch::<m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }], m![{ Pc<Entries, TOP_K> } % 8]>()
+        .collect::<m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }], m![{ Pc<Entries, TOP_K> } % 8]>()
+        .vector_init()
+        .vector_tagged(&win_tag)
+        .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(BIT0_ZERO, 0i32))
+        .vector_narrow_split::<
+            m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }, { Pc<Entries, TOP_K> } % 8 / 4],
+            m![{ Pc<Entries, TOP_K> } % 4],
+        >()
+        .vector_intra_slice_reduce::<
+            SelectRatio<Entries, TOP_K>,
+            m![{ Pc<Entries, TOP_K> } / 8, { Pc<Entries, TOP_K> } % 8 / 4],
+            m![{ Pc<Entries, TOP_K> } % 4],
+        >(IntraSliceReduceOpI32::AddSat)
+        .vector_widen_concat::<m![{ Pc<Entries, TOP_K> } / 8], m![{ Pc<Entries, TOP_K> } % 8]>()
+        .vector_final()
+        .commit_trim::<m![{ Pc<Entries, TOP_K> } % 8]>()
+        .commit();
+
+    let picked_mask_chunk: ChunkDm<f32, Chips, W, Entries, m![{ Pc<Entries, TOP_K> }]> = device
+        .main
+        .begin(mask_grp)
+        .fetch::<m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }], m![{ Pc<Entries, TOP_K> } % 8]>()
+        .collect::<m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }], m![{ Pc<Entries, TOP_K> } % 8]>()
+        .vector_init()
+        .vector_tagged(&win_tag)
+        .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(BIT0_ZERO, 0i32))
+        .vector_narrow_split::<
+            m![{ Pc<Entries, TOP_K> } / 8, { Sr<Entries, TOP_K> }, { Pc<Entries, TOP_K> } % 8 / 4],
+            m![{ Pc<Entries, TOP_K> } % 4],
+        >()
+        .vector_intra_slice_reduce::<
+            SelectRatio<Entries, TOP_K>,
+            m![{ Pc<Entries, TOP_K> } / 8, { Pc<Entries, TOP_K> } % 8 / 4],
+            m![{ Pc<Entries, TOP_K> } % 4],
+        >(IntraSliceReduceOpI32::AddSat)
+        .vector_widen_concat::<m![{ Pc<Entries, TOP_K> } / 8], m![{ Pc<Entries, TOP_K> } % 8]>()
+        .vector_reinterpret::<f32>()
+        .vector_final()
+        .commit_trim::<m![{ Pc<Entries, TOP_K> } % 8]>()
+        .commit();
+
+    // SAFETY: `EntryChunks == TopK / PickedChunk` and `PickedChunk == TopK % PickedChunk`.
+    (unsafe { picked_idx_chunk.reshape() }, unsafe {
+        picked_mask_chunk.reshape()
+    })
+}
+
+fn select_block_prefix<
+    const TOP_K: usize,
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Rows: AxisName,
+    Pages: AxisName,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    W: AxisName,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    query: &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+    keys: &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+    table: &BlockIndexTable<Rows, RowBlocks, Chips>,
+    pages: &mut HbmTensor<i32, Chips, m![Rows, { Symbol<TopKBlocks<TOP_K, Block>> }]>,
+    mask: &mut HbmTensor<f32, Chips, m![Rows, { Symbol<TopKBlocks<TOP_K, Block>> }]>,
+) {
+    // SAFETY: padded outer `W # Rows` views the first `W::SIZE` contiguous rows without copying.
+    let q_pad: HbmTensor<bf16, Chips, m![W # Rows, IndexHeads, IndexDim]> =
+        unsafe { query.queries.view().alias() };
+    let q_view: HbmTensor<bf16, Chips, m![W, IndexHeads, IndexDim]> =
+        unsafe { q_pad.view().alias() };
+    let w_pad: HbmTensor<f32, Chips, m![W # Rows, IndexHeads]> =
+        unsafe { query.weights.view().alias() };
+    let w_view: HbmTensor<f32, Chips, m![W, IndexHeads]> = unsafe { w_pad.view().alias() };
+    let p_pad: HbmTensor<i32, Chips, m![W # Rows, RowBlocks]> =
+        unsafe { table.pages.view().alias() };
+    let p_view: HbmTensor<i32, Chips, m![W, RowBlocks]> = unsafe { p_pad.view().alias() };
+    let l_pad: HbmTensor<i32, Chips, m![W # Rows]> = unsafe { table.lengths.view().alias() };
+    let l_view: HbmTensor<i32, Chips, m![W]> = unsafe { l_pad.view().alias() };
+
+    let (picked_pages, picked_mask) =
+        select_block_wave::<TOP_K, IndexHeads, IndexDim, Pages, RowBlocks, Block, W, Chips>(
+            device,
+            q_view.view(),
+            w_view.view(),
+            keys,
+            p_view.view(),
+            &table.positions,
+            l_view.view(),
+        );
+    // SAFETY: padded outer `W # Rows` targets the first `W::SIZE` contiguous output rows.
+    let pages_dst = unsafe {
+        pages
+            .view_mut()
+            .reshape::<Chips, m![W # Rows, { Symbol<TopKBlocks<TOP_K, Block>> }]>()
+    };
+    let mask_dst = unsafe {
+        mask.view_mut()
+            .reshape::<Chips, m![W # Rows, { Symbol<TopKBlocks<TOP_K, Block>> }]>()
+    };
+    // Stage into one slice per cluster before HBM store so each write is a contiguous burst.
+    let pages_staged: DmTensor<
+        i32,
+        Chips,
+        WaveCl<W>,
+        m![1 # 256],
+        m![W % ({ Symbol<WaveHalf<W>> }), { Symbol<TopKBlocks<TOP_K, Block>> }],
+    > = picked_pages.to_dm(&mut device.tdma);
+    let mask_staged: DmTensor<
+        f32,
+        Chips,
+        WaveCl<W>,
+        m![1 # 256],
+        m![W % ({ Symbol<WaveHalf<W>> }), { Symbol<TopKBlocks<TOP_K, Block>> }],
+    > = picked_mask.to_dm(&mut device.tdma);
+    pages_staged.view().to_hbm_view(&mut device.tdma, pages_dst);
+    mask_staged.view().to_hbm_view(&mut device.tdma, mask_dst);
+}
+
+fn store_block_selection_wave<
+    const TOP_K: usize,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    W: AxisName,
+    Chips: M,
+>(
+    device: &mut Device,
+    picked_pages: &BPickedDm<i32, Chips, W, RowBlocks, Block, TOP_K>,
+    picked_mask: &BPickedDm<f32, Chips, W, RowBlocks, Block, TOP_K>,
+    pages_dst: HbmTensorViewMut<'_, i32, Chips, m![W, { Symbol<TopKBlocks<TOP_K, Block>> }]>,
+    mask_dst: HbmTensorViewMut<'_, f32, Chips, m![W, { Symbol<TopKBlocks<TOP_K, Block>> }]>,
+) {
+    let pages_staged: DmTensor<
+        i32,
+        Chips,
+        WaveCl<W>,
+        m![1 # 256],
+        m![W % ({ Symbol<WaveHalf<W>> }), { Symbol<TopKBlocks<TOP_K, Block>> }],
+    > = picked_pages.to_dm(&mut device.tdma);
+    let mask_staged: DmTensor<
+        f32,
+        Chips,
+        WaveCl<W>,
+        m![1 # 256],
+        m![W % ({ Symbol<WaveHalf<W>> }), { Symbol<TopKBlocks<TOP_K, Block>> }],
+    > = picked_mask.to_dm(&mut device.tdma);
+    pages_staged.view().to_hbm_view(&mut device.tdma, pages_dst);
+    mask_staged.view().to_hbm_view(&mut device.tdma, mask_dst);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_block_wave<
+    const TOP_K: usize,
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Pages: AxisName,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    W: AxisName,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    q_wave: HbmTensorView<'_, bf16, Chips, m![W, IndexHeads, IndexDim]>,
+    w_wave: HbmTensorView<'_, f32, Chips, m![W, IndexHeads]>,
+    keys: &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+    pages_wave: HbmTensorView<'_, i32, Chips, m![W, RowBlocks]>,
+    positions: &HbmTensor<i32, Chips, m![RowBlocks]>,
+    lengths_wave: HbmTensorView<'_, i32, Chips, m![W]>,
+) -> (
+    BPickedDm<i32, Chips, W, RowBlocks, Block, TOP_K>,
+    BPickedDm<f32, Chips, W, RowBlocks, Block, TOP_K>,
+) {
+    type Hp<H> = Symbol<IndexHeadsPad<H>>;
+    type Bc<Rb, Bk> = Symbol<BlockChunk<Rb, Bk>>;
+    type Bcs<Rb, Bk> = Symbol<BlockChunks<Rb, Bk>>;
+    type Bct<Rb, Bk> = Symbol<BlockChunkTokens<Rb, Bk>>;
+    type Wh<W> = Symbol<WaveHalf<W>>;
+    type Wc<W> = Symbol<WaveClusters<W>>;
+    type Cp<W> = Symbol<ChunkPad<W>>;
+
+    let pages_dm: BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+    > = pages_wave.clone().to_dm(&mut device.tdma);
+    let offsets_dm: BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+    > = device
+        .main
+        .begin(pages_dm.view())
+        .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(
+            FxpBinaryOp::MulInt,
+            const { (Block::SIZE * IndexDim::SIZE * bf16::BITS / 8) as i32 },
+        )
+        .vector_final()
+        .commit_trim::<m![RowBlocks % 8]>()
+        .commit();
+    // Stage compact page offsets on 1 slice per cluster so HBM store is a single contiguous burst.
+    let offsets_staged: DmTensor<
+        i32,
+        Chips,
+        WaveCl<W>,
+        m![1 # 256],
+        m![W % ({ Wh<W> }), RowBlocks],
+    > = offsets_dm.to_dm(&mut device.tdma);
+    let offsets_hbm: HbmTensor<i32, Chips, m![W, RowBlocks]> =
+        offsets_staged.to_hbm(&mut device.tdma);
+
+    let k_blocks: BChunkDm<
+        bf16,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block, IndexDim],
+    > = keys
+        .blocks
         .view()
-        .to_hbm_view(&mut device.tdma, slot_hbm.view_mut());
+        .gather::<m![Pages], m![Block, IndexDim]>()
+        .by_byte_offsets(&offsets_hbm)
+        .to_dm(&mut device.tdma);
+    // SAFETY: `(RowBlocks % Bc) * Block == BlockChunkTokens` in contiguous token order.
+    let k_dm: BChunkDm<bf16, Chips, W, RowBlocks, Block, m![{ Bct<RowBlocks, Block> }, IndexDim]> =
+        unsafe { k_blocks.reshape() };
 
-    for e in 0..Entries::SIZE {
-        let mut flag = HbmTensor::<i32, Chips, m![1]>::new();
-        diff_hbm
-            .view()
-            .tile::<m![Entries], 1, m![Entries = 1 # Entries]>(e)
-            .to_hbm_view(&mut device.tdma, flag.view_mut());
-        let slot = slot_hbm.view().to_spm(&mut device.tdma) as usize;
-        if flag.view().to_spm(&mut device.tdma) == 0 && slot < TOP_K {
-            safe_hbm
-                .view()
-                .tile::<m![Entries], 1, m![Entries = 1 # Entries]>(e)
-                .to_hbm_view(
-                    &mut device.tdma,
-                    picked_indices.view_mut().tile::<
-                        m![{ Symbol<TopK<TOP_K>> }],
-                        1,
-                        m![{ Symbol<TopK<TOP_K>> } = 1 #{!} ({ Symbol<TopK<TOP_K>> })],
-                    >(slot),
-                );
-            mask_hbm
-                .view()
-                .tile::<m![Entries], 1, m![Entries = 1 # Entries]>(e)
-                .to_hbm_view(
-                    &mut device.tdma,
-                    picked_mask.view_mut().tile::<
-                        m![{ Symbol<TopK<TOP_K>> }],
-                        1,
-                        m![{ Symbol<TopK<TOP_K>> } = 1 #{!} ({ Symbol<TopK<TOP_K>> })],
-                    >(slot),
-                );
-            let cur_dm: Dm<i32, Chips, m![1 # 8]> = slot_hbm.to_dm(&mut device.tdma);
-            let next_dm: Dm<i32, Chips, m![1 # 8]> = device
-                .main
-                .begin(cur_dm.view())
-                .fetch::<m![1], m![1 # 8]>()
-                .collect::<m![1], m![1 # 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_fxp(FxpBinaryOp::AddFxp, 1i32)
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
-            next_dm
-                .view()
-                .to_hbm_view(&mut device.tdma, slot_hbm.view_mut());
-        }
+    let mut q_bc: DmTensor<
+        bf16,
+        Chips,
+        WaveCl<W>,
+        m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
+        m![{ Hp<IndexHeads> }, IndexDim],
+    > = DmTensor::new();
+    let mut w_bc: DmTensor<
+        f32,
+        Chips,
+        WaveCl<W>,
+        m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
+        m![{ Hp<IndexHeads> }],
+    > = DmTensor::new();
+    if const { IndexHeads::SIZE < IndexHeadsPad::<IndexHeads>::SIZE } {
+        q_bc.view_mut()
+            .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+        w_bc.view_mut().memset(0.0f32, &mut device.sub);
     }
+    q_wave.to_dm_view(&mut device.tdma, unsafe {
+        q_bc.view_mut().reshape::<
+            Chips,
+            WaveCl<W>,
+            m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
+            m![IndexHeads # ({ Hp<IndexHeads> }), IndexDim],
+        >()
+    });
+    w_wave.to_dm_view(&mut device.tdma, unsafe {
+        w_bc.view_mut().reshape::<
+            Chips,
+            WaveCl<W>,
+            m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
+            m![IndexHeads # ({ Hp<IndexHeads> })],
+        >()
+    });
+    // SAFETY: replicated copies across block-chunk slices share identical per-row query and weights.
+    let q_dm: BChunkDm<bf16, Chips, W, RowBlocks, Block, m![{ Hp<IndexHeads> }, IndexDim]> =
+        unsafe { q_bc.reshape() };
+    let w_dm: BChunkDm<f32, Chips, W, RowBlocks, Block, m![{ Hp<IndexHeads> }]> =
+        unsafe { w_bc.reshape() };
 
-    (picked_indices, picked_mask)
+    let block_scores =
+        score_block_keys::<IndexHeadsPad<IndexHeads>, IndexDim, RowBlocks, Block, W, Chips>(
+            device, &q_dm, &w_dm, &k_dm,
+        );
+
+    let pos_bc: DmTensor<
+        i32,
+        Chips,
+        m![{ Wc<W> } # 2],
+        m![{ Wh<W> }, RowBlocks / ({ Bc<RowBlocks, Block> }) # ({ Cp<W> })],
+        m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+    > = positions.to_dm(&mut device.tdma);
+    // SAFETY: replicated ordinal block positions match across all rows in the wave.
+    let pos_dm: BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+    > = unsafe { pos_bc.reshape() };
+    let rank_vrf: BChunkVrf<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+    > = device
+        .main
+        .begin(pos_dm.view())
+        .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::MulInt, -1i32)
+        .vector_clip(
+            ClipBinaryOpI32::AddFxp,
+            const { (RowBlocks::SIZE - 1) as i32 },
+        )
+        .vector_final()
+        .to_vrf(&mut device.sub);
+
+    let len_bc: DmTensor<
+        i32,
+        Chips,
+        WaveCl<W>,
+        m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
+        m![1 # 8],
+    > = lengths_wave.to_dm(&mut device.tdma);
+    let len_dm: BChunkDm<i32, Chips, W, RowBlocks, Block, m![1 # 8]> = unsafe { len_bc.reshape() };
+    let len_vrf: BChunkVrf<i32, Chips, W, RowBlocks, Block, m![1 # 8]> = device
+        .sub
+        .begin(len_dm.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+
+    let pos_diff: BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+    > = device
+        .main
+        .begin(pos_dm.view())
+        .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::SubFxp, &len_vrf)
+        .vector_final()
+        .commit_trim::<m![RowBlocks % 8]>()
+        .commit();
+    let valid_tag: BChunkVrf<
+        i4,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+    > = device
+        .main
+        .begin(pos_diff.view())
+        .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Less(0),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_log(&mut device.sub);
+
+    let shift = const { rank_bits(RowBlocks::SIZE) as i32 };
+    let ordered: BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+    > = device
+        .main
+        .begin(block_scores.view())
+        .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Less(0.0f32),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_reinterpret::<i32>()
+        .vector_logic(
+            LogicBinaryOpI32::BitXor,
+            Branched::imm(BIT0_ONE, 0xffff_0000u32 as i32),
+        )
+        .vector_logic(LogicBinaryOpI32::BitOr, Branched::imm(BIT0_ZERO, i32::MIN))
+        .vector_fxp(FxpBinaryOp::LogicRightShift, 16)
+        .vector_fxp(FxpBinaryOp::LeftShift, shift)
+        .vector_final()
+        .commit_trim::<m![RowBlocks % 8]>()
+        .commit();
+    let order_keys: BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+    > = device
+        .main
+        .begin(ordered.view())
+        .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .vector_init()
+        .vector_tagged(&valid_tag)
+        .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(BIT0_ZERO, 0i32))
+        .vector_clip(ClipBinaryOpI32::AddFxp, &rank_vrf)
+        .vector_final()
+        .commit_trim::<m![RowBlocks % 8]>()
+        .commit();
+
+    let fallback_bc: DmTensor<
+        i32,
+        Chips,
+        WaveCl<W>,
+        m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
+        m![1 # 8],
+    > = pages_wave
+        .tile::<m![RowBlocks], 1, m![W, RowBlocks = 1 # RowBlocks]>(0)
+        .to_dm(&mut device.tdma);
+    let fallback_dm: BChunkDm<i32, Chips, W, RowBlocks, Block, m![1 # 8]> =
+        unsafe { fallback_bc.reshape() };
+    let fallback_vrf: BChunkVrf<i32, Chips, W, RowBlocks, Block, m![1 # 8]> = device
+        .sub
+        .begin(fallback_dm.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+
+    let safe_pages: BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+    > = device
+        .main
+        .begin(pages_dm.view())
+        .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .vector_init()
+        .vector_tagged(&valid_tag)
+        .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(BIT0_ZERO, 0i32))
+        .vector_logic(
+            LogicBinaryOpI32::BitOr,
+            Branched::rf(BIT0_ZERO, &fallback_vrf),
+        )
+        .vector_final()
+        .commit_trim::<m![RowBlocks % 8]>()
+        .commit();
+    let mask_bits: BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+    > = device
+        .main
+        .begin(pages_dm.view())
+        .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+        .vector_init()
+        .vector_tagged(&valid_tag)
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0i32)
+        .vector_logic(
+            LogicBinaryOpI32::BitOr,
+            Branched::imm(BIT0_ZERO, f32::NEG_INFINITY.to_bits() as i32),
+        )
+        .vector_final()
+        .commit_trim::<m![RowBlocks % 8]>()
+        .commit();
+
+    filter_selected_blocks::<TOP_K, RowBlocks, Block, W, Chips>(
+        device,
+        &order_keys,
+        &safe_pages,
+        &mask_bits,
+    )
+}
+
+fn score_block_keys<
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    W: AxisName,
+    Chips: M,
+>(
+    device: &mut Device,
+    q_dm: &BChunkDm<bf16, Chips, W, RowBlocks, Block, m![IndexHeads, IndexDim]>,
+    w_dm: &BChunkDm<f32, Chips, W, RowBlocks, Block, m![IndexHeads]>,
+    k_dm: &BChunkDm<
+        bf16,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![{ Symbol<BlockChunkTokens<RowBlocks, Block>> }, IndexDim],
+    >,
+) -> BChunkDm<
+    bf16,
+    Chips,
+    W,
+    RowBlocks,
+    Block,
+    m![RowBlocks % ({ Symbol<BlockChunk<RowBlocks, Block>> })],
+> {
+    type Bc<Rb, Bk> = Symbol<BlockChunk<Rb, Bk>>;
+    type Bct<Rb, Bk> = Symbol<BlockChunkTokens<Rb, Bk>>;
+
+    let q_trf: BTrfTile<Chips, W, RowBlocks, Block, IndexHeads, IndexDim> = device
+        .sub
+        .begin(q_dm.view())
+        .fetch::<m![IndexHeads % 8, IndexHeads / 8, IndexDim / 16], m![IndexDim % 16]>()
+        .collect::<m![IndexHeads % 8, IndexHeads / 8, IndexDim / 16], m![IndexDim % 16]>()
+        .to_trf();
+    let w_vrf: BChunkVrf<f32, Chips, W, RowBlocks, Block, m![IndexHeads]> = device
+        .sub
+        .begin(w_dm.view())
+        .fetch::<m![IndexHeads / 8], m![IndexHeads % 8]>()
+        .collect::<m![IndexHeads / 8], m![IndexHeads % 8]>()
+        .to_vrf();
+    let token_scores: BChunkDm<bf16, Chips, W, RowBlocks, Block, m![{ Bct<RowBlocks, Block> }]> =
+        device
+            .main
+            .begin(k_dm.view())
+            .fetch::<m![{ Bct<RowBlocks, Block> }, IndexDim / 16], m![IndexDim % 16]>()
+            .collect::<m![{ Bct<RowBlocks, Block> }, IndexDim / 16], m![IndexDim % 16]>()
+            .contract_outer::<
+                m![{ Bct<RowBlocks, Block> }, IndexDim / 32, IndexHeads / 8],
+                m![IndexDim % 32],
+                _,
+                _,
+                _,
+            >(&q_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![{ Bct<RowBlocks, Block> }, IndexHeads / 8]>()
+            .contract_lane::<m![{ Bct<RowBlocks, Block> }, IndexHeads / 8], m![IndexHeads % 8]>(
+                LaneMode::Interleaved,
+            )
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([
+                Cmp::Less(0.0f32),
+                Cmp::False,
+                Cmp::False,
+                Cmp::False,
+            ]))
+            .vector_narrow_split::<
+                m![{ Bct<RowBlocks, Block> }, IndexHeads / 8, IndexHeads % 8 / 4],
+                m![IndexHeads % 4],
+            >()
+            .vector_fp_binary(
+                FpBinaryOp::MulF(FpMulAlu::Mul0),
+                Branched::imm(BIT0_ONE, 0.0f32).rf(BIT0_ZERO, &w_vrf),
+            )
+            .vector_intra_slice_reduce::<IndexHeads, m![{ Bct<RowBlocks, Block> }], m![1 # 4]>(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .cast::<bf16, m![1 # 16]>()
+            .transpose::<m![{ Bct<RowBlocks, Block> } / 4], m![{ Bct<RowBlocks, Block> } % 4 # 16]>()
+            .commit_trim::<m![{ Bct<RowBlocks, Block> } % 4]>()
+            .commit();
+
+    // SAFETY: `BlockChunkTokens == (RowBlocks % BlockChunk) * Block` in contiguous token order.
+    let by_block = unsafe {
+        token_scores.view().reshape::<
+            Chips,
+            WaveCl<W>,
+            BChunkSl<W, RowBlocks, Block>,
+            m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block],
+        >()
+    };
+    device
+        .main
+        .begin(by_block)
+        .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block / 16], m![Block % 16]>()
+        .fetch_cast::<f32>()
+        .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block / 8], m![Block % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block / 4], m![Block % 4]>()
+        .vector_intra_slice_reduce::<Block, m![RowBlocks % ({ Bc<RowBlocks, Block> })], m![1 # 4]>(
+            IntraSliceReduceOpF32::Max,
+        )
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .cast::<bf16, m![1 # 16]>()
+        .transpose::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 4], m![RowBlocks % 4 # 16]>()
+        .commit_trim::<m![RowBlocks % 4]>()
+        .commit()
+}
+
+fn filter_selected_blocks<
+    const TOP_K: usize,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    W: AxisName,
+    Chips: M,
+>(
+    device: &mut Device,
+    keys: &BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Symbol<BlockChunk<RowBlocks, Block>> })],
+    >,
+    safe_pages: &BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Symbol<BlockChunk<RowBlocks, Block>> })],
+    >,
+    mask_bits: &BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Symbol<BlockChunk<RowBlocks, Block>> })],
+    >,
+) -> (
+    BPickedDm<i32, Chips, W, RowBlocks, Block, TOP_K>,
+    BPickedDm<f32, Chips, W, RowBlocks, Block, TOP_K>,
+) {
+    type Sr<Rb, Bk, const K: usize> = Symbol<BlockSelectRatio<Rb, Bk, K>>;
+    type Pc<Rb, Bk, const K: usize> = Symbol<PickedBlockChunk<Rb, Bk, K>>;
+
+    // SAFETY: `BlockSelectRatio * PickedBlockChunk == BlockChunk` in contiguous block order.
+    let keys_grp = unsafe {
+        keys.view().reshape::<
+            Chips,
+            WaveCl<W>,
+            BChunkSl<W, RowBlocks, Block>,
+            m![{ Sr<RowBlocks, Block, TOP_K> }, { Pc<RowBlocks, Block, TOP_K> }],
+        >()
+    };
+    let safe_grp = unsafe {
+        safe_pages.view().reshape::<
+            Chips,
+            WaveCl<W>,
+            BChunkSl<W, RowBlocks, Block>,
+            m![{ Sr<RowBlocks, Block, TOP_K> }, { Pc<RowBlocks, Block, TOP_K> }],
+        >()
+    };
+    let mask_grp = unsafe {
+        mask_bits.view().reshape::<
+            Chips,
+            WaveCl<W>,
+            BChunkSl<W, RowBlocks, Block>,
+            m![{ Sr<RowBlocks, Block, TOP_K> }, { Pc<RowBlocks, Block, TOP_K> }],
+        >()
+    };
+
+    let best_key: BChunkVrf<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![{ Pc<RowBlocks, Block, TOP_K> } / 4, { Pc<RowBlocks, Block, TOP_K> } % 4 # 8],
+    > = device
+        .main
+        .begin(keys_grp.clone())
+        .fetch::<
+            m![{ Pc<RowBlocks, Block, TOP_K> } / 4, { Sr<RowBlocks, Block, TOP_K> }],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8],
+        >()
+        .collect::<
+            m![{ Pc<RowBlocks, Block, TOP_K> } / 4, { Sr<RowBlocks, Block, TOP_K> }],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8],
+        >()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 4]>()
+        .vector_intra_slice_reduce::<
+            BlockSelectRatio<RowBlocks, Block, TOP_K>,
+            m![{ Pc<RowBlocks, Block, TOP_K> } / 4],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 4],
+        >(IntraSliceReduceOpI32::Max)
+        .vector_widen_pad::<m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8]>()
+        .vector_final()
+        .to_vrf(&mut device.sub);
+
+    let diff: BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![{ Sr<RowBlocks, Block, TOP_K> }, { Pc<RowBlocks, Block, TOP_K> }],
+    > = device
+        .main
+        .begin(keys_grp)
+        .fetch::<
+            m![{ Sr<RowBlocks, Block, TOP_K> }, { Pc<RowBlocks, Block, TOP_K> } / 4],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8],
+        >()
+        .collect::<
+            m![{ Sr<RowBlocks, Block, TOP_K> }, { Pc<RowBlocks, Block, TOP_K> } / 4],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8],
+        >()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::SubFxpSat, &best_key)
+        .vector_final()
+        .commit_trim::<m![{ Pc<RowBlocks, Block, TOP_K> } % 4]>()
+        .commit();
+
+    let win_tag: BChunkVrf<
+        i4,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![
+            { Pc<RowBlocks, Block, TOP_K> } / 4,
+            { Sr<RowBlocks, Block, TOP_K> },
+            { Pc<RowBlocks, Block, TOP_K> } % 4 # 8
+        ],
+    > = device
+        .main
+        .begin(diff.view())
+        .fetch::<
+            m![{ Pc<RowBlocks, Block, TOP_K> } / 4, { Sr<RowBlocks, Block, TOP_K> }],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8],
+        >()
+        .collect::<
+            m![{ Pc<RowBlocks, Block, TOP_K> } / 4, { Sr<RowBlocks, Block, TOP_K> }],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8],
+        >()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Equal(0),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_log(&mut device.sub);
+
+    let picked_idx_chunk: BChunkDm<
+        i32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![{ Pc<RowBlocks, Block, TOP_K> }],
+    > = device
+        .main
+        .begin(safe_grp)
+        .fetch::<
+            m![{ Pc<RowBlocks, Block, TOP_K> } / 4, { Sr<RowBlocks, Block, TOP_K> }],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8],
+        >()
+        .collect::<
+            m![{ Pc<RowBlocks, Block, TOP_K> } / 4, { Sr<RowBlocks, Block, TOP_K> }],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8],
+        >()
+        .vector_init()
+        .vector_tagged(&win_tag)
+        .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(BIT0_ZERO, 0i32))
+        .vector_narrow_trim::<m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 4]>()
+        .vector_intra_slice_reduce::<
+            BlockSelectRatio<RowBlocks, Block, TOP_K>,
+            m![{ Pc<RowBlocks, Block, TOP_K> } / 4],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 4],
+        >(IntraSliceReduceOpI32::AddSat)
+        .vector_widen_pad::<m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8]>()
+        .vector_final()
+        .commit_trim::<m![{ Pc<RowBlocks, Block, TOP_K> } % 4]>()
+        .commit();
+
+    let picked_mask_chunk: BChunkDm<
+        f32,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![{ Pc<RowBlocks, Block, TOP_K> }],
+    > = device
+        .main
+        .begin(mask_grp)
+        .fetch::<
+            m![{ Pc<RowBlocks, Block, TOP_K> } / 4, { Sr<RowBlocks, Block, TOP_K> }],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8],
+        >()
+        .collect::<
+            m![{ Pc<RowBlocks, Block, TOP_K> } / 4, { Sr<RowBlocks, Block, TOP_K> }],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8],
+        >()
+        .vector_init()
+        .vector_tagged(&win_tag)
+        .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(BIT0_ZERO, 0i32))
+        .vector_narrow_trim::<m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 4]>()
+        .vector_intra_slice_reduce::<
+            BlockSelectRatio<RowBlocks, Block, TOP_K>,
+            m![{ Pc<RowBlocks, Block, TOP_K> } / 4],
+            m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 4],
+        >(IntraSliceReduceOpI32::AddSat)
+        .vector_widen_pad::<m![{ Pc<RowBlocks, Block, TOP_K> } % 4 # 8]>()
+        .vector_reinterpret::<f32>()
+        .vector_final()
+        .commit_trim::<m![{ Pc<RowBlocks, Block, TOP_K> } % 4]>()
+        .commit();
+
+    // SAFETY: `BlockChunks == TopKBlocks / PickedBlockChunk` and `PickedBlockChunk == TopKBlocks % PickedBlockChunk`.
+    (unsafe { picked_idx_chunk.reshape() }, unsafe {
+        picked_mask_chunk.reshape()
+    })
 }
 
 #[cfg(test)]
