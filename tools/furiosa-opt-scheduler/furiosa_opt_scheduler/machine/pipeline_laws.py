@@ -14,6 +14,8 @@ class VeStage(str, Enum):
     LOGIC = "logic"
     FXP = "fxp"
     CLIP = "clip"
+    FP = "fp"
+    FP_DIV = "fp_div"
 
 
 class VeStageFusionResult(NamedTuple):
@@ -21,6 +23,14 @@ class VeStageFusionResult(NamedTuple):
     required_passes: int
     extra_pass_us: float
     reason: str
+
+
+class ColdEntryFloor(NamedTuple):
+    comp_floor_us: float
+    cold_entry_dma_us: float
+    effective_floor_us: float
+    cold_entry_required: bool
+    cold_entry_share: float
 
 
 class SotrfHazardReport(NamedTuple):
@@ -68,7 +78,7 @@ def sto_trf(
 
 
 def ve_stage_rank(stage: VeStage) -> int:
-    """Return one-way hardware pipeline rank (Logic=0 -> Fxp=1 -> Clip=2)."""
+    """Return one-way hardware VE pipeline rank (Logic->Fxp->Clip->Fp->FpDiv)."""
     match stage:
         case VeStage.LOGIC:
             return 0
@@ -76,6 +86,10 @@ def ve_stage_rank(stage: VeStage) -> int:
             return 1
         case VeStage.CLIP:
             return 2
+        case VeStage.FP:
+            return 3
+        case VeStage.FP_DIV:
+            return 4
         case unreachable:
             assert_never(unreachable)
 
@@ -83,25 +97,52 @@ def ve_stage_rank(stage: VeStage) -> int:
 def check_ve_stage_fusion(
     m: Machine, stages: Sequence[VeStage], *, pass_overhead_us: float | None = None
 ) -> VeStageFusionResult:
-    """Enforce one-way VE stage order Logic -> Fxp -> Clip with no Clip -> Logic loopback."""
+    """Enforce one-way VE stage order, forbidding Clip->Logic and FpDiv->Fp in one pass."""
     if pass_overhead_us is not None:
         require_nonneg(pass_overhead_us)
     if not stages:
         return VeStageFusionResult(True, 0, 0.0, "empty_pipeline")
     passes = 1
     saw_clip_to_logic = False
+    saw_fpdiv_to_fp = False
     prev = stages[0]
     for cur in stages[1:]:
         if ve_stage_rank(cur) < ve_stage_rank(prev):
             passes += 1
             if prev == VeStage.CLIP and cur == VeStage.LOGIC:
                 saw_clip_to_logic = True
+            elif prev == VeStage.FP_DIV and cur == VeStage.FP:
+                saw_fpdiv_to_fp = True
         prev = cur
     if passes == 1:
         return VeStageFusionResult(True, 1, 0.0, "monotonic_pipeline_order")
     oh = m.tu_start_us if pass_overhead_us is None else pass_overhead_us
-    reason = "clip_to_logic_loopback_forbidden" if saw_clip_to_logic else "backward_stage_order"
+    if saw_fpdiv_to_fp:
+        reason = "fpdiv_to_fp_loopback_forbidden"
+    elif saw_clip_to_logic:
+        reason = "clip_to_logic_loopback_forbidden"
+    else:
+        reason = "backward_stage_order"
     return VeStageFusionResult(False, passes, (passes - 1) * oh, reason)
+
+
+def short_kernel_cold_entry_floor_us(
+    m: Machine,
+    comp_floor_us: float,
+    cold_entry_dma_us: float,
+    *,
+    steady_state_prefetched: bool = False,
+) -> ColdEntryFloor:
+    """Add exposed cold-entry DMA to compute floor on isolated short (<30 us) kernels."""
+    require_nonneg(comp_floor_us, cold_entry_dma_us)
+    req = (
+        comp_floor_us < m.short_kernel_cold_entry_max_us
+        and not steady_state_prefetched
+        and cold_entry_dma_us > 0.0
+    )
+    exposed = cold_entry_dma_us if req else 0.0
+    eff = comp_floor_us + exposed
+    return ColdEntryFloor(comp_floor_us, exposed, eff, req, (exposed / eff) if eff > 0.0 else 0.0)
 
 
 def sotrf_trf_hazard(
