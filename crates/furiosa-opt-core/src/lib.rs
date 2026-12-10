@@ -23,6 +23,7 @@ mod method;
 mod module;
 pub mod prelude {
     pub use furiosa_opt_std::prelude::{
-        AxisName, Broadcast, Device, Ident, M, Pair, Symbol, axes, m,
+        AxisName, Broadcast, Device, DmTensor, HbmTensor, Ident, M, Pair, Symbol, axes, bf16,
+        f8e4m3, m,
     };
 }
