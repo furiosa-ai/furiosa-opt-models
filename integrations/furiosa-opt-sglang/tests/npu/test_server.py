@@ -30,6 +30,21 @@ if TYPE_CHECKING:
 
 
 DEFAULT = INVENTORY.row("Qwen/Qwen3-0.6B")
+SERVER_START_TIMEOUT_SECONDS = 180
+# Encoder-only startup also loads its media checkpoint, so allow a longer warm start.
+ENCODER_START_TIMEOUT_SECONDS = 600
+SERVER_LOG_TAIL_BYTES = 16 * 1024
+ENCODERS = [
+    pytest.param(
+        {
+            "id": "unsloth/gemma-4-12b-it-NVFP4",
+            "revision": INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
+            "task": "encoder",
+            "flags": ["--encoder-only"],
+        },
+        id="gemma4",
+    )
+]
 TEXT_ALL = INVENTORY.task("text")
 EMBEDDING_ALL = INVENTORY.task("embedding")
 EMBEDDING_WITNESS = INVENTORY.row("Qwen/Qwen3-Embedding-0.6B")
@@ -188,7 +203,9 @@ class Chips:
         self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]
     ) -> Generator[Callable[..., HTTPResponse], None, None]:
         """Serve an inventory row on dynamically leased chips for this scope."""
-        process, url, stack = self.start(row, tmp_path_factory.mktemp("sglang"))
+        cwd = tmp_path_factory.mktemp("sglang")
+        log = cwd / "server.log"
+        process, url, stack = self.start(row, cwd, log)
 
         def send(
             path: str, body: dict[str, object] | None = None, timeout: float = 60
@@ -204,11 +221,30 @@ class Chips:
 
         self._live = Live(process, send, stack)
         try:
-            deadline = time.monotonic() + 180
+            timeout = (
+                ENCODER_START_TIMEOUT_SECONDS
+                if row.get("task") == "encoder"
+                else SERVER_START_TIMEOUT_SECONDS
+            )
+            deadline = time.monotonic() + timeout
             while True:
-                if (code := process.poll()) is not None or time.monotonic() >= deadline:
-                    reason = f"exited with status {code}" if code is not None else "did not start"
-                    pytest.fail(f"SGLang {reason}")
+                exit_code = process.poll()
+                timed_out = time.monotonic() >= deadline
+                if exit_code is not None or timed_out:
+                    with log.open("rb") as server_log:
+                        server_log.seek(0, os.SEEK_END)
+                        log_size = server_log.tell()
+                        server_log.seek(max(0, log_size - SERVER_LOG_TAIL_BYTES))
+                        log_tail = server_log.read().decode("utf-8", errors="replace")
+                    reason = (
+                        f"SGLang exited with code {exit_code}"
+                        if exit_code is not None
+                        else f"SGLang did not become healthy within {timeout}s"
+                    )
+                    omitted = (
+                        "[earlier server log omitted]\n" if log_size > SERVER_LOG_TAIL_BYTES else ""
+                    )
+                    pytest.fail(f"{reason}; server log {log}:\n{omitted}{log_tail}")
                 try:
                     with urlopen(url + "/health", timeout=1) as response:
                         if response.status == 200:
@@ -250,6 +286,7 @@ class Chips:
             device = stack.enter_context(Device.open(chips_for_flags(flags)))
             embedding = row["task"] == "embedding"
             pooling = embedding or row["task"] == "classification"
+            encoder = row["task"] == "encoder"
             port = get_free_port()
             with ExitStack() as io:
                 output = io.enter_context(log.open("w")) if log is not None else None
@@ -267,7 +304,11 @@ class Chips:
                         # checkpoint serves its text model through the config.
                         "--json-model-override-args",
                         json.dumps(
-                            {"is_matryoshka": True} if embedding else {"language_model_only": True}
+                            {}
+                            if encoder
+                            else {"is_matryoshka": True}
+                            if embedding
+                            else {"language_model_only": True}
                         ),
                         *shared(row.get("serve", [])),
                         *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
@@ -321,6 +362,16 @@ def chips() -> Generator[Chips, None, None]:
     held = Chips()
     yield held
     held.stop()
+
+
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.parametrize("row", ENCODERS)
+def test_encoder_only_server_passes_media_health_check(
+    tmp_path_factory: pytest.TempPathFactory, chips: Chips, row: dict[str, object]
+) -> None:
+    """SGLang loads each registered engine media producer through its encoder-only service."""
+    with chips.serve(tmp_path_factory, row):
+        pass
 
 
 @final

@@ -1,5 +1,5 @@
 //! Native token-dynamic FP8 selection from the checkpoint declaration, without a device.
-use furiosa_opt_engine::{Checkpoint, LoadOptions};
+use furiosa_opt_engine::{Checkpoint, DecoderLoadOptions};
 use safetensors::Dtype;
 use serde_json::{Value, json};
 
@@ -34,7 +34,7 @@ fn source(mutate: impl FnOnce(&mut Value)) -> Checkpoint {
 #[test]
 fn selects_native_fp8_with_bf16_cache() {
     let source = source(|_| {});
-    let chosen = LoadOptions::new().parse(&source).unwrap();
+    let chosen = DecoderLoadOptions::new().parse(&source).unwrap();
     assert_eq!(
         (chosen.architecture(), chosen.size(), chosen.chips()),
         ("LlamaForCausalLM", "8B", 1)
@@ -48,7 +48,7 @@ fn selects_native_fp8_with_bf16_cache() {
 #[test]
 fn a_different_geometry_does_not_select_the_native_fp8_kernel() {
     let source = source(|config| config["intermediate_size"] = json!(12288));
-    let error = LoadOptions::new()
+    let error = DecoderLoadOptions::new()
         .parse(&source)
         .err()
         .expect("wrong geometry");

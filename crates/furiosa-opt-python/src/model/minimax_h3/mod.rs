@@ -37,7 +37,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 /// Prepare checked host weights, then place on the original context outside its device lock.
 pub(super) fn load(
     py: Python<'_>,
-    options: &furiosa_opt_engine::LoadOptions,
+    options: &furiosa_opt_engine::DecoderLoadOptions,
     checkpoint: &furiosa_opt_engine::Checkpoint,
     device: &Device,
 ) -> Result<Py<PyAny>, Error> {

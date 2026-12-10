@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use furiosa_opt_engine::decoder::{Cache, HbmTensor, Instance, Keep, Request, Rows, Served};
-use furiosa_opt_engine::{Checkpoint, Hbm, Load, LoadError, LoadOptions, Tiling};
+use furiosa_opt_engine::{Checkpoint, DecoderLoadOptions, Hbm, Load, LoadError, Tiling};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
 use furiosa_opt_models::models::decoder::{form, launch};
@@ -180,7 +180,7 @@ fn device() -> Device {
 
 /// The decoder `checkpoint` selects, loaded onto `device` by the options' selection.
 fn causal(checkpoint: &Checkpoint, device: &mut Device) -> Box<dyn Served> {
-    LoadOptions::new()
+    DecoderLoadOptions::new()
         .load(device, checkpoint)
         .unwrap()
         .decoder()
@@ -278,7 +278,7 @@ macro_rules! continues {
         fn $test() {
             let checkpoint = checkpoint(($published.repo, $published.revision));
             let mut device = device();
-            let model = LoadOptions::new().load(&mut device, &checkpoint).unwrap().decoder().unwrap();
+            let model = DecoderLoadOptions::new().load(&mut device, &checkpoint).unwrap().decoder().unwrap();
             runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
                 let (mut selected, mut continued) = (0, Vec::new());
@@ -453,41 +453,50 @@ fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
 
 // # A smaller root and a subtree
 
-/// The base model, selected by name on a causal checkpoint, reads its names under `model` and
-/// returns the rows the causal model's body computes, byte for byte.
-#[test]
-fn qwen3_model_returns_the_body_rows() {
-    let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
-    let mut device = device();
-    let options = LoadOptions::new().architecture("Qwen3Model").unwrap();
-    let base = options
-        .load(&mut device, &checkpoint)
-        .unwrap()
-        .decoder()
-        .unwrap();
-    let causal: Causal<"0.6B"> = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
-    let body = Instance::new(causal.model, Tiling::Adaptive);
-    runtime().block_on(async {
-        let mut hidden = Vec::new();
-        let bodies: [&dyn Served; 2] = [&*base, &body];
-        for body in bodies {
-            let cache = Cache::new(&mut device, &body.limits().cache, CACHED).unwrap();
-            let request = request(&mut device, &BLOCKS, (0, &QWEN[..1]), Keep::Last).await;
-            let rows = body
-                .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
-                .await
-                .unwrap();
-            let mut host = vec![0; rows.buffer.size()];
-            rows.buffer
-                .to_host(&mut device.pdma)
-                .output(&mut host[..])
-                .await
-                .unwrap();
-            hidden.push(host);
+/// The base model of each size, selected by name on a causal checkpoint, reads its names under
+/// `model` and returns the rows the causal model's body computes, byte for byte.
+macro_rules! body_rows {
+    ($($test:ident: $published:ident selects $size:literal of $hidden:literal;)*) => {$(
+        #[test]
+        #[ignore = "opens a device"]
+        fn $test() {
+            let checkpoint = checkpoint(($published.repo, $published.revision));
+            let mut device = device();
+            let options = DecoderLoadOptions::new().architecture("Qwen3Model").unwrap();
+            let base = options.load(&mut device, &checkpoint).unwrap().decoder().unwrap();
+            let causal: Causal<$size> =
+                Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
+            let body = Instance::new(causal.model, Tiling::Adaptive);
+            runtime().block_on(async {
+                let mut hidden = Vec::new();
+                let bodies: [&dyn Served; 2] = [&*base, &body];
+                for body in bodies {
+                    let cache = Cache::new(&mut device, &body.limits().cache, CACHED).unwrap();
+                    let request = request(&mut device, &BLOCKS, (0, &QWEN[..1]), Keep::Last).await;
+                    let rows = body
+                        .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
+                        .await
+                        .unwrap();
+                    let mut host = vec![0; rows.buffer.size()];
+                    rows.buffer
+                        .to_host(&mut device.pdma)
+                        .output(&mut host[..])
+                        .await
+                        .unwrap();
+                    hidden.push(host);
+                }
+                assert_eq!(hidden[0].len(), $hidden * size_of::<bf16>());
+                assert_eq!(hidden[0], hidden[1]);
+            });
         }
-        assert_eq!(hidden[0].len(), 1024 * size_of::<bf16>());
-        assert_eq!(hidden[0], hidden[1]);
-    });
+    )*};
+}
+
+body_rows! {
+    qwen3_model_returns_the_body_rows: QWEN3_0_6B selects "0.6B" of 1024;
+    qwen3_1_7b_model_returns_the_body_rows: QWEN3_1_7B selects "1.7B" of 2048;
+    qwen3_4b_model_returns_the_body_rows: QWEN3_4B selects "4B" of 2560;
+    qwen3_8b_model_returns_the_body_rows: QWEN3_8B selects "8B" of 4096;
 }
 
 /// A layer loads alone from the checkpoint under its own names, as a streamed layer does: strict
@@ -582,7 +591,7 @@ macro_rules! scores {
             }
             let checkpoint = Checkpoint::new(directory, Some(config)).unwrap();
             let mut device = device();
-            let model = LoadOptions::new().load(&mut device, &checkpoint).unwrap().decoder().unwrap();
+            let model = DecoderLoadOptions::new().load(&mut device, &checkpoint).unwrap().decoder().unwrap();
             let score = runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
                 let mut last = [0; 4];
@@ -626,7 +635,7 @@ macro_rules! embeds {
         fn $test() {
             let checkpoint = checkpoint(($embedder.repo, $embedder.revision));
             let mut device = device();
-            let options = LoadOptions::new().architecture("Qwen3Model").unwrap();
+            let options = DecoderLoadOptions::new().architecture("Qwen3Model").unwrap();
             let model = options.load(&mut device, &checkpoint).unwrap().decoder().unwrap();
             let last = runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
@@ -676,7 +685,10 @@ embeds! {
 fn batch_invariant_rows_keep_their_bits() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
-    let options = (LoadOptions::new().architecture("Qwen3Model").unwrap()).batch_invariant();
+    let options = (DecoderLoadOptions::new()
+        .architecture("Qwen3Model")
+        .unwrap())
+    .batch_invariant();
     let model = options
         .load(&mut device, &checkpoint)
         .unwrap()
@@ -767,7 +779,7 @@ fn refusals_read_no_weight() {
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
     let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
 
-    let selected = LoadOptions::new().parse(&checkpoint).unwrap();
+    let selected = DecoderLoadOptions::new().parse(&checkpoint).unwrap();
     assert_eq!(
         (selected.architecture(), selected.size(), selected.chips()),
         ("Qwen3ForCausalLM", "0.6B", 1)
@@ -778,13 +790,13 @@ fn refusals_read_no_weight() {
         Err(LoadError::Unsupported { name, reason }) => ("unsupported", name, reason),
         other => panic!("{other:?} is no refusal of a choice"),
     };
-    let named = |name| LoadOptions::new().architecture(name).map(drop);
-    let parse = |options: LoadOptions| options.parse(&checkpoint).map(drop);
+    let named = |name| DecoderLoadOptions::new().architecture(name).map(drop);
+    let parse = |options: DecoderLoadOptions| options.parse(&checkpoint).map(drop);
     let edited = |edit: fn(&mut serde_json::Value)| {
         let mut edited: serde_json::Value = serde_json::from_slice(&config).unwrap();
         edit(&mut edited);
         let checkpoint = Checkpoint::new(directory.path(), Some(edited)).unwrap();
-        LoadOptions::new().parse(&checkpoint).map(drop)
+        DecoderLoadOptions::new().parse(&checkpoint).map(drop)
     };
     // Every implementation of the name refuses the checkpoint, the BF16 sizes, the block-FP8
     // Qwen3-8B line, which refuses the BF16 checkpoint by its quantization before its width, and
@@ -815,7 +827,7 @@ fn refusals_read_no_weight() {
             ),
         ),
         (
-            LoadOptions::new().chips(0).map(drop),
+            DecoderLoadOptions::new().chips(0).map(drop),
             (
                 "invalid",
                 "chips",
@@ -823,7 +835,7 @@ fn refusals_read_no_weight() {
             ),
         ),
         (
-            parse(LoadOptions::new().chips(4).unwrap()),
+            parse(DecoderLoadOptions::new().chips(4).unwrap()),
             (
                 "unsupported",
                 "chips",
@@ -831,7 +843,7 @@ fn refusals_read_no_weight() {
             ),
         ),
         (
-            parse(LoadOptions::new().kv_cache(Dtype::F8_E4M3)),
+            parse(DecoderLoadOptions::new().kv_cache(Dtype::F8_E4M3)),
             (
                 "unsupported",
                 "kv_cache",
@@ -839,7 +851,7 @@ fn refusals_read_no_weight() {
             ),
         ),
         (
-            parse(LoadOptions::new().layers(0..14)),
+            parse(DecoderLoadOptions::new().layers(0..14)),
             (
                 "unsupported",
                 "layers",

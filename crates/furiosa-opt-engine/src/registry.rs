@@ -13,8 +13,8 @@
 
 use crate::decoder::{Decoder, Instance, Served};
 use crate::diffusion::minimax_h3;
+use crate::encoder::{Builder, Encoder};
 use crate::load::Quantization;
-use crate::vision_language::Encoder;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError, Part};
 use furiosa_opt_models::models::decoder::attention::{llama, qwen3};
 use furiosa_opt_models::models::decoder::form;
@@ -915,6 +915,25 @@ impl<D: Implements + for<'a> Load<&'a Checkpoint> + Decoder + 'static> Listed fo
     }
 }
 
+/// The media encoder reads a load of the encoder part alone, and serves media; its rows are
+/// computed alone, so no tiling applies to them. It is listed by type: the decoders' impl takes
+/// every type parameter.
+impl Listed for gemma4_unified::Encoder<Hbm> {
+    fn reads(part: Part) -> Result<(), LoadError> {
+        match part {
+            Part::Encoder => Ok(()),
+            Part::Whole => Err(LoadError::Unsupported {
+                name: "encoder".into(),
+                reason: "a media encoder loads alone, so choose the encoder".into(),
+            }),
+        }
+    }
+
+    fn served(self, _: Tiling) -> Model {
+        Model::Encoder(Builder::new(self).vision().audio().build())
+    }
+}
+
 impl Implementation {
     /// The implementation the type `T` is.
     pub const fn of<T: Listed>() -> Self {
@@ -1071,7 +1090,7 @@ impl Implementation {
             Loader::Model(load) => context.field("", scope, |cx| load(cx, source, tiling)),
             Loader::Pipeline { .. } => Err(LoadError::Unsupported {
                 name: "device".into(),
-                reason: "pipeline placement requires a retained SharedDevice; use LoadOptions::prepare_pipeline and the family's placement method".into(),
+                reason: "pipeline placement requires a retained SharedDevice; use DecoderLoadOptions::prepare_pipeline and the family's placement method".into(),
             }),
         }
     }
