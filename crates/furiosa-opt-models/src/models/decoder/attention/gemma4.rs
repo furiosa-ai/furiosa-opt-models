@@ -5,31 +5,29 @@
 //!   projection forms are [`decoder::Projections`]; every default is the served 12B checkpoint,
 //!   whose axes this module declares.
 
-use crate::Sequential;
-use crate::models::Family;
-use crate::models::config::decoder::Language;
-use crate::models::config::{
-    self, Constant, Disabled, Enabled, Literal, Positive, Quantization, Scheme, Size, compiled,
-    scaling::Spectra,
+use crate::models::{
+    Family,
+    config::{
+        self, Constant, Disabled, Enabled, Literal, Positive, Quantization, Scheme, Size, compiled,
+        decoder::Language, scaling::Spectra,
+    },
+    decoder::{self, Attention, Declaration, Forms, Requirement, Rotation, Shape, form},
 };
-use crate::models::decoder::{
-    self, Attention, Declaration, Forms, Requirement, Rotation, Shape, form,
+use crate::modules::{attention, language, multimodal, transformer};
+pub use crate::ops::normalization::sandwich::{mapping, method};
+use crate::ops::{
+    attention::gqa::Cache,
+    embedding,
+    index::{scatter::Scatter, table::History},
+    linear::Affine,
+    normalization::{RmsNorm, UnitRmsNorm, sandwich::Sandwich},
+    pointwise::{
+        activation::{NewGelu, Tanh},
+        add, multiply,
+    },
 };
-use crate::modules::attention;
-use crate::modules::{language, multimodal, transformer};
-use crate::ops::attention::gqa::Cache;
-use crate::ops::embedding;
-use crate::ops::index::scatter::Scatter;
-use crate::ops::index::table::History;
-use crate::ops::linear::Affine;
-use crate::ops::normalization::{RmsNorm, UnitRmsNorm};
-use crate::ops::pointwise::activation::NewGelu;
-use crate::ops::pointwise::activation::Tanh;
-use crate::ops::pointwise::add;
-use crate::ops::pointwise::multiply;
-use crate::tensor::cache::Blocks;
-use crate::tensor::scalar::Value;
-use crate::{Branch, Then};
+use crate::tensor::{cache::Blocks, scalar::Value};
+use crate::{Branch, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData, num::NonZeroUsize};
@@ -44,14 +42,14 @@ pub type Model<
     const O: &'static [Branch] = ORDER,
 > = Gemma4ForCausalLM<
     Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, P>,
-    decoder::Position<<G as Shape>::First>,
-    decoder::Attend<<G as Shape>::First, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::First>,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::Second, P>,
-    decoder::Position<<G as Shape>::Second>,
-    decoder::Attend<<G as Shape>::Second, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::Second>,
+    GroupQkv<G, Sliding<G>, P>,
+    decoder::Position<Sliding<G>>,
+    decoder::Attend<Sliding<G>, UNSCALED>,
+    decoder::Output<P, <G as Shape>::Hidden, Sliding<G>>,
+    GroupQkv<G, Full<G>, P>,
+    decoder::Position<Full<G>>,
+    decoder::Attend<Full<G>, UNSCALED>,
+    decoder::Output<P, <G as Shape>::Hidden, Full<G>>,
     Scatter,
     (),
     decoder::FeedForward<P, <G as Shape>::Hidden, <G as Shape>::Intermediate, NewGelu>,
@@ -73,48 +71,38 @@ pub type Body<
     const O: &'static [Branch] = ORDER,
 > = Model<G, P, S, F, O>::Body;
 
+/// Generic pre-norm and post-norm residual block wired through [`Sandwich`].
+pub type SandwichBlock<Attention, Mlp, Norm, Add> =
+    Sequential<Sandwich<Norm, Attention, Norm, Add>, Sandwich<Norm, Mlp, Norm, Add>>;
+
 /// Token lookup scaled by the factor its configuration fixes.
 pub type Embedding<Vocabulary, Hidden> = Then<embedding::Embedding<Vocabulary, Hidden>, Scale>;
 
 type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
-
 type Chip = m![1];
 
 /// Normalized queries and keys make scores need no multiplier.
 const UNSCALED: usize = 1.0_f32.to_bits() as usize;
 
+type GroupQkv<G, A, P> = Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, A, P>;
+type Dim<A> = <A as Attention>::Head;
+type KvW<A> = <A as Attention>::KvWidth;
+type KvH<A> = <A as Attention>::Heads;
+type Normed<F, H, W, C, D, N> = decoder::NormalizedHeads<F, H, W, C, D, N>;
+
 /// Group `A`'s query, key and value projections into heads: queries and keys normalized by learned
 /// gains, values by unit gain.
-pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
-    decoder::NormalizedHeads<
-        <P as Forms>::Query,
-        Hidden,
-        <A as Attention>::QueryWidth,
-        Queries,
-        <A as Attention>::Head,
-        RmsNorm<<A as Attention>::Head>,
-    >,
-    decoder::NormalizedHeads<
-        <P as Forms>::Key,
-        Hidden,
-        <A as Attention>::KvWidth,
-        <A as Attention>::Heads,
-        <A as Attention>::Head,
-        RmsNorm<<A as Attention>::Head>,
-    >,
-    decoder::NormalizedHeads<
-        <P as Forms>::Value,
-        Hidden,
-        <A as Attention>::KvWidth,
-        <A as Attention>::Heads,
-        <A as Attention>::Head,
-        UnitRmsNorm<<A as Attention>::Head>,
-    >,
+pub type Qkv<H, Q, A, P> = attention::Projection<
+    Normed<<P as Forms>::Query, H, <A as Attention>::QueryWidth, Q, Dim<A>, RmsNorm<Dim<A>>>,
+    Normed<<P as Forms>::Key, H, KvW<A>, KvH<A>, Dim<A>, RmsNorm<Dim<A>>>,
+    Normed<<P as Forms>::Value, H, KvW<A>, KvH<A>, Dim<A>, UnitRmsNorm<Dim<A>>>,
 >;
 
 /// Tied vocabulary projection whose logits `z` become `c * tanh(z / c)`.
 pub type Head<Vocabulary, Hidden> =
     Then<Then<Then<Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>, Scale>, Tanh>, Scale>;
+
+type CacheBlocks<A> = Blocks<KvH<A>, Dim<A>, bf16, Chip>;
 
 /// Token id, semantic attention context and writable sliding/full layer-cache arrays.
 pub type Context<
@@ -127,18 +115,8 @@ pub type Context<
     Value,
     attention::Context<&'a Value, &'a Value, History<'a, ALIGNED>>,
     (
-        &'a mut [Blocks<
-            <<G as Shape>::First as Attention>::Heads,
-            <<G as Shape>::First as Attention>::Head,
-            bf16,
-            Chip,
-        >; S],
-        &'a mut [Blocks<
-            <<G as Shape>::Second as Attention>::Heads,
-            <<G as Shape>::Second as Attention>::Head,
-            bf16,
-            Chip,
-        >; F],
+        &'a mut [CacheBlocks<Sliding<G>>; S],
+        &'a mut [CacheBlocks<Full<G>>; F],
     ),
 );
 
@@ -149,7 +127,6 @@ pub const FULL: usize = 8;
 /// Every sixth layer of the served checkpoint attends over its full history.
 pub const ORDER: &[Branch] = &Branch::periodic::<{ SLIDING + FULL }>(6);
 
-/// The layer types a checkpoint names its sliding and full attention layers by.
 const LAYER_TYPES: [&str; 2] = ["sliding_attention", "full_attention"];
 
 axes![
@@ -173,6 +150,146 @@ pub type Quantized = decoder::Projections<
     form::Nvfp4,
 >;
 
+type Sliding<G> = <G as Shape>::First;
+type Full<G> = <G as Shape>::Second;
+type Bound<A> = <<A as Attention>::Rotated as Rotation>::Frequencies;
+
+type Layer<Qkv, Position, Write, Read, Attend, Project, Mlp, Norm, Add, Scale> = Then<
+    transformer::SandwichNorm<
+        attention::Cached<Qkv, Position, Write, Read, Attend, Project>,
+        Mlp,
+        Norm,
+        Add,
+    >,
+    Scale,
+>;
+
+/// Source: vLLM `vllm/model_executor/models/gemma4_mm.py`.
+pub type Gemma4ForConditionalGeneration<
+    Embedding,
+    Patch,
+    PatchPosition,
+    VisionQkv,
+    VisionQueryNorm,
+    VisionKeyNorm,
+    VisionValueNorm,
+    VisionPosition,
+    VisionAttend,
+    VisionProject,
+    VisionMlp,
+    VisionNorm,
+    VisionAdd,
+    VisionPool,
+    VisionSelect,
+    VisionStandardize,
+    ProjectMedia,
+    MergeMedia,
+    SlidingQkv,
+    SlidingPosition,
+    SlidingAttend,
+    SlidingProject,
+    FullQkv,
+    FullPosition,
+    FullAttend,
+    FullProject,
+    Write,
+    Read,
+    Mlp,
+    Norm,
+    Add,
+    Scale,
+    Head,
+    const SLIDING_LAYERS: usize,
+    const FULL_LAYERS: usize,
+    const ORDER: &'static [Branch],
+    const VISION_DEPTH: usize,
+> = Gemma4ForCausalLM<
+    multimodal::InputEmbedding<
+        Embedding,
+        language::Encoder<
+            Then<Patch, PatchPosition>,
+            [transformer::SandwichNorm<
+                attention::Full<
+                    Then<
+                        Sequential<VisionQkv, (VisionQueryNorm, VisionKeyNorm, VisionValueNorm)>,
+                        VisionPosition,
+                    >,
+                    VisionAttend,
+                    VisionProject,
+                >,
+                VisionMlp,
+                VisionNorm,
+                VisionAdd,
+            >; VISION_DEPTH],
+            Then<VisionPool, Then<VisionSelect, VisionStandardize>>,
+        >,
+        ProjectMedia,
+        MergeMedia,
+    >,
+    SlidingQkv,
+    SlidingPosition,
+    SlidingAttend,
+    SlidingProject,
+    FullQkv,
+    FullPosition,
+    FullAttend,
+    FullProject,
+    Write,
+    Read,
+    Mlp,
+    Norm,
+    Add,
+    Scale,
+    Head,
+    SLIDING_LAYERS,
+    FULL_LAYERS,
+    ORDER,
+>;
+
+/// Source: vLLM `vllm/model_executor/models/gemma4.py`.
+/// The dense decoder: sliding and full attention layers, each normalized before and after both
+/// branches and scaled by its `layer_scalar`; per-layer inputs, shared KV and experts are absent.
+pub type Gemma4ForCausalLM<
+    Embedding,
+    SlidingQkv,
+    SlidingPosition,
+    SlidingAttend,
+    SlidingProject,
+    FullQkv,
+    FullPosition,
+    FullAttend,
+    FullProject,
+    Write,
+    Read,
+    Mlp,
+    Norm,
+    Add,
+    Scale,
+    Head,
+    const SLIDING_LAYERS: usize,
+    const FULL_LAYERS: usize,
+    const ORDER: &'static [Branch],
+> = language::Hybrid<
+    Embedding,
+    [Layer<
+        SlidingQkv,
+        SlidingPosition,
+        Write,
+        Read,
+        SlidingAttend,
+        SlidingProject,
+        Mlp,
+        Norm,
+        Add,
+        Scale,
+    >; SLIDING_LAYERS],
+    [Layer<FullQkv, FullPosition, Write, Read, FullAttend, FullProject, Mlp, Norm, Add, Scale>;
+        FULL_LAYERS],
+    Norm,
+    Head,
+    ORDER,
+>;
+
 /// Sliding attention geometry: 256-wide heads and three cache windows.
 pub mod sliding {
     use crate::models::decoder;
@@ -186,7 +303,6 @@ pub mod sliding {
         KvWidth = 2048,
         Windows = 3
     ];
-
     pub type Group = decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Head, Windows>;
 }
 
@@ -204,7 +320,6 @@ pub mod full {
         Rotated = 128,
         Windows = 512
     ];
-
     pub type Group = decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows>;
 }
 
@@ -255,7 +370,6 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
 {
     type Model<CacheScalar: Scalar> =
         decoder::Interleaved<G, S, F, CacheScalar, Model<G, P, S, F, O>>;
-
     type First = <Sliding<G> as Attention>::Rotated;
     type Second = <Full<G> as Attention>::Rotated;
 
@@ -277,15 +391,6 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
     }
 }
 
-/// The sliding attention group of geometry `G`.
-type Sliding<G> = <G as Shape>::First;
-
-/// The full attention group of geometry `G`.
-type Full<G> = <G as Shape>::Second;
-
-/// The frequencies the rotation of group `A` binds.
-type Bound<A> = <<A as Attention>::Rotated as Rotation>::Frequencies;
-
 /// A Gemma 4 checkpoint's language configuration.
 #[derive(Deserialize)]
 #[serde(bound = "G: Shape")]
@@ -294,7 +399,6 @@ pub struct Hf<G: Shape> {
     text: Language<Text<G>>,
 }
 
-/// The fields only Gemma 4's language configuration has, and the sizes geometry `G` compiles.
 #[derive(Deserialize)]
 #[serde(bound = "G: Shape")]
 struct Text<G: Shape> {
@@ -326,11 +430,11 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
 
     /// Refuses checkpoint geometry, layer order or rotary options outside the compiled composition.
     fn try_from(Hf { text }: Hf<G>) -> io::Result<Self> {
+        use Attention as A;
         const {
             assert!(G::CONSISTENT);
             assert!(O.len() == S + F);
         }
-        let geometry = &text.geometry;
         let Text {
             hidden_activation: Literal,
             attention_bias: Disabled,
@@ -348,83 +452,59 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
         } = text.extra;
         let [sliding, full] = LAYER_TYPES;
         let (own, global) = (text.group(sliding), text.group(full));
+        type Own<G> = Sliding<G>;
+        type Glob<G> = Full<G>;
         for (field, found, expected) in [
             (
                 "num_hidden_layers",
-                geometry.num_hidden_layers.get(),
+                text.geometry.num_hidden_layers.get(),
                 O.len(),
             ),
             (
                 "num_key_value_heads",
                 own.num_key_value_heads,
-                <Sliding<G> as Attention>::Heads::SIZE,
+                <Own<G> as A>::Heads::SIZE,
             ),
-            (
-                "head_dim",
-                own.head_dim,
-                <Sliding<G> as Attention>::Head::SIZE,
-            ),
+            ("head_dim", own.head_dim, <Own<G> as A>::Head::SIZE),
             (
                 "num_global_key_value_heads",
                 global.num_key_value_heads,
-                <Full<G> as Attention>::Heads::SIZE,
+                <Glob<G> as A>::Heads::SIZE,
             ),
             (
                 "global_head_dim",
                 global.head_dim,
-                <Full<G> as Attention>::Head::SIZE,
+                <Glob<G> as A>::Head::SIZE,
             ),
         ] {
             compiled(field, found, expected)?;
         }
-        compiled("rms_norm_eps", geometry.rms_norm_eps, Some(1e-6))?;
+        compiled("rms_norm_eps", text.geometry.rms_norm_eps, Some(1e-6))?;
         let order: Vec<String> = O
             .iter()
             .map(|branch| LAYER_TYPES[*branch as usize].to_owned())
             .collect();
         compiled("layer_types", text.layer_types(), order.as_slice())?;
-        let positions = text.extra.max_position_embeddings.get();
-        let window = text.extra.sliding_window.get();
-        for (field, found, maximum) in [
-            (
-                "max_position_embeddings",
-                positions,
-                <Full<G> as Attention>::Windows::SIZE * Cache::SIZE,
-            ),
-            (
-                "sliding_window",
-                window,
-                // An unaligned start reserves one cache window for the partial prefix.
-                (<Sliding<G> as Attention>::Windows::SIZE - 1) * Cache::SIZE,
-            ),
-        ] {
-            if found > maximum {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("{field}: found {found}, compiled maximum {maximum}"),
-                ));
-            }
-        }
-        let within = |layer: &'static str| {
-            move |error: io::Error| {
-                io::Error::new(error.kind(), format!("rope_parameters.{layer}: {error}"))
-            }
-        };
+        let positions = config::maximum(
+            "max_position_embeddings",
+            text.extra.max_position_embeddings.get(),
+            <Glob<G> as A>::Windows::SIZE * Cache::SIZE,
+        )?;
+        // An unaligned start reserves one cache window for the partial prefix.
+        let window = config::maximum(
+            "sliding_window",
+            text.extra.sliding_window.get(),
+            (<Own<G> as A>::Windows::SIZE - 1) * Cache::SIZE,
+        )?;
         let rotary = (
-            <Sliding<G> as Attention>::Rotated::spectrum::<<Sliding<G> as Attention>::Head>(
-                text.extra.spectra.of(sliding)?,
-            )
-            .map_err(within(sliding))?,
-            <Full<G> as Attention>::Rotated::spectrum::<<Full<G> as Attention>::Head>(
-                text.extra.spectra.of(full)?,
-            )
-            .map_err(within(full))?,
+            bind_group::<Own<G>>(&text.extra.spectra, sliding)?,
+            bind_group::<Glob<G>>(&text.extra.spectra, full)?,
         );
-        let unsupported = |message: &str| io::Error::new(io::ErrorKind::Unsupported, message);
+        let unsupported = |msg: &str| io::Error::new(io::ErrorKind::Unsupported, msg);
         let quantization = match (P::REQUIREMENT, text.extra.quantization_config) {
             (Requirement::Unquantized | Requirement::Undeclared, _) => None,
-            (Requirement::Declared(Declaration::Nvfp4(_)), Some(declared)) => {
-                let declared: Quantization = config::parse(&declared)?;
+            (Requirement::Declared(Declaration::Nvfp4(_)), Some(raw)) => {
+                let declared: Quantization = config::parse(&raw)?;
                 if declared.scheme != Scheme::Nvfp4 {
                     return Err(unsupported(
                         "quantization_config: found FP8, compiled NVFP4 projections",
@@ -455,193 +535,24 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
     }
 }
 
-/// Source: Transformers `src/transformers/models/gemma4/modeling_gemma4.py`, line 1985.
-pub(super) type Vision<
-    Patch,
-    PatchPosition,
-    Qkv,
-    QueryNorm,
-    KeyNorm,
-    ValueNorm,
-    Position,
-    Attend,
-    Project,
-    Mlp,
-    Norm,
-    Add,
-    Pool,
-    Select,
-    Standardize,
-    const DEPTH: usize,
-> = language::Encoder<
-    Then<Patch, PatchPosition>,
-    [transformer::SandwichNorm<
-        attention::Full<
-            Then<Sequential<Qkv, (QueryNorm, KeyNorm, ValueNorm)>, Position>,
-            Attend,
-            Project,
-        >,
-        Mlp,
-        Norm,
-        Add,
-    >; DEPTH],
-    Then<Pool, Then<Select, Standardize>>,
->;
-
-/// Source: vLLM `vllm/model_executor/models/gemma4_mm.py`.
-pub type Gemma4ForConditionalGeneration<
-    Embedding,
-    Patch,
-    PatchPosition,
-    VisionQkv,
-    VisionQueryNorm,
-    VisionKeyNorm,
-    VisionValueNorm,
-    VisionPosition,
-    VisionAttend,
-    VisionProject,
-    VisionMlp,
-    VisionNorm,
-    VisionAdd,
-    VisionPool,
-    VisionSelect,
-    VisionStandardize,
-    ProjectMedia,
-    MergeMedia,
-    SlidingQkv,
-    SlidingPosition,
-    SlidingAttend,
-    SlidingProject,
-    FullQkv,
-    FullPosition,
-    FullAttend,
-    FullProject,
-    Write,
-    Read,
-    Mlp,
-    Norm,
-    Add,
-    Scale,
-    Head,
-    const SLIDING_LAYERS: usize,
-    const FULL_LAYERS: usize,
-    const ORDER: &'static [Branch],
-    const VISION_DEPTH: usize,
-> = language::Hybrid<
-    multimodal::InputEmbedding<
-        Embedding,
-        Vision<
-            Patch,
-            PatchPosition,
-            VisionQkv,
-            VisionQueryNorm,
-            VisionKeyNorm,
-            VisionValueNorm,
-            VisionPosition,
-            VisionAttend,
-            VisionProject,
-            VisionMlp,
-            VisionNorm,
-            VisionAdd,
-            VisionPool,
-            VisionSelect,
-            VisionStandardize,
-            VISION_DEPTH,
-        >,
-        ProjectMedia,
-        MergeMedia,
-    >,
-    [Then<
-        transformer::SandwichNorm<
-            attention::Cached<
-                SlidingQkv,
-                SlidingPosition,
-                Write,
-                Read,
-                SlidingAttend,
-                SlidingProject,
-            >,
-            Mlp,
-            Norm,
-            Add,
-        >,
-        Scale,
-    >; SLIDING_LAYERS],
-    [Then<
-        transformer::SandwichNorm<
-            attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
-            Mlp,
-            Norm,
-            Add,
-        >,
-        Scale,
-    >; FULL_LAYERS],
-    Norm,
-    Head,
-    ORDER,
->;
-
-/// Source: vLLM `vllm/model_executor/models/gemma4.py`.
-/// The dense decoder: sliding and full attention layers, each normalized before and after both
-/// branches and scaled by its `layer_scalar`; per-layer inputs, shared KV and experts are absent.
-pub type Gemma4ForCausalLM<
-    Embedding,
-    SlidingQkv,
-    SlidingPosition,
-    SlidingAttend,
-    SlidingProject,
-    FullQkv,
-    FullPosition,
-    FullAttend,
-    FullProject,
-    Write,
-    Read,
-    Mlp,
-    Norm,
-    Add,
-    Scale,
-    Head,
-    const SLIDING_LAYERS: usize,
-    const FULL_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
-> = language::Hybrid<
-    Embedding,
-    [crate::Then<
-        transformer::SandwichNorm<
-            attention::Cached<
-                SlidingQkv,
-                SlidingPosition,
-                Write,
-                Read,
-                SlidingAttend,
-                SlidingProject,
-            >,
-            Mlp,
-            Norm,
-            Add,
-        >,
-        Scale,
-    >; SLIDING_LAYERS],
-    [crate::Then<
-        transformer::SandwichNorm<
-            attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
-            Mlp,
-            Norm,
-            Add,
-        >,
-        Scale,
-    >; FULL_LAYERS],
-    Norm,
-    Head,
-    ORDER,
->;
+fn bind_group<A: Attention>(spectra: &Spectra, layer: &str) -> io::Result<Bound<A>> {
+    A::Rotated::spectrum::<A::Head>(spectra.of(layer)?)
+        .map_err(|err| io::Error::new(err.kind(), format!("rope_parameters.{layer}: {err}")))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
+    use crate::load::{Checkpoint, Context, Load, Shape as LeafShape};
     use crate::models::Family;
     use crate::ops::attention::geometry::{QueryGroups, QueryWidth};
     use crate::ops::rotary::PairFrequencies;
+    use crate::schedule::algebra::{Engine, Mapping, MemoryLevel, Method, Quantization};
+    use crate::schedule::bridge::Scheduled;
+    use crate::schedule::tagless::{Eval, Schedule, Trace};
+    use crate::tests::DEVICE;
+    use safetensors::Dtype;
 
     axes![
         Heads2 = 2,
@@ -991,5 +902,104 @@ mod tests {
                 (io::ErrorKind::Unsupported, reason)
             );
         }
+    }
+
+    struct ScaleOp(i32);
+    impl Module<&i32, (), &mut ()> for ScaleOp {
+        type Output = i32;
+        fn forward(&self, _: &mut Device, _: (), _: &mut (), x: &i32) -> i32 {
+            x * self.0
+        }
+    }
+
+    struct PlusOp;
+    impl Module<(&i32, &i32), (), &mut ()> for PlusOp {
+        type Output = i32;
+        fn forward(&self, _: &mut Device, _: (), _: &mut (), (a, b): (&i32, &i32)) -> i32 {
+            a + b
+        }
+    }
+
+    /// Gemma 4's `(Mapping, Method)` Standard Form stays legal across every memory tier and
+    /// `SandwichBlock` executes and traces under `Scheduled`.
+    #[test]
+    fn standard_form_mapping_and_sandwich_block() {
+        for memory in MemoryLevel::ALL {
+            assert!(mapping(64, memory).is_legal());
+            assert!(!mapping(0, memory).is_legal());
+        }
+        assert_eq!(
+            method(Engine::Main),
+            Method {
+                engine: Engine::Main,
+                quantization: Quantization::Bf16,
+            }
+        );
+        assert_eq!(
+            method(Engine::Sub),
+            Method {
+                engine: Engine::Sub,
+                quantization: Quantization::Bf16,
+            }
+        );
+
+        const MAP: Mapping = mapping(64, MemoryLevel::Dm);
+        const EXEC: Method = method(Engine::Main);
+        let block: SandwichBlock<ScaleOp, ScaleOp, ScaleOp, PlusOp> = Sequential(
+            Sandwich::new(ScaleOp(2), ScaleOp(3), ScaleOp(1), PlusOp),
+            Sandwich::new(ScaleOp(1), ScaleOp(2), ScaleOp(1), PlusOp),
+        );
+        let attn = Scheduled::<_, "gemma4_attn_sandwich", MAP, EXEC>::new(Sandwich::new(
+            ScaleOp(2),
+            ScaleOp(3),
+            ScaleOp(1),
+            PlusOp,
+        ));
+        let mlp = Scheduled::<_, "gemma4_mlp_sandwich", MAP, EXEC>::new(Sandwich::new(
+            ScaleOp(1),
+            ScaleOp(2),
+            ScaleOp(1),
+            PlusOp,
+        ));
+        let (block_out, sched_out) = {
+            let _lease = DEVICE.blocking_lock();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+            let direct = block.forward(&mut device, (), &mut ((), ()), 2);
+            let mut eval = Eval::new(&mut device);
+            let h = eval.run(&attn, 2);
+            let staged = eval.run(&mlp, h);
+            (direct, staged)
+        };
+        // First sandwich: 2 + (2*2*3*1) = 14; second sandwich: 14 + (14*1*2*1) = 42.
+        assert_eq!(block_out, 42);
+        assert_eq!(sched_out, 42);
+
+        let mut trace = Trace::new("gemma4");
+        let x = trace.param::<i32>("x", mapping(64, MemoryLevel::Hbm));
+        let h = trace.run(&attn, x);
+        let y = trace.run(&mlp, h);
+        trace.finish(y);
+        assert_eq!(trace.block().stmts.len(), 2);
+    }
+
+    /// Gemma 4's decoder layer preserves the exact six Hugging Face sandwich-norm checkpoint keys.
+    #[test]
+    fn sandwich_norm_preserves_checkpoint_key_paths() {
+        type Leaf = LeafShape<bf16, m![1], m![Head]>;
+        type Layer = transformer::SandwichNorm<Leaf, Leaf, Leaf, ()>;
+        let mut checkpoint = Checkpoint::default();
+        for key in [
+            "input_layernorm",
+            "self_attn",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "mlp",
+            "post_feedforward_layernorm",
+        ] {
+            checkpoint
+                .insert(key, Dtype::BF16, &[Head::SIZE], vec![0; Head::SIZE * 2])
+                .unwrap();
+        }
+        Layer::load(&mut Context::new(None), &checkpoint).unwrap();
     }
 }
