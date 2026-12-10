@@ -14,8 +14,9 @@ from ...machine.spec import Machine
 from . import factorize as fac
 from .collective import SpCollectiveSpec, build_sp_collective_variants
 from .contraction_step import SliceWork, emit_slice
-from .cuts import CutCandidate, ParetoFrontier
+from .cuts import CutCandidate
 from .loop_steps import align_resident_candidate, select_weight_spec
+from .pareto import pareto_filter_candidates
 from .topology import TopoMode
 
 
@@ -59,34 +60,10 @@ def precision_modes(
 
 
 def pareto_filter(cands: list[CutCandidate] | tuple[CutCandidate, ...]) -> tuple[CutCandidate, ...]:
-    ord_c = sorted(
-        cands, key=lambda c: (c.cp_us(), c.total_us(), c.sram_pages, abs(c.tile_rows - 64), c.name)
-    )
-    res = ParetoFrontier.filter_grouped(
-        ord_c,
-        lambda c: (
-            c.boundary_key(),
-            c.topology,
-            c.name.split("_", 1)[0],
-            c.step_skeleton(),
-            c.output_steps,
-        ),
-        lambda c: (
-            float(c.sram_pages),
-            c.cp_us(),
-            c.engine_us(pr.Engine.MAIN),
-            c.engine_us(pr.Engine.DMA),
-            c.engine_us(pr.Engine.SUB),
-            c.engine_us(pr.Engine.COLLECTIVE),
-            float(sum(s.hbm_bytes for s in c.steps)),
-            float(sum(s.pcie_bytes for s in c.steps)),
-        ),
-    )
-    return tuple(res)
+    return tuple(pareto_filter_candidates(cands))
 
 
-@lru_cache(maxsize=4096)
-def cached_contractions(
+def build_contractions(
     sh: pr.ContractionShape,
     m: Machine,
     ak: tuple[str, int] | None,
@@ -102,6 +79,7 @@ def cached_contractions(
     rskew: float = 1.0,
     allow_wp: bool = False,
     wp_mode: str = "",
+    target_names: frozenset[str] | None = None,
 ) -> tuple[CutCandidate, ...]:
     attrs: dict[str, object] = {}
     if mixed:
@@ -189,10 +167,17 @@ def cached_contractions(
         for cl in cl_opts:
             if {"M": mc, "K": kc, "N": nc, "G": gc}[cl.axis] < cl.factor:
                 continue
+            cl_pat = f"_c{cl.axis}"
+            if target_names is not None and not any(cl_pat in nm for nm in target_names):
+                continue
             ml = math.ceil(mc / cl.factor) if cl.axis == "M" else mc
             kl = math.ceil(kc / cl.factor) if cl.axis == "K" else kc
             nl = math.ceil(nc / cl.factor) if cl.axis == "N" else nc
             for sl in fac.enumerate_slice_factors(ml, kl, nl, pcl, cl.factor, m, aeb, oeb):
+                if target_names is not None:
+                    kn_pat = f"k{sl.pk}_n{sl.pn}"
+                    if not any(kn_pat in nm and cl_pat in nm for nm in target_names):
+                        continue
                 emit_slice(w, cl, sl, seen, cands, sp_meta)
     kept = pareto_filter(cands)
     if not sp_meta:
@@ -204,6 +189,9 @@ def cached_contractions(
         for v in build_sp_collective_variants(m, c, sp_meta[c.name])
     ]
     return pareto_filter((*kept, *extra))
+
+
+cached_contractions = lru_cache(maxsize=4096)(build_contractions)
 
 
 def contraction_candidates(
@@ -219,6 +207,7 @@ def contraction_candidates(
     topo_modes: tuple[TopoMode, ...] = (),
     tagged_vids: frozenset[int] = frozenset(),
     in_specs: Sequence[pr.TensorSpec | None] = (),
+    target_names: frozenset[str] | None = None,
 ) -> tuple[CutCandidate, ...]:
     eff_w = w_ts if w_ts is not None else (select_weight_spec(in_specs) if in_specs else None)
     eff_specs: Sequence[pr.TensorSpec | None] = in_specs or (
@@ -239,7 +228,7 @@ def contraction_candidates(
     allow_wp = bool(op.attrs.get("allow_weight_packing", False))
     wp_mode = str(op.attrs.get("weight_packing", "")).lower()
     n_io = (len(op.inputs), len(op.outputs))
-    base = cached_contractions(
+    args = (
         shape,
         machine,
         ak,
@@ -256,4 +245,5 @@ def contraction_candidates(
         allow_wp,
         wp_mode,
     )
+    base = cached_contractions(*args, target_names=target_names)
     return tuple(align_resident_candidate(c, op.name, eff_specs) for c in base)

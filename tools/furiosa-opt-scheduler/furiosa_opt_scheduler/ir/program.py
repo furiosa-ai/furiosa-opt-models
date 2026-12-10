@@ -121,9 +121,19 @@ class ShapeTemplate:
         return tuple(c for c in self.cuts if c.level == "chip")
 
     def canonical_key(self) -> ShapeKey:
-        return ShapeKey(
+        oid = id(self)
+        if (hit := SHAPE_KEY_CACHE.get(oid)) is not None and hit[0] is self:
+            return hit[1]
+        res = ShapeKey(
             self.space, self.dtype, self.dims, self.cuts, self.active_slices, self.run_bytes
         )
+        if len(SHAPE_KEY_CACHE) > 200_000:
+            SHAPE_KEY_CACHE.clear()
+        SHAPE_KEY_CACHE[oid] = (self, res)
+        return res
+
+
+SHAPE_KEY_CACHE: dict[int, Any] = {}
 
 
 @dataclass(frozen=True, slots=True)

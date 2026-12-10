@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 from ...ir import program as pr
 from ...machine.spec import Machine
@@ -96,16 +98,19 @@ def solve_flat_exact(
     lb0 = bu if dual_lb > bu and dual_lb <= bu + 1e-4 else dual_lb
     co, cb = (None if bo == ir_ord else bo), (pr.FrozenMapping(bb) if bb else None)
     head = (program.name, pr.FrozenMapping(bc), lb0, bu, pr.FrozenMapping(elbs), duals)
-    return ct.ProofCertificate(
-        *head,
-        (ct.LeafRecord((), lb0, "pruned"),),
-        tuple(witnesses),
-        False,
-        chips,
-        co,
-        order_mode,
-        cb,
-    )
+    tail = ((ct.LeafRecord((), lb0, "pruned"),), tuple(witnesses), False, chips, co, order_mode, cb)
+    return ct.ProofCertificate(*head, *tail)
+
+
+@dataclass(frozen=True, slots=True)
+class RegionSpec:
+    name: str
+    kind: str
+    trips: int
+    arm: int | None
+    fops: Sequence[pr.Op]
+    sub: pr.Program
+    clim: Mapping[int, int] | None
 
 
 def solve_hierarchical_exact(
@@ -122,67 +127,36 @@ def solve_hierarchical_exact(
 ) -> ct.HierarchicalCertificate:
     if errs := check_duplicate_names(domains):
         raise pr.SsaError("; ".join(errs))
-    regions: list[ct.RegionCertificate] = []
-    comb_c, comb_b, ord_p, any_ro = {}, {}, [], False
-    outer_e = {e.value: 0.0 for e in (pr.Engine.MAIN, pr.Engine.DMA, pr.Engine.COLLECTIVE)}
-    top_ops: list[pr.Op] = []
     multi = len(program.nodes) > 1 or any(
         isinstance(n, pr.Fold) and n.count > 1 for n in program.nodes
     )
+    specs: list[RegionSpec] = []
+    fallbacks: dict[str, str] = {}
+    top_ops: list[pr.Op] = []
+    meta = (program.tensors, program.counts, program.source_kind, program.chips_hint)
 
-    def run_sub(
+    def add(
         rname: str,
         kind: str,
         cnt: int,
         arm: int | None,
-        nodes: tuple[pr.Node, ...],
-        ins: tuple[int, ...],
-        outs: tuple[int, ...],
+        nodes: Sequence[pr.Node],
+        ins: Sequence[int],
+        outs: Sequence[int],
         clim: Mapping[int, int] | None = None,
     ) -> None:
-        nonlocal any_ro
-        if not (fops := pr.collect_ops(nodes)):
-            return
-        sub = pr.Program(
-            rname,
-            ins,
-            outs,
-            tuple(fops),
-            program.tensors,
-            program.counts,
-            program.source_kind,
-            program.chips_hint,
-        )
-        sub_d = {o.name: domains[o.name] for o in fops}
-        c = solve_flat_exact(
-            sub,
-            sub_d,
-            machine,
-            max_plans=max_plans,
-            max_expansions=max_expansions,
-            chips=chips,
-            order_mode=order_mode,
-            carry_limits=clim,
-            skip_timeline_lb=multi,
-            time_limit_s=time_limit_s,
-        )
-        regions.append(ct.RegionCertificate(rname, kind, cnt, arm, c))
-        comb_c.update(c.chosen.to_dict())
-        if c.edge_bridges:
-            comb_b.update(c.edge_bridges.to_dict())
-        any_ro = any_ro or (c.op_order is not None)
-        ord_p.extend(c.op_order if c.op_order is not None else [o.name for o in fops])
-        for k in outer_e:
-            outer_e[k] += c.engine_lbs.get(k, 0.0) * cnt
+        if fops := pr.collect_ops(nodes):
+            sub = pr.Program(rname, tuple(ins), tuple(outs), tuple(fops), *meta)
+            specs.append(RegionSpec(rname, kind, cnt, arm, fops, sub, clim))
 
-    def flush_seq(tag: int) -> None:
+    def flush(tag: int) -> None:
         if top_ops:
-            run_sub(
+            add(
                 f"{program.name}.seq_{tag}",
                 "seq",
                 1,
                 None,
-                tuple(top_ops),
+                top_ops,
                 top_ops[0].inputs,
                 top_ops[-1].outputs,
             )
@@ -192,26 +166,59 @@ def solve_hierarchical_exact(
         if isinstance(node, pr.Op):
             top_ops.append(node)
             continue
-        flush_seq(idx)
+        flush(idx)
         if isinstance(node, pr.Fold):
             cl = (
                 dict.fromkeys(node.carry_out, node.max_back_edge_pages) if node.count >= 2 else None
             )
-            run_sub(
-                node.name, "fold", node.count, None, node.body, node.carry_in, node.carry_out, cl
-            )
+            add(node.name, "fold", node.count, None, node.body, node.carry_in, node.carry_out, cl)
         elif isinstance(node, pr.Branch):
             ai = node.active_arm if node.active_arm is not None else 0
             arm_n = node.arms[ai]
-            run_sub(f"{node.name}.{arm_n.name}", "branch", 1, ai, arm_n.body, (), arm_n.outputs)
+            add(f"{node.name}.{arm_n.name}", "branch", 1, ai, arm_n.body, (), arm_n.outputs)
             for oi, other in enumerate(node.arms):
                 if oi != ai:
                     for op in pr.collect_ops(other.body):
-                        comb_c.setdefault(op.name, domains[op.name][0].name)
+                        fallbacks.setdefault(op.name, domains[op.name][0].name)
         elif isinstance(node, pr.Window):
             wb = (*node.prologue, *node.body, *node.epilogue)
-            run_sub(node.name, "window", 1, None, wb, (), node.outputs)
-    flush_seq(len(program.nodes))
+            add(node.name, "window", 1, None, wb, (), node.outputs)
+    flush(len(program.nodes))
+
+    def run_spec(sp: RegionSpec) -> ct.ProofCertificate:
+        sub_d = {o.name: domains[o.name] for o in sp.fops}
+        return solve_flat_exact(
+            sp.sub,
+            sub_d,
+            machine,
+            max_plans=max_plans,
+            max_expansions=max_expansions,
+            chips=chips,
+            order_mode=order_mode,
+            carry_limits=sp.clim,
+            skip_timeline_lb=multi,
+            time_limit_s=time_limit_s,
+        )
+
+    if len(specs) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(specs), 8)) as ex:
+            certs = list(ex.map(run_spec, specs))
+    else:
+        certs = [run_spec(sp) for sp in specs]
+
+    regions, comb_c, comb_b, ord_p, any_ro = [], {}, {}, [], False
+    outer_e = {e.value: 0.0 for e in (pr.Engine.MAIN, pr.Engine.DMA, pr.Engine.COLLECTIVE)}
+    for sp, c in zip(specs, certs, strict=True):
+        regions.append(ct.RegionCertificate(sp.name, sp.kind, sp.trips, sp.arm, c))
+        comb_c.update(c.chosen.to_dict())
+        if c.edge_bridges:
+            comb_b.update(c.edge_bridges.to_dict())
+        any_ro = any_ro or (c.op_order is not None)
+        ord_p.extend(c.op_order if c.op_order is not None else [o.name for o in sp.fops])
+        for k in outer_e:
+            outer_e[k] += c.engine_lbs.get(k, 0.0) * sp.trips
+    for op_nm, cn in fallbacks.items():
+        comb_c.setdefault(op_nm, cn)
 
     c_ord = tuple(dict.fromkeys(ord_p)) if any_ro else None
     c_br = pr.FrozenMapping(comb_b) if comb_b else None
@@ -247,14 +254,5 @@ def solve_hierarchical_exact(
     if olb > out.timeline.makespan_us and olb <= out.timeline.makespan_us + 1e-4:
         olb = out.timeline.makespan_us
     head = (program.name, pr.FrozenMapping(comb_c), olb, out.timeline.makespan_us)
-    return ct.HierarchicalCertificate(
-        *head,
-        pr.FrozenMapping(outer_e),
-        tuple(regions),
-        tuple(witnesses),
-        False,
-        chips,
-        c_ord,
-        order_mode,
-        c_br,
-    )
+    tail = (pr.FrozenMapping(outer_e), tuple(regions), tuple(witnesses), False, chips)
+    return ct.HierarchicalCertificate(*head, *tail, c_ord, order_mode, c_br)

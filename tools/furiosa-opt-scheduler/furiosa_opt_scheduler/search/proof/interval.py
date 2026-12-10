@@ -11,7 +11,7 @@ from ...ir.unroll import reorder_nodes, unroll_program
 from ...machine.spec import Machine
 from ..space import bridge as br, translayout
 from ..space.cuts import CutCandidate
-from ..space.ops import populate_all
+from ..space.ops import populate_all, populate_raw
 from .bound import compute_timeline_lb
 from .cert import HierarchicalCertificate, ProofCertificate
 from .dual import LB_TOL
@@ -123,6 +123,23 @@ def select_endpoint_candidate(
     return replace(hit, steps=bounded)
 
 
+SP_COLL_SUFFIXES = ("_ag_ov", "_rs_ov", "_ar_ov", "_a2a_ov", "_sp")
+CROSS_OP_MODES = frozenset(
+    ("rotated_pipe", "tile_fused", "cross_stage_fuse", "cross_stage_hoist", "wave0_preland")
+)
+
+
+def chosen_filter_by_op(chosen: Mapping[str, str]) -> dict[str, frozenset[str]]:
+    out: dict[str, frozenset[str]] = {}
+    for op_name, cname in chosen.items():
+        names = {cname}
+        for suf in SP_COLL_SUFFIXES:
+            if suf in cname:
+                names.add(cname.split(suf, 1)[0])
+        out[op_name] = frozenset(names)
+    return out
+
+
 def prove_certificate_interval(
     program: Program,
     cert: ProofCertificate | HierarchicalCertificate,
@@ -134,10 +151,25 @@ def prove_certificate_interval(
     pair = m_nom.interval_pair()
     pack_nom = populate_all(program, m_nom, chips=chips)
     pack_lo = populate_all(program, pair.lo, chips=chips)
-    pack_hi = populate_all(program, pair.hi, chips=chips)
     nom_by_op = {op: {c.name: c for c in cs} for op, cs in pack_nom.raw.items()}
     lo_by_op = {op: {c.name: c for c in cs} for op, cs in pack_lo.raw.items()}
-    hi_by_op = {op: {c.name: c for c in cs} for op, cs in pack_hi.raw.items()}
+    hi_raw = populate_raw(
+        program, pair.hi, chips=chips, target_by_op=chosen_filter_by_op(cert.chosen)
+    )
+    hi_by_op = {op: {c.name: c for c in cs} for op, cs in hi_raw.items()}
+    missing = [
+        op_name
+        for op_name, cname in cert.chosen.items()
+        if cname in nom_by_op.get(op_name, {}) and cname not in hi_by_op.get(op_name, {})
+    ]
+    if missing:
+        if any(nom_by_op[o][cert.chosen[o]].loop_mode in CROSS_OP_MODES for o in missing):
+            full_hi = populate_raw(program, pair.hi, chips=chips)
+            hi_by_op = {op: {c.name: c for c in cs} for op, cs in full_hi.items()}
+        else:
+            extra_hi = populate_raw(program, pair.hi, chips=chips, only_ops=frozenset(missing))
+            for op_name, cs in extra_hi.items():
+                hi_by_op[op_name] = {c.name: c for c in cs}
     bridges = resolve_concrete_bridges(program, cert, nom_by_op, m_nom)
 
     lo_replay_doms: dict[str, Sequence[CutCandidate]] = {}

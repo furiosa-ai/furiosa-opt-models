@@ -171,3 +171,20 @@ def try_fold_jump(
         return nxt, {vm[v] for v in live if v in vm}, jbi + 1
     prev[jbi] = fp
     return None
+
+
+TLB_CACHE: dict[object, object] = {}
+
+
+def tlb_cache_get(ckey: object, program: object, domains: object) -> float | None:
+    hit = TLB_CACHE.get(ckey)
+    if isinstance(hit, tuple) and hit[0] is program and hit[1] is domains:
+        return float(hit[2])
+    return None
+
+
+def tlb_cache_put(ckey: object, program: object, domains: object, val: float) -> float:
+    if len(TLB_CACHE) > 8:
+        TLB_CACHE.clear()
+    TLB_CACHE[ckey] = (program, domains, val)
+    return val

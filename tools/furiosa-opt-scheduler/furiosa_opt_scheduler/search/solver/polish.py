@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 
 from ...ir import program as pr
 from ...ir.dag import DagPoset
@@ -30,6 +32,18 @@ def stage2_pool(winner: CutCandidate, pool: Sequence[CutCandidate]) -> tuple[Cut
         ]:
             out.append(min(slim, key=lambda c: (c.code_bytes, c.cp_us(), c.name)))
     return tuple(dict.fromkeys(out))
+
+
+class FlowJob(NamedTuple):
+    sq: bool
+    pools: Sequence[Sequence[CutCandidate]]
+
+
+class FlowHit(NamedTuple):
+    cost: float
+    sq: bool
+    chosen: dict[str, str]
+    pools: Sequence[Sequence[CutCandidate]]
 
 
 def solve_region_cpsat(
@@ -67,39 +81,48 @@ def solve_region_cpsat(
                     best = out
         return best
     has_f = any(c.loop_mode != "sequential" for o in ops for c in domains[o.name])
-    hits = []
+    jobs: list[FlowJob] = []
     for t in topos:
         for sq in (False, True) if has_f else (False,):
             pools = [
                 cf.select_pool(o, domains[o.name], machine, t, carry_limits, b.pool_cap, sq)
                 for o in ops
             ]
-            if (
-                all(pools)
-                and (fl := cf.solve_flow(program, ops, pools, dag, machine, b)) is not None
-            ):
-                hits.append((fl[0], sq, fl[1], pools))
-    hits.sort(key=lambda x: x[0])
-    chosen_hits = []
+            if all(pools):
+                jobs.append(FlowJob(sq, pools))
+
+    def run_flow(job: FlowJob) -> FlowHit | None:
+        fl = cf.solve_flow(program, ops, job.pools, dag, machine, b)
+        return FlowHit(fl[0], job.sq, fl[1], job.pools) if fl is not None else None
+
+    if len(jobs) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(jobs), 8)) as ex:
+            raw_hits = list(ex.map(run_flow, jobs))
+    else:
+        raw_hits = [run_flow(j) for j in jobs]
+    hits = sorted((h for h in raw_hits if h is not None), key=lambda x: x.cost)
+    unique_hits: list[FlowHit] = []
+    seen: set[object] = set()
     for sq_want, cap_n in ((False, 1), (True, 2)):
-        sq_h = [h for h in hits if h[1] == sq_want]
+        sq_h = [h for h in hits if h.sq == sq_want]
         for h in sq_h[:cap_n]:
-            if h[0] <= sq_h[0][0] * 1.15:
-                chosen_hits.append(h)
-    best, best_u, seen = None, float("inf"), set()
-    for _, _, fc, pools in chosen_hits:
-        if (sig := tuple(sorted(fc.items()))) in seen:
-            continue
-        seen.add(sig)
+            if (
+                h.cost <= sq_h[0].cost * 1.15
+                and (sig := tuple(sorted(h.chosen.items()))) not in seen
+            ):
+                seen.add(sig)
+                unique_hits.append(h)
+
+    def run_stage2(h: FlowHit) -> CpSatOutcome | None:
         nar = [
-            stage2_pool(next((c for c in p if c.name == fc.get(op.name)), p[0]), p)
-            for op, p in zip(ops, pools, strict=True)
+            stage2_pool(next((c for c in p if c.name == h.chosen.get(op.name)), p[0]), p)
+            for op, p in zip(ops, h.pools, strict=True)
         ]
         out = solve_schedule(program, ops, nar, dag, machine, order_mode, b, eff)
         if out is None and order_mode == "dag":
             out = solve_schedule(program, ops, nar, dag, machine, "fixed", b, eff)
         if out is None:
-            continue
+            return None
         pc, pb, pu = polish_region(
             program,
             ops,
@@ -111,14 +134,17 @@ def solve_region_cpsat(
             carry_limits,
             max_iters=1,
         )
-        score = pu if pu < float("inf") else out.objective_us
-        if best is None or score < best_u:
-            cand_out = (
-                CpSatOutcome(pc, out.op_order, pb, out.status_name, pu)
-                if pu < float("inf")
-                else out
-            )
-            best, best_u = cand_out, score
+        return CpSatOutcome(pc, out.op_order, pb, out.status_name, pu) if pu < float("inf") else out
+
+    if len(unique_hits) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(unique_hits), 4)) as ex:
+            s2_outs = list(ex.map(run_stage2, unique_hits))
+    else:
+        s2_outs = [run_stage2(h) for h in unique_hits]
+    best = None
+    for cand_out in s2_outs:
+        if cand_out is not None and (best is None or cand_out.objective_us < best.objective_us):
+            best = cand_out
     return best
 
 

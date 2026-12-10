@@ -214,7 +214,7 @@ def verify(
     s = spec or SearchSpec()
     m, prog = s.effective_machine(), s.prepare(target)
     pack = populate_all(prog, m, chips=certificate.chips)
-    return verify_certificate(prog, certificate, pack.pruned, m, raw_domains=pack.raw)
+    return verify_certificate(prog, certificate, dict(pack.pruned), m, raw_domains=pack.raw)
 
 
 def attribute(

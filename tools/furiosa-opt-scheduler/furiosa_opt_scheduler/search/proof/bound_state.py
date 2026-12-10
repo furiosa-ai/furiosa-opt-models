@@ -243,34 +243,39 @@ def run_member(
     rc: list[float],
     ec: list[float],
 ) -> tuple[list[float], list[float]]:
-    cur, ends = list(base), []
+    cur = [base[0], base[1], base[2], base[3], base[4]]
+    ends: list[float] = []
+    ends_append, pr_get = ends.append, pr.get
     for cs in mem.steps:
-        ei, rd = cs.eng_idx, cur[cs.eng_idx]
+        ei = cs.eng_idx
+        rd = cur[ei]
         for d in cs.deps:
-            if ends[d] > rd:
-                rd = ends[d]
+            if (ed := ends[d]) > rd:
+                rd = ed
         for p in cs.ports:
-            if (pv := pr.get(p)) is not None and pv > rd:
+            if (pv := pr_get(p)) is not None and pv > rd:
                 rd = pv
-        end = rd + cs.us
-        cur[ei] = end
-        ends.append(end)
-        if cs.us > 0.0:
-            wc[ei] += cs.us
+        us = cs.us
+        cur[ei] = end = rd + us
+        ends_append(end)
+        if us > 0.0:
+            wc[ei] += us
             if rd < rc[ei]:
                 rc[ei] = rd
             if end > ec[ei]:
                 ec[ei] = end
-    for oi, bsteps in eout:
-        dep = ends[mem.output_steps[oi]] if mem.steps else 0.0
-        for alt in bsteps:
-            ei, us = alt.eng_idx, alt.us
-            rd = cur[ei] if cur[ei] > dep else dep
-            cur[ei] = dep = rd + us
-            if us > 0.0:
-                wc[ei] += us
-                if rd < rc[ei]:
-                    rc[ei] = rd
-                if dep > ec[ei]:
-                    ec[ei] = dep
+    if eout:
+        ost, has_s = mem.output_steps, bool(mem.steps)
+        for oi, bsteps in eout:
+            dep = ends[ost[oi]] if has_s else 0.0
+            for alt in bsteps:
+                ei, us = alt.eng_idx, alt.us
+                rd = cur[ei] if cur[ei] > dep else dep
+                cur[ei] = dep = rd + us
+                if us > 0.0:
+                    wc[ei] += us
+                    if rd < rc[ei]:
+                        rc[ei] = rd
+                    if dep > ec[ei]:
+                        ec[ei] = dep
     return cur, ends

@@ -18,11 +18,12 @@ from .dual import INF, LB_TOL, compute_engine_lbs
 __all__ = ["LB_TOL", "compute_engine_lbs", "compute_timeline_lb"]
 
 ExtMap = dict[tuple[int, int], tuple[bs.EngineBridgeAlt, ...]]
+ExtOut = tuple[tuple[int, tuple[bs.EngineBridgeAlt, ...]], ...]
 CaseSpec = tuple[tuple[str, ...] | None, str | None]
 
 
 class BoundRunner:
-    __slots__ = ("tr", "grps", "internal", "clim", "luse", "it", "m", "cap", "ein_c")
+    __slots__ = ("tr", "grps", "internal", "clim", "luse", "it", "m", "cap", "ein_c", "eout_c")
 
     def __init__(
         self, tr: UnrollTrace, doms: Mapping[str, Sequence[CutCandidate]], m: Machine, cap: int
@@ -36,6 +37,7 @@ class BoundRunner:
         self.it = bs.CutInterner()
         self.grps = bs.build_groups(doms, m, self.it, sorted({uo.op_name for uo in tr.ops}))
         self.ein_c: dict[tuple[str, tuple[int, ...]], ExtMap | None] = {}
+        self.eout_c: dict[object, ExtOut | None] = {}
 
     def ext_in(self, op: Op, g: bs.CutGroup) -> ExtMap | None:
         k = (op.name, g.in_ids)
@@ -51,20 +53,23 @@ class BoundRunner:
                 }
         return self.ein_c[k]
 
-    def ext_out(
-        self, op: Op, g: bs.CutGroup
-    ) -> tuple[tuple[int, tuple[bs.EngineBridgeAlt, ...]], ...] | None:
+    def ext_out(self, op: Op, g: bs.CutGroup) -> ExtOut | None:
+        k = (op.name, g.out_ids)
+        if k in self.eout_c:
+            return self.eout_c[k]
         if not any(ov in self.tr.ext_outputs for ov in op.outputs):
-            return ()
-        pos = {ov: oi for oi, ov in enumerate(op.outputs)}
-        eo = br.dedup_external_output_bridges(
-            op, g.out_cuts, self.tr.ext_outputs, self.tr.tensors, self.m
-        )
-        return (
-            None
-            if eo is None
-            else tuple((pos[e.vid], bs.collapse_steps(e.option.steps)) for e in eo)
-        )
+            res: ExtOut | None = ()
+        else:
+            eo = br.dedup_external_output_bridges(
+                op, g.out_cuts, self.tr.ext_outputs, self.tr.tensors, self.m
+            )
+            res = (
+                None
+                if eo is None
+                else tuple((op.outputs.index(e.vid), bs.collapse_steps(e.option.steps)) for e in eo)
+            )
+        self.eout_c[k] = res
+        return res
 
     def pick_groups(
         self, op: Op, nm: str, rdy: Mapping[int, Mapping[int, float]], case: CaseSpec
@@ -231,6 +236,9 @@ def compute_timeline_lb(
     state_cap: int = 16,
     order_mode: str = "dag",
 ) -> float:
+    ckey = (id(program), id(domains), machine, order_mode, state_cap)
+    if (cached := bf.tlb_cache_get(ckey, program, domains)) is not None:
+        return cached
     tr = unroll_program(program)
     if not tr.ops:
         return 0.0
@@ -255,4 +263,4 @@ def compute_timeline_lb(
             states, live, bi = jumped
             continue
         bi += 1
-    return min(s.clock.makespan for s in states)
+    return bf.tlb_cache_put(ckey, program, domains, min(s.clock.makespan for s in states))

@@ -176,7 +176,7 @@ def build_edge_polytope(
 def solve_flow(
     prog: Program,
     ops: Sequence[Op],
-    pools: Sequence[tuple[CutCandidate, ...]],
+    pools: Sequence[Sequence[CutCandidate]],
     dag: DagPoset,
     m: Machine,
     b: SolveBudget,
@@ -259,7 +259,7 @@ def solve_flow(
     return slv.value(obj) / TIME_SCALE, ch
 
 
-def schedule_horizon(pools: Sequence[tuple[CutCandidate, ...]], dag: DagPoset, m: Machine) -> int:
+def schedule_horizon(pools: Sequence[Sequence[CutCandidate]], dag: DagPoset, m: Machine) -> int:
     ep = 0
     for e in dag.edges:
         mx = 0.0

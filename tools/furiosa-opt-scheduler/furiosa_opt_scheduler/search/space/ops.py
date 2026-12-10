@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import NamedTuple
 
 from ...ir.program import Engine, Op, OpRole, Program, Space, SsaError
@@ -30,6 +31,14 @@ class DomainPack(NamedTuple):
     pruned: dict[str, tuple[CutCandidate, ...]]
     raw: dict[str, tuple[CutCandidate, ...]]
     witnesses: tuple[DominanceWitness, ...]
+
+
+class PopulateCacheEntry(NamedTuple):
+    program: Program
+    pack: DomainPack
+
+
+POPULATE_CACHE: dict[object, PopulateCacheEntry] = {}
 
 
 def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...]:
@@ -90,7 +99,14 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
     return tuple(out)
 
 
-def populate_all(program: Program, machine: Machine, *, chips: int | None = None) -> DomainPack:
+def populate_raw(
+    program: Program,
+    machine: Machine,
+    *,
+    chips: int | None = None,
+    target_by_op: Mapping[str, frozenset[str]] | None = None,
+    only_ops: frozenset[str] | None = None,
+) -> dict[str, list[CutCandidate]]:
     if program.is_rlir_unshaped():
         raise SsaError("rlir lacks logical contraction shapes; pass --visa/--ssa or estimate/bound")
     eff_c = chips if chips is not None else max(1, machine.chips, program.chips_hint)
@@ -100,10 +116,13 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
     f_ops, raw_l, t = f.norms | f.quants, {}, program.tensors
     ve_r = {OpRole.VE, OpRole.NORM, OpRole.ACT, OpRole.ADD, OpRole.QUANT}
     for op in ops:
+        if only_ops is not None and op.name not in only_ops:
+            continue
         if op.role == OpRole.PROJ and op.shape is not None:
             in_ts = [t.get(v) for v in op.inputs]
             a_t, w_t = (in_ts[0] if in_ts else None), select_weight_spec(in_ts)
             o_t = t.get(op.outputs[0]) if op.outputs else None
+            tnames = target_by_op.get(op.name, frozenset()) if target_by_op is not None else None
             raw = contraction_candidates(
                 op,
                 op.shape,
@@ -116,6 +135,7 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
                 topo_modes=tmap.op_modes.get(op.name, ()),
                 tagged_vids=tmap.tagged_vids,
                 in_specs=in_ts,
+                target_names=tnames,
             )
         elif op.role == OpRole.WY:
             raw = gdn_candidates(op, program, machine)
@@ -132,8 +152,19 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
         raw_l[op.name] = list(raw)
         if op.name in lowrank and (hm := hypermix_candidate(op, program, machine)) is not None:
             raw_l[op.name].append(hm)
-    add_loop_fused_candidates(program, raw_l, machine)
-    add_loop_mapping_candidates(program, raw_l, machine)
+    if only_ops is None:
+        add_loop_fused_candidates(program, raw_l, machine)
+        add_loop_mapping_candidates(program, raw_l, machine)
+    return raw_l
+
+
+def populate_all(program: Program, machine: Machine, *, chips: int | None = None) -> DomainPack:
+    eff_c = chips if chips is not None else max(1, machine.chips, program.chips_hint)
+    ckey = (id(program), machine, eff_c)
+    if (hit := POPULATE_CACHE.get(ckey)) is not None and hit.program is program:
+        return hit.pack
+    raw_l = populate_raw(program, machine, chips=chips)
+    ops = program.all_ops()
     pruned, raw_m, wits = {}, {}, []
     p_cache: dict[object, tuple[tuple[int, ...], tuple[tuple[str, str, tuple[int, ...]], ...]]] = {}
     for op in ops:
@@ -167,7 +198,11 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
             raise SsaError(f"zero legal cut candidates generated for op {op.name!r}")
         raw_m[op.name], pruned[op.name] = rt, kept
         wits.extend(w_op)
-    return DomainPack(pruned, raw_m, tuple(wits))
+    pack = DomainPack(pruned, raw_m, tuple(wits))
+    if len(POPULATE_CACHE) > 16:
+        POPULATE_CACHE.clear()
+    POPULATE_CACHE[ckey] = PopulateCacheEntry(program, pack)
+    return pack
 
 
 def populate_candidates(
