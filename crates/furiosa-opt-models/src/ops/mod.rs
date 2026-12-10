@@ -21,6 +21,7 @@ pub mod collective;
 /// Rows selected or stored by index, and words copied between device buffers.
 pub mod index;
 pub mod reduction;
+pub mod routing;
 
 // Image and embedding functions.
 pub mod convolution;

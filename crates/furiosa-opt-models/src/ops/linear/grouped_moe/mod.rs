@@ -1,11 +1,15 @@
 //! Bucket-free grouped mixture-of-experts combinator over [`Module`], [`Mapping`], and [`Method`].
 
+pub use swiglu::{ExpertProj, GroupedSwiGlu};
+
 use crate::Module;
 use crate::load::Load;
 use crate::schedule::algebra::{Context, Mapping, Transfer};
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
+
+pub mod swiglu;
 
 /// Row threshold at or below which direct DM group-2 execution beats histogram compaction.
 pub const DIRECT_SMALL_MAX_ROWS: u16 = 8;
