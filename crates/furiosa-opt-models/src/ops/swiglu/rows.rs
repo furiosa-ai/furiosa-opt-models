@@ -12,7 +12,7 @@
 
 use crate::ops::linear::GroupedOut;
 use crate::ops::linear::rows::{
-    BurstDm, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes, Quantized, QuantizedRows,
+    Bs, BurstDm, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes, Quantized, QuantizedRows,
     RowBlock, RowDm, SliceOutputs,
     grouped::{C0KeptDm, C0RowGroupsPad, C0Rows, PeOutGroupsPad, PeOutputs},
 };
@@ -734,42 +734,65 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, const K: usize, Chips: M>
         type HalfElem<In, I, R> = m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })];
 
         const {
-            assert!(R::SIZE == RowBlock::<R>::SIZE);
             assert!(Half::<R>::SIZE == 128);
+            assert!(R::SIZE.is_multiple_of(RowBlock::<R>::SIZE));
             assert!(Passes::<In, GateUp<I>, R>::SIZE.is_multiple_of(2));
             assert!(I::SIZE.is_multiple_of(PassOutputs::<In, GateUp<I>, R>::SIZE));
             assert!(KChunk::<I, K>::SIZE == KeptOutputs::<In, GateUp<I>, R>::SIZE);
             assert!(Half::<R>::SIZE.is_multiple_of(KeptStageRows::<In, I, R>::SIZE));
         }
 
-        // SAFETY: `GateUp<I>` passes split evenly into `Term = 2` halves of `I` on identical slices.
-        let paired = unsafe {
-            input.view().reshape::<
+        let blocks = <Bs<R> as M>::SIZE;
+        let mut codes: HbmTensor<
+            f8e4m3,
+            Chips,
+            m![R / 128, I / ({ Kc<I, K> }), R % 128, I % ({ Kc<I, K> })],
+        > = HbmTensor::new();
+        let mut scales: HbmTensor<f32, Chips, m![R]> = HbmTensor::new();
+
+        #[unroll]
+        for block in 0..blocks {
+            // SAFETY: each block's `GateUp<I>` passes split evenly into `Term = 2` halves of `I`.
+            let paired = unsafe {
+                input
+                    .view()
+                    .tile::<m![{ Bs<R> }], 1, m![
+                        { Bs<R> } = 1 # ({ Bs<R> }),
+                        { Symbol<GateUp<I>> } / ({ Np<In, I, R> }),
+                        { B<R> } % 8,
+                        { Symbol<GateUp<I>> } % ({ Nr<In, I, R> })
+                    ]>(block)
+                    .reshape::<Chips, m![{ B<R> } / ({ Hr<R> })], HalfKept<In, I, R>, m![
+                        { Bs<R> } = 1 # ({ Bs<R> }),
+                        Term,
+                        I / ({ Np<In, I, R> }),
+                        { B<R> } % 8,
+                        I % ({ Nr<In, I, R> })
+                    ]>()
+            };
+            let gate = paired.tile::<m![Term], 1, m![
+                { Bs<R> } = 1 # ({ Bs<R> }),
+                Term = 1 # 2,
+                I / ({ Np<In, I, R> }),
+                { B<R> } % 8,
+                I % ({ Nr<In, I, R> })
+            ]>(0);
+            let up = paired.tile::<m![Term], 1, m![
+                { Bs<R> } = 1 # ({ Bs<R> }),
+                Term = 1 # 2,
+                I / ({ Np<In, I, R> }),
+                { B<R> } % 8,
+                I % ({ Nr<In, I, R> })
+            ]>(1);
+            let mut up_buf: DmTensor<
+                bf16,
                 Chips,
                 m![{ B<R> } / ({ Hr<R> })],
                 HalfKept<In, I, R>,
-                m![Term, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
-            >()
-        };
-        let gate = paired.tile::<
-            m![Term],
-            1,
-            m![Term = 1 # 2, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
-        >(0);
-        let up = paired.tile::<
-            m![Term],
-            1,
-            m![Term = 1 # 2, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
-        >(1);
-        let mut up_buf: DmTensor<
-            bf16,
-            Chips,
-            m![{ B<R> } / ({ Hr<R> })],
-            HalfKept<In, I, R>,
-            HalfElem<In, I, R>,
-        > = DmTensor::new();
-        up.to_dm_view(&mut device.tdma, up_buf.view_mut());
-        let activated: DmTensor<
+                HalfElem<In, I, R>,
+            > = DmTensor::new();
+            up.to_dm_view(&mut device.tdma, up_buf.view_mut());
+            let activated: DmTensor<
             bf16,
             Chips,
             m![{ B<R> } / ({ Hr<R> })],
@@ -796,7 +819,7 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, const K: usize, Chips: M>
             .cast::<bf16, m![I % 8 # 16]>()
             .commit_trim::<m![I % 8]>()
             .commit();
-        let prod_f32: DmTensor<
+            let prod_f32: DmTensor<
             f32,
             Chips,
             m![{ B<R> } / ({ Hr<R> })],
@@ -824,7 +847,7 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, const K: usize, Chips: M>
             .vector_final()
             .commit_trim::<m![I % 8]>()
             .commit();
-        let local_max: DmTensor<
+            let local_max: DmTensor<
             f32,
             Chips,
             m![{ B<R> } / ({ Hr<R> })],
@@ -850,21 +873,21 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, const K: usize, Chips: M>
             .transpose::<m![{ B<R> } % 8 / 2], m![{ B<R> } % 2 # 8]>()
             .commit_trim::<m![{ B<R> } % 2]>()
             .commit();
-        let mut local_max_inner: DmTensor<
-            f32,
-            Chips,
-            m![{ B<R> } / ({ Hr<R> })],
-            m![
-                { B<R> } % ({ Hr<R> }) / 8,
-                I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
-                I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> })
-            ],
-            m![{ B<R> } % 8],
-        > = DmTensor::new();
-        local_max
-            .view()
-            .to_dm_view(&mut device.tdma, local_max_inner.view_mut());
-        let reduced_inner: DmTensor<
+            let mut local_max_inner: DmTensor<
+                f32,
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                m![
+                    { B<R> } % ({ Hr<R> }) / 8,
+                    I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                    I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> })
+                ],
+                m![{ B<R> } % 8],
+            > = DmTensor::new();
+            local_max
+                .view()
+                .to_dm_view(&mut device.tdma, local_max_inner.view_mut());
+            let reduced_inner: DmTensor<
             f32,
             Chips,
             m![{ B<R> } / ({ Hr<R> })],
@@ -882,37 +905,37 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, const K: usize, Chips: M>
             .vector_final()
             .commit_trim::<m![{ B<R> } % 8]>()
             .commit();
-        let mut scales_dm: DmTensor<
-            f32,
-            Chips,
-            m![{ B<R> } / ({ Hr<R> })],
-            HalfKept<In, I, R>,
-            m![{ B<R> } % 8],
-        > = DmTensor::new();
-        // SAFETY: every feature slice of a row group holds the same reduced FP8 row scales.
-        unsafe {
-            reduced_inner
-                .view()
-                .reshape::<Chips, m![{ B<R> } / ({ Hr<R> })], m![
-                    { B<R> } % ({ Hr<R> }) / 8,
-                    I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
-                    I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> })
-                ], m![{ B<R> } % 8]>()
-        }
-        .to_dm_view(&mut device.tdma, scales_dm.view_mut());
-        let scales_vrf: VrfTensor<
-            f32,
-            Chips,
-            m![{ B<R> } / ({ Hr<R> })],
-            HalfKept<In, I, R>,
-            m![{ B<R> } % 8],
-        > = device
-            .sub
-            .begin(scales_dm.view())
-            .fetch::<m![1], m![{ B<R> } % 8]>()
-            .collect::<m![1], m![{ B<R> } % 8]>()
-            .to_vrf();
-        let prod_f8: DmTensor<
+            let mut scales_dm: DmTensor<
+                f32,
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                HalfKept<In, I, R>,
+                m![{ B<R> } % 8],
+            > = DmTensor::new();
+            // SAFETY: every feature slice of a row group holds the same reduced FP8 row scales.
+            unsafe {
+                reduced_inner
+                    .view()
+                    .reshape::<Chips, m![{ B<R> } / ({ Hr<R> })], m![
+                        { B<R> } % ({ Hr<R> }) / 8,
+                        I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                        I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> })
+                    ], m![{ B<R> } % 8]>()
+            }
+            .to_dm_view(&mut device.tdma, scales_dm.view_mut());
+            let scales_vrf: VrfTensor<
+                f32,
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                HalfKept<In, I, R>,
+                m![{ B<R> } % 8],
+            > = device
+                .sub
+                .begin(scales_dm.view())
+                .fetch::<m![1], m![{ B<R> } % 8]>()
+                .collect::<m![1], m![{ B<R> } % 8]>()
+                .to_vrf();
+            let prod_f8: DmTensor<
             f8e4m3,
             Chips,
             m![{ B<R> } / ({ Hr<R> })],
@@ -938,58 +961,68 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, const K: usize, Chips: M>
             .cast::<f8e4m3, m![I % 8 # 32]>()
             .commit_trim::<m![I % 8]>()
             .commit();
-        let mut staged: DmTensor<
-            f8e4m3,
-            Chips,
-            m![{ B<R> } / ({ Hr<R> })],
-            m![
-                I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
-                I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
-                I / ({ Np<In, I, R> }),
-                { B<R> } % ({ Hr<R> }) / ({ Sr<In, I, R> })
-            ],
-            m![{ B<R> } % ({ Sr<In, I, R> }), I % ({ Nr<In, I, R> })],
-        > = DmTensor::new();
-        prod_f8
-            .view()
-            .to_dm_view(&mut device.tdma, staged.view_mut());
-        let mut codes: HbmTensor<
-            f8e4m3,
-            Chips,
-            m![R / 128, I / ({ Kc<I, K> }), R % 128, I % ({ Kc<I, K> })],
-        > = HbmTensor::new();
-        // SAFETY: `R == B<R>`, `Hr == 128`, and `I / KChunk == [I / Np, I % Np / Ns, I % Ns / Nr]`.
-        let codes_dst = unsafe {
-            codes.view_mut().reshape::<Chips, m![
+            let mut staged: DmTensor<
+                f8e4m3,
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                m![
+                    I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                    I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
+                    I / ({ Np<In, I, R> }),
+                    { B<R> } % ({ Hr<R> }) / ({ Sr<In, I, R> })
+                ],
+                m![{ B<R> } % ({ Sr<In, I, R> }), I % ({ Nr<In, I, R> })],
+            > = DmTensor::new();
+            prod_f8
+                .view()
+                .to_dm_view(&mut device.tdma, staged.view_mut());
+            // SAFETY: `R / 128 == [Bs, B / Hr]` and `I / KChunk == [I / Np, I % Np / Ns, I % Ns / Nr]`.
+            let codes_dst = unsafe {
+                codes.view_mut().reshape::<Chips, m![
+                    { Bs<R> },
+                    { B<R> } / ({ Hr<R> }),
+                    I / ({ Np<In, I, R> }),
+                    I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                    I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
+                    { B<R> } % ({ Hr<R> }),
+                    I % ({ Nr<In, I, R> })
+                ]>()
+            }
+            .tile::<m![{ Bs<R> }], 1, m![
+                { Bs<R> } = 1 #{!} ({ Bs<R> }),
                 { B<R> } / ({ Hr<R> }),
                 I / ({ Np<In, I, R> }),
                 I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
                 I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
                 { B<R> } % ({ Hr<R> }),
                 I % ({ Nr<In, I, R> })
-            ]>()
-        };
-        staged.view().to_hbm_view(&mut device.tdma, codes_dst);
-        let mut scales: HbmTensor<f32, Chips, m![R]> = HbmTensor::new();
-        // SAFETY: `R == B<R>` for a single row block.
-        let scales_dst = unsafe { scales.view_mut().reshape::<Chips, m![{ B<R> }]>() };
-        let mut scales_burst: DmTensor<
-            f32,
-            Chips,
-            m![{ B<R> } / ({ Hr<R> })],
-            m![{ B<R> } % ({ Hr<R> }) / 64 # 256],
-            m![{ B<R> } % 64],
-        > = DmTensor::new();
-        reduced_inner
-            .view()
-            .slice_tile::<m![{ Fc<In, I, R> }], 1, m![
-                { B<R> } % ({ Hr<R> }) / 8,
-                { Fc<In, I, R> } = 1 # ({ Fc<In, I, R> })
-            ]>(0)
-            .to_dm_view(&mut device.tdma, scales_burst.view_mut());
-        scales_burst
-            .view()
-            .to_hbm_view(&mut device.tdma, scales_dst);
+            ]>(block);
+            staged.view().to_hbm_view(&mut device.tdma, codes_dst);
+            // SAFETY: `R == [Bs, B]`.
+            let scales_dst = unsafe {
+                scales
+                    .view_mut()
+                    .reshape::<Chips, m![{ Bs<R> }, { B<R> }]>()
+            }
+            .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }]>(block);
+            let mut scales_burst: DmTensor<
+                f32,
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                m![{ B<R> } % ({ Hr<R> }) / 64 # 256],
+                m![{ B<R> } % 64],
+            > = DmTensor::new();
+            reduced_inner
+                .view()
+                .slice_tile::<m![{ Fc<In, I, R> }], 1, m![
+                    { B<R> } % ({ Hr<R> }) / 8,
+                    { Fc<In, I, R> } = 1 # ({ Fc<In, I, R> })
+                ]>(0)
+                .to_dm_view(&mut device.tdma, scales_burst.view_mut());
+            scales_burst
+                .view()
+                .to_hbm_view(&mut device.tdma, scales_dst);
+        }
         QuantizedRows { codes, scales }
     }
 }

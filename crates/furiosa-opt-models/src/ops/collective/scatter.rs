@@ -751,6 +751,77 @@ impl<const N: usize> ReduceScatter<Parallel<N>> {
         };
         let mut output: HbmTensor<D, m![{ O<N> }], m![F]> = HbmTensor::new();
         let passes = Passes::<F>::SIZE;
+        if const { N == 2 } {
+            let load_pair = |device: &mut Device,
+                             pass: usize,
+                             s0: &mut Local<D, m![{ O<N> }], F>,
+                             s1: &mut Local<D, m![{ O<N> }], F>| {
+                tiled
+                    .tile::<AllPasses<F, N>, 1, m![
+                        { Symbol<ShardPasses<F, N>> } = 1 # ({ Symbol<ShardPasses<F, N>> }),
+                        { Win<F> }
+                    ]>(pass)
+                    .to_dm_view(&mut device.tdma, s0.view_mut());
+                tiled
+                    .tile::<AllPasses<F, N>, 1, m![
+                        { Symbol<ShardPasses<F, N>> } = 1 # ({ Symbol<ShardPasses<F, N>> }),
+                        { Win<F> }
+                    ]>(passes + pass)
+                    .to_dm_view(&mut device.tdma, s1.view_mut());
+            };
+            let mut store_pass = |device: &mut Device,
+                                  sum: &Local<D, m![{ O<N> }], F>,
+                                  pass: usize| {
+                // SAFETY: as for the input windows.
+                let target = unsafe {
+                    output
+                        .view_mut()
+                        .reshape::<m![{ O<N> }], m![{ P<F> }, { Win<F> }]>()
+                };
+                sum.view().to_hbm_view(
+                    &mut device.tdma,
+                    target.tile::<m![{ P<F> }], 1, m![{ P<F> } = 1 #{!} ({ P<F> }), { Win<F> }]>(
+                        pass,
+                    ),
+                );
+            };
+            let (mut a0, mut a1): (Local<D, m![{ O<N> }], F>, Local<D, m![{ O<N> }], F>) =
+                (DmTensor::new(), DmTensor::new());
+            load_pair(device, 0, &mut a0, &mut a1);
+            if const { Passes::<F>::SIZE == 1 } {
+                let sum = D::sum_pair::<m![{ O<N> }], F>(device, &a0, &a1);
+                store_pass(device, &sum, 0);
+            } else {
+                let (mut b0, mut b1): (Local<D, m![{ O<N> }], F>, Local<D, m![{ O<N> }], F>) =
+                    (DmTensor::new(), DmTensor::new());
+                load_pair(device, 1, &mut b0, &mut b1);
+                let pairs = passes / 2;
+                #[unroll]
+                for pair in 0..pairs - 1 {
+                    let at = 2 * pair;
+                    let sum_a = D::sum_pair::<m![{ O<N> }], F>(device, &a0, &a1);
+                    load_pair(device, at + 2, &mut a0, &mut a1);
+                    store_pass(device, &sum_a, at);
+                    let sum_b = D::sum_pair::<m![{ O<N> }], F>(device, &b0, &b1);
+                    load_pair(device, at + 3, &mut b0, &mut b1);
+                    store_pass(device, &sum_b, at + 1);
+                }
+                let last_even = 2 * (pairs - 1);
+                let sum_a = D::sum_pair::<m![{ O<N> }], F>(device, &a0, &a1);
+                if const { Passes::<F>::SIZE % 2 == 1 } {
+                    load_pair(device, passes - 1, &mut a0, &mut a1);
+                }
+                store_pass(device, &sum_a, last_even);
+                let sum_b = D::sum_pair::<m![{ O<N> }], F>(device, &b0, &b1);
+                store_pass(device, &sum_b, last_even + 1);
+                if const { Passes::<F>::SIZE % 2 == 1 } {
+                    let sum = D::sum_pair::<m![{ O<N> }], F>(device, &a0, &a1);
+                    store_pass(device, &sum, passes - 1);
+                }
+            }
+            // SAFETY: `Owners<N>` and `Shard<N>` both span the `N` chips in chip order.
+            return unsafe { output.reshape::<ChipMap<N>, m![F]>() };
+        }
         for pass in 0..passes {
             let all: DmTensor<
                 D,
