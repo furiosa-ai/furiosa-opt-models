@@ -4,10 +4,12 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 
 use super::Linear;
+use super::rows::{KeptDm, RowDm};
 use crate::Op;
 use crate::tensor::form::fp8;
 use crate::tensor::form::grouped::{DefaultTile, Grouped, Layout, Packets};
 use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::memory::Dm;
 use furiosa_opt_std::prelude::*;
 
 /// Marker format tying [`GroupedFp8`] weights to their packed row-tile height.
@@ -221,6 +223,80 @@ where
     ) -> HbmTensor<bf16, Chips, m![R, Out]> {
         let mut output = HbmTensor::new();
         self.forward(device, (input, &mut output));
+        output
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
+    Op<&'x RowDm<bf16, R, In, Chips>>
+    for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x RowDm<bf16, R, In, Chips>,
+    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        let mut output = HbmTensor::new();
+        super::rows::Projection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &()).forward(
+            device,
+            (input, &mut super::rows::grouped::Output(&mut output)),
+        );
+        output
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
+    Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
+    for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = KeptDm<bf16, In, Out, R, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x HbmTensor<bf16, Chips, m![R, In]>,
+    ) -> KeptDm<bf16, In, Out, R, Chips> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.affine.weight.0.borrow(),
+            scales: self.0.affine.weight.1.borrow(),
+        };
+        weight.forward_kept_dm(device, input)
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
+    Op<&'x RowDm<bf16, R, In, Chips>>
+    for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = RowDm<bf16, R, Out, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x RowDm<bf16, R, In, Chips>,
+    ) -> RowDm<bf16, R, Out, Chips> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.affine.weight.0.borrow(),
+            scales: self.0.affine.weight.1.borrow(),
+        };
+        let mut output: RowDm<bf16, R, Out, Chips> = DmTensor::new();
+        super::rows::Projection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
+            .forward(device, (input, &mut output));
         output
     }
 }

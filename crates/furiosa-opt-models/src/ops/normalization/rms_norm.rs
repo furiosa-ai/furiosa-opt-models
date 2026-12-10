@@ -1,10 +1,13 @@
 //! `x * w / sqrt(mean(x²) + epsilon)` per row, with FP32 statistics and one rounding.
 
-use super::{Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows};
+use super::{
+    Chunk, Cluster, DmTile, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows,
+};
 use crate::Op;
 use crate::load::{Checkpoint, Context, Load, LoadError};
+use crate::ops::linear::rows::{Half, RowDm};
 use crate::tensor::form::Weight;
-use crate::tensor::memory::residency::Residency;
+use crate::tensor::memory::{Dm, residency::Residency};
 use crate::tensor::{axis::Single, live::Live, scalar};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -326,6 +329,59 @@ where
             .commit();
                 // SAFETY: every slice of a row holds the same statistic.
                 let mean: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> =
+                    unsafe { mean.reshape() };
+                let inverse =
+                    Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+                        .to_vrf::<m![1 # 8]>();
+                Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
+                    .commit_view(normalized.view_mut());
+            },
+        )
+    }
+}
+
+impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
+    Op<&HbmTensor<D, Chips, m![R, Width]>>
+    for Dm<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = RowDm<bf16, R, Width, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<D, Chips, m![R, Width]>,
+    ) -> Self::Output {
+        let weight =
+            super::dm_tile_feature::<R, Width, VECTORS, Chips>(device, self.0.weight.tensor());
+        super::tile_loop_to_dm::<D, R, Width, VECTORS, Chips>(
+            device,
+            input,
+            |device, rows, normalized| {
+                let mean: DmTensor<
+                    f32,
+                    Chips,
+                    m![R / ({ Symbol<Half<R>> })],
+                    m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+                    m![1 # 8],
+                > = Squares::<
+                    TileLanes<Width>,
+                    Width,
+                    m![1],
+                    m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
+                    EPSILON,
+                >::of(&mut device.main, rows.view())
+                .vector_inter_slice_reduce::<
+                    m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+                    m![1],
+                >(InterSliceReduceOpF32::Add)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+                // SAFETY: every slice of a row holds the same statistic.
+                let mean: DmTile<f32, R, Width, VECTORS, Chips, m![1 # 8]> =
                     unsafe { mean.reshape() };
                 let inverse =
                     Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)

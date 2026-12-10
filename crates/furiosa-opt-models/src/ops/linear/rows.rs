@@ -219,7 +219,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Tiling<I, O> for Chunked<I, O, R> {
 
 /// Outputs a slice computes in a pass.
 #[derive(Clone, Debug)]
-pub(crate) struct SliceOutputs<I, O, R>(PhantomData<(I, O, R)>);
+pub struct SliceOutputs<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for SliceOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowSliceOutputs");
@@ -228,7 +228,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> AxisName for SliceOutputs<I, O, R> {
 
 /// Outputs a pass computes.
 #[derive(Clone, Debug)]
-pub(crate) struct PassOutputs<I, O, R>(PhantomData<(I, O, R)>);
+pub struct PassOutputs<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PassOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowPassOutputs");
@@ -240,7 +240,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PassOutputs<I, O, R> {
 
 /// Outputs a slice keeps of each row after the reduction.
 #[derive(Clone, Debug)]
-pub(crate) struct KeptOutputs<I, O, R>(PhantomData<(I, O, R)>);
+pub struct KeptOutputs<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for KeptOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowKeptOutputs");
@@ -249,7 +249,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> AxisName for KeptOutputs<I, O, R> {
 
 /// Weight passes.
 #[derive(Clone, Debug)]
-pub(crate) struct Passes<I, O, R>(PhantomData<(I, O, R)>);
+pub struct Passes<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Passes<I, O, R> {
     const NAME: Ident = Ident::new("RowPasses");
@@ -258,7 +258,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Passes<I, O, R> {
 
 /// Rows a cluster holds of a block.
 #[derive(Clone, Debug)]
-pub(crate) struct Half<R>(PhantomData<(R,)>);
+pub struct Half<R>(PhantomData<(R,)>);
 
 impl<R: AxisName> AxisName for Half<R> {
     const NAME: Ident = Ident::new("RowHalf");
@@ -267,7 +267,7 @@ impl<R: AxisName> AxisName for Half<R> {
 
 /// The rows of one block, both clusters'.
 #[derive(Clone, Debug)]
-pub(crate) struct RowBlock<R>(PhantomData<(R,)>);
+pub struct RowBlock<R>(PhantomData<(R,)>);
 
 impl<R: AxisName> AxisName for RowBlock<R> {
     const NAME: Ident = Ident::new("RowBlock");
@@ -295,7 +295,7 @@ type Bs<R> = Symbol<RowBlocks<R>>;
 const HBM_UNIT: usize = 256;
 
 #[derive(Clone, Debug)]
-struct BurstChunk<D, R, W>(PhantomData<(D, R, W)>);
+pub(crate) struct BurstChunk<D, R, W>(PhantomData<(D, R, W)>);
 
 impl<D: Scalar, R: AxisName, W: AxisName> AxisName for BurstChunk<D, R, W> {
     const NAME: Ident = Ident::new("BurstChunk");
@@ -303,7 +303,7 @@ impl<D: Scalar, R: AxisName, W: AxisName> AxisName for BurstChunk<D, R, W> {
 }
 
 #[derive(Clone, Debug)]
-struct BurstPeRows<D, R, W>(PhantomData<(D, R, W)>);
+pub(crate) struct BurstPeRows<D, R, W>(PhantomData<(D, R, W)>);
 
 impl<D: Scalar, R: AxisName, W: AxisName> AxisName for BurstPeRows<D, R, W> {
     const NAME: Ident = Ident::new("BurstPeRows");
@@ -313,7 +313,7 @@ impl<D: Scalar, R: AxisName, W: AxisName> AxisName for BurstPeRows<D, R, W> {
 type Bc<D, R, W> = Symbol<BurstChunk<D, R, W>>;
 type Bp<D, R, W> = Symbol<BurstPeRows<D, R, W>>;
 
-type BurstDm<D, R, W, Span, Chips> = DmTensor<
+pub(crate) type BurstDm<D, R, W, Span, Chips> = DmTensor<
     D,
     Chips,
     Cluster<R>,
@@ -325,14 +325,25 @@ type BurstDm<D, R, W, Span, Chips> = DmTensor<
     m![W % ({ Bc<D, R, Span> })],
 >;
 
+pub type RowDm<D, R, W, Chips = m![1]> =
+    DmTensor<D, Chips, m![R / ({ Hr<R> })], m![R % ({ Hr<R> }), W / (W / 2)], m![W % (W / 2)]>;
+
+pub type KeptDm<D, I, O, R, Chips = m![1]> = DmTensor<
+    D,
+    Chips,
+    Cluster<R>,
+    Kept<I, O, R>,
+    m![O / ({ Np<I, O, R> }), { B<R> } % 8, O % ({ Nr<I, O, R> })],
+>;
+
 /// The rows as blocks.
 type Blocked<R, W> = m![{ Bs<R> }, { B<R> }, W];
 
-type Cluster<R> = m![{ B<R> } / ({ Hr<R> })];
+pub(crate) type Cluster<R> = m![{ B<R> } / ({ Hr<R> })];
 /// Output groups by K groups.
 type Slices<I, O, R> = m![O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }), I / ({ Ks<I, O, R> })];
 /// After the reduction: output groups, the outputs the K groups spread over, row groups.
-type Kept<I, O, R> = m![
+pub(crate) type Kept<I, O, R> = m![
     O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }),
     O % ({ Ns<I, O, R> }) / ({ Nr<I, O, R> }),
     { B<R> } % ({ Hr<R> }) / 8
@@ -345,13 +356,19 @@ pub(crate) type Weight<I, O, R, Chips> = DmTensor<
     Slices<I, O, R>,
     m![O % ({ Ns<I, O, R> }), I % ({ Ks<I, O, R> })],
 >;
-pub(super) type Fp8Weight<I, O, R, Chips> = DmTensor<
-    f8e4m3,
-    Chips,
-    Cluster<R>,
-    Slices<I, O, R>,
-    m![O % ({ Ns<I, O, R> }) / 8, I % ({ Ks<I, O, R> }) / 4, O % 8, I % 4],
->;
+pub(super) type Fp8Weight<I, O, R, Chips, Tile = crate::tensor::form::grouped::DefaultTile> =
+    DmTensor<
+        f8e4m3,
+        Chips,
+        Cluster<R>,
+        Slices<I, O, R>,
+        m![
+            O % ({ Ns<I, O, R> }) / 8,
+            I % ({ Ks<I, O, R> }) / ({ Symbol<crate::tensor::form::grouped::PacketK<I, O, Tile>> }),
+            O % 8,
+            I % ({ Symbol<crate::tensor::form::grouped::PacketK<I, O, Tile>> })
+        ],
+    >;
 /// A block's rows, a copy in every output group, in the order `E` the rows arrive in.
 type InDm<I, O, R, Chips, E> = DmTensor<bf16, Chips, Cluster<R>, Slices<I, O, R>, E>;
 /// A cluster's rows of a block, row-major.
@@ -371,6 +388,40 @@ type Register<I, O, R, Chips> = TrfTensor<
     m![{ B<R> } % 8],
     m![I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32, { B<R> } % 32 / 8, I % 4],
 >;
+#[derive(Clone, Debug)]
+pub(super) struct Fp8FetchRows<I, O, Tile = crate::tensor::form::grouped::DefaultTile>(
+    PhantomData<(I, O, Tile)>,
+);
+
+impl<I: AxisName, O: AxisName, Tile: AxisName> AxisName for Fp8FetchRows<I, O, Tile> {
+    const NAME: Ident = Ident::new("Fp8FetchRows");
+    const SIZE: usize = 32 / crate::tensor::form::grouped::PacketK::<I, O, Tile>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Fp8FillBlock<I, O, Tile = crate::tensor::form::grouped::DefaultTile>(
+    PhantomData<(I, O, Tile)>,
+);
+
+impl<I: AxisName, O: AxisName, Tile: AxisName> AxisName for Fp8FillBlock<I, O, Tile> {
+    const NAME: Ident = Ident::new("Fp8FillBlock");
+    const SIZE: usize = 8 * Fp8FetchRows::<I, O, Tile>::SIZE;
+}
+
+pub(super) type Fp8Register<I, O, R, Chips, Tile = crate::tensor::form::grouped::DefaultTile> =
+    TrfTensor<
+        f8e4m3,
+        Chips,
+        Cluster<R>,
+        Slices<I, O, R>,
+        m![{ B<R> } % 8],
+        m![
+            I % ({ Ks<I, O, R> }) / ({ Symbol<crate::tensor::form::grouped::PacketK<I, O, Tile>> }),
+            { B<R> } % ({ Hr<R> }) / ({ Symbol<Fp8FillBlock<I, O, Tile>> }),
+            { B<R> } % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8,
+            I % ({ Symbol<crate::tensor::form::grouped::PacketK<I, O, Tile>> })
+        ],
+    >;
 /// Eight rows of a slice and their kept outputs, in the order `E` the rows leave in.
 type Result<D, I, O, R, Chips, E> = DmTensor<D, Chips, Cluster<R>, Kept<I, O, R>, E>;
 /// Eight rows of a slice, each with its kept outputs in order.
@@ -482,6 +533,14 @@ where
                     rows,
                     |device, kept, pass| output.store(device, kept, (0, pass)),
                 );
+        } else if const { <Passes<I, O, R> as AxisName>::SIZE == 1 } {
+            self.weight.pass::<Bias, Out, SourceOrder, SinkOrder, S, _>(
+                device,
+                self.bias,
+                0,
+                rows,
+                |device, kept, block| output.store(device, kept, (block, 0)),
+            );
         } else {
             for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
                 self.weight.pass::<Bias, Out, SourceOrder, SinkOrder, S, _>(
@@ -611,6 +670,29 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<I, O, R, Chips>
     }
 }
 
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<I, O, R, Chips>
+    for RowDm<bf16, R, I, Chips>
+{
+    type Order = Lines<I, O, R>;
+
+    fn to_dm(
+        &self,
+        device: &mut Device,
+        _block: usize,
+        in_dm: &mut InDm<I, O, R, Chips, Self::Order>,
+    ) {
+        const { assert!(<Bs<R> as M>::SIZE == 1, "RowDm holds a single row block") };
+        // SAFETY: single block `R == B<R>`, so cluster and row axes match identically.
+        unsafe {
+            self.view().reshape::<Chips, Cluster<R>, m![
+                { B<R> } % ({ Hr<R> }),
+                I / (I / 2)
+            ], m![I % (I / 2)]>()
+        }
+        .to_dm_view(&mut device.tdma, in_dm.view_mut());
+    }
+}
+
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Source<I, O, R, Chips>
     for HbmTensor<bf16, Chips, m![I / ({ Symbol<H> }), R, I % ({ Symbol<H> })]>
 {
@@ -676,13 +758,20 @@ pub(crate) trait Rounding: MaterializableScalar {
     fn to_dm<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
         sums: Reduced<'_, I, O, R, Chips>,
         kept: &mut Result<Self, I, O, R, Chips, E>,
+    ) {
+        Self::to_dm_view(sums, kept.view_mut());
+    }
+
+    fn to_dm_view<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+        sums: Reduced<'_, I, O, R, Chips>,
+        kept: DmTensorViewMut<'_, Self, Chips, Cluster<R>, Kept<I, O, R>, E>,
     );
 }
 
 impl Rounding for bf16 {
-    fn to_dm<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+    fn to_dm_view<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
         sums: Reduced<'_, I, O, R, Chips>,
-        kept: &mut Result<bf16, I, O, R, Chips, E>,
+        kept: DmTensorViewMut<'_, bf16, Chips, Cluster<R>, Kept<I, O, R>, E>,
     ) {
         Rounded::tail::<
             _,
@@ -694,19 +783,19 @@ impl Rounding for bf16 {
             m![O % 4],
             _,
             _,
-        >(sums, kept.view_mut());
+        >(sums, kept);
     }
 }
 
 impl Rounding for f32 {
-    fn to_dm<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+    fn to_dm_view<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
         sums: Reduced<'_, I, O, R, Chips>,
-        kept: &mut Result<f32, I, O, R, Chips, E>,
+        kept: DmTensorViewMut<'_, f32, Chips, Cluster<R>, Kept<I, O, R>, E>,
     ) {
         Unrounded::tail::<_, _, _, _, m![O % ({ Nr<I, O, R> }) / 2, { B<R> } % 8], m![O % 2], _>(
             sums,
         )
-        .commit_view(kept.view_mut());
+        .commit_view(kept);
     }
 }
 
@@ -753,9 +842,9 @@ impl<I: AxisName, O: AxisName, R: AxisName> Chunked<I, O, R> {
         >(device, weight, register)
     }
 
-    pub(super) fn packets_fp8<'l, Chips: M>(
+    pub(super) fn packets_fp8<'l, Chips: M, Tile: AxisName>(
         device: &'l mut Device,
-        weight: &'l Fp8Weight<I, O, R, Chips>,
+        weight: &'l Fp8Weight<I, O, R, Chips, Tile>,
         register: &'l Register<I, O, R, Chips>,
     ) -> ContractTensor<
         'l,
@@ -790,6 +879,44 @@ impl<I: AxisName, O: AxisName, R: AxisName> Chunked<I, O, R> {
                 _,
                 _,
             >(register)
+            .contract_packet::<m![O % 8]>()
+            .contract_time::<m![O % ({ Ns<I, O, R> }) / 8, { B<R> } % ({ Hr<R> }) / 8]>()
+            .contract_lane::<Folded<I, O, R>, m![{ B<R> } % 8]>(LaneMode::Interleaved)
+    }
+
+    pub(super) fn packets_w8a8<'l, Chips: M, Tile: AxisName>(
+        device: &'l mut Device,
+        weight: &'l Fp8Weight<I, O, R, Chips, Tile>,
+        register: &'l Fp8Register<I, O, R, Chips, Tile>,
+    ) -> ContractTensor<
+        'l,
+        { Tu::Main },
+        f32,
+        Chips,
+        Cluster<R>,
+        Slices<I, O, R>,
+        Folded<I, O, R>,
+        m![{ B<R> } % 8],
+    > {
+        type Pk<I, O, Tile> = Symbol<crate::tensor::form::grouped::PacketK<I, O, Tile>>;
+        type Fr<I, O, Tile> = Symbol<Fp8FetchRows<I, O, Tile>>;
+        device
+            .main
+            .begin(weight.view())
+            .fetch::<m![
+                O % ({ Ns<I, O, R> }) / 8,
+                I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+                O % 8 / ({ Fr<I, O, Tile> })
+            ], m![O % ({ Fr<I, O, Tile> }), I % ({ Pk<I, O, Tile> })]>()
+            .collect::<m![
+                (O % ({ Ns<I, O, R> }) / 8, I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> })),
+                O % 8 / ({ Fr<I, O, Tile> })
+            ], m![O % ({ Fr<I, O, Tile> }), I % ({ Pk<I, O, Tile> })]>()
+            .contract_outer::<m![
+                O % ({ Ns<I, O, R> }) / 8,
+                I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+                { B<R> } % ({ Hr<R> }) / 8
+            ], m![O % 8, I % ({ Pk<I, O, Tile> })], _, _, _>(register)
             .contract_packet::<m![O % 8]>()
             .contract_time::<m![O % ({ Ns<I, O, R> }) / 8, { B<R> } % ({ Hr<R> }) / 8]>()
             .contract_lane::<Folded<I, O, R>, m![{ B<R> } % 8]>(LaneMode::Interleaved)
@@ -923,6 +1050,81 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     }
 }
 
+#[derive(Clone, Debug)]
+struct HalfPasses<I, O, R>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName> AxisName for HalfPasses<I, O, R> {
+    const NAME: Ident = Ident::new("RowHalfPasses");
+    const SIZE: usize = {
+        let half = Passes::<I, O, R>::SIZE / 2;
+        if half == 0 { 1 } else { half }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct SubWidth<I, O, R>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName> AxisName for SubWidth<I, O, R> {
+    const NAME: Ident = Ident::new("RowSubWidth");
+    const SIZE: usize = (O::SIZE / 2) / HalfPasses::<I, O, R>::SIZE;
+}
+
+impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
+    Sink<D, I, O, R, Chips> for RowDm<D, R, O, Chips>
+{
+    type Order = Rows<I, O, R>;
+
+    fn store(
+        &mut self,
+        device: &mut Device,
+        kept: &Result<D, I, O, R, Chips, Self::Order>,
+        (_block, pass): (usize, usize),
+    ) {
+        const {
+            assert!(<Bs<R> as M>::SIZE == 1, "RowDm holds a single row block");
+            assert!(
+                Passes::<I, O, R>::SIZE == 1
+                    || (Passes::<I, O, R>::SIZE.is_multiple_of(2)
+                        && SubWidth::<I, O, R>::SIZE == PassOutputs::<I, O, R>::SIZE)
+            );
+        };
+        if const { Passes::<I, O, R>::SIZE == 1 } {
+            // SAFETY: single block `R == B<R>` and single pass `Np == O`.
+            let target = unsafe {
+                self.view_mut().reshape::<
+                    Chips,
+                    Cluster<R>,
+                    m![{ B<R> } % ({ Hr<R> }), O / (O / 2)],
+                    m![O % (O / 2)],
+                >()
+            };
+            kept.view().to_dm_view(&mut device.tdma, target);
+        } else {
+            let half_passes = HalfPasses::<I, O, R>::SIZE;
+            let half = pass / half_passes;
+            let sub = pass % half_passes;
+            // SAFETY: single block `R == B<R>`; each half holds `HalfPasses` contiguous pass tiles.
+            let target = unsafe {
+                self.view_mut().reshape::<
+                    Chips,
+                    Cluster<R>,
+                    m![{ B<R> } % ({ Hr<R> }), O / (O / 2)],
+                    m![O % (O / 2)],
+                >()
+            }
+            .slice_tile::<m![O / (O / 2)], 1, m![
+                { B<R> } % ({ Hr<R> }),
+                O / (O / 2) = 1 #{!} 2
+            ]>(half)
+            .tile::<m![O % (O / 2) / ({ Symbol<SubWidth<I, O, R>> })], 1, m![
+                O % (O / 2) / ({ Symbol<SubWidth<I, O, R>> }) = 1 #{!} ({ Symbol<HalfPasses<I, O, R>> }),
+                O % ({ Symbol<SubWidth<I, O, R>> })
+            ]>(sub);
+            kept.view().to_dm_view(&mut device.tdma, target);
+        }
+    }
+}
+
 impl<D, I, O, R, Chips, H> Sink<D, I, O, R, Chips>
     for HbmTensor<D, Chips, m![O / ({ Symbol<H> }), R, O % ({ Symbol<H> })]>
 where
@@ -971,7 +1173,7 @@ where
     }
 }
 
-fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+pub(super) fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
     device: &mut Device,
     landed: &InDm<I, O, R, Chips, E>,
 ) -> Register<I, O, R, Chips> {

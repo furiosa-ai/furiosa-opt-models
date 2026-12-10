@@ -10,7 +10,9 @@
 //! - The next tile arrives while the current one computes, and a tile's product is stored while the
 //!   next tile computes.
 
-use crate::ops::linear::rows::RowBlock;
+use crate::ops::linear::rows::{
+    Half, KeptDm, KeptOutputs, PassOutputs, Passes, RowBlock, RowDm, SliceOutputs,
+};
 use crate::specialize::contraction::BAND;
 use core::marker::PhantomData;
 
@@ -27,6 +29,24 @@ use crate::{Op, ops::pointwise::SwiGlu};
 /// The slices a row's features spread over: the slices of a cluster over its half of the rows.
 impl<R: AxisName, U: AxisName> GateTile<R, U> {
     const PARTS: usize = 256 / (Self::SIZE / 2);
+
+    const fn parts(features: usize) -> usize {
+        assert!(features > 0 && features.is_multiple_of(64));
+        let chunks = features / 64;
+        let mut parts = Self::PARTS;
+        while parts > 1 && !chunks.is_multiple_of(parts) {
+            parts /= 2;
+        }
+        parts
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GateParts<R, U>(PhantomData<(R, U)>);
+
+impl<R: AxisName, U: AxisName> AxisName for GateParts<R, U> {
+    const NAME: Ident = Ident::new("GateParts");
+    const SIZE: usize = GateTile::<R, U>::PARTS;
 }
 
 /// The rows of one tile, both clusters': the rows of `U`.
@@ -65,19 +85,17 @@ pub(crate) struct GatePart<I, R, U>(PhantomData<(I, R, U)>);
 
 impl<I: AxisName, R: AxisName, U: AxisName> AxisName for GatePart<I, R, U> {
     const NAME: Ident = Ident::new("GatePart");
-    const SIZE: usize = {
-        assert!(I::SIZE.is_multiple_of(64 * GateTile::<R, U>::PARTS));
-        I::SIZE / GateTile::<R, U>::PARTS
-    };
+    const SIZE: usize = I::SIZE / GateTile::<R, U>::parts(I::SIZE);
 }
 
 type T<R, U> = Symbol<GateTile<R, U>>;
 type Ts<R, U> = Symbol<GateTiles<R, U>>;
 type H<R, U> = Symbol<GateHalf<R, U>>;
+type P<R, U> = Symbol<GateParts<R, U>>;
 type F<I, R, U> = Symbol<GatePart<I, R, U>>;
 
 type Cluster<R, U> = m![{ T<R, U> } / ({ H<R, U> })];
-type Slices<I, R, U> = m![{ T<R, U> } % ({ H<R, U> }), I / ({ F<I, R, U> })];
+type Slices<I, R, U> = m![{ T<R, U> } % ({ H<R, U> }), I / ({ F<I, R, U> }) # ({ P<R, U> })];
 /// One part of one row's features.
 type Part<I, R, U, Chips = Chip> =
     DmTensor<bf16, Chips, Cluster<R, U>, Slices<I, R, U>, m![I % ({ F<I, R, U> })]>;
@@ -269,6 +287,184 @@ impl<'x, 'r, I: AxisName, R: AxisName, B: AxisName, Chips: M>
     ) -> Self::Output {
         let mut output = HbmTensor::new();
         Op::forward(self, device, (input, &mut output)).with(output)
+    }
+}
+
+impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
+    Op<&'x KeptDm<bf16, In, GateUp<I>, R, Chips>> for SwiGlu
+{
+    type Output = HbmTensor<bf16, Chips, m![R, I]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x KeptDm<bf16, In, GateUp<I>, R, Chips>,
+    ) -> Self::Output {
+        type Np<In, I, R> = Symbol<PassOutputs<In, GateUp<I>, R>>;
+        type Ns<In, I, R> = Symbol<SliceOutputs<In, GateUp<I>, R>>;
+        type Nr<In, I, R> = Symbol<KeptOutputs<In, GateUp<I>, R>>;
+        type B<R> = Symbol<RowBlock<R>>;
+        type Hr<R> = Symbol<Half<R>>;
+        type HalfKept<In, I, R> = m![
+            I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+            I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
+            { B<R> } % ({ Hr<R> }) / 8
+        ];
+        type HalfElem<In, I, R> = m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })];
+        type HalfDm<In, I, R, Chips> = DmTensor<
+            bf16,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            HalfKept<In, I, R>,
+            HalfElem<In, I, R>,
+        >;
+
+        const {
+            assert!(
+                R::SIZE == RowBlock::<R>::SIZE,
+                "DM SwiGLU operates on one row block"
+            );
+            assert!(
+                Passes::<In, GateUp<I>, R>::SIZE.is_multiple_of(2),
+                "gate and up must split across equal whole passes"
+            );
+            assert!(
+                I::SIZE.is_multiple_of(PassOutputs::<In, GateUp<I>, R>::SIZE),
+                "pass outputs must divide intermediate width"
+            );
+        }
+        // SAFETY: `GateUp<I>` passes split evenly into `Term = 2` halves of `I` on identical slices.
+        let paired = unsafe {
+            input.view().reshape::<
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                HalfKept<In, I, R>,
+                m![Term, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
+            >()
+        };
+        let gate = paired.tile::<
+            m![Term],
+            1,
+            m![Term = 1 # 2, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
+        >(0);
+        let up = paired.tile::<
+            m![Term],
+            1,
+            m![Term = 1 # 2, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
+        >(1);
+        let mut up_buf: HalfDm<In, I, R, Chips> = DmTensor::new();
+        up.to_dm_view(&mut device.tdma, up_buf.view_mut());
+        let activated: HalfDm<In, I, R, Chips> = device
+            .main
+            .begin(gate)
+            .fetch::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 4],
+                m![I % 4],
+            >()
+            .vector_silu()
+            .vector_widen_concat::<
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8],
+                m![I % 8],
+            >()
+            .vector_final()
+            .cast::<bf16, m![I % 8 # 16]>()
+            .commit_trim::<m![I % 8]>()
+            .commit();
+        let product: HalfDm<In, I, R, Chips> = device
+            .main
+            .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up_buf.view())
+            .fetch::<
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, Term, I % ({ Nr<In, I, R> }) / 8],
+                m![I % 8],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, Term, I % ({ Nr<In, I, R> }) / 8],
+                m![I % 8],
+            >()
+            .vector_init()
+            .vector_zip::<
+                Term,
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8],
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 4],
+                m![I % 4],
+            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_final()
+            .cast::<bf16, m![I % 8 # 16]>()
+            .commit_trim::<m![I % 8]>()
+            .commit();
+        let mut staged: RowDm<bf16, R, I, Chips> = DmTensor::new();
+        // SAFETY: `R == RowBlock<R>` for a single row block; axis rename preserves every cell.
+        let staged_b = unsafe {
+            staged.view_mut().reshape::<
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                m![{ B<R> } % ({ Hr<R> }), I / (I / 2)],
+                m![I % (I / 2)],
+            >()
+        };
+        product.view().to_dm_view(&mut device.tdma, staged_b);
+        let mut output = HbmTensor::new();
+        staged
+            .view()
+            .to_hbm_view(&mut device.tdma, output.view_mut());
+        output
+    }
+}
+
+impl<'x, I: AxisName, R: AxisName, Chips: M> Op<&'x RowDm<bf16, R, GateUp<I>, Chips>> for SwiGlu {
+    type Output = HbmTensor<bf16, Chips, m![R, I]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x RowDm<bf16, R, GateUp<I>, Chips>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                R::SIZE == RowBlock::<R>::SIZE,
+                "DM SwiGLU operates on one row block"
+            );
+            assert!(
+                GateTile::<R, RowBlock<R>>::parts(I::SIZE) == 2,
+                "DM SwiGLU requires two feature halves per row"
+            );
+        }
+        // SAFETY: `GateUp<I>` holds `Term = 2` halves of `I` features across identical cluster/row slices.
+        let paired = unsafe {
+            input.view().reshape::<
+                Chips,
+                Cluster<R, RowBlock<R>>,
+                m![{ T<R, RowBlock<R>> } % ({ H<R, RowBlock<R>> }), Term],
+                m![I],
+            >()
+        };
+        let (mut gate, mut up): (
+            Part<I, R, RowBlock<R>, Chips>,
+            Part<I, R, RowBlock<R>, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        paired
+            .slice_tile::<m![Term], 1, m![
+                { T<R, RowBlock<R>> } % ({ H<R, RowBlock<R>> }),
+                Term = 1 # 2
+            ]>(0)
+            .to_dm_view(&mut device.tdma, gate.view_mut());
+        paired
+            .slice_tile::<m![Term], 1, m![
+                { T<R, RowBlock<R>> } % ({ H<R, RowBlock<R>> }),
+                Term = 1 # 2
+            ]>(1)
+            .to_dm_view(&mut device.tdma, up.view_mut());
+        let mut product: Part<I, R, RowBlock<R>, Chips> = DmTensor::new();
+        multiply::<I, R, RowBlock<R>, Chips>(device, (&gate, &up), &mut product);
+        let mut output = HbmTensor::new();
+        store::<I, R, RowBlock<R>, Chips>(device, &product, &mut output, 0);
+        output
     }
 }
 
