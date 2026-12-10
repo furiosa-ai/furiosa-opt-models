@@ -30,20 +30,45 @@ pub const GROUP: usize = Group::SIZE;
 #[derive(Clone, Copy, Default, DeviceSend, Load)]
 pub struct Block;
 
-/// One FP32 weight scale per four output rows and 128 inputs, in [output, input] order, with the
-/// blocks of each input half padded to an even count: a checkpoint's 128 x 128 block scale repeats
-/// over the 32 four-row tiles of its block.
-pub type Scales<In, Out> =
-    m![Out / 4, In / (In / 2), In % (In / 2) / 128 # ({ Symbol<Blocks<In>> })];
+/// Input slices per output group: two halves when `In` holds whole 256-input pairs, else one.
+#[derive(Clone, Debug)]
+pub struct InParts<In>(PhantomData<In>);
 
-/// The 128-input blocks of one input half, padded to an even count so that a row of FP32 scales
+impl<In: AxisName> AxisName for InParts<In> {
+    const NAME: Ident = Ident::new("InParts");
+    const SIZE: usize = if In::SIZE.is_multiple_of(2 * GROUP) {
+        2
+    } else {
+        1
+    };
+}
+
+/// Inputs held by one slice of a block-scaled projection.
+#[derive(Clone, Debug)]
+pub struct InPart<In>(PhantomData<In>);
+
+impl<In: AxisName> AxisName for InPart<In> {
+    const NAME: Ident = Ident::new("InPart");
+    const SIZE: usize = In::SIZE / InParts::<In>::SIZE;
+}
+
+/// One FP32 weight scale per four output rows and 128 inputs, in [output, input] order, with the
+/// blocks of each input part padded to an even count: a checkpoint's 128 x 128 block scale repeats
+/// over the 32 four-row tiles of its block.
+pub type Scales<In, Out> = m![
+    Out / 4,
+    In / ({ Symbol<InPart<In>> }),
+    In % ({ Symbol<InPart<In>> }) / 128 # ({ Symbol<Blocks<In>> })
+];
+
+/// The 128-input blocks of one input part, padded to an even count so that a row of FP32 scales
 /// fills whole 8-byte SRAM words.
 #[derive(Clone, Debug)]
 pub struct Blocks<In>(PhantomData<In>);
 
 impl<In: AxisName> AxisName for Blocks<In> {
     const NAME: Ident = Ident::new("Blocks");
-    const SIZE: usize = (In::SIZE / (2 * GROUP)).next_multiple_of(2);
+    const SIZE: usize = (InPart::<In>::SIZE / GROUP).next_multiple_of(2);
 }
 
 /// An E4M3 projection of `In` inputs and `Out` outputs in its row-scaled device form: codes `W`
@@ -315,11 +340,15 @@ pub(crate) fn channels_bf16<In: M, Out: M>(
 /// A checkpoint's `[out / 128, in / 128]` block scales `grid` in the device form [`Scales`]: each
 /// block row once per four output rows, each input half's blocks padded to an even count.
 pub(crate) fn layout<In: AxisName, Out: AxisName>(grid: &[f32]) -> Vec<f32> {
-    let (half, padded) = (In::SIZE / (2 * GROUP), Blocks::<In>::SIZE);
+    let (parts, part, padded) = (
+        InParts::<In>::SIZE,
+        InPart::<In>::SIZE / GROUP,
+        Blocks::<In>::SIZE,
+    );
     (0..Out::SIZE / 4)
-        .flat_map(|tile| (0..2 * padded).map(move |at| (tile, at / padded, at % padded)))
-        .map(|(tile, side, block)| match block < half {
-            true => grid[tile * 4 / GROUP * (2 * half) + side * half + block],
+        .flat_map(|tile| (0..parts * padded).map(move |at| (tile, at / padded, at % padded)))
+        .map(|(tile, side, block)| match block < part {
+            true => grid[tile * 4 / GROUP * (parts * part) + side * part + block],
             false => 0.0,
         })
         .collect()

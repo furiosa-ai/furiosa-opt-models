@@ -19,12 +19,19 @@ pub(crate) struct Rows<W>(PhantomData<W>);
 
 impl<W: AxisName> AxisName for Rows<W> {
     const NAME: Ident = Ident::new("Rows");
-    const SIZE: usize = W::SIZE / 64;
+    const SIZE: usize = W::SIZE
+        / if W::SIZE.is_multiple_of(256) {
+            64
+        } else if W::SIZE.is_multiple_of(128) {
+            32
+        } else {
+            16
+        };
 }
 
 pub(super) type Block<W> = Symbol<Rows<W>>;
-pub(super) type Slices<I, O> = m![O / ({ Block<O> }), 1 # 2, I / (I / 2)];
-pub(super) type Reduced<O> = m![O / ({ Block<O> }), 1 # 2, 1 # 2];
+pub(super) type Slices<I, O> = m![O / ({ Block<O> }) # 64, 1 # 2, I / (I / 2)];
+pub(super) type Reduced<O> = m![O / ({ Block<O> }) # 64, 1 # 2, 1 # 2];
 type Elements<O> = m![O % ({ Block<O> }) = 4];
 
 /// Five-level hardware placement of a single-row projection weight tile.
@@ -122,7 +129,7 @@ impl<I: AxisName, O: AxisName> Tiling<I, O> for OneRow<I, O> {
     }
 }
 
-/// Project one contiguous BF16 input row; both widths must be positive multiples of 256.
+/// Project one contiguous BF16 input row; both widths must be positive multiples of 64.
 impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>
     Op<HbmTensorView<'_, bf16, Chip, m![I]>> for Affine<W, ()>
 {
@@ -137,8 +144,8 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>
             assert!(
                 I::SIZE > 0
                     && O::SIZE > 0
-                    && I::SIZE.is_multiple_of(256)
-                    && O::SIZE.is_multiple_of(256)
+                    && I::SIZE.is_multiple_of(64)
+                    && O::SIZE.is_multiple_of(64)
             )
         };
         let input: DmTensor<bf16, Chip, Cluster, m![64, 1 # 2, I / (I / 2)], m![I % (I / 2)]> =
@@ -153,7 +160,7 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>
             .to_trf();
         let mut output: DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
             DmTensor::new();
-        for block in 0..(O::SIZE / 256) {
+        for block in 0..(Rows::<O>::SIZE / 4) {
             let index = 4 * block;
             let tile = self.weight.tile::<OneRow<I, O>>(device, index);
             Rounded::finish::<_, _, _, _, _, m![1], Elements<O>, _, _, _>(

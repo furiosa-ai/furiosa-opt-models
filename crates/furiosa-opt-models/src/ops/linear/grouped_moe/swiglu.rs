@@ -377,7 +377,7 @@ impl<
             assert!(LocalExperts::SIZE == LOCAL_EXPERTS);
             assert!(LOCAL_EXPERTS > 0 && TopK::SIZE > 0);
         }
-        if live_rows <= usize::from(DIRECT_SMALL_MAX_ROWS) {
+        if live_rows <= const { DIRECT_SMALL_MAX_ROWS as usize } {
             return self.eval_direct(
                 device,
                 activations,
