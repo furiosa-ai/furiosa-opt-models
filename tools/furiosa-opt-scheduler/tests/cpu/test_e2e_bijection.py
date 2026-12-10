@@ -45,6 +45,15 @@ M_DM_ATTN = Mapping(MemoryLevel.Dm, 1, 2, 4, 16, SequenceMapping(64, 2), 4)
 M_DM_MOE = Mapping(MemoryLevel.Dm, 4, 2, 4, 32, SequenceMapping(64, 2), 8)
 M_DM_DIFF = Mapping(MemoryLevel.Dm, 1, 2, 4, 32, SequenceMapping(128, 2), 10)
 M_TRF_NVFP4 = Mapping(MemoryLevel.Trf, 1, 2, 4, 64, SequenceMapping(128, 3), 6)
+M_SANDWICH = Mapping(MemoryLevel.Dm, 1, 2, 4, 64, SequenceMapping(64, 1), 2)
+M_SNAKE = Mapping(MemoryLevel.Dm, 1, 2, 4, 64, SequenceMapping(64, 1), 2)
+M_CONV = Mapping(MemoryLevel.Dm, 1, 2, 4, 64, SequenceMapping(64, 2), 4)
+M_GDN = Mapping(MemoryLevel.Dm, 1, 2, 4, 64, SequenceMapping(32, 2), 8)
+M_HYPER = Mapping(MemoryLevel.Dm, 1, 2, 4, 64, SequenceMapping(64, 1), 4)
+M_MOE_TP2 = Mapping(MemoryLevel.Dm, 2, 2, 4, 64, SequenceMapping(256, 2), 10)
+M_MOE_TP4 = Mapping(MemoryLevel.Dm, 4, 2, 4, 64, SequenceMapping(256, 2), 10)
+M_HBM_TP2 = Mapping(MemoryLevel.Hbm, 2, 2, 4, 64, SequenceMapping(64, 1), 0)
+M_HBM_TP4 = Mapping(MemoryLevel.Hbm, 4, 2, 4, 64, SequenceMapping(64, 1), 0)
 
 MAIN_BF16 = Method(Engine.Main, Quantization.Bf16)
 MAIN_FP8 = Method(Engine.Main, Quantization.Fp8)
@@ -126,6 +135,7 @@ def _build_family_block(
     head: tuple[str, Mapping, Method],
     loop_spec: tuple[str, int, tuple[tuple[str, Mapping, Method] | tuple[Mapping, Transfer], ...]],
     tail: tuple[str, Mapping, Method],
+    tail_transfer: Transfer = Transfer.Tdma,
 ) -> ScheduleBlock:
     loop_axis, loop_count, loop_steps = loop_spec
     stmts: list[RunStmt | ConvertStmt | EachStmt] = [
@@ -143,7 +153,7 @@ def _build_family_block(
     each_bind, conv_bind, tail_bind = f"v{nid}", f"v{nid + 1}", f"v{nid + 2}"
     body_blk = ScheduleBlock(loop_axis, (), tuple(body_stmts), cur)
     stmts.append(EachStmt(each_bind, loop_axis, loop_count, "v0", "i1", "v2", body_blk))
-    stmts.append(ConvertStmt(conv_bind, M_HBM_IO, Transfer.Tdma, each_bind))
+    stmts.append(ConvertStmt(conv_bind, M_HBM_IO, tail_transfer, each_bind))
     stmts.append(RunStmt(tail_bind, tail[0], tail[1], tail[2], (conv_bind,)))
     return ScheduleBlock(fn_name, (ParamBinding("x", M_HBM_IO),), tuple(stmts), tail_bind)
 
@@ -367,3 +377,231 @@ def test_proof4_real_module_bridge_trace_bijection_and_red_checks(
     mut_transfer["stmts"][0]["body"]["stmts"][2]["transfer"] = "Switch"
     bad = verify_trace_bijection(expected, json.dumps(mut_transfer))
     assert bad.matched is False and "transfer" in bad.mismatch_path
+
+
+CATALOG_RS = REPO_ROOT / "crates/furiosa-opt-models/src/schedule/generated/catalog.rs"
+
+EXPECTED_CATALOG: dict[str, ScheduleBlock] = {
+    "dense_bf16_decoder": _build_family_block(
+        "dense_bf16_decoder",
+        ("rms_norm", M_SANDWICH, SUB_BF16),
+        (
+            "dense_layers",
+            32,
+            (
+                ("gqa_attn", M_DM_ATTN, MAIN_BF16),
+                (M_DM_ACT, Transfer.Switch),
+                ("swiglu_mlp", M_DM_ACT, MAIN_BF16),
+            ),
+        ),
+        ("lm_head", M_HBM_IO, MAIN_BF16),
+    ),
+    "dense_fp8_tp2_decoder": _build_family_block(
+        "dense_fp8_tp2_decoder",
+        ("rms_norm", M_SANDWICH, SUB_BF16),
+        (
+            "fp8_tp2_layers",
+            32,
+            (
+                ("qkv_fp8", M_TRF_PROJ, MAIN_FP8),
+                (M_DM_ATTN, Transfer.Switch),
+                ("gqa_attn", M_DM_ATTN, MAIN_BF16),
+                ("swiglu_fp8", M_DM_ACT, MAIN_FP8),
+                (M_HBM_TP2, Transfer.Pdma),
+            ),
+        ),
+        ("lm_head_fp8", M_HBM_IO, MAIN_FP8),
+        Transfer.Pdma,
+    ),
+    "nvfp4_sandwich_decoder": _build_family_block(
+        "nvfp4_sandwich_decoder",
+        ("rms_norm", M_SANDWICH, SUB_BF16),
+        (
+            "nvfp4_sandwich_layers",
+            32,
+            (
+                ("sandwich_attn", M_TRF_NVFP4, MAIN_NVFP4),
+                (M_DM_ACT, Transfer.Switch),
+                ("sandwich_mlp", M_DM_ACT, MAIN_NVFP4),
+            ),
+        ),
+        ("lm_head_fp8", M_HBM_IO, MAIN_FP8),
+    ),
+    "audio_snake_codec": _build_family_block(
+        "audio_snake_codec",
+        ("conv_stem", M_CONV, MAIN_BF16),
+        (
+            "codec_blocks",
+            8,
+            (
+                ("windowed_conv", M_CONV, MAIN_BF16),
+                (M_SNAKE, Transfer.Switch),
+                ("snake_act", M_SNAKE, SUB_BF16),
+                ("codec_proj", M_DM_ACT, MAIN_BF16),
+            ),
+        ),
+        ("codec_head", M_HBM_IO, MAIN_BF16),
+    ),
+    "hybrid_gated_delta_decoder": _build_family_block(
+        "hybrid_gated_delta_decoder",
+        ("rms_norm", M_SANDWICH, SUB_BF16),
+        (
+            "hybrid_gdn_layers",
+            24,
+            (
+                ("gated_delta", M_GDN, MAIN_BF16),
+                (M_DM_ATTN, Transfer.Switch),
+                ("gqa_attn", M_DM_ATTN, MAIN_BF16),
+                ("swiglu_mlp", M_DM_ACT, MAIN_FP8),
+            ),
+        ),
+        ("lm_head", M_HBM_IO, MAIN_BF16),
+    ),
+    "hybrid_hyper_moe_tp4": _build_family_block(
+        "hybrid_hyper_moe_tp4",
+        ("rms_norm", M_SANDWICH, SUB_BF16),
+        (
+            "hyper_moe_tp4_layers",
+            24,
+            (
+                ("gated_delta", M_GDN, MAIN_BF16),
+                (M_HYPER, Transfer.Switch),
+                ("hyper_mix", M_HYPER, SUB_BF16),
+                (M_MOE_TP4, Transfer.Pdma),
+                ("grouped_moe", M_MOE_TP4, MAIN_FP8),
+                (M_HBM_TP4, Transfer.Pdma),
+            ),
+        ),
+        ("lm_head_fp8", M_HBM_IO, MAIN_FP8),
+        Transfer.Pdma,
+    ),
+    "hybrid_grouped_moe_tp2": _build_family_block(
+        "hybrid_grouped_moe_tp2",
+        ("rms_norm", M_SANDWICH, SUB_BF16),
+        (
+            "gdn_moe_tp2_layers",
+            24,
+            (
+                ("gated_delta", M_GDN, MAIN_BF16),
+                (M_MOE_TP2, Transfer.Pdma),
+                ("grouped_moe", M_MOE_TP2, MAIN_FP8),
+                (M_HBM_TP2, Transfer.Pdma),
+            ),
+        ),
+        ("lm_head_fp8", M_HBM_IO, MAIN_FP8),
+        Transfer.Pdma,
+    ),
+    "compressed_latent_hyper_moe": _build_family_block(
+        "compressed_latent_hyper_moe",
+        ("rms_norm", M_SANDWICH, SUB_BF16),
+        (
+            "latent_hyper_moe_layers",
+            32,
+            (
+                ("mla_attend", M_DM_ATTN, MAIN_BF16),
+                (M_HYPER, Transfer.Switch),
+                ("hyper_mix", M_HYPER, SUB_BF16),
+                (M_MOE_TP4, Transfer.Pdma),
+                ("grouped_moe", M_MOE_TP4, MAIN_FP8),
+                (M_HBM_TP4, Transfer.Pdma),
+            ),
+        ),
+        ("lm_head_fp8", M_HBM_IO, MAIN_FP8),
+        Transfer.Pdma,
+    ),
+    "adaptive_diffusion_block": _build_family_block(
+        "adaptive_diffusion_block",
+        ("ada_norm", M_DM_DIFF, SUB_BF16),
+        (
+            "dit_blocks",
+            16,
+            (
+                ("dit_self_attn", M_DM_ATTN, MAIN_BF16),
+                (M_DM_DIFF, Transfer.Switch),
+                ("dit_gated_ffn", M_DM_DIFF, MAIN_FP8),
+            ),
+        ),
+        ("final_proj", M_HBM_IO, MAIN_BF16),
+    ),
+    "sparse_moe_decoder": _build_family_block(
+        "sparse_moe_decoder",
+        ("rms_norm", M_SANDWICH, SUB_BF16),
+        (
+            "sparse_moe_layers",
+            32,
+            (
+                ("gqa_attn", M_DM_ATTN, MAIN_BF16),
+                (M_MOE_TP4, Transfer.Pdma),
+                ("grouped_moe", M_MOE_TP4, MAIN_FP8),
+                (M_HBM_TP4, Transfer.Pdma),
+            ),
+        ),
+        ("lm_head_fp8", M_HBM_IO, MAIN_FP8),
+        Transfer.Pdma,
+    ),
+}
+
+
+def _rust_pure_loc(lines: list[str]) -> int:
+    return sum(1 for line in lines if (s := line.strip()) and not s.startswith("//"))
+
+
+def _extract_fn_pure_loc(src: str, fn_name: str) -> int:
+    lines = src.splitlines()
+    marker = f"pub fn {fn_name}<"
+    start = next((i for i, line in enumerate(lines) if line.startswith(marker)), None)
+    assert start is not None, f"missing catalog function `{fn_name}` in {CATALOG_RS}"
+    depth = 0
+    seen_brace = False
+    end = start
+    for idx in range(start, len(lines)):
+        depth += lines[idx].count("{") - lines[idx].count("}")
+        if lines[idx].count("{") > 0:
+            seen_brace = True
+        if seen_brace and depth == 0:
+            end = idx + 1
+            break
+    assert seen_brace and depth == 0, f"unclosed function `{fn_name}` in {CATALOG_RS}"
+    return _rust_pure_loc(lines[start:end])
+
+
+def test_proof5_ten_catalog_families_eval_trace_bijection_and_loc_ceiling(
+    probe_env: ProbeEnv, tmp_path: Path
+) -> None:
+    """Proof 5: all 10 real-Module catalog families <150 pure LOC pass Trace bijection + rustc."""
+    assert len(EXPECTED_CATALOG) == 10
+    listed = tuple(_run_probe(probe_env.probe_bin, "--list-catalog").splitlines())
+    assert listed == tuple(EXPECTED_CATALOG.keys())
+
+    catalog_src = CATALOG_RS.read_text(encoding="utf-8")
+    prod_part = catalog_src.split("#[cfg(test)]", maxsplit=1)[0]
+    assert _rust_pure_loc(prod_part.splitlines()) <= 220
+
+    traced_by_family: dict[str, str] = {}
+    for family, expected in EXPECTED_CATALOG.items():
+        fn_loc = _extract_fn_pure_loc(prod_part, family)
+        assert 0 < fn_loc < 150, f"{family} pure LOC {fn_loc} must be < 150"
+        assert typecheck_schedule(expected) == expected
+
+        traced_json = _run_probe(probe_env.probe_bin, "--trace-catalog", family)
+        traced_by_family[family] = traced_json
+        parsed = parse_block(parse_json_object(traced_json, family), "root")
+        assert typecheck_schedule(parsed) == expected
+        res = verify_trace_bijection(expected, traced_json)
+        assert res.matched is True and res.mismatch_path == "", f"{family}: {res.reason}"
+
+        emitted = emit_tagless_schedule(expected)
+        assert all(banned not in emitted for banned in BANNED_NAMES)
+        rs_path = tmp_path / f"catalog_{family}.rs"
+        rs_path.write_text(emitted, encoding="utf-8")
+        _compile_emitted_rust(probe_env, rs_path, tmp_path / f"libcatalog_{family}.rlib")
+
+    mut_snake = json.loads(traced_by_family["audio_snake_codec"])
+    mut_snake["stmts"][1]["body"]["stmts"][2]["op"] = "relu_act"
+    bad_snake = verify_trace_bijection(EXPECTED_CATALOG["audio_snake_codec"], json.dumps(mut_snake))
+    assert bad_snake.matched is False and "op" in bad_snake.mismatch_path
+
+    mut_moe = json.loads(traced_by_family["hybrid_hyper_moe_tp4"])
+    mut_moe["stmts"][1]["body"]["stmts"][5]["transfer"] = "Tdma"
+    bad_moe = verify_trace_bijection(EXPECTED_CATALOG["hybrid_hyper_moe_tp4"], json.dumps(mut_moe))
+    assert bad_moe.matched is False and "transfer" in bad_moe.mismatch_path
