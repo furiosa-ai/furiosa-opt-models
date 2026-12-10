@@ -159,7 +159,7 @@ impl<R: AxisName, const EDGE: usize, const TABLE_ROWS: [usize; 3]> SpanPlan<R, E
 /// Request-owned, immutable transport for a checked plan. All four I32 values count `EDGE`-row
 /// strips. Keeping tensors private prevents construction from unchecked headers or unit changes.
 #[derive(DeviceSend)]
-pub(crate) struct SpanInputs<R, Chips: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]> {
+pub struct SpanInputs<R, Chips: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]> {
     counts: [Value<Chips>; 4],
     envelope: PhantomData<R>,
 }
@@ -169,7 +169,7 @@ impl<R: AxisName, Chips: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]>
 {
     /// Validate the encoding before submitting any transfer. The caller retains these request
     /// inputs until its launches finish; preparation is outside the per-layer numerical leaves.
-    pub(crate) async fn upload(
+    pub async fn upload(
         device: &mut Device,
         plan: &SpanPlan<R, EDGE, TABLE_ROWS>,
     ) -> io::Result<Self> {
@@ -194,7 +194,7 @@ impl<R: AxisName, Chips: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]>
 
     /// Decode once at the device entry, then share the local plan with all span consumers.
     /// Counts are strips, not rows or the projection's larger row-block units.
-    pub(crate) fn read(&self) -> SpanPlan<R, EDGE, TABLE_ROWS> {
+    pub fn read(&self) -> SpanPlan<R, EDGE, TABLE_ROWS> {
         SpanPlan::bounded_strips([
             self.counts[0].extent::<m![R / { EDGE }]>(),
             self.counts[1].extent::<m![R / { EDGE }]>(),

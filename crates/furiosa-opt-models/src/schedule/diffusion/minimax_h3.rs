@@ -449,12 +449,11 @@ impl<'x, 's, 'c, 'a, E> Module<&'x JointHidden, E, &'s mut JointState<'c, 'a>>
         state: &'s mut JointState<'c, 'a>,
         input: &'x JointHidden,
     ) -> Self::Output {
-        self.0
-            .0
-            .feedforward
-            .0
-            .0
-            .forward(device, (state.call.prefix(), ()), &mut (), input)
+        Op::forward(
+            &self.0.0.feedforward.0.0.0.0,
+            device,
+            &state.call.prefix().with(input.value()),
+        )
     }
 }
 
@@ -468,13 +467,11 @@ impl<'x, 's, 'c, 'a, E> Module<&'x GateUpLive, E, &'s mut JointState<'c, 'a>> fo
         state: &'s mut JointState<'c, 'a>,
         input: &'x GateUpLive,
     ) -> Self::Output {
-        self.0
-            .0
-            .feedforward
-            .0
-            .1
-            .0
-            .forward(device, (state.call.prefix(), ()), &mut (), input)
+        Op::forward(
+            &self.0.0.feedforward.0.0.1.0,
+            device,
+            &state.call.prefix().with(input.value()),
+        )
     }
 }
 
@@ -490,13 +487,11 @@ impl<'x, 's, 'c, 'a, E> Module<&'x ExpandedLive, E, &'s mut JointState<'c, 'a>>
         state: &'s mut JointState<'c, 'a>,
         input: &'x ExpandedLive,
     ) -> Self::Output {
-        self.0
-            .0
-            .feedforward
-            .0
-            .1
-            .1
-            .forward(device, (state.call.prefix(), ()), &mut (), input)
+        Op::forward(
+            &self.0.0.feedforward.0.0.1.1.0,
+            device,
+            &state.call.prefix().with(input.value()),
+        )
     }
 }
 

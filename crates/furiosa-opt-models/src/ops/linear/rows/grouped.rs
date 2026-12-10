@@ -8,11 +8,12 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    B, Bs, Chunked, Cluster, Fp8FillBlock, Fp8Register, Fp8Weight, Hr, InDm, Kept, KeptDm,
+    B, Blocked, Bs, Chunked, Cluster, Fp8FillBlock, Fp8Register, Fp8Weight, Hr, InDm, Kept, KeptDm,
     KeptOutputs, Ks, Lines, Np, Nr, Ns, Offset, PassOutputs, Passes, Register, Result, Rounding,
     Rows, Sink, Slab, SliceOutputs, Slices, Source, Weight, fill, tiled,
 };
-use crate::ops::vector::Quantization;
+use crate::ops::swiglu::GateUp;
+use crate::ops::vector::{Quantization, Silu as _, Zip as _};
 use crate::specialize::contraction::RowConfig;
 use crate::tensor::form::grouped::{Block, DefaultTile, Layout, PacketBlock, PacketK, Packets};
 
@@ -561,6 +562,322 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
         };
         self.0.store(device, kept, (block, pass));
     }
+}
+
+axes![Term = 2, Branch = 2];
+
+type Gu<F> = Symbol<GateUp<F>>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct HalfPass<I, F, R>(PhantomData<(I, F, R)>);
+impl<I: AxisName, F: AxisName, R: AxisName> AxisName for HalfPass<I, F, R> {
+    const NAME: Ident = Ident::new("HalfPassOutputs");
+    const SIZE: usize = <PassOutputs<I, GateUp<F>, R> as AxisName>::SIZE / 2;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HalfSlice<I, F, R>(PhantomData<(I, F, R)>);
+impl<I: AxisName, F: AxisName, R: AxisName> AxisName for HalfSlice<I, F, R> {
+    const NAME: Ident = Ident::new("HalfSliceOutputs");
+    const SIZE: usize = <SliceOutputs<I, GateUp<F>, R> as AxisName>::SIZE / 2;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HalfKept<I, F, R>(PhantomData<(I, F, R)>);
+impl<I: AxisName, F: AxisName, R: AxisName> AxisName for HalfKept<I, F, R> {
+    const NAME: Ident = Ident::new("HalfKeptOutputs");
+    const SIZE: usize = <KeptOutputs<I, GateUp<F>, R> as AxisName>::SIZE / 2;
+}
+
+type Hp<I, F, R> = Symbol<HalfPass<I, F, R>>;
+type Hs<I, F, R> = Symbol<HalfSlice<I, F, R>>;
+type Hk<I, F, R> = Symbol<HalfKept<I, F, R>>;
+
+type KeptHalf<I, F, R> = m![
+    F % ({ Hp<I, F, R> }) / ({ Hs<I, F, R> }),
+    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }),
+    { B<R> } % ({ Hr<R> }) / 8
+];
+
+type HalfTile<I, F, R, Chips> =
+    DmTensor<bf16, Chips, Cluster<R>, KeptHalf<I, F, R>, m![{ B<R> } % 8, F % ({ Hk<I, F, R> })]>;
+
+/// Gate/up grouped weight loaded with matching gate and up chunks paired inside each kept slice.
+pub(crate) struct PairedGateUp<'a, I: AxisName, F: AxisName, Chips: M, Tile: AxisName = DefaultTile>(
+    pub(crate) &'a HbmTensor<bf16, Chips, Layout<I, GateUp<F>, Tile>>,
+);
+
+impl<I: AxisName, F: AxisName, R: AxisName, Chips: M, Tile: AxisName> Slab<I, GateUp<F>, R, Chips>
+    for PairedGateUp<'_, I, F, Chips, Tile>
+{
+    type Loaded = Weight<I, GateUp<F>, R, Chips>;
+    const SLAB_BYTES: usize = <SliceOutputs<I, GateUp<F>, R> as AxisName>::SIZE
+        * <Chunked<I, GateUp<F>, R> as AxisName>::SIZE
+        * 2;
+
+    fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, GateUp<F>, R, Chips> {
+        let mut dst: Weight<I, GateUp<F>, R, Chips> = DmTensor::new();
+        #[unroll]
+        for q in 0..4 {
+            self.slab_quarter(device, pass, q, &mut dst);
+        }
+        dst
+    }
+
+    fn slab_quarter(
+        &self,
+        device: &mut Device,
+        pass: usize,
+        quarter: usize,
+        dst: &mut Weight<I, GateUp<F>, R, Chips>,
+    ) {
+        const {
+            assert!(
+                <Chunked<I, GateUp<F>, R> as AxisName>::SIZE
+                    == <Chunked<I, GateUp<F>, Tile> as AxisName>::SIZE,
+                "the rows' K groups differ from the packed weight's"
+            );
+            assert!(can_fuse_swiglu::<I, F, R>());
+            assert!(F::SIZE.is_multiple_of(<Block<I, GateUp<F>, Tile> as AxisName>::SIZE));
+        };
+        // SAFETY: `GateUp<F>` is `F` gate outputs followed by `F` up outputs, both block-aligned.
+        let terms = unsafe {
+            self.0.view().reshape::<Chips, m![
+                Term,
+                F / ({ Symbol<Block<I, GateUp<F>, Tile>> }),
+                I / ({ Ks<I, GateUp<F>, Tile> }),
+                F % ({ Symbol<Block<I, GateUp<F>, Tile>> }),
+                I % ({ Ks<I, GateUp<F>, Tile> })
+            ]>()
+        };
+        #[unroll]
+        for term in 0..2 {
+            // SAFETY: each quarter of `Ns` pairs `Term` (gate, up) over `Hk` contiguous features.
+            let dst_view = unsafe {
+                dst.view_mut().reshape::<
+                    Chips,
+                    Cluster<R>,
+                    m![F % ({ Hp<I, F, R> }) / ({ Hs<I, F, R> }), I / ({ Ks<I, GateUp<F>, R> })],
+                    m![F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }), Term, F % ({ Hk<I, F, R> }), I % ({ Ks<I, GateUp<F>, R> })],
+                >()
+            };
+            let src = terms
+                .tile::<m![Term], 1, m![
+                    Term = 1 # 2,
+                    F / ({ Hp<I, F, R> }),
+                    F % ({ Hp<I, F, R> }) / ({ Hs<I, F, R> }),
+                    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }),
+                    F % ({ Hk<I, F, R> }) / ({ Symbol<Block<I, GateUp<F>, Tile>> }),
+                    I / ({ Ks<I, GateUp<F>, Tile> }),
+                    F % ({ Symbol<Block<I, GateUp<F>, Tile>> }),
+                    I % ({ Ks<I, GateUp<F>, Tile> })
+                ]>(term)
+                .tile::<m![F / ({ Hp<I, F, R> })], 1, m![
+                    Term = 1 # 2,
+                    F / ({ Hp<I, F, R> }) = 1 # (F / ({ Hp<I, F, R> })),
+                    F % ({ Hp<I, F, R> }) / ({ Hs<I, F, R> }),
+                    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }),
+                    F % ({ Hk<I, F, R> }) / ({ Symbol<Block<I, GateUp<F>, Tile>> }),
+                    I / ({ Ks<I, GateUp<F>, Tile> }),
+                    F % ({ Symbol<Block<I, GateUp<F>, Tile>> }),
+                    I % ({ Ks<I, GateUp<F>, Tile> })
+                ]>(pass)
+                .tile::<m![F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> })], 1, m![
+                    Term = 1 # 2,
+                    F / ({ Hp<I, F, R> }) = 1 # (F / ({ Hp<I, F, R> })),
+                    F % ({ Hp<I, F, R> }) / ({ Hs<I, F, R> }),
+                    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }) = 1 # 4,
+                    F % ({ Hk<I, F, R> }) / ({ Symbol<Block<I, GateUp<F>, Tile>> }),
+                    I / ({ Ks<I, GateUp<F>, Tile> }),
+                    F % ({ Symbol<Block<I, GateUp<F>, Tile>> }),
+                    I % ({ Ks<I, GateUp<F>, Tile> })
+                ]>(quarter);
+            let target = dst_view
+                .tile::<m![F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> })], 1, m![
+                    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }) = 1 #{!} 4,
+                    Term,
+                    F % ({ Hk<I, F, R> }),
+                    I % ({ Ks<I, GateUp<F>, R> })
+                ]>(quarter)
+                .tile::<m![Term], 1, m![
+                    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }) = 1 #{!} 4,
+                    Term = 1 #{!} 2,
+                    F % ({ Hk<I, F, R> }),
+                    I % ({ Ks<I, GateUp<F>, R> })
+                ]>(term);
+            src.to_dm_view(&mut device.tdma, target);
+        }
+    }
+
+    fn contract<Bias, D, E>(
+        device: &mut Device,
+        slab: &Weight<I, GateUp<F>, R, Chips>,
+        offsets: &Bias::Pass,
+        register: &Register<I, GateUp<F>, R, Chips>,
+        kept: &mut Result<D, I, GateUp<F>, R, Chips, E>,
+    ) where
+        Bias: Offset<I, GateUp<F>, R, Chips>,
+        D: Rounding,
+        E: M,
+    {
+        Bias::contract::<D, E>(device, (slab, offsets), register, kept);
+    }
+
+    fn pass<Bias, D, SourceOrder, SinkOrder, S, Store>(
+        &self,
+        device: &mut Device,
+        bias: &Bias,
+        pass: usize,
+        rows: &S,
+        mut store: Store,
+    ) where
+        Bias: Offset<I, GateUp<F>, R, Chips>,
+        D: Rounding,
+        SourceOrder: M,
+        SinkOrder: M,
+        S: Source<I, GateUp<F>, R, Chips, Order = SourceOrder>,
+        Store: FnMut(&mut Device, &Result<D, I, GateUp<F>, R, Chips, SinkOrder>, usize),
+    {
+        let mut first: InDm<I, GateUp<F>, R, Chips, SourceOrder> = DmTensor::new();
+        let mut second: InDm<I, GateUp<F>, R, Chips, SourceOrder> = DmTensor::new();
+        rows.to_dm(device, 0, &mut first);
+        let slab = self.slab(device, pass);
+        if const { <Bs<R> as M>::SIZE > 1 } {
+            rows.to_dm(device, 1, &mut second);
+        }
+        let offsets = bias.pass(device, pass);
+        let (_, (last, block)) = tiled::trips(
+            device,
+            (rows, |block| block, PhantomData::<Bs<R>>),
+            (first, second),
+            (),
+            |_: &mut Device, _, _: &mut InDm<I, GateUp<F>, R, Chips, SourceOrder>| {},
+            |device, register, kept| Bias::contract(device, (&slab, &offsets), register, kept),
+            &mut store,
+        );
+        store(device, &last, block);
+    }
+}
+
+/// Fused in-DM SwiGLU sink writing `bf16(bf16(silu(gate)) * up)` directly to `HbmTensor<bf16, Chips, m![R, F]>`.
+pub(crate) struct SwiGluOutput<'a, Chips: M, R: AxisName, F: AxisName>(
+    pub(crate) &'a mut HbmTensor<bf16, Chips, m![R, F]>,
+);
+
+impl<I: AxisName, F: AxisName, R: AxisName, Chips: M> Sink<bf16, I, GateUp<F>, R, Chips>
+    for SwiGluOutput<'_, Chips, R, F>
+{
+    type Order = m![
+        { Gu<F> } % ({ Nr<I, GateUp<F>, R> }) / ({ Hk<I, F, R> }),
+        { B<R> } % 8,
+        { Gu<F> } % ({ Hk<I, F, R> })
+    ];
+
+    fn store(
+        &mut self,
+        device: &mut Device,
+        kept: &Result<bf16, I, GateUp<F>, R, Chips, Self::Order>,
+        (block, pass): (usize, usize),
+    ) {
+        const {
+            assert!(can_fuse_swiglu::<I, F, R>());
+        }
+        // SAFETY: `Order` places `Term` (gate, up) outermost over contiguous `(B % 8, F % Hk)`.
+        let paired = unsafe {
+            kept.view().reshape::<
+                Chips,
+                Cluster<R>,
+                KeptHalf<I, F, R>,
+                m![Term, { B<R> } % 8, F % ({ Hk<I, F, R> })],
+            >()
+        };
+        let gate =
+            paired.tile::<m![Term], 1, m![Term = 1 # 2, { B<R> } % 8, F % ({ Hk<I, F, R> })]>(0);
+        let up =
+            paired.tile::<m![Term], 1, m![Term = 1 # 2, { B<R> } % 8, F % ({ Hk<I, F, R> })]>(1);
+        // SAFETY: tiling `Term` to length 1 leaves contiguous `(B % 8, F % Hk)` in each half.
+        let gate = unsafe {
+            gate.reshape::<
+                Chips,
+                Cluster<R>,
+                KeptHalf<I, F, R>,
+                m![{ B<R> } % 8, F % ({ Hk<I, F, R> })],
+            >()
+        };
+        let up = unsafe {
+            up.reshape::<
+                Chips,
+                Cluster<R>,
+                KeptHalf<I, F, R>,
+                m![{ B<R> } % 8, F % ({ Hk<I, F, R> })],
+            >()
+        };
+        let activated: HalfTile<I, F, R, Chips> = device
+            .main
+            .begin(gate)
+            .fetch::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8, F % 8 / 4],
+                m![F % 4],
+            >()
+            .vector_silu()
+            .vector_widen_concat::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
+            .vector_final()
+            .cast::<bf16, m![F % 8 # 16]>()
+            .commit_trim::<m![F % 8]>()
+            .commit();
+        let mut product: HalfTile<I, F, R, Chips> = DmTensor::new();
+        device
+            .main
+            .begin_interleaved::<Branch, _, _, _, _, _>(activated.view(), up)
+            .fetch::<
+                m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 64, Branch, F % 64 / 8],
+                m![F % 8],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 64, Branch, F % 64 / 8],
+                m![F % 8],
+            >()
+            .vector_init()
+            .vector_zip::<
+                Branch,
+                m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 64, F % 64 / 8],
+                m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 64, F % 64 / 4],
+                m![F % 4],
+            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_final()
+            .cast::<bf16, m![F % 8 # 16]>()
+            .commit_trim::<m![F % 8]>()
+            .commit_view(product.view_mut());
+        // SAFETY: the blocks split the rows in order; the pass selects its half-width columns.
+        let blocked = unsafe { self.0.view_mut().reshape::<Chips, Blocked<R, F>>() };
+        let tile = blocked
+            .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, F]>(block)
+            .tile::<m![F / ({ Hp<I, F, R> })], 1, m![
+                { Bs<R> } = 1 #{!} ({ Bs<R> }),
+                { B<R> },
+                F / ({ Hp<I, F, R> }) = 1 #{!} (F / ({ Hp<I, F, R> })),
+                F % ({ Hp<I, F, R> })
+            ]>(pass);
+        product.view().to_hbm_view(&mut device.tdma, tile);
+    }
+}
+
+/// Whether `(I, GateUp<F>, R)` supports in-DM paired gate/up loading and SwiGLU output fusion.
+pub(crate) const fn can_fuse_swiglu<I: AxisName, F: AxisName, R: AxisName>() -> bool {
+    let ns = <SliceOutputs<I, GateUp<F>, R> as AxisName>::SIZE;
+    let nr = <KeptOutputs<I, GateUp<F>, R> as AxisName>::SIZE;
+    let hk = nr / 2;
+    ns == 4 * nr
+        && nr.is_multiple_of(2)
+        && hk.is_multiple_of(64)
+        && (hk * 2).is_multiple_of(256)
+        && <PassOutputs<I, GateUp<F>, R> as AxisName>::SIZE.is_multiple_of(2)
 }
 
 fn contract_w8a16_view<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName, D, E>(

@@ -1,10 +1,16 @@
 //! Bind a request's checked block prefix to a leaf while preserving owned live results.
 
-use crate::Module;
-use crate::load::Load;
+use crate::load::{Load, Named};
+use crate::modules::feedforward;
+use crate::ops::linear::Linear;
+use crate::ops::pointwise::SwiGlu;
+use crate::ops::swiglu::GateUp;
+use crate::tensor::form::grouped::{Grouped, Layout};
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::memory::residency::Residency;
-use furiosa_opt_std::prelude::{AxisName, Device, DeviceSend};
+use crate::{Module, Op};
+use core::borrow::Borrow;
+use furiosa_opt_std::prelude::*;
 
 /// Project `&Live<T, R>` to a borrowed checked-prefix operand for `M`.
 ///
@@ -30,22 +36,49 @@ pub struct Prefix<M>(
 
 impl<I, M> !crate::Op<I> for Prefix<M> {}
 
-impl<'i, 'p, T, U, R: AxisName, B: AxisName, M, E, S>
-    Module<&'i Live<T, R>, (&'p BlockPrefix<(), R, B>, E), S> for Prefix<M>
+impl<
+    'i,
+    'p,
+    's,
+    const UP: &'static str,
+    const DOWN: &'static str,
+    W: AxisName,
+    F: AxisName,
+    R: AxisName,
+    B: AxisName,
+    Chips: M,
+    UpStorage,
+    DownStorage,
+    E,
+>
+    Module<
+        &'i Live<HbmTensor<bf16, Chips, m![R, W]>, R>,
+        (&'p BlockPrefix<(), R, B>, E),
+        &'s mut ((), ((), ())),
+    >
+    for Prefix<
+        feedforward::Mlp<
+            Named<UP, Linear<W, GateUp<F>, Chips, Grouped<W, GateUp<F>, Chips, UpStorage>>>,
+            SwiGlu,
+            Named<DOWN, Linear<F, W, Chips, Grouped<F, W, Chips, DownStorage>>>,
+        >,
+    >
 where
-    M: for<'v> Module<&'v BlockPrefix<&'i T, R, B>, E, S, Output = Live<U, R>>,
+    UpStorage: Borrow<HbmTensor<bf16, Chips, Layout<W, GateUp<F>>>>,
+    DownStorage: Borrow<HbmTensor<bf16, Chips, Layout<F, W>>>,
 {
-    type Output = Live<U, R>;
+    type Output = Live<HbmTensor<bf16, Chips, m![R, W]>, R>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (prefix, env): (&'p BlockPrefix<(), R, B>, E),
-        state: S,
-        input: &'i Live<T, R>,
+        (prefix, _): (&'p BlockPrefix<(), R, B>, E),
+        _: &'s mut ((), ((), ())),
+        input: &'i Live<HbmTensor<bf16, Chips, m![R, W]>, R>,
     ) -> Self::Output {
         let rows = prefix.with(input.value());
-        self.0.forward(device, env, state, &rows)
+        let activated = self.0.0.0.swiglu_prefix(&mut *device, &rows);
+        Op::forward(&self.0.1.1.0, device, &prefix.with(activated.value()))
     }
 }
 
@@ -55,7 +88,6 @@ mod tests {
     use crate::load::{Checkpoint, Context, LoadError, Named};
     use crate::tensor::memory::Memory;
     use crate::tensor::memory::residency::{Leaves, Path, Visit};
-    use furiosa_opt_std::prelude::*;
     use std::convert::Infallible;
     use std::sync::Arc;
 

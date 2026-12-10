@@ -52,7 +52,10 @@ where
                     * <super::SliceOutputs<I, O, R> as AxisName>::SIZE
                     * <super::Chunked<I, O, R> as AxisName>::SIZE
                     * 2
-                    <= 12 * 32 * 1024)
+                    + 2 * <super::Half<R> as AxisName>::SIZE
+                        * <super::Chunked<I, O, R> as AxisName>::SIZE
+                        * 2
+                    <= 14 * 32 * 1024)
         } {
             let mut slab = self.weight.slab(device, 0);
             #[unroll]
@@ -193,15 +196,14 @@ where
             let block = 2 * pair + 1;
             Bias::contract(device, (slab, &offsets), &next_register, held);
             drop(next_register);
-            output.store(device, kept, (block - 1, pass));
             rows.to_dm(device, (block + 2).min(last), second);
             if q_a < 4 {
                 load_quarter(device, q_a);
             }
             let register = fill(device, first);
+            output.store(device, kept, (block - 1, pass));
             Bias::contract(device, (slab, &offsets), &register, kept);
             drop(register);
-            output.store(device, held, (block, pass));
             let next_first = if preload_first && block + 3 >= blocks {
                 0
             } else {
@@ -211,7 +213,9 @@ where
             if q_b < 4 {
                 load_quarter(device, q_b);
             }
-            fill(device, second)
+            let next_reg = fill(device, second);
+            output.store(device, held, (block, pass));
+            next_reg
         };
         let finish = |device: &mut Device,
                       next_register: Register<I, O, R, Chips>,
@@ -234,15 +238,14 @@ where
             drop(register);
             let mut next_register = fill(device, second);
             rows.to_dm(device, 2.min(last), first);
-            load_quarter(device, 0);
             next_register = step_pair(
                 device,
                 0,
                 next_register,
                 first,
                 second,
+                0,
                 1,
-                2,
                 &mut load_quarter,
                 &mut kept,
                 &mut held,
@@ -253,8 +256,8 @@ where
                 next_register,
                 first,
                 second,
+                2,
                 3,
-                4,
                 &mut load_quarter,
                 &mut kept,
                 &mut held,

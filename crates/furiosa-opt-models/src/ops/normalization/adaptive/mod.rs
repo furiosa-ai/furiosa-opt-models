@@ -383,6 +383,67 @@ pub(crate) fn gated_pairs<R, W, X, T, P, O>(
     }
 }
 
+pub(super) fn gated_norm_pairs<R, W, X, T, P, Inv, O, const EPSILON: usize, G>(
+    device: &mut Device,
+    tile: &T,
+    (input, branch, residual, normalized): (
+        &Rows<R, W, X>,
+        &Rows<R, W, X>,
+        &mut Rows<R, W, X>,
+        &mut Rows<R, W, X>,
+    ),
+    (load_gate, norm, gain, load_shift): (
+        impl Fn(&mut Device) -> O,
+        &AdaptiveRms<W, EPSILON, X, G>,
+        &O,
+        impl Fn(&mut Device) -> O,
+    ),
+    (first, count): (usize, usize),
+    mut alloc: impl FnMut() -> P,
+) where
+    R: AxisName,
+    W: AxisName,
+    X: M,
+    T: for<'a> Op<(&'a Rows<R, W, X>, usize, &'a mut P), Output = ()>
+        + for<'a> Op<(&'a P, &'a mut Rows<R, W, X>, usize), Output = ()>
+        + for<'a> Op<((&'a P, &'a P), &'a O, &'a mut P), Output = ()>
+        + for<'a> Op<(&'a P, &'a AdaptiveRms<W, EPSILON, X, G>), Output = Inv>
+        + for<'a> Op<(&'a P, (&'a Inv, &'a O, &'a O), &'a mut P), Output = ()>,
+{
+    let last = first + count - 1;
+    let mut current = (alloc(), alloc());
+    let mut next = (alloc(), alloc());
+    let (mut mid_a, mut mid_b) = (alloc(), alloc());
+    let (mut norm_a, mut norm_b) = (alloc(), alloc());
+    tile.forward(&mut *device, (input, first, &mut current.0));
+    tile.forward(&mut *device, (branch, first, &mut current.1));
+    tile.forward(&mut *device, (input, (first + 1).min(last), &mut next.0));
+    tile.forward(&mut *device, (branch, (first + 1).min(last), &mut next.1));
+    for pair in 0..count.div_ceil(2) {
+        let at = first + 2 * pair;
+        let at1 = (at + 1).min(last);
+        let gate = load_gate(device);
+        tile.forward(&mut *device, ((&current.0, &current.1), &gate, &mut mid_a));
+        tile.forward(&mut *device, (&mid_a, &mut *residual, at));
+        tile.forward(&mut *device, (input, (at + 2).min(last), &mut current.0));
+        tile.forward(&mut *device, (branch, (at + 2).min(last), &mut current.1));
+        let inv_a = tile.forward(&mut *device, (&mid_a, norm));
+        tile.forward(&mut *device, ((&next.0, &next.1), &gate, &mut mid_b));
+        drop(gate);
+        tile.forward(&mut *device, (&mid_b, &mut *residual, at1));
+        tile.forward(&mut *device, (input, (at + 3).min(last), &mut next.0));
+        tile.forward(&mut *device, (branch, (at + 3).min(last), &mut next.1));
+        let shift = load_shift(device);
+        let inv_b = tile.forward(&mut *device, (&mid_b, norm));
+        tile.forward(&mut *device, (&mid_a, (&inv_a, gain, &shift), &mut norm_a));
+        drop(inv_a);
+        tile.forward(&mut *device, (&norm_a, &mut *normalized, at));
+        tile.forward(&mut *device, (&mid_b, (&inv_b, gain, &shift), &mut norm_b));
+        drop((inv_b, shift));
+        tile.forward(&mut *device, (&norm_b, &mut *normalized, at1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

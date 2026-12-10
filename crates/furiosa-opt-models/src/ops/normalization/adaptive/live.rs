@@ -148,6 +148,31 @@ impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_ROWS: [usize
     }
 }
 
+impl<W: AxisName, C: M, G, const EPSILON: usize> AdaptiveRms<W, EPSILON, C, G>
+where
+    G: Borrow<HbmTensor<bf16, C, m![W]>>,
+{
+    pub fn gated_add_and_norm<R: AxisName, const EDGE: usize, const TABLE_ROWS: [usize; 3]>(
+        &self,
+        device: &mut Device,
+        (input, branch): (&Rows<R, W, C>, &Rows<R, W, C>),
+        (gate, modulation): (&Table<W, C>, &(Table<W, C>, Table<W, C>)),
+        plan: &SpanPlan<R, EDGE, TABLE_ROWS>,
+    ) -> (Live<Rows<R, W, C>, R>, Live<Rows<R, W, C>, R>) {
+        let mut residual = HbmTensor::new();
+        let mut normalized = HbmTensor::new();
+        self.apply_gated_spans::<R, EDGE>(
+            device,
+            (input, branch, &mut residual, &mut normalized),
+            (gate, modulation),
+            Block::<R>::plan(plan.spans(), EDGE),
+        );
+        clear_guards(device, &mut residual, plan);
+        clear_guards(device, &mut normalized, plan);
+        (plan.work().with(residual), plan.work().with(normalized))
+    }
+}
+
 fn clear_guards<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]>(
     device: &mut Device,
     output: &mut Rows<R, W, C>,

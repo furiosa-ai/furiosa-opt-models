@@ -487,14 +487,16 @@ impl<S: AxisName> PackKeys<S> {
         self.clear::<W, C>(device, output, plan.keys / flash::Span::SIZE);
         // Aggregate iteration avoids a runtime select across the decoded scalar records.
         let _ = plan.runs.map(|run| {
-            self.copy_run(
-                device,
-                input.value(),
-                output,
-                run.source,
-                run.destination,
-                run.rows,
-            );
+            if run.rows > 0 {
+                self.copy_run(
+                    device,
+                    input.value(),
+                    output,
+                    run.source,
+                    run.destination,
+                    run.rows,
+                );
+            }
         });
     }
 
