@@ -49,7 +49,7 @@ mod context;
 mod leaf;
 mod named;
 pub(crate) mod quantization;
-mod tensor;
+pub(crate) mod tensor;
 mod tuple;
 mod update;
 

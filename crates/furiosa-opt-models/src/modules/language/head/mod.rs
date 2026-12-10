@@ -305,7 +305,7 @@ where
 /// and read by a leaf that holds values; its bias and the argmax's ranks come from the config.
 impl<'a, H: AxisName, V: AxisName, W, B, I> Load<&'a Checkpoint> for Tree<H, V, W, B, I>
 where
-    W: for<'t> Load<&'t Table<'t, V, H, Chip>>,
+    W: for<'t> Load<&'t Table<'t, V, H>>,
     B: Load<HostTensor<f32, m![{ Chip }, { m![V] }]>>,
     Argmax<V, Chip, I>: Load<&'a Checkpoint>,
 {
@@ -348,7 +348,7 @@ where
 impl<'t, 's, H: AxisName, V: AxisName, W: 'static, B, I>
     Load<(&'t mut Tree<H, V, W, B, I>, &'s Checkpoint)> for &'t mut Tree<H, V, W, B, I>
 where
-    for<'u> &'u mut W: Load<(&'u mut W, HostTensor<bf16, m![{ Chip }, { m![V, H] }]>)>,
+    for<'u> &'u mut W: Load<(&'u mut W, HostTensor<bf16, m![V, H]>)>,
 {
     fn load(
         context: &mut Context<'_>,
