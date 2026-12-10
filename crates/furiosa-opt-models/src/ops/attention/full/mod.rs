@@ -1770,9 +1770,49 @@ pub(crate) mod heads {
         }
 
         /// The head norm's operands.
-        struct Normalize<Width: AxisName, Head: AxisName, Chips: M> {
+        pub(crate) struct Normalize<Width: AxisName, Head: AxisName, Chips: M> {
             weight: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]>,
             epsilon: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]>,
+        }
+
+        impl<Head: AxisName, Chips: M, Parameter, Epsilon, const EPSILON: usize, Rotated>
+            HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
+        where
+            Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
+            Epsilon: Borrow<HbmTensor<f32, Chips, m![1]>>,
+        {
+            /// Stages gain and epsilon into VRF once for DM-resident strip fusion with Rotary.
+            pub(crate) fn strip_normalize<Width: AxisName>(
+                &self,
+                device: &mut Device,
+            ) -> Normalize<Width, Head, Chips> {
+                let (weight, epsilon): (
+                    &HbmTensor<f32, Chips, m![Head]>,
+                    &HbmTensor<f32, Chips, m![1]>,
+                ) = (self.weight.borrow(), self.epsilon.borrow());
+                let weight: DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]> =
+                    weight.to_dm(&mut device.tdma);
+                let weight = device
+                    .sub
+                    .begin(weight.view())
+                    .fetch::<m![Head / 8], m![Head % 8]>()
+                    .collect::<m![Head / 8], m![Head % 8]>()
+                    .to_vrf();
+                let epsilon: DmTensor<
+                    f32,
+                    Chips,
+                    Half<Width, Head>,
+                    Slices<Width, Head>,
+                    m![1 # 8],
+                > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
+                let epsilon = device
+                    .sub
+                    .begin(epsilon.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                Normalize { weight, epsilon }
+            }
         }
 
         impl<Width: AxisName, Head: AxisName, Chips: M, Q: M> Pass<Width, Head, Chips, Q>

@@ -1578,6 +1578,30 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
     ) -> Live<(), R> {
         ahead::write_live(device, (input, rotation), output)
     }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn norm_and_rotate_live<Width: AxisName, R: AxisName>(
+        &self,
+        device: &mut Device,
+        input: Live<
+            (
+                &HbmTensor<bf16, Chips, m![R, Width]>,
+                &HbmTensor<bf16, Chips, m![R, Width]>,
+            ),
+            R,
+        >,
+        norms: (
+            &tiles::Normalize<Width, Head, Chips>,
+            &tiles::Normalize<Width, Head, Chips>,
+        ),
+        rotation: &Rotation<Head, Chips, R>,
+        output: (
+            &mut HbmTensor<bf16, Chips, m![R, Width]>,
+            &mut HbmTensor<bf16, Chips, m![R, Width]>,
+        ),
+    ) -> Live<(), R> {
+        ahead::norm_and_rotate_live(device, input, norms, rotation, output)
+    }
 }
 
 /// Rotates a DM-resident tile for `tile_index` without an HBM round-trip.
