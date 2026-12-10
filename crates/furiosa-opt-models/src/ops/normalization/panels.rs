@@ -51,6 +51,21 @@ impl<X, R: AxisName, T: AxisName, Norm> DeferredHeadNorm<X, R, T, Norm> {
     }
 }
 
+/// Projected heads in the feature-block layout read directly by normalization.
+pub struct ProjectedHeads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
+    HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
+);
+
+impl<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>
+    ProjectedHeads<R, Heads, H, T, C>
+{
+    pub(crate) fn from_tensor(
+        tensor: HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
+    ) -> Self {
+        Self(tensor)
+    }
+}
+
 /// Apply an existing norm on row panels and leave each result in contiguous feature blocks.
 pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
     device: &mut Device,
@@ -71,21 +86,6 @@ pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
         );
     }
     output
-}
-
-/// Projected heads in the feature-block layout read directly by normalization.
-pub struct ProjectedHeads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
-    HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
-);
-
-impl<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>
-    ProjectedHeads<R, Heads, H, T, C>
-{
-    pub(crate) fn from_tensor(
-        tensor: HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
-    ) -> Self {
-        Self(tensor)
-    }
 }
 
 /// Normalize a panel whose feature blocks already hold all rows for one head.

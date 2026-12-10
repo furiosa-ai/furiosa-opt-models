@@ -175,118 +175,6 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Sink
     }
 }
 
-pub(crate) fn project_heads<I, O, Heads, Head, R, T, C, X>(
-    device: &mut Device,
-    weight: &HbmTensor<bf16, C, m![O, I]>,
-    input: &X,
-    work: &BlockPrefix<(), R, T>,
-) -> ProjectedHeads<R, Heads, Head, T, C>
-where
-    I: AxisName,
-    O: AxisName,
-    Heads: AxisName,
-    Head: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M,
-    X: Source<I, O, T, C, Envelope = R>,
-{
-    const {
-        assert!(O::SIZE == Heads::SIZE * Head::SIZE);
-        assert!(Head::SIZE.is_multiple_of(NormChunk::<Head>::SIZE));
-    }
-    let mut output = FeaturePanels::<O, NormChunk<Head>, R, T, C>::new();
-    project(device, weight, input, work, &mut HeadOutput(&mut output));
-    // SAFETY: O == Heads * Head and each head holds whole norm feature chunks in stored order.
-    ProjectedHeads::from_tensor(unsafe { output.into_inner().reshape() })
-}
-
-pub(crate) fn linear<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M>(
-    device: &mut Device,
-    weight: &HbmTensor<bf16, C, m![O, I]>,
-    input: &PromptRows<R, I, C>,
-    work: &BlockPrefix<(), R, T>,
-) -> PromptRows<R, O, C> {
-    linear_from::<I, O, R, T, C, _>(
-        device,
-        weight,
-        &Input(input, core::marker::PhantomData::<T>),
-        work,
-    )
-}
-
-pub(crate) fn linear_from<
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M,
-    X: Source<I, O, T, C, Envelope = R>,
->(
-    device: &mut Device,
-    weight: &HbmTensor<bf16, C, m![O, I]>,
-    input: &X,
-    work: &BlockPrefix<(), R, T>,
-) -> PromptRows<R, O, C> {
-    let mut output = PromptRows::<R, O, C>::new();
-    project(
-        device,
-        weight,
-        input,
-        work,
-        &mut Output(&mut output, core::marker::PhantomData::<T>),
-    );
-    output
-}
-
-fn project<I, O, R, T, C, X, Y>(
-    device: &mut Device,
-    weight: &HbmTensor<bf16, C, m![O, I]>,
-    input: &X,
-    work: &BlockPrefix<(), R, T>,
-    output: &mut Y,
-) where
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M,
-    X: Source<I, O, T, C, Envelope = R>,
-    Y: Sink<bf16, I, O, T, C, Envelope = R>,
-{
-    LiveProjection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
-        device,
-        input,
-        work.with(()),
-        output,
-    );
-}
-
-pub(crate) fn swiglu<
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M,
-    X: Source<I, O, T, C, Envelope = R>,
->(
-    device: &mut Device,
-    gate: &HbmTensor<bf16, C, m![O, I]>,
-    up: &HbmTensor<bf16, C, m![O, I]>,
-    input: &X,
-    work: &BlockPrefix<(), R, T>,
-) -> FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C> {
-    let mut output = FeaturePanels::new();
-    LiveProjection::<I, O, T, C, ()>::new(gate, &()).swiglu_prefix(
-        device,
-        up,
-        input,
-        work,
-        &mut output,
-    );
-    output
-}
-
 impl<I, O, WholeI, WholeO, H, R, T, C, W> Op<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
     for Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>
 where
@@ -425,4 +313,116 @@ where
         ));
         down.forward(device, env, &mut (), &gated)
     }
+}
+
+pub(crate) fn project_heads<I, O, Heads, Head, R, T, C, X>(
+    device: &mut Device,
+    weight: &HbmTensor<bf16, C, m![O, I]>,
+    input: &X,
+    work: &BlockPrefix<(), R, T>,
+) -> ProjectedHeads<R, Heads, Head, T, C>
+where
+    I: AxisName,
+    O: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    R: AxisName,
+    T: AxisName,
+    C: M,
+    X: Source<I, O, T, C, Envelope = R>,
+{
+    const {
+        assert!(O::SIZE == Heads::SIZE * Head::SIZE);
+        assert!(Head::SIZE.is_multiple_of(NormChunk::<Head>::SIZE));
+    }
+    let mut output = FeaturePanels::<O, NormChunk<Head>, R, T, C>::new();
+    project(device, weight, input, work, &mut HeadOutput(&mut output));
+    // SAFETY: O == Heads * Head and each head holds whole norm feature chunks in stored order.
+    ProjectedHeads::from_tensor(unsafe { output.into_inner().reshape() })
+}
+
+pub(crate) fn linear<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M>(
+    device: &mut Device,
+    weight: &HbmTensor<bf16, C, m![O, I]>,
+    input: &PromptRows<R, I, C>,
+    work: &BlockPrefix<(), R, T>,
+) -> PromptRows<R, O, C> {
+    linear_from::<I, O, R, T, C, _>(
+        device,
+        weight,
+        &Input(input, core::marker::PhantomData::<T>),
+        work,
+    )
+}
+
+pub(crate) fn linear_from<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    T: AxisName,
+    C: M,
+    X: Source<I, O, T, C, Envelope = R>,
+>(
+    device: &mut Device,
+    weight: &HbmTensor<bf16, C, m![O, I]>,
+    input: &X,
+    work: &BlockPrefix<(), R, T>,
+) -> PromptRows<R, O, C> {
+    let mut output = PromptRows::<R, O, C>::new();
+    project(
+        device,
+        weight,
+        input,
+        work,
+        &mut Output(&mut output, core::marker::PhantomData::<T>),
+    );
+    output
+}
+
+fn project<I, O, R, T, C, X, Y>(
+    device: &mut Device,
+    weight: &HbmTensor<bf16, C, m![O, I]>,
+    input: &X,
+    work: &BlockPrefix<(), R, T>,
+    output: &mut Y,
+) where
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    T: AxisName,
+    C: M,
+    X: Source<I, O, T, C, Envelope = R>,
+    Y: Sink<bf16, I, O, T, C, Envelope = R>,
+{
+    LiveProjection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
+        device,
+        input,
+        work.with(()),
+        output,
+    );
+}
+
+pub(crate) fn swiglu<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    T: AxisName,
+    C: M,
+    X: Source<I, O, T, C, Envelope = R>,
+>(
+    device: &mut Device,
+    gate: &HbmTensor<bf16, C, m![O, I]>,
+    up: &HbmTensor<bf16, C, m![O, I]>,
+    input: &X,
+    work: &BlockPrefix<(), R, T>,
+) -> FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C> {
+    let mut output = FeaturePanels::new();
+    LiveProjection::<I, O, T, C, ()>::new(gate, &()).swiglu_prefix(
+        device,
+        up,
+        input,
+        work,
+        &mut output,
+    );
+    output
 }

@@ -112,18 +112,6 @@ impl<
     }
 }
 
-/// Build the common additive mask for the diagonal key panel.
-pub fn diagonal_mask<Query: AxisName>() -> HostTensor<f32, Mask<Query>> {
-    let bias = (0..Panel::SIZE * Panel::SIZE).map(|at| {
-        if at % Panel::SIZE <= at / Panel::SIZE {
-            0.0
-        } else {
-            f32::NEG_INFINITY
-        }
-    });
-    HostTensor::from_vec(bias)
-}
-
 impl<
     Placement: M,
     Query: AxisName,
@@ -326,6 +314,18 @@ impl<
         // SAFETY: inverse of the head grouping above.
         query.with(unsafe { attended.reshape() })
     }
+}
+
+/// Build the common additive mask for the diagonal key panel.
+pub fn diagonal_mask<Query: AxisName>() -> HostTensor<f32, Mask<Query>> {
+    let bias = (0..Panel::SIZE * Panel::SIZE).map(|at| {
+        if at % Panel::SIZE <= at / Panel::SIZE {
+            0.0
+        } else {
+            f32::NEG_INFINITY
+        }
+    });
+    HostTensor::from_vec(bias)
 }
 
 #[cfg(test)]
