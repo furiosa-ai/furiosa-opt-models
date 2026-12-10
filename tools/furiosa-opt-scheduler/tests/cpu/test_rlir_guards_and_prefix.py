@@ -221,3 +221,92 @@ def test_explicit_exclusive_groups_and_prefix_duty_scaling() -> None:
         audit_rlir(g, m, prefix_duty=0.0)
     with pytest.raises(ValueError, match="prefix_duty"):
         audit_rlir(g, m, prefix_duty=1.5)
+
+
+def test_static_enclosing_loop_trips_propagate_without_dma_count_clobber() -> None:
+    """Enclosing static loop limits multiply onto descendants and ignore DMA descriptor counts."""
+    from furiosa_opt_scheduler.ir.rlir import resolve_trip_weights
+
+    raw = {
+        "schema": "rlir-structure/v3",
+        "commands": [
+            {
+                "path": "root/51",
+                "kind": "loop",
+                "context": "control",
+                "trips": {"limit": 8, "dynamic": None},
+                "detail": "LoopInterface { limit: 8, dynamic_limit: None }",
+            },
+            {
+                "path": "root/51/5",
+                "kind": "LoadSfr",
+                "context": "main",
+                "begin": 1000,
+                "end": 11000,
+                "detail": "LoadSfr(Operator { option: RenegadeCommand { inner: TuExec } })",
+            },
+            {
+                "path": "root/51/8",
+                "kind": "RenegadeCommand",
+                "context": "main",
+                "begin": 1000,
+                "end": 11000,
+                "detail": "Instruction(Operator { option: RenegadeCommand { inner: TuExec } })",
+            },
+            {
+                "path": "root/51/96",
+                "kind": "DmaCommand",
+                "context": "dma",
+                "begin": 52572,
+                "end": 375892,
+                "detail": (
+                    "Instruction(Operator { option: DmaCommand { inner: DmaCommand: sram -> dram\n"
+                    "src0: [SumRows_1=16:40, Hidden_512=5:8, Hidden_4=32:4194304, "
+                    "Hidden_128=2:134217728, None=1:8], Sram(chip=0, cluster=0, pe=0, dmn=0)\n"
+                    "src1: [SumRows_1=16:40, Hidden_512=5:8, Hidden_4=32:4194304, "
+                    "Hidden_128=2:134217728, None=1:8], Sram(chip=0, cluster=0, pe=1, dmn=0)\n"
+                    "} }, InstructionContext { windows: Some(Windows { "
+                    "counter: T379, count: 4 }) })"
+                ),
+            },
+            {
+                "path": "root/51/100",
+                "kind": "loop",
+                "context": "control",
+                "detail": "LoopInterface { limit: 3, dynamic_limit: None }",
+            },
+            {
+                "path": "root/51/100/2",
+                "kind": "DmaCommand",
+                "context": "dma",
+                "begin": 0,
+                "end": 1000,
+                "detail": "DmaCommand: dram -> sram windows: Some(Windows { count: 2 })",
+            },
+            {
+                "path": "root/90",
+                "kind": "loop",
+                "context": "control",
+                "trips": {"limit": 64, "dynamic": 42},
+                "detail": "LoopInterface { limit: 64, dynamic_limit: Some(T42) }",
+            },
+            {
+                "path": "root/90/1",
+                "kind": "DmaCommand",
+                "context": "dma",
+                "begin": 0,
+                "end": 2000,
+                "detail": "DmaCommand: dram -> sram",
+            },
+        ],
+    }
+    g = load_rlir(raw)
+    res = resolve_trip_weights(g)
+    assert res.weights["root/51/8"] == pytest.approx(8.0)
+    assert res.weights["root/51/96"] == pytest.approx(8.0)
+    assert res.weights["root/51/100/2"] == pytest.approx(24.0)
+    assert res.weights["root/90/1"] == pytest.approx(1.0)
+
+    aud = audit_rlir(g, Machine())
+    assert aud.engine_us["Main"] == pytest.approx(80.0)
+    assert aud.engine_us["DMA"] > 8.0 * 400.0

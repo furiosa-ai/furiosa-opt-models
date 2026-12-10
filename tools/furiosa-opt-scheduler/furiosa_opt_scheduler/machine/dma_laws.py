@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, assert_never
 
@@ -153,3 +154,113 @@ class SwitchFanout:
     def cost(self, m: Machine) -> float:
         """Return total latency combining base span, Broadcast1 switch traffic, and TRF padding."""
         return self.base_us + self.switch_us(m) + self.trf_pad_us
+
+
+def strided_sram_to_dram_store(
+    m: Machine,
+    total_bytes: int,
+    burst_bytes: int,
+    active_slices: int = 128,
+    *,
+    aligned_256b: bool | None = None,
+    repack_us: float = 0.0,
+    static_us: float = 0.0,
+) -> float:
+    """Price sub-cacheline (<64 B), unaligned, and 256-B aligned sram->dram stores."""
+    require_nonneg(total_bytes, burst_bytes - 1, active_slices - 1, repack_us, static_us)
+    if total_bytes == 0:
+        return 0.0
+    rep = repack_us * (m.sync_us / 0.75)
+    is_aligned = (
+        burst_bytes >= 256 and burst_bytes % 256 == 0 if aligned_256b is None else aligned_256b
+    )
+    if is_aligned:
+        sl_scale = m.slices_per_chip / min(m.slices_per_chip, active_slices)
+        stream_us = (total_bytes / 1_048_576.0) * 1.35 * (1.40 / m.stream_tbps) * sl_scale
+        return rep + max(static_us, m.store_launch_us, stream_us)
+    bulk_us = store(m, total_bytes, max(64, burst_bytes), active_slices=active_slices)
+    if burst_bytes >= 64:
+        return rep + max(static_us, bulk_us)
+    num_bursts = math.ceil(total_bytes / burst_bytes)
+    slice_scale = max(1.0, 128.0 / active_slices)
+    return rep + max(static_us, bulk_us, num_bursts * m.subburst_store_us * slice_scale)
+
+
+def unaligned_dram_to_sram_read(
+    m: Machine,
+    total_bytes: int,
+    burst_bytes: int,
+    *,
+    aligned_256b: bool | None = None,
+    static_us: float = 0.0,
+) -> float:
+    """Price unaligned row-major HBM weight read amplification (~2x vs 256-B aligned)."""
+    require_nonneg(total_bytes, burst_bytes - 1, static_us)
+    if total_bytes == 0:
+        return 0.0
+    is_aligned = (burst_bytes % 256 == 0) if aligned_256b is None else aligned_256b
+    base = (
+        static_us * (1.005 / m.gather_tbps)
+        if static_us > 0.0
+        else total_bytes / (m.gather_tbps * 1e6)
+    )
+    return base if is_aligned else base * 2.0
+
+
+def pe_dm_write_floor_us(m: Machine, bytes_per_pe: int) -> float:
+    """Price per-PE DM write-port floor (64 B/cycle @ clock_ghz = 128 GB/s/PE)."""
+    require_nonneg(bytes_per_pe)
+    if bytes_per_pe == 0:
+        return 0.0
+    gbps = 64.0 * m.clock_ghz * (m.gather_tbps / 1.005)
+    return bytes_per_pe / (gbps * 1000.0)
+
+
+def binary_tail_pack_us(
+    m: Machine,
+    bulk_bytes: int,
+    active_binary_tails: int,
+    skipped_tail_checks: int = 0,
+) -> float:
+    """Price binary-power tail pack as bulk HBM copy plus CP/ClusterSync floor per tail."""
+    require_nonneg(bulk_bytes, active_binary_tails, skipped_tail_checks)
+    bulk_us = bulk_bytes / (m.stream_tbps * 1e6) if bulk_bytes > 0 else 0.0
+    return bulk_us + (active_binary_tails * 2.1 + skipped_tail_checks * 0.55) * (m.sync_us / 0.75)
+
+
+def hbm_leaf_linear(
+    m: Machine,
+    rows: int,
+    k: int,
+    n: int,
+    *,
+    dtype_bytes: int = 2,
+) -> float:
+    """Price one source-order serialized HBM-boundary linear leaf (act + wt + TU + store)."""
+    require_nonneg(rows - 1, k - 1, n - 1, dtype_bytes - 1)
+    act_b, wt_b, out_b = rows * k * dtype_bytes, k * n * dtype_bytes, rows * n * dtype_bytes
+    wt_us = burst(m, wt_b, fanout=2)
+    act_us = m.slice_tile_copy_us + act_b / (m.broadcast_load_tbps * 1e6)
+    tu_us = m.tu_start_us + (rows * k * n) / (m.engines * m.macs_per_pe_us)
+    st_us = m.rmw128_us + store(m, out_b, 256)
+    return wt_us + act_us + tu_us + st_us + 2.0 * m.core_sync_us
+
+
+def hbm_leaf_chain(
+    m: Machine,
+    rows: int,
+    width: int,
+    linears: Sequence[Sequence[int]],
+    *,
+    norms: int = 0,
+    gated: int = 0,
+    dtype_bytes: int = 2,
+) -> float:
+    """Price a source-order serialized HBM-boundary compute leaf chain."""
+    require_nonneg(rows - 1, width - 1, norms, gated, dtype_bytes - 1)
+    lins = sum(
+        hbm_leaf_linear(m, rows, int(kn[0]), int(kn[1]), dtype_bytes=dtype_bytes) for kn in linears
+    )
+    elem_b = rows * width * dtype_bytes
+    aux_one = gather(m, elem_b) + store(m, elem_b, 256) + m.tu_start_us + 2.0 * m.core_sync_us
+    return lins + (norms + gated) * aux_one

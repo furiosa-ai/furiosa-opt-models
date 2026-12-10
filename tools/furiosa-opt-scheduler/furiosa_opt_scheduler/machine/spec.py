@@ -109,6 +109,7 @@ class Machine:
     inter_transpose_tick_us: float = 0.0077
     rmw128_us: float = 17.5
     store_launch_us: float = 0.50
+    subburst_store_us: float = 0.0419
     strided_128b_store_64k_us: float = 6.24
     strided_128b_read_64k_us: float = 0.75
     sync_us: float = 0.75

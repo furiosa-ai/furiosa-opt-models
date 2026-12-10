@@ -186,9 +186,10 @@ def emit_schedule(
     *,
     op_order: Sequence[str] | None = None,
     edge_bridges: Mapping[str, str] | None = None,
+    chips: int | None = None,
 ) -> str:
     return emit_schedule_json(
-        program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges
+        program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges, chips=chips
     )
 
 

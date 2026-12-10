@@ -194,9 +194,9 @@ def solve(program: Program, spec: SearchSpec | None = None) -> Solution:
         time_limit_s=s.time_limit_s,
     )
     verdict = verify_certificate(prog, cert, pack.pruned, m, raw_domains=pack.raw)
-    ord_, br_ = cert.op_order, cert.edge_bridges
+    ord_, br_, ch = cert.op_order, cert.edge_bridges, s.chips or max(m.chips, prog.chips_hint)
     rust = emit_generated_rust(prog, cert.chosen, pack.pruned, op_order=ord_, edge_bridges=br_)
-    sched = emit_schedule(prog, cert.chosen, pack.pruned, op_order=ord_, edge_bridges=br_)
+    sched = emit_schedule(prog, cert.chosen, pack.pruned, op_order=ord_, edge_bridges=br_, chips=ch)
     tbl = emit_contraction_table(prog, cert.chosen, pack.pruned)
     lb, ub = cert.lower_bound_us, cert.upper_bound_us
     return Solution(prog.name, cert.chosen, lb, ub, cert, verdict, rust, tbl, sched)

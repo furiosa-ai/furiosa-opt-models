@@ -294,6 +294,73 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).total_us
             ),
         )
+    if law == "strided_sram_to_dram_store":
+        return eval_interval(
+            m,
+            lambda x: laws.strided_sram_to_dram_store(
+                x,
+                int(params["total_bytes"]),
+                int(params["burst_bytes"]),
+                active_slices=int(params.get("active_slices", 128)),
+                aligned_256b=bool(params["aligned_256b"]) if "aligned_256b" in params else None,
+                repack_us=float(params.get("repack_us", 0.0)),
+                static_us=float(params.get("static_us", 0.0)),
+            ),
+        )
+    if law == "hbm_leaf_linear":
+        return eval_interval(
+            m,
+            lambda x: laws.hbm_leaf_linear(
+                x,
+                int(params["rows"]),
+                int(params["k"]),
+                int(params["n"]),
+                dtype_bytes=int(params.get("dtype_bytes", 2)),
+            ),
+        )
+    if law == "unaligned_dram_to_sram_read":
+        return eval_interval(
+            m,
+            lambda x: laws.unaligned_dram_to_sram_read(
+                x,
+                int(params["total_bytes"]),
+                int(params["burst_bytes"]),
+                aligned_256b=bool(params["aligned_256b"]) if "aligned_256b" in params else None,
+                static_us=float(params.get("static_us", 0.0)),
+            ),
+        )
+    if law == "pcie_dram_to_dram_gather":
+        return eval_interval(
+            m,
+            lambda x: laws.pcie_dram_to_dram_gather_us(
+                x,
+                int(params["remote_bytes_per_chip"]),
+                static_us=float(params.get("static_us", 0.0)),
+            ),
+        )
+    if law == "sub_window_compatibility_stall":
+        return eval_interval(
+            m,
+            lambda x: laws.sub_window_compatibility_stall_us(
+                x,
+                "calculate_no_ve"
+                if str(params["main_phase"]) == "calculate_no_ve"
+                else "multiply_with_ve",
+                "ve_pointwise" if str(params["sub_op"]) == "ve_pointwise" else "transpose_switch",
+                float(params["main_us"]),
+                float(params["sub_us"]),
+            ),
+        )
+    if law == "binary_tail_pack":
+        return eval_interval(
+            m,
+            lambda x: laws.binary_tail_pack_us(
+                x,
+                int(params["bulk_bytes"]),
+                int(params["active_binary_tails"]),
+                int(params.get("skipped_tail_checks", 0)),
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -519,7 +586,101 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).total_us
             ),
         )
+    if law == "hbm_leaf_chain_source_order":
+        return eval_interval(
+            m,
+            lambda x: laws.hbm_leaf_chain(
+                x,
+                int(params["rows"]),
+                int(params["width"]),
+                params["linears"],
+                norms=int(params.get("norms", 0)),
+                gated=int(params.get("gated_pointwise", 0)),
+            ),
+        )
+    if law == "rlir_static_loop_and_strided_store":
+        passes = sum(int(t) for t in params["static_loop_trips"])
+        b_pass = int(params["strided_store_bytes_per_pass"])
+        burst_b = int(params["strided_store_burst_bytes"])
+        chips = int(params.get("chips", 4))
+        rows, width = int(params["rows"]), int(params["width"])
+        lins = ((width, 6144), (6144, width), (width, width // 2), (width // 4, width))
+
+        def block_fn(x: Machine) -> float:
+            comp = laws.hbm_leaf_chain(x, rows, width, lins, norms=1, gated=1)
+            st = passes * laws.strided_sram_to_dram_store(x, b_pass, burst_b, 128)
+            coll = passes * (
+                laws.gather(x, b_pass)
+                + 2.0 * x.multi_chip_sync_us
+                + x.multi_chip_once_us
+                + x.slice_tile_copy_us
+            )
+            cross = laws.pcie_pair(x, b_pass * chips) + x.multi_chip_once_us
+            return comp + st + coll + cross
+
+        return eval_interval(m, block_fn)
+    if law == "hbm_leaf_chain_plus_wide_collectives":
+        return eval_interval(m, lambda x: _eval_wide_collective_block(x, params))
+    if law == "rolled_loop_parity_penalty":
+        return eval_interval(
+            m,
+            lambda x: laws.rolled_loop_parity_penalty_us(
+                x,
+                int(params["rolled_trips"]),
+                int(params["unroll_factor"]),
+                float(params["tail_dma_collision_us"]),
+                units=int(params.get("units", 1)),
+                extra_unit_stall_us=float(params.get("extra_unit_stall_us", 0.0)),
+                base_us=float(params.get("base_us", 0.0)),
+            ),
+        )
+    if law == "slab_prefetch_hol_stall":
+        return eval_interval(
+            m,
+            lambda x: laws.slab_prefetch_hol_stall_us(
+                x,
+                float(params["prefetch_dma_us"]),
+                int(params["chunks"]),
+                float(params["block_input_dma_us"]),
+                float(params["block_store_dma_us"]),
+                float(params["contraction_us"]),
+                int(params["interior_passes"]),
+                base_us=float(params.get("base_us", 0.0)),
+            ),
+        )
     raise AssertionError(f"unknown window law: {law}")
+
+
+def _eval_wide_collective_block(x: Machine, params: Mapping[str, Any]) -> float:
+    wt = sum(
+        laws.unaligned_dram_to_sram_read(
+            x, int(r[0]), int(r[1]), aligned_256b=False, static_us=float(r[2])
+        )
+        for r in params["wt_loads"]
+    )
+    act = float(params["linear_act_loads_us"]) * (1.005 / x.gather_tbps)
+    main = float(params["linear_main_us"]) * ((16_000_000.0 / 0.97) / x.macs_per_pe_us)
+    aligned = bool(params.get("aligned_256b", True))
+    st = float(params.get("repack_us", 0.0)) * (x.sync_us / 0.75) + sum(
+        laws.strided_sram_to_dram_store(
+            x, int(s[0]), int(s[1]), active_slices=int(s[2]), aligned_256b=aligned
+        )
+        for s in params["burst_stores"]
+    )
+    ar_alg = (
+        "rs_ag"
+        if str(params.get("allreduce_algorithm", "rs_ag")) == "rs_ag"
+        else "recursive_doubling"
+    )
+    ar = laws.pcie_allreduce_algorithm_us(
+        x, int(params["allreduce_wire_bytes"]), algorithm=ar_alg, chips=int(params.get("chips", 4))
+    )
+    rs = (
+        laws.pcie_dram_to_dram_gather_us(x, int(params["reducescatter_bytes"]))
+        + x.multi_chip_sync_us
+    )
+    sync = 8.0 * x.core_sync_us + 4.0 * x.sync_us
+    return wt + act + main + st + ar + rs + sync
 
 
 def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> float:
@@ -987,6 +1148,80 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             sites=int(params.get("sites", 1)),
             base_us=float(params.get("base_us", 0.0)),
         ).total_us
+    if law == "strided_sram_to_dram_store":
+        return laws.strided_sram_to_dram_store(
+            m,
+            int(params["total_bytes"]),
+            int(params["burst_bytes"]),
+            active_slices=int(params.get("active_slices", 128)),
+            aligned_256b=bool(params["aligned_256b"]) if "aligned_256b" in params else None,
+            repack_us=float(params.get("repack_us", 0.0)),
+            static_us=float(params.get("static_us", 0.0)),
+        )
+    if law == "strided_sram_to_dram_store_4linears":
+        aligned = bool(params.get("aligned_256b", True))
+        return float(params.get("repack_us", 0.0)) * (m.sync_us / 0.75) + sum(
+            laws.strided_sram_to_dram_store(
+                m, int(s[0]), int(s[1]), active_slices=int(s[2]), aligned_256b=aligned
+            )
+            for s in params["stores"]
+        )
+    if law == "pcie_allreduce_algorithm":
+        alg = "rs_ag" if str(params["algorithm"]) == "rs_ag" else "recursive_doubling"
+        return laws.pcie_allreduce_algorithm_us(
+            m, int(params["wire_bytes_per_chip"]), algorithm=alg, chips=int(params.get("chips", 4))
+        )
+    if law == "hbm_leaf_chain_plus_wide_collectives":
+        return _eval_wide_collective_block(m, params)
+    if law == "rolled_loop_parity_penalty":
+        return laws.rolled_loop_parity_penalty_us(
+            m,
+            int(params["rolled_trips"]),
+            int(params["unroll_factor"]),
+            float(params["tail_dma_collision_us"]),
+            units=int(params.get("units", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        )
+    if law == "sub_window_compatibility_stall":
+        c_ph = (
+            "calculate_no_ve"
+            if str(params["clear_under"]) == "calculate_no_ve"
+            else "multiply_with_ve"
+        )
+        v_ph = (
+            "calculate_no_ve"
+            if str(params["visible_under"]) == "calculate_no_ve"
+            else "multiply_with_ve"
+        )
+        return laws.sub_window_compatibility_stall_us(
+            m, c_ph, "ve_pointwise", 16.94, 0.51
+        ) + laws.sub_window_compatibility_stall_us(m, v_ph, "transpose_switch", 18.21, 1.38)
+    if law == "binary_tail_pack":
+        return laws.binary_tail_pack_us(
+            m,
+            int(params["bulk_bytes"]),
+            int(params["active_binary_tails"]),
+            int(params.get("skipped_tail_checks", 0)),
+        )
+    if law == "main_sub_trf_overlap":
+        return laws.main_sub_trf_overlap_us(
+            m,
+            float(params["main_us"]),
+            float(params["sub_trf_write_us"]),
+            groups=int(params.get("blocks", 1)),
+            passes=int(params.get("passes", 1)),
+            loop_carried_trf_fill=bool(params["loop_carried_trf_fill"]),
+        ).wall_us
+    if law == "slab_prefetch_hol_stall":
+        return laws.slab_prefetch_hol_stall_us(
+            m,
+            float(params["prefetch_dma_us"]),
+            int(params["chunks"]),
+            float(params["block_input_dma_us"]),
+            float(params["block_store_dma_us"]),
+            float(params["contraction_us"]),
+            int(params["interior_passes"]),
+        )
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -1166,12 +1401,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 36 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 35
+    assert len(spans) == 49 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 40
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 74
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 83
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

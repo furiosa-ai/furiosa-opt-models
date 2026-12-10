@@ -29,12 +29,18 @@ from .decode_laws import (
 )
 from .dma_laws import (
     SwitchFanout as SwitchFanout,
+    binary_tail_pack_us as binary_tail_pack_us,
     broadcast as broadcast,
     burst as burst,
     gather as gather,
+    hbm_leaf_chain as hbm_leaf_chain,
+    hbm_leaf_linear as hbm_leaf_linear,
     inter_transpose as inter_transpose,
+    pe_dm_write_floor_us as pe_dm_write_floor_us,
     store as store,
+    strided_sram_to_dram_store as strided_sram_to_dram_store,
     transpose as transpose,
+    unaligned_dram_to_sram_read as unaligned_dram_to_sram_read,
 )
 from .engine_laws import (
     EngineTransferCost as EngineTransferCost,
@@ -60,6 +66,9 @@ from .fifo_laws import (
     CollectiveEngineOverlap as CollectiveEngineOverlap,
     GatherFifoWindow as GatherFifoWindow,
     RuntimeIfDrain as RuntimeIfDrain,
+    pcie_allreduce_algorithm_us as pcie_allreduce_algorithm_us,
+    pcie_dram_to_dram_gather_us as pcie_dram_to_dram_gather_us,
+    slab_prefetch_hol_stall_us as slab_prefetch_hol_stall_us,
 )
 from .gather_laws import (
     AttendDmaCost as AttendDmaCost,
@@ -126,6 +135,7 @@ from .pipeline_laws import (
     short_kernel_cold_entry_floor_us as short_kernel_cold_entry_floor_us,
     sotrf_trf_hazard as sotrf_trf_hazard,
     sto_trf as sto_trf,
+    sub_window_compatibility_stall_us as sub_window_compatibility_stall_us,
     switch_broadcast_overlap_us as switch_broadcast_overlap_us,
     ve_stage_rank as ve_stage_rank,
 )
@@ -140,6 +150,7 @@ from .step_laws import (
     collective_split_us as collective_split_us,
     microbatch_branch_barrier_cost as microbatch_branch_barrier_cost,
     rolled_chunk_prefix_cost as rolled_chunk_prefix_cost,
+    rolled_loop_parity_penalty_us as rolled_loop_parity_penalty_us,
     tiled_tdma_pipeline_us as tiled_tdma_pipeline_us,
 )
 from .tile_laws import (

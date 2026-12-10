@@ -6,7 +6,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import assert_never
+from typing import Literal, assert_never
 
 from .link_laws import require_nonneg
 from .spec import Machine
@@ -221,3 +221,59 @@ class CollectiveEngineOverlap:
 
     def cost(self, m: Machine) -> float:
         return self.evaluate(m).wall_us
+
+
+def pcie_dram_to_dram_gather_us(
+    m: Machine, remote_bytes_per_chip: int, *, static_us: float = 0.0
+) -> float:
+    """Price 256-B aligned dram->dram PCIe gather over the upstream link."""
+    require_nonneg(remote_bytes_per_chip, static_us)
+    if remote_bytes_per_chip == 0:
+        return 0.0
+    return max(static_us, m.store_launch_us + remote_bytes_per_chip / (m.pcie_upstream_gbps * 1e3))
+
+
+def pcie_allreduce_algorithm_us(
+    m: Machine,
+    wire_bytes_per_chip: int,
+    *,
+    algorithm: Literal["rs_ag", "recursive_doubling"] = "rs_ag",
+    chips: int = 4,
+) -> float:
+    """Compare multi-chip BF16 ReduceScatter+AllGather vs FP32 recursive doubling."""
+    require_nonneg(wire_bytes_per_chip, chips - 1)
+    if wire_bytes_per_chip == 0 or chips < 2:
+        return 0.0
+    if algorithm == "rs_ag":
+        wire = 2.0 * pcie_dram_to_dram_gather_us(m, wire_bytes_per_chip // 2)
+        return wire + m.multi_chip_sync_us + m.multi_chip_once_us + m.core_sync_us
+    if algorithm == "recursive_doubling":
+        wire = (wire_bytes_per_chip / 1_048_576.0) * m.tdma_shuffle_us_per_mib
+        return wire + 2.0 * m.multi_chip_sync_us + m.multi_chip_once_us
+    assert_never(algorithm)
+
+
+def slab_prefetch_hol_stall_us(
+    m: Machine,
+    prefetch_dma_us: float,
+    chunks: int,
+    block_input_dma_us: float,
+    block_store_dma_us: float,
+    contraction_us: float,
+    interior_passes: int,
+    *,
+    base_us: float = 0.0,
+) -> float:
+    """Price in-order TDMA head-of-line blocking when a slab prefetch chunk delays block store."""
+    require_nonneg(
+        prefetch_dma_us,
+        chunks - 1,
+        block_input_dma_us,
+        block_store_dma_us,
+        contraction_us,
+        interior_passes,
+        base_us,
+    )
+    scale = 1.005 / m.gather_tbps
+    queued = (prefetch_dma_us / chunks + block_input_dma_us + block_store_dma_us) * scale
+    return base_us + interior_passes * chunks * max(0.0, queued - contraction_us)

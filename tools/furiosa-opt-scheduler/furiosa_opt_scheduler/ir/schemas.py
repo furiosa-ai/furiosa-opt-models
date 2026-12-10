@@ -2,13 +2,40 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Callable
 from dataclasses import asdict
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import program as pr
+
+SRC0_RE = re.compile(r"src0:\s*\[([^\]]+)\]")
+DESC_TERM_RE = re.compile(r"=(\d+):(\d+)")
+SRAM_CHIP0_RE = re.compile(r"Sram\(chip=0,")
+SRAM_ANY_RE = re.compile(r"Sram\(")
+
+
+class StridedStoreGeom(NamedTuple):
+    total_bytes: int
+    burst_bytes: int
+    active_slices: int
+
+
+def strided_store_geom(detail: str) -> StridedStoreGeom | None:
+    if "sram -> dram" not in detail.lower():
+        return None
+    m = SRC0_RE.search(detail)
+    if not m or not (terms := DESC_TERM_RE.findall(m.group(1))):
+        return None
+    burst_b = int(terms[-1][1])
+    if burst_b <= 0 or burst_b >= 64:
+        return None
+    per_pe = math.prod((int(cnt) for cnt, _ in terms), start=1)
+    n_pe = max(1, len(SRAM_CHIP0_RE.findall(detail)) or len(SRAM_ANY_RE.findall(detail)))
+    return StridedStoreGeom(per_pe * n_pe * burst_b, burst_b, min(512, n_pe * 64))
 
 
 class VisaDeviceIn(BaseModel):
@@ -75,6 +102,7 @@ class RlirCmdIn(BaseModel):
     source: str | list[Any] | None = None
     detail: str = ""
     waiter: int | str | list[Any] | None = None
+    trips: dict[str, Any] | None = None
 
     def normalized_source(self) -> tuple[str, ...]:
         rs = self.source or ()
@@ -83,6 +111,14 @@ class RlirCmdIn(BaseModel):
     def normalized_waiter(self) -> tuple[str, ...]:
         rw = self.waiter if self.waiter is not None else ()
         return (str(rw),) if isinstance(rw, (int, str)) else tuple(str(x) for x in rw)
+
+    def parsed_trips(self) -> float | None:
+        if self.kind.lower() != "loop" or self.trips is None:
+            return None
+        lim = self.trips.get("limit")
+        if self.trips.get("dynamic") is None and isinstance(lim, int) and lim > 0:
+            return float(lim)
+        return 1.0
 
     def to_fields(self, idx: int, extract_src: Callable[[str], tuple[str, ...]]) -> dict[str, Any]:
         return dict(
@@ -101,6 +137,7 @@ class RlirCmdIn(BaseModel):
             source=self.normalized_source() or extract_src(self.detail),
             detail=self.detail,
             waiter=self.normalized_waiter(),
+            static_trips=self.parsed_trips(),
         )
 
 

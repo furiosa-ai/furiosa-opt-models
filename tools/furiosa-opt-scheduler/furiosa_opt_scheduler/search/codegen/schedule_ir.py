@@ -158,10 +158,15 @@ def collect_level_cuts(templates: Sequence[ir.ShapeTemplate], level: str) -> lis
 
 
 def mapping_spec(
-    tpl: ir.ShapeTemplate, tile_rows: int, ts: ir.TensorSpec | None = None
+    tpl: ir.ShapeTemplate,
+    tile_rows: int,
+    ts: ir.TensorSpec | None = None,
+    *,
+    chips: int = 1,
 ) -> ScheduleMapping:
     seq = max(1, math.prod((c.factor for c in collect_level_cuts((tpl,), "time")), start=1))
-    chip = max(1, math.prod((c.factor for c in collect_level_cuts((tpl,), "chip")), start=1))
+    chip_cuts = collect_level_cuts((tpl,), "chip")
+    chip = max(1, math.prod((c.factor for c in chip_cuts), start=1)) if chip_cuts else max(1, chips)
     if tpl.space == ir.Space.HBM:
         cluster, sl, pfx = 1, 1, "Hbm"
     else:
@@ -203,9 +208,9 @@ def mapping_spec(
 
 
 def resolve_transfer(
-    raw: str | None, src: ScheduleMapping, dst: ScheduleMapping
+    raw: str | None, src: ScheduleMapping, dst: ScheduleMapping, *, pdma: bool = False
 ) -> ScheduleTransfer:
-    if src.chip != dst.chip:
+    if pdma or src.chip != dst.chip:
         return "Pdma"
     if raw is not None:
         key = raw.strip().lower().replace("_", "").replace("-", "")
@@ -268,11 +273,12 @@ def build_schedule_ir(
     *,
     op_order: Sequence[str] | None = None,
     edge_bridges: Mapping[str, str] | None = None,
+    chips: int | None = None,
 ) -> ScheduleIr:
     from .schedule_lower import SpecLowerer
 
     return SpecLowerer(
-        program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges
+        program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges, chips=chips
     ).build()
 
 
@@ -283,7 +289,8 @@ def emit_schedule_json(
     *,
     op_order: Sequence[str] | None = None,
     edge_bridges: Mapping[str, str] | None = None,
+    chips: int | None = None,
 ) -> str:
     return build_schedule_ir(
-        program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges
+        program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges, chips=chips
     ).model_dump_json(indent=2, exclude_none=True)

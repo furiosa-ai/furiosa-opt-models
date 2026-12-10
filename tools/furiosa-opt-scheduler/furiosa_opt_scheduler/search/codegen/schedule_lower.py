@@ -11,14 +11,16 @@ from . import schedule_ir as si
 
 def op_context_and_quant(op: ir.Op, cand: CutCandidate) -> si.OpMethod:
     engs = {s.engine for s in cand.steps}
-    ctx: si.ScheduleContext = "Main"
-    if ir.Engine.MAIN not in engs:
-        if ir.Engine.SUB in engs:
-            ctx = "Sub"
-        elif ir.Engine.COLLECTIVE in engs or op.role == ir.OpRole.PCIE:
-            ctx = "Pdma"
-        elif ir.Engine.DMA in engs:
-            ctx = "Tdma"
+    if op.role == ir.OpRole.PCIE:
+        ctx: si.ScheduleContext = "Pdma"
+    elif ir.Engine.MAIN in engs:
+        ctx = "Main"
+    elif ir.Engine.SUB in engs:
+        ctx = "Sub"
+    elif ir.Engine.COLLECTIVE in engs:
+        ctx = "Pdma"
+    else:
+        ctx = "Tdma" if ir.Engine.DMA in engs else "Main"
     ref = cand.in_cuts[1] if len(cand.in_cuts) >= 2 else (cand.in_cuts[0] if cand.in_cuts else None)
     dt, sh = ref.dtype.lower().strip() if ref else "bf16", op.shape
     quant: si.ScheduleQuant = "Bf16"
@@ -38,8 +40,10 @@ class SpecLowerer:
         *,
         op_order: Sequence[str] | None = None,
         edge_bridges: Mapping[str, str] | None = None,
+        chips: int | None = None,
     ) -> None:
         self.program, self.chosen = program, chosen
+        self.chips = max(1, chips if chips is not None else program.chips_hint)
         self.by_op = {nm: {c.name: c for c in cs} for nm, cs in domains.items()}
         self.rank = {nm: i for i, nm in enumerate(op_order or ())}
         self.bridges = edge_bridges or {}
@@ -50,7 +54,10 @@ class SpecLowerer:
         self.top_outs = set(program.outputs)
         self.scoped = False
 
-    def intern(self, spec: si.ScheduleMapping) -> si.ScheduleMapping:
+    def map_spec(
+        self, tpl: ir.ShapeTemplate, tile_rows: int, ts: ir.TensorSpec | None = None
+    ) -> si.ScheduleMapping:
+        spec = si.mapping_spec(tpl, tile_rows, ts, chips=self.chips)
         return self.mappings.setdefault(spec.name, spec)
 
     def fresh(self, raw: str, fallback: str, *, unused: bool = False) -> str:
@@ -70,17 +77,19 @@ class SpecLowerer:
         tr = max(1, cand.tile_rows)
         out_tpl = cand.out_cuts[0] if cand.out_cuts else ir.ShapeTemplate(ir.Space.DM)
         out_ts = self.program.tensors.get(op.outputs[0]) if op.outputs else None
-        out_m = self.intern(si.mapping_spec(out_tpl, tr, out_ts))
+        out_m = self.map_spec(out_tpl, tr, out_ts)
+        ctx, quant = op_context_and_quant(op, cand)
+        pdma = op.role == ir.OpRole.PCIE or ctx == "Pdma"
         stmts: list[si.ScheduleStmt] = []
         args: list[str] = []
         for port, vid in enumerate(op.inputs):
             src_var = env_name.get(vid, f"v_{vid}")
             in_tpl = cand.in_cuts[port] if port < len(cand.in_cuts) else out_tpl
-            dst_m = self.intern(si.mapping_spec(in_tpl, tr, self.program.tensors.get(vid)))
+            dst_m = self.map_spec(in_tpl, tr, self.program.tensors.get(vid))
             src_m = env_map.get(vid)
             raw_b = self.bridges.get(f"{op.name}:{port}")
-            xfer = si.resolve_transfer(raw_b, src_m, dst_m) if src_m is not None else "Noop"
-            if src_m is not None and (src_m.name != dst_m.name or xfer != "Noop"):
+            xfer = si.resolve_transfer(raw_b, src_m, dst_m, pdma=pdma) if src_m else "Noop"
+            if src_m is not None and (src_m.name != dst_m.name or pdma or xfer != "Noop"):
                 cvar = self.fresh(f"{op.name}_in{port}", "conv")
                 stmts.append(
                     si.ConvertStmt(
@@ -94,10 +103,7 @@ class SpecLowerer:
                 args.append(cvar)
             else:
                 args.append(src_var)
-        ctx, quant = op_context_and_quant(op, cand)
-        op_xfer: si.ScheduleTransfer = (
-            "Tdma" if ctx == "Tdma" else ("Pdma" if ctx == "Pdma" else "Noop")
-        )
+        op_xfer: si.ScheduleTransfer = "Pdma" if pdma else ("Tdma" if ctx == "Tdma" else "Noop")
         live = self.used_vids if self.scoped else (self.used_vids | self.top_outs)
         bind = self.fresh(op.name, "op", unused=not any(v in live for v in op.outputs))
         st_expr = "&mut *state" if op.role in (ir.OpRole.ATTEND, ir.OpRole.WY) else "&mut ()"
@@ -114,11 +120,7 @@ class SpecLowerer:
         )
         for port, vid in enumerate(op.outputs):
             ot = cand.out_cuts[port] if port < len(cand.out_cuts) else None
-            pm = (
-                out_m
-                if ot is None
-                else self.intern(si.mapping_spec(ot, tr, self.program.tensors.get(vid)))
-            )
+            pm = out_m if ot is None else self.map_spec(ot, tr, self.program.tensors.get(vid))
             env_name[vid], env_map[vid] = (bind if len(op.outputs) == 1 else f"{bind}.{port}"), pm
         return stmts
 
@@ -237,7 +239,7 @@ class SpecLowerer:
                     ts.space, ts.dtype, tuple(ts.axes.items()), nbytes_override=ts.nbytes or None
                 )
             )
-            pm = self.intern(si.mapping_spec(tpl, infer_rows(ts), ts))
+            pm = self.map_spec(tpl, infer_rows(ts), ts)
             raw = ts.name if ts is not None else f"in_{vid}"
             p_name = self.fresh(raw, f"in_{vid}", unused=vid not in self.used_vids)
             dt = ts.dtype.lower() if ts is not None else "bf16"

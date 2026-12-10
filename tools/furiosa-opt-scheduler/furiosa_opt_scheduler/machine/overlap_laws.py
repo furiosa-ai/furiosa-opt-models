@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Literal, NamedTuple, assert_never
 
 from .link_laws import require_nonneg
@@ -99,9 +100,20 @@ def main_sub_trf_overlap_us(
     disjoint_trf_halves: bool = True,
     main_before_sub: bool = True,
     groups: int = 1,
+    passes: int = 1,
+    loop_carried_trf_fill: bool | None = None,
 ) -> MainSubTrfOverlap:
     """Overlap Main TRF-half reads with disjoint Sub ToTrf writes + VRF scale loads."""
-    require_nonneg(main_us, sub_trf_write_us, sub_vrf_scale_us, groups - 1)
+    require_nonneg(main_us, sub_trf_write_us, sub_vrf_scale_us, groups - 1, passes - 1)
+    if loop_carried_trf_fill is not None:
+        fill = sub_trf_write_us * (m.sync_us / 0.75)
+        exp_blk = 1 if (loop_carried_trf_fill and disjoint_trf_halves) else math.ceil(groups / 2)
+        opt = passes * (groups * main_us + fill)
+        wall = passes * (groups * main_us + exp_blk * fill)
+        hid = passes * max(0, groups - exp_blk) * min(main_us, fill)
+        return MainSubTrfOverlap(
+            wall, opt, hid, max(0.0, wall - opt), not disjoint_trf_halves, loop_carried_trf_fill
+        )
     sub_tot = sub_trf_write_us + sub_vrf_scale_us
     if disjoint_trf_halves:
         opt_g = max(main_us, sub_tot)

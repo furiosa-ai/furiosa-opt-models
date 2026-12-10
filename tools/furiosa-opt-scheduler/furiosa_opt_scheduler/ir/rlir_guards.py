@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections import defaultdict
 from collections.abc import Sequence
@@ -237,6 +238,42 @@ def extract_sources(detail: str) -> tuple[str, ...]:
 def static_trip(detail: str) -> float:
     m = LOOP_TRIP_RE.search(detail)
     return float(int(m.group(1))) if m and int(m.group(1)) > 0 else 1.0
+
+
+def loop_trip_map(commands: Sequence[RlirCommand], *, has_overrides: bool) -> dict[str, float]:
+    loops: dict[str, float] = {}
+    for c in commands:
+        if c.kind.lower() != "loop":
+            continue
+        if c.static_trips is not None:
+            tr = c.static_trips
+        elif "dynamic_limit: Some" in c.detail:
+            tr = 1.0
+        elif "dynamic_limit: None" in c.detail or not has_overrides:
+            tr = static_trip(c.detail)
+        else:
+            tr = 1.0
+        if tr > 1.0:
+            loops[f"{c.path}/"] = tr
+    if not loops:
+        return {c.path: 1.0 for c in commands}
+    return {
+        c.path: math.prod((t for pfx, t in loops.items() if c.path.startswith(pfx)), start=1.0)
+        for c in commands
+    }
+
+
+def paired_sfr_paths(commands: Sequence[RlirCommand]) -> frozenset[str]:
+    ren = {
+        (c.path.rsplit("/", 1)[0], c.context, c.begin, c.end)
+        for c in commands
+        if c.kind == "RenegadeCommand"
+    }
+    return frozenset(
+        c.path
+        for c in commands
+        if c.kind == "LoadSfr" and (c.path.rsplit("/", 1)[0], c.context, c.begin, c.end) in ren
+    )
 
 
 def command_hay(name: str, source: tuple[str, ...], detail: str) -> str:

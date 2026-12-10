@@ -551,3 +551,99 @@ def test_cli_solve_emit_schedule_contractions_visa_and_rlir_exact(
     assert exact_out["exact_upper_bound_us"] >= exact_out["exact_lower_bound_us"]
     assert exact_out["exact_verified"] is True
     assert exact_out["exact_status"] in ("proven_optimal", "valid_gap")
+
+
+def test_multichip_schedule_ir_chips_hbm_and_pdma(tmp_path: Path) -> None:
+    """Multi-chip PCIE lowering propagates chip=4, clamps HBM cluster/slice=1, and forces Pdma."""
+    import shutil
+
+    from furiosa_opt_scheduler import api
+    from furiosa_opt_scheduler.ir.program import AxisCut, ShapeTemplate
+    from furiosa_opt_scheduler.search.codegen.schedule_ir import (
+        ConvertStmt,
+        RunStmt,
+        mapping_spec,
+        resolve_transfer,
+    )
+
+    hbm_tpl = ShapeTemplate(Space.HBM, "bf16", (("Rows", 128), ("Hidden", 1024)), active_slices=512)
+    hbm_m = mapping_spec(hbm_tpl, 64, chips=4)
+    assert (hbm_m.chip, hbm_m.cluster, hbm_m.slice) == ("4", "1", "1")
+    explicit_chip = ShapeTemplate(
+        Space.DM,
+        "bf16",
+        (("Rows", 128), ("Hidden", 1024)),
+        cuts=(AxisCut("Hidden", 2, "chip"),),
+    )
+    assert mapping_spec(explicit_chip, 64, chips=4).chip == "2"
+
+    dm_tpl = ShapeTemplate(Space.DM, "bf16", (("Rows", 128), ("N", 1024)))
+    dm_m = mapping_spec(dm_tpl, 64, chips=4)
+    assert resolve_transfer(None, dm_m, dm_m, pdma=True) == "Pdma"
+    assert resolve_transfer("switch_sub", dm_m, dm_m, pdma=True) == "Pdma"
+
+    sh = ContractionShape(128, 1024, 1024)
+    ts = {
+        0: TensorSpec(
+            0, "x", Space.HBM, "bf16", FrozenMapping({"Rows": 128, "K": 1024}), 128 * 1024 * 2
+        ),
+        1: TensorSpec(
+            1,
+            "w",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"K": 1024, "N": 1024}),
+            1024 * 1024 * 2,
+            weight_bytes=1024 * 1024 * 2,
+        ),
+        2: TensorSpec(
+            2,
+            "mid",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"Rows": 128, "N": 1024}),
+            128 * 1024 * 2,
+            contraction=sh,
+        ),
+        3: TensorSpec(
+            3, "y", Space.DM, "bf16", FrozenMapping({"Rows": 128, "N": 1024}), 128 * 1024 * 2
+        ),
+    }
+    ops = (
+        Op("proj0", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh),
+        Op(
+            "allreduce0",
+            "all_reduce",
+            OpRole.PCIE,
+            (2,),
+            (3,),
+            effectful=True,
+            attrs=FrozenMapping({"collective": "all_reduce"}),
+        ),
+    )
+    prog = Program("tp4_pcie", (0, 1), (3,), ops, FrozenMapping(ts), chips_hint=4)
+
+    for search_spec in (None, SearchSpec(chips=4)):
+        sol = solve(prog, search_spec)
+        assert sol.verdict.verified
+        spec = api.parse_schedule_json(sol.schedule_json)
+        assert spec.mappings and all(m.chip == "4" for m in spec.mappings)
+        assert any(m.cluster == "1" and m.slice == "1" for m in spec.mappings)
+
+        runs = {s.path: s for s in spec.stmts if isinstance(s, RunStmt)}
+        ar_run = runs["allreduce0"]
+        assert ar_run.context == "Pdma" and ar_run.transfer == "Pdma"
+        ar_convs = [s for s in spec.stmts if isinstance(s, ConvertStmt) and s.bind in ar_run.args]
+        assert ar_convs and all(c.transfer == "Pdma" for c in ar_convs)
+
+    core_bin = (
+        shutil.which("furiosa-opt-core") or "/root/ys/wt/s24-loc-diet/target/debug/furiosa-opt-core"
+    )
+    if Path(core_bin).is_file():
+        sol = solve(prog, SearchSpec(chips=4))
+        spec = api.parse_schedule_json(sol.schedule_json)
+        rs = api.emit_rust_via_core_cli(spec, core_cli=core_bin)
+        assert "type Chip = m![4];" in rs
+        assert "type Chip = m![1];" not in rs
+        assert "{ Context::Pdma }, { Transfer::Pdma }" in rs
+        _ = tmp_path

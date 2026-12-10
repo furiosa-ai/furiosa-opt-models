@@ -247,3 +247,29 @@ def rolled_chunk_prefix_cost(
         oh_l > 0.0,
         rec_chunk,
     )
+
+
+def rolled_loop_parity_penalty_us(
+    m: Machine,
+    rolled_trips: int,
+    unroll_factor: int,
+    tail_dma_collision_us: float,
+    units: int = 1,
+    *,
+    extra_unit_stall_us: float = 0.0,
+    base_us: float = 0.0,
+) -> float:
+    """Price remainder-loop DMA/compute collision when peeling turns an even rolled loop odd."""
+    require_nonneg(
+        rolled_trips,
+        unroll_factor - 1,
+        tail_dma_collision_us,
+        units,
+        extra_unit_stall_us,
+        base_us,
+    )
+    scale = 1.005 / m.gather_tbps
+    odd_pen = (
+        0.0 if (unroll_factor <= 1 or rolled_trips % unroll_factor == 0) else tail_dma_collision_us
+    )
+    return base_us + units * (odd_pen + extra_unit_stall_us) * scale

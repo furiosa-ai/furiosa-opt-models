@@ -10,10 +10,10 @@ from typing import Any, NamedTuple
 
 from pydantic import ValidationError
 
-from ..machine.laws import pcie_cross_pair, pcie_pair
+from ..machine.laws import pcie_cross_pair, pcie_pair, strided_sram_to_dram_store
 from ..machine.spec import Machine, format_pydantic_error
 from . import program as pr, rlir_guards as rg
-from .schemas import RlirDocIn
+from .schemas import RlirDocIn, strided_store_geom
 from .trace import TraceData
 
 PDMA_LEN_RE = re.compile(r"len:\s*(\d+)")
@@ -38,6 +38,7 @@ class RlirCommand:
     source: tuple[str, ...]
     detail: str
     waiter: tuple[str, ...] = ()
+    static_trips: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +125,8 @@ def price_rlir_command_us(m: Machine, cmd: RlirCommand) -> float:
             return max(st_us, p_us)
     if cmd.context.lower() == "main" and ("renegade" in low or "tuexec" in cmd.detail.lower()):
         return max(st_us, m.tu_start_us)
+    if "dma" in low and (gm := strided_store_geom(cmd.detail)) is not None:
+        return strided_sram_to_dram_store(m, *gm, static_us=st_us)
     imp = "coreimp" in low or "coreimp" in cmd.detail.lower()
     return min(st_us, m.core_imp_cmd_us) if imp else st_us
 
@@ -157,30 +160,26 @@ def resolve_trip_weights(
             if (hits := trace.index_hits.get(c.index, 0)) > 0:
                 matched, weights[c.path] = matched + 1, float(hits)
             else:
-                weights[c.path] = (
-                    (0.0 if rg.is_else_path(c.path) else 1.0) if trace.truncated else 0.0
-                )
+                weights[c.path] = 0.0 if (not trace.truncated or rg.is_else_path(c.path)) else 1.0
         if trace.truncated:
             warns.append(f"trace truncated (lost_hits={trace.lost_hits}); fallback on gaps")
         if matched == 0 and graph.commands:
             warns.append("trace_mismatch: 0% of trace indices matched RLIR commands")
+            lw = rg.loop_trip_map(graph.commands, has_overrides=False)
             for c in graph.commands:
-                weights[c.path] = 0.0 if rg.is_else_path(c.path) else rg.static_trip(c.detail)
+                weights[c.path] = 0.0 if rg.is_else_path(c.path) else lw[c.path]
         return TripResolution(weights, tuple(warns))
     ov = {str(k): max(0.0, float(v)) for k, v in (trip_counts or {}).items()}
     path_ov = {k: v for k, v in ov.items() if k == "root" or k.startswith("root/")}
     src_ov = {k.lower(): v for k, v in ov.items() if k not in path_ov}
-    loops = sorted(
-        (c.path for c in graph.commands if c.kind.lower() == "loop"), key=len, reverse=True
-    )
+    lw = rg.loop_trip_map(graph.commands, has_overrides=bool(ov))
+    loops = sorted((c.path for c in graph.commands if c.kind.lower() == "loop"), key=len)[::-1]
     src_sc: dict[str, set[str]] = {k: set() for k in src_ov}
     if src_ov:
         for c in graph.commands:
             if not rg.is_else_path(c.path):
-                h, sc = (
-                    rg.command_hay(c.name, c.source, c.detail),
-                    c.path.rsplit("/", 1)[0] if "/" in c.path else "root",
-                )
+                h = rg.command_hay(c.name, c.source, c.detail)
+                sc = c.path.rsplit("/", 1)[0] if "/" in c.path else "root"
                 for k in src_ov:
                     if k in h:
                         src_sc[k].add(sc)
@@ -198,7 +197,7 @@ def resolve_trip_weights(
         else:
             h = rg.command_hay(c.name, c.source, c.detail)
             hit = next((v / max(1, len(src_sc[k])) for k, v in src_ov.items() if k in h), None)
-            weights[c.path] = hit if hit is not None else rg.static_trip(c.detail)
+            weights[c.path] = hit if hit is not None else lw[c.path]
     return TripResolution(weights, ())
 
 
@@ -225,9 +224,9 @@ def audit_rlir(
             if len(clean) >= 2:
                 for mi, mem in enumerate(clean):
                     alias.setdefault(mem, (f"__excl_{gi}", f"m{mi}"))
-    root = BranchScope()
+    root, sfr_dup = BranchScope(), rg.paired_sfr_paths(graph.commands)
     for c in graph.commands:
-        if (trips := weights.get(c.path, 0.0)) <= 0.0:
+        if (trips := weights.get(c.path, 0.0)) <= 0.0 or c.path in sfr_dup:
             continue
         us = price_rlir_command_us(machine, c) * trips
         if prefix_duty is not None and rg.is_prefix_command(c.kind, c.name, c.detail):

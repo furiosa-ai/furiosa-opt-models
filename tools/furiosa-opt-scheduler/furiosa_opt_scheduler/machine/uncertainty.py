@@ -77,6 +77,7 @@ LATENCY_UNCERTAINTY_MAP: dict[str, str] = {
     "pert_index_us": "dma_rel_uncertainty",
     "rmw128_us": "dma_rel_uncertainty",
     "store_launch_us": "dma_rel_uncertainty",
+    "subburst_store_us": "dma_rel_uncertainty",
     "strided_128b_store_64k_us": "dma_rel_uncertainty",
     "strided_128b_read_64k_us": "dma_rel_uncertainty",
     "tdma_ring_contention_us_per_mib": "dma_rel_uncertainty",

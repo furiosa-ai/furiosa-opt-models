@@ -232,3 +232,21 @@ def switch_broadcast_overlap_us(
     else:
         wall = bcast_us + max(main_us, next_dma_us)
     return SwitchBroadcastOverlap(wall, opt, wall - opt, False)
+
+
+def sub_window_compatibility_stall_us(
+    m: Machine,
+    main_phase: Literal["calculate_no_ve", "multiply_with_ve"],
+    sub_op: Literal["ve_pointwise", "transpose_switch"],
+    main_us: float,
+    sub_us: float,
+    *,
+    stall_wait_us: float = 0.0,
+) -> float:
+    """Price exposed stall when Sub VE overlaps Multiply or Sub Transpose overlaps Calculate."""
+    require_nonneg(main_us, sub_us, stall_wait_us)
+    incompatible = (main_phase == "multiply_with_ve" and sub_op == "ve_pointwise") or (
+        main_phase == "calculate_no_ve" and sub_op == "transpose_switch"
+    )
+    scale = m.sync_us / 0.75
+    return (sub_us + stall_wait_us) * scale if incompatible else max(0.0, sub_us - main_us) * scale
