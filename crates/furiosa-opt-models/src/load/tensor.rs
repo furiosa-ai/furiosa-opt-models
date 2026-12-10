@@ -191,21 +191,89 @@ impl Checkpoint {
         let width = to.size();
         let (stored, layout) = (Self::stored(&S::to_value()), E::to_value());
         let ordered = Mapping::from_terms(stored.iter().map(|axis| axis.to_term()));
-        let image = match layout.normalize() == ordered.normalize() {
+        let norm_layout = layout.normalize();
+        let image = match norm_layout == ordered.normalize() {
             true => data,
-            false => {
-                let mut image = vec![0; layout.size() * width];
-                let cells = layout.iter(&stored, &Index::new(), true).enumerate();
-                for (cell, at) in cells.filter_map(|(cell, at)| Some((cell, at?))) {
-                    image[cell * width..][..width].copy_from_slice(&data[at * width..][..width]);
-                }
-                image
-            }
+            false => Self::repack(&norm_layout, &stored, &data, width),
         };
         HostTensor::try_from(HostBuffer::from_vec(image)).map_err(|error| LoadError::InvalidData {
             name: name.into(),
             reason: error.to_string(),
         })
+    }
+
+    fn repack(layout: &Mapping, stored: &[AxisTerm], data: &[u8], width: usize) -> Vec<u8> {
+        let mut image = vec![0; layout.size() * width];
+        if let Some((outer, run)) = Self::contiguous_run(layout, stored) {
+            let chunk_bytes = run * width;
+            let last_size = stored
+                .last()
+                .expect("contiguous_run requires stored axis")
+                .size;
+            let offsets: Vec<Option<usize>> = outer.iter(stored, &Index::new(), true).collect();
+            let valid_all = offsets
+                .iter()
+                .all(|at| at.is_none_or(|a| (a % last_size) + run <= last_size));
+            if valid_all {
+                let copy_range = |dst: &mut [u8], offs: &[Option<usize>]| {
+                    for (slot, at) in dst.chunks_exact_mut(chunk_bytes).zip(offs) {
+                        if let Some(a) = at {
+                            slot.copy_from_slice(&data[a * width..][..chunk_bytes]);
+                        }
+                    }
+                };
+                if image.len() >= (4 << 20) && offsets.len() >= 64 {
+                    let threads =
+                        std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
+                    let blocks_per = offsets.len().div_ceil(threads);
+                    std::thread::scope(|scope| {
+                        for (dst, offs) in image
+                            .chunks_mut(blocks_per * chunk_bytes)
+                            .zip(offsets.chunks(blocks_per))
+                        {
+                            scope.spawn(move || copy_range(dst, offs));
+                        }
+                    });
+                } else {
+                    copy_range(&mut image, &offsets);
+                }
+                return image;
+            }
+        }
+        let cells = layout.iter(stored, &Index::new(), true).enumerate();
+        for (cell, at) in cells.filter_map(|(cell, at)| Some((cell, at?))) {
+            image[cell * width..][..width].copy_from_slice(&data[at * width..][..width]);
+        }
+        image
+    }
+
+    fn contiguous_run(layout: &Mapping, stored: &[AxisTerm]) -> Option<(Mapping, usize)> {
+        let last = stored.last()?;
+        if last.size <= 1 {
+            return None;
+        }
+        if let Ok((outer, inner)) = layout.split_at(last.size) {
+            let full = Mapping::Symbol {
+                symbol: last.symbol,
+                size: last.size,
+            };
+            if inner.has_no_padding()
+                && inner.normalize() == full.normalize()
+                && !outer.idents().contains(&last.symbol)
+            {
+                return Some((outer, last.size));
+            }
+        }
+        if let Mapping::Pair { left, right } = layout
+            && right.has_no_padding()
+            && let Mapping::Modulo { inner, modulo } = right.as_ref()
+            && *modulo > 1
+            && last.size.is_multiple_of(*modulo)
+            && matches!(inner.as_ref(), Mapping::Symbol { symbol, .. } if *symbol == last.symbol)
+        {
+            return Some((left.as_ref().clone(), *modulo));
+        }
+        None
     }
 
     /// The values of `view` as FP32, when it stores FP32, BF16 or F16 ones.
@@ -384,5 +452,32 @@ mod tests {
             matches!(short, Some(LoadError::InvalidData { .. })),
             "{short:?}"
         );
+    }
+
+    /// Contiguous-run repacking matches element-wise layout iteration bit-for-bit across full and
+    /// modulo inner runs.
+    #[test]
+    fn repack_matches_elementwise_for_full_and_modulo_runs() {
+        axes![R = 4, C = 8];
+        let width = 2;
+        let data: Vec<u8> = (0..(R::SIZE * C::SIZE * width))
+            .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
+            .collect();
+        let stored = Checkpoint::stored(&<m![R, C]>::to_value());
+        let check = |layout: Mapping| {
+            let norm = layout.normalize();
+            let fast = Checkpoint::repack(&norm, &stored, &data, width);
+            let mut slow = vec![0u8; norm.size() * width];
+            for (cell, at) in norm
+                .iter(&stored, &Index::new(), true)
+                .enumerate()
+                .filter_map(|(cell, at)| Some((cell, at?)))
+            {
+                slow[cell * width..][..width].copy_from_slice(&data[at * width..][..width]);
+            }
+            assert_eq!(fast, slow);
+        };
+        check(<m![R % 2, R / 2, C]>::to_value());
+        check(<m![C / 4, R, C % 4]>::to_value());
     }
 }

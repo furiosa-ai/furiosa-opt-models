@@ -154,9 +154,48 @@ where
 pub(crate) fn pack<In: AxisName, Out: AxisName, Chips: M>(
     host: HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>,
 ) -> HostTensor<bf16, m![{ Chips }, { Layout<In, Out> }]> {
-    let matrix = Tensor::<bf16, m![{ Chips }, { m![Out, In] }]>::from_vec(host.into_vec());
-    let packed = matrix.transpose::<m![{ Chips }, { Layout<In, Out> }]>(false);
-    HostTensor::from_vec(packed.into_vec())
+    let chunk = Chunk::<In, Out>::SIZE;
+    let parts = In::SIZE / chunk;
+    let out_blocks = Out::SIZE / 32;
+    if !Out::SIZE.is_multiple_of(32) || !In::SIZE.is_multiple_of(chunk) {
+        let matrix = Tensor::<bf16, m![{ Chips }, { m![Out, In] }]>::from_vec(host.into_vec());
+        let packed = matrix.transpose::<m![{ Chips }, { Layout<In, Out> }]>(false);
+        return HostTensor::from_vec(packed.into_vec());
+    }
+    let src = host.into_vec();
+    let total = src.len();
+    let mut dst = vec![bf16::from_bits(0); total];
+    let block_elems = parts * 32 * chunk;
+    let total_blocks = Chips::SIZE * out_blocks;
+    let copy_blocks = |dst_slice: &mut [bf16], start_block: usize| {
+        for (local_b, blk) in dst_slice.chunks_exact_mut(block_elems).enumerate() {
+            let g_blk = start_block + local_b;
+            let chip = g_blk / out_blocks;
+            let ob = g_blk % out_blocks;
+            let src_base = (chip * Out::SIZE + ob * 32) * In::SIZE;
+            for part in 0..parts {
+                let dst_part = &mut blk[part * 32 * chunk..][..32 * chunk];
+                let part_off = part * chunk;
+                for r in 0..32 {
+                    let s = src_base + r * In::SIZE + part_off;
+                    dst_part[r * chunk..][..chunk].copy_from_slice(&src[s..s + chunk]);
+                }
+            }
+        }
+    };
+    if total >= (2 << 20) && total_blocks >= 16 {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
+        let blocks_per = total_blocks.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (t, slice) in dst.chunks_mut(blocks_per * block_elems).enumerate() {
+                let start = t * blocks_per;
+                scope.spawn(move || copy_blocks(slice, start));
+            }
+        });
+    } else {
+        copy_blocks(&mut dst, 0);
+    }
+    HostTensor::from_vec(dst)
 }
 
 #[cfg(test)]
