@@ -218,9 +218,9 @@ jobs:
         env:
           REVISION: ${{ needs.compiler.outputs.revision }}
         run: >-
-          uvx --from awscli aws s3 cp /dev/null
+          uvx --from awscli aws s3 cp -
           "${CACHE_URI%/}/kernels/$REVISION/warm/rust"
-          --region "$AWS_REGION" --only-show-errors
+          --region "$AWS_REGION" --only-show-errors < /dev/null
 
       - name: Upload Rust test archive to S3
         if: inputs.suites && needs.compiler.outputs.archive-source == 's3'
@@ -324,9 +324,9 @@ jobs:
         env:
           REVISION: ${{ needs.compiler.outputs.revision }}
         run: >-
-          uvx --from awscli aws s3 cp /dev/null
+          uvx --from awscli aws s3 cp -
           "${CACHE_URI%/}/kernels/$REVISION/warm/python"
-          --region "$AWS_REGION" --only-show-errors
+          --region "$AWS_REGION" --only-show-errors < /dev/null
 
       - name: Upload wheels
         uses: actions/upload-artifact@v4
