@@ -34,6 +34,7 @@ from furiosa_opt_scheduler.ir.program import (
     TensorSpec,
 )
 from furiosa_opt_scheduler.machine import (
+    arbitration_laws as alaws,
     collective_laws as claws,
     dispatch_laws as dlaws,
     engine_laws as el,
@@ -998,6 +999,76 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).total_us
             ),
         )
+    if law == "rowdm_indm_shuffle":
+        return eval_interval(
+            m,
+            lambda x: (
+                alaws.rowdm_indm_shuffle_us(
+                    x,
+                    int(params["width"]),
+                    int(params.get("rows", 256)),
+                    source=params.get("source", "hbm_tensor"),
+                    chunk_bytes=(int(params["chunk_bytes"]) if "chunk_bytes" in params else None),
+                    passes=int(params.get("passes", 1)),
+                    projections=int(params.get("projections", 1)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).selected_us
+            ),
+        )
+    if law == "sub_live_across_tdma_step":
+        return eval_interval(
+            m,
+            lambda x: (
+                alaws.sub_live_across_tdma_us(
+                    x,
+                    float(params["tdma_fifo_us"]),
+                    float(params.get("base_tu_us", 1.21)),
+                    sub_live_across_tdma=bool(params.get("sub_live_across_tdma", True)),
+                    source_graph_order=bool(params.get("source_graph_order", True)),
+                ).step_us
+            ),
+        )
+    if law == "sub_bcast_main_vru":
+        return eval_interval(
+            m,
+            lambda x: (
+                alaws.sub_bcast_main_vru_contention_us(
+                    x,
+                    float(params["isolated_main_us"]),
+                    float(params.get("sub_bcast_us", 1.901)),
+                    overlap_fraction=float(params.get("overlap_fraction", 1.0)),
+                ).contended_main_us
+            ),
+        )
+    if law == "w8a8_small_k_exp":
+        return eval_interval(
+            m,
+            lambda x: (
+                alaws.w8a8_small_k_crossover_us(
+                    x,
+                    int(params["k"]),
+                    int(params["n"]),
+                    wave=int(params.get("wave", 8)),
+                    use_w8a8=bool(params.get("use_w8a8", True)),
+                    active_slices=int(params.get("active_slices", 512)),
+                ).selected_exp_us
+            ),
+        )
+    if law == "butterfly_compaction":
+        return eval_interval(
+            m,
+            lambda x: (
+                alaws.butterfly_compaction_us(
+                    x,
+                    int(params["rows"]),
+                    int(params.get("waves", 1)),
+                    mode=params.get("mode", "butterfly"),
+                    wave_group=int(params.get("wave_group", 8)),
+                    compute_base_us=float(params.get("compute_base_us", 0.0)),
+                    fixed_overhead_us=float(params.get("fixed_overhead_us", 0.0)),
+                ).compaction_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -1540,6 +1611,73 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     ring_depth=int(params.get("ring_depth", 3)),
                     layers=int(params.get("layers", 43)),
                     base_step_us=float(params.get("base_step_us", 99_545.0)),
+                ).total_us
+            ),
+        )
+    if law == "rowdm_indm_shuffle":
+        return eval_interval(
+            m,
+            lambda x: (
+                alaws.rowdm_indm_shuffle_us(
+                    x,
+                    int(params["width"]),
+                    int(params.get("rows", 256)),
+                    source=params.get("source", "hbm_tensor"),
+                    chunk_bytes=(int(params["chunk_bytes"]) if "chunk_bytes" in params else None),
+                    passes=int(params.get("passes", 1)),
+                    projections=int(params.get("projections", 1)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "butterfly_compaction":
+        return eval_interval(
+            m,
+            lambda x: (
+                alaws.butterfly_compaction_us(
+                    x,
+                    int(params["rows"]),
+                    int(params.get("waves", 1)),
+                    mode=params.get("mode", "butterfly"),
+                    wave_group=int(params.get("wave_group", 8)),
+                    compute_base_us=float(params.get("compute_base_us", 0.0)),
+                    fixed_overhead_us=float(params.get("fixed_overhead_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "w8a8_small_k_crossover":
+        return eval_interval(
+            m,
+            lambda x: (
+                alaws.w8a8_small_k_crossover_us(
+                    x,
+                    int(params["k"]),
+                    int(params["n"]),
+                    wave=int(params.get("wave", 8)),
+                    use_w8a8=bool(params.get("use_w8a8", True)),
+                    quant_spread_per_grp_us=float(
+                        params.get("quant_spread_per_grp_us", alaws.MID_QUANT_SPREAD_GRP_US)
+                    ),
+                    quant_overlap_us=float(params.get("quant_overlap_us", 0.0)),
+                    groups=int(params.get("groups", 32)),
+                    active_slices=int(params.get("active_slices", 512)),
+                    base_window_us=float(params.get("base_window_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "split_phase_cluster_sync":
+        return eval_interval(
+            m,
+            lambda x: (
+                alaws.split_phase_cluster_sync_us(
+                    x,
+                    float(params["skew_cluster_us"]),
+                    float(params["separation_work_us"]),
+                    barriers_per_layer=int(params.get("barriers_per_layer", 8)),
+                    sync_present=bool(params.get("sync_present", True)),
+                    tail_stall_per_layer_us=float(params.get("tail_stall_per_layer_us", 0.0)),
+                    layers=int(params.get("layers", 40)),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
                 ).total_us
             ),
         )
@@ -2772,6 +2910,87 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             layers=int(params.get("layers", 43)),
             base_step_us=float(params.get("base_step_us", 99_545.0)),
         ).total_us
+    if law == "rowdm_indm_shuffle":
+        return alaws.rowdm_indm_shuffle_us(
+            m,
+            int(params["width"]),
+            int(params.get("rows", 256)),
+            source=params.get("source", "hbm_tensor"),
+            chunk_bytes=int(params["chunk_bytes"]) if "chunk_bytes" in params else None,
+            passes=int(params.get("passes", 1)),
+            projections=int(params.get("projections", 1)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "sub_live_across_tdma_step":
+        return alaws.sub_live_across_tdma_us(
+            m,
+            float(params["tdma_fifo_us"]),
+            float(params.get("base_tu_us", 1.21)),
+            sub_live_across_tdma=bool(params.get("sub_live_across_tdma", True)),
+            source_graph_order=bool(params.get("source_graph_order", True)),
+        ).step_us
+    if law == "sub_live_across_tdma_total":
+        return alaws.sub_live_across_tdma_us(
+            m,
+            float(params["tdma_fifo_us"]),
+            float(params.get("base_tu_us", 1.21)),
+            sub_live_across_tdma=bool(params.get("sub_live_across_tdma", True)),
+            source_graph_order=bool(params.get("source_graph_order", True)),
+            groups=int(params.get("groups", 32)),
+            base_window_us=float(params.get("base_window_us", 0.0)),
+        ).total_us
+    if law == "sub_bcast_main_vru":
+        return alaws.sub_bcast_main_vru_contention_us(
+            m,
+            float(params["isolated_main_us"]),
+            float(params.get("sub_bcast_us", 1.901)),
+            overlap_fraction=float(params.get("overlap_fraction", 1.0)),
+        ).contended_main_us
+    if law == "w8a8_small_k_exp":
+        return alaws.w8a8_small_k_crossover_us(
+            m,
+            int(params["k"]),
+            int(params["n"]),
+            wave=int(params.get("wave", 8)),
+            use_w8a8=bool(params.get("use_w8a8", True)),
+            active_slices=int(params.get("active_slices", 512)),
+        ).selected_exp_us
+    if law == "w8a8_small_k_crossover":
+        return alaws.w8a8_small_k_crossover_us(
+            m,
+            int(params["k"]),
+            int(params["n"]),
+            wave=int(params.get("wave", 8)),
+            use_w8a8=bool(params.get("use_w8a8", True)),
+            quant_spread_per_grp_us=float(
+                params.get("quant_spread_per_grp_us", alaws.MID_QUANT_SPREAD_GRP_US)
+            ),
+            quant_overlap_us=float(params.get("quant_overlap_us", 0.0)),
+            groups=int(params.get("groups", 32)),
+            active_slices=int(params.get("active_slices", 512)),
+            base_window_us=float(params.get("base_window_us", 0.0)),
+        ).total_us
+    if law == "butterfly_compaction":
+        return alaws.butterfly_compaction_us(
+            m,
+            int(params["rows"]),
+            int(params.get("waves", 1)),
+            mode=params.get("mode", "butterfly"),
+            wave_group=int(params.get("wave_group", 8)),
+            compute_base_us=float(params.get("compute_base_us", 0.0)),
+            fixed_overhead_us=float(params.get("fixed_overhead_us", 0.0)),
+        ).total_us
+    if law == "split_phase_cluster_sync":
+        return alaws.split_phase_cluster_sync_us(
+            m,
+            float(params["skew_cluster_us"]),
+            float(params["separation_work_us"]),
+            barriers_per_layer=int(params.get("barriers_per_layer", 8)),
+            sync_present=bool(params.get("sync_present", True)),
+            tail_stall_per_layer_us=float(params.get("tail_stall_per_layer_us", 0.0)),
+            layers=int(params.get("layers", 40)),
+            base_step_us=float(params.get("base_step_us", 0.0)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -2951,12 +3170,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 156 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 96
+    assert len(spans) == 166 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 104
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 176
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 189
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

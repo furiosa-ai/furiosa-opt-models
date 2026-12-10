@@ -1,6 +1,7 @@
 """Layer 1: hardware specification and physics laws."""
 
 from . import (
+    arbitration_laws,
     collective_laws,
     contention_laws,
     decode_laws,
@@ -28,6 +29,7 @@ from .spec import Machine, MachineInterval
 __all__ = [
     "Machine",
     "MachineInterval",
+    "arbitration_laws",
     "collective_laws",
     "contention_laws",
     "decode_laws",
