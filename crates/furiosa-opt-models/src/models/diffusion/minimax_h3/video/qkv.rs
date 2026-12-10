@@ -249,7 +249,10 @@ mod tests {
                 (last, 0.125 + ((row % 15) as f32) * 0.25),
             ]
         };
-        assert_ne!(Rotary::<HeadWidth, Rotated>::paired(1), 1);
+        assert_ne!(
+            Rotary::<HeadWidth, Rotated>::paired(Rotated::SIZE / 2),
+            Rotated::SIZE / 2
+        );
 
         for dtype in [Dtype::F32, Dtype::F16, Dtype::BF16] {
             let width = dtype.size();

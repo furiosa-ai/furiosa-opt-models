@@ -315,7 +315,7 @@ mod tests {
                 .iter()
                 .copied()
                 .chain(original.iter().copied())
-                .collect(),
+                .collect::<Vec<_>>(),
         ))
         .into_vec()[..original.len()]
             .iter()
