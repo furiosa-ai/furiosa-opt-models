@@ -1,8 +1,8 @@
 //! Contract two gate/up weights from one input tile and store their rounded SwiGLU product.
 
 use super::live::{Projection, Slab};
-use super::{B, Hr, InDm, Ks, Nr, Offset, Passes, Result, RowBlock, Rows, Sink, Source};
-use crate::ops::vector::Silu as _;
+use super::{B, Nr, Offset, Result, Rows, Sink, Source};
+use crate::ops::swiglu::product_dm;
 use crate::tensor::live::BlockPrefix;
 use furiosa_opt_std::prelude::*;
 
@@ -21,130 +21,50 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
         Y: Sink<bf16, I, O, R, Chips, Envelope = X::Envelope, Order = Rows<I, O, R>>,
         U: AxisName,
     {
-        const { assert!(U::SIZE == RowBlock::<R>::SIZE) };
-        let blocks = work.blocks();
-        if blocks == 0 {
-            return;
-        }
-        #[unroll]
-        for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
-            let mut first: InDm<I, O, R, Chips, LE> = DmTensor::new();
-            let mut second: InDm<I, O, R, Chips, LE> = DmTensor::new();
-            rows.to_dm(device, 0, &mut first);
-            let gate_weights = self.weight.slab(device, pass);
-            let up_weights = up_weight.slab(device, pass);
-            if blocks > 1 {
-                rows.to_dm(device, 1, &mut second);
-            }
-            let mut gate: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
-            let mut up = DmTensor::new();
-            let mut kept = DmTensor::new();
-            let mut held = DmTensor::new();
-            let mut project =
-                |device: &mut Device,
-                 landed: &InDm<I, O, R, Chips, LE>,
-                 product: &mut Result<bf16, I, O, R, Chips, Rows<I, O, R>>| {
-                    let register = device.sub.begin(landed.view())
-                    .fetch::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-                    .collect::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-                    .to_trf();
-                    <() as Offset<I, O, R, Chips>>::contract(
-                        device,
-                        (&gate_weights, &()),
-                        &register,
-                        &mut gate,
-                    );
-                    <() as Offset<I, O, R, Chips>>::contract(
-                        device,
-                        (&up_weights, &()),
-                        &register,
-                        &mut up,
-                    );
-                    swiglu::<I, O, R, Chips>(device, (&gate, &up), product);
-                };
-            let last = blocks - 1;
-            project(device, &first, &mut kept);
-            rows.to_dm(device, 2.min(last), &mut first);
-            for pair in 0..last / 2 {
-                let block = 2 * pair + 1;
-                project(device, &second, &mut held);
-                rows.to_dm(device, (block + 2).min(last), &mut second);
-                output.store(device, &kept, (block - 1, pass));
-                project(device, &first, &mut kept);
-                rows.to_dm(device, (block + 3).min(last), &mut first);
-                output.store(device, &held, (block, pass));
-            }
-            if blocks % 2 == 0 {
-                project(device, &second, &mut held);
-                output.store(device, &kept, (last - 1, pass));
-                output.store(device, &held, (last, pass));
-            } else {
-                output.store(device, &kept, (last, pass));
-            }
-        }
+        type Time<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> }) / 8];
+        type Narrow<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> }) / 4];
+        self.run_prefix(
+            device,
+            rows,
+            work.with(()),
+            output,
+            |device, pass| {
+                let gate: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
+                let up: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
+                (
+                    self.weight.slab(device, pass),
+                    up_weight.slab(device, pass),
+                    gate,
+                    up,
+                )
+            },
+            |device, (gate_weights, up_weights, gate, up), (), register, product| {
+                <() as Offset<I, O, R, Chips>>::contract(
+                    device,
+                    (gate_weights, &()),
+                    register,
+                    gate,
+                );
+                <() as Offset<I, O, R, Chips>>::contract(device, (up_weights, &()), register, up);
+                product_dm::<O, _, _, _, _, Time<I, O, R>, Narrow<I, O, R>>(
+                    device,
+                    (gate, up),
+                    product,
+                );
+            },
+        );
     }
-}
-
-fn swiglu<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
-    device: &mut Device,
-    (gate, up): (
-        &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-        &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-    ),
-    output: &mut Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-) {
-    type Time<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> }) / 8];
-    type Narrow<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> }) / 4];
-    let active: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = device
-        .main
-        .begin(gate.view())
-        .fetch::<Time<I, O, R>, m![O % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<Time<I, O, R>, m![O % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<Narrow<I, O, R>, m![O % 4]>()
-        .vector_silu()
-        .vector_widen_concat::<Time<I, O, R>, m![O % 8]>()
-        .vector_final()
-        .cast::<bf16, m![O % 8 # 16]>()
-        .commit_trim::<m![O % 8]>()
-        .commit();
-    let up = device
-        .sub
-        .begin(up.view())
-        .fetch::<Time<I, O, R>, m![O % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<Time<I, O, R>, m![O % 8]>()
-        .to_vrf::<Rows<I, O, R>>();
-    device
-        .main
-        .begin(active.view())
-        .fetch::<Time<I, O, R>, m![O % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<Time<I, O, R>, m![O % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<Narrow<I, O, R>, m![O % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &up)
-        .vector_widen_concat::<Time<I, O, R>, m![O % 8]>()
-        .vector_final()
-        .cast::<bf16, m![O % 8 # 16]>()
-        .commit_trim::<m![O % 8]>()
-        .commit_view(output.view_mut());
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Passes;
     use super::*;
-    use crate::ops::{
-        index::panels::read,
-        normalization::{UnitRmsNorm, panels::normalize},
-    };
+    use crate::ops::normalization::{EPSILON, UnitRmsNorm, panels::normalize};
     use crate::tensor::{form::Weight, scalar::Value};
     use furiosa_opt_std::runtime::launch;
 
-    axes![Capacity = 256, Tile = 128, Width = 1024, Expansion = 1024];
+    axes![Capacity = 512, Tile = 128, Width = 4096, Expansion = 5120];
     type Chip = m![1];
     type Norm = UnitRmsNorm<Width>;
     type Prompt = HbmTensor<bf16, Chip, m![Capacity, Width]>;
@@ -161,54 +81,56 @@ mod tests {
         down: &Down,
         count: &Value<Chip>,
     ) -> Prompt {
+        const {
+            assert!(Passes::<Width, Expansion, Tile>::SIZE > 1);
+            assert!(Passes::<Expansion, Width, Tile>::SIZE > 1);
+        }
         let work = BlockPrefix::<(), Capacity, Tile>::read(count);
         let normalized = normalize(device, norm, rows, &work);
         let product = super::super::panels::swiglu(device, gate, up, &normalized, &work);
-        let projected = super::super::panels::linear_from(device, down, &product, &work);
-        // Copy the second panel back over the first to check both shared panel views.
-        let second = read::<Capacity, Tile, _, _, _>(&projected, 1);
-        let mut result = Prompt::new();
-        crate::ops::index::panels::write(device, &mut result, 0, &second);
-        let first = read::<Capacity, Tile, _, _, _>(&projected, 0);
-        crate::ops::index::panels::write(device, &mut result, 1, &first);
-        result
+        super::super::panels::linear_from(device, down, &product, &work)
     }
 
-    fn matrix<I: AxisName, O: AxisName>(shift: usize, scale: f32) -> HostTensor<bf16, m![O, I]> {
-        HostTensor::from_vec((0..O::SIZE * I::SIZE).map(|at| {
-            let column = (at / I::SIZE + shift) % I::SIZE;
-            bf16::from_f32(if at % I::SIZE == column { scale } else { 0.0 })
-        }))
+    fn dense<I: AxisName, O: AxisName>(seed: usize) -> Vec<bf16> {
+        (0..O::SIZE * I::SIZE)
+            .map(|at| {
+                let row = at / I::SIZE;
+                let column = at % I::SIZE;
+                let value =
+                    ((row * 31 + column * 17 + (row ^ column) * 7 + seed) % 61) as f32 - 30.0;
+                bf16::from_f32(value / 1024.0)
+            })
+            .collect()
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn projects_normalized_rows_and_rounded_swiglu_products() {
-        let sign = |row: usize, feature: usize| {
-            if (feature * 7 + feature / 11 + row * 3) % 29 < 11 {
-                -1.0
-            } else {
-                1.0
-            }
-        };
         let mut device = crate::tests::open(feed_forward.topology());
-        let rows = HostTensor::<bf16, m![Capacity, Width]>::from_vec(
-            (0..Capacity::SIZE * Width::SIZE).map(|at| {
+        let input: Vec<bf16> = (0..Capacity::SIZE * Width::SIZE)
+            .map(|at| {
                 let row = at / Width::SIZE;
-                bf16::from_f32(sign(row, at % Width::SIZE) * (row % 3 + 1) as f32)
-            }),
-        )
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let gate = matrix::<Width, Expansion>(19, 0.75)
+                let feature = at % Width::SIZE;
+                let value = ((row * 19 + feature * 13 + (row ^ feature) * 5) % 53) as f32 - 26.0;
+                bf16::from_f32(value / 32.0)
+            })
+            .collect();
+        let gate_data = dense::<Width, Expansion>(11);
+        let up_data = dense::<Width, Expansion>(29);
+        let down_data = dense::<Expansion, Width>(47);
+
+        let rows = HostTensor::<bf16, m![Capacity, Width]>::from_vec(input.clone())
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let up = matrix::<Width, Expansion>(53, 1.25)
+        let gate = HostTensor::<bf16, m![Expansion, Width]>::from_vec(gate_data.clone())
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let down = matrix::<Expansion, Width>(13, 1.0)
+        let up = HostTensor::<bf16, m![Expansion, Width]>::from_vec(up_data.clone())
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let down = HostTensor::<bf16, m![Width, Expansion]>::from_vec(down_data.clone())
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
@@ -217,31 +139,98 @@ mod tests {
             .await
             .unwrap();
         let norm = Norm::new(Weight::new(gain));
-        let count = HostTensor::<i32, m![1]>::from_vec(vec![2])
-            .to_hbm(&mut device.pdma)
+
+        let checked_offsets = [0, 7, 63, 64, 127];
+        let epsilon = f64::from(f32::from_bits(EPSILON as u32));
+        let checked_rows: Vec<usize> = (0..Capacity::SIZE / Tile::SIZE)
+            .flat_map(|panel| {
+                checked_offsets
+                    .into_iter()
+                    .map(move |off| panel * Tile::SIZE + off)
+            })
+            .collect();
+        let expected: Vec<Vec<f32>> = checked_rows
+            .iter()
+            .map(|&row| {
+                let slice = &input[row * Width::SIZE..(row + 1) * Width::SIZE];
+                let mean_sq = slice
+                    .iter()
+                    .map(|v| {
+                        let x = f64::from(v.to_f32());
+                        x * x
+                    })
+                    .sum::<f64>()
+                    / Width::SIZE as f64;
+                let inv = 1.0 / (mean_sq + epsilon).sqrt();
+                let normed: Vec<f32> = slice
+                    .iter()
+                    .map(|v| bf16::from_f32((f64::from(v.to_f32()) * inv) as f32).to_f32())
+                    .collect();
+                let gated: Vec<f32> = (0..Expansion::SIZE)
+                    .map(|out| {
+                        let g_row = &gate_data[out * Width::SIZE..(out + 1) * Width::SIZE];
+                        let u_row = &up_data[out * Width::SIZE..(out + 1) * Width::SIZE];
+                        let g_sum: f64 = normed
+                            .iter()
+                            .zip(g_row)
+                            .map(|(&x, w)| f64::from(x) * f64::from(w.to_f32()))
+                            .sum();
+                        let u_sum: f64 = normed
+                            .iter()
+                            .zip(u_row)
+                            .map(|(&x, w)| f64::from(x) * f64::from(w.to_f32()))
+                            .sum();
+                        let g = bf16::from_f32(g_sum as f32).to_f32();
+                        let u = bf16::from_f32(u_sum as f32).to_f32();
+                        let silu = bf16::from_f32(g / (1.0 + (-g).exp())).to_f32();
+                        bf16::from_f32(silu * u).to_f32()
+                    })
+                    .collect();
+                (0..Width::SIZE)
+                    .map(|out| {
+                        let d_row = &down_data[out * Expansion::SIZE..(out + 1) * Expansion::SIZE];
+                        let sum: f64 = gated
+                            .iter()
+                            .zip(d_row)
+                            .map(|(&x, w)| f64::from(x) * f64::from(w.to_f32()))
+                            .sum();
+                        bf16::from_f32(sum as f32).to_f32()
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // Cover empty prefix, odd epilogues (1, 3), even epilogues (2, 4), and the main pair loop (3, 4).
+        for blocks in [0usize, 1, 2, 3, 4] {
+            let count = HostTensor::<i32, m![1]>::from_vec(vec![blocks as i32])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let output = launch(
+                feed_forward,
+                (&mut device, &norm, &rows, &gate, &up, &down, &count),
+            )
             .await
-            .unwrap();
-        let output = launch(
-            feed_forward,
-            (&mut device, &norm, &rows, &gate, &up, &down, &count),
-        )
-        .await
-        .unwrap()
-        .to_host::<m![Capacity, Width]>(&mut device.pdma)
-        .await
-        .unwrap()
-        .into_vec();
-        for (at, got) in output.iter().enumerate() {
-            let row = (at / Width::SIZE + Tile::SIZE) % Capacity::SIZE;
-            let feature = (at % Width::SIZE + 13) % Width::SIZE;
-            let gate = 0.75 * sign(row, (feature + 19) % Width::SIZE);
-            let up = 1.25 * sign(row, (feature + 53) % Width::SIZE);
-            let silu = bf16::from_f32(gate / (1.0 + (-gate).exp()));
-            let want = bf16::from_f32(silu.to_f32() * up);
-            assert!(
-                (got.to_f32() - want.to_f32()).abs() <= 1.0 / 256.0,
-                "row {row}, feature {feature}: {got:?} != {want:?}"
-            );
+            .unwrap()
+            .to_host::<m![Capacity, Width]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+            for (index, &row) in checked_rows
+                .iter()
+                .enumerate()
+                .take(blocks * checked_offsets.len())
+            {
+                for feature in 0..Width::SIZE {
+                    let got = output[row * Width::SIZE + feature].to_f32();
+                    let want = expected[index][feature];
+                    let tolerance = want.abs() * 0.02 + 1.0 / 64.0;
+                    assert!(
+                        (got - want).abs() <= tolerance,
+                        "blocks {blocks}, row {row}, feature {feature}: {got} != {want}"
+                    );
+                }
+            }
         }
     }
 }
