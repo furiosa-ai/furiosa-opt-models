@@ -3,7 +3,7 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 
 use crate::Op;
-use crate::schedule::algebra::{Mapping, Method, Quantization, Transfer};
+use crate::schedule::algebra::{Context, Mapping, Transfer};
 use crate::specialize::contraction::{self, BAND, Routing};
 use furiosa_opt_std::prelude;
 use furiosa_opt_std::prelude::*;
@@ -60,22 +60,27 @@ impl Config {
 impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     /// The tiling of `(In, Out)` and the geometry it fixes.
     const fn config() -> Config {
-        assert!(Self::mapping().is_legal());
-        let _ = (Self::method(), Self::transfer());
         Config::new(Out::SIZE, contraction::tiling(In::SIZE, Out::SIZE))
     }
 
-    pub(crate) const fn mapping() -> Mapping {
-        contraction::mapping(In::SIZE, Out::SIZE)
+    pub const fn context() -> Context {
+        contraction::context()
     }
 
-    pub(crate) const fn method() -> Method {
-        contraction::method(Quantization::Bf16)
-    }
-
-    pub(crate) const fn transfer() -> Transfer {
+    pub const fn transfer() -> Transfer {
         contraction::tiling(In::SIZE, Out::SIZE).3.transfer()
     }
+}
+
+/// Five-level hardware placement of a contraction weight slab.
+pub struct ContractionMap<In, Out, Chips = m![1]>(PhantomData<(In, Out, Chips)>);
+
+impl<In: AxisName, Out: AxisName, Chips: M> Mapping for ContractionMap<In, Out, Chips> {
+    type Sequence = m![{ Passes<In, Out> }];
+    type Chip = Chips;
+    type Cluster = Cluster<In, Out>;
+    type Slice = ProjectionSlices<In, Out>;
+    type InSlice = m![Out % ({ Block<In, Out> }), In % ({ Chunk<In, Out> })];
 }
 
 #[derive(Clone, Debug)]
@@ -1646,21 +1651,16 @@ mod tests {
         }
     }
 
-    /// `Contraction` exposes legal algebra `Mapping`, main-engine `Method`, and routing `Transfer`.
+    /// `ContractionMap` exposes a legal five-level `Mapping` on Main with its routing `Transfer`.
     #[test]
-    fn contraction_exposes_schedule_algebra() {
-        let narrow = Contraction::<Hidden, Narrow>::mapping();
-        assert!(narrow.is_legal());
-        assert_eq!(narrow, contraction::mapping(Hidden::SIZE, Narrow::SIZE));
-        assert_eq!(
-            Contraction::<Hidden, Narrow>::method(),
-            contraction::method(Quantization::Bf16)
-        );
+    fn contraction_exposes_mapping_and_transfer() {
+        use crate::schedule::algebra::is_legal_mapping;
+
+        assert!(is_legal_mapping::<ContractionMap<Hidden, Narrow>>());
+        assert_eq!(Contraction::<Hidden, Narrow>::context(), Context::Main);
         assert_eq!(Contraction::<Hidden, Narrow>::transfer(), Transfer::Switch);
 
-        let wide = Contraction::<Hidden, Wide>::mapping();
-        assert!(wide.is_legal());
-        assert_eq!(wide, contraction::mapping(Hidden::SIZE, Wide::SIZE));
+        assert!(is_legal_mapping::<ContractionMap<Hidden, Wide>>());
         assert_eq!(Contraction::<Hidden, Wide>::transfer(), Transfer::Switch);
     }
 }

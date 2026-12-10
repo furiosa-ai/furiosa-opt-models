@@ -5,6 +5,7 @@ use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::linear::Groups;
 use crate::ops::linear::stream::{self, Block, Column, Columns, Logits, PassRows, ToDm};
 use crate::ops::pointwise;
+use crate::schedule::algebra::Mapping;
 use crate::tensor::mapping::Rows as Layout;
 use crate::tensor::{axis::Single, mapping::BroadcastClusters as Cluster, parallel::Chip, scalar};
 use core::borrow::Borrow;
@@ -65,6 +66,17 @@ type Time<V> = m![V / ({ Window<V> }), V % ({ Segment<V> }) / 8];
 type Segments<V> = m![V / ({ Window<V> }), V % ({ Segment<V> }) / 4];
 type Rows<D, V, Chips = Chip> = DmTensor<D, Chips, Cluster, Slices<V>, Elements<V>>;
 type Reduced<D, Chips = Chip> = DmTensor<D, Chips, Cluster, m![1 # 256], m![1 # 8]>;
+
+/// Five-level DM hardware placement of a vocabulary argmax reduction window.
+pub struct ReductionMap<V, Chips = Chip>(PhantomData<(V, Chips)>);
+
+impl<V: AxisName, Chips: M> Mapping for ReductionMap<V, Chips> {
+    type Sequence = m![1];
+    type Chip = Chips;
+    type Cluster = Cluster;
+    type Slice = Slices<V>;
+    type InSlice = Elements<V>;
+}
 
 /// First maximum of a finite vocabulary vector, or of each row's candidates over a projection's
 /// passes; ties choose the lowest index. The index tensor is bound once.

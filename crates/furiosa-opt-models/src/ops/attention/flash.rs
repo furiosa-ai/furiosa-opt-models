@@ -17,11 +17,14 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Op;
 use crate::ops::attention::Attention;
+use crate::schedule::algebra::{Context, Method, Quant, Transfer};
 use crate::specialize::SLICES;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar;
 use core::marker::PhantomData;
 use std::io;
+
+pub use single_pass::FlashSinglePassMap;
 
 mod single_pass;
 
@@ -125,7 +128,7 @@ impl<H: AxisName> SpanStep<H> {
 // (`SLICE` a slice), heads `H` of `C` channels with 16 mass channels, keys `K` (`KEYS` a slice).
 
 /// A pair of heads, one a cluster.
-type Cluster = m![Duo];
+pub(crate) type Cluster = m![Duo];
 /// Eight query groups of 512 rows, one head's: a cluster attends one head of the tile at a time.
 type Groups = m![Rows / { GROUP_ROWS }];
 const _: () = assert!(SpanStep::<Head>::heads(Rows::SIZE) == 1);
@@ -134,7 +137,7 @@ const GROUP_ROWS: usize = SpanStep::<Head>::GROUP;
 /// Rows of each of a query group's 32 key slices.
 const SLICE_ROWS: usize = SpanStep::<Head>::SLICE;
 /// The query groups by the span's 32 key slices of `KEYS` keys.
-type Slices<G = Groups, K = Span, const KEYS: usize = 64> = m![{ G }, K / { KEYS }];
+pub(crate) type Slices<G = Groups, K = Span, const KEYS: usize = 64> = m![{ G }, K / { KEYS }];
 /// A query group's rows, `SLICE` a slice: each row's products sum onto its slice.
 type QuerySlices<
     G = Groups,
@@ -639,7 +642,8 @@ impl<
                 second,
             } = in_dm;
             let scored = {
-                let score = LoadScore.forward(device, keys);
+                let score =
+                    LoadScore::on_context::<{ Context::Main }, _, _, _, _, 64>(device, keys);
                 Calculate.forward(device, (score, &rows))
             };
             {
@@ -812,7 +816,7 @@ impl<
             scored,
             second: (later, values),
         } = ready;
-        let score = LoadScore.forward(device, later);
+        let score = LoadScore::on_context::<{ Context::Main }, _, _, _, _, 64>(device, later);
         let (softmax, previous) = OnlineSoftmax::start(device);
         let mut trip = Trip {
             score,
@@ -935,7 +939,7 @@ impl<
             second,
         } = self;
         let scored = {
-            let score = LoadScore.forward(device, keys);
+            let score = LoadScore::on_context::<{ Context::Main }, _, _, _, _, 64>(device, keys);
             Calculate.forward(device, (score, &rows))
         };
         (
@@ -1212,7 +1216,7 @@ impl<
         }
         let (softmax, previous, _sum) = Absorb.forward(device, (softmax, product));
         Trip {
-            score: LoadScore.forward(device, next_keys),
+            score: LoadScore::on_context::<{ Context::Main }, _, _, _, _, KEYS>(device, next_keys),
             scored: next,
             previous,
             values: next_values,
@@ -1221,7 +1225,7 @@ impl<
     }
 }
 
-struct Score<
+pub(crate) struct Score<
     Chips: M,
     G: M = Groups,
     H: AxisName = Head,
@@ -1229,11 +1233,11 @@ struct Score<
     const KEYS: usize = 64,
 >(KeyRegister<Chips, G, H, K, KEYS>);
 
-struct LoadScore;
+pub(crate) struct LoadScore;
 
 impl LoadScore {
     /// Load `key` into the register file on `context`; Sub can load under a running Main product.
-    fn on<const T: Tu, Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize>(
+    pub(super) fn on<const T: Tu, Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize>(
         context: &mut TuContext<T>,
         key: Key<Chips, G, H, K, KEYS>,
     ) -> Score<Chips, G, H, K, KEYS> {
@@ -1245,15 +1249,73 @@ impl LoadScore {
                 .to_trf(),
         )
     }
+
+    /// Load `key` into the register file on compile-time [`Context`] (`Main` or `Sub`).
+    pub(crate) fn on_context<
+        const CONTEXT: Context,
+        Chips: M,
+        G: M,
+        H: AxisName,
+        K: AxisName,
+        const KEYS: usize,
+    >(
+        device: &mut Device,
+        key: Key<Chips, G, H, K, KEYS>,
+    ) -> Score<Chips, G, H, K, KEYS> {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "LoadScore executes on Main or Sub"
+            );
+        }
+        if const { matches!(CONTEXT, Context::Sub) } {
+            Self::on(&mut device.sub, key)
+        } else {
+            Self::on(&mut device.main, key)
+        }
+    }
 }
 
-impl<Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize> Op<Key<Chips, G, H, K, KEYS>>
+impl<I> !Op<I> for LoadScore {}
+
+impl<Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize>
+    crate::Module<Key<Chips, G, H, K, KEYS>, (), &mut ()> for LoadScore
+{
+    type Output = Score<Chips, G, H, K, KEYS>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: (),
+        _: &mut (),
+        key: Key<Chips, G, H, K, KEYS>,
+    ) -> Self::Output {
+        Self::on(&mut device.main, key)
+    }
+}
+
+impl<
+    Chips: M,
+    G: M,
+    H: AxisName,
+    K: AxisName,
+    const KEYS: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> crate::Module<Key<Chips, G, H, K, KEYS>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for LoadScore
 {
     type Output = Score<Chips, G, H, K, KEYS>;
 
-    fn forward(&self, device: &mut Device, key: Key<Chips, G, H, K, KEYS>) -> Self::Output {
-        Self::on(&mut device.main, key)
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        key: Key<Chips, G, H, K, KEYS>,
+    ) -> Self::Output {
+        Self::on_context::<CONTEXT, _, _, _, _, KEYS>(device, key)
     }
 }
 
@@ -1330,7 +1392,7 @@ impl<
 }
 
 /// The running maximum `Max` of the spans so far and the sum `Sum` of their weighted values.
-struct OnlineSoftmax<Max, Sum> {
+pub(super) struct OnlineSoftmax<Max, Sum> {
     max: Max,
     sum: Sum,
 }
@@ -1947,6 +2009,56 @@ impl<
 
 struct Absorb;
 
+impl Absorb {
+    /// Interleaves `LoadScore` on `CONTEXT` between `Decay` and `Accumulate` (0-ULP online softmax).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn interleaved<
+        const CONTEXT: Context,
+        Chips: M,
+        G: M,
+        R: AxisName,
+        C: AxisName,
+        H: AxisName,
+        K: AxisName,
+        const GROUP: usize,
+        const SLICE: usize,
+        const KEYS: usize,
+    >(
+        device: &mut Device,
+        softmax: OnlineSoftmax<
+            (Peak<Chips, G, R, GROUP>, Peak<Chips, G, R, GROUP>),
+            Product<Chips, G, R, C, GROUP, SLICE>,
+        >,
+        product: Product<Chips, G, R, C, GROUP, SLICE>,
+        next_keys: Key<Chips, G, H, K, KEYS>,
+    ) -> (
+        OnlineSoftmax<Peak<Chips, G, R, GROUP>, Product<Chips, G, R, C, GROUP, SLICE>>,
+        AgreedTop<Chips, G, R, GROUP>,
+        Score<Chips, G, H, K, KEYS>,
+        Product<Chips, G, R, C, GROUP, SLICE>,
+    ) {
+        let OnlineSoftmax {
+            max: (held, top),
+            sum,
+        } = softmax;
+        let raised = Maximum.forward(device, &top);
+        let factor = Decay::<SLICE>.forward(device, (&held, &raised));
+        drop(held);
+        let score = LoadScore::on_context::<CONTEXT, _, _, _, _, KEYS>(device, next_keys);
+        let next = Accumulate.forward(device, (&sum, &product, &factor));
+        drop((factor, product));
+        (
+            OnlineSoftmax {
+                max: top,
+                sum: next,
+            },
+            raised,
+            score,
+            sum,
+        )
+    }
+}
+
 impl<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: usize>
     Op<(
         OnlineSoftmax<
@@ -1990,6 +2102,42 @@ impl<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: 
             raised,
             sum,
         )
+    }
+}
+
+/// Fixed-base 1-pass softmax accumulator (`sum + product` with no running-maximum decay).
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct FixedBase<const GROUP: usize = { GROUP_ROWS }, const SLICE: usize = { SLICE_ROWS }>;
+
+impl<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: usize>
+    Op<(
+        &Product<Chips, G, R, C, GROUP, SLICE>,
+        &Product<Chips, G, R, C, GROUP, SLICE>,
+    )> for FixedBase<GROUP, SLICE>
+{
+    type Output = Product<Chips, G, R, C, GROUP, SLICE>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (sum, product): (
+            &Product<Chips, G, R, C, GROUP, SLICE>,
+            &Product<Chips, G, R, C, GROUP, SLICE>,
+        ),
+    ) -> Self::Output {
+        device
+            .main
+            .begin_interleaved::<Term, _, _, _, _, _>(sum.view(), product.view())
+            .fetch::<m![R % { SLICE }, Term, C / 8], m![C % 8]>()
+            .collect::<m![R % { SLICE }, Term, C / 8], m![C % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<Term, m![R % { SLICE }, C / 8]>()
+            .vector_narrow_split::<m![R % { SLICE }, C / 8, C % 8 / 4], m![C % 4]>()
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<m![R % { SLICE }, C / 8], m![C % 8]>()
+            .vector_final()
+            .commit_trim::<m![C % 8]>()
+            .commit()
     }
 }
 

@@ -7,6 +7,7 @@
 use super::{Copy as CopyRows, KeyRows, flash};
 use crate::Op;
 use crate::load::Load;
+use crate::schedule::algebra::Mapping;
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::scalar::Value;
@@ -265,6 +266,17 @@ impl<R, S, C: M, const N: usize> PackInputs<R, S, C, N, { flash::MULTI_SPAN_MIN_
     }
 }
 
+/// Five-level HBM hardware placement of head-major packed attention key/value spans.
+pub struct PackKeysMap<Spans, Width, Chips = m![1]>(PhantomData<(Spans, Width, Chips)>);
+
+impl<Spans: AxisName, Width: AxisName, Chips: M> Mapping for PackKeysMap<Spans, Width, Chips> {
+    type Sequence = m![Spans];
+    type Chip = Chips;
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![{ Symbol<flash::HeadPairs<Width>> }, Duo, Span, Head];
+}
+
 /// Valid rows copied without arithmetic into head-major K/V, with a finite zero suffix.
 /// Use the same decoded plan for rotated K and unrotated V. Feature pairing belongs to their
 /// producers; this operation changes row/head layout only.
@@ -277,6 +289,26 @@ impl<S> Default for PackKeys<S> {
 }
 
 impl<S: AxisName> PackKeys<S> {
+    /// Writes a DM-resident key/value tile directly into head-major `output` at destination `span`.
+    pub fn write_dm_tile<W: AxisName, C: M, Cluster: M, Slice: M, InSlice: M>(
+        &self,
+        device: &mut Device,
+        tile: &DmTensor<bf16, C, Cluster, Slice, InSlice>,
+        output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
+        span: usize,
+    ) {
+        tile.view().to_hbm_view(
+            &mut device.tdma,
+            output.view_mut().tile::<m![S], 1, m![
+                { Symbol<flash::HeadPairs<W>> },
+                Duo,
+                S = 1 #{!} S,
+                Span,
+                Head
+            ]>(span),
+        );
+    }
+
     /// Initialize all destination keys. `input` must initialize the plan's source interval;
     /// its Live metadata must contain that interval. Each valid run must contain finite values.
     /// Rows outside valid runs may be NaN, including modality guards and the allocation tail.

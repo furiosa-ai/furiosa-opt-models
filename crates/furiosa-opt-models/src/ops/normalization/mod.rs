@@ -10,7 +10,7 @@ pub use rms_norm::{EPSILON, InDm, Learned, Rms, RmsNorm, Scaled, UnitRmsNorm};
 pub(crate) use rms_norm::{Lanes, Root, Scale, Squares};
 pub use rows::PerRow;
 
-use crate::schedule::algebra::{Engine, Mapping, MemoryLevel, Method};
+use crate::schedule::algebra::{Context, Mapping};
 use crate::specialize;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -106,6 +106,28 @@ pub(crate) type Tile<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = DmTen
     E,
 >;
 
+/// Five-level DM hardware placement of a row-normalization tile over `V` FP32 register vectors.
+pub(crate) struct NormTileMap<R, W, const V: usize = 2, Chips = m![1]>(PhantomData<(R, W, Chips)>);
+
+impl<R: AxisName, W: AxisName, const V: usize, Chips: M> Mapping for NormTileMap<R, W, V, Chips> {
+    type Sequence = m![R / ({ Symbol<TileRows<W, V>> })];
+    type Chip = Chips;
+    type Cluster = m![R % ({ Symbol<TileRows<W, V>> }) / ({ Symbol<Lines<W, V>> })];
+    type Slice = m![R % ({ Symbol<Lines<W, V>> }), W / (W / ({ Symbol<TileParts<W, V>> }))];
+    type InSlice = TilePart<W, V>;
+}
+
+/// Five-level DM hardware placement of feature-spread hidden rows.
+pub struct SpreadMap<Width, Rows, Chips = m![1]>(PhantomData<(Width, Rows, Chips)>);
+
+impl<Width: AxisName, Rows: AxisName, Chips: M> Mapping for SpreadMap<Width, Rows, Chips> {
+    type Sequence = m![1];
+    type Chip = Chips;
+    type Cluster = Cluster;
+    type Slice = FeatureSlices<Width>;
+    type InSlice = Element<Width, Rows>;
+}
+
 pub(super) fn tile_feature<R: AxisName, W: AxisName, const V: usize, Chips: M>(
     device: &mut Device,
     vector: &HbmTensor<bf16, Chips, m![W]>,
@@ -116,6 +138,11 @@ pub(super) fn tile_feature<R: AxisName, W: AxisName, const V: usize, Chips: M>(
     m![R % ({ Symbol<Lines<W, V>> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
     TilePart<W, V>,
 > {
+    const {
+        assert!(crate::schedule::algebra::is_legal_mapping::<
+            NormTileMap<R, W, V, Chips>,
+        >());
+    }
     let in_dm: Tile<bf16, R, W, V, Chips> = vector.view().to_dm(&mut device.tdma);
     device
         .sub
@@ -187,19 +214,13 @@ where
     output
 }
 
-pub(crate) const fn mapping(tile_rows: u16, memory: MemoryLevel) -> Mapping {
-    specialize::normalization::mapping(tile_rows, memory)
-}
-
-pub(crate) const fn method(engine: Engine) -> Method {
-    specialize::normalization::method(engine)
+pub(crate) const fn context(context: Context) -> Context {
+    specialize::normalization::context(context)
 }
 
 const _: () = {
-    assert!(mapping(64, MemoryLevel::Dm).is_legal());
-    assert!(mapping(64, MemoryLevel::Hbm).is_legal());
-    assert!(matches!(method(Engine::Main).engine, Engine::Main));
-    assert!(matches!(method(Engine::Sub).engine, Engine::Sub));
+    assert!(matches!(context(Context::Main), Context::Main));
+    assert!(matches!(context(Context::Sub), Context::Sub));
 };
 
 #[cfg(test)]
@@ -247,17 +268,15 @@ pub(crate) mod tests {
         output
     }
 
-    /// Normalization op delegates its mapping and Main/Sub method bounds cleanly.
+    /// `NormTileMap` and `SpreadMap` satisfy five-level legality and run on Main/Sub contexts.
     #[test]
-    fn standard_form_mapping_and_method() {
-        use crate::schedule::algebra::{Engine, MemoryLevel, Quantization};
+    fn norm_mappings_and_context_bounds() {
+        use crate::schedule::algebra::{Context, fits_sram, is_legal_mapping};
 
-        for memory in MemoryLevel::ALL {
-            assert!(super::mapping(64, memory).is_legal());
-            assert!(!super::mapping(0, memory).is_legal());
-        }
-        assert_eq!(super::method(Engine::Main).engine, Engine::Main);
-        assert_eq!(super::method(Engine::Sub).engine, Engine::Sub);
-        assert_eq!(super::method(Engine::Sub).quantization, Quantization::Bf16);
+        axes![TestRows = 128, TestWidth = 1024];
+        assert!(is_legal_mapping::<super::NormTileMap<TestRows, TestWidth, 2>>());
+        assert!(fits_sram::<bf16, super::SpreadMap<TestWidth, TestRows>>());
+        assert_eq!(super::context(Context::Main), Context::Main);
+        assert_eq!(super::context(Context::Sub), Context::Sub);
     }
 }

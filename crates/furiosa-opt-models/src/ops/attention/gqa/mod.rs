@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Attention, Chip, KeyValue, TileGroups};
 use crate::ops::index::table::{BlockCounts, BlockIndex};
-use crate::schedule::algebra::{Engine, Mapping, Method, Quantization};
+use crate::schedule::algebra::{Context, Mapping};
 use crate::specialize::attention::Strategy;
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::scalar::{F32, Value};
@@ -84,6 +84,21 @@ type Tiles<Rows, const N: usize = 32> = m![{ RowGroups<Rows> } / ({ Symbol<TileG
 /// Pass `.0` over an envelope's `N`-row tiles: the row groups of that tile, attended together.
 #[derive(Clone, Copy)]
 pub struct Pass<const N: usize>(pub usize);
+
+/// Five-level DM hardware placement of paged grouped-query attention cache chunks.
+pub struct GqaMap<Rows, KvHeads, Head, Windows, const N: usize = 32>(
+    PhantomData<(Rows, KvHeads, Head, Windows)>,
+);
+
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize> Mapping
+    for GqaMap<Rows, KvHeads, Head, Windows, N>
+{
+    type Sequence = m![Windows, { Tiles<Rows, N> }];
+    type Chip = Chip;
+    type Cluster = Cluster<Rows>;
+    type Slice = CacheSlices<Rows, KvHeads>;
+    type InSlice = m![{ TileRows<Rows, N> }, KeyValue, Cache % 64, Head];
+}
 
 /// The cache rows a step reads, 64 whole rows of one head per slice, each row its token's key
 /// and value; `Count` row groups of them, every group unless one is named.
@@ -516,20 +531,13 @@ fn attend<
     (partial, lse)
 }
 
-pub(crate) const fn mapping(tile_rows: u16, depth: u8, sram_pages: u8) -> Mapping {
-    crate::specialize::attention::mapping(tile_rows, depth, sram_pages)
-}
-
-pub(crate) const fn method(engine: Engine, quantization: Quantization) -> Method {
-    crate::specialize::attention::method(engine, quantization)
+pub(crate) const fn context(context: Context) -> Context {
+    crate::specialize::attention::context(context)
 }
 
 const _: () = {
-    assert!(mapping(32, 1, Mapping::MAX_SRAM_PAGES).is_legal());
-    assert!(matches!(
-        method(Engine::Main, Quantization::Bf16).engine,
-        Engine::Main
-    ));
+    assert!(matches!(context(Context::Main), Context::Main));
+    assert!(matches!(context(Context::Sub), Context::Sub));
 };
 
 #[cfg(test)]
@@ -1681,22 +1689,15 @@ mod tests {
         );
     }
 
-    /// GQA delegates its canonical mapping and method bounds to attention specialization.
+    /// `GqaMap` satisfies hardware mapping legality and GQA runs on compute contexts.
     #[test]
-    fn standard_form_mapping_and_method_bounds() {
-        use crate::schedule::algebra::{
-            Engine, Mapping, MemoryLevel, Quantization, SequenceMapping,
-        };
+    fn gqa_mapping_and_context_bounds() {
+        use crate::schedule::algebra::{Context, is_legal_mapping};
 
-        let valid = super::mapping(32, 2, Mapping::MAX_SRAM_PAGES);
-        assert!(valid.is_legal());
-        assert_eq!(valid.memory, MemoryLevel::Dm);
-        assert!(!super::mapping(0, 1, 8).is_legal());
-        assert!(!super::mapping(32, SequenceMapping::MAX_DEPTH + 1, 8).is_legal());
-        assert!(!super::mapping(32, 1, Mapping::MAX_SRAM_PAGES + 1).is_legal());
-
-        let exec = super::method(Engine::Main, Quantization::Bf16);
-        assert_eq!(exec.engine, Engine::Main);
-        assert_eq!(exec.quantization, Quantization::Bf16);
+        axes![TestRows = 32, TestWindows = 4];
+        type Map = super::GqaMap<TestRows, KvHeads, Head, TestWindows, 32>;
+        assert!(is_legal_mapping::<Map>());
+        assert_eq!(super::context(Context::Main), Context::Main);
+        assert_eq!(super::context(Context::Sub), Context::Sub);
     }
 }

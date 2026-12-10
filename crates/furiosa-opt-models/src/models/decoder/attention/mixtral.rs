@@ -16,7 +16,7 @@ use crate::modules::{
     attention, feedforward,
     feedforward::moe::{Normalize, Reduce, TopK},
 };
-pub use crate::ops::linear::grouped_moe::{exchange_transfer, mapping};
+pub use crate::ops::linear::grouped_moe::{MoeGroupMap, exchange_transfer};
 use crate::ops::{
     attention::{Attention, geometry, gqa::Cache},
     embedding::Embedding,
@@ -30,7 +30,7 @@ use crate::ops::{
     rotary::Rotary,
     swiglu,
 };
-use crate::schedule::algebra::{Method, Quantization};
+use crate::schedule::algebra::Context;
 use crate::specialize::attention::Strategy;
 use crate::tensor::{axis::Single, form::Weight, mapping::Reshape, memory::Memory, scalar::F32};
 use crate::{Identity, Sequential, Then};
@@ -224,70 +224,55 @@ where
     type Hf = Hf<Self, Extra>;
 }
 
-/// Canonical execution method for Mixtral BF16 grouped MoE.
-pub const fn method() -> Method {
-    grouped_moe::method(Quantization::Bf16)
+/// Execution context for Mixtral grouped MoE.
+pub const fn context() -> Context {
+    grouped_moe::context()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::ops::linear::grouped_moe::DIRECT_SMALL_MAX_ROWS;
-    use crate::schedule::algebra::{Engine, Mapping, Transfer, is_legal_convert};
-    use crate::schedule::bridge::Scheduled;
-    use crate::schedule::tagless::{Schedule, Trace};
+    use crate::schedule::algebra::{Method, Transfer, fits_sram, is_legal_convert};
+    use crate::tests::DEVICE;
+
+    axes![TestRows = 64];
 
     struct Route;
-    impl Module<&i32, (), &mut ()> for Route {
+    impl<E> Module<&i32, E, &mut ()> for Route {
         type Output = i32;
-        fn forward(&self, _: &mut Device, _: (), _: &mut (), x: &i32) -> i32 {
+        fn forward(&self, _: &mut Device, _: E, _: &mut (), x: &i32) -> i32 {
             *x + 1
         }
     }
 
     struct ExpertsOp;
-    impl Module<(&i32, &i32), (), &mut ()> for ExpertsOp {
+    impl<E> Module<(&i32, &i32), E, &mut ()> for ExpertsOp {
         type Output = i32;
-        fn forward(&self, _: &mut Device, _: (), _: &mut (), (x, r): (&i32, &i32)) -> i32 {
+        fn forward(&self, _: &mut Device, _: E, _: &mut (), (x, r): (&i32, &i32)) -> i32 {
             x * r
         }
     }
 
-    /// Mixtral's `(Mapping, Method)` Standard Form stays legal across row and chip counts and
-    /// binds cleanly to `GroupedMlp` under `Scheduled`.
+    /// Mixtral's `MoeGroupMap` stays legal across chip counts and `GroupedMlp` runs under `Method`.
     #[test]
-    fn standard_form_mapping_and_grouped_mlp() {
-        for rows in [1, DIRECT_SMALL_MAX_ROWS, DIRECT_SMALL_MAX_ROWS + 1, 64] {
-            for chips in [1, 2, 4] {
-                assert!(mapping(rows, chips).is_legal());
-            }
-            assert!(!mapping(rows, 0).is_legal());
-        }
-        assert_eq!(
-            method(),
-            Method {
-                engine: Engine::Main,
-                quantization: Quantization::Bf16,
-            }
-        );
+    fn grouped_mlp_mapping_and_method_execution() {
+        type Single = MoeGroupMap<TestRows, Hidden, m![1]>;
+        type Tp4 = MoeGroupMap<TestRows, Hidden, m![4]>;
+        assert!(fits_sram::<bf16, Single>());
+        assert!(fits_sram::<bf16, Tp4>());
+        assert_eq!(context(), Context::Main);
         assert_eq!(exchange_transfer(1), Transfer::Noop);
         assert_eq!(exchange_transfer(4), Transfer::Pdma);
-        assert!(is_legal_convert(
-            mapping(64, 1),
-            mapping(64, 4),
-            exchange_transfer(4)
-        ));
+        assert!(is_legal_convert::<Single, Tp4>(exchange_transfer(4)));
 
-        const MAP: Mapping = mapping(64, 1);
-        const EXEC: Method = method();
-        let step =
-            Scheduled::<_, "mixtral_moe", MAP, EXEC>::new(GroupedMlp::new(Route, ExpertsOp, ()));
-        let mut trace = Trace::new("mixtral");
-        let x = trace.param::<i32>("x", MAP);
-        let y = trace.run(&step, x);
-        trace.finish(y);
-        assert_eq!(trace.block().stmts.len(), 1);
+        let moe = GroupedMlp::new(Route, ExpertsOp, ());
+        let out = {
+            let _lease = DEVICE.blocking_lock();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+            moe.forward(&mut device, Method::<{ Context::Main }>, &mut (), 5)
+        };
+        assert_eq!(out, 30);
     }
 
     /// Mixtral-8x7B config parses its published geometry and refuses mismatched expert counts.

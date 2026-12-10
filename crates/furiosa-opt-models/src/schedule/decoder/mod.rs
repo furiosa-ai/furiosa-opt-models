@@ -33,7 +33,6 @@ use crate::ops::pointwise::{SwiGlu, add::Add};
 use crate::ops::rotary::group::{self, ToDm};
 use crate::ops::rotary::{Rotary, Row, SplitHalf};
 use crate::ops::swiglu::{self, Mlp};
-use crate::schedule::Schedule;
 use crate::specialize::attention::Decode;
 use crate::tensor::axis;
 use crate::tensor::cache::{self, Blocks};
@@ -625,6 +624,12 @@ where
 
 // rustdoc uses the old trait solver, which cannot prove these bounds and panics on the next impl.
 #[cfg(not(doc))]
+trait Body<I, S> {
+    type Output;
+
+    fn run(&self, device: &mut Device, state: S, input: I) -> Self::Output;
+}
+
 impl<
     'i,
     'a,
@@ -641,7 +646,7 @@ impl<
     Landed,
     First,
 >
-    Schedule<
+    Body<
         &'i mut launch::Input<'a, Z>,
         launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH]>>,
     > for launch::Base<Z, P>
@@ -816,7 +821,7 @@ impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L, Env>
     for ForCausalLM<Z, launch::Over<Z, B, P>, LmHead<Z, Hbm>, P>
 where
     launch::Over<Z, B, P>:
-        Schedule<&'i mut launch::Input<'a, Z>, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
+        Body<&'i mut launch::Input<'a, Z>, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
 {
     type Output = ();
 
@@ -837,7 +842,7 @@ impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L, Env>
     Module<&'i mut launch::Input<'a, Z>, Env, launch::State<'s, Z, L, launch::Values<Z>>>
     for launch::Over<Z, B, P>
 where
-    Self: Schedule<&'i mut launch::Input<'a, Z>, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
+    Self: Body<&'i mut launch::Input<'a, Z>, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
 {
     type Output = ();
 
@@ -860,7 +865,7 @@ impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L, Env>
     for ForSequenceClassification<Z, launch::Over<Z, B, P>, Classifier<Width<Z>>, P>
 where
     launch::Over<Z, B, P>:
-        Schedule<&'i mut launch::Input<'a, Z>, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
+        Body<&'i mut launch::Input<'a, Z>, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
 {
     type Output = ();
 

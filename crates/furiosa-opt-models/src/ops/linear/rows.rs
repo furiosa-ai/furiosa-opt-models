@@ -15,13 +15,24 @@ use core::marker::PhantomData;
 use super::Matrix;
 use super::kernel::{Contraction, Rounded, Tiling, Unrounded};
 use crate::Op;
-use crate::schedule::algebra::{Mapping, Method, Quantization, Transfer};
+use crate::schedule::algebra::{Context, Mapping, Transfer, is_legal_mapping};
 use crate::specialize::contraction::{self, RowConfig};
 use furiosa_opt_std::prelude::*;
 
 pub(crate) mod grouped;
 mod live;
 mod tiled;
+
+/// Five-level hardware placement of a register-resident row-tile projection weight slab.
+pub(crate) struct RowTileMap<I, O, R, Chips = m![1]>(PhantomData<(I, O, R, Chips)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Mapping for RowTileMap<I, O, R, Chips> {
+    type Sequence = m![{ Bs<R> }, { Symbol<Passes<I, O, R>> }];
+    type Chip = Chips;
+    type Cluster = Cluster<R>;
+    type Slice = Slices<I, O, R>;
+    type InSlice = m![O % ({ Ns<I, O, R> }), I % ({ Ks<I, O, R> })];
+}
 
 /// Rows projected by `weight` plus `bias`, block by block, into `Out` rows.
 pub(crate) struct Projection<
@@ -44,8 +55,8 @@ impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out, W>
 {
     pub(crate) const fn new(weight: &'a W, bias: &'a Bias) -> Self {
         const {
-            assert!(Self::mapping().is_legal());
-            let _ = (Self::method(), Self::transfer());
+            assert!(is_legal_mapping::<RowTileMap<I, O, R, Chips>>());
+            let _ = (Self::context(), Self::transfer());
         }
         Self {
             weight,
@@ -54,15 +65,8 @@ impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out, W>
         }
     }
 
-    pub(crate) const fn mapping() -> Mapping {
-        Mapping {
-            chip: Chips::SIZE as u8,
-            ..contraction::row_mapping(I::SIZE, O::SIZE, R::SIZE)
-        }
-    }
-
-    pub(crate) const fn method() -> Method {
-        contraction::method(Quantization::Bf16)
+    pub(crate) const fn context() -> Context {
+        contraction::context()
     }
 
     pub(crate) const fn transfer() -> Transfer {
@@ -207,7 +211,7 @@ type Kept<I, O, R> = m![
     { B<R> } % ({ Hr<R> }) / 8
 ];
 
-type Weight<I, O, R, Chips> = DmTensor<
+pub(crate) type Weight<I, O, R, Chips> = DmTensor<
     bf16,
     Chips,
     Cluster<R>,
@@ -774,20 +778,18 @@ fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schedule::algebra::{fits_sram, is_legal_mapping};
 
     axes![Rows = 256, Input = 2048, Output = 6144];
 
-    /// `Projection` exposes legal algebra `Mapping`, main-engine `Method`, and TDMA `Transfer`.
+    /// `RowTileMap` exposes a legal five-level `Mapping` and `Projection` executes on Main/TDMA.
     #[test]
-    fn projection_exposes_schedule_algebra() {
+    fn projection_exposes_row_tile_mapping_and_context() {
+        type Map = RowTileMap<Input, Output, Rows, m![1]>;
         type Proj = Projection<'static, Input, Output, Rows, m![1], ()>;
-        let map = Proj::mapping();
-        assert!(map.is_legal());
-        assert_eq!(
-            map,
-            contraction::row_mapping(Input::SIZE, Output::SIZE, Rows::SIZE)
-        );
-        assert_eq!(Proj::method(), contraction::method(Quantization::Bf16));
+        assert!(is_legal_mapping::<Map>());
+        assert!(fits_sram::<bf16, Map>());
+        assert_eq!(Proj::context(), Context::Main);
         assert_eq!(Proj::transfer(), Transfer::Tdma);
     }
 }

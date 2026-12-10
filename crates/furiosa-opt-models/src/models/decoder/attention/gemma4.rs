@@ -14,7 +14,7 @@ use crate::models::{
     decoder::{self, Attention, Declaration, Forms, Requirement, Rotation, Shape, form},
 };
 use crate::modules::{attention, language, multimodal, transformer};
-pub use crate::ops::normalization::sandwich::{mapping, method};
+pub use crate::ops::normalization::sandwich::context;
 use crate::ops::{
     attention::gqa::Cache,
     embedding,
@@ -548,9 +548,7 @@ mod tests {
     use crate::models::Family;
     use crate::ops::attention::geometry::{QueryGroups, QueryWidth};
     use crate::ops::rotary::PairFrequencies;
-    use crate::schedule::algebra::{Engine, Mapping, MemoryLevel, Method, Quantization};
-    use crate::schedule::bridge::Scheduled;
-    use crate::schedule::tagless::{Eval, Schedule, Trace};
+    use crate::schedule::algebra::{Context as ExecContext, Method};
     use crate::tests::DEVICE;
     use safetensors::Dtype;
 
@@ -904,82 +902,46 @@ mod tests {
         }
     }
 
-    struct ScaleOp(i32);
-    impl Module<&i32, (), &mut ()> for ScaleOp {
-        type Output = i32;
-        fn forward(&self, _: &mut Device, _: (), _: &mut (), x: &i32) -> i32 {
-            x * self.0
-        }
-    }
-
-    struct PlusOp;
-    impl Module<(&i32, &i32), (), &mut ()> for PlusOp {
-        type Output = i32;
-        fn forward(&self, _: &mut Device, _: (), _: &mut (), (a, b): (&i32, &i32)) -> i32 {
-            a + b
-        }
-    }
-
-    /// Gemma 4's `(Mapping, Method)` Standard Form stays legal across every memory tier and
-    /// `SandwichBlock` executes and traces under `Scheduled`.
+    /// Gemma 4's `SandwichBlock` executes identically under unit `()` and `Method` environments.
     #[test]
-    fn standard_form_mapping_and_sandwich_block() {
-        for memory in MemoryLevel::ALL {
-            assert!(mapping(64, memory).is_legal());
-            assert!(!mapping(0, memory).is_legal());
+    fn sandwich_block_runs_under_unit_and_method_env() {
+        struct ScaleOp(i32);
+        impl<E> Module<&i32, E, &mut ()> for ScaleOp {
+            type Output = i32;
+            fn forward(&self, _: &mut Device, _: E, _: &mut (), x: &i32) -> i32 {
+                x * self.0
+            }
         }
-        assert_eq!(
-            method(Engine::Main),
-            Method {
-                engine: Engine::Main,
-                quantization: Quantization::Bf16,
-            }
-        );
-        assert_eq!(
-            method(Engine::Sub),
-            Method {
-                engine: Engine::Sub,
-                quantization: Quantization::Bf16,
-            }
-        );
 
-        const MAP: Mapping = mapping(64, MemoryLevel::Dm);
-        const EXEC: Method = method(Engine::Main);
+        struct PlusOp;
+        impl<E> Module<(&i32, &i32), E, &mut ()> for PlusOp {
+            type Output = i32;
+            fn forward(&self, _: &mut Device, _: E, _: &mut (), (a, b): (&i32, &i32)) -> i32 {
+                a + b
+            }
+        }
+
+        assert_eq!(context(ExecContext::Main), ExecContext::Main);
+        assert_eq!(context(ExecContext::Sub), ExecContext::Sub);
+
         let block: SandwichBlock<ScaleOp, ScaleOp, ScaleOp, PlusOp> = Sequential(
             Sandwich::new(ScaleOp(2), ScaleOp(3), ScaleOp(1), PlusOp),
             Sandwich::new(ScaleOp(1), ScaleOp(2), ScaleOp(1), PlusOp),
         );
-        let attn = Scheduled::<_, "gemma4_attn_sandwich", MAP, EXEC>::new(Sandwich::new(
-            ScaleOp(2),
-            ScaleOp(3),
-            ScaleOp(1),
-            PlusOp,
-        ));
-        let mlp = Scheduled::<_, "gemma4_mlp_sandwich", MAP, EXEC>::new(Sandwich::new(
-            ScaleOp(1),
-            ScaleOp(2),
-            ScaleOp(1),
-            PlusOp,
-        ));
-        let (block_out, sched_out) = {
+        let (block_out, method_out) = {
             let _lease = DEVICE.blocking_lock();
             let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let direct = block.forward(&mut device, (), &mut ((), ()), 2);
-            let mut eval = Eval::new(&mut device);
-            let h = eval.run(&attn, 2);
-            let staged = eval.run(&mlp, h);
+            let staged = block.forward(
+                &mut device,
+                Method::<{ ExecContext::Main }>,
+                &mut ((), ()),
+                2,
+            );
             (direct, staged)
         };
-        // First sandwich: 2 + (2*2*3*1) = 14; second sandwich: 14 + (14*1*2*1) = 42.
         assert_eq!(block_out, 42);
-        assert_eq!(sched_out, 42);
-
-        let mut trace = Trace::new("gemma4");
-        let x = trace.param::<i32>("x", mapping(64, MemoryLevel::Hbm));
-        let h = trace.run(&attn, x);
-        let y = trace.run(&mlp, h);
-        trace.finish(y);
-        assert_eq!(trace.block().stmts.len(), 2);
+        assert_eq!(method_out, 42);
     }
 
     /// Gemma 4's decoder layer preserves the exact six Hugging Face sandwich-norm checkpoint keys.

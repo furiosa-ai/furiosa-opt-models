@@ -4,9 +4,7 @@
 
 use std::marker::PhantomData;
 
-use crate::schedule::algebra::{
-    Engine, Mapping, MemoryLevel, Method, Quantization, SequenceMapping, Transfer,
-};
+use crate::schedule::algebra::{Context, Mapping, Transfer};
 use crate::specialize::collective;
 use crate::{
     Op,
@@ -24,20 +22,22 @@ pub mod prefix;
 /// Payload size at which cross-chip transfers switch from TDMA to PDMA over PCIe (2 MiB).
 pub(crate) const PCIE_THRESHOLD: usize = 2 * 1024 * 1024;
 
+/// Five-level HBM hardware placement of a cross-chip collective tensor.
+pub struct CollectiveMap<Chips, Rows, Width>(PhantomData<(Chips, Rows, Width)>);
+
+impl<Chips: M, Rows: AxisName, Width: AxisName> Mapping for CollectiveMap<Chips, Rows, Width> {
+    type Sequence = m![1];
+    type Chip = Chips;
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![Rows, Width];
+}
+
 const _: () = {
-    assert!(mapping(4, 64).is_legal());
-    assert!(!mapping(0, 64).is_legal());
-    assert!(!mapping(4, 0).is_legal());
     assert!(matches!(transfer(PCIE_THRESHOLD - 1), Transfer::Tdma));
     assert!(matches!(transfer(PCIE_THRESHOLD), Transfer::Pdma));
-    assert!(matches!(
-        method(PCIE_THRESHOLD - 1, Quantization::Bf16).engine,
-        Engine::Tdma
-    ));
-    assert!(matches!(
-        method(PCIE_THRESHOLD, Quantization::Bf16).engine,
-        Engine::Pdma
-    ));
+    assert!(matches!(context(PCIE_THRESHOLD - 1), Context::Tdma));
+    assert!(matches!(context(PCIE_THRESHOLD), Context::Pdma));
 };
 
 /// Sum chip-local vectors in a fixed pairwise f32 order and replicate the result on every chip.
@@ -333,9 +333,9 @@ type O<const N: usize> = Symbol<Owners<N>>;
 /// Every row's part of the columns on each chip exchanged for every column of the chip's part of
 /// the rows: chip `t` receives rows `t * S..` of each chip's columns, the columns in chip order.
 #[derive(DeviceSend)]
-pub struct Exchange<P>(PhantomData<P>);
+pub struct Exchange<P, Strategy = Whole>(PhantomData<(P, Strategy)>);
 
-impl<P> Default for Exchange<P> {
+impl<P, Strategy> Default for Exchange<P, Strategy> {
     fn default() -> Self {
         Self(PhantomData)
     }
@@ -483,21 +483,6 @@ impl OutputScalar for bf16 {
     }
 }
 
-pub(crate) const fn mapping(chips: u8, tile_rows: u16) -> Mapping {
-    Mapping {
-        memory: MemoryLevel::Hbm,
-        chip: chips,
-        cluster: Mapping::MAX_CLUSTER,
-        pe: Mapping::MAX_PE,
-        slice_factor: Mapping::MAX_SLICE_FACTOR,
-        sequence: SequenceMapping {
-            tile_rows,
-            depth: 1,
-        },
-        sram_pages: 0,
-    }
-}
-
 pub(crate) const fn transfer(payload_bytes: usize) -> Transfer {
     if payload_bytes < PCIE_THRESHOLD {
         Transfer::Tdma
@@ -506,11 +491,8 @@ pub(crate) const fn transfer(payload_bytes: usize) -> Transfer {
     }
 }
 
-pub(crate) const fn method(payload_bytes: usize, quantization: Quantization) -> Method {
-    Method {
-        engine: transfer(payload_bytes).engine(),
-        quantization,
-    }
+pub(crate) const fn context(payload_bytes: usize) -> Context {
+    transfer(payload_bytes).context()
 }
 
 #[cfg(test)]
@@ -851,30 +833,23 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// Collective mapping checks chip/row bounds and switches from TDMA to PDMA at 2 MiB.
+    /// `CollectiveMap` satisfies five-level HBM legality and switches TDMA to PDMA at 2 MiB.
     #[test]
-    fn standard_form_mapping_transfer_and_method() {
-        assert_eq!(PCIE_THRESHOLD, 2 * 1024 * 1024);
+    fn collective_mapping_transfer_and_context() {
+        use crate::schedule::algebra::{is_hbm, is_legal_mapping, sram_pages};
 
-        let valid = super::mapping(4, 64);
-        assert!(valid.is_legal());
-        assert_eq!(valid.memory, MemoryLevel::Hbm);
-        assert_eq!(valid.chip, 4);
-        assert_eq!(valid.sram_pages, 0);
-        assert!(!super::mapping(0, 64).is_legal());
-        assert!(!super::mapping(4, 0).is_legal());
+        assert_eq!(PCIE_THRESHOLD, 2 * 1024 * 1024);
+        type Map = super::CollectiveMap<ChipMap<4>, Narrow, Width>;
+        assert!(is_legal_mapping::<Map>());
+        assert!(is_hbm::<Map>());
+        assert_eq!(sram_pages::<bf16, Map>(), 0);
 
         assert_eq!(super::transfer(0), Transfer::Tdma);
         assert_eq!(super::transfer(PCIE_THRESHOLD - 1), Transfer::Tdma);
         assert_eq!(super::transfer(PCIE_THRESHOLD), Transfer::Pdma);
         assert_eq!(super::transfer(PCIE_THRESHOLD * 2), Transfer::Pdma);
 
-        let small = super::method(PCIE_THRESHOLD - 1, Quantization::Bf16);
-        assert_eq!(small.engine, Engine::Tdma);
-        assert_eq!(small.quantization, Quantization::Bf16);
-
-        let large = super::method(PCIE_THRESHOLD, Quantization::Fp8);
-        assert_eq!(large.engine, Engine::Pdma);
-        assert_eq!(large.quantization, Quantization::Fp8);
+        assert_eq!(super::context(PCIE_THRESHOLD - 1), Context::Tdma);
+        assert_eq!(super::context(PCIE_THRESHOLD), Context::Pdma);
     }
 }

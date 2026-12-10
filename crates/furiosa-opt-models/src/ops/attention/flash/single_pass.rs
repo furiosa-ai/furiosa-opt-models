@@ -18,12 +18,26 @@ use super::{
 };
 use crate::Op;
 use crate::ops::attention::Attention;
+use crate::schedule::algebra::{Context, Mapping};
 use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 
 axes![Channel = 136];
+
+/// Five-level hardware placement of single-pass bidirectional flash attention key/score tiles.
+pub struct FlashSinglePassMap<Chips, Spans, const KEYS: usize = 64>(PhantomData<(Chips, Spans)>);
+
+impl<Chips: M, Spans: AxisName, const KEYS: usize> Mapping
+    for FlashSinglePassMap<Chips, Spans, KEYS>
+{
+    type Sequence = m![Spans];
+    type Chip = Chips;
+    type Cluster = Cluster;
+    type Slice = Slices<Groups, Span, KEYS>;
+    type InSlice = m![Rows % { GROUP_ROWS }, Span % { KEYS }];
+}
 
 type Transposed<Chips = Chip, K = Span, const KEYS: usize = 64> =
     ChannelMajor<Chips, Groups, Channel, K, KEYS>;
@@ -454,9 +468,12 @@ impl<
             let values = values;
             visible.stage(device, &values, span, transposed);
         }
-        let (softmax, previous, _sum) = Absorb.forward(device, (softmax, product));
+        let (softmax, previous, score, _sum) =
+            Absorb::interleaved::<{ Context::Main }, _, _, _, _, _, _, GROUP_ROWS, SLICE_ROWS, 64>(
+                device, softmax, product, next_keys,
+            );
         Trip {
-            score: LoadScore::on(&mut device.main, next_keys),
+            score,
             scored: next,
             previous,
             values: next_values,

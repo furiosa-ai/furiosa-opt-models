@@ -1,119 +1,133 @@
-//! Boundary conversion legality over [`crate::schedule::algebra`].
+//! Typed boundary conversion over five-level [`Mapping`] and [`Transfer`].
 
-use crate::schedule::algebra::{Mapping, MemoryLevel, SequenceMapping, Transfer, is_legal_convert};
+use crate::Op;
+use crate::schedule::algebra::{Mapping, Transfer, is_legal_convert};
+use furiosa_opt_std::prelude::{Device, DeviceSend};
+use std::marker::PhantomData;
 
 /// Maximum slice span of a single intra-DMN switch broadcast ring.
-pub(crate) const DMN_MAX_SLICES: u16 = 128;
+pub const DMN_MAX_SLICES: u16 = 128;
 
 /// Byte alignment required for per-slice HBM scatter/repack transfers.
-pub(crate) const SCATTER_ALIGN_BYTES: usize = 256;
+pub const SCATTER_ALIGN_BYTES: usize = 256;
 
-const _: () = {
-    let dm1 = Mapping {
-        memory: MemoryLevel::Dm,
-        chip: 1,
-        cluster: Mapping::MAX_CLUSTER,
-        pe: Mapping::MAX_PE,
-        slice_factor: Mapping::MAX_SLICE_FACTOR,
-        sequence: SequenceMapping {
-            tile_rows: 64,
-            depth: 1,
-        },
-        sram_pages: 8,
-    };
-    let hbm1 = Mapping {
-        memory: MemoryLevel::Hbm,
-        sram_pages: 0,
-        ..dm1
-    };
-    let hbm4 = Mapping { chip: 4, ..hbm1 };
-    assert!(legal_boundary(dm1, dm1, Transfer::Noop));
-    assert!(!legal_boundary(hbm1, dm1, Transfer::Noop));
-    assert!(legal_boundary(hbm1, dm1, Transfer::Tdma));
-    assert!(legal_boundary(hbm1, hbm4, Transfer::Pdma));
-    assert!(!legal_boundary(hbm1, hbm4, Transfer::Tdma));
-    assert!(legal_switch_ring(32, 4));
-    assert!(!legal_switch_ring(32, 5));
-    assert!(legal_hbm_repack(SCATTER_ALIGN_BYTES, 1));
-    assert!(!legal_hbm_repack(SCATTER_ALIGN_BYTES, 4));
-};
+/// Typed boundary conversion from [`Mapping`] `From` into `To` over `TRANSFER`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, DeviceSend)]
+pub struct Convert<From: Mapping, To: Mapping, const TRANSFER: Transfer>(PhantomData<(From, To)>);
 
-/// Returns whether converting `from` into `to` over `transfer` satisfies boundary rules.
-pub(crate) const fn legal_boundary(from: Mapping, to: Mapping, transfer: Transfer) -> bool {
-    is_legal_convert(from, to, transfer)
-        && (from.chip == to.chip || matches!(transfer, Transfer::Pdma))
+impl<From: Mapping, To: Mapping, const TRANSFER: Transfer> Convert<From, To, TRANSFER> {
+    /// Constructs a zero-sized boundary conversion checked at compile time.
+    pub const fn new() -> Self {
+        const {
+            assert!(
+                is_legal_convert::<From, To>(TRANSFER),
+                "illegal Mapping conversion for the selected Transfer"
+            );
+        }
+        Self(PhantomData)
+    }
+
+    /// Returns whether converting `From` into `To` over `TRANSFER` satisfies boundary rules.
+    pub const fn is_legal() -> bool {
+        legal_boundary::<From, To>(TRANSFER)
+    }
+}
+
+impl<From: Mapping, To: Mapping, const TRANSFER: Transfer> Default for Convert<From, To, TRANSFER> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<From: Mapping, To: Mapping, const TRANSFER: Transfer, T> Op<T>
+    for Convert<From, To, TRANSFER>
+{
+    type Output = T;
+
+    #[inline(always)]
+    fn forward(&self, _: &mut Device, input: T) -> T {
+        const {
+            assert!(
+                is_legal_convert::<From, To>(TRANSFER),
+                "illegal Mapping conversion for the selected Transfer"
+            );
+        }
+        input
+    }
+}
+
+/// Returns whether converting `From` into `To` over `transfer` satisfies boundary rules.
+pub const fn legal_boundary<From: Mapping, To: Mapping>(transfer: Transfer) -> bool {
+    is_legal_convert::<From, To>(transfer)
 }
 
 /// Returns whether an intra-DMN switch ring of `(slice1, slice0)` stays within [`DMN_MAX_SLICES`].
-pub(crate) const fn legal_switch_ring(slice1: u16, slice0: u16) -> bool {
+pub const fn legal_switch_ring(slice1: u16, slice0: u16) -> bool {
     slice1 > 0
         && slice0 > 0
         && matches!(slice1.checked_mul(slice0), Some(span) if span <= DMN_MAX_SLICES)
 }
 
 /// Returns whether an HBM repack slice satisfies alignment and replication bounds.
-pub(crate) const fn legal_hbm_repack(slice_bytes: usize, repl_factor: u8) -> bool {
+pub const fn legal_hbm_repack(slice_bytes: usize, repl_factor: u8) -> bool {
     slice_bytes > 0 && slice_bytes.is_multiple_of(SCATTER_ALIGN_BYTES) && repl_factor < 4
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schedule::algebra::{Mapping, MemoryLevel, SequenceMapping, Transfer};
+    use crate::Module;
+    use crate::schedule::algebra::{Context, Method};
+    use furiosa_opt_std::prelude::*;
 
-    const fn dm_mapping(chip: u8, sram_pages: u8) -> Mapping {
-        Mapping {
-            memory: MemoryLevel::Dm,
-            chip,
-            cluster: Mapping::MAX_CLUSTER,
-            pe: Mapping::MAX_PE,
-            slice_factor: Mapping::MAX_SLICE_FACTOR,
-            sequence: SequenceMapping {
-                tile_rows: 64,
-                depth: 1,
-            },
-            sram_pages,
-        }
-    }
+    axes![Rows = 64, Hidden = 1024];
 
-    const fn hbm_mapping(chip: u8) -> Mapping {
-        Mapping {
-            memory: MemoryLevel::Hbm,
-            chip,
-            cluster: Mapping::MAX_CLUSTER,
-            pe: Mapping::MAX_PE,
-            slice_factor: Mapping::MAX_SLICE_FACTOR,
-            sequence: SequenceMapping {
-                tile_rows: 64,
-                depth: 1,
-            },
-            sram_pages: 0,
-        }
-    }
+    type Dm1 = DmTensor<bf16, m![1], m![2], m![256], m![Rows, Hidden / 256]>;
+    type Hbm1 = HbmTensor<bf16, m![1], m![Rows, Hidden]>;
+    type Hbm4 = HbmTensor<bf16, m![4], m![Rows, Hidden]>;
+    type DmIllegal = DmTensor<bf16, m![1], m![3], m![64], m![Rows]>;
+
+    const _: () = {
+        assert!(legal_boundary::<Dm1, Dm1>(Transfer::Noop));
+        assert!(!legal_boundary::<Hbm1, Dm1>(Transfer::Noop));
+        assert!(legal_boundary::<Hbm1, Dm1>(Transfer::Tdma));
+        assert!(legal_boundary::<Hbm1, Hbm4>(Transfer::Pdma));
+        assert!(!legal_boundary::<Hbm1, Hbm4>(Transfer::Tdma));
+        assert!(legal_switch_ring(32, 4));
+        assert!(!legal_switch_ring(32, 5));
+        assert!(legal_hbm_repack(SCATTER_ALIGN_BYTES, 1));
+        assert!(!legal_hbm_repack(SCATTER_ALIGN_BYTES, 4));
+    };
 
     /// Cross-chip boundaries require PDMA, differing mappings forbid Noop, and illegal endpoints fail.
     #[test]
     fn boundary_legality_enforces_noop_and_cross_chip_rules() {
-        let dm1 = dm_mapping(1, 8);
-        let hbm1 = hbm_mapping(1);
-        let hbm4 = hbm_mapping(4);
-        let illegal = dm_mapping(1, Mapping::MAX_SRAM_PAGES + 1);
+        assert!(Convert::<Dm1, Dm1, { Transfer::Noop }>::is_legal());
+        assert!(!legal_boundary::<Hbm1, Dm1>(Transfer::Noop));
+        assert!(Convert::<Hbm1, Dm1, { Transfer::Tdma }>::is_legal());
+        assert!(Convert::<Hbm1, Dm1, { Transfer::Switch }>::is_legal());
+        assert!(Convert::<Hbm1, Dm1, { Transfer::Hbm }>::is_legal());
+        assert!(Convert::<Hbm1, Dm1, { Transfer::Pdma }>::is_legal());
 
-        assert!(legal_boundary(dm1, dm1, Transfer::Noop));
-        assert!(!legal_boundary(hbm1, dm1, Transfer::Noop));
-        assert!(legal_boundary(hbm1, dm1, Transfer::Tdma));
-        assert!(legal_boundary(hbm1, dm1, Transfer::Switch));
-        assert!(legal_boundary(hbm1, dm1, Transfer::Hbm));
-        assert!(legal_boundary(hbm1, dm1, Transfer::Pdma));
+        assert!(Convert::<Hbm1, Hbm4, { Transfer::Pdma }>::is_legal());
+        assert!(!legal_boundary::<Hbm1, Hbm4>(Transfer::Tdma));
+        assert!(!legal_boundary::<Hbm1, Hbm4>(Transfer::Switch));
+        assert!(!legal_boundary::<Hbm1, Hbm4>(Transfer::Hbm));
+        assert!(!legal_boundary::<Hbm1, Hbm4>(Transfer::Noop));
 
-        assert!(legal_boundary(hbm1, hbm4, Transfer::Pdma));
-        assert!(!legal_boundary(hbm1, hbm4, Transfer::Tdma));
-        assert!(!legal_boundary(hbm1, hbm4, Transfer::Switch));
-        assert!(!legal_boundary(hbm1, hbm4, Transfer::Hbm));
-        assert!(!legal_boundary(hbm1, hbm4, Transfer::Noop));
+        assert!(!legal_boundary::<DmIllegal, Dm1>(Transfer::Tdma));
+        assert!(!legal_boundary::<Dm1, DmIllegal>(Transfer::Tdma));
 
-        assert!(!legal_boundary(illegal, dm1, Transfer::Tdma));
-        assert!(!legal_boundary(dm1, illegal, Transfer::Tdma));
+        let _module_check: fn(&mut Device, &Convert<Hbm1, Dm1, { Transfer::Tdma }>, i32) -> i32 =
+            |device, convert, x| {
+                Module::forward(
+                    convert,
+                    device,
+                    Method::<{ Context::Tdma }, { Transfer::Tdma }>,
+                    &mut (),
+                    x,
+                )
+            };
     }
 
     /// Switch rings must span positive non-overflowing slice counts within the 128-slice DMN limit.
