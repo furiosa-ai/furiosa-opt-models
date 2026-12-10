@@ -5,8 +5,8 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 
-from ...ir.program import StrEnum
 from ...machine.kernel_laws import DMN_SLICES, TDMA_SCATTER_ALIGN_BYTES as SCATTER_ALIGN
 from ...machine.spec import Machine
 

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from math import isfinite
 from pathlib import Path
 from typing import Any
+
+from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 
 from .uncertainty import (
     LATENCY_UNCERTAINTY_MAP as LATENCY_UNCERTAINTY_MAP,
@@ -203,35 +204,34 @@ class Machine:
 
     @classmethod
     def from_json(cls, path_or_data: str | Path | Mapping[str, Any]) -> Machine:
-        def reject(tok: str) -> Any:
-            raise ValueError(f"non-finite JSON constant not allowed: {tok}")
+        try:
+            model = (
+                MACHINE_SCHEMA.model_validate_json(Path(path_or_data).read_text(encoding="utf-8"))
+                if isinstance(path_or_data, (str, Path))
+                else MACHINE_SCHEMA.model_validate(path_or_data)
+            )
+        except ValidationError as exc:
+            raise ValueError(format_pydantic_error(exc)) from exc
+        return cls(**model.model_dump())
 
-        raw: Any = (
-            json.loads(Path(path_or_data).read_text(encoding="utf-8"), parse_constant=reject)
-            if isinstance(path_or_data, (str, Path))
-            else path_or_data
-        )
-        if not isinstance(raw, Mapping):
-            raise ValueError("machine profile must be a JSON object")
-        known = {f.name: f for f in fields(cls)}
-        if unknown := sorted(set(raw) - set(known)):
-            raise ValueError(f"unknown machine fields: {', '.join(unknown)}")
-        parsed: dict[str, Any] = {}
-        for name, val in raw.items():
-            if isinstance(val, bool):
-                raise ValueError(f"{name} must be numeric, not bool")
-            if type(known[name].default) is int:
-                if type(val) is not int:
-                    raise ValueError(f"{name} must be an integer")
-                parsed[name] = val
-            else:
-                if not isinstance(val, (int, float)):
-                    raise ValueError(f"{name} must be a number")
-                try:
-                    fv = float(val)
-                except OverflowError as exc:
-                    raise ValueError(f"{name} overflows float range") from exc
-                if not isfinite(fv):
-                    raise ValueError(f"{name} must be finite")
-                parsed[name] = fv
-        return cls(**parsed)
+
+def format_pydantic_error(exc: ValidationError) -> str:
+    err = exc.errors()[0]
+    loc = ".".join(str(p) for p in err["loc"]) or "input"
+    et, val = err["type"], err.get("input")
+    if isinstance(val, bool) and et in ("int_type", "float_type"):
+        return f"{loc} must be {'int' if et == 'int_type' else 'numeric'}, not bool"
+    if et == "int_type":
+        return f"{loc} must be int"
+    if et in ("float_type", "finite_number") and type(val) is int:
+        return f"{loc} overflows finite float range"
+    if et == "finite_number":
+        return f"{loc} must be finite (non-finite value rejected)"
+    return f"{loc}: {err['msg']}"
+
+
+MACHINE_SCHEMA: type[BaseModel] = create_model(
+    "MachineSchema",
+    __config__=ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False),
+    **{f.name: (int if type(f.default) is int else float, f.default) for f in fields(Machine)},  # type: ignore[call-overload]
+)

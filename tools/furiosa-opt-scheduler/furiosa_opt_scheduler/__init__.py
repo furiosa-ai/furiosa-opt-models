@@ -2,9 +2,8 @@
 
 from . import api, cost, ir, machine, search
 from .api import (
-    BijectionCheckResult,
     OpSearchBinding,
-    SchemaCheckResult,
+    ScheduleIr,
     SearchAxis,
     SearchSpec,
     SearchVarSpec,
@@ -14,9 +13,11 @@ from .api import (
     attribute,
     bound,
     describe_search_space,
+    emit_rust_via_core_cli,
     estimate,
     load,
     microbatch_program,
+    parse_schedule_json,
     prove_interval_bounds,
     refine,
     sequence_parallel_program,
@@ -24,8 +25,6 @@ from .api import (
     solve,
     transform_visa,
     verify,
-    verify_rust_schema,
-    verify_trace_bijection,
 )
 from .cost import coverage, diagnose, ratchet
 from .cost.attribute import (
@@ -62,7 +61,6 @@ from .search.proof.cert import Verdict, VerdictStatus, WaitStatus, WaitVerdict
 __all__ = [
     "Attribution",
     "AttributionStatus",
-    "BijectionCheckResult",
     "CodeBudgetPlan",
     "CompFloorCheck",
     "CompFloorStatus",
@@ -81,7 +79,7 @@ __all__ = [
     "Refinement",
     "RefinementVerdict",
     "ResourceFloor",
-    "SchemaCheckResult",
+    "ScheduleIr",
     "ScopeBlock",
     "ScopeVerdict",
     "ScopedAdmission",
@@ -111,12 +109,14 @@ __all__ = [
     "coverage",
     "describe_search_space",
     "diagnose",
+    "emit_rust_via_core_cli",
     "estimate",
     "ir",
     "liveness",
     "load",
     "machine",
     "microbatch_program",
+    "parse_schedule_json",
     "prove_interval_bounds",
     "ratchet",
     "refine",
@@ -126,6 +126,4 @@ __all__ = [
     "solve",
     "transform_visa",
     "verify",
-    "verify_rust_schema",
-    "verify_trace_bijection",
 ]

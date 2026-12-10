@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from enum import Enum
-from typing import Literal, NamedTuple
+from enum import StrEnum
+from typing import Literal, NamedTuple, assert_never
 
-from .link_laws import assert_never, require_nonneg
+from .link_laws import require_nonneg
 from .spec import Machine
 
 
-class VeStage(str, Enum):
+class VeStage(StrEnum):
     LOGIC = "logic"
     FXP = "fxp"
     CLIP = "clip"

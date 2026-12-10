@@ -12,7 +12,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import ValidationError
+
+from ..machine.spec import format_pydantic_error
 from . import program as pr
+from .schemas import SsaDocIn
 
 TENSOR_TY_RE = re.compile(r"^(Hbm|Dm)?Tensor<\s*([A-Za-z0-9_]+)\s*,\s*\[([^\]]*)\]\s*>$")
 PROJ_HINTS = tuple("proj matmul gemm expand wo_ qkv down up routed shared head dense".split())
@@ -129,7 +133,7 @@ def ints_of(seq: Any) -> tuple[int, ...]:
 
 
 def parse_ssa_nodes(
-    raw: list[Mapping[str, Any]], ts: dict[int, pr.TensorSpec], counts: Mapping[str, int]
+    raw: Sequence[Mapping[str, Any]], ts: dict[int, pr.TensorSpec], counts: Mapping[str, int]
 ) -> tuple[pr.Node, ...]:
     out: list[pr.Node] = []
     for i, n in enumerate(raw):
@@ -201,54 +205,56 @@ def parse_ssa_nodes(
 
 
 def load_ssa_json(data: Mapping[str, Any]) -> pr.Program:
-    if data.get("schema") != "seq-ssa/1":
-        raise pr.SsaError(f"expected schema 'seq-ssa/1', got {data.get('schema')!r}")
-    counts = {str(k): int(v) for k, v in data.get("counts", {}).items()}
+    try:
+        doc = SsaDocIn.model_validate(data)
+    except ValidationError as exc:
+        raise pr.SsaError(f"invalid seq-ssa/1 document: {format_pydantic_error(exc)}") from exc
     ts: dict[int, pr.TensorSpec] = {}
-    for vid_s, sp in data.get("tensor_specs", {}).items():
-        vid, dt = int(vid_s), str(sp.get("dtype", "bf16")).lower()
-        ax = pr.FrozenMapping({str(k): int(v) for k, v in sp.get("axes", {}).items()})
-        f8, f4 = bool(sp.get("fp8", False)), bool(sp.get("fp4", False))
-        cc = int(sp["comm_chips"]) if sp.get("comm_chips") is not None else None
-        sh = bool(sp["sharded"]) if sp.get("sharded") is not None else None
-        raw_b = sp.get("bytes")
+    for vid_s, sp in doc.tensor_specs.items():
+        vid, dt = int(vid_s), sp.dtype.lower()
+        ax = pr.FrozenMapping(sp.axes)
         nbytes = (
-            int(raw_b)
-            if raw_b is not None
+            sp.bytes
+            if sp.bytes is not None
             else (
                 max(1, math.ceil(math.prod(max(1, v) for v in ax.values()) * pr.dtype_bytes(dt)))
                 if ax
                 else 0
             )
         )
-        head = (vid, str(sp.get("name", f"t{vid}")), parse_space(sp.get("space")), dt, ax)
-        bs = (
-            nbytes,
-            int(sp.get("weight_bytes", 0)),
-            parse_cshape(sp.get("contraction"), dt, f8, f4),
-        )
         ts[vid] = pr.TensorSpec(
-            *head, *bs, int(sp.get("macs", 0)), int(sp.get("restore_elems", 0)), f8, f4, cc, sh
+            vid,
+            sp.name or f"t{vid}",
+            parse_space(sp.space),
+            dt,
+            ax,
+            nbytes,
+            sp.weight_bytes,
+            parse_cshape(sp.contraction, dt, sp.fp8, sp.fp4),
+            sp.macs,
+            sp.restore_elems,
+            sp.fp8,
+            sp.fp4,
+            sp.comm_chips,
+            sp.sharded,
         )
-    ins = []
-    for item in data.get("inputs", ()):
-        vid = int(item["id"])
-        ins.append(vid)
-        if vid not in ts:
-            pt = parse_tensor_type(str(item.get("ty", "")))
-            ts[vid] = pr.TensorSpec(
-                vid, str(item.get("name", f"in{vid}")), pt.space, pt.dtype, pt.axes, pt.nbytes
+    ins: list[int] = []
+    for item in doc.inputs:
+        ins.append(item.id)
+        if item.id not in ts:
+            pt = parse_tensor_type(item.ty)
+            ts[item.id] = pr.TensorSpec(
+                item.id, item.name or f"in{item.id}", pt.space, pt.dtype, pt.axes, pt.nbytes
             )
-    nodes = parse_ssa_nodes(list(data.get("nodes", ())), ts, counts)
-    nm = str(data.get("name", "program"))
+    nodes = parse_ssa_nodes(doc.nodes, ts, doc.counts)
     inferred = max((max(t.comm_chips or 1, t.axes.get("Chip", 1)) for t in ts.values()), default=1)
-    chips = max(1, int(data["chips_hint"])) if data.get("chips_hint") is not None else inferred
+    chips = max(1, doc.chips_hint) if doc.chips_hint is not None else inferred
     return pr.Program(
-        nm,
+        doc.name,
         tuple(ins),
-        ints_of(data.get("outputs")),
+        tuple(doc.outputs),
         nodes,
         pr.FrozenMapping(ts),
-        pr.FrozenMapping(counts),
+        pr.FrozenMapping(doc.counts),
         chips_hint=chips,
     )

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 
-from ...ir.program import Program, SsaError, StrEnum
+from ...ir.program import Program, SsaError
 from ...machine.spec import Machine
 from ..proof.replay import replay_program_primal
 from ..space.cuts import CutCandidate

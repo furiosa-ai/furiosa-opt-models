@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 
-from ...ir.program import FrozenMapping, StrEnum
+from ...ir.program import FrozenMapping
 from ..space.cuts import DominanceWitness
 
 

@@ -13,7 +13,7 @@ Heuristic kernel search over an uncalibrated cost model conflates searcher bugs,
 | Nested deductive and empirical loop | Parameterizes inner optimality proofs by outer machine laws so silicon recalibration tightens `T_silicon(x*) <= T_silicon(x_opt) + 2δ` without breaking proofs. |
 | Three-boundary attribution and observability | Telescopes gaps across vISA, RLIR, and silicon (`L -> U_visa -> T_rlir -> T_image`) while gating verdicts on `lost_hits`, `probe_overhead`, `blind_spot`, `cluster_skew`, `host_gap`, and ABBA noise. |
 | Reference-mapping inclusion | Translates legal reference mappings into the unified cut space before pruning so coverage gaps fail explicitly instead of requiring external harvesting. |
-| Bidirectional `@generated`, tagless `Schedule`, and CEGIS `refine` | Emits editable `@generated` configs, 3-pass tagless-final Rust `Schedule` functions over `(Mapping, Method, Order)` checked by `Trace(emit(ast)) == ast` bijection, and real contraction tables while classifying manual edits into four exhaustive verdicts (`Over-constrained`, `Missing coverage`, `Cost-model misrank`, `Already optimal`). |
+| Bidirectional `@generated`, `ScheduleIr` JSON, and CEGIS `refine` | Emits editable `@generated` configs, strict Pydantic v2 `ScheduleIr` JSON schedules (with `furiosa-opt-core` JSON-to-Rust CLI bridge), and real contraction tables while classifying manual edits into four exhaustive verdicts (`Over-constrained`, `Missing coverage`, `Cost-model misrank`, `Already optimal`). |
 | Phase diagnosis and empirical admission (`diagnose`, `admit`) | Enforces Amdahl headroom bounds across execution phases and gates law changes against span, window, and pairwise silicon ranking corpora. |
 
 Read [Scheduler principles](../../docs/design/scheduler.md) for the full formal equations, fault-isolation routing, and rejected alternatives.
@@ -31,27 +31,27 @@ furiosa_opt_scheduler/
 │   ├── space/      # Layer 4: 7-path translayout algebra, six-axis search vars, ParetoFrontier, dominance, and op cut spaces
 │   ├── proof/      # Layer 5: independent TCB checker (cert, replay, bound, interval, dual, liveness, verify, waits; zero solver/ortools imports)
 │   ├── solver/     # Layer 6: two-stage OR-Tools CP-SAT MM-RCPSP solver (cpsat_flow, cpsat, polish, solve, multicell)
-│   └── codegen/    # Layer 7: 3-pass tagless-final Schedule compiler (algebra, lower, rust_emit), bijection verifier, contraction tables, and CEGIS refine
+│   └── codegen/    # Layer 7: Pydantic v2 ScheduleIr JSON + core CLI bridge (schedule_ir), contraction tables, @generated configs, and CEGIS refine
 ├── api.py          # Layer 8: pure functional Python API over frozen value types
-└── cli.py          # Layer 8: eight-verb CLI entrypoint (with cli_gates.py)
+└── cli.py          # Layer 8: eight-verb Cyclopts CLI entrypoint (with cli_gates.py)
 ```
 
 | Layer | Owns | Depends on |
 | --- | --- | --- |
-| 1. `machine/` | Hardware `spec`, uncertainty bands, and compute/memory/link/contention `laws` | Standard library, `numpy` |
-| 2. `ir/` | Frozen `program` IR, `DagPoset`, `--dump-visa` parser, `visa_transform`, RLIR/trace parsers | `machine/`, `networkx` |
+| 1. `machine/` | Hardware `spec`, uncertainty bands, and compute/memory/link/contention `laws` | Standard library, `numpy`, `pydantic` |
+| 2. `ir/` | Frozen `program` IR, `DagPoset`, `--dump-visa` parser, `visa_transform`, RLIR/trace parsers | `machine/`, `networkx`, `pydantic` |
 | 3. `cost/` | `EngineClock` monoid, overlap/contention `timeline`, `attribute`, `diagnose`, `ratchet` | `machine/`, `ir/` |
 | 4. `search/space/` | 7-path `translayout` algebra, six-axis `search_vars`, `ParetoFrontier`, dominance, op cuts | Layers 1 to 3 |
-| 5. `search/proof/` | Independent TCB `replay`, `bound` (with `Fold` fixed-point), `liveness`, `dual`, `verify`, `waits` | Layers 1 to 4 (zero `solver`/`ortools`) |
+| 5. `search/proof/` | Independent TCB `replay`, `bound` (with `Fold` fixed-point), `liveness`, `dual`, `verify`, `waits` | Layers 1 to 4, `pydantic` (zero `solver`/`ortools`) |
 | 6. `search/solver/` | Two-stage OR-Tools CP-SAT MM-RCPSP (`cpsat_flow`, `cpsat`), `polish`, `solve`, `multicell` | Layers 1 to 5, `ortools` |
-| 7. `search/codegen/` | 3-pass tagless-final `Schedule` compiler, `bijection` prover, contraction tables, CEGIS `refine` | Layers 1 to 5 |
-| 8. `api.py`, `cli.py` | Public functional pipeline and eight-verb CLI dispatch | Layers 1 to 7 |
+| 7. `search/codegen/` | `ScheduleIr` JSON schema + `furiosa-opt-core` CLI bridge, contraction tables, CEGIS `refine` | Layers 1 to 5, `pydantic` |
+| 8. `api.py`, `cli.py` | Public functional pipeline and eight-verb Cyclopts CLI dispatch | Layers 1 to 7, `cyclopts`, `pydantic` |
 
 Strict TCB isolation enforces zero imports from `search/solver/` and zero `ortools` imports inside `search/proof/`, guaranteeing that certificate validation shares no search heuristics or external solver state with the solver.
 
 ## Install and plugin discovery
 
-Install the standalone package with its runtime dependencies (`numpy`, `zstandard`, `networkx`, and `ortools`):
+Install the standalone package with its runtime dependencies (`numpy`, `zstandard`, `networkx`, `ortools`, `pydantic`, and `cyclopts`):
 
 ```bash
 uv pip install -e ./tools/furiosa-opt-scheduler
@@ -68,13 +68,13 @@ That enables `kubectl`-style subcommand discovery through `cargo furiosa-opt sch
 
 ## Functional API and CLI
 
-The package exposes one pure pipeline over immutable `@dataclass(frozen=True)` value types: `Source`, `SearchSpec`, `Program`, `Solution`, `Verdict`, `Attribution`, `Refinement`, `SchemaCheckResult`, and `BijectionCheckResult`.
-Boundary parsers validate external files (`--dump-visa` JSON, `seq-ssa/1` JSON, RLIR structure, and profiler traces) once into typed values, and every verb composes as a side-effect-free transformation (`transform_visa`, `verify_rust_schema`, and `verify_trace_bijection` are also exposed directly on `api`):
+The package exposes one pure pipeline over immutable `@dataclass(frozen=True, slots=True)` value types (`Source`, `SearchSpec`, `Program`, `Solution`, `Verdict`, `Attribution`, `Refinement`) and strict Pydantic v2 boundary schemas (`ScheduleIr`).
+Boundary parsers validate external files (`--dump-visa` JSON, `seq-ssa/1` JSON, RLIR structure, and profiler traces) once into typed values, and every verb composes as a side-effect-free transformation (`transform_visa`, `parse_schedule_json`, and `emit_rust_via_core_cli` are also exposed directly on `api`):
 
 ```text
 Source -> Program -> estimate  -> latency breakdown and wall audit
                   -> bound     -> certified lower floor (L)
-                  -> solve     -> Solution (certificate, tagless Schedule Rust, contraction table, VISA transform)
+                  -> solve     -> Solution (certificate, ScheduleIr JSON, contraction table, VISA transform)
                   -> verify    -> Verdict  (L > U | L == U | L < U | invalid)
                   -> attribute -> Attribution (vISA -> RLIR -> Image telemetry)
                   -> refine    -> Refinement  (4-way CEGIS counterexample verdict)

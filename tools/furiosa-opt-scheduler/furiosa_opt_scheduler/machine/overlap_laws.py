@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, assert_never
 
-from .link_laws import assert_never, require_nonneg
+from .link_laws import require_nonneg
 from .spec import Machine
 
 GatherIssueMode = Literal[

@@ -17,14 +17,13 @@ from .ir.trace import TraceData
 from .ir.visa import load_program
 from .ir.visa_transform import transform_visa_program
 from .machine.spec import Machine
-from .search.codegen.bijection import (
-    BijectionCheckResult as BijectionCheckResult,
-    SchemaCheckResult as SchemaCheckResult,
-    verify_rust_schema as verify_rust_schema,
-    verify_trace_bijection as verify_trace_bijection,
-)
 from .search.codegen.emit import emit_contraction_table, emit_generated_rust, emit_schedule
 from .search.codegen.refine import Refinement, classify_counterexample
+from .search.codegen.schedule_ir import (
+    ScheduleIr as ScheduleIr,
+    emit_rust_via_core_cli as emit_rust_via_core_cli,
+    parse_schedule_json as parse_schedule_json,
+)
 from .search.proof import liveness as liveness
 from .search.proof.cert import HierarchicalCertificate, ProofCertificate, Verdict, WaitVerdict
 from .search.proof.interval import prove_certificate_interval
@@ -113,7 +112,7 @@ class Solution:
     verdict: Verdict
     generated_rust: str
     contraction_table: str
-    tagless_schedule_rust: str = ""
+    schedule_json: str = ""
 
 
 @dataclass(frozen=True, slots=True)

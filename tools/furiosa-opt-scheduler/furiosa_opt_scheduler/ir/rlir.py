@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from pydantic import ValidationError
+
 from ..machine.laws import pcie_cross_pair, pcie_pair
-from ..machine.spec import Machine
+from ..machine.spec import Machine, format_pydantic_error
 from . import program as pr, rlir_guards as rg
+from .schemas import RlirDocIn
 from .trace import TraceData
 
 PDMA_LEN_RE = re.compile(r"len:\s*(\d+)")
@@ -94,24 +96,18 @@ class BranchScope:
 
 def load_rlir(path_or_data: str | Path | Mapping[str, Any]) -> RlirGraph:
     is_p = isinstance(path_or_data, (str, Path))
-    raw = json.loads(Path(path_or_data).read_text(encoding="utf-8")) if is_p else path_or_data
-    if not isinstance(raw, Mapping) or "commands" not in raw:
-        raise pr.SsaError("expected RLIR structure JSON with 'commands'")
-    cmds = []
-    for i, c in enumerate(raw["commands"]):
-        rs, rw, det = c.get("source") or (), c.get("waiter") or (), str(c.get("detail", ""))
-        src_t = (rs,) if isinstance(rs, str) else tuple(str(s) for s in rs)
-        src_t = src_t or rg.extract_sources(det)
-        w_t = (str(rw),) if isinstance(rw, (int, str)) else tuple(str(x) for x in rw)
-        ins = tuple(int(x) for x in (c.get("inputs") or ()) if isinstance(x, int))
-        outs = tuple(int(x) for x in (c.get("outputs") or ()) if isinstance(x, int))
-        a = (i, str(c.get("path", f"root/{i}")), str(c.get("kind", "")), str(c.get("context", "")))
-        b = (str(c.get("name", "")), int(c.get("begin", 0)), int(c.get("end", 0)), ins, outs)
-        deps = tuple(str(x) for x in (c.get("deps") or ()))
-        rw_t = (tuple(c.get("reads") or ()), tuple(c.get("writes") or ()))
-        cmds.append(RlirCommand(*a, *b, deps, *rw_t, src_t, det, w_t))
-    sch = str(raw.get("schema", "rlir-structure/v2"))
-    return RlirGraph(sch, tuple(cmds), str(path_or_data) if is_p else "")
+    try:
+        doc = (
+            RlirDocIn.model_validate_json(Path(path_or_data).read_text(encoding="utf-8"))
+            if is_p
+            else RlirDocIn.model_validate(path_or_data)
+        )
+    except ValidationError as exc:
+        raise pr.SsaError(f"invalid RLIR JSON: {format_pydantic_error(exc)}") from exc
+    cmds = tuple(
+        RlirCommand(**c.to_fields(i, rg.extract_sources)) for i, c in enumerate(doc.commands)
+    )
+    return RlirGraph(doc.schema_id, cmds, str(path_or_data) if is_p else "")
 
 
 def price_rlir_command_us(m: Machine, cmd: RlirCommand) -> float:

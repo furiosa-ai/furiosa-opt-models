@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 
-from ...ir.program import OpRole, Program, SsaError, StrEnum
+from ...ir.program import OpRole, Program, SsaError
 from ..space.cuts import CutCandidate
-from .algebra import collect_level_cuts
+from .schedule_ir import collect_level_cuts
 
 SLICES, PAGE, LANES, SCALED, BAND, BF16 = 256, 32_768, 8, 128, 64, 2
 RESIDENT, SLAB, DERIVED_SLAB, REGISTER, TRF = 11 * PAGE, 301_056, 4 * PAGE, 16_384, 65_536

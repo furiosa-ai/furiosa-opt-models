@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .program import SsaError
+from .visa_scalar import parse_loop_hint, require_int as as_id
 
 __all__ = ["apply_loop_hints", "apply_op_order", "transform_visa_program"]
 
@@ -28,12 +29,6 @@ class StmtEffects:
     reads: frozenset[str]
     writes: frozenset[str]
     barrier: str | None = None
-
-
-def as_id(val: Any, label: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-        raise SsaError(f"invalid id for {label}: {val!r}")
-    return val
 
 
 def tag_map(obj: Any, label: str) -> list[Any]:
@@ -178,19 +173,6 @@ def apply_op_order(
     return out
 
 
-def parse_loop_hint(val: object) -> str | dict[str, dict[str, int]] | None:
-    if val is None or val in ("Unroll", "unroll"):
-        return "Unroll" if isinstance(val, str) else None
-    cur: object = val
-    if isinstance(cur, str) and cur.lower().startswith("bound(") and cur.endswith(")"):
-        cur = int(t) if (t := cur[6:-1].strip()).isdigit() else None
-    elif isinstance(cur, Mapping) and set(cur) == {"Bound"} and isinstance(cur["Bound"], Mapping):
-        cur = cur["Bound"]["max"] if set(cur["Bound"]) == {"max"} else None
-    if isinstance(cur, int) and not isinstance(cur, bool) and cur >= 1:
-        return {"Bound": {"max": cur}}
-    raise SsaError(f"unsupported loop_hint: {val!r}")
-
-
 def apply_loop_hints(
     raw_visa: Mapping[str, Any], fn_name: str, hints: Mapping[str, str | int | None]
 ) -> dict[str, Any]:
@@ -222,7 +204,7 @@ def apply_loop_hints(
 
     walk(get_function(out, fn_name)["body"], "")
     for target, raw_hint in hints.items():
-        parsed, hits = parse_loop_hint(raw_hint), reg.get(target)
+        parsed, hits = parse_loop_hint(raw_hint, allow_shorthand=True), reg.get(target)
         if not hits or len(hits) > 1:
             raise SsaError(f"invalid loop target {target!r} (matches={len(hits or ())})")
         hits[0]["loop_hint"] = parsed

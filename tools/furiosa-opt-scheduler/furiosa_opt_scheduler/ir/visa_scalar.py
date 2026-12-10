@@ -108,15 +108,34 @@ def parse_tu_inputs(raw: Any) -> list[int]:
     return ins + [ri(ti[k], k) for k in ("trf_input",) if ti.get(k) is not None]
 
 
-def parse_loop_hint(raw: Any) -> int | None:
+def parse_loop_hint(
+    raw: Any, *, allow_shorthand: bool = False
+) -> str | dict[str, dict[str, int]] | None:
     if raw is None:
         return None
+    if allow_shorthand:
+        if raw in ("Unroll", "unroll"):
+            return "Unroll"
+        if isinstance(raw, str) and raw.lower().startswith("bound(") and raw.endswith(")"):
+            if (tok := raw[6:-1].strip()).isdigit() and int(tok) >= 1:
+                return {"Bound": {"max": int(tok)}}
+            raise pr.SsaError(f"unsupported loop_hint: {raw!r}")
+        if type(raw) is int and raw >= 1:
+            return {"Bound": {"max": raw}}
     ht, hp = single_variant(raw, "LoopHint")
     if ht == "Bound":
-        return require_int(require_mapping(hp, "Bound").get("max"), "Bound.max", min_val=1)
+        mp = require_mapping(hp, "Bound")
+        if set(mp) != {"max"}:
+            raise pr.SsaError(f"invalid LoopHint::Bound: {raw!r}")
+        return {"Bound": {"max": require_int(mp["max"], "Bound.max", min_val=1)}}
     if ht == "Unroll" and hp is None:
-        return None
+        return "Unroll"
     raise pr.SsaError(f"unknown LoopHint: {raw!r}")
+
+
+def loop_hint_bound(raw: Any) -> int | None:
+    hint = parse_loop_hint(raw)
+    return hint["Bound"]["max"] if isinstance(hint, dict) else None
 
 
 def apply_binop(op: str, lv: int, rv: int) -> int | bool | None:
@@ -221,7 +240,7 @@ def compute_fold_span(pay: Mapping[str, Any], consts: Mapping[int, Any]) -> int:
     bi = eval_scalar_expr(pay.get("begin"), consts)
     ei = eval_scalar_expr(pay.get("end"), consts)
     ext = eval_scalar_expr(pay["extent"], consts) if pay.get("extent") is not None else None
-    b_max = parse_loop_hint(pay.get("loop_hint"))
+    b_max = loop_hint_bound(pay.get("loop_hint"))
     if ext is not None and ext > 0:
         span = min(ei - bi, ext) if (bi is not None and ei is not None) else ext
     else:

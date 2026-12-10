@@ -1,4 +1,4 @@
-"""Editable @generated Rust config, contraction table, and tagless-final Schedule emitter."""
+"""Editable @generated Rust config, contraction table, and ScheduleIr JSON emitter."""
 
 from __future__ import annotations
 
@@ -8,9 +8,7 @@ from collections.abc import Mapping, Sequence
 from ...ir.program import Op, OpRole, Program
 from ..space.cuts import CutCandidate
 from ..space.loop_fusion import detect_tile_chains
-from .algebra import collect_level_cuts
 from .contraction import derive_contraction_rows, emit_contraction_generated_rs
-from .lower import lower_to_schedule as lower_to_schedule, typecheck_schedule as typecheck_schedule
 from .parse import (
     ChainSchedule as ChainSchedule,
     ContractionSpec as ContractionSpec,
@@ -19,7 +17,7 @@ from .parse import (
     parse_generated_rust as parse_generated_rust,
     parse_rust_config as parse_rust_config,
 )
-from .rust_emit import emit_tagless_schedule as emit_tagless_schedule
+from .schedule_ir import collect_level_cuts, emit_schedule_json
 
 DERIVE_ATTR = "#[derive(Clone, Copy, Debug, PartialEq, Eq)]"
 CSPEC_FIELDS = (
@@ -189,8 +187,9 @@ def emit_schedule(
     op_order: Sequence[str] | None = None,
     edge_bridges: Mapping[str, str] | None = None,
 ) -> str:
-    blk = lower_to_schedule(program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges)
-    return emit_tagless_schedule(blk)
+    return emit_schedule_json(
+        program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges
+    )
 
 
 def emit_contraction_table(

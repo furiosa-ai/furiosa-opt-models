@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 
-from ..ir.program import StrEnum
 from .envelope import Envelope as Envelope, GateMode as GateMode
 from .interval import validate_finite_number
 from .refute import SpanCheck, WindowCheck, WindowSample

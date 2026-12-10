@@ -32,11 +32,6 @@ class DomainPack(NamedTuple):
     witnesses: tuple[DominanceWitness, ...]
 
 
-class DomainWithWitnesses(NamedTuple):
-    pruned: dict[str, tuple[CutCandidate, ...]]
-    witnesses: tuple[DominanceWitness, ...]
-
-
 def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...]:
     ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
     ip, nb = tuple(range(len(op.inputs))), max((t.nbytes for t in (*ins, *outs) if t), default=4096)
@@ -173,13 +168,6 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
         raw_m[op.name], pruned[op.name] = rt, kept
         wits.extend(w_op)
     return DomainPack(pruned, raw_m, tuple(wits))
-
-
-def populate_with_witnesses(
-    program: Program, machine: Machine, *, chips: int | None = None
-) -> DomainWithWitnesses:
-    p = populate_all(program, machine, chips=chips)
-    return DomainWithWitnesses(p.pruned, p.witnesses)
 
 
 def populate_candidates(

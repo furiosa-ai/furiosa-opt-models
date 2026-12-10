@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
-from ..ir.program import StrEnum
 from .interval import validate_finite_number
 
 SERIAL_RATIO_LIMIT = 1.20

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, assert_never
 
-from .link_laws import assert_never, require_nonneg
+from .link_laws import require_nonneg
 from .spec import Machine
 
 FANOUT_TIER_SLICES = 8

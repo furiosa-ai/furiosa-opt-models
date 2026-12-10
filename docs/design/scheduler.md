@@ -10,7 +10,7 @@ This repository separates mathematical optimality from empirical hardware fideli
 | 2. Certifying search | Is the chosen schedule optimal in the model? | Independent checker verifies primal legality, dual bounds, and leaf cover |
 | 3. Reference inclusion | Does the candidate space miss known mappings? | Reference mappings translate into the unified cut space before pruning |
 | 4. Three-boundary attribution | Which stage caused a latency gap? | Telescoping identity across vISA, RLIR, and silicon under an observability envelope |
-| 5. Bidirectional codegen | How do manual silicon wins improve future models? | 3-pass tagless-final `Schedule` compiler over `(Mapping, Method, Order)`, `Trace(emit(ast)) == ast` bijection check, editable `@generated` configs, and CEGIS `refine` |
+| 5. Bidirectional codegen | How do manual silicon wins improve future models? | Strict `ScheduleIr` JSON schema (`furiosa-opt-core` CLI bridge), editable `@generated` configs, and CEGIS `refine` |
 | 6. Protocol boundary | How does the scheduler stay decoupled from the compiler? | Real `--dump-visa` JSON input, hazard-checked VISA transform, RLIR/trace artifacts, and `PATH` plugin discovery |
 | 7. Verification by layer | Which proof technique owns each trust boundary? | Zero-dependency runtime TCB checks, `diagnose`/`admit` gates, test-time SMT and oracles, silicon ABBA ledgers |
 
@@ -154,9 +154,8 @@ The scheduler therefore emits editable `@generated` mapping configurations paire
 Four mechanisms turn every local silicon win into a permanent generator upgrade:
 
 1. **Generation versus edit asymmetry:** searching a globally legal mapping across tile rows, buffering, stationarity, residency, and cross-operator bridges is combinatorial, whereas editing one emitted constant to test a silicon hypothesis takes seconds.
-   Editable `@generated` configurations, real `specialize/contraction/generated.rs` tables, and tagless-final Rust `Schedule` functions let the solver carry the global search burden while preserving fast local experiments.
-2. **Three-pass tagless-final `Schedule` compiler and bijection proof:** schedules compile through three pure passes over `(Mapping, Method, Order)`: (a) lowering `Program` and chosen `CutCandidate`s into a four-constructor AST (`RunStmt`, `ConvertStmt`, `EachStmt`, `ScheduleBlock`) inserting `ConvertStmt` only on mismatched mapping edges, (b) SSA and hardware-bound typechecking (`sram_pages <= 16`, `cluster * pe * slice_factor <= 512`, no `Transfer::Noop` on mismatch), and (c) pure pretty-printing to a polymorphic `pub fn <name><S: Schedule>(...)` function.
-   Single-source-of-truth schema parity (`verify_rust_schema`) verifies exact 1:1 agreement with the Rust algebra schema, and `verify_trace_bijection` proves structural AST isomorphism `Trace(emit(ast)) == ast` with zero regex parsing.
+   Editable `@generated` configurations, real `specialize/contraction/generated.rs` tables, and strict `ScheduleIr` JSON payloads let the solver carry the global search burden while preserving fast local experiments.
+2. **Strict `ScheduleIr` JSON boundary and core CLI bridge:** schedules lower into a strict Pydantic v2 `ScheduleIr` JSON schema encoding `(context, transfer, quantization, 5-level mapping, args, order)` under hardware bounds (`sram_pages <= 16`, `cluster * pe * slice_factor <= 512`), handing Rust emission to `furiosa-opt-core`'s `json -> rust` CLI when `.rs` output is requested.
 3. **CEGIS counterexample classification through `refine`:** when a human or agent edits an emitted configuration and beats the generated schedule on silicon, `refine` parses the edit and classifies why the solver did not emit it into one of four exhaustive verdicts.
 4. **Compounding cross-model learning:** each counterexample upgrades a model-independent guard, candidate family, or engine law rather than patching one kernel in place, so a discovery on one workload upgrades every model compiled afterward.
 5. **Tracked escape hatch:** allowing direct edits inside `@generated` artifacts keeps silicon experiments on the tracked feedback path instead of in unmaintained forks.
@@ -191,7 +190,7 @@ Each proof technique matches one trust boundary and keeps the TCB isolated from 
 | Layer | Technique | Dependencies | Catches |
 | --- | --- | --- | --- |
 | Runtime search verification | Independent TCB certificate and liveness checker (`search/proof/`) | Zero solver / `ortools` imports | Illegal primals, SRAM/code-budget overflows, non-cancelling duals, incomplete leaf covers, bad dominance witnesses |
-| Codegen bijection check | Rust schema parity and `Trace(emit(ast)) == ast` verifier (`search/codegen/bijection.py`) | Standard library only | Enum/field drift against Rust algebra and any AST mismatch after tagless-final emission |
+| Codegen schema check | Strict Pydantic v2 `ScheduleIr` JSON schema (`search/codegen/schedule_ir.py`) | `pydantic` only | Hardware-bound violations (`sram_pages`, slice product), unknown fields, and invalid enum tags before Rust emission |
 | Phase and corpus gates | CLI `diagnose` and `admit` gates (`cost/diagnose.py`, `cost/ratchet.py`) | Standard library only | Unattributed Amdahl phase gaps, window/span refutations, and pairwise silicon ranking flips |
 | Runtime lowering audit | Dependency-reachability wait-elision checker (`DagPoset`) | `networkx` only (zero external solvers) | Wait-elision passes that break happens-before ordering over overlapping address intervals |
 | Test-time algebra | Satisfiability modulo theories (SMT) checks | Optional test-only dependency | Broken integer-division or modulo cut bijections; cross-checks reachability validator |

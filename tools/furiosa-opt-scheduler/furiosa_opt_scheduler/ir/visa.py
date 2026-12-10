@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
+from ..machine.spec import format_pydantic_error
 from . import program as pr, visa_mapping as vm, visa_scalar as vs
+from .schemas import VisaDocIn, dump_ssa_json as dump_ssa_json
 from .ssa import load_ssa_json
 from .visa_mapping import ParsedMappingShape as Shape
 
@@ -193,19 +196,17 @@ def parse_statements(raw_stmts: Any, ctx: VisaCtx) -> list[pr.Node]:
 
 
 def load_visa_json(data: Mapping[str, Any]) -> pr.Program:
-    funcs = data.get("functions")
-    if not isinstance(funcs, Mapping) or not funcs:
-        raise pr.SsaError("expected non-empty 'functions' object in --dump-visa JSON")
-    launches = vs.require_list(data.get("launches"), "launches")
-    chips, fn_name = 1, next(iter(funcs))
-    if launches:
-        f0 = vs.require_list(launches[0], "launches[0]")
-        if len(f0) != 2 or not isinstance(f0[0], str) or f0[0] not in funcs:
-            raise pr.SsaError(f"invalid or unknown launch entry: {f0!r}")
-        fn_name, attr = f0[0], vs.require_mapping(f0[1], "DeviceAttr")
-        chips = vs.require_int(attr.get("chip"), "DeviceAttr.chip", min_val=1)
-        _ = vs.require_int(attr["pe"], "pe", min_val=1) if attr.get("pe") is not None else 0
-    fn, ctx = vs.require_mapping(funcs[fn_name], f"Function[{fn_name}]"), VisaCtx(fn_name)
+    try:
+        doc = VisaDocIn.model_validate(data)
+    except ValidationError as exc:
+        raise pr.SsaError(f"invalid --dump-visa JSON: {format_pydantic_error(exc)}") from exc
+    chips, fn_name = 1, next(iter(doc.functions))
+    if doc.launches:
+        fn_name, dev = doc.launches[0]
+        if fn_name not in doc.functions:
+            raise pr.SsaError(f"unknown launch function: {fn_name!r}")
+        chips = dev.chip
+    fn, ctx = doc.functions[fn_name], VisaCtx(fn_name)
     for k, cv in vs.require_mapping(fn.get("constants", {}), "constants").items():
         ctx.consts[vs.parse_scalar_key(k)] = vs.parse_const(cv)
     ins, pm, pe = [], vm.parse_mapping_shape, vm.parse_element_type
@@ -224,41 +225,21 @@ def load_visa_json(data: Mapping[str, Any]) -> pr.Program:
         elif pt != "Struct" or not isinstance(pp, str):
             raise pr.SsaError(f"invalid Param: {p!r}")
     nodes = parse_statements(fn.get("body"), ctx)
-    fb = nodes[-1].outputs if nodes else tuple(ins[-1:])
-    outs, fm = (tuple(ctx.rets) if ctx.rets is not None else fb), pr.FrozenMapping
-    return pr.Program(fn_name, tuple(ins), outs, tuple(nodes), fm(ctx.ts), fm(), "visa", chips)
-
-
-def serialize_node(n: pr.Node) -> dict[str, Any]:
-    sn = serialize_node
-    if isinstance(n, pr.Op):
-        d: dict[str, Any] = dict(kind="op", op=n.op_type, module_path=n.name, role=str(n.role))
-        d |= dict(inputs=list(n.inputs), outputs=list(n.outputs))
-        ef = {"effectful": True} if n.effectful else {}
-        d |= ef | ({"shape": asdict(n.shape)} if n.shape is not None else {})
-        return d | ({"attrs": n.attrs.to_dict()} if n.attrs else {})
-    if isinstance(n, pr.Fold):
-        d = dict(kind="each", name=n.name, axis=n.axis, count=n.count, outputs=list(n.outputs))
-        d |= dict(init=list(n.init), carry_in=list(n.carry_in), carry_out=list(n.carry_out))
-        return d | {"body": [sn(x) for x in n.body]}
-    if isinstance(n, pr.Branch):
-        arms = [dict(name=a.name, active=a.active, outputs=list(a.outputs)) for a in n.arms]
-        arms = [m | {"body": [sn(x) for x in a.body]} for m, a in zip(arms, n.arms, strict=True)]
-        d = dict(kind="branch", name=n.name, outputs=list(n.outputs), active_arm=n.active_arm)
-        return d | {"arms": arms}
-    d = dict(kind="window", name=n.name, depth=n.depth, outputs=list(n.outputs))
-    d |= dict(prologue=[sn(x) for x in n.prologue], body=[sn(x) for x in n.body])
-    return d | {"epilogue": [sn(x) for x in n.epilogue]}
-
-
-def dump_ssa_json(prog: pr.Program) -> dict[str, Any]:
-    ts, sp = prog.tensors, {}
-    for v, t in ts.items():
-        sp[str(v)] = dict(space=str(t.space), dtype=t.dtype, axes=t.axes.to_dict(), bytes=t.nbytes)
-    ins = [dict(id=v, name=ts[v].name) for v in prog.inputs if v in ts]
-    d = dict(schema="seq-ssa/1", name=prog.name, counts=prog.counts.to_dict(), inputs=ins)
-    d |= dict(outputs=list(prog.outputs), tensor_specs=sp)
-    return d | {"nodes": [serialize_node(n) for n in prog.nodes]}
+    outs = (
+        tuple(ctx.rets)
+        if ctx.rets is not None
+        else (nodes[-1].outputs if nodes else tuple(ins[-1:]))
+    )
+    return pr.Program(
+        fn_name,
+        tuple(ins),
+        outs,
+        tuple(nodes),
+        pr.FrozenMapping(ctx.ts),
+        pr.FrozenMapping(),
+        "visa",
+        chips,
+    )
 
 
 def load_program(path_or_data: str | Path | Mapping[str, Any]) -> pr.Program:

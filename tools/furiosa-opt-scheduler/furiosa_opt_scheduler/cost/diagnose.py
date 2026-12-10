@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 
-from ..ir.program import StrEnum
 from .coverage import ScopedBound, ScopeVerdict, SearchAxis, StepCoverage
 from .interval import validate_finite_number
 

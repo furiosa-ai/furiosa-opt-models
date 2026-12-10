@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from enum import StrEnum
 
-from ..ir.program import StrEnum
 from .interval import validate_finite_number
 
 COMMIT_FETCH_SHARE = 0.2

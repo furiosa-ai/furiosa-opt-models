@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from enum import Enum
-from typing import Literal, NamedTuple
+from enum import StrEnum
+from typing import Literal, NamedTuple, assert_never
 
 from .decode_laws import PrefixStore as PrefixStore, SubQueue as SubQueue, WideDecode as WideDecode
-from .link_laws import assert_never, require_nonneg
+from .link_laws import require_nonneg
 from .spec import Machine
 
 
-class TransferOp(str, Enum):
+class TransferOp(StrEnum):
     BROADCAST1 = "Broadcast1"
     INTER_TRANSPOSE = "InterTranspose"
     CUSTOM_BROADCAST = "CustomBroadcast"
@@ -20,7 +20,7 @@ class TransferOp(str, Enum):
     COUNTED_STO_TRF = "CountedStoTrf"
 
 
-class TransferEngine(str, Enum):
+class TransferEngine(StrEnum):
     MAIN = "Main"
     SUB = "Sub"
 

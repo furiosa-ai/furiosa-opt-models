@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 
-from ...ir.program import Op, OpRole, Program, StrEnum
+from ...ir.program import Op, OpRole, Program
 from ...machine.spec import Machine
 
 

@@ -32,8 +32,7 @@ from furiosa_opt_scheduler.ir.visa_mapping import (
     parse_mapping_shape,
 )
 from furiosa_opt_scheduler.machine.spec import Machine
-from furiosa_opt_scheduler.search.codegen.lower import lower_to_schedule
-from furiosa_opt_scheduler.search.codegen.rust_emit import emit_tagless_schedule
+from furiosa_opt_scheduler.search.codegen.schedule_ir import build_schedule_ir, parse_schedule_json
 from furiosa_opt_scheduler.search.space.ops import populate_all
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
@@ -998,7 +997,7 @@ def test_authentic_visa_serde_edge_cases_const_spmwrite_loophint_and_constants()
 
 
 def test_authentic_compiler_visa_end_to_end_solve_codegen_and_transform() -> None:
-    """Authentic npu-visa-syntax JSON runs load -> solve -> emit_tagless_schedule -> transform."""
+    """Authentic npu-visa-syntax JSON runs load -> solve -> ScheduleIr JSON -> transform."""
     src_span = {
         "file": "kernel.rs",
         "start": {"line": 12, "character": 4},
@@ -1165,16 +1164,16 @@ def test_authentic_compiler_visa_end_to_end_solve_codegen_and_transform() -> Non
 
     m = Machine(chips=sol.certificate.chips)
     pack = populate_all(prog, m, chips=m.chips)
-    block = lower_to_schedule(
+    ir = build_schedule_ir(
         prog,
         sol.chosen,
         pack.pruned,
         op_order=sol.certificate.op_order,
         edge_bridges=sol.certificate.edge_bridges,
     )
-    tagless_rs = emit_tagless_schedule(block)
-    assert "pub fn dense_gemm<S: Schedule>(" in tagless_rs
-    assert "s.run(" in tagless_rs
+    assert parse_schedule_json(ir.model_dump_json()) == ir
+    assert ir.program == "dense::gemm"
+    assert len(ir.ops) >= 1
 
     reordered = transform_visa(authentic, op_order=[1, 0, 2, 3, 4, 5])
     reloaded = load_program(reordered)

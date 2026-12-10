@@ -321,19 +321,31 @@ def test_generated_rust_roundtrip_rot_b3_chain_op_order_and_edge_bridges() -> No
     assert any("non-topological" in g for g in ref_bad.violated_guards)
 
 
-def test_api_exposes_tagless_schedule_visa_transform_and_bijection() -> None:
-    """Solution carries tagless_schedule_rust and api exposes transform/schema/bijection."""
+def test_api_exposes_schedule_ir_json_and_core_cli_bridge(tmp_path: Path) -> None:
+    """Solution carries strict Pydantic ScheduleIr JSON and core CLI bridge handles JSON->Rust."""
     from furiosa_opt_scheduler import api
-    from furiosa_opt_scheduler.search.codegen.algebra import SCHEMA_MANIFEST
 
     sol = solve(_two_op_prog())
-    assert "pub fn two_op<S: Schedule>(" in sol.tagless_schedule_rust
+    ir = api.parse_schedule_json(sol.schedule_json)
+    assert ir.program == "two_op"
+    assert [op.op for op in ir.ops] == ["proj0", "norm0"]
+    assert ir.ops[0].context == "Main"
+    assert ir.ops[0].quantization == "Bf16"
     assert "CONTRACTIONS: &[Contraction]" in sol.contraction_table
-    assert api.verify_rust_schema(
-        json.dumps({k: list(v) for k, v in SCHEMA_MANIFEST.items()})
-    ).matched
     assert callable(api.transform_visa)
-    assert callable(api.verify_trace_bijection)
+
+    with pytest.raises(SsaError, match="invalid schedule IR JSON"):
+        api.parse_schedule_json('{"program": "x", "params": [], "ops": [], "extra": 1}')
+
+    fake_cli = tmp_path / "fake-core-cli.sh"
+    fake_cli.write_text("#!/bin/sh\necho '// emitted-from-core-cli'\ncat\n", encoding="utf-8")
+    fake_cli.chmod(0o755)
+    rs = api.emit_rust_via_core_cli(ir, cli_path=fake_cli)
+    assert rs.startswith("// emitted-from-core-cli")
+    assert '"two_op"' in rs
+
+    with pytest.raises(SsaError, match="not found"):
+        api.emit_rust_via_core_cli(ir, cli_path="")
 
 
 def test_cli_solve_emit_schedule_contractions_visa_and_rlir_exact(
@@ -344,7 +356,7 @@ def test_cli_solve_emit_schedule_contractions_visa_and_rlir_exact(
 
     visa = str(FIXTURES / "matmul_4096.visa.json")
     rlir = str(FIXTURES / "decoder_layer.rlir.json")
-    sched_p = tmp_path / "sched.rs"
+    sched_p = tmp_path / "sched.json"
     contr_p = tmp_path / "generated.rs"
     visa_out = tmp_path / "out.visa.json"
 
@@ -361,8 +373,9 @@ def test_cli_solve_emit_schedule_contractions_visa_and_rlir_exact(
     )
     assert rc == 0
     capsys.readouterr()
-    assert "pub fn " in sched_p.read_text(encoding="utf-8")
-    assert "<S: Schedule>(" in sched_p.read_text(encoding="utf-8")
+    sched_obj = json.loads(sched_p.read_text(encoding="utf-8"))
+    assert "matmul_4096" in sched_obj["program"]
+    assert len(sched_obj["ops"]) >= 1
     assert "CONTRACTIONS: &[Contraction]" in contr_p.read_text(encoding="utf-8")
 
     from furiosa_opt_scheduler.ir.visa import dump_ssa_json

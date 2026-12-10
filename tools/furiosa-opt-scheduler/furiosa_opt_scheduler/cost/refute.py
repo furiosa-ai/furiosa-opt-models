@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 
-from ..ir.program import Engine, StrEnum
+from ..ir.program import Engine
 from ..ir.rlir import RlirGraph, command_engine
 from .interval import DeltaInterval, Interval, validate_finite_number
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, NoReturn
+from typing import Literal, NamedTuple, assert_never
 
 from .spec import Machine
 
@@ -12,10 +12,6 @@ from .spec import Machine
 class ShuffleChoice(NamedTuple):
     engine: Literal["tdma", "pdma"]
     latency_us: float
-
-
-def assert_never(val: NoReturn) -> NoReturn:
-    raise AssertionError(f"unhandled variant: {val!r}")
 
 
 def require_nonneg(*vals: float) -> None:
