@@ -19,7 +19,12 @@ NONNEG_FIELDS = frozenset(
         "sotrf_lowering_overhead_us",
         "sotrf_hazard_exposed_bcast_us",
         "cluster_split_prefix_penalty_40m_us",
+        "inter_slice_reduce_store_stall_us",
+        "gather_cp_hold_us",
+        "scalar_to_spm_us",
+        "branch_exit_drain_us",
         "multi_chip_sync_us",
+        "micro_tile_loop_overhead_us",
         "loop_barrier_drain_us",
     }
 )
@@ -55,6 +60,9 @@ LATENCY_UNCERTAINTY_MAP: dict[str, str] = {
     "one_slice_load_us": "dma_rel_uncertainty",
     "gather_start_us": "dma_rel_uncertainty",
     "gather_issuer_hold_us": "dma_rel_uncertainty",
+    "gather_cp_hold_us": "dma_rel_uncertainty",
+    "scalar_to_spm_us": "dma_rel_uncertainty",
+    "inter_slice_reduce_store_stall_us": "dma_rel_uncertainty",
     "scatter_start_us": "dma_rel_uncertainty",
     "scatter_entry_us": "dma_rel_uncertainty",
     "pert_index_us": "dma_rel_uncertainty",
@@ -94,5 +102,7 @@ LATENCY_UNCERTAINTY_MAP: dict[str, str] = {
     "core_sync_us": "switch_rel_uncertainty",
     "core_imp_cmd_us": "switch_rel_uncertainty",
     "dm_prefix_ctrl_us": "switch_rel_uncertainty",
+    "micro_tile_loop_overhead_us": "switch_rel_uncertainty",
     "loop_barrier_drain_us": "switch_rel_uncertainty",
+    "branch_exit_drain_us": "switch_rel_uncertainty",
 }

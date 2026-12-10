@@ -72,6 +72,8 @@ class Machine:
     one_slice_load_us: float = 0.52
     gather_start_us: float = 0.9
     gather_issuer_hold_us: float = 4.5
+    gather_cp_hold_us: float = 4.0
+    scalar_to_spm_us: float = 0.48
     indirect_dma_overhead_factor: float = 1.35
     indirect_gather_repl_slope: float = 0.55
     cross_pe_bcast_us_per_mb: float = 4.50
@@ -96,6 +98,11 @@ class Machine:
     sotrf_hazard_exposed_bcast_us: float = 4.87
     cluster_split_prefix_penalty_40m_us: float = 9.52
     long_contraction_hide_min_us: float = 40.0
+    multi_gather_window_min_us: float = 50.0
+    inter_slice_reduce_store_stall_us: float = 3.5
+    branch_exit_drain_us: float = 6.0
+    closure_branch_cancel_frac: float = 0.45
+    max_symbolic_loop_ternary_depth: int = 2
     transpose_tick_us: float = 0.001
     inter_transpose_tick_us: float = 0.0077
     rmw128_us: float = 17.5
@@ -126,6 +133,8 @@ class Machine:
     burst_8b_read_us: float = 5.7
     burst_8b_write_us: float = 30.4
     dm_prefix_ctrl_us: float = 0.30
+    micro_tile_loop_overhead_us: float = 2.38
+    short_kernel_cold_entry_max_us: float = 30.0
     loop_barrier_drain_us: float = 2.20
     pe_code_budget_bytes: int = 2_460_000
     slice_tile_copy_us: float = 12.0
