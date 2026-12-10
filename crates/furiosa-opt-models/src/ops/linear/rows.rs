@@ -213,19 +213,6 @@ type Bs<R> = Symbol<RowBlocks<R>>;
 /// A whole HBM burst unit, in bytes.
 const HBM_UNIT: usize = 256;
 
-/// Power-of-two column slices per row within 256 slices whose contiguous chunk stays a whole
-/// [`HBM_UNIT`] burst.
-const fn burst_cols(half: usize, width: usize, bytes: usize) -> usize {
-    let mut cols = 256 / half;
-    while cols > 1 {
-        if width.is_multiple_of(cols) && (width / cols * bytes).is_multiple_of(HBM_UNIT) {
-            return cols;
-        }
-        cols /= 2;
-    }
-    1
-}
-
 #[derive(Clone, Debug)]
 struct BurstChunk<D, R, W>(PhantomData<(D, R, W)>);
 
@@ -842,6 +829,19 @@ fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
             m![{ B<R> } % 32 / 8, I % 4],
         >()
         .to_trf()
+}
+
+/// Power-of-two column slices per row within 256 slices whose contiguous chunk stays a whole
+/// [`HBM_UNIT`] burst.
+const fn burst_cols(half: usize, width: usize, bytes: usize) -> usize {
+    let mut cols = 256 / half;
+    while cols > 1 {
+        if width.is_multiple_of(cols) && (width / cols * bytes).is_multiple_of(HBM_UNIT) {
+            return cols;
+        }
+        cols /= 2;
+    }
+    1
 }
 
 #[cfg(test)]

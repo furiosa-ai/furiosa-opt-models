@@ -877,6 +877,65 @@ impl<
     }
 }
 
+struct AverageSub;
+
+impl<Chips: M> Op<&Sums<Chips>> for AverageSub {
+    type Output = Attended<Chips>;
+
+    fn forward(&self, device: &mut Device, sum: &Sums<Chips>) -> Self::Output {
+        let ones = sum
+            .view()
+            .tile::<m![Channel], 8, m![Rows % { SLICE_ROWS }, Channel = 8 # Channel]>(Head::SIZE);
+        // SAFETY: every ones channel holds the row's mass.
+        let mass = unsafe {
+            ones.reshape::<
+                Chips,
+                Cluster,
+                QuerySlices<Groups, Rows, GROUP_ROWS, SLICE_ROWS>,
+                m![Rows % { SLICE_ROWS }, [1 # 8] # Channel],
+            >()
+        };
+        let total: VrfTensor<
+            f32,
+            Chips,
+            Cluster,
+            QuerySlices<Groups, Rows, GROUP_ROWS, SLICE_ROWS>,
+            m![Rows % { SLICE_ROWS }, 1 # 8],
+        > = device
+            .sub
+            .begin(mass)
+            .fetch::<m![Rows % { SLICE_ROWS }], m![1 # 8]>()
+            .collect::<m![Rows % { SLICE_ROWS }], m![1 # 8]>()
+            .to_vrf();
+        let values = sum
+            .view()
+            .tile::<m![Channel], { Head::SIZE }, m![Rows % { SLICE_ROWS }, Channel = { Head::SIZE } # Channel]>(0);
+        // SAFETY: the value channels are consecutive; only the axis is renamed.
+        let values = unsafe {
+            values.reshape::<
+                Chips,
+                Cluster,
+                QuerySlices<Groups, Rows, GROUP_ROWS, SLICE_ROWS>,
+                m![Rows % { SLICE_ROWS }, Head # Channel],
+            >()
+        };
+        device
+            .sub
+            .begin(values)
+            .fetch::<m![Rows % { SLICE_ROWS }, Head / 8], m![Head % 8]>()
+            .collect::<m![Rows % { SLICE_ROWS }, Head / 8], m![Head % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Rows % { SLICE_ROWS }, Head / 4], m![Head % 4]>()
+            .vector_fp_div(&total)
+            .vector_widen_concat::<m![Rows % { SLICE_ROWS }, Head / 8], m![Head % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Head % 8 # 16]>()
+            .commit_trim::<m![Head % 8]>()
+            .commit()
+    }
+}
+
 type HalfTokens<'a, Spans, Pairs, V, Chips> = (
     &'a Tokens<Spans, Pairs, Chips>,
     &'a Tokens<Spans, Pairs, Chips>,
@@ -964,65 +1023,6 @@ fn finish_half<
         },
         Pending { sum, product },
     )
-}
-
-struct AverageSub;
-
-impl<Chips: M> Op<&Sums<Chips>> for AverageSub {
-    type Output = Attended<Chips>;
-
-    fn forward(&self, device: &mut Device, sum: &Sums<Chips>) -> Self::Output {
-        let ones = sum
-            .view()
-            .tile::<m![Channel], 8, m![Rows % { SLICE_ROWS }, Channel = 8 # Channel]>(Head::SIZE);
-        // SAFETY: every ones channel holds the row's mass.
-        let mass = unsafe {
-            ones.reshape::<
-                Chips,
-                Cluster,
-                QuerySlices<Groups, Rows, GROUP_ROWS, SLICE_ROWS>,
-                m![Rows % { SLICE_ROWS }, [1 # 8] # Channel],
-            >()
-        };
-        let total: VrfTensor<
-            f32,
-            Chips,
-            Cluster,
-            QuerySlices<Groups, Rows, GROUP_ROWS, SLICE_ROWS>,
-            m![Rows % { SLICE_ROWS }, 1 # 8],
-        > = device
-            .sub
-            .begin(mass)
-            .fetch::<m![Rows % { SLICE_ROWS }], m![1 # 8]>()
-            .collect::<m![Rows % { SLICE_ROWS }], m![1 # 8]>()
-            .to_vrf();
-        let values = sum
-            .view()
-            .tile::<m![Channel], { Head::SIZE }, m![Rows % { SLICE_ROWS }, Channel = { Head::SIZE } # Channel]>(0);
-        // SAFETY: the value channels are consecutive; only the axis is renamed.
-        let values = unsafe {
-            values.reshape::<
-                Chips,
-                Cluster,
-                QuerySlices<Groups, Rows, GROUP_ROWS, SLICE_ROWS>,
-                m![Rows % { SLICE_ROWS }, Head # Channel],
-            >()
-        };
-        device
-            .sub
-            .begin(values)
-            .fetch::<m![Rows % { SLICE_ROWS }, Head / 8], m![Head % 8]>()
-            .collect::<m![Rows % { SLICE_ROWS }, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % { SLICE_ROWS }, Head / 4], m![Head % 4]>()
-            .vector_fp_div(&total)
-            .vector_widen_concat::<m![Rows % { SLICE_ROWS }, Head / 8], m![Head % 8]>()
-            .vector_final()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit()
-    }
 }
 
 fn finish_unit<Chips: M>(

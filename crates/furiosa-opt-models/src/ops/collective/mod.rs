@@ -360,57 +360,6 @@ impl<R: AxisName, W: AxisName> AxisName for Flat<R, W> {
     const SIZE: usize = R::SIZE * W::SIZE;
 }
 
-/// Choose `(lanes_per_cluster, chunk_elements)` across both clusters for `flat % 512 == 0`
-/// (`chunk % 128 == 0`, `<= 1024` so FP32 VRF stays `<= 4 KiB` and HBM bursts stay 256-B aligned).
-const fn plan(flat: usize) -> (usize, usize) {
-    assert!(flat > 0 && flat.is_multiple_of(512));
-    const BASE: usize = 128;
-    const MAX_UNITS: usize = 8;
-    let per_cluster = (flat / BASE) / 2;
-    let (mut best_passes, mut best_lanes, mut best_chunk) = (usize::MAX, 0, 0);
-    // Restrict lanes to powers of two dividing SLICES so `[pe=4, dmn=2, slice=32]` factorizes cleanly.
-    let mut lanes = SLICES;
-    while lanes >= 1 {
-        if per_cluster.is_multiple_of(lanes) {
-            let rem = per_cluster / lanes;
-            let mut units = if rem < MAX_UNITS { rem } else { MAX_UNITS };
-            while !rem.is_multiple_of(units) {
-                units -= 1;
-            }
-            let passes = rem / units;
-            let chunk = units * BASE;
-            if passes < best_passes
-                || (passes == best_passes && lanes > best_lanes)
-                || (passes == best_passes && lanes == best_lanes && chunk > best_chunk)
-            {
-                best_passes = passes;
-                best_lanes = lanes;
-                best_chunk = chunk;
-            }
-        }
-        lanes /= 2;
-    }
-    (best_lanes, best_chunk)
-}
-
-const _: () = {
-    let widths = [512, 1024, 2048, 2560, 4096, 5120, 7168];
-    let rows = [1, 32, 128, 256];
-    let mut wi = 0;
-    while wi < widths.len() {
-        let mut ri = 0;
-        while ri < rows.len() {
-            let flat = widths[wi] * rows[ri];
-            let (lanes, chunk) = plan(flat);
-            assert!(lanes >= 1 && lanes <= SLICES && SLICES.is_multiple_of(lanes));
-            assert!(chunk >= 128 && chunk <= 1024 && chunk.is_multiple_of(128));
-            assert!(flat.is_multiple_of(2 * lanes * chunk));
-            ri += 1;
-        }
-        wi += 1;
-    }
-};
-
 /// Contiguous elements one slice owns per reduction pass (`128..=1024`, multiple of `128`).
 #[derive(Clone, Debug)]
 pub(crate) struct Chunk<F>(PhantomData<F>);
@@ -447,6 +396,40 @@ impl<F: AxisName> AxisName for Passes<F> {
     const SIZE: usize = F::SIZE / Window::<F>::SIZE;
 }
 
+/// Floating-point storage supported by the chip sum.
+pub(crate) trait OutputScalar: MaterializableScalar + FetchCast<f32> {
+    /// Convert the completed f32 reduction to its output element type.
+    fn narrow<Chips: M, F: AxisName>(
+        device: &mut Device,
+        input: Local<f32, Chips, F>,
+    ) -> Local<Self, Chips, F>;
+}
+
+impl OutputScalar for f32 {
+    fn narrow<Chips: M, F: AxisName>(
+        _: &mut Device,
+        input: Local<f32, Chips, F>,
+    ) -> Local<Self, Chips, F> {
+        input
+    }
+}
+
+impl OutputScalar for bf16 {
+    fn narrow<Chips: M, F: AxisName>(
+        device: &mut Device,
+        input: Local<f32, Chips, F>,
+    ) -> Local<Self, Chips, F> {
+        device
+            .main
+            .begin(input.view())
+            .fetch::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+            .collect::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+            .cast::<bf16, m![{ Win<F> } % 8 # 16]>()
+            .commit_trim::<m![{ Win<F> } % 8]>()
+            .commit()
+    }
+}
+
 type Win<F> = Symbol<Window<F>>;
 type CS<F> = Symbol<ClusterSpan<F>>;
 type C<F> = Symbol<Chunk<F>>;
@@ -458,6 +441,57 @@ type LocalClusters<F> = m![{ Win<F> } / ({ CS<F> })];
 type LocalSlices<F> = m![{ Win<F> } % ({ CS<F> }) / ({ C<F> }) # 256];
 type Local<D, Chips, F> =
     DmTensor<D, Chips, LocalClusters<F>, LocalSlices<F>, m![{ Win<F> } % ({ C<F> })]>;
+
+const _: () = {
+    let widths = [512, 1024, 2048, 2560, 4096, 5120, 7168];
+    let rows = [1, 32, 128, 256];
+    let mut wi = 0;
+    while wi < widths.len() {
+        let mut ri = 0;
+        while ri < rows.len() {
+            let flat = widths[wi] * rows[ri];
+            let (lanes, chunk) = plan(flat);
+            assert!(lanes >= 1 && lanes <= SLICES && SLICES.is_multiple_of(lanes));
+            assert!(chunk >= 128 && chunk <= 1024 && chunk.is_multiple_of(128));
+            assert!(flat.is_multiple_of(2 * lanes * chunk));
+            ri += 1;
+        }
+        wi += 1;
+    }
+};
+
+/// Choose `(lanes_per_cluster, chunk_elements)` across both clusters for `flat % 512 == 0`
+/// (`chunk % 128 == 0`, `<= 1024` so FP32 VRF stays `<= 4 KiB` and HBM bursts stay 256-B aligned).
+const fn plan(flat: usize) -> (usize, usize) {
+    assert!(flat > 0 && flat.is_multiple_of(512));
+    const BASE: usize = 128;
+    const MAX_UNITS: usize = 8;
+    let per_cluster = (flat / BASE) / 2;
+    let (mut best_passes, mut best_lanes, mut best_chunk) = (usize::MAX, 0, 0);
+    // Restrict lanes to powers of two dividing SLICES so `[pe=4, dmn=2, slice=32]` factorizes cleanly.
+    let mut lanes = SLICES;
+    while lanes >= 1 {
+        if per_cluster.is_multiple_of(lanes) {
+            let rem = per_cluster / lanes;
+            let mut units = if rem < MAX_UNITS { rem } else { MAX_UNITS };
+            while !rem.is_multiple_of(units) {
+                units -= 1;
+            }
+            let passes = rem / units;
+            let chunk = units * BASE;
+            if passes < best_passes
+                || (passes == best_passes && lanes > best_lanes)
+                || (passes == best_passes && lanes == best_lanes && chunk > best_chunk)
+            {
+                best_passes = passes;
+                best_lanes = lanes;
+                best_chunk = chunk;
+            }
+        }
+        lanes /= 2;
+    }
+    (best_lanes, best_chunk)
+}
 
 /// Widen a contiguous reduction window to FP32.
 fn widen<D: OutputScalar, Chips: M, F: AxisName>(
@@ -500,40 +534,6 @@ fn add_local<Chips: M, F: AxisName>(
         .vector_final()
         .commit_trim::<m![{ Win<F> } % 8]>()
         .commit()
-}
-
-/// Floating-point storage supported by the chip sum.
-pub(crate) trait OutputScalar: MaterializableScalar + FetchCast<f32> {
-    /// Convert the completed f32 reduction to its output element type.
-    fn narrow<Chips: M, F: AxisName>(
-        device: &mut Device,
-        input: Local<f32, Chips, F>,
-    ) -> Local<Self, Chips, F>;
-}
-
-impl OutputScalar for f32 {
-    fn narrow<Chips: M, F: AxisName>(
-        _: &mut Device,
-        input: Local<f32, Chips, F>,
-    ) -> Local<Self, Chips, F> {
-        input
-    }
-}
-
-impl OutputScalar for bf16 {
-    fn narrow<Chips: M, F: AxisName>(
-        device: &mut Device,
-        input: Local<f32, Chips, F>,
-    ) -> Local<Self, Chips, F> {
-        device
-            .main
-            .begin(input.view())
-            .fetch::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
-            .collect::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
-            .cast::<bf16, m![{ Win<F> } % 8 # 16]>()
-            .commit_trim::<m![{ Win<F> } % 8]>()
-            .commit()
-    }
 }
 
 pub(crate) const fn transfer(payload_bytes: usize) -> Transfer {
