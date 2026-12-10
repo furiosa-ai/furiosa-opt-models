@@ -20,6 +20,16 @@ pub(crate) struct Packed<'a, I: AxisName, O: AxisName, Chips: M>(
     pub(crate) &'a HbmTensor<bf16, Chips, Layout<I, O>>,
 );
 
+#[derive(Clone, Debug)]
+struct Quarter<I, O, R>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Quarter<I, O, R> {
+    const NAME: Ident = Ident::new("SlabQuarter");
+    const SIZE: usize = <super::SliceOutputs<I, O, R> as AxisName>::SIZE / 4;
+}
+
+type Qs<I, O, R> = Symbol<Quarter<I, O, R>>;
+
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
     for Packed<'_, I, O, Chips>
 {
@@ -41,6 +51,55 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
                 I % ({ Ks<I, O, Tile> })
             ]>(pass)
             .to_dm(&mut device.tdma)
+    }
+
+    fn slab_quarter(
+        &self,
+        device: &mut Device,
+        pass: usize,
+        quarter: usize,
+        dst: &mut Weight<I, O, R, Chips>,
+    ) {
+        const {
+            assert!(
+                <Chunked<I, O, R> as AxisName>::SIZE == <Chunked<I, O, Tile> as AxisName>::SIZE,
+                "the rows' K groups differ from the packed weight's"
+            );
+            assert!(<Np<I, O, R> as M>::SIZE.is_multiple_of(32));
+        };
+        if const { <super::Ns<I, O, R> as M>::SIZE.is_multiple_of(128) } {
+            let src = self
+                .0
+                .view()
+                .tile::<m![O / ({ Np<I, O, R> })], 1, m![
+                    O / ({ Np<I, O, R> }) = 1 # (O / ({ Np<I, O, R> })),
+                    O % ({ Np<I, O, R> }) / 32,
+                    I / ({ Ks<I, O, Tile> }),
+                    O % 32,
+                    I % ({ Ks<I, O, Tile> })
+                ]>(pass)
+                .tile::<m![O % ({ super::Ns<I, O, R> }) / ({ Qs<I, O, R> })], 1, m![
+                    O / ({ Np<I, O, R> }) = 1 # (O / ({ Np<I, O, R> })),
+                    O % ({ Np<I, O, R> }) / ({ super::Ns<I, O, R> }),
+                    O % ({ super::Ns<I, O, R> }) / ({ Qs<I, O, R> }) = 1 # 4,
+                    O % ({ Qs<I, O, R> }) / 32,
+                    I / ({ Ks<I, O, Tile> }),
+                    O % 32,
+                    I % ({ Ks<I, O, Tile> })
+                ]>(quarter);
+            let target = dst.view_mut().tile::<
+                m![O % ({ super::Ns<I, O, R> }) / ({ Qs<I, O, R> })],
+                1,
+                m![
+                    O % ({ super::Ns<I, O, R> }) / ({ Qs<I, O, R> }) = 1 #{!} 4,
+                    O % ({ Qs<I, O, R> }),
+                    I % ({ Ks<I, O, R> })
+                ],
+            >(quarter);
+            src.to_dm_view(&mut device.tdma, target);
+        } else if quarter == 0 {
+            *dst = self.slab(device, pass);
+        }
     }
 
     fn pass<Bias, D, SourceOrder, SinkOrder, S, Store>(
