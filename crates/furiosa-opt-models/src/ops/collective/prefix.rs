@@ -1,11 +1,62 @@
 //! Whole compact-prefix exchanges inside one capacity and one runtime operation.
 
-use super::{ChipMap, Exchange, O, Pieces, Rows};
+use super::{ChipMap, Exchange, InTiles, O, Pieces, Rows, TileRows};
 use crate::tensor::{
     live::{Extents, Live, Next, PrefixPlan},
     parallel::{Parallel, Part, Shard},
 };
 use furiosa_opt_std::prelude::*;
+
+impl<const N: usize, const T: usize, const K: usize, const HEAD: usize>
+    Exchange<Parallel<N>, InTiles<T, K, HEAD>>
+{
+    /// Exchanges one `T`-row tile `tile` into its corresponding slice of `output` so callers can
+    /// overlap tile transfers with downstream contractions in plain Rust.
+    pub fn write_tile<D: MaterializableScalar, C: AxisName, W: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &Split<D, N, C, W>,
+        output: &mut Rows<D, N, C, W>,
+        tile: usize,
+    ) {
+        const {
+            assert!(N > 0 && T > 0 && K > 0 && C::SIZE.is_multiple_of(T));
+        }
+        type Tiles<C, const T: usize> = m![C / ({ Symbol<TileRows<T>> })];
+        type L<W, const N: usize> = Symbol<Part<W, N>>;
+        // SAFETY: `C` divides evenly by `T`; each tile holds contiguous rows in chip order.
+        let source = unsafe {
+            input.view().reshape::<ChipMap<N>, m![
+                { O<N> },
+                { Tiles<C, T> },
+                { Symbol<TileRows<T>> },
+                { L<W, N> }
+            ]>()
+        }
+        .tile::<Tiles<C, T>, 1, m![
+            { O<N> },
+            { Tiles<C, T> } = 1 # ({ Tiles<C, T> }),
+            { Symbol<TileRows<T>> },
+            { L<W, N> }
+        ]>(tile);
+        // SAFETY: destination splits rows into `C / T` tiles of `T` rows with columns in chip order.
+        let destination = unsafe {
+            output.view_mut().reshape::<m![{ O<N> }], m![
+                { Tiles<C, T> },
+                { Symbol<TileRows<T>> },
+                { Symbol<Shard<N>> },
+                { L<W, N> }
+            ]>()
+        }
+        .tile::<Tiles<C, T>, 1, m![
+            { Tiles<C, T> } = 1 #{!} ({ Tiles<C, T> }),
+            { Symbol<TileRows<T>> },
+            { Symbol<Shard<N>> },
+            { L<W, N> }
+        ]>(tile);
+        source.to_hbm_view(&mut device.tdma, destination);
+    }
+}
 
 impl<const N: usize> Exchange<Parallel<N>> {
     /// Exchange one initialized prefix with one whole TDMA copy, preserving destination tails.

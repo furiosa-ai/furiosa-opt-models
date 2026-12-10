@@ -8,6 +8,52 @@ use crate::tensor::form::grouped::{Grouped, Layout};
 use crate::tensor::live::{BlockPrefix, Live};
 use furiosa_opt_std::prelude::*;
 
+impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
+where
+    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+{
+    /// Number of weight passes for row envelope `R`.
+    pub const fn passes<R: AxisName>() -> usize {
+        <super::rows::Passes<In, Out, R> as AxisName>::SIZE
+    }
+
+    /// Loads the grouped DM weight slab for `pass` so callers can overlap slab transfers in plain Rust.
+    pub(crate) fn load_slab<R: AxisName>(
+        &self,
+        device: &mut Device,
+        pass: usize,
+    ) -> super::rows::Weight<In, Out, R, Chips> {
+        let weight = super::rows::grouped::Packed(self.affine.weight.tensor());
+        super::rows::Projection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
+            .load_slab(device, pass)
+    }
+
+    /// Contracts a checked prefix against a pre-loaded grouped weight `slab` for `pass`.
+    pub(crate) fn contract_pass<R: AxisName, B: AxisName>(
+        &self,
+        device: &mut Device,
+        slab: &super::rows::Weight<In, Out, R, Chips>,
+        pass: usize,
+        input: &BlockPrefix<&HbmTensor<bf16, Chips, m![R, In]>, R, B>,
+        output: &mut HbmTensor<bf16, Chips, m![R, Out]>,
+    ) {
+        const {
+            assert!(B::SIZE == 256, "grouped prefixes use 256-row blocks");
+            assert!(R::SIZE.is_multiple_of(256));
+        }
+        let weight = super::rows::grouped::Packed(self.affine.weight.tensor());
+        super::rows::Projection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
+            .contract_pass::<bf16, _, _, _, _, B>(
+                device,
+                slab,
+                pass,
+                *input.value(),
+                input.with(()),
+                &mut super::rows::grouped::Output(output),
+            );
+    }
+}
+
 impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M, T>
     Op<(
         &'x HbmTensor<bf16, Chips, m![R, In]>,
@@ -75,14 +121,13 @@ where
             assert!(B::SIZE == 256, "grouped prefixes use 256-row blocks");
             assert!(R::SIZE.is_multiple_of(256));
         }
-        let weight = super::rows::grouped::Packed(self.affine.weight.tensor());
-        super::rows::Projection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
-            .prefix::<bf16, _, _, _, _, B>(
-                device,
-                *input.value(),
-                input.with(()),
-                &mut super::rows::grouped::Output(output),
-            );
+        if input.blocks() > 0 {
+            #[unroll]
+            for pass in 0..Self::passes::<R>() {
+                let slab = self.load_slab::<R>(device, pass);
+                self.contract_pass(device, &slab, pass, input, output);
+            }
+        }
         input.interval()
     }
 }

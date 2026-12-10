@@ -3,7 +3,7 @@
 use super::tiled::{Pending, Strided, trips_into};
 use super::{
     Bs, InDm, Lines, Offset, Passes, Projection, Register, Result, Rounding, RowBlock, Sink, Slab,
-    Source, fill,
+    Source, Weight, fill,
 };
 use crate::ops::collective::{Owners, Pieces, TileRows, Tiled};
 use crate::tensor::live::{BlockPrefix, Live};
@@ -15,12 +15,17 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chip
 where
     W: Slab<I, O, R, Chips>,
 {
-    /// Contract only a checked prefix, keeping the allocation's row geometry and coefficient
-    /// layout. Fixed alternating buffers preserve the static contraction pipeline with a runtime
-    /// block count; an empty prefix touches neither source nor destination.
-    pub(crate) fn prefix<D, LE, RE, X, Y, U>(
+    /// Loads the DM weight slab for `pass` so callers can stage it ahead of [`Self::contract_pass`].
+    pub(crate) fn load_slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips> {
+        self.weight.slab(device, pass)
+    }
+
+    /// Contracts a checked block prefix against a pre-loaded `slab` for `pass`.
+    pub(crate) fn contract_pass<D, LE, RE, X, Y, U>(
         &self,
         device: &mut Device,
+        slab: &Weight<I, O, R, Chips>,
+        pass: usize,
         rows: &X,
         work: BlockPrefix<(), R, U>,
         output: &mut Y,
@@ -39,44 +44,68 @@ where
         if blocks == 0 {
             return;
         }
-        #[unroll]
-        for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
-            let mut first: InDm<I, O, R, Chips, LE> = DmTensor::new();
-            let mut second: InDm<I, O, R, Chips, LE> = DmTensor::new();
-            rows.to_dm(device, 0, &mut first);
-            let slab = self.weight.slab(device, pass);
-            if blocks > 1 {
-                rows.to_dm(device, 1, &mut second);
-            }
-            let offsets = self.bias.pass(device, pass);
-            let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-            let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-            let last = blocks - 1;
-            let register = fill(device, &first);
-            Bias::contract(device, (&slab, &offsets), &register, &mut kept);
-            rows.to_dm(device, 2.min(last), &mut first);
-            // Keep each buffer's role fixed through the loop, as in the static pipelined
-            // contraction. Runtime parity chooses only the final store, not a destination
-            // inside every iteration. The next contraction overlaps the previous store.
-            for pair in 0..last / 2 {
-                let block = 2 * pair + 1;
-                let register = fill(device, &second);
-                Bias::contract(device, (&slab, &offsets), &register, &mut held);
-                rows.to_dm(device, (block + 2).min(last), &mut second);
-                output.store(device, &kept, (block - 1, pass));
-                let register = fill(device, &first);
-                Bias::contract(device, (&slab, &offsets), &register, &mut kept);
-                rows.to_dm(device, (block + 3).min(last), &mut first);
-                output.store(device, &held, (block, pass));
-            }
-            if blocks % 2 == 0 {
-                let register = fill(device, &second);
-                Bias::contract(device, (&slab, &offsets), &register, &mut held);
-                output.store(device, &kept, (last - 1, pass));
-                output.store(device, &held, (last, pass));
-            } else {
-                output.store(device, &kept, (last, pass));
-            }
+        let mut first: InDm<I, O, R, Chips, LE> = DmTensor::new();
+        let mut second: InDm<I, O, R, Chips, LE> = DmTensor::new();
+        rows.to_dm(device, 0, &mut first);
+        if blocks > 1 {
+            rows.to_dm(device, 1, &mut second);
+        }
+        self.contract_blocks(
+            device,
+            slab,
+            pass,
+            rows,
+            blocks,
+            (&mut first, &mut second),
+            output,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn contract_blocks<D, LE, RE, X, Y>(
+        &self,
+        device: &mut Device,
+        slab: &Weight<I, O, R, Chips>,
+        pass: usize,
+        rows: &X,
+        blocks: usize,
+        (first, second): (&mut InDm<I, O, R, Chips, LE>, &mut InDm<I, O, R, Chips, LE>),
+        output: &mut Y,
+    ) where
+        D: Rounding,
+        LE: M,
+        RE: M,
+        X: Source<I, O, R, Chips, Order = LE>,
+        Y: Sink<D, I, O, R, Chips, Order = RE>,
+    {
+        let offsets = self.bias.pass(device, pass);
+        let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+        let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+        let last = blocks - 1;
+        let register = fill(device, first);
+        Bias::contract(device, (slab, &offsets), &register, &mut kept);
+        rows.to_dm(device, 2.min(last), first);
+        // Keep each buffer's role fixed through the loop, as in the static pipelined
+        // contraction. Runtime parity chooses only the final store, not a destination
+        // inside every iteration. The next contraction overlaps the previous store.
+        for pair in 0..last / 2 {
+            let block = 2 * pair + 1;
+            let register = fill(device, second);
+            Bias::contract(device, (slab, &offsets), &register, &mut held);
+            rows.to_dm(device, (block + 2).min(last), second);
+            output.store(device, &kept, (block - 1, pass));
+            let register = fill(device, first);
+            Bias::contract(device, (slab, &offsets), &register, &mut kept);
+            rows.to_dm(device, (block + 3).min(last), first);
+            output.store(device, &held, (block, pass));
+        }
+        if blocks % 2 == 0 {
+            let register = fill(device, second);
+            Bias::contract(device, (slab, &offsets), &register, &mut held);
+            output.store(device, &kept, (last - 1, pass));
+            output.store(device, &held, (last, pass));
+        } else {
+            output.store(device, &kept, (last, pass));
         }
     }
 

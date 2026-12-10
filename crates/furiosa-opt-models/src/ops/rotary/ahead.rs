@@ -118,3 +118,37 @@ pub(super) fn write_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
     }
     interval
 }
+
+pub(super) fn rotate_dm_tile<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>(
+    device: &mut Device,
+    input: &tiles::Tile<bf16, Width, Head, Chips, tiles::Rows<Width, Head>>,
+    rotation: &Rotation<Head, Chips, R>,
+    at: usize,
+    output: &mut tiles::Tile<bf16, Width, Head, Chips, tiles::Rows<Width, Head>>,
+) {
+    let mut low: LandedTable<Width, Head, Chips> = DmTensor::new();
+    let mut high: LandedTable<Width, Head, Chips> = DmTensor::new();
+    let land_table = |device: &mut Device,
+                      coefficients: &CoefficientRows<R, Head, Chips>,
+                      landed: &mut LandedTable<Width, Head, Chips>| {
+        // SAFETY: `at` names one complete strip within `R`.
+        unsafe {
+            coefficients.view().reshape::<Chips, m![{ tiles::S<R, Width, Head> }, { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }]>()
+        }
+        .tile::<m![{ tiles::S<R, Width, Head> }], 1, m![{ tiles::S<R, Width, Head> } = 1 # ({ tiles::S<R, Width, Head> }), { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }]>(at)
+        .to_dm_view(&mut device.tdma, landed.view_mut());
+    };
+    land_table(device, &rotation.low, &mut low);
+    land_table(device, &rotation.high, &mut high);
+    let operand = |device: &mut Device,
+                   landed: &LandedTable<Width, Head, Chips>|
+     -> TileCoefficients<Width, Head, Chips> {
+        device.sub.begin(landed.view())
+            .fetch::<m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } / 16], m![{ Symbol<Row<Head>> } % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8], m![{ Symbol<Row<Head>> } % 8]>()
+            .to_vrf()
+    };
+    let coefficients = (operand(device, &low), operand(device, &high));
+    RotateTile::<Head>(core::marker::PhantomData).forward(device, (input, &coefficients, output));
+}
