@@ -80,12 +80,82 @@ type Elements<S> = m![{ Width<S> } % ({ Segment<S> })];
 type Rows<D, S, Chips = m![1]> = DmTensor<D, Chips, m![1 # 2], Slices<S>, Elements<S>>;
 type Registers<S, Chips = m![1]> = VrfTensor<f32, Chips, m![1 # 2], Slices<S>, Elements<S>>;
 
+#[derive(Clone, Debug)]
+pub(crate) struct DualSpan<S>(PhantomData<S>);
+
+impl<S: M + 'static> AxisName for DualSpan<S> {
+    const NAME: Ident = Ident::new("DualSpan");
+    const SIZE: usize =
+        if S::SIZE >= 512 * 8 && S::SIZE <= 512 * 1024 && S::SIZE.is_multiple_of(512 * 8) {
+            S::SIZE
+        } else {
+            Window::<Width<S>>::SIZE
+        };
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DualChunk<S>(PhantomData<S>);
+
+impl<S: M + 'static> AxisName for DualChunk<S> {
+    const NAME: Ident = Ident::new("DualChunk");
+    const SIZE: usize =
+        if S::SIZE >= 512 * 8 && S::SIZE <= 512 * 1024 && S::SIZE.is_multiple_of(512 * 8) {
+            S::SIZE / 512
+        } else {
+            Part::<Width<S>>::SIZE
+        };
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DualHalf<S>(PhantomData<S>);
+
+impl<S: M + 'static> AxisName for DualHalf<S> {
+    const NAME: Ident = Ident::new("DualHalf");
+    const SIZE: usize =
+        if S::SIZE >= 512 * 8 && S::SIZE <= 512 * 1024 && S::SIZE.is_multiple_of(512 * 8) {
+            S::SIZE / 2
+        } else {
+            Window::<Width<S>>::SIZE
+        };
+}
+
+type Ds<S> = Symbol<DualSpan<S>>;
+type Dc<S> = Symbol<DualChunk<S>>;
+type Dh<S> = Symbol<DualHalf<S>>;
+type DualTile<S> = m![
+    { Width<S> } / ({ Ds<S> }) = 1 # ({ Width<S> } / ({ Ds<S> })),
+    { Width<S> } % ({ Ds<S> })
+];
+type DualTileMut<S> = m![
+    { Width<S> } / ({ Ds<S> }) = 1 #{!} ({ Width<S> } / ({ Ds<S> })),
+    { Width<S> } % ({ Ds<S> })
+];
+type DualRows<D, S, Chips> = DmTensor<
+    D,
+    Chips,
+    m![{ Width<S> } % ({ Ds<S> }) / ({ Dh<S> }) # 2],
+    m![{ Width<S> } % ({ Dh<S> }) / ({ Dc<S> }) # 256],
+    m![{ Width<S> } % ({ Dc<S> })],
+>;
+type DualRegisters<S, Chips> = VrfTensor<
+    f32,
+    Chips,
+    m![{ Width<S> } % ({ Ds<S> }) / ({ Dh<S> }) # 2],
+    m![{ Width<S> } % ({ Dh<S> }) / ({ Dc<S> }) # 256],
+    m![{ Width<S> } % ({ Dc<S> })],
+>;
+
 /// Scalars widened to FP32 for arithmetic and converted back at the window boundary.
 pub(crate) trait Float: MaterializableScalar + FetchCast<f32> {
     fn narrow<S: M + 'static, Chips: M>(
         device: &mut Device,
         input: Rows<f32, S, Chips>,
     ) -> Rows<Self, S, Chips>;
+
+    fn narrow_dual<S: M + 'static, Chips: M>(
+        device: &mut Device,
+        input: DualRows<f32, S, Chips>,
+    ) -> DualRows<Self, S, Chips>;
 }
 
 impl Float for f32 {
@@ -93,6 +163,13 @@ impl Float for f32 {
         _: &mut Device,
         input: Rows<f32, S, Chips>,
     ) -> Rows<Self, S, Chips> {
+        input
+    }
+
+    fn narrow_dual<S: M + 'static, Chips: M>(
+        _: &mut Device,
+        input: DualRows<f32, S, Chips>,
+    ) -> DualRows<Self, S, Chips> {
         input
     }
 }
@@ -107,6 +184,20 @@ impl Float for bf16 {
             .begin(input.view())
             .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
             .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .cast::<bf16, m![{ Width<S> } % 8 # 16]>()
+            .commit_trim::<m![{ Width<S> } % 8]>()
+            .commit()
+    }
+
+    fn narrow_dual<S: M + 'static, Chips: M>(
+        device: &mut Device,
+        input: DualRows<f32, S, Chips>,
+    ) -> DualRows<Self, S, Chips> {
+        device
+            .main
+            .begin(input.view())
+            .fetch::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+            .collect::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
             .cast::<bf16, m![{ Width<S> } % 8 # 16]>()
             .commit_trim::<m![{ Width<S> } % 8]>()
             .commit()
@@ -197,6 +288,55 @@ impl<S: M + 'static> Window<S> {
         lhs: &HbmTensor<D, Chips, S>,
         rhs: &HbmTensor<D, Chips, S>,
     ) -> HbmTensor<D, Chips, S> {
+        if const { S::SIZE >= 512 * 8 && S::SIZE <= 512 * 1024 && S::SIZE.is_multiple_of(512 * 8) }
+        {
+            // SAFETY: flattening preserves contiguous element order in HBM.
+            let l_dm: DualRows<D, S, Chips> =
+                unsafe { lhs.view().reshape::<Chips, m![{ Width<S> }]>() }
+                    .tile::<m![{ Width<S> } / ({ Ds<S> })], 1, DualTile<S>>(0)
+                    .to_dm(&mut device.tdma);
+            // SAFETY: flattening preserves contiguous element order in HBM.
+            let r_dm: DualRows<D, S, Chips> =
+                unsafe { rhs.view().reshape::<Chips, m![{ Width<S> }]>() }
+                    .tile::<m![{ Width<S> } / ({ Ds<S> })], 1, DualTile<S>>(0)
+                    .to_dm(&mut device.tdma);
+            let r_vrf: DualRegisters<S, Chips> = device
+                .sub
+                .begin(r_dm.view())
+                .fetch::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+                .to_vrf();
+            let output: DualRows<f32, S, Chips> = device
+                .main
+                .begin(l_dm.view())
+                .fetch::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![{ Width<S> } % ({ Dc<S> }) / 4], m![{ Width<S> } % 4]>()
+                .vector_fp_binary(
+                    if MULTIPLY {
+                        FpBinaryOp::MulF(FpMulAlu::Mul0)
+                    } else {
+                        FpBinaryOp::AddF
+                    },
+                    &r_vrf,
+                )
+                .vector_widen_concat::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+                .vector_final()
+                .commit_trim::<m![{ Width<S> } % 8]>()
+                .commit();
+            let mut flat = HbmTensor::<D, Chips, m![{ Width<S> }]>::new();
+            D::narrow_dual(device, output).view().to_hbm_view(
+                &mut device.tdma,
+                flat.view_mut()
+                    .tile::<m![{ Width<S> } / ({ Ds<S> })], 1, DualTileMut<S>>(0),
+            );
+            // SAFETY: flattening inverse restores logical shape `S`.
+            return unsafe { flat.reshape() };
+        }
         let mut result = HbmTensor::<D, Chips, m![{ Width<S> }]>::new();
         for index in 0..S::SIZE / Window::<S>::SIZE {
             let lhs: Rows<D, S, Chips> = unsafe { lhs.view().reshape::<Chips, m![{ Width<S> }]>() }

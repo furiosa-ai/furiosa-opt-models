@@ -179,6 +179,24 @@ where
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
         tiles: usize,
     ) -> SiteWeights<Chips, Rows, Streams> {
+        self.run_groups::<Rows, true>(device, streams, tiles)
+    }
+
+    pub(super) fn run_mix_tiles<Rows: AxisName>(
+        &self,
+        device: &mut Device,
+        streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        tiles: usize,
+    ) -> SiteWeights<Chips, Rows, Streams> {
+        self.run_groups::<Rows, false>(device, streams, tiles)
+    }
+
+    fn run_groups<Rows: AxisName, const WITH_PRE: bool>(
+        &self,
+        device: &mut Device,
+        streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        tiles: usize,
+    ) -> SiteWeights<Chips, Rows, Streams> {
         type D<S> = Symbol<Dest<S>>;
         type G<S> = Symbol<Groups<S>>;
         type J<S, H> = Symbol<Joined<S, H>>;
@@ -208,7 +226,178 @@ where
         let scale_view = self.scale.borrow().view();
         let base_view = self.base.borrow().view();
 
-        for tile in 0..tiles {
+        let mut tile = 0;
+        while tile + 1 < tiles {
+            let mut x0: JoinedDm<bf16, Chips, Rows, Streams, Hidden> = DmTensor::new();
+            joined
+                .tile::<m![Rows / ({ Th<Rows> })], 1, m![
+                    Rows / ({ Th<Rows> }) = 1 # (Rows / ({ Th<Rows> })),
+                    Rows % ({ Th<Rows> }),
+                    { J<Streams, Hidden> }
+                ]>(tile)
+                .to_dm_view(&mut device.tdma, x0.view_mut());
+            let inv0 = inverse_rms::<Chips, Rows, Streams, Hidden, EPSILON>(device, &x0);
+            let normed0 = scale_joined::<Chips, Rows, Streams, Hidden>(device, &x0, &inv0);
+
+            let mut x1: JoinedDm<bf16, Chips, Rows, Streams, Hidden> = DmTensor::new();
+            joined
+                .tile::<m![Rows / ({ Th<Rows> })], 1, m![
+                    Rows / ({ Th<Rows> }) = 1 # (Rows / ({ Th<Rows> })),
+                    Rows % ({ Th<Rows> }),
+                    { J<Streams, Hidden> }
+                ]>(tile + 1)
+                .to_dm_view(&mut device.tdma, x1.view_mut());
+            let inv1 = inverse_rms::<Chips, Rows, Streams, Hidden, EPSILON>(device, &x1);
+            let normed1 = scale_joined::<Chips, Rows, Streams, Hidden>(device, &x1, &inv1);
+
+            #[unroll]
+            for group in (if WITH_PRE { 0 } else { 1 })..Groups::<Streams>::SIZE {
+                let hi_dm: GroupWeightDm<bf16, Chips, Rows, Streams, Hidden> = parts_view
+                    .tile::<m![{ G<Streams> }], 1, m![
+                        { G<Streams> } = 1 # ({ G<Streams> }),
+                        { D<Streams> },
+                        WeightPart,
+                        { J<Streams, Hidden> }
+                    ]>(group)
+                    .tile::<m![WeightPart], 1, m![
+                        { G<Streams> } = 1 # ({ G<Streams> }),
+                        { D<Streams> },
+                        WeightPart = 1 # WeightPart,
+                        { J<Streams, Hidden> }
+                    ]>(0)
+                    .to_dm(&mut device.tdma);
+                let lo_dm: GroupWeightDm<bf16, Chips, Rows, Streams, Hidden> = parts_view
+                    .tile::<m![{ G<Streams> }], 1, m![
+                        { G<Streams> } = 1 # ({ G<Streams> }),
+                        { D<Streams> },
+                        WeightPart,
+                        { J<Streams, Hidden> }
+                    ]>(group)
+                    .tile::<m![WeightPart], 1, m![
+                        { G<Streams> } = 1 # ({ G<Streams> }),
+                        { D<Streams> },
+                        WeightPart = 1 # WeightPart,
+                        { J<Streams, Hidden> }
+                    ]>(1)
+                    .to_dm(&mut device.tdma);
+                let lo_vrf: GroupWeightVrf<Chips, Rows, Streams, Hidden> = device
+                    .sub
+                    .begin(lo_dm.view())
+                    .fetch::<
+                        m![{ D<Streams> }, { J<Streams, Hidden> } % ({ Jc<Streams, Hidden> }) / 8],
+                        m![{ J<Streams, Hidden> } % 8],
+                    >()
+                    .fetch_cast::<f32>()
+                    .collect::<
+                        m![{ D<Streams> }, { J<Streams, Hidden> } % ({ Jc<Streams, Hidden> }) / 8],
+                        m![{ J<Streams, Hidden> } % 8],
+                    >()
+                    .to_vrf();
+                let w_vrf: GroupWeightVrf<Chips, Rows, Streams, Hidden> = device
+                    .main
+                    .begin(hi_dm.view())
+                    .fetch::<
+                        m![{ D<Streams> }, { J<Streams, Hidden> } % ({ Jc<Streams, Hidden> }) / 8],
+                        m![{ J<Streams, Hidden> } % 8],
+                    >()
+                    .fetch_cast::<f32>()
+                    .collect::<
+                        m![{ D<Streams> }, { J<Streams, Hidden> } % ({ Jc<Streams, Hidden> }) / 8],
+                        m![{ J<Streams, Hidden> } % 8],
+                    >()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<
+                        m![
+                            { D<Streams> },
+                            { J<Streams, Hidden> } % ({ Jc<Streams, Hidden> }) / 4
+                        ],
+                        m![{ J<Streams, Hidden> } % 4],
+                    >()
+                    .vector_fp_binary(FpBinaryOp::AddF, &lo_vrf)
+                    .vector_widen_concat::<
+                        m![{ D<Streams> }, { J<Streams, Hidden> } % ({ Jc<Streams, Hidden> }) / 8],
+                        m![{ J<Streams, Hidden> } % 8],
+                    >()
+                    .vector_final()
+                    .to_vrf(&mut device.sub);
+
+                let p0 = dot_partials::<Chips, Rows, Streams, Hidden>(device, &normed0, &w_vrf);
+                let p1 = dot_partials::<Chips, Rows, Streams, Hidden>(device, &normed1, &w_vrf);
+                let g_scale = load_affine::<Chips, Rows, Streams, _>(
+                    device,
+                    scale_view.tile::<
+                        m![{ G<Streams> }],
+                        1,
+                        m![{ G<Streams> } = 1 # ({ G<Streams> }), { D<Streams> }],
+                    >(group),
+                );
+                let g_base = load_affine::<Chips, Rows, Streams, _>(
+                    device,
+                    base_view.tile::<
+                        m![{ G<Streams> }],
+                        1,
+                        m![{ G<Streams> } = 1 # ({ G<Streams> }), { D<Streams> }],
+                    >(group),
+                );
+
+                if group == 0 {
+                    let t0 = reduce_and_activate::<Chips, Rows, Streams, _>(
+                        device,
+                        &p0,
+                        &g_scale,
+                        &g_base,
+                        Activation::SigmoidPlusEps(eps),
+                    );
+                    store_pre::<Chips, Rows, Streams>(device, &t0, &mut pre, tile);
+                    let t1 = reduce_and_activate::<Chips, Rows, Streams, _>(
+                        device,
+                        &p1,
+                        &g_scale,
+                        &g_base,
+                        Activation::SigmoidPlusEps(eps),
+                    );
+                    store_pre::<Chips, Rows, Streams>(device, &t1, &mut pre, tile + 1);
+                } else if group == 1 {
+                    let t0 = reduce_and_activate::<Chips, Rows, Streams, _>(
+                        device,
+                        &p0,
+                        &g_scale,
+                        &g_base,
+                        Activation::TwoSigmoid,
+                    );
+                    store_vec::<Chips, Rows, Streams>(device, &t0, &mut post, tile);
+                    let t1 = reduce_and_activate::<Chips, Rows, Streams, _>(
+                        device,
+                        &p1,
+                        &g_scale,
+                        &g_base,
+                        Activation::TwoSigmoid,
+                    );
+                    store_vec::<Chips, Rows, Streams>(device, &t1, &mut post, tile + 1);
+                } else {
+                    let src = group - 2;
+                    let t0 = reduce_and_activate::<Chips, Rows, Streams, _>(
+                        device,
+                        &p0,
+                        &g_scale,
+                        &g_base,
+                        Activation::Linear,
+                    );
+                    store_row::<Chips, Rows, Streams>(device, &t0, &mut raw_logits, tile, src);
+                    let t1 = reduce_and_activate::<Chips, Rows, Streams, _>(
+                        device,
+                        &p1,
+                        &g_scale,
+                        &g_base,
+                        Activation::Linear,
+                    );
+                    store_row::<Chips, Rows, Streams>(device, &t1, &mut raw_logits, tile + 1, src);
+                }
+            }
+            tile += 2;
+        }
+        if tile < tiles {
             let mut x: JoinedDm<bf16, Chips, Rows, Streams, Hidden> = DmTensor::new();
             joined
                 .tile::<m![Rows / ({ Th<Rows> })], 1, m![
@@ -222,7 +411,7 @@ where
             let normed = scale_joined::<Chips, Rows, Streams, Hidden>(device, &x, &inverse);
 
             #[unroll]
-            for group in 0..Groups::<Streams>::SIZE {
+            for group in (if WITH_PRE { 0 } else { 1 })..Groups::<Streams>::SIZE {
                 let hi_dm: GroupWeightDm<bf16, Chips, Rows, Streams, Hidden> = parts_view
                     .tile::<m![{ G<Streams> }], 1, m![
                         { G<Streams> } = 1 # ({ G<Streams> }),
@@ -416,6 +605,35 @@ where
     ) -> Self::Output {
         let tiles = streams.count::<TileHeight<Rows>>();
         streams.with(self.run_tiles(device, streams.value(), tiles))
+    }
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    const ITERS: usize,
+    const EPSILON: usize,
+    Parts,
+    Scale,
+    Base,
+> Op<(&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>)>
+    for Coefficients<Streams, Hidden, ITERS, EPSILON, Chips, Parts, Scale, Base>
+where
+    Parts: Borrow<PartsHbm<Chips, Streams, Hidden>>,
+    Scale: Borrow<GroupAffineHbm<Chips, Streams>>,
+    Base: Borrow<GroupAffineHbm<Chips, Streams>>,
+{
+    type Output = SiteWeights<Chips, Rows, Streams>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, count): (&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>),
+    ) -> Self::Output {
+        let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
+        self.run_tiles(device, streams, tiles)
     }
 }
 

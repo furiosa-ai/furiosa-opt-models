@@ -179,6 +179,60 @@ where
     }
 }
 
+impl<In: AxisName, Out: AxisName, Chips: M, W, S, Tile: AxisName>
+    Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    pub(crate) fn load_register<R: AxisName>(
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![R, In]>,
+    ) -> super::rows::Register<In, Out, R, Chips> {
+        use super::rows::{RowBlocks, Source, fill};
+        const {
+            assert!(<RowBlocks<R> as AxisName>::SIZE == 1);
+        }
+        let mut dm = DmTensor::new();
+        <HbmTensor<bf16, Chips, m![R, In]> as Source<In, Out, R, Chips>>::to_dm(
+            input, device, 0, &mut dm,
+        );
+        fill::<In, Out, R, Chips, _>(device, &dm)
+    }
+
+    pub(crate) fn forward_with_register<R: AxisName>(
+        &self,
+        device: &mut Device,
+        register: &super::rows::Register<In, Out, R, Chips>,
+    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        use super::rows::{Passes, RowBlocks, Sink, Slab};
+        const {
+            assert!(<RowBlocks<R> as AxisName>::SIZE == 1);
+            assert!(<Passes<In, Out, R> as AxisName>::SIZE == 1);
+        }
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        let slab = <super::rows::grouped::PackedFp8<'_, In, Out, Chips, Tile> as Slab<
+            In,
+            Out,
+            R,
+            Chips,
+        >>::slab(&weight, device, 0);
+        let mut kept = DmTensor::new();
+        <super::rows::grouped::PackedFp8<'_, In, Out, Chips, Tile> as Slab<
+            In,
+            Out,
+            R,
+            Chips,
+        >>::contract::<(), bf16, _>(device, &slab, &(), register, &mut kept);
+        let mut output = HbmTensor::new();
+        super::rows::grouped::Output(&mut output).store(device, &kept, (0, 0));
+        output
+    }
+}
+
 impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
     Op<(
         &'x HbmTensor<bf16, Chips, m![R, In]>,

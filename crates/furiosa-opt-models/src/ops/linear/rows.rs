@@ -380,7 +380,7 @@ type Columns<I, O, R, H> = m![
     I % ({ Symbol<H> })
 ];
 /// A cluster's rows of a block, eight a lane: K quads outermost, then row groups.
-type Register<I, O, R, Chips> = TrfTensor<
+pub(crate) type Register<I, O, R, Chips> = TrfTensor<
     bf16,
     Chips,
     Cluster<R>,
@@ -1293,7 +1293,7 @@ where
     }
 }
 
-pub(super) fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+pub(crate) fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
     device: &mut Device,
     landed: &InDm<I, O, R, Chips, E>,
 ) -> Register<I, O, R, Chips> {

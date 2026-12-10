@@ -727,6 +727,84 @@ where
     }
 }
 
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    const ITERS: usize,
+    const EPSILON: usize,
+    Parts,
+    Scale,
+    Base,
+>
+    Op<(
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &RowsHbm<Chips, Rows, Hidden>,
+        &Value<Chips>,
+    )>
+    for ManifoldMix<
+        Streams,
+        super::Coefficients<Streams, Hidden, ITERS, EPSILON, Chips, Parts, Scale, Base>,
+    >
+where
+    Parts: core::borrow::Borrow<
+            HbmTensor<
+                bf16,
+                Chips,
+                m![
+                    { Symbol<super::Groups<Streams>> },
+                    { Symbol<super::Dest<Streams>> },
+                    { Symbol<super::WeightPart> },
+                    { Symbol<super::Joined<Streams, Hidden>> }
+                ],
+            >,
+        >,
+    Scale: core::borrow::Borrow<
+            HbmTensor<
+                f32,
+                Chips,
+                m![
+                    { Symbol<super::Groups<Streams>> },
+                    { Symbol<super::Dest<Streams>> }
+                ],
+            >,
+        >,
+    Base: core::borrow::Borrow<
+            HbmTensor<
+                f32,
+                Chips,
+                m![
+                    { Symbol<super::Groups<Streams>> },
+                    { Symbol<super::Dest<Streams>> }
+                ],
+            >,
+        >,
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, branch, count): (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
+        let weights = self.params.run_mix_tiles(device, streams, tiles);
+        Self::apply(
+            device,
+            streams,
+            branch,
+            &weights.residual,
+            &weights.post,
+            tiles,
+        )
+    }
+}
+
 /// Collapses `Streams` into one branch input using a learned weight projection (`HeadWeights` or
 /// `Coefficients`), pairing naturally with [`ManifoldMix`] inside [`crate::modules::residual::HyperMix`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, DeviceSend, Load, Residency)]
@@ -783,5 +861,29 @@ where
     ) -> Self::Output {
         let pre = self.weights.forward(&mut *device, streams);
         super::StreamCollapse::<Streams>::new().forward(device, (streams, pre.value()))
+    }
+}
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName, Weights>
+    Op<(&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>)>
+    for WeightedCollapse<Streams, Weights>
+where
+    Weights: for<'x, 'c> Op<
+            (
+                &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
+                &'c Value<Chips>,
+            ),
+            Output = RowVecHbm<Chips, Rows, WeightPad>,
+        >,
+{
+    type Output = RowsHbm<Chips, Rows, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, count): (&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>),
+    ) -> Self::Output {
+        let pre = self.weights.forward(&mut *device, (streams, count));
+        super::StreamCollapse::<Streams>::new().forward(device, (streams, &pre, count))
     }
 }

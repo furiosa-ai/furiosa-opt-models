@@ -122,6 +122,10 @@ impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
         (rows, count): (&RowsHbm<Chips, Rows, Hidden>, &Value<Chips>),
     ) -> Self::Output {
         let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
-        Self::tiled(device, rows, tiles)
+        if tiles == const { Rows::SIZE / TileHeight::<Rows>::SIZE } {
+            self.forward(device, rows)
+        } else {
+            Self::tiled(device, rows, tiles)
+        }
     }
 }
