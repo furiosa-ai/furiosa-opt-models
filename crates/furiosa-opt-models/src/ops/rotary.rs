@@ -1938,6 +1938,73 @@ impl<Head: AxisName, R: AxisName, Chips: M, Width: AxisName>
 
 struct RotateTile<Head>(PhantomData<Head>);
 
+pub(super) fn rotate_tile_view<
+    Head: AxisName,
+    Chips: M,
+    Width: AxisName,
+    QIn: M,
+    QFetch: M,
+    QOut: M,
+    InInSlice: M,
+    OutInSlice: M,
+>(
+    device: &mut Device,
+    rows: DmTensorView<'_, bf16, Chips, tiles::Half<Width, Head>, tiles::Slices<Width, Head>, InInSlice>,
+    (low, high): &(
+        TileCoefficients<Width, Head, Chips>,
+        TileCoefficients<Width, Head, Chips>,
+    ),
+    output: DmTensorViewMut<'_, bf16, Chips, tiles::Half<Width, Head>, tiles::Slices<Width, Head>, OutInSlice>,
+) {
+    // SAFETY: a head is its two halves in order.
+    let halves = unsafe {
+        rows.reshape::<
+            Chips,
+            tiles::Half<Width, Head>,
+            tiles::Slices<Width, Head>,
+            m![{ QIn }, Half, { Symbol<Row<Head>> }],
+        >()
+    };
+    // SAFETY: the two output halves are the head in order.
+    let rotated = unsafe {
+        output.reshape::<
+            Chips,
+            tiles::Half<Width, Head>,
+            tiles::Slices<Width, Head>,
+            m![{ QOut }, OutputHalf, { Symbol<Row<Head>> }],
+        >()
+    };
+    device
+        .main
+        .begin_interleaved::<OutputHalf, _, _, _, _, _>(halves.clone(), halves)
+        .fetch::<
+            m![{ QFetch }, OutputHalf, Half, { Symbol<Row<Head>> } / 16],
+            m![{ Symbol<Row<Head>> } % 16],
+        >()
+        .fetch_cast::<f32>()
+        .collect::<
+            m![{ QFetch }, OutputHalf, Half, { Symbol<Row<Head>> } / 8],
+            m![{ Symbol<Row<Head>> } % 8],
+        >()
+        .vector_init()
+        .vector_intra_slice_unzip::<Half, m![{ QFetch }, OutputHalf, { Symbol<Row<Head>> } / 8]>()
+        .vector_narrow_split::<
+            m![{ QFetch }, OutputHalf, { Symbol<Row<Head>> } / 4],
+            m![{ Symbol<Row<Head>> } % 4],
+        >()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), low, ())
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), high)
+        .vector_fp_zip(FpBinaryOp::AddF)
+        .vector_widen_concat::<
+            m![{ QFetch }, OutputHalf, { Symbol<Row<Head>> } / 8],
+            m![{ Symbol<Row<Head>> } % 8],
+        >()
+        .vector_final()
+        .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
+        .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
+        .commit_view(rotated);
+}
+
 impl<Head: AxisName, Chips: M, Width: AxisName, QIn: M, QOut: M>
     crate::Op<(
         &tiles::Tile<bf16, Width, Head, Chips, QIn>,
@@ -1953,7 +2020,7 @@ impl<Head: AxisName, Chips: M, Width: AxisName, QIn: M, QOut: M>
     fn forward(
         &self,
         device: &mut Device,
-        (rows, (low, high), output): (
+        (rows, coeffs, output): (
             &tiles::Tile<bf16, Width, Head, Chips, QIn>,
             &(
                 TileCoefficients<Width, Head, Chips>,
@@ -1962,51 +2029,12 @@ impl<Head: AxisName, Chips: M, Width: AxisName, QIn: M, QOut: M>
             &mut tiles::Tile<bf16, Width, Head, Chips, QOut>,
         ),
     ) {
-        // SAFETY: a head is its two halves in order.
-        let halves = unsafe {
-            rows.view().reshape::<
-                Chips,
-                tiles::Half<Width, Head>,
-                tiles::Slices<Width, Head>,
-                m![{ QIn }, Half, { Symbol<Row<Head>> }],
-            >()
-        };
-        // SAFETY: the two output halves are the head in order.
-        let rotated = unsafe {
-            output.view_mut().reshape::<
-                Chips,
-                tiles::Half<Width, Head>,
-                tiles::Slices<Width, Head>,
-                m![{ QOut }, OutputHalf, { Symbol<Row<Head>> }],
-            >()
-        };
-        device.main.begin_interleaved::<OutputHalf, _, _, _, _, _>(halves.clone(), halves)
-            .fetch::<
-                m![{ QOut }, OutputHalf, Half, { Symbol<Row<Head>> } / 16],
-                m![{ Symbol<Row<Head>> } % 16],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ QOut }, OutputHalf, Half, { Symbol<Row<Head>> } / 8],
-                m![{ Symbol<Row<Head>> } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_unzip::<Half, m![{ QOut }, OutputHalf, { Symbol<Row<Head>> } / 8]>()
-            .vector_narrow_split::<
-                m![{ QOut }, OutputHalf, { Symbol<Row<Head>> } / 4],
-                m![{ Symbol<Row<Head>> } % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), low, ())
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), high)
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<
-                m![{ QOut }, OutputHalf, { Symbol<Row<Head>> } / 8],
-                m![{ Symbol<Row<Head>> } % 8],
-            >()
-            .vector_final()
-            .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
-            .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
-            .commit_view(rotated);
+        rotate_tile_view::<Head, Chips, Width, QIn, QOut, QOut, _, _>(
+            device,
+            rows.view(),
+            coeffs,
+            output.view_mut(),
+        );
     }
 }
 

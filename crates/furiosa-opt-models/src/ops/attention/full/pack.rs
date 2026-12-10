@@ -18,7 +18,8 @@ use std::{io, ops::Range};
 
 type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 type Source<'a, R, W, C> = Live<&'a Rows<R, W, C>, R>;
-type ZeroSpan<C> = DmTensor<bf16, C, m![Duo], m![Span / 8], m![Span % 8, Head]>;
+type ZeroAllSpans<W, C> =
+    DmTensor<bf16, C, m![Duo], m![Span / 8], m![{ Symbol<flash::HeadPairs<W>> }, Span % 8, Head]>;
 
 #[derive(Clone, Copy, Default)]
 struct Placement {
@@ -353,6 +354,63 @@ impl<S: AxisName> PackKeys<S> {
         source.to_hbm_view(&mut device.tdma, target);
     }
 
+    /// Writes a 1,024-row head-major DM macro-tile directly into `output` at `dest_row`.
+    pub(crate) fn store_dm_macro<W: AxisName, C: M, Sub: AxisName>(
+        &self,
+        device: &mut Device,
+        tile: &super::heads::tiles::Tile<
+            bf16,
+            W,
+            Head,
+            C,
+            m![
+                { super::heads::H<W, Head> } % ({ super::heads::tiles::K<W, Head> }),
+                Sub,
+                { super::heads::tiles::T<W, Head> } % ({ super::heads::tiles::D<W, Head> })
+            ],
+        >,
+        output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
+        dest_row: usize,
+    ) {
+        use super::heads::tiles;
+        type P<W> = Symbol<flash::HeadPairs<W>>;
+        type K<S> = Symbol<KeyRows<S>>;
+        type L = Symbol<super::Run<1024>>;
+        const {
+            assert!(Sub::SIZE == 4);
+            assert!(tiles::Kept::<W, Head>::SIZE == Duo::SIZE);
+            assert!(tiles::Strip::<W, Head>::SIZE == 256);
+            assert!(KeyRows::<S>::SIZE >= 1024);
+        }
+        let to = dest_row.min(KeyRows::<S>::SIZE - 1024);
+        // SAFETY: `2 * 32 * 4 * 4 == 1024` preserves monotonic row order into `L = Run<1024>`.
+        let source = unsafe {
+            tile.view().reshape::<
+                C,
+                m![{ L } / 512],
+                m![{ P<W> } # ({ tiles::P<W, Head> }), { L } % 512 / 16],
+                m![Duo, { L } % 16, Head],
+            >()
+        };
+        // SAFETY: a head's keys across all spans are its keys in order.
+        let target = unsafe {
+            output
+                .view_mut()
+                .reshape::<C, m![{ P<W> }, Duo, { K<S> }, Head]>()
+        }
+        .tile::<m![{ K<S> }], 1024, m![
+            { P<W> },
+            Duo,
+            { K<S> } = ({ L }) #{!} ({ K<S> }),
+            Head
+        ]>(to);
+        // SAFETY: renaming the tiled 1024-row axis to `L` preserves every coordinate.
+        let target = unsafe {
+            target.reshape::<C, m![{ P<W> }, Duo, { L } #{!} ({ K<S> }), Head]>()
+        };
+        source.to_hbm_view(&mut device.tdma, target);
+    }
+
     /// Copies only each run's non-strip-aligned prefix and suffix rows (`< strip`) from `input`
     /// into `output`, assuming interior `strip`-aligned strips were written directly from DM.
     pub(crate) fn write_boundaries<R: AxisName, W: AxisName, C: M, const N: usize>(
@@ -427,25 +485,43 @@ impl<S: AxisName> PackKeys<S> {
         let from = from.min(R::SIZE);
         let to = to.min(KeyRows::<S>::SIZE);
         let rows = rows.min(R::SIZE - from).min(KeyRows::<S>::SIZE - to);
-        macro_rules! tail {
-            ($length:literal) => {
-                if const { R::SIZE >= $length && KeyRows::<S>::SIZE >= $length } {
-                    let first = rows / (2 * $length) * (2 * $length);
-                    for _ in 0..rows % (2 * $length) / $length {
-                        CopyRows::<S, $length>(PhantomData)
-                            .forward(device, ((input, from + first), (&mut *output, to + first)));
-                    }
+        if rows >= 128 {
+            if const { R::SIZE >= 128 && KeyRows::<S>::SIZE >= 128 } {
+                CopyRows::<S, 128>(PhantomData).forward(device, ((input, from), (&mut *output, to)));
+                let shift = rows - 128;
+                if shift > 0 {
+                    CopyRows::<S, 128>(PhantomData)
+                        .forward(device, ((input, from + shift), (&mut *output, to + shift)));
                 }
-            };
+            }
+        } else if rows >= 64 {
+            if const { R::SIZE >= 64 && KeyRows::<S>::SIZE >= 64 } {
+                CopyRows::<S, 64>(PhantomData).forward(device, ((input, from), (&mut *output, to)));
+                let shift = rows - 64;
+                if shift > 0 {
+                    CopyRows::<S, 64>(PhantomData)
+                        .forward(device, ((input, from + shift), (&mut *output, to + shift)));
+                }
+            }
+        } else {
+            macro_rules! tail {
+                ($length:literal) => {
+                    if const { R::SIZE >= $length && KeyRows::<S>::SIZE >= $length } {
+                        let first = rows / (2 * $length) * (2 * $length);
+                        for _ in 0..rows % (2 * $length) / $length {
+                            CopyRows::<S, $length>(PhantomData)
+                                .forward(device, ((input, from + first), (&mut *output, to + first)));
+                        }
+                    }
+                };
+            }
+            tail!(32);
+            tail!(16);
+            tail!(8);
+            tail!(4);
+            tail!(2);
+            tail!(1);
         }
-        tail!(128);
-        tail!(64);
-        tail!(32);
-        tail!(16);
-        tail!(8);
-        tail!(4);
-        tail!(2);
-        tail!(1);
     }
 
     /// Writes a DM-resident key/value tile directly into head-major `output` at destination `span`.
@@ -560,21 +636,15 @@ impl<S: AxisName> PackKeys<S> {
     ) {
         type P<W> = Symbol<flash::HeadPairs<W>>;
         if first < S::SIZE {
-            let mut zero: ZeroSpan<C> = DmTensor::new();
+            let mut zero: ZeroAllSpans<W, C> = DmTensor::new();
             zero.view_mut()
                 .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
-            #[unroll]
-            for pair in 0..P::<W>::SIZE {
-                for offset in 0..S::SIZE - first {
-                    let span = first + offset;
-                    let target = output
-                        .view_mut()
-                        .tile::<m![{ P<W> }], 1, m![{ P<W> }=1#{!}({ P<W> }),Duo,S,Span,Head]>(pair)
-                        .tile::<m![S], 1, m![{ P<W> }=1#{!}({ P<W> }),Duo,S=1#{!}S,Span,Head]>(
-                            span,
-                        );
-                    zero.view().to_hbm_view(&mut device.tdma, target);
-                }
+            for offset in 0..S::SIZE - first {
+                let span = first + offset;
+                let target = output
+                    .view_mut()
+                    .tile::<m![S], 1, m![{ P<W> }, Duo, S = 1 #{!} S, Span, Head]>(span);
+                zero.view().to_hbm_view(&mut device.tdma, target);
             }
         }
     }
