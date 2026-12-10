@@ -8,7 +8,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-import torch
 from conftest import leased_llm
 from integrations.conftest import INVENTORY, Device
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
@@ -16,7 +15,6 @@ from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.metrics.reader import Counter
-from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.additional import Section
@@ -24,6 +22,7 @@ from furiosa_opt_vllm.admission import Draft, Refused, speculative
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.drafting import Drafter, Drafting
 from furiosa_opt_vllm.runner import Runner
+from furiosa_opt_vllm.states import CachedRequestState, InputBatch
 
 TEXT = "The quick brown fox jumps over the lazy dog. " * 8
 PROMPT = f"Copy the following text exactly, without any explanation:\n{TEXT}"
@@ -100,19 +99,9 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
     accepted suffixes, also when its known tokens take more than one call's rows."""
     model = standalone.model
     assert model is not None
-    block = model.cache.pools[0].block
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
     runner = Runner(config)
-    runner.input_batch = InputBatch(
-        max_num_reqs=2,
-        max_model_len=2048,
-        max_num_batched_tokens=32,
-        device=torch.device("cpu"),
-        vocab_size=151936,
-        block_sizes=[block],
-        kernel_block_sizes=[block],
-        max_num_blocks_per_req=[128],
-    )
+    runner.input_batch = InputBatch(max_num_reqs=2, max_model_len=2048, vocab_size=151936)
     drafting = Drafting(Drafter.load(draft, standalone), 256, runner.requests)
     match AutoTokenizer.from_pretrained(
         "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]

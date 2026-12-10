@@ -110,7 +110,6 @@ def pool(
     pooled = cast("PoolerOutput", pooler(hidden, metadata))
     return ModelRunnerOutput(
         req_ids=ids,
-        req_id_to_index={req_id: index for index, req_id in enumerate(ids)},
         pooler_output=[
             pooled[index] if lengths[index] == metadata.prompt_lens[index] else None
             for index in range(len(ids))

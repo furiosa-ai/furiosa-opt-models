@@ -6,11 +6,10 @@ from __future__ import annotations
 from itertools import pairwise
 from typing import TYPE_CHECKING, Final
 
-from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheGroupSpec, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpec
 
 
 # The layouts in which each layer's blocks fill one contiguous range, as a layer's view reads them.
@@ -19,13 +18,9 @@ LAYOUTS: Final = tuple(
 )
 
 
-def assigned(group: KVCacheGroupSpec, layer: str) -> KVCacheSpec:
+def assigned(group: KVCacheGroup, layer: str) -> KVCacheSpec:
     """The cache spec vLLM assigned to `layer` within `group`."""
-    match group.kv_cache_spec:
-        case UniformTypeKVCacheSpecs(kv_cache_specs=specs):
-            return specs[layer]
-        case shared:
-            return shared
+    return group.kv_cache_specs[layer]
 
 
 def runs(device: list[int], host: list[int], chips: int) -> list[tuple[int, int, int]]:

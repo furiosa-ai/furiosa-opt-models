@@ -25,7 +25,8 @@ if TYPE_CHECKING:
 
     from vllm.config import LoRAConfig
     from vllm.lora.request import LoRARequest
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState
+
+    from furiosa_opt_vllm.states import CachedRequestState
 
 # The LoRA IDs a load keeps by default besides the pinned ones: none.
 NOTHING: Final[frozenset[int]] = frozenset()
@@ -144,8 +145,6 @@ class Adapters:
         from vllm.lora.peft_helper import PEFTHelper
         from vllm.lora.utils import get_adapter_absolute_path
 
-        if request.tensorizer_config_dict is not None:
-            raise ValueError(f"LoRA adapter {request.lora_name}: reads no tensorizer checkpoint")
         path = Path(get_adapter_absolute_path(request.lora_path))
         if not (path / "adapter_model.safetensors").is_file():
             raise ValueError(f"LoRA adapter {request.lora_name}: reads adapter_model.safetensors")

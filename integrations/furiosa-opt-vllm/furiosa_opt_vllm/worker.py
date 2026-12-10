@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
     from vllm.tasks import SupportedTask
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, KVCacheSpec
     from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 
     from furiosa_opt_vllm.lora import Adapters
@@ -116,11 +116,15 @@ class FuriosaWorker(WorkerBase):
         if runner.pooler is not None:
             return tuple(sorted(runner.pooler.get_supported_tasks()))
         config = runner.vllm_config.model_config
-        if ModelRegistry.is_transcription_only_model(config.architectures, config):
+        info, _ = ModelRegistry.inspect_model_cls(config.architectures, config)
+        if info.supports_transcription_only:
             return ("transcription",)
         return ("generate",)
 
     @override
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        return self._runner().get_kv_cache_layer_configs()
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return self._runner().get_kv_cache_spec()
 
@@ -206,7 +210,6 @@ class FuriosaWorker(WorkerBase):
             self.failure = error
             raise
 
-    @override
     def get_cache_block_size_bytes(self) -> int:
         return sum(spec.page_size_bytes for spec in self.get_kv_cache_spec().values())
 

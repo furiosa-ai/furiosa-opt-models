@@ -12,7 +12,7 @@ from vllm.v1.outputs import SamplingMaskLists
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence, Set
 
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState
+    from furiosa_opt_vllm.states import CachedRequestState
 
 
 @dataclass(frozen=True, slots=True)

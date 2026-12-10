@@ -190,7 +190,7 @@ CONTRACTS: Final = (
         "data_parallel_size",
         lambda c: (
             c.parallel_config.data_parallel_size == 1
-            or c.model_config is None
+            or not c.model_config
             or not c.model_config.is_moe
         ),
         "requires data_parallel_size=1 for a mixture-of-experts model",
@@ -369,22 +369,12 @@ CONTRACTS: Final = (
         lambda c: not c.cache_config.kv_cache_dtype_skip_layers,
         "does not support --kv-cache-dtype-skip-layers",
     ),
-    # Under Model Runner V2 vLLM admits only V2's processors, which read per-request buffers that
-    # vLLM allocates on a torch device; the runner's batch holds V1's on the host.
-    Contract(
-        "logits_processors",
-        lambda c: (
-            not c.model_config or not c.model_config.logits_processors or not c.use_v2_model_runner
-        ),
-        "serves custom logits processors only under VLLM_USE_V2_MODEL_RUNNER=0",
-    ),
     # A hybrid prefix hit at a match unit finer than the block asks the runner to copy the block;
     # the block size is aligned only after this check, so every explicit unit is refused.
     Contract(
         "prefix_match_unit",
         lambda c: (
             c.cache_config.prefix_match_unit is None
-            or c.cache_config.mamba_cache_mode != "align"
             or not c.model_config
             or not c.model_config.is_hybrid
         ),
@@ -492,11 +482,6 @@ class Draft:
             raise Refused(
                 "speculative_config.draft_sample_method",
                 "speculative_config.draft_sample_method requires greedy drafting",
-            )
-        if settings.use_heterogeneous_vocab:
-            raise Refused(
-                "speculative_config.use_heterogeneous_vocab",
-                "takes no use_heterogeneous_vocab; a draft model needs the target vocabulary",
             )
         # vLLM's model loader imports the platform, which imports this module.
         from vllm.model_executor.model_loader.utils import get_draft_load_config
