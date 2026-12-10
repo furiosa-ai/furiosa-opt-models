@@ -4,21 +4,12 @@ use crate::Module;
 use crate::load::Load;
 use crate::modules::diffusion::Adaptive;
 use crate::ops::index::packed::{Rows, SpanPlan};
+use crate::schedule::diffusion::minimax_h3::BoundSpans;
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 
 /// An adaptive block with request-owned runtime modulation spans.
-///
-/// The environment is `(&condition, (&spans, env))`. Only the two norms and the gate receive
-/// `spans`; modulation, attention and feed-forward receive the original `env`. The residual is
-/// an owned [`Live`] tensor throughout. Request preparation must bind its initialized work and
-/// the branches' work to the same `spans.work()` interval, including guards. Modality padding
-/// does not acquire semantic visibility, and allocation rows beyond work remain unread.
-///
-/// This wrapper reuses [`Adaptive`]'s execution through borrowed children. It adds no tensor
-/// allocation or copy; the numerical leaves retain their ordinary output allocations and
-/// exact-zero guard policy. Loading and residency keep the wrapped tree's existing names.
 #[derive(DeviceSend, Load, Residency)]
 #[residency(children(M))]
 pub struct WithSpans<M>(
@@ -30,98 +21,6 @@ pub struct WithSpans<M>(
 impl<I, M> !crate::Op<I> for WithSpans<M> {}
 
 type Hidden<R, W, C> = Live<Rows<R, W, C>, R>;
-
-/// A numerical child's borrowed view, holding the already decoded plan for this call only.
-struct BoundSpans<'m, 'p, M, R, const EDGE: usize, const TABLE_ROWS: [usize; 3]> {
-    module: &'m M,
-    plan: &'p SpanPlan<R, EDGE, TABLE_ROWS>,
-}
-
-impl<I, M, R, const EDGE: usize, const TABLE_ROWS: [usize; 3]> !crate::Op<I>
-    for BoundSpans<'_, '_, M, R, EDGE, TABLE_ROWS>
-{
-}
-
-impl<
-    'p,
-    R: AxisName,
-    W: AxisName,
-    C: M,
-    N,
-    Modulation,
-    Env,
-    const EDGE: usize,
-    const TABLE_ROWS: [usize; 3],
-> Module<(&Hidden<R, W, C>, &Modulation), Env, &mut ()>
-    for BoundSpans<'_, 'p, N, R, EDGE, TABLE_ROWS>
-where
-    N: for<'x, 'm, 's> Module<
-            (
-                &'x Rows<R, W, C>,
-                &'m Modulation,
-                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
-            ),
-            (),
-            &'s mut (),
-            Output = Hidden<R, W, C>,
-        >,
-{
-    type Output = Hidden<R, W, C>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        state: &mut (),
-        (input, modulation): (&Hidden<R, W, C>, &Modulation),
-    ) -> Self::Output {
-        self.module
-            .forward(device, (), state, (input.value(), modulation, self.plan))
-    }
-}
-
-impl<
-    'p,
-    R: AxisName,
-    W: AxisName,
-    C: M,
-    G,
-    Gate,
-    Env,
-    const EDGE: usize,
-    const TABLE_ROWS: [usize; 3],
-> Module<(&Hidden<R, W, C>, &Hidden<R, W, C>, &Gate), Env, &mut ()>
-    for BoundSpans<'_, 'p, G, R, EDGE, TABLE_ROWS>
-where
-    G: for<'x, 'b, 'g, 's> Module<
-            (
-                &'x Rows<R, W, C>,
-                &'b Rows<R, W, C>,
-                &'g Gate,
-                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
-            ),
-            (),
-            &'s mut (),
-            Output = Hidden<R, W, C>,
-        >,
-{
-    type Output = Hidden<R, W, C>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        state: &mut (),
-        (input, branch, gate): (&Hidden<R, W, C>, &Hidden<R, W, C>, &Gate),
-    ) -> Self::Output {
-        self.module.forward(
-            device,
-            (),
-            state,
-            (input.value(), branch.value(), gate, self.plan),
-        )
-    }
-}
 
 impl<
     's,
