@@ -12,7 +12,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::rows::{Narrow, Wide};
-use super::{feature_vrf, modulated_gain, norm_pairs, table_row};
+use super::{feature_vrf, gated_norm_pairs, modulated_gain, norm_pairs, table_row};
 use crate::Op;
 use crate::ops::index::packed::{Join, Packed, Rows, Table};
 use crate::ops::normalization::{self, Root, Squares};
@@ -327,6 +327,103 @@ where
                         Narrow::<Width>::new().forward(
                             &mut *device,
                             (input, &mut *output, self, tables, (first, count, index)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_gated_spans<R: AxisName, const EDGE: usize>(
+        &self,
+        device: &mut Device,
+        (input, branch, residual, normalized): (
+            &Rows<R, Width, Chips>,
+            &Rows<R, Width, Chips>,
+            &mut Rows<R, Width, Chips>,
+            &mut Rows<R, Width, Chips>,
+        ),
+        (gate, tables): (
+            &Table<Width, Chips>,
+            &(Table<Width, Chips>, Table<Width, Chips>),
+        ),
+        plan: [[(usize, usize, usize); 3]; 3],
+    ) {
+        const { assert!(EDGE == 16 || EDGE == 64) };
+        let weight = self.weight.tensor();
+        let block = Block::<R>::new();
+        let wide = Wide::<Width>::new();
+        let narrow = Narrow::<Width>::new();
+        let (shift, scale) = tables;
+        #[unroll]
+        for span in 0..3 {
+            #[unroll]
+            for region in 0..3 {
+                let (first, count, index) = plan[span][region];
+                if count > 0 {
+                    if region == 1 {
+                        let gate_dm: Feature<R, Width, Chips> =
+                            table_row(gate, index).to_dm(&mut device.tdma);
+                        let shift_dm: Feature<R, Width, Chips> =
+                            table_row(shift, index).to_dm(&mut device.tdma);
+                        let gain =
+                            modulated_gain::<Width, Run<Width>, Chips, Half<R>, Slices<R, Width>>(
+                                device,
+                                weight.view(),
+                                table_row(scale, index),
+                            );
+                        gated_norm_pairs(
+                            device,
+                            &block,
+                            (input, branch, &mut *residual, &mut *normalized),
+                            (
+                                |device| {
+                                    feature_vrf::<Width, Run<Width>, Chips, Half<R>, Slices<R, Width>>(
+                                        device,
+                                        gate_dm.view(),
+                                    )
+                                },
+                                self,
+                                &gain,
+                                |device| {
+                                    feature_vrf::<Width, Run<Width>, Chips, Half<R>, Slices<R, Width>>(
+                                        device,
+                                        shift_dm.view(),
+                                    )
+                                },
+                            ),
+                            (first, count),
+                            || Part::<bf16, R, Width, Chips>::new(),
+                        );
+                    } else if const { EDGE == 64 } {
+                        wide.forward(
+                            &mut *device,
+                            (input, branch, &mut *residual, gate, (first, count, index)),
+                        );
+                        wide.forward(
+                            &mut *device,
+                            (
+                                &*residual,
+                                &mut *normalized,
+                                self,
+                                tables,
+                                (first, count, index),
+                            ),
+                        );
+                    } else {
+                        narrow.forward(
+                            &mut *device,
+                            (input, branch, &mut *residual, gate, (first, count, index)),
+                        );
+                        narrow.forward(
+                            &mut *device,
+                            (
+                                &*residual,
+                                &mut *normalized,
+                                self,
+                                tables,
+                                (first, count, index),
+                            ),
                         );
                     }
                 }

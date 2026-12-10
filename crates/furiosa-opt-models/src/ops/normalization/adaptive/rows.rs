@@ -50,7 +50,7 @@ type Half<E, const ROWS: usize, const SLICES: usize> =
     m![{ Symbol<Lines<E, ROWS, SLICES>> } / { ROWS }];
 type Slices<W, E, const ROWS: usize, const SLICES: usize> =
     m![{ Symbol<Lines<E, ROWS, SLICES>> } % { ROWS }, W / ({ Symbol<E> }) # { SLICES }];
-type Part<D, W, X, E, const ROWS: usize, const SLICES: usize> =
+pub(super) type Part<D, W, X, E, const ROWS: usize, const SLICES: usize> =
     DmTensor<D, X, Half<E, ROWS, SLICES>, Slices<W, E, ROWS, SLICES>, m![W % ({ Symbol<E> })]>;
 type Operand<W, X, E, const ROWS: usize, const SLICES: usize> =
     VrfTensor<f32, X, Half<E, ROWS, SLICES>, Slices<W, E, ROWS, SLICES>, m![W % ({ Symbol<E> })]>;

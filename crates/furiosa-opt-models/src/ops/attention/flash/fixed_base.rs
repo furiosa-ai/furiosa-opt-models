@@ -2,10 +2,10 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    Attended, Average, Calculate, ChannelMajor, Clear, Cluster, GROUP_ROWS, Groups, HalfSpan, Head,
-    InDm, Keep, Key, KeyCount, LoadScore, Product, Queries, Query, QuerySlices, Ready, Rows,
-    SLICE_ROWS, Scattered, Score, Scores, Seen, Slices, Span, Tail, TailRows, Term, ToDm, Tokens,
-    Transpose, Unit, Values, Visible, VisibleValues, Weights, Whole,
+    Attended, Average, Calculate, Clear, Cluster, GROUP_ROWS, Groups, HalfSpan, Head, InDm, Keep,
+    Key, KeyCount, LoadScore, Product, Queries, Query, QuerySlices, Ready, Rows, SLICE_ROWS,
+    Scattered, Score, Scores, Seen, Slices, Span, Tail, TailRows, Term, ToDm, Tokens, Unit, Values,
+    Visible, Weights, Whole,
 };
 use crate::Op;
 use crate::ops::attention::Attention;
@@ -18,8 +18,14 @@ axes![Channel = 136];
 
 const BASE: f32 = 4.0;
 
-type Transposed<Chips = Chip, K = Span, const KEYS: usize = 64> =
-    ChannelMajor<Chips, Groups, Channel, K, KEYS>;
+// Spread Channel/8 across DM banks (32B = 4-bank stride) so Sub Register avoids bank bursts.
+type Transposed<Chips = Chip, K = Span, const KEYS: usize = 64> = DmTensor<
+    bf16,
+    Chips,
+    Cluster,
+    Slices<Groups, K, KEYS>,
+    m![K % { KEYS } / 16, Channel % 8, Channel / 8, K % 16],
+>;
 type ValueRegister<Chips = Chip, K = Span, const KEYS: usize = 64> = TrfTensor<
     bf16,
     Chips,
@@ -58,7 +64,7 @@ impl<Spans: AxisName, Chips: M> Visibility<Spans, Chips> for Visible<Spans, Chip
         _: usize,
         transposed: &mut Transposed<Chips>,
     ) {
-        Transpose::<{ Head::SIZE }>.forward(device, (value, transposed));
+        transpose_values(device, value, transposed);
     }
 }
 
@@ -77,7 +83,7 @@ impl<Spans: AxisName, Chips: M> Visibility<Spans, Chips> for Scattered<'_, Spans
         transposed: &mut Transposed<Chips>,
     ) {
         let (kept, seen) = Keep::<{ Span::SIZE }>.forward(device, (value, self.0, span));
-        VisibleValues::<{ Head::SIZE }, 8>.forward(device, ((&kept, &seen), transposed));
+        stage_visible_values(device, &kept, &seen, transposed);
     }
 }
 
@@ -158,7 +164,7 @@ impl<
         let mut transposed = Transposed::<Chips>::new();
         transposed
             .view_mut()
-            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, Span % 64]>(Head::SIZE)
+            .tile::<m![Channel / 8], 1, m![Span % 64 / 16, Channel % 8, Channel / 8 = 1 #{!} (Channel / 8), Span % 16]>(16)
             .memset(const { bf16::from_f32(1.0) }, &mut device.sub);
         let in_dm = ToDm::<Whole>(PhantomData).forward(device, ((query, key, value), start, 0));
         let mut ready = {
@@ -423,11 +429,11 @@ impl<
             drop(prev);
             let prev_finished = AverageSub.forward(device, &prev_total);
             drop(prev_total);
+            let vreg = Register::on(&mut device.sub, &*transposed);
             if has_prev {
                 store(device, &prev_finished);
             }
             drop(prev_finished);
-            let vreg = Register.forward(device, &*transposed);
             let sum = Multiply.forward(device, (weights, vreg));
             visible.stage(device, &values, 1, transposed);
             drop(values);
@@ -449,7 +455,7 @@ impl<
             let next1 = Calculate.forward(device, (score, &rows));
             let weights1 = FixedExp.forward(device, (&next, scale));
             drop(next);
-            let vreg1 = Register.forward(device, &*transposed);
+            let vreg1 = Register::on(&mut device.sub, &*transposed);
             let product1 = Multiply.forward(device, (weights1, vreg1));
             visible.stage(device, &landed0.1, 2, transposed);
             drop(landed0.1);
@@ -539,14 +545,14 @@ impl<
         drop((scored, rows));
         let sum = AddSub.forward(device, (&sum, &pending));
         drop(pending);
-        let vreg = Register.forward(device, &*transposed);
+        let vreg = Register::on(&mut device.sub, &*transposed);
         let product = Multiply.forward(device, (weights, vreg));
         let cleared = {
             let values = Values(values);
             let (kept, seen) =
                 Keep::<{ Span::SIZE }>.forward(device, (&values.0, visible.keys(), live - 1));
             let mut transposed = Transposed::<Chips>::new();
-            VisibleValues::<{ Head::SIZE }, 8>.forward(device, ((&kept, &seen), &mut transposed));
+            stage_visible_values(device, &kept, &seen, &mut transposed);
             transposed
         };
         let pending = product;
@@ -567,7 +573,7 @@ impl<
         drop(pending);
         let vreg = {
             let cleared = cleared;
-            Register.forward(device, &cleared)
+            Register::on(&mut device.sub, &cleared)
         };
         let product = Multiply.forward(device, (weights, vreg));
         {
@@ -634,7 +640,7 @@ impl<
         drop(scored);
         let sum = AddSub.forward(device, (&sum, &pending));
         drop(pending);
-        let vreg = Register.forward(device, &*transposed);
+        let vreg = Register::on(&mut device.sub, &*transposed);
         let product = Multiply.forward(device, (weights, vreg));
         {
             let values = values;
@@ -712,12 +718,12 @@ impl<Chips: M> Op<(&Sums<Chips>, &Sums<Chips>)> for AddSub {
 
 struct Register;
 
-impl<Chips: M, K: AxisName, const KEYS: usize> Op<&Transposed<Chips, K, KEYS>> for Register {
-    type Output = ValueRegister<Chips, K, KEYS>;
-
-    fn forward(&self, device: &mut Device, value: &Transposed<Chips, K, KEYS>) -> Self::Output {
-        device
-            .main
+impl Register {
+    fn on<const T: Tu, Chips: M, K: AxisName, const KEYS: usize>(
+        context: &mut TuContext<T>,
+        value: &Transposed<Chips, K, KEYS>,
+    ) -> ValueRegister<Chips, K, KEYS> {
+        context
             .begin(value.view())
             .fetch::<m![Channel % 8, K % { KEYS } / 16, Channel / 8], m![K % 16]>()
             .collect::<m![Channel % 8, K % { KEYS } / 16, Channel / 8], m![K % 16]>()
@@ -978,7 +984,7 @@ fn finish_half<
     drop(pending);
     let kept = Clear.forward(device, (&half.1, &seen));
     drop(half.1);
-    let vreg = Register.forward(device, &*transposed);
+    let vreg = Register::on(&mut device.main, &*transposed);
     let product = Multiply.forward(device, (weights, vreg));
     visible.stage(device, &values, live - 2, transposed);
     drop(values);
@@ -994,11 +1000,11 @@ fn finish_half<
     let next = Calculate.forward(device, (score, &rows));
     let weights = FixedExp.forward(device, (&scored, scale));
     drop((scored, rows));
-    let vreg = Register.forward(device, &*transposed);
+    let vreg = Register::on(&mut device.main, &*transposed);
     let product = Multiply.forward(device, (weights, vreg));
     let score = LoadScore::on(&mut device.sub, keys);
     let mut cleared = Transposed::<Chips, HalfSpan, 32>::new();
-    VisibleValues::<{ Head::SIZE }, 8>.forward(device, ((&kept, &seen), &mut cleared));
+    stage_visible_values(device, &kept, &seen, &mut cleared);
     drop((kept, seen));
     let (scored, rows) = (next, next_rows);
     let next = Calculate.forward(device, (score, &rows));
@@ -1008,7 +1014,7 @@ fn finish_half<
     drop(pending);
     let sum = AddSub.forward(device, (&sum, &product));
     drop(product);
-    let vreg = Register.forward(device, &cleared);
+    let vreg = Register::on(&mut device.sub, &cleared);
     drop(cleared);
     let product = Multiply.forward(device, (weights, vreg));
     {
@@ -1033,4 +1039,63 @@ fn finish_unit<Chips: M>(
     let total = super::FixedBase::<GROUP_ROWS, SLICE_ROWS>.forward(device, (&sum, &product));
     drop((sum, product));
     Average::<Head, { Head::SIZE }>(PhantomData).forward(device, &total)
+}
+
+fn stage_visible_values<Chips: M, K: AxisName, const KEYS: usize>(
+    device: &mut Device,
+    kept: &Key<Chips, Groups, Head, K, KEYS>,
+    seen: &Seen<Chips, Groups, K, KEYS>,
+    transposed: &mut Transposed<Chips, K, KEYS>,
+) {
+    transpose_values(device, kept, transposed);
+    let mass = transposed.view_mut().tile::<
+        m![Channel / 8],
+        1,
+        m![K % { KEYS } / 16, Channel % 8, Channel / 8 = 1 #{!} (Channel / 8), K % 16],
+    >(16);
+    // SAFETY: all 8 mass channels hold the same visibility; only the broadcast axis is renamed.
+    let mass = unsafe {
+        mass.reshape::<
+            Chips,
+            Cluster,
+            Slices<Groups, K, KEYS>,
+            m![K % { KEYS } / 16, { Broadcast<8> }, Channel / 8 = 1 #{!} (Channel / 8), K % 16],
+        >()
+    };
+    device
+        .sub
+        .begin(seen.view())
+        .fetch::<m![{ Broadcast<8> }, K % { KEYS } / 16], m![K % 16]>()
+        .collect::<m![{ Broadcast<8> }, K % { KEYS } / 16], m![K % 16]>()
+        .commit_trim::<m![K % 16]>()
+        .commit_view(mass);
+}
+
+fn transpose_values<Chips: M, K: AxisName, const KEYS: usize>(
+    device: &mut Device,
+    value: &Key<Chips, Groups, Head, K, KEYS>,
+    transposed: &mut Transposed<Chips, K, KEYS>,
+) {
+    let channels = transposed.view_mut().tile::<
+        m![Channel / 8],
+        16,
+        m![K % { KEYS } / 16, Channel % 8, Channel / 8 = 16 #{!} (Channel / 8), K % 16],
+    >(0);
+    // SAFETY: the first 16 channel groups are the 128 head channels in order; only the axis is renamed.
+    let channels = unsafe {
+        channels.reshape::<
+            Chips,
+            Cluster,
+            Slices<Groups, K, KEYS>,
+            m![K % { KEYS } / 16, Head % 8, Head / 8 #{!} (Channel / 8), K % 16],
+        >()
+    };
+    device
+        .sub
+        .begin(value.view())
+        .fetch::<m![Head / 16, K % { KEYS }], m![Head % 16]>()
+        .collect::<m![Head / 16, K % { KEYS }], m![Head % 16]>()
+        .transpose::<m![Head / 16, K % { KEYS } / 4, Head % 16], m![K % 4 # 16]>()
+        .commit_trim::<m![K % 4]>()
+        .commit_view(channels);
 }

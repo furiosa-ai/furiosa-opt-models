@@ -13,7 +13,7 @@ use crate::ops::index::sequence::Sum;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-pub use live::SpanPlan;
+pub use live::{SpanInputs, SpanPlan};
 pub use rows::{RowInputs, RowPlan};
 
 pub(crate) mod live;

@@ -6,6 +6,8 @@ use core::marker::PhantomData;
 use super::Linear;
 use super::rows::{KeptDm, RowDm};
 use crate::Op;
+use crate::ops::pointwise::SwiGlu;
+use crate::ops::swiglu::GateUp;
 use crate::tensor::form::fp8;
 use crate::tensor::form::grouped::{DefaultTile, Grouped, Layout, Packets};
 use crate::tensor::live::{BlockPrefix, Live};
@@ -176,6 +178,43 @@ where
     ) -> Live<HbmTensor<bf16, Chips, m![R, Out]>, R> {
         let mut output = HbmTensor::new();
         self.forward(device, (input, &mut output)).with(output)
+    }
+}
+
+impl<In: AxisName, F: AxisName, Chips: M, T, Tile: AxisName>
+    Linear<In, GateUp<F>, Chips, Grouped<In, GateUp<F>, Chips, T, Tile>>
+where
+    T: Borrow<HbmTensor<bf16, Chips, Layout<In, GateUp<F>, Tile>>>,
+{
+    pub fn swiglu_prefix<R: AxisName, B: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &BlockPrefix<&HbmTensor<bf16, Chips, m![R, In]>, R, B>,
+    ) -> Live<HbmTensor<bf16, Chips, m![R, F]>, R> {
+        const {
+            assert!(
+                B::SIZE == Tile::SIZE,
+                "grouped prefixes use Tile-row blocks"
+            );
+            assert!(R::SIZE.is_multiple_of(Tile::SIZE));
+        }
+        let mut output: HbmTensor<bf16, Chips, m![R, F]> = HbmTensor::new();
+        if input.blocks() > 0 {
+            if const { super::rows::grouped::can_fuse_swiglu::<In, F, R>() } {
+                let weight = super::rows::grouped::PairedGateUp(self.affine.weight.tensor());
+                super::rows::Projection::<In, GateUp<F>, R, Chips, (), bf16, _>::new(&weight, &())
+                    .contract_prefix::<bf16, _, _, _, _, B>(
+                    device,
+                    *input.value(),
+                    input.with(()),
+                    &mut super::rows::grouped::SwiGluOutput(&mut output),
+                );
+            } else {
+                let gate_up = self.forward(device, input);
+                SwiGlu.forward(device, (&input.with(gate_up.value()), &mut output));
+            }
+        }
+        input.interval().with(output)
     }
 }
 
