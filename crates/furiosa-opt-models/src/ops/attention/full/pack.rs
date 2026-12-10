@@ -372,7 +372,7 @@ impl<S: AxisName> PackKeys<S> {
             let start = run.source.min(R::SIZE);
             let end = (start + run.rows).min(R::SIZE);
             if idx < 4 {
-                let first_full = ((start + strip - 1) / strip * strip).min(end);
+                let first_full = (start.div_ceil(strip) * strip).min(end);
                 let last_full = (end / strip * strip).max(first_full);
                 if first_full > start {
                     self.copy_short_run(

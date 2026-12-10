@@ -395,9 +395,7 @@ pub(crate) fn norm_and_rotate_and_pack_live<
         let (s, _, r) = placements[idx];
         let start = s.min(R::SIZE);
         let end = (start + r).min(R::SIZE);
-        let a = ((start + strip_size - 1) / strip_size)
-            .max(first_tile)
-            .min(end_tile);
+        let a = start.div_ceil(strip_size).max(first_tile).min(end_tile);
         let b = (end / strip_size).min(end_tile).max(a);
         (a, b)
     };

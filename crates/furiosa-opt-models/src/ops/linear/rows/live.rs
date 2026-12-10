@@ -218,7 +218,7 @@ where
                       kept: &Result<D, I, O, R, Chips, RE>,
                       held: &mut Result<D, I, O, R, Chips, RE>,
                       output: &mut Y| {
-            if blocks % 2 == 0 {
+            if blocks.is_multiple_of(2) {
                 Bias::contract(device, (slab, &offsets), &next_register, held);
                 drop(next_register);
                 output.store(device, kept, (last - 1, pass));
@@ -459,11 +459,7 @@ where
                     let next_limit = next_begin + if next_tile == 0 { 1 } else { tile_blocks };
                     let next_first = start.max(next_begin);
                     let next_stop = end.min(next_limit);
-                    let following_blocks = if next_stop > next_first {
-                        next_stop - next_first
-                    } else {
-                        0
-                    };
+                    let following_blocks = next_stop.saturating_sub(next_first);
                     let following_source = Strided::contiguous(&rows.0[next_tile].0);
                     let following = Window {
                         source: &following_source,
