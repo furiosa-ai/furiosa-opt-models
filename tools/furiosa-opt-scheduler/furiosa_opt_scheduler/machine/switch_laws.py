@@ -5,8 +5,26 @@ from __future__ import annotations
 import math
 from typing import Literal, NamedTuple, assert_never
 
+from .hbm_laws import null_record_gather_storm_us
 from .link_laws import require_nonneg
 from .spec import Machine
+
+SetWideningMode = Literal[
+    "baseline",
+    "inner_if_gather",
+    "streaming_gather",
+    "rolled_preloop_null",
+    "unrolled_preloop_null",
+]
+
+
+class PipelinedSetWideningCost(NamedTuple):
+    intrinsic_per_layer_us: float
+    stall_per_layer_us: float
+    hoist_per_layer_us: float
+    delta_total_us: float
+    total_us: float
+    refuted: bool
 
 
 class GqaPackedHeadSlotsCost(NamedTuple):
@@ -199,4 +217,48 @@ def dual_cluster_sigmoid_mul_us(
     lat = dual_u if dual_cluster else single_u
     return DualClusterSigmoidMulCost(
         dual_u, single_u, rw_bytes / (lat * 1000.0), single_u / dual_u, lat
+    )
+
+
+def pipelined_set_widening_us(
+    m: Machine,
+    mode: SetWideningMode,
+    *,
+    layers: int = 22,
+    sets_executed: int = 3,
+    straggler_tail_tiles: int = 0,
+    hoist_branch_syncs: bool = False,
+    base_step_us: float = 144_031.0,
+) -> PipelinedSetWideningCost:
+    """Price pipelined set widening across branch-if drains, gather CP-hold, and null-page storm."""
+    require_nonneg(layers - 1, sets_executed - 1, straggler_tail_tiles, base_step_us)
+    d_sc, s_sc, g_sc = 1.005 / m.gather_tbps, m.sync_us / 0.75, m.gather_cp_hold_us / 4.0
+    hoist_u = (5.82 * s_sc) if hoist_branch_syncs else 0.0
+    intr = (
+        0.0
+        if (mode == "baseline" or sets_executed < 3)
+        else (-37.1 + 89.5 * straggler_tail_tiles) * s_sc
+    )
+    match mode:
+        case "baseline":
+            stall = 0.0
+        case "inner_if_gather":
+            stall = 2.0 * 38.7 * d_sc + 13.6 * s_sc
+        case "streaming_gather":
+            stall = 3.0 * 14.1 * g_sc + 32.3 * s_sc
+        case "unrolled_preloop_null":
+            storm = null_record_gather_storm_us(
+                m, 16.8, 1.0, unique_null_pages=2
+            ).per_layer_delta_us
+            stall = storm + (43.5 * s_sc if sets_executed >= 3 else 0.0)
+        case "rolled_preloop_null":
+            storm = null_record_gather_storm_us(
+                m, 16.8, 1.0, unique_null_pages=2
+            ).per_layer_delta_us
+            stall = storm + (61.4 * s_sc if sets_executed >= 3 else 44.5 * s_sc)
+        case _:
+            assert_never(mode)
+    delta = layers * (intr + stall + hoist_u)
+    return PipelinedSetWideningCost(
+        intr, stall, hoist_u, delta, base_step_us * d_sc + delta, (intr + stall) > 0.0
     )

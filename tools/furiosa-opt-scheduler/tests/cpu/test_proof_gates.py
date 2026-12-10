@@ -38,6 +38,7 @@ from furiosa_opt_scheduler.machine import (
     dispatch_laws as dlaws,
     engine_laws as el,
     fifo_laws as fl,
+    hbm_laws as hlaws,
     kernel_laws as kl,
     laws,
     redistribute_laws as xdlaws,
@@ -867,6 +868,70 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).total_drain_us
             ),
         )
+    if law == "per_cluster_hbm_read":
+        return eval_interval(
+            m,
+            lambda x: (
+                hlaws.per_cluster_hbm_read_us(
+                    x, int(params["total_bytes"]), int(params.get("active_clusters", 1))
+                ).latency_us
+            ),
+        )
+    if law == "w8a8_packet_k_main":
+        return eval_interval(
+            m,
+            lambda x: (
+                hlaws.w8a8_packet_k_main_us(
+                    x,
+                    int(params["rows"]),
+                    int(params["k"]),
+                    int(params["n"]),
+                    packet_k=int(params.get("packet_k", 8)),
+                ).main_us
+            ),
+        )
+    if law == "min_contiguous_burst":
+        return eval_interval(
+            m,
+            lambda x: (
+                hlaws.min_contiguous_burst_us(
+                    x,
+                    int(params["total_bytes"]),
+                    int(params["burst_bytes"]),
+                    int(params.get("parts", 1)),
+                    single_wave_main_us=float(params.get("single_wave_main_us", 0.0)),
+                    single_wave_dma_us=float(params.get("single_wave_dma_us", 0.0)),
+                    fixed_overhead_us=float(params.get("fixed_overhead_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "k_grouped_activation_dma":
+        return eval_interval(
+            m,
+            lambda x: (
+                hlaws.k_grouped_activation_dma_us(
+                    x,
+                    int(params["k_groups"]),
+                    int(params["rows"]),
+                    int(params["group_k"]),
+                    dtype_bytes=int(params.get("dtype_bytes", 2)),
+                    k_grouped=bool(params.get("k_grouped", True)),
+                ).latency_us
+            ),
+        )
+    if law == "null_record_gather_storm":
+        return eval_interval(
+            m,
+            lambda x: (
+                hlaws.null_record_gather_storm_us(
+                    x,
+                    float(params["modeled_delta_us"]),
+                    float(params.get("null_record_frac", 1.0)),
+                    unique_null_pages=int(params.get("unique_null_pages", 2)),
+                    layers=int(params.get("layers", 22)),
+                ).total_delta_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -1293,6 +1358,35 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     prologue_drain_us=float(params.get("prologue_drain_us", 0.0)),
                     layers=int(params.get("layers", 40)),
                     baseline_total_us=float(params.get("baseline_total_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "hybrid_batch_layer":
+        return eval_interval(
+            m,
+            lambda x: (
+                hlaws.hybrid_batch_layer_us(
+                    x,
+                    int(params["live_rows"]),
+                    w8a8=bool(params.get("w8a8", True)),
+                    k_grouped=bool(params.get("k_grouped", True)),
+                    burst_parts=int(params.get("burst_parts", 4)),
+                    prefix_sliced=bool(params.get("prefix_sliced", True)),
+                ).total_us
+            ),
+        )
+    if law == "pipelined_set_widening":
+        return eval_interval(
+            m,
+            lambda x: (
+                swlaws.pipelined_set_widening_us(
+                    x,
+                    params["mode"],
+                    layers=int(params.get("layers", 22)),
+                    sets_executed=int(params.get("sets_executed", 3)),
+                    straggler_tail_tiles=int(params.get("straggler_tail_tiles", 0)),
+                    hoist_branch_syncs=bool(params.get("hoist_branch_syncs", False)),
+                    base_step_us=float(params.get("base_step_us", 144_031.0)),
                 ).total_us
             ),
         )
@@ -2418,6 +2512,52 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             layers=int(params.get("layers", 40)),
             baseline_total_us=float(params.get("baseline_total_us", 0.0)),
         ).total_us
+    if law == "hybrid_batch_layer":
+        return hlaws.hybrid_batch_layer_us(
+            m,
+            int(params["live_rows"]),
+            w8a8=bool(params.get("w8a8", True)),
+            k_grouped=bool(params.get("k_grouped", True)),
+            burst_parts=int(params.get("burst_parts", 4)),
+            prefix_sliced=bool(params.get("prefix_sliced", True)),
+        ).total_us
+    if law == "w8a8_packet_k_main":
+        return hlaws.w8a8_packet_k_main_us(
+            m,
+            int(params["rows"]),
+            int(params["k"]),
+            int(params["n"]),
+            packet_k=int(params.get("packet_k", 8)),
+        ).main_us
+    if law == "min_contiguous_burst":
+        return hlaws.min_contiguous_burst_us(
+            m,
+            int(params["total_bytes"]),
+            int(params["burst_bytes"]),
+            int(params.get("parts", 1)),
+            single_wave_main_us=float(params.get("single_wave_main_us", 0.0)),
+            single_wave_dma_us=float(params.get("single_wave_dma_us", 0.0)),
+            fixed_overhead_us=float(params.get("fixed_overhead_us", 0.0)),
+        ).total_us
+    if law == "k_grouped_activation_dma":
+        return hlaws.k_grouped_activation_dma_us(
+            m,
+            int(params["k_groups"]),
+            int(params["rows"]),
+            int(params["group_k"]),
+            dtype_bytes=int(params.get("dtype_bytes", 2)),
+            k_grouped=bool(params.get("k_grouped", True)),
+        ).latency_us
+    if law == "pipelined_set_widening":
+        return swlaws.pipelined_set_widening_us(
+            m,
+            params["mode"],
+            layers=int(params.get("layers", 22)),
+            sets_executed=int(params.get("sets_executed", 3)),
+            straggler_tail_tiles=int(params.get("straggler_tail_tiles", 0)),
+            hoist_branch_syncs=bool(params.get("hoist_branch_syncs", False)),
+            base_step_us=float(params.get("base_step_us", 144_031.0)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -2597,12 +2737,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 136 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 78
+    assert len(spans) == 146 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 86
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 145
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 160
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 
