@@ -244,15 +244,25 @@ def pcie_candidates(
                     us += m.pdma_hbm_bounce_us
             cn = f"pcie_{tag}_{sp.lower()}"
             io = build_io_cuts(op, ins, outs, sp, cut, tmap.tagged_vids)
-            st = (
-                (
-                    Step(cn, Engine.COLLECTIVE, us, (), ip, pay),
-                    Step(f"{cn}_drain", Engine.SYNC, drain_us, (0,), ip),
+            alts = [(cn, us)]
+            if comm == 2 and pay > 0:
+                if hbm:
+                    sp2_pay = math.ceil(pay * 0.75) if in_eb > 1.0 else pay
+                    alts.append((f"pcie_{tag}_sp2_hbm", laws.pcie_pair(m, sp2_pay)))
+                elif laws.prefer_tdma_chip_shuffle(m, pay):
+                    alts.append((f"pcie_{tag}_tdma_dm", laws.tdma_chip_shuffle(m, pay)))
+            for an, aus in alts:
+                st = (
+                    (
+                        Step(an, Engine.COLLECTIVE, aus, (), ip, pay),
+                        Step(f"{an}_drain", Engine.SYNC, drain_us, (0,), ip),
+                    )
+                    if guarded
+                    else (Step(an, Engine.COLLECTIVE, aus, (), ip, pay),)
                 )
-                if guarded
-                else (Step(cn, Engine.COLLECTIVE, us, (), ip, pay),)
-            )
-            res.append(
-                make_candidate(cn, op, io.in_cuts, io.out_cuts, st, 1, 0.0, 0.0, 64, 1, cn, topo)
-            )
+                res.append(
+                    make_candidate(
+                        an, op, io.in_cuts, io.out_cuts, st, 1, 0.0, 0.0, 64, 1, an, topo
+                    )
+                )
     return tuple(res)

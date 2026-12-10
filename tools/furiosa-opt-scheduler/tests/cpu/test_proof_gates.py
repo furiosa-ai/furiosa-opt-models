@@ -36,6 +36,7 @@ from furiosa_opt_scheduler.ir.program import (
 from furiosa_opt_scheduler.machine import (
     alignment_laws as allaws,
     arbitration_laws as alaws,
+    batch_tu_laws as btlaws,
     collective_laws as claws,
     dispatch_laws as dlaws,
     engine_laws as el,
@@ -47,6 +48,7 @@ from furiosa_opt_scheduler.machine import (
     port_laws as ptlaws,
     redistribute_laws as xdlaws,
     routing_laws as rlaws,
+    sparse_block_laws as sblaws,
     switch_laws as swlaws,
     sync_laws as slaws,
     tile_laws as tl,
@@ -1216,6 +1218,128 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).net_per_group_us
             ),
         )
+    if law == "batched_tu_contraction_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                btlaws.batched_tu_contraction_us(
+                    x,
+                    params["mode"],
+                    op_kind=params.get("op_kind", "down_w8a16"),
+                    calls=int(params.get("calls", 8)),
+                    epilogue_slices=int(params.get("epilogue_slices", 64)),
+                ).contraction_us
+            ),
+        )
+    if law == "batched_tu_epilogue_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                btlaws.batched_tu_contraction_us(
+                    x,
+                    params.get("mode", "batched_shared"),
+                    epilogue_slices=int(params["epilogue_slices"]),
+                ).epilogue_us
+            ),
+        )
+    if law == "inner_pad_burst_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                btlaws.inner_pad_burst_cliff_us(
+                    x,
+                    params["mode"],
+                    slices=int(params.get("slices", 128)),
+                    bytes_per_slice=int(params.get("bytes_per_slice", 256)),
+                    tensors=int(params.get("tensors", 1)),
+                    blocks=int(params.get("blocks", 1)),
+                ).transfer_us
+            ),
+        )
+    if law == "source_order_barrier_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                btlaws.source_order_barrier_us(
+                    x,
+                    int(params["rows"]),
+                    sub_before_main_after_dma=bool(params.get("sub_before_main_after_dma", False)),
+                    loop_interior_if_drain=bool(params.get("loop_interior_if_drain", False)),
+                ).total_stall_us
+            ),
+        )
+    if law == "pe_slice_occupancy_hbm_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                sblaws.pe_slice_occupancy_hbm_us(
+                    x,
+                    int(params["total_bytes"]),
+                    active_clusters=int(params.get("active_clusters", 2)),
+                    active_pes_per_cluster=int(params.get("active_pes_per_cluster", 4)),
+                    active_slices_per_pe=int(params.get("active_slices_per_pe", 64)),
+                ).latency_us
+            ),
+        )
+    if law == "block_paged_gather_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                sblaws.block_paged_gather_bw_us(
+                    x,
+                    int(params["block_bytes"]),
+                    int(params["blocks"]),
+                    blocks_per_slice=int(params.get("blocks_per_slice", 1)),
+                    active_slices=int(params.get("active_slices", 512)),
+                    concurrent_rows=int(params.get("concurrent_rows", 64)),
+                ).gather_us
+            ),
+        )
+    if law == "vau_vs_tu_span":
+        field = {
+            "vau": "vau_us",
+            "transpose": "dm_transpose_us",
+            "tu": "tu_contract_us",
+            "store": "store_us",
+        }[str(params["metric"])]
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    sblaws.vau_vs_tu_contraction_us(
+                        x,
+                        vau_fmas=int(params.get("vau_fmas", 51_200)),
+                        transpose_chunks=int(params.get("transpose_chunks", 16_384)),
+                        store_slices=int(params.get("store_slices", 0)),
+                        store_bytes_per_slice=int(params.get("store_bytes_per_slice", 8)),
+                        staged_1slice_store=bool(params.get("staged_1slice_store", True)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "trf_small_operand_attend_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                sblaws.trf_small_operand_attend_us(
+                    x,
+                    int(params["steps"]),
+                    small_operand_in_trf=bool(params.get("small_operand_in_trf", True)),
+                ).attend_compute_us
+            ),
+        )
+    if law == "packed_gqa_tile_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                sblaws.trf_small_operand_attend_us(
+                    x,
+                    0,
+                    packed_gqa_tiles=int(params.get("packed_gqa_tiles", 1)),
+                ).packed_gqa_staging_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -1939,6 +2063,121 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     contiguous_block_pool=bool(params.get("contiguous_block_pool", False)),
                     aux_sparse_us=float(params.get("aux_sparse_us", 0.0)),
                     base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "batched_tu_contraction":
+        return eval_interval(
+            m,
+            lambda x: (
+                btlaws.batched_tu_contraction_us(
+                    x,
+                    params["mode"],
+                    op_kind=params.get("op_kind", "down_w8a16"),
+                    calls=int(params.get("calls", 8)),
+                    groups=int(params.get("groups", 1)),
+                    epilogue_slices=int(params.get("epilogue_slices", 64)),
+                    quantize_overlapped=bool(params.get("quantize_overlapped", True)),
+                    per_group_us=float(params.get("per_group_us", 0.0)),
+                    rows=int(params.get("rows", 256)),
+                    expert_switches=int(params.get("expert_switches", 0)),
+                    include_gather_scatter=bool(params.get("include_gather_scatter", False)),
+                    base_prefix_us=float(params.get("base_prefix_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "inner_pad_burst":
+        return eval_interval(
+            m,
+            lambda x: (
+                btlaws.inner_pad_burst_cliff_us(
+                    x,
+                    params["mode"],
+                    slices=int(params.get("slices", 128)),
+                    bytes_per_slice=int(params.get("bytes_per_slice", 256)),
+                    tensors=int(params.get("tensors", 1)),
+                    blocks=int(params.get("blocks", 1)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "feature_gate_codesize":
+        return eval_interval(
+            m,
+            lambda x: (
+                btlaws.feature_gate_and_macro_codesize_us(
+                    x,
+                    float(params["base_step_us"]),
+                    cfg_gate_enabled=bool(params.get("cfg_gate_enabled", True)),
+                    profile_overhead_us=float(params.get("profile_overhead_us", 0.0)),
+                    gated_opt_savings_us=float(params.get("gated_opt_savings_us", 0.0)),
+                ).effective_step_us
+            ),
+        )
+    if law == "block_paged_gather_bw":
+        return eval_interval(
+            m,
+            lambda x: (
+                sblaws.block_paged_gather_bw_us(
+                    x,
+                    int(params["block_bytes"]),
+                    int(params["blocks"]),
+                    blocks_per_slice=int(params.get("blocks_per_slice", 1)),
+                    active_slices=int(params.get("active_slices", 512)),
+                    concurrent_rows=int(params.get("concurrent_rows", 64)),
+                    aux_compute_us=float(params.get("aux_compute_us", 0.0)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "vau_vs_tu_contraction":
+        return eval_interval(
+            m,
+            lambda x: (
+                sblaws.vau_vs_tu_contraction_us(
+                    x,
+                    use_tu_contract=bool(params.get("use_tu_contract", True)),
+                    vau_fmas=int(params.get("vau_fmas", 51_200)),
+                    transpose_chunks=int(params.get("transpose_chunks", 16_384)),
+                    sites=int(params.get("sites", 1)),
+                    store_slices=int(params.get("store_slices", 0)),
+                    store_bytes_per_slice=int(params.get("store_bytes_per_slice", 8)),
+                    staged_1slice_store=bool(params.get("staged_1slice_store", True)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "trf_small_operand_attend":
+        return eval_interval(
+            m,
+            lambda x: (
+                sblaws.trf_small_operand_attend_us(
+                    x,
+                    int(params["steps"]),
+                    small_operand_in_trf=bool(params.get("small_operand_in_trf", True)),
+                    kv_gather_bytes=int(params.get("kv_gather_bytes", 0)),
+                    kv_gather_blocks=int(params.get("kv_gather_blocks", 0)),
+                    active_slices=int(params.get("active_slices", 512)),
+                    packed_gqa_tiles=int(params.get("packed_gqa_tiles", 0)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "fused_shard_reduce_crossover":
+        return eval_interval(
+            m,
+            lambda x: (
+                sblaws.fused_shard_reduce_crossover_us(
+                    x,
+                    fused_shard_reduce=bool(params.get("fused_shard_reduce", True)),
+                    passes=int(params.get("passes", 1)),
+                    chunk_elems=int(params.get("chunk_elems", 128)),
+                    calls=int(params.get("calls", 2)),
+                    layers=int(params.get("layers", 1)),
+                    continuous_streams=bool(params.get("continuous_streams", False)),
+                    live_rows=int(params.get("live_rows", 1)),
+                    aux_saved_us=float(params.get("aux_saved_us", 0.0)),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
                 ).total_us
             ),
         )
@@ -3373,6 +3612,112 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             aux_sparse_us=float(params.get("aux_sparse_us", 0.0)),
             base_layer_us=float(params.get("base_layer_us", 0.0)),
         ).total_us
+    if law == "batched_tu_contraction":
+        div = float(params.get("per_token_scale", 1.0))
+        return (
+            btlaws.batched_tu_contraction_us(
+                m,
+                params["mode"],
+                op_kind=params.get("op_kind", "down_w8a16"),
+                calls=int(params.get("calls", 8)),
+                groups=int(params.get("groups", 1)),
+                epilogue_slices=int(params.get("epilogue_slices", 64)),
+                quantize_overlapped=bool(params.get("quantize_overlapped", True)),
+                per_group_us=float(params.get("per_group_us", 0.0)),
+                rows=int(params.get("rows", 256)),
+                expert_switches=int(params.get("expert_switches", 0)),
+                include_gather_scatter=bool(params.get("include_gather_scatter", False)),
+                base_prefix_us=float(params.get("base_prefix_us", 0.0)),
+            ).total_us
+            / div
+        )
+    if law == "batched_tu_epilogue":
+        return btlaws.batched_tu_contraction_us(
+            m,
+            params.get("mode", "batched_shared"),
+            epilogue_slices=int(params["epilogue_slices"]),
+        ).epilogue_us
+    if law == "inner_pad_burst":
+        return btlaws.inner_pad_burst_cliff_us(
+            m,
+            params["mode"],
+            slices=int(params.get("slices", 128)),
+            bytes_per_slice=int(params.get("bytes_per_slice", 256)),
+            tensors=int(params.get("tensors", 1)),
+            blocks=int(params.get("blocks", 1)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "source_order_barrier":
+        return btlaws.source_order_barrier_us(
+            m,
+            int(params["rows"]),
+            sub_before_main_after_dma=bool(params.get("sub_before_main_after_dma", False)),
+            loop_interior_if_drain=bool(params.get("loop_interior_if_drain", False)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "feature_gate_codesize":
+        return btlaws.feature_gate_and_macro_codesize_us(
+            m,
+            float(params["base_step_us"]),
+            cfg_gate_enabled=bool(params.get("cfg_gate_enabled", True)),
+            profile_overhead_us=float(params.get("profile_overhead_us", 0.0)),
+            gated_opt_savings_us=float(params.get("gated_opt_savings_us", 0.0)),
+        ).effective_step_us
+    if law == "block_paged_gather_bw":
+        return sblaws.block_paged_gather_bw_us(
+            m,
+            int(params["block_bytes"]),
+            int(params["blocks"]),
+            blocks_per_slice=int(params.get("blocks_per_slice", 1)),
+            active_slices=int(params.get("active_slices", 512)),
+            concurrent_rows=int(params.get("concurrent_rows", 64)),
+            aux_compute_us=float(params.get("aux_compute_us", 0.0)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "pe_slice_occupancy_hbm":
+        return sblaws.pe_slice_occupancy_hbm_us(
+            m,
+            int(params["total_bytes"]),
+            active_clusters=int(params.get("active_clusters", 2)),
+            active_pes_per_cluster=int(params.get("active_pes_per_cluster", 4)),
+            active_slices_per_pe=int(params.get("active_slices_per_pe", 64)),
+        ).latency_us
+    if law == "vau_vs_tu_contraction":
+        return sblaws.vau_vs_tu_contraction_us(
+            m,
+            use_tu_contract=bool(params.get("use_tu_contract", True)),
+            vau_fmas=int(params.get("vau_fmas", 51_200)),
+            transpose_chunks=int(params.get("transpose_chunks", 16_384)),
+            sites=int(params.get("sites", 1)),
+            store_slices=int(params.get("store_slices", 0)),
+            store_bytes_per_slice=int(params.get("store_bytes_per_slice", 8)),
+            staged_1slice_store=bool(params.get("staged_1slice_store", True)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "trf_small_operand_attend":
+        return sblaws.trf_small_operand_attend_us(
+            m,
+            int(params["steps"]),
+            small_operand_in_trf=bool(params.get("small_operand_in_trf", True)),
+            kv_gather_bytes=int(params.get("kv_gather_bytes", 0)),
+            kv_gather_blocks=int(params.get("kv_gather_blocks", 0)),
+            active_slices=int(params.get("active_slices", 512)),
+            packed_gqa_tiles=int(params.get("packed_gqa_tiles", 0)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "fused_shard_reduce_crossover":
+        return sblaws.fused_shard_reduce_crossover_us(
+            m,
+            fused_shard_reduce=bool(params.get("fused_shard_reduce", True)),
+            passes=int(params.get("passes", 1)),
+            chunk_elems=int(params.get("chunk_elems", 128)),
+            calls=int(params.get("calls", 2)),
+            layers=int(params.get("layers", 1)),
+            continuous_streams=bool(params.get("continuous_streams", False)),
+            live_rows=int(params.get("live_rows", 1)),
+            aux_saved_us=float(params.get("aux_saved_us", 0.0)),
+            base_step_us=float(params.get("base_step_us", 0.0)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -3552,12 +3897,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 191 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 125
+    assert len(spans) == 223 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 150
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 219
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 258
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 
