@@ -42,6 +42,7 @@ from furiosa_opt_scheduler.machine import (
     laws,
     redistribute_laws as xdlaws,
     routing_laws as rlaws,
+    switch_laws as swlaws,
     sync_laws as slaws,
     tile_laws as tl,
     vpu_laws as vl,
@@ -772,6 +773,100 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
             m,
             lambda x: slaws.wave_offsets_extract_us(x, int(params["waves"])).extract_us,
         )
+    if law == "gqa_packed_head_slots":
+        return eval_interval(
+            m,
+            lambda x: (
+                swlaws.gqa_packed_head_slots_us(
+                    x,
+                    int(params["kv_heads"]),
+                    int(params["groups"]),
+                    int(params["head_dim"]),
+                    int(params["unpacked_passes"]),
+                    pack_factor=int(params.get("pack_factor", 1)),
+                    double_buffer=bool(params.get("double_buffer", False)),
+                ).attention_us
+            ),
+        )
+    if law == "sharded_broadcast01":
+        mode = str(params.get("mode", "bcast01"))
+        return eval_interval(
+            m,
+            lambda x: (
+                swlaws.sharded_broadcast01_vs_custom_us(
+                    x,
+                    int(params["flits_per_slice"]),
+                    int(params["ring_size"]),
+                    slice0=int(params.get("slice0", 1)),
+                    single_source_flits=int(params["single_source_flits"])
+                    if "single_source_flits" in params
+                    else None,
+                ).custom_bcast_us
+                if mode == "custom"
+                else swlaws.sharded_broadcast01_vs_custom_us(
+                    x,
+                    int(params["flits_per_slice"]),
+                    int(params["ring_size"]),
+                    slice0=int(params.get("slice0", 1)),
+                    single_source_flits=int(params["single_source_flits"])
+                    if "single_source_flits" in params
+                    else None,
+                ).bcast01_us
+            ),
+        )
+    if law == "intertranspose_vs_tdma":
+        mode = str(params.get("mode", "inter"))
+        fused = "bf16_cast" if params.get("fused_op") == "bf16_cast" else "silu"
+        return eval_interval(
+            m,
+            lambda x: (
+                swlaws.intertranspose_vs_tdma_us(
+                    x, int(params["slice_bytes"]), int(params.get("slice1", 16)), fused_op=fused
+                ).tdma_per_op_us
+                if mode == "tdma"
+                else swlaws.intertranspose_vs_tdma_us(
+                    x, int(params["slice_bytes"]), int(params.get("slice1", 16)), fused_op=fused
+                ).inter_per_op_us
+            ),
+        )
+    if law == "hbm_multi_unit_split":
+        return eval_interval(
+            m,
+            lambda x: (
+                swlaws.hbm_multi_unit_split_us(
+                    x,
+                    int(params["payload_bytes"]),
+                    int(params["units"]),
+                    zero_copy=bool(params.get("zero_copy", False)),
+                ).latency_us
+            ),
+        )
+    if law == "dual_cluster_sigmoid_mul":
+        return eval_interval(
+            m,
+            lambda x: (
+                swlaws.dual_cluster_sigmoid_mul_us(
+                    x,
+                    int(params["rw_bytes"]),
+                    dual_cluster=bool(params.get("dual_cluster", True)),
+                    serial_loops=int(params.get("serial_loops", 6)),
+                ).latency_us
+            ),
+        )
+    if law == "control_table_prologue_drain":
+        return eval_interval(
+            m,
+            lambda x: (
+                slaws.control_table_prologue_drain_us(
+                    x,
+                    cluster_syncs=int(params.get("cluster_syncs", 2)),
+                    core_syncs=int(params.get("core_syncs", 5)),
+                    extra_dmas=int(params.get("extra_dmas", 7)),
+                    published_in_dispatch=bool(params.get("published_in_dispatch", False)),
+                    layers=int(params.get("layers", 40)),
+                ).total_drain_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -1141,6 +1236,63 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     per_expert_us=float(params.get("per_expert_us", 5.15)),
                     wave_compaction_us=float(params.get("wave_compaction_us", 66.3)),
                     fixed_base_us=float(params.get("fixed_base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "gqa_packed_head_slots_window":
+        return eval_interval(
+            m,
+            lambda x: (
+                swlaws.gqa_packed_head_slots_us(
+                    x,
+                    int(params["kv_heads"]),
+                    int(params["groups"]),
+                    int(params["head_dim"]),
+                    int(params["unpacked_passes"]),
+                    pack_factor=int(params.get("pack_factor", 1)),
+                    double_buffer=bool(params.get("double_buffer", False)),
+                    layer_base_us=float(params.get("layer_base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "intertranspose_window":
+        mode = str(params.get("mode", "inter"))
+        fused = "bf16_cast" if params.get("fused_op") == "bf16_cast" else "silu"
+        return eval_interval(
+            m,
+            lambda x: (
+                swlaws.intertranspose_vs_tdma_us(
+                    x,
+                    int(params["slice_bytes"]),
+                    int(params.get("slice1", 16)),
+                    fused_op=fused,
+                    occurrences=int(params.get("occurrences", 9)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).tdma_total_us
+                if mode == "tdma"
+                else swlaws.intertranspose_vs_tdma_us(
+                    x,
+                    int(params["slice_bytes"]),
+                    int(params.get("slice1", 16)),
+                    fused_op=fused,
+                    occurrences=int(params.get("occurrences", 9)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).inter_total_us
+            ),
+        )
+    if law == "per_cluster_prefix_window":
+        return eval_interval(
+            m,
+            lambda x: (
+                slaws.per_cluster_prefix_ceiling_us(
+                    x,
+                    total_lockstep_us=float(params["total_lockstep_us"]),
+                    main_bound_inter_skew_us=float(params["main_bound_inter_skew_us"]),
+                    dram_reuse_scatter_barriers=int(params.get("dram_reuse_scatter_barriers", 8)),
+                    per_cluster_enabled=bool(params.get("per_cluster_enabled", True)),
+                    prologue_drain_us=float(params.get("prologue_drain_us", 0.0)),
+                    layers=int(params.get("layers", 40)),
+                    baseline_total_us=float(params.get("baseline_total_us", 0.0)),
                 ).total_us
             ),
         )
@@ -2207,6 +2359,65 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             source_slices=int(params.get("source_slices", 8)),
             pre_copy_bytes=int(params.get("pre_copy_bytes", 0)),
         ).switch_us
+    if law == "gqa_packed_head_slots_window":
+        return swlaws.gqa_packed_head_slots_us(
+            m,
+            int(params["kv_heads"]),
+            int(params["groups"]),
+            int(params["head_dim"]),
+            int(params["unpacked_passes"]),
+            pack_factor=int(params.get("pack_factor", 1)),
+            double_buffer=bool(params.get("double_buffer", False)),
+            layer_base_us=float(params.get("layer_base_us", 0.0)),
+        ).total_us
+    if law == "intertranspose_window":
+        if "chunks" in params:
+            return claws.chunk_wy_recurrence_us(
+                m,
+                int(params["chunks"]),
+                int(params.get("chunk_len", 32)),
+                hbm_multicast=bool(params.get("hbm_multicast", True)),
+                layer_base_us=float(params.get("layer_base_us", 0.0)),
+            ).total_us
+        fused = "bf16_cast" if params.get("fused_op") == "bf16_cast" else "silu"
+        res = swlaws.intertranspose_vs_tdma_us(
+            m,
+            int(params["slice_bytes"]),
+            int(params.get("slice1", 16)),
+            fused_op=fused,
+            occurrences=int(params.get("occurrences", 9)),
+            base_us=float(params.get("base_us", 0.0)),
+        )
+        return res.tdma_total_us if params.get("mode") == "tdma" else res.inter_total_us
+    if law == "sharded_broadcast01":
+        res = swlaws.sharded_broadcast01_vs_custom_us(
+            m,
+            int(params["flits_per_slice"]),
+            int(params["ring_size"]),
+            slice0=int(params.get("slice0", 1)),
+            single_source_flits=int(params["single_source_flits"])
+            if "single_source_flits" in params
+            else None,
+        )
+        return res.custom_bcast_us if params.get("mode") == "custom" else res.bcast01_us
+    if law == "dual_cluster_sigmoid_mul":
+        return swlaws.dual_cluster_sigmoid_mul_us(
+            m,
+            int(params["rw_bytes"]),
+            dual_cluster=bool(params.get("dual_cluster", True)),
+            serial_loops=int(params.get("serial_loops", 6)),
+        ).latency_us
+    if law == "per_cluster_prefix_window":
+        return slaws.per_cluster_prefix_ceiling_us(
+            m,
+            total_lockstep_us=float(params["total_lockstep_us"]),
+            main_bound_inter_skew_us=float(params["main_bound_inter_skew_us"]),
+            dram_reuse_scatter_barriers=int(params.get("dram_reuse_scatter_barriers", 8)),
+            per_cluster_enabled=bool(params.get("per_cluster_enabled", True)),
+            prologue_drain_us=float(params.get("prologue_drain_us", 0.0)),
+            layers=int(params.get("layers", 40)),
+            baseline_total_us=float(params.get("baseline_total_us", 0.0)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -2386,12 +2597,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 127 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 72
+    assert len(spans) == 136 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 78
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 136
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 145
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

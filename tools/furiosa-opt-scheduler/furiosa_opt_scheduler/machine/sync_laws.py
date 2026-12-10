@@ -50,6 +50,22 @@ class WaveOffsetsExtractCost(NamedTuple):
     total_us: float
 
 
+class ControlTableDrainCost(NamedTuple):
+    per_layer_drain_us: float
+    total_drain_us: float
+    total_us: float
+    hidden_in_dispatch: bool
+
+
+class PerClusterPrefixCeilingCost(NamedTuple):
+    naive_half_lockstep_us: float
+    ideal_inter_cluster_saving_us: float
+    dram_reuse_coupling_us: float
+    net_saving_per_layer_us: float
+    net_saving_total_us: float
+    total_us: float
+
+
 def merge_pending_sync_penalty_us(
     m: Machine,
     *,
@@ -191,3 +207,73 @@ def wave_offsets_extract_us(
     exp_u = active_experts * waves * per_expert_us * d_sc
     base_u = fixed_base_us * d_sc
     return WaveOffsetsExtractCost(extract_u, comp_u, exp_u, extract_u + comp_u + exp_u + base_u)
+
+
+def control_table_prologue_drain_us(
+    m: Machine,
+    *,
+    cluster_syncs: int = 2,
+    core_syncs: int = 5,
+    extra_dmas: int = 7,
+    published_in_dispatch: bool = False,
+    layers: int = 40,
+    base_us: float = 0.0,
+) -> ControlTableDrainCost:
+    """Price single-cluster control-table prologue ClusterSync/CoreSync drain vs dispatch fuse."""
+    require_nonneg(cluster_syncs, core_syncs, extra_dmas, layers - 1, base_us)
+    d_sc = 1.005 / m.gather_tbps
+    base = base_us * d_sc
+    if published_in_dispatch:
+        return ControlTableDrainCost(0.0, 0.0, base, True)
+    per_layer = (
+        cluster_syncs * m.loop_barrier_drain_us
+        + core_syncs * m.core_sync_us
+        + extra_dmas * 0.80714 * d_sc
+    )
+    tot_drain = layers * per_layer
+    return ControlTableDrainCost(per_layer, tot_drain, base + tot_drain, False)
+
+
+def per_cluster_prefix_ceiling_us(
+    m: Machine,
+    *,
+    total_lockstep_us: float,
+    main_bound_inter_skew_us: float,
+    dram_reuse_scatter_barriers: int = 8,
+    per_cluster_enabled: bool = True,
+    prologue_drain_us: float = 0.0,
+    layers: int = 40,
+    baseline_total_us: float = 0.0,
+) -> PerClusterPrefixCeilingCost:
+    """Price per-cluster prefix savings bounded by Main-only skew and DramReuse scatter syncs."""
+    require_nonneg(
+        total_lockstep_us,
+        main_bound_inter_skew_us,
+        dram_reuse_scatter_barriers,
+        prologue_drain_us,
+        layers - 1,
+        baseline_total_us,
+    )
+    m_sc = (16_000_000.0 / 0.97) / m.macs_per_pe_us
+    d_sc = 1.005 / m.gather_tbps
+    s_sc = m.sync_us / 0.75
+    naive_half = 0.5 * total_lockstep_us * m_sc
+    clamped_inter = min(total_lockstep_us, main_bound_inter_skew_us)
+    ideal_save = clamped_inter * m_sc if per_cluster_enabled else 0.0
+    coupling = (
+        min(clamped_inter, dram_reuse_scatter_barriers * 1.10) * (m.loop_barrier_drain_us / 2.20)
+        if per_cluster_enabled
+        else 0.0
+    )
+    net_layer = max(0.0, ideal_save - coupling)
+    net_tot = layers * net_layer
+    non_lockstep = max(0.0, baseline_total_us - layers * total_lockstep_us)
+    residual_lock = (
+        max(0.0, total_lockstep_us - clamped_inter) * m_sc + coupling
+        if per_cluster_enabled
+        else total_lockstep_us * m_sc
+    )
+    total_u = non_lockstep * d_sc + layers * (residual_lock + prologue_drain_us * s_sc)
+    return PerClusterPrefixCeilingCost(
+        naive_half, ideal_save, coupling, net_layer, net_tot, total_u
+    )

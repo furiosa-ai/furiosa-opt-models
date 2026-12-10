@@ -1614,6 +1614,126 @@
       "span": 2336.0,
       "noise": 60.0,
       "wait_free": true
+    },
+    {
+      "name": "gqa_windowed_packed4x_kv2_g6_h256_4passes",
+      "law": "gqa_packed_head_slots",
+      "params": {
+        "kv_heads": 2,
+        "groups": 6,
+        "head_dim": 256,
+        "unpacked_passes": 16,
+        "pack_factor": 4,
+        "double_buffer": true
+      },
+      "span": 270.41,
+      "noise": 3.0,
+      "wait_free": true
+    },
+    {
+      "name": "switch_sharded_broadcast01_r64_bf16_8flits",
+      "law": "sharded_broadcast01",
+      "params": {
+        "flits_per_slice": 8,
+        "ring_size": 64,
+        "slice0": 1,
+        "single_source_flits": 1024,
+        "mode": "bcast01"
+      },
+      "span": 2.31,
+      "noise": 0.15,
+      "wait_free": true
+    },
+    {
+      "name": "switch_single_source_custom_bcast_r64_1024flits",
+      "law": "sharded_broadcast01",
+      "params": {
+        "flits_per_slice": 8,
+        "ring_size": 64,
+        "slice0": 1,
+        "single_source_flits": 1024,
+        "mode": "custom"
+      },
+      "span": 32.9,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "switch_intertranspose_16slice_1kb_silu",
+      "law": "intertranspose_vs_tdma",
+      "params": {
+        "slice_bytes": 1024,
+        "slice1": 16,
+        "fused_op": "silu",
+        "mode": "inter"
+      },
+      "span": 2.01,
+      "noise": 0.1,
+      "wait_free": true
+    },
+    {
+      "name": "switch_intertranspose_16slice_1kb_bf16",
+      "law": "intertranspose_vs_tdma",
+      "params": {
+        "slice_bytes": 1024,
+        "slice1": 16,
+        "fused_op": "bf16_cast",
+        "mode": "inter"
+      },
+      "span": 1.23,
+      "noise": 0.08,
+      "wait_free": true
+    },
+    {
+      "name": "tdma_16slice_dm_transpose_1kb",
+      "law": "intertranspose_vs_tdma",
+      "params": {
+        "slice_bytes": 1024,
+        "slice1": 16,
+        "fused_op": "silu",
+        "mode": "tdma"
+      },
+      "span": 6.45,
+      "noise": 0.25,
+      "wait_free": true
+    },
+    {
+      "name": "hbm_multi_unit_split_7unit_strided_3p5mb",
+      "law": "hbm_multi_unit_split",
+      "params": {
+        "payload_bytes": 3500000,
+        "units": 7,
+        "zero_copy": false
+      },
+      "span": 33.81,
+      "noise": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "dual_cluster_512slice_vrf_sigmoid_mul_4p5mb",
+      "law": "dual_cluster_sigmoid_mul",
+      "params": {
+        "rw_bytes": 4500000,
+        "dual_cluster": true,
+        "serial_loops": 6
+      },
+      "span": 17.62,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "control_table_prologue_drain_2cs_5coresync_40l",
+      "law": "control_table_prologue_drain",
+      "params": {
+        "cluster_syncs": 2,
+        "core_syncs": 5,
+        "extra_dmas": 7,
+        "published_in_dispatch": false,
+        "layers": 40
+      },
+      "span": 714.0,
+      "noise": 25.0,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -2734,10 +2854,38 @@
       "law": "decoder_contraction_block",
       "params": {
         "projections": [
-          [1024, 1024, 2, 128, 1, "Ring"],
-          [1024, 1024, 2, 128, 1, "Ring"],
-          [1024, 1024, 2, 128, 1, "Ring"],
-          [1024, 1024, 2, 128, 1, "Ring"]
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Ring"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Ring"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Ring"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Ring"
+          ]
         ],
         "base_us": 800.14
       },
@@ -2749,10 +2897,38 @@
       "law": "decoder_contraction_block",
       "params": {
         "projections": [
-          [1024, 1024, 2, 128, 1, "Replicated"],
-          [1024, 1024, 2, 128, 1, "Replicated"],
-          [1024, 1024, 2, 128, 1, "Replicated"],
-          [1024, 1024, 2, 128, 1, "Replicated"]
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Replicated"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Replicated"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Replicated"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Replicated"
+          ]
         ],
         "base_us": 800.14
       },
@@ -2764,12 +2940,54 @@
       "law": "decoder_contraction_block",
       "params": {
         "projections": [
-          [1024, 1024, 2, 128, 1, "Ring"],
-          [1024, 1024, 2, 128, 1, "Ring"],
-          [1024, 1024, 2, 128, 1, "Ring"],
-          [1024, 1024, 2, 128, 1, "Ring"],
-          [1024, 1024, 2, 128, 1, "Ring"],
-          [1024, 1024, 2, 128, 1, "Ring"]
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Ring"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Ring"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Ring"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Ring"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Ring"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Ring"
+          ]
         ],
         "base_us": 1419.56
       },
@@ -2781,12 +2999,54 @@
       "law": "decoder_contraction_block",
       "params": {
         "projections": [
-          [1024, 1024, 2, 128, 1, "Replicated"],
-          [1024, 1024, 2, 128, 1, "Replicated"],
-          [1024, 1024, 2, 128, 1, "Replicated"],
-          [1024, 1024, 2, 128, 1, "Replicated"],
-          [1024, 1024, 2, 128, 1, "Replicated"],
-          [1024, 1024, 2, 128, 1, "Replicated"]
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Replicated"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Replicated"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Replicated"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Replicated"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Replicated"
+          ],
+          [
+            1024,
+            1024,
+            2,
+            128,
+            1,
+            "Replicated"
+          ]
         ],
         "base_us": 1419.56
       },
@@ -2818,6 +3078,94 @@
       },
       "measured": 6294.96,
       "noise": 50.0
+    },
+    {
+      "name": "tp2_hybrid_full_attn_r256_w5120_packed4x",
+      "law": "gqa_packed_head_slots_window",
+      "params": {
+        "kv_heads": 2,
+        "groups": 6,
+        "head_dim": 256,
+        "unpacked_passes": 16,
+        "pack_factor": 4,
+        "double_buffer": true,
+        "layer_base_us": 774.22
+      },
+      "measured": 1044.63,
+      "noise": 4.0
+    },
+    {
+      "name": "tp2_hybrid_recurrence_r256_w5120_c64_intertranspose",
+      "law": "intertranspose_window",
+      "params": {
+        "slice_bytes": 1024,
+        "slice1": 16,
+        "fused_op": "silu",
+        "occurrences": 9,
+        "base_us": 811.17,
+        "mode": "inter"
+      },
+      "measured": 829.26,
+      "noise": 4.0
+    },
+    {
+      "name": "tp2_hybrid_recurrence_r256_w5120_c64_tdma_transpose",
+      "law": "intertranspose_window",
+      "params": {
+        "slice_bytes": 1024,
+        "slice1": 16,
+        "fused_op": "silu",
+        "occurrences": 9,
+        "base_us": 811.17,
+        "mode": "tdma"
+      },
+      "measured": 869.06,
+      "noise": 4.0
+    },
+    {
+      "name": "tp4_decode_40l_e8_percluster_prefix_d1792",
+      "law": "per_cluster_prefix_window",
+      "params": {
+        "total_lockstep_us": 79.3,
+        "main_bound_inter_skew_us": 15.925,
+        "dram_reuse_scatter_barriers": 8,
+        "per_cluster_enabled": true,
+        "prologue_drain_us": 0.0,
+        "layers": 40,
+        "baseline_total_us": 102874.0
+      },
+      "measured": 102589.0,
+      "noise": 80.0
+    },
+    {
+      "name": "tp4_decode_40l_e8_percluster_prefix_d1664",
+      "law": "per_cluster_prefix_window",
+      "params": {
+        "total_lockstep_us": 75.0,
+        "main_bound_inter_skew_us": 14.725,
+        "dram_reuse_scatter_barriers": 8,
+        "per_cluster_enabled": true,
+        "prologue_drain_us": 0.0,
+        "layers": 40,
+        "baseline_total_us": 99499.0
+      },
+      "measured": 99262.0,
+      "noise": 80.0
+    },
+    {
+      "name": "tp4_decode_40l_e8_percluster_prefix_d1536",
+      "law": "per_cluster_prefix_window",
+      "params": {
+        "total_lockstep_us": 68.0,
+        "main_bound_inter_skew_us": 16.95,
+        "dram_reuse_scatter_barriers": 8,
+        "per_cluster_enabled": true,
+        "prologue_drain_us": 0.0,
+        "layers": 40,
+        "baseline_total_us": 91500.0
+      },
+      "measured": 91174.0,
+      "noise": 80.0
     }
   ],
   "pairs": [
@@ -6805,10 +7153,38 @@
         "silicon": 886.3,
         "params": {
           "projections": [
-            [1024, 1024, 2, 128, 1, "Ring"],
-            [1024, 1024, 2, 128, 1, "Ring"],
-            [1024, 1024, 2, 128, 1, "Ring"],
-            [1024, 1024, 2, 128, 1, "Ring"]
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Ring"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Ring"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Ring"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Ring"
+            ]
           ],
           "base_us": 800.14
         }
@@ -6818,10 +7194,38 @@
         "silicon": 5282.3,
         "params": {
           "projections": [
-            [1024, 1024, 2, 128, 1, "Replicated"],
-            [1024, 1024, 2, 128, 1, "Replicated"],
-            [1024, 1024, 2, 128, 1, "Replicated"],
-            [1024, 1024, 2, 128, 1, "Replicated"]
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Replicated"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Replicated"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Replicated"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Replicated"
+            ]
           ],
           "base_us": 800.14
         }
@@ -6836,12 +7240,54 @@
         "silicon": 1548.8,
         "params": {
           "projections": [
-            [1024, 1024, 2, 128, 1, "Ring"],
-            [1024, 1024, 2, 128, 1, "Ring"],
-            [1024, 1024, 2, 128, 1, "Ring"],
-            [1024, 1024, 2, 128, 1, "Ring"],
-            [1024, 1024, 2, 128, 1, "Ring"],
-            [1024, 1024, 2, 128, 1, "Ring"]
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Ring"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Ring"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Ring"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Ring"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Ring"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Ring"
+            ]
           ],
           "base_us": 1419.56
         }
@@ -6851,12 +7297,54 @@
         "silicon": 8146.8,
         "params": {
           "projections": [
-            [1024, 1024, 2, 128, 1, "Replicated"],
-            [1024, 1024, 2, 128, 1, "Replicated"],
-            [1024, 1024, 2, 128, 1, "Replicated"],
-            [1024, 1024, 2, 128, 1, "Replicated"],
-            [1024, 1024, 2, 128, 1, "Replicated"],
-            [1024, 1024, 2, 128, 1, "Replicated"]
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Replicated"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Replicated"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Replicated"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Replicated"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Replicated"
+            ],
+            [
+              1024,
+              1024,
+              2,
+              128,
+              1,
+              "Replicated"
+            ]
           ],
           "base_us": 1419.56
         }
@@ -7022,6 +7510,267 @@
         }
       },
       "noise": 0.05
+    },
+    {
+      "id": "tp2_full_attn_r256_w5120_kv2_h256_packed4x_beats_unpacked",
+      "law": "gqa_packed_head_slots_window",
+      "win": {
+        "tag": "packed4x_double_buffered",
+        "silicon": 1044.63,
+        "params": {
+          "kv_heads": 2,
+          "groups": 6,
+          "head_dim": 256,
+          "unpacked_passes": 16,
+          "pack_factor": 4,
+          "double_buffer": true,
+          "layer_base_us": 774.22
+        }
+      },
+      "lose": {
+        "tag": "unpacked16p_baseline",
+        "silicon": 1960.82,
+        "params": {
+          "kv_heads": 2,
+          "groups": 6,
+          "head_dim": 256,
+          "unpacked_passes": 16,
+          "pack_factor": 1,
+          "double_buffer": false,
+          "layer_base_us": 827.38
+        }
+      },
+      "noise": 3.0
+    },
+    {
+      "id": "tp2_recurrence_r256_w5120_c64_intertranspose_beats_c32_baseline",
+      "law": "intertranspose_window",
+      "win": {
+        "tag": "c64_bcast01_intertranspose",
+        "silicon": 829.26,
+        "params": {
+          "slice_bytes": 1024,
+          "slice1": 16,
+          "fused_op": "silu",
+          "occurrences": 9,
+          "base_us": 811.17,
+          "mode": "inter"
+        }
+      },
+      "lose": {
+        "tag": "c32_multicast_baseline",
+        "silicon": 1159.42,
+        "params": {
+          "chunks": 8,
+          "chunk_len": 32,
+          "hbm_multicast": true,
+          "layer_base_us": 867.34
+        }
+      },
+      "noise": 4.0
+    },
+    {
+      "id": "tp2_recurrence_r256_w5120_c64_intertranspose_beats_16slice_tdma",
+      "law": "intertranspose_window",
+      "win": {
+        "tag": "c64_intertranspose",
+        "silicon": 829.26,
+        "params": {
+          "slice_bytes": 1024,
+          "slice1": 16,
+          "fused_op": "silu",
+          "occurrences": 9,
+          "base_us": 811.17,
+          "mode": "inter"
+        }
+      },
+      "lose": {
+        "tag": "c64_tdma_16slice_transpose",
+        "silicon": 869.06,
+        "params": {
+          "slice_bytes": 1024,
+          "slice1": 16,
+          "fused_op": "silu",
+          "occurrences": 9,
+          "base_us": 811.17,
+          "mode": "tdma"
+        }
+      },
+      "noise": 2.5
+    },
+    {
+      "id": "switch_sharded_broadcast01_r64_beats_custom_bcast",
+      "law": "sharded_broadcast01",
+      "win": {
+        "tag": "sharded_broadcast01_r64",
+        "silicon": 2.31,
+        "params": {
+          "flits_per_slice": 8,
+          "ring_size": 64,
+          "slice0": 1,
+          "single_source_flits": 1024,
+          "mode": "bcast01"
+        }
+      },
+      "lose": {
+        "tag": "single_source_custom_bcast_r64",
+        "silicon": 32.9,
+        "params": {
+          "flits_per_slice": 8,
+          "ring_size": 64,
+          "slice0": 1,
+          "single_source_flits": 1024,
+          "mode": "custom"
+        }
+      },
+      "noise": 0.3
+    },
+    {
+      "id": "dual_cluster_512slice_sigmoid_mul_beats_1cluster_6loop",
+      "law": "dual_cluster_sigmoid_mul",
+      "win": {
+        "tag": "dual_cluster_512slice_1pass",
+        "silicon": 17.62,
+        "params": {
+          "rw_bytes": 4500000,
+          "dual_cluster": true,
+          "serial_loops": 6
+        }
+      },
+      "lose": {
+        "tag": "single_cluster_6loop",
+        "silicon": 35.79,
+        "params": {
+          "rw_bytes": 4500000,
+          "dual_cluster": false,
+          "serial_loops": 6
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "tp4_decode_40l_percluster_dispatch_fused_beats_lockstep_d1792",
+      "law": "per_cluster_prefix_window",
+      "win": {
+        "tag": "percluster_dispatch_fused_d1792",
+        "silicon": 102589.0,
+        "params": {
+          "total_lockstep_us": 79.3,
+          "main_bound_inter_skew_us": 15.925,
+          "dram_reuse_scatter_barriers": 8,
+          "per_cluster_enabled": true,
+          "prologue_drain_us": 0.0,
+          "layers": 40,
+          "baseline_total_us": 102874.0
+        }
+      },
+      "lose": {
+        "tag": "lockstep_baseline_d1792",
+        "silicon": 102874.0,
+        "params": {
+          "total_lockstep_us": 79.3,
+          "main_bound_inter_skew_us": 15.925,
+          "dram_reuse_scatter_barriers": 8,
+          "per_cluster_enabled": false,
+          "prologue_drain_us": 0.0,
+          "layers": 40,
+          "baseline_total_us": 102874.0
+        }
+      },
+      "noise": 30.0
+    },
+    {
+      "id": "tp4_decode_40l_percluster_dispatch_fused_beats_prologue_syncs_d1792",
+      "law": "per_cluster_prefix_window",
+      "win": {
+        "tag": "percluster_dispatch_fused_d1792",
+        "silicon": 102589.0,
+        "params": {
+          "total_lockstep_us": 79.3,
+          "main_bound_inter_skew_us": 15.925,
+          "dram_reuse_scatter_barriers": 8,
+          "per_cluster_enabled": true,
+          "prologue_drain_us": 0.0,
+          "layers": 40,
+          "baseline_total_us": 102874.0
+        }
+      },
+      "lose": {
+        "tag": "percluster_prologue_syncs_d1792",
+        "silicon": 103303.0,
+        "params": {
+          "total_lockstep_us": 79.3,
+          "main_bound_inter_skew_us": 15.925,
+          "dram_reuse_scatter_barriers": 8,
+          "per_cluster_enabled": true,
+          "prologue_drain_us": 17.85,
+          "layers": 40,
+          "baseline_total_us": 102874.0
+        }
+      },
+      "noise": 30.0
+    },
+    {
+      "id": "tp4_decode_40l_lockstep_baseline_beats_prologue_syncs_d1792",
+      "law": "per_cluster_prefix_window",
+      "win": {
+        "tag": "lockstep_baseline_d1792",
+        "silicon": 102886.0,
+        "params": {
+          "total_lockstep_us": 79.3,
+          "main_bound_inter_skew_us": 15.925,
+          "dram_reuse_scatter_barriers": 8,
+          "per_cluster_enabled": false,
+          "prologue_drain_us": 0.0,
+          "layers": 40,
+          "baseline_total_us": 102874.0
+        }
+      },
+      "lose": {
+        "tag": "percluster_prologue_syncs_d1792",
+        "silicon": 103303.0,
+        "params": {
+          "total_lockstep_us": 79.3,
+          "main_bound_inter_skew_us": 15.925,
+          "dram_reuse_scatter_barriers": 8,
+          "per_cluster_enabled": true,
+          "prologue_drain_us": 17.85,
+          "layers": 40,
+          "baseline_total_us": 102874.0
+        }
+      },
+      "noise": 30.0
+    },
+    {
+      "id": "tp4_decode_40l_percluster_dispatch_fused_beats_lockstep_d1536",
+      "law": "per_cluster_prefix_window",
+      "win": {
+        "tag": "percluster_dispatch_fused_d1536",
+        "silicon": 91174.0,
+        "params": {
+          "total_lockstep_us": 68.0,
+          "main_bound_inter_skew_us": 16.95,
+          "dram_reuse_scatter_barriers": 8,
+          "per_cluster_enabled": true,
+          "prologue_drain_us": 0.0,
+          "layers": 40,
+          "baseline_total_us": 91500.0
+        }
+      },
+      "lose": {
+        "tag": "lockstep_baseline_d1536",
+        "silicon": 91500.0,
+        "params": {
+          "total_lockstep_us": 68.0,
+          "main_bound_inter_skew_us": 16.95,
+          "dram_reuse_scatter_barriers": 8,
+          "per_cluster_enabled": false,
+          "prologue_drain_us": 0.0,
+          "layers": 40,
+          "baseline_total_us": 91500.0
+        }
+      },
+      "noise": 30.0
     }
   ]
 }
