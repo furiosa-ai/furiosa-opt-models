@@ -1580,7 +1580,14 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
     }
 
     #[allow(clippy::type_complexity)]
-    pub(crate) fn norm_and_rotate_live<Width: AxisName, R: AxisName>(
+    pub(crate) fn norm_and_rotate_live<
+        Width: AxisName,
+        R: AxisName,
+        W: Borrow<HbmTensor<f32, Chips, m![Head]>>,
+        E: Borrow<HbmTensor<f32, Chips, m![1]>>,
+        const EPS: usize,
+        Rot: AxisName,
+    >(
         &self,
         device: &mut Device,
         input: Live<
@@ -1591,8 +1598,8 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
             R,
         >,
         norms: (
-            &tiles::Normalize<Width, Head, Chips>,
-            &tiles::Normalize<Width, Head, Chips>,
+            &crate::ops::attention::full::HeadNorm<Head, Chips, W, E, EPS, Rot>,
+            &crate::ops::attention::full::HeadNorm<Head, Chips, W, E, EPS, Rot>,
         ),
         rotation: &Rotation<Head, Chips, R>,
         output: (
@@ -1600,7 +1607,75 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
             &mut HbmTensor<bf16, Chips, m![R, Width]>,
         ),
     ) -> Live<(), R> {
-        ahead::norm_and_rotate_live(device, input, norms, rotation, output)
+        let q_norm = norms.0.strip_normalize::<Width>(device);
+        let k_norm = norms.1.strip_normalize::<Width>(device);
+        ahead::norm_and_rotate_live(device, input, (&q_norm, &k_norm), rotation, output)
+    }
+}
+
+impl<Chips: M>
+    Rotary<crate::ops::attention::flash::Head, crate::ops::attention::flash::Head, bf16, Chips>
+{
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn norm_and_rotate_and_pack_live<
+        Width: AxisName,
+        R: AxisName,
+        S: AxisName,
+        W: Borrow<HbmTensor<f32, Chips, m![{ Symbol<crate::ops::attention::flash::Head> }]>>,
+        E: Borrow<HbmTensor<f32, Chips, m![1]>>,
+        const EPS: usize,
+        Rot: AxisName,
+        const N: usize,
+    >(
+        &self,
+        device: &mut Device,
+        input: Live<
+            (
+                &HbmTensor<bf16, Chips, m![R, Width]>,
+                &HbmTensor<bf16, Chips, m![R, Width]>,
+            ),
+            R,
+        >,
+        norms: (
+            &crate::ops::attention::full::HeadNorm<
+                crate::ops::attention::flash::Head,
+                Chips,
+                W,
+                E,
+                EPS,
+                Rot,
+            >,
+            &crate::ops::attention::full::HeadNorm<
+                crate::ops::attention::flash::Head,
+                Chips,
+                W,
+                E,
+                EPS,
+                Rot,
+            >,
+        ),
+        rotation: &Rotation<crate::ops::attention::flash::Head, Chips, R>,
+        plan: &crate::ops::attention::full::PackPlan<R, S, N>,
+        output: (
+            &mut HbmTensor<bf16, Chips, m![R, Width]>,
+            &mut HbmTensor<bf16, Chips, m![R, Width]>,
+            &mut crate::ops::attention::flash::Tokens<
+                S,
+                crate::ops::attention::flash::HeadPairs<Width>,
+                Chips,
+            >,
+        ),
+    ) -> Live<(), R> {
+        let q_norm = norms.0.strip_normalize::<Width>(device);
+        let k_norm = norms.1.strip_normalize::<Width>(device);
+        ahead::norm_and_rotate_and_pack_live(
+            device,
+            input,
+            (&q_norm, &k_norm),
+            rotation,
+            plan,
+            output,
+        )
     }
 }
 
@@ -1808,14 +1883,14 @@ impl<Head: AxisName, R: AxisName, Chips: M, Width: AxisName>
 
 struct RotateTile<Head>(PhantomData<Head>);
 
-impl<Head: AxisName, Chips: M, Width: AxisName, Q: M>
+impl<Head: AxisName, Chips: M, Width: AxisName, QIn: M, QOut: M>
     crate::Op<(
-        &tiles::Tile<bf16, Width, Head, Chips, Q>,
+        &tiles::Tile<bf16, Width, Head, Chips, QIn>,
         &(
             TileCoefficients<Width, Head, Chips>,
             TileCoefficients<Width, Head, Chips>,
         ),
-        &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
+        &mut tiles::Tile<bf16, Width, Head, Chips, QOut>,
     )> for RotateTile<Head>
 {
     type Output = ();
@@ -1824,12 +1899,12 @@ impl<Head: AxisName, Chips: M, Width: AxisName, Q: M>
         &self,
         device: &mut Device,
         (rows, (low, high), output): (
-            &tiles::Tile<bf16, Width, Head, Chips, Q>,
+            &tiles::Tile<bf16, Width, Head, Chips, QIn>,
             &(
                 TileCoefficients<Width, Head, Chips>,
                 TileCoefficients<Width, Head, Chips>,
             ),
-            &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
+            &mut tiles::Tile<bf16, Width, Head, Chips, QOut>,
         ),
     ) {
         // SAFETY: a head is its two halves in order.
@@ -1838,7 +1913,7 @@ impl<Head: AxisName, Chips: M, Width: AxisName, Q: M>
                 Chips,
                 tiles::Half<Width, Head>,
                 tiles::Slices<Width, Head>,
-                m![{ Q }, Half, { Symbol<Row<Head>> }],
+                m![{ QIn }, Half, { Symbol<Row<Head>> }],
             >()
         };
         // SAFETY: the two output halves are the head in order.
@@ -1847,30 +1922,30 @@ impl<Head: AxisName, Chips: M, Width: AxisName, Q: M>
                 Chips,
                 tiles::Half<Width, Head>,
                 tiles::Slices<Width, Head>,
-                m![{ Q }, OutputHalf, { Symbol<Row<Head>> }],
+                m![{ QOut }, OutputHalf, { Symbol<Row<Head>> }],
             >()
         };
         device.main.begin_interleaved::<OutputHalf, _, _, _, _, _>(halves.clone(), halves)
             .fetch::<
-                m![{ Q }, OutputHalf, Half, { Symbol<Row<Head>> } / 16],
+                m![{ QOut }, OutputHalf, Half, { Symbol<Row<Head>> } / 16],
                 m![{ Symbol<Row<Head>> } % 16],
             >()
             .fetch_cast::<f32>()
             .collect::<
-                m![{ Q }, OutputHalf, Half, { Symbol<Row<Head>> } / 8],
+                m![{ QOut }, OutputHalf, Half, { Symbol<Row<Head>> } / 8],
                 m![{ Symbol<Row<Head>> } % 8],
             >()
             .vector_init()
-            .vector_intra_slice_unzip::<Half, m![{ Q }, OutputHalf, { Symbol<Row<Head>> } / 8]>()
+            .vector_intra_slice_unzip::<Half, m![{ QOut }, OutputHalf, { Symbol<Row<Head>> } / 8]>()
             .vector_narrow_split::<
-                m![{ Q }, OutputHalf, { Symbol<Row<Head>> } / 4],
+                m![{ QOut }, OutputHalf, { Symbol<Row<Head>> } / 4],
                 m![{ Symbol<Row<Head>> } % 4],
             >()
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), low, ())
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), high)
             .vector_fp_zip(FpBinaryOp::AddF)
             .vector_widen_concat::<
-                m![{ Q }, OutputHalf, { Symbol<Row<Head>> } / 8],
+                m![{ QOut }, OutputHalf, { Symbol<Row<Head>> } / 8],
                 m![{ Symbol<Row<Head>> } % 8],
             >()
             .vector_final()
