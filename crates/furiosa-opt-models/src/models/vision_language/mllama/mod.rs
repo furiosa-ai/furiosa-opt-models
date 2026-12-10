@@ -7,7 +7,10 @@
 //!   projector at `multi_modal_projector`.
 //! - The text model's token table has eight rows past its vocabulary, one an image token.
 
-use crate::models::Family;
+use crate::models::{
+    Family,
+    config::{self, Constant, Disabled, Literal, scaling},
+};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::io;
@@ -144,330 +147,183 @@ const ASPECT_RATIOS: [[usize; 2]; 8] = [
     [4, 1],
 ];
 
-/// What an Mllama checkpoint's config declares that its size fixes, and the features the size
-/// does not serve; an absent key holds `MllamaConfig`'s default.
+/// Checkpoint configuration for Mllama 11B.
 #[derive(Deserialize)]
-pub struct Config {
-    model_type: String,
-    image_token_index: Option<usize>,
+pub struct Hf {
+    model_type: Literal<"mllama">,
+    #[serde(default)]
+    image_token_index: Constant<IMAGE_TOKEN>,
     text_config: Text,
     vision_config: Vision,
 }
 
-/// The text model's `text_config`; an absent key holds `MllamaTextConfig`'s default.
 #[derive(Deserialize)]
-#[serde(default)]
-pub struct Text {
-    model_type: String,
-    hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    vocab_size: usize,
-    cross_attention_layers: Vec<usize>,
-    rms_norm_eps: f64,
-    rope_theta: Option<f64>,
-    rope_scaling: Option<Rope>,
-    rope_parameters: Option<Rope>,
-    max_position_embeddings: usize,
-    hidden_act: String,
-    tie_word_embeddings: bool,
+struct Text {
+    #[serde(default)]
+    model_type: Literal<"mllama_text_model">,
+    #[serde(default)]
+    hidden_size: config::Size<Hidden>,
+    #[serde(default)]
+    intermediate_size: config::Size<Intermediate>,
+    #[serde(default)]
+    num_hidden_layers: Constant<TEXT_LAYERS>,
+    #[serde(default)]
+    num_attention_heads: config::Size<Heads>,
+    #[serde(default)]
+    num_key_value_heads: Constant<{ KvWidth::SIZE / Head::SIZE }>,
+    #[serde(default)]
+    vocab_size: config::Size<Vocabulary>,
+    cross_attention_layers: Option<Vec<usize>>,
+    rms_norm_eps: Option<f32>,
+    #[serde(flatten, deserialize_with = "config::flattened")]
+    rotary: scaling::Spectrum,
+    max_position_embeddings: Option<usize>,
+    #[serde(default)]
+    hidden_act: Literal<"silu">,
+    #[serde(default)]
+    tie_word_embeddings: Disabled,
 }
 
-/// A rotation's frequencies: Llama 3's, which stretch the low frequencies by `factor`.
 #[derive(Deserialize)]
-pub struct Rope {
-    #[serde(alias = "type")]
-    rope_type: String,
-    rope_theta: Option<f64>,
-    factor: Option<f64>,
-    high_freq_factor: Option<f64>,
-    low_freq_factor: Option<f64>,
-    original_max_position_embeddings: Option<usize>,
-}
-
-/// The image tower's `vision_config`; an absent key holds `MllamaVisionConfig`'s default.
-#[derive(Deserialize)]
-#[serde(default)]
-pub struct Vision {
-    model_type: String,
-    hidden_size: usize,
-    intermediate_size: usize,
-    attention_heads: usize,
-    num_hidden_layers: usize,
-    num_global_layers: usize,
-    num_channels: usize,
-    image_size: usize,
-    patch_size: usize,
-    max_num_tiles: usize,
-    vision_output_dim: usize,
-    norm_eps: f64,
-    intermediate_layers_indices: Vec<usize>,
-    supported_aspect_ratios: Vec<[usize; 2]>,
-    hidden_act: String,
-}
-
-/// `MllamaTextConfig`'s defaults, the model type an Mllama config's text half names when it names
-/// none.
-impl Default for Text {
-    fn default() -> Self {
-        Self {
-            model_type: "mllama_text_model".into(),
-            hidden_size: 4096,
-            intermediate_size: 14336,
-            num_hidden_layers: 40,
-            num_attention_heads: 32,
-            num_key_value_heads: 8,
-            vocab_size: 128256,
-            cross_attention_layers: text::CROSS.to_vec(),
-            rms_norm_eps: 1e-5,
-            rope_theta: None,
-            rope_scaling: None,
-            rope_parameters: None,
-            max_position_embeddings: 131072,
-            hidden_act: "silu".into(),
-            tie_word_embeddings: false,
-        }
-    }
-}
-
-/// `MllamaVisionConfig`'s defaults, the model type an Mllama config's image half names when it
-/// names none.
-impl Default for Vision {
-    fn default() -> Self {
-        Self {
-            model_type: "mllama_vision_model".into(),
-            hidden_size: 1280,
-            intermediate_size: 5120,
-            attention_heads: 16,
-            num_hidden_layers: 32,
-            num_global_layers: 8,
-            num_channels: 3,
-            image_size: 448,
-            patch_size: 14,
-            max_num_tiles: 4,
-            vision_output_dim: 7680,
-            norm_eps: 1e-5,
-            intermediate_layers_indices: vision::CAPTURES.to_vec(),
-            supported_aspect_ratios: ASPECT_RATIOS.to_vec(),
-            hidden_act: "gelu".into(),
-        }
-    }
+struct Vision {
+    #[serde(default)]
+    model_type: Literal<"mllama_vision_model">,
+    #[serde(default)]
+    hidden_size: config::Size<VisionWidth>,
+    #[serde(default)]
+    intermediate_size: config::Size<VisionIntermediate>,
+    #[serde(default)]
+    attention_heads: config::Size<VisionHeads>,
+    #[serde(default)]
+    num_hidden_layers: Constant<VISION_LAYERS>,
+    #[serde(default)]
+    num_global_layers: Constant<GLOBAL_LAYERS>,
+    #[serde(default)]
+    num_channels: config::Size<Channels>,
+    image_size: Option<usize>,
+    #[serde(default)]
+    patch_size: config::Size<PatchHeight>,
+    #[serde(default)]
+    max_num_tiles: config::Size<Tiles>,
+    #[serde(default)]
+    vision_output_dim: Constant<{ VisionWidth::SIZE * (vision::CAPTURES.len() + 1) }>,
+    norm_eps: Option<f32>,
+    intermediate_layers_indices: Option<Vec<usize>>,
+    supported_aspect_ratios: Option<Vec<[usize; 2]>>,
+    #[serde(default)]
+    hidden_act: Literal<"gelu">,
 }
 
 impl Text {
-    /// Refuses a text config the size does not serve: a value it does not hold is invalid, a
-    /// feature it does not have unsupported.
     fn check(&self) -> io::Result<()> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        if self.model_type != "mllama_text_model" {
-            return Err(invalid(format!(
-                "model_type: {}, the text model is mllama_text_model",
-                self.model_type
-            )));
+        let Self {
+            model_type: Literal,
+            hidden_size: config::Size { .. },
+            intermediate_size: config::Size { .. },
+            num_hidden_layers: Constant,
+            num_attention_heads: config::Size { .. },
+            num_key_value_heads: Constant,
+            vocab_size: config::Size { .. },
+            cross_attention_layers,
+            rms_norm_eps,
+            rotary,
+            max_position_embeddings,
+            hidden_act: Literal,
+            tie_word_embeddings: Disabled,
+        } = self;
+        if let Some(layers) = cross_attention_layers {
+            config::compiled("cross_attention_layers", layers.as_slice(), &text::CROSS)?;
         }
-        let fixed = [
-            ("hidden_size", self.hidden_size, Hidden::SIZE),
-            (
-                "intermediate_size",
-                self.intermediate_size,
-                Intermediate::SIZE,
-            ),
-            ("num_hidden_layers", self.num_hidden_layers, TEXT_LAYERS),
-            ("num_attention_heads", self.num_attention_heads, Heads::SIZE),
-            (
-                "num_key_value_heads",
-                self.num_key_value_heads,
-                KvWidth::SIZE / Head::SIZE,
-            ),
-            ("vocab_size", self.vocab_size, Vocabulary::SIZE),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!("{key}: {declared}, the size holds {held}")));
-        }
-        if self.cross_attention_layers != text::CROSS {
-            return Err(invalid(format!(
-                "cross_attention_layers: {:?}, the size holds {:?}",
-                self.cross_attention_layers,
-                text::CROSS
-            )));
-        }
-        if self.rms_norm_eps as f32 != EPSILON {
-            return Err(invalid(format!(
-                "rms_norm_eps: {}, the size holds {EPSILON}",
-                self.rms_norm_eps
-            )));
-        }
-        if self.tie_word_embeddings {
-            return Err(invalid(
-                "tie_word_embeddings: true, the text model's head is its own".into(),
+        config::compiled("rms_norm_eps", rms_norm_eps.unwrap_or(EPSILON), EPSILON)?;
+        config::maximum(
+            "max_position_embeddings",
+            max_position_embeddings.unwrap_or(POSITIONS),
+            POSITIONS,
+        )?;
+        let scaling::Kind::Llama3(llama) = rotary.kind() else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "rope_scaling: the text model rotates with Llama 3's frequencies",
             ));
-        }
-        if self.max_position_embeddings > POSITIONS {
-            return Err(unsupported(
-                "max_position_embeddings: past the text model's 131072 positions",
-            ));
-        }
-        if self.hidden_act != "silu" {
-            return Err(unsupported(
-                "hidden_act: the text model's feed-forward is SiLU",
-            ));
-        }
-        let (key, rope) = match (&self.rope_parameters, &self.rope_scaling) {
-            (Some(rope), _) => ("rope_parameters", rope),
-            (None, Some(rope)) => ("rope_scaling", rope),
-            (None, None) => {
-                return Err(invalid(
-                    "rope_scaling: absent, the size rotates with Llama 3's frequencies".into(),
-                ));
-            }
         };
-        if rope.rope_type != "llama3" {
-            return Err(unsupported(&format!(
-                "{key}.rope_type: the text model rotates with Llama 3's frequencies"
-            )));
-        }
-        let shown = |value: Option<f64>| value.map_or("absent".into(), |value| value.to_string());
-        let factors = [
-            ("factor", rope.factor, FACTOR),
-            ("high_freq_factor", rope.high_freq_factor, HIGH_FACTOR),
-            ("low_freq_factor", rope.low_freq_factor, LOW_FACTOR),
-        ];
-        if let Some((name, declared, held)) = factors
-            .into_iter()
-            .find(|(_, declared, held)| *declared != Some(*held))
-        {
-            return Err(invalid(format!(
-                "{key}.{name}: {}, the size holds {held}",
-                shown(declared)
-            )));
-        }
-        match rope.original_max_position_embeddings {
-            Some(ORIGINAL_POSITIONS) => {}
-            original => {
-                return Err(invalid(format!(
-                    "{key}.original_max_position_embeddings: {}, the size holds \
-                     {ORIGINAL_POSITIONS}",
-                    original.map_or("absent".into(), |original| original.to_string())
-                )));
-            }
-        }
-        match rope.rope_theta.or(self.rope_theta) {
-            Some(THETA) => Ok(()),
-            theta => Err(invalid(format!(
-                "rope_theta: {}, the size holds {THETA}",
-                shown(theta)
-            ))),
-        }
+        config::compiled("rope_theta", f64::from(rotary.theta().get()), THETA)?;
+        config::compiled("rope_scaling.factor", f64::from(llama.factor.get()), FACTOR)?;
+        config::compiled(
+            "rope_scaling.high_freq_factor",
+            f64::from(llama.high.get()),
+            HIGH_FACTOR,
+        )?;
+        config::compiled(
+            "rope_scaling.low_freq_factor",
+            f64::from(llama.low.get()),
+            LOW_FACTOR,
+        )?;
+        config::compiled(
+            "rope_scaling.original_max_position_embeddings",
+            llama.original.get(),
+            ORIGINAL_POSITIONS,
+        )?;
+        Ok(())
     }
 }
 
 impl Vision {
-    /// Refuses a vision config the size does not serve: a value it does not hold is invalid, an
-    /// activation it does not have unsupported.
     fn check(&self) -> io::Result<()> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        if self.model_type != "mllama_vision_model" {
-            return Err(invalid(format!(
-                "model_type: {}, the tower is mllama_vision_model",
-                self.model_type
-            )));
+        let Self {
+            model_type: Literal,
+            hidden_size: config::Size { .. },
+            intermediate_size: config::Size { .. },
+            attention_heads: config::Size { .. },
+            num_hidden_layers: Constant,
+            num_global_layers: Constant,
+            num_channels: config::Size { .. },
+            image_size,
+            patch_size: config::Size { .. },
+            max_num_tiles: config::Size { .. },
+            vision_output_dim: Constant,
+            norm_eps,
+            intermediate_layers_indices,
+            supported_aspect_ratios,
+            hidden_act: Literal,
+        } = self;
+        config::compiled("image_size", image_size.unwrap_or(448), Height::SIZE)?;
+        config::compiled("norm_eps", norm_eps.unwrap_or(EPSILON), EPSILON)?;
+        if let Some(indices) = intermediate_layers_indices {
+            config::compiled(
+                "intermediate_layers_indices",
+                indices.as_slice(),
+                &vision::CAPTURES,
+            )?;
         }
-        let fixed = [
-            ("hidden_size", self.hidden_size, VisionWidth::SIZE),
-            (
-                "intermediate_size",
-                self.intermediate_size,
-                VisionIntermediate::SIZE,
-            ),
-            ("attention_heads", self.attention_heads, VisionHeads::SIZE),
-            ("num_hidden_layers", self.num_hidden_layers, VISION_LAYERS),
-            ("num_global_layers", self.num_global_layers, GLOBAL_LAYERS),
-            ("num_channels", self.num_channels, Channels::SIZE),
-            ("image_size", self.image_size, Height::SIZE),
-            ("patch_size", self.patch_size, PatchHeight::SIZE),
-            ("max_num_tiles", self.max_num_tiles, Tiles::SIZE),
-            (
-                "vision_output_dim",
-                self.vision_output_dim,
-                VisionWidth::SIZE * (vision::CAPTURES.len() + 1),
-            ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!("{key}: {declared}, the size holds {held}")));
+        if let Some(ratios) = supported_aspect_ratios {
+            config::compiled("supported_aspect_ratios", ratios.as_slice(), &ASPECT_RATIOS)?;
         }
-        if self.norm_eps as f32 != EPSILON {
-            return Err(invalid(format!(
-                "norm_eps: {}, the size holds {EPSILON}",
-                self.norm_eps
-            )));
-        }
-        if self.intermediate_layers_indices != vision::CAPTURES {
-            return Err(invalid(format!(
-                "intermediate_layers_indices: {:?}, the size holds {:?}",
-                self.intermediate_layers_indices,
-                vision::CAPTURES
-            )));
-        }
-        if self.supported_aspect_ratios != ASPECT_RATIOS {
-            return Err(invalid(format!(
-                "supported_aspect_ratios: {:?}, the size holds {ASPECT_RATIOS:?}",
-                self.supported_aspect_ratios
-            )));
-        }
-        match self.hidden_act.as_str() {
-            "gelu" => Ok(()),
-            _ => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "hidden_act: the tower's feed-forward is GELU",
-            )),
-        }
+        Ok(())
     }
 }
 
-/// A config is of the size when its root, its text half and its image half each declare the
-/// size's values; a nested key is named by its dotted path.
-impl TryFrom<Config> for Size<"11B"> {
+impl TryFrom<Hf> for Size<"11B"> {
     type Error = io::Error;
 
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let nested =
-            |key: &str, error: io::Error| io::Error::new(error.kind(), format!("{key}.{error}"));
-        if config.model_type != "mllama" {
-            return Err(invalid(format!(
-                "model_type: {}, the size 11B is mllama",
-                config.model_type
-            )));
-        }
-        let image = config.image_token_index.unwrap_or(IMAGE_TOKEN);
-        if image != IMAGE_TOKEN {
-            return Err(invalid(format!(
-                "image_token_index: {image}, the size 11B holds {IMAGE_TOKEN}"
-            )));
-        }
-        config
-            .text_config
+    fn try_from(hf: Hf) -> io::Result<Self> {
+        let Hf {
+            model_type: Literal,
+            image_token_index: Constant,
+            text_config,
+            vision_config,
+        } = hf;
+        text_config
             .check()
-            .map_err(|error| nested("text_config", error))?;
-        config
-            .vision_config
+            .map_err(|error| config::under("text_config", error))?;
+        vision_config
             .check()
-            .map_err(|error| nested("vision_config", error))?;
+            .map_err(|error| config::under("vision_config", error))?;
         Ok(Size)
     }
 }
 
 impl Family for Size<"11B"> {
-    type Hf = Config;
+    type Hf = Hf;
 }
 
 pub(crate) type CrossLanguage<

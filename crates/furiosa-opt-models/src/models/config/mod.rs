@@ -31,7 +31,7 @@ pub mod scaling;
 const UNSUPPORTED: &str = "unsupported: ";
 
 /// An integer the compiled composition fixes to `N`.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(try_from = "usize")]
 pub struct Constant<const N: usize>;
 
@@ -48,6 +48,12 @@ impl<const N: usize> TryFrom<usize> for Constant<N> {
 #[serde(try_from = "usize", bound = "A: AxisName")]
 pub struct Size<A>(PhantomData<fn() -> A>);
 
+impl<A: AxisName> Default for Size<A> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
 impl<A: AxisName> TryFrom<usize> for Size<A> {
     type Error = String;
 
@@ -58,8 +64,55 @@ impl<A: AxisName> TryFrom<usize> for Size<A> {
     }
 }
 
+/// A positive count the compiled composition bounds above by axis `A`'s size.
+#[derive(Deserialize)]
+#[serde(try_from = "NonZeroUsize", bound = "A: AxisName")]
+pub struct AtMost<A>(usize, PhantomData<fn() -> A>);
+
+impl<A: AxisName> AtMost<A> {
+    pub const fn get(&self) -> usize {
+        self.0
+    }
+}
+
+impl<A: AxisName> TryFrom<NonZeroUsize> for AtMost<A> {
+    type Error = String;
+
+    fn try_from(found: NonZeroUsize) -> Result<Self, Self::Error> {
+        (found.get() <= A::SIZE)
+            .then_some(Self(found.get(), PhantomData))
+            .ok_or_else(|| format!("{UNSUPPORTED}found {found}, compiled maximum {}", A::SIZE))
+    }
+}
+
+/// A count or `"auto"` that resolves to axis `A`'s compiled size.
+#[derive(Deserialize)]
+#[serde(try_from = "Value", bound = "A: AxisName")]
+pub struct Auto<A>(PhantomData<fn() -> A>);
+
+impl<A: AxisName> Default for Auto<A> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<A: AxisName> TryFrom<Value> for Auto<A> {
+    type Error = String;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::String(text) if text == "auto" => Ok(Self(PhantomData)),
+            value => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                Some(found) if found == A::SIZE => Ok(Self(PhantomData)),
+                Some(found) => Err(refuse(found, A::SIZE)),
+                None => Err(r#"expected "auto" or a count"#.into()),
+            },
+        }
+    }
+}
+
 /// A string the compiled composition fixes to `S`.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Literal<const S: &'static str>;
 
@@ -133,8 +186,8 @@ impl Exclusions {
     }
 }
 
-/// A flag the compiled composition holds on.
-#[derive(Clone, Copy, Debug, Deserialize)]
+/// A flag the compiled composition holds on; with `#[serde(default)]`, absent means on.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(try_from = "bool")]
 pub struct Enabled;
 
@@ -404,6 +457,28 @@ pub fn compiled<T: Debug + PartialEq>(field: &str, found: T, expected: T) -> io:
     Ok(found)
 }
 
+/// Refuses a checkpoint count above the compiled maximum.
+pub fn maximum(field: &str, found: usize, limit: usize) -> io::Result<usize> {
+    if found > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{field}: found {found}, compiled maximum {limit}"),
+        ));
+    }
+    Ok(found)
+}
+
+/// Refuses a checkpoint norm epsilon whose FP32 rounding differs from the compiled bits.
+pub fn epsilon(field: &str, found: f32, expected: usize) -> io::Result<()> {
+    let expected = f32::from_bits(u32::try_from(expected).expect("compiled f32 bits"));
+    compiled(field, found, expected).map(drop)
+}
+
+/// Prefixes a nested sub-configuration's refusal with its parent key.
+pub fn under(prefix: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{prefix}.{error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +502,49 @@ mod tests {
             (Some(-1), io::ErrorKind::InvalidData, "invalid number"),
         ] {
             assert_eq!(refusal(value), Some((kind, reason.into())), "{value:?}");
+        }
+    }
+
+    /// Bounded counts accept `1..=A::SIZE`; larger values are unsupported and zero is invalid.
+    #[test]
+    fn parses_bounded_and_auto_counts() {
+        use furiosa_opt_std::prelude::*;
+        axes![Cap = 4];
+        assert_eq!(
+            parse::<AtMost<Cap>>(&serde_json::json!(4)).unwrap().get(),
+            4
+        );
+        for (value, kind, reason) in [
+            (
+                serde_json::json!(5),
+                io::ErrorKind::Unsupported,
+                "found 5, compiled maximum 4",
+            ),
+            (
+                serde_json::json!(0),
+                io::ErrorKind::InvalidData,
+                "invalid value: integer `0`, expected a nonzero usize",
+            ),
+        ] {
+            let error = parse::<AtMost<Cap>>(&value).err().unwrap();
+            assert_eq!((error.kind(), error.to_string()), (kind, reason.into()));
+        }
+        parse::<Auto<Cap>>(&serde_json::json!("auto")).unwrap();
+        parse::<Auto<Cap>>(&serde_json::json!(4)).unwrap();
+        for (value, kind, reason) in [
+            (
+                serde_json::json!(5),
+                io::ErrorKind::Unsupported,
+                "found 5, compiled 4",
+            ),
+            (
+                serde_json::json!("wide"),
+                io::ErrorKind::InvalidData,
+                r#"expected "auto" or a count"#,
+            ),
+        ] {
+            let error = parse::<Auto<Cap>>(&value).err().unwrap();
+            assert_eq!((error.kind(), error.to_string()), (kind, reason.into()));
         }
     }
 

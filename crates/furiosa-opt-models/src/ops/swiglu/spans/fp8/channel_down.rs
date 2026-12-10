@@ -52,7 +52,7 @@ pub(super) fn trimmed<H: AxisName, I: AxisName, R: AxisName, const B: usize>(
         project::<H, I, R, B, WAVE, 4>(context, weight, product, rows, Some(scales))
     }
 }
-fn project<
+pub(super) fn project<
     Hidden: AxisName,
     Intermediate: AxisName,
     Rows: AxisName,

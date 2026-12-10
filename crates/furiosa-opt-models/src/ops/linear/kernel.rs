@@ -3,6 +3,7 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 
 use crate::Op;
+use crate::schedule::algebra::{Context, Mapping, Transfer};
 use crate::specialize::contraction::{self, BAND, Routing};
 use furiosa_opt_std::prelude;
 use furiosa_opt_std::prelude::*;
@@ -61,6 +62,25 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     const fn config() -> Config {
         Config::new(Out::SIZE, contraction::tiling(In::SIZE, Out::SIZE))
     }
+
+    pub const fn context() -> Context {
+        contraction::context()
+    }
+
+    pub const fn transfer() -> Transfer {
+        contraction::tiling(In::SIZE, Out::SIZE).3.transfer()
+    }
+}
+
+/// Five-level hardware placement of a contraction weight slab.
+pub struct ContractionMap<In, Out, Chips = m![1]>(PhantomData<(In, Out, Chips)>);
+
+impl<In: AxisName, Out: AxisName, Chips: M> Mapping for ContractionMap<In, Out, Chips> {
+    type Sequence = m![{ Passes<In, Out> }];
+    type Chip = Chips;
+    type Cluster = Cluster<In, Out>;
+    type Slice = ProjectionSlices<In, Out>;
+    type InSlice = m![Out % ({ Block<In, Out> }), In % ({ Chunk<In, Out> })];
 }
 
 #[derive(Clone, Debug)]
@@ -1629,5 +1649,18 @@ mod tests {
                 (offset, written),
             );
         }
+    }
+
+    /// `ContractionMap` exposes a legal five-level `Mapping` on Main with its routing `Transfer`.
+    #[test]
+    fn contraction_exposes_mapping_and_transfer() {
+        use crate::schedule::algebra::is_legal_mapping;
+
+        assert!(is_legal_mapping::<ContractionMap<Hidden, Narrow>>());
+        assert_eq!(Contraction::<Hidden, Narrow>::context(), Context::Main);
+        assert_eq!(Contraction::<Hidden, Narrow>::transfer(), Transfer::Switch);
+
+        assert!(is_legal_mapping::<ContractionMap<Hidden, Wide>>());
+        assert_eq!(Contraction::<Hidden, Wide>::transfer(), Transfer::Switch);
     }
 }

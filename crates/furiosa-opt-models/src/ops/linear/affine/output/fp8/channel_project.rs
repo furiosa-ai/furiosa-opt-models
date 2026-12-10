@@ -279,7 +279,7 @@ impl<H: AxisName, Q: AxisName> channel::Stored<H, Q> {
     }
 }
 
-fn input_rows<
+pub(super) fn input_rows<
     H: AxisName,
     Q: AxisName,
     Capacity: AxisName,
@@ -307,7 +307,7 @@ fn input_rows<
     )
 }
 
-fn exchange<
+pub(super) fn exchange<
     Hidden: AxisName,
     QWidth: AxisName,
     D: MaterializableScalar + FetchCast<f32>,
@@ -329,7 +329,7 @@ fn exchange<
     );
     exchange_halves(context, &partial, rows, waves)
 }
-fn exchange_halves<Hidden: AxisName, QWidth: AxisName>(
+pub(super) fn exchange_halves<Hidden: AxisName, QWidth: AxisName>(
     context: &mut Device,
     partial: &tiles::Partial<Hidden, QWidth, Span>,
     rows: usize,
@@ -392,7 +392,7 @@ fn exchange_halves<Hidden: AxisName, QWidth: AxisName>(
     (own, received, waves)
 }
 
-fn sum_halves<Hidden: AxisName, QWidth: AxisName>(
+pub(super) fn sum_halves<Hidden: AxisName, QWidth: AxisName>(
     context: &mut Device,
     halves: Option<Second<Hidden, QWidth, Span>>,
     rows: usize,

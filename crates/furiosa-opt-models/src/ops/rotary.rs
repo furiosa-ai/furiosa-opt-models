@@ -24,10 +24,26 @@ use crate::tensor::{axis::Lanes, parallel::Chip};
 use crate::tensor::{live::Live, mapping::Rows as Layout};
 
 use crate::ops::pointwise::multiply::QueryScale;
+use crate::schedule::algebra::Mapping;
 use crate::tensor::axis;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 
 mod ahead;
+
+/// Five-level DM hardware placement of rotary embedding row strips.
+pub(crate) struct RotaryTileMap<R, Width, Head, Chips = m![1]>(
+    PhantomData<(R, Width, Head, Chips)>,
+);
+
+impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M> Mapping
+    for RotaryTileMap<R, Width, Head, Chips>
+{
+    type Sequence = m![{ tiles::S<R, Width, Head> }];
+    type Chip = Chips;
+    type Cluster = tiles::Half<Width, Head>;
+    type Slice = tiles::Slices<Width, Head>;
+    type InSlice = tiles::Rows<Width, Head>;
+}
 
 // The rotation pairs each position with the one a half-head away: `Half` is the half a value is
 // read from, `OutputHalf` the half it is rotated into, `Row` its position within either.
@@ -1581,6 +1597,36 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
         ),
     ) -> Live<(), R> {
         ahead::write_live(device, (input, rotation), output)
+    }
+}
+
+/// Rotates a DM-resident tile for `tile_index` without an HBM round-trip.
+impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
+    Op<(
+        &tiles::Tile<bf16, Width, Head, Chips, tiles::Rows<Width, Head>>,
+        &Rotation<Head, Chips, R>,
+        usize,
+        &mut tiles::Tile<bf16, Width, Head, Chips, tiles::Rows<Width, Head>>,
+    )> for Rotary<Head, Head, bf16, Chips>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, rotation, tile_index, output): (
+            &tiles::Tile<bf16, Width, Head, Chips, tiles::Rows<Width, Head>>,
+            &Rotation<Head, Chips, R>,
+            usize,
+            &mut tiles::Tile<bf16, Width, Head, Chips, tiles::Rows<Width, Head>>,
+        ),
+    ) {
+        ahead::rotate_dm_tile(device, input, rotation, tile_index, output);
+        const {
+            assert!(crate::schedule::algebra::is_legal_mapping::<
+                RotaryTileMap<R, Width, Head, Chips>,
+            >());
+        }
     }
 }
 

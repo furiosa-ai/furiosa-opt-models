@@ -1,8 +1,13 @@
-//! The order a model's leaves run in, kept apart from the tree that holds them and the leaves
-//! themselves: a leaf computes, the schedule says when.
+//! Minimal two-concept execution scheduling over [`crate::Module`] leaves and plain Rust order.
 //!
-//! - [`decoder`]: a decoder's family loops over its layers and its row tiles.
+//! - [`algebra`]: five-level [`Mapping`] trait, [`Context`], [`Transfer`], [`Quantization`], and
+//!   zero-sized [`Method`] `Env` carrier.
+//! - [`generated`]: separated `@generated` plain-Rust schedules composing real [`crate::Module`]
+//!   leaves over [`Mapping`] and [`Method`].
+//! - [`decoder`]: attention-to-attention schedules for dense, FP8, and NVFP4 decoders.
 
+pub mod algebra;
 pub mod decoder;
+pub mod generated;
 
-pub use decoder::{Decoder, Tokenwise};
+pub use algebra::{Context, Mapping, Method, Quant, Quantization, Transfer};

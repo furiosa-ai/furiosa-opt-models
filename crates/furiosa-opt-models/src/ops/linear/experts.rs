@@ -8,6 +8,7 @@
 use crate::Op;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{Chunk, FeatureSlices};
+use crate::schedule::algebra::Mapping;
 use crate::tensor::axis::SixtyFour;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::parallel::Chip;
@@ -26,6 +27,21 @@ type Slots<D, R, K, C> = HbmTensor<D, C, m![R, K, 1 # 2]>;
 
 /// The rows a projection writes at once beside its resident weight; a selected row takes the first.
 type Band = SixtyFour;
+
+/// Five-level hardware placement of routed expert selection rows.
+pub struct ExpertMap<Rows, Selected, Width, Chips = Chip>(
+    PhantomData<(Rows, Selected, Width, Chips)>,
+);
+
+impl<Rows: AxisName, Selected: AxisName, Width: AxisName, Chips: M> Mapping
+    for ExpertMap<Rows, Selected, Width, Chips>
+{
+    type Sequence = m![Rows, Selected];
+    type Chip = Chips;
+    type Cluster = Cluster;
+    type Slice = FeatureSlices<Width>;
+    type InSlice = m![Width % ({ Symbol<Chunk<Width>> })];
+}
 
 /// `output[r][k] = weights[indices[r][k] - first] @ input[r]`, or `@ input[r][k]`; -0 for an
 /// index outside `first..first + COUNT`.

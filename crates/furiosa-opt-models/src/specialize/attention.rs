@@ -6,6 +6,7 @@
 
 use std::marker::ConstParamTy;
 
+use crate::schedule::algebra::Context;
 use furiosa_opt_std::prelude::AxisName;
 
 /// How a decode call of a model is compiled today, by the model's size: the rows of a call, the
@@ -61,3 +62,36 @@ pub const DECODES: usize = 1024;
 
 /// Items a merge combines into one row.
 pub const INPUTS: usize = 64;
+
+const _: () = {
+    assert!(matches!(context(Context::Main), Context::Main));
+    assert!(matches!(context(Context::Sub), Context::Sub));
+};
+
+#[cfg(test)]
+mod tests {
+    use super::context;
+    use crate::schedule::algebra::Context;
+
+    /// Attention accepts Main and Sub contexts and rejects DMA contexts.
+    #[test]
+    fn context_accepts_compute_contexts() {
+        assert_eq!(context(Context::Main), Context::Main);
+        assert_eq!(context(Context::Sub), Context::Sub);
+    }
+
+    /// Attention rejects TDMA as a compute context.
+    #[test]
+    #[should_panic(expected = "attention executes on Main or Sub")]
+    fn context_rejects_tdma() {
+        let _ = context(Context::Tdma);
+    }
+}
+
+pub(crate) const fn context(context: Context) -> Context {
+    assert!(
+        matches!(context, Context::Main | Context::Sub),
+        "attention executes on Main or Sub"
+    );
+    context
+}

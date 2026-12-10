@@ -3,6 +3,7 @@
 use super::kernel::{Contraction, Rounded, Tiling};
 use super::{Affine, Matrix};
 use crate::ops::normalization::Spread;
+use crate::schedule::algebra::Mapping;
 use crate::tensor::form::BlockScaled;
 use crate::tensor::live::Live;
 use crate::{Op, tensor::parallel::Chip};
@@ -14,7 +15,7 @@ use std::marker::PhantomData;
 type Vector<W, Chips = Chip> = HbmTensor<bf16, Chips, m![W]>;
 
 #[derive(Clone, Debug)]
-pub(super) struct Rows<W>(PhantomData<W>);
+pub(crate) struct Rows<W>(PhantomData<W>);
 
 impl<W: AxisName> AxisName for Rows<W> {
     const NAME: Ident = Ident::new("Rows");
@@ -25,6 +26,17 @@ pub(super) type Block<W> = Symbol<Rows<W>>;
 pub(super) type Slices<I, O> = m![O / ({ Block<O> }), 1 # 2, I / (I / 2)];
 pub(super) type Reduced<O> = m![O / ({ Block<O> }), 1 # 2, 1 # 2];
 type Elements<O> = m![O % ({ Block<O> }) = 4];
+
+/// Five-level hardware placement of a single-row projection weight tile.
+pub(crate) struct ProjectionMap<In, Out, Chips = Chip>(PhantomData<(In, Out, Chips)>);
+
+impl<In: AxisName, Out: AxisName, Chips: M> Mapping for ProjectionMap<In, Out, Chips> {
+    type Sequence = m![Out % ({ Block<Out> }) / 4];
+    type Chip = Chips;
+    type Cluster = Cluster;
+    type Slice = Slices<In, Out>;
+    type InSlice = m![Out % ({ Block<Out> }) = 4, In % (In / 2)];
+}
 
 /// One-row sums at stage `Stage` of their epilogue, after the reduction over the parts: `Rows`
 /// outputs of a slice, four lanes each.
@@ -54,6 +66,11 @@ impl<O: AxisName, Rows: M> Partials<O, Rows> {
         main: &'l mut TuContext<{ Tu::Main }>,
         partial: DmTensorView<'l, f32, X, Cluster, S, E>,
     ) -> Summed<'l, stage::Narrow, X, O, Rows> {
+        const {
+            assert!(crate::schedule::algebra::is_legal_mapping::<
+                ProjectionMap<O, O, X>,
+            >());
+        }
         main.begin(partial)
             .fetch::<Rows, m![1 # 8]>()
             .collect::<Rows, m![1 # 8]>()

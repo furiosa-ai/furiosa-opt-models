@@ -11,7 +11,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
-use serde::Deserialize;
+use serde::{Deserialize, de};
 
 use super::hybrid::{
     Glm5NextForCausalLM, GraniteMoeHybridForCausalLM, K3DSparkModel, OlmoHybridForCausalLM,
@@ -22,7 +22,7 @@ use crate::models::config::{
     self,
     scaling::{Spectra, Spectrum},
 };
-use crate::models::decoder::{Form, form};
+use crate::models::decoder::{Form, form, refusal};
 use crate::models::{Class, Family, Implements};
 use crate::modules::attention::key_value;
 use crate::modules::language::{self, Greedy};
@@ -89,6 +89,78 @@ pub trait Geometry {
 
     /// `tie_word_embeddings`: the head reads the embedding's table.
     const TIED_EMBEDDINGS: bool;
+}
+
+/// Checkpoint fields shared by every [`Geometry`] size, with family-specific fields in `X`.
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "G: Geometry, X: de::DeserializeOwned"))]
+pub struct Hf<G: Geometry, X = ()> {
+    hidden_size: config::Size<G::Hidden>,
+    intermediate_size: Option<NonZeroUsize>,
+    num_hidden_layers: NonZeroUsize,
+    num_attention_heads: NonZeroUsize,
+    num_key_value_heads: config::Size<G::KvHeads>,
+    head_dim: Option<NonZeroUsize>,
+    vocab_size: config::AtMost<G::Vocabulary>,
+    rms_norm_eps: Option<f32>,
+    #[serde(default)]
+    tie_word_embeddings: bool,
+    #[serde(flatten, deserialize_with = "config::flattened")]
+    pub extra: X,
+}
+
+impl<G: Geometry, X> Hf<G, X> {
+    pub fn check(&self) -> io::Result<()> {
+        self.check_core()?;
+        let intermediate = self.intermediate_size.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing field `intermediate_size`",
+            )
+        })?;
+        config::compiled(
+            "intermediate_size",
+            intermediate.get(),
+            G::Intermediate::SIZE,
+        )?;
+        Ok(())
+    }
+
+    pub fn check_core(&self) -> io::Result<()> {
+        let Self {
+            hidden_size: config::Size { .. },
+            num_key_value_heads: config::Size { .. },
+            ..
+        } = self;
+        let queries = G::KvHeads::SIZE * G::Groups::SIZE;
+        config::compiled("num_hidden_layers", self.num_hidden_layers.get(), G::LAYERS)?;
+        config::compiled(
+            "num_attention_heads",
+            self.num_attention_heads.get(),
+            queries,
+        )?;
+        let head = self
+            .head_dim
+            .map_or(G::Hidden::SIZE / queries, NonZeroUsize::get);
+        config::compiled("head_dim", head, G::Head::SIZE)?;
+        if let Some(eps) = self.rms_norm_eps {
+            config::epsilon("rms_norm_eps", eps, G::EPSILON)?;
+        }
+        config::compiled(
+            "tie_word_embeddings",
+            self.tie_word_embeddings,
+            G::TIED_EMBEDDINGS,
+        )?;
+        Ok(())
+    }
+
+    pub const fn vocab_size(&self) -> usize {
+        self.vocab_size.get()
+    }
+
+    pub const fn tied(&self) -> bool {
+        self.tie_word_embeddings
+    }
 }
 
 /// A causal language model of size `G` whose projections hold form `P`: the base model, then the
@@ -2566,15 +2638,6 @@ fn check<G: Family>(config: &serde_json::Value) -> Result<(), LoadError> {
     G::parse(config).map(drop).map_err(refusal)
 }
 
-/// A config parse's refusal as a load's: unsupported, or invalid data.
-fn refusal(error: io::Error) -> LoadError {
-    let (name, reason) = ("config.json".into(), error.to_string());
-    match error.kind() {
-        io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-        _ => LoadError::InvalidData { name, reason },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3132,12 +3195,11 @@ mod tests {
             ),
             (
                 scope(windowed, &[]),
-                "unsupported config.json: use_sliding_window: Qwen3 attends the whole history"
-                    .into(),
+                "unsupported config.json: use_sliding_window: found true, compiled false".into(),
             ),
             (
                 scope(wide, &[]),
-                "invalid config.json: hidden_size: 1000, the size 0.6B holds 1024".into(),
+                "unsupported config.json: hidden_size: found 1000, compiled 1024".into(),
             ),
         ] {
             let refusal = match refused {

@@ -1,5 +1,5 @@
 //! Mamba, by published size: a size's [`Geometry`] is what its checkpoints declare, and its
-//! [`Config`] refuses a value the size does not hold or a feature Mamba does not serve.
+//! [`Family`] refuses a value the size does not hold or a feature Mamba does not serve.
 //!
 //! - Every size's mixer is twice as wide as its rows, with a 16-feature state, a 4-tap causal
 //!   convolution, and time steps projected through `ceil(hidden_size / 16)` features.
@@ -7,8 +7,11 @@
 //! - [`Model`] is the catalog's composition, over the [`MambaForCausalLM`] template.
 
 pub use crate::models::Ids;
-use crate::models::decoder::recurrent::Geometry;
-use crate::models::{Family, Scalar};
+use crate::models::decoder::recurrent::{Geometry, Hf};
+use crate::models::{
+    Family, Scalar,
+    config::{self, Auto},
+};
 use crate::modules::recurrent::Gate;
 use crate::modules::recurrent::{Convolution, Projection};
 use crate::modules::{language, recurrent, residual};
@@ -26,7 +29,6 @@ use crate::tensor::memory::Memory;
 use crate::{Fork, Layers, Then, Unrolled};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
-use serde_json::Value;
 use std::io;
 
 pub type Model<
@@ -190,131 +192,29 @@ sizes! {
     "2.8b": 2560 x 64;
 }
 
-/// What a Mamba checkpoint's config declares that its size fixes, and the features Mamba does not
-/// serve; an absent key reads as Transformers reads it.
+/// Family-specific fields of a Mamba checkpoint.
 #[derive(Deserialize)]
-pub struct Config {
-    hidden_size: usize,
-    num_hidden_layers: usize,
-    vocab_size: usize,
+#[serde(bound = "G: Geometry")]
+pub struct Extra<G: Geometry> {
     #[serde(default)]
-    expand: Option<usize>,
+    state_size: config::Size<axis::State>,
     #[serde(default)]
-    state_size: Option<usize>,
-    #[serde(default)]
-    conv_kernel: Option<usize>,
-    /// A count, or `"auto"`.
-    #[serde(default)]
-    time_step_rank: Option<Value>,
-    #[serde(default)]
-    layer_norm_epsilon: Option<f64>,
-    #[serde(default)]
-    tie_word_embeddings: Option<bool>,
-    #[serde(default)]
-    hidden_act: Option<String>,
-    #[serde(default)]
-    use_bias: bool,
-    #[serde(default)]
-    use_conv_bias: Option<bool>,
-    #[serde(default)]
-    residual_in_fp32: Option<bool>,
+    time_step_rank: Auto<axis::Rank<G::Hidden>>,
 }
 
-/// A config is of a size when it declares the size's values, at most its compiled vocabulary rows,
-/// and none of the features Mamba does not serve.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
+impl<const N: &'static str> TryFrom<Hf<Self, Extra<Self>>> for Size<N>
 where
     Self: Geometry,
 {
     type Error = io::Error;
 
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let hidden = <Self as Geometry>::Hidden::SIZE;
-        let rank = axis::Rank::<<Self as Geometry>::Hidden>::SIZE;
-        let declared_rank = match &config.time_step_rank {
-            Some(Value::String(auto)) if auto == "auto" => Some(rank),
-            Some(declared) => declared
-                .as_u64()
-                .and_then(|count| usize::try_from(count).ok()),
-            None => Some(rank),
-        };
-        let fixed = [
-            ("hidden_size", Some(config.hidden_size), hidden),
-            (
-                "num_hidden_layers",
-                Some(config.num_hidden_layers),
-                Self::LAYERS,
-            ),
-            (
-                "expand",
-                Some(config.expand.unwrap_or(2)),
-                axis::Intermediate::<<Self as Geometry>::Hidden>::SIZE / hidden,
-            ),
-            (
-                "state_size",
-                Some(config.state_size.unwrap_or(16)),
-                axis::State::SIZE,
-            ),
-            (
-                "conv_kernel",
-                Some(config.conv_kernel.unwrap_or(4)),
-                axis::Kernel::SIZE,
-            ),
-            ("time_step_rank", declared_rank, rank),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| *declared != Some(*held))
-        {
-            let declared = declared.map_or("not a count".into(), |count| count.to_string());
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        let rows = <Self as Geometry>::Vocabulary::SIZE;
-        if !(1..=rows).contains(&config.vocab_size) {
-            return Err(invalid(format!(
-                "vocab_size: {}, the size compiles {rows} rows",
-                config.vocab_size
-            )));
-        }
-        let epsilon = config.layer_norm_epsilon.unwrap_or(1e-5);
-        if (epsilon as f32).to_bits() as usize != Self::EPSILON {
-            return Err(invalid(format!(
-                "layer_norm_epsilon: {epsilon}, another than the size's"
-            )));
-        }
-        let tied = config.tie_word_embeddings.unwrap_or(true);
-        if tied != Self::TIED_EMBEDDINGS {
-            return Err(invalid(format!(
-                "tie_word_embeddings: {tied}, the size ties: {}",
-                Self::TIED_EMBEDDINGS
-            )));
-        }
-        let features = [
-            (
-                config
-                    .hidden_act
-                    .as_deref()
-                    .is_some_and(|act| act != "silu"),
-                "hidden_act: Mamba gates its mixer with SiLU",
-            ),
-            (config.use_bias, "use_bias: Mamba projects without biases"),
-            (
-                config.use_conv_bias == Some(false),
-                "use_conv_bias: Mamba's convolution adds its bias",
-            ),
-            (
-                config.residual_in_fp32 == Some(false),
-                "residual_in_fp32: Mamba keeps its residual rows in FP32",
-            ),
-        ];
-        match features.into_iter().find(|(declared, _)| *declared) {
-            Some((_, reason)) => Err(unsupported(reason)),
-            None => Ok(Size),
-        }
+    fn try_from(hf: Hf<Self, Extra<Self>>) -> io::Result<Self> {
+        hf.check(true)?;
+        let Extra {
+            state_size: config::Size { .. },
+            time_step_rank: Auto { .. },
+        } = hf.extra;
+        Ok(Size)
     }
 }
 
@@ -322,7 +222,7 @@ impl<const N: &'static str> Family for Size<N>
 where
     Self: Geometry,
 {
-    type Hf = Config;
+    type Hf = Hf<Self, Extra<Self>>;
 }
 
 /// Source: vLLM `vllm/model_executor/models/mamba.py`.

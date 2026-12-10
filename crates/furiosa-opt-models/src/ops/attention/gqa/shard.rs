@@ -135,105 +135,10 @@ pub(crate) trait Partition: Sized {
     ) {
         let logits: Slots<Self, Count> =
             qk_logits::<Self, Count, _, _, _>(device, query, key, bias)
-                .cast::<bf16, m![{Self::Keys} % 8 # 16]>()
+                .cast::<bf16, m![{ Self::Keys } % 8 # 16]>()
                 .commit_trim::<m![{ Self::Keys } % 8]>()
                 .commit();
-        // Shard-local softmax avoids broadcasting scores and three inter-slice reductions.
-        // Its sum returns as a register operand for normalizing the shard's weighted values.
-        let max: Statistics<Self, Count> = device
-            .main
-            .begin(logits.view())
-            .fetch::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 16],
-                m![{ Self::Keys } % 16],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 4],
-                m![{ Self::Keys } % 4],
-            >()
-            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
-                IntraSliceReduceOpF32::Max,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .to_vrf(&mut device.sub);
-        let weight: Slots<Self, Count> = device
-            .main
-            .begin(logits.view())
-            .fetch::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 16],
-                m![{ Self::Keys } % 16],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
-            .vector_narrow_split::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 4],
-                m![{ Self::Keys } % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &max))
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_widen_concat::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_final()
-            .cast::<bf16, m![{ Self::Keys } % 8 # 16]>()
-            .commit_trim::<m![{ Self::Keys } % 8]>()
-            .commit();
-        // Empty shards need a finite divisor before their mass is marked absent.
-        let sum: Local<Self, Count> = device
-            .main
-            .begin(weight.view())
-            .fetch::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 16],
-                m![{ Self::Keys } % 16],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 4],
-                m![{ Self::Keys } % 4],
-            >()
-            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
-                IntraSliceReduceOpF32::Add,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Add, 1e-6f32)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let total = operand::<Self, Count>(device, &sum);
-        device
-            .main
-            .begin(sum.view())
-            .fetch::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
-            .collect::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_unary(FpUnaryOp::Log)
-            .vector_fp_binary(FpBinaryOp::AddF, &max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit_view(lse);
+        let (weight, total) = softmax_slots::<Self, Count, bf16, L, 16>(device, &logits, lse);
         weighted_sum::<Self, Count, _, _>(device, &weight, &total, value, partial);
     }
 
@@ -250,90 +155,7 @@ pub(crate) trait Partition: Sized {
             qk_logits::<Self, Count, _, _, _>(device, query, key, bias)
                 .commit_trim::<m![{ Self::Keys } % 8]>()
                 .commit();
-        let max: Statistics<Self, Count> = device
-            .main
-            .begin(logits.view())
-            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 4],
-                m![{ Self::Keys } % 4],
-            >()
-            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
-                IntraSliceReduceOpF32::Max,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .to_vrf(&mut device.sub);
-        let weight: Slots<Self, Count, f32> = device
-            .main
-            .begin(logits.view())
-            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
-            .vector_narrow_split::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 4],
-                m![{ Self::Keys } % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &max))
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_widen_concat::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_final()
-            .commit_trim::<m![{ Self::Keys } % 8]>()
-            .commit();
-        // Empty shards need a finite divisor before their mass is marked absent.
-        let sum: Local<Self, Count> = device
-            .main
-            .begin(weight.view())
-            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 4],
-                m![{ Self::Keys } % 4],
-            >()
-            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
-                IntraSliceReduceOpF32::Add,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Add, 1e-6f32)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let total = operand::<Self, Count>(device, &sum);
-        device
-            .main
-            .begin(sum.view())
-            .fetch::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
-            .collect::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_unary(FpUnaryOp::Log)
-            .vector_fp_binary(FpBinaryOp::AddF, &max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit_view(lse);
+        let (weight, total) = softmax_slots::<Self, Count, f32, L, 8>(device, &logits, lse);
         // Retain the softmax rounding residual through a second BF16 contraction.
         let high: Slots<Self, Count> = device
             .main
@@ -577,6 +399,58 @@ pub(crate) trait Partition: Sized {
     }
 }
 
+trait SlotScalar: MaterializableScalar + FetchCast<f32> {
+    fn commit_weights<G: Partition, Count: M>(
+        vector: VectorFinalTensor<
+            '_,
+            { Tu::Main },
+            f32,
+            Chip<G>,
+            G::Cluster,
+            G::Slices,
+            m![{ Count }, { G::Groups }, { G::Keys } / 8],
+            m![{ G::Keys } % 8],
+        >,
+    ) -> Slots<G, Count, Self>;
+}
+
+impl SlotScalar for bf16 {
+    fn commit_weights<G: Partition, Count: M>(
+        vector: VectorFinalTensor<
+            '_,
+            { Tu::Main },
+            f32,
+            Chip<G>,
+            G::Cluster,
+            G::Slices,
+            m![{ Count }, { G::Groups }, { G::Keys } / 8],
+            m![{ G::Keys } % 8],
+        >,
+    ) -> Slots<G, Count, Self> {
+        vector
+            .cast::<bf16, m![{ G::Keys } % 8 # 16]>()
+            .commit_trim::<m![{ G::Keys } % 8]>()
+            .commit()
+    }
+}
+
+impl SlotScalar for f32 {
+    fn commit_weights<G: Partition, Count: M>(
+        vector: VectorFinalTensor<
+            '_,
+            { Tu::Main },
+            f32,
+            Chip<G>,
+            G::Cluster,
+            G::Slices,
+            m![{ Count }, { G::Groups }, { G::Keys } / 8],
+            m![{ G::Keys } % 8],
+        >,
+    ) -> Slots<G, Count, Self> {
+        vector.commit_trim::<m![{ G::Keys } % 8]>().commit()
+    }
+}
+
 const PRESENT: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
 
@@ -768,6 +642,85 @@ fn weighted_sum<G: Partition, Count: M, K: M, P: M>(
         .vector_final()
         .commit_trim::<m![{ G::Head } % 8]>()
         .commit_view(output);
+}
+
+fn softmax_slots<G: Partition, Count: M, D: SlotScalar, L: M, const PACK: usize>(
+    device: &mut Device,
+    logits: &Slots<G, Count, D>,
+    lse: DmTensorViewMut<'_, f32, Chip<G>, G::Cluster, G::Slices, L>,
+) -> (Slots<G, Count, D>, Statistics<G, Count>) {
+    let max: Statistics<G, Count> = device
+        .main
+        .begin(logits.view())
+        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / { PACK }], m![{ G::Keys } % { PACK }]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ Count }, { G::Groups }, { G::Keys } / 4], m![{ G::Keys } % 4]>()
+        .vector_intra_slice_reduce::<G::Key, m![{ Count }, { G::Groups }], m![1 # 4]>(
+            IntraSliceReduceOpF32::Max,
+        )
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .to_vrf(&mut device.sub);
+    let weight = D::commit_weights::<G, Count>(
+        device
+            .main
+            .begin(logits.view())
+            .fetch::<
+                m![{ Count }, { G::Groups }, { G::Keys } / { PACK }],
+                m![{ G::Keys } % { PACK }],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+            .vector_narrow_split::<
+                m![{ Count }, { G::Groups }, { G::Keys } / 4],
+                m![{ G::Keys } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &max))
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_widen_concat::<
+                m![{ Count }, { G::Groups }, { G::Keys } / 8],
+                m![{ G::Keys } % 8],
+            >()
+            .vector_final(),
+    );
+    let sum: Local<G, Count> = device
+        .main
+        .begin(weight.view())
+        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / { PACK }], m![{ G::Keys } % { PACK }]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ Count }, { G::Groups }, { G::Keys } / 4], m![{ G::Keys } % 4]>()
+        .vector_intra_slice_reduce::<G::Key, m![{ Count }, { G::Groups }], m![1 # 4]>(
+            IntraSliceReduceOpF32::Add,
+        )
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(ClipBinaryOpF32::Add, 1e-6f32)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let total = operand::<G, Count>(device, &sum);
+    device
+        .main
+        .begin(sum.view())
+        .fetch::<m![{ Count }, { G::Groups }], m![1 # 8]>()
+        .collect::<m![{ Count }, { G::Groups }], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_unary(FpUnaryOp::Log)
+        .vector_fp_binary(FpBinaryOp::AddF, &max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit_view(lse);
+    (weight, total)
 }
 
 fn operand<G: Partition, Count: M>(

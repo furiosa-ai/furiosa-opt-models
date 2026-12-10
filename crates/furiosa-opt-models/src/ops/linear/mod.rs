@@ -3,8 +3,10 @@
 pub use affine::{Affine, Bias, output, query};
 pub(crate) use affine::{Coefficients, Inputs, Outputs};
 pub(crate) use decode::Matrix;
-pub use experts::Experts;
-pub(crate) use rows::{LiveProjection, Projection};
+pub use experts::{ExpertMap, Experts};
+pub use grouped_moe::MoeGroupMap;
+pub use kernel::ContractionMap;
+pub(crate) use rows::Projection;
 
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -25,10 +27,11 @@ mod decode;
 pub(crate) mod experts;
 pub(crate) mod fp8;
 mod grouped;
+pub mod grouped_moe;
 pub(crate) mod kernel;
 pub mod modulation;
 pub mod nvfp4;
-mod projection;
+pub(crate) mod projection;
 mod quantize;
 pub(crate) mod rows;
 pub(crate) mod split;

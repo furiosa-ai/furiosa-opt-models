@@ -4,6 +4,7 @@
 
 use std::marker::PhantomData;
 
+use crate::schedule::algebra::{Context, Mapping, Transfer};
 use crate::specialize::collective;
 use crate::{
     Op,
@@ -17,6 +18,27 @@ pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled
 
 mod gather;
 pub mod prefix;
+
+/// Payload size at which cross-chip transfers switch from TDMA to PDMA over PCIe (2 MiB).
+pub(crate) const PCIE_THRESHOLD: usize = 2 * 1024 * 1024;
+
+/// Five-level HBM hardware placement of a cross-chip collective tensor.
+pub struct CollectiveMap<Chips, Rows, Width>(PhantomData<(Chips, Rows, Width)>);
+
+impl<Chips: M, Rows: AxisName, Width: AxisName> Mapping for CollectiveMap<Chips, Rows, Width> {
+    type Sequence = m![1];
+    type Chip = Chips;
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![Rows, Width];
+}
+
+const _: () = {
+    assert!(matches!(transfer(PCIE_THRESHOLD - 1), Transfer::Tdma));
+    assert!(matches!(transfer(PCIE_THRESHOLD), Transfer::Pdma));
+    assert!(matches!(context(PCIE_THRESHOLD - 1), Context::Tdma));
+    assert!(matches!(context(PCIE_THRESHOLD), Context::Pdma));
+};
 
 /// Sum chip-local vectors in a fixed pairwise f32 order and replicate the result on every chip.
 #[derive(DeviceSend)]
@@ -311,9 +333,9 @@ type O<const N: usize> = Symbol<Owners<N>>;
 /// Every row's part of the columns on each chip exchanged for every column of the chip's part of
 /// the rows: chip `t` receives rows `t * S..` of each chip's columns, the columns in chip order.
 #[derive(DeviceSend)]
-pub struct Exchange<P>(PhantomData<P>);
+pub struct Exchange<P, Strategy = Whole>(PhantomData<(P, Strategy)>);
 
-impl<P> Default for Exchange<P> {
+impl<P, Strategy> Default for Exchange<P, Strategy> {
     fn default() -> Self {
         Self(PhantomData)
     }
@@ -459,6 +481,18 @@ impl OutputScalar for bf16 {
             .commit_trim::<m![W % 4]>()
             .commit()
     }
+}
+
+pub(crate) const fn transfer(payload_bytes: usize) -> Transfer {
+    if payload_bytes < PCIE_THRESHOLD {
+        Transfer::Tdma
+    } else {
+        Transfer::Pdma
+    }
+}
+
+pub(crate) const fn context(payload_bytes: usize) -> Context {
+    transfer(payload_bytes).context()
 }
 
 #[cfg(test)]
@@ -797,5 +831,25 @@ pub(crate) mod tests {
             axis::Rows<9984>,
         >()
         .await;
+    }
+
+    /// `CollectiveMap` satisfies five-level HBM legality and switches TDMA to PDMA at 2 MiB.
+    #[test]
+    fn collective_mapping_transfer_and_context() {
+        use crate::schedule::algebra::{is_hbm, is_legal_mapping, sram_pages};
+
+        assert_eq!(PCIE_THRESHOLD, 2 * 1024 * 1024);
+        type Map = super::CollectiveMap<ChipMap<4>, Narrow, Width>;
+        assert!(is_legal_mapping::<Map>());
+        assert!(is_hbm::<Map>());
+        assert_eq!(sram_pages::<bf16, Map>(), 0);
+
+        assert_eq!(super::transfer(0), Transfer::Tdma);
+        assert_eq!(super::transfer(PCIE_THRESHOLD - 1), Transfer::Tdma);
+        assert_eq!(super::transfer(PCIE_THRESHOLD), Transfer::Pdma);
+        assert_eq!(super::transfer(PCIE_THRESHOLD * 2), Transfer::Pdma);
+
+        assert_eq!(super::context(PCIE_THRESHOLD - 1), Context::Tdma);
+        assert_eq!(super::context(PCIE_THRESHOLD), Context::Pdma);
     }
 }
