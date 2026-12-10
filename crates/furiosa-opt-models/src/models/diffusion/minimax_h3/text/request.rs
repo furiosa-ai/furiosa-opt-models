@@ -1,187 +1,58 @@
-//! Checked prompt metadata format for the four-chip H3 text encoder.
+//! Checked prompt metadata shared by the streamed layers.
 
 use super::super::packing::DEFAULT_MAX_TEXT;
 use super::{
     self as text,
-    launch::{Cache, Row, Windows},
+    launch::{ChunkRows, KeyPanel, Tokens},
 };
-use crate::models::decoder::attention::Head;
-use crate::ops::{attention::gqa, index::table::BlockIndex};
-use crate::tensor::{cache::Block, memory::alias};
+use crate::tensor::{mapping::Packet, memory::alias};
 use furiosa_opt_std::prelude::*;
-use std::{io, ops::Range};
+use std::io;
 
-/// Checked host image. Alignment is shared by sizing and alias construction; no independent
-/// list of byte offsets can drift from the array dimensions.
 pub struct Prepared {
     image: Vec<u8>,
-    layout: Layout,
-}
-
-pub struct Layout {
-    position: Range<usize>,
-    slot: Range<usize>,
-    blocks: Range<usize>,
-    lengths: Range<usize>,
-    bias: Range<usize>,
-    rest: Range<usize>,
-    token: Range<usize>,
-    stride: usize,
     rows: usize,
-    cache_bytes: usize,
 }
 
-impl Layout {
-    pub fn new(rows: usize, capacity: usize) -> io::Result<Self> {
-        if !(1..=DEFAULT_MAX_TEXT).contains(&capacity) || rows == 0 || rows > capacity {
-            return Err(invalid_tokens());
-        }
-        let mut end = 0_usize;
-        let mut take = |words: usize| {
-            let start = end.next_multiple_of(8);
-            end = start + words * size_of::<i32>();
-            start..end
-        };
-        let position = take(Head::SIZE);
-        let slot = take(1);
-        let blocks = take(Windows::SIZE * BlockIndex::SIZE);
-        let lengths = take(Windows::SIZE);
-        let bias = take(Windows::SIZE * gqa::Cache::SIZE);
-        let rest = take(1);
-        let token = take(1);
-        Ok(Self {
-            position,
-            slot,
-            blocks,
-            lengths,
-            bias,
-            rest,
-            token,
-            stride: end.next_multiple_of(8),
-            rows,
-            cache_bytes: rows.div_ceil(Block::SIZE) * Cache::BLOCK_STRIDE as usize,
-        })
-    }
-
-    /// Bytes per chip for the packed prompt metadata image.
-    pub fn image_bytes(&self) -> usize {
-        self.rows * self.stride
-    }
-
-    /// Bytes per chip for the KV backing storage.
-    pub fn cache_bytes(&self) -> usize {
-        self.cache_bytes
-    }
-
-    /// Interpret uploaded metadata using the same layout used to encode it.
-    pub fn bind_rows(&self, image: &HbmBuffer) -> io::Result<Vec<Row>> {
-        (0..self.rows)
-            .map(|at| {
-                let shifted = |range: &Range<usize>| {
-                    at * self.stride + range.start..at * self.stride + range.end
-                };
-                Ok(Row {
-                    position: alias(image, shifted(&self.position))?,
-                    slot: alias(image, shifted(&self.slot))?,
-                    history: gqa::Read {
-                        blocks: alias(image, shifted(&self.blocks))?,
-                        lengths: alias(image, shifted(&self.lengths))?,
-                        bias: alias(image, shifted(&self.bias))?,
-                        rest: alias(image, shifted(&self.rest))?,
-                    },
-                    token: alias(image, shifted(&self.token))?,
-                })
-            })
-            .collect()
-    }
-}
+const WORD: usize = size_of::<i32>();
+const IDS: usize = Packet::<i32>::SIZE * WORD;
+const BYTES: usize = IDS + ChunkRows::SIZE * WORD;
 
 impl Prepared {
-    /// Count formatted tokens before padding; refuse over-capacity and invalid IDs before any
-    /// allocation on the device. Execution uses the actual count with the one maximum envelope.
+    /// The fixed allocation for prompt metadata, including padding for a full panel.
+    pub const IMAGE_BYTES: usize = BYTES;
+
     pub fn new(tokens: &[i32], capacity: usize) -> io::Result<Self> {
-        let layout = Layout::new(tokens.len(), capacity)?;
-        if tokens
-            .iter()
-            .any(|&id| id < 0 || id as usize >= text::Vocabulary::SIZE)
+        let rows = tokens.len();
+        if !(1..=DEFAULT_MAX_TEXT).contains(&capacity)
+            || !(1..=capacity).contains(&rows)
+            || tokens
+                .iter()
+                .any(|&id| !(0..text::Vocabulary::SIZE as i32).contains(&id))
         {
             return Err(invalid_tokens());
         }
-        let rows = tokens.len();
-        let blocks = rows.div_ceil(Block::SIZE);
-        let mut image = vec![0; rows * layout.stride];
-        for (position, (&id, row)) in tokens
-            .iter()
-            .zip(image.chunks_exact_mut(layout.stride))
-            .enumerate()
-        {
-            let write =
-                |row: &mut [u8], range: Range<usize>, values: &mut dyn Iterator<Item = [u8; 4]>| {
-                    for (word, value) in row[range].chunks_exact_mut(4).zip(values) {
-                        word.copy_from_slice(&value);
-                    }
-                };
-            write(
-                row,
-                layout.position.clone(),
-                &mut std::iter::repeat((position as f32).to_le_bytes()),
-            );
-            write(
-                row,
-                layout.slot.clone(),
-                &mut std::iter::once((position as i32 * Cache::ROW_STRIDE).to_le_bytes()),
-            );
-            write(
-                row,
-                layout.blocks.clone(),
-                &mut (0..Windows::SIZE * BlockIndex::SIZE).map(|at| {
-                    let offset = if at < blocks {
-                        at as i32 * Cache::BLOCK_STRIDE
-                    } else {
-                        0
-                    };
-                    offset.to_le_bytes()
-                }),
-            );
-            write(
-                row,
-                layout.lengths.clone(),
-                &mut (0..Windows::SIZE).map(|window| {
-                    let count = (position + 1)
-                        .saturating_sub(window * gqa::Cache::SIZE)
-                        .min(gqa::Cache::SIZE);
-                    (count.div_ceil(Block::SIZE) as i32).to_le_bytes()
-                }),
-            );
-            write(
-                row,
-                layout.bias.clone(),
-                &mut (0..Windows::SIZE * gqa::Cache::SIZE).map(|at| {
-                    (if at <= position {
-                        0.0_f32
-                    } else {
-                        f32::NEG_INFINITY
-                    })
-                    .to_le_bytes()
-                }),
-            );
-            write(
-                row,
-                layout.rest.clone(),
-                &mut std::iter::once(((position / gqa::Cache::SIZE) as i32).to_le_bytes()),
-            );
-            write(
-                row,
-                layout.token.clone(),
-                &mut std::iter::once(id.to_le_bytes()),
-            );
+        let mut image = vec![0; Self::IMAGE_BYTES];
+        let blocks = rows.div_ceil(KeyPanel::SIZE) as i32;
+        image[..WORD].copy_from_slice(&blocks.to_le_bytes());
+        for (row, &id) in tokens.iter().enumerate() {
+            image[IDS + row * WORD..IDS + (row + 1) * WORD].copy_from_slice(&id.to_le_bytes());
         }
-        Ok(Self { image, layout })
+        Ok(Self { image, rows })
     }
 
-    /// Supply the checked transfer image and its layout to the request owner.
-    pub fn into_parts(self) -> (Layout, Vec<u8>) {
-        (self.layout, self.image)
+    /// Host image to replicate on the selected chips.
+    pub fn image(&self) -> &[u8] {
+        &self.image
+    }
+
+    /// Bind the launch operands after uploading this prompt's image.
+    pub fn bind(self, storage: &HbmBuffer) -> io::Result<(usize, Tokens)> {
+        let tokens = Tokens {
+            blocks: alias(storage, 0..WORD)?,
+            ids: alias(storage, IDS..Self::IMAGE_BYTES)?,
+        };
+        Ok((self.rows, tokens))
     }
 }
 
@@ -195,6 +66,27 @@ fn invalid_tokens() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encodes_panel_count_and_preserves_token_order() {
+        for (rows, panels) in [(1, 1), (128, 1), (129, 2), (DEFAULT_MAX_TEXT, 16)] {
+            let tokens: Vec<i32> = (1..=rows as i32).collect();
+            let prompt = Prepared::new(&tokens, DEFAULT_MAX_TEXT).unwrap();
+            let word = |offset| {
+                i32::from_le_bytes(prompt.image()[offset..offset + WORD].try_into().unwrap())
+            };
+
+            assert_eq!(word(0), panels);
+            for (row, expected) in tokens
+                .iter()
+                .copied()
+                .chain(std::iter::repeat_n(0, DEFAULT_MAX_TEXT - rows))
+                .enumerate()
+            {
+                assert_eq!(word(IDS + row * WORD), expected);
+            }
+        }
+    }
 
     #[test]
     fn validates_formatted_tokens_before_device_allocation() {

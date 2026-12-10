@@ -26,8 +26,10 @@ use crate::tensor::{live::Live, mapping::Rows as Layout};
 use crate::ops::pointwise::multiply::QueryScale;
 use crate::tensor::axis;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
+pub(crate) use normalized_heads::NormalizedHeads;
 
 mod ahead;
+mod normalized_heads;
 
 // The rotation pairs each position with the one a half-head away: `Half` is the half a value is
 // read from, `OutputHalf` the half it is rotated into, `Row` its position within either.

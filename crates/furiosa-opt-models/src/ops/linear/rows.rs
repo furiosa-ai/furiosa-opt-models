@@ -22,6 +22,8 @@ pub(crate) use live::Projection as LiveProjection;
 
 pub(crate) mod grouped;
 mod live;
+pub(crate) mod panels;
+mod swiglu;
 mod tiled;
 
 /// Rows projected by `weight` plus `bias`, block by block, into `Out` rows.
@@ -207,7 +209,7 @@ type Weight<I, O, R, Chips> = DmTensor<
     m![O % ({ Ns<I, O, R> }), I % ({ Ks<I, O, R> })],
 >;
 /// A block's rows, a copy in every output group, in the order `E` the rows arrive in.
-type InDm<I, O, R, Chips, E> = DmTensor<bf16, Chips, Cluster<R>, Slices<I, O, R>, E>;
+pub(crate) type InDm<I, O, R, Chips, E> = DmTensor<bf16, Chips, Cluster<R>, Slices<I, O, R>, E>;
 /// A cluster's rows of a block, row-major.
 type Lines<I, O, R> = m![{ B<R> } % ({ Hr<R> }), I % ({ Ks<I, O, R> })];
 /// A cluster's rows of a block, head-major as heads of `H` features.
@@ -226,9 +228,9 @@ type Register<I, O, R, Chips> = TrfTensor<
     m![I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32, { B<R> } % 32 / 8, I % 4],
 >;
 /// Eight rows of a slice and their kept outputs, in the order `E` the rows leave in.
-type Result<D, I, O, R, Chips, E> = DmTensor<D, Chips, Cluster<R>, Kept<I, O, R>, E>;
+pub(crate) type Result<D, I, O, R, Chips, E> = DmTensor<D, Chips, Cluster<R>, Kept<I, O, R>, E>;
 /// Eight rows of a slice, each with its kept outputs in order.
-type Rows<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> })];
+pub(crate) type Rows<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> })];
 /// The kept outputs of eight rows head by head, each head's rows in order.
 type Heads<I, O, R, H> = m![
     O % ({ Nr<I, O, R> }) / ({ Symbol<H> }),
@@ -438,6 +440,9 @@ where
 
 /// Rows a projection reads: row-major, or head-major as heads of `H` features.
 pub(crate) trait Source<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+    /// Capacity in rows of the backing storage.
+    type Envelope: AxisName;
+
     /// The order a block's rows are written in: the order they arrive in.
     type Order: M;
 
@@ -453,6 +458,7 @@ pub(crate) trait Source<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<I, O, R, Chips>
     for HbmTensor<bf16, Chips, m![R, I]>
 {
+    type Envelope = R;
     type Order = Lines<I, O, R>;
 
     fn to_dm(
@@ -471,6 +477,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<I, O, R, Chips>
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Source<I, O, R, Chips>
     for HbmTensor<bf16, Chips, m![I / ({ Symbol<H> }), R, I % ({ Symbol<H> })]>
 {
+    type Envelope = R;
     type Order = Columns<I, O, R, H>;
 
     fn to_dm(
@@ -691,6 +698,9 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
 
 /// Rows a projection writes: row-major, or head-major as heads of `H` features.
 pub(crate) trait Sink<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+    /// Capacity in rows of the backing storage.
+    type Envelope: AxisName;
+
     /// The order a block's projected rows wait in: the order they leave in.
     type Order: M;
 
@@ -706,6 +716,7 @@ pub(crate) trait Sink<D: MaterializableScalar, I: AxisName, O: AxisName, R: Axis
 impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     Sink<D, I, O, R, Chips> for HbmTensor<D, Chips, m![R, O]>
 {
+    type Envelope = R;
     type Order = Rows<I, O, R>;
 
     fn store(
@@ -738,6 +749,7 @@ where
     Chips: M,
     H: AxisName,
 {
+    type Envelope = R;
     type Order = Heads<I, O, R, H>;
 
     fn store(

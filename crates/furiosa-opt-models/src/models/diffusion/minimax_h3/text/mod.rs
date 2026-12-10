@@ -5,7 +5,7 @@
 //! Every chip holds the embedding, norms and residual rows; projections partition attention
 //! heads and MLP features, and row-parallel outputs sum those parts. Independent layer owners
 //! support the pipeline's shared weight residency without changing the numerical composition.
-//! Callers supply causal positions and each layer's KV cache separately from the weight tree.
+//! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
 
 use super::config::TextEncoder;
 use crate::load::Named;
@@ -13,6 +13,7 @@ use crate::models::decoder::{self, attention::Geometry, form::ShardedAffine};
 use crate::models::vision_language::qwen3_vl;
 use crate::modules::{attention, language::Backbone, transformer};
 use crate::ops::{
+    attention::gqa::causal::Causal,
     embedding,
     normalization::{PerRow, RmsNorm},
     pointwise::{activation::Silu, add::Add},
@@ -48,25 +49,25 @@ pub type Embedding<P = Parallel<4>, X = Hbm> = embedding::Embedding<
     >,
 >;
 
-/// One ordinary pre-norm Qwen3 layer; its state carries its own causal KV cache.
+/// One pre-norm Qwen3 encoder layer over a full prompt.
 pub type Layer<P = Parallel<4>, X = Hbm> =
     transformer::PreNorm<Attention<P, X>, Mlp<P, X>, Norm<Hidden, P, X>, Add>;
 
-/// Separate Q/K/V projections with the checkpoint's independent per-head Q/K gains.
-pub type Attention<P = Parallel<4>, X = Hbm> = attention::Cached<
-    attention::NormalizedQkv<
-        attention::Projection<
-            Named<"q_proj", Heads<QueryWidth, Queries, P, X>>,
-            Named<"k_proj", Heads<KvWidth, KvHeads, P, X>>,
-            Named<"v_proj", Heads<KvWidth, KvHeads, P, X>>,
+/// Separate Q/K/V projections, per-head Q/K gains, rotary positions, and causal self-attention.
+pub type Attention<P = Parallel<4>, X = Hbm> = attention::Full<
+    attention::Positioned<
+        attention::NormalizedQkv<
+            attention::Projection<
+                Named<"q_proj", Heads<QueryWidth, Queries, P, X>>,
+                Named<"k_proj", Heads<KvWidth, KvHeads, P, X>>,
+                Named<"v_proj", Heads<KvWidth, KvHeads, P, X>>,
+            >,
+            Named<"q_norm", PerRow<Norm<Head, P, X>>>,
+            Named<"k_norm", PerRow<Norm<Head, P, X>>>,
         >,
-        Named<"q_norm", PerRow<Norm<Head, P, X>>>,
-        Named<"k_norm", PerRow<Norm<Head, P, X>>>,
+        decoder::Position<Group, bf16, Chips<P>>,
     >,
-    decoder::Position<Group, bf16, Chips<P>>,
-    crate::ops::index::scatter::Scatter,
-    (),
-    decoder::Attend<Group, SCALE, P>,
+    Causal<Chips<P>, launch::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
     Named<"o_proj", decoder::Output<Projections, Hidden, Group, P, X>>,
 >;
 
@@ -102,7 +103,7 @@ type Heads<Width, Count, P, X> = decoder::Heads<
     X,
 >;
 
-/// One-row, full-head rotation and paged causal attention geometry.
+/// Full-head rotation and grouped-query attention geometry.
 pub type Group =
     decoder::Group<KvHeads, Head, Groups, QueryWidth, KvWidth, Head, decoder::attention::Chunks>;
 type Language = qwen3_vl::Size<"32B">;

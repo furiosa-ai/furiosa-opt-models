@@ -16,8 +16,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::{GateUp, Term};
-use crate::ops::vector::Silu as _;
+use super::{GateUp, Term, silu_dm};
 use crate::ops::vector::Zip;
 use crate::tensor::axis::Rows;
 use crate::tensor::live::{BlockPrefix, Live};
@@ -312,21 +311,15 @@ fn multiply<I: AxisName, R: AxisName, U: AxisName, Chips: M>(
     (gate, up): (&Part<I, R, U, Chips>, &Part<I, R, U, Chips>),
     product: &mut Part<I, R, U, Chips>,
 ) {
-    let activated: Part<I, R, U, Chips> = device
-        .main
-        .begin(gate.view())
-        .fetch::<m![I % ({ F<I, R, U> }) / 8], m![I % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![I % ({ F<I, R, U> }) / 8], m![I % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![I % ({ F<I, R, U> }) / 8, I % 8 / 4], m![I % 4]>()
-        .vector_silu()
-        .vector_widen_concat::<m![I % ({ F<I, R, U> }) / 8], m![I % 8]>()
-        .vector_final()
-        .cast::<bf16, m![I % 8 # 16]>()
-        .commit_trim::<m![I % 8]>()
-        .commit();
+    let activated = silu_dm::<
+        I,
+        _,
+        _,
+        _,
+        _,
+        m![I % ({ F<I, R, U> }) / 8],
+        m![I % ({ F<I, R, U> }) / 8, I % 8 / 4],
+    >(device, gate);
     device.main.begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up.view())
         .fetch::<m![I % ({ F<I, R, U> }) / 64, Term, I % 64 / 8], m![I % 8]>()
         .fetch_cast::<f32>()
