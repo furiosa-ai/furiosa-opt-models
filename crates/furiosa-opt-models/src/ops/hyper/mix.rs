@@ -1,0 +1,663 @@
+//! Manifold hyper-connection stream mixing `bf16(sum_s m[s][t] * x_s + post_t * branch)` in FP32.
+
+use super::{
+    ChunkDm, ChunkVrf, MatrixHbm, RowVecHbm, RowsHbm, SiteWeights, SliceWidth, StreamsHbm, Terms,
+    TermsPad, TileCluster, TileHeight, TiledSlice, WAVE_MAX_ROWS, WaveCluster, WaveDm, WaveRows,
+    WaveSlice, WaveVrf,
+};
+use crate::Op;
+use crate::load::Load;
+use crate::tensor::axis::Eight;
+use crate::tensor::live::Live;
+use crate::tensor::memory::residency::Residency;
+use crate::tensor::scalar::Value;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
+
+type WaveTermsDm<Chips, Rows, Streams, Hidden> =
+    WaveDm<bf16, Chips, Rows, m![{ Symbol<Terms<Streams>> }, Hidden]>;
+type WaveFactorsDm<Chips, Rows, Streams, Target> =
+    WaveDm<f32, Chips, Rows, m![{ Symbol<TermsPad<Streams>> }, Target]>;
+type WaveCoeffVrf<Chips, Rows, Streams, Target> =
+    WaveVrf<f32, Chips, Rows, m![{ Symbol<Terms<Streams>> }, Target, 1 # 8]>;
+type WaveOutDm<Chips, Rows, Target, Hidden> = WaveDm<bf16, Chips, Rows, m![Target, Hidden]>;
+
+type ChunkTermsDm<Chips, Rows, Streams, Hidden> = ChunkDm<
+    bf16,
+    Chips,
+    Rows,
+    Hidden,
+    m![{ Symbol<Terms<Streams>> }, Hidden % ({ Symbol<SliceWidth<Hidden>> })],
+>;
+type ChunkFactorsDm<Chips, Rows, Streams, Hidden, Target> =
+    ChunkDm<f32, Chips, Rows, Hidden, m![{ Symbol<TermsPad<Streams>> }, Target]>;
+type ChunkCoeffVrf<Chips, Rows, Streams, Hidden, Target> =
+    ChunkVrf<f32, Chips, Rows, Hidden, m![{ Symbol<Terms<Streams>> }, Target, 1 # 8]>;
+type ChunkOutDm<Chips, Rows, Hidden, Target> =
+    ChunkDm<bf16, Chips, Rows, Hidden, m![Target, Hidden % ({ Symbol<SliceWidth<Hidden>> })]>;
+
+/// Combines `Streams` residual streams and one branch output in FP32 with a single BF16 rounding.
+///
+/// With `Params = ()` (default), takes precomputed [`SiteWeights`] or explicit `(H_res, post)`
+/// tensors. When holding a coefficient leaf such as [`super::Coefficients`], computes per-row
+/// weights from the input streams and applies the update in one [`Op`], connecting directly to
+/// [`crate::modules::residual::HyperMix`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, DeviceSend, Load, Residency)]
+#[residency(children(Params))]
+pub struct ManifoldMix<Streams, Params = ()> {
+    pub params: Params,
+    streams: PhantomData<Streams>,
+}
+
+impl<Streams> ManifoldMix<Streams, ()> {
+    /// Constructs a stateless manifold-mixing leaf over precomputed weights.
+    pub const fn new() -> Self {
+        Self {
+            params: (),
+            streams: PhantomData,
+        }
+    }
+}
+
+impl<Streams> Default for ManifoldMix<Streams, ()> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Streams, Params> ManifoldMix<Streams, Params> {
+    /// Constructs a parameterized manifold-mixing leaf owning `params`.
+    pub const fn with_params(params: Params) -> Self {
+        Self {
+            params,
+            streams: PhantomData,
+        }
+    }
+
+    fn single_wave<Chips: M, Rows: AxisName, Hidden: AxisName, Target: AxisName>(
+        device: &mut Device,
+        streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        branch: &RowsHbm<Chips, Rows, Hidden>,
+        residual: &MatrixHbm<Chips, Rows, Streams, Target>,
+        post: &RowVecHbm<Chips, Rows, Target>,
+    ) -> StreamsHbm<Chips, Rows, Streams, Hidden>
+    where
+        Streams: AxisName,
+    {
+        type Wr<R> = Symbol<WaveRows<R>>;
+        type Tm<S> = Symbol<Terms<S>>;
+        type Tp<S> = Symbol<TermsPad<S>>;
+
+        const {
+            assert!(Target::SIZE == Streams::SIZE);
+            assert!(Hidden::SIZE.is_multiple_of(8));
+        }
+
+        let mut terms: WaveTermsDm<Chips, Rows, Streams, Hidden> = DmTensor::new();
+        streams
+            .view()
+            .tile::<m![Rows / ({ Wr<Rows> })], 1, m![
+                Rows / ({ Wr<Rows> }) = 1 # (Rows / ({ Wr<Rows> })),
+                Rows % ({ Wr<Rows> }),
+                Streams,
+                Hidden
+            ]>(0)
+            .to_dm_view(&mut device.tdma, unsafe {
+                terms.view_mut().reshape::<
+                    Chips,
+                    WaveCluster<Rows>,
+                    WaveSlice<Rows>,
+                    m![Streams # ({ Tm<Streams> }), Hidden],
+                >()
+            });
+        branch
+            .view()
+            .tile::<
+                m![Rows / ({ Wr<Rows> })],
+                1,
+                m![
+                    Rows / ({ Wr<Rows> }) = 1 # (Rows / ({ Wr<Rows> })),
+                    Rows % ({ Wr<Rows> }),
+                    Hidden
+                ],
+            >(0)
+            .to_dm_view(
+                &mut device.tdma,
+                terms.view_mut().tile::<
+                    m![{ Tm<Streams> }],
+                    1,
+                    m![{ Tm<Streams> } = 1 #{!} ({ Tm<Streams> }), Hidden],
+                >(Streams::SIZE),
+            );
+
+        let mut factors: WaveFactorsDm<Chips, Rows, Streams, Target> = DmTensor::new();
+        residual
+            .view()
+            .tile::<m![Rows / ({ Wr<Rows> })], 1, m![
+                Rows / ({ Wr<Rows> }) = 1 # (Rows / ({ Wr<Rows> })),
+                Rows % ({ Wr<Rows> }),
+                Streams,
+                Target
+            ]>(0)
+            .to_dm_view(&mut device.tdma, unsafe {
+                factors.view_mut().reshape::<
+                    Chips,
+                    WaveCluster<Rows>,
+                    WaveSlice<Rows>,
+                    m![Streams # ({ Tp<Streams> }), Target],
+                >()
+            });
+        post.view()
+            .tile::<
+                m![Rows / ({ Wr<Rows> })],
+                1,
+                m![
+                    Rows / ({ Wr<Rows> }) = 1 # (Rows / ({ Wr<Rows> })),
+                    Rows % ({ Wr<Rows> }),
+                    Target
+                ],
+            >(0)
+            .to_dm_view(
+                &mut device.tdma,
+                factors.view_mut().tile::<
+                    m![{ Tp<Streams> }],
+                    1,
+                    m![{ Tp<Streams> } = 1 #{!} ({ Tp<Streams> }), Target],
+                >(Streams::SIZE),
+            );
+
+        let coeff: WaveCoeffVrf<Chips, Rows, Streams, Target> = device
+            .sub
+            .begin(unsafe {
+                factors.view().reshape::<
+                    Chips,
+                    WaveCluster<Rows>,
+                    WaveSlice<Rows>,
+                    m![{ Tm<Streams> } # ({ Tp<Streams> }), Target],
+                >()
+            })
+            .fetch::<m![{ Tm<Streams> }, Target], m![1 # 8]>()
+            .collect::<m![{ Tm<Streams> }, Target], m![1 # 8]>()
+            .to_vrf();
+
+        let next: WaveOutDm<Chips, Rows, Target, Hidden> = device
+            .main
+            .begin(terms.view())
+            .fetch::<m![Target, Hidden / 8, { Tm<Streams> }], m![Hidden % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Target, Hidden / 8, { Tm<Streams> }], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![Target, Hidden / 8, { Tm<Streams> }, Hidden % 8 / 4],
+                m![Hidden % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &coeff)
+            .vector_intra_slice_reduce::<
+                Terms<Streams>,
+                m![Target, Hidden / 8, Hidden % 8 / 4],
+                m![Hidden % 4],
+            >(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Hidden % 8 # 16]>()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit();
+
+        let mut out: StreamsHbm<Chips, Rows, Target, Hidden> = HbmTensor::new();
+        next.view().to_hbm_view(
+            &mut device.tdma,
+            out.view_mut().tile::<m![Rows / ({ Wr<Rows> })], 1, m![
+                Rows / ({ Wr<Rows> }) = 1 #{!} (Rows / ({ Wr<Rows> })),
+                Rows % ({ Wr<Rows> }),
+                Target,
+                Hidden
+            ]>(0),
+        );
+        // SAFETY: `Target::SIZE == Streams::SIZE`.
+        unsafe { out.reshape() }
+    }
+
+    fn tiled<Chips: M, Rows: AxisName, Hidden: AxisName, Target: AxisName>(
+        device: &mut Device,
+        streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        branch: &RowsHbm<Chips, Rows, Hidden>,
+        residual: &MatrixHbm<Chips, Rows, Streams, Target>,
+        post: &RowVecHbm<Chips, Rows, Target>,
+        tiles: usize,
+    ) -> StreamsHbm<Chips, Rows, Streams, Hidden>
+    where
+        Streams: AxisName,
+    {
+        type Th<R> = Symbol<TileHeight<R>>;
+        type Sw<H> = Symbol<SliceWidth<H>>;
+        type Tm<S> = Symbol<Terms<S>>;
+        type Tp<S> = Symbol<TermsPad<S>>;
+
+        const {
+            assert!(Target::SIZE == Streams::SIZE);
+            assert!(Hidden::SIZE.is_multiple_of(8));
+        }
+
+        let mut output: StreamsHbm<Chips, Rows, Target, Hidden> = HbmTensor::new();
+        let sv = streams.view();
+        let bv = branch.view();
+        let rv = residual.view();
+        let pv = post.view();
+
+        for tile in 0..tiles {
+            let mut terms: ChunkTermsDm<Chips, Rows, Streams, Hidden> = DmTensor::new();
+            sv.tile::<m![Rows / ({ Th<Rows> })], 1, m![
+                Rows / ({ Th<Rows> }) = 1 # (Rows / ({ Th<Rows> })),
+                Rows % ({ Th<Rows> }),
+                Streams,
+                Hidden
+            ]>(tile)
+                .to_dm_view(&mut device.tdma, unsafe {
+                    terms.view_mut().reshape::<
+                    Chips,
+                    TileCluster<Rows>,
+                    TiledSlice<Rows, Hidden>,
+                    m![Streams # ({ Tm<Streams> }), Hidden % ({ Sw<Hidden> })],
+                >()
+                });
+            bv.tile::<
+                m![Rows / ({ Th<Rows> })],
+                1,
+                m![
+                    Rows / ({ Th<Rows> }) = 1 # (Rows / ({ Th<Rows> })),
+                    Rows % ({ Th<Rows> }),
+                    Hidden
+                ],
+            >(tile)
+            .to_dm_view(
+                &mut device.tdma,
+                terms.view_mut().tile::<
+                    m![{ Tm<Streams> }],
+                    1,
+                    m![{ Tm<Streams> } = 1 #{!} ({ Tm<Streams> }), Hidden % ({ Sw<Hidden> })],
+                >(Streams::SIZE),
+            );
+
+            let mut factors: ChunkFactorsDm<Chips, Rows, Streams, Hidden, Target> = DmTensor::new();
+            rv.tile::<m![Rows / ({ Th<Rows> })], 1, m![
+                Rows / ({ Th<Rows> }) = 1 # (Rows / ({ Th<Rows> })),
+                Rows % ({ Th<Rows> }),
+                Streams,
+                Target
+            ]>(tile)
+                .to_dm_view(&mut device.tdma, unsafe {
+                    factors.view_mut().reshape::<
+                    Chips,
+                    TileCluster<Rows>,
+                    TiledSlice<Rows, Hidden>,
+                    m![Streams # ({ Tp<Streams> }), Target],
+                >()
+                });
+            pv.tile::<
+                m![Rows / ({ Th<Rows> })],
+                1,
+                m![
+                    Rows / ({ Th<Rows> }) = 1 # (Rows / ({ Th<Rows> })),
+                    Rows % ({ Th<Rows> }),
+                    Target
+                ],
+            >(tile)
+            .to_dm_view(
+                &mut device.tdma,
+                factors.view_mut().tile::<
+                    m![{ Tp<Streams> }],
+                    1,
+                    m![{ Tp<Streams> } = 1 #{!} ({ Tp<Streams> }), Target],
+                >(Streams::SIZE),
+            );
+
+            let coeff: ChunkCoeffVrf<Chips, Rows, Streams, Hidden, Target> = device
+                .sub
+                .begin(unsafe {
+                    factors.view().reshape::<
+                        Chips,
+                        TileCluster<Rows>,
+                        TiledSlice<Rows, Hidden>,
+                        m![{ Tm<Streams> } # ({ Tp<Streams> }), Target],
+                    >()
+                })
+                .fetch::<m![{ Tm<Streams> }, Target], m![1 # 8]>()
+                .collect::<m![{ Tm<Streams> }, Target], m![1 # 8]>()
+                .to_vrf();
+
+            let next: ChunkOutDm<Chips, Rows, Hidden, Target> = device
+                .main
+                .begin(terms.view())
+                .fetch::<m![Target, Hidden % ({ Sw<Hidden> }) / 8, { Tm<Streams> }], m![Hidden % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Target, Hidden % ({ Sw<Hidden> }) / 8, { Tm<Streams> }], m![Hidden % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![Target, Hidden % ({ Sw<Hidden> }) / 8, { Tm<Streams> }, Hidden % 8 / 4],
+                    m![Hidden % 4],
+                >()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &coeff)
+                .vector_intra_slice_reduce::<
+                    Terms<Streams>,
+                    m![Target, Hidden % ({ Sw<Hidden> }) / 8, Hidden % 8 / 4],
+                    m![Hidden % 4],
+                >(IntraSliceReduceOpF32::Add)
+                .vector_widen_concat::<m![Target, Hidden % ({ Sw<Hidden> }) / 8], m![Hidden % 8]>()
+                .vector_final()
+                .cast::<bf16, m![Hidden % 8 # 16]>()
+                .commit_trim::<m![Hidden % 8]>()
+                .commit();
+
+            next.view().to_hbm_view(
+                &mut device.tdma,
+                output.view_mut().tile::<m![Rows / ({ Th<Rows> })], 1, m![
+                    Rows / ({ Th<Rows> }) = 1 #{!} (Rows / ({ Th<Rows> })),
+                    Rows % ({ Th<Rows> }),
+                    Target,
+                    Hidden
+                ]>(tile),
+            );
+        }
+
+        // SAFETY: `Target::SIZE == Streams::SIZE`.
+        unsafe { output.reshape() }
+    }
+
+    fn apply<Chips: M, Rows: AxisName, Hidden: AxisName, Target: AxisName>(
+        device: &mut Device,
+        streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        branch: &RowsHbm<Chips, Rows, Hidden>,
+        residual: &MatrixHbm<Chips, Rows, Streams, Target>,
+        post: &RowVecHbm<Chips, Rows, Target>,
+        tiles: usize,
+    ) -> StreamsHbm<Chips, Rows, Streams, Hidden>
+    where
+        Streams: AxisName,
+    {
+        if const { Rows::SIZE <= WAVE_MAX_ROWS } {
+            Self::single_wave(device, streams, branch, residual, post)
+        } else {
+            Self::tiled(device, streams, branch, residual, post, tiles)
+        }
+    }
+}
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Target: AxisName>
+    Op<(
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &RowsHbm<Chips, Rows, Hidden>,
+        &MatrixHbm<Chips, Rows, Streams, Target>,
+        &RowVecHbm<Chips, Rows, Target>,
+    )> for ManifoldMix<Streams, ()>
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, branch, residual, post): (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &MatrixHbm<Chips, Rows, Streams, Target>,
+            &RowVecHbm<Chips, Rows, Target>,
+        ),
+    ) -> Self::Output {
+        let tiles = const { Rows::SIZE / TileHeight::<Rows>::SIZE };
+        Self::apply(device, streams, branch, residual, post, tiles)
+    }
+}
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
+    Op<(
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &RowsHbm<Chips, Rows, Hidden>,
+        &SiteWeights<Chips, Rows, Streams>,
+    )> for ManifoldMix<Streams, ()>
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, branch, weights): (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+        ),
+    ) -> Self::Output {
+        let tiles = const { Rows::SIZE / TileHeight::<Rows>::SIZE };
+        Self::apply(
+            device,
+            streams,
+            branch,
+            &weights.residual,
+            &weights.post,
+            tiles,
+        )
+    }
+}
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
+    Op<(
+        &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+        &RowsHbm<Chips, Rows, Hidden>,
+        &SiteWeights<Chips, Rows, Streams>,
+    )> for ManifoldMix<Streams, ()>
+{
+    type Output = Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, branch, weights): (
+            &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+        ),
+    ) -> Self::Output {
+        let tiles = streams.count::<TileHeight<Rows>>();
+        streams.with(Self::apply(
+            device,
+            streams.value(),
+            branch,
+            &weights.residual,
+            &weights.post,
+            tiles,
+        ))
+    }
+}
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
+    Op<(
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &RowsHbm<Chips, Rows, Hidden>,
+        &SiteWeights<Chips, Rows, Streams>,
+        &Value<Chips>,
+    )> for ManifoldMix<Streams, ()>
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, branch, weights, count): (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
+        Self::apply(
+            device,
+            streams,
+            branch,
+            &weights.residual,
+            &weights.post,
+            tiles,
+        )
+    }
+}
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
+    Op<(
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &RowsHbm<Chips, Rows, Hidden>,
+    )> for ManifoldMix<Streams, Params>
+where
+    Params: for<'x> Op<
+            &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
+            Output = SiteWeights<Chips, Rows, Streams>,
+        >,
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, branch): (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+        ),
+    ) -> Self::Output {
+        let weights = self.params.forward(&mut *device, streams);
+        let tiles = const { Rows::SIZE / TileHeight::<Rows>::SIZE };
+        Self::apply(
+            device,
+            streams,
+            branch,
+            &weights.residual,
+            &weights.post,
+            tiles,
+        )
+    }
+}
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
+    Op<(
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &(
+            RowsHbm<Chips, Rows, Hidden>,
+            SiteWeights<Chips, Rows, Streams>,
+        ),
+    )> for ManifoldMix<Streams, Params>
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, (branch, weights)): (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &(
+                RowsHbm<Chips, Rows, Hidden>,
+                SiteWeights<Chips, Rows, Streams>,
+            ),
+        ),
+    ) -> Self::Output {
+        let tiles = const { Rows::SIZE / TileHeight::<Rows>::SIZE };
+        Self::apply(
+            device,
+            streams,
+            branch,
+            &weights.residual,
+            &weights.post,
+            tiles,
+        )
+    }
+}
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
+    Op<(
+        &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+        &Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
+    )> for ManifoldMix<Streams, Params>
+where
+    Params: for<'x> Op<
+            &'x Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            Output = Live<SiteWeights<Chips, Rows, Streams>, Rows>,
+        >,
+{
+    type Output = Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, branch): (
+            &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            &Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
+        ),
+    ) -> Self::Output {
+        let weights = self.params.forward(&mut *device, streams);
+        let tiles = streams.count::<TileHeight<Rows>>();
+        streams.with(Self::apply(
+            device,
+            streams.value(),
+            branch.value(),
+            &weights.value().residual,
+            &weights.value().post,
+            tiles,
+        ))
+    }
+}
+
+/// Collapses `Streams` into one branch input using a learned weight projection (`HeadWeights` or
+/// `Coefficients`), pairing naturally with [`ManifoldMix`] inside [`crate::modules::residual::HyperMix`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, DeviceSend, Load, Residency)]
+#[residency(children(Weights))]
+pub struct WeightedCollapse<Streams, Weights> {
+    pub weights: Weights,
+    streams: PhantomData<Streams>,
+}
+
+impl<Streams, Weights> WeightedCollapse<Streams, Weights> {
+    /// Constructs a collapse leaf that computes per-row collapse weights via `weights`.
+    pub const fn new(weights: Weights) -> Self {
+        Self {
+            weights,
+            streams: PhantomData,
+        }
+    }
+}
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName, Weights>
+    Op<&StreamsHbm<Chips, Rows, Streams, Hidden>> for WeightedCollapse<Streams, Weights>
+where
+    Weights: for<'x> Op<
+            &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
+            Output = RowVecHbm<Chips, Rows, WeightPad>,
+        >,
+{
+    type Output = RowsHbm<Chips, Rows, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
+    ) -> Self::Output {
+        let pre = self.weights.forward(&mut *device, streams);
+        super::StreamCollapse::<Streams>::new().forward(device, (streams, &pre))
+    }
+}
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Weights>
+    Op<&Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>> for WeightedCollapse<Streams, Weights>
+where
+    Weights: for<'x> Op<
+            &'x Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            Output = Live<RowVecHbm<Chips, Rows, Eight>, Rows>,
+        >,
+{
+    type Output = Live<RowsHbm<Chips, Rows, Hidden>, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        streams: &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+    ) -> Self::Output {
+        let pre = self.weights.forward(&mut *device, streams);
+        super::StreamCollapse::<Streams>::new().forward(device, (streams, pre.value()))
+    }
+}

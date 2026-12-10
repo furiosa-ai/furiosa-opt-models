@@ -7,6 +7,7 @@ pub mod pointwise;
 pub(crate) mod vector;
 
 // Projection and normalization.
+pub mod hyper;
 pub mod linear;
 pub mod normalization;
 pub mod swiglu;
