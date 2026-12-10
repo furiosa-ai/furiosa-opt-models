@@ -1,6 +1,9 @@
 //! Bucket-free grouped mixture-of-experts combinator over [`Module`], [`Mapping`], and [`Method`].
 
-pub use stacked::StackedSwiGlu;
+pub use stacked::{
+    StackedFp8, StackedSwiGlu, pack_down_fp8, pack_down_scales, pack_gate_up_fp8,
+    pack_gate_up_scales,
+};
 pub use swiglu::{ExpertProj, GroupedSwiGlu};
 
 use crate::Module;
