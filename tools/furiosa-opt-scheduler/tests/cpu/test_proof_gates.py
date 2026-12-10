@@ -875,6 +875,20 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             base_us=float(params.get("base_us", 0.0)),
         )
         return tp.hoisted_us if bool(params.get("hoist_shuffles", True)) else tp.interleaved_us
+    if law == "sub_dm_bandwidth_guard":
+        return vl.SubDmBandwidthGuard(
+            compute_a_us=float(params["compute_a_us"]),
+            compute_b_us=float(params["compute_b_us"]),
+            main_fill_us=float(params.get("main_fill_us", 0.70)),
+            sub_fill_us=float(params.get("sub_fill_us", 2.33)),
+            register_on_sub=bool(params.get("register_on_sub", False)),
+            score_on_sub=bool(params.get("score_on_sub", True)),
+            concurrent_dma_active=bool(params.get("concurrent_dma_active", True)),
+            carried_trf_hole_reuse=bool(params.get("carried_trf_hole_reuse", True)),
+            carried_wait_us=float(params.get("carried_wait_us", 2.20)),
+            trips=int(params.get("trips", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).cost(m)
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -1059,7 +1073,7 @@ def test_calibration_corpus() -> None:
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 68
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 69
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

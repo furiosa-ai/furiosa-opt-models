@@ -149,6 +149,8 @@ from .tile_laws import (
 from .vpu_laws import (
     StoTrfArbitration as StoTrfArbitration,
     SubBroadcast01Fill as SubBroadcast01Fill,
+    SubDmBandwidthGuard as SubDmBandwidthGuard,
+    SubDmBandwidthGuardCost as SubDmBandwidthGuardCost,
     TailHeadAccounting as TailHeadAccounting,
     VpuNarrowReduce as VpuNarrowReduce,
 )

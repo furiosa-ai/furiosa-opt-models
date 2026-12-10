@@ -241,3 +241,70 @@ def test_runtime_branch_guarded_microbatch_program_enforces_sync_drain() -> None
     assert sol_u.verdict.verified and sol_g.verdict.verified and iv_g.verified
     assert sol_g.lower_bound_us > sol_u.lower_bound_us
     assert sol_g.upper_bound_us > sol_u.upper_bound_us
+
+
+def test_sub_dm_bandwidth_guard_register_sub_vs_loadscore_sub_red_to_green() -> None:
+    """RegisterSub under active DMAs hits the DM-bandwidth guard while LoadScoreSub hides 100%."""
+    m = Machine(chips=1)
+    iv = m.interval_pair()
+    red = ratchet.Pair(
+        "sub_bw_red",
+        ratchet.Arm("register_main_loadscore_sub", 35.85, 35.85),
+        ratchet.Arm("register_sub_loadscore_sub", 37.48, 35.15),
+        noise=0.2,
+    )
+    assert red.status() == ratchet.RankStatus.FLIPPED
+
+    opt = laws.SubDmBandwidthGuard(
+        compute_a_us=16.94,
+        compute_b_us=18.21,
+        register_on_sub=False,
+        score_on_sub=True,
+        concurrent_dma_active=True,
+        carried_trf_hole_reuse=True,
+    ).evaluate(m)
+    reg_sub = laws.SubDmBandwidthGuard(
+        compute_a_us=16.94,
+        compute_b_us=18.21,
+        register_on_sub=True,
+        score_on_sub=True,
+        concurrent_dma_active=True,
+        carried_trf_hole_reuse=True,
+    ).evaluate(m)
+    pinned = laws.SubDmBandwidthGuard(
+        compute_a_us=16.94,
+        compute_b_us=18.21,
+        register_on_sub=False,
+        score_on_sub=True,
+        concurrent_dma_active=True,
+        carried_trf_hole_reuse=False,
+    ).evaluate(m)
+    main_base = laws.SubDmBandwidthGuard(
+        compute_a_us=16.94,
+        compute_b_us=18.21,
+        register_on_sub=False,
+        score_on_sub=False,
+        concurrent_dma_active=True,
+        carried_trf_hole_reuse=True,
+    ).evaluate(m)
+
+    assert not opt.bandwidth_guarded
+    assert opt.register_exposed_us == pytest.approx(0.70)
+    assert opt.score_exposed_us == pytest.approx(0.0)
+    assert opt.trip_us == pytest.approx(35.85)
+    assert opt.tu_utilization == pytest.approx(35.15 / 35.85)
+    assert reg_sub.bandwidth_guarded and reg_sub.register_exposed_us == pytest.approx(2.33)
+    assert reg_sub.trip_us == pytest.approx(37.48)
+    assert pinned.score_exposed_us == pytest.approx(2.20)
+    assert opt.trip_us < main_base.trip_us < reg_sub.trip_us < pinned.trip_us
+
+    green = ratchet.Pair(
+        "sub_bw_green",
+        ratchet.Arm("register_main_loadscore_sub", 35.85, opt.trip_us),
+        ratchet.Arm("register_sub_loadscore_sub", 37.48, reg_sub.trip_us),
+        noise=0.2,
+    )
+    assert green.status() == ratchet.RankStatus.OK
+
+    law = laws.SubDmBandwidthGuard(compute_a_us=16.94, compute_b_us=18.21, register_on_sub=True)
+    assert law.cost(iv.lo) <= law.cost(m) <= law.cost(iv.hi)

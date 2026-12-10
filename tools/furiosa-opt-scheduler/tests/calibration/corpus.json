@@ -2877,6 +2877,35 @@
         }
       },
       "noise": 2.0
+    },
+    {
+      "id": "sub_loadscore_carried_hole_beats_register_sub_dm_bandwidth_guard",
+      "law": "sub_dm_bandwidth_guard",
+      "win": {
+        "tag": "register_main_loadscore_sub_carried_hole",
+        "silicon": 35.85,
+        "params": {
+          "compute_a_us": 16.94,
+          "compute_b_us": 18.21,
+          "register_on_sub": false,
+          "score_on_sub": true,
+          "concurrent_dma_active": true,
+          "carried_trf_hole_reuse": true
+        }
+      },
+      "lose": {
+        "tag": "register_sub_dm_bw_guard_and_pinned_hole",
+        "silicon": 39.68,
+        "params": {
+          "compute_a_us": 16.94,
+          "compute_b_us": 18.21,
+          "register_on_sub": true,
+          "score_on_sub": true,
+          "concurrent_dma_active": true,
+          "carried_trf_hole_reuse": false
+        }
+      },
+      "noise": 0.2
     }
   ]
 }

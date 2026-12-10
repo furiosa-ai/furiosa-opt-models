@@ -177,3 +177,71 @@ class SubBroadcast01Fill:
 
     def cost(self, m: Machine) -> float:
         return self.evaluate(m).total_us
+
+
+@dataclass(frozen=True, slots=True)
+class SubDmBandwidthGuardCost:
+    """Steady-trip exposure and TU utilization under the Sub DM-bandwidth starvation guard."""
+
+    bandwidth_guarded: bool
+    register_exposed_us: float
+    score_exposed_us: float
+    trip_us: float
+    tu_utilization: float
+    total_us: float
+
+
+@dataclass(frozen=True, slots=True)
+class SubDmBandwidthGuard:
+    """Price Sub-context TRF fills under concurrent Main + DMA DM-bandwidth starvation guard."""
+
+    compute_a_us: float
+    compute_b_us: float
+    main_fill_us: float = 0.70
+    sub_fill_us: float = 2.33
+    register_on_sub: bool = False
+    score_on_sub: bool = True
+    concurrent_dma_active: bool = True
+    carried_trf_hole_reuse: bool = True
+    carried_wait_us: float = 2.20
+    trips: int = 1
+    base_us: float = 0.0
+
+    def __post_init__(self) -> None:
+        require_nonneg(
+            self.compute_a_us,
+            self.compute_b_us,
+            self.main_fill_us,
+            self.sub_fill_us,
+            self.carried_wait_us,
+            self.trips - 1,
+            self.base_us,
+        )
+
+    def evaluate(self, m: Machine) -> SubDmBandwidthGuardCost:
+        """Serialize RegisterSub under concurrent DMA while hiding LoadScoreSub on carried hole."""
+        scale = 4.0 / m.main_values_ns
+        bw_guarded = self.register_on_sub and self.concurrent_dma_active
+        reg_exp = (
+            self.sub_fill_us if bw_guarded else (0.0 if self.register_on_sub else self.main_fill_us)
+        ) * scale
+        if self.score_on_sub:
+            score_exp = (
+                0.0 if self.carried_trf_hole_reuse else min(self.sub_fill_us, self.carried_wait_us)
+            ) * scale
+        else:
+            score_exp = self.main_fill_us * scale
+        tu_us = (self.compute_a_us + self.compute_b_us) * scale
+        trip_us = tu_us + reg_exp + score_exp
+        util = tu_us / trip_us if trip_us > 0.0 else 0.0
+        return SubDmBandwidthGuardCost(
+            bandwidth_guarded=bw_guarded,
+            register_exposed_us=reg_exp,
+            score_exposed_us=score_exp,
+            trip_us=trip_us,
+            tu_utilization=util,
+            total_us=self.base_us + self.trips * trip_us,
+        )
+
+    def cost(self, m: Machine) -> float:
+        return self.evaluate(m).total_us
