@@ -272,3 +272,57 @@ def test_sp_microbatch() -> None:
         SearchSpec(microbatch_factor=3)
     with pytest.raises(ValueError, match="time_limit_s"):
         SearchSpec(time_limit_s=0.0)
+
+
+def test_share_moe_weights_preserves_cross_microbatch_causality() -> None:
+    """Full-m shared-weight MoE ops must depend causally on every microbatch's pre-MoE ops."""
+    from furiosa_opt_scheduler.ir.dag import DagPoset
+    from furiosa_opt_scheduler.search.proof.replay import replay_program_primal
+
+    prog = build_fold_layer(256)
+    mb = microbatch_program(prog, 2, share_moe_weights=True)
+    fold = mb.nodes[0]
+    assert isinstance(fold, Fold)
+    ops = [n for n in fold.body if isinstance(n, Op)]
+    idx_by_name = {o.name: i for i, o in enumerate(ops)}
+    dag = DagPoset.from_ops(ops)
+
+    pre_moe = [o for o in ops if o.name.startswith(("norm.", "down.", "up.", "mix."))]
+    full_moe = [
+        o for o in ops if o.role == OpRole.PROJ and o.shape is not None and o.shape.groups > 1
+    ]
+    assert len(pre_moe) == 8 and len(full_moe) == 4
+    for moe_op in full_moe:
+        assert moe_op.shape is not None and moe_op.shape.m == 32
+        anc = dag.ancestors(idx_by_name[moe_op.name])
+        for pre in pre_moe:
+            assert idx_by_name[pre.name] < idx_by_name[moe_op.name]
+            assert idx_by_name[pre.name] in anc
+
+    m4 = Machine(chips=4)
+    spec = SearchSpec(machine=m4, chips=4, microbatch_factor=2, share_moe_weights=True)
+    sol = solve(prog, spec)
+    iv = prove_interval_bounds(prog, sol, spec)
+    assert sol.verdict.verified and iv.verified
+    joins = [o for o in ops if o.op_type == "mb_join"]
+    assert len(joins) == 1 and joins[0].name in sol.chosen
+    pack = populate_all(mb, m4, chips=4)
+    rep = replay_program_primal(
+        mb,
+        sol.chosen,
+        pack.raw,
+        m4,
+        op_order=sol.certificate.op_order,
+        edge_bridges=sol.certificate.edge_bridges,
+    )
+    assert rep.timeline is not None and not rep.errors
+    assert rep.timeline.makespan_us == pytest.approx(sol.upper_bound_us, rel=1e-4)
+
+    mb_unshared = microbatch_program(prog, 2, share_moe_weights=False)
+    unshared_moe = [
+        o
+        for o in mb_unshared.all_ops()
+        if o.role == OpRole.PROJ and o.shape is not None and o.shape.groups > 1
+    ]
+    assert all(o.shape is not None and o.shape.m == 16 for o in unshared_moe)
+    assert not any(o.op_type == "mb_join" for o in mb_unshared.all_ops())

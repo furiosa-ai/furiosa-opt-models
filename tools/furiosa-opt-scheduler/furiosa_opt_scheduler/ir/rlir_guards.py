@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -240,12 +240,20 @@ def static_trip(detail: str) -> float:
     return float(int(m.group(1))) if m and int(m.group(1)) > 0 else 1.0
 
 
-def loop_trip_map(commands: Sequence[RlirCommand], *, has_overrides: bool) -> dict[str, float]:
+def loop_trip_map(
+    commands: Sequence[RlirCommand],
+    *,
+    has_overrides: bool,
+    overrides: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    ov = overrides or {}
     loops: dict[str, float] = {}
     for c in commands:
         if c.kind.lower() != "loop":
             continue
-        if c.static_trips is not None:
+        if c.path in ov:
+            tr = ov[c.path]
+        elif c.static_trips is not None:
             tr = c.static_trips
         elif "dynamic_limit: Some" in c.detail:
             tr = 1.0
@@ -253,7 +261,7 @@ def loop_trip_map(commands: Sequence[RlirCommand], *, has_overrides: bool) -> di
             tr = static_trip(c.detail)
         else:
             tr = 1.0
-        if tr > 1.0:
+        if tr != 1.0:
             loops[f"{c.path}/"] = tr
     if not loops:
         return {c.path: 1.0 for c in commands}

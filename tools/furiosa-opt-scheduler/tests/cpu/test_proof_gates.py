@@ -34,6 +34,7 @@ from furiosa_opt_scheduler.ir.program import (
     TensorSpec,
 )
 from furiosa_opt_scheduler.machine import (
+    dispatch_laws as dlaws,
     engine_laws as el,
     fifo_laws as fl,
     kernel_laws as kl,
@@ -420,6 +421,60 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 static_us=float(params.get("static_us", 0.0)),
             ),
         )
+    if law == "broadcast4_pdma":
+        return eval_interval(
+            m,
+            lambda x: dlaws.broadcast4_pdma_us(
+                x, int(params["tx_bytes"]), static_us=float(params.get("static_us", 0.0))
+            ),
+        )
+    if law == "broadcast4_tdma":
+        return eval_interval(
+            m,
+            lambda x: dlaws.broadcast4_tdma_us(
+                x, int(params["tx_bytes"]), static_us=float(params.get("static_us", 0.0))
+            ),
+        )
+    if law == "cluster_broadcast_hbm_read":
+        return eval_interval(
+            m,
+            lambda x: dlaws.cluster_broadcast_hbm_read_us(
+                x,
+                int(params["per_cluster_bytes"]),
+                int(params.get("cluster_broadcast", 2)),
+                aligned_256b=bool(params.get("aligned_256b", True)),
+                static_us=float(params.get("static_us", 0.0)),
+            ),
+        )
+    if law == "unpacked_fp8_block_expert":
+        return eval_interval(
+            m,
+            lambda x: (
+                dlaws.unpacked_fp8_block_expert_us(
+                    x,
+                    int(params["hidden"]),
+                    int(params["inter"]),
+                    active_experts=int(params.get("active_experts", 1)),
+                    rows_per_expert=int(params.get("rows_per_expert", 1)),
+                    packed=bool(params.get("packed", False)),
+                    per_expert_bytes=int(params["per_expert_bytes"])
+                    if "per_expert_bytes" in params
+                    else None,
+                ).total_us
+            ),
+        )
+    if law == "dynamic_loop_tospm":
+        return eval_interval(
+            m,
+            lambda x: (
+                dlaws.dynamic_loop_tospm_us(
+                    x,
+                    int(params["outer_trips"]),
+                    int(params["inner_trips"]),
+                    us_per_iter=float(params.get("us_per_iter", 3.70)),
+                ).total_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -713,7 +768,53 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         return eval_interval(m, lambda x: _eval_contiguous_dma_ve_chain(x, params))
     if law == "fp8_packets_burstdm_overlap_block":
         return eval_interval(m, lambda x: _eval_fp8_packets_overlap_block(x, params))
+    if law == "cluster_prefix_lockstep":
+        return eval_interval(m, lambda x: _eval_cluster_prefix_lockstep(x, params))
+    if law == "grouped_bcast2c_layer_window":
+        return eval_interval(m, lambda x: _eval_grouped_bcast2c_layer_window(x, params))
+    if law == "hybrid_dynamic_dispatch_window":
+        return eval_interval(m, lambda x: _eval_hybrid_dynamic_dispatch_window(x, params))
     raise AssertionError(f"unknown window law: {law}")
+
+
+def _eval_cluster_prefix_lockstep(x: Machine, params: Mapping[str, Any]) -> float:
+    return dlaws.cluster_prefix_lockstep_us(
+        x,
+        [float(v) for v in params["group_live_us"]],
+        per_cluster_prefix=bool(params.get("per_cluster_prefix", False)),
+        repacked_groups=bool(params.get("repacked_groups", False)),
+        fixed_main_us=float(params.get("fixed_main_us", 0.0)),
+        idle_us=float(params.get("idle_us", 0.0)),
+        layers=int(params.get("layers", 1)),
+    ).total_us
+
+
+def _eval_grouped_bcast2c_layer_window(x: Machine, params: Mapping[str, Any]) -> float:
+    aligned = bool(params.get("aligned_256b", True))
+    wt = sum(
+        dlaws.cluster_broadcast_hbm_read_us(x, int(b), 2, aligned_256b=aligned)
+        for b in params["wt_bytes"]
+    )
+    aux = float(params["compute_and_aux_us"]) * ((16_000_000.0 / 0.97) / x.macs_per_pe_us)
+    return wt + aux
+
+
+def _eval_hybrid_dynamic_dispatch_window(x: Machine, params: Mapping[str, Any]) -> float:
+    env = float(params["envelope_us"]) * (x.sync_us / 0.75)
+    exp = dlaws.unpacked_fp8_block_expert_us(
+        x,
+        int(params["hidden"]),
+        int(params["inter"]),
+        active_experts=int(params["active_experts"]),
+        per_expert_bytes=int(params["per_expert_bytes"]) if "per_expert_bytes" in params else None,
+    ).total_us
+    lp = dlaws.dynamic_loop_tospm_us(
+        x,
+        int(params.get("outer_trips", 0)),
+        int(params.get("inner_trips", 0)),
+        us_per_iter=float(params.get("us_per_iter", 3.70)),
+    ).total_us
+    return env + exp + lp
 
 
 def _eval_decoder_contraction_block(x: Machine, params: Mapping[str, Any]) -> float:
@@ -1365,6 +1466,40 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
         return _eval_contiguous_dma_ve_chain(m, params)
     if law == "fp8_packets_burstdm_overlap_block":
         return _eval_fp8_packets_overlap_block(m, params)
+    if law == "broadcast4_tdma_drain_order":
+        return dlaws.broadcast4_tdma_drain_order_us(
+            m,
+            int(params["pdma_tx_bytes"]),
+            int(params["tdma_tx_bytes"]),
+            float(params["local_work_us"]),
+            tdma_before_local=bool(params.get("tdma_before_local", False)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "pipelined_pdma_tdma_bubble":
+        return dlaws.pipelined_pdma_tdma_bubble_us(
+            m,
+            float(params["wave0_pdma_us"]),
+            float(params["wave1_pdma_us"]),
+            float(params["prep_p1_us"]),
+            intervening_tdma_us=float(params.get("intervening_tdma_us", 0.0)),
+            post_serial_tdma_us=float(params.get("post_serial_tdma_us", 0.0)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "collective_branch_lowering":
+        return dlaws.collective_branch_lowering_us(
+            m,
+            zero_trip_bcast_loops=int(params.get("zero_trip_bcast_loops", 0)),
+            overlapping_bcast_branches=int(params.get("overlapping_bcast_branches", 0)),
+            fine_tile_splits=int(params.get("fine_tile_splits", 0)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        )
+    if law == "grouped_bcast2c_layer_window":
+        return _eval_grouped_bcast2c_layer_window(m, params)
+    if law == "hybrid_dynamic_dispatch_window":
+        return _eval_hybrid_dynamic_dispatch_window(m, params)
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -1544,12 +1679,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 62 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 44
+    assert len(spans) == 70 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 49
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 89
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 97
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

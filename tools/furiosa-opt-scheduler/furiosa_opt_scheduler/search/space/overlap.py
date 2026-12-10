@@ -20,6 +20,7 @@ from ...ir.program import (
 from .sp_transform import (
     half_spec,
     sequence_parallel_program as sequence_parallel_program,
+    split_weight_spec as split_weight_spec,
     tensor_rows,
 )
 
@@ -28,18 +29,17 @@ class MicrobatchClone(NamedTuple):
     ops: list[Op]
     carry_in: list[int]
     carry_out: list[int]
+    vmap: dict[int, int]
 
 
-def split_weight_spec(ts: TensorSpec, new_g: int, old_g: int) -> TensorSpec:
-    if old_g <= 0 or new_g == old_g:
-        return ts
-    frac = new_g / old_g
-    axes = dict(ts.axes.items())
-    if "G" in axes:
-        axes["G"] = new_g
-    nb = max(1, round(ts.nbytes * frac)) if ts.nbytes > 0 else ts.nbytes
-    wb = max(1, round(ts.weight_bytes * frac)) if ts.weight_bytes > 0 else ts.weight_bytes
-    return replace(ts, axes=FrozenMapping(axes), nbytes=nb, weight_bytes=wb)
+def is_shared_moe(op: Op) -> bool:
+    return op.role == OpRole.PROJ and op.shape is not None and op.shape.groups >= 2
+
+
+def next_vid(nxt_vid: list[int]) -> int:
+    vid = nxt_vid[0]
+    nxt_vid[0] = vid + 1
+    return vid
 
 
 def clone_microbatch(
@@ -56,8 +56,7 @@ def clone_microbatch(
     vmap: dict[int, int] = {}
     c_ins: list[int] = []
     for cv in carry_in:
-        nv = nxt_vid[0]
-        nxt_vid[0] += 1
+        nv = next_vid(nxt_vid)
         if cv in tensors:
             tensors[nv] = half_spec(tensors[cv])
         vmap[cv] = nv
@@ -65,11 +64,12 @@ def clone_microbatch(
     out_ops: list[Op] = []
     for o in ops:
         sh = o.shape
-        is_moe = o.role == OpRole.PROJ and sh is not None and sh.groups > 1
+        is_moe = is_shared_moe(o)
         g_old = sh.groups if (is_moe and sh is not None) else 1
+        g_half = math.ceil(g_old / 2)
         g_new = (
-            (math.ceil(g_old / 2) if half_idx == 0 else max(1, g_old - math.ceil(g_old / 2)))
-            if (is_moe and share_moe_weights and g_old >= 2)
+            (g_half if half_idx == 0 else max(1, g_old - g_half))
+            if (is_moe and share_moe_weights)
             else g_old
         )
         ins: list[int] = []
@@ -77,15 +77,13 @@ def clone_microbatch(
             if v in vmap:
                 ins.append(vmap[v])
             elif v in internal:
-                nv = nxt_vid[0]
-                nxt_vid[0] += 1
+                nv = next_vid(nxt_vid)
                 if v in tensors:
                     tensors[nv] = half_spec(tensors[v])
                 vmap[v] = nv
                 ins.append(nv)
             elif is_moe and share_moe_weights and idx == 1 and v in tensors:
-                wv = nxt_vid[0]
-                nxt_vid[0] += 1
+                wv = next_vid(nxt_vid)
                 tensors[wv] = split_weight_spec(tensors[v], g_new, g_old)
                 ins.append(wv)
             else:
@@ -96,16 +94,15 @@ def clone_microbatch(
             new_sh = replace(sh, groups=g_new, m=new_m) if is_moe else replace(sh, m=new_m)
         outs: list[int] = []
         for v in o.outputs:
-            nv = vmap.get(v)
-            if nv is None:
-                nv = nxt_vid[0]
-                nxt_vid[0] += 1
+            if (nv := vmap.get(v)) is None:
+                nv = next_vid(nxt_vid)
                 vmap[v] = nv
                 if (ts := tensors.get(v)) is not None:
                     ts2 = half_spec(ts)
                     if is_moe and share_moe_weights and ts2.restore_elems > 0:
-                        re = max(1, round(ts2.restore_elems * g_new / g_old))
-                        ts2 = replace(ts2, restore_elems=re)
+                        ts2 = replace(
+                            ts2, restore_elems=max(1, round(ts2.restore_elems * g_new / g_old))
+                        )
                     if new_sh is not None and ts2.contraction is not None:
                         ts2 = replace(ts2, contraction=new_sh)
                     tensors[nv] = ts2
@@ -115,7 +112,30 @@ def clone_microbatch(
                 o, name=f"{o.name}.{suffix}", inputs=tuple(ins), outputs=tuple(outs), shape=new_sh
             )
         )
-    return MicrobatchClone(out_ops, c_ins, [vmap.get(v, v) for v in carry_out])
+    return MicrobatchClone(out_ops, c_ins, [vmap.get(v, v) for v in carry_out], vmap)
+
+
+def interleave_slice(
+    ops: Sequence[Op], mb0_ops: Sequence[Op], mb1_ops: Sequence[Op], lo: int, hi: int
+) -> list[Node]:
+    out: list[Node] = []
+    start = lo
+    for idx in range(lo, hi):
+        if ops[idx].effectful:
+            out.extend((*mb0_ops[start : idx + 1], *mb1_ops[start : idx + 1]))
+            start = idx + 1
+    if start < hi:
+        out.extend((*mb0_ops[start:hi], *mb1_ops[start:hi]))
+    return out
+
+
+def guard_effectful(ops: Sequence[Op]) -> list[Op]:
+    return [
+        replace(o, attrs=FrozenMapping(dict(o.attrs.items()) | {"runtime_branch_guarded": True}))
+        if o.effectful
+        else o
+        for o in ops
+    ]
 
 
 def mb_fold(
@@ -137,46 +157,55 @@ def mb_fold(
     mb1 = clone_microbatch(
         ops, fold.carry_in, fold.carry_out, "mb1", 1, share_moe_weights, tensors, nxt_vid
     )
-    if runtime_branch_guarded:
-        mb0 = MicrobatchClone(
-            [
-                replace(
-                    o, attrs=FrozenMapping(dict(o.attrs.items()) | {"runtime_branch_guarded": True})
-                )
-                if o.effectful
-                else o
-                for o in mb0.ops
-            ],
-            mb0.carry_in,
-            mb0.carry_out,
+    mb0_ops = guard_effectful(mb0.ops) if runtime_branch_guarded else list(mb0.ops)
+    mb1_ops = guard_effectful(mb1.ops) if runtime_branch_guarded else list(mb1.ops)
+    first_moe = next((i for i, o in enumerate(ops) if share_moe_weights and is_shared_moe(o)), None)
+    if first_moe is not None:
+        pre_vids = set(fold.carry_in) | {v for o in ops[:first_moe] for v in o.outputs}
+        joined: dict[int, int] = {}
+        join_ops: list[Node] = []
+        for idx in range(first_moe, len(ops)):
+            if not is_shared_moe(ops[idx]):
+                continue
+            for p_idx, v in enumerate(ops[idx].inputs):
+                if (
+                    p_idx != 1
+                    and v in pre_vids
+                    and v in mb0.vmap
+                    and v in mb1.vmap
+                    and v not in joined
+                ):
+                    jv = next_vid(nxt_vid)
+                    if v in tensors:
+                        tensors[jv] = tensors[v]
+                    joined[v] = jv
+                    join_ops.append(
+                        Op(
+                            f"{ops[idx].name}.mb_join_{v}",
+                            "mb_join",
+                            OpRole.SYNC,
+                            (mb0.vmap[v], mb1.vmap[v]),
+                            (jv,),
+                        )
+                    )
+            r0 = {mb0.vmap[v]: jv for v, jv in joined.items()}
+            r1 = {mb1.vmap[v]: jv for v, jv in joined.items()}
+            mb0_ops[idx] = replace(
+                mb0_ops[idx], inputs=tuple(r0.get(v, v) for v in mb0_ops[idx].inputs)
+            )
+            mb1_ops[idx] = replace(
+                mb1_ops[idx], inputs=tuple(r1.get(v, v) for v in mb1_ops[idx].inputs)
+            )
+        interleaved = (
+            interleave_slice(ops, mb0_ops, mb1_ops, 0, first_moe)
+            + join_ops
+            + interleave_slice(ops, mb0_ops, mb1_ops, first_moe, len(ops))
         )
-        mb1 = MicrobatchClone(
-            [
-                replace(
-                    o, attrs=FrozenMapping(dict(o.attrs.items()) | {"runtime_branch_guarded": True})
-                )
-                if o.effectful
-                else o
-                for o in mb1.ops
-            ],
-            mb1.carry_in,
-            mb1.carry_out,
-        )
-    # Interleave microbatches across effectful collective segments for ping-pong overlap.
-    interleaved: list[Node] = []
-    start = 0
-    for idx, o in enumerate(ops):
-        if o.effectful:
-            interleaved.extend(mb0.ops[start : idx + 1])
-            interleaved.extend(mb1.ops[start : idx + 1])
-            start = idx + 1
-    if start < len(ops):
-        interleaved.extend(mb0.ops[start:])
-        interleaved.extend(mb1.ops[start:])
+    else:
+        interleaved = interleave_slice(ops, mb0_ops, mb1_ops, 0, len(ops))
     extra_outs: list[int] = []
     for ov in fold.outputs:
-        nv = nxt_vid[0]
-        nxt_vid[0] += 1
+        nv = next_vid(nxt_vid)
         if ov in tensors:
             tensors[nv] = half_spec(tensors[ov])
         extra_outs.append(nv)

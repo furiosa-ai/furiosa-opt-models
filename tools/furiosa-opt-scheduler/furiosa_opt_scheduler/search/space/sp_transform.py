@@ -66,6 +66,18 @@ def half_spec(ts: TensorSpec) -> TensorSpec:
     return replace(ts, nbytes=max(1, ts.nbytes // 2)) if ts.nbytes >= 2 else ts
 
 
+def split_weight_spec(ts: TensorSpec, new_g: int, old_g: int) -> TensorSpec:
+    if old_g <= 0 or new_g == old_g:
+        return ts
+    frac = new_g / old_g
+    axes = dict(ts.axes.items())
+    if "G" in axes:
+        axes["G"] = new_g
+    nb = max(1, round(ts.nbytes * frac)) if ts.nbytes > 0 else ts.nbytes
+    wb = max(1, round(ts.weight_bytes * frac)) if ts.weight_bytes > 0 else ts.weight_bytes
+    return replace(ts, axes=FrozenMapping(axes), nbytes=nb, weight_bytes=wb)
+
+
 def is_sp_proj(
     op: Op, carry_w: int, cons: dict[int, list[Op]], tensors: dict[int, TensorSpec]
 ) -> bool:

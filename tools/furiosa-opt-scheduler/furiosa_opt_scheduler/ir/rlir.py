@@ -127,6 +127,8 @@ def price_rlir_command_us(m: Machine, cmd: RlirCommand) -> float:
         return max(st_us, m.tu_start_us)
     if "dma" in low and (gm := strided_store_geom(cmd.detail)) is not None:
         return strided_sram_to_dram_store(m, *gm, static_us=st_us)
+    if "to_spm" in cmd.detail.lower() or "to_spm" in cmd.name.lower():
+        return max(st_us, 3.70 * (m.scalar_to_spm_us / 0.48))
     imp = "coreimp" in low or "coreimp" in cmd.detail.lower()
     return min(st_us, m.core_imp_cmd_us) if imp else st_us
 
@@ -172,8 +174,8 @@ def resolve_trip_weights(
     ov = {str(k): max(0.0, float(v)) for k, v in (trip_counts or {}).items()}
     path_ov = {k: v for k, v in ov.items() if k == "root" or k.startswith("root/")}
     src_ov = {k.lower(): v for k, v in ov.items() if k not in path_ov}
-    lw = rg.loop_trip_map(graph.commands, has_overrides=bool(ov))
-    loops = sorted((c.path for c in graph.commands if c.kind.lower() == "loop"), key=len)[::-1]
+    lw = rg.loop_trip_map(graph.commands, has_overrides=bool(ov), overrides=path_ov)
+    loop_set = {c.path for c in graph.commands if c.kind.lower() == "loop"}
     src_sc: dict[str, set[str]] = {k: set() for k in src_ov}
     if src_ov:
         for c in graph.commands:
@@ -185,13 +187,10 @@ def resolve_trip_weights(
                         src_sc[k].add(sc)
     for c in graph.commands:
         sc = c.path.rsplit("/", 1)[0] if "/" in c.path else "root"
-        lp = next((h for h in loops if c.path.startswith(f"{h}/")), "")
         if c.path in path_ov:
             weights[c.path] = path_ov[c.path]
-        elif sc in path_ov:
+        elif sc in path_ov and sc not in loop_set:
             weights[c.path] = path_ov[sc]
-        elif lp in path_ov:
-            weights[c.path] = path_ov[lp]
         elif ov and rg.is_else_path(c.path):
             weights[c.path] = 0.0
         else:

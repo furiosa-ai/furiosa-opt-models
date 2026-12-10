@@ -112,6 +112,13 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
             1,
         )
     ]
+    if op.op_type == "mb_join":
+        ioh = build_io_cuts(op, ins, outs, Space.HBM)
+        out.append(
+            make_candidate(
+                "mb_join_hbm", op, ioh.in_cuts, ioh.out_cuts, (Step("sync", eng, us, (), ip),), 1
+            )
+        )
     if op.role == OpRole.OTHER:
         psl = max(1, math.ceil(nb / m.slices_per_chip))
         st = (Step(f"{op.role.value}_sub", Engine.SUB, laws.ve(m, psl, sub=True), (), ip),)

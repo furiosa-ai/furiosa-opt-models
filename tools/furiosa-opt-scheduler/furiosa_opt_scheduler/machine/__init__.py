@@ -3,6 +3,7 @@
 from . import (
     contention_laws,
     decode_laws,
+    dispatch_laws,
     dma_laws,
     fifo_laws,
     gather_laws,
@@ -23,6 +24,7 @@ __all__ = [
     "MachineInterval",
     "contention_laws",
     "decode_laws",
+    "dispatch_laws",
     "dma_laws",
     "fifo_laws",
     "gather_laws",
