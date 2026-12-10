@@ -75,9 +75,15 @@ def topo_tag(cuts: tuple[AxisCut, ...]) -> tuple[AxisCut, ...]:
 
 
 def classify_fetch_topology(src: ShapeTemplate, dst: ShapeTemplate) -> FetchTopology:
-    bad = (Space.UNKNOWN, Space.TRF, Space.VRF)
-    if src.space in bad or dst.space in bad or src.active_slices < 1 or dst.active_slices < 1:
+    if (
+        src.space == Space.UNKNOWN
+        or dst.space == Space.UNKNOWN
+        or src.active_slices < 1
+        or dst.active_slices < 1
+    ):
         return FetchTopology.INVALID
+    if src.space in (Space.TRF, Space.VRF) or dst.space in (Space.TRF, Space.VRF):
+        return FetchTopology.NOOP if src.space == dst.space else FetchTopology.INVALID
     if topo_tag(src.cuts) != topo_tag(dst.cuts):
         return FetchTopology.INVALID
     if cuts_by_level(src.cuts, "time") != cuts_by_level(dst.cuts, "time"):

@@ -23,6 +23,7 @@ from .cuts import (
 from .fusion import build_io_cuts, detect_fusable_ops, infer_gdn_geom, ve_norm_candidates
 from .loop_fusion import add_loop_fused_candidates
 from .loop_mapping import add_loop_mapping_candidates
+from .loop_steps import select_weight_spec
 from .topology import detect_moe_topologies
 
 
@@ -185,8 +186,8 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
     ve_r = {OpRole.VE, OpRole.NORM, OpRole.ACT, OpRole.ADD, OpRole.QUANT}
     for op in ops:
         if op.role == OpRole.PROJ and op.shape is not None:
-            a_t = t.get(op.inputs[0]) if op.inputs else None
-            w_t = t.get(op.inputs[1]) if len(op.inputs) > 1 else None
+            in_ts = [t.get(v) for v in op.inputs]
+            a_t, w_t = (in_ts[0] if in_ts else None), select_weight_spec(in_ts)
             o_t = t.get(op.outputs[0]) if op.outputs else None
             raw = contraction_candidates(
                 op,
@@ -199,6 +200,7 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
                 has_explicit_collectives=has_c,
                 topo_modes=tmap.op_modes.get(op.name, ()),
                 tagged_vids=tmap.tagged_vids,
+                in_specs=in_ts,
             )
         elif op.role == OpRole.WY:
             raw = gdn_candidates(op, program, machine)

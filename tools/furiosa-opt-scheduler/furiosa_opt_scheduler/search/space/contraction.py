@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from dataclasses import replace
+from collections.abc import Sequence
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -15,6 +15,7 @@ from . import factorize as fac
 from .collective import SpCollectiveSpec, build_sp_collective_variants
 from .contraction_step import SliceWork, emit_slice
 from .cuts import CutCandidate, ParetoFrontier
+from .loop_steps import align_resident_candidate, select_weight_spec
 from .topology import TopoMode
 
 
@@ -217,10 +218,15 @@ def contraction_candidates(
     has_explicit_collectives: bool = False,
     topo_modes: tuple[TopoMode, ...] = (),
     tagged_vids: frozenset[int] = frozenset(),
+    in_specs: Sequence[pr.TensorSpec | None] = (),
 ) -> tuple[CutCandidate, ...]:
+    eff_w = w_ts if w_ts is not None else (select_weight_spec(in_specs) if in_specs else None)
+    eff_specs: Sequence[pr.TensorSpec | None] = in_specs or (
+        (a_ts, eff_w) if eff_w is not None else ((a_ts,) if a_ts is not None else ())
+    )
     rp = op.attrs.get("precisions")
     ak = (a_ts.dtype, a_ts.nbytes) if a_ts else None
-    wk = (w_ts.dtype, w_ts.space, w_ts.weight_bytes) if w_ts else None
+    wk = (eff_w.dtype, eff_w.space, eff_w.weight_bytes) if eff_w else None
     ok = (o_ts.dtype, o_ts.nbytes, o_ts.restore_elems) if o_ts else None
     tio = (
         bool(op.inputs and op.inputs[0] in tagged_vids),
@@ -250,4 +256,4 @@ def contraction_candidates(
         allow_wp,
         wp_mode,
     )
-    return tuple(replace(c, op_name=op.name) for c in base)
+    return tuple(align_resident_candidate(c, op.name, eff_specs) for c in base)

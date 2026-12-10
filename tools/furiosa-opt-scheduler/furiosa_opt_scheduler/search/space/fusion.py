@@ -81,12 +81,21 @@ def build_io_cuts(
     cut: AxisCut | None = None,
     tagged: frozenset[int] = frozenset(),
 ) -> IoCuts:
+    res = (Space.TRF, Space.VRF)
     ic = tuple(
-        make_tpl(t, sp, (cut,) if (cut and v in tagged) else ())
+        make_tpl(
+            t,
+            t.space if (t is not None and t.space in res) else sp,
+            (cut,) if (cut and v in tagged) else (),
+        )
         for v, t in zip(op.inputs, ins, strict=True)
     )
     oc = tuple(
-        make_tpl(t, sp, (cut,) if (cut and v in tagged) else ())
+        make_tpl(
+            t,
+            t.space if (t is not None and t.space in res) else sp,
+            (cut,) if (cut and v in tagged) else (),
+        )
         for v, t in zip(op.outputs, outs, strict=True)
     )
     return IoCuts(ic, oc or (make_tpl(None, sp),))

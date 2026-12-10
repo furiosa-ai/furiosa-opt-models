@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 
 from ...ir import program as pr
 from ...ir.program import AxisCut, Engine, ShapeTemplate, Space
@@ -11,8 +12,47 @@ from ...machine import laws
 from ...machine.spec import Machine
 from . import factorize as fac, translayout
 from .collective import StepChain
-from .cuts import CutCandidate, Step
+from .cuts import CutCandidate, Step, make_tpl
 from .topology import TopoMode
+
+RESIDENT_SPACES = (Space.TRF, Space.VRF)
+
+
+def select_weight_spec(in_ts: Sequence[pr.TensorSpec | None]) -> pr.TensorSpec | None:
+    tail = in_ts[1:]
+    for ts in tail:
+        if ts is not None and ts.space == Space.TRF:
+            return ts
+    for ts in tail:
+        if ts is not None and ts.space != Space.VRF:
+            return ts
+    return tail[0] if tail else None
+
+
+def align_resident_candidate(
+    cand: CutCandidate, op_name: str, in_ts: Sequence[pr.TensorSpec | None]
+) -> CutCandidate:
+    if not any(ts is not None and ts.space in RESIDENT_SPACES for ts in in_ts):
+        return replace(cand, op_name=op_name)
+    ic = tuple(
+        make_tpl(ts, ts.space)
+        if (p < len(in_ts) and (ts := in_ts[p]) is not None and ts.space in RESIDENT_SPACES)
+        else tpl
+        for p, tpl in enumerate(cand.in_cuts)
+    )
+    extra = [
+        p for p, ts in enumerate(in_ts) if p >= 2 and ts is not None and ts.space in RESIDENT_SPACES
+    ]
+    if not extra:
+        return replace(cand, op_name=op_name, in_cuts=ic)
+    steps = tuple(
+        replace(st, input_ports=tuple(dict.fromkeys((*st.input_ports, *extra))))
+        if (1 in st.input_ports or (0 in st.input_ports and not st.deps))
+        else st
+        for st in cand.steps
+    )
+    return replace(cand, op_name=op_name, in_cuts=ic, steps=steps)
+
 
 SP_PAIRS = (
     (Space.DM, Space.DM),

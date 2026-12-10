@@ -1,4 +1,4 @@
-"""Lossless parser and algebra for vISA Mapping, MappingShape, ElementType, Const, and Tile."""
+"""Lossless parser and algebra for vISA Mapping, MappingShape, ElementType, and Tile."""
 
 from __future__ import annotations
 
@@ -7,11 +7,17 @@ from collections.abc import Mapping
 from typing import Any, NamedTuple
 
 from . import program as pr
+from .visa_scalar import (
+    eval_scalar_expr as eval_scalar_expr,
+    require_int,
+    require_list,
+    require_mapping,
+    single_variant,
+)
 
 VALID_PADDING_KINDS = frozenset(("Bottom", "Zero", "Top"))
 AX_NAMES = "Chip Cluster Split Partitioning Pe TrfMacRows InSlice Access"
 VALID_AXIS_CLASSES = frozenset(AX_NAMES.split())
-INT_CONST_TAGS = frozenset("Usize Isize I32 U32 I64 U64 I8 I16 I4".split())
 RP = "Unknown=UNKNOWN Host=HBM Dram=HBM Spm=DM Sram=DM Trf=TRF Vrf=VRF Acc=TRF VAcc=VRF"
 REGION_TO_SPACE = {k: pr.Space[v] for k, v in (s.split("=") for s in RP.split())}
 EP = (
@@ -78,102 +84,6 @@ UNARY_MAPS: dict[str, Any] = {
 }
 
 
-def require_int(raw: Any, ctx: str, *, min_val: int = 0) -> int:
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < min_val:
-        raise pr.SsaError(f"expected integer >= {min_val} for {ctx}, got {raw!r}")
-    return raw
-
-
-def require_mapping(raw: Any, ctx: str) -> Mapping[str, Any]:
-    if not isinstance(raw, Mapping):
-        raise pr.SsaError(f"expected object for {ctx}, got {type(raw).__name__}")
-    return raw
-
-
-def require_list(raw: Any, ctx: str, *, non_empty: bool = False) -> list[Any]:
-    if not isinstance(raw, list) or (non_empty and not raw):
-        raise pr.SsaError(f"expected {'non-empty ' if non_empty else ''}list for {ctx}")
-    return raw
-
-
-def single_variant(raw: Any, ctx: str) -> list[Any]:
-    if isinstance(raw, str):
-        return [raw, None]
-    obj = require_mapping(raw, ctx)
-    if len(obj) != 1:
-        raise pr.SsaError(f"expected single-variant enum for {ctx}, got {sorted(obj)}")
-    return [str(k := next(iter(obj))), obj[k]]
-
-
-def parse_const(raw: Any) -> int | bool | float | None:
-    tag, val = single_variant(raw, "Const")
-    if tag == "Unit" and val is None:
-        return None
-    if tag == "Bool" and isinstance(val, bool):
-        return val
-    if tag in ("Int", "Float"):
-        it, iv = single_variant(val, tag)
-        if tag == "Int" and it in INT_CONST_TAGS and type(iv) is int:
-            return iv
-        if tag == "Float" and it == "F32":
-            if iv is None:
-                return float("nan")
-            if type(iv) in (int, float):
-                return float(iv)
-        if tag == "Float" and it == "Bf16" and type(iv) is int and 0 <= iv <= 65_535:
-            return iv
-        if tag == "Float" and it == "F8e4m3" and type(iv) is int and 0 <= iv <= 255:
-            return iv
-    raise pr.SsaError(f"invalid Const: {raw!r}")
-
-
-def parse_scalar_key(raw: Any) -> int:
-    s = str(raw)
-    if not s.isdigit():
-        raise pr.SsaError(f"invalid ScalarVar constant key: {raw!r}")
-    return int(s)
-
-
-def parse_spm_write_kind(raw: Any) -> None:
-    kt, kp = single_variant(raw, "SpmWriteKind")
-    if kt == "Zero" and kp is None:
-        return
-    if kt == "Store":
-        st = require_mapping(kp, "SpmWriteKind::Store")
-        require_int(st.get("index"), "SpmWriteKind::Store.index")
-        require_int(st.get("value"), "SpmWriteKind::Store.value")
-        return
-    raise pr.SsaError(f"invalid SpmWriteKind: {raw!r}")
-
-
-def parse_output_binding(raw: Any, ctx_name: str) -> list[int | None]:
-    tag, payload = single_variant(raw, f"{ctx_name}.output")
-    g = require_mapping(payload, f"OutputBinding::{tag}").get
-    res = require_int(g("result"), f"{tag}.result")
-    if tag in ("Fresh", "WriteView"):
-        return [res, None if tag == "Fresh" else require_int(g("target"), "WriteView.target")]
-    raise pr.SsaError(f"unknown OutputBinding variant: {tag!r}")
-
-
-def parse_tu_inputs(raw: Any) -> list[int]:
-    ti, ri = require_mapping(raw, "TensorUnitInputs"), require_int
-    ins = [ri(ti.get("sram_input"), "sram_input")]
-    ins += [ri(ti[k], k) for k in ("interleaved_input",) if ti.get(k) is not None]
-    ins += [ri(v, "vrf") for v in require_list(ti.get("vrf_inputs"), "vrf_inputs")]
-    return ins + [ri(ti[k], k) for k in ("trf_input",) if ti.get(k) is not None]
-
-
-def parse_loop_hint(raw: Any) -> int | None:
-    if raw is None:
-        return None
-    ht, hp = single_variant(raw, "LoopHint")
-    if ht == "Bound":
-        return require_int(require_mapping(hp, "Bound").get("max"), "Bound.max", min_val=1)
-    if ht == "Unroll" and hp is None:
-        return None
-    raise pr.SsaError(f"unknown LoopHint: {raw!r}")
-
-
 def parse_mapping(raw: Any) -> VisaMapping:
     tag, payload = single_variant(raw, "Mapping")
     g, ri, pm = require_mapping(payload, f"Mapping::{tag}").get, require_int, parse_mapping
@@ -204,16 +114,102 @@ def mapping_size(node: VisaMapping) -> int:
     return int(getattr(node, "modulo", getattr(node, "resize", getattr(node, "padding", 0))))
 
 
-def abstract_limits(node: VisaMapping, out: dict[str, int] | None = None) -> dict[str, int]:
-    acc = {} if out is None else out
+def collect_raw_limits(node: VisaMapping, raw: dict[str, int]) -> None:
     if isinstance(node, SymbolMapping):
-        if acc.setdefault(node.symbol, node.size) != node.size:
+        if raw.setdefault(node.symbol, node.size) != node.size:
             raise pr.SsaError(f"inconsistent symbol size for {node.symbol!r}")
     elif isinstance(node, PairMapping):
-        _ = (abstract_limits(node.left, acc), abstract_limits(node.right, acc))
+        collect_raw_limits(node.left, raw)
+        collect_raw_limits(node.right, raw)
     elif not isinstance(node, BroadcastMapping):
-        abstract_limits(node.inner, acc)
-    return acc
+        collect_raw_limits(node.inner, raw)
+
+
+def apply_resize_clamps(node: VisaMapping, clamped: dict[str, int], *, clamp_stride: bool) -> None:
+    if isinstance(node, ResizeMapping):
+        if isinstance(node.inner, SymbolMapping):
+            sym = node.inner
+            clamped[sym.symbol] = min(clamped.get(sym.symbol, sym.size), node.resize)
+            return
+        if (
+            clamp_stride
+            and isinstance(node.inner, StrideMapping)
+            and isinstance(node.inner.inner, SymbolMapping)
+        ):
+            sym = node.inner.inner
+            clamped[sym.symbol] = min(
+                clamped.get(sym.symbol, sym.size), node.resize * node.inner.stride
+            )
+            return
+        if (
+            clamp_stride
+            and isinstance(node.inner, ModuloMapping)
+            and isinstance(node.inner.inner, SymbolMapping)
+        ):
+            sym = node.inner.inner
+            clamped[sym.symbol] = min(clamped.get(sym.symbol, sym.size), node.resize)
+            return
+        apply_resize_clamps(node.inner, clamped, clamp_stride=clamp_stride)
+    elif isinstance(node, PairMapping):
+        apply_resize_clamps(node.left, clamped, clamp_stride=clamp_stride)
+        apply_resize_clamps(node.right, clamped, clamp_stride=clamp_stride)
+    elif not isinstance(node, (SymbolMapping, BroadcastMapping)):
+        apply_resize_clamps(node.inner, clamped, clamp_stride=clamp_stride)
+
+
+def abstract_limits(
+    node: VisaMapping,
+    out: dict[str, int] | None = None,
+    *,
+    clamp_stride: bool = False,
+) -> dict[str, int]:
+    raw: dict[str, int] = {}
+    collect_raw_limits(node, raw)
+    clamped = dict(raw)
+    apply_resize_clamps(node, clamped, clamp_stride=clamp_stride)
+    if out is None:
+        return clamped
+    for k, v in clamped.items():
+        if k in out:
+            out[k] = min(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def chip_sym_factors(node: VisaMapping) -> dict[str, int]:
+    if isinstance(node, SymbolMapping):
+        return {node.symbol: node.size}
+    if isinstance(node, BroadcastMapping):
+        return {}
+    if isinstance(node, StrideMapping):
+        return {k: max(1, v // node.stride) for k, v in chip_sym_factors(node.inner).items()}
+    if isinstance(node, ModuloMapping):
+        return {k: min(v, node.modulo) for k, v in chip_sym_factors(node.inner).items()}
+    if isinstance(node, ResizeMapping):
+        return {k: min(v, node.resize) for k, v in chip_sym_factors(node.inner).items()}
+    if isinstance(node, PaddingMapping):
+        return chip_sym_factors(node.inner)
+    out = chip_sym_factors(node.left)
+    for k, v in chip_sym_factors(node.right).items():
+        out[k] = out.get(k, 1) * v
+    return out
+
+
+def non_chip_axes(sh: ParsedMappingShape) -> dict[str, int]:
+    raw: dict[str, int] = {}
+    for cls, m in sh.mappings.items():
+        if cls != "Chip":
+            collect_raw_limits(m, raw)
+    axes = dict(raw)
+    for cls, m in sh.mappings.items():
+        if cls != "Chip":
+            apply_resize_clamps(m, axes, clamp_stride=True)
+    if (cm := sh.mappings.get("Chip")) is not None:
+        for sym, fac in chip_sym_factors(cm).items():
+            if sym in axes and fac > 1:
+                axes[sym] = max(1, math.ceil(axes[sym] / fac))
+    return axes
 
 
 def parse_element_type(raw: Any) -> str:
@@ -226,12 +222,15 @@ def parse_element_type(raw: Any) -> str:
 def build_mapping_shape(region: str, mappings: Mapping[str, VisaMapping]) -> ParsedMappingShape:
     if region not in REGION_TO_SPACE:
         raise pr.SsaError(f"unknown MappingShape region: {region!r}")
-    axes, sizes = {}, {}
+    raw, sizes = {}, {}
     for cls, m in mappings.items():
         if cls not in VALID_AXIS_CLASSES:
             raise pr.SsaError(f"unknown AxisClass: {cls!r}")
-        abstract_limits(m, axes)
+        collect_raw_limits(m, raw)
         sizes[cls] = mapping_size(m)
+    axes = dict(raw)
+    for m in mappings.values():
+        apply_resize_clamps(m, axes, clamp_stride=True)
     cm = mappings.get("Chip")
     ch, sh = (mapping_size(cm), bool(abstract_limits(cm))) if cm is not None else (1, False)
     fm, sp = pr.FrozenMapping, REGION_TO_SPACE[region]
@@ -246,11 +245,13 @@ def parse_mapping_shape(raw: Any) -> ParsedMappingShape:
     return build_mapping_shape(reg, {str(c): parse_mapping(mv) for c, mv in rm.items()})
 
 
-def apply_tiles(base: ParsedMappingShape, raw_tiles: Any) -> ParsedMappingShape:
+def apply_tiles(
+    base: ParsedMappingShape, raw_tiles: Any, consts: Mapping[int, Any] | None = None
+) -> ParsedMappingShape:
     tiles, upd = require_list(raw_tiles, "Alias.tiles"), base.mappings.to_dict()
     for rt in tiles:
         t = require_mapping(rt, "Tile")
-        _ = (parse_mapping(t.get("index")), require_int(t.get("start"), "s"))
+        _ = (parse_mapping(t.get("index")), eval_scalar_expr(t.get("start"), consts))
         require_int(t.get("len"), "l", min_val=1)
         tgt = require_mapping(t.get("target"), "Tile.target")
         if not isinstance(cls := tgt.get("class"), str) or cls not in VALID_AXIS_CLASSES:
@@ -259,10 +260,20 @@ def apply_tiles(base: ParsedMappingShape, raw_tiles: Any) -> ParsedMappingShape:
     return build_mapping_shape(base.region, upd) if tiles else base
 
 
+def parse_extent_attr(raw: Any, consts: Mapping[int, Any] | None = None) -> int | str:
+    if isinstance(raw, Mapping) and "count" in raw and "axis" in raw:
+        parse_mapping(raw.get("axis"))
+        ev = eval_scalar_expr(raw.get("count"), consts)
+        return ev if ev is not None else "dynamic"
+    ev = eval_scalar_expr(raw, consts)
+    return ev if ev is not None else "dynamic"
+
+
 def make_tensor_spec(
     vid: int, name: str, sh: ParsedMappingShape, dt: str, comm: int | None = None
 ) -> pr.TensorSpec:
-    elems = math.prod(sh.axes.values()) if sh.axes else sh.class_sizes.get("InSlice", 0)
+    per_chip = non_chip_axes(sh)
+    elems = math.prod(per_chip.values()) if per_chip else sh.class_sizes.get("InSlice", 0)
     nb = max(1, math.ceil(elems * pr.dtype_bytes(dt))) if elems > 0 else 0
     f8, f4 = dt in ("e4m3", "e5m2", "fp8", "f8"), dt in ("fp4", "e2m1", "f4")
     sd = sh.sharded if sh.chip_count > 1 else None
@@ -271,9 +282,10 @@ def make_tensor_spec(
 
 def contraction_shape_from_args(raw: Any) -> pr.ContractionShape:
     ca, ps, p = require_mapping(raw, "ContractionArgs"), parse_mapping_shape, math.prod
-    ia, ta = ps(ca.get("input_shape")).axes, ps(ca.get("trf_shape")).axes
+    ish, tsh = ps(ca.get("input_shape")), ps(ca.get("trf_shape"))
     osh, _ = ps(ca.get("output_shape")), ps(ca.get("computation_shape"))
-    oa, _ = osh.axes, parse_element_type(ca.get("input_element_type"))
+    ia, ta, oa = non_chip_axes(ish), non_chip_axes(tsh), non_chip_axes(osh)
+    _ = parse_element_type(ca.get("input_element_type"))
     wb = pr.dtype_bytes(parse_element_type(ca.get("trf_element_type")))
     g = p(ia[a] for a in ia if a in ta and a in oa)
     m = p(ia[a] for a in ia if a in oa and a not in ta)
