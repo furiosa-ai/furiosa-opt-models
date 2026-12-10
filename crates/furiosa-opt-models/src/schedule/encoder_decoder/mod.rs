@@ -19,7 +19,8 @@ use crate::schedule::decoder::block::{
     AttentionBias, BlockRows, BlockState, ContextWindows, Rows, SelfAttention, StageIn, StageOut,
 };
 use crate::schedule::encoder::{
-    EncoderGroups, EncoderHidden, EncoderIntermediate, EncoderLayerNorm, EncoderMlp,
+    EncoderGroups, EncoderHidden, EncoderIntermediate, EncoderKvWidth, EncoderLayerNorm,
+    EncoderMlp, EncoderQueries,
 };
 use crate::specialize::attention::Strategy;
 use crate::tensor::live::Live;
@@ -30,15 +31,23 @@ use crate::{Module, Op};
 const SCALE: usize = geometry::scale(Head::SIZE);
 const T5_EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
-pub type CrossDecoderLayerState<'a> = CrossDecoderState<'a, KvHeads, Head, EncoderHidden>;
+pub type CrossDecoderLayerState<'a> = CrossDecoderState<'a, KvHeads, Head, EncoderKvWidth>;
 pub type T5LargeBlock = CrossDecoderBlock<
     EncoderHidden,
     EncoderIntermediate,
     Relu,
     RmsNorm<EncoderHidden, T5_EPSILON, Chip>,
+    EncoderQueries,
+    EncoderKvWidth,
 >;
-pub type WhisperMediumBlock =
-    CrossDecoderBlock<EncoderHidden, EncoderIntermediate, Gelu, EncoderLayerNorm>;
+pub type WhisperMediumBlock = CrossDecoderBlock<
+    EncoderHidden,
+    EncoderIntermediate,
+    Gelu,
+    EncoderLayerNorm,
+    EncoderQueries,
+    EncoderKvWidth,
+>;
 
 type HeadRows<KH, G, HD> = HbmTensor<bf16, Chip, m![Rows, KH, G, HD]>;
 type Projection<In, Out> = Affine<HbmTensor<bf16, Chip, m![Out, In]>, ()>;
@@ -52,7 +61,7 @@ pub struct CrossAttend<G = EncoderGroups, const SCORE_SCALE: usize = SCALE>(Phan
 #[derive(DeviceSend, Load)]
 pub struct CrossAttention<
     H: AxisName,
-    Q: AxisName = H,
+    Q: AxisName = EncoderQueries,
     G: AxisName = EncoderGroups,
     const SCORE_SCALE: usize = SCALE,
 > {
@@ -63,14 +72,21 @@ pub struct CrossAttention<
 
 /// Pre-norm encoder-decoder layer (`self_attn -> cross_attn -> mlp`).
 #[derive(DeviceSend, Load)]
-pub struct CrossDecoderBlock<H: AxisName, I: AxisName, Act, Norm, const SCORE_SCALE: usize = SCALE>
-{
+pub struct CrossDecoderBlock<
+    H: AxisName,
+    I: AxisName,
+    Act,
+    Norm,
+    Q: AxisName = EncoderQueries,
+    KW: AxisName = EncoderKvWidth,
+    const SCORE_SCALE: usize = SCALE,
+> {
     pub stage_in: StageIn,
     pub norm1: Norm,
-    pub self_attn: SelfAttention<H, H, H, EncoderGroups, SCORE_SCALE>,
+    pub self_attn: SelfAttention<H, Q, KW, EncoderGroups, SCORE_SCALE>,
     pub self_add: Add,
     pub norm2: Norm,
-    pub cross_attn: CrossAttention<H, H, EncoderGroups, SCORE_SCALE>,
+    pub cross_attn: CrossAttention<H, Q, EncoderGroups, SCORE_SCALE>,
     pub cross_add: Add,
     pub norm3: Norm,
     pub mlp: EncoderMlp<H, I, Act>,

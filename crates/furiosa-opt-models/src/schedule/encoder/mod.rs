@@ -23,20 +23,34 @@ const SCALE: usize = geometry::scale(Head::SIZE);
 pub type EncoderGroups = geometry::QueryGroups<1>;
 pub type EncoderHidden = geometry::Hidden<1024>;
 pub type EncoderIntermediate = crate::ops::swiglu::Intermediate<4096>;
+pub type EncoderKvWidth = geometry::ProjectionWidth<1024>;
 pub type EncoderLayerNorm<H = EncoderHidden> =
     LayerNorm<HbmTensor<bf16, Chip, m![H]>, HbmTensor<f32, Chip, m![1]>>;
-pub type EncoderState<'a> = BlockState<'a, KvHeads, Head, EncoderHidden>;
+pub type EncoderQueries = geometry::QueryWidth<1024>;
+pub type EncoderState<'a> = BlockState<'a, KvHeads, Head, EncoderKvWidth>;
 
 type Projection<In, Out> = Affine<HbmTensor<bf16, Chip, m![Out, In]>, ()>;
 type SpreadRows<W> = Live<Spread<W, Rows>, Rows>;
 
 /// BERT / BGE-M3 post-norm BF16 encoder layer (`H = 1024, I = 4096, M = 64`).
-pub type BertLargeBlock =
-    PostNormEncoderBlock<EncoderHidden, EncoderIntermediate, Gelu, EncoderLayerNorm>;
+pub type BertLargeBlock = PostNormEncoderBlock<
+    EncoderHidden,
+    EncoderIntermediate,
+    Gelu,
+    EncoderLayerNorm,
+    EncoderQueries,
+    EncoderKvWidth,
+>;
 
 /// Vision / CLIP pre-norm BF16 encoder layer (`H = 1024, I = 4096, M = 64`).
-pub type VisionLargeBlock =
-    PreNormEncoderBlock<EncoderHidden, EncoderIntermediate, QuickGelu, EncoderLayerNorm>;
+pub type VisionLargeBlock = PreNormEncoderBlock<
+    EncoderHidden,
+    EncoderIntermediate,
+    QuickGelu,
+    EncoderLayerNorm,
+    EncoderQueries,
+    EncoderKvWidth,
+>;
 
 /// Feed-forward MLP (`up_proj -> act -> down_proj`) over DM feature slices.
 #[derive(DeviceSend, Load)]
@@ -53,10 +67,12 @@ pub struct PostNormEncoderBlock<
     I: AxisName,
     Act,
     Norm,
+    Q: AxisName = EncoderQueries,
+    KW: AxisName = EncoderKvWidth,
     const SCORE_SCALE: usize = SCALE,
 > {
     pub stage_in: StageIn,
-    pub self_attn: SelfAttention<H, H, H, EncoderGroups, SCORE_SCALE>,
+    pub self_attn: SelfAttention<H, Q, KW, EncoderGroups, SCORE_SCALE>,
     pub attn_add: Add,
     pub attn_norm: Norm,
     pub mlp: EncoderMlp<H, I, Act>,
@@ -72,11 +88,13 @@ pub struct PreNormEncoderBlock<
     I: AxisName,
     Act,
     Norm,
+    Q: AxisName = EncoderQueries,
+    KW: AxisName = EncoderKvWidth,
     const SCORE_SCALE: usize = SCALE,
 > {
     pub stage_in: StageIn,
     pub norm1: Norm,
-    pub self_attn: SelfAttention<H, H, H, EncoderGroups, SCORE_SCALE>,
+    pub self_attn: SelfAttention<H, Q, KW, EncoderGroups, SCORE_SCALE>,
     pub attn_add: Add,
     pub norm2: Norm,
     pub mlp: EncoderMlp<H, I, Act>,
