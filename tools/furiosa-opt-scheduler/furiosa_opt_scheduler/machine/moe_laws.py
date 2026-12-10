@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from . import laws
-from .engine_laws import InterReduce, QueueBreak
+from .engine_laws import InterReduce, PrefixStore, QueueBreak, SubQueue
 from .link_laws import require_nonneg
 from .spec import Machine
 
@@ -17,6 +17,7 @@ COMPACT_EXPERT_MAX_INNER = 512
 COMPACT_EXPERT_MAX_OUTER = 2048
 COMPACT_EXPERT_MAX_BYTES = 1_048_576
 TU_LAUNCH_SCALE = 0.72
+DM_REF_START_US = 0.50
 
 
 class MoeDynamicCost(NamedTuple):
@@ -170,13 +171,14 @@ def moe_stage_costs(
 
 @dataclass(frozen=True, slots=True)
 class SmallMoe:
-    """Small-batch MoE pricing separating Main TuExec launch saturation from HBM gather floor."""
+    """Small-batch MoE pricing separating Main launch saturation from full DMA busy floor."""
 
     main_us: float
     gather_us: float
     sync_us: float
     total_us: float
     main_bound: bool
+    dma_us: float = 0.0
 
     @staticmethod
     def launch_us(m: Machine, launches: int) -> float:
@@ -202,8 +204,12 @@ class SmallMoe:
         dm_syncs: int = 3,
         isr: InterReduce | None = None,
         qbreak: QueueBreak | None = None,
+        aux_hbm_bytes: int = 0,
+        dm_copy_us: float = 0.0,
+        sub: SubQueue | None = None,
+        store: PrefixStore | None = None,
     ) -> SmallMoe:
-        """Return Main-launch-floor vs HBM-gather pricing for small-batch sparse MoE."""
+        """Return Main-launch-floor vs full DMA-busy pricing for small-batch sparse MoE."""
         require_nonneg(
             p1_launches,
             shared_launches,
@@ -216,6 +222,8 @@ class SmallMoe:
             shared_reduces,
             epilogue_launches,
             dm_syncs,
+            aux_hbm_bytes,
+            dm_copy_us,
         )
         pipe = 4.0 * m.main_values_ns * 1000.0
         p1 = cls.launch_us(m, p1_launches) + (isr.cost(m) if isr is not None else 0.0)
@@ -225,9 +233,23 @@ class SmallMoe:
         shared = cls.launch_us(m, shared_launches) + shared_bytes / (shared_slices * pipe) + sh_isr
         routed = cls.launch_us(m, routed_launches) + routed_bytes / (active_slices * pipe)
         main_us = p1 + shared + routed + cls.launch_us(m, epilogue_launches)
-        gather_us = laws.gather(m, gather_bytes)
+        if sub is not None:
+            main_us = max(0.0, main_us - sub.saved_us(m)) + sub.stall_us(m)
+        if gather_bytes >= COMPACT_EXPERT_MAX_BYTES * 16:
+            gather_us = m.gather_start_us + gather_bytes / (m.grouped_stream_tbps * 1e6)
+        else:
+            gather_us = laws.gather(m, gather_bytes)
+        aux_us = laws.gather(m, aux_hbm_bytes) if aux_hbm_bytes > 0 else 0.0
+        dm_us = dm_copy_us * (m.broadcast_load_start_us / DM_REF_START_US)
+        store_us = store.cost(m) if store is not None else 0.0
+        dma_us = gather_us + aux_us + dm_us + store_us
         sync_us = dm_syncs * m.sync_us + (qbreak.cost(m) if qbreak is not None else 0.0)
-        dma_path = p1 + gather_us
+        dma_path = max(p1 + gather_us, dma_us)
         return cls(
-            main_us, gather_us, sync_us, max(dma_path, main_us) + sync_us, main_us > dma_path
+            main_us,
+            gather_us,
+            sync_us,
+            max(dma_path, main_us) + sync_us,
+            main_us > dma_path,
+            dma_us,
         )

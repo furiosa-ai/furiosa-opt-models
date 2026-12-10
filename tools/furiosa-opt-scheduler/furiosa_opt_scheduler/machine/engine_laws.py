@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal, NamedTuple
 
+from .decode_laws import PrefixStore as PrefixStore, SubQueue as SubQueue, WideDecode as WideDecode
 from .link_laws import assert_never, require_nonneg
 from .spec import Machine
 
@@ -253,44 +254,3 @@ class QueueBreak:
         """Price TDMA sync barriers between gathers plus strided DM->DM compaction overhead."""
         b = self.bcast_breaks * (m.guarded_sync_us + m.core_sync_us)
         return b + dm_strided_transpose_us(m, self.strided_bytes, chunk_bytes=self.chunk_bytes)
-
-
-@dataclass(frozen=True, slots=True)
-class WideDecode:
-    """Paged multi-trip decode pricing 2-buf overlap, 1-buf serialization, and meta hoist."""
-
-    rows: int
-    ctx: int
-    kv_bytes: int
-    row_tile: int = 16
-    key_tile: int = 64
-    q_dim: int = 2048
-    buffering: int = 2
-    hoisted_meta: bool = True
-    layers: int = 1
-
-    def __post_init__(self) -> None:
-        require_nonneg(self.rows, self.ctx, self.kv_bytes, self.row_tile - 1, self.key_tile - 1)
-        require_nonneg(self.q_dim - 1, self.buffering - 1, self.layers - 1)
-
-    def cost(self, m: Machine) -> float:
-        """Price wide paged decode across passes and trips, penalizing 1-buf and unhoisted meta."""
-        if self.rows == 0 or self.ctx == 0:
-            return 0.0
-        passes = max(1, math.ceil(self.rows / self.row_tile))
-        trip_tok = self.key_tile * (32 if self.row_tile <= 16 else 16)
-        trips = max(1, math.ceil(self.ctx / trip_tok))
-        gather_u = m.gather_start_us + self.kv_bytes / (m.gather_tbps * 1e6)
-        elems = passes * trips * trip_tok * self.row_tile * max(1, self.q_dim // 256)
-        mac_u = (elems * 512) / (m.macs_per_pe_us * m.engines)
-        sc_psl = max(1, math.ceil(elems / m.slices_per_chip))
-        ve_u = passes * trips * (3.0 * m.tu_start_us + 2.0 * m.broadcast1_start_us)
-        attend_u = mac_u + ve_u + sc_psl * 6.0 / (1000.0 * m.main_values_ns)
-        if self.buffering <= 1:
-            mem_u = passes * (2.0 * m.tu_start_us + self.key_tile / 16.0 * m.sync_us)
-            core = gather_u + attend_u + mem_u
-        else:
-            merge_u = passes * (trips - 1) * (2.0 * m.tu_start_us + m.sync_us)
-            core = max(gather_u, attend_u) + min(gather_u, attend_u) / (passes * trips) + merge_u
-        meta_u = passes * (m.store_launch_us + m.sync_us + 5.0 * m.tu_start_us + m.core_sync_us)
-        return self.layers * (core + (0.0 if self.hoisted_meta else meta_u))

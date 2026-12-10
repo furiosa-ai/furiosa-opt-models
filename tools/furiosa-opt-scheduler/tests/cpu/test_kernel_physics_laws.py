@@ -236,6 +236,10 @@ def test_interval_monotonicity_for_kernel_physics_laws() -> None:
         ),
         lambda x: kl.InterReduce(8, 256).cost(x),
         lambda x: kl.QueueBreak(bcast_breaks=1, strided_bytes=196_608).cost(x),
+        lambda x: kl.SubQueue(serial_ops=4).stall_us(x),
+        lambda x: kl.SubQueue(free_ops=3).saved_us(x),
+        lambda x: kl.PrefixStore(8, 4096, 64).cost(x),
+        lambda x: kl.PrefixStore(8, 4096, 1024).cost(x),
         lambda x: (
             kl.SmallMoe.price(
                 x,
@@ -243,9 +247,26 @@ def test_interval_monotonicity_for_kernel_physics_laws() -> None:
                 shared_launches=14,
                 routed_launches=27,
                 gather_bytes=12_582_912,
+                sub=kl.SubQueue(free_ops=3),
+            ).total_us
+        ),
+        lambda x: (
+            kl.SmallMoe.price(
+                x,
+                p1_launches=22,
+                shared_launches=14,
+                routed_launches=27,
+                gather_bytes=96_000_000,
+                routed_bytes=100_663_296,
+                aux_hbm_bytes=9_580_000,
+                dm_copy_us=19.75,
+                store=kl.PrefixStore(8, 4096, 1024),
             ).total_us
         ),
         lambda x: kl.WideDecode(128, 1025, 268_697_600, layers=16).cost(x),
+        lambda x: kl.WideDecode(32, 1025, 67_174_400, layers=16, hoist_pages=4, seam_pages=5).cost(
+            x
+        ),
         lambda x: kl.SpTransfer(32, 5120, layers=64).ar_us(x),
         lambda x: kl.SpTransfer(32, 5120, layers=64).sp_us(x),
     )
@@ -407,3 +428,156 @@ def test_wy_large() -> None:
     v12 = laws.wy_chunk_recurrence(m, 1024, 12, chunk_size=32)
     assert abs(v24 - 572.30) / 572.30 <= 0.02
     assert abs(v12 - 560.11) / 560.11 <= 0.03
+
+
+def test_moe_dma() -> None:
+    """Full DMA busy sum prices B=8 near 118 us and proves slice-splitting regresses when bound."""
+    m = Machine()
+    b8 = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        gather_bytes=96_000_000,
+        active_slices=512,
+        routed_bytes=100_663_296,
+        aux_hbm_bytes=9_580_000,
+        dm_copy_us=19.75,
+        store=kl.PrefixStore(8, 4096, 1024),
+    )
+    assert not b8.main_bound
+    assert 116.5 <= b8.dma_us <= 119.5
+    assert 119.0 <= b8.total_us <= 121.5
+
+    b4_base = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        gather_bytes=48_000_000,
+        active_slices=256,
+        routed_bytes=50_331_648,
+        aux_hbm_bytes=9_580_000,
+        dm_copy_us=20.25,
+        store=kl.PrefixStore(4, 4096, 1024),
+    )
+    b4_split = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        gather_bytes=48_000_000,
+        active_slices=512,
+        routed_bytes=50_331_648,
+        aux_hbm_bytes=9_580_000,
+        dm_copy_us=21.25,
+        store=kl.PrefixStore(4, 4096, 1024),
+    )
+    assert not b4_base.main_bound and not b4_split.main_bound
+    assert b4_base.total_us < b4_split.total_us
+
+
+def test_sub_queue() -> None:
+    """Sub vector offload serializes Main behind VRF/TRF fetches unless paired with VRF-free ops."""
+    m = Machine()
+    win = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        epilogue_launches=6,
+        gather_bytes=12_582_912,
+        sub=kl.SubQueue(free_ops=3),
+    )
+    base = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        epilogue_launches=7,
+        gather_bytes=12_582_912,
+    )
+    naive = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        epilogue_launches=7,
+        gather_bytes=12_582_912,
+        sub=kl.SubQueue(serial_ops=4),
+    )
+    assert win.total_us < base.total_us < naive.total_us
+    assert 0.35 <= naive.total_us - base.total_us <= 0.45
+    assert 0.60 <= base.total_us - win.total_us <= 0.80
+    with pytest.raises(ValueError, match="nonnegative"):
+        kl.SubQueue(serial_ops=-1)
+
+
+def test_prefix_store() -> None:
+    """Strided 64 B/row/slice prefix store adds +5.38 us at B=8 and crosses over near live_r=4."""
+    m = Machine()
+    assert kl.PrefixStore(0, 4096, 64).cost(m) == 0.0
+    contig = kl.PrefixStore(8, 4096, 1024).cost(m)
+    strided8 = kl.PrefixStore(8, 4096, 64).cost(m)
+    strided2 = kl.PrefixStore(2, 4096, 64).cost(m)
+    assert 0.45 <= contig <= 0.55
+    assert 5.60 <= strided8 <= 6.10
+    assert 5.20 <= strided8 - contig <= 5.60
+    assert strided2 - contig < 2.12 < strided8 - contig
+    with pytest.raises(ValueError, match="nonnegative"):
+        kl.PrefixStore(8, 4096, 0)
+
+
+def test_moe_epilogue() -> None:
+    """At B=8, contiguous epilogue beats baseline and strided 64 B store regresses past baseline."""
+    m = Machine()
+    win = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        gather_bytes=96_000_000,
+        routed_bytes=100_663_296,
+        aux_hbm_bytes=9_580_000,
+        dm_copy_us=18.70,
+        store=kl.PrefixStore(8, 4096, 1024),
+    )
+    base = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        gather_bytes=96_000_000,
+        routed_bytes=100_663_296,
+        aux_hbm_bytes=9_580_000,
+        dm_copy_us=19.75,
+        store=kl.PrefixStore(8, 4096, 1024),
+    )
+    strided = kl.SmallMoe.price(
+        m,
+        p1_launches=22,
+        shared_launches=14,
+        routed_launches=27,
+        gather_bytes=96_000_000,
+        routed_bytes=100_663_296,
+        aux_hbm_bytes=9_580_000,
+        dm_copy_us=14.55,
+        store=kl.PrefixStore(8, 4096, 64),
+    )
+    assert win.total_us < base.total_us < strided.total_us
+
+
+def test_wide_seam() -> None:
+    """Hoisting 4 pages on a shared decode+prefill seam spills SRAM while 1-page ping-pong fits."""
+    m = Machine()
+    kv = 32 * 1025 * 2 * 2 * 256 * 2
+    pure = kl.WideDecode(32, 1025, kv, layers=16, hoist_pages=4, seam_pages=0)
+    pingpong = kl.WideDecode(32, 1025, kv, layers=16, hoist_pages=1, seam_pages=5)
+    hoist4 = kl.WideDecode(32, 1025, kv, layers=16, hoist_pages=4, seam_pages=5)
+
+    assert pure.seam_spill_us(m) == 0.0
+    assert pingpong.seam_spill_us(m) == 0.0
+    assert 2_000.0 <= hoist4.seam_spill_us(m) <= 2_600.0
+    assert pingpong.cost(m) + 2_000.0 < hoist4.cost(m)
+    with pytest.raises(ValueError, match="nonnegative"):
+        kl.WideDecode(32, 1025, kv, hoist_pages=-1)

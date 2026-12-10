@@ -9,7 +9,9 @@ from typing import NamedTuple
 from . import engine_laws as el, laws
 from .engine_laws import (
     InterReduce as InterReduce,
+    PrefixStore as PrefixStore,
     QueueBreak as QueueBreak,
+    SubQueue as SubQueue,
     WideDecode as WideDecode,
 )
 from .link_laws import SpTransfer as SpTransfer, require_nonneg
