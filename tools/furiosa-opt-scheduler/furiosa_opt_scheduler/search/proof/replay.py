@@ -204,6 +204,8 @@ def replay_program_primal(
                 st.hbm_bytes,
                 cand.sram_pages,
                 idx,
+                st.switch_active,
+                st.trf_half,
             )
             steps.append(ts)
         for oi, ov in enumerate(op.outputs):
@@ -248,4 +250,7 @@ def replay_program_primal(
     )
     if peak > machine.sram_pages:
         errs.append(f"peak SRAM liveness {peak} exceeds {machine.sram_pages} pages")
+    code_by_op = {uo.op_name: cand.code_bytes for uo, cand in zip(tr.ops, op_cands, strict=True)}
+    if (tot_code := sum(code_by_op.values())) > machine.pe_code_budget_bytes:
+        errs.append(f"PE code size {tot_code} exceeds budget {machine.pe_code_budget_bytes}")
     return ReplayOutcome(simulate_timeline(steps, machine), peak, errs)

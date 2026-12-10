@@ -105,7 +105,19 @@ def emit_slice(
         kbt = "_kb" if (sl.pk >= 16 and sl.pk > sl.pn and so == "k_inner") else ""
         io_m = io_by[so]
         moe_pre, moe_post = kl_laws.moe_stage_costs(
-            m, w.sh.groups, mc, kc, nc, ab, ob, aeb, oeb, sl.pn, w.rskew, web=web
+            m,
+            w.sh.groups,
+            mc,
+            kc,
+            nc,
+            ab,
+            ob,
+            aeb,
+            oeb,
+            sl.pn,
+            w.rskew,
+            web=web,
+            explicit_routing=w.tcut is not None,
         )
         for kn in fac.kn_tiles(rb.eff_rows, kl, nl, sl, aeb, oeb, stat, wpg, gt, m):
             kt, nt = kn.k_tiles, kn.n_tiles

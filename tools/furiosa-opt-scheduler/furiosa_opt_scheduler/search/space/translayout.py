@@ -148,14 +148,14 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
         s0, fb = max(diff, default=1), min(m.flit_bytes, max(1, min(src.run_bytes, dst.run_bytes)))
         mu = switch_main_us(m, ps, cross, s0, fb)
         opts = [
-            one("switch_main", Engine.MAIN, mu),
-            one("switch_sub", Engine.SUB, mu * m.sub_switch_parity),
+            one("switch_main", Engine.MAIN, mu, sw=True),
+            one("switch_sub", Engine.SUB, mu * m.sub_switch_parity, sw=True),
         ]
         if fb < m.flit_bytes:
             p2 = laws.ve(m, max(1, ps // 2)) + switch_main_us(
                 m, ps, cross, s0, min(m.flit_bytes, fb * 2)
             )
-            opts.append(one("packed_p2", Engine.MAIN, p2))
+            opts.append(one("packed_p2", Engine.MAIN, p2, sw=True))
         if nb > 0:
             st_u = laws.store(m, nb, src.run_bytes, active_slices=src.active_slices)
             ga_b = nb * repl if (cross and not dst_cl and repl >= 4) else nb
@@ -175,13 +175,17 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
         if cross and ssl != dsl:
             sf = max(1, math.ceil(m.flit_bytes / fb))
             s1 = TimelineStep(
-                "switch_intra", Engine.MAIN, laws.custom_broadcast(m, ps * sf, ring_size=64)
+                "switch_intra",
+                Engine.MAIN,
+                laws.custom_broadcast(m, ps * sf, ring_size=64),
+                switch_active=True,
             )
             s2 = TimelineStep(
                 "switch_cross",
                 Engine.MAIN,
                 laws.custom_broadcast(m, ps, ring_size=64) + m.sync_us,
                 (0,),
+                switch_active=True,
             )
             opts.append(TranslayoutOption("two_step_switch", topo, (s1, s2)))
         return tuple(opts)

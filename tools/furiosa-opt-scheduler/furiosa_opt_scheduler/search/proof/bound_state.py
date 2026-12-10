@@ -109,7 +109,7 @@ def build_groups(
     domains: Mapping[str, Sequence[CutCandidate]], m: Machine, it: CutInterner, ops: Iterable[str]
 ) -> dict[str, list[CutGroup]]:
     out: dict[str, list[CutGroup]] = {}
-    for nm in set(ops):
+    for nm in sorted(set(ops)):
         grps: dict[tuple[tuple[int, ...], tuple[int, ...], str], CutGroup] = {}
         for c in domains.get(nm, ()):
             if c.trf_kib > m.trf_total_kib + 1e-6 or c.vrf_kib > m.vrf_kib + 1e-6:
@@ -148,10 +148,12 @@ def build_groups(
 
 
 def cap_states(states: list[BoundState], live: set[int], cap: int) -> list[BoundState]:
+    live_ord = sorted(live)
+
     def dom(s1: BoundState, s2: BoundState) -> bool:
         if not s1.clock.dominates(s2.clock):
             return False
-        for v in live:
+        for v in live_ord:
             if not (m2 := s2.ready.get(v)):
                 continue
             m1 = s1.ready.get(v)
@@ -164,7 +166,7 @@ def cap_states(states: list[BoundState], live: set[int], cap: int) -> list[Bound
 
     def join(s1: BoundState, s2: BoundState) -> BoundState:
         rdy: dict[int, dict[int, float]] = {}
-        for v in live:
+        for v in live_ord:
             m1, m2 = s1.ready.get(v), s2.ready.get(v)
             if m1 and m2:
                 mg = dict(m1)
@@ -178,11 +180,14 @@ def cap_states(states: list[BoundState], live: set[int], cap: int) -> list[Bound
         ld = (
             l1
             if l1 is l2
-            else {k: min(l1[k], l2[k]) if k in l1 and k in l2 else 0.0 for k in set(l1) | set(l2)}
+            else {
+                k: min(l1[k], l2[k]) if k in l1 and k in l2 else 0.0
+                for k in sorted(set(l1) | set(l2))
+            }
         )
         return BoundState(s1.clock.join_min(s2.clock), rdy, ld)
 
-    states.sort(key=lambda s: (s.clock.makespan, s.clock.total))
+    states.sort(key=lambda s: (s.clock.makespan, s.clock.total, s.clock.values()))
     kept: list[BoundState] = []
     for st in states:
         if not any(dom(k, st) for k in kept):

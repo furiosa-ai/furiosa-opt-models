@@ -13,13 +13,14 @@ from ...ir.program import Engine, Op, Program, ShapeKey, ShapeTemplate
 from ...machine.spec import Machine
 from ..space import bridge as br, translayout
 from ..space.cuts import CutCandidate
+from .cpsat_constraints import DIVERSE_TAGS, add_code_budget_constraint
 
 TIME_SCALE = 10
 
 
 @dataclass(frozen=True, slots=True)
 class SolveBudget:
-    time_limit_s: float = 0.25
+    time_limit_s: float = 0.75
     workers: int = min(8, os.cpu_count() or 4)
     pool_cap: int = 28
 
@@ -86,8 +87,7 @@ def carry_ok(op: Op, c: CutCandidate, clim: Mapping[int, int] | None, m: Machine
 
 
 def diverse_picks(
-    cands: Sequence[CutCandidate],
-    tags: tuple[str, ...] = ("_pm", "_rt_", "_b1_", "_t256", "_t512", "_ni_", "_sub_"),
+    cands: Sequence[CutCandidate], tags: Sequence[str] = DIVERSE_TAGS
 ) -> dict[str, CutCandidate]:
     bks: dict[tuple[object, ...], list[CutCandidate]] = {}
     for c in cands:
@@ -99,6 +99,7 @@ def diverse_picks(
         lambda c: (c.engine_us(Engine.MAIN), c.cp_us(), c.name),
         lambda c: (c.engine_us(Engine.DMA), c.cp_us(), c.name),
         lambda c: (c.sram_pages, c.cp_us(), c.name),
+        lambda c: (c.code_bytes, c.cp_us(), c.name),
     )
     for g in bks.values():
         for fn in fns:
@@ -128,9 +129,7 @@ def select_pool(
         and (
             not seq_only
             or c.loop_mode == "sequential"
-            or all(
-                not ax.axis.startswith("TilePipe") for t in c.in_cuts + c.out_cuts for ax in t.cuts
-            )
+            or all(ax.level != "time" for t in c.in_cuts + c.out_cuts for ax in t.cuts)
         )
         and c.trf_kib <= m.trf_total_kib + 1e-6
         and c.vrf_kib <= m.vrf_kib + 1e-6
@@ -188,6 +187,7 @@ def solve_flow(
     xv = [[mdl.new_bool_var(f"fx_{i}_{k}") for k in range(len(p))] for i, p in enumerate(pools)]
     for xs in xv:
         mdl.add_exactly_one(xs)
+    add_code_budget_constraint(mdl, pools, xv, m.pe_code_budget_bytes)
     hor = max(
         5_000, sum(round((max((c.total_us() for c in p), default=1.0) + 50) * 10) for p in pools)
     )
@@ -251,7 +251,7 @@ def solve_flow(
     wt = sum(round(c.total_us()) * xv[i][k] for i, p in enumerate(pools) for k, c in enumerate(p))
     mdl.minimize(obj * 100 + wt)
     slv = cp_model.CpSolver()
-    slv.parameters.max_time_in_seconds = min(0.4, b.time_limit_s)
+    slv.parameters.max_time_in_seconds = b.time_limit_s
     slv.parameters.num_search_workers = b.workers
     slv.parameters.random_seed = 42
     if slv.solve(mdl) not in (cp_model.OPTIMAL, cp_model.FEASIBLE):

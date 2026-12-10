@@ -55,8 +55,7 @@ def dmn_broadcast_us(m: Machine, payload_bytes: int, span_slices: int, *, tiles:
     flits = max(1, math.ceil(payload_bytes / m.flit_bytes))
     if span_slices <= DMN_SLICES:
         s1 = min(32, span_slices)
-        s0 = max(1, math.ceil(span_slices / s1))
-        tile_us = laws.broadcast(m, tiles, s1, s0, mode="tiles")
+        tile_us = laws.broadcast(m, tiles, s1, max(1, math.ceil(span_slices / s1)), mode="tiles")
         flit_us = m.broadcast1_start_us + flits * m.broadcast_tick_us * max(1.0, span_slices / 8.0)
         return max(tile_us, flit_us)
     hops = 2 if span_slices > 256 else 1
@@ -78,15 +77,16 @@ def reduction_axis_placement_us(
     require_nonneg(payload_bytes, reduce_slices - 1, outer_stride - 1, waves - 1)
     if reduce_slices <= 1 and not cross_cluster:
         return 0.0
-    ps_flits = max(1, math.ceil(payload_bytes / max(1, m.slices_per_chip * m.flit_bytes)))
-    sync = m.sync_us * waves if cross_cluster else 0.0
-    pe_stride = min(8, outer_stride)
+    ps_flits = max(
+        1, math.ceil(payload_bytes / max(1, max(1, waves) * m.slices_per_chip * m.flit_bytes))
+    )
+    sync, pe_stride = (m.sync_us * waves if cross_cluster else 0.0), min(8, outer_stride)
     if outer_stride <= 1:
         vru = laws.broadcast(m, ps_flits, 1, min(8, reduce_slices)) * waves
         dm_xp = (
             el.dm_strided_transpose_us(m, payload_bytes, chunk_bytes=256, cross_cluster=False)
             + waves * (m.tu_start_us + m.sync_us)
-            if (reduce_slices >= 8 and payload_bytes > 0)
+            if (reduce_slices > 8 and payload_bytes > 0)
             else 0.0
         )
         dmn = (
@@ -182,10 +182,10 @@ def weight_repl_fetch_us(
         return wdb0, grouped_weight_us(m, wdb0, groups=groups, kc=kc, nc=nc, web=web), 0.0
     if wrepl <= 1:
         return wdb0, laws.gather(m, wdb0), 0.0
-    tdma_u, gath_u = tdma_slice_repl_read_us(m, wdb0, wrepl), laws.gather(m, wdb0)
-    ps_b = max(m.flit_bytes, math.ceil(wdb0 / max(1, asl // wrepl)))
-    bc_u = dmn_broadcast_us(m, ps_b, wrepl)
-    return (wdb0, gath_u, bc_u) if gath_u + bc_u < tdma_u else (wdb0 * wrepl, tdma_u, 0.0)
+    tdma_u, bc_dma = tdma_slice_repl_read_us(m, wdb0, wrepl), laws.gather(m, wdb0)
+    bc_b, ring = max(m.flit_bytes, math.ceil(wdb0 / max(1, asl))), min(64, max(2, wrepl * 4))
+    bc_sw = laws.custom_broadcast(m, bc_b, ring_size=ring)
+    return (wdb0, bc_dma, bc_sw) if bc_dma + bc_sw < tdma_u else (wdb0 * wrepl, tdma_u, 0.0)
 
 
 def narrow_proj_dmn_us(
@@ -230,9 +230,8 @@ def paired_wy_us(
     if seq_len == 0:
         return 0.0
     pairs = max(1, math.ceil(seq_len / (2 * chunk_size)))
-    saved = pairs * (m.tu_start_us + m.sync_us)
     coup = el.dm_strided_transpose_us(m, heads * seq_len * head_dim * 2, chunk_bytes=16)
-    return base - saved + coup + pairs * (8.0 * m.tu_start_us + 4.0 * m.sync_us)
+    return base + coup + pairs * (7.0 * m.tu_start_us + 3.0 * m.sync_us)
 
 
 def fp8_mlp_us(
@@ -255,16 +254,19 @@ def fp8_mlp_us(
     )
     if rows == 0:
         return 0.0
-    gp, dp, sl = max(1, gu_panels - 1), max(1, dn_panels - 1), m.slices_per_chip
-    groups = gu_panels + dn_panels
+    gp, dp, sl, groups = (
+        max(1, gu_panels - 1),
+        max(1, dn_panels - 1),
+        m.slices_per_chip,
+        gu_panels + dn_panels,
+    )
     gu_dma = grouped_weight_us(m, gu_bytes, groups=groups, kc=hidden, nc=inter, web=1.0)
     dn_dma = grouped_weight_us(m, dn_bytes, groups=groups, kc=inter, nc=hidden, web=1.0)
     gu_mac = laws.mac(m, rows * hidden * 2 * inter, fp8=True, tu_cmds=gu_panels) / gu_eff
     dn_mac = laws.mac(m, rows * inter * hidden, fp8=True, tu_cmds=dn_panels) / dn_eff
     gu_add = laws.ve(m, math.ceil((gp * rows * 2 * inter) / sl), tu_cmds=gp)
     dn_add = laws.ve(m, math.ceil((dp * rows * hidden) / sl), tu_cmds=dp)
-    nb = rows * inter
-    ps = max(m.flit_bytes, math.ceil(nb / sl))
+    nb, ps = rows * inter, max(m.flit_bytes, math.ceil(rows * inter / sl))
     stage = (
         laws.store(m, nb, 256, active_slices=sl)
         + laws.gather(m, nb * fanout, trusted=True)

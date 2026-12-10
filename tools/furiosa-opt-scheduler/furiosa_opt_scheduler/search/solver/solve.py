@@ -11,6 +11,7 @@ from ..proof.bound import compute_engine_lbs, compute_timeline_lb
 from ..proof.replay import check_duplicate_names, replay_program_primal
 from ..space.cuts import CutCandidate, DominanceWitness
 from .cpsat import SolveBudget
+from .cpsat_constraints import enforce_global_code_budget
 from .polish import polish_region, solve_region_cpsat
 from .repair import fallback_feasible, repair_sram_liveness
 
@@ -48,7 +49,7 @@ def solve_flat_exact(
     if not skip_timeline_lb:
         duals = (*duals, ct.DualProof(tlm, tl_lb))
     dual_lb = max(max(elbs.values(), default=0.0), tl_lb)
-    tl_s = 1.0 if len(ops) > 20 else (0.35 if len(ops) > 8 else 0.5)
+    tl_s = 1.0 if len(ops) > 20 else (0.8 if len(ops) > 8 else 0.5)
     budget = SolveBudget(time_limit_s=tl_s)
     bc, bo, bb, bu = None, ir_ord, {}, float("inf")
     for slim in (machine.sram_pages, max(1, machine.sram_pages - 4)):
@@ -207,6 +208,9 @@ def solve_hierarchical_exact(
 
     c_ord = tuple(dict.fromkeys(ord_p)) if any_ro else None
     c_br = pr.FrozenMapping(comb_b) if comb_b else None
+    comb_c = enforce_global_code_budget(
+        program.all_ops(), comb_c, domains, machine.pe_code_budget_bytes
+    )
     out = replay_program_primal(
         program, comb_c, domains, machine, op_order=c_ord, edge_bridges=c_br
     )

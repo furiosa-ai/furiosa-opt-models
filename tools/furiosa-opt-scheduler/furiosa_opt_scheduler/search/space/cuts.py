@@ -19,6 +19,8 @@ class Step:
     input_ports: tuple[int, ...] = ()
     pcie_bytes: int = 0
     hbm_bytes: int = 0
+    switch_active: bool = False
+    trf_half: int = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +46,8 @@ class CutCandidate:
     topology: str = ""
     source: str = "generated"
     loop_mode: str = "sequential"
+    code_bytes: int = 0
+    loop_axis: str = ""
 
     def __post_init__(self) -> None:
         if len(self.output_steps) != len(self.out_cuts):
@@ -164,7 +168,7 @@ def check_pointwise_dominance(
         return None
     if w.sram_pages > lo.sram_pages or w.trf_kib > lo.trf_kib + 1e-9:
         return None
-    if w.vrf_kib > lo.vrf_kib + 1e-9:
+    if w.vrf_kib > lo.vrf_kib + 1e-9 or w.code_bytes > lo.code_bytes:
         return None
     nw, nl = len(w.steps), len(lo.steps)
     if len(w.output_steps) != len(lo.output_steps) or nw > nl:
@@ -181,6 +185,8 @@ def check_pointwise_dominance(
             and a.us <= b.us + 1e-12
             and a.pcie_bytes <= b.pcie_bytes
             and a.hbm_bytes <= b.hbm_bytes
+            and (not a.switch_active or b.switch_active)
+            and (a.trf_half < 0 or a.trf_half == b.trf_half)
             for a, b in zip(w.steps, lo.steps, strict=True)
         ):
             return tuple(range(nw))
@@ -198,7 +204,9 @@ def check_pointwise_dominance(
         a, b = w.steps[i], lo.steps[j]
         if a.engine != b.engine or a.us > b.us + 1e-12 or a.pcie_bytes > b.pcie_bytes:
             return False
-        if a.hbm_bytes > b.hbm_bytes:
+        if a.hbm_bytes > b.hbm_bytes or (a.switch_active and not b.switch_active):
+            return False
+        if a.trf_half >= 0 and a.trf_half != b.trf_half:
             return False
         return (set(a.input_ports) if a.input_ports else ({0} if not a.deps else set())) <= lp[j]
 

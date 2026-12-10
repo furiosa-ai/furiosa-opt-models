@@ -22,6 +22,7 @@ from .cuts import (
 )
 from .fusion import build_io_cuts, detect_fusable_ops, infer_gdn_geom, ve_norm_candidates
 from .loop_fusion import add_loop_fused_candidates
+from .loop_mapping import add_loop_mapping_candidates
 from .topology import detect_moe_topologies
 
 
@@ -211,12 +212,22 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
             raw = misc_candidates(op, program, machine)
         raw_l[op.name] = list(raw)
     add_loop_fused_candidates(program, raw_l, machine)
+    add_loop_mapping_candidates(program, raw_l, machine)
     pruned, raw_m, wits = {}, {}, []
     p_cache: dict[object, tuple[tuple[int, ...], tuple[tuple[str, str, tuple[int, ...]], ...]]] = {}
     for op in ops:
         rt = tuple(raw_l[op.name])
         sig = tuple(
-            (c.name, c.boundary_key(), c.steps, c.output_steps, c.sram_pages, c.trf_kib, c.vrf_kib)
+            (
+                c.name,
+                c.boundary_key(),
+                c.steps,
+                c.output_steps,
+                c.sram_pages,
+                c.trf_kib,
+                c.vrf_kib,
+                c.code_bytes,
+            )
             for c in rt
         )
         if sig in p_cache:

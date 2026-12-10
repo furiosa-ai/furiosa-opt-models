@@ -12,17 +12,24 @@ from ..space import loop_fusion, translayout
 from ..space.cuts import CutCandidate
 from . import cpsat_flow as cf
 from .cpsat import CpSatOutcome, SolveBudget, solve_schedule
+from .cpsat_constraints import DIVERSE_TAGS
 
 
 def stage2_pool(winner: CutCandidate, pool: Sequence[CutCandidate]) -> tuple[CutCandidate, ...]:
     wbk = winner.boundary_key()
+    out: list[CutCandidate] = [winner]
     if "_sub_" not in winner.name:
         if subs := [c for c in pool if "_sub_" in c.name and c.boundary_key() == wbk]:
-            return (winner, min(subs, key=lambda c: (c.cp_us(), c.name)))
+            out.append(min(subs, key=lambda c: (c.cp_us(), c.name)))
     if winner.loop_mode == "sequential" and winner.sram_pages > 6:
         if low := [c for c in pool if c.sram_pages < winner.sram_pages and c.boundary_key() == wbk]:
-            return (winner, min(low, key=lambda c: (c.cp_us(), c.sram_pages, c.name)))
-    return (winner,)
+            out.append(min(low, key=lambda c: (c.cp_us(), c.sram_pages, c.name)))
+    if winner.code_bytes > 0:
+        if slim := [
+            c for c in pool if c.code_bytes < winner.code_bytes and c.boundary_key() == wbk
+        ]:
+            out.append(min(slim, key=lambda c: (c.code_bytes, c.cp_us(), c.name)))
+    return tuple(dict.fromkeys(out))
 
 
 def solve_region_cpsat(
@@ -126,7 +133,7 @@ def replay_mini(
     return res.timeline.makespan_us if res.timeline is not None and not res.errors else float("inf")
 
 
-POLISH_TAGS = tuple("act_ _b1_ _b2_ _b3_ _fp8_ _rot_ _rt_ _pm _t64 _t256 _t512 _sub_".split())
+POLISH_TAGS = (*DIVERSE_TAGS, "act_", "_b2_", "_b3_", "_fp8_", "_rot_", "_t64")
 
 
 def polish_region(

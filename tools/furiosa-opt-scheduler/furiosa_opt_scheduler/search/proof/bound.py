@@ -34,7 +34,7 @@ class BoundRunner:
             self.clim[cc.vid] = min(self.clim.get(cc.vid, cc.max_pages), cc.max_pages)
         self.luse = {v: i for i, uo in enumerate(tr.ops) for v in uo.op.inputs}
         self.it = bs.CutInterner()
-        self.grps = bs.build_groups(doms, m, self.it, {uo.op_name for uo in tr.ops})
+        self.grps = bs.build_groups(doms, m, self.it, sorted({uo.op_name for uo in tr.ops}))
         self.ein_c: dict[tuple[str, tuple[int, ...]], ExtMap | None] = {}
 
     def ext_in(self, op: Op, g: bs.CutGroup) -> ExtMap | None:
@@ -188,7 +188,7 @@ class BoundRunner:
         ancs = DagPoset.from_ops([self.tr.ops[i].op for i in blk]).ancestor_map()
         ext_c: dict[int, int] = {}
         for i in blk:
-            for v in set(self.tr.ops[i].op.inputs) - self.internal:
+            for v in sorted(set(self.tr.ops[i].op.inputs) - self.internal):
                 ext_c[v] = ext_c.get(v, 0) + 1
         sp, cases = (0, [(None, None)]) if is_s else (None, [(None, None)])
         if is_s:
@@ -218,7 +218,7 @@ class BoundRunner:
                         break
                 if ok_b:
                     evs = jackson_clock(tin, acc.ends, acc.jobs, all_i)
-                    rk = {v: acc.rdy[v] for v in nlive if v in acc.rdy}
+                    rk = {v: acc.rdy[v] for v in sorted(nlive) if v in acc.rdy}
                     nxt.append(bs.BoundState(EngineClock(*evs), rk, acc.lout))
         return bs.cap_states(nxt, nlive, self.cap) if nxt else []
 

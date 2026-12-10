@@ -112,7 +112,7 @@ def ve_norm_candidates(
             kl.reduction_axis_placement_us(
                 m, out_b, min(8, max(2, in_b // max(1, out_b))), waves=w_ve
             )
-            if (op.role == OpRole.VE and out_b > 0 and in_b >= out_b * 2)
+            if (op.role == OpRole.VE and out_b > 0 and in_b >= out_b * 8)
             else 0.0
         )
     )

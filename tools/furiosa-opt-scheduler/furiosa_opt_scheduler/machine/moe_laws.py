@@ -132,9 +132,10 @@ def moe_stage_costs(
     routing_skew: float,
     *,
     web: float = 1.0,
+    explicit_routing: bool = False,
 ) -> tuple[float, float]:
     """Return (pre_compaction_us, post_fold_us) for dynamically routed grouped projections."""
-    if groups < 16:
+    if groups < 16 or explicit_routing:
         return 0.0, 0.0
     in_r = max(mc, round(ab / max(1.0, kc * aeb))) if ab > 0 else mc
     out_r = max(mc, round(ob / max(1.0, nc * oeb))) if ob > 0 else mc

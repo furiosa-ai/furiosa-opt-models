@@ -12,6 +12,7 @@ from ...machine.spec import Machine
 from ..space import bridge as br
 from ..space.cuts import CutCandidate
 from . import cpsat_flow as cf
+from .cpsat_constraints import SpanRef, add_code_budget_constraint, add_contention_constraints
 from .cpsat_flow import CpSatOutcome as CpSatOutcome, SolveBudget as SolveBudget
 
 
@@ -89,7 +90,9 @@ def solve_schedule(
     xv = [[mdl.new_bool_var(f"x_{i}_{k}") for k in range(len(p))] for i, p in enumerate(pools)]
     for xs in xv:
         mdl.add_exactly_one(xs)
+    add_code_budget_constraint(mdl, pools, xv, m.pe_code_budget_bytes)
     e_ivs: dict[Engine, list[cp_model.IntervalVar]] = {e: [] for e in Engine}
+    spans: list[SpanRef] = []
     in_r = {
         (i, p): mdl.new_int_var(0, hor, f"ir_{i}_{p}")
         for i, o in enumerate(ops)
@@ -114,7 +117,12 @@ def solve_schedule(
     seq = [0]
 
     def add_span(
-        i: int, eng: Engine, dur: int | cp_model.IntVar, lit: cp_model.IntVar | None
+        i: int,
+        eng: Engine,
+        dur: int | cp_model.IntVar,
+        lit: cp_model.IntVar | None,
+        sw: bool = False,
+        th: int = -1,
     ) -> tuple[cp_model.IntVar, cp_model.IntVar, cp_model.IntervalVar]:
         t = f"v{seq[0]}"
         seq[0] += 1
@@ -126,6 +134,8 @@ def solve_schedule(
             else mdl.new_optional_interval_var(sv, dur, ev, lit, f"i_{t}")
         )
         e_ivs[eng].append(iv)
+        if sw or th >= 0:
+            spans.append(SpanRef(i, eng, sv, ev, iv, lit, sw, th))
         bi = blk_of[i]
         if bi > 0:
             add_opt(mdl, sv >= blk_end[(bi - 1, eng)], lit)
@@ -133,9 +143,10 @@ def solve_schedule(
         if len(blks[bi]) > 1:
             op_es[i].add(eng)
             if (i, eng) not in op_se:
-                s0 = mdl.new_int_var(0, hor, f"os_{i}_{eng.value}")
-                e0 = mdl.new_int_var(0, hor, f"ee_{i}_{eng.value}")
-                op_se[(i, eng)] = (s0, e0)
+                op_se[(i, eng)] = (
+                    mdl.new_int_var(0, hor, f"os_{i}_{eng.value}"),
+                    mdl.new_int_var(0, hor, f"ee_{i}_{eng.value}"),
+                )
             es, ee = op_se[(i, eng)]
             add_opt(mdl, es <= sv, lit)
             add_opt(mdl, ee >= ev, lit)
@@ -148,7 +159,9 @@ def solve_schedule(
             s_ev: list[cp_model.IntVar] = []
             has_c, s_add = any(s.engine in (Engine.MAIN, Engine.SUB) for s in c.steps), False
             for j, st in enumerate(c.steps):
-                sv, ev, iv = add_span(i, st.engine, round(st.us * 10), lit)
+                sv, ev, iv = add_span(
+                    i, st.engine, round(st.us * 10), lit, st.switch_active, st.trf_half
+                )
                 if (st.engine in (Engine.MAIN, Engine.SUB)) or (not has_c and not s_add):
                     cum_ivs.append(iv)
                     cum_dems.append(min(eff_sram, c.sram_pages))
@@ -214,7 +227,8 @@ def solve_schedule(
                 continue
             bd = mdl.new_int_var(0, max(round(uv * 10) for _, uv in epairs), f"ed_{ei}_{eng.value}")
             mdl.add(bd == sum(round(uv * 10) * bv for bv, uv in epairs))
-            bsv, bev, _ = add_span(v, eng, bd, mv)
+            sw_e = any(s.switch_active for _, opt in pairs for s in opt.steps if s.engine == eng)
+            bsv, bev, _ = add_span(v, eng, bd, mv, sw_e)
             mdl.add(bsv >= out_r[(u, po)]).only_enforce_if(mv)
             mdl.add(in_r[(v, pi)] >= bev).only_enforce_if(mv)
 
@@ -224,17 +238,19 @@ def solve_schedule(
             mdl.add_no_overlap(ivs)
     if cum_ivs:
         mdl.add_cumulative(cum_ivs, cum_dems, eff_sram)
+    cont_pen = add_contention_constraints(mdl, spans, m, time_scale=cf.TIME_SCALE)
     mk = mdl.new_int_var(0, hor, "mk")
     for i in range(n):
         mdl.add(mk >= op_end[i])
+    eff_mk = mk + cp_model.LinearExpr.sum(cont_pen) if cont_pen else mk
     if n <= 8:
         wt = sum(
             round(c.total_us()) * xv[i][k] for i, p in enumerate(pools) for k, c in enumerate(p)
         )
         sc = max(100, sum(round(max((c.total_us() for c in p), default=1.0)) for p in pools) + 10)
-        mdl.minimize(mk * sc + wt)
+        mdl.minimize(eff_mk * sc + wt)
     else:
-        mdl.minimize(mk)
+        mdl.minimize(eff_mk)
     slv = cp_model.CpSolver()
     slv.parameters.max_time_in_seconds = b.time_limit_s
     slv.parameters.num_search_workers = b.workers
