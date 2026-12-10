@@ -395,11 +395,17 @@ pub(crate) fn norm_and_rotate_and_pack_live<
         let (s, _, r) = placements[idx];
         let start = s.min(R::SIZE);
         let end = (start + r).min(R::SIZE);
-        let a = ((start + strip_size - 1) / strip_size).max(first_tile).min(end_tile);
+        let a = ((start + strip_size - 1) / strip_size)
+            .max(first_tile)
+            .min(end_tile);
         let b = (end / strip_size).min(end_tile).max(a);
         (a, b)
     };
-    let (a0, b0) = if const { N > 0 } { bounds(0) } else { (first_tile, first_tile) };
+    let (a0, b0) = if const { N > 0 } {
+        bounds(0)
+    } else {
+        (first_tile, first_tile)
+    };
     let (a1, b1) = if const { N > 1 } { bounds(1) } else { (b0, b0) };
     let (a2, b2) = if const { N > 2 } { bounds(2) } else { (b1, b1) };
     let (a3, b3) = if const { N > 3 } { bounds(3) } else { (b2, b2) };
@@ -416,74 +422,68 @@ pub(crate) fn norm_and_rotate_and_pack_live<
                 RotateTile::<Head>(core::marker::PhantomData)
                     .forward(device, (&norm_k, &coefficients, &mut outputs.1));
             };
-        let mut direct_run =
-            |device: &mut Device,
-             (src, dst, _rows): (usize, usize, usize),
-             a_strip: usize,
-             b_strip: usize,
-             rotated_query: &mut HbmTensor<bf16, Chips, m![R, Width]>,
-             packed_keys: &mut crate::ops::attention::flash::Tokens<
-                S,
-                crate::ops::attention::flash::HeadPairs<Width>,
-                Chips,
-            >| {
-                if b_strip > a_strip {
-                    let start = src.min(R::SIZE);
-                    let run_count = b_strip - a_strip;
-                    let dest_base = dst + a_strip * strip_size - start;
-                    land(device, a_strip, &mut first);
-                    if run_count > 1 {
-                        land(device, a_strip + 1, &mut second);
-                    }
-                    for pair in 0..run_count / 2 {
-                        let at = 2 * pair;
-                        process_direct(device, &first, &mut kept);
-                        land(device, a_strip + (at + 2).min(run_count - 1), &mut first);
-                        tiles::Layout::<R, Width, Head, Chips>::store(
-                            rotated_query,
-                            device,
-                            &kept.0,
-                            a_strip + at,
-                        );
-                        pack.store_dm_strip(
-                            device,
-                            &kept.1,
-                            packed_keys,
-                            dest_base + at * strip_size,
-                        );
-                        process_direct(device, &second, &mut held);
-                        land(device, a_strip + (at + 3).min(run_count - 1), &mut second);
-                        tiles::Layout::<R, Width, Head, Chips>::store(
-                            rotated_query,
-                            device,
-                            &held.0,
-                            a_strip + at + 1,
-                        );
-                        pack.store_dm_strip(
-                            device,
-                            &held.1,
-                            packed_keys,
-                            dest_base + (at + 1) * strip_size,
-                        );
-                    }
-                    if run_count % 2 == 1 {
-                        let last = a_strip + run_count - 1;
-                        process_direct(device, &first, &mut kept);
-                        tiles::Layout::<R, Width, Head, Chips>::store(
-                            rotated_query,
-                            device,
-                            &kept.0,
-                            last,
-                        );
-                        pack.store_dm_strip(
-                            device,
-                            &kept.1,
-                            packed_keys,
-                            dest_base + (run_count - 1) * strip_size,
-                        );
-                    }
+        let mut direct_run = |device: &mut Device,
+                              (src, dst, _rows): (usize, usize, usize),
+                              a_strip: usize,
+                              b_strip: usize,
+                              rotated_query: &mut HbmTensor<bf16, Chips, m![R, Width]>,
+                              packed_keys: &mut crate::ops::attention::flash::Tokens<
+            S,
+            crate::ops::attention::flash::HeadPairs<Width>,
+            Chips,
+        >| {
+            if b_strip > a_strip {
+                let start = src.min(R::SIZE);
+                let run_count = b_strip - a_strip;
+                let dest_base = dst + a_strip * strip_size - start;
+                land(device, a_strip, &mut first);
+                if run_count > 1 {
+                    land(device, a_strip + 1, &mut second);
                 }
-            };
+                for pair in 0..run_count / 2 {
+                    let at = 2 * pair;
+                    process_direct(device, &first, &mut kept);
+                    land(device, a_strip + (at + 2).min(run_count - 1), &mut first);
+                    tiles::Layout::<R, Width, Head, Chips>::store(
+                        rotated_query,
+                        device,
+                        &kept.0,
+                        a_strip + at,
+                    );
+                    pack.store_dm_strip(device, &kept.1, packed_keys, dest_base + at * strip_size);
+                    process_direct(device, &second, &mut held);
+                    land(device, a_strip + (at + 3).min(run_count - 1), &mut second);
+                    tiles::Layout::<R, Width, Head, Chips>::store(
+                        rotated_query,
+                        device,
+                        &held.0,
+                        a_strip + at + 1,
+                    );
+                    pack.store_dm_strip(
+                        device,
+                        &held.1,
+                        packed_keys,
+                        dest_base + (at + 1) * strip_size,
+                    );
+                }
+                if run_count % 2 == 1 {
+                    let last = a_strip + run_count - 1;
+                    process_direct(device, &first, &mut kept);
+                    tiles::Layout::<R, Width, Head, Chips>::store(
+                        rotated_query,
+                        device,
+                        &kept.0,
+                        last,
+                    );
+                    pack.store_dm_strip(
+                        device,
+                        &kept.1,
+                        packed_keys,
+                        dest_base + (run_count - 1) * strip_size,
+                    );
+                }
+            }
+        };
         if const { N > 0 } {
             direct_run(device, placements[0], a0, b0, rotated_query, packed_keys);
         }
@@ -518,18 +518,8 @@ pub(crate) fn norm_and_rotate_and_pack_live<
             let strip = lo + offset;
             land(device, strip, &mut first);
             process_boundary(device, &first, &mut bnd_out);
-            tiles::Layout::<R, Width, Head, Chips>::store(
-                rotated_query,
-                device,
-                &bnd_out.0,
-                strip,
-            );
-            tiles::Layout::<R, Width, Head, Chips>::store(
-                boundary_key,
-                device,
-                &bnd_out.1,
-                strip,
-            );
+            tiles::Layout::<R, Width, Head, Chips>::store(rotated_query, device, &bnd_out.0, strip);
+            tiles::Layout::<R, Width, Head, Chips>::store(boundary_key, device, &bnd_out.1, strip);
         }
     };
     gap(device, first_tile, a0, rotated_query, boundary_key);

@@ -87,15 +87,13 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
                     O % 32,
                     I % ({ Ks<I, O, Tile> })
                 ]>(quarter);
-            let target = dst.view_mut().tile::<
-                m![O % ({ super::Ns<I, O, R> }) / ({ Qs<I, O, R> })],
-                1,
-                m![
+            let target = dst
+                .view_mut()
+                .tile::<m![O % ({ super::Ns<I, O, R> }) / ({ Qs<I, O, R> })], 1, m![
                     O % ({ super::Ns<I, O, R> }) / ({ Qs<I, O, R> }) = 1 #{!} 4,
                     O % ({ Qs<I, O, R> }),
                     I % ({ Ks<I, O, R> })
-                ],
-            >(quarter);
+                ]>(quarter);
             src.to_dm_view(&mut device.tdma, target);
         } else if quarter == 0 {
             *dst = self.slab(device, pass);
