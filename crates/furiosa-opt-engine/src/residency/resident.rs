@@ -62,13 +62,6 @@ impl<T: Residency> Resident<T> {
         }
     }
 
-    /// Admit two shared subtrees as one launch tree, without copying or changing their weights.
-    /// Retirement still targets the original views, so a streamed layer need not evict constants
-    /// that its calls share. The tuple's structural paths identify its two children.
-    pub(crate) fn pair<U: Residency>(&self, other: &Resident<U>) -> Resident<(T, U)> {
-        Resident::new((self.clone().tree, other.clone().tree))
-    }
-
     /// The selected subtree shares its parameter cells. A model's component view must also
     /// retain its pipeline owner when the model requires the other components to stay resident.
     pub(crate) fn part<U: Residency>(
