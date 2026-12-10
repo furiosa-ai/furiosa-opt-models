@@ -2,11 +2,11 @@
 //! of 128 inputs, each block's sum scaled before the blocks add, as [`fp8`] states.
 
 use super::super::kernel::Rounded;
-use super::super::projection::{Block, Cluster, Reduced, Slices};
+use super::super::projection::{Block, Cluster, Reduced, Rows as ProjRows};
 use super::Vector;
 use crate::specialize::VRF;
 use crate::tensor::form::BlockScaled;
-use crate::tensor::form::fp8::{self, Blocks, GROUP, Group, Scales};
+use crate::tensor::form::fp8::{self, Blocks, GROUP, Group, InPart, InParts, Scales};
 use crate::{Op, ops::pointwise::cast::Finite};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -25,14 +25,19 @@ const MAGNITUDE: f32 = f32::from_bits(0x7fff_ffff);
 type Elements<O> = m![O % ({ Block<O> }) = 4];
 /// The four-row tiles of a slice's output rows.
 type Tiles<O> = m![O % ({ Block<O> }) / 4];
-/// The 128-input blocks of the input half a slice holds.
-type Half<I> = m![I % (I / 2) / 128];
-/// A half's blocks, padded as the weight scales store them.
+/// The 128-input blocks of the input part a slice holds.
+type Half<I> = m![I % ({ Symbol<InPart<I>> }) / 128];
+/// A part's blocks, padded as the weight scales store them.
 type Padded<I> = m![{ Half<I> } # ({ Symbol<Blocks<I>> })];
+/// Slice layout over output groups and input parts (1 or 2).
+type PartSlices<I, O> = m![O / ({ Block<O> }) # 64, 1 # 2, I / ({ Symbol<InPart<I>> }) # 2];
 
-type Input<I, O, D, Chips> = DmTensor<D, Chips, Cluster, Slices<I, O>, m![I % (I / 2)]>;
-type Grouped<I, O, D, Chips> = DmTensor<D, Chips, Cluster, Slices<I, O>, m![{ Half<I> }, Group]>;
-type Register<I, O, Chips> = VrfTensor<f32, Chips, Cluster, Slices<I, O>, m![{ Half<I> }, 1 # 8]>;
+type Input<I, O, D, Chips> =
+    DmTensor<D, Chips, Cluster, PartSlices<I, O>, m![I % ({ Symbol<InPart<I>> })]>;
+type Grouped<I, O, D, Chips> =
+    DmTensor<D, Chips, Cluster, PartSlices<I, O>, m![{ Half<I> }, Group]>;
+type Register<I, O, Chips> =
+    VrfTensor<f32, Chips, Cluster, PartSlices<I, O>, m![{ Half<I> }, 1 # 8]>;
 
 /// The quantization passes over BF16 activations in DM, read in `Fetched` packets of 16, `Eighths`
 /// of eight and `Fourths` of four: each of the `Units` 128-input groups takes one scale.
@@ -161,7 +166,7 @@ type Tile<I, O> = Sums<
     Elements<O>,
     Half<I>,
     m![1 # 8],
-    m![{ Elements<O> }, I % (I / 2) / 32],
+    m![{ Elements<O> }, I % ({ Symbol<InPart<I>> }) / 32],
     m![{ Elements<O> }, { Half<I> }],
     m![1 # 4],
 >;
@@ -191,17 +196,22 @@ where
             assert!(
                 I::SIZE > 0
                     && O::SIZE > 0
-                    && I::SIZE.is_multiple_of(2 * GROUP)
-                    && O::SIZE.is_multiple_of(256)
-                    // The activation and weight scales of a half share one slice's VRF.
-                    && 2 * (I::SIZE / (2 * GROUP)) * 32 <= VRF
+                    && I::SIZE.is_multiple_of(GROUP)
+                    && O::SIZE.is_multiple_of(128)
+                    // The activation and weight scales of an input part share one slice's VRF.
+                    && 2 * (InPart::<I>::SIZE / GROUP) * 32 <= VRF
             );
         }
-        let input: DmTensor<bf16, Chips, Cluster, m![64, 1 # 2, I / (I / 2)], m![I % (I / 2)]> =
-            input.to_dm(&mut device.tdma);
+        let input: DmTensor<
+            bf16,
+            Chips,
+            Cluster,
+            m![64, 1 # 2, I / ({ Symbol<InPart<I>> }) # 2],
+            m![I % ({ Symbol<InPart<I>> })],
+        > = input.to_dm(&mut device.tdma);
         let input: Input<I, O, bf16, Chips> = unsafe { input.reshape() };
         let input: Grouped<I, O, bf16, Chips> = unsafe { input.reshape() };
-        let scales: DmTensor<f32, Chips, Cluster, Slices<I, O>, m![{ Half<I> }, 1 # 8]> =
+        let scales: DmTensor<f32, Chips, Cluster, PartSlices<I, O>, m![{ Half<I> }, 1 # 8]> =
             Halves::<I>::scales(&mut device.main, input.view())
                 .commit_trim::<m![1 # 8]>()
                 .commit();
@@ -214,34 +224,45 @@ where
         let quantized: Grouped<I, O, f8e4m3, Chips> =
             Halves::<I>::quantized(&mut device.main, input.view(), &activation).commit();
         let quantized: Input<I, O, f8e4m3, Chips> = unsafe { quantized.reshape() };
-        let quantized: TrfTensor<f8e4m3, Chips, Cluster, Slices<I, O>, m![1], m![I % (I / 2)]> =
-            device
-                .sub
-                .begin(quantized.view())
-                .fetch::<m![I % (I / 2) / 32], m![I % 32]>()
-                .collect::<m![I % (I / 2) / 32], m![I % 32]>()
-                .to_trf();
+        let quantized: TrfTensor<
+            f8e4m3,
+            Chips,
+            Cluster,
+            PartSlices<I, O>,
+            m![1],
+            m![I % ({ Symbol<InPart<I>> })],
+        > = device
+            .sub
+            .begin(quantized.view())
+            .fetch::<m![I % ({ Symbol<InPart<I>> }) / 32], m![I % 32]>()
+            .collect::<m![I % ({ Symbol<InPart<I>> }) / 32], m![I % 32]>()
+            .to_trf();
         let weight_scale = unsafe {
             self.scales().view().reshape::<Chips, m![
-                O / ({ Block<O> }), { Tiles<O> }, I / (I / 2), { Padded<I> }
+                O / ({ Block<O> }), { Tiles<O> }, I / ({ Symbol<InPart<I>> }), { Padded<I> }
             ]>()
         };
         let weight_scale: DmTensor<
             f32,
             Chips,
             Cluster,
-            Slices<I, O>,
+            PartSlices<I, O>,
             m![{ Tiles<O> }, { Padded<I> }],
         > = weight_scale.to_dm(&mut device.tdma);
-        let mut halves: DmTensor<f32, Chips, Cluster, Slices<I, O>, m![O % ({ Block<O> }), 1 # 8]> =
-            DmTensor::new();
-        for tile in 0..(O::SIZE / 256) {
+        let mut halves: DmTensor<
+            f32,
+            Chips,
+            Cluster,
+            PartSlices<I, O>,
+            m![O % ({ Block<O> }), 1 # 8],
+        > = DmTensor::new();
+        for tile in 0..(ProjRows::<O>::SIZE / 4) {
             let weight: DmTensor<
                 f8e4m3,
                 Chips,
                 Cluster,
-                Slices<I, O>,
-                m![{ Elements<O> }, I % (I / 2)],
+                PartSlices<I, O>,
+                m![{ Elements<O> }, I % ({ Symbol<InPart<I>> })],
             > = self.codes().view().tile::<
                 m![O % ({ Block<O> })],
                 4,
@@ -267,12 +288,36 @@ where
                 { Elements<O> } #{!} ({ Block<O> }), 1 # 8
             ]>(4 * tile));
         }
-        let output: DmTensor<bf16, Chips, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
+        let output: DmTensor<bf16, Chips, Cluster, Reduced<O>, m![O % ({ Block<O> })]> = if const {
+            InParts::<I>::SIZE == 2
+        } {
             Totals::<O, m![O % ({ Block<O> })], m![1], Reduced<O>, m![O % ({ Block<O> }) / 4]>::of(
                 &mut device.main,
                 halves.view(),
             )
-            .commit();
+            .commit()
+        } else {
+            // Single input part: no inter-slice sum needed, round directly in Reduced layout.
+            let direct: DmTensorView<
+                '_,
+                f32,
+                Chips,
+                Cluster,
+                Reduced<O>,
+                m![O % ({ Block<O> }), 1 # 8],
+            > = unsafe { halves.view().reshape() };
+            Rounded::rounded::<bf16, _, _, _, _, m![1], m![O % ({ Block<O> }) / 4], m![O % 4], _>(
+                device
+                    .main
+                    .begin(direct)
+                    .fetch::<m![O % ({ Block<O> })], m![1 # 8]>()
+                    .collect::<m![O % ({ Block<O> })], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_final(),
+            )
+            .commit()
+        };
         output.to_hbm(&mut device.tdma)
     }
 }

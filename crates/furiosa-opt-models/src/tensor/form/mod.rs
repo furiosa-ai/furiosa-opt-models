@@ -122,7 +122,7 @@ where
 impl<In: AxisName, Out: AxisName, E: Scalar, S: Scalar, B: M, C, Chips: M, W, T>
     BlockScaled<In, Out, E, S, B, C, Chips, W, T>
 {
-    pub(crate) fn new(weight: W, weight_scale: T, contract: C) -> Self {
+    pub fn new(weight: W, weight_scale: T, contract: C) -> Self {
         Self {
             weight,
             weight_scale,
