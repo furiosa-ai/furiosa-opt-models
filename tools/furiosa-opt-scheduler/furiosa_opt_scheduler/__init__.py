@@ -27,7 +27,7 @@ from .api import (
     verify_rust_schema,
     verify_trace_bijection,
 )
-from .cost import diagnose, ratchet
+from .cost import coverage, diagnose, ratchet
 from .cost.attribute import (
     Attribution,
     AttributionStatus,
@@ -41,6 +41,15 @@ from .cost.attribute import (
     WindowSample,
     WindowViolation,
 )
+from .cost.coverage import (
+    GapSplit,
+    ResourceFloor,
+    ScopedBound,
+    ScopeVerdict,
+    SearchCoverage,
+    StepCoverage,
+)
+from .cost.diagnose import ScopeBlock, ScopedAdmission
 from .cost.interval import DeltaInterval, Interval, IntervalBound
 from .ir.program import Program, SsaError
 from .machine.contention_laws import CodeBudgetPlan, LoopCandidate
@@ -59,6 +68,7 @@ __all__ = [
     "CompFloorStatus",
     "DeltaInterval",
     "DifferentialCheck",
+    "GapSplit",
     "Interval",
     "IntervalBound",
     "LawStatus",
@@ -70,8 +80,14 @@ __all__ = [
     "Program",
     "Refinement",
     "RefinementVerdict",
+    "ResourceFloor",
     "SchemaCheckResult",
+    "ScopeBlock",
+    "ScopeVerdict",
+    "ScopedAdmission",
+    "ScopedBound",
     "SearchAxis",
+    "SearchCoverage",
     "SearchSpec",
     "SearchVarSpec",
     "SixAxisProgramSpace",
@@ -79,6 +95,7 @@ __all__ = [
     "Source",
     "SpanCheck",
     "SsaError",
+    "StepCoverage",
     "VeStage",
     "Verdict",
     "VerdictStatus",
@@ -91,6 +108,7 @@ __all__ = [
     "attribute",
     "bound",
     "cost",
+    "coverage",
     "describe_search_space",
     "diagnose",
     "estimate",

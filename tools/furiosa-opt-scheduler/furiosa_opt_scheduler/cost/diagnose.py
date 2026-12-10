@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..ir.program import StrEnum
+from .coverage import ScopedBound, ScopeVerdict, SearchAxis, StepCoverage
 from .interval import validate_finite_number
 
 
@@ -23,6 +24,12 @@ class Admission(StrEnum):
     AMDAHL = "amdahl"
     UNTRUSTED = "untrusted"
     UNKNOWN = "unknown"
+
+
+class ScopeBlock(StrEnum):
+    NONE = "none"
+    PARTIAL_SCOPE = "partial_step_scope"
+    OPEN_GRAPH_AXIS = "open_graph_axis_first"
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +154,17 @@ class Proposal:
 
 
 @dataclass(frozen=True, slots=True)
+class ScopedAdmission:
+    """Scoped admission verdict enforcing step coverage and graph-axis guards before Amdahl."""
+
+    admitted: bool
+    block: ScopeBlock
+    reason: str
+    missing_axes: frozenset[SearchAxis]
+    base: Proposal | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Step:
     """Step-wide aggregation of phase findings ranked by recoverable gain."""
 
@@ -217,3 +235,24 @@ class Step:
             return Proposal(Admission.AMDAHL, names, claimed, ceiling, msg)
         msg = f"claimed {claimed:.3f} us within physical ceiling {ceiling:.3f} us"
         return Proposal(Admission.OK, names, claimed, ceiling, msg)
+
+    def admit_scoped(
+        self,
+        targets: Sequence[str],
+        claimed: float,
+        bound: ScopedBound,
+        target_us: float,
+        scope: StepCoverage | None = None,
+    ) -> ScopedAdmission:
+        """Gate a saving behind whole-step scope, open graph axes, and Amdahl headroom."""
+        missing = bound.coverage.missing_axes
+        if scope is not None and scope.verdict == ScopeVerdict.PARTIAL_SCOPE:
+            return ScopedAdmission(
+                False, ScopeBlock.PARTIAL_SCOPE, ScopeBlock.PARTIAL_SCOPE.value, missing
+            )
+        if bound.blocks_target(target_us):
+            return ScopedAdmission(
+                False, ScopeBlock.OPEN_GRAPH_AXIS, ScopeBlock.OPEN_GRAPH_AXIS.value, missing
+            )
+        base = self.admit(targets, claimed)
+        return ScopedAdmission(base.admitted, ScopeBlock.NONE, base.reason, missing, base)
