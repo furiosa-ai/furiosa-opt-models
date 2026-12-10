@@ -153,6 +153,7 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Restore kernels
+        id: restore
         uses: ./.github/actions/cache/kernels
         with: {mode: restore, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
 
@@ -209,7 +210,7 @@ jobs:
           fi
 
       - name: Save kernels
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
         uses: ./.github/actions/cache/kernels
         with: {mode: save, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
 
@@ -276,6 +277,7 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Restore kernels
+        id: restore
         uses: ./.github/actions/cache/kernels
         with: {mode: restore, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
 
@@ -315,7 +317,7 @@ jobs:
           python -m mypy.stubtest furiosa_opt_engine
 
       - name: Save kernels
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
         uses: ./.github/actions/cache/kernels
         with: {mode: save, revision: '${{ needs.compiler.outputs.revision }}', write: '${{ inputs.write }}'}
 
