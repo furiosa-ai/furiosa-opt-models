@@ -13,10 +13,14 @@ pub mod catalog;
 pub mod deepseek_v4;
 mod dispatch;
 #[allow(clippy::let_and_return)]
+pub mod gemma4_block;
+#[allow(clippy::let_and_return)]
 pub mod llama_block;
 mod mappings;
 #[allow(clippy::let_and_return)]
 pub mod minimax_h3_block;
+#[allow(clippy::let_and_return)]
+pub mod mistral_block;
 #[allow(clippy::let_and_return)]
 pub mod qwen3_block;
 

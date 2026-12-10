@@ -120,6 +120,39 @@ pub type Context<
     ),
 );
 
+/// Gemma 4 sliding-attention BF16 single-layer sandwich block (`Hidden = 3840, Intermediate =
+/// 15360`) executed by `@generated` schedule.
+pub type Block = crate::schedule::decoder::block::SandwichDecoderBlock<
+    Intermediate,
+    { 1e-6_f32.to_bits() as usize },
+    Hidden,
+    sliding::QueryWidth,
+    sliding::KvWidth,
+    sliding::Groups,
+    crate::schedule::decoder::block::GeluGateUpAct,
+    UNSCALED,
+>;
+
+/// Runtime KV cache and K/V output buffers for one Gemma 4 sliding-attention block call.
+pub type BlockState<'a> = crate::schedule::decoder::block::BlockState<
+    'a,
+    sliding::Heads,
+    sliding::Head,
+    sliding::KvWidth,
+>;
+
+impl Block {
+    /// Runs this Gemma 4 sandwich-norm decoder layer through the `@generated` schedule.
+    pub fn forward_scheduled(
+        &self,
+        device: &mut Device,
+        state: &mut BlockState<'_>,
+        x: &crate::schedule::decoder::block::BlockRows<Hidden>,
+    ) -> crate::schedule::decoder::block::BlockRows<Hidden> {
+        crate::schedule::generated::gemma4_block::gemma4_block_step(device, self, state, x)
+    }
+}
+
 /// Sliding and full attention layer counts of the served checkpoint.
 pub const SLIDING: usize = 40;
 pub const FULL: usize = 8;
