@@ -41,6 +41,7 @@ from .cost.attribute import (
     WindowViolation,
 )
 from .cost.coverage import (
+    CoverageAxis,
     GapSplit,
     ResourceFloor,
     ScopedBound,
@@ -64,6 +65,7 @@ __all__ = [
     "CodeBudgetPlan",
     "CompFloorCheck",
     "CompFloorStatus",
+    "CoverageAxis",
     "DeltaInterval",
     "DifferentialCheck",
     "GapSplit",

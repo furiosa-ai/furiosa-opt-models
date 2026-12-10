@@ -11,6 +11,7 @@ from . import (
     lowering_laws,
     overlap_laws,
     pipeline_laws,
+    step_laws,
     tile_laws,
     vpu_laws,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "lowering_laws",
     "overlap_laws",
     "pipeline_laws",
+    "step_laws",
     "tile_laws",
     "vpu_laws",
 ]

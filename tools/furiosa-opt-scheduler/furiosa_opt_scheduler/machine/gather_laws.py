@@ -2,11 +2,92 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
 from .link_laws import require_nonneg
 from .spec import Machine
+
+
+class AttendDmaCost(NamedTuple):
+    total: float
+    pro: float
+    kv_eff: int
+    pipe_w: int
+    block_paged: bool
+
+
+def paged_kv_gather(
+    m: Machine,
+    kv_bytes: int,
+    kv_pages: int = 0,
+    *,
+    random_512b: bool = False,
+    block_paged: bool = False,
+) -> float:
+    """Price paged KV gather: contiguous block-paged stream vs random 512-B indexed lookup."""
+    require_nonneg(kv_bytes, kv_pages)
+    if kv_bytes == 0:
+        return 0.0
+    if block_paged and not random_512b:
+        return m.gather_start_us + kv_bytes / (m.gather_tbps * 1e6)
+    tbps = m.random_512b_gather_tbps if random_512b else m.gather_tbps
+    return m.gather_start_us + kv_bytes / (tbps * 1e6) + kv_pages * m.pert_index_us
+
+
+def attend_dma_cost(
+    m: Machine,
+    kv_b: int,
+    qb: int,
+    ob: int,
+    rows: int,
+    tr: int,
+    ctx: int,
+    qd: int,
+    *,
+    causal: bool,
+    rand: bool,
+    is_idx: bool,
+) -> AttendDmaCost:
+    """Price attention KV/Q/O DMA with block-paged Key128 ping-pong and non-divisible Q floor."""
+    w = max(1, math.ceil(rows / tr))
+    pad_r = (w * tr) / max(1, rows) if rows >= tr else 1.0
+    wave_sync = (w - 1) * (m.gather_issuer_hold_us + m.sync_us) if (kv_b > 0 and w > 1) else 0.0
+    kv_eff = round(kv_b * (1.0 + 0.5 * (pad_r - 1.0))) if kv_b > 0 else 0
+    kv_pages = math.ceil(kv_eff / m.sram_page_bytes) if kv_eff > 0 else 0
+    blk_pg = not is_idx and not causal and not rand and qd < 16384 and kv_eff > 0 and ctx >= 256
+    pipe_w = max(w, max(2, math.ceil(ctx / 128))) if blk_pg else w
+    du_kv = (
+        paged_kv_gather(m, kv_eff, kv_pages, random_512b=rand, block_paged=blk_pg) + wave_sync
+        if kv_eff > 0
+        else 0.0
+    )
+    qb_w, ob_w = math.ceil(qb * pad_r / w), math.ceil(ob * pad_r / w)
+    if qb <= 0:
+        du_q = 0.0
+    elif rows % tr:
+        du_q = (
+            w * (m.gather_start_us + qb_w / (m.gather_tbps * 1e6)) * m.indirect_dma_overhead_factor
+        )
+    else:
+        du_q = w * (m.gather_start_us + qb_w / (m.gather_tbps * 1e6))
+    du_o = (
+        w * (m.scatter_start_us + tr * m.scatter_entry_us + ob_w / (1e6 * m.burst_tbps))
+        if ob > 0
+        else 0.0
+    )
+    pro_kv = paged_kv_gather(
+        m,
+        math.ceil(kv_eff / pipe_w),
+        math.ceil(kv_pages / pipe_w),
+        random_512b=rand,
+        block_paged=blk_pg,
+    )
+    return AttendDmaCost(
+        du_kv + du_q + du_o, pro_kv + (du_q + du_o) / pipe_w, kv_eff, pipe_w, blk_pg
+    )
+
 
 INTRA_PE_BCAST_SPEEDUP = 15.0
 

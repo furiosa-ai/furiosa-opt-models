@@ -219,6 +219,49 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
             trf_fill_us=float(params.get("trf_fill_us", 1.37)),
         )
         return eval_interval(m, am.cost)
+    if law == "pdma_hbm_shuffle":
+        return eval_interval(
+            m,
+            lambda x: laws.pdma_hbm_shuffle(
+                x,
+                int(params["payload_bytes"]),
+                concurrent_hbm_traffic=bool(params.get("concurrent_hbm_traffic", False)),
+                include_bounce=bool(params.get("include_bounce", True)),
+                three_tensor_bounce=bool(params.get("three_tensor_bounce", False)),
+            ),
+        )
+    if law == "tdma_chip_shuffle":
+        return eval_interval(
+            m,
+            lambda x: laws.tdma_chip_shuffle(
+                x,
+                int(params["payload_bytes"]),
+                per_slice_bytes=int(params["per_slice_bytes"]),
+                tile_bytes=int(params["tile_bytes"]),
+            ),
+        )
+    if law == "microbatch_branch_barrier":
+        return eval_interval(
+            m,
+            lambda x: (
+                laws.microbatch_branch_barrier_cost(
+                    x,
+                    float(params.get("in_flight_pdma_us", 0.0)),
+                    order_mode="source"
+                    if str(params.get("order_mode", "source")) == "source"
+                    else "dag",
+                    runtime_branch_guarded=bool(params.get("runtime_branch_guarded", True)),
+                    microbatch_factor=int(params.get("microbatch_factor", 1)),
+                    extra_weight_reload_us=float(params.get("extra_weight_reload_us", 0.0)),
+                    bounce_ops=int(params.get("bounce_ops", 0)),
+                    branch_guard_pairs=int(params.get("branch_guard_pairs", 0)),
+                    overlap_work_us=float(params.get("overlap_work_us", 0.0)),
+                    prefix_credit_us=float(params.get("prefix_credit_us", 0.0)),
+                    layers=int(params.get("layers", 1)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -376,6 +419,42 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
             cliff_penalty_us=float(params.get("cliff_penalty_us", 0.0)),
         )
         return eval_interval(m, rf.cost)
+    if law == "paged_decode_window":
+        return eval_interval(
+            m,
+            lambda x: (
+                float(params["other_us"]) * (1.005 / x.gather_tbps)
+                + int(params["attn_layers"])
+                * laws.paged_kv_gather(
+                    x,
+                    int(params["kv_bytes"]),
+                    int(params["kv_pages"]),
+                    block_paged=bool(params.get("block_paged", True)),
+                )
+            ),
+        )
+    if law == "microbatch_branch_barrier":
+        return eval_interval(
+            m,
+            lambda x: (
+                laws.microbatch_branch_barrier_cost(
+                    x,
+                    float(params.get("in_flight_pdma_us", 0.0)),
+                    order_mode="source"
+                    if str(params.get("order_mode", "source")) == "source"
+                    else "dag",
+                    runtime_branch_guarded=bool(params.get("runtime_branch_guarded", True)),
+                    microbatch_factor=int(params.get("microbatch_factor", 1)),
+                    extra_weight_reload_us=float(params.get("extra_weight_reload_us", 0.0)),
+                    bounce_ops=int(params.get("bounce_ops", 0)),
+                    branch_guard_pairs=int(params.get("branch_guard_pairs", 0)),
+                    overlap_work_us=float(params.get("overlap_work_us", 0.0)),
+                    prefix_credit_us=float(params.get("prefix_credit_us", 0.0)),
+                    layers=int(params.get("layers", 1)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
     raise AssertionError(f"unknown window law: {law}")
 
 
@@ -727,6 +806,75 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             boundaries=int(params.get("boundaries", 1)),
             base_us=float(params.get("base_us", 0.0)),
         ).cost(m)
+    if law == "collective_split":
+        cs = laws.collective_split_us(
+            m,
+            int(params["payload_bytes"]),
+            int(params["collectives_per_layer"]),
+            float(params["hidden_main_us"]),
+            splits=int(params["splits"]),
+            copy_overhead_us=float(params.get("copy_overhead_us", 0.0)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        )
+        return cs.split_us if int(params["splits"]) > 1 else cs.unsplit_us
+    if law == "paged_decode_pair":
+        return float(params["other_us"]) + int(params["attn_layers"]) * laws.paged_kv_gather(
+            m,
+            int(params["kv_bytes"]),
+            int(params["kv_pages"]),
+            block_paged=bool(params.get("block_paged", True)),
+        )
+    if law == "branch_seam_spill":
+        return laws.branch_seam_spill_us(
+            m,
+            int(params["branch_a_pages"]),
+            int(params["branch_b_pages"]),
+            both_branches_active=bool(params.get("both_branches_active", True)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+            extra_loop_us=float(params.get("extra_loop_us", 0.0)),
+        ).total_us
+    if law == "microbatch_branch_barrier":
+        return laws.microbatch_branch_barrier_cost(
+            m,
+            float(params.get("in_flight_pdma_us", 0.0)),
+            order_mode="source" if str(params.get("order_mode", "source")) == "source" else "dag",
+            runtime_branch_guarded=bool(params.get("runtime_branch_guarded", True)),
+            microbatch_factor=int(params.get("microbatch_factor", 1)),
+            extra_weight_reload_us=float(params.get("extra_weight_reload_us", 0.0)),
+            bounce_ops=int(params.get("bounce_ops", 0)),
+            branch_guard_pairs=int(params.get("branch_guard_pairs", 0)),
+            overlap_work_us=float(params.get("overlap_work_us", 0.0)),
+            prefix_credit_us=float(params.get("prefix_credit_us", 0.0)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "tiled_shuffle_vs_split_pdma":
+        if str(params["mode"]) == "tiled_tdma":
+            ch = laws.intra_node_shuffle_us(
+                m,
+                int(params["payload_bytes"]),
+                per_slice_bytes=int(params["per_slice_bytes"]),
+                tile_bytes=int(params["tile_bytes"]),
+            )
+            assert ch.engine == "tdma"
+            return ch.latency_us
+        hb = int(params["half_bytes"])
+        return laws.pdma_hbm_shuffle(
+            m, hb, concurrent_hbm_traffic=True, include_bounce=False
+        ) + laws.pdma_hbm_shuffle(m, hb, concurrent_hbm_traffic=False, include_bounce=False)
+    if law == "tiled_tdma_pipeline":
+        tp = laws.tiled_tdma_pipeline_us(
+            m,
+            float(params["total_tdma_us"]),
+            int(params["dead_gaps"]),
+            float(params["dead_gap_us"]),
+            hoist_shuffles=bool(params.get("hoist_shuffles", True)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        )
+        return tp.hoisted_us if bool(params.get("hoist_shuffles", True)) else tp.interleaved_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -906,12 +1054,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 28 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 26
+    assert len(spans) == 32 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 33
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 59
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 68
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

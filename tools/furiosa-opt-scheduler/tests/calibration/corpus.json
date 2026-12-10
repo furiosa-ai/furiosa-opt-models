@@ -369,6 +369,54 @@
       "span": 36.52,
       "noise": 0.25,
       "wait_free": true
+    },
+    {
+      "name": "tp2_pdma_hbm_shuffle_1mib_half0_contended",
+      "law": "pdma_hbm_shuffle",
+      "params": {
+        "payload_bytes": 1048576,
+        "concurrent_hbm_traffic": true,
+        "include_bounce": false
+      },
+      "span": 88.5,
+      "noise": 3.0,
+      "wait_free": false
+    },
+    {
+      "name": "tp2_pdma_hbm_shuffle_1mib_half1",
+      "law": "pdma_hbm_shuffle",
+      "params": {
+        "payload_bytes": 1048576,
+        "concurrent_hbm_traffic": false,
+        "include_bounce": false
+      },
+      "span": 55.8,
+      "noise": 3.0,
+      "wait_free": false
+    },
+    {
+      "name": "tp2_tdma_tiled_chip_shuffle_2mib",
+      "law": "tdma_chip_shuffle",
+      "params": {
+        "payload_bytes": 2097152,
+        "tile_bytes": 524288,
+        "per_slice_bytes": 2048
+      },
+      "span": 62.6,
+      "noise": 2.0,
+      "wait_free": true
+    },
+    {
+      "name": "tp2_branch_exit_pdma_drain_cross_layer",
+      "law": "microbatch_branch_barrier",
+      "params": {
+        "order_mode": "source",
+        "runtime_branch_guarded": true,
+        "in_flight_pdma_us": 111.2
+      },
+      "span": 118.4,
+      "noise": 2.0,
+      "wait_free": false
     }
   ],
   "windows": [
@@ -748,6 +796,117 @@
       },
       "measured": 104005.0,
       "noise": 100.0
+    },
+    {
+      "name": "dense64_tp2_b8_32k_key128_2buf",
+      "law": "paged_decode_window",
+      "params": {
+        "kv_bytes": 536870912,
+        "kv_pages": 16384,
+        "attn_layers": 16,
+        "other_us": 17906.4,
+        "block_paged": true
+      },
+      "measured": 26468.0,
+      "noise": 50.0
+    },
+    {
+      "name": "dense64_tp2_b32_16k_key128_2buf",
+      "law": "paged_decode_window",
+      "params": {
+        "kv_bytes": 1073741824,
+        "kv_pages": 32768,
+        "attn_layers": 16,
+        "other_us": 24783.2,
+        "block_paged": true
+      },
+      "measured": 41892.0,
+      "noise": 50.0
+    },
+    {
+      "name": "tp2_40l_hybrid_moe_seq512_h0_mb2_pdma",
+      "law": "microbatch_branch_barrier",
+      "params": {
+        "in_flight_pdma_us": 111.2,
+        "order_mode": "source",
+        "runtime_branch_guarded": true,
+        "microbatch_factor": 2,
+        "extra_weight_reload_us": 36.0,
+        "bounce_ops": 1,
+        "branch_guard_pairs": 1,
+        "layers": 40,
+        "base_us": 40294.0
+      },
+      "measured": 47800.0,
+      "noise": 50.0
+    },
+    {
+      "name": "tp2_40l_hybrid_moe_seq512_h512_mb2_pdma",
+      "law": "microbatch_branch_barrier",
+      "params": {
+        "in_flight_pdma_us": 111.2,
+        "order_mode": "source",
+        "runtime_branch_guarded": true,
+        "microbatch_factor": 2,
+        "extra_weight_reload_us": 36.0,
+        "bounce_ops": 1,
+        "branch_guard_pairs": 1,
+        "layers": 40,
+        "base_us": 41384.0
+      },
+      "measured": 48890.0,
+      "noise": 50.0
+    },
+    {
+      "name": "tp2_40l_hybrid_moe_seq512_h4k_mb2_pdma",
+      "law": "microbatch_branch_barrier",
+      "params": {
+        "in_flight_pdma_us": 111.2,
+        "order_mode": "source",
+        "runtime_branch_guarded": true,
+        "microbatch_factor": 2,
+        "extra_weight_reload_us": 36.0,
+        "bounce_ops": 1,
+        "branch_guard_pairs": 1,
+        "prefix_credit_us": 32.25,
+        "layers": 40,
+        "base_us": 47404.0
+      },
+      "measured": 53620.0,
+      "noise": 50.0
+    },
+    {
+      "name": "tp2_40l_hybrid_moe_mix_d32_p224_mb2_pdma",
+      "law": "microbatch_branch_barrier",
+      "params": {
+        "in_flight_pdma_us": 96.0,
+        "order_mode": "source",
+        "runtime_branch_guarded": true,
+        "microbatch_factor": 2,
+        "extra_weight_reload_us": 27.0,
+        "bounce_ops": 1,
+        "branch_guard_pairs": 1,
+        "prefix_credit_us": 26.3,
+        "layers": 40,
+        "base_us": 30414.0
+      },
+      "measured": 35900.0,
+      "noise": 50.0
+    },
+    {
+      "name": "tp2_40l_hybrid_moe_decode_b1_1k_branched_step",
+      "law": "microbatch_branch_barrier",
+      "params": {
+        "in_flight_pdma_us": 0.0,
+        "order_mode": "source",
+        "runtime_branch_guarded": true,
+        "microbatch_factor": 1,
+        "branch_guard_pairs": 1,
+        "layers": 40,
+        "base_us": 5800.0
+      },
+      "measured": 5930.0,
+      "noise": 50.0
     }
   ],
   "pairs": [
@@ -2459,6 +2618,265 @@
         }
       },
       "noise": 20.0
+    },
+    {
+      "id": "dense64_tp2_c256_unsplit_vs_fine_seam_split_collective",
+      "law": "collective_split",
+      "win": {
+        "tag": "unsplit_sp2_seam",
+        "silicon": 58708.0,
+        "params": {
+          "payload_bytes": 524288,
+          "collectives_per_layer": 3,
+          "hidden_main_us": 28.0,
+          "splits": 1,
+          "layers": 64,
+          "base_us": 50258.4
+        }
+      },
+      "lose": {
+        "tag": "half_split_sp2_seam_3x_extra_sync",
+        "silicon": 59629.0,
+        "params": {
+          "payload_bytes": 524288,
+          "collectives_per_layer": 3,
+          "hidden_main_us": 28.0,
+          "splits": 2,
+          "layers": 64,
+          "base_us": 50258.4
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "dense64_tp2_b8_32k_key128_512slice_vs_narrow",
+      "law": "paged_decode_pair",
+      "win": {
+        "tag": "wide8_key128_512slice_2buf",
+        "silicon": 26468.0,
+        "params": {
+          "kv_bytes": 536870912,
+          "kv_pages": 16384,
+          "attn_layers": 16,
+          "other_us": 17906.4,
+          "block_paged": true
+        }
+      },
+      "lose": {
+        "tag": "narrow_serial_decode",
+        "silicon": 40775.0,
+        "params": {
+          "kv_bytes": 536870912,
+          "kv_pages": 16384,
+          "attn_layers": 16,
+          "other_us": 17906.4,
+          "block_paged": false
+        }
+      },
+      "noise": 100.0
+    },
+    {
+      "id": "dense64_tp2_mix_d32_p224_seam_compact_vs_extra_buf_spill",
+      "law": "branch_seam_spill",
+      "win": {
+        "tag": "compact_seam_16pages",
+        "silicon": 65774.0,
+        "params": {
+          "branch_a_pages": 10,
+          "branch_b_pages": 6,
+          "both_branches_active": true,
+          "layers": 16,
+          "base_us": 65774.0
+        }
+      },
+      "lose": {
+        "tag": "extra_kv_buf_seam_spill",
+        "silicon": 67879.0,
+        "params": {
+          "branch_a_pages": 10,
+          "branch_b_pages": 9,
+          "both_branches_active": true,
+          "layers": 16,
+          "base_us": 65774.0
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "tp2_40l_seq512_h0_1stream_tdma_beats_mb2_pdma",
+      "law": "microbatch_branch_barrier",
+      "win": {
+        "tag": "1stream_tdma_shuffle",
+        "silicon": 43480.0,
+        "params": {
+          "in_flight_pdma_us": 79.65,
+          "order_mode": "source",
+          "runtime_branch_guarded": false,
+          "microbatch_factor": 1,
+          "layers": 40,
+          "base_us": 40294.0
+        }
+      },
+      "lose": {
+        "tag": "2mb_pdma_runtime_branched",
+        "silicon": 47800.0,
+        "params": {
+          "in_flight_pdma_us": 111.2,
+          "order_mode": "source",
+          "runtime_branch_guarded": true,
+          "microbatch_factor": 2,
+          "extra_weight_reload_us": 36.0,
+          "bounce_ops": 1,
+          "branch_guard_pairs": 1,
+          "layers": 40,
+          "base_us": 40294.0
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "tp2_40l_seq512_h512_1stream_tdma_beats_mb2_pdma",
+      "law": "microbatch_branch_barrier",
+      "win": {
+        "tag": "1stream_tdma_shuffle",
+        "silicon": 44470.0,
+        "params": {
+          "in_flight_pdma_us": 77.15,
+          "order_mode": "source",
+          "runtime_branch_guarded": false,
+          "microbatch_factor": 1,
+          "layers": 40,
+          "base_us": 41384.0
+        }
+      },
+      "lose": {
+        "tag": "2mb_pdma_runtime_branched",
+        "silicon": 48890.0,
+        "params": {
+          "in_flight_pdma_us": 111.2,
+          "order_mode": "source",
+          "runtime_branch_guarded": true,
+          "microbatch_factor": 2,
+          "extra_weight_reload_us": 36.0,
+          "bounce_ops": 1,
+          "branch_guard_pairs": 1,
+          "layers": 40,
+          "base_us": 41384.0
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "tp2_40l_seq512_h4k_1stream_tdma_beats_mb2_pdma",
+      "law": "microbatch_branch_barrier",
+      "win": {
+        "tag": "1stream_tdma_shuffle",
+        "silicon": 51170.0,
+        "params": {
+          "in_flight_pdma_us": 94.15,
+          "order_mode": "source",
+          "runtime_branch_guarded": false,
+          "microbatch_factor": 1,
+          "layers": 40,
+          "base_us": 47404.0
+        }
+      },
+      "lose": {
+        "tag": "2mb_pdma_runtime_branched",
+        "silicon": 53620.0,
+        "params": {
+          "in_flight_pdma_us": 111.2,
+          "order_mode": "source",
+          "runtime_branch_guarded": true,
+          "microbatch_factor": 2,
+          "extra_weight_reload_us": 36.0,
+          "bounce_ops": 1,
+          "branch_guard_pairs": 1,
+          "prefix_credit_us": 32.25,
+          "layers": 40,
+          "base_us": 47404.0
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "tp2_40l_decode_b1_1k_unbranched_step_beats_2mb_branched_step",
+      "law": "microbatch_branch_barrier",
+      "win": {
+        "tag": "unbranched_1stream_step",
+        "silicon": 5790.0,
+        "params": {
+          "in_flight_pdma_us": 0.0,
+          "order_mode": "source",
+          "runtime_branch_guarded": false,
+          "microbatch_factor": 1,
+          "branch_guard_pairs": 0,
+          "layers": 40,
+          "base_us": 5790.0
+        }
+      },
+      "lose": {
+        "tag": "runtime_2mb_branched_step",
+        "silicon": 5930.0,
+        "params": {
+          "in_flight_pdma_us": 0.0,
+          "order_mode": "source",
+          "runtime_branch_guarded": true,
+          "microbatch_factor": 1,
+          "branch_guard_pairs": 1,
+          "layers": 40,
+          "base_us": 5790.0
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "tp2_2mib_collective_tiled_tdma_beats_2x1mib_pdma",
+      "law": "tiled_shuffle_vs_split_pdma",
+      "win": {
+        "tag": "tiled_tdma_chip_shuffle_2mib",
+        "silicon": 62.6,
+        "params": {
+          "mode": "tiled_tdma",
+          "payload_bytes": 2097152,
+          "tile_bytes": 524288,
+          "per_slice_bytes": 2048
+        }
+      },
+      "lose": {
+        "tag": "split_2x1mib_pdma_hbm_shuffle",
+        "silicon": 144.6,
+        "params": {
+          "mode": "split_pdma",
+          "half_bytes": 1048576
+        }
+      },
+      "noise": 3.0
+    },
+    {
+      "id": "tp2_tiled_tdma_hoisted_vs_interleaved_chiponce",
+      "law": "tiled_tdma_pipeline",
+      "win": {
+        "tag": "hoisted_4tile_tdma",
+        "silicon": 58.9,
+        "params": {
+          "total_tdma_us": 58.9,
+          "dead_gaps": 2,
+          "dead_gap_us": 14.8,
+          "hoist_shuffles": true
+        }
+      },
+      "lose": {
+        "tag": "interleaved_chiponce_4tile",
+        "silicon": 88.5,
+        "params": {
+          "total_tdma_us": 58.9,
+          "dead_gaps": 2,
+          "dead_gap_us": 14.8,
+          "hoist_shuffles": false
+        }
+      },
+      "noise": 2.0
     }
   ]
 }

@@ -17,6 +17,7 @@ from .attribute import (
 )
 from .clock import ALL_ENGINES, INF_CLOCK, ZERO_CLOCK, EngineClock, EngineJob, jackson_engine_lb
 from .coverage import (
+    CoverageAxis,
     GapSplit,
     ResourceFloor,
     ScopedBound,
@@ -35,6 +36,7 @@ __all__ = [
     "AttributionStatus",
     "CompFloorCheck",
     "CompFloorStatus",
+    "CoverageAxis",
     "DeltaInterval",
     "DifferentialCheck",
     "EngineClock",

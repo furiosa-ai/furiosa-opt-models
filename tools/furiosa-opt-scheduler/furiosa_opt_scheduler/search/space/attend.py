@@ -135,31 +135,15 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
     for tr in tr_opts:
         w, er = max(1, math.ceil(rows / tr)), min(rows, tr)
         pad_r = (w * tr) / max(1, rows) if rows >= tr else 1.0
-        wave_sync = (w - 1) * (m.gather_issuer_hold_us + m.sync_us) if (kv_b > 0 and w > 1) else 0.0
-        kv_eff = round(kv_b * (1.0 + 0.5 * (pad_r - 1.0))) if kv_b > 0 else 0
-        kv_pages = math.ceil(kv_eff / m.sram_page_bytes) if kv_eff > 0 else 0
-        du_kv = (
-            laws.gather(m, kv_eff, kv_pages, trusted=False, random_512b=rand) + wave_sync
-            if kv_eff > 0
-            else 0.0
+        ad = laws.attend_dma_cost(
+            m, kv_b, qb, ob, rows, tr, ctx, qd, causal=causal, rand=rand, is_idx=is_idx
         )
-        qb_w, ob_w = math.ceil(qb * pad_r / w), math.ceil(ob * pad_r / w)
-        if qb <= 0:
-            du_q = 0.0
-        elif rows % tr:
-            du_q = w * laws.indirect_dma_floor_overhead(m, qb_w).gather_us
-        else:
-            du_q = w * laws.gather(m, qb_w, trusted=True)
-        sc = m.scatter_start_us + tr * m.scatter_entry_us + laws.burst(m, ob_w)
-        du_o = w * sc if ob > 0 else 0.0
-        pro_kv = (
-            laws.gather(
-                m, math.ceil(kv_eff / w), math.ceil(kv_pages / w), trusted=False, random_512b=rand
-            )
-            if kv_eff > 0
-            else 0.0
+        dma, blk_pg, pipe_w = AttendDma(ad.total, ad.pro, ad.kv_eff), ad.block_paged, ad.pipe_w
+        pw = (
+            laws.prefill_window_cost(m, rows, qd, ctx, ad.kv_eff)
+            if (causal and not is_idx and rows >= 256 and ctx > 512)
+            else None
         )
-        dma = AttendDma(du_kv + du_q + du_o, pro_kv + (du_q + du_o) / w, kv_eff)
         ops_eff = round(ops_c * pad_r)
         te_rest = (
             laws.te_f8_transpose_us(m, math.ceil(rest / m.slices_per_chip), in_rows=8)
@@ -192,6 +176,13 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
                     + te_rest
                     + vho
                 )
+                du_kv = (
+                    laws.paged_kv_gather(
+                        m, ad.kv_eff, math.ceil(ad.kv_eff / m.sram_page_bytes), random_512b=rand
+                    )
+                    if ad.kv_eff
+                    else 0.0
+                )
                 st = [Step("kv_gather", Engine.DMA, du_kv, (), ip, 0, kv_b)] if du_kv > 0 else []
                 st.append(Step("attend_idx", Engine.MAIN, mu, (0,) if st else (), ip))
                 emit(f"attend_idx_t{tr}_{s}", with_store(st, su, ot), 4)
@@ -206,15 +197,30 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
                 else mac_b + ve_bc
             )
             mb = core_b + laws.fp4_restore(m, rest) + te_rest + vho
+            d_1w = AttendDma(
+                dma.total + (pw.single_us if pw else 0.0),
+                dma.pro + (pw.single_us / pipe_w if pw else 0.0),
+                dma.kv_b,
+            )
             s1 = (
-                [Step("kv_gather", Engine.DMA, dma.total, (), ip, 0, kv_b)] if dma.total > 0 else []
+                [Step("kv_gather", Engine.DMA, d_1w.total, (), ip, 0, kv_b)]
+                if d_1w.total > 0
+                else []
             )
             s1.append(Step("attend_bf16_pv", Engine.MAIN, mb, (0,) if s1 else (), ip))
             emit(f"attend_bf16_pv_t{tr}_{s}", with_store(s1, su, ot), 4)
-            if dma.total > 0 and w > 1:
+            if pw is not None:
+                d_mw_add = max(0.0, pw.multi_us - pw.merge_us)
+                d_mw = AttendDma(dma.total + d_mw_add, dma.pro + d_mw_add / pipe_w, dma.kv_b)
+                st_mw = piped_steps("attend_bf16_mw", d_mw, mb + pw.merge_us, pipe_w, ip, su, ot)
                 emit(
-                    f"attend_bf16_pv_b2_t{tr}_{s}",
-                    piped_steps("attend_bf16", dma, mb, w, ip, su, ot),
+                    f"attend_bf16_pv_mw_t{tr}_{s}", st_mw, 7 if pipe_w > 1 else 6, 2, "multi_window"
+                )
+            if d_1w.total > 0 and pipe_w > 1:
+                b2_nm = f"attend_bf16_pv_{'k128_' if (blk_pg and w == 1) else ''}b2_t{tr}_{s}"
+                emit(
+                    b2_nm,
+                    piped_steps("attend_bf16", d_1w, mb, pipe_w, ip, su, ot),
                     7,
                     2,
                     "tile_fused",
@@ -223,10 +229,10 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
                 max(1, math.ceil(max(b, 1) / (w * m.slices_per_chip))) for b in (qb, kv_b, ob)
             )
             b3_slots = kl.sram_page_slots(m, b3_ps, buffering=3, back_edge_pages=1)
-            if dma.total > 0 and w >= 3 and b3_slots.fits:
+            if d_1w.total > 0 and w >= 3 and b3_slots.fits:
                 emit(
                     f"attend_bf16_pv_b3_t{tr}_{s}",
-                    rot_steps("attend_bf16", dma, mb, w, ip, su, ot, m.tu_start_us),
+                    rot_steps("attend_bf16", d_1w, mb, w, ip, su, ot, m.tu_start_us),
                     max(10, b3_slots.total_pages),
                     3,
                     "rotated_pipe",

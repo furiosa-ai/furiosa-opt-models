@@ -119,7 +119,12 @@ def clone_microbatch(
 
 
 def mb_fold(
-    fold: Fold, share_moe_weights: bool, tensors: dict[int, TensorSpec], nxt_vid: list[int]
+    fold: Fold,
+    share_moe_weights: bool,
+    tensors: dict[int, TensorSpec],
+    nxt_vid: list[int],
+    *,
+    runtime_branch_guarded: bool = False,
 ) -> Fold:
     ops = [n for n in fold.body if isinstance(n, Op)]
     if len(ops) != len(fold.body) or not fold.carry_in:
@@ -132,6 +137,31 @@ def mb_fold(
     mb1 = clone_microbatch(
         ops, fold.carry_in, fold.carry_out, "mb1", 1, share_moe_weights, tensors, nxt_vid
     )
+    if runtime_branch_guarded:
+        mb0 = MicrobatchClone(
+            [
+                replace(
+                    o, attrs=FrozenMapping(dict(o.attrs.items()) | {"runtime_branch_guarded": True})
+                )
+                if o.effectful
+                else o
+                for o in mb0.ops
+            ],
+            mb0.carry_in,
+            mb0.carry_out,
+        )
+        mb1 = MicrobatchClone(
+            [
+                replace(
+                    o, attrs=FrozenMapping(dict(o.attrs.items()) | {"runtime_branch_guarded": True})
+                )
+                if o.effectful
+                else o
+                for o in mb1.ops
+            ],
+            mb1.carry_in,
+            mb1.carry_out,
+        )
     # Interleave microbatches across effectful collective segments for ping-pong overlap.
     interleaved: list[Node] = []
     start = 0
@@ -161,7 +191,11 @@ def mb_fold(
 
 
 def microbatch_program(
-    program: Program, factor: int = 2, *, share_moe_weights: bool = True
+    program: Program,
+    factor: int = 2,
+    *,
+    share_moe_weights: bool = True,
+    runtime_branch_guarded: bool = False,
 ) -> Program:
     """Split each Fold body into 2 interleaved microbatches for forward/forward engine overlap."""
     if factor == 1:
@@ -171,7 +205,15 @@ def microbatch_program(
     tensors = dict(program.tensors.items())
     nxt_vid = [max(tensors, default=-1) + 1]
     nodes: list[Node] = [
-        mb_fold(n, share_moe_weights, tensors, nxt_vid) if isinstance(n, Fold) else n
+        mb_fold(
+            n,
+            share_moe_weights,
+            tensors,
+            nxt_vid,
+            runtime_branch_guarded=runtime_branch_guarded,
+        )
+        if isinstance(n, Fold)
+        else n
         for n in program.nodes
     ]
     return replace(program, nodes=tuple(nodes), tensors=FrozenMapping(tensors))
@@ -184,12 +226,18 @@ def prepare_program(
     sequence_parallel: bool = False,
     microbatch_factor: int = 1,
     share_moe_weights: bool = True,
+    runtime_branch_guarded: bool = False,
 ) -> Program:
     out = (
         sequence_parallel_program(program, chips) if (sequence_parallel and chips >= 2) else program
     )
     return (
-        microbatch_program(out, microbatch_factor, share_moe_weights=share_moe_weights)
+        microbatch_program(
+            out,
+            microbatch_factor,
+            share_moe_weights=share_moe_weights,
+            runtime_branch_guarded=runtime_branch_guarded,
+        )
         if microbatch_factor > 1
         else out
     )

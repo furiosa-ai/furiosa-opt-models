@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
-from ...ir.program import AxisCut, Engine, Op, Program, ShapeTemplate, Space
+from ...ir.program import AxisCut, Engine, Op, Program, ShapeTemplate, Space, dtype_bytes
 from ...machine import laws
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, make_candidate
 from .fusion import build_io_cuts
+from .sp_transform import tensor_rows
 from .topology import TopoMap
 
 
@@ -156,19 +158,74 @@ def pcie_candidates(
     dedup_ep = bool(op.attrs.get("dedup_ep", False)) or ck == "all_to_all"
     if tms:
         specs: list[tuple[str, str, AxisCut | None]] = [(t.name, t.tag, t.cut) for t in tms]
+    elif comm >= 4 and ck in ("reduce_scatter", "all_gather"):
+        specs = [("TP4", "tp4", None)]
     elif comm >= 4:
         specs = [("2xTP2", "2xtp2", None), ("TP4", "tp4", None), ("EP4", "ep4", None)]
     else:
         specs = [("2xTP2", "pair", None)]
+    full_rows = max(tensor_rows(ins[0] if ins else None), tensor_rows(ot))
+    in_dt = ins[0].dtype.lower() if (ins and ins[0]) else "bf16"
+    in_eb = max(0.5, dtype_bytes(in_dt))
+    slab_attr = op.attrs.get("slab_min_rows")
+    pdt_attr = op.attrs.get("partial_dtype")
+    guarded = bool(op.attrs.get("runtime_branch_guarded", False))
+    drain_us = m.branch_exit_drain_us + 1.6 * m.sync_us
     res = []
     for topo, tag, cut in specs:
         for sp in (Space.HBM, Space.DM):
             hbm = sp == Space.HBM
             if ck in ("reduce_scatter", "all_gather") and comm >= 2 and topo != "EP4":
                 inn = min(comm, m.pair_chips)
-                us = laws.chip_reduce(m, pay, inn, max(1, comm // inn), scatter=True)
-                if hbm and pay > 0:
-                    us += m.pdma_hbm_bounce_us
+                slabs = (
+                    (int(slab_attr),)
+                    if isinstance(slab_attr, int) and slab_attr > 0
+                    else (
+                        (2 * comm, 8 * comm)
+                        if (
+                            0 < full_rows < 8 * comm
+                            and (
+                                bool(op.attrs.get("allow_slab_tiers", False))
+                                or full_rows < 2 * comm
+                            )
+                        )
+                        else (2 * comm,)
+                    )
+                )
+                if isinstance(pdt_attr, str) and pdt_attr.lower() in ("bf16", "f32", "fp32", "fp8"):
+                    pdts = (pdt_attr.lower(),)
+                elif ck == "reduce_scatter" and (
+                    in_dt in ("f32", "fp32") or bool(op.attrs.get("allow_partial_dtypes", False))
+                ):
+                    pdts = ("bf16", "f32")
+                else:
+                    pdts = ("",)
+                for smin in slabs:
+                    r_scale = max(full_rows, smin) / full_rows if full_rows > 0 else 1.0
+                    for pdt in pdts:
+                        d_scale = (dtype_bytes(pdt) / in_eb) if pdt else 1.0
+                        eff_pay = max(1, math.ceil(pay * r_scale * d_scale)) if pay > 0 else 0
+                        us = laws.chip_reduce(m, eff_pay, inn, max(1, comm // inn), scatter=True)
+                        if hbm and eff_pay > 0:
+                            us += m.pdma_hbm_bounce_us
+                        qs = f"_q{max(1, smin // comm)}" if len(slabs) > 1 or slab_attr else ""
+                        ds = f"_{pdt}" if pdt else ""
+                        cn = f"pcie_{tag}{qs}{ds}_{sp.lower()}"
+                        io = build_io_cuts(op, ins, outs, sp, cut, tmap.tagged_vids)
+                        st = (
+                            (
+                                Step(cn, Engine.COLLECTIVE, us, (), ip, eff_pay),
+                                Step(f"{cn}_drain", Engine.SYNC, drain_us, (0,), ip),
+                            )
+                            if guarded
+                            else (Step(cn, Engine.COLLECTIVE, us, (), ip, eff_pay),)
+                        )
+                        res.append(
+                            make_candidate(
+                                cn, op, io.in_cuts, io.out_cuts, st, 1, 0.0, 0.0, 64, 1, cn, topo
+                            )
+                        )
+                continue
             elif comm >= 4:
                 us = laws.collective_topology_us(m, pay, topo, to_hbm=hbm, dedup_dispatch=dedup_ep)  # type: ignore[arg-type]
                 if hbm and pay > 0:
@@ -187,7 +244,14 @@ def pcie_candidates(
                     us += m.pdma_hbm_bounce_us
             cn = f"pcie_{tag}_{sp.lower()}"
             io = build_io_cuts(op, ins, outs, sp, cut, tmap.tagged_vids)
-            st = (Step(cn, Engine.COLLECTIVE, us, (), ip, pay),)
+            st = (
+                (
+                    Step(cn, Engine.COLLECTIVE, us, (), ip, pay),
+                    Step(f"{cn}_drain", Engine.SYNC, drain_us, (0,), ip),
+                )
+                if guarded
+                else (Step(cn, Engine.COLLECTIVE, us, (), ip, pay),)
+            )
             res.append(
                 make_candidate(cn, op, io.in_cuts, io.out_cuts, st, 1, 0.0, 0.0, 64, 1, cn, topo)
             )

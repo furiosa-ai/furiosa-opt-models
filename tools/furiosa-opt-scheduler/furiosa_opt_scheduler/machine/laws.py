@@ -15,6 +15,16 @@ from .contention_laws import (
     trf_half_contention_us as trf_half_contention_us,
     weight_packing_choice as weight_packing_choice,
 )
+from .decode_laws import (
+    ChunkPenalty as ChunkPenalty,
+    ChunkTileCost as ChunkTileCost,
+    DmSpillCost as DmSpillCost,
+    PrefillWindowCost as PrefillWindowCost,
+    chunk_tile_cost as chunk_tile_cost,
+    dm_spill_cost as dm_spill_cost,
+    prefill_window_cost as prefill_window_cost,
+    stationary_chunk_penalties as stationary_chunk_penalties,
+)
 from .dma_laws import (
     SwitchFanout as SwitchFanout,
     broadcast as broadcast,
@@ -50,12 +60,15 @@ from .fifo_laws import (
     RuntimeIfDrain as RuntimeIfDrain,
 )
 from .gather_laws import (
+    AttendDmaCost as AttendDmaCost,
     BlockTile as BlockTile,
     GatherCpHoldCost as GatherCpHoldCost,
     IndirectDmaFloor as IndirectDmaFloor,
     VruReplicationChoice as VruReplicationChoice,
+    attend_dma_cost as attend_dma_cost,
     gather_cp_hold_asymmetry as gather_cp_hold_asymmetry,
     indirect_dma_floor_overhead as indirect_dma_floor_overhead,
+    paged_kv_gather as paged_kv_gather,
     vru_innermost_replication_conservation as vru_innermost_replication_conservation,
 )
 from .group_laws import (
@@ -76,6 +89,8 @@ from .link_laws import (
     pdma_hbm_shuffle as pdma_hbm_shuffle,
     prefer_tdma_chip_shuffle as prefer_tdma_chip_shuffle,
     require_nonneg,
+    sp_collective_us as sp_collective_us,
+    sp_slab_bytes as sp_slab_bytes,
     sram_tdma_copy as sram_tdma_copy,
     tdma as tdma,
     tdma_chip_shuffle as tdma_chip_shuffle,
@@ -113,6 +128,16 @@ from .pipeline_laws import (
     ve_stage_rank as ve_stage_rank,
 )
 from .spec import Machine
+from .step_laws import (
+    BranchSeamSpillCost as BranchSeamSpillCost,
+    CollectiveSplitCost as CollectiveSplitCost,
+    MicrobatchBarrierCost as MicrobatchBarrierCost,
+    TiledTdmaPipelineCost as TiledTdmaPipelineCost,
+    branch_seam_spill_us as branch_seam_spill_us,
+    collective_split_us as collective_split_us,
+    microbatch_branch_barrier_cost as microbatch_branch_barrier_cost,
+    tiled_tdma_pipeline_us as tiled_tdma_pipeline_us,
+)
 from .tile_laws import (
     AttentionMassChoice as AttentionMassChoice,
     AttentionMassMode as AttentionMassMode,

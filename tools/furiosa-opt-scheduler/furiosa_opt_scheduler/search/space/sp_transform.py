@@ -88,7 +88,15 @@ def is_sp_proj(
     return True
 
 
-def sp_fold(fold: Fold, chips: int, tensors: dict[int, TensorSpec], nxt_vid: list[int]) -> Fold:
+def sp_fold(
+    fold: Fold,
+    chips: int,
+    tensors: dict[int, TensorSpec],
+    nxt_vid: list[int],
+    *,
+    slab_min_rows: int | None = None,
+    partial_dtype: str = "bf16",
+) -> Fold:
     ops = [n for n in fold.body if isinstance(n, Op)]
     if len(ops) != len(fold.body) or not fold.carry_in:
         return fold
@@ -100,8 +108,9 @@ def sp_fold(fold: Fold, chips: int, tensors: dict[int, TensorSpec], nxt_vid: lis
         return fold
     c0 = tensors.get(fold.carry_in[0])
     rows = tensor_rows(c0)
-    if rows < chips:
+    if rows < 1 or (rows < chips and slab_min_rows is None):
         return fold
+    min_r = (2 * chips) if slab_min_rows is None else max(chips, slab_min_rows)
     sp_rows, carry_w = max(1, rows // chips), tensor_width(c0)
     cons: dict[int, list[Op]] = {}
     for o in ops:
@@ -138,6 +147,8 @@ def sp_fold(fold: Fold, chips: int, tensors: dict[int, TensorSpec], nxt_vid: lis
         if o.name in ar_ops:
             attrs = dict(o.attrs.items())
             attrs["collective"] = "reduce_scatter"
+            attrs.setdefault("slab_min_rows", min_r)
+            attrs.setdefault("partial_dtype", partial_dtype)
             new_body.append(replace(o, attrs=FrozenMapping(attrs)))
             continue
         if o.name in sp_ops:
@@ -167,7 +178,7 @@ def sp_fold(fold: Fold, chips: int, tensors: dict[int, TensorSpec], nxt_vid: lis
                             (ag_v,),
                             True,
                             None,
-                            FrozenMapping({"collective": "all_gather"}),
+                            FrozenMapping({"collective": "all_gather", "slab_min_rows": min_r}),
                         )
                         new_body.append(ag_op)
             continue
@@ -178,13 +189,29 @@ def sp_fold(fold: Fold, chips: int, tensors: dict[int, TensorSpec], nxt_vid: lis
     return replace(fold, body=tuple(new_body))
 
 
-def sequence_parallel_program(program: Program, chips: int) -> Program:
+def sequence_parallel_program(
+    program: Program,
+    chips: int,
+    *,
+    slab_min_rows: int | None = None,
+    partial_dtype: str = "bf16",
+) -> Program:
     """Rewrite Fold allreduce + token-wise residual chains into RS_bf16 + M/chips + AG_fp8."""
     if chips < 2:
         return program
     tensors = dict(program.tensors.items())
     nxt_vid = [max(tensors, default=-1) + 1]
     nodes: list[Node] = [
-        sp_fold(n, chips, tensors, nxt_vid) if isinstance(n, Fold) else n for n in program.nodes
+        sp_fold(
+            n,
+            chips,
+            tensors,
+            nxt_vid,
+            slab_min_rows=slab_min_rows,
+            partial_dtype=partial_dtype,
+        )
+        if isinstance(n, Fold)
+        else n
+        for n in program.nodes
     ]
     return replace(program, nodes=tuple(nodes), tensors=FrozenMapping(tensors))

@@ -39,6 +39,7 @@ class Machine:
     sram_page_kib: int = 32
     dm_pages: int = 16
     dm_page_bytes: int = 16 * 1024 * 1024
+    dm_slice_bytes: int = 65_536
     trf_total_kib: int = 64
     trf_half_kib: int = 32
     vrf_kib: float = 16.0
@@ -121,9 +122,13 @@ class Machine:
     sram_tdma_tbps: float = 0.180
     pair_chips: int = 2
     pcie_bidir_us_per_mib: float = 39.35
+    pcie_pair_sync_us: float = 15.0
     pcie_upstream_gbps: float = 45.90
     pcie_send_dir_gbps: float = 16.3
     pcie_hbm_contention_us_per_mib: float = 0.55
+    pdma_hbm_staging_us_per_mib: float = 11.45
+    pdma_hbm_contention_us_per_mib: float = 32.7
+    pdma_hbm_three_tensor_bounce_us: float = 30.0
     tdma_ring_contention_us_per_mib: float = 0.0
     tdma_shuffle_start_us: float = 1.0
     tdma_shuffle_us_per_mib: float = 32.8
@@ -138,6 +143,7 @@ class Machine:
     vpu_narrow_reduce_cy: float = 2.0
     vpu_logic_chain_cy: float = 2.0
     if_branch_dma_drain_us: float = 11.0
+    branch_dispatch_sync_us: float = 3.25
     burst_8b_read_us: float = 5.7
     burst_8b_write_us: float = 30.4
     dm_prefix_ctrl_us: float = 0.30

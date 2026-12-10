@@ -84,43 +84,90 @@ def collective_topology_us(
     assert_never(topology)
 
 
-def tdma_chip_shuffle(m: Machine, size: int, *, per_slice_bytes: int | None = None) -> float:
-    """Price intra-node in-DM TDMA chip_shuffle (requires >= tdma_shuffle_min_slice_bytes)."""
+def tdma_chip_shuffle(
+    m: Machine,
+    size: int,
+    *,
+    per_slice_bytes: int | None = None,
+    tile_bytes: int | None = None,
+) -> float:
+    """Price intra-node in-DM TDMA chip_shuffle (per-tile <= tdma_shuffle_max_bytes)."""
     require_nonneg(size)
     if per_slice_bytes is not None and per_slice_bytes <= 0:
         raise ValueError("per_slice_bytes must be positive")
+    if tile_bytes is not None and tile_bytes <= 0:
+        raise ValueError("tile_bytes must be positive")
     if size == 0:
         return 0.0
-    sl = size // m.slices_per_chip if per_slice_bytes is None else per_slice_bytes
+    eff_tile = size if tile_bytes is None else min(size, tile_bytes)
+    sl = eff_tile // m.slices_per_chip if per_slice_bytes is None else per_slice_bytes
     base = m.tdma_shuffle_start_us + m.tdma_shuffle_us_per_mib * size / 1_048_576.0
     return base * m.tdma_shuffle_unaligned_factor if sl < m.tdma_shuffle_min_slice_bytes else base
 
 
-def pdma_hbm_shuffle(m: Machine, size: int) -> float:
-    """Price intra-node PDMA HBM-staged chip_shuffle including HBM bounce overhead."""
+def pdma_hbm_shuffle(
+    m: Machine,
+    size: int,
+    *,
+    concurrent_hbm_traffic: bool = False,
+    include_bounce: bool = True,
+    three_tensor_bounce: bool = False,
+) -> float:
+    """Price intra-node PDMA HBM-staged chip_shuffle with optional contention and HBM bounce."""
     require_nonneg(size)
-    return 0.0 if size == 0 else pcie_pair(m, size) + m.pdma_hbm_bounce_us
+    if size == 0:
+        return 0.0
+    if not concurrent_hbm_traffic and include_bounce and not three_tensor_bounce:
+        return pcie_pair(m, size) + m.pdma_hbm_bounce_us
+    mib = size / 1_048_576.0
+    extra_rate = m.pdma_hbm_staging_us_per_mib + (
+        m.pdma_hbm_contention_us_per_mib if concurrent_hbm_traffic else 0.0
+    )
+    xfer = pcie_pair(m, size) + extra_rate * mib
+    if not include_bounce:
+        return xfer
+    return xfer + (
+        m.pdma_hbm_three_tensor_bounce_us if three_tensor_bounce else m.pdma_hbm_bounce_us
+    )
 
 
-def prefer_tdma_chip_shuffle(m: Machine, size: int, *, per_slice_bytes: int | None = None) -> bool:
-    """Return True when aligned small payload (<= tdma_shuffle_max_bytes) wins on TDMA."""
-    if size <= 0 or size > m.tdma_shuffle_max_bytes:
+def prefer_tdma_chip_shuffle(
+    m: Machine,
+    size: int,
+    *,
+    per_slice_bytes: int | None = None,
+    tile_bytes: int | None = None,
+) -> bool:
+    """Return True when aligned per-tile payload (<= tdma_shuffle_max_bytes) wins on TDMA."""
+    if tile_bytes is not None and tile_bytes <= 0:
+        raise ValueError("tile_bytes must be positive")
+    eff_tile = size if tile_bytes is None else min(size, tile_bytes)
+    if size <= 0 or eff_tile > m.tdma_shuffle_max_bytes:
         return False
-    sl = size // m.slices_per_chip if per_slice_bytes is None else per_slice_bytes
+    sl = eff_tile // m.slices_per_chip if per_slice_bytes is None else per_slice_bytes
     if sl < m.tdma_shuffle_min_slice_bytes:
         return False
-    return tdma_chip_shuffle(m, size, per_slice_bytes=sl) < pdma_hbm_shuffle(m, size)
+    return tdma_chip_shuffle(m, size, per_slice_bytes=sl, tile_bytes=tile_bytes) < pdma_hbm_shuffle(
+        m, size
+    )
 
 
 def intra_node_shuffle_us(
-    m: Machine, size: int, *, per_slice_bytes: int | None = None
+    m: Machine,
+    size: int,
+    *,
+    per_slice_bytes: int | None = None,
+    tile_bytes: int | None = None,
 ) -> ShuffleChoice:
     """Select TDMA vs PDMA intra-node chip_shuffle and return ShuffleChoice(engine, latency_us)."""
     require_nonneg(size)
     if size == 0:
         return ShuffleChoice("tdma", 0.0)
-    if prefer_tdma_chip_shuffle(m, size, per_slice_bytes=per_slice_bytes):
-        return ShuffleChoice("tdma", tdma_chip_shuffle(m, size, per_slice_bytes=per_slice_bytes))
+    if prefer_tdma_chip_shuffle(m, size, per_slice_bytes=per_slice_bytes, tile_bytes=tile_bytes):
+        return ShuffleChoice(
+            "tdma",
+            tdma_chip_shuffle(m, size, per_slice_bytes=per_slice_bytes, tile_bytes=tile_bytes),
+        )
     return ShuffleChoice("pdma", pdma_hbm_shuffle(m, size))
 
 
@@ -163,6 +210,44 @@ def custom_broadcast(m: Machine, size: int, ring_size: int | None = None) -> flo
             ring_size / 256.0
         )
     return 4.75 + ((size + 255) // 256) * 64 * m.switch_hop_us
+
+
+def sp_slab_bytes(
+    rows: int,
+    width: int,
+    chips: int,
+    *,
+    elem_bytes: float = 2.0,
+    slab_min_rows: int | None = None,
+) -> int:
+    """Compute contiguous power-of-two slab payload bytes with minimum slab row quantization."""
+    require_nonneg(rows, width, chips - 1, elem_bytes)
+    if rows == 0 or width == 0:
+        return 0
+    min_r = (2 * chips) if slab_min_rows is None else max(chips, slab_min_rows)
+    eff_r = max(min_r, math.ceil(rows / chips) * chips)
+    return math.ceil(eff_r * width * elem_bytes)
+
+
+def sp_collective_us(
+    m: Machine,
+    rows: int,
+    width: int,
+    chips: int,
+    *,
+    partial_dtype: Literal["bf16", "f32"] = "bf16",
+    slab_min_rows: int | None = None,
+    scatter: bool = True,
+    to_hbm: bool = False,
+) -> float:
+    """Price SP collective under contiguous slab quantization (Q_min) and partial wire dtype."""
+    eb = 4.0 if partial_dtype == "f32" else 2.0
+    pay = sp_slab_bytes(rows, width, chips, elem_bytes=eb, slab_min_rows=slab_min_rows)
+    if pay == 0 or chips < 2:
+        return 0.0
+    inn = min(chips, m.pair_chips)
+    us = chip_reduce(m, pay, inn, max(1, chips // inn), scatter=scatter)
+    return us + m.pdma_hbm_bounce_us if to_hbm else us
 
 
 @dataclass(frozen=True, slots=True)

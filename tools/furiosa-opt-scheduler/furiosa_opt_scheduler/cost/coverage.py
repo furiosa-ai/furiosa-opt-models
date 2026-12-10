@@ -12,7 +12,7 @@ from .interval import validate_finite_number
 SERIAL_RATIO_LIMIT = 1.20
 
 
-class SearchAxis(StrEnum):
+class CoverageAxis(StrEnum):
     """Optimization dimensions separating leaf choices from step-level graph structure."""
 
     LEAF_TILING = "leaf_tiling"
@@ -21,33 +21,44 @@ class SearchAxis(StrEnum):
     STEP_OVERLAP = "step_overlap"
 
 
-GRAPH_AXES = frozenset((SearchAxis.PARALLELISM, SearchAxis.STEP_OVERLAP))
+SearchAxis = CoverageAxis
+GRAPH_AXES = frozenset((CoverageAxis.PARALLELISM, CoverageAxis.STEP_OVERLAP))
 
 
 @dataclass(frozen=True, slots=True)
 class SearchCoverage:
     """Explicit set of search axes open during a bound or schedule solve."""
 
-    axes: frozenset[SearchAxis]
+    axes: frozenset[CoverageAxis]
+
+    def __post_init__(self) -> None:
+        if not all(isinstance(axis, CoverageAxis) for axis in self.axes):
+            raise TypeError(
+                "SearchCoverage.axes must contain CoverageAxis members (cost.coverage.CoverageAxis)"
+            )
 
     @property
     def is_global(self) -> bool:
-        return self.axes == frozenset(SearchAxis)
+        return self.axes == frozenset(CoverageAxis)
 
     @property
-    def missing_axes(self) -> frozenset[SearchAxis]:
-        return frozenset(SearchAxis) - self.axes
+    def missing_axes(self) -> frozenset[CoverageAxis]:
+        return frozenset(CoverageAxis) - self.axes
 
-    def has(self, axis: SearchAxis) -> bool:
+    def has(self, axis: CoverageAxis) -> bool:
+        if not isinstance(axis, CoverageAxis):
+            raise TypeError(
+                "SearchCoverage.has expects a CoverageAxis member (cost.coverage.CoverageAxis)"
+            )
         return axis in self.axes
 
     @classmethod
     def single_stream(cls) -> SearchCoverage:
-        return cls(frozenset((SearchAxis.LEAF_TILING, SearchAxis.RESIDENCY_FUSION)))
+        return cls(frozenset((CoverageAxis.LEAF_TILING, CoverageAxis.RESIDENCY_FUSION)))
 
     @classmethod
     def full(cls) -> SearchCoverage:
-        return cls(frozenset(SearchAxis))
+        return cls(frozenset(CoverageAxis))
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,7 +184,7 @@ class ScopedBound:
     @property
     def step_overlap_missing(self) -> bool:
         return self.serial_ratio > SERIAL_RATIO_LIMIT and not self.coverage.has(
-            SearchAxis.STEP_OVERLAP
+            CoverageAxis.STEP_OVERLAP
         )
 
     def split(self, measured_us: float) -> GapSplit:

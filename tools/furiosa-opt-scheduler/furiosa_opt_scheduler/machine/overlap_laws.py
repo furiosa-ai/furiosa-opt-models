@@ -6,6 +6,14 @@ from typing import Literal, NamedTuple, assert_never
 
 from .link_laws import require_nonneg
 from .spec import Machine
+from .step_laws import (
+    BranchSeamSpillCost as BranchSeamSpillCost,
+    MicrobatchBarrierCost as MicrobatchBarrierCost,
+    TiledTdmaPipelineCost as TiledTdmaPipelineCost,
+    branch_seam_spill_us as branch_seam_spill_us,
+    microbatch_branch_barrier_cost as microbatch_branch_barrier_cost,
+    tiled_tdma_pipeline_us as tiled_tdma_pipeline_us,
+)
 
 GatherIssueMode = Literal[
     "early_before_restore",

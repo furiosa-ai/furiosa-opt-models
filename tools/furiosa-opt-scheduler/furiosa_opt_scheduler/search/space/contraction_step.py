@@ -28,22 +28,14 @@ def emit_slice(
 ) -> None:
     m, (gc, mc, kc, nc), (ab, wb, ob) = w.m, w.dims, w.nbs
     aeb, web, oeb = (pr.dtype_bytes(d) for d in w.dts)
-    ml, kl = (
-        (math.ceil(mc / cl.factor) if cl.axis == "M" else mc),
-        (math.ceil(kc / cl.factor) if cl.axis == "K" else kc),
-    )
-    nl, gl = (
-        (math.ceil(nc / cl.factor) if cl.axis == "N" else nc),
-        (math.ceil(gc / cl.factor) if cl.axis == "G" else gc),
-    )
-    asl, oact = (
-        min(m.slices_per_chip, cl.factor * sl.pm * sl.pn * sl.pk),
-        min(m.slices_per_chip, cl.factor * sl.pm * sl.pn),
-    )
-    nrepl, wrepl = (
-        (cl.factor if cl.axis == "N" else 1) * sl.pn,
-        (cl.factor if cl.axis == "M" else 1) * sl.pm,
-    )
+    ml = math.ceil(mc / cl.factor) if cl.axis == "M" else mc
+    kl = math.ceil(kc / cl.factor) if cl.axis == "K" else kc
+    nl = math.ceil(nc / cl.factor) if cl.axis == "N" else nc
+    gl = math.ceil(gc / cl.factor) if cl.axis == "G" else gc
+    asl = min(m.slices_per_chip, cl.factor * sl.pm * sl.pn * sl.pk)
+    oact = min(m.slices_per_chip, cl.factor * sl.pm * sl.pn)
+    nrepl = (cl.factor if cl.axis == "N" else 1) * sl.pn
+    wrepl = (cl.factor if cl.axis == "M" else 1) * sl.pm
     sl_m = math.ceil(ml / sl.pm)
     eff_sl_m = max(m.tu_min_m_rows, sl_m) if (sl.pm > 1 or mc < m.tu_min_m_rows) else sl_m
     mcomp = max(mc, eff_sl_m * sl.pm * (cl.factor if cl.axis == "M" else 1))
@@ -157,6 +149,9 @@ def emit_slice(
             )
             tw_c = tw + (min(w_tiles, 16) - 1) if (stat == "wei" and w_tiles > 1) else tw
             m0 = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=tw_c)
+            cp = laws.stationary_chunk_penalties(
+                m, stat, w.sh.groups, rb.eff_rows, rb.m_waves, nl, nt, asl
+            )
             mac0 = (
                 m0 * (w.tm.compute_skew * rb.pad_skew)
                 + rf4
@@ -165,6 +160,7 @@ def emit_slice(
                 + w_bc
                 + nar_u
                 + m.core_sync_us
+                + cp.drain_us
             )
             knt = (f"_kt{kt}" if kt > 1 else "") + (f"_nt{nt}" if nt > 1 else "")
             for ppc in (1, 2) if p1.extra_main_us > 0.0 else (1,):
@@ -184,8 +180,7 @@ def emit_slice(
                     else None
                 )
                 if dm_w_slot is not None and dm_w_slot.fits:
-                    slot_c = dm_w_slot
-                    wdb_k, wdu_k, w_bc_k = w_res_fetch
+                    slot_c, (wdb_k, wdu_k, w_bc_k) = dm_w_slot, w_res_fetch
                 else:
                     w_ps = min(m.sram_page_bytes, w_pass_ps)
                     slot_c = kl_laws.sram_page_slots(
@@ -197,8 +192,7 @@ def emit_slice(
                     if not slot_c.fits:
                         continue
                     wdb_k, wdu_k, w_bc_k = wdb, wdu, w_bc
-                sram = slot_c.total_pages
-                w_ovf = w_trf_ovf and stat == "wei" and not w_pipe
+                sram, w_ovf = slot_c.total_pages, (w_trf_ovf and stat == "wei" and not w_pipe)
                 mac_k = mac0 - w_bc + w_bc_k
                 lt, pt = (f"_e{lk}" if lk > 1 else ""), (f"_p{ppc}" if ppc > 1 else "")
                 kn_s = f"k{sl.pk}_n{sl.pn}{kbt}{sot}_c{cl.axis}"
@@ -211,8 +205,10 @@ def emit_slice(
                     seen.add(cn)
                     a_on = stat == "act" or asp == pr.Space.DM
                     use_t = bu > 0.0 and a_on and asp == pr.Space.HBM and t_ok
-                    badd = 0.0 if use_t else (bu if a_on else 0.0)
-                    brst = (stat == "wei" or use_t) and nrepl > 1
+                    badd, brst = (
+                        (0.0 if use_t else (bu if a_on else 0.0)),
+                        ((stat == "wei" or use_t) and nrepl > 1),
+                    )
                     has_a = asp == pr.Space.HBM and ab > 0
                     au = (
                         (laws.burst(m, ab, fanout=nrepl) if brst else laws.gather(m, ab))
@@ -224,11 +220,16 @@ def emit_slice(
                     sub_u = (
                         laws.sto_trf(m, slabs * ovf_c, stationary=False) if w_ovf else sub_m[stat]
                     )
-                    mac_eff = (mac_k * 1.95 if w_ovf else mac_k) + badd + pen.extra_main_us
+                    mac_eff = (
+                        (mac_k * 1.95 if w_ovf else mac_k)
+                        + badd
+                        + pen.extra_main_us
+                        + (0.0 if wdb_k > 0 else cp.spill_us)
+                    )
                     bch = build_steps(
                         buf,
                         max(tw, w_tiles) if (buf == 2 and w_pipe) else tw,
-                        wdu_k * ovf_c,
+                        wdu_k * ovf_c + (cp.spill_us if wdb_k > 0 else 0.0),
                         wdb_k * ovf_c,
                         au,
                         adb,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from .link_laws import require_nonneg
 from .spec import Machine
@@ -11,6 +12,129 @@ from .spec import Machine
 SUB_SERIAL_SCALE = 0.17
 SUB_FREE_SCALE = 0.16
 PREFIX_STRIDE_SCALE = 0.56
+
+
+class DmSpillCost(NamedTuple):
+    live_bytes: int
+    limit_bytes: int
+    overflow_bytes: int
+    fits: bool
+    spill_us: float
+
+
+class ChunkTileCost(NamedTuple):
+    chunks: int
+    pad_rows: int
+    tail_us: float
+    drain_us: float
+    spill_us: float
+    total_us: float
+
+
+class ChunkPenalty(NamedTuple):
+    spill_us: float
+    drain_us: float
+
+
+class PrefillWindowCost(NamedTuple):
+    active_windows: int
+    single_us: float
+    multi_us: float
+    merge_us: float
+    saved_us: float
+    prefer_multi: bool
+
+
+def dm_spill_cost(m: Machine, live_bytes: int, *, active_slices: int = 512) -> DmSpillCost:
+    """Price HBM evict/reload spill when stationary per-slice DM exceeds m.dm_slice_bytes."""
+    require_nonneg(live_bytes, active_slices - 1)
+    lim = m.dm_slice_bytes
+    ovf = max(0, live_bytes - lim)
+    if ovf == 0:
+        return DmSpillCost(live_bytes, lim, 0, True, 0.0)
+    sb = ovf * active_slices
+    spill_u = sb / (m.burst_tbps * 1e6) + m.gather_start_us + sb / (m.gather_tbps * 1e6)
+    return DmSpillCost(live_bytes, lim, ovf, False, spill_u)
+
+
+def chunk_tile_cost(
+    m: Machine,
+    rows: int,
+    chunk_rows: int,
+    row_us: float,
+    *,
+    slice_row_bytes: int = 0,
+    active_slices: int = 512,
+) -> ChunkTileCost:
+    """Price fixed-chunk tail waste, rolled-loop drain, and stationary DM working-set spill."""
+    require_nonneg(rows, chunk_rows - 1, row_us, slice_row_bytes, active_slices - 1)
+    if rows == 0:
+        return ChunkTileCost(0, 0, 0.0, 0.0, 0.0, 0.0)
+    chunks = max(1, math.ceil(rows / chunk_rows))
+    pad_r = chunks * chunk_rows - rows
+    tail_u = pad_r * row_us
+    drain_u = (chunks - 1) * m.loop_barrier_drain_us
+    spill_u = dm_spill_cost(m, chunk_rows * slice_row_bytes, active_slices=active_slices).spill_us
+    return ChunkTileCost(
+        chunks, pad_r, tail_u, drain_u, spill_u, rows * row_us + tail_u + drain_u + spill_u
+    )
+
+
+def stationary_chunk_penalties(
+    m: Machine,
+    stat: str,
+    groups: int,
+    eff_rows: int,
+    m_waves: int,
+    nl: int,
+    nt: int,
+    asl: int,
+) -> ChunkPenalty:
+    """Compute stationary DM spill (>64 KiB/slice) and small-chunk rolled-loop drain."""
+    if groups > 1 or stat != "wei":
+        return ChunkPenalty(0.0, 0.0)
+    spill_u = 0.0
+    if eff_rows >= 512:
+        live_b = 3 * math.ceil((eff_rows * (nl / max(1, nt)) * 4.0) / max(1, asl))
+        spill_u = dm_spill_cost(m, live_b, active_slices=max(1, asl)).spill_us
+    drain_u = (m_waves - 1) * m.loop_barrier_drain_us if (eff_rows <= 64 and m_waves >= 4) else 0.0
+    return ChunkPenalty(spill_u, drain_u)
+
+
+def prefill_window_cost(
+    m: Machine,
+    rows: int,
+    q_dim: int,
+    ctx: int,
+    kv_bytes: int,
+    *,
+    window_size: int = 512,
+    q_chunk: int = 256,
+) -> PrefillWindowCost:
+    """Price causal prefill single-window vs multi-window shared-KV online-softmax crossover."""
+    require_nonneg(rows, q_dim, ctx, kv_bytes, window_size - 1, q_chunk - 1)
+    wins = max(1, math.ceil(ctx / window_size)) if ctx > 0 else 1
+    if wins <= 1 or rows == 0 or q_dim == 0:
+        return PrefillWindowCost(wins, 0.0, 0.0, 0.0, 0.0, False)
+    q_chunks = max(1, math.ceil(rows / q_chunk))
+    q_tiles = max(2, math.ceil(rows / 32))
+    eff_kv = kv_bytes if kv_bytes > 0 else ctx * max(256, q_dim // 4) * 2
+    win_u = m.gather_start_us + (eff_kv / wins) / (m.gather_tbps * 1e6)
+    per_sl = max(1, math.ceil((q_chunk * q_dim) / m.slices_per_chip))
+    merge_step = (per_sl * 5) / (1000.0 * m.main_values_ns) + 3.0 * m.tu_start_us + 2.0 * m.sync_us
+    if wins == 2:
+        masked_pen = max(1, q_chunks // 2) * (merge_step + 4.0 * m.broadcast1_start_us)
+        merge_u = q_chunks * merge_step + masked_pen
+        single_u = 0.0
+        multi_u = merge_u
+        return PrefillWindowCost(wins, single_u, multi_u, merge_u, 0.0, False)
+    prefix_wins = wins - 2
+    single_u = q_tiles * prefix_wins * win_u
+    shared_gather = q_chunks * prefix_wins * win_u
+    merge_u = q_chunks * (wins - 1) * merge_step
+    multi_u = shared_gather + merge_u
+    saved_u = max(0.0, single_u - multi_u)
+    return PrefillWindowCost(wins, single_u, multi_u, merge_u, saved_u, multi_u < single_u)
 
 
 @dataclass(frozen=True, slots=True)
