@@ -322,15 +322,11 @@ impl<S: AxisName> PackKeys<S> {
         let to = dest_row.min(KeyRows::<S>::SIZE - 256);
         // SAFETY: `Kept == Duo`, so splitting `H` by `Kept` matches `(HeadPairs, Duo)` bit for bit.
         let source = unsafe {
-            tile.view().reshape::<
-                C,
-                tiles::Half<W, Head>,
-                m![
-                    { P<W> } # ({ tiles::P<W, Head> }),
-                    { tiles::T<W, Head> } % ({ tiles::G<W, Head> }) / ({ tiles::D<W, Head> })
-                ],
-                m![Duo, { tiles::T<W, Head> } % ({ tiles::D<W, Head> }), Head],
-            >()
+            tile.view().reshape::<C, tiles::Half<W, Head>, m![
+                { P<W> } # ({ tiles::P<W, Head> }),
+                { tiles::T<W, Head> } % ({ tiles::G<W, Head> }) / ({ tiles::D<W, Head> })
+            ], m![Duo, { tiles::T<W, Head> } % ({ tiles::D<W, Head> }), Head]>(
+            )
         };
         type L = Symbol<super::Run<256>>;
         // SAFETY: a head's keys across all spans are its keys in order.
@@ -399,7 +395,14 @@ impl<S: AxisName> PackKeys<S> {
                     );
                 }
             } else if end > start {
-                self.copy_run(device, input.value(), output, start, run.destination, end - start);
+                self.copy_run(
+                    device,
+                    input.value(),
+                    output,
+                    start,
+                    run.destination,
+                    end - start,
+                );
             }
             idx += 1;
         });

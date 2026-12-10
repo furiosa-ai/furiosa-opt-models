@@ -307,20 +307,17 @@ impl<
                             ToDm::<Tail>(PhantomData)
                                 .forward(device, ((query, key, value), at, next))
                         }),
-                        (
-                            true,
-                            |device: &mut Device, attended: &Attended<Chips>| {
-                                if const { HALF } {
-                                    if unit == 0 {
-                                        Whole::store(device, attended, (&mut *output, from), last);
-                                    } else {
-                                        Tail::store(device, attended, (&mut *output, at), unit - 1);
-                                    }
+                        (true, |device: &mut Device, attended: &Attended<Chips>| {
+                            if const { HALF } {
+                                if unit == 0 {
+                                    Whole::store(device, attended, (&mut *output, from), last);
                                 } else {
-                                    Tail::store(device, attended, (&mut *output, at), unit);
+                                    Tail::store(device, attended, (&mut *output, at), unit - 1);
                                 }
-                            },
-                        ),
+                            } else {
+                                Tail::store(device, attended, (&mut *output, at), unit);
+                            }
+                        }),
                     ),
                 );
                 ready = next_ready;

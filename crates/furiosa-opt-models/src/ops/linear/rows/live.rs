@@ -48,7 +48,8 @@ where
         rows.to_dm(device, 0, &mut first);
         if const {
             (<Passes<I, O, R> as AxisName>::SIZE > 1)
-                && (2 * <super::SliceOutputs<I, O, R> as AxisName>::SIZE
+                && (2
+                    * <super::SliceOutputs<I, O, R> as AxisName>::SIZE
                     * <super::Chunked<I, O, R> as AxisName>::SIZE
                     * 2
                     <= 12 * 32 * 1024)
@@ -67,7 +68,10 @@ where
                     (&mut first, &mut second),
                     output,
                     true,
-                    |device, q| self.weight.slab_quarter(device, pass + 1, q, &mut next_slab),
+                    |device, q| {
+                        self.weight
+                            .slab_quarter(device, pass + 1, q, &mut next_slab)
+                    },
                 );
                 drop(slab);
                 slab = next_slab;
