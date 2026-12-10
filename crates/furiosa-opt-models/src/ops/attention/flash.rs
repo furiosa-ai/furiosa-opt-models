@@ -26,6 +26,7 @@ use std::io;
 
 pub use single_pass::FlashSinglePassMap;
 
+mod fixed_base;
 mod single_pass;
 
 axes![

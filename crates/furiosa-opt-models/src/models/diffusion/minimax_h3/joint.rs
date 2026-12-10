@@ -4,14 +4,17 @@
 //! weight ownership. Request preparation bounds text capacity and derives all consumer plans
 //! together; the context binds those readers to the matching positions and visibility.
 
-use super::embeddings::Chips;
+use super::embeddings::{Chips, EPSILON};
 use super::packing::{PARTS, ROW_BLOCK};
 use super::request::{BlockCall, Prefix, Transfers};
-use super::transformer::{Heads, SCALE};
+use super::transformer::{Heads, LiveNormalizedQkv, Rotated, SCALE};
 use crate::load::Named;
-use crate::modules::attention::Full;
+use crate::modules::attention::{Full, NormalizedQkv};
 use crate::modules::parallel::Exchanged;
-use crate::ops::attention::{Attention, flash, full::PackKeys};
+use crate::ops::attention::{
+    Attention, flash,
+    full::{HeadNorm, PackKeys},
+};
 use crate::ops::collective::Pieces;
 use crate::ops::linear::Linear;
 use crate::ops::rotary::{Rotary, Rotation};
@@ -29,23 +32,35 @@ use exchange::ExchangedPrefix;
 
 mod exchange;
 
-impl<'i, 'p, 'e, 'c, 'a, 's, R, K, W, A, Qkv, QkvState, Storage>
+impl<'i, 'p, 'e, 'c, 'a, 's, R, K, W, A, Proj, ProjState, NormWeight, NormEps, OutStorage>
     Module<
         &'i Live<Local<R, W>, R>,
         (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-        &'s mut (QkvState, ()),
+        &'s mut ((ProjState, (), ()), ()),
     >
     for Full<
-        Qkv,
+        LiveNormalizedQkv<
+            NormalizedQkv<
+                Proj,
+                Named<
+                    "q_norm",
+                    HeadNorm<flash::Head, Chips, NormWeight, NormEps, EPSILON, Rotated>,
+                >,
+                Named<
+                    "k_norm",
+                    HeadNorm<flash::Head, Chips, NormWeight, NormEps, EPSILON, Rotated>,
+                >,
+            >,
+        >,
         Attention<
             PhantomData<Heads<Part<A, PARTS>>>,
             F32<SCALE>,
             { Strategy::Items },
-            { Flash::SinglePass },
+            { Flash::FixedBase },
         >,
         Named<
             "out_proj",
-            Exchanged<Linear<A, W, Chips, Grouped<A, W, Chips, Storage>>, Parallel<PARTS>>,
+            Exchanged<Linear<A, W, Chips, Grouped<A, W, Chips, OutStorage>>, Parallel<PARTS>>,
         >,
     >
 where
@@ -53,13 +68,15 @@ where
     K: AxisName,
     W: AxisName,
     A: AxisName,
-    Storage: Borrow<HbmTensor<bf16, Chips, Layout<A, W>>>,
-    Qkv: for<'x, 'v> Module<
+    Proj: for<'x, 'v> Module<
             &'v BlockPrefix<&'x Local<R, W>, R, Rows<ROW_BLOCK>>,
             (),
-            &'s mut QkvState,
+            &'s mut ProjState,
             Output = Live<(Split<R, A>, Split<R, A>, Split<R, A>), Joined<R>>,
         >,
+    NormWeight: Borrow<HbmTensor<f32, Chips, m![{ Symbol<flash::Head> }]>>,
+    NormEps: Borrow<HbmTensor<f32, Chips, m![1]>>,
+    OutStorage: Borrow<HbmTensor<bf16, Chips, Layout<A, W>>>,
 {
     type Output = Live<Local<R, W>, R>;
 
@@ -67,12 +84,10 @@ where
         &self,
         device: &mut Device,
         (prefix, context): (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-        (qkv_state, output_state): &'s mut (QkvState, ()),
+        ((proj_state, _, _), output_state): &'s mut ((ProjState, (), ()), ()),
         input: &'i Live<Local<R, W>, R>,
     ) -> Self::Output {
         const {
-            // Packed projection initializes only joined work. Both following tiled consumers
-            // must end on that boundary, rather than read an uninitialized allocation suffix.
             assert!(
                 (PARTS * ROW_BLOCK).is_multiple_of(
                     crate::ops::attention::full::heads::Block::<
@@ -86,17 +101,35 @@ where
                 crate::ops::attention::full::heads::tiles::Strip::<Part<A, PARTS>, flash::Head>::SIZE
             ));
         }
-        let projected = self
-            .qkv
-            .forward(device, (), qkv_state, &prefix.with(input.value()));
+        let projected =
+            self.qkv
+                .0
+                .projection
+                .forward(device, (), proj_state, &prefix.with(input.value()));
         let rows = projected.with(());
-        let (query, key, value) = projected.into_value();
-        let rotated = Op::forward(
-            &Rotary::<flash::Head, flash::Head, bf16, Chips>::new(),
+        let (raw_query, raw_key, value) = projected.into_value();
+        let q_norm = self
+            .qkv
+            .0
+            .query_norm
+            .0
+            .strip_normalize::<Part<A, PARTS>>(device);
+        let k_norm = self
+            .qkv
+            .0
+            .key_norm
+            .0
+            .strip_normalize::<Part<A, PARTS>>(device);
+        let mut query: Split<R, A> = HbmTensor::new();
+        let mut key: Split<R, A> = HbmTensor::new();
+        Rotary::<flash::Head, flash::Head, bf16, Chips>::new().norm_and_rotate_live(
             device,
-            (rows.with((&query, &key)), context.rotation),
+            rows.with((&raw_query, &raw_key)),
+            (&q_norm, &k_norm),
+            context.rotation,
+            (&mut query, &mut key),
         );
-        let (query, key) = rotated.into_value();
+        drop((raw_query, raw_key));
         let pack = PackKeys::<K>::default();
         let keys = Op::forward(&pack, device, (rows.with(&key), context.call.keys()));
         let values = Op::forward(&pack, device, (rows.with(&value), context.call.keys()));

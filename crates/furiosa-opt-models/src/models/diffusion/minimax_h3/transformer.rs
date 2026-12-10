@@ -77,7 +77,7 @@ pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> =
             Named<"k_norm", HeadNorm<Rotated, X>>,
         >,
     >,
-    Attention<PhantomData<Heads<Local<A>>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
+    Attention<PhantomData<Heads<Local<A>>>, F32<SCALE>, { Strategy::Items }, { Flash::FixedBase }>,
     Named<"out_proj", Exchanged<GroupedLinear<A, W, X>, Placement>>,
 >;
 
