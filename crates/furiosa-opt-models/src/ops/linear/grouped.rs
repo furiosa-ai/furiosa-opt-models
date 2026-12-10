@@ -1,16 +1,31 @@
 //! BF16 row projections whose Linear retains K-grouped coefficients.
 
 use core::borrow::Borrow;
+use core::marker::PhantomData;
 
 use super::Linear;
 use crate::Op;
-use crate::tensor::form::grouped::{Grouped, Layout};
+use crate::tensor::form::fp8;
+use crate::tensor::form::grouped::{DefaultTile, Grouped, Layout, Packets};
 use crate::tensor::live::{BlockPrefix, Live};
 use furiosa_opt_std::prelude::*;
 
-impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
+/// Marker format tying [`GroupedFp8`] weights to their packed row-tile height.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct PackedTile<Tile = DefaultTile>(PhantomData<Tile>);
+
+pub type GroupedFp8<In, Out, Chips = m![1], Tile = DefaultTile> = fp8::Rows<
+    m![In],
+    m![Out],
+    HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>,
+    HbmTensor<f32, Chips, m![Out]>,
+    PackedTile<Tile>,
+>;
+
+impl<In: AxisName, Out: AxisName, Chips: M, T, Tile: AxisName>
+    Linear<In, Out, Chips, Grouped<In, Out, Chips, T, Tile>>
 where
-    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out, Tile>>>,
 {
     /// Number of weight passes for row envelope `R`.
     pub const fn passes<R: AxisName>() -> usize {
@@ -38,8 +53,11 @@ where
         output: &mut HbmTensor<bf16, Chips, m![R, Out]>,
     ) {
         const {
-            assert!(B::SIZE == 256, "grouped prefixes use 256-row blocks");
-            assert!(R::SIZE.is_multiple_of(256));
+            assert!(
+                B::SIZE == Tile::SIZE,
+                "grouped prefixes use Tile-row blocks"
+            );
+            assert!(R::SIZE.is_multiple_of(Tile::SIZE));
         }
         let weight = super::rows::grouped::Packed(self.affine.weight.tensor());
         super::rows::Projection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
@@ -54,13 +72,13 @@ where
     }
 }
 
-impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M, T>
+impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M, T, Tile: AxisName>
     Op<(
         &'x HbmTensor<bf16, Chips, m![R, In]>,
         &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
+    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, T, Tile>>
 where
-    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out, Tile>>>,
 {
     type Output = ();
 
@@ -78,10 +96,11 @@ where
     }
 }
 
-impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, T>
-    Op<&'x HbmTensor<bf16, Chips, m![R, In]>> for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, T, Tile: AxisName>
+    Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
+    for Linear<In, Out, Chips, Grouped<In, Out, Chips, T, Tile>>
 where
-    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out, Tile>>>,
 {
     type Output = HbmTensor<bf16, Chips, m![R, Out]>;
 
@@ -96,16 +115,16 @@ where
     }
 }
 
-/// Project a checked prefix into caller-owned storage. The grouped coefficient layout always
-/// uses 256-row blocks; a different block size fails at compilation. Rows outside the returned
+/// Project a checked prefix into caller-owned storage. The grouped coefficient layout uses
+/// `Tile`-row blocks; a different block size fails at compilation. Rows outside the returned
 /// interval are untouched, and an empty prefix issues no row or coefficient transfer.
-impl<'x, 'r, 'o, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M, T>
+impl<'x, 'r, 'o, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M, T, Tile: AxisName>
     Op<(
         &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
         &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
+    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, T, Tile>>
 where
-    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out, Tile>>>,
 {
     type Output = Live<(), R>;
 
@@ -118,8 +137,11 @@ where
         ),
     ) -> Live<(), R> {
         const {
-            assert!(B::SIZE == 256, "grouped prefixes use 256-row blocks");
-            assert!(R::SIZE.is_multiple_of(256));
+            assert!(
+                B::SIZE == Tile::SIZE,
+                "grouped prefixes use Tile-row blocks"
+            );
+            assert!(R::SIZE.is_multiple_of(Tile::SIZE));
         }
         if input.blocks() > 0 {
             let weight = super::rows::grouped::Packed(self.affine.weight.tensor());
@@ -137,11 +159,11 @@ where
 
 /// Allocate the usual row envelope and initialize only its checked work prefix. The owned result
 /// carries that interval; allocation rows outside it are not initialized or exposed as work.
-impl<'x, 'r, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M, T>
+impl<'x, 'r, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M, T, Tile: AxisName>
     Op<&'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>>
-    for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
+    for Linear<In, Out, Chips, Grouped<In, Out, Chips, T, Tile>>
 where
-    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out, Tile>>>,
 {
     type Output = Live<HbmTensor<bf16, Chips, m![R, Out]>, R>;
 
@@ -152,6 +174,54 @@ where
     ) -> Live<HbmTensor<bf16, Chips, m![R, Out]>, R> {
         let mut output = HbmTensor::new();
         self.forward(device, (input, &mut output)).with(output)
+    }
+}
+
+impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
+    Op<(
+        &'x HbmTensor<bf16, Chips, m![R, In]>,
+        &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
+    )> for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, output): (
+            &'x HbmTensor<bf16, Chips, m![R, In]>,
+            &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
+        ),
+    ) {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        super::rows::Projection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
+            .forward(device, (input, &mut super::rows::grouped::Output(output)));
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
+    Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
+    for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x HbmTensor<bf16, Chips, m![R, In]>,
+    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        let mut output = HbmTensor::new();
+        self.forward(device, (input, &mut output));
+        output
     }
 }
 

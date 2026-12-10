@@ -76,19 +76,33 @@ impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out, W>
 
 /// The storage layout determines how a row projection lands one weight slab and schedules a pass.
 pub(crate) trait Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
-    fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips>;
+    type Loaded;
+    const SLAB_BYTES: usize;
+
+    fn slab(&self, device: &mut Device, pass: usize) -> Self::Loaded;
 
     fn slab_quarter(
         &self,
         device: &mut Device,
         pass: usize,
         quarter: usize,
-        dst: &mut Weight<I, O, R, Chips>,
+        dst: &mut Self::Loaded,
     ) {
         if quarter == 0 {
             *dst = self.slab(device, pass);
         }
     }
+
+    fn contract<Bias, D, E>(
+        device: &mut Device,
+        slab: &Self::Loaded,
+        offsets: &Bias::Pass,
+        register: &Register<I, O, R, Chips>,
+        kept: &mut Result<D, I, O, R, Chips, E>,
+    ) where
+        Bias: Offset<I, O, R, Chips>,
+        D: Rounding,
+        E: M;
 
     fn pass<Bias, D, SourceOrder, SinkOrder, S, Store>(
         &self,
@@ -104,6 +118,73 @@ pub(crate) trait Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
         SinkOrder: M,
         S: Source<I, O, R, Chips, Order = SourceOrder>,
         Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize);
+
+    /// Single-block multi-pass schedule: load activations once into TRF and overlap next-pass
+    /// slab DMA and prior-pass stores with Main contraction when two slabs fit in DM.
+    fn single_block<Bias, D, SourceOrder, SinkOrder, S, Store>(
+        &self,
+        device: &mut Device,
+        bias: &Bias,
+        rows: &S,
+        mut store: Store,
+    ) where
+        Bias: Offset<I, O, R, Chips>,
+        D: Rounding,
+        SourceOrder: M,
+        SinkOrder: M,
+        S: Source<I, O, R, Chips, Order = SourceOrder>,
+        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
+    {
+        let passes = <Passes<I, O, R> as AxisName>::SIZE;
+        let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+        rows.to_dm(device, 0, &mut first);
+        let mut slab = self.slab(device, 0);
+        let mut offsets = bias.pass(device, 0);
+        let register = fill(device, &first);
+        let mut kept: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
+        if const { 2 * Self::SLAB_BYTES <= 10 * 32 * 1024 } {
+            let mut held: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
+            Self::contract::<Bias, D, SinkOrder>(device, &slab, &offsets, &register, &mut kept);
+            slab = self.slab(device, 1);
+            offsets = bias.pass(device, 1);
+            #[unroll]
+            for pair in 0..(passes - 2) / 2 {
+                let odd = 2 * pair + 1;
+                Self::contract::<Bias, D, SinkOrder>(device, &slab, &offsets, &register, &mut held);
+                store(device, &kept, odd - 1);
+                slab = self.slab(device, odd + 1);
+                offsets = bias.pass(device, odd + 1);
+                let even = odd + 1;
+                Self::contract::<Bias, D, SinkOrder>(device, &slab, &offsets, &register, &mut kept);
+                store(device, &held, odd);
+                slab = self.slab(device, even + 1);
+                offsets = bias.pass(device, even + 1);
+            }
+            if const { <Passes<I, O, R> as AxisName>::SIZE % 2 == 0 } {
+                Self::contract::<Bias, D, SinkOrder>(device, &slab, &offsets, &register, &mut held);
+                store(device, &kept, passes - 2);
+                store(device, &held, passes - 1);
+            } else {
+                Self::contract::<Bias, D, SinkOrder>(device, &slab, &offsets, &register, &mut held);
+                store(device, &kept, passes - 3);
+                slab = self.slab(device, passes - 1);
+                offsets = bias.pass(device, passes - 1);
+                Self::contract::<Bias, D, SinkOrder>(device, &slab, &offsets, &register, &mut kept);
+                store(device, &held, passes - 2);
+                store(device, &kept, passes - 1);
+            }
+        } else {
+            Self::contract::<Bias, D, SinkOrder>(device, &slab, &offsets, &register, &mut kept);
+            store(device, &kept, 0);
+            #[unroll]
+            for pass in 1..passes {
+                slab = self.slab(device, pass);
+                offsets = bias.pass(device, pass);
+                Self::contract::<Bias, D, SinkOrder>(device, &slab, &offsets, &register, &mut kept);
+                store(device, &kept, pass);
+            }
+        }
+    }
 }
 
 /// Features of one K group.
@@ -264,6 +345,13 @@ pub(crate) type Weight<I, O, R, Chips> = DmTensor<
     Slices<I, O, R>,
     m![O % ({ Ns<I, O, R> }), I % ({ Ks<I, O, R> })],
 >;
+pub(super) type Fp8Weight<I, O, R, Chips> = DmTensor<
+    f8e4m3,
+    Chips,
+    Cluster<R>,
+    Slices<I, O, R>,
+    m![O % ({ Ns<I, O, R> }) / 8, I % ({ Ks<I, O, R> }) / 4, O % 8, I % 4],
+>;
 /// A block's rows, a copy in every output group, in the order `E` the rows arrive in.
 type InDm<I, O, R, Chips, E> = DmTensor<bf16, Chips, Cluster<R>, Slices<I, O, R>, E>;
 /// A cluster's rows of a block, row-major.
@@ -297,8 +385,26 @@ type Heads<I, O, R, H> = m![
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
     for HbmTensor<bf16, Chips, m![O, I]>
 {
+    type Loaded = Weight<I, O, R, Chips>;
+    const SLAB_BYTES: usize =
+        <SliceOutputs<I, O, R> as AxisName>::SIZE * <Chunked<I, O, R> as AxisName>::SIZE * 2;
+
     fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips> {
         self.tile::<Chunked<I, O, R>>(device, pass)
+    }
+
+    fn contract<Bias, D, E>(
+        device: &mut Device,
+        slab: &Weight<I, O, R, Chips>,
+        offsets: &Bias::Pass,
+        register: &Register<I, O, R, Chips>,
+        kept: &mut Result<D, I, O, R, Chips, E>,
+    ) where
+        Bias: Offset<I, O, R, Chips>,
+        D: Rounding,
+        E: M,
+    {
+        Bias::contract::<D, E>(device, (slab, offsets), register, kept);
     }
 
     fn pass<Bias, D, SourceOrder, SinkOrder, S, Store>(
@@ -368,14 +474,24 @@ where
     type Output = ();
 
     fn forward(&self, device: &mut Device, (rows, output): (&'s S, &'t mut T)) {
-        for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
-            self.weight.pass::<Bias, Out, SourceOrder, SinkOrder, S, _>(
-                device,
-                self.bias,
-                pass,
-                rows,
-                |device, kept, block| output.store(device, kept, (block, pass)),
-            );
+        if const { <Bs<R> as M>::SIZE == 1 && <Passes<I, O, R> as AxisName>::SIZE > 1 } {
+            self.weight
+                .single_block::<Bias, Out, SourceOrder, SinkOrder, S, _>(
+                    device,
+                    self.bias,
+                    rows,
+                    |device, kept, pass| output.store(device, kept, (0, pass)),
+                );
+        } else {
+            for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
+                self.weight.pass::<Bias, Out, SourceOrder, SinkOrder, S, _>(
+                    device,
+                    self.bias,
+                    pass,
+                    rows,
+                    |device, kept, block| output.store(device, kept, (block, pass)),
+                );
+            }
         }
     }
 }
@@ -635,6 +751,48 @@ impl<I: AxisName, O: AxisName, R: AxisName> Chunked<I, O, R> {
             _,
             _,
         >(device, weight, register)
+    }
+
+    pub(super) fn packets_fp8<'l, Chips: M>(
+        device: &'l mut Device,
+        weight: &'l Fp8Weight<I, O, R, Chips>,
+        register: &'l Register<I, O, R, Chips>,
+    ) -> ContractTensor<
+        'l,
+        { Tu::Main },
+        f32,
+        Chips,
+        Cluster<R>,
+        Slices<I, O, R>,
+        Folded<I, O, R>,
+        m![{ B<R> } % 8],
+    > {
+        device
+            .main
+            .begin(weight.view())
+            .fetch::<
+                m![O % ({ Ns<I, O, R> }) / 8, I % ({ Ks<I, O, R> }) / 4, O % 8 / 4],
+                m![O % 4, I % 4],
+            >()
+            .fetch_table_lookup::<bf16>()
+            .collect::<
+                m![(O % ({ Ns<I, O, R> }) / 8, I % ({ Ks<I, O, R> }) / 4), O % 8 / 4],
+                m![O % 4, I % 4],
+            >()
+            .contract_outer::<
+                m![
+                    O % ({ Ns<I, O, R> }) / 8,
+                    I % ({ Ks<I, O, R> }) / 4,
+                    { B<R> } % ({ Hr<R> }) / 8
+                ],
+                m![O % 8, I % 4],
+                _,
+                _,
+                _,
+            >(register)
+            .contract_packet::<m![O % 8]>()
+            .contract_time::<m![O % ({ Ns<I, O, R> }) / 8, { B<R> } % ({ Hr<R> }) / 8]>()
+            .contract_lane::<Folded<I, O, R>, m![{ B<R> } % 8]>(LaneMode::Interleaved)
     }
 }
 
