@@ -1256,6 +1256,262 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         }
     }
 
+    pub(super) fn packed_pairs_hbm<
+        Rows: AxisName,
+        Windows: AxisName,
+        Source,
+        Chips: M,
+        const N: usize,
+    >(
+        &self,
+        device: &mut Device,
+        (query, history, bias, rest): (
+            HbmTensorView<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+            &Source,
+            &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
+            usize,
+        ),
+        out: &mut HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+    ) where
+        Source: PackedSource<Rows, KvHeads, Head, Chips, N>,
+    {
+        type Shards<Rows, KvHeads, Groups, Head, const SCALE: usize, const N: usize, Chips> =
+            PackedShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>;
+
+        let project_tile = |device: &mut Device,
+                            tile: usize|
+         -> DmTensor<
+            bf16,
+            Chips,
+            Cluster<Rows>,
+            PackedSlices<Rows, KvHeads, N>,
+            m![{ TileRows<Rows, N> }, Groups, Head],
+        > {
+            let mut staged: DmTensor<
+                bf16,
+                Chips,
+                Cluster<Rows>,
+                PackedMerged<Rows, KvHeads, N>,
+                m![{ TileRows<Rows, N> }, Groups, Head],
+            > = DmTensor::new();
+            // SAFETY: `Rows` splits into `[PackedTiles, PackSlots, TileRows, Lanes]` in order.
+            unsafe {
+                query.clone().reshape::<Chips, m![
+                    { PackedTiles<Rows, KvHeads, N> },
+                    { PackSlots<Rows, KvHeads, N> },
+                    { TileRows<Rows, N> },
+                    { Layout<Rows>::Lanes },
+                    KvHeads,
+                    Groups,
+                    Head
+                ]>()
+            }
+            .tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                { PackedTiles<Rows, KvHeads, N> } = 1 # ({ PackedTiles<Rows, KvHeads, N> }),
+                { PackSlots<Rows, KvHeads, N> },
+                { TileRows<Rows, N> },
+                { Layout<Rows>::Lanes },
+                KvHeads,
+                Groups,
+                Head
+            ]>(tile)
+            .to_dm_view(&mut device.tdma, staged.view_mut());
+            device
+                .sub
+                .begin(staged.view())
+                .fetch::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
+                .switch::<PackedSlices<Rows, KvHeads, N>, m![{ TileRows<Rows, N> }, Groups, Head / 16]>(
+                    SwitchConfig::CustomBroadcast { ring_size: 8 },
+                )
+                .collect::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
+                .commit_trim::<m![Head % 16]>()
+                .commit()
+        };
+
+        let load_bias = |device: &mut Device,
+                         at: usize,
+                         tile: usize,
+                         admitted: &mut DmTensor<
+            f32,
+            Chips,
+            Cluster<Rows>,
+            PackedSlices<Rows, KvHeads, N>,
+            m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+        >| {
+            bias.view()
+                .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
+                .tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                    { PackedTiles<Rows, KvHeads, N> } = 1 # ({ PackedTiles<Rows, KvHeads, N> }),
+                    { PackSlots<Rows, KvHeads, N> },
+                    { TileRows<Rows, N> },
+                    { Layout<Rows>::Lanes },
+                    Windows = 1 # Windows,
+                    Cache
+                ]>(tile)
+                .to_dm_view(&mut device.tdma, admitted.view_mut());
+        };
+
+        let tiles = <PackedTiles<Rows, KvHeads, N> as M>::SIZE;
+        for pair in 0..tiles / 2 {
+            let (a, b) = (2 * pair, 2 * pair + 1);
+            let proj_a = project_tile(device, a);
+            let proj_b = project_tile(device, b);
+            let idx_a = history.prepare_packed(device, 0, PackedPass::new(a));
+            let idx_b = history.prepare_packed(device, 0, PackedPass::new(b));
+            let chunk_a = history.load_packed(device, &idx_a);
+            let mut admitted_a = DmTensor::new();
+            load_bias(device, 0, a, &mut admitted_a);
+            let chunk_b = history.load_packed(device, &idx_b);
+            let mut admitted_b = DmTensor::new();
+            load_bias(device, 0, b, &mut admitted_b);
+            let mut carry_a =
+                shard::Partial::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+            let mut run_a =
+                shard::Local::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+            let mut carry_b =
+                shard::Partial::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+            let mut run_b =
+                shard::Local::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+            <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend::<
+                TileRows<Rows, N>,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                device,
+                proj_a.view(),
+                chunk_a
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                chunk_a
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                admitted_a.view(),
+                carry_a.view_mut(),
+                run_a.view_mut(),
+            );
+            <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend::<
+                TileRows<Rows, N>,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                device,
+                proj_b.view(),
+                chunk_b
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                chunk_b
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                admitted_b.view(),
+                carry_b.view_mut(),
+                run_b.view_mut(),
+            );
+            for at in 0..rest {
+                let rest_step = |device: &mut Device,
+                                 tile: usize,
+                                 proj: &DmTensor<
+                    bf16,
+                    Chips,
+                    Cluster<Rows>,
+                    PackedSlices<Rows, KvHeads, N>,
+                    m![{ TileRows<Rows, N> }, Groups, Head],
+                >,
+                                 carry: &mut shard::Partial<
+                    Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                >,
+                                 running: &mut shard::Local<
+                    Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                >| {
+                    let idx = history.prepare_packed(device, at + 1, PackedPass::new(tile));
+                    let chunk = history.load_packed(device, &idx);
+                    let mut admitted = DmTensor::new();
+                    load_bias(device, at + 1, tile, &mut admitted);
+                    let mut partial = shard::Partial::<
+                        Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                    >::new();
+                    let mut lse =
+                        shard::Local::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+                    <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend::<
+                            TileRows<Rows, N>,
+                            _,
+                            _,
+                            _,
+                            _,
+                            _,
+                        >(
+                            device,
+                            proj.view(),
+                            chunk
+                                .view()
+                                .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                            chunk
+                                .view()
+                                .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                            admitted.view(),
+                            partial.view_mut(),
+                            lse.view_mut(),
+                        );
+                    let (folded, stat) =
+                            <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::fold(
+                                device, carry, running, &partial, &lse,
+                            );
+                    *carry = folded;
+                    *running = stat;
+                };
+                rest_step(device, a, &proj_a, &mut carry_a, &mut run_a);
+                rest_step(device, b, &proj_b, &mut carry_b, &mut run_b);
+            }
+            let mut store_merged = |device: &mut Device,
+                                    tile: usize,
+                                    carry: &shard::Partial<
+                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+            >,
+                                    running: &shard::Local<
+                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+            >| {
+                let merged =
+                        <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_window(
+                            device,
+                            carry.view(),
+                            running.view(),
+                        );
+                // SAFETY: `Rows` splits into `[PackedTiles, PackSlots, TileRows, Lanes]` in order.
+                let dst = unsafe {
+                    out.view_mut().reshape::<Chips, m![
+                        { PackedTiles<Rows, KvHeads, N> },
+                        { PackSlots<Rows, KvHeads, N> },
+                        { TileRows<Rows, N> },
+                        { Layout<Rows>::Lanes },
+                        KvHeads,
+                        Groups,
+                        Head
+                    ]>()
+                };
+                merged.view().to_hbm_view(
+                    &mut device.tdma,
+                    dst.tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                        { PackedTiles<Rows, KvHeads, N> } =
+                            1 #{!} ({ PackedTiles<Rows, KvHeads, N> }),
+                        { PackSlots<Rows, KvHeads, N> },
+                        { TileRows<Rows, N> },
+                        { Layout<Rows>::Lanes },
+                        KvHeads,
+                        Groups,
+                        Head
+                    ]>(tile),
+                );
+            };
+            store_merged(device, a, &carry_a, &run_a);
+            store_merged(device, b, &carry_b, &run_b);
+        }
+    }
+
     fn packed_pairs_envelope<Rows: AxisName, Windows: AxisName, Source, Chips: M, const N: usize>(
         &self,
         device: &mut Device,

@@ -7,7 +7,9 @@ pub use group_norm::GroupNorm;
 pub use layer_norm::LayerNorm;
 pub use normalize::Normalize;
 pub use rms_norm::{EPSILON, InDm, Learned, Rms, RmsNorm, Scaled, UnitRmsNorm};
-pub(crate) use rms_norm::{Lanes, Root, Scale, Squares};
+pub(crate) use rms_norm::{
+    Lanes, QuantScaleDm, QuantStagedDm, Root, Scale, Squares, quantize_f32_tile,
+};
 pub use rows::PerRow;
 
 use crate::ops::linear::rows::{Half, RowDm};
@@ -137,7 +139,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M> Mapping for SpreadMap<Width, Row
     type InSlice = Element<Width, Rows>;
 }
 
-pub(super) fn tile_feature<R: AxisName, W: AxisName, const V: usize, Chips: M>(
+pub(crate) fn tile_feature<R: AxisName, W: AxisName, const V: usize, Chips: M>(
     device: &mut Device,
     vector: &HbmTensor<bf16, Chips, m![W]>,
 ) -> VrfTensor<

@@ -12,7 +12,8 @@
 
 use crate::ops::linear::GroupedOut;
 use crate::ops::linear::rows::{
-    BurstDm, Half, KeptDm, KeptOutputs, PassOutputs, Passes, RowBlock, RowDm, SliceOutputs,
+    BurstDm, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes, Quantized, QuantizedRows,
+    RowBlock, RowDm, SliceOutputs,
     grouped::{C0Cluster, C0KeptDm, C0RowGroupsPad, C0Rows},
 };
 use crate::specialize::contraction::BAND;
@@ -670,6 +671,575 @@ impl<'x, I: AxisName, R: AxisName, Chips: M>
         } else {
             self.forward(device, input)
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GateFeatCopy<In, I, R>(PhantomData<(In, I, R)>);
+
+impl<In: AxisName, I: AxisName, R: AxisName> AxisName for GateFeatCopy<In, I, R> {
+    const NAME: Ident = Ident::new("GateFeatCopy");
+    const SIZE: usize =
+        PassOutputs::<In, GateUp<I>, R>::SIZE / KeptOutputs::<In, GateUp<I>, R>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct KeptStageRows<In, I, R>(PhantomData<(In, I, R)>);
+
+impl<In: AxisName, I: AxisName, R: AxisName> AxisName for KeptStageRows<In, I, R> {
+    const NAME: Ident = Ident::new("KeptStageRows");
+    const SIZE: usize = 8 * (I::SIZE / PassOutputs::<In, GateUp<I>, R>::SIZE);
+}
+
+#[derive(Clone, Debug)]
+struct HbmStageRows<R, U, const K: usize>(PhantomData<(R, U)>);
+
+impl<R: AxisName, U: AxisName, const K: usize> AxisName for HbmStageRows<R, U, K> {
+    const NAME: Ident = Ident::new("SwiGluStageRows");
+    const SIZE: usize = GateHalf::<R, U>::SIZE / (256 / K);
+}
+
+impl<'x, In: AxisName, I: AxisName, R: AxisName, const K: usize, Chips: M>
+    Op<&'x KeptDm<bf16, In, GateUp<I>, R, Chips>> for Quantized<SwiGlu, K>
+{
+    type Output = QuantizedRows<R, I, K, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x KeptDm<bf16, In, GateUp<I>, R, Chips>,
+    ) -> Self::Output {
+        type Np<In, I, R> = Symbol<PassOutputs<In, GateUp<I>, R>>;
+        type Ns<In, I, R> = Symbol<SliceOutputs<In, GateUp<I>, R>>;
+        type Nr<In, I, R> = Symbol<KeptOutputs<In, GateUp<I>, R>>;
+        type B<R> = Symbol<RowBlock<R>>;
+        type Hr<R> = Symbol<Half<R>>;
+        type Fc<In, I, R> = Symbol<GateFeatCopy<In, I, R>>;
+        type Sr<In, I, R> = Symbol<KeptStageRows<In, I, R>>;
+        type Kc<I, const K: usize> = Symbol<KChunk<I, K>>;
+        type HalfKept<In, I, R> = m![
+            I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+            I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
+            { B<R> } % ({ Hr<R> }) / 8
+        ];
+        type HalfElem<In, I, R> = m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })];
+
+        const {
+            assert!(R::SIZE == RowBlock::<R>::SIZE);
+            assert!(Half::<R>::SIZE == 128);
+            assert!(Passes::<In, GateUp<I>, R>::SIZE.is_multiple_of(2));
+            assert!(I::SIZE.is_multiple_of(PassOutputs::<In, GateUp<I>, R>::SIZE));
+            assert!(KChunk::<I, K>::SIZE == KeptOutputs::<In, GateUp<I>, R>::SIZE);
+            assert!(Half::<R>::SIZE.is_multiple_of(KeptStageRows::<In, I, R>::SIZE));
+        }
+
+        // SAFETY: `GateUp<I>` passes split evenly into `Term = 2` halves of `I` on identical slices.
+        let paired = unsafe {
+            input.view().reshape::<
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                HalfKept<In, I, R>,
+                m![Term, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
+            >()
+        };
+        let gate = paired.tile::<
+            m![Term],
+            1,
+            m![Term = 1 # 2, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
+        >(0);
+        let up = paired.tile::<
+            m![Term],
+            1,
+            m![Term = 1 # 2, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
+        >(1);
+        let mut up_buf: DmTensor<
+            bf16,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            HalfKept<In, I, R>,
+            HalfElem<In, I, R>,
+        > = DmTensor::new();
+        up.to_dm_view(&mut device.tdma, up_buf.view_mut());
+        let activated: DmTensor<
+            bf16,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            HalfKept<In, I, R>,
+            HalfElem<In, I, R>,
+        > = device
+            .main
+            .begin(gate)
+            .fetch::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 4],
+                m![I % 4],
+            >()
+            .vector_silu()
+            .vector_widen_concat::<
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8],
+                m![I % 8],
+            >()
+            .vector_final()
+            .cast::<bf16, m![I % 8 # 16]>()
+            .commit_trim::<m![I % 8]>()
+            .commit();
+        let prod_f32: DmTensor<
+            f32,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            HalfKept<In, I, R>,
+            HalfElem<In, I, R>,
+        > = device
+            .main
+            .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up_buf.view())
+            .fetch::<
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, Term, I % ({ Nr<In, I, R> }) / 8],
+                m![I % 8],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, Term, I % ({ Nr<In, I, R> }) / 8],
+                m![I % 8],
+            >()
+            .vector_init()
+            .vector_zip::<
+                Term,
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8],
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 4],
+                m![I % 4],
+            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_final()
+            .commit_trim::<m![I % 8]>()
+            .commit();
+        let local_max: DmTensor<
+            f32,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            HalfKept<In, I, R>,
+            m![{ B<R> } % 8],
+        > = device
+            .main
+            .begin(prod_f32.view())
+            .fetch::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .collect::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
+            .vector_narrow_split::<
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 4],
+                m![I % 4],
+            >()
+            .vector_intra_slice_reduce::<I, m![{ B<R> } % 8], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+            .vector_fp_div(448.0_f32)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
+            .vector_final()
+            .transpose::<m![{ B<R> } % 8 / 2], m![{ B<R> } % 2 # 8]>()
+            .commit_trim::<m![{ B<R> } % 2]>()
+            .commit();
+        let mut local_max_inner: DmTensor<
+            f32,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            m![
+                { B<R> } % ({ Hr<R> }) / 8,
+                I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> })
+            ],
+            m![{ B<R> } % 8],
+        > = DmTensor::new();
+        local_max
+            .view()
+            .to_dm_view(&mut device.tdma, local_max_inner.view_mut());
+        let reduced_inner: DmTensor<
+            f32,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            m![{ B<R> } % ({ Hr<R> }) / 8, { Fc<In, I, R> }],
+            m![{ B<R> } % 8],
+        > = device
+            .main
+            .begin(local_max_inner.view())
+            .fetch::<m![1], m![{ B<R> } % 8]>()
+            .collect::<m![1], m![{ B<R> } % 8]>()
+            .vector_init()
+            .vector_inter_slice_reduce::<m![{ B<R> } % ({ Hr<R> }) / 8, { Fc<In, I, R> }], m![1]>(
+                InterSliceReduceOpF32::Max,
+            )
+            .vector_final()
+            .commit_trim::<m![{ B<R> } % 8]>()
+            .commit();
+        let mut scales_dm: DmTensor<
+            f32,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            HalfKept<In, I, R>,
+            m![{ B<R> } % 8],
+        > = DmTensor::new();
+        // SAFETY: every feature slice of a row group holds the same reduced FP8 row scales.
+        unsafe {
+            reduced_inner
+                .view()
+                .reshape::<Chips, m![{ B<R> } / ({ Hr<R> })], m![
+                    { B<R> } % ({ Hr<R> }) / 8,
+                    I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                    I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> })
+                ], m![{ B<R> } % 8]>()
+        }
+        .to_dm_view(&mut device.tdma, scales_dm.view_mut());
+        let scales_vrf: VrfTensor<
+            f32,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            HalfKept<In, I, R>,
+            m![{ B<R> } % 8],
+        > = device
+            .sub
+            .begin(scales_dm.view())
+            .fetch::<m![1], m![{ B<R> } % 8]>()
+            .collect::<m![1], m![{ B<R> } % 8]>()
+            .to_vrf();
+        let prod_f8: DmTensor<
+            f8e4m3,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            HalfKept<In, I, R>,
+            HalfElem<In, I, R>,
+        > = device
+            .main
+            .begin(prod_f32.view())
+            .fetch::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .collect::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 4],
+                m![I % 4],
+            >()
+            .vector_fp_div(&scales_vrf)
+            .vector_widen_concat::<
+                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8],
+                m![I % 8],
+            >()
+            .vector_final()
+            .cast::<f8e4m3, m![I % 8 # 32]>()
+            .commit_trim::<m![I % 8]>()
+            .commit();
+        let mut staged: DmTensor<
+            f8e4m3,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            m![
+                I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
+                I / ({ Np<In, I, R> }),
+                { B<R> } % ({ Hr<R> }) / ({ Sr<In, I, R> })
+            ],
+            m![{ B<R> } % ({ Sr<In, I, R> }), I % ({ Nr<In, I, R> })],
+        > = DmTensor::new();
+        prod_f8
+            .view()
+            .to_dm_view(&mut device.tdma, staged.view_mut());
+        let mut codes: HbmTensor<
+            f8e4m3,
+            Chips,
+            m![R / 128, I / ({ Kc<I, K> }), R % 128, I % ({ Kc<I, K> })],
+        > = HbmTensor::new();
+        // SAFETY: `R == B<R>`, `Hr == 128`, and `I / KChunk == [I / Np, I % Np / Ns, I % Ns / Nr]`.
+        let codes_dst = unsafe {
+            codes.view_mut().reshape::<Chips, m![
+                { B<R> } / ({ Hr<R> }),
+                I / ({ Np<In, I, R> }),
+                I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
+                { B<R> } % ({ Hr<R> }),
+                I % ({ Nr<In, I, R> })
+            ]>()
+        };
+        staged.view().to_hbm_view(&mut device.tdma, codes_dst);
+        let mut scales: HbmTensor<f32, Chips, m![R]> = HbmTensor::new();
+        // SAFETY: `R == B<R>` for a single row block.
+        let scales_dst = unsafe { scales.view_mut().reshape::<Chips, m![{ B<R> }]>() };
+        let mut scales_burst: DmTensor<
+            f32,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            m![{ B<R> } % ({ Hr<R> }) / 64 # 256],
+            m![{ B<R> } % 64],
+        > = DmTensor::new();
+        reduced_inner
+            .view()
+            .slice_tile::<m![{ Fc<In, I, R> }], 1, m![
+                { B<R> } % ({ Hr<R> }) / 8,
+                { Fc<In, I, R> } = 1 # ({ Fc<In, I, R> })
+            ]>(0)
+            .to_dm_view(&mut device.tdma, scales_burst.view_mut());
+        scales_burst
+            .view()
+            .to_hbm_view(&mut device.tdma, scales_dst);
+        QuantizedRows { codes, scales }
+    }
+}
+
+impl<'x, I: AxisName, R: AxisName, const K: usize, Chips: M>
+    Op<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>> for Quantized<SwiGlu, K>
+{
+    type Output = QuantizedRows<R, I, K, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
+    ) -> Self::Output {
+        type U<R> = RowBlock<R>;
+        type Kc<I, const K: usize> = Symbol<KChunk<I, K>>;
+        type Sr<R, const K: usize> = Symbol<HbmStageRows<R, U<R>, K>>;
+        type StagedDm<I, R, const K: usize, Chips> = DmTensor<
+            f8e4m3,
+            Chips,
+            Cluster<R, U<R>>,
+            m![{ T<R, U<R>> } % ({ H<R, U<R>> }) / ({ Sr<R, K> }), I / ({ Kc<I, K> })],
+            m![{ T<R, U<R>> } % ({ Sr<R, K> }), I % ({ Kc<I, K> })],
+        >;
+        type PackedScales<R, Chips> = DmTensor<
+            f32,
+            Chips,
+            Cluster<R, U<R>>,
+            m![{ T<R, U<R>> } % ({ H<R, U<R>> }) / 8 # 256],
+            m![{ T<R, U<R>> } % 8],
+        >;
+
+        const {
+            assert!(GateHalf::<R, U<R>>::SIZE == 128);
+            assert!(I::SIZE.is_multiple_of(K));
+            assert!(256usize.is_multiple_of(K));
+            assert!(KChunk::<I, K>::SIZE.is_multiple_of(8));
+            assert!(GateTile::<R, U<R>>::parts(I::SIZE) == 2);
+        }
+
+        let tiles = <Ts<R, U<R>> as M>::SIZE;
+        let rows = tiled::<I, R, U<R>, Chips>(input);
+        let mut codes: HbmTensor<
+            f8e4m3,
+            Chips,
+            m![R / 128, I / ({ Kc<I, K> }), R % 128, I % ({ Kc<I, K> })],
+        > = HbmTensor::new();
+        let mut scales: HbmTensor<f32, Chips, m![R]> = HbmTensor::new();
+
+        let quantize_tile =
+            |device: &mut Device,
+             gate: &Part<I, R, U<R>, Chips>,
+             up: &Part<I, R, U<R>, Chips>,
+             staged: &mut StagedDm<I, R, K, Chips>,
+             packed_scales: &mut PackedScales<R, Chips>| {
+                let activated: Part<I, R, U<R>, Chips> = device
+                    .main
+                    .begin(gate.view())
+                    .fetch::<m![I % ({ F<I, R, U<R>> }) / 8], m![I % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![I % ({ F<I, R, U<R>> }) / 8], m![I % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![I % ({ F<I, R, U<R>> }) / 8, I % 8 / 4], m![I % 4]>()
+                    .vector_silu()
+                    .vector_widen_concat::<m![I % ({ F<I, R, U<R>> }) / 8], m![I % 8]>()
+                    .vector_final()
+                    .cast::<bf16, m![I % 8 # 16]>()
+                    .commit_trim::<m![I % 8]>()
+                    .commit();
+                let prod_f32: DmTensor<
+                f32,
+                Chips,
+                Cluster<R, U<R>>,
+                Slices<I, R, U<R>>,
+                m![I % ({ F<I, R, U<R>> })],
+            > = device
+                .main
+                .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up.view())
+                .fetch::<m![I % ({ F<I, R, U<R>> }) / 64, Term, I % 64 / 8], m![I % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![I % ({ F<I, R, U<R>> }) / 64, Term, I % 64 / 8], m![I % 8]>()
+                .vector_init()
+                .vector_zip::<
+                    Term,
+                    m![I % ({ F<I, R, U<R>> }) / 64, I % 64 / 8],
+                    m![I % ({ F<I, R, U<R>> }) / 64, I % 64 / 4],
+                    m![I % 4],
+                >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+                .vector_final()
+                .commit_trim::<m![I % 8]>()
+                .commit();
+                let row_scale: DmTensor<
+                f32,
+                Chips,
+                Cluster<R, U<R>>,
+                m![{ T<R, U<R>> } % ({ H<R, U<R>> }), { P<R, U<R>> }],
+                m![1 # 8],
+            > = device
+                .main
+                .begin(prod_f32.view())
+                .fetch::<m![I % ({ F<I, R, U<R>> }) / 8], m![I % 8]>()
+                .collect::<m![I % ({ F<I, R, U<R>> }) / 8], m![I % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
+                .vector_narrow_split::<m![I % ({ F<I, R, U<R>> }) / 8, I % 8 / 4], m![I % 4]>()
+                .vector_intra_slice_reduce::<I, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+                .vector_fp_div(448.0_f32)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
+                .vector_inter_slice_reduce::<
+                    m![{ T<R, U<R>> } % ({ H<R, U<R>> }), { P<R, U<R>> }],
+                    m![1],
+                >(InterSliceReduceOpF32::Max)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+                // SAFETY: both feature halves of a row hold the same reduced FP8 row scale.
+                let scale_tile: DmTensor<
+                    f32,
+                    Chips,
+                    Cluster<R, U<R>>,
+                    Slices<I, R, U<R>>,
+                    m![1 # 8],
+                > = unsafe { row_scale.reshape() };
+                let scale_vrf: VrfTensor<
+                    f32,
+                    Chips,
+                    Cluster<R, U<R>>,
+                    Slices<I, R, U<R>>,
+                    m![1 # 8],
+                > = device
+                    .sub
+                    .begin(scale_tile.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                let prod_f8: DmTensor<
+                    f8e4m3,
+                    Chips,
+                    Cluster<R, U<R>>,
+                    Slices<I, R, U<R>>,
+                    m![I % ({ F<I, R, U<R>> })],
+                > = device
+                    .main
+                    .begin(prod_f32.view())
+                    .fetch::<m![I % ({ F<I, R, U<R>> }) / 8], m![I % 8]>()
+                    .collect::<m![I % ({ F<I, R, U<R>> }) / 8], m![I % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![I % ({ F<I, R, U<R>> }) / 8, I % 8 / 4], m![I % 4]>()
+                    .vector_fp_div(&scale_vrf)
+                    .vector_widen_concat::<m![I % ({ F<I, R, U<R>> }) / 8], m![I % 8]>()
+                    .vector_final()
+                    .cast::<f8e4m3, m![I % 8 # 32]>()
+                    .commit_trim::<m![I % 8]>()
+                    .commit();
+                prod_f8
+                    .view()
+                    .to_dm_view(&mut device.tdma, staged.view_mut());
+                let mut gathered: DmTensor<
+                    f32,
+                    Chips,
+                    Cluster<R, U<R>>,
+                    m![{ T<R, U<R>> } % ({ H<R, U<R>> }) / 8 # 256],
+                    m![{ T<R, U<R>> } % 8, 1 # 8],
+                > = DmTensor::new();
+                scale_tile
+                    .view()
+                    .slice_tile::<m![I / ({ F<I, R, U<R>> })], 1, m![
+                        { T<R, U<R>> } % ({ H<R, U<R>> }),
+                        I / ({ F<I, R, U<R>> }) = 1 # (I / ({ F<I, R, U<R>> }))
+                    ]>(0)
+                    .to_dm_view(&mut device.tdma, gathered.view_mut());
+                device
+                    .main
+                    .begin(gathered.view())
+                    .fetch::<m![{ T<R, U<R>> } % 8], m![1 # 8]>()
+                    .collect::<m![{ T<R, U<R>> } % 8], m![1 # 8]>()
+                    .transpose::<m![{ T<R, U<R>> } % 8 / 2], m![{ T<R, U<R>> } % 2 # 8]>()
+                    .commit_trim::<m![{ T<R, U<R>> } % 2]>()
+                    .commit_view(packed_scales.view_mut());
+            };
+
+        let mut store_tile = |device: &mut Device,
+                              staged: &StagedDm<I, R, K, Chips>,
+                              packed_scales: &PackedScales<R, Chips>,
+                              at: usize| {
+            // SAFETY: `R / 128 == Ts * 2` where `2 == T / H`.
+            let c_dst = unsafe {
+                codes.view_mut().reshape::<Chips, m![
+                    { Ts<R, U<R>> },
+                    { T<R, U<R>> } / ({ H<R, U<R>> }),
+                    I / ({ Kc<I, K> }),
+                    { T<R, U<R>> } % ({ H<R, U<R>> }),
+                    I % ({ Kc<I, K> })
+                ]>()
+            };
+            staged.view().to_hbm_view(
+                &mut device.tdma,
+                c_dst.tile::<m![{ Ts<R, U<R>> }], 1, m![
+                    { Ts<R, U<R>> } = 1 #{!} ({ Ts<R, U<R>> }),
+                    { T<R, U<R>> } / ({ H<R, U<R>> }),
+                    I / ({ Kc<I, K> }),
+                    { T<R, U<R>> } % ({ H<R, U<R>> }),
+                    I % ({ Kc<I, K> })
+                ]>(at),
+            );
+            // SAFETY: `R == Ts * T`.
+            let s_dst = unsafe {
+                scales
+                    .view_mut()
+                    .reshape::<Chips, m![{ Ts<R, U<R>> }, { T<R, U<R>> }]>()
+            };
+            packed_scales.view().to_hbm_view(
+                &mut device.tdma,
+                s_dst.tile::<m![{ Ts<R, U<R>> }], 1, m![
+                    { Ts<R, U<R>> } = 1 #{!} ({ Ts<R, U<R>> }),
+                    { T<R, U<R>> }
+                ]>(at),
+            );
+        };
+
+        let (mut gate, mut up): (Part<I, R, U<R>, Chips>, Part<I, R, U<R>, Chips>) =
+            (DmTensor::new(), DmTensor::new());
+        let (mut next_gate, mut next_up): (Part<I, R, U<R>, Chips>, Part<I, R, U<R>, Chips>) =
+            (DmTensor::new(), DmTensor::new());
+        let (mut staged_a, mut staged_b): (StagedDm<I, R, K, Chips>, StagedDm<I, R, K, Chips>) =
+            (DmTensor::new(), DmTensor::new());
+        let (mut scales_a, mut scales_b): (PackedScales<R, Chips>, PackedScales<R, Chips>) =
+            (DmTensor::new(), DmTensor::new());
+
+        load(device, &rows, 0, (&mut gate, &mut up));
+        if const { <Ts<R, U<R>> as M>::SIZE == 1 } {
+            quantize_tile(device, &gate, &up, &mut staged_a, &mut scales_a);
+            store_tile(device, &staged_a, &scales_a, 0);
+        } else {
+            load(device, &rows, 1, (&mut next_gate, &mut next_up));
+            for pair in 0..tiles / 2 {
+                let at = 2 * pair;
+                quantize_tile(device, &gate, &up, &mut staged_a, &mut scales_a);
+                load(device, &rows, (at + 2).min(tiles - 1), (&mut gate, &mut up));
+                store_tile(device, &staged_a, &scales_a, at);
+                quantize_tile(device, &next_gate, &next_up, &mut staged_b, &mut scales_b);
+                load(
+                    device,
+                    &rows,
+                    (at + 3).min(tiles - 1),
+                    (&mut next_gate, &mut next_up),
+                );
+                store_tile(device, &staged_b, &scales_b, at + 1);
+            }
+            if const { <Ts<R, U<R>> as M>::SIZE % 2 == 1 } {
+                quantize_tile(device, &gate, &up, &mut staged_a, &mut scales_a);
+                store_tile(device, &staged_a, &scales_a, tiles - 1);
+            }
+        }
+        QuantizedRows { codes, scales }
     }
 }
 
