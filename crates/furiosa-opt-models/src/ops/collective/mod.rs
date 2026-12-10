@@ -5,7 +5,7 @@
 use std::marker::PhantomData;
 
 use crate::schedule::algebra::{Context, Mapping, Transfer};
-use crate::specialize::collective;
+use crate::specialize::{SLICES, collective};
 use crate::{
     Op,
     tensor::{
@@ -89,23 +89,9 @@ impl<D: OutputScalar, W: AxisName, const N: usize> Op<HbmTensor<D, ChipMap<N>, m
 
     fn forward(&self, device: &mut Device, input: Self::Output) -> Self::Output {
         const {
-            assert!(W::SIZE > 0 && W::SIZE % 1024 == 0 && W::SIZE <= 32768);
+            assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(512) && W::SIZE <= 32768);
         }
-        let input: Local<D, ChipMap<N>, W> = input.to_dm(&mut device.tdma);
-        let input: Local<f32, ChipMap<N>, W> = device
-            .main
-            .begin(input.view())
-            .fetch::<m![W / 1024], m![W % 4 # 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![W / 1024], m![W % 4 # 8]>()
-            .commit_trim::<m![W % 4]>()
-            .commit();
-        let mut sum = input;
-        #[unroll]
-        for round in 0..const { collective::rounds(N) } {
-            sum = self.reduce::<W>(device, sum, round);
-        }
-        D::narrow::<ChipMap<N>, W>(device, sum).to_hbm(&mut device.tdma)
+        self.reduce_doubling::<D, W>(device, input)
     }
 }
 
@@ -116,54 +102,18 @@ impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
     type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
 
     fn forward(&self, device: &mut Device, input: Self::Output) -> Self::Output {
-        type T<R, W> = Tile<R, W>;
-        type Passes<R, W> = m![{ Symbol<Tiles<R, W>> }];
-        const { assert!(W::SIZE > 0 && W::SIZE % 1024 == 0 && W::SIZE <= 32768) };
-        // SAFETY: the passes split the rows in order; every cell keeps its address.
-        let rows = unsafe {
-            input
-                .view()
-                .reshape::<ChipMap<N>, m![{ Symbol<Tiles<R, W>> }, { Symbol<T<R, W>> }, W]>()
+        const { assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(512) && W::SIZE <= 32768) };
+        // SAFETY: flattening `[R, W]` preserves contiguous row-major element order in HBM.
+        let flat = unsafe { input.reshape::<ChipMap<N>, m![{ Symbol<Flat<R, W>> }]>() };
+        let reduced = if const {
+            N >= 2 && Flat::<R, W>::SIZE >= N * 4096 && Flat::<R, W>::SIZE.is_multiple_of(N * 512)
+        } {
+            self.reduce_scattered::<D, Flat<R, W>>(device, flat)
+        } else {
+            self.reduce_doubling::<D, Flat<R, W>>(device, flat)
         };
-        let mut output: HbmTensor<D, ChipMap<N>, m![R, W]> = HbmTensor::new();
-        for pass in 0..<Passes<R, W> as M>::SIZE {
-            let tile: RowsLocal<D, ChipMap<N>, T<R, W>, W> = rows
-                .tile::<Passes<R, W>, 1, m![
-                    { Symbol<Tiles<R, W>> } = 1 # ({ Symbol<Tiles<R, W>> }),
-                    { Symbol<T<R, W>> },
-                    W
-                ]>(pass)
-                .to_dm(&mut device.tdma);
-            let mut sum: RowsLocal<f32, ChipMap<N>, T<R, W>, W> = device
-                .main
-                .begin(tile.view())
-                .fetch::<m![{ Symbol<T<R, W>> }, W / 1024], m![W % 4 # 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Symbol<T<R, W>> }, W / 1024], m![W % 4 # 8]>()
-                .commit_trim::<m![W % 4]>()
-                .commit();
-            #[unroll]
-            for round in 0..const { collective::rounds(N) } {
-                sum = self.reduce_rows::<T<R, W>, W>(device, sum, round);
-            }
-            // SAFETY: as for the input.
-            let target = unsafe {
-                output
-                    .view_mut()
-                    .reshape::<ChipMap<N>, m![{ Symbol<Tiles<R, W>> }, { Symbol<T<R, W>> }, W]>()
-            };
-            D::narrow_rows::<ChipMap<N>, T<R, W>, W>(device, sum)
-                .view()
-                .to_hbm_view(
-                    &mut device.tdma,
-                    target.tile::<Passes<R, W>, 1, m![
-                        { Symbol<Tiles<R, W>> } = 1 #{!} ({ Symbol<Tiles<R, W>> }),
-                        { Symbol<T<R, W>> },
-                        W
-                    ]>(pass),
-                );
-        }
-        output
+        // SAFETY: inverse of the row-major flattening above.
+        unsafe { reduced.reshape() }
     }
 }
 
@@ -200,126 +150,135 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         selections
     }
 
-    /// The pairwise sums of round `round`.
-    fn reduce<W: AxisName>(
+    /// Reduce-scatter in wire dtype `D`, sum shards in canonical FP32 order, then all-gather.
+    fn reduce_scattered<D: OutputScalar, F: AxisName>(
         &self,
         device: &mut Device,
-        input: Local<f32, ChipMap<N>, W>,
-        round: usize,
-    ) -> Local<f32, ChipMap<N>, W> {
-        let exchanged = input
-            .chip_shuffle(const { Self::partners() }[round])
-            .to_dm::<m![W / 1024, W % 4]>(&mut device.tdma);
-        let mut pair: DmTensor<
-            f32,
-            ChipMap<N>,
-            m![1 # 2],
-            ReductionSlices<W>,
-            m![Two, W / 1024, W % 4],
-        > = DmTensor::new();
-        input.view().to_dm_view(
-            &mut device.tdma,
-            pair.view_mut()
-                .tile::<m![Two], 1, m![Two = 1 #{!} 2, W / 1024, W % 4]>(0),
-        );
-        exchanged.view().to_dm_view(
-            &mut device.tdma,
-            pair.view_mut()
-                .tile::<m![Two], 1, m![Two = 1 #{!} 2, W / 1024, W % 4]>(1),
-        );
-        let low = pair
-            .chip_slice::<m![Two], m![W / 1024, W % 4]>(const { Self::selections(false) }[round])
-            .to_dm::<m![W / 1024, W % 4]>(&mut device.tdma);
-        let high = pair
-            .chip_slice::<m![Two], m![W / 1024, W % 4]>(const { Self::selections(true) }[round])
-            .to_dm::<m![W / 1024, W % 4]>(&mut device.tdma);
-        let high: VrfTensor<
-            f32,
-            ChipMap<N>,
-            m![1 # 2],
-            ReductionSlices<W>,
-            m![W / 1024, W % 4 # 8],
-        > = device
-            .sub
-            .begin(high.view())
-            .fetch::<m![W / 1024], m![W % 4 # 8]>()
-            .collect::<m![W / 1024], m![W % 4 # 8]>()
-            .to_vrf();
-        // Both partners use low + high, including when NaN operand order matters.
-        device
-            .main
-            .begin(low.view())
-            .fetch::<m![W / 1024], m![W % 4 # 8]>()
-            .collect::<m![W / 1024], m![W % 4 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![W / 1024, W % 4 / 4 # 2], m![W % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, &high)
-            .vector_widen_concat::<m![W / 1024], m![W % 4 # 8]>()
-            .vector_final()
-            .commit_trim::<m![W % 4]>()
-            .commit()
+        input: HbmTensor<D, ChipMap<N>, m![F]>,
+    ) -> HbmTensor<D, ChipMap<N>, m![F]> {
+        // SAFETY: `F` splits into `N` equal contiguous shards, one per destination chip.
+        let parts = unsafe {
+            input
+                .view()
+                .reshape::<ChipMap<N>, m![{ O<N> }, { Symbol<Part<F, N>> }]>()
+        };
+        let mut gathered: HbmTensor<
+            D,
+            m![{ O<N> }],
+            m![{ Symbol<Shard<N>> }, { Symbol<Part<F, N>> }],
+        > = HbmTensor::new();
+        parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
+        let reduced = ReduceScatter::<Parallel<N>>::default()
+            .reduce_gathered::<D, Part<F, N>>(device, gathered);
+        let mut output: HbmTensor<
+            D,
+            Broadcast<N>,
+            m![{ Symbol<Shard<N>> }, { Symbol<Part<F, N>> }],
+        > = HbmTensor::new();
+        reduced
+            .view()
+            .to_hbm_view(&mut device.tdma, output.view_mut());
+        // SAFETY: every chip holds all `N` reduced shards in chip order, matching flat `F`.
+        unsafe { output.reshape::<ChipMap<N>, m![F]>() }
     }
 
-    /// The pairwise sums of round `round`, every row at once.
-    fn reduce_rows<R: AxisName, W: AxisName>(
+    /// Reduce a flat tensor window by window with 256-byte-aligned bursts and FP32 VRF sums.
+    fn reduce_doubling<D: OutputScalar, F: AxisName>(
         &self,
         device: &mut Device,
-        input: RowsLocal<f32, ChipMap<N>, R, W>,
+        input: HbmTensor<D, ChipMap<N>, m![F]>,
+    ) -> HbmTensor<D, ChipMap<N>, m![F]> {
+        type P<F> = Symbol<Passes<F>>;
+        if const { Passes::<F>::SIZE == 1 } {
+            // SAFETY: single-window reshape only renames the contiguous flat axis.
+            let tile: Local<D, ChipMap<N>, F> =
+                unsafe { input.view().reshape::<ChipMap<N>, m![{ Win<F> }]>() }
+                    .to_dm(&mut device.tdma);
+            let output = self
+                .reduce_window::<D, F>(device, tile)
+                .to_hbm::<m![{ Win<F> }]>(&mut device.tdma);
+            // SAFETY: inverse of the single-window axis rename above.
+            return unsafe { output.reshape() };
+        }
+        // SAFETY: `Passes * Window == F::SIZE` splits the flat tensor into equal contiguous passes.
+        let windows = unsafe {
+            input
+                .view()
+                .reshape::<ChipMap<N>, m![{ P<F> }, { Win<F> }]>()
+        };
+        let mut output: HbmTensor<D, ChipMap<N>, m![F]> = HbmTensor::new();
+        for pass in 0..Passes::<F>::SIZE {
+            let tile: Local<D, ChipMap<N>, F> = windows
+                .tile::<m![{ P<F> }], 1, m![{ P<F> } = 1 # ({ P<F> }), { Win<F> }]>(pass)
+                .to_dm(&mut device.tdma);
+            let reduced = self.reduce_window::<D, F>(device, tile);
+            // SAFETY: as for the input windows.
+            let target = unsafe {
+                output
+                    .view_mut()
+                    .reshape::<ChipMap<N>, m![{ P<F> }, { Win<F> }]>()
+            };
+            reduced.view().to_hbm_view(
+                &mut device.tdma,
+                target.tile::<m![{ P<F> }], 1, m![{ P<F> } = 1 #{!} ({ P<F> }), { Win<F> }]>(pass),
+            );
+        }
+        output
+    }
+
+    /// Widen one DM window to FP32, run every pairwise reduction round, and narrow back to `D`.
+    fn reduce_window<D: OutputScalar, F: AxisName>(
+        &self,
+        device: &mut Device,
+        tile: Local<D, ChipMap<N>, F>,
+    ) -> Local<D, ChipMap<N>, F> {
+        let mut sum = widen::<D, ChipMap<N>, F>(device, tile);
+        #[unroll]
+        for round in 0..const { collective::rounds(N) } {
+            sum = self.reduce::<F>(device, sum, round);
+        }
+        D::narrow::<ChipMap<N>, F>(device, sum)
+    }
+
+    /// The pairwise sums of round `round`.
+    fn reduce<F: AxisName>(
+        &self,
+        device: &mut Device,
+        input: Local<f32, ChipMap<N>, F>,
         round: usize,
-    ) -> RowsLocal<f32, ChipMap<N>, R, W> {
+    ) -> Local<f32, ChipMap<N>, F> {
         let exchanged = input
             .chip_shuffle(const { Self::partners() }[round])
-            .to_dm::<m![R, W / 1024, W % 4]>(&mut device.tdma);
+            .to_dm::<m![{ Win<F> } % ({ C<F> })]>(&mut device.tdma);
         let mut pair: DmTensor<
             f32,
             ChipMap<N>,
-            m![1 # 2],
-            ReductionSlices<W>,
-            m![Two, R, W / 1024, W % 4],
+            LocalClusters<F>,
+            LocalSlices<F>,
+            m![Two, { Win<F> } % ({ C<F> })],
         > = DmTensor::new();
         input.view().to_dm_view(
             &mut device.tdma,
             pair.view_mut()
-                .tile::<m![Two], 1, m![Two = 1 #{!} 2, R, W / 1024, W % 4]>(0),
+                .tile::<m![Two], 1, m![Two = 1 #{!} 2, { Win<F> } % ({ C<F> })]>(0),
         );
         exchanged.view().to_dm_view(
             &mut device.tdma,
             pair.view_mut()
-                .tile::<m![Two], 1, m![Two = 1 #{!} 2, R, W / 1024, W % 4]>(1),
+                .tile::<m![Two], 1, m![Two = 1 #{!} 2, { Win<F> } % ({ C<F> })]>(1),
         );
         let low = pair
-            .chip_slice::<m![Two], m![R, W / 1024, W % 4]>(const { Self::selections(false) }[round])
-            .to_dm::<m![R, W / 1024, W % 4]>(&mut device.tdma);
+            .chip_slice::<m![Two], m![{ Win<F> } % ({ C<F> })]>(
+                const { Self::selections(false) }[round],
+            )
+            .to_dm::<m![{ Win<F> } % ({ C<F> })]>(&mut device.tdma);
         let high = pair
-            .chip_slice::<m![Two], m![R, W / 1024, W % 4]>(const { Self::selections(true) }[round])
-            .to_dm::<m![R, W / 1024, W % 4]>(&mut device.tdma);
-        let high: VrfTensor<
-            f32,
-            ChipMap<N>,
-            m![1 # 2],
-            ReductionSlices<W>,
-            m![R, W / 1024, W % 4 # 8],
-        > = device
-            .sub
-            .begin(high.view())
-            .fetch::<m![R, W / 1024], m![W % 4 # 8]>()
-            .collect::<m![R, W / 1024], m![W % 4 # 8]>()
-            .to_vrf();
+            .chip_slice::<m![Two], m![{ Win<F> } % ({ C<F> })]>(
+                const { Self::selections(true) }[round],
+            )
+            .to_dm::<m![{ Win<F> } % ({ C<F> })]>(&mut device.tdma);
         // Both partners use low + high, including when NaN operand order matters.
-        device
-            .main
-            .begin(low.view())
-            .fetch::<m![R, W / 1024], m![W % 4 # 8]>()
-            .collect::<m![R, W / 1024], m![W % 4 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R, W / 1024, W % 4 / 4 # 2], m![W % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, &high)
-            .vector_widen_concat::<m![R, W / 1024], m![W % 4 # 8]>()
-            .vector_final()
-            .commit_trim::<m![W % 4]>()
-            .commit()
+        add_local::<ChipMap<N>, F>(device, low, high)
     }
 }
 
@@ -392,97 +351,187 @@ impl<const N: usize> Exchange<Parallel<N>> {
 
 axes![Two = 2];
 
+/// Contiguous row-major flattening of `[R, W]`.
+#[derive(Clone, Debug)]
+struct Flat<R, W>(PhantomData<(R, W)>);
+
+impl<R: AxisName, W: AxisName> AxisName for Flat<R, W> {
+    const NAME: Ident = Ident::new("Flat");
+    const SIZE: usize = R::SIZE * W::SIZE;
+}
+
+/// Choose `(lanes_per_cluster, chunk_elements)` across both clusters for `flat % 512 == 0`
+/// (`chunk % 128 == 0`, `<= 1024` so FP32 VRF stays `<= 4 KiB` and HBM bursts stay 256-B aligned).
+const fn plan(flat: usize) -> (usize, usize) {
+    assert!(flat > 0 && flat.is_multiple_of(512));
+    const BASE: usize = 128;
+    const MAX_UNITS: usize = 8;
+    let per_cluster = (flat / BASE) / 2;
+    let (mut best_passes, mut best_lanes, mut best_chunk) = (usize::MAX, 0, 0);
+    // Restrict lanes to powers of two dividing SLICES so `[pe=4, dmn=2, slice=32]` factorizes cleanly.
+    let mut lanes = SLICES;
+    while lanes >= 1 {
+        if per_cluster.is_multiple_of(lanes) {
+            let rem = per_cluster / lanes;
+            let mut units = if rem < MAX_UNITS { rem } else { MAX_UNITS };
+            while !rem.is_multiple_of(units) {
+                units -= 1;
+            }
+            let passes = rem / units;
+            let chunk = units * BASE;
+            if passes < best_passes
+                || (passes == best_passes && lanes > best_lanes)
+                || (passes == best_passes && lanes == best_lanes && chunk > best_chunk)
+            {
+                best_passes = passes;
+                best_lanes = lanes;
+                best_chunk = chunk;
+            }
+        }
+        lanes /= 2;
+    }
+    (best_lanes, best_chunk)
+}
+
+const _: () = {
+    let widths = [512, 1024, 2048, 2560, 4096, 5120, 7168];
+    let rows = [1, 32, 128, 256];
+    let mut wi = 0;
+    while wi < widths.len() {
+        let mut ri = 0;
+        while ri < rows.len() {
+            let flat = widths[wi] * rows[ri];
+            let (lanes, chunk) = plan(flat);
+            assert!(lanes >= 1 && lanes <= SLICES && SLICES.is_multiple_of(lanes));
+            assert!(chunk >= 128 && chunk <= 1024 && chunk.is_multiple_of(128));
+            assert!(flat.is_multiple_of(2 * lanes * chunk));
+            ri += 1;
+        }
+        wi += 1;
+    }
+};
+
+/// Contiguous elements one slice owns per reduction pass (`128..=1024`, multiple of `128`).
+#[derive(Clone, Debug)]
+pub(crate) struct Chunk<F>(PhantomData<F>);
+
+impl<F: AxisName> AxisName for Chunk<F> {
+    const NAME: Ident = Ident::new("Chunk");
+    const SIZE: usize = plan(F::SIZE).1;
+}
+
+/// Elements one cluster owns per reduction pass (`lanes * chunk`).
+#[derive(Clone, Debug)]
+pub(crate) struct ClusterSpan<F>(PhantomData<F>);
+
+impl<F: AxisName> AxisName for ClusterSpan<F> {
+    const NAME: Ident = Ident::new("ClusterSpan");
+    const SIZE: usize = plan(F::SIZE).0 * plan(F::SIZE).1;
+}
+
+/// Elements reduced across both clusters in one pass (`2 * lanes * chunk`).
+#[derive(Clone, Debug)]
+pub(crate) struct Window<F>(PhantomData<F>);
+
+impl<F: AxisName> AxisName for Window<F> {
+    const NAME: Ident = Ident::new("Window");
+    const SIZE: usize = 2 * ClusterSpan::<F>::SIZE;
+}
+
+/// Contiguous passes covering `F`.
+#[derive(Clone, Debug)]
+struct Passes<F>(PhantomData<F>);
+
+impl<F: AxisName> AxisName for Passes<F> {
+    const NAME: Ident = Ident::new("Passes");
+    const SIZE: usize = F::SIZE / Window::<F>::SIZE;
+}
+
+type Win<F> = Symbol<Window<F>>;
+type CS<F> = Symbol<ClusterSpan<F>>;
+type C<F> = Symbol<Chunk<F>>;
+
 type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
 type Rows<D, const N: usize, R, W> = HbmTensor<D, ChipMap<N>, m![R, W]>;
 type RowsView<'a, D, const N: usize, R, W> = HbmTensorView<'a, D, ChipMap<N>, m![R, W]>;
-type ReductionSlices<W> = m![W % 1024 / 128, W % 128 / 4];
-type Local<D, Chips, W> = DmTensor<D, Chips, m![1 # 2], ReductionSlices<W>, m![W / 1024, W % 4]>;
-/// A chip's rows in the sum's layout: each slice one part of every row.
-type RowsLocal<D, Chips, R, W> =
-    DmTensor<D, Chips, m![1 # 2], ReductionSlices<W>, m![R, W / 1024, W % 4]>;
+type LocalClusters<F> = m![{ Win<F> } / ({ CS<F> })];
+type LocalSlices<F> = m![{ Win<F> } % ({ CS<F> }) / ({ C<F> }) # 256];
+type Local<D, Chips, F> =
+    DmTensor<D, Chips, LocalClusters<F>, LocalSlices<F>, m![{ Win<F> } % ({ C<F> })]>;
 
-/// The rows one pass of a sum of rows takes: the partner's rows of a pass take one 32-byte VRF
-/// packet for each row and kilofeature, at most 4 KiB.
-#[derive(Clone, Debug)]
-struct Tile<R, W>(PhantomData<(R, W)>);
-
-impl<R: AxisName, W: AxisName> AxisName for Tile<R, W> {
-    const NAME: Ident = Ident::new("SumRows");
-    const SIZE: usize = {
-        let mut rows = 4096 / (32 * (W::SIZE / 1024));
-        while !R::SIZE.is_multiple_of(rows) {
-            rows -= 1;
-        }
-        rows
-    };
+/// Widen a contiguous reduction window to FP32.
+fn widen<D: OutputScalar, Chips: M, F: AxisName>(
+    device: &mut Device,
+    input: Local<D, Chips, F>,
+) -> Local<f32, Chips, F> {
+    device
+        .main
+        .begin(input.view())
+        .fetch::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+        .commit_trim::<m![{ Win<F> } % 8]>()
+        .commit()
 }
 
-/// The passes of a sum of rows.
-#[derive(Clone, Debug)]
-struct Tiles<R, W>(PhantomData<(R, W)>);
-
-impl<R: AxisName, W: AxisName> AxisName for Tiles<R, W> {
-    const NAME: Ident = Ident::new("SumPasses");
-    const SIZE: usize = R::SIZE / Tile::<R, W>::SIZE;
+/// Add two FP32 reduction windows in exact `low + high` IEEE754 order.
+fn add_local<Chips: M, F: AxisName>(
+    device: &mut Device,
+    low: Local<f32, Chips, F>,
+    high: Local<f32, Chips, F>,
+) -> Local<f32, Chips, F> {
+    let high: VrfTensor<f32, Chips, LocalClusters<F>, LocalSlices<F>, m![{ Win<F> } % ({ C<F> })]> =
+        device
+            .sub
+            .begin(high.view())
+            .fetch::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+            .collect::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+            .to_vrf();
+    device
+        .main
+        .begin(low.view())
+        .fetch::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+        .collect::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ Win<F> } % ({ C<F> }) / 4], m![{ Win<F> } % 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, &high)
+        .vector_widen_concat::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+        .vector_final()
+        .commit_trim::<m![{ Win<F> } % 8]>()
+        .commit()
 }
 
 /// Floating-point storage supported by the chip sum.
 pub(crate) trait OutputScalar: MaterializableScalar + FetchCast<f32> {
     /// Convert the completed f32 reduction to its output element type.
-    fn narrow<Chips: M, W: AxisName>(
+    fn narrow<Chips: M, F: AxisName>(
         device: &mut Device,
-        input: Local<f32, Chips, W>,
-    ) -> Local<Self, Chips, W>;
-
-    /// [`OutputScalar::narrow`] for every row of a sum of rows.
-    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
-        device: &mut Device,
-        input: RowsLocal<f32, Chips, R, W>,
-    ) -> RowsLocal<Self, Chips, R, W>;
+        input: Local<f32, Chips, F>,
+    ) -> Local<Self, Chips, F>;
 }
 
 impl OutputScalar for f32 {
-    fn narrow<Chips: M, W: AxisName>(
+    fn narrow<Chips: M, F: AxisName>(
         _: &mut Device,
-        input: Local<f32, Chips, W>,
-    ) -> Local<Self, Chips, W> {
-        input
-    }
-
-    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
-        _: &mut Device,
-        input: RowsLocal<f32, Chips, R, W>,
-    ) -> RowsLocal<Self, Chips, R, W> {
+        input: Local<f32, Chips, F>,
+    ) -> Local<Self, Chips, F> {
         input
     }
 }
 
 impl OutputScalar for bf16 {
-    fn narrow<Chips: M, W: AxisName>(
+    fn narrow<Chips: M, F: AxisName>(
         device: &mut Device,
-        input: Local<f32, Chips, W>,
-    ) -> Local<Self, Chips, W> {
+        input: Local<f32, Chips, F>,
+    ) -> Local<Self, Chips, F> {
         device
             .main
             .begin(input.view())
-            .fetch::<m![W / 1024], m![W % 4 # 8]>()
-            .collect::<m![W / 1024], m![W % 4 # 8]>()
-            .cast::<bf16, m![W % 4 # 16]>()
-            .commit_trim::<m![W % 4]>()
-            .commit()
-    }
-
-    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
-        device: &mut Device,
-        input: RowsLocal<f32, Chips, R, W>,
-    ) -> RowsLocal<Self, Chips, R, W> {
-        device
-            .main
-            .begin(input.view())
-            .fetch::<m![R, W / 1024], m![W % 4 # 8]>()
-            .collect::<m![R, W / 1024], m![W % 4 # 8]>()
-            .cast::<bf16, m![W % 4 # 16]>()
-            .commit_trim::<m![W % 4]>()
+            .fetch::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+            .collect::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+            .cast::<bf16, m![{ Win<F> } % 8 # 16]>()
+            .commit_trim::<m![{ Win<F> } % 8]>()
             .commit()
     }
 }

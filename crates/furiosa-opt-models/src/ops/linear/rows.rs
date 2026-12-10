@@ -210,6 +210,53 @@ type Hr<R> = Symbol<Half<R>>;
 type B<R> = Symbol<RowBlock<R>>;
 type Bs<R> = Symbol<RowBlocks<R>>;
 
+/// A whole HBM burst unit, in bytes.
+const HBM_UNIT: usize = 256;
+
+/// Power-of-two column slices per row within 256 slices whose contiguous chunk stays a whole
+/// [`HBM_UNIT`] burst.
+const fn burst_cols(half: usize, width: usize, bytes: usize) -> usize {
+    let mut cols = 256 / half;
+    while cols > 1 {
+        if width.is_multiple_of(cols) && (width / cols * bytes).is_multiple_of(HBM_UNIT) {
+            return cols;
+        }
+        cols /= 2;
+    }
+    1
+}
+
+#[derive(Clone, Debug)]
+struct BurstChunk<D, R, W>(PhantomData<(D, R, W)>);
+
+impl<D: Scalar, R: AxisName, W: AxisName> AxisName for BurstChunk<D, R, W> {
+    const NAME: Ident = Ident::new("BurstChunk");
+    const SIZE: usize = W::SIZE / burst_cols(Half::<R>::SIZE, W::SIZE, D::BITS / 8);
+}
+
+#[derive(Clone, Debug)]
+struct BurstPeRows<D, R, W>(PhantomData<(D, R, W)>);
+
+impl<D: Scalar, R: AxisName, W: AxisName> AxisName for BurstPeRows<D, R, W> {
+    const NAME: Ident = Ident::new("BurstPeRows");
+    const SIZE: usize = 4 / burst_cols(Half::<R>::SIZE, W::SIZE, D::BITS / 8);
+}
+
+type Bc<D, R, W> = Symbol<BurstChunk<D, R, W>>;
+type Bp<D, R, W> = Symbol<BurstPeRows<D, R, W>>;
+
+type BurstDm<D, R, W, Span, Chips> = DmTensor<
+    D,
+    Chips,
+    Cluster<R>,
+    m![
+        W % ({ Symbol<Span> }) / ({ Bc<D, R, Span> }),
+        { B<R> } % ({ Bp<D, R, Span> }),
+        { B<R> } % ({ Hr<R> }) / ({ Bp<D, R, Span> }) # 64
+    ],
+    m![W % ({ Bc<D, R, Span> })],
+>;
+
 /// The rows as blocks.
 type Blocked<R, W> = m![{ Bs<R> }, { B<R> }, W];
 
@@ -717,7 +764,17 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
                 O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
                 O % ({ Np<I, O, R> })
             ]>(pass);
-        kept.view().to_hbm_view(&mut device.tdma, tile);
+        if const {
+            let bytes = D::BITS / 8;
+            !(KeptOutputs::<I, O, R>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+                && (PassOutputs::<I, O, R>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+        } {
+            let mut staged: BurstDm<D, R, O, PassOutputs<I, O, R>, Chips> = DmTensor::new();
+            kept.view().to_dm_view(&mut device.tdma, staged.view_mut());
+            staged.view().to_hbm_view(&mut device.tdma, tile);
+        } else {
+            kept.view().to_hbm_view(&mut device.tdma, tile);
+        }
     }
 }
 
