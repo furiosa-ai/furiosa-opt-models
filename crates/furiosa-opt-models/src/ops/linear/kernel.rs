@@ -280,7 +280,7 @@ type Transposed<In, Out, Rows, X = m![1]> = DmTensor<
     bf16,
     X,
     Cluster<In, Out>,
-    m![{ Parts<In, Out> }, { Layout<Rows>::Lanes }, { Chunked<In, Out> } / ({ Packet<Rows> })],
+    m![({ Parts<In, Out> }, { Layout<Rows>::Lanes }, { Chunked<In, Out> } / ({ Packet<Rows> })) # 256],
     m![1, { Groups<Rows> }, In % ({ Packet<Rows> })],
 >;
 

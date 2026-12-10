@@ -14,10 +14,12 @@ pub(crate) enum Routing {
     /// Every slice holds every row.
     Replicated,
     /// Rows stream to the slices transposed, a packet a slice.
+    #[allow(dead_code)]
     Transposed,
     /// Rows pass around the slices in a ring.
     Ring,
     /// Each part's slice holds that part of the rows.
+    #[allow(dead_code)]
     Chunk,
 }
 
