@@ -9,11 +9,13 @@ use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
+const OUTPUT_BLOCK: usize = 32;
+
 /// Coefficients grouped as 32 outputs by one K group of the 256-row tile.
 pub type Layout<In, Out> = m![
-    Out / 32,
+    Out / { OUTPUT_BLOCK },
     In / ({ Symbol<Chunk<In, Out>> }),
-    Out % 32,
+    Out % { OUTPUT_BLOCK },
     In % ({ Symbol<Chunk<In, Out>> })
 ];
 
@@ -68,24 +70,19 @@ where
 impl<'a, In: AxisName, Out: AxisName, Chips: M + 'static, T> Load<&'a Checkpoint>
     for Grouped<In, Out, Chips, T>
 where
-    T: Load<HostTensor<bf16, Layout<In, Out>>>
-        + Load<HostTensor<bf16, m![{ Chips }, { Layout<In, Out> }]>>,
+    T: Load<HostTensor<bf16, Layout<In, Out>>>,
 {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
+            if Checkpoint::splits::<Chips, m![Out, In]>() {
+                return Err(LoadError::Unsupported {
+                    name: cx.name(),
+                    reason: "grouped checkpoint load cannot split Out or In across chips".into(),
+                });
+            }
             cx.compare(from)?;
-            let weight = match Checkpoint::splits::<Chips, m![Out, In]>() {
-                true => {
-                    let host =
-                        from.host::<bf16, m![Out, In], m![{ Chips }, { Layout<In, Out> }]>(cx)?;
-                    T::load(cx, host)?
-                }
-                false => {
-                    let host = from.host::<bf16, m![Out, In], Layout<In, Out>>(cx)?;
-                    T::load(cx, host)?
-                }
-            };
-            Ok(Self {
+            let host = from.host::<bf16, m![Out, In], Layout<In, Out>>(cx)?;
+            T::load(cx, host).map(|weight| Self {
                 weight,
                 shape: PhantomData,
             })
@@ -118,16 +115,7 @@ where
         context: &mut Context<'_>,
         host: HostTensor<bf16, m![Out, In]>,
     ) -> Result<Self, LoadError> {
-        let packed =
-            HostTensor::<bf16, Layout<In, Out>>::try_from(HostBuffer::from_vec(pack_bytes::<
-                In,
-                Out,
-            >(
-                &host.into_buffer(),
-                1,
-            )))
-            .expect("layout preserves byte length");
-        T::load(context, packed).map(|weight| Self {
+        T::load(context, pack_replicated::<In, Out>(host)).map(|weight| Self {
             weight,
             shape: PhantomData,
         })
@@ -174,16 +162,10 @@ where
             HostTensor<bf16, m![Out, In]>,
         ),
     ) -> Result<Self, LoadError> {
-        let packed =
-            HostTensor::<bf16, Layout<In, Out>>::try_from(HostBuffer::from_vec(pack_bytes::<
-                In,
-                Out,
-            >(
-                &host.into_buffer(),
-                1,
-            )))
-            .expect("layout preserves byte length");
-        <&mut T as Load<_>>::load(context, (&mut into.weight, packed))?;
+        <&mut T as Load<_>>::load(
+            context,
+            (&mut into.weight, pack_replicated::<In, Out>(host)),
+        )?;
         Ok(into)
     }
 }
@@ -193,33 +175,26 @@ impl<'t, 's, In: AxisName, Out: AxisName, Chips: M + 'static, T>
     Load<(&'t mut Grouped<In, Out, Chips, T>, &'s Checkpoint)>
     for &'t mut Grouped<In, Out, Chips, T>
 where
-    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, Layout<In, Out>>)>
-        + Load<(
-            &'u mut T,
-            HostTensor<bf16, m![{ Chips }, { Layout<In, Out> }]>,
-        )>,
+    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, Layout<In, Out>>)>,
 {
     fn load(
         context: &mut Context<'_>,
         (into, from): (&'t mut Grouped<In, Out, Chips, T>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
-            match Checkpoint::splits::<Chips, m![Out, In]>() {
-                true => cx.rule(
-                    |cx| {
-                        cx.compare(from)?;
-                        from.host::<bf16, m![Out, In], m![{ Chips }, { Layout<In, Out> }]>(cx)
-                    },
-                    |cx, host| <&mut T as Load<_>>::load(cx, (&mut into.weight, host)).map(drop),
-                ),
-                false => cx.rule(
-                    |cx| {
-                        cx.compare(from)?;
-                        from.host::<bf16, m![Out, In], Layout<In, Out>>(cx)
-                    },
-                    |cx, host| <&mut T as Load<_>>::load(cx, (&mut into.weight, host)).map(drop),
-                ),
+            if Checkpoint::splits::<Chips, m![Out, In]>() {
+                return Err(LoadError::Unsupported {
+                    name: cx.name(),
+                    reason: "grouped checkpoint load cannot split Out or In across chips".into(),
+                });
             }
+            cx.rule(
+                |cx| {
+                    cx.compare(from)?;
+                    from.host::<bf16, m![Out, In], Layout<In, Out>>(cx)
+                },
+                |cx, host| <&mut T as Load<_>>::load(cx, (&mut into.weight, host)).map(drop),
+            )
         })?;
         Ok(into)
     }
@@ -229,29 +204,35 @@ where
 pub(crate) fn pack<In: AxisName, Out: AxisName, Chips: M>(
     host: HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>,
 ) -> HostTensor<bf16, m![{ Chips }, { Layout<In, Out> }]> {
-    HostTensor::try_from(HostBuffer::from_vec(pack_bytes::<In, Out>(
-        &host.into_buffer(),
-        Chips::SIZE,
-    )))
-    .expect("layout preserves byte length")
+    pack_host::<In, Out, _, _>(host, Chips::SIZE)
 }
 
-fn pack_bytes<In: AxisName, Out: AxisName>(src: &[u8], chips: usize) -> Vec<u8> {
+fn pack_replicated<In: AxisName, Out: AxisName>(
+    host: HostTensor<bf16, m![Out, In]>,
+) -> HostTensor<bf16, Layout<In, Out>> {
+    pack_host::<In, Out, _, _>(host, 1)
+}
+
+fn pack_host<In: AxisName, Out: AxisName, S: M, E: M>(
+    host: HostTensor<bf16, S>,
+    chips: usize,
+) -> HostTensor<bf16, E> {
     const {
         assert!(
             Out::SIZE > 0
-                && Out::SIZE.is_multiple_of(32)
+                && Out::SIZE.is_multiple_of(OUTPUT_BLOCK)
                 && Chunk::<In, Out>::SIZE > 0
                 && In::SIZE.is_multiple_of(Chunk::<In, Out>::SIZE)
         );
     }
+    let src = host.into_buffer();
     let chunk = Chunk::<In, Out>::SIZE;
     let parts = In::SIZE / chunk;
-    let blocks = Out::SIZE / 32;
+    let blocks = Out::SIZE / OUTPUT_BLOCK;
     let width = size_of::<bf16>();
     let run = chunk * width;
     let row = In::SIZE * width;
-    let block_bytes = 32 * row;
+    let block_bytes = OUTPUT_BLOCK * row;
     let chip_bytes = Out::SIZE * row;
     assert_eq!(src.len(), chips * chip_bytes);
 
@@ -263,14 +244,14 @@ fn pack_bytes<In: AxisName, Out: AxisName>(src: &[u8], chips: usize) -> Vec<u8> 
             let block = idx % blocks;
             let chip_src = &src[chip * chip_bytes..][..chip_bytes];
             for part in 0..parts {
-                for r in 0..32 {
-                    let from = (block * 32 + r) * row + part * run;
-                    let to = (part * 32 + r) * run;
+                for r in 0..OUTPUT_BLOCK {
+                    let from = (block * OUTPUT_BLOCK + r) * row + part * run;
+                    let to = (part * OUTPUT_BLOCK + r) * run;
                     target[to..][..run].copy_from_slice(&chip_src[from..][..run]);
                 }
             }
         });
-    dst
+    HostTensor::try_from(HostBuffer::from_vec(dst)).expect("layout preserves byte length")
 }
 
 #[cfg(test)]
@@ -296,5 +277,136 @@ mod tests {
                 .zip(restored)
                 .all(|(a, b)| a.to_bits() == b.to_bits())
         );
+    }
+
+    /// Replicated grouped loads emit one packed copy and refuse chip mappings that split Out or In.
+    #[test]
+    fn replicated_load_packs_once_and_refuses_split_chips() {
+        use crate::tensor::parallel::Shard;
+        use safetensors::Dtype;
+
+        struct Capture<E: M>(HostTensor<bf16, E>);
+
+        impl<E: M> Load<HostTensor<bf16, E>> for Capture<E> {
+            fn load(_: &mut Context<'_>, host: HostTensor<bf16, E>) -> Result<Self, LoadError> {
+                Ok(Self(host))
+            }
+        }
+
+        impl<'t, E: M> Load<(&'t mut Capture<E>, HostTensor<bf16, E>)> for &'t mut Capture<E> {
+            fn load(
+                _: &mut Context<'_>,
+                (into, host): (&'t mut Capture<E>, HostTensor<bf16, E>),
+            ) -> Result<Self, LoadError> {
+                into.0 = host;
+                Ok(into)
+            }
+        }
+
+        axes![In = 128, Out = 2048];
+        type Replicated = m![{ Symbol<Shard<2>> }];
+        type Split = m![Out / { OUTPUT_BLOCK }];
+
+        let original: Vec<bf16> = (0..In::SIZE * Out::SIZE)
+            .map(|i| bf16::from_bits(i.wrapping_mul(40503) as u16))
+            .collect();
+        let expected: Vec<u16> = pack::<In, Out, m![2]>(HostTensor::from_vec(
+            original
+                .iter()
+                .copied()
+                .chain(original.iter().copied())
+                .collect(),
+        ))
+        .into_vec()[..original.len()]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+
+        let mut source = Checkpoint::default();
+        source
+            .insert(
+                "weight",
+                Dtype::BF16,
+                &[Out::SIZE, In::SIZE],
+                original
+                    .iter()
+                    .flat_map(|v| v.to_bits().to_le_bytes())
+                    .collect(),
+            )
+            .unwrap();
+
+        let mut context = Context::new(None);
+        let from_ckpt = context
+            .checkpoint(&source, |cx| {
+                cx.field("weight", "weight", |cx| {
+                    Grouped::<In, Out, Replicated, Capture<Layout<In, Out>>>::load(cx, &source)
+                })
+            })
+            .unwrap();
+        let bits = |host: HostTensor<bf16, Layout<In, Out>>| -> Vec<u16> {
+            host.into_vec().into_iter().map(|v| v.to_bits()).collect()
+        };
+        assert_eq!(bits(from_ckpt.weight.0), expected);
+
+        let from_host = Grouped::<In, Out, Replicated, Capture<Layout<In, Out>>>::load(
+            &mut context,
+            HostTensor::<bf16, m![Out, In]>::from_vec(original.clone()),
+        )
+        .unwrap();
+        assert_eq!(bits(from_host.weight.0), expected);
+
+        let updated: Vec<bf16> = original
+            .iter()
+            .map(|v| bf16::from_bits(v.to_bits() ^ 0x00ff))
+            .collect();
+        let expected_updated: Vec<u16> =
+            pack::<In, Out, m![1]>(HostTensor::from_vec(updated.clone()))
+                .into_vec()
+                .into_iter()
+                .map(|v| v.to_bits())
+                .collect();
+        let mut from_host = Grouped::<In, Out, Replicated, Capture<Layout<In, Out>>>::load(
+            &mut context,
+            HostTensor::<bf16, m![Out, In]>::from_vec(original),
+        )
+        .unwrap();
+        <&mut Grouped<In, Out, Replicated, Capture<Layout<In, Out>>> as Load<_>>::load(
+            &mut context,
+            (
+                &mut from_host,
+                HostTensor::<bf16, m![Out, In]>::from_vec(updated),
+            ),
+        )
+        .unwrap();
+        assert_eq!(bits(from_host.weight.0), expected_updated);
+
+        let mut split_context = Context::new(None);
+        let rejected = split_context.checkpoint(&source, |cx| {
+            cx.field("weight", "weight", |cx| {
+                Grouped::<In, Out, Split, Capture<Layout<In, Out>>>::load(cx, &source)
+            })
+        });
+        assert!(matches!(rejected, Err(LoadError::Unsupported { .. })));
+
+        let mut split_grouped = Grouped::<In, Out, Split, Capture<Layout<In, Out>>> {
+            weight: Capture(HostTensor::from_vec(vec![
+                bf16::from_bits(0);
+                In::SIZE * Out::SIZE
+            ])),
+            shape: PhantomData,
+        };
+        let mut split_update_context = Context::new(None);
+        let rejected_update = split_update_context.checkpoint(&source, |cx| {
+            cx.field("weight", "weight", |cx| {
+                <&mut Grouped<In, Out, Split, Capture<Layout<In, Out>>> as Load<_>>::load(
+                    cx,
+                    (&mut split_grouped, &source),
+                )
+            })
+        });
+        assert!(matches!(
+            rejected_update,
+            Err(LoadError::Unsupported { .. })
+        ));
     }
 }
