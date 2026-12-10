@@ -22,7 +22,7 @@ use crate::tensor::{
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::marker::PhantomData;
 
 /// The ids of `Rows` tokens, a packet of eight per row group as the DMA moves them; the lanes past
@@ -96,13 +96,17 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<Vocabulary, Hid
         Ok(Box::new(move || {
             let view = source.get(&name).expect("declared above");
             let total = Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>();
-            let data = Checkpoint::bf16(&view, &name)?;
-            let table = if data.len() == total {
-                data.into_owned()
-            } else {
-                let mut table = vec![0_u8; total];
-                table[..data.len()].copy_from_slice(&data);
-                table
+            let table = match Checkpoint::bf16(&view, &name)? {
+                Cow::Owned(mut table) => {
+                    table.resize(total, 0);
+                    table
+                }
+                Cow::Borrowed(src) if src.len() == total => src.to_vec(),
+                Cow::Borrowed(src) => {
+                    let mut table = vec![0_u8; total];
+                    table[..src.len()].copy_from_slice(src);
+                    table
+                }
             };
             let table = HostTensor::try_from(HostBuffer::from_vec(table));
             table.map_err(|error| LoadError::InvalidData {

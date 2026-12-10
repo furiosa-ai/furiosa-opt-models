@@ -10,6 +10,7 @@ use crate::ops::pointwise::activation::Silu;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::{self, Shard};
 use furiosa_opt_std::prelude::*;
+use rayon::prelude::*;
 use safetensors::Dtype;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
@@ -294,9 +295,13 @@ impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B>
     /// feature, as the chips hold them: chip `c` the `c`-th part of each chunk's features when a
     /// chip holds a part (`L` narrower than `W`), every feature on every chip otherwise.
     fn shares<V: Copy + Default + Send + Sync>(stored: &[V], row: usize) -> Vec<V> {
-        use rayon::prelude::*;
-
-        const { assert!(L::SIZE == W::SIZE || Chips::SIZE * L::SIZE == W::SIZE) };
+        const {
+            assert!(
+                W::SIZE > 0
+                    && L::SIZE > 0
+                    && (L::SIZE == W::SIZE || Chips::SIZE * L::SIZE == W::SIZE)
+            );
+        }
         let part = L::SIZE * row;
         let chip_len = stored.chunks_exact(W::SIZE * row).len() * part;
         let mut out = vec![V::default(); Chips::SIZE * chip_len];

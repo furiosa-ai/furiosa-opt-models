@@ -21,6 +21,7 @@ use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
 use core::marker::{ConstParamTy, PhantomData};
 use furiosa_opt_std::prelude::*;
+use rayon::prelude::*;
 
 /// The attention op, as the FP8 execution form's files implement it from here.
 pub(crate) use super::Attention;
@@ -88,7 +89,7 @@ impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
         source: &Checkpoint,
         context: &mut load::Context<'_>,
     ) -> Result<JointHost<W, In, Chips>, LoadError> {
-        const { assert!(W::SIZE.is_multiple_of(Head::SIZE)) };
+        const { assert!(W::SIZE > 0 && In::SIZE > 0 && W::SIZE.is_multiple_of(Head::SIZE)) };
         let (name, view) = context.tensor(source)?;
         let invalid = |reason: String| LoadError::InvalidData {
             name: name.clone(),
@@ -141,8 +142,6 @@ impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
                 .map(JointHost::Replicated)
                 .map_err(|error| invalid(error.to_string()));
         }
-        use rayon::prelude::*;
-
         let mut joint = vec![0; Chips::SIZE * rows * row];
         joint
             .par_chunks_exact_mut(rows * row)
@@ -168,8 +167,7 @@ impl<
 > Load<&'a Checkpoint> for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
 where
     Chips: M + 'static,
-    Linear<In, Joint<W>, Chips, T>: Load<HostTensor<bf16, m![{ Symbol<Joint<W>> }, In]>>
-        + Load<HostTensor<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>>,
+    Linear<In, Joint<W>, Chips, T>: Load<ReplicatedJoint<W, In>> + Load<ShardedJoint<W, In, Chips>>,
 {
     fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
@@ -204,10 +202,10 @@ where
     Chips: M + 'static,
     for<'u> &'u mut Linear<In, Joint<W>, Chips, T>: Load<(
             &'u mut Linear<In, Joint<W>, Chips, T>,
-            HostTensor<bf16, m![{ Symbol<Joint<W>> }, In]>,
+            ReplicatedJoint<W, In>,
         )> + Load<(
             &'u mut Linear<In, Joint<W>, Chips, T>,
-            HostTensor<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>,
+            ShardedJoint<W, In, Chips>,
         )>,
 {
     fn load(
