@@ -34,6 +34,7 @@ from furiosa_opt_scheduler.ir.program import (
     TensorSpec,
 )
 from furiosa_opt_scheduler.machine import (
+    alignment_laws as allaws,
     arbitration_laws as alaws,
     collective_laws as claws,
     dispatch_laws as dlaws,
@@ -1069,6 +1070,95 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).compaction_us
             ),
         )
+    if law == "hbm_kblocked_alignment":
+        return eval_interval(
+            m,
+            lambda x: (
+                allaws.hbm_kblocked_64kib_alignment_us(
+                    x,
+                    int(params["payload_bytes"]),
+                    int(params.get("chunk_stride_bytes", 655_360)),
+                    layout=params.get("layout", "kblocked_fp8"),
+                    linear_loads=int(params.get("linear_loads", 1)),
+                    scale_loads=int(params.get("scale_loads", 0)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).selected_dma_us
+            ),
+        )
+    if law == "dm_cross_pe_tx_wall":
+        return eval_interval(
+            m,
+            lambda x: (
+                allaws.dm_cross_pe_tx_wall_us(
+                    x,
+                    int(params["transfers_per_cluster"]),
+                    int(params["bytes_per_transfer"]),
+                    direct_bypass=bool(params.get("direct_bypass", False)),
+                    quant_overhead_us=float(params.get("quant_overhead_us", 0.0)),
+                ).stage_us
+            ),
+        )
+    if law == "burst_store_contract_order_block":
+        return eval_interval(
+            m,
+            lambda x: (
+                allaws.burst_store_contract_order_us(
+                    x,
+                    int(params.get("blocks", 1)),
+                    float(params.get("store_us", allaws.BURST_STORE_BLOCK_US)),
+                    store_before_contract=bool(params.get("store_before_contract", True)),
+                    source_graph_order=bool(params.get("source_graph_order", True)),
+                ).exposed_per_block_us
+            ),
+        )
+    if law == "sp2_fp8_allgather_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                allaws.sp2_fp8_allgather_rsnorm_us(
+                    x,
+                    int(params["bf16_payload_bytes"]),
+                    int(params.get("rows", 256)),
+                    fp8_allgather=bool(params.get("fp8_allgather", True)),
+                    separate_scales_ag=bool(params.get("separate_scales_ag", True)),
+                    fused_rsnorm=bool(params.get("fused_rsnorm", True)),
+                ).scales_ag_us
+                if bool(params.get("scales_only", False))
+                else allaws.sp2_fp8_allgather_rsnorm_us(
+                    x,
+                    int(params["bf16_payload_bytes"]),
+                    int(params.get("rows", 256)),
+                    fp8_allgather=bool(params.get("fp8_allgather", True)),
+                    separate_scales_ag=bool(params.get("separate_scales_ag", True)),
+                    fused_rsnorm=bool(params.get("fused_rsnorm", True)),
+                ).ag_us
+            ),
+        )
+    if law == "dma_gather_affine_floor_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                allaws.dma_gather_affine_floor_us(
+                    x,
+                    int(params["elem_bytes"]),
+                    silicon_tile_scale=float(params.get("silicon_tile_scale", 1.0)),
+                    main_tile_floor_us=float(params.get("main_tile_floor_us", 0.0)),
+                ).tile_wall_us
+            ),
+        )
+    if law == "sub_128b_scatter_cliff_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                allaws.sub_128b_scatter_cliff_us(
+                    x,
+                    int(params["record_bytes"]),
+                    base_scatter_cy=float(
+                        params.get("base_scatter_cy", allaws.SCATTER_128B_BASE_CY)
+                    ),
+                ).scatter_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -1677,6 +1767,66 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     sync_present=bool(params.get("sync_present", True)),
                     tail_stall_per_layer_us=float(params.get("tail_stall_per_layer_us", 0.0)),
                     layers=int(params.get("layers", 40)),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "hbm_kblocked_alignment":
+        return eval_interval(
+            m,
+            lambda x: (
+                allaws.hbm_kblocked_64kib_alignment_us(
+                    x,
+                    int(params["payload_bytes"]),
+                    int(params.get("chunk_stride_bytes", 655_360)),
+                    layout=params.get("layout", "kblocked_fp8"),
+                    linear_loads=int(params.get("linear_loads", 1)),
+                    scale_loads=int(params.get("scale_loads", 0)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "dm_cross_pe_tx_wall":
+        return eval_interval(
+            m,
+            lambda x: (
+                allaws.dm_cross_pe_tx_wall_us(
+                    x,
+                    int(params["transfers_per_cluster"]),
+                    int(params["bytes_per_transfer"]),
+                    direct_bypass=bool(params.get("direct_bypass", False)),
+                    quant_overhead_us=float(params.get("quant_overhead_us", 0.0)),
+                    tiles=int(params.get("tiles", 1)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "rolled_trf_db_w8a8":
+        return eval_interval(
+            m,
+            lambda x: (
+                allaws.rolled_trf_db_w8a8_us(
+                    x,
+                    int(params["passes"]),
+                    int(params["blocks"]),
+                    unrolled_trf_db=bool(params.get("unrolled_trf_db", True)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "sub_128b_scatter_cliff":
+        return eval_interval(
+            m,
+            lambda x: (
+                allaws.sub_128b_scatter_cliff_us(
+                    x,
+                    int(params["record_bytes"]),
+                    base_scatter_cy=float(
+                        params.get("base_scatter_cy", allaws.SCATTER_128B_BASE_CY)
+                    ),
+                    exposed_gather_save_us=float(params.get("exposed_gather_save_us", 0.0)),
+                    scatters_per_layer=int(params.get("scatters_per_layer", 1)),
+                    layers=int(params.get("layers", 1)),
                     base_step_us=float(params.get("base_step_us", 0.0)),
                 ).total_us
             ),
@@ -2991,6 +3141,75 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             layers=int(params.get("layers", 40)),
             base_step_us=float(params.get("base_step_us", 0.0)),
         ).total_us
+    if law == "hbm_kblocked_alignment":
+        return allaws.hbm_kblocked_64kib_alignment_us(
+            m,
+            int(params["payload_bytes"]),
+            int(params.get("chunk_stride_bytes", 655_360)),
+            layout=params.get("layout", "kblocked_fp8"),
+            linear_loads=int(params.get("linear_loads", 1)),
+            scale_loads=int(params.get("scale_loads", 0)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "dm_cross_pe_tx_wall":
+        return allaws.dm_cross_pe_tx_wall_us(
+            m,
+            int(params["transfers_per_cluster"]),
+            int(params["bytes_per_transfer"]),
+            direct_bypass=bool(params.get("direct_bypass", False)),
+            quant_overhead_us=float(params.get("quant_overhead_us", 0.0)),
+            tiles=int(params.get("tiles", 1)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "rolled_trf_db_w8a8":
+        return allaws.rolled_trf_db_w8a8_us(
+            m,
+            int(params["passes"]),
+            int(params["blocks"]),
+            unrolled_trf_db=bool(params.get("unrolled_trf_db", True)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "burst_store_contract_order":
+        return allaws.burst_store_contract_order_us(
+            m,
+            int(params["blocks"]),
+            float(params.get("store_us", allaws.BURST_STORE_BLOCK_US)),
+            store_before_contract=bool(params.get("store_before_contract", True)),
+            source_graph_order=bool(params.get("source_graph_order", True)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "sp2_fp8_allgather_rsnorm":
+        return allaws.sp2_fp8_allgather_rsnorm_us(
+            m,
+            int(params["bf16_payload_bytes"]),
+            int(params.get("rows", 256)),
+            fp8_allgather=bool(params.get("fp8_allgather", True)),
+            separate_scales_ag=bool(params.get("separate_scales_ag", True)),
+            fused_rsnorm=bool(params.get("fused_rsnorm", True)),
+            allgathers_per_layer=int(params.get("allgathers_per_layer", 1)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "dma_gather_affine_floor":
+        return allaws.dma_gather_affine_floor_us(
+            m,
+            int(params["elem_bytes"]),
+            silicon_tile_scale=float(params.get("silicon_tile_scale", 1.0)),
+            main_tile_floor_us=float(params.get("main_tile_floor_us", 0.0)),
+            full_tiles=int(params.get("full_tiles", 1)),
+            layers=int(params.get("layers", 1)),
+            in_flight_table_lookup=bool(params.get("in_flight_table_lookup", True)),
+            base_step_us=float(params.get("base_step_us", 0.0)),
+        ).total_us
+    if law == "sub_128b_scatter_cliff":
+        return allaws.sub_128b_scatter_cliff_us(
+            m,
+            int(params["record_bytes"]),
+            base_scatter_cy=float(params.get("base_scatter_cy", allaws.SCATTER_128B_BASE_CY)),
+            exposed_gather_save_us=float(params.get("exposed_gather_save_us", 0.0)),
+            scatters_per_layer=int(params.get("scatters_per_layer", 1)),
+            layers=int(params.get("layers", 1)),
+            base_step_us=float(params.get("base_step_us", 0.0)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -3170,12 +3389,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 166 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 104
+    assert len(spans) == 180 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 114
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 189
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 204
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 
