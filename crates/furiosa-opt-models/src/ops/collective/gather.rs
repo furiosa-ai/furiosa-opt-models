@@ -4,6 +4,7 @@
 use super::{ChipMap, Rows, Shard};
 use crate::{
     Op,
+    ops::linear::{KChunk, QuantizedRows},
     tensor::{
         live::{BlockPrefix, Live, Partitioned},
         parallel::{Parallel, Part},
@@ -129,6 +130,51 @@ impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize> Op<&
             .to_hbm_view(&mut device.tdma, output.view_mut());
         // SAFETY: every chip holds the parts in chip order, each its rows in order.
         unsafe { output.reshape() }
+    }
+}
+
+impl<'x, S: AxisName, W: AxisName, const P: usize, const N: usize>
+    Op<&'x QuantizedRows<S, W, P, ChipMap<N>>> for AllGather<Parallel<N>>
+{
+    type Output = QuantizedRows<Pieces<S, N>, W, P, ChipMap<N>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x QuantizedRows<S, W, P, ChipMap<N>>,
+    ) -> Self::Output {
+        const {
+            assert!(S::SIZE.is_multiple_of(128));
+            assert!(W::SIZE.is_multiple_of(P));
+        }
+        let mut codes: HbmTensor<
+            f8e4m3,
+            Broadcast<N>,
+            m![
+                { Symbol<Shard<N>> },
+                S / 128,
+                W / ({ Symbol<KChunk<W, P>> }),
+                S % 128,
+                W % ({ Symbol<KChunk<W, P>> })
+            ],
+        > = HbmTensor::new();
+        input
+            .codes
+            .view()
+            .to_hbm_view(&mut device.tdma, codes.view_mut());
+        let mut scales: HbmTensor<f32, Broadcast<N>, m![{ Symbol<Shard<N>> }, S]> =
+            HbmTensor::new();
+        input
+            .scales
+            .view()
+            .to_hbm_view(&mut device.tdma, scales.view_mut());
+        // SAFETY: `Shard<N>` outermost over `[S / 128, P, 128, W / P]` matches `[Pieces<S, N> / 128, P, 128, W / P]`.
+        unsafe {
+            QuantizedRows {
+                codes: codes.reshape(),
+                scales: scales.reshape(),
+            }
+        }
     }
 }
 

@@ -9,7 +9,8 @@ pub use grouped_moe::MoeGroupMap;
 pub use kernel::ContractionMap;
 pub(crate) use rows::Projection;
 pub use rows::{
-    Half, KeptDm, KeptOutputs, PassOutputs, Passes, RowBlock, RowDm, SliceOutputs, Split3,
+    ColumnSlice, ExtractUnits, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes,
+    QuantizeRows, Quantized, QuantizedRows, RowBlock, RowDm, SliceOutputs, Split3,
 };
 
 use core::borrow::Borrow;

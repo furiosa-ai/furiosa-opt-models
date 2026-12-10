@@ -429,28 +429,31 @@ impl<
     ) -> Self::Output {
         const {
             assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE * Head::SIZE);
+            assert!(Head::SIZE > 128);
+            assert!(super::Pack::<Rows, Heads, 16>::SIZE > 1);
+            assert!(
+                <super::PackedTiles<Rows, Heads, 16> as M>::SIZE >= 2
+                    && <super::PackedTiles<Rows, Heads, 16> as M>::SIZE.is_multiple_of(2)
+            );
         }
-        let mut heads: super::Heads<Rows, Heads, Groups, Head, Chips> = DmTensor::new();
-        // SAFETY: `Queries == Heads * Groups * Head`, so reshaping preserves row-major cell order.
-        unsafe {
-            query
-                .view()
-                .reshape::<Chips, m![Rows, Heads, Groups, Head]>()
-        }
-        .to_dm_view(&mut device.tdma, heads.view_mut());
         let history = Paged {
             blocks,
             table: &read.table,
             lengths: &read.lengths,
         };
-        let attended = self.forward(
-            device,
-            (&heads, &history, &read.bias, &read.rest, Live::all()),
-        );
         let mut out: HbmTensor<bf16, Chips, m![Rows, Heads, Groups, Head]> = HbmTensor::new();
-        attended
-            .view()
-            .to_hbm_view(&mut device.tdma, out.view_mut());
+        // SAFETY: `Queries == Heads * Groups * Head`, so reshaping preserves row-major cell order.
+        let q_heads = unsafe {
+            query
+                .view()
+                .reshape::<Chips, m![Rows, Heads, Groups, Head]>()
+        };
+        let rest = read.rest.extent::<m![{ Symbol<super::Rest<Windows>> }]>();
+        self.packed_pairs_hbm::<Rows, Windows, _, Chips, 16>(
+            device,
+            (q_heads, &history, &read.bias, rest),
+            &mut out,
+        );
         // SAFETY: inverse of the row-major head reshaping above.
         unsafe { out.reshape() }
     }

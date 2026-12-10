@@ -5,7 +5,7 @@ use super::{
 };
 use crate::Op;
 use crate::load::{Checkpoint, Context, Load, LoadError};
-use crate::ops::linear::rows::{Half, RowDm};
+use crate::ops::linear::rows::{Half, KChunk, Quantized, QuantizedRows, RowDm};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::{Dm, residency::Residency};
 use crate::tensor::{axis::Single, live::Live, scalar, scalar::Value};
@@ -531,6 +531,163 @@ where
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct StagedRows<W, const V: usize, const P: usize>(PhantomData<W>);
+
+impl<W: AxisName, const V: usize, const P: usize> AxisName for StagedRows<W, V, P> {
+    const NAME: Ident = Ident::new("NormStagedRows");
+    const SIZE: usize = Lines::<W, V>::SIZE / (256 / P);
+}
+
+pub(crate) type QuantStagedDm<R, W, const P: usize, Chips> = DmTensor<
+    f8e4m3,
+    Chips,
+    m![R % ({ Symbol<TileRows<W, VECTORS>> }) / ({ Symbol<Lines<W, VECTORS>> })],
+    m![
+        R % ({ Symbol<Lines<W, VECTORS>> }) / ({ Symbol<StagedRows<W, VECTORS, P>> }),
+        W / ({ Symbol<KChunk<W, P>> })
+    ],
+    m![
+        R % ({ Symbol<StagedRows<W, VECTORS, P>> }),
+        W % ({ Symbol<KChunk<W, P>> })
+    ],
+>;
+pub(crate) type QuantScaleDm<R, W, Chips> = DmTensor<
+    f32,
+    Chips,
+    m![R % ({ Symbol<TileRows<W, VECTORS>> }) / ({ Symbol<Lines<W, VECTORS>> })],
+    m![R % ({ Symbol<Lines<W, VECTORS>> }) / 8 # 256],
+    m![R % 8],
+>;
+
+impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, const P: usize, Chips: M, T>
+    Op<&HbmTensor<D, Chips, m![R, Width]>>
+    for Quantized<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>, P>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = QuantizedRows<R, Width, P, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<D, Chips, m![R, Width]>,
+    ) -> Self::Output {
+        type Tr<W> = Symbol<TileRows<W, VECTORS>>;
+        type Kc<W, const P: usize> = Symbol<KChunk<W, P>>;
+
+        const {
+            assert!(TileRows::<Width, VECTORS>::SIZE == 128);
+            assert!(R::SIZE.is_multiple_of(128));
+            assert!(Width::SIZE.is_multiple_of(P));
+            assert!(P.is_multiple_of(TileParts::<Width, VECTORS>::SIZE));
+            assert!(256usize.is_multiple_of(P));
+            assert!(KChunk::<Width, P>::SIZE.is_multiple_of(8));
+        }
+
+        let tiles = R::SIZE / 128;
+        let weight =
+            super::tile_feature::<R, Width, VECTORS, Chips>(device, self.0.weight.tensor());
+        let mut codes: HbmTensor<
+            f8e4m3,
+            Chips,
+            m![R / 128, Width / ({ Kc<Width, P> }), R % 128, Width % ({ Kc<Width, P> })],
+        > = HbmTensor::new();
+        let mut scales: HbmTensor<f32, Chips, m![R]> = HbmTensor::new();
+
+        let load =
+            |device: &mut Device, at: usize, tile: &mut Tile<D, R, Width, VECTORS, Chips>| {
+                input
+                    .view()
+                    .tile::<m![R / ({ Tr<Width> })], 1, m![
+                        R / ({ Tr<Width> }) = 1 # (R / ({ Tr<Width> })),
+                        R % ({ Tr<Width> }),
+                        Width
+                    ]>(at)
+                    .to_dm_view(&mut device.tdma, tile.view_mut());
+            };
+        let mut store = |device: &mut Device,
+                         staged: &QuantStagedDm<R, Width, P, Chips>,
+                         packed_scales: &QuantScaleDm<R, Width, Chips>,
+                         at: usize| {
+            staged.view().to_hbm_view(
+                &mut device.tdma,
+                codes.view_mut().tile::<m![R / 128], 1, m![
+                    R / 128 = 1 #{!} (R / 128),
+                    Width / ({ Kc<Width, P> }),
+                    R % 128,
+                    Width % ({ Kc<Width, P> })
+                ]>(at),
+            );
+            packed_scales.view().to_hbm_view(
+                &mut device.tdma,
+                scales
+                    .view_mut()
+                    .tile::<m![R / 128], 1, m![R / 128 = 1 #{!} (R / 128), R % 128]>(at),
+            );
+        };
+
+        let (mut first, mut second): (
+            Tile<D, R, Width, VECTORS, Chips>,
+            Tile<D, R, Width, VECTORS, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        let (mut staged_a, mut staged_b): (
+            QuantStagedDm<R, Width, P, Chips>,
+            QuantStagedDm<R, Width, P, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        let (mut scales_a, mut scales_b): (
+            QuantScaleDm<R, Width, Chips>,
+            QuantScaleDm<R, Width, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        load(&mut *device, 0, &mut first);
+        if const { R::SIZE / 128 == 1 } {
+            quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
+                &mut *device,
+                &first,
+                &weight,
+                &mut staged_a,
+                &mut scales_a,
+            );
+            store(&mut *device, &staged_a, &scales_a, 0);
+        } else {
+            load(&mut *device, 1, &mut second);
+            for pair in 0..tiles / 2 {
+                let at = 2 * pair;
+                quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
+                    &mut *device,
+                    &first,
+                    &weight,
+                    &mut staged_a,
+                    &mut scales_a,
+                );
+                load(&mut *device, (at + 2).min(tiles - 1), &mut first);
+                store(&mut *device, &staged_a, &scales_a, at);
+                quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
+                    &mut *device,
+                    &second,
+                    &weight,
+                    &mut staged_b,
+                    &mut scales_b,
+                );
+                load(&mut *device, (at + 3).min(tiles - 1), &mut second);
+                store(&mut *device, &staged_b, &scales_b, at + 1);
+            }
+            if const { (R::SIZE / 128) % 2 == 1 } {
+                quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
+                    &mut *device,
+                    &first,
+                    &weight,
+                    &mut staged_a,
+                    &mut scales_a,
+                );
+                store(&mut *device, &staged_a, &scales_a, tiles - 1);
+            }
+        }
+        QuantizedRows { codes, scales }
+    }
+}
+
 /// Typed RMS contract with runtime epsilon, FP32 statistics and source-dtype output.
 #[derive(DeviceSend)]
 pub struct Rms<Weight, Epsilon> {
@@ -886,6 +1043,160 @@ where
         .to_vrf();
     Scale::<SpreadLanes<Width, m![Rows]>>::of(&mut device.main, input.view(), &inverse, gain)
         .commit()
+}
+
+pub(crate) fn quantize_f32_tile<
+    D: MaterializableScalar + FetchCast<f32>,
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+>(
+    device: &mut Device,
+    rows: &Tile<D, R, Width, VECTORS, Chips>,
+    weight: &VrfTensor<
+        f32,
+        Chips,
+        m![R % ({ Symbol<TileRows<Width, VECTORS>> }) / ({ Symbol<Lines<Width, VECTORS>> })],
+        m![
+            R % ({ Symbol<Lines<Width, VECTORS>> }),
+            Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))
+        ],
+        TilePart<Width, VECTORS>,
+    >,
+    staged: &mut QuantStagedDm<R, Width, P, Chips>,
+    packed_scales: &mut QuantScaleDm<R, Width, Chips>,
+) {
+    type Tp<W> = Symbol<TileParts<W, VECTORS>>;
+    type Ln<W> = Symbol<Lines<W, VECTORS>>;
+    type Tr<W> = Symbol<TileRows<W, VECTORS>>;
+    let mean: DmTensor<
+        f32,
+        Chips,
+        m![R % ({ Tr<Width> }) / ({ Ln<Width> })],
+        m![R % ({ Ln<Width> }), { Tp<Width> }],
+        m![1 # 8],
+    > = Squares::<
+        TileLanes<Width>,
+        Width,
+        m![1],
+        m![Width / (Width / ({ Tp<Width> }))],
+        EPSILON,
+    >::of(&mut device.main, rows.view())
+    .vector_inter_slice_reduce::<m![R % ({ Ln<Width> }), { Tp<Width> }], m![1]>(
+        InterSliceReduceOpF32::Add,
+    )
+    .vector_final()
+    .commit_trim::<m![1 # 8]>()
+    .commit();
+    // SAFETY: every slice of a row holds the same statistic.
+    let mean: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> = unsafe { mean.reshape() };
+    let inverse = Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+        .to_vrf::<m![1 # 8]>();
+    let norm_f32: Tile<f32, R, Width, VECTORS, Chips> = device
+        .main
+        .begin(rows.view())
+        .fetch::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<
+            m![{ TilePart<Width, VECTORS> } / 8, Width % 8 / 4 % 2],
+            m![Width % 4],
+        >()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), weight)
+        .vector_widen_concat::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+        .vector_final()
+        .commit_trim::<m![Width % 8]>()
+        .commit();
+    let row_scale: DmTensor<
+        f32,
+        Chips,
+        m![R % ({ Tr<Width> }) / ({ Ln<Width> })],
+        m![R % ({ Ln<Width> }), { Tp<Width> }],
+        m![1 # 8],
+    > = device
+        .main
+        .begin(norm_f32.view())
+        .fetch::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+        .collect::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
+        .vector_narrow_split::<
+            m![{ TilePart<Width, VECTORS> } / 8, Width % 8 / 4 % 2],
+            m![Width % 4],
+        >()
+        .vector_intra_slice_reduce::<Width, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_fp_div(448.0_f32)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
+        .vector_inter_slice_reduce::<m![R % ({ Ln<Width> }), { Tp<Width> }], m![1]>(
+            InterSliceReduceOpF32::Max,
+        )
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    // SAFETY: every slice of a row holds the same FP8 row scale.
+    let row_scale_tile: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> =
+        unsafe { row_scale.reshape() };
+    let scale_vrf: VrfTensor<
+        f32,
+        Chips,
+        m![R % ({ Tr<Width> }) / ({ Ln<Width> })],
+        m![R % ({ Ln<Width> }), Width / (Width / ({ Tp<Width> }))],
+        m![1 # 8],
+    > = device
+        .sub
+        .begin(row_scale_tile.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+    let q_tile: Tile<f8e4m3, R, Width, VECTORS, Chips> = device
+        .main
+        .begin(norm_f32.view())
+        .fetch::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+        .collect::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<
+            m![{ TilePart<Width, VECTORS> } / 8, Width % 8 / 4 % 2],
+            m![Width % 4],
+        >()
+        .vector_fp_div(&scale_vrf)
+        .vector_widen_concat::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+        .vector_final()
+        .cast::<f8e4m3, m![Width % 8 # 32]>()
+        .commit_trim::<m![Width % 8]>()
+        .commit();
+    q_tile
+        .view()
+        .to_dm_view(&mut device.tdma, staged.view_mut());
+    let mut gathered: DmTensor<
+        f32,
+        Chips,
+        m![R % ({ Tr<Width> }) / ({ Ln<Width> })],
+        m![R % ({ Ln<Width> }) / 8 # 256],
+        m![R % 8, 1 # 8],
+    > = DmTensor::new();
+    row_scale_tile
+        .view()
+        .slice_tile::<m![Width / (Width / ({ Tp<Width> }))], 1, m![
+            R % ({ Ln<Width> }),
+            Width / (Width / ({ Tp<Width> })) = 1 # (Width / (Width / ({ Tp<Width> })))
+        ]>(0)
+        .to_dm_view(&mut device.tdma, gathered.view_mut());
+    device
+        .main
+        .begin(gathered.view())
+        .fetch::<m![R % 8], m![1 # 8]>()
+        .collect::<m![R % 8], m![1 # 8]>()
+        .transpose::<m![R % 8 / 2], m![R % 2 # 8]>()
+        .commit_trim::<m![R % 2]>()
+        .commit_view(packed_scales.view_mut());
 }
 
 #[cfg(test)]

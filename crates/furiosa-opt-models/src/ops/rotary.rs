@@ -16,7 +16,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::ops::attention::full::heads::tiles;
-use crate::ops::linear::Groups;
+use crate::ops::linear::{ColumnSlice, Groups};
 
 use crate::ops::attention::{RowGroups, TileGroups};
 use crate::ops::vector::Zip;
@@ -1439,6 +1439,41 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Rotary<Head, Rotate
         } else {
             dim - rotated - rest + half + pair
         }
+    }
+}
+
+impl<
+    'q,
+    Head: AxisName,
+    Width: AxisName,
+    Total: AxisName,
+    R: AxisName,
+    Chips: M,
+    const OFFSET: usize,
+    const COUNT: usize,
+>
+    crate::Op<(
+        &'q HbmTensor<bf16, Chips, m![R, Total]>,
+        &Rotation<Head, Chips, R>,
+    )> for ColumnSlice<Rotary<Head, Head, bf16, Chips>, Width, OFFSET, COUNT>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, rotation): (
+            &'q HbmTensor<bf16, Chips, m![R, Total]>,
+            &Rotation<Head, Chips, R>,
+        ),
+    ) -> Self::Output {
+        let mut output: HbmTensor<bf16, Chips, m![R, Width]> = HbmTensor::new();
+        tiles::Strips::<R, Width, Head, _, Chips, tiles::Rows<Width, Head>>(
+            PhantomData,
+            Rotate { rotation },
+        )
+        .forward_column_slice::<Total, OFFSET, COUNT>(device, input, &mut output);
+        output
     }
 }
 
