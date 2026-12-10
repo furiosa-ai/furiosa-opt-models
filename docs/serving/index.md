@@ -12,6 +12,13 @@ For video with stereo audio through vLLM-Omni, see [MiniMax H3](minimax-h3.md).
 This table describes decoder and pooling servers.
 For text-to-video with stereo audio, see the separately validated [MiniMax H3 vLLM-Omni profile](minimax-h3.md).
 
+Speculative algorithm names and selection follow each framework's API; adapters translate common
+draft-model execution to the engine. We do not add algorithms just to equalize feature lists: vLLM
+0.31.0 has an optional Arctic-backed suffix proposer, while SGLang 0.5.22 has no built-in
+`SUFFIX` algorithm, though it lets plugins register custom algorithms. This adapter does not add a
+suffix proposer. Neither framework exposes physical chip selection for its draft worker, so
+chip-level placement is a plugin extension for both; target placement remains the default.
+
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
 | Text generation | <span class="support support-yes">Supported</span> (greedy decoding) | <span class="support support-yes">Supported</span> (greedy decoding) | [Quickstart](../getting-started/quickstart.md#serve-over-http) |
@@ -25,7 +32,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Prompt embeddings | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Custom logits processors | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Watermarking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Speculative decoding (ngram, suffix, draft model) | <span class="support support-yes">Supported</span> (`ngram`, `suffix`, draft model) | <span class="support support-yes">Supported</span> (`NGRAM`, `STANDALONE` draft model; no built-in `SUFFIX`) | [ngram or suffix](#speculate-with-ngram-or-suffix-decoding), [draft model](#speculate-with-a-draft-model) |
+| Speculative decoding (ngram, suffix, draft model) | <span class="support support-yes">Supported</span> (`ngram`, `suffix`, draft model; draft work overlaps independent target verification on disjoint placement) | <span class="support support-yes">Supported</span> (`NGRAM`, `STANDALONE` draft model; overlap with independent target verification on disjoint placement; no built-in `SUFFIX`) | [ngram or suffix](#speculate-with-ngram-or-suffix-decoding), [draft model](#speculate-with-a-draft-model) |
 | Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting) | <span class="support support-yes">Supported</span> (parallel drafting; no EAGLE, MTP, Medusa or MLP yet) | <span class="support support-yes">Supported</span> (parallel mask drafts through STANDALONE; no EAGLE, MTP, Medusa or MLP yet) | [parallel drafting](#speculate-with-a-draft-model) |
 | Automatic prefix caching | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reuse cached prefixes](#reuse-cached-prefixes) |
 | FP8 KV cache | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |

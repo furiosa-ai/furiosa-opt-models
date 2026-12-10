@@ -1,14 +1,16 @@
-"""Serve SGLang's synchronous speculative schedule with one chain of drafts a request.
+"""Serve SGLang's speculative schedule with one chain of drafts a request.
 
 - A proposer drafts each decoding request: a `Corpus` from the requests' own n-grams, a `Draft`
   from a draft model.
-- The worker verifies every request's last token and drafts in one engine call, whose rows
-  return the target's greedy tokens, and commits the matching drafts and the target's next token.
+- The worker verifies each request's last token and ready drafts, and commits the matching drafts
+  and the target's next token.
+- A disjoint draft device can prepare a completed request's next drafts while later target calls
+  verify other requests.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, final, overload
 
@@ -21,7 +23,9 @@ from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from typing_extensions import override
 
 from furiosa_opt_engine.batch import Batch
+from furiosa_opt_engine.speculative import DraftRequest
 from furiosa_opt_sglang.generation import Sampled, integers, sequence
+from furiosa_opt_sglang.speculative.standalone import Draft
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -34,7 +38,6 @@ if TYPE_CHECKING:
 
     from furiosa_opt_sglang import worker
     from furiosa_opt_sglang.speculative.ngram import Corpus
-    from furiosa_opt_sglang.speculative.standalone import Draft
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +45,7 @@ class Speculative:
     """A proposer and the dimensions of the target's verification calls."""
 
     block: int
+    rows: int
     proposer: Corpus | Draft
     # How many tokens a verification holds a request: its last token and the drafts after it.
     width: int
@@ -77,6 +81,26 @@ class _Tokens(Sequence[int]):
 
 
 @dataclass(frozen=True, slots=True)
+class _BlockIds(Sequence[int]):
+    """A live page-table view; the session snapshots the initial list and later appended pages."""
+
+    slots: torch.Tensor
+    block: int
+
+    def __len__(self) -> int:
+        return len(self.slots)
+
+    def __getitem__(self, position: int, /) -> int:
+        index = position + len(self) if position < 0 else position
+        if not 0 <= index < len(self):
+            raise IndexError("page-table position out of range")
+        return int(self.slots[index]) // self.block
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(integers(self.slots // self.block))
+
+
+@dataclass(frozen=True, slots=True)
 class Decoding:
     """A decoding request as a proposer reads it, with a live token view through its call."""
 
@@ -86,14 +110,14 @@ class Decoding:
     # The most drafts the request's context leaves room for.
     drafts: int
     # The request's cache blocks up to its last draft.
-    blocks: tuple[int, ...]
+    blocks: Sequence[int]
 
     @property
     def cached(self) -> int:
         return len(self.tokens) - 1
 
     @classmethod
-    def parse(cls, request: Req, cached: int, room: int, blocks: tuple[int, ...]) -> Decoding:
+    def parse(cls, request: Req, cached: int, room: int, blocks: Sequence[int]) -> Decoding:
         """`request`, of which SGLang caches `cached` tokens, with `room` positions from its last
         token on in `blocks`."""
         tokens = _Tokens(request.origin_input_ids, request.output_ids)
@@ -151,8 +175,8 @@ class Worker(BaseSpecWorker):
 
         match batch.forward_mode:
             case ForwardMode.EXTEND:
-                # A prompt step commits the target's one next token a request; a request that
-                # prefills again lost the cache its proposer kept.
+                # EXTEND may rebuild a request's token and page-table prefixes, so invalidate its
+                # draft state before SGLang's target worker can rewrite either.
                 speculative.proposer.forget({request.rid for request in batch.reqs})
                 result = self.target_worker.forward_batch_generation(batch)
                 if isinstance(result, Sampled):
@@ -172,7 +196,7 @@ class Worker(BaseSpecWorker):
                     room = min(width, context - start)
                     # A block's first slot names the block.
                     slots = self.pool.req_to_token[request.kv.req_pool_idx, : start + room : block]
-                    return Decoding.parse(request, start, room, tuple(integers(slots // block)))
+                    return Decoding.parse(request, start, room, _BlockIds(slots, block))
 
                 decodings = tuple(
                     decoding(request, start)
@@ -185,16 +209,7 @@ class Worker(BaseSpecWorker):
                     )
                 )
                 predicted: list[list[int | None]] = [[None] * len(chain) for chain in chains]
-                # A verification reads its tokens back to the host; no row keeps a device-selected
-                # one.
-                runner.selected.clear()
-                for rows, output in sequence.forward(
-                    runner, batch, Batch(chains, tuple(cached)), every=True, feed={}
-                ):
-                    for (request, offset), token in zip(
-                        rows, output.to_host().numpy()[: len(rows)], strict=True
-                    ):
-                        predicted[request][offset] = int(token)
+                committed_rows: list[tuple[int, ...] | None] = [None] * len(chains)
 
                 def commit(
                     chain: tuple[int, ...], targets: Sequence[int | None]
@@ -215,9 +230,54 @@ class Worker(BaseSpecWorker):
                     )
                     return tokens[: kept + 1]
 
-                committed = tuple(
-                    commit(chain, targets) for chain, targets in zip(chains, predicted, strict=True)
-                )
+                # A verification reads its tokens back to the host; no row keeps a device-selected
+                # one.
+                runner.selected.clear()
+                ready: list[DraftRequest[str]] = []
+                planned_calls = sequence.call_starts(tuple(map(len, chains)), speculative.rows)
+                for call_index, (rows, output) in enumerate(
+                    sequence.forward(
+                        runner, batch, Batch(chains, tuple(cached)), every=True, feed={}
+                    )
+                ):
+                    for (request, offset), token in zip(
+                        rows, output.to_host().numpy()[: len(rows)], strict=True
+                    ):
+                        predicted[request][offset] = int(token)
+                    for request in dict.fromkeys(request for request, _ in rows):
+                        if committed_rows[request] is not None or any(
+                            token is None for token in predicted[request]
+                        ):
+                            continue
+                        accepted = commit(chains[request], predicted[request])
+                        committed_rows[request] = accepted
+                        proposer = speculative.proposer
+                        if isinstance(proposer, Draft) and proposer.disjoint:
+                            decoding = decodings[request]
+                            next_start = cached[request] + len(accepted)
+                            next_room = min(width, context - next_start)
+                            next_drafts = max(0, next_room - 1)
+                            if next_drafts:
+                                ready.append(
+                                    DraftRequest(
+                                        decoding.rid,
+                                        decoding.tokens,
+                                        decoding.cached,
+                                        (decoding.blocks,),
+                                        next_drafts,
+                                    ).with_accepted(accepted)
+                                )
+                    if ready and call_index + 1 < len(planned_calls):
+                        proposer = speculative.proposer
+                        if isinstance(proposer, Draft):
+                            proposer.prefetch(ready)
+                        ready.clear()
+
+                if any(tokens is None for tokens in committed_rows):
+                    raise RuntimeError("the engine returned no complete request verification")
+                committed = tuple(tokens for tokens in committed_rows if tokens is not None)
+                if isinstance(speculative.proposer, Draft):
+                    speculative.proposer.synchronize()
                 new_seq_lens = batch.seq_lens + torch.tensor([len(tokens) for tokens in committed])
                 packed = pack(committed)
                 result = GenerationBatchResult(
