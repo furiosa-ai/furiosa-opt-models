@@ -127,6 +127,7 @@ class Plan:
     cache lacks, then `drafts` tokens."""
 
     req_id: str
+    slot: int
     blocks: list[int]
     start: int
     end: int
@@ -156,14 +157,15 @@ class Drafting:
             if not tokens or not count:
                 continue
             req_id = batch.req_ids[index]
+            slot = batch.req_id_to_index[req_id]
             blocks = self.requests[req_id].block_ids[0]
-            end = int(batch.num_tokens_no_spec[index])
+            end = int(batch.num_tokens_no_spec[slot])
             # vLLM's blocks hold the known tokens and a slot per draft, but end at max_model_len.
             room = min(len(blocks) * self.drafter.pool.block, model.window)
             assert end <= room, "the target's blocks hold every known token"
             # The final known token may replace a rejected draft, so it is always appended again.
             start = min(self.cached.get(req_id, 0), end - 1)
-            plans[index] = Plan(req_id, blocks, start, end, min(count, room - end + 1))
+            plans[index] = Plan(req_id, slot, blocks, start, end, min(count, room - end + 1))
         drafts = self.append(batch, plans)
         # Draft each later position from the previous draft, in calls of at most `rows` requests.
         for step in range(1, max((plan.drafts for plan in plans.values()), default=0)):
@@ -210,7 +212,10 @@ class Drafting:
             call = Call[int].plan(chunk, every=False)
             ids = engine.HostTensor.from_dlpack(
                 operand(
-                    [int(batch.token_ids_cpu[row.sequence, row.position]) for row in chunk],
+                    [
+                        int(batch.token_ids_cpu[plans[row.sequence].slot, row.position])
+                        for row in chunk
+                    ],
                     self.drafter.vocabulary,
                 )
             ).to_hbm(self.drafter.device)

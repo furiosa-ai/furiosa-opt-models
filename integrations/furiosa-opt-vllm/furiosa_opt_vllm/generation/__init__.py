@@ -8,25 +8,29 @@ its drafts and proposing the next ones take them on the host.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, assert_never, final
+from itertools import accumulate
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, assert_never, cast, final
 
 import torch
 from typing_extensions import override
 from vllm.sampling_params import SamplingType
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsTensors, ModelRunnerOutput
+from vllm.v1.worker.cpu.logprob import compute_token_logprobs, compute_topk_scores
+from vllm.v1.worker.cpu.structured_outputs import CPUStructuredOutputsWorker
 
 from furiosa_opt_vllm.device import read
 from furiosa_opt_vllm.replay import Replay
 from furiosa_opt_vllm.runner import Argmax, Logits, Runner, Tokens
-from furiosa_opt_vllm.sampling import compute_logprobs, gather_logprobs
 from furiosa_opt_vllm.selection import Sampling, Speculation
 
 if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.outputs import KVConnectorOutput, LogprobsLists, SamplingMaskLists
+    from vllm.v1.worker.cpu.input_batch import InputBatch as CPUInputBatch
 
     import furiosa_opt_engine as engine
     from furiosa_opt_vllm.states import CachedRequestState
@@ -183,42 +187,6 @@ def sample(
     return output
 
 
-def _mask_grammar(
-    grammar_output: GrammarOutput,
-    req_ids: Sequence[str],
-    row_counts: Sequence[int],
-    logits: torch.Tensor,
-) -> None:
-    grammar_req_ids = grammar_output.structured_output_request_ids
-    if not grammar_req_ids:
-        return
-    bitmask = grammar_output.grammar_bitmask
-    mask_stride = bitmask.shape[0] // len(grammar_req_ids)
-    starts = [0]
-    for count in row_counts:
-        starts.append(starts[-1] + count)
-    req_to_idx = {req_id: i for i, req_id in enumerate(req_ids)}
-    logit_rows: list[int] = []
-    mask_rows: list[int] = []
-    for g_idx, req_id in enumerate(grammar_req_ids):
-        batch_idx = req_to_idx.get(req_id)
-        if batch_idx is None:
-            continue
-        start = starts[batch_idx]
-        for pos in range(min(mask_stride, row_counts[batch_idx])):
-            logit_rows.append(start + pos)
-            mask_rows.append(g_idx * mask_stride + pos)
-    if not logit_rows:
-        return
-    packed = torch.from_numpy(bitmask[mask_rows]).to(logits.device)
-    token_ids = torch.arange(logits.shape[1], dtype=torch.int64, device=logits.device)
-    allowed = ((packed[:, token_ids // 32] >> (token_ids % 32)) & 1).bool()
-    rows_t = torch.tensor(logit_rows, dtype=torch.int64, device=logits.device)
-    masked = logits.index_select(0, rows_t)
-    _ = masked.masked_fill_(~allowed, -torch.inf)
-    _ = logits.index_copy_(0, rows_t, masked)
-
-
 def draw(
     runner: Runner,
     values: Mapping[str, list[torch.Tensor]],
@@ -238,14 +206,18 @@ def draw(
     scores = [values.get(req_id) or [torch.zeros(vocab)] for req_id in ids]
     row_counts = [len(rows) for rows in scores]
     logits = torch.stack([row for rows in scores for row in rows])
-    if grammar_output is not None:
-        _mask_grammar(grammar_output, ids, row_counts, logits)
-    # Preserve each seeded request's random stream when the sampler draws for idle rows.
-    saved = {i: generator.get_state() for i, generator in runner.input_batch.generators.items()}
-    for i, state in saved.items():
-        if ids[i] in values:
-            position = len(runner.requests[ids[i]].output_token_ids)
-            runner.draws.setdefault(ids[i], {})[position] = state
+    if grammar_output is not None and grammar_output.structured_output_request_ids:
+        grammar_req_ids = grammar_output.structured_output_request_ids
+        cu_num_logits = torch.tensor([0, *accumulate(row_counts)], dtype=torch.int32)
+        mask_stride = int(grammar_output.grammar_bitmask.shape[0]) // len(grammar_req_ids)
+        worker = CPUStructuredOutputsWorker(
+            logits.shape[0], logits.shape[1], logits.device, mask_stride
+        )
+        view = cast(
+            "CPUInputBatch",
+            cast("object", SimpleNamespace(req_ids=ids, cu_num_logits=cu_num_logits)),
+        )
+        worker.apply_grammar_bitmask(logits, view, grammar_req_ids, grammar_output.grammar_bitmask)
     match runner.selection:
         case Sampling() as sampling:
             replay = Replay.of(
@@ -260,9 +232,6 @@ def draw(
             masks = None
         case _:
             assert_never(runner.selection)
-    for i, state in saved.items():
-        if ids[i] not in values:
-            _ = runner.input_batch.generators[i].set_state(state)
     return (
         {req_id: tokens for req_id, tokens in zip(ids, drawn, strict=True) if req_id in values},
         logprobs,
@@ -288,19 +257,27 @@ def record(
     # Prompt rows skip the sampler's processing, so a processed mode reports a raw one's scores.
     match mode:
         case "raw_logits" | "processed_logits":
-            values = scores.float()
+            logits_mode = True
         case "raw_logprobs" | "processed_logprobs":
-            values = compute_logprobs(scores)
+            logits_mode = False
         case _:
             assert_never(mode)
     if (prompt := request.in_progress_prompt_logprobs_cpu) is not None:
         target = torch.tensor([request.get_token_id(position + 1)], dtype=torch.long)
-        part = gather_logprobs(values, prompt.logprobs.shape[1] - 1, target)
+        part = compute_topk_scores(
+            scores, prompt.logprobs.shape[1] - 1, target, logits_mode=logits_mode
+        )
         _ = prompt.logprob_token_ids[position : position + 1].copy_(part.logprob_token_ids)
         _ = prompt.logprobs[position : position + 1].copy_(part.logprobs)
         _ = prompt.selected_token_ranks[position : position + 1].copy_(part.selected_token_ranks)
     if (asked := runner.prompt_scores.get(request.req_id)) is not None:
-        asked.record(position, values[0])
+        if position >= asked.start:
+            vals = (
+                scores.float()[0, asked.token_ids]
+                if logits_mode
+                else compute_token_logprobs(scores, asked.token_ids[None])[0]
+            )
+            _ = asked.values[position - asked.start].copy_(vals)
 
 
 def device_argmax(
