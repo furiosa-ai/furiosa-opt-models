@@ -39,6 +39,7 @@ from furiosa_opt_scheduler.machine import (
     fifo_laws as fl,
     kernel_laws as kl,
     laws,
+    redistribute_laws as xdlaws,
     routing_laws as rlaws,
     tile_laws as tl,
     vpu_laws as vl,
@@ -475,6 +476,94 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).total_us
             ),
         )
+    if law == "dm_cross_pe_redistribute":
+        return eval_interval(
+            m,
+            lambda x: (
+                xdlaws.dm_cross_pe_redistribute_us(
+                    x,
+                    int(params["src_bytes"]),
+                    int(params["fanout"]),
+                    int(params["k_slices"]),
+                    int(params["run_bytes"]),
+                    clusters=int(params.get("clusters", 2)),
+                    static_us=float(params.get("static_us", 0.0)),
+                ).latency_us
+            ),
+        )
+    if law == "hbm_multicast_load":
+        return eval_interval(
+            m,
+            lambda x: xdlaws.hbm_multicast_load_us(
+                x,
+                int(params["src_bytes"]),
+                int(params["fanout"]),
+                clusters=int(params.get("clusters", 2)),
+                static_us=float(params.get("static_us", 0.0)),
+            ),
+        )
+    if law == "sram_to_sram_main_contention":
+        return eval_interval(
+            m,
+            lambda x: (
+                xdlaws.sram_to_sram_main_contention_us(
+                    x,
+                    float(params["isolated_main_us"]),
+                    float(params["sram_transfer_us"]),
+                    slice_tile_offset=int(params.get("slice_tile_offset", 0)),
+                    bounce_tensor_us=float(params.get("bounce_tensor_us", 4.97)),
+                ).stretched_main_us
+            ),
+        )
+    if law == "listed_gather_backpressure":
+        return eval_interval(
+            m,
+            lambda x: (
+                xdlaws.listed_gather_backpressure_us(
+                    x,
+                    float(params["base_cp_hold_us"]),
+                    float(params.get("queued_tdma_ahead_us", 0.0)),
+                ).cp_hold_us
+            ),
+        )
+    if law == "w8a8_fp8_rowtile_main":
+        return eval_interval(
+            m,
+            lambda x: (
+                xdlaws.w8a8_fp8_rowtile_main_us(
+                    x,
+                    int(params["rows"]),
+                    int(params["k"]),
+                    int(params["n"]),
+                    static_us=float(params.get("static_us", 0.0)),
+                    quant_overhead_us=float(params.get("quant_overhead_us", 0.0)),
+                    pass0_weight_dma_us=float(params.get("pass0_weight_dma_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "softmax_topk_router":
+        return eval_interval(
+            m,
+            lambda x: xdlaws.softmax_topk_router_us(
+                x,
+                int(params["rows"]),
+                int(params["experts"]),
+                int(params["top_k"]),
+                hidden=int(params.get("hidden", 2048)),
+                chips=int(params.get("chips", 2)),
+            ),
+        )
+    if law == "pcie_allreduce_algorithm":
+        alg = "rs_ag" if str(params["algorithm"]) == "rs_ag" else "recursive_doubling"
+        return eval_interval(
+            m,
+            lambda x: laws.pcie_allreduce_algorithm_us(
+                x,
+                int(params["wire_bytes_per_chip"]),
+                algorithm=alg,
+                chips=int(params.get("chips", 2)),
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -774,7 +863,119 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         return eval_interval(m, lambda x: _eval_grouped_bcast2c_layer_window(x, params))
     if law == "hybrid_dynamic_dispatch_window":
         return eval_interval(m, lambda x: _eval_hybrid_dynamic_dispatch_window(x, params))
+    if law == "attn_tiled_gather_drain_window":
+        return eval_interval(m, lambda x: _eval_attn_tiled_gather_drain_window(x, params))
+    if law == "tp2_skeleton_burstdm_rs_ag":
+        return eval_interval(m, lambda x: _eval_tp2_skeleton_burstdm_rs_ag(x, params))
+    if law == "stacked_moe_active_window":
+        return eval_interval(m, lambda x: _eval_stacked_moe_active_window(x, params))
+    if law == "w8a8_rowtile_9op_block":
+        return eval_interval(m, lambda x: _eval_w8a8_rowtile_9op_block(x, params))
     raise AssertionError(f"unknown window law: {law}")
+
+
+def _eval_attn_tiled_gather_drain_window(x: Machine, params: Mapping[str, Any]) -> float:
+    d_sc = 1.005 / x.gather_tbps
+    mode = str(params["mode"])
+    layers = int(params.get("layers", 20))
+    base_us = float(params["base_us"])
+    if mode == "sram2sram":
+        t_sram = xdlaws.dm_cross_pe_redistribute_us(x, 4_194_304, 1, 64, 128).latency_us
+        ct = xdlaws.sram_to_sram_main_contention_us(x, 4.42, t_sram, slice_tile_offset=1)
+        hbm = xdlaws.hbm_multicast_load_us(x, 4_194_304, 1)
+        per_l = (
+            6.0 * (ct.wall_us - hbm) + float(params.get("ctrl_overhead_per_layer_us", 71.5)) * d_sc
+        )
+        return base_us * d_sc + layers * per_l
+    if mode == "reordered":
+        return xdlaws.listed_gather_backpressure_us(
+            x, 12.0, 0.0, tiles=1, layers=layers, base_us=base_us
+        ).total_us
+    return xdlaws.listed_gather_backpressure_us(
+        x,
+        12.0,
+        float(params.get("queued_tdma_ahead_us", 3.83)),
+        branch_exit_store_drain_us=float(params.get("branch_exit_store_drain_us", 20.5)),
+        hoisted_dm_alloc_loss_us=float(params.get("hoisted_dm_alloc_loss_us", 35.7)),
+        tiles=int(params.get("tiles", 4)),
+        layers=layers,
+        base_us=base_us - 36.0 * layers,
+    ).total_us
+
+
+def _eval_tp2_skeleton_burstdm_rs_ag(x: Machine, params: Mapping[str, Any]) -> float:
+    d_sc = 1.005 / x.gather_tbps
+    base = float(params.get("base_us", 180.95)) * d_sc
+    if bool(params.get("burstdm_rs_ag", True)):
+        ar = laws.pcie_allreduce_algorithm_us(x, 1_048_576, algorithm="rs_ag", chips=2)
+        st = rlaws.burstdm_hbm_store_us(x, 262_144, 256, dm_stage_us=1.74)
+        return base + ar + st
+    ar = laws.pcie_allreduce_algorithm_us(x, 2_097_152, algorithm="recursive_doubling", chips=2)
+    st = laws.strided_sram_to_dram_store(x, 262_144, 64, active_slices=256)
+    return base + ar + st
+
+
+def _eval_stacked_moe_active_window(x: Machine, params: Mapping[str, Any]) -> float:
+    r_us = xdlaws.softmax_topk_router_us(
+        x,
+        int(params.get("rows", 256)),
+        int(params.get("experts", 256)),
+        int(params.get("top_k", 8)),
+        hidden=int(params.get("hidden", 2048)),
+        chips=int(params.get("chips", 2)),
+    )
+    return xdlaws.stacked_moe_active_window_us(
+        x,
+        int(params["active_experts"]),
+        int(params["waves"]),
+        float(params["per_expert_us"]),
+        router_us=r_us,
+        compaction_per_wave_us=float(params.get("compaction_per_wave_us", 409.30)),
+        aux_us=float(params.get("aux_us", 0.0)),
+    ).total_us
+
+
+def _eval_w8a8_rowtile_9op_block(x: Machine, params: Mapping[str, Any]) -> float:
+    mode = str(params["mode"])
+    if mode == "w8a16_halfburst":
+        return _eval_fp8_packets_overlap_block(x, {"overlapped": True, "aux_us": 157.0})
+    m_sc = (16_000_000.0 / 0.97) / x.macs_per_pe_us
+    d_sc = 1.005 / x.gather_tbps
+    q_m = xdlaws.w8a8_fp8_rowtile_main_us(x, 256, 5120, 3072).total_us
+    o_m = xdlaws.w8a8_fp8_rowtile_main_us(x, 256, 3072, 5120).total_us
+    gu_m = xdlaws.w8a8_fp8_rowtile_main_us(x, 256, 5120, 2176).total_us
+    q_wt = rlaws.packets_fp8_hbm_read_us(x, 15_728_640, 2560, aligned_256b=True)
+    gu_wt = rlaws.packets_fp8_hbm_read_us(x, 11_141_120, 2560, aligned_256b=True)
+    dn_wt = rlaws.packets_fp8_hbm_read_us(x, 11_141_120, 4352, aligned_256b=True)
+    if mode == "crosspe_dm_alltoall":
+        act = (
+            xdlaws.dm_cross_pe_redistribute_us(x, 2_621_440, 4, 64, 160).latency_us
+            + xdlaws.dm_cross_pe_redistribute_us(x, 1_572_864, 8, 32, 192).latency_us
+            + xdlaws.dm_cross_pe_redistribute_us(x, 4_456_448, 2, 128, 136).latency_us
+        )
+    else:
+        act = (
+            xdlaws.hbm_multicast_load_us(x, 2_621_440, 4)
+            + xdlaws.hbm_multicast_load_us(x, 1_572_864, 8)
+            + xdlaws.hbm_multicast_load_us(x, 4_456_448, 2)
+        )
+    kept_redist = xdlaws.dm_cross_pe_redistribute_us(x, 4_456_448, 1, 16, 272).latency_us
+    gu_commit = xdlaws.kept_dm_commit_us(
+        x,
+        8,
+        4.30,
+        kept_dm=(mode == "w8a8_keptdm"),
+        consumer_redist_us=kept_redist,
+        peeled_norm_save_us=7.4,
+    ).total_us
+    ar = (
+        2.0 * rlaws.pcie_hbm_broadcast_us(x, 1_310_720, chips=2)
+        + x.multi_chip_sync_us
+        + x.multi_chip_once_us
+    )
+    rs = rlaws.pcie_hbm_broadcast_us(x, 1_310_720, chips=2) + x.multi_chip_sync_us
+    body = (q_wt + q_m) + (q_wt + o_m) + (8.0 * gu_wt + gu_m) + (4.0 * dn_wt + 23.57 * m_sc)
+    return body + act + gu_commit + ar + rs + 133.1 * d_sc
 
 
 def _eval_cluster_prefix_lockstep(x: Machine, params: Mapping[str, Any]) -> float:
@@ -1500,6 +1701,38 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
         return _eval_grouped_bcast2c_layer_window(m, params)
     if law == "hybrid_dynamic_dispatch_window":
         return _eval_hybrid_dynamic_dispatch_window(m, params)
+    if law == "attn_tiled_gather_drain_window":
+        return _eval_attn_tiled_gather_drain_window(m, params)
+    if law == "tp2_skeleton_burstdm_rs_ag":
+        return _eval_tp2_skeleton_burstdm_rs_ag(m, params)
+    if law == "burstdm_vs_unaligned_store":
+        if bool(params.get("burstdm", True)):
+            return rlaws.burstdm_hbm_store_us(
+                m,
+                int(params["pass_bytes"]),
+                int(params["burst_bytes"]),
+                dm_stage_us=float(params.get("dm_stage_us", 0.0)),
+            )
+        return laws.strided_sram_to_dram_store(
+            m,
+            int(params["pass_bytes"]),
+            int(params["burst_bytes"]),
+            active_slices=int(params.get("active_slices", 128)),
+        )
+    if law == "hbm_multicast_vs_sram_redist":
+        if bool(params.get("use_hbm_multicast", True)):
+            return xdlaws.hbm_multicast_load_us(m, int(params["src_bytes"]), int(params["fanout"]))
+        return xdlaws.dm_cross_pe_redistribute_us(
+            m,
+            int(params["src_bytes"]),
+            int(params["fanout"]),
+            int(params["k_slices"]),
+            int(params["run_bytes"]),
+        ).latency_us
+    if law == "stacked_moe_active_window":
+        return _eval_stacked_moe_active_window(m, params)
+    if law == "w8a8_rowtile_9op_block":
+        return _eval_w8a8_rowtile_9op_block(m, params)
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -1679,12 +1912,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 70 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 49
+    assert len(spans) == 88 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 54
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 97
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 110
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 
