@@ -171,9 +171,7 @@ fn weights(
     }
     let dtype = view.dtype();
     if !matches!(dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) {
-        return Err(invalid(format!(
-            "stored as {dtype:?}, the leaf holds FP32 values"
-        )));
+        return Err(invalid(format!("stored as {dtype:?}, the leaf holds BF16")));
     }
     let src = view.data();
     let (src_row, dst_row) = (
@@ -181,48 +179,14 @@ fn weights(
         Hidden::SIZE * size_of::<bf16>(),
     );
     let mut parts: [Vec<u8>; 3] = core::array::from_fn(|_| vec![0; AttentionWidth::SIZE * dst_row]);
-    let write_row = |dst: &mut [u8], src: &[u8]| match dtype {
-        Dtype::BF16 => dst.copy_from_slice(src),
-        Dtype::F32 => {
-            for (out, &inp) in dst
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0)
-            {
-                *out = bf16::from_f32(f32::from_le_bytes(inp))
-                    .to_bits()
-                    .to_le_bytes();
-            }
-        }
-        Dtype::F16 => {
-            for (out, &inp) in dst
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<2>().0)
-            {
-                let value = half::f16::from_le_bytes(inp).to_f32();
-                *out = bf16::from_f32(value).to_bits().to_le_bytes();
-            }
-        }
-        _ => unreachable!("float dtype admitted above"),
-    };
     parts.par_iter_mut().enumerate().for_each(|(part, dst)| {
-        for head in 0..Heads::SIZE {
-            for d in 0..HeadWidth::SIZE {
-                let paired = if part == 2 {
-                    d
-                } else {
-                    Rotary::<HeadWidth, Rotated>::paired(d)
-                };
-                let from = (head * 3 + part) * HeadWidth::SIZE + d;
-                let to = head * HeadWidth::SIZE + paired;
-                write_row(
-                    &mut dst[to * dst_row..][..dst_row],
-                    &src[from * src_row..][..src_row],
-                );
-            }
+        for (from, to) in row_map(part) {
+            crate::load::tensor::convert(
+                &mut dst[to * dst_row..][..dst_row],
+                &src[from * src_row..][..src_row],
+                dtype,
+                Dtype::BF16,
+            );
         }
     });
     let wrap = |buf| {
@@ -238,25 +202,147 @@ fn biases(
 ) -> Result<[HostTensor<f32, BiasLayout>; 3], LoadError> {
     let bias = rounded(source, context, &[3 * AttentionWidth::SIZE])?;
     Ok(core::array::from_fn(|part| {
-        HostTensor::from_vec(split(&bias, part, 1))
+        HostTensor::from_vec(split(&bias, part))
     }))
 }
 
 /// Source row `(head * 3 + part) * 64 + d` becomes `head * 64 + paired(d)` for Q/K.
 /// Pairing places original `(d, d + 24)` across the halves of a 64-wide head; V stays unchanged.
-fn split(source: &[f32], part: usize, columns: usize) -> Vec<f32> {
-    let mut rows = vec![0.0; AttentionWidth::SIZE * columns];
-    for head in 0..Heads::SIZE {
-        for d in 0..HeadWidth::SIZE {
+fn row_map(part: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..Heads::SIZE).flat_map(move |head| {
+        (0..HeadWidth::SIZE).map(move |d| {
             let paired = if part == 2 {
                 d
             } else {
                 Rotary::<HeadWidth, Rotated>::paired(d)
             };
-            let from = ((head * 3 + part) * HeadWidth::SIZE + d) * columns;
-            let to = (head * HeadWidth::SIZE + paired) * columns;
-            rows[to..][..columns].copy_from_slice(&source[from..][..columns]);
-        }
+            (
+                (head * 3 + part) * HeadWidth::SIZE + d,
+                head * HeadWidth::SIZE + paired,
+            )
+        })
+    })
+}
+
+fn split(source: &[f32], part: usize) -> Vec<f32> {
+    let mut rows = vec![0.0; AttentionWidth::SIZE];
+    for (from, to) in row_map(part) {
+        rows[to] = source[from];
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// QKV weight loading pairs Q/K rotary dimensions, preserves V order, and rejects bad inputs.
+    #[test]
+    fn weights_split_rotary_pairs_and_refuse_invalid_inputs() {
+        let total_rows = 3 * AttentionWidth::SIZE;
+        let last = Hidden::SIZE - 1;
+        let row_values = |row: usize| -> [(usize, f32); 4] {
+            [
+                (0, (row & 0x3f) as f32 + 0.5),
+                (1, ((row >> 6) & 0x7f) as f32 - 64.0),
+                (2, 0.1_f32),
+                (last, 0.125 + ((row % 15) as f32) * 0.25),
+            ]
+        };
+        assert_ne!(Rotary::<HeadWidth, Rotated>::paired(1), 1);
+
+        for dtype in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+            let width = dtype.size();
+            let mut raw = vec![0_u8; total_rows * Hidden::SIZE * width];
+            for row in 0..total_rows {
+                for (col, value) in row_values(row) {
+                    let at = (row * Hidden::SIZE + col) * width;
+                    match dtype {
+                        Dtype::F32 => raw[at..][..4].copy_from_slice(&value.to_le_bytes()),
+                        Dtype::F16 => raw[at..][..2]
+                            .copy_from_slice(&half::f16::from_f32(value).to_le_bytes()),
+                        Dtype::BF16 => raw[at..][..2]
+                            .copy_from_slice(&half::bf16::from_f32(value).to_le_bytes()),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            let mut source = Checkpoint::default();
+            source
+                .insert("weight", dtype, &[total_rows, Hidden::SIZE], raw)
+                .unwrap();
+            let mut context = Context::new(None);
+            let parts = context
+                .checkpoint(&source, |cx| {
+                    cx.field("weight", "weight", |cx| weights(&source, cx))
+                })
+                .unwrap();
+            for (part, host) in parts.into_iter().enumerate() {
+                let actual = host.into_vec();
+                for head in 0..Heads::SIZE {
+                    for d in 0..HeadWidth::SIZE {
+                        let paired = if part == 2 {
+                            d
+                        } else {
+                            Rotary::<HeadWidth, Rotated>::paired(d)
+                        };
+                        let from = (head * 3 + part) * HeadWidth::SIZE + d;
+                        let to = head * HeadWidth::SIZE + paired;
+                        for (col, value) in row_values(from) {
+                            let expected = match dtype {
+                                Dtype::F16 => bf16::from_f32(half::f16::from_f32(value).to_f32()),
+                                _ => bf16::from_f32(value),
+                            };
+                            assert_eq!(
+                                actual[to * Hidden::SIZE + col].to_bits(),
+                                expected.to_bits()
+                            );
+                        }
+                        assert_eq!(actual[to * Hidden::SIZE + 3].to_bits(), 0);
+                    }
+                }
+            }
+        }
+
+        let mut bad_shape = Checkpoint::default();
+        bad_shape
+            .insert(
+                "weight",
+                Dtype::BF16,
+                &[AttentionWidth::SIZE, Hidden::SIZE],
+                vec![0; AttentionWidth::SIZE * Hidden::SIZE * 2],
+            )
+            .unwrap();
+        let mut context = Context::new(None);
+        let err = context
+            .checkpoint(&bad_shape, |cx| {
+                cx.field("weight", "weight", |cx| weights(&bad_shape, cx))
+            })
+            .unwrap_err();
+        assert!(matches!(err, LoadError::InvalidData { .. }), "{err:?}");
+
+        let mut bad_dtype = Checkpoint::default();
+        bad_dtype
+            .insert(
+                "weight",
+                Dtype::I32,
+                &[total_rows, Hidden::SIZE],
+                vec![0; total_rows * Hidden::SIZE * 4],
+            )
+            .unwrap();
+        let mut context = Context::new(None);
+        let err = context
+            .checkpoint(&bad_dtype, |cx| {
+                cx.field("weight", "weight", |cx| weights(&bad_dtype, cx))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                LoadError::InvalidData { reason, .. }
+                    if reason.contains("BF16") && !reason.contains("FP32")
+            ),
+            "{err:?}"
+        );
+    }
 }
