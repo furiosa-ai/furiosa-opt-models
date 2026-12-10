@@ -921,13 +921,12 @@ where
 
         let live = count.extent::<m![Rows]>();
         if const {
-            <crate::ops::linear::rows::RowBlocks<Rows> as AxisName>::SIZE == 1
-                && <crate::ops::linear::Passes<Hidden, GateUp<Intermediate>, Rows> as AxisName>::SIZE
-                    == 1
-                && crate::tensor::form::grouped::PacketK::<Hidden, GateUp<Intermediate>, Tile>::SIZE
-                    == 8
-                && <crate::ops::linear::Half<Rows> as AxisName>::SIZE >= 64
-                && Rows::SIZE > 64
+            crate::ops::linear::rows::grouped::can_c0_shard::<
+                Hidden,
+                GateUp<Intermediate>,
+                Rows,
+                Tile,
+            >() && Rows::SIZE > 64
                 && Rows::SIZE.is_multiple_of(64)
         } && live <= 8
         {
@@ -969,13 +968,12 @@ where
             }
             round_accum_prefix_to_bf16::<Rows, Hidden, Chips, 8>(device, &accum)
         } else if const {
-            <crate::ops::linear::rows::RowBlocks<Rows> as AxisName>::SIZE == 1
-                && <crate::ops::linear::Passes<Hidden, GateUp<Intermediate>, Rows> as AxisName>::SIZE
-                    == 1
-                && crate::tensor::form::grouped::PacketK::<Hidden, GateUp<Intermediate>, Tile>::SIZE
-                    == 8
-                && <crate::ops::linear::Half<Rows> as AxisName>::SIZE >= 64
-                && Rows::SIZE > 64
+            crate::ops::linear::rows::grouped::can_c0_shard::<
+                Hidden,
+                GateUp<Intermediate>,
+                Rows,
+                Tile,
+            >() && Rows::SIZE > 64
                 && Rows::SIZE.is_multiple_of(64)
         } && live <= 64
         {

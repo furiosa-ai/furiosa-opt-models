@@ -319,6 +319,13 @@ impl<W: AxisName, R: AxisName, Chips: M>
             } else {
                 DmTensor::new()
             };
+        if const { R::SIZE / TileRows::<W, VECTORS>::SIZE == 2 } {
+            add(&mut *device, (&first, &update), &mut kept);
+            store(&mut *device, &kept, 0);
+            add(&mut *device, (&second, &next), &mut held);
+            store(&mut *device, &held, 1);
+            return output;
+        }
         for pair in 0..tiles / 2 {
             let at = 2 * pair;
             add(&mut *device, (&first, &update), &mut kept);

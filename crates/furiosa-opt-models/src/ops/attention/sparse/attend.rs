@@ -1,7 +1,7 @@
 //! Unified online-softmax scaled dot-product latent attention over a sliding local window plus
 //! window-only, dense compressed, or sparse Top-K gathered history entries.
 
-use super::index::{Selection, TopK};
+use super::index::{BlockSelection, Selection, TopK, TopKBlocks};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::index::gather::Gather;
@@ -65,6 +65,26 @@ pub struct LatentQuery<
 pub struct PagedLatent<Latent: AxisName, Rotary: AxisName, Chips: M = Chip> {
     pub latent: Slice<HbmTensor<bf16, Chips, m![Latent]>>,
     pub rotary: Slice<HbmTensor<bf16, Chips, m![Rotary]>>,
+}
+
+/// Paged grouped-query attention cache storing separate key and value rows per physical slot.
+#[derive(DeviceSend)]
+pub struct PagedGqa<KvHeads: AxisName, Head: AxisName, Chips: M = Chip> {
+    pub k: Slice<HbmTensor<bf16, Chips, m![KvHeads, Head]>>,
+    pub v: Slice<HbmTensor<bf16, Chips, m![KvHeads, Head]>>,
+}
+
+/// Contiguous block-paged GQA cache storing `Block` consecutive tokens per physical K/V page.
+#[derive(DeviceSend)]
+pub struct PagedGqaBlocks<
+    Pages: AxisName,
+    Block: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Chips: M = Chip,
+> {
+    pub k: HbmTensor<bf16, Chips, m![Pages, Block, KvHeads, Head]>,
+    pub v: HbmTensor<bf16, Chips, m![Pages, Block, KvHeads, Head]>,
 }
 
 /// Sliding local window entry indices and additive visibility masks per query row.
@@ -223,6 +243,26 @@ impl<
     }
 }
 
+#[derive(Clone, Debug)]
+struct SparseBlock<const TOP_K: usize>;
+
+impl<const TOP_K: usize> AxisName for SparseBlock<TOP_K> {
+    const NAME: Ident = Ident::new("SparseBlock");
+    const SIZE: usize = if TOP_K > 256 && TOP_K.is_multiple_of(256) {
+        256
+    } else {
+        TOP_K
+    };
+}
+
+#[derive(Clone, Debug)]
+struct SparseBlocks<const TOP_K: usize>;
+
+impl<const TOP_K: usize> AxisName for SparseBlocks<TOP_K> {
+    const NAME: Ident = Ident::new("SparseBlocks");
+    const SIZE: usize = TOP_K / SparseBlock::<TOP_K>::SIZE;
+}
+
 impl<
     Rows: AxisName,
     const TOP_K: usize,
@@ -239,30 +279,54 @@ impl<
         scale: f32,
         query: &RowQuery<Heads, Latent, Rotary, Chips>,
         cache: &PagedLatent<Latent, Rotary, Chips>,
-        state: OnlineState<Heads, Latent, Chips>,
+        mut state: OnlineState<Heads, Latent, Chips>,
     ) -> OnlineState<Heads, Latent, Chips> {
+        type Sb<const K: usize> = Symbol<SparseBlock<K>>;
+        type Sbs<const K: usize> = Symbol<SparseBlocks<K>>;
         const {
             assert!(
                 TOP_K > 0 && TOP_K.is_multiple_of(16),
                 "sparse TOP_K must be a positive multiple of 16"
             );
         }
-        let mut idx: HbmTensor<i32, Chips, m![{ Symbol<TopK<TOP_K>> }]> = HbmTensor::new();
-        self.selection
-            .indices
-            .view()
-            .tile::<m![Rows], 1, m![Rows = 1 # Rows, { Symbol<TopK<TOP_K>> }]>(row)
-            .to_hbm_view(&mut device.tdma, idx.view_mut());
-        let mut msk: Dm<f32, Chips, m![{ Symbol<TopK<TOP_K>> }]> = DmTensor::new();
-        self.selection
-            .mask
-            .view()
-            .tile::<m![Rows], 1, m![Rows = 1 # Rows, { Symbol<TopK<TOP_K>> }]>(row)
-            .to_dm_view(&mut device.tdma, msk.view_mut());
-        let next = attend_chunk::<TopK<TOP_K>, Heads, Latent, Rotary, Chips>(
-            device, scale, query, cache, &idx, &msk,
-        );
-        merge_state(device, &state, &next)
+        // SAFETY: `SparseBlocks * SparseBlock == TOP_K` in contiguous entry order.
+        let idx_blocks = unsafe {
+            self.selection
+                .indices
+                .view()
+                .reshape::<Chips, m![Rows, { Sbs<TOP_K> }, { Sb<TOP_K> }]>()
+        };
+        let mask_blocks = unsafe {
+            self.selection
+                .mask
+                .view()
+                .reshape::<Chips, m![Rows, { Sbs<TOP_K> }, { Sb<TOP_K> }]>()
+        };
+        for block in 0..SparseBlocks::<TOP_K>::SIZE {
+            let mut idx: HbmTensor<i32, Chips, m![{ Sb<TOP_K> }]> = HbmTensor::new();
+            idx_blocks
+                .tile::<m![Rows], 1, m![Rows = 1 # Rows, { Sbs<TOP_K> }, { Sb<TOP_K> }]>(row)
+                .tile::<
+                    m![{ Sbs<TOP_K> }],
+                    1,
+                    m![Rows = 1 # Rows, { Sbs<TOP_K> } = 1 # ({ Sbs<TOP_K> }), { Sb<TOP_K> }],
+                >(block)
+                .to_hbm_view(&mut device.tdma, idx.view_mut());
+            let mut msk: Dm<f32, Chips, m![{ Sb<TOP_K> }]> = DmTensor::new();
+            mask_blocks
+                .tile::<m![Rows], 1, m![Rows = 1 # Rows, { Sbs<TOP_K> }, { Sb<TOP_K> }]>(row)
+                .tile::<
+                    m![{ Sbs<TOP_K> }],
+                    1,
+                    m![Rows = 1 # Rows, { Sbs<TOP_K> } = 1 # ({ Sbs<TOP_K> }), { Sb<TOP_K> }],
+                >(block)
+                .to_dm_view(&mut device.tdma, msk.view_mut());
+            let next = attend_chunk::<SparseBlock<TOP_K>, Heads, Latent, Rotary, Chips>(
+                device, scale, query, cache, &idx, &msk,
+            );
+            state = merge_state(device, &state, &next);
+        }
+        state
     }
 }
 
@@ -371,6 +435,640 @@ where
         output
     }
 }
+
+#[derive(Clone, Debug)]
+struct GqaGroups<Heads, KvHeads>(PhantomData<(Heads, KvHeads)>);
+
+impl<Heads: AxisName, KvHeads: AxisName> AxisName for GqaGroups<Heads, KvHeads> {
+    const NAME: Ident = Ident::new("SparseGqaGroups");
+    const SIZE: usize = {
+        assert!(Heads::SIZE > 0 && KvHeads::SIZE > 0 && Heads::SIZE.is_multiple_of(KvHeads::SIZE));
+        Heads::SIZE / KvHeads::SIZE
+    };
+}
+
+#[derive(Clone, Debug)]
+struct GqaGroupsPad<Heads, KvHeads>(PhantomData<(Heads, KvHeads)>);
+
+impl<Heads: AxisName, KvHeads: AxisName> AxisName for GqaGroupsPad<Heads, KvHeads> {
+    const NAME: Ident = Ident::new("SparseGqaGroupsPad");
+    const SIZE: usize = GqaGroups::<Heads, KvHeads>::SIZE.div_ceil(8) * 8;
+}
+
+#[derive(Clone, Debug)]
+struct GqaSubBlock<const TOP_K: usize>;
+
+impl<const TOP_K: usize> AxisName for GqaSubBlock<TOP_K> {
+    const NAME: Ident = Ident::new("SparseGqaSubBlock");
+    const SIZE: usize = {
+        let block = SparseBlock::<TOP_K>::SIZE;
+        if block >= 64 && block.is_multiple_of(64) {
+            64
+        } else {
+            block
+        }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct GqaSubBlocks<const TOP_K: usize>;
+
+impl<const TOP_K: usize> AxisName for GqaSubBlocks<TOP_K> {
+    const NAME: Ident = Ident::new("SparseGqaSubBlocks");
+    const SIZE: usize = SparseBlock::<TOP_K>::SIZE / GqaSubBlock::<TOP_K>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct GqaRowWave<Rows, KvHeads, const TOP_K: usize>(PhantomData<(Rows, KvHeads)>);
+
+impl<Rows: AxisName, KvHeads: AxisName, const TOP_K: usize> AxisName
+    for GqaRowWave<Rows, KvHeads, TOP_K>
+{
+    const NAME: Ident = Ident::new("SparseGqaRowWave");
+    const SIZE: usize = {
+        let per_row = KvHeads::SIZE * GqaSubBlocks::<TOP_K>::SIZE;
+        assert!(per_row > 0 && per_row <= 256);
+        let max_wave = (256 / per_row) * 2;
+        let mut w = if Rows::SIZE < max_wave {
+            Rows::SIZE
+        } else {
+            max_wave
+        };
+        while w > 1 && !Rows::SIZE.is_multiple_of(w) {
+            w -= 1;
+        }
+        w
+    };
+}
+
+#[derive(Clone, Debug)]
+struct GqaWaveHalf<W>(PhantomData<W>);
+
+impl<W: AxisName> AxisName for GqaWaveHalf<W> {
+    const NAME: Ident = Ident::new("SparseGqaWaveHalf");
+    const SIZE: usize = if W::SIZE >= 2 && W::SIZE.is_multiple_of(2) {
+        W::SIZE / 2
+    } else {
+        W::SIZE
+    };
+}
+
+#[derive(Clone, Debug)]
+struct GqaSubPad<W, KvHeads>(PhantomData<(W, KvHeads)>);
+
+impl<W: AxisName, KvHeads: AxisName> AxisName for GqaSubPad<W, KvHeads> {
+    const NAME: Ident = Ident::new("SparseGqaSubPad");
+    const SIZE: usize = 256 / (GqaWaveHalf::<W>::SIZE * KvHeads::SIZE);
+}
+
+#[derive(Clone, Debug)]
+struct GqaPrefix<const W: usize>;
+
+impl<const W: usize> AxisName for GqaPrefix<W> {
+    const NAME: Ident = Ident::new("SparseGqaPrefix");
+    const SIZE: usize = W;
+}
+
+type GqaCl<W> = m![W / ({ Symbol<GqaWaveHalf<W>> }) # 2];
+type GqaSl<W, KvHeads, const TOP_K: usize> = m![
+    W % ({ Symbol<GqaWaveHalf<W>> }),
+    KvHeads,
+    { Symbol<SparseBlock<TOP_K>> } / ({ Symbol<GqaSubBlock<TOP_K>> })
+        # ({ Symbol<GqaSubPad<W, KvHeads>> })
+];
+type GqaDm<D, Chips, W, KvHeads, const TOP_K: usize, E> =
+    DmTensor<D, Chips, GqaCl<W>, GqaSl<W, KvHeads, TOP_K>, E>;
+type GqaVrf<D, Chips, W, KvHeads, const TOP_K: usize, E> =
+    VrfTensor<D, Chips, GqaCl<W>, GqaSl<W, KvHeads, TOP_K>, E>;
+type GqaTrf<Chips, W, KvHeads, const TOP_K: usize, Outer, Inner> =
+    TrfTensor<bf16, Chips, GqaCl<W>, GqaSl<W, KvHeads, TOP_K>, m![Outer % 8], m![Outer / 8, Inner]>;
+
+struct GqaState<Cl: M, Sl: M, Gp: AxisName, Head: AxisName, Chips: M> {
+    num: DmTensor<f32, Chips, Cl, Sl, m![Gp, Head]>,
+    sum: DmTensor<f32, Chips, Cl, Sl, m![Gp, 1 # 8]>,
+    max: DmTensor<f32, Chips, Cl, Sl, m![Gp, 1 # 8]>,
+}
+
+type GqaWaveState<W, KvHeads, Gp, Head, const TOP_K: usize, Chips> =
+    GqaState<GqaCl<W>, GqaSl<W, KvHeads, TOP_K>, Gp, Head, Chips>;
+
+impl<
+    Rows: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    const TOP_K: usize,
+    const BITS: usize,
+    Chips: M + 'static,
+>
+    Op<(
+        &HeadRows<bf16, Rows, Heads, Head, Chips>,
+        &PagedGqa<KvHeads, Head, Chips>,
+        &Selection<Rows, TOP_K, Chips>,
+        &Value<Chips>,
+    )> for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
+    type Output = HeadRows<bf16, Rows, Heads, Head, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, cache, selection, live): (
+            &HeadRows<bf16, Rows, Heads, Head, Chips>,
+            &PagedGqa<KvHeads, Head, Chips>,
+            &Selection<Rows, TOP_K, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Heads::SIZE > 0 && KvHeads::SIZE > 0 && Heads::SIZE.is_multiple_of(KvHeads::SIZE),
+                "Heads must be a positive multiple of KvHeads"
+            );
+            assert!(
+                Head::SIZE > 0 && Head::SIZE.is_multiple_of(32),
+                "Head must be a positive multiple of 32"
+            );
+            assert!(
+                TOP_K > 0 && TOP_K.is_multiple_of(16),
+                "TOP_K must be a positive multiple of 16"
+            );
+        }
+
+        let scale = f32::from(self.scale);
+        let count = live.extent::<m![Rows]>();
+        let mut output: HeadRows<bf16, Rows, Heads, Head, Chips> = HbmTensor::new();
+
+        if const { Rows::SIZE > 1 } && count <= 1 {
+            attend_gqa_prefix::<Rows, Heads, KvHeads, Head, TOP_K, GqaPrefix<1>, Chips>(
+                device,
+                scale,
+                query,
+                cache,
+                selection,
+                &mut output,
+            );
+        } else if const {
+            Rows::SIZE > 8
+                && Rows::SIZE.is_multiple_of(8)
+                && 8 <= GqaRowWave::<Rows, KvHeads, TOP_K>::SIZE
+        } && count <= 8
+        {
+            attend_gqa_prefix::<Rows, Heads, KvHeads, Head, TOP_K, GqaPrefix<8>, Chips>(
+                device,
+                scale,
+                query,
+                cache,
+                selection,
+                &mut output,
+            );
+        } else if const {
+            Rows::SIZE > 64
+                && Rows::SIZE.is_multiple_of(64)
+                && 64 <= GqaRowWave::<Rows, KvHeads, TOP_K>::SIZE
+        } && count <= 64
+        {
+            attend_gqa_prefix::<Rows, Heads, KvHeads, Head, TOP_K, GqaPrefix<64>, Chips>(
+                device,
+                scale,
+                query,
+                cache,
+                selection,
+                &mut output,
+            );
+        } else {
+            type W<Rows, KvHeads, const K: usize> = GqaRowWave<Rows, KvHeads, K>;
+            type Ws<Rows, KvHeads, const K: usize> = Symbol<W<Rows, KvHeads, K>>;
+            let waves = count.div_ceil(W::<Rows, KvHeads, TOP_K>::SIZE);
+            for wave in 0..waves {
+                let q_tile = query
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, KvHeads, TOP_K> })], 1, m![
+                        Rows / ({ Ws<Rows, KvHeads, TOP_K> }) = 1
+                            # (Rows / ({ Ws<Rows, KvHeads, TOP_K> })),
+                        Rows % ({ Ws<Rows, KvHeads, TOP_K> }),
+                        Heads,
+                        Head
+                    ]>(wave);
+                let idx_tile = selection
+                    .indices
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, KvHeads, TOP_K> })], 1, m![
+                        Rows / ({ Ws<Rows, KvHeads, TOP_K> }) = 1
+                            # (Rows / ({ Ws<Rows, KvHeads, TOP_K> })),
+                        Rows % ({ Ws<Rows, KvHeads, TOP_K> }),
+                        { Symbol<TopK<TOP_K>> }
+                    ]>(wave);
+                let mask_tile = selection
+                    .mask
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, KvHeads, TOP_K> })], 1, m![
+                        Rows / ({ Ws<Rows, KvHeads, TOP_K> }) = 1
+                            # (Rows / ({ Ws<Rows, KvHeads, TOP_K> })),
+                        Rows % ({ Ws<Rows, KvHeads, TOP_K> }),
+                        { Symbol<TopK<TOP_K>> }
+                    ]>(wave);
+                let out_tile = output
+                    .view_mut()
+                    .tile::<m![Rows / ({ Ws<Rows, KvHeads, TOP_K> })], 1, m![
+                        Rows / ({ Ws<Rows, KvHeads, TOP_K> }) = 1
+                            #{!} (Rows / ({ Ws<Rows, KvHeads, TOP_K> })),
+                        Rows % ({ Ws<Rows, KvHeads, TOP_K> }),
+                        Heads,
+                        Head
+                    ]>(wave);
+                attend_gqa_wave::<Heads, KvHeads, Head, TOP_K, W<Rows, KvHeads, TOP_K>, Chips>(
+                    device,
+                    scale,
+                    // SAFETY: contiguous `Rows % W` tile carries `W::SIZE` rows.
+                    unsafe {
+                        q_tile.reshape::<Chips, m![{ Ws<Rows, KvHeads, TOP_K> }, Heads, Head]>()
+                    },
+                    cache,
+                    unsafe {
+                        idx_tile.reshape::<
+                            Chips,
+                            m![{ Ws<Rows, KvHeads, TOP_K> }, { Symbol<TopK<TOP_K>> }],
+                        >()
+                    },
+                    unsafe {
+                        mask_tile.reshape::<
+                            Chips,
+                            m![{ Ws<Rows, KvHeads, TOP_K> }, { Symbol<TopK<TOP_K>> }],
+                        >()
+                    },
+                    unsafe {
+                        out_tile.reshape::<Chips, m![{ Ws<Rows, KvHeads, TOP_K> }, Heads, Head]>()
+                    },
+                );
+            }
+        }
+
+        output
+    }
+}
+
+impl<
+    Rows: AxisName,
+    QWidth: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    const TOP_K: usize,
+    const BITS: usize,
+    Chips: M + 'static,
+>
+    Op<(
+        &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+        &PagedGqa<KvHeads, Head, Chips>,
+        &Selection<Rows, TOP_K, Chips>,
+        &Value<Chips>,
+    )> for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, QWidth]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, cache, selection, live): (
+            &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+            &PagedGqa<KvHeads, Head, Chips>,
+            &Selection<Rows, TOP_K, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                QWidth::SIZE == Heads::SIZE * Head::SIZE,
+                "flat GQA width must equal Heads * Head"
+            );
+        }
+        // SAFETY: `QWidth == Heads * Head` in contiguous row-major order.
+        let q_heads: HeadRows<bf16, Rows, Heads, Head, Chips> = unsafe { query.view().alias() };
+        let attended = self.forward(device, (&q_heads, cache, selection, live));
+        // SAFETY: `Heads * Head == QWidth` in contiguous row-major order.
+        unsafe { attended.reshape() }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GqaBlockRowWave<Rows, KvHeads, const TOP_K: usize>(PhantomData<(Rows, KvHeads)>);
+
+impl<Rows: AxisName, KvHeads: AxisName, const TOP_K: usize> AxisName
+    for GqaBlockRowWave<Rows, KvHeads, TOP_K>
+{
+    const NAME: Ident = Ident::new("SparseGqaBlockRowWave");
+    const SIZE: usize = {
+        let base = GqaRowWave::<Rows, KvHeads, TOP_K>::SIZE;
+        let cap = if base > 64 { 64 } else { base };
+        let mut w = cap;
+        while w > 1 && !Rows::SIZE.is_multiple_of(w) {
+            w -= 1;
+        }
+        w
+    };
+}
+
+impl<
+    Rows: AxisName,
+    Pages: AxisName,
+    Block: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    const TOP_K: usize,
+    const BITS: usize,
+    Chips: M + 'static,
+>
+    Op<(
+        &HeadRows<bf16, Rows, Heads, Head, Chips>,
+        &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+        &BlockSelection<Rows, TOP_K, Block, Chips>,
+        &Value<Chips>,
+    )> for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
+    type Output = HeadRows<bf16, Rows, Heads, Head, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, cache, selection, live): (
+            &HeadRows<bf16, Rows, Heads, Head, Chips>,
+            &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+            &BlockSelection<Rows, TOP_K, Block, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Heads::SIZE > 0 && KvHeads::SIZE > 0 && Heads::SIZE.is_multiple_of(KvHeads::SIZE),
+                "Heads must be a positive multiple of KvHeads"
+            );
+            assert!(
+                Head::SIZE > 0 && Head::SIZE.is_multiple_of(32),
+                "Head must be a positive multiple of 32"
+            );
+            assert!(
+                Block::SIZE >= 16 && Block::SIZE.is_multiple_of(16),
+                "Block must be a positive multiple of 16"
+            );
+            assert!(
+                TOP_K > 0
+                    && TOP_K.is_multiple_of(Block::SIZE)
+                    && TopKBlocks::<TOP_K, Block>::SIZE.is_multiple_of(8),
+                "TOP_K / Block must be a positive multiple of 8"
+            );
+        }
+
+        let scale = f32::from(self.scale);
+        let count = live.extent::<m![Rows]>();
+        let mut output: HeadRows<bf16, Rows, Heads, Head, Chips> = HbmTensor::new();
+
+        if const { Rows::SIZE > 1 } && count <= 1 {
+            attend_gqa_blocks_prefix::<
+                Rows,
+                Pages,
+                Block,
+                Heads,
+                KvHeads,
+                Head,
+                TOP_K,
+                GqaPrefix<1>,
+                Chips,
+            >(device, scale, count, query, cache, selection, &mut output);
+        } else if const {
+            Rows::SIZE > 8
+                && Rows::SIZE.is_multiple_of(8)
+                && 8 <= GqaBlockRowWave::<Rows, KvHeads, TOP_K>::SIZE
+        } && count <= 8
+        {
+            attend_gqa_blocks_prefix::<
+                Rows,
+                Pages,
+                Block,
+                Heads,
+                KvHeads,
+                Head,
+                TOP_K,
+                GqaPrefix<8>,
+                Chips,
+            >(device, scale, count, query, cache, selection, &mut output);
+        } else {
+            type W<Rows, KvHeads, const K: usize> = GqaBlockRowWave<Rows, KvHeads, K>;
+            type Ws<Rows, KvHeads, const K: usize> = Symbol<W<Rows, KvHeads, K>>;
+            let waves = count.div_ceil(W::<Rows, KvHeads, TOP_K>::SIZE);
+            for wave in 0..waves {
+                let mut q_buf: HbmTensor<
+                    bf16,
+                    Chips,
+                    m![Rows % ({ Ws<Rows, KvHeads, TOP_K> }), Heads, Head],
+                > = HbmTensor::new();
+                query
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, KvHeads, TOP_K> })], 1, m![
+                        Rows / ({ Ws<Rows, KvHeads, TOP_K> }) = 1
+                            # (Rows / ({ Ws<Rows, KvHeads, TOP_K> })),
+                        Rows % ({ Ws<Rows, KvHeads, TOP_K> }),
+                        Heads,
+                        Head
+                    ]>(wave)
+                    .to_hbm_view(&mut device.tdma, q_buf.view_mut());
+                let mut idx_buf: HbmTensor<
+                    i32,
+                    Chips,
+                    m![Rows % ({ Ws<Rows, KvHeads, TOP_K> }), { Symbol<TopKBlocks<TOP_K, Block>> }],
+                > = HbmTensor::new();
+                selection
+                    .pages
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, KvHeads, TOP_K> })], 1, m![
+                        Rows / ({ Ws<Rows, KvHeads, TOP_K> }) = 1
+                            # (Rows / ({ Ws<Rows, KvHeads, TOP_K> })),
+                        Rows % ({ Ws<Rows, KvHeads, TOP_K> }),
+                        { Symbol<TopKBlocks<TOP_K, Block>> }
+                    ]>(wave)
+                    .to_hbm_view(&mut device.tdma, idx_buf.view_mut());
+                let mut mask_buf: HbmTensor<
+                    f32,
+                    Chips,
+                    m![Rows % ({ Ws<Rows, KvHeads, TOP_K> }), { Symbol<TopKBlocks<TOP_K, Block>> }],
+                > = HbmTensor::new();
+                selection
+                    .mask
+                    .view()
+                    .tile::<m![Rows / ({ Ws<Rows, KvHeads, TOP_K> })], 1, m![
+                        Rows / ({ Ws<Rows, KvHeads, TOP_K> }) = 1
+                            # (Rows / ({ Ws<Rows, KvHeads, TOP_K> })),
+                        Rows % ({ Ws<Rows, KvHeads, TOP_K> }),
+                        { Symbol<TopKBlocks<TOP_K, Block>> }
+                    ]>(wave)
+                    .to_hbm_view(&mut device.tdma, mask_buf.view_mut());
+                let mut out_buf: HbmTensor<
+                    bf16,
+                    Chips,
+                    m![{ Ws<Rows, KvHeads, TOP_K> }, Heads, Head],
+                > = HbmTensor::new();
+                attend_gqa_blocks_wave::<
+                    Pages,
+                    Block,
+                    Heads,
+                    KvHeads,
+                    Head,
+                    TOP_K,
+                    W<Rows, KvHeads, TOP_K>,
+                    Chips,
+                >(
+                    device,
+                    scale,
+                    count,
+                    // SAFETY: contiguous `Rows % W` buffer carries `W::SIZE` rows.
+                    unsafe {
+                        q_buf
+                            .view()
+                            .reshape::<Chips, m![{ Ws<Rows, KvHeads, TOP_K> }, Heads, Head]>()
+                    },
+                    cache,
+                    (
+                        unsafe {
+                            idx_buf.view().reshape::<
+                                Chips,
+                                m![{ Ws<Rows, KvHeads, TOP_K> }, { Symbol<TopKBlocks<TOP_K, Block>> }],
+                            >()
+                        },
+                        unsafe {
+                            mask_buf.view().reshape::<
+                                Chips,
+                                m![{ Ws<Rows, KvHeads, TOP_K> }, { Symbol<TopKBlocks<TOP_K, Block>> }],
+                            >()
+                        },
+                    ),
+                    out_buf.view_mut(),
+                );
+                // SAFETY: `W` and `Rows % W` have identical contiguous row count `W::SIZE`.
+                unsafe {
+                    out_buf
+                        .view()
+                        .reshape::<Chips, m![Rows % ({ Ws<Rows, KvHeads, TOP_K> }), Heads, Head]>()
+                }
+                .to_hbm_view(
+                    &mut device.tdma,
+                    output
+                        .view_mut()
+                        .tile::<m![Rows / ({ Ws<Rows, KvHeads, TOP_K> })], 1, m![
+                            Rows / ({ Ws<Rows, KvHeads, TOP_K> }) = 1
+                                #{!} (Rows / ({ Ws<Rows, KvHeads, TOP_K> })),
+                            Rows % ({ Ws<Rows, KvHeads, TOP_K> }),
+                            Heads,
+                            Head
+                        ]>(wave),
+                );
+            }
+        }
+
+        output
+    }
+}
+
+impl<
+    Rows: AxisName,
+    QWidth: AxisName,
+    Pages: AxisName,
+    Block: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    const TOP_K: usize,
+    const BITS: usize,
+    Chips: M + 'static,
+>
+    Op<(
+        &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+        &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+        &BlockSelection<Rows, TOP_K, Block, Chips>,
+        &Value<Chips>,
+    )> for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, QWidth]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, cache, selection, live): (
+            &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+            &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+            &BlockSelection<Rows, TOP_K, Block, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                QWidth::SIZE == Heads::SIZE * Head::SIZE,
+                "flat GQA width must equal Heads * Head"
+            );
+        }
+        // SAFETY: `QWidth == Heads * Head` in contiguous row-major order.
+        let q_heads: HeadRows<bf16, Rows, Heads, Head, Chips> = unsafe { query.view().alias() };
+        let attended = self.forward(device, (&q_heads, cache, selection, live));
+        // SAFETY: `Heads * Head == QWidth` in contiguous row-major order.
+        unsafe { attended.reshape() }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GqaStepBlocks<W, KvHeads, Block, const TOP_K: usize>(PhantomData<(W, KvHeads, Block)>);
+
+impl<W: AxisName, KvHeads: AxisName, Block: AxisName, const TOP_K: usize> AxisName
+    for GqaStepBlocks<W, KvHeads, Block, TOP_K>
+{
+    const NAME: Ident = Ident::new("SparseGqaStepBlocks");
+    const SIZE: usize = {
+        let total = TOP_K / Block::SIZE;
+        let max_per_row = 256 / (GqaWaveHalf::<W>::SIZE * KvHeads::SIZE);
+        let cap = if total < max_per_row {
+            total
+        } else {
+            max_per_row
+        };
+        let mut s = 1;
+        while s * 2 <= cap && total.is_multiple_of(s * 2) {
+            s *= 2;
+        }
+        s
+    };
+}
+
+#[derive(Clone, Debug)]
+struct GqaSteps<W, KvHeads, Block, const TOP_K: usize>(PhantomData<(W, KvHeads, Block)>);
+
+impl<W: AxisName, KvHeads: AxisName, Block: AxisName, const TOP_K: usize> AxisName
+    for GqaSteps<W, KvHeads, Block, TOP_K>
+{
+    const NAME: Ident = Ident::new("SparseGqaSteps");
+    const SIZE: usize = (TOP_K / Block::SIZE) / GqaStepBlocks::<W, KvHeads, Block, TOP_K>::SIZE;
+}
+
+type GqaBlockSl<W, KvHeads, Block, const TOP_K: usize> = m![
+    W % ({ Symbol<GqaWaveHalf<W>> }),
+    KvHeads,
+    { Symbol<TopKBlocks<TOP_K, Block>> } % ({ Symbol<GqaStepBlocks<W, KvHeads, Block, TOP_K>> })
+        # ({ Symbol<GqaSubPad<W, KvHeads>> })
+];
+type GqaBlockDm<D, Chips, W, KvHeads, Block, const TOP_K: usize, E> =
+    DmTensor<D, Chips, GqaCl<W>, GqaBlockSl<W, KvHeads, Block, TOP_K>, E>;
+type GqaBlockVrf<D, Chips, W, KvHeads, Block, const TOP_K: usize, E> =
+    VrfTensor<D, Chips, GqaCl<W>, GqaBlockSl<W, KvHeads, Block, TOP_K>, E>;
+type GqaBlockTrf<Chips, W, KvHeads, Block, const TOP_K: usize, Outer, Inner> = TrfTensor<
+    bf16,
+    Chips,
+    GqaCl<W>,
+    GqaBlockSl<W, KvHeads, Block, TOP_K>,
+    m![Outer % 8],
+    m![Outer / 8, Inner],
+>;
 
 /// Validates execution context for sparse latent attention on `Main` or `Sub`.
 pub const fn context(context: Context) -> Context {
@@ -751,6 +1449,1466 @@ fn finish_state<Heads: AxisName, Latent: AxisName, Chips: M>(
         .cast::<bf16, m![Latent % 8 # 16]>()
         .commit_trim::<m![Latent % 8]>()
         .commit()
+}
+
+fn attend_gqa_prefix<
+    Rows: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    const TOP_K: usize,
+    W: AxisName,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    scale: f32,
+    query: &HeadRows<bf16, Rows, Heads, Head, Chips>,
+    cache: &PagedGqa<KvHeads, Head, Chips>,
+    selection: &Selection<Rows, TOP_K, Chips>,
+    output: &mut HeadRows<bf16, Rows, Heads, Head, Chips>,
+) {
+    // SAFETY: padded outer `W # Rows` views the first `W::SIZE` contiguous rows without copying.
+    let q_pad: HbmTensor<bf16, Chips, m![W # Rows, Heads, Head]> = unsafe { query.view().alias() };
+    let q_view: HbmTensor<bf16, Chips, m![W, Heads, Head]> = unsafe { q_pad.view().alias() };
+    let idx_pad: HbmTensor<i32, Chips, m![W # Rows, { Symbol<TopK<TOP_K>> }]> =
+        unsafe { selection.indices.view().alias() };
+    let idx_view: HbmTensor<i32, Chips, m![W, { Symbol<TopK<TOP_K>> }]> =
+        unsafe { idx_pad.view().alias() };
+    let mask_pad: HbmTensor<f32, Chips, m![W # Rows, { Symbol<TopK<TOP_K>> }]> =
+        unsafe { selection.mask.view().alias() };
+    let mask_view: HbmTensor<f32, Chips, m![W, { Symbol<TopK<TOP_K>> }]> =
+        unsafe { mask_pad.view().alias() };
+    let mut out_view: HbmTensor<bf16, Chips, m![W, Heads, Head]> = HbmTensor::new();
+
+    attend_gqa_wave::<Heads, KvHeads, Head, TOP_K, W, Chips>(
+        device,
+        scale,
+        q_view.view(),
+        cache,
+        idx_view.view(),
+        mask_view.view(),
+        out_view.view_mut(),
+    );
+    // SAFETY: padded outer `W # Rows` targets the first `W::SIZE` contiguous output rows.
+    let dst = unsafe {
+        output
+            .view_mut()
+            .reshape::<Chips, m![W # Rows, Heads, Head]>()
+    };
+    out_view.view().to_hbm_view(&mut device.tdma, dst);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_gqa_wave<
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    const TOP_K: usize,
+    W: AxisName,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    scale: f32,
+    q_wave: HbmTensorView<'_, bf16, Chips, m![W, Heads, Head]>,
+    cache: &PagedGqa<KvHeads, Head, Chips>,
+    idx_wave: HbmTensorView<'_, i32, Chips, m![W, { Symbol<TopK<TOP_K>> }]>,
+    mask_wave: HbmTensorView<'_, f32, Chips, m![W, { Symbol<TopK<TOP_K>> }]>,
+    out_wave: HbmTensorViewMut<'_, bf16, Chips, m![W, Heads, Head]>,
+) {
+    type G<H, Kv> = Symbol<GqaGroups<H, Kv>>;
+    type Gp<H, Kv> = Symbol<GqaGroupsPad<H, Kv>>;
+    type Sb<const K: usize> = Symbol<SparseBlock<K>>;
+    type Sbs<const K: usize> = Symbol<SparseBlocks<K>>;
+    type Gsb<const K: usize> = Symbol<GqaSubBlock<K>>;
+    type Gsbs<const K: usize> = Symbol<GqaSubBlocks<K>>;
+    type Wh<W> = Symbol<GqaWaveHalf<W>>;
+    type Sp<W, Kv> = Symbol<GqaSubPad<W, Kv>>;
+
+    // SAFETY: `Heads == KvHeads * GqaGroups` in contiguous head order.
+    let q_grouped =
+        unsafe { q_wave.reshape::<Chips, m![W, KvHeads, { G<Heads, KvHeads> }, Head]>() };
+    let mut q_bc: DmTensor<
+        bf16,
+        Chips,
+        GqaCl<W>,
+        m![W % ({ Wh<W> }), KvHeads, { Gsbs<TOP_K> } # ({ Sp<W, KvHeads> })],
+        m![{ Gp<Heads, KvHeads> }, Head],
+    > = DmTensor::new();
+    if const { GqaGroups::<Heads, KvHeads>::SIZE < GqaGroupsPad::<Heads, KvHeads>::SIZE } {
+        q_bc.view_mut()
+            .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+    }
+    q_grouped.to_dm_view(&mut device.tdma, unsafe {
+        q_bc.view_mut().reshape::<
+            Chips,
+            GqaCl<W>,
+            m![W % ({ Wh<W> }), KvHeads, { Gsbs<TOP_K> } # ({ Sp<W, KvHeads> })],
+            m![{ G<Heads, KvHeads> } # ({ Gp<Heads, KvHeads> }), Head],
+        >()
+    });
+    // SAFETY: replicated copies across sub-block slices hold identical queries for each `(row, kv_head)`.
+    let q_dm: GqaDm<bf16, Chips, W, KvHeads, TOP_K, m![{ Gp<Heads, KvHeads> }, Head]> =
+        unsafe { q_bc.reshape() };
+
+    // SAFETY: `SparseBlocks * SparseBlock == TOP_K` in contiguous entry order.
+    let idx_blocks = unsafe { idx_wave.reshape::<Chips, m![W, { Sbs<TOP_K> }, { Sb<TOP_K> }]>() };
+    let mask_blocks = unsafe { mask_wave.reshape::<Chips, m![W, { Sbs<TOP_K> }, { Sb<TOP_K> }]>() };
+
+    let mut state = attend_gqa_block::<W, KvHeads, GqaGroupsPad<Heads, KvHeads>, Head, TOP_K, Chips>(
+        device,
+        scale,
+        &q_dm,
+        cache,
+        idx_blocks.clone(),
+        mask_blocks.clone(),
+        0,
+    );
+
+    for block in 1..SparseBlocks::<TOP_K>::SIZE {
+        let next = attend_gqa_block::<W, KvHeads, GqaGroupsPad<Heads, KvHeads>, Head, TOP_K, Chips>(
+            device,
+            scale,
+            &q_dm,
+            cache,
+            idx_blocks.clone(),
+            mask_blocks.clone(),
+            block,
+        );
+        state = merge_gqa_state(device, &state, &next);
+    }
+
+    let denom: GqaVrf<f32, Chips, W, KvHeads, TOP_K, m![{ Gp<Heads, KvHeads> }, 1 # 8]> = device
+        .main
+        .begin(state.sum.view())
+        .fetch::<m![{ Gp<Heads, KvHeads> }], m![1 # 8]>()
+        .collect::<m![{ Gp<Heads, KvHeads> }], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Max, 1e-6f32)
+        .vector_final()
+        .to_vrf(&mut device.sub);
+
+    let attended: GqaDm<bf16, Chips, W, KvHeads, TOP_K, m![{ Gp<Heads, KvHeads> }, Head]> = device
+        .main
+        .begin(state.num.view())
+        .fetch::<m![{ Gp<Heads, KvHeads> }, Head / 8], m![Head % 8]>()
+        .collect::<m![{ Gp<Heads, KvHeads> }, Head / 8], m![Head % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ Gp<Heads, KvHeads> }, Head / 4], m![Head % 4]>()
+        .vector_fp_div(&denom)
+        .vector_widen_concat::<m![{ Gp<Heads, KvHeads> }, Head / 8], m![Head % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Head % 8 # 16]>()
+        .commit_trim::<m![Head % 8]>()
+        .commit();
+
+    // SAFETY: sub-block 0 holds the finalized per-`(row, kv_head)` output; `Heads == KvHeads * GqaGroups`.
+    let out_grouped =
+        unsafe { out_wave.reshape::<Chips, m![W, KvHeads, { G<Heads, KvHeads> }, Head]>() };
+    let first_sub = attended
+        .view()
+        .slice_tile::<m![{ Sb<TOP_K> } / ({ Gsb<TOP_K> })], 1, m![
+            W % ({ Wh<W> }),
+            KvHeads,
+            { Sb<TOP_K> } / ({ Gsb<TOP_K> }) = 1 # ({ Sp<W, KvHeads> })
+        ]>(0);
+    unsafe {
+        first_sub.reshape::<
+            Chips,
+            GqaCl<W>,
+            m![W % ({ Wh<W> }), KvHeads, 1 # ({ Sp<W, KvHeads> })],
+            m![{ G<Heads, KvHeads> } # ({ Gp<Heads, KvHeads> }), Head],
+        >()
+    }
+    .to_hbm_view(&mut device.tdma, out_grouped);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_gqa_block<
+    W: AxisName,
+    KvHeads: AxisName,
+    Gp: AxisName,
+    Head: AxisName,
+    const TOP_K: usize,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    scale: f32,
+    q_dm: &GqaDm<bf16, Chips, W, KvHeads, TOP_K, m![Gp, Head]>,
+    cache: &PagedGqa<KvHeads, Head, Chips>,
+    idx_blocks: HbmTensorView<
+        '_,
+        i32,
+        Chips,
+        m![W, { Symbol<SparseBlocks<TOP_K>> }, { Symbol<SparseBlock<TOP_K>> }],
+    >,
+    mask_blocks: HbmTensorView<
+        '_,
+        f32,
+        Chips,
+        m![W, { Symbol<SparseBlocks<TOP_K>> }, { Symbol<SparseBlock<TOP_K>> }],
+    >,
+    block: usize,
+) -> GqaWaveState<W, KvHeads, Gp, Head, TOP_K, Chips> {
+    type Sb<const K: usize> = Symbol<SparseBlock<K>>;
+    type Sbs<const K: usize> = Symbol<SparseBlocks<K>>;
+    type Gsb<const K: usize> = Symbol<GqaSubBlock<K>>;
+    type Gsbs<const K: usize> = Symbol<GqaSubBlocks<K>>;
+    type Wh<W> = Symbol<GqaWaveHalf<W>>;
+    type Sp<W, Kv> = Symbol<GqaSubPad<W, Kv>>;
+
+    let idx_dm: DmTensor<
+        i32,
+        Chips,
+        GqaCl<W>,
+        m![W % ({ Wh<W> }), 1 # KvHeads, { Sb<TOP_K> } / ({ Gsb<TOP_K> }) # ({ Sp<W, KvHeads> })],
+        m![{ Sb<TOP_K> } % ({ Gsb<TOP_K> })],
+    > = idx_blocks
+        .tile::<m![{ Sbs<TOP_K> }], 1, m![W, { Sbs<TOP_K> } = 1 # ({ Sbs<TOP_K> }), { Sb<TOP_K> }]>(
+            block,
+        )
+        .to_dm(&mut device.tdma);
+    let offsets_dm: DmTensor<
+        i32,
+        Chips,
+        GqaCl<W>,
+        m![W % ({ Wh<W> }), 1 # KvHeads, { Sb<TOP_K> } / ({ Gsb<TOP_K> }) # ({ Sp<W, KvHeads> })],
+        m![{ Sb<TOP_K> } % ({ Gsb<TOP_K> })],
+    > = device
+        .main
+        .begin(idx_dm.view())
+        .fetch::<m![{ Sb<TOP_K> } % ({ Gsb<TOP_K> }) / 8], m![{ Sb<TOP_K> } % 8]>()
+        .collect::<m![{ Sb<TOP_K> } % ({ Gsb<TOP_K> }) / 8], m![{ Sb<TOP_K> } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(
+            FxpBinaryOp::MulInt,
+            const { (KvHeads::SIZE * Head::SIZE * bf16::BITS / 8) as i32 },
+        )
+        .vector_final()
+        .commit_trim::<m![{ Sb<TOP_K> } % 8]>()
+        .commit();
+    let block_offsets: HbmTensor<i32, Chips, m![W, { Sb<TOP_K> }]> =
+        offsets_dm.to_hbm(&mut device.tdma);
+
+    let k_dm: GqaDm<bf16, Chips, W, KvHeads, TOP_K, m![{ Sb<TOP_K> } % ({ Gsb<TOP_K> }), Head]> =
+        cache
+            .k
+            .gather::<m![1], m![KvHeads, Head]>()
+            .by_byte_offsets(&block_offsets)
+            .to_dm(&mut device.tdma);
+    let k_trf: GqaTrf<Chips, W, KvHeads, TOP_K, GqaSubBlock<TOP_K>, Head> = device
+        .sub
+        .begin(unsafe {
+            k_dm.view()
+                .reshape::<Chips, GqaCl<W>, GqaSl<W, KvHeads, TOP_K>, m![{ Gsb<TOP_K> }, Head]>()
+        })
+        .fetch::<m![{ Gsb<TOP_K> } % 8, { Gsb<TOP_K> } / 8, Head / 16], m![Head % 16]>()
+        .collect::<m![{ Gsb<TOP_K> } % 8, { Gsb<TOP_K> } / 8, Head / 16], m![Head % 16]>()
+        .to_trf();
+
+    let scores: GqaDm<f32, Chips, W, KvHeads, TOP_K, m![Gp, { Gsb<TOP_K> }]> = device
+        .main
+        .begin(q_dm.view())
+        .fetch::<m![Gp, Head / 16], m![Head % 16]>()
+        .collect::<m![Gp, Head / 16], m![Head % 16]>()
+        .contract_outer::<m![Gp, Head / 32, { Gsb<TOP_K> } / 8], m![Head % 32], _, _, _>(&k_trf)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![Gp, { Gsb<TOP_K> } / 8]>()
+        .contract_lane::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_final()
+        .commit_trim::<m![{ Gsb<TOP_K> } % 8]>()
+        .commit();
+
+    let mask_bc: DmTensor<
+        f32,
+        Chips,
+        GqaCl<W>,
+        m![W % ({ Wh<W> }), KvHeads, { Sb<TOP_K> } / ({ Gsb<TOP_K> }) # ({ Sp<W, KvHeads> })],
+        m![{ Sb<TOP_K> } % ({ Gsb<TOP_K> })],
+    > = mask_blocks
+        .tile::<m![{ Sbs<TOP_K> }], 1, m![W, { Sbs<TOP_K> } = 1 # ({ Sbs<TOP_K> }), { Sb<TOP_K> }]>(
+            block,
+        )
+        .to_dm(&mut device.tdma);
+    // SAFETY: replicated mask copies match across KV heads; `Sb % Gsb == Gsb`.
+    let mask_dm: GqaDm<f32, Chips, W, KvHeads, TOP_K, m![{ Gsb<TOP_K> }]> =
+        unsafe { mask_bc.reshape() };
+    let mask_vrf: GqaVrf<f32, Chips, W, KvHeads, TOP_K, m![{ Gsb<TOP_K> }]> = device
+        .sub
+        .begin(mask_dm.view())
+        .fetch::<m![{ Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+        .collect::<m![{ Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+        .to_vrf();
+
+    let logits: GqaDm<f32, Chips, W, KvHeads, TOP_K, m![Gp, { Gsb<TOP_K> }]> = device
+        .main
+        .begin(scores.view())
+        .fetch::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+        .collect::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Gp, { Gsb<TOP_K> } / 4], m![{ Gsb<TOP_K> } % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+        .vector_widen_concat::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+        .vector_clip(ClipBinaryOpF32::Add, &mask_vrf)
+        .vector_final()
+        .commit_trim::<m![{ Gsb<TOP_K> } % 8]>()
+        .commit();
+
+    let max: GqaDm<f32, Chips, W, KvHeads, TOP_K, m![Gp, 1 # 8]> =
+        if const { GqaSubBlocks::<TOP_K>::SIZE > 1 } {
+            let reduced: DmTensor<
+                f32,
+                Chips,
+                GqaCl<W>,
+                m![W % ({ Wh<W> }), KvHeads, { Gsbs<TOP_K> } # ({ Sp<W, KvHeads> })],
+                m![Gp, 1 # 8],
+            > = device
+                .main
+                .begin(logits.view())
+                .fetch::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+                .collect::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Gp, { Gsb<TOP_K> } / 4], m![{ Gsb<TOP_K> } % 4]>()
+                .vector_intra_slice_reduce::<GqaSubBlock<TOP_K>, m![Gp], m![1 # 4]>(
+                    IntraSliceReduceOpF32::Max,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_inter_slice_reduce::<
+                    m![W % ({ Wh<W> }), KvHeads, { Gsbs<TOP_K> } # ({ Sp<W, KvHeads> })],
+                    m![Gp],
+                >(InterSliceReduceOpF32::Max)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            // SAFETY: inter-slice max leaves every sub-block slice holding the block maximum.
+            unsafe { reduced.reshape() }
+        } else {
+            device
+                .main
+                .begin(logits.view())
+                .fetch::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+                .collect::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Gp, { Gsb<TOP_K> } / 4], m![{ Gsb<TOP_K> } % 4]>()
+                .vector_intra_slice_reduce::<GqaSubBlock<TOP_K>, m![Gp], m![1 # 4]>(
+                    IntraSliceReduceOpF32::Max,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit()
+        };
+
+    let max_vrf = gqa_stat_vrf(device, &max);
+    let probs: GqaDm<bf16, Chips, W, KvHeads, TOP_K, m![Gp, { Gsb<TOP_K> }]> = device
+        .main
+        .begin(logits.view())
+        .fetch::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+        .collect::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+        .vector_narrow_split::<m![Gp, { Gsb<TOP_K> } / 4], m![{ Gsb<TOP_K> } % 4]>()
+        .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(ABSENT_GUARD, &max_vrf))
+        .vector_fp_unary(FpUnaryOp::Exp)
+        .vector_widen_concat::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+        .vector_final()
+        .cast::<bf16, m![{ Gsb<TOP_K> } % 8 # 16]>()
+        .commit_trim::<m![{ Gsb<TOP_K> } % 8]>()
+        .commit();
+
+    let sum: GqaDm<f32, Chips, W, KvHeads, TOP_K, m![Gp, 1 # 8]> =
+        if const { GqaSubBlocks::<TOP_K>::SIZE > 1 } {
+            let reduced: DmTensor<
+                f32,
+                Chips,
+                GqaCl<W>,
+                m![W % ({ Wh<W> }), KvHeads, { Gsbs<TOP_K> } # ({ Sp<W, KvHeads> })],
+                m![Gp, 1 # 8],
+            > = device
+                .main
+                .begin(probs.view())
+                .fetch::<m![Gp, { Gsb<TOP_K> } / 16], m![{ Gsb<TOP_K> } % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Gp, { Gsb<TOP_K> } / 4], m![{ Gsb<TOP_K> } % 4]>()
+                .vector_intra_slice_reduce::<GqaSubBlock<TOP_K>, m![Gp], m![1 # 4]>(
+                    IntraSliceReduceOpF32::Add,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_inter_slice_reduce::<
+                    m![W % ({ Wh<W> }), KvHeads, { Gsbs<TOP_K> } # ({ Sp<W, KvHeads> })],
+                    m![Gp],
+                >(InterSliceReduceOpF32::Add)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            // SAFETY: inter-slice add leaves every sub-block slice holding the block sum.
+            unsafe { reduced.reshape() }
+        } else {
+            device
+                .main
+                .begin(probs.view())
+                .fetch::<m![Gp, { Gsb<TOP_K> } / 16], m![{ Gsb<TOP_K> } % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Gp, { Gsb<TOP_K> } / 8], m![{ Gsb<TOP_K> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Gp, { Gsb<TOP_K> } / 4], m![{ Gsb<TOP_K> } % 4]>()
+                .vector_intra_slice_reduce::<GqaSubBlock<TOP_K>, m![Gp], m![1 # 4]>(
+                    IntraSliceReduceOpF32::Add,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit()
+        };
+
+    let v_dm: GqaDm<bf16, Chips, W, KvHeads, TOP_K, m![{ Sb<TOP_K> } % ({ Gsb<TOP_K> }), Head]> =
+        cache
+            .v
+            .gather::<m![1], m![KvHeads, Head]>()
+            .by_byte_offsets(&block_offsets)
+            .to_dm(&mut device.tdma);
+    let v_t: GqaDm<bf16, Chips, W, KvHeads, TOP_K, m![Head, { Gsb<TOP_K> }]> = device
+        .main
+        .begin(unsafe {
+            v_dm.view()
+                .reshape::<Chips, GqaCl<W>, GqaSl<W, KvHeads, TOP_K>, m![{ Gsb<TOP_K> }, Head]>()
+        })
+        .fetch::<m![Head / 8, { Gsb<TOP_K> }], m![Head % 8 # 16]>()
+        .collect::<m![Head / 8, { Gsb<TOP_K> }], m![Head % 8 # 16]>()
+        .transpose::<m![Head / 8, { Gsb<TOP_K> } / 4, Head % 8], m![{ Gsb<TOP_K> } % 4 # 16]>()
+        .commit_trim::<m![{ Gsb<TOP_K> } % 4]>()
+        .commit();
+    let v_trf: GqaTrf<Chips, W, KvHeads, TOP_K, Head, GqaSubBlock<TOP_K>> = device
+        .sub
+        .begin(v_t.view())
+        .fetch::<m![Head % 8, Head / 8, { Gsb<TOP_K> } / 16], m![{ Gsb<TOP_K> } % 16]>()
+        .collect::<m![Head % 8, Head / 8, { Gsb<TOP_K> } / 16], m![{ Gsb<TOP_K> } % 16]>()
+        .to_trf();
+
+    let num: GqaDm<f32, Chips, W, KvHeads, TOP_K, m![Gp, Head]> = if const {
+        GqaSubBlocks::<TOP_K>::SIZE > 1
+    } {
+        let reduced: DmTensor<
+                f32,
+                Chips,
+                GqaCl<W>,
+                m![W % ({ Wh<W> }), KvHeads, { Gsbs<TOP_K> } # ({ Sp<W, KvHeads> })],
+                m![Gp, Head],
+            > = device
+                .main
+                .begin(probs.view())
+                .fetch::<m![Gp, { Gsb<TOP_K> } / 16], m![{ Gsb<TOP_K> } % 16]>()
+                .collect::<m![Gp, { Gsb<TOP_K> } / 16], m![{ Gsb<TOP_K> } % 16]>()
+                .contract_outer::<m![Gp, { Gsb<TOP_K> } / 16, Head / 8], m![{ Gsb<TOP_K> } % 16], _, _, _>(&v_trf)
+                .contract_packet::<m![1]>()
+                .contract_time::<m![Gp, Head / 8]>()
+                .contract_lane::<m![Gp, Head / 8], m![Head % 8]>(LaneMode::Interleaved)
+                .vector_init()
+                .vector_inter_slice_reduce::<
+                    m![W % ({ Wh<W> }), KvHeads, { Gsbs<TOP_K> } # ({ Sp<W, KvHeads> })],
+                    m![Gp, Head / 8],
+                >(InterSliceReduceOpF32::Add)
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final()
+                .commit_trim::<m![Head % 8]>()
+                .commit();
+        // SAFETY: inter-slice add leaves every sub-block slice holding the block numerator.
+        unsafe { reduced.reshape() }
+    } else {
+        device
+                .main
+                .begin(probs.view())
+                .fetch::<m![Gp, { Gsb<TOP_K> } / 16], m![{ Gsb<TOP_K> } % 16]>()
+                .collect::<m![Gp, { Gsb<TOP_K> } / 16], m![{ Gsb<TOP_K> } % 16]>()
+                .contract_outer::<m![Gp, { Gsb<TOP_K> } / 16, Head / 8], m![{ Gsb<TOP_K> } % 16], _, _, _>(&v_trf)
+                .contract_packet::<m![1]>()
+                .contract_time::<m![Gp, Head / 8]>()
+                .contract_lane::<m![Gp, Head / 8], m![Head % 8]>(LaneMode::Interleaved)
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final()
+                .commit_trim::<m![Head % 8]>()
+                .commit()
+    };
+
+    GqaState { num, sum, max }
+}
+
+fn gqa_stat_vrf<Cl: M, Sl: M, Gp: AxisName, Chips: M>(
+    device: &mut Device,
+    stat: &DmTensor<f32, Chips, Cl, Sl, m![Gp, 1 # 8]>,
+) -> VrfTensor<f32, Chips, Cl, Sl, m![Gp, 1 # 8]> {
+    device
+        .sub
+        .begin(stat.view())
+        .fetch::<m![Gp], m![1 # 8]>()
+        .collect::<m![Gp], m![1 # 8]>()
+        .to_vrf()
+}
+
+fn gqa_rescale<Cl: M, Sl: M, Gp: AxisName, Chips: M>(
+    device: &mut Device,
+    stat: &DmTensor<f32, Chips, Cl, Sl, m![Gp, 1 # 8]>,
+    top: &VrfTensor<f32, Chips, Cl, Sl, m![Gp, 1 # 8]>,
+) -> VrfTensor<f32, Chips, Cl, Sl, m![Gp, 1 # 8]> {
+    device
+        .main
+        .begin(stat.view())
+        .fetch::<m![Gp], m![1 # 8]>()
+        .collect::<m![Gp], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(ABSENT_GUARD, top))
+        .vector_fp_unary(FpUnaryOp::Exp)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .to_vrf(&mut device.sub)
+}
+
+fn merge_gqa_state<Cl: M, Sl: M, Gp: AxisName, Head: AxisName, Chips: M>(
+    device: &mut Device,
+    prev: &GqaState<Cl, Sl, Gp, Head, Chips>,
+    next: &GqaState<Cl, Sl, Gp, Head, Chips>,
+) -> GqaState<Cl, Sl, Gp, Head, Chips> {
+    let prev_max = gqa_stat_vrf(device, &prev.max);
+    let new_max: DmTensor<f32, Chips, Cl, Sl, m![Gp, 1 # 8]> = device
+        .main
+        .begin(next.max.view())
+        .fetch::<m![Gp], m![1 # 8]>()
+        .collect::<m![Gp], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Max, &prev_max)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let top = gqa_stat_vrf(device, &new_max);
+
+    let alpha = gqa_rescale(device, &prev.max, &top);
+    let beta = gqa_rescale(device, &next.max, &top);
+
+    let prev_sum: DmTensor<f32, Chips, Cl, Sl, m![Gp, 1 # 8]> = device
+        .main
+        .begin(prev.sum.view())
+        .fetch::<m![Gp], m![1 # 8]>()
+        .collect::<m![Gp], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &alpha)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+
+    let next_sum_vrf: VrfTensor<f32, Chips, Cl, Sl, m![Gp, 1 # 8]> = device
+        .main
+        .begin(next.sum.view())
+        .fetch::<m![Gp], m![1 # 8]>()
+        .collect::<m![Gp], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &beta)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .to_vrf(&mut device.sub);
+
+    let new_sum: DmTensor<f32, Chips, Cl, Sl, m![Gp, 1 # 8]> = device
+        .main
+        .begin(prev_sum.view())
+        .fetch::<m![Gp], m![1 # 8]>()
+        .collect::<m![Gp], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Add, &next_sum_vrf)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+
+    let prev_scaled: DmTensor<f32, Chips, Cl, Sl, m![Gp, Head]> = device
+        .main
+        .begin(prev.num.view())
+        .fetch::<m![Gp, Head / 8], m![Head % 8]>()
+        .collect::<m![Gp, Head / 8], m![Head % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Gp, Head / 4], m![Head % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &alpha)
+        .vector_widen_concat::<m![Gp, Head / 8], m![Head % 8]>()
+        .vector_final()
+        .commit_trim::<m![Head % 8]>()
+        .commit();
+
+    let next_scaled: DmTensor<f32, Chips, Cl, Sl, m![Gp, Head]> = device
+        .main
+        .begin(next.num.view())
+        .fetch::<m![Gp, Head / 8], m![Head % 8]>()
+        .collect::<m![Gp, Head / 8], m![Head % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Gp, Head / 4], m![Head % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &beta)
+        .vector_widen_concat::<m![Gp, Head / 8], m![Head % 8]>()
+        .vector_final()
+        .commit_trim::<m![Head % 8]>()
+        .commit();
+
+    let new_num: DmTensor<f32, Chips, Cl, Sl, m![Gp, Head]> = device
+        .main
+        .begin_interleaved::<Summand, _, _, _, _, _>(prev_scaled.view(), next_scaled.view())
+        .fetch::<m![Gp, Head / 8, Summand], m![Head % 8]>()
+        .collect::<m![Gp, Head / 8, Summand], m![Head % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Gp, Head / 8, Summand, Head % 8 / 4], m![Head % 4]>()
+        .vector_intra_slice_reduce::<Summand, m![Gp, Head / 8, Head % 8 / 4], m![Head % 4]>(
+            IntraSliceReduceOpF32::Add,
+        )
+        .vector_widen_concat::<m![Gp, Head / 8], m![Head % 8]>()
+        .vector_final()
+        .commit_trim::<m![Head % 8]>()
+        .commit();
+
+    GqaState {
+        num: new_num,
+        sum: new_sum,
+        max: new_max,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_gqa_blocks_prefix<
+    Rows: AxisName,
+    Pages: AxisName,
+    Block: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    const TOP_K: usize,
+    W: AxisName,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    scale: f32,
+    live_count: usize,
+    query: &HeadRows<bf16, Rows, Heads, Head, Chips>,
+    cache: &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+    selection: &BlockSelection<Rows, TOP_K, Block, Chips>,
+    output: &mut HeadRows<bf16, Rows, Heads, Head, Chips>,
+) {
+    // SAFETY: padded outer `W # Rows` views the first `W::SIZE` contiguous rows without copying.
+    let q_pad: HbmTensor<bf16, Chips, m![W # Rows, Heads, Head]> = unsafe { query.view().alias() };
+    let q_view: HbmTensor<bf16, Chips, m![W, Heads, Head]> = unsafe { q_pad.view().alias() };
+    let idx_pad: HbmTensor<i32, Chips, m![W # Rows, { Symbol<TopKBlocks<TOP_K, Block>> }]> =
+        unsafe { selection.pages.view().alias() };
+    let idx_view: HbmTensor<i32, Chips, m![W, { Symbol<TopKBlocks<TOP_K, Block>> }]> =
+        unsafe { idx_pad.view().alias() };
+    let mask_pad: HbmTensor<f32, Chips, m![W # Rows, { Symbol<TopKBlocks<TOP_K, Block>> }]> =
+        unsafe { selection.mask.view().alias() };
+    let mask_view: HbmTensor<f32, Chips, m![W, { Symbol<TopKBlocks<TOP_K, Block>> }]> =
+        unsafe { mask_pad.view().alias() };
+    let mut out_view: HbmTensor<bf16, Chips, m![W, Heads, Head]> = HbmTensor::new();
+
+    attend_gqa_blocks_wave::<Pages, Block, Heads, KvHeads, Head, TOP_K, W, Chips>(
+        device,
+        scale,
+        live_count,
+        q_view.view(),
+        cache,
+        (idx_view.view(), mask_view.view()),
+        out_view.view_mut(),
+    );
+    // SAFETY: padded outer `W # Rows` targets the first `W::SIZE` contiguous output rows.
+    let dst = unsafe {
+        output
+            .view_mut()
+            .reshape::<Chips, m![W # Rows, Heads, Head]>()
+    };
+    out_view.view().to_hbm_view(&mut device.tdma, dst);
+}
+
+fn attend_gqa_blocks_wave<
+    Pages: AxisName,
+    Block: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    const TOP_K: usize,
+    W: AxisName,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    scale: f32,
+    live_count: usize,
+    q_wave: HbmTensorView<'_, bf16, Chips, m![W, Heads, Head]>,
+    cache: &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+    (idx_wave, mask_wave): (
+        HbmTensorView<'_, i32, Chips, m![W, { Symbol<TopKBlocks<TOP_K, Block>> }]>,
+        HbmTensorView<'_, f32, Chips, m![W, { Symbol<TopKBlocks<TOP_K, Block>> }]>,
+    ),
+    out_wave: HbmTensorViewMut<'_, bf16, Chips, m![W, Heads, Head]>,
+) {
+    type G<H, Kv> = Symbol<GqaGroups<H, Kv>>;
+    type Gp<H, Kv> = Symbol<GqaGroupsPad<H, Kv>>;
+    type Tkb<const K: usize, Bk> = Symbol<TopKBlocks<K, Bk>>;
+    type Stb<W, Kv, Bk, const K: usize> = Symbol<GqaStepBlocks<W, Kv, Bk, K>>;
+    type Sts<W, Kv, Bk, const K: usize> = Symbol<GqaSteps<W, Kv, Bk, K>>;
+    type Wh<W> = Symbol<GqaWaveHalf<W>>;
+    type Sp<W, Kv> = Symbol<GqaSubPad<W, Kv>>;
+
+    // SAFETY: `Heads == KvHeads * GqaGroups` in contiguous head order.
+    let q_grouped =
+        unsafe { q_wave.reshape::<Chips, m![W, KvHeads, { G<Heads, KvHeads> }, Head]>() };
+    let mut q_bc: DmTensor<
+        bf16,
+        Chips,
+        GqaCl<W>,
+        m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+        m![{ Gp<Heads, KvHeads> }, Head],
+    > = DmTensor::new();
+    if const { GqaGroups::<Heads, KvHeads>::SIZE < GqaGroupsPad::<Heads, KvHeads>::SIZE } {
+        q_bc.view_mut()
+            .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+    }
+    q_grouped.to_dm_view(&mut device.tdma, unsafe {
+        q_bc.view_mut().reshape::<
+            Chips,
+            GqaCl<W>,
+            m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+            m![{ G<Heads, KvHeads> } # ({ Gp<Heads, KvHeads> }), Head],
+        >()
+    });
+    // SAFETY: replicated copies across step-block slices hold identical queries for each `(row, kv_head)`.
+    let q_dm: GqaBlockDm<bf16, Chips, W, KvHeads, Block, TOP_K, m![{ Gp<Heads, KvHeads> }, Head]> =
+        unsafe { q_bc.reshape() };
+    let q_trf: GqaBlockTrf<
+        Chips,
+        W,
+        KvHeads,
+        Block,
+        TOP_K,
+        GqaGroupsPad<Heads, KvHeads>,
+        Head,
+    > = device
+        .sub
+        .begin(q_dm.view())
+        .fetch::<
+            m![{ Gp<Heads, KvHeads> } % 8, { Gp<Heads, KvHeads> } / 8, Head / 16],
+            m![Head % 16],
+        >()
+        .collect::<
+            m![{ Gp<Heads, KvHeads> } % 8, { Gp<Heads, KvHeads> } / 8, Head / 16],
+            m![Head % 16],
+        >()
+        .to_trf();
+
+    let idx_dm: DmTensor<
+        i32,
+        Chips,
+        GqaCl<W>,
+        m![1 # 256],
+        m![W % ({ Wh<W> }), { Tkb<TOP_K, Block> }],
+    > = idx_wave.to_dm(&mut device.tdma);
+    let page_bytes = const { (Block::SIZE * KvHeads::SIZE * Head::SIZE * bf16::BITS / 8) as i32 };
+    let offsets_dm: DmTensor<
+        i32,
+        Chips,
+        GqaCl<W>,
+        m![1 # 256],
+        m![W % ({ Wh<W> }), { Tkb<TOP_K, Block> }],
+    > = device
+        .main
+        .begin(idx_dm.view())
+        .fetch::<m![W % ({ Wh<W> }), { Tkb<TOP_K, Block> } / 8], m![{ Tkb<TOP_K, Block> } % 8]>()
+        .collect::<m![W % ({ Wh<W> }), { Tkb<TOP_K, Block> } / 8], m![{ Tkb<TOP_K, Block> } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::MulInt, page_bytes)
+        .vector_final()
+        .commit_trim::<m![{ Tkb<TOP_K, Block> } % 8]>()
+        .commit();
+
+    // SAFETY: `GqaSteps * GqaStepBlocks == TopKBlocks` in contiguous page order.
+    let offset_steps = unsafe {
+        offsets_dm
+            .view()
+            .reshape::<Chips, GqaCl<W>, m![1 # 256], m![
+                W % ({ Wh<W> }),
+                { Sts<W, KvHeads, Block, TOP_K> },
+                { Tkb<TOP_K, Block> } % ({ Stb<W, KvHeads, Block, TOP_K> })
+            ]>()
+    };
+    let mask_steps = unsafe {
+        mask_wave.reshape::<Chips, m![
+            W,
+            { Sts<W, KvHeads, Block, TOP_K> },
+            { Tkb<TOP_K, Block> } % ({ Stb<W, KvHeads, Block, TOP_K> })
+        ]>()
+    };
+
+    let attended: GqaBlockDm<
+        bf16,
+        Chips,
+        W,
+        KvHeads,
+        Block,
+        TOP_K,
+        m![{ Gp<Heads, KvHeads> }, Head],
+    > = if const { GqaSteps::<W, KvHeads, Block, TOP_K>::SIZE == 1 } {
+        let mut step_offsets: HbmTensor<
+            i32,
+            Chips,
+            m![W, { Tkb<TOP_K, Block> } % ({ Stb<W, KvHeads, Block, TOP_K> })],
+        > = HbmTensor::new();
+        offset_steps
+            .tile::<m![{ Sts<W, KvHeads, Block, TOP_K> }], 1, m![
+                W % ({ Wh<W> }),
+                { Sts<W, KvHeads, Block, TOP_K> } = 1 # ({ Sts<W, KvHeads, Block, TOP_K> }),
+                { Tkb<TOP_K, Block> } % ({ Stb<W, KvHeads, Block, TOP_K> })
+            ]>(0)
+            .to_hbm_view(&mut device.tdma, step_offsets.view_mut());
+        let step_mask = mask_steps.tile::<m![{ Sts<W, KvHeads, Block, TOP_K> }], 1, m![
+            W,
+            { Sts<W, KvHeads, Block, TOP_K> } = 1 # ({ Sts<W, KvHeads, Block, TOP_K> }),
+            { Tkb<TOP_K, Block> } % ({ Stb<W, KvHeads, Block, TOP_K> })
+        ]>(0);
+        attend_gqa_blocks_single::<
+            Pages,
+            Block,
+            W,
+            KvHeads,
+            GqaGroupsPad<Heads, KvHeads>,
+            Head,
+            TOP_K,
+            _,
+            Chips,
+        >(device, scale, &q_trf, cache, &step_offsets, step_mask)
+    } else {
+        let mut num: GqaBlockDm<
+            f32,
+            Chips,
+            W,
+            KvHeads,
+            Block,
+            TOP_K,
+            m![{ Gp<Heads, KvHeads> }, Head],
+        > = DmTensor::new();
+        let mut sum: GqaBlockDm<
+            f32,
+            Chips,
+            W,
+            KvHeads,
+            Block,
+            TOP_K,
+            m![{ Gp<Heads, KvHeads> }, 1 # 8],
+        > = DmTensor::new();
+        let mut max: GqaBlockDm<
+            f32,
+            Chips,
+            W,
+            KvHeads,
+            Block,
+            TOP_K,
+            m![{ Gp<Heads, KvHeads> }, 1 # 8],
+        > = DmTensor::new();
+        num.view_mut().memset(0.0f32, &mut device.sub);
+        sum.view_mut().memset(0.0f32, &mut device.sub);
+        max.view_mut().memset(f32::NEG_INFINITY, &mut device.sub);
+        let mut state = GqaState { num, sum, max };
+
+        // Runtime trip count derived from `live_count` keeps the step loop rolled in firmware.
+        let steps = if live_count > 0 {
+            GqaSteps::<W, KvHeads, Block, TOP_K>::SIZE
+        } else {
+            0
+        };
+        for step in 0..steps {
+            let next = attend_gqa_blocks_step::<
+                Pages,
+                Block,
+                W,
+                KvHeads,
+                GqaGroupsPad<Heads, KvHeads>,
+                Head,
+                TOP_K,
+                Chips,
+            >(
+                device,
+                scale,
+                &q_trf,
+                cache,
+                offset_steps.clone(),
+                mask_steps.clone(),
+                step,
+            );
+            state = merge_gqa_state(device, &state, &next);
+        }
+
+        let denom: GqaBlockVrf<
+            f32,
+            Chips,
+            W,
+            KvHeads,
+            Block,
+            TOP_K,
+            m![{ Gp<Heads, KvHeads> }, 1 # 8],
+        > = device
+            .main
+            .begin(state.sum.view())
+            .fetch::<m![{ Gp<Heads, KvHeads> }], m![1 # 8]>()
+            .collect::<m![{ Gp<Heads, KvHeads> }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(ClipBinaryOpF32::Max, 1e-6f32)
+            .vector_final()
+            .to_vrf(&mut device.sub);
+
+        device
+            .main
+            .begin(state.num.view())
+            .fetch::<m![{ Gp<Heads, KvHeads> }, Head / 8], m![Head % 8]>()
+            .collect::<m![{ Gp<Heads, KvHeads> }, Head / 8], m![Head % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Gp<Heads, KvHeads> }, Head / 4], m![Head % 4]>()
+            .vector_fp_div(&denom)
+            .vector_widen_concat::<m![{ Gp<Heads, KvHeads> }, Head / 8], m![Head % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Head % 8 # 16]>()
+            .commit_trim::<m![Head % 8]>()
+            .commit()
+    };
+
+    // SAFETY: slice 0 of each `(row, kv_head)` holds the finalized output; `Heads == KvHeads * GqaGroups`.
+    let out_grouped =
+        unsafe { out_wave.reshape::<Chips, m![W, KvHeads, { G<Heads, KvHeads> }, Head]>() };
+    let first_sub = attended
+        .view()
+        .slice_tile::<m![{ Tkb<TOP_K, Block> } % ({ Stb<W, KvHeads, Block, TOP_K> })], 1, m![
+            W % ({ Wh<W> }),
+            KvHeads,
+            { Tkb<TOP_K, Block> } % ({ Stb<W, KvHeads, Block, TOP_K> }) = 1 # ({ Sp<W, KvHeads> })
+        ]>(0);
+    unsafe {
+        first_sub.reshape::<
+            Chips,
+            GqaCl<W>,
+            m![W % ({ Wh<W> }), KvHeads, 1 # ({ Sp<W, KvHeads> })],
+            m![{ G<Heads, KvHeads> } # ({ Gp<Heads, KvHeads> }), Head],
+        >()
+    }
+    .to_hbm_view(&mut device.tdma, out_grouped);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_gqa_blocks_scores<
+    Pages: AxisName,
+    Block: AxisName,
+    W: AxisName,
+    KvHeads: AxisName,
+    Gp: AxisName,
+    Head: AxisName,
+    const TOP_K: usize,
+    MaskElem: M,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    scale: f32,
+    q_trf: &GqaBlockTrf<Chips, W, KvHeads, Block, TOP_K, Gp, Head>,
+    cache: &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+    step_offsets: &HbmTensor<
+        i32,
+        Chips,
+        m![
+            W,
+            { Symbol<TopKBlocks<TOP_K, Block>> } % ({ Symbol<GqaStepBlocks<W, KvHeads, Block, TOP_K>> })
+        ],
+    >,
+    step_mask: HbmTensorView<'_, f32, Chips, MaskElem>,
+) -> (
+    GqaBlockDm<bf16, Chips, W, KvHeads, Block, TOP_K, m![Gp, Block]>,
+    GqaBlockDm<f32, Chips, W, KvHeads, Block, TOP_K, m![Gp, 1 # 8]>,
+) {
+    type Tkb<const K: usize, Bk> = Symbol<TopKBlocks<K, Bk>>;
+    type Stb<W, Kv, Bk, const K: usize> = Symbol<GqaStepBlocks<W, Kv, Bk, K>>;
+    type Wh<W> = Symbol<GqaWaveHalf<W>>;
+    type Sp<W, Kv> = Symbol<GqaSubPad<W, Kv>>;
+
+    let k_dm: GqaBlockDm<bf16, Chips, W, KvHeads, Block, TOP_K, m![Block, Head]> = cache
+        .k
+        .view()
+        .gather::<m![Pages], m![Block, KvHeads, Head]>()
+        .by_byte_offsets(step_offsets)
+        .to_dm(&mut device.tdma);
+
+    let mask_bc: DmTensor<
+        f32,
+        Chips,
+        GqaCl<W>,
+        m![
+            W % ({ Wh<W> }),
+            KvHeads,
+            { Tkb<TOP_K, Block> } % ({ Stb<W, KvHeads, Block, TOP_K> }) # ({ Sp<W, KvHeads> })
+        ],
+        m![1 # 8],
+    > = step_mask.to_dm(&mut device.tdma);
+    // SAFETY: replicated scalar page mask broadcasts across all tokens in each page slice.
+    let mask_dm: GqaBlockDm<f32, Chips, W, KvHeads, Block, TOP_K, m![1 # 8]> =
+        unsafe { mask_bc.reshape() };
+    let mask_vrf: GqaBlockVrf<f32, Chips, W, KvHeads, Block, TOP_K, m![1 # 8]> = device
+        .sub
+        .begin(mask_dm.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+
+    let logits: GqaBlockDm<f32, Chips, W, KvHeads, Block, TOP_K, m![Block / 8, Gp, Block % 8]> =
+        device
+            .main
+            .begin(k_dm.view())
+            .fetch::<m![Block / 8, Block % 8, Head / 16], m![Head % 16]>()
+            .collect::<m![Block / 8, Block % 8, Head / 16], m![Head % 16]>()
+            .contract_outer::<m![Block / 8, Block % 8, Head / 32, Gp / 8], m![Head % 32], _, _, _>(
+                q_trf,
+            )
+            .contract_packet::<m![1]>()
+            .contract_time::<m![Block / 8, Block % 8, Gp / 8]>()
+            .contract_lane::<m![Block / 8, Block % 8, Gp / 8], m![Gp % 8]>(LaneMode::Interleaved)
+            .vector_init()
+            .vector_scale(scale)
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(ClipBinaryOpF32::Add, &mask_vrf)
+            .vector_final()
+            .transpose::<m![Block / 8, Gp / 8, Block % 8 / 2, Gp % 8], m![Block % 2 # 8]>()
+            .commit_trim::<m![Block % 2]>()
+            .commit();
+
+    let max: GqaBlockDm<f32, Chips, W, KvHeads, Block, TOP_K, m![Gp, 1 # 8]> = if const {
+        GqaStepBlocks::<W, KvHeads, Block, TOP_K>::SIZE > 1
+    } {
+        let reduced: DmTensor<
+                f32,
+                Chips,
+                GqaCl<W>,
+                m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+                m![Gp, 1 # 8],
+            > = device
+                .main
+                .begin(logits.view())
+                .fetch::<m![Gp, Block / 8], m![Block % 8]>()
+                .collect::<m![Gp, Block / 8], m![Block % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Gp, Block / 4], m![Block % 4]>()
+                .vector_intra_slice_reduce::<Block, m![Gp], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_inter_slice_reduce::<
+                    m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+                    m![Gp],
+                >(InterSliceReduceOpF32::Max)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+        // SAFETY: inter-slice max leaves every step-block slice holding the step maximum.
+        unsafe { reduced.reshape() }
+    } else {
+        device
+            .main
+            .begin(logits.view())
+            .fetch::<m![Gp, Block / 8], m![Block % 8]>()
+            .collect::<m![Gp, Block / 8], m![Block % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Gp, Block / 4], m![Block % 4]>()
+            .vector_intra_slice_reduce::<Block, m![Gp], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit()
+    };
+
+    let max_vrf = gqa_stat_vrf(device, &max);
+    let probs: GqaBlockDm<bf16, Chips, W, KvHeads, Block, TOP_K, m![Gp, Block]> = device
+        .main
+        .begin(logits.view())
+        .fetch::<m![Gp, Block / 8], m![Block % 8]>()
+        .collect::<m![Gp, Block / 8], m![Block % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+        .vector_narrow_split::<m![Gp, Block / 4], m![Block % 4]>()
+        .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(ABSENT_GUARD, &max_vrf))
+        .vector_fp_unary(FpUnaryOp::Exp)
+        .vector_widen_concat::<m![Gp, Block / 8], m![Block % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Block % 8 # 16]>()
+        .commit_trim::<m![Block % 8]>()
+        .commit();
+
+    (probs, max)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_gqa_blocks_single<
+    Pages: AxisName,
+    Block: AxisName,
+    W: AxisName,
+    KvHeads: AxisName,
+    Gp: AxisName,
+    Head: AxisName,
+    const TOP_K: usize,
+    MaskElem: M,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    scale: f32,
+    q_trf: &GqaBlockTrf<Chips, W, KvHeads, Block, TOP_K, Gp, Head>,
+    cache: &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+    step_offsets: &HbmTensor<
+        i32,
+        Chips,
+        m![
+            W,
+            { Symbol<TopKBlocks<TOP_K, Block>> } % ({ Symbol<GqaStepBlocks<W, KvHeads, Block, TOP_K>> })
+        ],
+    >,
+    step_mask: HbmTensorView<'_, f32, Chips, MaskElem>,
+) -> GqaBlockDm<bf16, Chips, W, KvHeads, Block, TOP_K, m![Gp, Head]> {
+    type Stb<W, Kv, Bk, const K: usize> = Symbol<GqaStepBlocks<W, Kv, Bk, K>>;
+    type Wh<W> = Symbol<GqaWaveHalf<W>>;
+    type Sp<W, Kv> = Symbol<GqaSubPad<W, Kv>>;
+
+    let (probs, _max) =
+        attend_gqa_blocks_scores::<Pages, Block, W, KvHeads, Gp, Head, TOP_K, _, Chips>(
+            device,
+            scale,
+            q_trf,
+            cache,
+            step_offsets,
+            step_mask,
+        );
+
+    let v_dm: GqaBlockDm<bf16, Chips, W, KvHeads, Block, TOP_K, m![Block, Head]> = cache
+        .v
+        .view()
+        .gather::<m![Pages], m![Block, KvHeads, Head]>()
+        .by_byte_offsets(step_offsets)
+        .to_dm(&mut device.tdma);
+
+    let probs_trf: GqaBlockTrf<Chips, W, KvHeads, Block, TOP_K, Gp, Block> = device
+        .sub
+        .begin(probs.view())
+        .fetch::<m![Gp % 8, Gp / 8, Block / 16], m![Block % 16]>()
+        .collect::<m![Gp % 8, Gp / 8, Block / 16], m![Block % 16]>()
+        .to_trf();
+
+    if const { GqaStepBlocks::<W, KvHeads, Block, TOP_K>::SIZE > 1 } {
+        let sum_dm: DmTensor<
+            f32,
+            Chips,
+            GqaCl<W>,
+            m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+            m![Gp, 1 # 8],
+        > = device
+            .main
+            .begin(probs.view())
+            .fetch::<m![Gp, Block / 16], m![Block % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Gp, Block / 8], m![Block % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Gp, Block / 4], m![Block % 4]>()
+            .vector_intra_slice_reduce::<Block, m![Gp], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_inter_slice_reduce::<
+                m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+                m![Gp],
+            >(InterSliceReduceOpF32::Add)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let denom: VrfTensor<
+            f32,
+            Chips,
+            GqaCl<W>,
+            m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+            m![Gp, 1 # 8],
+        > = device
+            .main
+            .begin(sum_dm.view())
+            .fetch::<m![Gp], m![1 # 8]>()
+            .collect::<m![Gp], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(ClipBinaryOpF32::Max, 1e-6f32)
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        let reduced: DmTensor<
+            bf16,
+            Chips,
+            GqaCl<W>,
+            m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+            m![Gp, Head],
+        > = device
+            .main
+            .begin(v_dm.view())
+            .fetch::<m![Head / 32, Block], m![Head % 32]>()
+            .collect::<m![Head / 32, Block, Head % 32 / 16], m![Head % 16]>()
+            .contract_outer::<m![Head / 32, Block, Gp / 8], m![Head % 32], _, _, _>(&probs_trf)
+            .contract_packet::<m![Head % 32]>()
+            .contract_time::<m![Head / 32, Gp / 8]>()
+            .contract_lane::<m![Head / 32, Gp / 8, Gp % 8, Head % 32 / 8], m![Head % 8]>(
+                LaneMode::Sequential,
+            )
+            .vector_init()
+            .vector_inter_slice_reduce::<
+                m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+                m![Head / 32, Gp / 8, Gp % 8, Head % 32 / 8],
+            >(InterSliceReduceOpF32::Add)
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Head / 32, Gp / 8, Gp % 8, Head % 32 / 4], m![Head % 4]>()
+            .vector_fp_div(&denom)
+            .vector_widen_concat::<m![Head / 32, Gp / 8, Gp % 8, Head % 32 / 8], m![Head % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Head % 8 # 16]>()
+            .commit_trim::<m![Head % 8]>()
+            .commit();
+        // SAFETY: inter-slice add + divide leaves every slice holding the finalized output.
+        unsafe { reduced.reshape() }
+    } else {
+        let denom: GqaBlockVrf<f32, Chips, W, KvHeads, Block, TOP_K, m![Gp, 1 # 8]> = device
+            .main
+            .begin(probs.view())
+            .fetch::<m![Gp, Block / 16], m![Block % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Gp, Block / 8], m![Block % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Gp, Block / 4], m![Block % 4]>()
+            .vector_intra_slice_reduce::<Block, m![Gp], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Max, 1e-6f32)
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        device
+            .main
+            .begin(v_dm.view())
+            .fetch::<m![Head / 32, Block], m![Head % 32]>()
+            .collect::<m![Head / 32, Block, Head % 32 / 16], m![Head % 16]>()
+            .contract_outer::<m![Head / 32, Block, Gp / 8], m![Head % 32], _, _, _>(&probs_trf)
+            .contract_packet::<m![Head % 32]>()
+            .contract_time::<m![Head / 32, Gp / 8]>()
+            .contract_lane::<m![Head / 32, Gp / 8, Gp % 8, Head % 32 / 8], m![Head % 8]>(
+                LaneMode::Sequential,
+            )
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Head / 32, Gp / 8, Gp % 8, Head % 32 / 4], m![Head % 4]>()
+            .vector_fp_div(&denom)
+            .vector_widen_concat::<m![Head / 32, Gp / 8, Gp % 8, Head % 32 / 8], m![Head % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Head % 8 # 16]>()
+            .commit_trim::<m![Head % 8]>()
+            .commit()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_gqa_blocks_step<
+    Pages: AxisName,
+    Block: AxisName,
+    W: AxisName,
+    KvHeads: AxisName,
+    Gp: AxisName,
+    Head: AxisName,
+    const TOP_K: usize,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    scale: f32,
+    q_trf: &GqaBlockTrf<Chips, W, KvHeads, Block, TOP_K, Gp, Head>,
+    cache: &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+    offset_steps: DmTensorView<
+        '_,
+        i32,
+        Chips,
+        GqaCl<W>,
+        m![1 # 256],
+        m![
+            W % ({ Symbol<GqaWaveHalf<W>> }),
+            { Symbol<GqaSteps<W, KvHeads, Block, TOP_K>> },
+            { Symbol<TopKBlocks<TOP_K, Block>> } % ({ Symbol<GqaStepBlocks<W, KvHeads, Block, TOP_K>> })
+        ],
+    >,
+    mask_steps: HbmTensorView<
+        '_,
+        f32,
+        Chips,
+        m![
+            W,
+            { Symbol<GqaSteps<W, KvHeads, Block, TOP_K>> },
+            { Symbol<TopKBlocks<TOP_K, Block>> } % ({ Symbol<GqaStepBlocks<W, KvHeads, Block, TOP_K>> })
+        ],
+    >,
+    step: usize,
+) -> GqaState<GqaCl<W>, GqaBlockSl<W, KvHeads, Block, TOP_K>, Gp, Head, Chips> {
+    type Tkb<const K: usize, Bk> = Symbol<TopKBlocks<K, Bk>>;
+    type Stb<W, Kv, Bk, const K: usize> = Symbol<GqaStepBlocks<W, Kv, Bk, K>>;
+    type Sts<W, Kv, Bk, const K: usize> = Symbol<GqaSteps<W, Kv, Bk, K>>;
+    type Wh<W> = Symbol<GqaWaveHalf<W>>;
+    type Sp<W, Kv> = Symbol<GqaSubPad<W, Kv>>;
+
+    let mut step_offsets: HbmTensor<
+        i32,
+        Chips,
+        m![W, { Tkb<TOP_K, Block> } % ({ Stb<W, KvHeads, Block, TOP_K> })],
+    > = HbmTensor::new();
+    offset_steps
+        .tile::<m![{ Sts<W, KvHeads, Block, TOP_K> }], 1, m![
+            W % ({ Wh<W> }),
+            { Sts<W, KvHeads, Block, TOP_K> } = 1 # ({ Sts<W, KvHeads, Block, TOP_K> }),
+            { Tkb<TOP_K, Block> } % ({ Stb<W, KvHeads, Block, TOP_K> })
+        ]>(step)
+        .to_hbm_view(&mut device.tdma, step_offsets.view_mut());
+    let step_mask = mask_steps.tile::<m![{ Sts<W, KvHeads, Block, TOP_K> }], 1, m![
+        W,
+        { Sts<W, KvHeads, Block, TOP_K> } = 1 # ({ Sts<W, KvHeads, Block, TOP_K> }),
+        { Tkb<TOP_K, Block> } % ({ Stb<W, KvHeads, Block, TOP_K> })
+    ]>(step);
+
+    let (probs, max) =
+        attend_gqa_blocks_scores::<Pages, Block, W, KvHeads, Gp, Head, TOP_K, _, Chips>(
+            device,
+            scale,
+            q_trf,
+            cache,
+            &step_offsets,
+            step_mask,
+        );
+
+    let v_dm: GqaBlockDm<bf16, Chips, W, KvHeads, Block, TOP_K, m![Block, Head]> = cache
+        .v
+        .view()
+        .gather::<m![Pages], m![Block, KvHeads, Head]>()
+        .by_byte_offsets(&step_offsets)
+        .to_dm(&mut device.tdma);
+
+    let sum: GqaBlockDm<f32, Chips, W, KvHeads, Block, TOP_K, m![Gp, 1 # 8]> = if const {
+        GqaStepBlocks::<W, KvHeads, Block, TOP_K>::SIZE > 1
+    } {
+        let reduced: DmTensor<
+                f32,
+                Chips,
+                GqaCl<W>,
+                m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+                m![Gp, 1 # 8],
+            > = device
+                .main
+                .begin(probs.view())
+                .fetch::<m![Gp, Block / 16], m![Block % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Gp, Block / 8], m![Block % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Gp, Block / 4], m![Block % 4]>()
+                .vector_intra_slice_reduce::<Block, m![Gp], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_inter_slice_reduce::<
+                    m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+                    m![Gp],
+                >(InterSliceReduceOpF32::Add)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+        // SAFETY: inter-slice add leaves every step-block slice holding the step denominator.
+        unsafe { reduced.reshape() }
+    } else {
+        device
+            .main
+            .begin(probs.view())
+            .fetch::<m![Gp, Block / 16], m![Block % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Gp, Block / 8], m![Block % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Gp, Block / 4], m![Block % 4]>()
+            .vector_intra_slice_reduce::<Block, m![Gp], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit()
+    };
+
+    let probs_trf: GqaBlockTrf<Chips, W, KvHeads, Block, TOP_K, Gp, Block> = device
+        .sub
+        .begin(probs.view())
+        .fetch::<m![Gp % 8, Gp / 8, Block / 16], m![Block % 16]>()
+        .collect::<m![Gp % 8, Gp / 8, Block / 16], m![Block % 16]>()
+        .to_trf();
+
+    let num: GqaBlockDm<f32, Chips, W, KvHeads, Block, TOP_K, m![Gp, Head]> = if const {
+        GqaStepBlocks::<W, KvHeads, Block, TOP_K>::SIZE > 1
+    } {
+        let reduced: DmTensor<
+                f32,
+                Chips,
+                GqaCl<W>,
+                m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+                m![Gp, Head],
+            > = device
+                .main
+                .begin(v_dm.view())
+                .fetch::<m![Head / 32, Block], m![Head % 32]>()
+                .collect::<m![Head / 32, Block, Head % 32 / 16], m![Head % 16]>()
+                .contract_outer::<m![Head / 32, Block, Gp / 8], m![Head % 32], _, _, _>(&probs_trf)
+                .contract_packet::<m![Head % 32]>()
+                .contract_time::<m![Head / 32, Gp / 8]>()
+                .contract_lane::<m![Head / 32, Gp / 8, Gp % 8, Head % 32 / 8], m![Head % 8]>(
+                    LaneMode::Sequential,
+                )
+                .vector_init()
+                .vector_inter_slice_reduce::<
+                    m![W % ({ Wh<W> }), KvHeads, { Stb<W, KvHeads, Block, TOP_K> } # ({ Sp<W, KvHeads> })],
+                    m![Head / 32, Gp / 8, Gp % 8, Head % 32 / 8],
+                >(InterSliceReduceOpF32::Add)
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final()
+                .commit_trim::<m![Head % 8]>()
+                .commit();
+        // SAFETY: inter-slice add leaves every step-block slice holding the step numerator.
+        unsafe { reduced.reshape() }
+    } else {
+        device
+            .main
+            .begin(v_dm.view())
+            .fetch::<m![Head / 32, Block], m![Head % 32]>()
+            .collect::<m![Head / 32, Block, Head % 32 / 16], m![Head % 16]>()
+            .contract_outer::<m![Head / 32, Block, Gp / 8], m![Head % 32], _, _, _>(&probs_trf)
+            .contract_packet::<m![Head % 32]>()
+            .contract_time::<m![Head / 32, Gp / 8]>()
+            .contract_lane::<m![Head / 32, Gp / 8, Gp % 8, Head % 32 / 8], m![Head % 8]>(
+                LaneMode::Sequential,
+            )
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_final()
+            .commit_trim::<m![Head % 8]>()
+            .commit()
+    };
+
+    GqaState { num, sum, max }
 }
 
 #[cfg(test)]

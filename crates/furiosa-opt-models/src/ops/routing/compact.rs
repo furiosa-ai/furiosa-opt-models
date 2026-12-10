@@ -169,20 +169,14 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
         LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
     {
         type Pr<const P: usize> = Symbol<PrefixRows<P>>;
-        let mut s_ids: HbmTensor<i32, Chips, m![{ Pr<P> }, TopK, Lane]> = HbmTensor::new();
-        let mut s_wts: HbmTensor<f32, Chips, m![{ Pr<P> }, TopK, Lane]> = HbmTensor::new();
-        // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM.
+        // SAFETY: aliasing outer `R` as `P # R` then `P` views the first `P` contiguous rows without copying.
         let small_routes: Routes<PrefixRows<P>, TopK, Chips> = unsafe {
-            routes
-                .indices
-                .view()
-                .reshape::<Chips, m![{ Pr<P> } # Rows, TopK, Lane]>()
-                .to_hbm_view(&mut device.tdma, s_ids.view_mut());
-            routes
-                .weights
-                .view()
-                .reshape::<Chips, m![{ Pr<P> } # Rows, TopK, Lane]>()
-                .to_hbm_view(&mut device.tdma, s_wts.view_mut());
+            let s_ids_pad: HbmTensor<i32, Chips, m![{ Pr<P> } # Rows, TopK, Lane]> =
+                routes.indices.view().alias();
+            let s_ids: HbmTensor<i32, Chips, m![{ Pr<P> }, TopK, Lane]> = s_ids_pad.view().alias();
+            let s_wts_pad: HbmTensor<f32, Chips, m![{ Pr<P> } # Rows, TopK, Lane]> =
+                routes.weights.view().alias();
+            let s_wts: HbmTensor<f32, Chips, m![{ Pr<P> }, TopK, Lane]> = s_wts_pad.view().alias();
             Routes::new(s_ids.reshape(), s_wts.reshape())
         };
         let mut row_weights = HbmTensor::<f32, Chips, m![LocalExperts, Rows, 1 # 2]>::new();
@@ -193,16 +187,56 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
                 live_rows,
                 live_hbm,
                 |device, wt| {
-                    // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in DM and HBM.
-                    unsafe {
-                        wt.view()
-                            .reshape::<Chips, Cluster, m![LocalExperts # ({ Sp<LocalExperts> })], m![{ Pr<P> }, Lane]>()
-                            .to_hbm_view(
+                    if const { P < 32 && Rows::SIZE >= 32 && Rows::SIZE.is_multiple_of(32) } {
+                        let mut padded: DmTensor<
+                            f32,
+                            Chips,
+                            Cluster,
+                            m![LocalExperts # ({ Sp<LocalExperts> })],
+                            m![{ Pr<32> }, Lane],
+                        > = DmTensor::new();
+                        // SAFETY: pad `P` rows to 32 rows (`256 B`) so every expert write is a full HBM write unit.
+                        unsafe {
+                            wt.view()
+                                .reshape::<
+                                    Chips,
+                                    Cluster,
+                                    m![LocalExperts # ({ Sp<LocalExperts> })],
+                                    m![{ Pr<P> }, Lane],
+                                >()
+                                .to_dm_view(
+                                    &mut device.tdma,
+                                    padded.view_mut().reshape::<
+                                        Chips,
+                                        Cluster,
+                                        m![LocalExperts # ({ Sp<LocalExperts> })],
+                                        m![{ Pr<P> } # ({ Pr<32> }), Lane],
+                                    >(),
+                                );
+                            padded.view().to_hbm_view(
                                 &mut device.tdma,
                                 row_weights
                                     .view_mut()
-                                    .reshape::<Chips, m![LocalExperts, { Pr<P> } # Rows, Lane]>(),
+                                    .reshape::<Chips, m![LocalExperts, { Pr<32> } # Rows, Lane]>(),
                             );
+                        }
+                    } else {
+                        // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in DM and HBM.
+                        unsafe {
+                            wt.view()
+                                .reshape::<
+                                    Chips,
+                                    Cluster,
+                                    m![LocalExperts # ({ Sp<LocalExperts> })],
+                                    m![{ Pr<P> }, Lane],
+                                >()
+                                .to_hbm_view(
+                                    &mut device.tdma,
+                                    row_weights
+                                        .view_mut()
+                                        .reshape::<Chips, m![LocalExperts, { Pr<P> } # Rows, Lane]>(),
+                                );
+                        }
                     }
                 },
             );
@@ -468,7 +502,22 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
             .vector_final()
             .commit_trim::<m![1 # 2]>()
             .commit();
-        store_pairs_hbm(device, &counts_pair, &mut counts);
+        let mut counts_staged: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, Lane]> =
+            DmTensor::new();
+        // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in DM; staging into 1 slice avoids 128 unaligned 8-byte HBM writes.
+        unsafe {
+            counts_pair
+                .view()
+                .reshape::<Chips, Cluster, m![LocalExperts # ({ Sp<LocalExperts> })], m![Lane]>()
+        }
+        .to_dm_view(&mut device.tdma, counts_staged.view_mut());
+        // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM.
+        unsafe {
+            counts_staged.view().to_hbm_view(
+                &mut device.tdma,
+                counts.view_mut().reshape::<Chips, m![LocalExperts, Lane]>(),
+            );
+        }
 
         let active_sum: DmTensor<i32, Chips, Cluster, m![1 # ({ Sp<LocalExperts> })], m![1 # 2]> =
             device
@@ -497,17 +546,9 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
             .to_hbm_view(&mut device.tdma, active_count.view_mut());
         let num_active = active_count.extent::<m![LocalExperts]>();
 
-        let counts_vec: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 2]> = {
-            // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM and DM.
-            let dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, Lane]> = unsafe {
-                counts
-                    .view()
-                    .reshape::<Chips, m![LocalExperts, Lane]>()
-                    .to_dm(&mut device.tdma)
-            };
-            // SAFETY: Inverse of the contiguous pair reshape above.
-            unsafe { dm.reshape() }
-        };
+        // SAFETY: `counts_staged` already holds `[LocalExperts, Lane]` on slice 0 without an HBM round-trip.
+        let counts_vec: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 2]> =
+            unsafe { counts_staged.reshape() };
         let ids_vec: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 2]> = {
             // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM and DM.
             let dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, Lane]> = unsafe {
@@ -965,7 +1006,22 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
             .vector_final()
             .commit_trim::<m![1 # 2]>()
             .commit();
-        store_pairs_hbm(device, &counts_pair, &mut counts);
+        let mut counts_staged: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, Lane]> =
+            DmTensor::new();
+        // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in DM; staging into 1 slice avoids 128 unaligned 8-byte HBM writes.
+        unsafe {
+            counts_pair
+                .view()
+                .reshape::<Chips, Cluster, m![LocalExperts # ({ Sp<LocalExperts> })], m![Lane]>()
+        }
+        .to_dm_view(&mut device.tdma, counts_staged.view_mut());
+        // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM.
+        unsafe {
+            counts_staged.view().to_hbm_view(
+                &mut device.tdma,
+                counts.view_mut().reshape::<Chips, m![LocalExperts, Lane]>(),
+            );
+        }
 
         let active_sum: DmTensor<i32, Chips, Cluster, m![1 # ({ Sp<LocalExperts> })], m![1 # 2]> =
             device
@@ -994,17 +1050,9 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
             .to_hbm_view(&mut device.tdma, active_count.view_mut());
         let num_active = active_count.extent::<m![LocalExperts]>();
 
-        let counts_vec: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 2]> = {
-            // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM and DM.
-            let dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, Lane]> = unsafe {
-                counts
-                    .view()
-                    .reshape::<Chips, m![LocalExperts, Lane]>()
-                    .to_dm(&mut device.tdma)
-            };
-            // SAFETY: Inverse of the contiguous pair reshape above.
-            unsafe { dm.reshape() }
-        };
+        // SAFETY: `counts_staged` already holds `[LocalExperts, Lane]` on slice 0 without an HBM round-trip.
+        let counts_vec: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 2]> =
+            unsafe { counts_staged.reshape() };
         let ids_vec: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, 1 # 2]> = {
             // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM and DM.
             let dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![LocalExperts, Lane]> = unsafe {
@@ -1409,14 +1457,18 @@ fn store_pairs_hbm<D: MaterializableScalar, E: AxisName, Chips: M>(
     src: &DmTensor<D, Chips, Cluster, m![E # ({ Sp<E> })], m![1 # 2]>,
     dst: &mut HbmTensor<D, Chips, m![E, 1 # 2]>,
 ) {
-    // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in DM and HBM.
+    // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots; staging into 1 slice turns `E` 8-byte writes into 1 burst.
+    let mut staged: DmTensor<D, Chips, Cluster, m![1 # 256], m![E, Lane]> = DmTensor::new();
     unsafe {
         src.view()
             .reshape::<Chips, Cluster, m![E # ({ Sp<E> })], m![Lane]>()
-            .to_hbm_view(
-                &mut device.tdma,
-                dst.view_mut().reshape::<Chips, m![E, Lane]>(),
-            );
+    }
+    .to_dm_view(&mut device.tdma, staged.view_mut());
+    unsafe {
+        staged.view().to_hbm_view(
+            &mut device.tdma,
+            dst.view_mut().reshape::<Chips, m![E, Lane]>(),
+        );
     }
 }
 
@@ -1559,7 +1611,7 @@ fn build_desc<N: AxisName, Sl: M, Chips: M, const B: usize>(
 fn compare_swap<N: AxisName, Sl: M, Chips: M, const S: usize>(
     device: &mut Device,
     keys: &mut DmTensor<i32, Chips, Cluster, Sl, m![N, 1 # 2]>,
-    mut vals: Option<&mut DmTensor<i32, Chips, Cluster, Sl, m![N, 1 # 2]>>,
+    vals: Option<&mut DmTensor<i32, Chips, Cluster, Sl, m![N, 1 # 2]>>,
     desc: Option<&DmTensor<i32, Chips, Cluster, Sl, m![N, 1 # 2]>>,
 ) {
     if const { N::SIZE >= 2 * S } {
@@ -1692,7 +1744,7 @@ fn compare_swap<N: AxisName, Sl: M, Chips: M, const S: usize>(
         // SAFETY: Inverse of the split reshape above.
         *keys = unsafe { next_k.reshape() };
 
-        if let Some(v) = vals.as_deref_mut() {
+        if let Some(v) = vals {
             // SAFETY: `Outer * 2 * Inner == N` for power-of-two `N >= 2 * S`.
             let v_split = unsafe { v.view().reshape::<Chips, Cluster, Sl, Split<N, S>>() };
             let v_lo = v_split.tile::<m![Two], 1, HalfView<N, S>>(0);

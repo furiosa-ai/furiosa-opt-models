@@ -650,6 +650,24 @@ where
                 &mut scales_a,
             );
             store(&mut *device, &staged_a, &scales_a, 0);
+        } else if const { R::SIZE / 128 == 2 } {
+            load(&mut *device, 1, &mut second);
+            quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
+                &mut *device,
+                &first,
+                &weight,
+                &mut staged_a,
+                &mut scales_a,
+            );
+            store(&mut *device, &staged_a, &scales_a, 0);
+            quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
+                &mut *device,
+                &second,
+                &weight,
+                &mut staged_b,
+                &mut scales_b,
+            );
+            store(&mut *device, &staged_b, &scales_b, 1);
         } else {
             load(&mut *device, 1, &mut second);
             for pair in 0..tiles / 2 {
@@ -1043,6 +1061,55 @@ where
         .to_vrf();
     Scale::<SpreadLanes<Width, m![Rows]>>::of(&mut device.main, input.view(), &inverse, gain)
         .commit()
+}
+
+pub(crate) fn norm_f32_tile<
+    D: MaterializableScalar + FetchCast<f32>,
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    Chips: M,
+>(
+    device: &mut Device,
+    rows: &Tile<D, R, Width, VECTORS, Chips>,
+    weight: &VrfTensor<
+        f32,
+        Chips,
+        m![R % ({ Symbol<TileRows<Width, VECTORS>> }) / ({ Symbol<Lines<Width, VECTORS>> })],
+        m![
+            R % ({ Symbol<Lines<Width, VECTORS>> }),
+            Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))
+        ],
+        TilePart<Width, VECTORS>,
+    >,
+    normalized: &mut Tile<bf16, R, Width, VECTORS, Chips>,
+) {
+    let mean: DmTensor<
+        f32,
+        Chips,
+        m![R % ({ Symbol<TileRows<Width, VECTORS>> }) / ({ Symbol<Lines<Width, VECTORS>> })],
+        m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+        m![1 # 8],
+    > = Squares::<
+        TileLanes<Width>,
+        Width,
+        m![1],
+        m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
+        EPSILON,
+    >::of(&mut device.main, rows.view())
+    .vector_inter_slice_reduce::<
+        m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+        m![1],
+    >(InterSliceReduceOpF32::Add)
+    .vector_final()
+    .commit_trim::<m![1 # 8]>()
+    .commit();
+    // SAFETY: every slice of a row holds the same statistic.
+    let mean: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> = unsafe { mean.reshape() };
+    let inverse = Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+        .to_vrf::<m![1 # 8]>();
+    Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, weight)
+        .commit_view(normalized.view_mut());
 }
 
 pub(crate) fn quantize_f32_tile<

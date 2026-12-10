@@ -94,29 +94,6 @@ impl<R: AxisName, W: AxisName> AxisName for MaxWaves<R, W> {
 }
 
 #[derive(Clone, Debug)]
-struct TotalWaveGroups<E, R, W>(PhantomData<(E, R, W)>);
-
-impl<E: AxisName, R: AxisName, W: AxisName> AxisName for TotalWaveGroups<E, R, W> {
-    const NAME: Ident = Ident::new("TotalWaveGroups");
-    const SIZE: usize = {
-        let total = E::SIZE * MaxWaves::<R, W>::SIZE;
-        assert!(total.is_multiple_of(SuperGroup::SIZE));
-        total / SuperGroup::SIZE
-    };
-}
-
-#[derive(Clone, Debug)]
-struct SwiGluChunk<W>(PhantomData<W>);
-
-impl<W: AxisName> AxisName for SwiGluChunk<W> {
-    const NAME: Ident = Ident::new("SwiGluChunk");
-    const SIZE: usize = {
-        assert!(W::SIZE >= 8 && W::SIZE.is_multiple_of(8));
-        if W::SIZE <= 16 { W::SIZE } else { 16 }
-    };
-}
-
-#[derive(Clone, Debug)]
 pub struct Half<X>(PhantomData<X>);
 
 impl<X: AxisName> AxisName for Half<X> {
@@ -125,14 +102,6 @@ impl<X: AxisName> AxisName for Half<X> {
         assert!(X::SIZE >= 2 && X::SIZE.is_multiple_of(2));
         X::SIZE / 2
     };
-}
-
-#[derive(Clone, Debug)]
-struct GuCopyParts<H>(PhantomData<H>);
-
-impl<H: AxisName> AxisName for GuCopyParts<H> {
-    const NAME: Ident = Ident::new("GuCopyParts");
-    const SIZE: usize = H::SIZE / 32;
 }
 
 #[derive(Clone, Debug)]
@@ -217,11 +186,11 @@ pub struct DownOutBlock<H, I>(PhantomData<(H, I)>);
 impl<H: AxisName, I: AxisName> AxisName for DownOutBlock<H, I> {
     const NAME: Ident = Ident::new("DownOutBlock");
     const SIZE: usize = {
-        let base = DownHBlock::<H, I>::SIZE;
-        if base < 128 && Half::<H>::SIZE.is_multiple_of(128) {
+        let blk = DownHBlock::<H, I>::SIZE;
+        if blk < 128 && Half::<H>::SIZE.is_multiple_of(128) {
             128
         } else {
-            base
+            blk
         }
     };
 }
@@ -260,9 +229,78 @@ impl<H: AxisName, I: AxisName, W: AxisName> AxisName for DownOutPad<H, I, W> {
     };
 }
 
-type Mw<R, W> = Symbol<MaxWaves<R, W>>;
+#[derive(Clone, Debug)]
+struct TotalWaveGroups<E, R, W>(PhantomData<(E, R, W)>);
+
+impl<E: AxisName, R: AxisName, W: AxisName> AxisName for TotalWaveGroups<E, R, W> {
+    const NAME: Ident = Ident::new("TotalWaveGroups");
+    const SIZE: usize = {
+        let total = E::SIZE * MaxWaves::<R, W>::SIZE;
+        assert!(total.is_multiple_of(SuperGroup::SIZE));
+        total / SuperGroup::SIZE
+    };
+}
+
+#[derive(Clone, Debug)]
+struct SwiGluExpGrp<W>(PhantomData<W>);
+
+impl<W: AxisName> AxisName for SwiGluExpGrp<W> {
+    const NAME: Ident = Ident::new("SwiGluExpGrp");
+    const SIZE: usize = if SuperGroup::SIZE * W::SIZE * 16 * 4 <= 4096 {
+        SuperGroup::SIZE
+    } else {
+        4
+    };
+}
+
+#[derive(Clone, Debug)]
+struct GuCopyParts<H>(PhantomData<H>);
+
+impl<H: AxisName> AxisName for GuCopyParts<H> {
+    const NAME: Ident = Ident::new("GuCopyParts");
+    const SIZE: usize = H::SIZE / 32;
+}
+
+#[derive(Clone, Debug)]
+pub struct DownOutGrpPad<H, I, W>(PhantomData<(H, I, W)>);
+
+impl<H: AxisName, I: AxisName, W: AxisName> AxisName for DownOutGrpPad<H, I, W> {
+    const NAME: Ident = Ident::new("DownOutGrpPad");
+    const SIZE: usize = {
+        let wg = W::SIZE / 8;
+        let dop = DownOutParts::<H, I>::SIZE;
+        assert!(256usize.is_multiple_of(dop * SuperGroup::SIZE * wg));
+        256 / (dop * SuperGroup::SIZE * wg)
+    };
+}
+
+#[derive(Clone, Debug)]
+pub struct WgBatch<I, W>(PhantomData<(I, W)>);
+
+impl<I: AxisName, W: AxisName> AxisName for WgBatch<I, W> {
+    const NAME: Ident = Ident::new("WgBatch");
+    const SIZE: usize = {
+        let full = SuperGroup::SIZE * W::SIZE;
+        let max_w = DownI16::<I>::SIZE * 8;
+        let batch = if full <= max_w { full } else { max_w };
+        assert!(full.is_multiple_of(batch) && batch.is_multiple_of(8));
+        batch
+    };
+}
+
+#[derive(Clone, Debug)]
+pub struct WgSteps<I, W>(PhantomData<(I, W)>);
+
+impl<I: AxisName, W: AxisName> AxisName for WgSteps<I, W> {
+    const NAME: Ident = Ident::new("WgSteps");
+    const SIZE: usize = (SuperGroup::SIZE * W::SIZE) / WgBatch::<I, W>::SIZE;
+}
+
+type Dogp<H, I, W> = Symbol<DownOutGrpPad<H, I, W>>;
+type Wgb<I, W> = Symbol<WgBatch<I, W>>;
+type Wgs<I, W> = Symbol<WgSteps<I, W>>;
 type Twg<E, R, W> = Symbol<TotalWaveGroups<E, R, W>>;
-type Sgc<W> = Symbol<SwiGluChunk<W>>;
+type Mw<R, W> = Symbol<MaxWaves<R, W>>;
 type Pb<R> = Symbol<PaddedBlocks<R>>;
 type Sc<R, K> = Symbol<SlotCap<R, K>>;
 type Fc<H> = Symbol<FeatureChunk<H>>;
@@ -277,13 +315,13 @@ type Dhp<H, I> = Symbol<DownOutParts<H, I>>;
 type Di<I, W> = Symbol<DownIdle<I, W>>;
 type Dop<H, I, W> = Symbol<DownOutPad<H, I, W>>;
 type BothClusters = m![2];
+type Sgeg<W> = Symbol<SwiGluExpGrp<W>>;
 type Gcp<H> = Symbol<GuCopyParts<H>>;
 
 type GuCluster<I> = m![I / ({ Hf<I> })];
 type GuSlices<H, I> = m![I % ({ Hf<I> }) / ({ Gb<H, I> }), H / 32];
 type GuScaleCopySlices<H, I> = m![I % ({ Hf<I> }) / ({ Gb<H, I> }), { Gcp<H> }];
 type GuKept<H, I> = m![I % ({ Hf<I> }) / ({ Gb<H, I> }), I % ({ Gb<H, I> }) / 16, 1 # ({ Gp<I> })];
-type MidRingSlices<H, I> = m![H / ({ Dhb4<H, I> }), 1 # 4, I % ({ Hf<I> }) / 16];
 type DownSlices<H, I> = m![
     H / ({ Dhb4<H, I> }),
     H % ({ Dhb4<H, I> }) / ({ Dhb<H, I> }),
@@ -297,6 +335,12 @@ type DownPartialKept<H, I, W> = m![
 ];
 type DownOutCluster<H> = m![H / ({ Hf<H> })];
 type DownOutSlices<H, I, W> = m![H % ({ Hf<H> }) / ({ Dob<H, I> }), W / 8, 1 # ({ Dop<H, I, W> })];
+type DownOutGrpSlices<E, H, I, W> = m![
+    H % ({ Hf<H> }) / ({ Dob<H, I> }),
+    E % SuperGroup,
+    W / 8,
+    1 # ({ Dogp<H, I, W> })
+];
 
 /// Stacked FP8 E4M3 `gate_up` layout: `8x8` W8A8 fetch packets grouped by super-group, cluster, and slice.
 pub type GuPackets<E, H, I> = m![
@@ -504,7 +548,7 @@ where
         ),
     ) -> Self::Output {
         const {
-            assert!(Rows::SIZE >= 16 && Rows::SIZE <= 256 && Rows::SIZE.is_power_of_two());
+            assert!(Rows::SIZE >= 16 && Rows::SIZE <= 512 && Rows::SIZE.is_power_of_two());
             assert!(
                 Experts::SIZE >= SuperGroup::SIZE * 2
                     && Experts::SIZE <= 256
@@ -549,12 +593,12 @@ where
                 H % 8
             ],
         >;
-        type BatchXGrpDm<E, H, W, C> = DmTensor<
+        type GatherXGrpDm<E, H, W, C> = DmTensor<
             bf16,
             C,
             BothClusters,
-            m![256 / (H / 32), H / 32],
-            m![E % SuperGroup, W, H % 32],
+            m![256 / (H / 256) / SuperGroup, H / 256, E % SuperGroup],
+            m![W, H % 256],
         >;
         type BatchXDm<H, W, C> =
             DmTensor<bf16, C, BothClusters, m![256 / (H / 32), H / 32], m![W, H % 32]>;
@@ -585,17 +629,36 @@ where
             DownSlices<H, I>,
             m![H % ({ Dhb<H, I> }) / 8, I % 16 / 4, H % 8, I % 4],
         >;
-        type GuOutGrpDm<E, H, I, W, C> =
-            DmTensor<bf16, C, GuCluster<I>, GuKept<H, I>, m![E % SuperGroup, Term, W, I % 16]>;
+        type GuOutRawGrpDm<E, H, I, W, C> = DmTensor<
+            f32,
+            C,
+            GuCluster<I>,
+            GuKept<H, I>,
+            m![E % SuperGroup, Term, I % 16 / 8, W / 8, I % 8, W % 8],
+        >;
+        type GuOutRawWgDm<H, I, W, C> = DmTensor<
+            f32,
+            C,
+            GuCluster<I>,
+            GuKept<H, I>,
+            m![
+                { Wgs<I, W> },
+                Term,
+                I % 16 / 8,
+                ({ Wgb<I, W> }) / 8,
+                I % 8,
+                ({ Wgb<I, W> }) % 8
+            ],
+        >;
         type GuOutDm<H, I, W, C> =
             DmTensor<bf16, C, GuCluster<I>, GuKept<H, I>, m![Term, W, I % 16]>;
         type MidGrpDm<E, H, I, W, C> =
             DmTensor<bf16, C, GuCluster<I>, GuKept<H, I>, m![E % SuperGroup, W, I % 16]>;
         type MidDm<H, I, W, C> = DmTensor<bf16, C, GuCluster<I>, GuKept<H, I>, m![W, I % 16]>;
-        type MidRingGrpDm<E, H, I, W, C> =
-            DmTensor<bf16, C, GuCluster<I>, MidRingSlices<H, I>, m![E % SuperGroup, W, I % 16]>;
-        type MidRingDm<H, I, W, C> =
-            DmTensor<bf16, C, GuCluster<I>, MidRingSlices<H, I>, m![W, I % 16]>;
+        type MidLocalGrpDm<E, H, I, W, C> =
+            DmTensor<bf16, C, GuCluster<I>, DownSlices<H, I>, m![E % SuperGroup, W, I % 16]>;
+        type MidLocalDm<H, I, W, C> =
+            DmTensor<bf16, C, GuCluster<I>, DownSlices<H, I>, m![W, I % 16]>;
         type DownPartialGrpDm<E, H, I, W, C> = DmTensor<
             bf16,
             C,
@@ -614,13 +677,8 @@ where
             bf16,
             C,
             DownOutCluster<H>,
-            DownOutSlices<H, I, W>,
-            m![
-                E % SuperGroup,
-                I / ({ Hf<I> }),
-                W % 8,
-                H % ({ Dob<H, I> })
-            ],
+            DownOutGrpSlices<E, H, I, W>,
+            m![I / ({ Hf<I> }), W % 8, H % ({ Dob<H, I> })],
         >;
         type DownPairDm<H, I, W, C> = DmTensor<
             bf16,
@@ -633,8 +691,8 @@ where
             bf16,
             C,
             DownOutCluster<H>,
-            DownOutSlices<H, I, W>,
-            m![E % SuperGroup, W % 8, H % ({ Dob<H, I> })],
+            DownOutGrpSlices<E, H, I, W>,
+            m![W % 8, H % ({ Dob<H, I> })],
         >;
         type DownOutDm<H, I, W, C> = DmTensor<
             bf16,
@@ -679,26 +737,6 @@ where
             m![Experts, Term, Intermediate % 16],
         > = unsafe { gu_scales_raw.reshape() };
 
-        let down_scales_raw: DmTensor<
-            f32,
-            Chips,
-            DownOutCluster<Hidden>,
-            m![
-                Hidden % ({ Hf<Hidden> }) / ({ Dob<Hidden, Intermediate> }),
-                256 / ({ Dhp<Hidden, Intermediate> }) / ({ Dop<Hidden, Intermediate, Wave> }),
-                1 # ({ Dop<Hidden, Intermediate, Wave> })
-            ],
-            m![Experts, Hidden % ({ Dob<Hidden, Intermediate> })],
-        > = down_scales_all.to_dm(&mut device.tdma);
-        // SAFETY: Every `Wave / 8` slice replica holds identical output-block scales.
-        let down_scales_all_dm: DmTensor<
-            f32,
-            Chips,
-            DownOutCluster<Hidden>,
-            DownOutSlices<Hidden, Intermediate, Wave>,
-            m![Experts, Hidden % ({ Dob<Hidden, Intermediate> })],
-        > = unsafe { down_scales_raw.reshape() };
-
         type XTrf<H, I, W, C> =
             TrfTensor<f8e4m3, C, GuCluster<I>, GuSlices<H, I>, m![W % 8], m![W / 8, H % 32]>;
         type GuScaleVrf<H, I, C> =
@@ -708,7 +746,15 @@ where
         type MidTrf<H, I, W, C> =
             TrfTensor<bf16, C, GuCluster<I>, DownSlices<H, I>, m![W % 8], m![W / 8, I % 16]>;
 
-        fn quantize_x_grp<
+        type UnpackedXGrpDm<E, H, I, W, C> = DmTensor<
+            bf16,
+            C,
+            GuCluster<I>,
+            GuSlices<H, I>,
+            m![W, H % 32 / 16, E % SuperGroup, H % 16],
+        >;
+
+        fn unpack_x_grp<
             Experts: AxisName,
             Hidden: AxisName,
             Intermediate: AxisName,
@@ -716,11 +762,66 @@ where
             Chips: M,
         >(
             device: &mut Device,
-            batch_x: &BatchXGrpDm<Experts, Hidden, Wave, Chips>,
-        ) -> (
-            BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
-            XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
+            gathered: &GatherXGrpDm<Experts, Hidden, Wave, Chips>,
+        ) -> UnpackedXGrpDm<Experts, Hidden, Intermediate, Wave, Chips> {
+            // SAFETY: `H % 256 == (H % 256 / 32, H % 32)` preserves contiguous slice layout.
+            let split: DmTensorView<
+                '_,
+                bf16,
+                Chips,
+                BothClusters,
+                m![
+                    256 / (Hidden / 256) / SuperGroup,
+                    Hidden / 256,
+                    Experts % SuperGroup
+                ],
+                m![Wave, Hidden % 256 / 32, Hidden % 32],
+            > = unsafe { gathered.view().reshape() };
+            let unpacked: DmTensor<
+                bf16,
+                Chips,
+                BothClusters,
+                m![
+                    256 / (Hidden / 256) / SuperGroup,
+                    Hidden / 256,
+                    Hidden % 256 / 32
+                ],
+                m![Wave, Hidden % 32 / 16, Experts % SuperGroup, Hidden % 16],
+            > = device
+                .sub
+                .begin(split)
+                .fetch::<m![Wave, Hidden % 256 / 32, Hidden % 32 / 16], m![Hidden % 16]>()
+                .switch::<m![
+                    256 / (Hidden / 256) / SuperGroup,
+                    Hidden / 256,
+                    Hidden % 256 / 32
+                ], m![Wave, Hidden % 32 / 16, Experts % SuperGroup]>(
+                    SwitchConfig::InterTranspose {
+                        slice1: SuperGroup::SIZE,
+                        slice0: 1,
+                        time0: 2,
+                    },
+                )
+                .collect::<m![Wave, Hidden % 32 / 16, Experts % SuperGroup], m![Hidden % 16]>()
+                .commit_trim::<m![Hidden % 16]>()
+                .commit();
+            // SAFETY: `(H / 256, H % 256 / 32) == H / 32` and both clusters hold identical rows.
+            unsafe { unpacked.reshape() }
+        }
+
+        fn quantize_unpacked_into<
+            Experts: AxisName,
+            Hidden: AxisName,
+            Intermediate: AxisName,
+            Wave: AxisName,
+            Chips: M,
+        >(
+            device: &mut Device,
+            unpacked: &UnpackedXGrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
+            coded: &mut BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
+            scales_kept: &mut XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
         ) {
+            let bx_view = unpacked.view();
             type GuQuant<E, H, I, W> = Quantization<
                 m![E % SuperGroup, W, H % 32 / 8],
                 m![E % SuperGroup, W, H % 32 / 4],
@@ -730,15 +831,6 @@ where
                 m![E % SuperGroup],
                 m![W],
             >;
-            // SAFETY: Both clusters and block replicas hold identical gathered rows.
-            let bx_view: DmTensorView<
-                '_,
-                bf16,
-                Chips,
-                GuCluster<Intermediate>,
-                GuSlices<Hidden, Intermediate>,
-                m![Experts % SuperGroup, Wave, Hidden % 32],
-            > = unsafe { batch_x.view().reshape() };
             let mut scales_rep: DmTensor<
                 f32,
                 Chips,
@@ -760,7 +852,7 @@ where
                 GuSlices<Hidden, Intermediate>,
                 m![Experts % SuperGroup, Wave],
             > = unsafe { scales_rep.view().reshape() };
-            let factors: VrfTensor<
+            let inv_factors: VrfTensor<
                 f32,
                 Chips,
                 GuCluster<Intermediate>,
@@ -771,15 +863,28 @@ where
                 .begin(scales_s)
                 .fetch::<m![Experts % SuperGroup, Wave / 8], m![Wave % 8]>()
                 .collect::<m![Experts % SuperGroup, Wave / 8], m![Wave % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Experts % SuperGroup, Wave / 8, Wave % 8 / 4], m![Wave % 4]>()
+                .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0_f32)
+                .vector_widen_concat::<m![Experts % SuperGroup, Wave / 8], m![Wave % 8]>()
+                .vector_final()
                 .to_vrf();
-            let mut coded: BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
-                DmTensor::new();
-            GuQuant::<Experts, Hidden, Intermediate, Wave>::rows(
-                &mut device.main,
-                bx_view,
-                &factors,
-            )
-            .commit_view(coded.view_mut());
+            device
+                .main
+                .begin(bx_view)
+                .fetch::<m![Experts % SuperGroup, Wave, Hidden % 32 / 8], m![Hidden % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Experts % SuperGroup, Wave, Hidden % 32 / 8], m![Hidden % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Experts % SuperGroup, Wave, Hidden % 32 / 4], m![Hidden % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inv_factors)
+                .vector_widen_concat::<m![Experts % SuperGroup, Wave, Hidden % 32 / 8], m![Hidden % 8]>()
+                .vector_final()
+                .cast::<f8e4m3, m![Hidden % 8 # 32]>()
+                .commit_trim::<m![Hidden % 8]>()
+                .commit_view(coded.view_mut());
             // SAFETY: `(Wave / 2, Wave % 2) == Wave`.
             let scales_flat: DmTensorView<
                 '_,
@@ -789,15 +894,34 @@ where
                 GuScaleCopySlices<Hidden, Intermediate>,
                 m![Experts % SuperGroup, Wave],
             > = unsafe { scales_rep.view().reshape() };
-            let mut scales_kept: XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
-                DmTensor::new();
             scales_flat
                 .slice_tile::<m![{ Gcp<Hidden> }], 1, m![
                     Intermediate % ({ Hf<Intermediate> }) / ({ Gb<Hidden, Intermediate> }),
                     { Gcp<Hidden> } = 1 # ({ Gcp<Hidden> })
                 ]>(0)
                 .to_dm_view(&mut device.tdma, scales_kept.view_mut());
-            (coded, scales_kept)
+        }
+
+        fn quantize_x_grp_into<
+            Experts: AxisName,
+            Hidden: AxisName,
+            Intermediate: AxisName,
+            Wave: AxisName,
+            Chips: M,
+        >(
+            device: &mut Device,
+            gathered: &GatherXGrpDm<Experts, Hidden, Wave, Chips>,
+            coded: &mut BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
+            scales_kept: &mut XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
+        ) {
+            let unpacked =
+                unpack_x_grp::<Experts, Hidden, Intermediate, Wave, Chips>(device, gathered);
+            quantize_unpacked_into::<Experts, Hidden, Intermediate, Wave, Chips>(
+                device,
+                &unpacked,
+                coded,
+                scales_kept,
+            );
         }
 
         fn load_x_f8_trf<Hidden: AxisName, Intermediate: AxisName, Wave: AxisName, Chips: M>(
@@ -982,26 +1106,104 @@ where
             >(gu_sums, out);
         }
 
+        fn contract_gu_raw_main<
+            Hidden: AxisName,
+            Intermediate: AxisName,
+            Wave: AxisName,
+            Chips: M,
+            OutEl: M,
+        >(
+            device: &mut Device,
+            gu_codes_view: DmTensorView<
+                '_,
+                f8e4m3,
+                Chips,
+                GuCluster<Intermediate>,
+                GuSlices<Hidden, Intermediate>,
+                m![
+                    Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                    Term,
+                    Intermediate % 16 / 8,
+                    Hidden % 32 / 8,
+                    Intermediate % 8,
+                    Hidden % 8
+                ],
+            >,
+            x_trf: &XTrf<Hidden, Intermediate, Wave, Chips>,
+            out: DmTensorViewMut<
+                '_,
+                f32,
+                Chips,
+                GuCluster<Intermediate>,
+                GuKept<Hidden, Intermediate>,
+                OutEl,
+            >,
+        ) {
+            device
+                .main
+                .begin(gu_codes_view)
+                .fetch::<m![
+                    Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                    Term,
+                    Intermediate % 16 / 8,
+                    Hidden % 32 / 8,
+                    Intermediate % 8 / 4
+                ], m![Intermediate % 4, Hidden % 8]>()
+                .collect::<m![
+                    (
+                        Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                        Term,
+                        Intermediate % 16 / 8,
+                        Hidden % 32 / 8
+                    ),
+                    Intermediate % 8 / 4
+                ], m![Intermediate % 4, Hidden % 8]>()
+                .contract_outer::<m![
+                    Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                    Term,
+                    Intermediate % 16 / 8,
+                    Hidden % 32 / 8,
+                    Wave / 8
+                ], m![Intermediate % 8, Hidden % 8], _, _, _>(x_trf)
+                .contract_packet::<m![Intermediate % 8]>()
+                .contract_time::<m![
+                    Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                    Term,
+                    Intermediate % 16 / 8,
+                    Wave / 8
+                ]>()
+                .contract_lane::<m![
+                    Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                    Term,
+                    Intermediate % 16 / 8,
+                    Wave / 8,
+                    Intermediate % 8
+                ], m![Wave % 8]>(LaneMode::Interleaved)
+                .vector_init()
+                .vector_inter_slice_reduce::<
+                    GuKept<Hidden, Intermediate>,
+                    m![Term, Intermediate % 16 / 8, Wave / 8, Intermediate % 8],
+                >(InterSliceReduceOpF32::Add)
+                .vector_final()
+                .commit_trim::<m![Wave % 8]>()
+                .commit_view(out);
+        }
+
         fn load_mid_trf<Hidden: AxisName, Intermediate: AxisName, Wave: AxisName, Chips: M>(
             device: &mut Device,
-            mid_ring_view: DmTensorView<
+            mid_local_view: DmTensorView<
                 '_,
                 bf16,
                 Chips,
                 GuCluster<Intermediate>,
-                MidRingSlices<Hidden, Intermediate>,
+                DownSlices<Hidden, Intermediate>,
                 m![Wave, Intermediate % 16],
             >,
         ) -> MidTrf<Hidden, Intermediate, Wave, Chips> {
             device
                 .sub
-                .begin(mid_ring_view)
+                .begin(mid_local_view)
                 .fetch::<m![Wave % 8, Wave / 8], m![Intermediate % 16]>()
-                .switch::<DownSlices<Hidden, Intermediate>, m![Wave % 8, Wave / 8]>(
-                    SwitchConfig::CustomBroadcast {
-                        ring_size: const { 4 * DownI16::<Intermediate>::SIZE },
-                    },
-                )
                 .collect::<m![Wave % 8, Wave / 8], m![Intermediate % 16]>()
                 .to_trf()
         }
@@ -1084,147 +1286,241 @@ where
         let gather_grp =
             |device: &mut Device,
              g_offs: &HbmTensor<i32, Chips, m![Experts % SuperGroup, Wave]>,
-             dst: &mut BatchXGrpDm<Experts, Hidden, Wave, Chips>| {
+             dst: &mut GatherXGrpDm<Experts, Hidden, Wave, Chips>| {
                 x.view()
                     .gather::<m![Rows], m![Hidden]>()
                     .by_byte_offsets::<m![Experts % SuperGroup, Wave]>(g_offs)
                     .to_dm_view(&mut device.tdma, dst.view_mut());
             };
 
-        let run_swiglu_grp = |device: &mut Device,
-                              gu_out: &GuOutGrpDm<Experts, Hidden, Intermediate, Wave, Chips>|
-         -> MidGrpDm<Experts, Hidden, Intermediate, Wave, Chips> {
-            // SAFETY: `Wave` is a multiple of `SwiGluChunk<Wave>`.
-            let gu_chunks: DmTensorView<
-                '_,
-                bf16,
-                Chips,
-                GuCluster<Intermediate>,
-                GuKept<Hidden, Intermediate>,
-                m![
+        // SAFETY: `Experts` is a multiple of `SuperGroup`.
+        let gu_scales_grp: DmTensorView<
+            '_,
+            f32,
+            Chips,
+            GuCluster<Intermediate>,
+            GuKept<Hidden, Intermediate>,
+            m![
+                Experts / SuperGroup,
+                Experts % SuperGroup,
+                Term,
+                Intermediate % 16
+            ],
+        > = unsafe { gu_scales_all_dm.view().reshape() };
+
+        let run_swiglu_scaled_grp =
+            |device: &mut Device,
+             gu_out: &GuOutRawGrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
+             x_scales: &XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
+             grp: usize|
+             -> MidGrpDm<Experts, Hidden, Intermediate, Wave, Chips> {
+                let s_grp = gu_scales_grp.tile::<m![Experts / SuperGroup], 1, m![
+                    Experts / SuperGroup = 1 # (Experts / SuperGroup),
                     Experts % SuperGroup,
                     Term,
-                    Wave / ({ Sgc<Wave> }),
-                    Wave % ({ Sgc<Wave> }),
                     Intermediate % 16
-                ],
-            > = unsafe { gu_out.view().reshape() };
-            let mut mid: MidGrpDm<Experts, Hidden, Intermediate, Wave, Chips> = DmTensor::new();
-            #[unroll]
-            for c in 0..(Wave::SIZE / SwiGluChunk::<Wave>::SIZE) {
-                let up_vrf: VrfTensor<
+                ]>(grp);
+                let act_vrf: VrfTensor<
                     f32,
                     Chips,
                     GuCluster<Intermediate>,
                     GuKept<Hidden, Intermediate>,
-                    m![
-                        Experts % SuperGroup,
-                        Wave % ({ Sgc<Wave> }),
-                        Intermediate % 16 / 8,
-                        Intermediate % 8
-                    ],
+                    m![Experts % SuperGroup, Wave / 8, Wave % 8],
                 > = device
                     .sub
-                    .begin(
-                        gu_chunks
-                            .tile::<m![Term], 1, m![
-                                Experts % SuperGroup,
-                                Term = 1 # 2,
-                                Wave / ({ Sgc<Wave> }),
-                                Wave % ({ Sgc<Wave> }),
-                                Intermediate % 16
-                            ]>(1)
-                            .tile::<m![Wave / ({ Sgc<Wave> })], 1, m![
-                                Experts % SuperGroup,
-                                Term = 1 # 2,
-                                Wave / ({ Sgc<Wave> }) = 1 # (Wave / ({ Sgc<Wave> })),
-                                Wave % ({ Sgc<Wave> }),
-                                Intermediate % 16
-                            ]>(c),
-                    )
-                    .fetch::<m![Experts % SuperGroup, Wave % ({ Sgc<Wave> })], m![
-                        Intermediate % 16
-                    ]>()
-                    .fetch_cast::<f32>()
-                    .collect::<m![
-                        Experts % SuperGroup,
-                        Wave % ({ Sgc<Wave> }),
-                        Intermediate % 16 / 8
-                    ], m![Intermediate % 8]>()
+                    .begin(x_scales.view())
+                    .fetch::<m![Experts % SuperGroup, Wave / 8], m![Wave % 8]>()
+                    .collect::<m![Experts % SuperGroup, Wave / 8], m![Wave % 8]>()
                     .to_vrf();
-                // SAFETY: `Wave` is a multiple of `SwiGluChunk<Wave>`.
-                let mid_chunks: DmTensorViewMut<
-                    '_,
-                    bf16,
+                let s_vrf: VrfTensor<
+                    f32,
                     Chips,
                     GuCluster<Intermediate>,
                     GuKept<Hidden, Intermediate>,
-                    m![
-                        Experts % SuperGroup,
-                        Wave / ({ Sgc<Wave> }),
-                        Wave % ({ Sgc<Wave> }),
-                        Intermediate % 16
-                    ],
-                > = unsafe { mid.view_mut().reshape() };
-                let dst_c = mid_chunks.tile::<m![Wave / ({ Sgc<Wave> })], 1, m![
-                    Experts % SuperGroup,
-                    Wave / ({ Sgc<Wave> }) = 1 #{!} (Wave / ({ Sgc<Wave> })),
-                    Wave % ({ Sgc<Wave> }),
-                    Intermediate % 16
-                ]>(c);
-                device
+                    m![Experts % SuperGroup, Term, Intermediate % 16 / 8, Intermediate % 8],
+                > = device
+                    .sub
+                    .begin(s_grp)
+                    .fetch::<m![Experts % SuperGroup, Term, Intermediate % 16 / 8], m![Intermediate % 8]>()
+                    .collect::<m![Experts % SuperGroup, Term, Intermediate % 16 / 8], m![Intermediate % 8]>()
+                    .to_vrf();
+                let scaled: GuOutRawGrpDm<Experts, Hidden, Intermediate, Wave, Chips> = device
                     .main
-                    .begin(
-                        gu_chunks
-                            .tile::<m![Term], 1, m![
-                                Experts % SuperGroup,
-                                Term = 1 # 2,
-                                Wave / ({ Sgc<Wave> }),
-                                Wave % ({ Sgc<Wave> }),
-                                Intermediate % 16
-                            ]>(0)
-                            .tile::<m![Wave / ({ Sgc<Wave> })], 1, m![
-                                Experts % SuperGroup,
-                                Term = 1 # 2,
-                                Wave / ({ Sgc<Wave> }) = 1 # (Wave / ({ Sgc<Wave> })),
-                                Wave % ({ Sgc<Wave> }),
-                                Intermediate % 16
-                            ]>(c),
-                    )
-                    .fetch::<m![Experts % SuperGroup, Wave % ({ Sgc<Wave> })], m![
-                        Intermediate % 16
-                    ]>()
-                    .fetch_cast::<f32>()
+                    .begin(gu_out.view())
+                    .fetch::<m![
+                        Experts % SuperGroup,
+                        Term,
+                        Intermediate % 16 / 8,
+                        Wave / 8,
+                        Intermediate % 8
+                    ], m![Wave % 8]>()
                     .collect::<m![
                         Experts % SuperGroup,
-                        Wave % ({ Sgc<Wave> }),
-                        Intermediate % 16 / 8
-                    ], m![Intermediate % 8]>()
+                        Term,
+                        Intermediate % 16 / 8,
+                        Wave / 8,
+                        Intermediate % 8
+                    ], m![Wave % 8]>()
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Zero)
                     .vector_narrow_split::<m![
                         Experts % SuperGroup,
-                        Wave % ({ Sgc<Wave> }),
-                        Intermediate % 16 / 4
-                    ], m![Intermediate % 4]>()
-                    .vector_silu()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
+                        Term,
+                        Intermediate % 16 / 8,
+                        Wave / 8,
+                        Intermediate % 8,
+                        Wave % 8 / 4
+                    ], m![Wave % 4]>()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &s_vrf)
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &act_vrf)
                     .vector_widen_concat::<m![
                         Experts % SuperGroup,
-                        Wave % ({ Sgc<Wave> }),
-                        Intermediate % 16 / 8
-                    ], m![Intermediate % 8]>()
+                        Term,
+                        Intermediate % 16 / 8,
+                        Wave / 8,
+                        Intermediate % 8
+                    ], m![Wave % 8]>()
                     .vector_final()
-                    .cast::<bf16, m![Intermediate % 8 # 16]>()
-                    .commit_trim::<m![Intermediate % 8]>()
-                    .commit_view(dst_c);
-            }
-            mid
-        };
+                    .commit_trim::<m![Wave % 8]>()
+                    .commit();
+                let mut out: MidGrpDm<Experts, Hidden, Intermediate, Wave, Chips> = DmTensor::new();
+                #[unroll]
+                for hg in 0..(SuperGroup::SIZE / SwiGluExpGrp::<Wave>::SIZE) {
+                    let up_vrf: VrfTensor<
+                        f32,
+                        Chips,
+                        GuCluster<Intermediate>,
+                        GuKept<Hidden, Intermediate>,
+                        m![
+                            Experts % ({ Sgeg<Wave> }),
+                            Intermediate % 16 / 8,
+                            Wave / 8,
+                            Intermediate % 8,
+                            Wave % 8
+                        ],
+                    > = device
+                        .sub
+                        .begin(
+                            scaled
+                                .view()
+                                .tile::<m![Experts % SuperGroup / ({ Sgeg<Wave> })], 1, m![
+                                    Experts % SuperGroup / ({ Sgeg<Wave> }) = 1 # (SuperGroup / ({ Sgeg<Wave> })),
+                                    Experts % ({ Sgeg<Wave> }),
+                                    Term,
+                                    Intermediate % 16 / 8,
+                                    Wave / 8,
+                                    Intermediate % 8,
+                                    Wave % 8
+                                ]>(hg)
+                                .tile::<m![Term], 1, m![
+                                    Experts % SuperGroup / ({ Sgeg<Wave> }) = 1 # (SuperGroup / ({ Sgeg<Wave> })),
+                                    Experts % ({ Sgeg<Wave> }),
+                                    Term = 1 # 2,
+                                    Intermediate % 16 / 8,
+                                    Wave / 8,
+                                    Intermediate % 8,
+                                    Wave % 8
+                                ]>(1),
+                        )
+                        .fetch::<m![
+                            Experts % ({ Sgeg<Wave> }),
+                            Intermediate % 16 / 8,
+                            Wave / 8,
+                            Intermediate % 8
+                        ], m![Wave % 8]>()
+                        .collect::<m![
+                            Experts % ({ Sgeg<Wave> }),
+                            Intermediate % 16 / 8,
+                            Wave / 8,
+                            Intermediate % 8
+                        ], m![Wave % 8]>()
+                        .to_vrf();
+                    let mid_sums = device
+                        .main
+                        .begin(
+                            scaled
+                                .view()
+                                .tile::<m![Experts % SuperGroup / ({ Sgeg<Wave> })], 1, m![
+                                    Experts % SuperGroup / ({ Sgeg<Wave> }) = 1 # (SuperGroup / ({ Sgeg<Wave> })),
+                                    Experts % ({ Sgeg<Wave> }),
+                                    Term,
+                                    Intermediate % 16 / 8,
+                                    Wave / 8,
+                                    Intermediate % 8,
+                                    Wave % 8
+                                ]>(hg)
+                                .tile::<m![Term], 1, m![
+                                    Experts % SuperGroup / ({ Sgeg<Wave> }) = 1 # (SuperGroup / ({ Sgeg<Wave> })),
+                                    Experts % ({ Sgeg<Wave> }),
+                                    Term = 1 # 2,
+                                    Intermediate % 16 / 8,
+                                    Wave / 8,
+                                    Intermediate % 8,
+                                    Wave % 8
+                                ]>(0),
+                        )
+                        .fetch::<m![
+                            Experts % ({ Sgeg<Wave> }),
+                            Intermediate % 16 / 8,
+                            Wave / 8,
+                            Intermediate % 8
+                        ], m![Wave % 8]>()
+                        .collect::<m![
+                            Experts % ({ Sgeg<Wave> }),
+                            Intermediate % 16 / 8,
+                            Wave / 8,
+                            Intermediate % 8
+                        ], m![Wave % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<m![
+                            Experts % ({ Sgeg<Wave> }),
+                            Intermediate % 16 / 8,
+                            Wave / 8,
+                            Intermediate % 8,
+                            Wave % 8 / 4
+                        ], m![Wave % 4]>()
+                        .vector_silu()
+                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
+                        .vector_widen_concat::<m![
+                            Experts % ({ Sgeg<Wave> }),
+                            Intermediate % 16 / 8,
+                            Wave / 8,
+                            Intermediate % 8
+                        ], m![Wave % 8]>()
+                        .vector_final();
+                    let out_v = out
+                        .view_mut()
+                        .tile::<m![Experts % SuperGroup / ({ Sgeg<Wave> })], 1, m![
+                            Experts % SuperGroup / ({ Sgeg<Wave> }) = 1 #{!} (SuperGroup / ({ Sgeg<Wave> })),
+                            Experts % ({ Sgeg<Wave> }),
+                            Wave,
+                            Intermediate % 16
+                        ]>(hg);
+                    Rounded::tail::<
+                        _,
+                        _,
+                        _,
+                        _,
+                        m![Wave % 8],
+                        m![
+                            Experts % ({ Sgeg<Wave> }),
+                            Intermediate % 16 / 8,
+                            Wave / 8,
+                            Intermediate % 8 / 4,
+                            Wave % 8
+                        ],
+                        m![Intermediate % 4],
+                        _,
+                        _,
+                    >(mid_sums, out_v);
+                }
+                out
+            };
 
         let spread_mid_grp = |device: &mut Device,
                               mid: &MidGrpDm<Experts, Hidden, Intermediate, Wave, Chips>|
-         -> MidRingGrpDm<Experts, Hidden, Intermediate, Wave, Chips> {
+         -> MidLocalGrpDm<Experts, Hidden, Intermediate, Wave, Chips> {
             // SAFETY: `GuKept` and `m![I % Half / 16, 1 # Gp]` name the exact same slices.
             let mid_cl: DmTensorView<
                 '_,
@@ -1239,14 +1535,13 @@ where
                 Chips,
                 GuCluster<Intermediate>,
                 m![
-                    256 / 4 / ({ Di16<Intermediate> }),
-                    1 # 4,
+                    256 / ({ Di16<Intermediate> }),
                     Intermediate % ({ Hf<Intermediate> }) / 16
                 ],
                 m![Experts % SuperGroup, Wave, Intermediate % 16],
             > = DmTensor::new();
             mid_cl.to_dm_view(&mut device.tdma, raw.view_mut());
-            // SAFETY: Every `H / Dhb4` ring group holds an identical copy of `mid_cl`.
+            // SAFETY: `256 / Di16 == DownHParts == (H / Dhb4) * (H % Dhb4 / Dhb)`, matching `DownSlices`.
             unsafe { raw.reshape() }
         };
 
@@ -1329,19 +1624,39 @@ where
                     .view()
                     .reshape::<Chips, m![Experts / SuperGroup, Experts % SuperGroup, Wave]>()
             };
-            // SAFETY: `Experts` is a multiple of `SuperGroup`.
-            let down_scales_grp: DmTensorView<
+            // SAFETY: `Experts == (Experts / SuperGroup, Experts % SuperGroup)`.
+            let down_scales_hbm: HbmTensorView<
                 '_,
                 f32,
                 Chips,
-                DownOutCluster<Hidden>,
-                DownOutSlices<Hidden, Intermediate, Wave>,
                 m![
+                    Hidden / ({ Hf<Hidden> }),
+                    Hidden % ({ Hf<Hidden> }) / ({ Dob<Hidden, Intermediate> }),
                     Experts / SuperGroup,
                     Experts % SuperGroup,
                     Hidden % ({ Dob<Hidden, Intermediate> })
                 ],
-            > = unsafe { down_scales_all_dm.view().reshape() };
+            > = unsafe { down_scales_all.view().reshape() };
+            let down_scales_grp_raw: DmTensor<
+                f32,
+                Chips,
+                DownOutCluster<Hidden>,
+                m![
+                    Hidden % ({ Hf<Hidden> }) / ({ Dob<Hidden, Intermediate> }),
+                    Experts % SuperGroup,
+                    256 / ({ Dhp<Hidden, Intermediate> }) / SuperGroup / ({ Dogp<Hidden, Intermediate, Wave> }),
+                    1 # ({ Dogp<Hidden, Intermediate, Wave> })
+                ],
+                m![Experts / SuperGroup, Hidden % ({ Dob<Hidden, Intermediate> })],
+            > = down_scales_hbm.to_dm(&mut device.tdma);
+            // SAFETY: Every `Wave / 8` slice replica holds identical output-block scales.
+            let down_scales_grp: DmTensor<
+                f32,
+                Chips,
+                DownOutCluster<Hidden>,
+                DownOutGrpSlices<Experts, Hidden, Intermediate, Wave>,
+                m![Experts / SuperGroup, Hidden % ({ Dob<Hidden, Intermediate> })],
+            > = unsafe { down_scales_grp_raw.reshape() };
 
             let load_gu_grp =
                 |device: &mut Device,
@@ -1412,125 +1727,163 @@ where
                         .to_hbm_view(&mut device.tdma, dst.view_mut());
                 };
 
-            let prep_gu_ops =
-                |device: &mut Device,
-                 batch_x_f8: &BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
-                 x_scales: &XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
-                 grp: usize,
-                 g: usize|
-                 -> (
-                    XTrf<Hidden, Intermediate, Wave, Chips>,
-                    GuScaleVrf<Hidden, Intermediate, Chips>,
-                    GuActScaleVrf<Hidden, Intermediate, Wave, Chips>,
-                ) {
-                    let e = grp * SuperGroup::SIZE + g;
-                    let bx_v = batch_x_f8
-                        .view()
-                        .tile::<m![Experts % SuperGroup], 1, m![
-                            Experts % SuperGroup = 1 # SuperGroup,
-                            Wave,
-                            Hidden % 32
-                        ]>(g)
-                        .unpad::<m![Wave, Hidden % 32]>();
-                    let xs_v = x_scales
-                        .view()
-                        .tile::<m![Experts % SuperGroup], 1, m![
-                            Experts % SuperGroup = 1 # SuperGroup,
-                            Wave
-                        ]>(g)
-                        .unpad::<m![Wave]>();
-                    let x_trf = load_x_f8_trf::<Hidden, Intermediate, Wave, Chips>(device, bx_v);
-                    let s_vrf = load_gu_scale_vrf::<Hidden, Intermediate, Experts, Chips>(
-                        device,
-                        &gu_scales_all_dm,
-                        e,
-                    );
-                    let a_vrf =
-                        load_gu_act_scale_vrf::<Hidden, Intermediate, Wave, Chips>(device, xs_v);
-                    (x_trf, s_vrf, a_vrf)
-                };
-
-            let exec_gu_one =
+            let run_gu_grp =
                 |device: &mut Device,
                  gu_codes: &GuCodesGrpDm<Experts, Hidden, Intermediate, Chips>,
-                 g: usize,
-                 x_trf: &XTrf<Hidden, Intermediate, Wave, Chips>,
-                 s_vrf: &GuScaleVrf<Hidden, Intermediate, Chips>,
-                 a_vrf: &GuActScaleVrf<Hidden, Intermediate, Wave, Chips>,
-                 out: &mut GuOutGrpDm<Experts, Hidden, Intermediate, Wave, Chips>| {
-                    let gu_v = gu_codes
-                        .view()
-                        .tile::<m![Experts % SuperGroup], 1, m![
-                            Experts % SuperGroup = 1 # SuperGroup,
+                 batch_x_f8: &BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips>|
+                 -> GuOutRawGrpDm<Experts, Hidden, Intermediate, Wave, Chips> {
+                    let x_trf: TrfTensor<
+                        f8e4m3,
+                        Chips,
+                        GuCluster<Intermediate>,
+                        GuSlices<Hidden, Intermediate>,
+                        m![Wave % 8],
+                        m![Experts % SuperGroup, Wave / 8, Hidden % 32],
+                    > = device
+                        .sub
+                        .begin(batch_x_f8.view())
+                        .fetch::<m![Wave % 8, Experts % SuperGroup, Wave / 8], m![Hidden % 32]>()
+                        .collect::<m![Wave % 8, Experts % SuperGroup, Wave / 8], m![Hidden % 32]>()
+                        .to_trf();
+                    device
+                        .main
+                        .begin(gu_codes.view())
+                        .fetch::<m![
+                            Experts % SuperGroup,
                             Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
                             Term,
                             Intermediate % 16 / 8,
                             Hidden % 32 / 8,
-                            Intermediate % 8,
-                            Hidden % 8
-                        ]>(g)
-                        .unpad::<m![
+                            Intermediate % 8 / 4
+                        ], m![Intermediate % 4, Hidden % 8]>()
+                        .collect::<m![
+                            (
+                                Experts % SuperGroup,
+                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                                Term,
+                                Intermediate % 16 / 8,
+                                Hidden % 32 / 8
+                            ),
+                            Intermediate % 8 / 4
+                        ], m![Intermediate % 4, Hidden % 8]>()
+                        .contract_outer::<m![
+                            Experts % SuperGroup,
                             Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
                             Term,
                             Intermediate % 16 / 8,
                             Hidden % 32 / 8,
-                            Intermediate % 8,
-                            Hidden % 8
-                        ]>();
-                    let out_v = out.view_mut().tile::<m![Experts % SuperGroup], 1, m![
-                        Experts % SuperGroup = 1 #{!} SuperGroup,
-                        Term,
-                        Wave,
-                        Intermediate % 16
-                    ]>(g);
-                    contract_gu_main::<Hidden, Intermediate, Wave, Chips, _>(
-                        device, gu_v, x_trf, s_vrf, a_vrf, out_v,
-                    );
+                            Wave / 8
+                        ], m![Intermediate % 8, Hidden % 8], _, _, _>(&x_trf)
+                        .contract_packet::<m![Intermediate % 8]>()
+                        .contract_time::<m![
+                            Experts % SuperGroup,
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            Term,
+                            Intermediate % 16 / 8,
+                            Wave / 8
+                        ]>()
+                        .contract_lane::<m![
+                            Experts % SuperGroup,
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            Term,
+                            Intermediate % 16 / 8,
+                            Wave / 8,
+                            Intermediate % 8
+                        ], m![Wave % 8]>(LaneMode::Interleaved)
+                        .vector_init()
+                        .vector_inter_slice_reduce::<GuKept<Hidden, Intermediate>, m![
+                            Experts % SuperGroup,
+                            Term,
+                            Intermediate % 16 / 8,
+                            Wave / 8,
+                            Intermediate % 8
+                        ]>(InterSliceReduceOpF32::Add)
+                        .vector_final()
+                        .commit_trim::<m![Wave % 8]>()
+                        .commit()
                 };
 
             let run_down_grp =
                 |device: &mut Device,
                  down_codes: &DownCodesGrpDm<Experts, Hidden, Intermediate, Chips>,
-                 mid_ring: &MidRingGrpDm<Experts, Hidden, Intermediate, Wave, Chips>|
+                 mid_local: &MidLocalGrpDm<Experts, Hidden, Intermediate, Wave, Chips>|
                  -> DownPartialGrpDm<Experts, Hidden, Intermediate, Wave, Chips> {
+                    let mid_trf: TrfTensor<
+                        bf16,
+                        Chips,
+                        GuCluster<Intermediate>,
+                        DownSlices<Hidden, Intermediate>,
+                        m![Wave % 8],
+                        m![Experts % SuperGroup, Wave / 8, Intermediate % 16],
+                    > = device
+                        .sub
+                        .begin(mid_local.view())
+                        .fetch::<m![Wave % 8, Experts % SuperGroup, Wave / 8], m![Intermediate % 16]>()
+                        .collect::<m![Wave % 8, Experts % SuperGroup, Wave / 8], m![Intermediate % 16]>()
+                        .to_trf();
                     let mut out: DownPartialGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
                         DmTensor::new();
-                    #[unroll]
-                    for g in 0..SuperGroup::SIZE {
-                        let mr_v = mid_ring
-                            .view()
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Wave,
-                                Intermediate % 16
-                            ]>(g)
-                            .unpad::<m![Wave, Intermediate % 16]>();
-                        let mid_trf =
-                            load_mid_trf::<Hidden, Intermediate, Wave, Chips>(device, mr_v);
-                        let dc_v = down_codes
-                            .view()
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % SuperGroup = 1 # SuperGroup,
+                    let down_sums = device
+                        .main
+                        .begin(down_codes.view())
+                        .fetch::<m![
+                            Experts % SuperGroup,
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                            Intermediate % 16 / 4,
+                            Hidden % 8 / 4
+                        ], m![Hidden % 4, Intermediate % 4]>()
+                        .fetch_table_lookup::<bf16>()
+                        .collect::<m![
+                            (
+                                Experts % SuperGroup,
                                 Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                                Intermediate % 16 / 4,
-                                Hidden % 8,
-                                Intermediate % 4
-                            ]>(g)
-                            .unpad::<m![
+                                Intermediate % 16 / 4
+                            ),
+                            Hidden % 8 / 4
+                        ], m![Hidden % 4, Intermediate % 4]>()
+                        .contract_outer::<m![
+                            Experts % SuperGroup,
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                            Intermediate % 16 / 4,
+                            Wave / 8
+                        ], m![Hidden % 8, Intermediate % 4], _, _, _>(&mid_trf)
+                        .contract_packet::<m![Hidden % 8]>()
+                        .contract_time::<m![
+                            Experts % SuperGroup,
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                            Wave / 8
+                        ]>()
+                        .contract_lane::<m![
+                            Experts % SuperGroup,
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                            Wave / 8,
+                            Hidden % 8
+                        ], m![Wave % 8]>(LaneMode::Interleaved)
+                        .vector_init()
+                        .vector_inter_slice_reduce::<
+                            DownPartialKept<Hidden, Intermediate, Wave>,
+                            m![
+                                Experts % SuperGroup,
                                 Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                                Intermediate % 16 / 4,
-                                Hidden % 8,
-                                Intermediate % 4
-                            ]>();
-                        let out_v = out.view_mut().tile::<m![Experts % SuperGroup], 1, m![
-                            Experts % SuperGroup = 1 #{!} SuperGroup,
-                            Wave % 8,
-                            Hidden % ({ Dhb<Hidden, Intermediate> })
-                        ]>(g);
-                        contract_down_main::<Hidden, Intermediate, Wave, Chips, _>(
-                            device, dc_v, &mid_trf, out_v,
-                        );
-                    }
+                                Hidden % 8
+                            ],
+                        >(InterSliceReduceOpF32::Add)
+                        .vector_final();
+                    Rounded::tail::<
+                        _,
+                        _,
+                        _,
+                        _,
+                        m![Wave % 8],
+                        m![
+                            Experts % SuperGroup,
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 4,
+                            Wave % 8
+                        ],
+                        m![Hidden % 4],
+                        _,
+                        _,
+                    >(down_sums, out.view_mut());
                     out
                 };
 
@@ -1543,27 +1896,27 @@ where
                         f32,
                         Chips,
                         DownOutCluster<Hidden>,
-                        DownOutSlices<Hidden, Intermediate, Wave>,
+                        DownOutGrpSlices<Experts, Hidden, Intermediate, Wave>,
                         m![
-                            Experts % SuperGroup,
                             Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
                             Hidden % 16 / 8,
                             Hidden % 8
                         ],
                     > = device
                         .sub
-                        .begin(down_scales_grp.tile::<m![Experts / SuperGroup], 1, m![
-                            Experts / SuperGroup = 1 # (Experts / SuperGroup),
-                            Experts % SuperGroup,
-                            Hidden % ({ Dob<Hidden, Intermediate> })
-                        ]>(grp))
+                        .begin(
+                            down_scales_grp
+                                .view()
+                                .tile::<m![Experts / SuperGroup], 1, m![
+                                    Experts / SuperGroup = 1 # (Experts / SuperGroup),
+                                    Hidden % ({ Dob<Hidden, Intermediate> })
+                                ]>(grp),
+                        )
                         .fetch::<m![
-                            Experts % SuperGroup,
                             Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
                             Hidden % 16 / 8
                         ], m![Hidden % 8]>()
                         .collect::<m![
-                            Experts % SuperGroup,
                             Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
                             Hidden % 16 / 8
                         ], m![Hidden % 8]>()
@@ -1575,9 +1928,8 @@ where
                         bf16,
                         Chips,
                         DownOutCluster<Hidden>,
-                        DownOutSlices<Hidden, Intermediate, Wave>,
+                        DownOutGrpSlices<Experts, Hidden, Intermediate, Wave>,
                         m![
-                            Experts % SuperGroup,
                             ClusterHalf,
                             Wave % 8,
                             Hidden % ({ Dob<Hidden, Intermediate> })
@@ -1590,14 +1942,12 @@ where
                         .main
                         .begin(pair_view)
                         .fetch::<m![
-                            Experts % SuperGroup,
                             Wave % 8,
                             Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
                             ClusterHalf
                         ], m![Hidden % 16]>()
                         .fetch_cast::<f32>()
                         .collect::<m![
-                            Experts % SuperGroup,
                             Wave % 8,
                             Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
                             ClusterHalf,
@@ -1606,7 +1956,6 @@ where
                         .vector_init()
                         .vector_intra_slice_tag(TagMode::Zero)
                         .vector_narrow_split::<m![
-                            Experts % SuperGroup,
                             Wave % 8,
                             Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
                             ClusterHalf,
@@ -1615,14 +1964,12 @@ where
                         ], m![Hidden % 4]>()
                         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale_vrf)
                         .vector_intra_slice_reduce::<ClusterHalf, m![
-                            Experts % SuperGroup,
                             Wave % 8,
                             Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
                             Hidden % 16 / 8,
                             Hidden % 8 / 4
                         ], m![Hidden % 4]>(IntraSliceReduceOpF32::Add)
                         .vector_widen_concat::<m![
-                            Experts % SuperGroup,
                             Wave % 8,
                             Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
                             Hidden % 16 / 8
@@ -1636,8 +1983,8 @@ where
 
             let mut gu_a: GuCodesGrpDm<Experts, Hidden, Intermediate, Chips> = DmTensor::new();
             let mut gu_b: GuCodesGrpDm<Experts, Hidden, Intermediate, Chips> = DmTensor::new();
-            let mut x_a: BatchXGrpDm<Experts, Hidden, Wave, Chips> = DmTensor::new();
-            let mut x_b: BatchXGrpDm<Experts, Hidden, Wave, Chips> = DmTensor::new();
+            let mut x_a: GatherXGrpDm<Experts, Hidden, Wave, Chips> = DmTensor::new();
+            let mut x_b: GatherXGrpDm<Experts, Hidden, Wave, Chips> = DmTensor::new();
             let mut down_a: DownCodesGrpDm<Experts, Hidden, Intermediate, Chips> = DmTensor::new();
             let mut down_b: DownCodesGrpDm<Experts, Hidden, Intermediate, Chips> = DmTensor::new();
             let mut pair_a: DownPairGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
@@ -1656,46 +2003,25 @@ where
             stage_s_grp(device, 0, &mut s_a);
             load_gu_grp(device, 1, &mut gu_b);
             stage_g_grp(device, 1, &mut g_b);
-            let run_gu_range =
-                |device: &mut Device,
-                 gu_codes: &GuCodesGrpDm<Experts, Hidden, Intermediate, Chips>,
-                 batch_x_f8: &BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
-                 x_scales: &XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
-                 grp: usize,
-                 start: usize,
-                 end: usize,
-                 out: &mut GuOutGrpDm<Experts, Hidden, Intermediate, Wave, Chips>| {
-                    let (mut cx, mut cs, mut ca) =
-                        prep_gu_ops(device, batch_x_f8, x_scales, grp, start);
-                    #[unroll]
-                    for g in start..(end - 1) {
-                        let (nx, ns, na) = prep_gu_ops(device, batch_x_f8, x_scales, grp, g + 1);
-                        exec_gu_one(device, gu_codes, g, &cx, &cs, &ca, out);
-                        cx = nx;
-                        cs = ns;
-                        ca = na;
-                    }
-                    exec_gu_one(device, gu_codes, end - 1, &cx, &cs, &ca, out);
-                };
-
-            let (xf8_0, xs_0) =
-                quantize_x_grp::<Experts, Hidden, Intermediate, Wave, Chips>(device, &x_a);
-            let mut gu_out_0: GuOutGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
+            let mut xf8_a: BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
                 DmTensor::new();
-            run_gu_range(device, &gu_a, &xf8_0, &xs_0, 0, 0, 6, &mut gu_out_0);
-            gather_grp(device, &g_b, &mut x_b);
-            run_gu_range(
-                device,
-                &gu_a,
-                &xf8_0,
-                &xs_0,
-                0,
-                6,
-                SuperGroup::SIZE,
-                &mut gu_out_0,
+            let mut xs_a: XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
+                DmTensor::new();
+            let mut xf8_b: BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
+                DmTensor::new();
+            let mut xs_b: XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
+                DmTensor::new();
+
+            quantize_x_grp_into::<Experts, Hidden, Intermediate, Wave, Chips>(
+                device, &x_a, &mut xf8_a, &mut xs_a,
             );
-            let mid_0 = run_swiglu_grp(device, &gu_out_0);
+            gather_grp(device, &g_b, &mut x_b);
+            let gu_out_0 = run_gu_grp(device, &gu_a, &xf8_a);
+            let mid_0 = run_swiglu_scaled_grp(device, &gu_out_0, &xs_a, 0);
             let mid_r_0 = spread_mid_grp(device, &mid_0);
+            quantize_x_grp_into::<Experts, Hidden, Intermediate, Wave, Chips>(
+                device, &x_b, &mut xf8_b, &mut xs_b,
+            );
             let dp_0 = run_down_grp(device, &down_a, &mid_r_0);
             exchange_down_grp(device, &dp_0, &mut pair_a);
 
@@ -1705,88 +2031,46 @@ where
                 let grp_a_next = 2 * half + 2;
                 let grp_b_next = 2 * half + 3;
 
-                let (xf8_b, xs_b) =
-                    quantize_x_grp::<Experts, Hidden, Intermediate, Wave, Chips>(device, &x_b);
+                stage_g_grp(device, grp_a_next, &mut g_a);
+                gather_grp(device, &g_a, &mut x_a);
                 load_down_grp(device, grp_b, &mut down_b);
                 stage_s_grp(device, grp_b, &mut s_b);
-                load_gu_grp(device, grp_a_next, &mut gu_a);
-                stage_g_grp(device, grp_a_next, &mut g_a);
-                let mut gu_out_b: GuOutGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
-                    DmTensor::new();
-                run_gu_range(device, &gu_b, &xf8_b, &xs_b, grp_b, 0, 6, &mut gu_out_b);
-                gather_grp(device, &g_a, &mut x_a);
-                run_gu_range(
-                    device,
-                    &gu_b,
-                    &xf8_b,
-                    &xs_b,
-                    grp_b,
-                    6,
-                    SuperGroup::SIZE,
-                    &mut gu_out_b,
-                );
-                let mid_b = run_swiglu_grp(device, &gu_out_b);
+                let gu_out_b = run_gu_grp(device, &gu_b, &xf8_b);
+                let mid_b = run_swiglu_scaled_grp(device, &gu_out_b, &xs_b, grp_b);
                 let mid_r_b = spread_mid_grp(device, &mid_b);
                 let dm_prev = finish_down_grp(device, &pair_a, grp_b - 1);
                 scatter_grp(device, &mut slot_out, &s_a, dm_prev);
+                load_gu_grp(device, grp_a_next, &mut gu_a);
+                let u_a = unpack_x_grp::<Experts, Hidden, Intermediate, Wave, Chips>(device, &x_a);
+                quantize_unpacked_into::<Experts, Hidden, Intermediate, Wave, Chips>(
+                    device, &u_a, &mut xf8_a, &mut xs_a,
+                );
                 let dp_b = run_down_grp(device, &down_b, &mid_r_b);
                 exchange_down_grp(device, &dp_b, &mut pair_b);
 
-                let (xf8_a, xs_a) =
-                    quantize_x_grp::<Experts, Hidden, Intermediate, Wave, Chips>(device, &x_a);
+                stage_g_grp(device, grp_b_next, &mut g_b);
+                gather_grp(device, &g_b, &mut x_b);
                 load_down_grp(device, grp_a_next, &mut down_a);
                 stage_s_grp(device, grp_a_next, &mut s_a);
-                load_gu_grp(device, grp_b_next, &mut gu_b);
-                stage_g_grp(device, grp_b_next, &mut g_b);
-                let mut gu_out_a: GuOutGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
-                    DmTensor::new();
-                run_gu_range(
-                    device,
-                    &gu_a,
-                    &xf8_a,
-                    &xs_a,
-                    grp_a_next,
-                    0,
-                    6,
-                    &mut gu_out_a,
-                );
-                gather_grp(device, &g_b, &mut x_b);
-                run_gu_range(
-                    device,
-                    &gu_a,
-                    &xf8_a,
-                    &xs_a,
-                    grp_a_next,
-                    6,
-                    SuperGroup::SIZE,
-                    &mut gu_out_a,
-                );
-                let mid_a = run_swiglu_grp(device, &gu_out_a);
+                let gu_out_a = run_gu_grp(device, &gu_a, &xf8_a);
+                let mid_a = run_swiglu_scaled_grp(device, &gu_out_a, &xs_a, grp_a_next);
                 let mid_r_a = spread_mid_grp(device, &mid_a);
                 let dm_prev_b = finish_down_grp(device, &pair_b, grp_b);
                 scatter_grp(device, &mut slot_out, &s_b, dm_prev_b);
+                load_gu_grp(device, grp_b_next, &mut gu_b);
+                let u_b = unpack_x_grp::<Experts, Hidden, Intermediate, Wave, Chips>(device, &x_b);
+                quantize_unpacked_into::<Experts, Hidden, Intermediate, Wave, Chips>(
+                    device, &u_b, &mut xf8_b, &mut xs_b,
+                );
                 let dp_a = run_down_grp(device, &down_a, &mid_r_a);
                 exchange_down_grp(device, &dp_a, &mut pair_a);
             }
 
             let last_grp = num_grps - 1;
-            let (xf8_l, xs_l) =
-                quantize_x_grp::<Experts, Hidden, Intermediate, Wave, Chips>(device, &x_b);
             load_down_grp(device, last_grp, &mut down_b);
             stage_s_grp(device, last_grp, &mut s_b);
-            let mut gu_out_l: GuOutGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
-                DmTensor::new();
-            run_gu_range(
-                device,
-                &gu_b,
-                &xf8_l,
-                &xs_l,
-                last_grp,
-                0,
-                SuperGroup::SIZE,
-                &mut gu_out_l,
-            );
-            let mid_l = run_swiglu_grp(device, &gu_out_l);
+            let gu_out_l = run_gu_grp(device, &gu_b, &xf8_b);
+            let mid_l = run_swiglu_scaled_grp(device, &gu_out_l, &xs_b, last_grp);
             let mid_r_l = spread_mid_grp(device, &mid_l);
             let dm_prev_l = finish_down_grp(device, &pair_a, last_grp - 1);
             scatter_grp(device, &mut slot_out, &s_a, dm_prev_l);
@@ -1821,14 +2105,34 @@ where
                 self.local_ids.borrow(),
                 &num_active_hbm,
             );
+            type WgDownPartialDm<H, I, W, C> = DmTensor<
+                bf16,
+                C,
+                GuCluster<I>,
+                DownPartialKept<H, I, WgBatch<I, W>>,
+                m![{ Wgs<I, W> }, ({ Wgb<I, W> }) % 8, H % ({ Dhb<H, I> })],
+            >;
+            type WgDownPairDm<H, I, W, C> = DmTensor<
+                bf16,
+                C,
+                DownOutCluster<H>,
+                DownOutSlices<H, I, WgBatch<I, W>>,
+                m![{ Wgs<I, W> }, I / ({ Hf<I> }), ({ Wgb<I, W> }) % 8, H % ({ Dob<H, I> })],
+            >;
+            type WgDownOutDm<H, I, W, C> = DmTensor<
+                bf16,
+                C,
+                DownOutCluster<H>,
+                DownOutSlices<H, I, WgBatch<I, W>>,
+                m![{ Wgs<I, W> }, ({ Wgb<I, W> }) % 8, H % ({ Dob<H, I> })],
+            >;
+
             let mut gu_buf: GuCodesDm<Hidden, Intermediate, Chips> = DmTensor::new();
             let mut down_buf: DownCodesDm<Hidden, Intermediate, Chips> = DmTensor::new();
-            let mut x_a: BatchXGrpDm<Experts, Hidden, Wave, Chips> = DmTensor::new();
-            let mut x_b: BatchXGrpDm<Experts, Hidden, Wave, Chips> = DmTensor::new();
-            let mut pair_a: DownPairGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
-                DmTensor::new();
-            let mut pair_b: DownPairGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
-                DmTensor::new();
+            let mut x_a: GatherXGrpDm<Experts, Hidden, Wave, Chips> = DmTensor::new();
+            let mut x_b: GatherXGrpDm<Experts, Hidden, Wave, Chips> = DmTensor::new();
+            let mut pair_a: WgDownPairDm<Hidden, Intermediate, Wave, Chips> = DmTensor::new();
+            let mut pair_b: WgDownPairDm<Hidden, Intermediate, Wave, Chips> = DmTensor::new();
             let mut g_a = HbmTensor::<i32, Chips, m![Experts % SuperGroup, Wave]>::new();
             let mut g_b = HbmTensor::<i32, Chips, m![Experts % SuperGroup, Wave]>::new();
             let mut s_a = HbmTensor::<i32, Chips, m![Experts % SuperGroup, Wave]>::new();
@@ -1840,158 +2144,450 @@ where
             let mut g_buf = HbmTensor::<i32, Chips, m![Wave]>::new();
             let mut s_buf = HbmTensor::<i32, Chips, m![Wave]>::new();
 
-            let load_x_wg =
+            let run_gu_wg =
                 |device: &mut Device,
-                 batch_x_f8: &BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
-                 x_scales: &XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
-                 g: usize| {
-                    let bx_v = batch_x_f8
-                        .view()
-                        .tile::<m![Experts % SuperGroup], 1, m![
-                            Experts % SuperGroup = 1 # SuperGroup,
-                            Wave,
-                            Hidden % 32
-                        ]>(g)
-                        .unpad::<m![Wave, Hidden % 32]>();
-                    let xs_v = x_scales
-                        .view()
-                        .tile::<m![Experts % SuperGroup], 1, m![
-                            Experts % SuperGroup = 1 # SuperGroup,
-                            Wave
-                        ]>(g)
-                        .unpad::<m![Wave]>();
-                    (
-                        load_x_f8_trf::<Hidden, Intermediate, Wave, Chips>(device, bx_v),
-                        load_gu_act_scale_vrf::<Hidden, Intermediate, Wave, Chips>(device, xs_v),
-                    )
-                };
-
-            let run_down_wg =
-                |device: &mut Device,
-                 down_codes: &DownCodesDm<Hidden, Intermediate, Chips>,
-                 mid_ring: &MidRingGrpDm<Experts, Hidden, Intermediate, Wave, Chips>|
-                 -> DownPartialGrpDm<Experts, Hidden, Intermediate, Wave, Chips> {
-                    let mut out: DownPartialGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
-                        DmTensor::new();
-                    #[unroll]
-                    for g in 0..SuperGroup::SIZE {
-                        let mr_v = mid_ring
-                            .view()
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Wave,
-                                Intermediate % 16
-                            ]>(g)
-                            .unpad::<m![Wave, Intermediate % 16]>();
-                        let mid_trf =
-                            load_mid_trf::<Hidden, Intermediate, Wave, Chips>(device, mr_v);
-                        let out_v = out.view_mut().tile::<m![Experts % SuperGroup], 1, m![
-                            Experts % SuperGroup = 1 #{!} SuperGroup,
-                            Wave % 8,
-                            Hidden % ({ Dhb<Hidden, Intermediate> })
-                        ]>(g);
-                        contract_down_main::<Hidden, Intermediate, Wave, Chips, _>(
-                            device,
-                            down_codes.view(),
-                            &mid_trf,
-                            out_v,
-                        );
+                 gu_codes: &GuCodesDm<Hidden, Intermediate, Chips>,
+                 batch_x_f8: &BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips>|
+                 -> GuOutRawWgDm<Hidden, Intermediate, Wave, Chips> {
+                    // SAFETY: `(Experts % SuperGroup, Wave) == (WgSteps, WgBatch)`.
+                    let bx_wg: DmTensorView<
+                        '_,
+                        f8e4m3,
+                        Chips,
+                        GuCluster<Intermediate>,
+                        GuSlices<Hidden, Intermediate>,
+                        m![{ Wgs<Intermediate, Wave> }, { Wgb<Intermediate, Wave> }, Hidden % 32],
+                    > = unsafe { batch_x_f8.view().reshape() };
+                    let mut out: GuOutRawWgDm<Hidden, Intermediate, Wave, Chips> = DmTensor::new();
+                    for step in 0..WgSteps::<Intermediate, Wave>::SIZE {
+                        let bx_v = bx_wg
+                            .clone()
+                            .tile::<m![{ Wgs<Intermediate, Wave> }], 1, m![
+                                { Wgs<Intermediate, Wave> } = 1 # ({ Wgs<Intermediate, Wave> }),
+                                { Wgb<Intermediate, Wave> },
+                                Hidden % 32
+                            ]>(step)
+                            .unpad::<m![{ Wgb<Intermediate, Wave> }, Hidden % 32]>();
+                        let x_trf = load_x_f8_trf::<
+                            Hidden,
+                            Intermediate,
+                            WgBatch<Intermediate, Wave>,
+                            Chips,
+                        >(device, bx_v);
+                        let out_v = out
+                            .view_mut()
+                            .tile::<m![{ Wgs<Intermediate, Wave> }], 1, m![
+                                { Wgs<Intermediate, Wave> } = 1 #{!} ({ Wgs<Intermediate, Wave> }),
+                                Term,
+                                Intermediate % 16 / 8,
+                                ({ Wgb<Intermediate, Wave> }) / 8,
+                                Intermediate % 8,
+                                ({ Wgb<Intermediate, Wave> }) % 8
+                            ]>(step);
+                        contract_gu_raw_main::<
+                            Hidden,
+                            Intermediate,
+                            WgBatch<Intermediate, Wave>,
+                            Chips,
+                            _,
+                        >(device, gu_codes.view(), &x_trf, out_v);
                     }
                     out
                 };
 
-            let finish_down_wg =
+            let run_swiglu_scaled_wg =
                 |device: &mut Device,
-                 pair: &DownPairGrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
+                 gu_out: &GuOutRawWgDm<Hidden, Intermediate, Wave, Chips>,
+                 x_scales: &XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips>,
                  e: usize|
-                 -> DownOutGrpDm<Experts, Hidden, Intermediate, Wave, Chips> {
-                    let scale_vrf: VrfTensor<
+                 -> MidGrpDm<Experts, Hidden, Intermediate, Wave, Chips> {
+                    // SAFETY: `(Experts % SuperGroup, Wave) == (WgSteps, WgBatch)`.
+                    let xs_wg: DmTensorView<
+                        '_,
                         f32,
                         Chips,
-                        DownOutCluster<Hidden>,
-                        DownOutSlices<Hidden, Intermediate, Wave>,
+                        GuCluster<Intermediate>,
+                        GuKept<Hidden, Intermediate>,
+                        m![{ Wgs<Intermediate, Wave> }, { Wgb<Intermediate, Wave> }],
+                    > = unsafe { x_scales.view().reshape() };
+                    let act_vrf: VrfTensor<
+                        f32,
+                        Chips,
+                        GuCluster<Intermediate>,
+                        GuKept<Hidden, Intermediate>,
                         m![
-                            Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
-                            Hidden % 16 / 8,
-                            Hidden % 8
+                            { Wgs<Intermediate, Wave> },
+                            ({ Wgb<Intermediate, Wave> }) / 8,
+                            ({ Wgb<Intermediate, Wave> }) % 8
                         ],
                     > = device
                         .sub
-                        .begin(down_scales_all_dm.view().tile::<m![Experts], 1, m![
-                            Experts = 1 # Experts,
-                            Hidden % ({ Dob<Hidden, Intermediate> })
-                        ]>(e))
+                        .begin(xs_wg)
                         .fetch::<m![
-                            Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
-                            Hidden % 16 / 8
-                        ], m![Hidden % 8]>()
+                            { Wgs<Intermediate, Wave> },
+                            ({ Wgb<Intermediate, Wave> }) / 8
+                        ], m![({ Wgb<Intermediate, Wave> }) % 8]>()
                         .collect::<m![
-                            Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
-                            Hidden % 16 / 8
-                        ], m![Hidden % 8]>()
+                            { Wgs<Intermediate, Wave> },
+                            ({ Wgb<Intermediate, Wave> }) / 8
+                        ], m![({ Wgb<Intermediate, Wave> }) % 8]>()
                         .to_vrf();
-                    // SAFETY: `I / Half` has size 2, matching `ClusterHalf`.
-                    let pair_view: DmTensorView<
-                        '_,
-                        bf16,
+                    let s_e = gu_scales_all_dm.view().tile::<m![Experts], 1, m![
+                        Experts = 1 # Experts,
+                        Term,
+                        Intermediate % 16
+                    ]>(e);
+                    let s_vrf: VrfTensor<
+                        f32,
                         Chips,
-                        DownOutCluster<Hidden>,
-                        DownOutSlices<Hidden, Intermediate, Wave>,
-                        m![
-                            Experts % SuperGroup,
-                            ClusterHalf,
-                            Wave % 8,
-                            Hidden % ({ Dob<Hidden, Intermediate> })
-                        ],
-                    > = unsafe { pair.view().reshape() };
-                    let mut out: DownOutGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
-                        DmTensor::new();
-                    device
+                        GuCluster<Intermediate>,
+                        GuKept<Hidden, Intermediate>,
+                        m![Term, Intermediate % 16 / 8, Intermediate % 8],
+                    > = device
+                        .sub
+                        .begin(s_e)
+                        .fetch::<m![Term, Intermediate % 16 / 8], m![Intermediate % 8]>()
+                        .collect::<m![Term, Intermediate % 16 / 8], m![Intermediate % 8]>()
+                        .to_vrf();
+                    let scaled: GuOutRawWgDm<Hidden, Intermediate, Wave, Chips> = device
                         .main
-                        .begin(pair_view)
+                        .begin(gu_out.view())
                         .fetch::<m![
-                            Experts % SuperGroup,
-                            Wave % 8,
-                            Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
-                            ClusterHalf
-                        ], m![Hidden % 16]>()
-                        .fetch_cast::<f32>()
+                            { Wgs<Intermediate, Wave> },
+                            Term,
+                            Intermediate % 16 / 8,
+                            ({ Wgb<Intermediate, Wave> }) / 8,
+                            Intermediate % 8
+                        ], m![({ Wgb<Intermediate, Wave> }) % 8]>()
                         .collect::<m![
-                            Experts % SuperGroup,
-                            Wave % 8,
-                            Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
-                            ClusterHalf,
-                            Hidden % 16 / 8
-                        ], m![Hidden % 8]>()
+                            { Wgs<Intermediate, Wave> },
+                            Term,
+                            Intermediate % 16 / 8,
+                            ({ Wgb<Intermediate, Wave> }) / 8,
+                            Intermediate % 8
+                        ], m![({ Wgb<Intermediate, Wave> }) % 8]>()
                         .vector_init()
                         .vector_intra_slice_tag(TagMode::Zero)
                         .vector_narrow_split::<m![
-                            Experts % SuperGroup,
-                            Wave % 8,
-                            Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
-                            ClusterHalf,
-                            Hidden % 16 / 8,
-                            Hidden % 8 / 4
-                        ], m![Hidden % 4]>()
-                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale_vrf)
-                        .vector_intra_slice_reduce::<ClusterHalf, m![
-                            Experts % SuperGroup,
-                            Wave % 8,
-                            Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
-                            Hidden % 16 / 8,
-                            Hidden % 8 / 4
-                        ], m![Hidden % 4]>(IntraSliceReduceOpF32::Add)
+                            { Wgs<Intermediate, Wave> },
+                            Term,
+                            Intermediate % 16 / 8,
+                            ({ Wgb<Intermediate, Wave> }) / 8,
+                            Intermediate % 8,
+                            ({ Wgb<Intermediate, Wave> }) % 8 / 4
+                        ], m![({ Wgb<Intermediate, Wave> }) % 4]>()
+                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &s_vrf)
+                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &act_vrf)
                         .vector_widen_concat::<m![
-                            Experts % SuperGroup,
-                            Wave % 8,
-                            Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
-                            Hidden % 16 / 8
-                        ], m![Hidden % 8]>()
+                            { Wgs<Intermediate, Wave> },
+                            Term,
+                            Intermediate % 16 / 8,
+                            ({ Wgb<Intermediate, Wave> }) / 8,
+                            Intermediate % 8
+                        ], m![({ Wgb<Intermediate, Wave> }) % 8]>()
                         .vector_final()
-                        .cast::<bf16, m![Hidden % 8 # 16]>()
-                        .commit_trim::<m![Hidden % 8]>()
-                        .commit_view(out.view_mut());
-                    out
+                        .commit_trim::<m![({ Wgb<Intermediate, Wave> }) % 8]>()
+                        .commit();
+                    let mut out_wg: DmTensor<
+                        bf16,
+                        Chips,
+                        GuCluster<Intermediate>,
+                        GuKept<Hidden, Intermediate>,
+                        m![{ Wgs<Intermediate, Wave> }, { Wgb<Intermediate, Wave> }, Intermediate % 16],
+                    > = DmTensor::new();
+                    for step in 0..WgSteps::<Intermediate, Wave>::SIZE {
+                        let up_vrf: VrfTensor<
+                            f32,
+                            Chips,
+                            GuCluster<Intermediate>,
+                            GuKept<Hidden, Intermediate>,
+                            m![
+                                Intermediate % 16 / 8,
+                                ({ Wgb<Intermediate, Wave> }) / 8,
+                                Intermediate % 8,
+                                ({ Wgb<Intermediate, Wave> }) % 8
+                            ],
+                        > = device
+                            .sub
+                            .begin(
+                                scaled
+                                    .view()
+                                    .tile::<m![{ Wgs<Intermediate, Wave> }], 1, m![
+                                        { Wgs<Intermediate, Wave> } = 1 # ({ Wgs<Intermediate, Wave> }),
+                                        Term,
+                                        Intermediate % 16 / 8,
+                                        ({ Wgb<Intermediate, Wave> }) / 8,
+                                        Intermediate % 8,
+                                        ({ Wgb<Intermediate, Wave> }) % 8
+                                    ]>(step)
+                                    .tile::<m![Term], 1, m![
+                                        { Wgs<Intermediate, Wave> } = 1 # ({ Wgs<Intermediate, Wave> }),
+                                        Term = 1 # 2,
+                                        Intermediate % 16 / 8,
+                                        ({ Wgb<Intermediate, Wave> }) / 8,
+                                        Intermediate % 8,
+                                        ({ Wgb<Intermediate, Wave> }) % 8
+                                    ]>(1),
+                            )
+                            .fetch::<m![
+                                Intermediate % 16 / 8,
+                                ({ Wgb<Intermediate, Wave> }) / 8,
+                                Intermediate % 8
+                            ], m![({ Wgb<Intermediate, Wave> }) % 8]>()
+                            .collect::<m![
+                                Intermediate % 16 / 8,
+                                ({ Wgb<Intermediate, Wave> }) / 8,
+                                Intermediate % 8
+                            ], m![({ Wgb<Intermediate, Wave> }) % 8]>()
+                            .to_vrf();
+                        let mid_sums = device
+                            .main
+                            .begin(
+                                scaled
+                                    .view()
+                                    .tile::<m![{ Wgs<Intermediate, Wave> }], 1, m![
+                                        { Wgs<Intermediate, Wave> } = 1 # ({ Wgs<Intermediate, Wave> }),
+                                        Term,
+                                        Intermediate % 16 / 8,
+                                        ({ Wgb<Intermediate, Wave> }) / 8,
+                                        Intermediate % 8,
+                                        ({ Wgb<Intermediate, Wave> }) % 8
+                                    ]>(step)
+                                    .tile::<m![Term], 1, m![
+                                        { Wgs<Intermediate, Wave> } = 1 # ({ Wgs<Intermediate, Wave> }),
+                                        Term = 1 # 2,
+                                        Intermediate % 16 / 8,
+                                        ({ Wgb<Intermediate, Wave> }) / 8,
+                                        Intermediate % 8,
+                                        ({ Wgb<Intermediate, Wave> }) % 8
+                                    ]>(0),
+                            )
+                            .fetch::<m![
+                                Intermediate % 16 / 8,
+                                ({ Wgb<Intermediate, Wave> }) / 8,
+                                Intermediate % 8
+                            ], m![({ Wgb<Intermediate, Wave> }) % 8]>()
+                            .collect::<m![
+                                Intermediate % 16 / 8,
+                                ({ Wgb<Intermediate, Wave> }) / 8,
+                                Intermediate % 8
+                            ], m![({ Wgb<Intermediate, Wave> }) % 8]>()
+                            .vector_init()
+                            .vector_intra_slice_tag(TagMode::Zero)
+                            .vector_narrow_split::<m![
+                                Intermediate % 16 / 8,
+                                ({ Wgb<Intermediate, Wave> }) / 8,
+                                Intermediate % 8,
+                                ({ Wgb<Intermediate, Wave> }) % 8 / 4
+                            ], m![({ Wgb<Intermediate, Wave> }) % 4]>()
+                            .vector_silu()
+                            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
+                            .vector_widen_concat::<m![
+                                Intermediate % 16 / 8,
+                                ({ Wgb<Intermediate, Wave> }) / 8,
+                                Intermediate % 8
+                            ], m![({ Wgb<Intermediate, Wave> }) % 8]>()
+                            .vector_final();
+                        let out_v = out_wg
+                            .view_mut()
+                            .tile::<m![{ Wgs<Intermediate, Wave> }], 1, m![
+                                { Wgs<Intermediate, Wave> } = 1 #{!} ({ Wgs<Intermediate, Wave> }),
+                                { Wgb<Intermediate, Wave> },
+                                Intermediate % 16
+                            ]>(step);
+                        Rounded::tail::<
+                            _,
+                            _,
+                            _,
+                            _,
+                            m![({ Wgb<Intermediate, Wave> }) % 8],
+                            m![
+                                Intermediate % 16 / 8,
+                                ({ Wgb<Intermediate, Wave> }) / 8,
+                                Intermediate % 8 / 4,
+                                ({ Wgb<Intermediate, Wave> }) % 8
+                            ],
+                            m![Intermediate % 4],
+                            _,
+                            _,
+                        >(mid_sums, out_v);
+                    }
+                    // SAFETY: `(WgSteps, WgBatch) == (Experts % SuperGroup, Wave)`.
+                    unsafe { out_wg.reshape() }
+                };
+
+            let run_down_wg = |device: &mut Device,
+                               down_codes: &DownCodesDm<Hidden, Intermediate, Chips>,
+                               mid_local: &MidLocalGrpDm<
+                Experts,
+                Hidden,
+                Intermediate,
+                Wave,
+                Chips,
+            >|
+             -> WgDownPartialDm<Hidden, Intermediate, Wave, Chips> {
+                // SAFETY: `(Experts % SuperGroup, Wave) == (WgSteps, WgBatch)`.
+                let mid_wg: DmTensorView<
+                    '_,
+                    bf16,
+                    Chips,
+                    GuCluster<Intermediate>,
+                    DownSlices<Hidden, Intermediate>,
+                    m![{ Wgs<Intermediate, Wave> }, { Wgb<Intermediate, Wave> }, Intermediate % 16],
+                > = unsafe { mid_local.view().reshape() };
+                let mut out: WgDownPartialDm<Hidden, Intermediate, Wave, Chips> = DmTensor::new();
+                for step in 0..WgSteps::<Intermediate, Wave>::SIZE {
+                    let ml_v = mid_wg
+                        .clone()
+                        .tile::<m![{ Wgs<Intermediate, Wave> }], 1, m![
+                            { Wgs<Intermediate, Wave> } = 1 # ({ Wgs<Intermediate, Wave> }),
+                            { Wgb<Intermediate, Wave> },
+                            Intermediate % 16
+                        ]>(step)
+                        .unpad::<m![{ Wgb<Intermediate, Wave> }, Intermediate % 16]>();
+                    let mid_trf =
+                        load_mid_trf::<Hidden, Intermediate, WgBatch<Intermediate, Wave>, Chips>(
+                            device, ml_v,
+                        );
+                    let out_v = out
+                        .view_mut()
+                        .tile::<m![{ Wgs<Intermediate, Wave> }], 1, m![
+                            { Wgs<Intermediate, Wave> } = 1 #{!} ({ Wgs<Intermediate, Wave> }),
+                            ({ Wgb<Intermediate, Wave> }) % 8,
+                            Hidden % ({ Dhb<Hidden, Intermediate> })
+                        ]>(step);
+                    contract_down_main::<Hidden, Intermediate, WgBatch<Intermediate, Wave>, Chips, _>(
+                        device,
+                        down_codes.view(),
+                        &mid_trf,
+                        out_v,
+                    );
+                }
+                out
+            };
+
+            let exchange_down_wg =
+                |device: &mut Device,
+                 partial: &WgDownPartialDm<Hidden, Intermediate, Wave, Chips>,
+                 dst: &mut WgDownPairDm<Hidden, Intermediate, Wave, Chips>| {
+                    // SAFETY: `(H / Dhb4, H % Dhb4 / Dhb) == (H / Half, H % Half / Dhb)`.
+                    let split: DmTensorView<
+                        '_,
+                        bf16,
+                        Chips,
+                        GuCluster<Intermediate>,
+                        m![
+                            Hidden / ({ Hf<Hidden> }),
+                            Hidden % ({ Hf<Hidden> }) / ({ Dhb<Hidden, Intermediate> }),
+                            ({ Wgb<Intermediate, Wave> }) / 8,
+                            1 # ({ Di<Intermediate, WgBatch<Intermediate, Wave>> })
+                        ],
+                        m![
+                            { Wgs<Intermediate, Wave> },
+                            ({ Wgb<Intermediate, Wave> }) % 8,
+                            Hidden % ({ Dhb<Hidden, Intermediate> })
+                        ],
+                    > = unsafe { partial.view().reshape() };
+                    split.to_dm_view(&mut device.tdma, dst.view_mut());
+                };
+
+            let finish_down_wg = |device: &mut Device,
+                                  pair: &WgDownPairDm<Hidden, Intermediate, Wave, Chips>,
+                                  scale_vrf: &VrfTensor<
+                f32,
+                Chips,
+                DownOutCluster<Hidden>,
+                DownOutSlices<Hidden, Intermediate, WgBatch<Intermediate, Wave>>,
+                m![
+                    Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
+                    Hidden % 16 / 8,
+                    Hidden % 8
+                ],
+            >|
+             -> WgDownOutDm<Hidden, Intermediate, Wave, Chips> {
+                // SAFETY: `I / Half` has size 2, matching `ClusterHalf`.
+                let pair_view: DmTensorView<
+                    '_,
+                    bf16,
+                    Chips,
+                    DownOutCluster<Hidden>,
+                    DownOutSlices<Hidden, Intermediate, WgBatch<Intermediate, Wave>>,
+                    m![
+                        { Wgs<Intermediate, Wave> },
+                        ClusterHalf,
+                        ({ Wgb<Intermediate, Wave> }) % 8,
+                        Hidden % ({ Dob<Hidden, Intermediate> })
+                    ],
+                > = unsafe { pair.view().reshape() };
+                let mut out: WgDownOutDm<Hidden, Intermediate, Wave, Chips> = DmTensor::new();
+                device
+                    .main
+                    .begin(pair_view)
+                    .fetch::<m![
+                        { Wgs<Intermediate, Wave> },
+                        ({ Wgb<Intermediate, Wave> }) % 8,
+                        Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
+                        ClusterHalf
+                    ], m![Hidden % 16]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![
+                        { Wgs<Intermediate, Wave> },
+                        ({ Wgb<Intermediate, Wave> }) % 8,
+                        Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
+                        ClusterHalf,
+                        Hidden % 16 / 8
+                    ], m![Hidden % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![
+                        { Wgs<Intermediate, Wave> },
+                        ({ Wgb<Intermediate, Wave> }) % 8,
+                        Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
+                        ClusterHalf,
+                        Hidden % 16 / 8,
+                        Hidden % 8 / 4
+                    ], m![Hidden % 4]>()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale_vrf)
+                    .vector_intra_slice_reduce::<ClusterHalf, m![
+                        { Wgs<Intermediate, Wave> },
+                        ({ Wgb<Intermediate, Wave> }) % 8,
+                        Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
+                        Hidden % 16 / 8,
+                        Hidden % 8 / 4
+                    ], m![Hidden % 4]>(IntraSliceReduceOpF32::Add)
+                    .vector_widen_concat::<m![
+                        { Wgs<Intermediate, Wave> },
+                        ({ Wgb<Intermediate, Wave> }) % 8,
+                        Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
+                        Hidden % 16 / 8
+                    ], m![Hidden % 8]>()
+                    .vector_final()
+                    .cast::<bf16, m![Hidden % 8 # 16]>()
+                    .commit_trim::<m![Hidden % 8]>()
+                    .commit_view(out.view_mut());
+                out
+            };
+
+            let scatter_wg =
+                |device: &mut Device,
+                 slot_out: &mut HbmTensor<bf16, Chips, m![{ Sc<Rows, TopK> }, Hidden]>,
+                 s_offs: &HbmTensor<i32, Chips, m![Experts % SuperGroup, Wave]>,
+                 down_dm: WgDownOutDm<Hidden, Intermediate, Wave, Chips>| {
+                    // SAFETY: `(Experts % SuperGroup, Wave) == (WgSteps, WgBatch)`.
+                    let s_v: HbmTensorView<
+                        '_,
+                        i32,
+                        Chips,
+                        m![{ Wgs<Intermediate, Wave> }, { Wgb<Intermediate, Wave> }],
+                    > = unsafe { s_offs.view().reshape() };
+                    slot_out
+                        .view_mut()
+                        .scatter::<m![{ Sc<Rows, TopK> }], m![Hidden]>()
+                        .by_byte_offsets::<m![
+                            { Wgs<Intermediate, Wave> },
+                            { Wgb<Intermediate, Wave> }
+                        ]>(s_v)
+                        .from_dm(&mut device.tdma, down_dm);
                 };
 
             for idx in 0..num_active {
@@ -2070,7 +2666,6 @@ where
                         && MaxWaves::<Rows, Wave>::SIZE.is_multiple_of(SuperGroup::SIZE)
                 } && full_grps > 0
                 {
-                    let grps_per_e = MaxWaves::<Rows, Wave>::SIZE / SuperGroup::SIZE;
                     // SAFETY: `Experts * MaxWaves` is a multiple of `SuperGroup`.
                     let g_e_grps = unsafe {
                         gather_all
@@ -2083,6 +2678,7 @@ where
                             .view()
                             .reshape::<Chips, m![{ Twg<Experts, Rows, Wave> }, SuperGroup, Wave]>()
                     };
+                    let grps_per_e = MaxWaves::<Rows, Wave>::SIZE / SuperGroup::SIZE;
                     let stage_g_wg = |device: &mut Device,
                                       wg: usize,
                                       dst: &mut HbmTensor<
@@ -2120,95 +2716,82 @@ where
                             .to_hbm_view(&mut device.tdma, dst_s);
                     };
 
-                    let gu_scale_e = load_gu_scale_vrf::<Hidden, Intermediate, Experts, Chips>(
-                        device,
-                        &gu_scales_all_dm,
-                        e,
-                    );
+                    let down_scale_e_dm: DmTensor<
+                        f32,
+                        Chips,
+                        DownOutCluster<Hidden>,
+                        m![
+                            Hidden % ({ Hf<Hidden> }) / ({ Dob<Hidden, Intermediate> }),
+                            ({ Wgb<Intermediate, Wave> }) / 8,
+                            1 # ({ Dop<Hidden, Intermediate, WgBatch<Intermediate, Wave>> })
+                        ],
+                        m![Hidden % ({ Dob<Hidden, Intermediate> })],
+                    > = self
+                        .weights
+                        .down_scales
+                        .borrow()
+                        .view()
+                        .tile::<m![Experts], 1, m![
+                            Hidden / ({ Hf<Hidden> }),
+                            Hidden % ({ Hf<Hidden> }) / ({ Dob<Hidden, Intermediate> }),
+                            Experts = 1 # Experts,
+                            Hidden % ({ Dob<Hidden, Intermediate> })
+                        ]>(e)
+                        .to_dm(&mut device.tdma);
+                    let down_scale_e_vrf: VrfTensor<
+                        f32,
+                        Chips,
+                        DownOutCluster<Hidden>,
+                        DownOutSlices<Hidden, Intermediate, WgBatch<Intermediate, Wave>>,
+                        m![
+                            Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
+                            Hidden % 16 / 8,
+                            Hidden % 8
+                        ],
+                    > = device
+                        .sub
+                        .begin(down_scale_e_dm.view())
+                        .fetch::<m![
+                            Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
+                            Hidden % 16 / 8
+                        ], m![Hidden % 8]>()
+                        .collect::<m![
+                            Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
+                            Hidden % 16 / 8
+                        ], m![Hidden % 8]>()
+                        .to_vrf();
+
+                    let mut xf8_a: BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
+                        DmTensor::new();
+                    let mut xs_a: XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
+                        DmTensor::new();
+                    let mut xf8_b: BatchXF8GrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
+                        DmTensor::new();
+                    let mut xs_b: XScaleKeptGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
+                        DmTensor::new();
+
+                    let wg1 = if full_grps > 1 { 1 } else { 0 };
                     stage_g_wg(device, 0, &mut g_a);
                     gather_grp(device, &g_a, &mut x_a);
                     stage_s_wg(device, 0, &mut s_a);
-                    if full_grps > 1 {
-                        stage_g_wg(device, 1, &mut g_b);
-                    }
-                    let run_gu_wg_range = |device: &mut Device,
-                                           batch_x_f8: &BatchXF8GrpDm<
-                        Experts,
-                        Hidden,
-                        Intermediate,
-                        Wave,
-                        Chips,
-                    >,
-                                           x_scales: &XScaleKeptGrpDm<
-                        Experts,
-                        Hidden,
-                        Intermediate,
-                        Wave,
-                        Chips,
-                    >,
-                                           start: usize,
-                                           end: usize,
-                                           out: &mut GuOutGrpDm<
-                        Experts,
-                        Hidden,
-                        Intermediate,
-                        Wave,
-                        Chips,
-                    >| {
-                        let (mut cx, mut ca) = load_x_wg(device, batch_x_f8, x_scales, start);
-                        #[unroll]
-                        for g in start..(end - 1) {
-                            let (nx, na) = load_x_wg(device, batch_x_f8, x_scales, g + 1);
-                            let out_v = out.view_mut().tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % SuperGroup = 1 #{!} SuperGroup,
-                                Term,
-                                Wave,
-                                Intermediate % 16
-                            ]>(g);
-                            contract_gu_main::<Hidden, Intermediate, Wave, Chips, _>(
-                                device,
-                                gu_buf.view(),
-                                &cx,
-                                &gu_scale_e,
-                                &ca,
-                                out_v,
-                            );
-                            cx = nx;
-                            ca = na;
-                        }
-                        let out_v = out.view_mut().tile::<m![Experts % SuperGroup], 1, m![
-                            Experts % SuperGroup = 1 #{!} SuperGroup,
-                            Term,
-                            Wave,
-                            Intermediate % 16
-                        ]>(end - 1);
-                        contract_gu_main::<Hidden, Intermediate, Wave, Chips, _>(
-                            device,
-                            gu_buf.view(),
-                            &cx,
-                            &gu_scale_e,
-                            &ca,
-                            out_v,
-                        );
-                    };
+                    stage_g_wg(device, wg1, &mut g_b);
+                    gather_grp(device, &g_b, &mut x_b);
 
-                    let (xf8_0, xs_0) =
-                        quantize_x_grp::<Experts, Hidden, Intermediate, Wave, Chips>(device, &x_a);
-                    let mut gu_out_0: GuOutGrpDm<Experts, Hidden, Intermediate, Wave, Chips> =
-                        DmTensor::new();
-                    run_gu_wg_range(device, &xf8_0, &xs_0, 0, 5, &mut gu_out_0);
-                    if full_grps > 1 {
-                        gather_grp(device, &g_b, &mut x_b);
-                    }
-                    run_gu_wg_range(device, &xf8_0, &xs_0, 5, SuperGroup::SIZE, &mut gu_out_0);
-                    let mid_0 = run_swiglu_grp(device, &gu_out_0);
+                    quantize_x_grp_into::<Experts, Hidden, Intermediate, Wave, Chips>(
+                        device, &x_a, &mut xf8_a, &mut xs_a,
+                    );
+                    let gu_out_0 = run_gu_wg(device, &gu_buf, &xf8_a);
+                    let mid_0 = run_swiglu_scaled_wg(device, &gu_out_0, &xs_a, e);
                     let mid_r_0 = spread_mid_grp(device, &mid_0);
+                    quantize_x_grp_into::<Experts, Hidden, Intermediate, Wave, Chips>(
+                        device, &x_b, &mut xf8_b, &mut xs_b,
+                    );
                     let dp_0 = run_down_wg(device, &down_buf, &mid_r_0);
-                    exchange_down_grp(device, &dp_0, &mut pair_a);
+                    exchange_down_wg(device, &dp_0, &mut pair_a);
 
                     if full_grps == 1 {
-                        let dm_0 = finish_down_wg(device, &pair_a, e);
-                        scatter_grp(device, &mut slot_out, &s_a, dm_0);
+                        let dm_0 = finish_down_wg(device, &pair_a, &down_scale_e_vrf);
+                        scatter_wg(device, &mut slot_out, &s_a, dm_0);
                     } else {
                         let pairs = (full_grps - 1) / 2;
                         let max_pairs = MaxWaves::<Rows, Wave>::SIZE / SuperGroup::SIZE / 2;
@@ -2217,106 +2800,57 @@ where
                                 let wg_b = 2 * half + 1;
                                 let wg_a_next = 2 * half + 2;
                                 let wg_b_next = 2 * half + 3;
+                                let wg_b_idx = if wg_b_next < full_grps {
+                                    wg_b_next
+                                } else {
+                                    full_grps - 1
+                                };
 
-                                let (xf8_b, xs_b) =
-                                    quantize_x_grp::<Experts, Hidden, Intermediate, Wave, Chips>(
-                                        device, &x_b,
-                                    );
-                                stage_s_wg(device, wg_b, &mut s_b);
                                 stage_g_wg(device, wg_a_next, &mut g_a);
-                                let mut gu_out_b: GuOutGrpDm<
-                                    Experts,
-                                    Hidden,
-                                    Intermediate,
-                                    Wave,
-                                    Chips,
-                                > = DmTensor::new();
-                                run_gu_wg_range(device, &xf8_b, &xs_b, 0, 5, &mut gu_out_b);
                                 gather_grp(device, &g_a, &mut x_a);
-                                run_gu_wg_range(
-                                    device,
-                                    &xf8_b,
-                                    &xs_b,
-                                    5,
-                                    SuperGroup::SIZE,
-                                    &mut gu_out_b,
-                                );
-                                let mid_b = run_swiglu_grp(device, &gu_out_b);
+                                stage_s_wg(device, wg_b, &mut s_b);
+                                let gu_out_b = run_gu_wg(device, &gu_buf, &xf8_b);
+                                let mid_b = run_swiglu_scaled_wg(device, &gu_out_b, &xs_b, e);
                                 let mid_r_b = spread_mid_grp(device, &mid_b);
-                                let dm_prev = finish_down_wg(device, &pair_a, e);
-                                scatter_grp(device, &mut slot_out, &s_a, dm_prev);
-                                let dp_b = run_down_wg(device, &down_buf, &mid_r_b);
-                                exchange_down_grp(device, &dp_b, &mut pair_b);
-
-                                let (xf8_a, xs_a) =
-                                    quantize_x_grp::<Experts, Hidden, Intermediate, Wave, Chips>(
-                                        device, &x_a,
-                                    );
-                                stage_s_wg(device, wg_a_next, &mut s_a);
-                                if wg_b_next < full_grps {
-                                    stage_g_wg(device, wg_b_next, &mut g_b);
-                                }
-                                let mut gu_out_a: GuOutGrpDm<
-                                    Experts,
-                                    Hidden,
-                                    Intermediate,
-                                    Wave,
-                                    Chips,
-                                > = DmTensor::new();
-                                run_gu_wg_range(device, &xf8_a, &xs_a, 0, 5, &mut gu_out_a);
-                                if wg_b_next < full_grps {
-                                    gather_grp(device, &g_b, &mut x_b);
-                                }
-                                run_gu_wg_range(
-                                    device,
-                                    &xf8_a,
-                                    &xs_a,
-                                    5,
-                                    SuperGroup::SIZE,
-                                    &mut gu_out_a,
+                                let dm_prev = finish_down_wg(device, &pair_a, &down_scale_e_vrf);
+                                quantize_x_grp_into::<Experts, Hidden, Intermediate, Wave, Chips>(
+                                    device, &x_a, &mut xf8_a, &mut xs_a,
                                 );
-                                let mid_a = run_swiglu_grp(device, &gu_out_a);
+                                scatter_wg(device, &mut slot_out, &s_a, dm_prev);
+                                let dp_b = run_down_wg(device, &down_buf, &mid_r_b);
+                                exchange_down_wg(device, &dp_b, &mut pair_b);
+
+                                stage_g_wg(device, wg_b_idx, &mut g_b);
+                                gather_grp(device, &g_b, &mut x_b);
+                                stage_s_wg(device, wg_a_next, &mut s_a);
+                                let gu_out_a = run_gu_wg(device, &gu_buf, &xf8_a);
+                                let mid_a = run_swiglu_scaled_wg(device, &gu_out_a, &xs_a, e);
                                 let mid_r_a = spread_mid_grp(device, &mid_a);
-                                let dm_prev_b = finish_down_wg(device, &pair_b, e);
-                                scatter_grp(device, &mut slot_out, &s_b, dm_prev_b);
+                                let dm_prev_b = finish_down_wg(device, &pair_b, &down_scale_e_vrf);
+                                quantize_x_grp_into::<Experts, Hidden, Intermediate, Wave, Chips>(
+                                    device, &x_b, &mut xf8_b, &mut xs_b,
+                                );
+                                scatter_wg(device, &mut slot_out, &s_b, dm_prev_b);
                                 let dp_a = run_down_wg(device, &down_buf, &mid_r_a);
-                                exchange_down_grp(device, &dp_a, &mut pair_a);
+                                exchange_down_wg(device, &dp_a, &mut pair_a);
                             }
                         }
 
                         if full_grps.is_multiple_of(2) {
                             let last_wg = full_grps - 1;
-                            let (xf8_l, xs_l) =
-                                quantize_x_grp::<Experts, Hidden, Intermediate, Wave, Chips>(
-                                    device, &x_b,
-                                );
                             stage_s_wg(device, last_wg, &mut s_b);
-                            let mut gu_out_l: GuOutGrpDm<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                            > = DmTensor::new();
-                            run_gu_wg_range(
-                                device,
-                                &xf8_l,
-                                &xs_l,
-                                0,
-                                SuperGroup::SIZE,
-                                &mut gu_out_l,
-                            );
-                            let mid_l = run_swiglu_grp(device, &gu_out_l);
+                            let gu_out_l = run_gu_wg(device, &gu_buf, &xf8_b);
+                            let mid_l = run_swiglu_scaled_wg(device, &gu_out_l, &xs_b, e);
                             let mid_r_l = spread_mid_grp(device, &mid_l);
-                            let dm_prev_l = finish_down_wg(device, &pair_a, e);
-                            scatter_grp(device, &mut slot_out, &s_a, dm_prev_l);
+                            let dm_prev_l = finish_down_wg(device, &pair_a, &down_scale_e_vrf);
+                            scatter_wg(device, &mut slot_out, &s_a, dm_prev_l);
                             let dp_l = run_down_wg(device, &down_buf, &mid_r_l);
-                            exchange_down_grp(device, &dp_l, &mut pair_b);
-                            let dm_last = finish_down_wg(device, &pair_b, e);
-                            scatter_grp(device, &mut slot_out, &s_b, dm_last);
+                            exchange_down_wg(device, &dp_l, &mut pair_b);
+                            let dm_last = finish_down_wg(device, &pair_b, &down_scale_e_vrf);
+                            scatter_wg(device, &mut slot_out, &s_b, dm_last);
                         } else {
-                            let dm_last = finish_down_wg(device, &pair_a, e);
-                            scatter_grp(device, &mut slot_out, &s_a, dm_last);
+                            let dm_last = finish_down_wg(device, &pair_a, &down_scale_e_vrf);
+                            scatter_wg(device, &mut slot_out, &s_a, dm_last);
                         }
                     }
                 }
@@ -2507,25 +3041,24 @@ where
                                 m![Intermediate % ({ Hf<Intermediate> }) / 16, 1 # ({ Gp<Intermediate> })],
                                 m![Wave, Intermediate % 16],
                             > = unsafe { mid_kept.view().reshape() };
-                            let mut mid_ring_raw: DmTensor<
+                            let mut mid_local_raw: DmTensor<
                                 bf16,
                                 Chips,
                                 GuCluster<Intermediate>,
                                 m![
-                                    256 / 4 / ({ Di16<Intermediate> }),
-                                    1 # 4,
+                                    256 / ({ Di16<Intermediate> }),
                                     Intermediate % ({ Hf<Intermediate> }) / 16
                                 ],
                                 m![Wave, Intermediate % 16],
                             > = DmTensor::new();
-                            mid_cl.to_dm_view(&mut device.tdma, mid_ring_raw.view_mut());
-                            // SAFETY: Every `H / Dhb4` ring group holds an identical copy of `mid_cl`.
-                            let mid_ring: MidRingDm<Hidden, Intermediate, Wave, Chips> =
-                                unsafe { mid_ring_raw.reshape() };
+                            mid_cl.to_dm_view(&mut device.tdma, mid_local_raw.view_mut());
+                            // SAFETY: `256 / Di16 == DownHParts`, matching `DownSlices`.
+                            let mid_local: MidLocalDm<Hidden, Intermediate, Wave, Chips> =
+                                unsafe { mid_local_raw.reshape() };
 
                             let mid_trf = load_mid_trf::<Hidden, Intermediate, Wave, Chips>(
                                 device,
-                                mid_ring.view(),
+                                mid_local.view(),
                             );
                             contract_down_main::<Hidden, Intermediate, Wave, Chips, _>(
                                 device,
@@ -2550,6 +3083,33 @@ where
                             > = unsafe { dp_buf.view().reshape() };
                             split.to_dm_view(&mut device.tdma, pair_buf.view_mut());
 
+                            let down_scale_tail_raw: DmTensor<
+                                f32,
+                                Chips,
+                                DownOutCluster<Hidden>,
+                                m![
+                                    Hidden % ({ Hf<Hidden> }) / ({ Dob<Hidden, Intermediate> }),
+                                    256 / ({ Dhp<Hidden, Intermediate> }) / ({ Dop<Hidden, Intermediate, Wave> }),
+                                    1 # ({ Dop<Hidden, Intermediate, Wave> })
+                                ],
+                                m![Hidden % ({ Dob<Hidden, Intermediate> })],
+                            > = down_scales_all
+                                .view()
+                                .tile::<m![Experts], 1, m![
+                                    Hidden / ({ Hf<Hidden> }),
+                                    Hidden % ({ Hf<Hidden> }) / ({ Dob<Hidden, Intermediate> }),
+                                    Experts = 1 # Experts,
+                                    Hidden % ({ Dob<Hidden, Intermediate> })
+                                ]>(e)
+                                .to_dm(&mut device.tdma);
+                            // SAFETY: Every `Wave / 8` slice replica holds identical scales.
+                            let down_scale_tail_dm: DmTensor<
+                                f32,
+                                Chips,
+                                DownOutCluster<Hidden>,
+                                DownOutSlices<Hidden, Intermediate, Wave>,
+                                m![Hidden % ({ Dob<Hidden, Intermediate> })],
+                            > = unsafe { down_scale_tail_raw.reshape() };
                             let scale_vrf: VrfTensor<
                                 f32,
                                 Chips,
@@ -2562,12 +3122,7 @@ where
                                 ],
                             > = device
                                 .sub
-                                .begin(down_scales_all_dm.view().tile::<m![Experts], 1, m![
-                                    Experts = 1 # Experts,
-                                    Hidden % ({ Dob<Hidden, Intermediate> })
-                                ]>(
-                                    e
-                                ))
+                                .begin(down_scale_tail_dm.view())
                                 .fetch::<m![
                                     Hidden % ({ Dob<Hidden, Intermediate> }) / 16,
                                     Hidden % 16 / 8
@@ -2724,7 +3279,7 @@ pub fn pack_gate_up_scales<E: AxisName, I: AxisName, Chips: M>(
     let total = Chips::SIZE * E::SIZE * 2 * I::SIZE;
     assert_eq!(src.len(), total);
     let half_i = Half::<I>::SIZE;
-    let i16s = DownI16::<I>::SIZE;
+    let i16s = half_i / 16;
     let mut dst = Vec::with_capacity(total);
     for chip in 0..Chips::SIZE {
         for cl_i in 0..2 {
@@ -3364,7 +3919,12 @@ fn compact_active_experts<Experts: AxisName, Chips: M>(
             .commit_trim::<m![1 # 2]>()
             .commit();
     }
-    active_dm.to_hbm(&mut device.tdma)
+    // SAFETY: dense `2` keeps the `1 # 2` padding slot so TDMA writes one contiguous 2 KiB burst.
+    let active_dense: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 2]> =
+        unsafe { active_dm.reshape() };
+    let active_hbm: HbmTensor<i32, Chips, m![Experts, 2]> = active_dense.to_hbm(&mut device.tdma);
+    // SAFETY: odd lanes of `2` are `1 # 2` padding.
+    unsafe { active_hbm.reshape() }
 }
 
 fn fill_packed<Rows: AxisName, Experts: AxisName, Chips: M>(
@@ -3440,9 +4000,16 @@ fn copy_dm_span<D: MaterializableScalar, Chips: M, Experts: AxisName, Axis: M + 
             }
         };
     }
+    exact!(512, 511);
     exact!(256, 255);
+    exact!(256, 254);
     exact!(128, 127);
     exact!(128, 126);
+    exact!(64, 63);
+    exact!(64, 62);
+    exact!(64, 60);
+    exact!(64, 56);
+    exact!(64, 48);
     exact!(32, 31);
     exact!(32, 30);
     exact!(32, 28);
@@ -3459,6 +4026,7 @@ fn copy_dm_span<D: MaterializableScalar, Chips: M, Experts: AxisName, Axis: M + 
             }
         };
     }
+    step!(256);
     step!(128);
     step!(64);
     step!(32);
@@ -3681,6 +4249,7 @@ fn compact_keys_to_waves<
     ps = prefix_step::<Rows, Experts, Chips, 32>(device, ps);
     ps = prefix_step::<Rows, Experts, Chips, 64>(device, ps);
     ps = prefix_step::<Rows, Experts, Chips, 128>(device, ps);
+    ps = prefix_step::<Rows, Experts, Chips, 256>(device, ps);
 
     let counts: ExpertRow<i32, Experts, Chips> = device
         .main
@@ -3965,7 +4534,8 @@ fn compact_keys_to_waves<
     (val, sh) = butterfly_step::<Rows, Experts, Chips, 16>(device, val, sh, true);
     (val, sh) = butterfly_step::<Rows, Experts, Chips, 32>(device, val, sh, true);
     (val, sh) = butterfly_step::<Rows, Experts, Chips, 64>(device, val, sh, Rows::SIZE > 128);
-    (val, _) = butterfly_step::<Rows, Experts, Chips, 128>(device, val, sh, false);
+    (val, sh) = butterfly_step::<Rows, Experts, Chips, 128>(device, val, sh, Rows::SIZE > 256);
+    (val, _) = butterfly_step::<Rows, Experts, Chips, 256>(device, val, sh, false);
 
     let row_bytes = const { (Hidden::SIZE * size_of::<bf16>()) as i32 };
     let trash_base =
@@ -4165,50 +4735,70 @@ fn combine_topk<Rows: AxisName, Hidden: AxisName, TopK: AxisName, Chips: M>(
             .reshape::<Chips, m![Rows / CombineRows, CombineRows, TopK, 1 # 2]>()
     };
     let mut output = HbmTensor::<bf16, Chips, m![Rows, Hidden]>::new();
+    let w_all_dm: DmTensor<
+        f32,
+        Chips,
+        CombineCluster,
+        m![CombineRows % 16, 16],
+        m![Rows / CombineRows, TopK, 1 # 2],
+    > = w_blocks.to_dm(&mut device.tdma);
+    // SAFETY: Every feature slice holds the same row weights.
+    let w_all_dm: DmTensor<
+        f32,
+        Chips,
+        CombineCluster,
+        CombineSlices<Hidden>,
+        m![Rows / CombineRows, TopK, 1 # 2],
+    > = unsafe { w_all_dm.reshape() };
 
-    for blk in 0..live_blocks {
-        let s_dm: DmTensor<
-            bf16,
-            Chips,
-            CombineCluster,
-            CombineSlices<Hidden>,
-            m![TopK, Hidden % ({ Fc<Hidden> })],
-        > = slots
+    let load_slots = |device: &mut Device,
+                      blk: usize,
+                      dst: &mut DmTensor<
+        bf16,
+        Chips,
+        CombineCluster,
+        CombineSlices<Hidden>,
+        m![TopK, Hidden % ({ Fc<Hidden> })],
+    >| {
+        slots
             .tile::<m![{ Pb<Rows> }], 1, m![
                 { Pb<Rows> } = 1 # ({ Pb<Rows> }),
                 CombineRows,
                 TopK,
                 Hidden
             ]>(blk)
-            .to_dm(&mut device.tdma);
+            .to_dm_view(&mut device.tdma, dst.view_mut());
+    };
 
-        let w_dm: DmTensor<f32, Chips, CombineCluster, m![CombineRows % 16, 16], m![TopK, 1 # 2]> =
-            w_blocks
-                .tile::<m![Rows / CombineRows], 1, m![
-                    Rows / CombineRows = 1 # (Rows / CombineRows),
-                    CombineRows,
-                    TopK,
-                    1 # 2
-                ]>(blk)
-                .to_dm(&mut device.tdma);
-        // SAFETY: Every feature slice holds the same row weights.
-        let w_dm: DmTensor<f32, Chips, CombineCluster, CombineSlices<Hidden>, m![TopK, 1 # 2]> =
-            unsafe { w_dm.reshape() };
+    let reduce_block = |device: &mut Device,
+                        blk: usize,
+                        s_dm: &DmTensor<
+        bf16,
+        Chips,
+        CombineCluster,
+        CombineSlices<Hidden>,
+        m![TopK, Hidden % ({ Fc<Hidden> })],
+    >|
+     -> DmTensor<
+        bf16,
+        Chips,
+        CombineCluster,
+        CombineSlices<Hidden>,
+        m![Hidden % ({ Fc<Hidden> })],
+    > {
         let w_vrf: VrfTensor<f32, Chips, CombineCluster, CombineSlices<Hidden>, m![TopK, 1 # 8]> =
             device
                 .sub
-                .begin(w_dm.view())
+                .begin(w_all_dm.view().tile::<m![Rows / CombineRows], 1, m![
+                    Rows / CombineRows = 1 # (Rows / CombineRows),
+                    TopK,
+                    1 # 2
+                ]>(blk))
                 .fetch::<m![TopK], m![1 # 2]>()
                 .collect::<m![TopK], m![1 # 8]>()
                 .to_vrf();
 
-        let reduced: DmTensor<
-            bf16,
-            Chips,
-            CombineCluster,
-            CombineSlices<Hidden>,
-            m![Hidden % ({ Fc<Hidden> })],
-        > = device
+        device
             .main
             .begin(s_dm.view())
             .fetch::<m![Hidden % ({ Fc<Hidden> }) / 16, TopK], m![Hidden % 16]>()
@@ -4230,22 +4820,72 @@ fn combine_topk<Rows: AxisName, Hidden: AxisName, TopK: AxisName, Chips: M>(
             .vector_final()
             .cast::<bf16, m![Hidden % 8 # 16]>()
             .commit_trim::<m![Hidden % 8]>()
-            .commit();
+            .commit()
+    };
 
-        // SAFETY: `Rows` splits into `Rows / CombineRows` contiguous blocks of `CombineRows`.
-        let out_blocks = unsafe {
-            output
-                .view_mut()
-                .reshape::<Chips, m![Rows / CombineRows, CombineRows, Hidden]>()
+    let store_block =
+        |device: &mut Device,
+         blk: usize,
+         reduced: &DmTensor<
+            bf16,
+            Chips,
+            CombineCluster,
+            CombineSlices<Hidden>,
+            m![Hidden % ({ Fc<Hidden> })],
+        >,
+         output: &mut HbmTensor<bf16, Chips, m![Rows, Hidden]>| {
+            // SAFETY: `Rows` splits into `Rows / CombineRows` contiguous blocks of `CombineRows`.
+            let out_blocks = unsafe {
+                output
+                    .view_mut()
+                    .reshape::<Chips, m![Rows / CombineRows, CombineRows, Hidden]>()
+            };
+            reduced.view().to_hbm_view(
+                &mut device.tdma,
+                out_blocks.tile::<m![Rows / CombineRows], 1, m![
+                    Rows / CombineRows = 1 #{!} (Rows / CombineRows),
+                    CombineRows,
+                    Hidden
+                ]>(blk),
+            );
         };
-        reduced.view().to_hbm_view(
-            &mut device.tdma,
-            out_blocks.tile::<m![Rows / CombineRows], 1, m![
-                Rows / CombineRows = 1 #{!} (Rows / CombineRows),
-                CombineRows,
-                Hidden
-            ]>(blk),
-        );
+
+    let mut s_a: DmTensor<
+        bf16,
+        Chips,
+        CombineCluster,
+        CombineSlices<Hidden>,
+        m![TopK, Hidden % ({ Fc<Hidden> })],
+    > = DmTensor::new();
+    let mut s_b: DmTensor<
+        bf16,
+        Chips,
+        CombineCluster,
+        CombineSlices<Hidden>,
+        m![TopK, Hidden % ({ Fc<Hidden> })],
+    > = DmTensor::new();
+
+    if const { Rows::SIZE / CombineRows::SIZE >= 2 && (Rows::SIZE / CombineRows::SIZE).is_multiple_of(2) }
+    {
+        load_slots(device, 0, &mut s_a);
+        for pair in 0..(live_blocks / 2) {
+            let b0 = 2 * pair;
+            let b1 = 2 * pair + 1;
+            load_slots(device, b1, &mut s_b);
+            let r0 = reduce_block(device, b0, &s_a);
+            store_block(device, b0, &r0, &mut output);
+            if b1 + 1 < live_blocks {
+                load_slots(device, b1 + 1, &mut s_a);
+            }
+            let r1 = reduce_block(device, b1, &s_b);
+            store_block(device, b1, &r1, &mut output);
+        }
+    } else {
+        for blk in 0..live_blocks {
+            load_slots(device, blk, &mut s_a);
+            let r = reduce_block(device, blk, &s_a);
+            store_block(device, blk, &r, &mut output);
+        }
     }
 
     output
