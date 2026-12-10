@@ -5,8 +5,8 @@ use core::borrow::Borrow;
 use std::marker::PhantomData;
 
 use super::{
-    C, ChipMap, Flat, LocalClusters, LocalSlices, O, OutputScalar, PCIE_THRESHOLD, Passes, Pieces,
-    Rows, Win, resolve_transfer,
+    C, ChipMap, Flat, Local, LocalClusters, LocalSlices, O, OutputScalar, PCIE_THRESHOLD, Passes,
+    Pieces, Rows, Win, add_local, resolve_transfer, widen,
 };
 use crate::ops::linear::grouped_moe::{GroupedMoe, WithResidual};
 use crate::ops::linear::{KChunk, Linear, QuantizedRows};
@@ -931,6 +931,18 @@ impl<
     }
 }
 
+#[derive(Clone, Debug)]
+struct ShardPasses<F, const N: usize>(PhantomData<F>);
+
+impl<F: AxisName, const N: usize> AxisName for ShardPasses<F, N> {
+    const NAME: Ident = Ident::new("ShardPasses");
+    const SIZE: usize = N * Passes::<F>::SIZE;
+}
+
+/// Per-shard element limit where fused `Shard<N>` DM reduction beats contiguous per-shard loads.
+const FUSED_SHARD_MAX_ELEMS: usize = 65_536;
+
+
 impl_plain_env!(
     [D: OutputScalar, S: AxisName, W: AxisName, const N: usize]
     for ReduceScatter<Parallel<N>>,
@@ -965,44 +977,9 @@ impl<
     ) -> Self::Output {
         let live = count.extent::<m![{ Symbol<Pieces<S, N>> }]>();
         if const { S::SIZE > 8 && S::SIZE.is_multiple_of(8) } && live <= 8 {
-            type Pr = Symbol<super::PrefixRows<8>>;
-            type Gathered<D, W, const N: usize> =
-                HbmTensor<D, m![{ O<N> }], m![{ Symbol<Shard<N>> }, { Pr }, W]>;
-            let use_pdma = const {
-                assert!(N > 0);
-                assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(512) && W::SIZE <= 32768);
-                matches!(
-                    resolve_transfer(CONTEXT, TRANSFER, N * 8 * W::SIZE * D::BITS / 8),
-                    Transfer::Pdma
-                )
-            };
-            // SAFETY: `Pieces<S, N>` splits into `N` contiguous `S`-row blocks; `Pr # S` selects each block's first 8 rows.
-            let parts = unsafe {
-                input
-                    .view()
-                    .reshape::<ChipMap<N>, m![{ O<N> }, { Pr } # S, W]>()
-            };
-            let mut gathered: Gathered<D, W, N> = HbmTensor::new();
-            if use_pdma {
-                parts.to_hbm_view(&mut device.pdma, gathered.view_mut());
-            } else {
-                parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
-            }
-            // SAFETY: flattening `[8, W]` preserves contiguous row-major element order per chip.
-            let flat = unsafe {
-                gathered.reshape::<
-                    m![{ O<N> }],
-                    m![{ Symbol<Shard<N>> }, { Symbol<Flat<super::PrefixRows<8>, W>> }],
-                >()
-            };
-            let reduced = self.reduce_gathered::<D, Flat<super::PrefixRows<8>, W>>(device, flat);
-            let mut output: Rows<D, N, S, W> = HbmTensor::new();
-            // SAFETY: inverse of the row-major flattening above.
-            let reduced_rows = unsafe { reduced.reshape::<ChipMap<N>, m![{ Pr }, W]>() };
-            // SAFETY: padded outer `S` targets each chip's first 8 contiguous output rows.
-            let dst = unsafe { output.view_mut().reshape::<ChipMap<N>, m![{ Pr } # S, W]>() };
-            reduced_rows.view().to_hbm_view(&mut device.tdma, dst);
-            output
+            self.scatter_prefix::<D, S, W, 8>(device, input)
+        } else if const { S::SIZE > 16 && S::SIZE.is_multiple_of(16) } && live <= 16 {
+            self.scatter_prefix::<D, S, W, 16>(device, input)
         } else {
             Module::forward(self, device, method, state, input)
         }
@@ -2105,15 +2082,57 @@ where
 }
 
 impl<const N: usize> ReduceScatter<Parallel<N>> {
+    fn scatter_prefix<D: OutputScalar, S: AxisName, W: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: Rows<D, N, Pieces<S, N>, W>,
+    ) -> Rows<D, N, S, W> {
+        type Pr<const P: usize> = Symbol<super::PrefixRows<P>>;
+        type Gathered<D, W, const N: usize, const P: usize> =
+            HbmTensor<D, m![{ O<N> }], m![{ Symbol<Shard<N>> }, { Pr<P> }, W]>;
+        const {
+            assert!(N > 0);
+            assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(512) && W::SIZE <= 32768);
+        }
+        // SAFETY: `Pieces<S, N>` splits into `N` contiguous `S`-row blocks; `Pr # S` selects each block's first `P` rows.
+        let parts = unsafe {
+            input
+                .view()
+                .reshape::<ChipMap<N>, m![{ O<N> }, { Pr<P> } # S, W]>()
+        };
+        let mut gathered: Gathered<D, W, N, P> = HbmTensor::new();
+        parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
+        // SAFETY: flattening `[P, W]` preserves contiguous row-major element order per chip.
+        let flat = unsafe {
+            gathered.reshape::<
+                m![{ O<N> }],
+                m![{ Symbol<Shard<N>> }, { Symbol<Flat<super::PrefixRows<P>, W>> }],
+            >()
+        };
+        let reduced = self.reduce_gathered::<D, Flat<super::PrefixRows<P>, W>>(device, flat);
+        let mut output: Rows<D, N, S, W> = HbmTensor::new();
+        // SAFETY: inverse of the row-major flattening above.
+        let reduced_rows = unsafe { reduced.reshape::<ChipMap<N>, m![{ Pr<P> }, W]>() };
+        // SAFETY: padded outer `S` targets each chip's first `P` contiguous output rows.
+        let dst = unsafe {
+            output
+                .view_mut()
+                .reshape::<ChipMap<N>, m![{ Pr<P> } # S, W]>()
+        };
+        reduced_rows.view().to_hbm_view(&mut device.tdma, dst);
+        output
+    }
+
     /// Reduce `N` gathered shards on each destination chip using 256-byte-aligned contiguous slice
-    /// windows in one fused FP32 pass per window.
+    /// windows, fusing single-pass small shards and keeping large or multi-pass loads contiguous.
     pub(super) fn reduce_gathered<D: OutputScalar, F: AxisName>(
         &self,
         device: &mut Device,
         gathered: HbmTensor<D, m![{ O<N> }], m![{ Symbol<Shard<N>> }, F]>,
     ) -> HbmTensor<D, ChipMap<N>, m![F]> {
         type P<F> = Symbol<Passes<F>>;
-        if const { Passes::<F>::SIZE == 1 } {
+        type AllPasses<F, const N: usize> = m![{ Symbol<ShardPasses<F, N>> }];
+        if const { Passes::<F>::SIZE == 1 && F::SIZE <= FUSED_SHARD_MAX_ELEMS } {
             // SAFETY: single-window reshape only renames the contiguous flat axis.
             let all: DmTensor<
                 D,
@@ -2132,12 +2151,54 @@ impl<const N: usize> ReduceScatter<Parallel<N>> {
             // SAFETY: `Owners<N>` and `Shard<N>` both span the `N` chips in chip order.
             return unsafe { output.reshape::<ChipMap<N>, m![F]>() };
         }
+        if const { Passes::<F>::SIZE == 1 } {
+            // SAFETY: single-window reshape only renames the contiguous flat axis.
+            let gathered = unsafe {
+                gathered
+                    .view()
+                    .reshape::<m![{ O<N> }], m![{ Symbol<Shard<N>> }, { Win<F> }]>()
+            };
+            let load = |device: &mut Device, src: usize| -> Local<f32, m![{ O<N> }], F> {
+                let tile: Local<D, m![{ O<N> }], F> = gathered
+                    .tile::<ChipMap<N>, 1, m![
+                        { Symbol<Shard<N>> } = 1 # ({ Symbol<Shard<N>> }),
+                        { Win<F> }
+                    ]>(src)
+                    .to_dm(&mut device.tdma);
+                widen::<D, m![{ O<N> }], F>(device, tile)
+            };
+            let sum = if const { N == 4 } {
+                let low = {
+                    let s0 = load(device, 0);
+                    let s1 = load(device, 1);
+                    add_local::<m![{ O<N> }], F>(device, s0, s1)
+                };
+                let high = {
+                    let s2 = load(device, 2);
+                    let s3 = load(device, 3);
+                    add_local::<m![{ O<N> }], F>(device, s2, s3)
+                };
+                add_local::<m![{ O<N> }], F>(device, low, high)
+            } else {
+                let mut sum = load(device, 0);
+                #[unroll]
+                for src in 1..N {
+                    let next = load(device, src);
+                    sum = add_local::<m![{ O<N> }], F>(device, sum, next);
+                }
+                sum
+            };
+            let output = D::narrow::<m![{ O<N> }], F>(device, sum)
+                .to_hbm::<m![{ Win<F> }]>(&mut device.tdma);
+            // SAFETY: `Owners<N>` and `Shard<N>` both span the `N` chips in chip order.
+            return unsafe { output.reshape::<ChipMap<N>, m![F]>() };
+        }
 
-        // SAFETY: `Passes * Window == F::SIZE` splits each shard into contiguous equal windows.
+        // SAFETY: `ShardPasses` flattens `[Shard<N>, Passes<F>]` in row-major order.
         let tiled = unsafe {
             gathered
                 .view()
-                .reshape::<m![{ O<N> }], m![{ Symbol<Shard<N>> }, { P<F> }, { Win<F> }]>()
+                .reshape::<m![{ O<N> }], m![{ Symbol<ShardPasses<F, N>> }, { Win<F> }]>()
         };
         let mut output: HbmTensor<D, m![{ O<N> }], m![F]> = HbmTensor::new();
         let passes = Passes::<F>::SIZE;
@@ -2213,30 +2274,35 @@ impl<const N: usize> ReduceScatter<Parallel<N>> {
             return unsafe { output.reshape::<ChipMap<N>, m![F]>() };
         }
         for pass in 0..passes {
-            let all: DmTensor<
-                D,
-                m![{ O<N> }],
-                LocalClusters<F>,
-                LocalSlices<F>,
-                m![{ Symbol<Shard<N>> }, { Win<F> } % ({ C<F> })],
-            > = tiled
-                .tile::<m![{ P<F> }], 1, m![
-                    { Symbol<Shard<N>> },
-                    { P<F> } = 1 # ({ P<F> }),
-                    { Win<F> }
-                ]>(pass)
-                .to_dm(&mut device.tdma);
-            let sum = D::sum_shards::<m![{ O<N> }], F, N>(device, all);
+            let load = |device: &mut Device, src: usize| -> Local<f32, m![{ O<N> }], F> {
+                let tile: Local<D, m![{ O<N> }], F> = tiled
+                    .tile::<AllPasses<F, N>, 1, m![
+                        { Symbol<ShardPasses<F, N>> } = 1 # ({ Symbol<ShardPasses<F, N>> }),
+                        { Win<F> }
+                    ]>(src * passes + pass)
+                    .to_dm(&mut device.tdma);
+                widen::<D, m![{ O<N> }], F>(device, tile)
+            };
+            let mut sum = load(device, 0);
+            #[unroll]
+            for src in 1..N {
+                let next = load(device, src);
+                sum = add_local::<m![{ O<N> }], F>(device, sum, next);
+            }
             // SAFETY: as for the input windows.
             let target = unsafe {
                 output
                     .view_mut()
                     .reshape::<m![{ O<N> }], m![{ P<F> }, { Win<F> }]>()
             };
-            sum.view().to_hbm_view(
-                &mut device.tdma,
-                target.tile::<m![{ P<F> }], 1, m![{ P<F> } = 1 #{!} ({ P<F> }), { Win<F> }]>(pass),
-            );
+            D::narrow::<m![{ O<N> }], F>(device, sum)
+                .view()
+                .to_hbm_view(
+                    &mut device.tdma,
+                    target.tile::<m![{ P<F> }], 1, m![{ P<F> } = 1 #{!} ({ P<F> }), { Win<F> }]>(
+                        pass,
+                    ),
+                );
         }
         // SAFETY: `Owners<N>` and `Shard<N>` both span the `N` chips in chip order.
         unsafe { output.reshape::<ChipMap<N>, m![F]>() }

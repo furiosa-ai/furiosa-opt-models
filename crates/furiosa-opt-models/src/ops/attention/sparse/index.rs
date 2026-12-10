@@ -331,10 +331,36 @@ impl<const TOP_K: usize, IndexHeads: AxisName, IndexDim: AxisName>
                 &mut mask,
             );
         } else if const {
+            Rows::SIZE > 16 && Rows::SIZE.is_multiple_of(16) && 16 <= RowWave::<Rows, Entries>::SIZE
+        } && live <= 16
+        {
+            type W = PrefixWave<16>;
+            select_prefix::<TOP_K, IndexHeads, IndexDim, Rows, Entries, W, Chips>(
+                device,
+                query,
+                keys,
+                table,
+                &mut indices,
+                &mut mask,
+            );
+        } else if const {
             Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(8) && 8 <= RowWave::<Rows, Entries>::SIZE
         } && live <= 8
         {
             type W = PrefixWave<8>;
+            select_prefix::<TOP_K, IndexHeads, IndexDim, Rows, Entries, W, Chips>(
+                device,
+                query,
+                keys,
+                table,
+                &mut indices,
+                &mut mask,
+            );
+        } else if const {
+            Rows::SIZE > 16 && Rows::SIZE.is_multiple_of(16) && 16 <= RowWave::<Rows, Entries>::SIZE
+        } && live <= 16
+        {
+            type W = PrefixWave<16>;
             select_prefix::<TOP_K, IndexHeads, IndexDim, Rows, Entries, W, Chips>(
                 device,
                 query,
@@ -900,6 +926,23 @@ impl<
                 RowBlocks,
                 Block,
                 PrefixWave<8>,
+                Chips,
+            >(device, query, keys, table, &mut pages, &mut mask);
+        } else if const {
+            Rows::SIZE > 16
+                && Rows::SIZE.is_multiple_of(16)
+                && 16 <= BlockRowWave::<Rows, RowBlocks, Block>::SIZE
+        } && count <= 16
+        {
+            select_block_prefix::<
+                TOP_K,
+                IndexHeads,
+                IndexDim,
+                Rows,
+                Pages,
+                RowBlocks,
+                Block,
+                PrefixWave<16>,
                 Chips,
             >(device, query, keys, table, &mut pages, &mut mask);
         } else {

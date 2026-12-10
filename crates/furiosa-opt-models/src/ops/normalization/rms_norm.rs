@@ -890,6 +890,11 @@ where
         {
             self.forward_prefix::<D, R, 8>(device, input)
         } else if const {
+            R::SIZE > 16 && R::SIZE.is_multiple_of(16) && Lines::<Width, VECTORS>::SIZE >= 8
+        } && live <= 16
+        {
+            self.forward_prefix::<D, R, 16>(device, input)
+        } else if const {
             R::SIZE > 64 && R::SIZE.is_multiple_of(64) && Lines::<Width, VECTORS>::SIZE >= 32
         } && live <= 64
         {
