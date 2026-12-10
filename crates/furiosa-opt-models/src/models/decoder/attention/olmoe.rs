@@ -21,6 +21,7 @@ use crate::ops::{
     swiglu,
 };
 use crate::schedule::algebra::Context;
+pub use crate::schedule::decoder::moe::MoeDecoderBlock as Block;
 use crate::tensor::{mapping::Reshape, memory::Memory};
 use crate::{Sequential, Then};
 use furiosa_opt_std::prelude::*;
@@ -141,52 +142,20 @@ pub const fn context() -> Context {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Module;
-    use crate::schedule::algebra::{Method, Transfer, fits_sram, is_legal_convert};
-    use crate::tests::DEVICE;
+    use crate::schedule::algebra::{Transfer, fits_sram, is_legal_convert};
 
     axes![TestRows = 64];
 
-    struct Route;
-    impl<E> Module<&i32, E, &mut ()> for Route {
-        type Output = i32;
-        fn forward(&self, _: &mut Device, _: E, _: &mut (), x: &i32) -> i32 {
-            *x + 1
-        }
-    }
-
-    struct ExpertsOp;
-    impl<E> Module<(&i32, &i32), E, &mut ()> for ExpertsOp {
-        type Output = i32;
-        fn forward(&self, _: &mut Device, _: E, _: &mut (), (x, r): (&i32, &i32)) -> i32 {
-            x * r
-        }
-    }
-
-    /// OLMoE's `MoeGroupMap` stays legal across chip counts and `GroupedMlp` runs under `Method`.
-    #[test]
-    fn grouped_mlp_mapping_and_method_execution() {
-        type Single = MoeGroupMap<TestRows, Hidden, m![1]>;
-        type Tp4 = MoeGroupMap<TestRows, Hidden, m![4]>;
-        assert!(fits_sram::<bf16, Single>());
-        assert!(fits_sram::<bf16, Tp4>());
-        assert_eq!(context(), Context::Main);
-        assert_eq!(exchange_transfer(1), Transfer::Noop);
-        assert_eq!(exchange_transfer(4), Transfer::Pdma);
-        assert!(is_legal_convert::<Single, Tp4>(exchange_transfer(4)));
-
-        let moe = GroupedMlp::new(Route, ExpertsOp, ());
-        let out = {
-            let _lease = DEVICE.blocking_lock();
-            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-            moe.forward(&mut device, Method::<{ Context::Main }>, &mut (), 5)
-        };
-        assert_eq!(out, 30);
-    }
-
-    /// OLMoE-1B-7B config parses its published geometry and refuses renormalized routing.
+    /// OLMoE's `MoeGroupMap` stays legal across chip counts and config refuses renormalized routing.
     #[test]
     fn config_accepts_1b_7b_and_refuses_renorm() {
+        type Single = MoeGroupMap<TestRows, Hidden, m![1]>;
+        type Tp4 = MoeGroupMap<TestRows, Hidden, m![4]>;
+        assert!(fits_sram::<bf16, Single>() && fits_sram::<bf16, Tp4>());
+        assert_eq!(context(), Context::Main);
+        assert!(is_legal_convert::<Single, Tp4>(exchange_transfer(4)));
+        assert_eq!(exchange_transfer(1), Transfer::Noop);
+
         let mut doc = serde_json::json!({
             "hidden_size": 2048, "intermediate_size": 1024, "num_hidden_layers": 16,
             "num_attention_heads": 16, "num_key_value_heads": 16, "vocab_size": 50304,

@@ -31,6 +31,7 @@ use crate::ops::{
     swiglu,
 };
 use crate::schedule::algebra::Context;
+pub use crate::schedule::decoder::moe::MixtralBlock as Block;
 use crate::specialize::attention::Strategy;
 use crate::tensor::{axis::Single, form::Weight, mapping::Reshape, memory::Memory, scalar::F32};
 use crate::{Identity, Sequential, Then};

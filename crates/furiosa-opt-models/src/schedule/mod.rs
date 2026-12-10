@@ -11,4 +11,6 @@ pub use algebra::{Context, Mapping, Method, Quant, Quantization, Transfer};
 pub mod algebra;
 pub mod decoder;
 pub mod diffusion;
+pub mod encoder;
+pub mod encoder_decoder;
 pub mod generated;

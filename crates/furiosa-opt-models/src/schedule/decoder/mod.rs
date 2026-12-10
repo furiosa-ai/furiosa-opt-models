@@ -45,7 +45,9 @@ use furiosa_opt_std::prelude::*;
 
 pub mod block;
 mod channel;
+pub mod moe;
 pub(crate) mod nvfp4;
+pub mod recurrent;
 mod rows;
 
 type Catalog<P, Z> = qwen3::Layer<Z, P, bf16, Hbm>;

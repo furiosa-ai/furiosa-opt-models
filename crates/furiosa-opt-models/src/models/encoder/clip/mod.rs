@@ -14,6 +14,7 @@ use crate::ops::{
         add::Add,
     },
 };
+pub use crate::schedule::encoder::{EncoderState as BlockState, VisionLargeBlock as Block};
 use crate::{First, Identity, Module, Then};
 use furiosa_opt_std::prelude::*;
 pub use pool::Pool;

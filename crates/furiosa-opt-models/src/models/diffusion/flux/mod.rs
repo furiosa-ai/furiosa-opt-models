@@ -30,6 +30,9 @@ use serde::Deserialize;
 use std::{io, marker::PhantomData};
 
 pub use super::dit::Width;
+pub use crate::schedule::diffusion::adaptive::{
+    FluxDualBlock as Block, FluxLayerState as BlockState,
+};
 use crate::{Each, Layers, Unrolled};
 
 pub mod pipeline;

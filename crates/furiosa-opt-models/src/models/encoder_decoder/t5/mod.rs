@@ -25,6 +25,9 @@ use crate::ops::{
     normalization::Rms,
     pointwise::{activation::Activation, add::Add, multiply::Multiply},
 };
+pub use crate::schedule::encoder_decoder::{
+    CrossDecoderLayerState as BlockState, T5LargeBlock as Block,
+};
 use crate::{First, Module};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;

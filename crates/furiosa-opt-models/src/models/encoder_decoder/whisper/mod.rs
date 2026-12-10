@@ -26,6 +26,9 @@ use crate::ops::{
     normalization::LayerNorm,
     pointwise::{activation::Gelu, add::Add, multiply::Scale},
 };
+pub use crate::schedule::encoder_decoder::{
+    CrossDecoderLayerState as BlockState, WhisperMediumBlock as Block,
+};
 use crate::{First, Fork, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;

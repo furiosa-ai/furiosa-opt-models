@@ -15,6 +15,7 @@ use crate::ops::{
         cast::Convert as Cast,
     },
 };
+pub use crate::schedule::encoder::{BertLargeBlock as Block, EncoderState as BlockState};
 use crate::{First, Module, Then};
 use furiosa_opt_std::prelude::*;
 use serde::{Deserialize, de::IgnoredAny};
