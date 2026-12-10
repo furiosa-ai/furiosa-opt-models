@@ -162,15 +162,24 @@ def dma_consumer_priority_us(
     *,
     urgent_first: bool = True,
     prior_compute_us: float = 0.0,
+    issue_delay_us: float = 0.0,
 ) -> DmaConsumerPriority:
-    """Issue urgent bulk DMA ahead of non-urgent DmaCommandGather to avoid stalling Main."""
+    """Issue urgent bulk DMA ahead of non-urgent DMA on the in-order DmaEngine FIFO."""
     require_nonneg(
-        urgent_bulk_dma_us, non_urgent_gather_us, immediate_consumer_us, prior_compute_us
+        urgent_bulk_dma_us,
+        non_urgent_gather_us,
+        immediate_consumer_us,
+        prior_compute_us,
+        issue_delay_us,
     )
     opt_ready = max(prior_compute_us, urgent_bulk_dma_us)
     opt_wall = max(opt_ready + immediate_consumer_us, urgent_bulk_dma_us + non_urgent_gather_us)
     if urgent_first:
-        return DmaConsumerPriority(opt_ready, opt_wall, opt_wall, 0.0, True)
+        wall = max(
+            opt_ready + immediate_consumer_us,
+            urgent_bulk_dma_us + issue_delay_us + non_urgent_gather_us,
+        )
+        return DmaConsumerPriority(opt_ready, wall, opt_wall, max(0.0, wall - opt_wall), True)
     late_ready = max(prior_compute_us, non_urgent_gather_us + urgent_bulk_dma_us)
     late_wall = late_ready + immediate_consumer_us
     return DmaConsumerPriority(

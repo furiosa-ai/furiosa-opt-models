@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Literal
 
 from .link_laws import assert_never, require_nonneg
 from .spec import Machine
+
+FANOUT_TIER_SLICES = 8
 
 
 def gather(
@@ -110,3 +113,43 @@ def transpose(
 def inter_transpose(m: Machine, blocks: int, slice1: int = 8, slice0: int = 8) -> float:
     require_nonneg(blocks, slice1 - 1, slice0 - 1)
     return m.tu_start_us + blocks * slice1 * slice0 * m.inter_transpose_tick_us
+
+
+@dataclass(frozen=True, slots=True)
+class SwitchFanout:
+    """Broadcast1 ring-fanout pricing capturing 2x switch traffic above slice1 = 8."""
+
+    flits: int
+    slice1: int
+    slice0: int = 1
+    ops: int = 1
+    base_us: float = 0.0
+    trf_pad_us: float = 0.0
+
+    def __post_init__(self) -> None:
+        require_nonneg(
+            self.flits,
+            self.slice1 - 1,
+            self.slice0 - 1,
+            self.ops,
+            self.base_us,
+            self.trf_pad_us,
+        )
+
+    @property
+    def fanout_mult(self) -> float:
+        return max(1.0, self.slice1 / float(FANOUT_TIER_SLICES))
+
+    def switch_us(self, m: Machine) -> float:
+        """Price Broadcast1 switch latency including fanout doubling when slice1 > 8."""
+        if self.ops == 0 or self.flits == 0:
+            return 0.0
+        per_op = (
+            m.broadcast1_start_us
+            + self.flits * self.slice1 * self.fanout_mult * m.broadcast_tick_us
+        )
+        return self.ops * per_op
+
+    def cost(self, m: Machine) -> float:
+        """Return total latency combining base span, Broadcast1 switch traffic, and TRF padding."""
+        return self.base_us + self.switch_us(m) + self.trf_pad_us

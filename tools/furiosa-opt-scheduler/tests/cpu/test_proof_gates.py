@@ -154,6 +154,25 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
             return mlp + rec + attn + coll
 
         return eval_interval(m, floor_fn)
+    if law == "switch_fanout":
+        sf = laws.SwitchFanout(
+            flits=int(params["flits"]),
+            slice1=int(params["slice1"]),
+            slice0=int(params["slice0"]),
+            ops=int(params["ops"]),
+            base_us=float(params.get("base_us", 0.0)),
+            trf_pad_us=float(params.get("trf_pad_us", 0.0)),
+        )
+        return eval_interval(m, sf.cost)
+    if law == "rolled_drain":
+        rl = laws.RolledLoop(
+            envelope_rows=int(params["envelope_rows"]),
+            live_rows=int(params["live_rows"]),
+            chunk_rows=int(params["chunk_rows"]),
+            op_calls=int(params["op_calls"]),
+            chunks=int(params.get("chunks", 1)),
+        )
+        return eval_interval(m, rl.drain_us)
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -493,6 +512,46 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             dma_before_bcast=bool(params["dma_before_bcast"]),
             main_before_bcast=bool(params["main_before_bcast"]),
         ).wall_us
+    if law == "block_tile":
+        return laws.BlockTile(
+            block_height=int(params["block_height"]),
+            active_experts=int(params["active_experts"]),
+            split_blocks=int(params["split_blocks"]),
+            block_weight_bytes=int(params["block_weight_bytes"]),
+            base_us=float(params.get("base_us", 0.0)),
+            layers=int(params.get("layers", 1)),
+        ).cost(m)
+    if law == "switch_fanout":
+        return laws.SwitchFanout(
+            flits=int(params["flits"]),
+            slice1=int(params["slice1"]),
+            slice0=int(params["slice0"]),
+            ops=int(params["ops"]),
+            base_us=float(params.get("base_us", 0.0)),
+            trf_pad_us=float(params.get("trf_pad_us", 0.0)),
+        ).cost(m)
+    if law == "dma_fifo":
+        halves = int(params.get("halves", 1))
+        return (
+            halves
+            * laws.dma_consumer_priority_us(
+                float(params["urgent_us"]),
+                float(params["load_us"]),
+                float(params["consumer_us"]),
+                urgent_first=bool(params["urgent_first"]),
+                issue_delay_us=float(params.get("issue_delay_us", 0.0)),
+            ).wall_us
+        )
+    if law == "rolled_loop":
+        return laws.RolledLoop(
+            envelope_rows=int(params["envelope_rows"]),
+            live_rows=int(params["live_rows"]),
+            chunk_rows=int(params["chunk_rows"]),
+            op_calls=int(params["op_calls"]),
+            compute_us=float(params.get("compute_us", 0.0)),
+            base_us=float(params.get("base_us", 0.0)),
+            chunks=int(params.get("chunks", 1)),
+        ).cost(m)
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -672,11 +731,11 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 22 and not verdict.spans
+    assert len(spans) == 24 and not verdict.spans
     assert verdict.windows is not None and len(verdict.windows.windows) == 23
-    assert verdict.windows.wape <= 0.017
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 35
-    assert not verdict.ranking.flips
+    assert verdict.windows.wape <= 0.015
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 46
+    assert not verdict.ranking.flips and not verdict.ranking.tied
 
 
 def test_envelope_tax() -> None:

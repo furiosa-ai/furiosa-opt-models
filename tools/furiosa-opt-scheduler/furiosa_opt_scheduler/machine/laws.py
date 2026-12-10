@@ -16,6 +16,7 @@ from .contention_laws import (
     weight_packing_choice as weight_packing_choice,
 )
 from .dma_laws import (
+    SwitchFanout as SwitchFanout,
     broadcast as broadcast,
     burst as burst,
     gather as gather,
@@ -42,6 +43,7 @@ from .engine_laws import (
     ve_i32_intra_reduce_us as ve_i32_intra_reduce_us,
 )
 from .gather_laws import (
+    BlockTile as BlockTile,
     GatherCpHoldCost as GatherCpHoldCost,
     IndirectDmaFloor as IndirectDmaFloor,
     VruReplicationChoice as VruReplicationChoice,
@@ -72,6 +74,7 @@ from .link_laws import (
     tdma_chip_shuffle as tdma_chip_shuffle,
 )
 from .lowering_laws import (
+    RolledLoop as RolledLoop,
     closure_branch_exit_3l as closure_branch_exit_3l,
     span_loop_fallback_choice as span_loop_fallback_choice,
     symbolic_loop_lowering as symbolic_loop_lowering,

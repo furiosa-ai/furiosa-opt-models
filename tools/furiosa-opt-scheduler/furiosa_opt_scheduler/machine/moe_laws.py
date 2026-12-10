@@ -8,6 +8,7 @@ from typing import NamedTuple
 
 from . import laws
 from .engine_laws import InterReduce, PrefixStore, QueueBreak, SubQueue
+from .gather_laws import BlockTile as BlockTile
 from .link_laws import require_nonneg
 from .spec import Machine
 

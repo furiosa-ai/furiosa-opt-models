@@ -1,7 +1,8 @@
-"""General indirect gather/scatter, CP-hold asymmetry, and VRU replication conservation laws."""
+"""General indirect gather/scatter, CP-hold, VRU replication, and blockwise MoE tile laws."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
 from .link_laws import require_nonneg
@@ -128,3 +129,49 @@ def gather_cp_hold_asymmetry(
     hidden = min(pre_cmd_us, gather_us)
     wall_us = max(pre_cmd_us, gather_us) + post_cmd_us
     return GatherCpHoldCost(wall_us, hidden, post_cmd_us, min(post_cmd_us, gather_us), hidden > 0.0)
+
+
+@dataclass(frozen=True, slots=True)
+class BlockTile:
+    """Blockwise MoE tile-height tradeoff under uniform vs skewed expert routing."""
+
+    block_height: int
+    active_experts: int
+    split_blocks: int = 0
+    block_weight_bytes: int = 1_572_864
+    base_us: float = 0.0
+    layers: int = 1
+
+    def __post_init__(self) -> None:
+        require_nonneg(
+            self.block_height - 1,
+            self.active_experts,
+            self.split_blocks,
+            self.block_weight_bytes,
+            self.base_us,
+            self.layers - 1,
+        )
+
+    @property
+    def total_blocks(self) -> int:
+        return self.active_experts + self.split_blocks
+
+    def weight_us(self, m: Machine) -> float:
+        """Price HBM weight gathers across active plus hot-expert split blocks."""
+        blocks = self.total_blocks
+        if blocks == 0 or self.block_weight_bytes == 0:
+            return 0.0
+        total_bytes = blocks * self.block_weight_bytes
+        return self.layers * (m.gather_start_us + total_bytes / (m.grouped_stream_tbps * 1e6))
+
+    def tile_dma_us(self, m: Machine) -> float:
+        """Price per-block metadata, code, and activation DMA scaling with tile height."""
+        blocks = self.total_blocks
+        if blocks == 0:
+            return 0.0
+        per_block = m.dm_prefix_ctrl_us + (self.block_height / 32.0) * m.store_launch_us
+        return self.layers * blocks * per_block
+
+    def cost(self, m: Machine) -> float:
+        """Return total blockwise MoE cost (base + weight re-gathers + per-block tile DMA)."""
+        return self.base_us + self.weight_us(m) + self.tile_dma_us(m)

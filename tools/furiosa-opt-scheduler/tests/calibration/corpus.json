@@ -285,6 +285,35 @@
       "span": 25.3,
       "noise": 0.5,
       "wait_free": true
+    },
+    {
+      "name": "bcast_fanout_256",
+      "law": "switch_fanout",
+      "params": {
+        "flits": 80,
+        "slice1": 16,
+        "slice0": 2,
+        "ops": 16,
+        "base_us": 90.8,
+        "trf_pad_us": 0.0
+      },
+      "span": 137.75,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "rolled_drain_1k",
+      "law": "rolled_drain",
+      "params": {
+        "envelope_rows": 1024,
+        "live_rows": 1024,
+        "chunk_rows": 64,
+        "op_calls": 360,
+        "chunks": 1
+      },
+      "span": 9520.0,
+      "noise": 100.0,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -1595,6 +1624,331 @@
           "layers": 16,
           "hoist_pages": 4,
           "seam_pages": 5
+        }
+      },
+      "noise": 100.0
+    },
+    {
+      "id": "moe_skew_256x1",
+      "law": "block_tile",
+      "win": {
+        "tag": "b32_skew_256x1",
+        "silicon": 36610.0,
+        "params": {
+          "block_height": 32,
+          "active_experts": 196,
+          "split_blocks": 0,
+          "block_weight_bytes": 1572864,
+          "base_us": 19194.0,
+          "layers": 40
+        }
+      },
+      "lose": {
+        "tag": "b16_skew_256x1",
+        "silicon": 39180.0,
+        "params": {
+          "block_height": 16,
+          "active_experts": 196,
+          "split_blocks": 58,
+          "block_weight_bytes": 1572864,
+          "base_us": 19194.0,
+          "layers": 40
+        }
+      },
+      "noise": 100.0
+    },
+    {
+      "id": "moe_skew_1x256",
+      "law": "block_tile",
+      "win": {
+        "tag": "b32_skew_1x256",
+        "silicon": 28890.0,
+        "params": {
+          "block_height": 32,
+          "active_experts": 196,
+          "split_blocks": 0,
+          "block_weight_bytes": 1572864,
+          "base_us": 11474.0,
+          "layers": 40
+        }
+      },
+      "lose": {
+        "tag": "b16_skew_1x256",
+        "silicon": 31140.0,
+        "params": {
+          "block_height": 16,
+          "active_experts": 196,
+          "split_blocks": 53,
+          "block_weight_bytes": 1572864,
+          "base_us": 11474.0,
+          "layers": 40
+        }
+      },
+      "noise": 100.0
+    },
+    {
+      "id": "moe_unif_256",
+      "law": "block_tile",
+      "win": {
+        "tag": "b16_unif_256",
+        "silicon": 599.05,
+        "params": {
+          "block_height": 16,
+          "active_experts": 144,
+          "split_blocks": 0,
+          "block_weight_bytes": 2970000,
+          "base_us": 125.4,
+          "layers": 1
+        }
+      },
+      "lose": {
+        "tag": "b32_unif_256",
+        "silicon": 629.72,
+        "params": {
+          "block_height": 32,
+          "active_experts": 144,
+          "split_blocks": 0,
+          "block_weight_bytes": 2970000,
+          "base_us": 125.4,
+          "layers": 1
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "bcast_s1_256",
+      "law": "switch_fanout",
+      "win": {
+        "tag": "s1_8_256",
+        "silicon": 110.51,
+        "params": {
+          "flits": 80,
+          "slice1": 8,
+          "slice0": 4,
+          "ops": 16,
+          "base_us": 90.8,
+          "trf_pad_us": 4.2
+        }
+      },
+      "lose": {
+        "tag": "s1_16_256",
+        "silicon": 137.75,
+        "params": {
+          "flits": 80,
+          "slice1": 16,
+          "slice0": 2,
+          "ops": 16,
+          "base_us": 90.8,
+          "trf_pad_us": 0.0
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "bcast_s1_512",
+      "law": "switch_fanout",
+      "win": {
+        "tag": "s1_8_512",
+        "silicon": 202.15,
+        "params": {
+          "flits": 80,
+          "slice1": 8,
+          "slice0": 4,
+          "ops": 32,
+          "base_us": 162.7,
+          "trf_pad_us": 8.4
+        }
+      },
+      "lose": {
+        "tag": "s1_16_512",
+        "silicon": 256.37,
+        "params": {
+          "flits": 80,
+          "slice1": 16,
+          "slice0": 2,
+          "ops": 32,
+          "base_us": 162.7,
+          "trf_pad_us": 0.0
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "dma_fifo_256",
+      "law": "dma_fifo",
+      "win": {
+        "tag": "after_sto_256",
+        "silicon": 103.53,
+        "params": {
+          "urgent_us": 3.37,
+          "load_us": 5.13,
+          "consumer_us": 10.0,
+          "urgent_first": true,
+          "issue_delay_us": 0.0,
+          "halves": 1
+        }
+      },
+      "lose": {
+        "tag": "late_dma_256",
+        "silicon": 110.51,
+        "params": {
+          "urgent_us": 3.37,
+          "load_us": 5.13,
+          "consumer_us": 10.0,
+          "urgent_first": true,
+          "issue_delay_us": 7.7,
+          "halves": 1
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "dma_hoist_256",
+      "law": "dma_fifo",
+      "win": {
+        "tag": "late_dma_256",
+        "silicon": 110.51,
+        "params": {
+          "urgent_us": 3.37,
+          "load_us": 5.13,
+          "consumer_us": 10.0,
+          "urgent_first": true,
+          "issue_delay_us": 7.7,
+          "halves": 1
+        }
+      },
+      "lose": {
+        "tag": "hoist_sto_256",
+        "silicon": 115.26,
+        "params": {
+          "urgent_us": 3.37,
+          "load_us": 5.13,
+          "consumer_us": 10.0,
+          "urgent_first": false,
+          "issue_delay_us": 0.0,
+          "halves": 1
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "dma_hoist_512",
+      "law": "dma_fifo",
+      "win": {
+        "tag": "late_dma_512",
+        "silicon": 202.15,
+        "params": {
+          "urgent_us": 3.37,
+          "load_us": 5.13,
+          "consumer_us": 10.0,
+          "urgent_first": true,
+          "issue_delay_us": 7.7,
+          "halves": 2
+        }
+      },
+      "lose": {
+        "tag": "hoist_sto_512",
+        "silicon": 212.88,
+        "params": {
+          "urgent_us": 3.37,
+          "load_us": 5.13,
+          "consumer_us": 10.0,
+          "urgent_first": false,
+          "issue_delay_us": 0.0,
+          "halves": 2
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "rolled_pf_1k",
+      "law": "rolled_loop",
+      "win": {
+        "tag": "static_1024_1k",
+        "silicon": 382080.0,
+        "params": {
+          "envelope_rows": 1024,
+          "live_rows": 1024,
+          "chunk_rows": 1024,
+          "op_calls": 360,
+          "compute_us": 5000.0,
+          "base_us": 377080.0,
+          "chunks": 1
+        }
+      },
+      "lose": {
+        "tag": "rolled_64_1k",
+        "silicon": 391600.0,
+        "params": {
+          "envelope_rows": 1024,
+          "live_rows": 1024,
+          "chunk_rows": 64,
+          "op_calls": 360,
+          "compute_us": 5000.0,
+          "base_us": 377080.0,
+          "chunks": 1
+        }
+      },
+      "noise": 200.0
+    },
+    {
+      "id": "rolled_pf_16k",
+      "law": "rolled_loop",
+      "win": {
+        "tag": "static_1024_16k",
+        "silicon": 10808220.0,
+        "params": {
+          "envelope_rows": 1024,
+          "live_rows": 1024,
+          "chunk_rows": 1024,
+          "op_calls": 360,
+          "compute_us": 5000.0,
+          "base_us": 10728220.0,
+          "chunks": 16
+        }
+      },
+      "lose": {
+        "tag": "rolled_64_16k",
+        "silicon": 10968240.0,
+        "params": {
+          "envelope_rows": 1024,
+          "live_rows": 1024,
+          "chunk_rows": 64,
+          "op_calls": 360,
+          "compute_us": 5000.0,
+          "base_us": 10728220.0,
+          "chunks": 16
+        }
+      },
+      "noise": 2000.0
+    },
+    {
+      "id": "rolled_dec_b1",
+      "law": "rolled_loop",
+      "win": {
+        "tag": "rolled_64_b1",
+        "silicon": 30480.0,
+        "params": {
+          "envelope_rows": 1024,
+          "live_rows": 1,
+          "chunk_rows": 64,
+          "op_calls": 360,
+          "compute_us": 3392.0,
+          "base_us": 30268.0,
+          "chunks": 1
+        }
+      },
+      "lose": {
+        "tag": "static_1024_b1",
+        "silicon": 33660.0,
+        "params": {
+          "envelope_rows": 1024,
+          "live_rows": 1,
+          "chunk_rows": 1024,
+          "op_calls": 360,
+          "compute_us": 3392.0,
+          "base_us": 30268.0,
+          "chunks": 1
         }
       },
       "noise": 100.0

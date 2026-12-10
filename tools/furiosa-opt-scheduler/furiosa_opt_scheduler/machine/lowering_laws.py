@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from math import isfinite
+from dataclasses import dataclass
+from math import ceil, isfinite
 from typing import Literal, NamedTuple
 
 from .link_laws import require_nonneg
 from .spec import Machine
+
+ROLLED_DRAIN_SCALE = 0.80
 
 
 class ZeroTripClockArtifact(NamedTuple):
@@ -167,3 +170,54 @@ def span_loop_fallback_choice(
         fallback_code_bytes if dominates else 0,
         dominates,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class RolledLoop:
+    """Fixed-schedule rolled-loop back-edge drain vs sparse-batch compute savings."""
+
+    envelope_rows: int
+    live_rows: int
+    chunk_rows: int
+    op_calls: int
+    compute_us: float = 0.0
+    base_us: float = 0.0
+    chunks: int = 1
+
+    def __post_init__(self) -> None:
+        require_nonneg(
+            self.envelope_rows - 1,
+            self.live_rows,
+            self.chunk_rows - 1,
+            self.op_calls,
+            self.compute_us,
+            self.base_us,
+            self.chunks - 1,
+        )
+        if self.live_rows > self.envelope_rows:
+            raise ValueError("live_rows must not exceed envelope_rows")
+
+    @property
+    def iters(self) -> int:
+        if self.live_rows == 0:
+            return 0
+        return ceil(self.live_rows / self.chunk_rows)
+
+    def drain_us(self, m: Machine) -> float:
+        """Price pipeline drain across rolled loop back-edges under fixed scheduling."""
+        back_edges = max(0, self.iters - 1)
+        if back_edges == 0 or self.op_calls == 0:
+            return 0.0
+        per_edge = m.loop_barrier_drain_us * ROLLED_DRAIN_SCALE
+        return self.chunks * self.op_calls * back_edges * per_edge
+
+    def active_compute_us(self) -> float:
+        """Return active stationary compute proportional to executed chunk fraction."""
+        if self.live_rows == 0 or self.compute_us == 0.0:
+            return 0.0
+        frac = min(1.0, (self.iters * self.chunk_rows) / float(self.envelope_rows))
+        return self.chunks * self.compute_us * frac
+
+    def cost(self, m: Machine) -> float:
+        """Return total latency: base + active stationary compute + rolled back-edge drain."""
+        return self.base_us + self.active_compute_us() + self.drain_us(m)
