@@ -12,7 +12,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::BitReq::{Ignore, One};
 use furiosa_opt_std::prelude::*;
 
-use super::Routes;
+use super::{DmRoutes, Routes};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::pointwise::Float;
@@ -103,33 +103,16 @@ impl<
     pub const fn scale() -> f32 {
         f32::from_bits(SCALE)
     }
-}
 
-impl<
-    D: Float,
-    Rows: AxisName,
-    Experts: AxisName,
-    Groups: AxisName,
-    TopGroups: AxisName,
-    TopK: AxisName,
-    const RENORMALIZE: bool,
-    const SCALE: u32,
-    Chips: M,
-    Bias,
-    Ranks,
-> Op<&HbmTensor<D, Chips, m![Rows, Experts]>>
-    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>
-where
-    Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
-    Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>,
-{
-    type Output = Routes<Rows, TopK, Chips>;
-
-    fn forward(
+    fn route_dm<D: Float, Rows: AxisName>(
         &self,
         device: &mut Device,
-        logits: &HbmTensor<D, Chips, m![Rows, Experts]>,
-    ) -> Self::Output {
+        logits: &PerExpert<D, Rows, Experts, Chips>,
+    ) -> DmRoutes<Rows, TopK, Chips>
+    where
+        Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
+        Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>,
+    {
         const {
             assert!(Rows::SIZE > 0 && Rows::SIZE <= 256);
             assert!(Experts::SIZE > 0 && Experts::SIZE <= 512 && Experts::SIZE.is_multiple_of(8));
@@ -143,7 +126,6 @@ where
             );
         }
 
-        let logits: PerExpert<D, Rows, Experts, Chips> = logits.to_dm(&mut device.tdma);
         let bias: DmTensor<f32, Chips, Cluster, m![256], m![Experts]> =
             self.bias.borrow().to_dm(&mut device.tdma);
         let bias: VrfTensor<f32, Chips, Cluster, m![256], m![Experts]> = device
@@ -424,10 +406,66 @@ where
                 .commit()
         };
 
-        Routes::new(
-            chosen_ids.to_hbm(&mut device.tdma),
-            weights.to_hbm(&mut device.tdma),
-        )
+        DmRoutes::new(chosen_ids, weights)
+    }
+}
+
+impl<
+    D: Float,
+    Rows: AxisName,
+    Experts: AxisName,
+    Groups: AxisName,
+    TopGroups: AxisName,
+    TopK: AxisName,
+    const RENORMALIZE: bool,
+    const SCALE: u32,
+    Chips: M,
+    Bias,
+    Ranks,
+> Op<&PerExpert<D, Rows, Experts, Chips>>
+    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>
+where
+    Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
+    Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>,
+{
+    type Output = DmRoutes<Rows, TopK, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        logits: &PerExpert<D, Rows, Experts, Chips>,
+    ) -> Self::Output {
+        self.route_dm(device, logits)
+    }
+}
+
+impl<
+    D: Float,
+    Rows: AxisName,
+    Experts: AxisName,
+    Groups: AxisName,
+    TopGroups: AxisName,
+    TopK: AxisName,
+    const RENORMALIZE: bool,
+    const SCALE: u32,
+    Chips: M,
+    Bias,
+    Ranks,
+> Op<&HbmTensor<D, Chips, m![Rows, Experts]>>
+    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>
+where
+    Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
+    Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>,
+{
+    type Output = Routes<Rows, TopK, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        logits: &HbmTensor<D, Chips, m![Rows, Experts]>,
+    ) -> Self::Output {
+        let logits: PerExpert<D, Rows, Experts, Chips> = logits.to_dm(&mut device.tdma);
+        self.route_dm(device, &logits).to_hbm(device)
     }
 }
 

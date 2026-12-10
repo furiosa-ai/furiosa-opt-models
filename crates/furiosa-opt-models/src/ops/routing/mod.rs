@@ -13,6 +13,7 @@ pub use compact::{
 pub use group_score::{GroupScoreRouter, NORM_FLOOR, UNIT_SCALE, route_group_score};
 pub use table::{TableRouter, route_table};
 
+use crate::tensor::mapping::BroadcastClusters;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
@@ -22,6 +23,10 @@ pub mod table;
 
 /// Per-row, per-choice routing tensor with each value in the first word of an eight-byte pair.
 pub type RouteSlots<D, Rows, TopK, Chips = Chip> = HbmTensor<D, Chips, m![Rows, TopK, 1 # 2]>;
+
+/// DM-resident per-row, per-choice routing tensor in eight-byte pairs.
+pub type RouteSlotsDm<D, Rows, TopK, Chips = Chip> =
+    DmTensor<D, Chips, BroadcastClusters, m![Rows # 256], m![TopK, 1 # 2]>;
 
 /// Per-row routing assignments: selected expert IDs and FP32 combine weights in eight-byte pairs.
 #[derive(DeviceSend)]
@@ -39,5 +44,29 @@ impl<Rows: AxisName, TopK: AxisName, Chips: M> Routes<Rows, TopK, Chips> {
         weights: RouteSlots<f32, Rows, TopK, Chips>,
     ) -> Self {
         Self { indices, weights }
+    }
+}
+
+/// DM-resident per-row routing assignments matching [`Routes`] without an HBM roundtrip.
+pub struct DmRoutes<Rows: AxisName, TopK: AxisName, Chips: M = Chip> {
+    pub indices: RouteSlotsDm<i32, Rows, TopK, Chips>,
+    pub weights: RouteSlotsDm<f32, Rows, TopK, Chips>,
+}
+
+impl<Rows: AxisName, TopK: AxisName, Chips: M> DmRoutes<Rows, TopK, Chips> {
+    /// Bundles DM-resident expert `indices` and routing `weights`.
+    pub const fn new(
+        indices: RouteSlotsDm<i32, Rows, TopK, Chips>,
+        weights: RouteSlotsDm<f32, Rows, TopK, Chips>,
+    ) -> Self {
+        Self { indices, weights }
+    }
+
+    /// Commits DM-resident routing outputs to HBM via TDMA.
+    pub fn to_hbm(&self, device: &mut Device) -> Routes<Rows, TopK, Chips> {
+        Routes::new(
+            self.indices.to_hbm(&mut device.tdma),
+            self.weights.to_hbm(&mut device.tdma),
+        )
     }
 }

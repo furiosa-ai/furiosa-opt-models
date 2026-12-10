@@ -840,7 +840,7 @@ fn reduce_and_activate<Chips: M, Rows: AxisName, Streams: AxisName, S: M>(
             .vector_final(),
         Activation::TwoSigmoid => linear
             .vector_fp_unary(FpUnaryOp::Sigmoid)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 2.0f32)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 2.0f32)
             .vector_widen_pad::<m![1 # 8]>()
             .vector_final(),
         Activation::Linear => linear.vector_widen_pad::<m![1 # 8]>().vector_final(),

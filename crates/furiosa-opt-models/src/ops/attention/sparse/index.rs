@@ -50,9 +50,7 @@ type TrfTile<Chips, Outer, Inner> =
     TrfTensor<bf16, Chips, Cluster, Slices, m![Outer % 8], m![Outer / 8, Inner]>;
 type QueryRows<Rows, IndexHeads, IndexDim, Chips> =
     HbmTensor<bf16, Chips, m![Rows, IndexHeads, IndexDim]>;
-type PickedDm<D, Chips, const TOP_K: usize> = Dm<D, Chips, m![{ Symbol<TopK<TOP_K>> }]>;
-type FilteredDm<D, Chips, Entries, const TOP_K: usize> =
-    Dm<D, Chips, m![{ Symbol<TopK<TOP_K>> } / 8, Entries % 8]>;
+type PickedHbm<D, Chips, const TOP_K: usize> = HbmTensor<D, Chips, m![{ Symbol<TopK<TOP_K>> }]>;
 
 /// Axis carrying the `K` selected history entries per query row.
 #[derive(Clone, Debug)]
@@ -454,6 +452,7 @@ fn find_threshold<const TOP_K: usize, Entries: AxisName, Chips: M>(
     let mut step = top_bit as usize;
     let cutoff = const { TOP_K as i32 - Entries::SIZE as i32 };
 
+    #[unroll]
     for _ in 0..bits {
         let below: Dm<i32, Chips, m![1 # 8]> = device
             .main
@@ -505,7 +504,7 @@ fn filter_selected<const TOP_K: usize, Entries: AxisName, Chips: M>(
     entries: &Dm<i32, Chips, m![Entries]>,
     valid_tag: &Vrf<i4, Chips, m![Entries]>,
     fallback: &Vrf<i32, Chips, m![1 # 8]>,
-) -> (PickedDm<i32, Chips, TOP_K>, PickedDm<f32, Chips, TOP_K>) {
+) -> (PickedHbm<i32, Chips, TOP_K>, PickedHbm<f32, Chips, TOP_K>) {
     let diff: Dm<i32, Chips, m![Entries]> = device
         .main
         .begin(keys.view())
@@ -518,20 +517,6 @@ fn filter_selected<const TOP_K: usize, Entries: AxisName, Chips: M>(
         .vector_final()
         .commit_trim::<m![Entries % 8]>()
         .commit();
-
-    let picked_tag: Vrf<i4, Chips, m![Entries]> = device
-        .main
-        .begin(diff.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([
-            Cmp::Less(0),
-            Cmp::False,
-            Cmp::False,
-            Cmp::False,
-        ]))
-        .vector_log(&mut device.sub);
 
     // Replace invalid candidate indices with a safe readable fallback so downstream gather stays valid.
     let safe_entries: Dm<i32, Chips, m![Entries]> = device
@@ -547,21 +532,7 @@ fn filter_selected<const TOP_K: usize, Entries: AxisName, Chips: M>(
         .commit_trim::<m![Entries % 8]>()
         .commit();
 
-    let filtered_idx: FilteredDm<i32, Chips, Entries, TOP_K> = device
-        .main
-        .begin(safe_entries.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
-        .vector_init()
-        .vector_tagged(&picked_tag)
-        .vector_filter::<m![{ Symbol<TopK<TOP_K>> } / 8]>(BIT0_ZERO)
-        .vector_final()
-        .commit_trim::<m![Entries % 8]>()
-        .commit();
-    // SAFETY: `TopK / 8` packets of 8 lanes hold the `TOP_K` selected entries contiguously.
-    let picked_indices: PickedDm<i32, Chips, TOP_K> = unsafe { filtered_idx.reshape() };
-
-    let mask_bits: Dm<i32, Chips, m![Entries]> = device
+    let mask_vals: Dm<f32, Chips, m![Entries]> = device
         .main
         .begin(entries.view())
         .fetch::<m![Entries / 8], m![Entries % 8]>()
@@ -573,24 +544,70 @@ fn filter_selected<const TOP_K: usize, Entries: AxisName, Chips: M>(
             LogicBinaryOpI32::BitOr,
             Branched::imm(BIT0_ZERO, f32::NEG_INFINITY.to_bits() as i32),
         )
-        .vector_final()
-        .commit_trim::<m![Entries % 8]>()
-        .commit();
-
-    let filtered_mask: FilteredDm<f32, Chips, Entries, TOP_K> = device
-        .main
-        .begin(mask_bits.view())
-        .fetch::<m![Entries / 8], m![Entries % 8]>()
-        .collect::<m![Entries / 8], m![Entries % 8]>()
-        .vector_init()
-        .vector_tagged(&picked_tag)
-        .vector_filter::<m![{ Symbol<TopK<TOP_K>> } / 8]>(BIT0_ZERO)
         .vector_reinterpret::<f32>()
         .vector_final()
         .commit_trim::<m![Entries % 8]>()
         .commit();
-    // SAFETY: `TopK / 8` packets of 8 lanes hold the `TOP_K` selected masks contiguously.
-    let picked_mask: PickedDm<f32, Chips, TOP_K> = unsafe { filtered_mask.reshape() };
+
+    let diff_hbm: HbmTensor<i32, Chips, m![Entries]> = diff.to_hbm(&mut device.tdma);
+    let safe_hbm: HbmTensor<i32, Chips, m![Entries]> = safe_entries.to_hbm(&mut device.tdma);
+    let mask_hbm: HbmTensor<f32, Chips, m![Entries]> = mask_vals.to_hbm(&mut device.tdma);
+    let mut picked_indices: PickedHbm<i32, Chips, TOP_K> = HbmTensor::new();
+    let mut picked_mask: PickedHbm<f32, Chips, TOP_K> = HbmTensor::new();
+    let mut slot_init: Dm<i32, Chips, m![1 # 8]> = DmTensor::new();
+    slot_init.view_mut().memset(0i32, &mut device.sub);
+    let mut slot_hbm = HbmTensor::<i32, Chips, m![1]>::new();
+    slot_init
+        .view()
+        .to_hbm_view(&mut device.tdma, slot_hbm.view_mut());
+
+    for e in 0..Entries::SIZE {
+        let mut flag = HbmTensor::<i32, Chips, m![1]>::new();
+        diff_hbm
+            .view()
+            .tile::<m![Entries], 1, m![Entries = 1 # Entries]>(e)
+            .to_hbm_view(&mut device.tdma, flag.view_mut());
+        let slot = slot_hbm.view().to_spm(&mut device.tdma) as usize;
+        if flag.view().to_spm(&mut device.tdma) == 0 && slot < TOP_K {
+            safe_hbm
+                .view()
+                .tile::<m![Entries], 1, m![Entries = 1 # Entries]>(e)
+                .to_hbm_view(
+                    &mut device.tdma,
+                    picked_indices.view_mut().tile::<
+                        m![{ Symbol<TopK<TOP_K>> }],
+                        1,
+                        m![{ Symbol<TopK<TOP_K>> } = 1 #{!} ({ Symbol<TopK<TOP_K>> })],
+                    >(slot),
+                );
+            mask_hbm
+                .view()
+                .tile::<m![Entries], 1, m![Entries = 1 # Entries]>(e)
+                .to_hbm_view(
+                    &mut device.tdma,
+                    picked_mask.view_mut().tile::<
+                        m![{ Symbol<TopK<TOP_K>> }],
+                        1,
+                        m![{ Symbol<TopK<TOP_K>> } = 1 #{!} ({ Symbol<TopK<TOP_K>> })],
+                    >(slot),
+                );
+            let cur_dm: Dm<i32, Chips, m![1 # 8]> = slot_hbm.to_dm(&mut device.tdma);
+            let next_dm: Dm<i32, Chips, m![1 # 8]> = device
+                .main
+                .begin(cur_dm.view())
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::AddFxp, 1i32)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            next_dm
+                .view()
+                .to_hbm_view(&mut device.tdma, slot_hbm.view_mut());
+        }
+    }
 
     (picked_indices, picked_mask)
 }

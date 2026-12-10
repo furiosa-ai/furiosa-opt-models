@@ -61,6 +61,25 @@ pub type FoldOffsets<'a, Items, Chips> = (
 /// Single-cluster DM slice coordinate mapping up to 256 items one per slice.
 pub type ItemSlice<Items> = m![Items # 256];
 
+/// Per-cluster item count (`Items / 2` when even, else `Items`) for two-cluster DM pooling.
+#[derive(Clone, Debug)]
+pub struct HalfItems<Items>(PhantomData<Items>);
+
+impl<Items: AxisName> AxisName for HalfItems<Items> {
+    const NAME: Ident = Ident::new("HalfItems");
+    const SIZE: usize = if Items::SIZE >= 2 && Items::SIZE.is_multiple_of(2) {
+        Items::SIZE / 2
+    } else {
+        Items::SIZE
+    };
+}
+
+/// Two-cluster DM cluster coordinate for up to 512 pooled items.
+pub type PoolCluster<Items> = m![Items / ({ Symbol<HalfItems<Items>> }) # 2];
+
+/// Two-cluster DM slice coordinate for up to 512 pooled items.
+pub type PoolSlice<Items> = m![Items % ({ Symbol<HalfItems<Items>> }) # 256];
+
 /// Per-item VRF RMS-norm gain matching [`ItemSlice`].
 pub type ItemGain<Dim, Chips, Items> = Gain<Dim, Chips, m![1 # 2], ItemSlice<Items>>;
 
@@ -632,6 +651,60 @@ impl<const RATIO: usize, Dim: AxisName, Chips: M, const EPSILON: usize, Cl: M, S
 }
 
 impl<'a, const RATIO: usize, Dim: AxisName, Chips: M, const EPSILON: usize, Cl: M, Sl: M>
+    Op<&'a State<Dim, Chips, Cl, Sl>> for OnlinePool<RATIO, Dim, Chips, EPSILON>
+{
+    type Output = Entry<Dim, Chips, Cl, Sl>;
+
+    fn forward(&self, device: &mut Device, state: &'a State<Dim, Chips, Cl, Sl>) -> Self::Output {
+        self.close(device, state, None)
+    }
+}
+
+impl<'a, const RATIO: usize, Dim: AxisName, Chips: M, const EPSILON: usize, Cl: M, Sl: M>
+    Op<(
+        &'a mut State<Dim, Chips, Cl, Sl>,
+        &'a Item<Dim, Chips, Cl, Sl>,
+    )> for OnlinePool<RATIO, Dim, Chips, EPSILON>
+{
+    type Output = Entry<Dim, Chips, Cl, Sl>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (state, item): (
+            &'a mut State<Dim, Chips, Cl, Sl>,
+            &'a Item<Dim, Chips, Cl, Sl>,
+        ),
+    ) -> Self::Output {
+        *state = self.fold(device, state, item);
+        self.close(device, state, None)
+    }
+}
+
+impl<'a, const RATIO: usize, Dim: AxisName, Chips: M, const EPSILON: usize, Cl: M, Sl: M>
+    Op<(
+        &'a mut State<Dim, Chips, Cl, Sl>,
+        &'a Item<Dim, Chips, Cl, Sl>,
+        &'a Gain<Dim, Chips, Cl, Sl>,
+    )> for OnlinePool<RATIO, Dim, Chips, EPSILON>
+{
+    type Output = Entry<Dim, Chips, Cl, Sl>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (state, item, gain): (
+            &'a mut State<Dim, Chips, Cl, Sl>,
+            &'a Item<Dim, Chips, Cl, Sl>,
+            &'a Gain<Dim, Chips, Cl, Sl>,
+        ),
+    ) -> Self::Output {
+        *state = self.fold(device, state, item);
+        self.close(device, state, Some(gain))
+    }
+}
+
+impl<'a, const RATIO: usize, Dim: AxisName, Chips: M, const EPSILON: usize, Cl: M, Sl: M>
     Op<(&'a State<Dim, Chips, Cl, Sl>, &'a Gain<Dim, Chips, Cl, Sl>)>
     for OnlinePool<RATIO, Dim, Chips, EPSILON>
 {
@@ -683,6 +756,92 @@ impl<const RATIO: usize, Dim: AxisName, Chips: M, const EPSILON: usize, Cl: M, S
     ) -> Self::Output {
         *state = self.fold(device, state, &item);
         self.close(device, state, None)
+    }
+}
+
+impl<'a, const RATIO: usize, Dim: AxisName, Chips: M, const EPSILON: usize, Cl: M, Sl: M, Env: Copy>
+    Module<&'a Item<Dim, Chips, Cl, Sl>, Env, &mut State<Dim, Chips, Cl, Sl>>
+    for OnlinePool<RATIO, Dim, Chips, EPSILON>
+{
+    type Output = Entry<Dim, Chips, Cl, Sl>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Env,
+        state: &mut State<Dim, Chips, Cl, Sl>,
+        item: &'a Item<Dim, Chips, Cl, Sl>,
+    ) -> Self::Output {
+        *state = self.fold(device, state, item);
+        self.close(device, state, None)
+    }
+}
+
+impl<'a, const RATIO: usize, Dim: AxisName, Chips: M, const EPSILON: usize, Items: AxisName>
+    Op<(
+        &'a StatePool<Items, Dim, Chips>,
+        &'a ItemPool<Items, Dim, Chips>,
+    )> for OnlinePool<RATIO, Dim, Chips, EPSILON>
+{
+    type Output = (
+        StatePool<Items, Dim, Chips>,
+        HbmTensor<bf16, Chips, m![Items, Dim]>,
+    );
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (state, item): (
+            &'a StatePool<Items, Dim, Chips>,
+            &'a ItemPool<Items, Dim, Chips>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(Items::SIZE > 0 && Items::SIZE <= 512);
+        }
+        let state_dm: State<Dim, Chips, PoolCluster<Items>, PoolSlice<Items>> =
+            state.to_dm(&mut device.tdma);
+        let item_dm: Item<Dim, Chips, PoolCluster<Items>, PoolSlice<Items>> =
+            item.to_dm(&mut device.tdma);
+        let next = self.fold(device, &state_dm, &item_dm);
+        let entry = self.close(device, &next, None);
+        (
+            next.to_hbm(&mut device.tdma),
+            entry.to_hbm(&mut device.tdma),
+        )
+    }
+}
+
+impl<
+    'a,
+    const RATIO: usize,
+    Dim: AxisName,
+    Chips: M,
+    const EPSILON: usize,
+    Items: AxisName,
+    Env: Copy,
+> Module<&'a ItemPool<Items, Dim, Chips>, Env, &mut StatePool<Items, Dim, Chips>>
+    for OnlinePool<RATIO, Dim, Chips, EPSILON>
+{
+    type Output = HbmTensor<bf16, Chips, m![Items, Dim]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Env,
+        state: &mut StatePool<Items, Dim, Chips>,
+        item: &'a ItemPool<Items, Dim, Chips>,
+    ) -> Self::Output {
+        const {
+            assert!(Items::SIZE > 0 && Items::SIZE <= 512);
+        }
+        let state_dm: State<Dim, Chips, PoolCluster<Items>, PoolSlice<Items>> =
+            state.to_dm(&mut device.tdma);
+        let item_dm: Item<Dim, Chips, PoolCluster<Items>, PoolSlice<Items>> =
+            item.to_dm(&mut device.tdma);
+        let next = self.fold(device, &state_dm, &item_dm);
+        next.view().to_hbm_view(&mut device.tdma, state.view_mut());
+        self.close(device, &next, None).to_hbm(&mut device.tdma)
     }
 }
 
