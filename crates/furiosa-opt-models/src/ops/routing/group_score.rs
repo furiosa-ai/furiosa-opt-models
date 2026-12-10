@@ -27,6 +27,8 @@ pub const UNIT_SCALE: u32 = 1.0_f32.to_bits();
 /// FP32 bit pattern of the denominator floor preventing division by zero during renormalization.
 pub const NORM_FLOOR: u32 = 1e-20_f32.to_bits();
 
+axes![Lane = 2];
+
 const MATCHED: TagGuard = TagGuard::matches([One, Ignore, Ignore, Ignore]);
 const NEGATIVE: TagGuard = TagGuard::matches([One, Ignore, Ignore, Ignore]);
 const ZERO: TagGuard = TagGuard::matches([Ignore, One, Ignore, Ignore]);
@@ -126,21 +128,16 @@ impl<
             );
         }
 
-        let bias: DmTensor<f32, Chips, Cluster, m![256], m![Experts]> =
-            self.bias.borrow().to_dm(&mut device.tdma);
-        let bias: VrfTensor<f32, Chips, Cluster, m![256], m![Experts]> = device
+        let bias: PerExpert<f32, Rows, Experts, Chips> = self.bias.borrow().to_dm(&mut device.tdma);
+        let bias: OpExpert<f32, Rows, Experts, Chips> = device
             .sub
             .begin(bias.view())
             .fetch::<m![Experts / 8], m![Experts % 8]>()
             .collect::<m![Experts / 8], m![Experts % 8]>()
             .to_vrf();
-        // SAFETY: Every slice holds the same bias vector; relabel slices to the live rows.
-        let bias: OpExpert<f32, Rows, Experts, Chips> = unsafe { bias.reshape() };
 
-        let ranks_dm: DmTensor<i32, Chips, Cluster, m![256], m![Experts]> =
+        let ranks_dm: PerExpert<i32, Rows, Experts, Chips> =
             self.ranks.borrow().to_dm(&mut device.tdma);
-        // SAFETY: Every slice holds the same reversed-rank vector.
-        let ranks_dm: PerExpert<i32, Rows, Experts, Chips> = unsafe { ranks_dm.reshape() };
         let ranks_vrf: OpExpert<i32, Rows, Experts, Chips> = device
             .sub
             .begin(ranks_dm.view())
@@ -246,6 +243,109 @@ where
     ) -> Self::Output {
         let logits: PerExpert<D, Rows, Experts, Chips> = logits.to_dm(&mut device.tdma);
         self.route_dm(device, &logits).to_hbm(device)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PrefixRows<const P: usize>;
+
+impl<const P: usize> AxisName for PrefixRows<P> {
+    const NAME: Ident = Ident::new("RouterPrefixRows");
+    const SIZE: usize = P;
+}
+
+impl<
+    D: Float,
+    Rows: AxisName,
+    Experts: AxisName,
+    Groups: AxisName,
+    TopGroups: AxisName,
+    TopK: AxisName,
+    const RENORMALIZE: bool,
+    const SCALE: u32,
+    Chips: M,
+    Bias,
+    Ranks,
+> Op<(&HbmTensor<D, Chips, m![Rows, Experts]>, &Value<Chips>)>
+    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>
+where
+    Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
+    Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>,
+{
+    type Output = Routes<Rows, TopK, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (logits, count): (&HbmTensor<D, Chips, m![Rows, Experts]>, &Value<Chips>),
+    ) -> Self::Output {
+        let live = count.extent::<m![Rows]>();
+        if const { Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(8) } && live <= 8 {
+            self.forward_prefix::<D, Rows, 8>(device, logits)
+        } else if const { Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64) } && live <= 64 {
+            self.forward_prefix::<D, Rows, 64>(device, logits)
+        } else {
+            Op::forward(self, device, logits)
+        }
+    }
+}
+
+impl<
+    Experts: AxisName,
+    Groups: AxisName,
+    TopGroups: AxisName,
+    TopK: AxisName,
+    const RENORMALIZE: bool,
+    const SCALE: u32,
+    Chips: M,
+    Bias,
+    Ranks,
+> GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>
+where
+    Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
+    Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>,
+{
+    fn forward_prefix<D: Float, Rows: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        logits: &HbmTensor<D, Chips, m![Rows, Experts]>,
+    ) -> Routes<Rows, TopK, Chips> {
+        type Pr<const P: usize> = Symbol<PrefixRows<P>>;
+        let mut small_logits: HbmTensor<D, Chips, m![{ Pr<P> }, Experts]> = HbmTensor::new();
+        // SAFETY: padded outer `Rows` selects the first `P` contiguous logit rows.
+        unsafe {
+            logits
+                .view()
+                .reshape::<Chips, m![{ Pr<P> } # Rows, Experts]>()
+        }
+        .to_hbm_view(&mut device.tdma, small_logits.view_mut());
+        let small = Op::forward(self, device, &small_logits);
+        let mut indices: HbmTensor<i32, Chips, m![Rows, TopK, Lane]> = HbmTensor::new();
+        let mut weights: HbmTensor<f32, Chips, m![Rows, TopK, Lane]> = HbmTensor::new();
+        // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM.
+        unsafe {
+            small
+                .indices
+                .view()
+                .reshape::<Chips, m![{ Pr<P> }, TopK, Lane]>()
+                .to_hbm_view(
+                    &mut device.tdma,
+                    indices
+                        .view_mut()
+                        .reshape::<Chips, m![{ Pr<P> } # Rows, TopK, Lane]>(),
+                );
+            small
+                .weights
+                .view()
+                .reshape::<Chips, m![{ Pr<P> }, TopK, Lane]>()
+                .to_hbm_view(
+                    &mut device.tdma,
+                    weights
+                        .view_mut()
+                        .reshape::<Chips, m![{ Pr<P> } # Rows, TopK, Lane]>(),
+                );
+            Routes::new(indices.reshape(), weights.reshape())
+        }
     }
 }
 
@@ -380,7 +480,7 @@ pub(super) fn select_topk_dm<
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
-        // Recover expert index `Experts - 1 - best_rank` and store it in slot `at`.
+        // Store `best_rank` directly; convert all `TopK` slots to expert IDs once after the loop.
         device
             .main
             .begin(best_rank.view())
@@ -388,11 +488,6 @@ pub(super) fn select_topk_dm<
             .collect::<m![1], m![1 # 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp_with_mode(
-                FxpBinaryOp::SubFxp,
-                BinaryArgMode::Mode10,
-                (Experts::SIZE - 1) as i32,
-            )
             .vector_final()
             .commit_trim::<m![1 # 2]>()
             .commit_view(
@@ -471,6 +566,22 @@ pub(super) fn select_topk_dm<
                 .commit();
         }
     }
+
+    let chosen_ids: PerSelection<i32, Rows, TopK, Chips> = device
+        .main
+        .begin(chosen_ids.view())
+        .fetch::<m![TopK], m![1 # 2]>()
+        .collect::<m![TopK], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp_with_mode(
+            FxpBinaryOp::SubFxp,
+            BinaryArgMode::Mode10,
+            (Experts::SIZE - 1) as i32,
+        )
+        .vector_final()
+        .commit_trim::<m![1 # 2]>()
+        .commit();
 
     let scale = f32::from_bits(SCALE);
     let weights: PerSelection<f32, Rows, TopK, Chips> = if const { RENORMALIZE } {

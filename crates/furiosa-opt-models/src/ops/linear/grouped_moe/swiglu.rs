@@ -49,9 +49,10 @@ impl<Rows: AxisName, Hidden: AxisName> AxisName for BatchParts<Rows, Hidden> {
     const SIZE: usize = {
         let row_slices = BatchHalf::<Rows>::SIZE;
         assert!(row_slices > 0 && row_slices <= 256);
-        assert!(Hidden::SIZE > 0 && Hidden::SIZE.is_multiple_of(8));
-        let max_parts = 256 / row_slices;
-        let units = Hidden::SIZE / 8;
+        assert!(Hidden::SIZE > 0 && Hidden::SIZE.is_multiple_of(16));
+        let by_slices = 256 / row_slices;
+        let max_parts = if by_slices < 4 { by_slices } else { 4 };
+        let units = Hidden::SIZE / 16;
         let mut parts = if max_parts < units { max_parts } else { units };
         while parts > 1 && !units.is_multiple_of(parts) {
             parts -= 1;
@@ -860,7 +861,20 @@ where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<Hidden, GateUp<Intermediate>, Tile>>>,
     S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<Intermediate>> }]>>,
     DownProj: for<'a> Op<
-            &'a HbmTensor<bf16, Chips, m![Rows, Intermediate]>,
+            (
+                &'a HbmTensor<
+                    bf16,
+                    Chips,
+                    m![
+                        Intermediate
+                            / ({ Symbol<crate::ops::linear::SliceOutputs<Hidden, GateUp<Intermediate>, Rows>> }),
+                        Rows,
+                        Intermediate
+                            % ({ Symbol<crate::ops::linear::SliceOutputs<Hidden, GateUp<Intermediate>, Rows>> })
+                    ],
+                >,
+                &'a Value<Chips>,
+            ),
             Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
         >,
 {
@@ -869,7 +883,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (activations, compaction, _): (
+        (activations, compaction, count): (
             &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
             &Compaction<LocalExperts, Rows, TopK, Chips>,
             &Value<Chips>,
@@ -905,41 +919,144 @@ where
             return zeros.to_hbm(&mut device.tdma);
         }
 
-        let reg = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::load_register::<Rows>(
-            device,
-            activations,
-        );
-        let e0 = read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
-        let gu0 = self.experts[e0]
-            .gate_up
-            .forward_with_register::<Rows>(&mut *device, &reg);
-        let mid0 = SwiGlu.forward(&mut *device, &gu0);
-        let out0 = self.experts[e0].down.forward(&mut *device, &mid0);
-        let mut accum = scale_to_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
-            device,
-            &out0,
-            &compaction.row_weights,
-            e0,
-        );
-
-        for idx in 1..active {
-            let e =
-                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, idx);
-            let gu = self.experts[e]
+        let live = count.extent::<m![Rows]>();
+        if const {
+            <crate::ops::linear::rows::RowBlocks<Rows> as AxisName>::SIZE == 1
+                && <crate::ops::linear::Passes<Hidden, GateUp<Intermediate>, Rows> as AxisName>::SIZE
+                    == 1
+                && crate::tensor::form::grouped::PacketK::<Hidden, GateUp<Intermediate>, Tile>::SIZE
+                    == 8
+                && <crate::ops::linear::Half<Rows> as AxisName>::SIZE >= 64
+                && Rows::SIZE > 64
+                && Rows::SIZE.is_multiple_of(64)
+        } && live <= 8
+        {
+            let operand = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::load_w8a8_c0::<
+                Rows,
+                32,
+            >(device, activations);
+            let e0 =
+                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
+            let gu0 = self.experts[e0]
                 .gate_up
-                .forward_with_register::<Rows>(&mut *device, &reg);
-            let mid = SwiGlu.forward(&mut *device, &gu);
-            let out = self.experts[e].down.forward(&mut *device, &mid);
-            accum = fma_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
+                .forward_w8a8_c0_kept_dm::<Rows, 32>(&mut *device, &operand);
+            let mid0 = SwiGlu.forward(&mut *device, &gu0);
+            let out0 = self.experts[e0].down.forward(&mut *device, (&mid0, count));
+            let mut accum = scale_to_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 8>(
                 device,
-                &out,
+                &out0,
                 &compaction.row_weights,
-                e,
-                &accum,
+                e0,
             );
-        }
+            for idx in 1..active {
+                let e = read_active_expert::<LocalExperts, Chips>(
+                    device,
+                    &compaction.active_experts,
+                    idx,
+                );
+                let gu = self.experts[e]
+                    .gate_up
+                    .forward_w8a8_c0_kept_dm::<Rows, 32>(&mut *device, &operand);
+                let mid = SwiGlu.forward(&mut *device, &gu);
+                let out = self.experts[e].down.forward(&mut *device, (&mid, count));
+                accum = fma_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 8>(
+                    device,
+                    &out,
+                    &compaction.row_weights,
+                    e,
+                    &accum,
+                );
+            }
+            round_accum_prefix_to_bf16::<Rows, Hidden, Chips, 8>(device, &accum)
+        } else if const {
+            <crate::ops::linear::rows::RowBlocks<Rows> as AxisName>::SIZE == 1
+                && <crate::ops::linear::Passes<Hidden, GateUp<Intermediate>, Rows> as AxisName>::SIZE
+                    == 1
+                && crate::tensor::form::grouped::PacketK::<Hidden, GateUp<Intermediate>, Tile>::SIZE
+                    == 8
+                && <crate::ops::linear::Half<Rows> as AxisName>::SIZE >= 64
+                && Rows::SIZE > 64
+                && Rows::SIZE.is_multiple_of(64)
+        } && live <= 64
+        {
+            let operand = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::load_w8a8_c0::<
+                Rows,
+                64,
+            >(device, activations);
+            let e0 =
+                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
+            let gu0 = self.experts[e0]
+                .gate_up
+                .forward_w8a8_c0_kept_dm::<Rows, 64>(&mut *device, &operand);
+            let mid0 = SwiGlu.forward(&mut *device, &gu0);
+            let out0 = self.experts[e0].down.forward(&mut *device, (&mid0, count));
+            let mut accum = scale_to_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 64>(
+                device,
+                &out0,
+                &compaction.row_weights,
+                e0,
+            );
+            for idx in 1..active {
+                let e = read_active_expert::<LocalExperts, Chips>(
+                    device,
+                    &compaction.active_experts,
+                    idx,
+                );
+                let gu = self.experts[e]
+                    .gate_up
+                    .forward_w8a8_c0_kept_dm::<Rows, 64>(&mut *device, &operand);
+                let mid = SwiGlu.forward(&mut *device, &gu);
+                let out = self.experts[e].down.forward(&mut *device, (&mid, count));
+                accum = fma_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 64>(
+                    device,
+                    &out,
+                    &compaction.row_weights,
+                    e,
+                    &accum,
+                );
+            }
+            round_accum_prefix_to_bf16::<Rows, Hidden, Chips, 64>(device, &accum)
+        } else {
+            let operand = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::load_w8a8::<Rows>(
+                device,
+                activations,
+            );
+            let e0 =
+                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
+            let gu0 = self.experts[e0]
+                .gate_up
+                .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
+            let mid0 = crate::ops::linear::GroupedOut(SwiGlu).forward(&mut *device, &gu0);
+            let out0 = self.experts[e0].down.forward(&mut *device, (&mid0, count));
+            let mut accum = scale_to_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
+                device,
+                &out0,
+                &compaction.row_weights,
+                e0,
+            );
 
-        round_accum_dm_to_bf16::<Rows, Hidden, Chips>(device, &accum)
+            for idx in 1..active {
+                let e = read_active_expert::<LocalExperts, Chips>(
+                    device,
+                    &compaction.active_experts,
+                    idx,
+                );
+                let gu = self.experts[e]
+                    .gate_up
+                    .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
+                let mid = crate::ops::linear::GroupedOut(SwiGlu).forward(&mut *device, &gu);
+                let out = self.experts[e].down.forward(&mut *device, (&mid, count));
+                accum = fma_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
+                    device,
+                    &out,
+                    &compaction.row_weights,
+                    e,
+                    &accum,
+                );
+            }
+
+            round_accum_dm_to_bf16::<Rows, Hidden, Chips>(device, &accum)
+        }
     }
 }
 
@@ -979,6 +1096,175 @@ where
         let live_rows = count.extent::<m![Rows]>();
         self.eval_compacted(device, activations, compaction, live_rows)
     }
+}
+
+#[derive(Clone, Debug)]
+struct MoePrefixRows<const P: usize>;
+
+impl<const P: usize> AxisName for MoePrefixRows<P> {
+    const NAME: Ident = Ident::new("MoePrefixRows");
+    const SIZE: usize = P;
+}
+
+fn load_expert_weights_prefix_vrf<
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Chips: M,
+    const P: usize,
+>(
+    device: &mut Device,
+    row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
+    expert: usize,
+) -> BatchWeightVrf<MoePrefixRows<P>, Hidden, Chips> {
+    type Pr<const P: usize> = Symbol<MoePrefixRows<P>>;
+    // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots; `Pr # Rows` selects the first `P` rows.
+    let wt_pair: DmTensor<
+        f32,
+        Chips,
+        BatchCluster<MoePrefixRows<P>>,
+        BatchSlice<MoePrefixRows<P>, Hidden>,
+        m![Lane],
+    > = unsafe {
+        row_weights
+            .view()
+            .reshape::<Chips, m![LocalExperts, { Pr<P> } # Rows, Lane]>()
+            .tile::<m![LocalExperts], 1, m![
+                LocalExperts = 1 # (LocalExperts),
+                { Pr<P> } # Rows,
+                Lane
+            ]>(expert)
+            .to_dm(&mut device.tdma)
+    };
+    // SAFETY: Inverse of the contiguous pair reshape above; lane 0 holds each row's weight.
+    let wt_dm: BatchWeightDm<MoePrefixRows<P>, Hidden, Chips> = unsafe { wt_pair.reshape() };
+    device
+        .sub
+        .begin(wt_dm.view())
+        .fetch::<m![1], m![1 # 2]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf()
+}
+
+fn scale_to_accum_prefix<
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Chips: M,
+    const P: usize,
+>(
+    device: &mut Device,
+    expert_out: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
+    expert: usize,
+) -> BatchDm<f32, MoePrefixRows<P>, Hidden, Chips> {
+    type Pr<const P: usize> = Symbol<MoePrefixRows<P>>;
+    // SAFETY: padded outer `Rows` selects the first `P` contiguous rows.
+    let out_dm: BatchDm<bf16, MoePrefixRows<P>, Hidden, Chips> = unsafe {
+        expert_out
+            .view()
+            .reshape::<Chips, m![{ Pr<P> } # Rows, Hidden]>()
+    }
+    .to_dm(&mut device.tdma);
+    let wt_vrf = load_expert_weights_prefix_vrf::<LocalExperts, Rows, Hidden, Chips, P>(
+        device,
+        row_weights,
+        expert,
+    );
+    device
+        .main
+        .begin(out_dm.view())
+        .fetch::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 16], m![Hidden % 16]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 4], m![Hidden % 4]>(
+        )
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wt_vrf)
+        .vector_widen_concat::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>(
+        )
+        .vector_final()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+fn fma_accum_prefix<
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Chips: M,
+    const P: usize,
+>(
+    device: &mut Device,
+    expert_out: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
+    expert: usize,
+    prev_dm: &BatchDm<f32, MoePrefixRows<P>, Hidden, Chips>,
+) -> BatchDm<f32, MoePrefixRows<P>, Hidden, Chips> {
+    type Pr<const P: usize> = Symbol<MoePrefixRows<P>>;
+    // SAFETY: padded outer `Rows` selects the first `P` contiguous rows.
+    let out_dm: BatchDm<bf16, MoePrefixRows<P>, Hidden, Chips> = unsafe {
+        expert_out
+            .view()
+            .reshape::<Chips, m![{ Pr<P> } # Rows, Hidden]>()
+    }
+    .to_dm(&mut device.tdma);
+    let wt_vrf = load_expert_weights_prefix_vrf::<LocalExperts, Rows, Hidden, Chips, P>(
+        device,
+        row_weights,
+        expert,
+    );
+    let prev_vrf: BatchVrf<f32, MoePrefixRows<P>, Hidden, Chips> = device
+        .sub
+        .begin(prev_dm.view())
+        .fetch::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
+        .collect::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(out_dm.view())
+        .fetch::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 16], m![Hidden % 16]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 4], m![Hidden % 4]>(
+        )
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wt_vrf)
+        .vector_fp_binary(FpBinaryOp::AddF, &prev_vrf)
+        .vector_widen_concat::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>(
+        )
+        .vector_final()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+fn round_accum_prefix_to_bf16<Rows: AxisName, Hidden: AxisName, Chips: M, const P: usize>(
+    device: &mut Device,
+    acc_dm: &BatchDm<f32, MoePrefixRows<P>, Hidden, Chips>,
+) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
+    type Pr<const P: usize> = Symbol<MoePrefixRows<P>>;
+    let rounded: BatchDm<bf16, MoePrefixRows<P>, Hidden, Chips> = device
+        .main
+        .begin(acc_dm.view())
+        .fetch::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
+        .collect::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    let mut output: HbmTensor<bf16, Chips, m![Rows, Hidden]> = HbmTensor::new();
+    // SAFETY: padded outer `Rows` targets the first `P` contiguous output rows.
+    let dst = unsafe {
+        output
+            .view_mut()
+            .reshape::<Chips, m![{ Pr<P> } # Rows, Hidden]>()
+    };
+    rounded.view().to_hbm_view(&mut device.tdma, dst);
+    output
 }
 
 fn read_active_expert<LocalExperts: AxisName, Chips: M>(

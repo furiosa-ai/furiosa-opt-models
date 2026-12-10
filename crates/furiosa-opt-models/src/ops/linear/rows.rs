@@ -292,7 +292,7 @@ type B<R> = Symbol<RowBlock<R>>;
 type Bs<R> = Symbol<RowBlocks<R>>;
 
 /// A whole HBM burst unit, in bytes.
-const HBM_UNIT: usize = 256;
+pub(super) const HBM_UNIT: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(crate) struct BurstChunk<D, R, W>(PhantomData<(D, R, W)>);
@@ -399,7 +399,7 @@ impl<I: AxisName, O: AxisName, Tile: AxisName> AxisName for Fp8FetchRows<I, O, T
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Fp8FillBlock<I, O, Tile = crate::tensor::form::grouped::DefaultTile>(
+pub(crate) struct Fp8FillBlock<I, O, Tile = crate::tensor::form::grouped::DefaultTile>(
     PhantomData<(I, O, Tile)>,
 );
 
@@ -408,7 +408,7 @@ impl<I: AxisName, O: AxisName, Tile: AxisName> AxisName for Fp8FillBlock<I, O, T
     const SIZE: usize = 8 * Fp8FetchRows::<I, O, Tile>::SIZE;
 }
 
-pub(super) type Fp8Register<I, O, R, Chips, Tile = crate::tensor::form::grouped::DefaultTile> =
+pub(crate) type Fp8Register<I, O, R, Chips, Tile = crate::tensor::form::grouped::DefaultTile> =
     TrfTensor<
         f8e4m3,
         Chips,

@@ -2,9 +2,9 @@
 //! Sinkhorn mixing weights.
 
 use super::{
-    Dest, EPSILON, Groups, JoinChunk, JoinSlices, Joined, MatrixHbm, RowVecHbm, SINKHORN_ITERS,
-    Sinkhorn, StreamsHbm, TileCluster, TileDm, TileHalf, TileHeight, TileVrf, WeightPart,
-    decode_eps,
+    Dest, EPSILON, Groups, JoinChunk, JoinSlices, Joined, MatrixHbm, PrefixRows, RowVecHbm,
+    SINKHORN_ITERS, Sinkhorn, StreamsHbm, TileCluster, TileDm, TileHalf, TileHeight, TileVrf,
+    WeightPart, decode_eps,
 };
 use crate::Op;
 use crate::load::Load;
@@ -179,7 +179,7 @@ where
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
         tiles: usize,
     ) -> SiteWeights<Chips, Rows, Streams> {
-        self.run_groups::<Rows, true>(device, streams, tiles)
+        self.run_groups::<Rows, true>(device, streams.view(), tiles)
     }
 
     pub(super) fn run_mix_tiles<Rows: AxisName>(
@@ -188,13 +188,22 @@ where
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
         tiles: usize,
     ) -> SiteWeights<Chips, Rows, Streams> {
+        self.run_groups::<Rows, false>(device, streams.view(), tiles)
+    }
+
+    pub(super) fn run_mix_view<Rows: AxisName>(
+        &self,
+        device: &mut Device,
+        streams: HbmTensorView<'_, bf16, Chips, m![Rows, Streams, Hidden]>,
+        tiles: usize,
+    ) -> SiteWeights<Chips, Rows, Streams> {
         self.run_groups::<Rows, false>(device, streams, tiles)
     }
 
     fn run_groups<Rows: AxisName, const WITH_PRE: bool>(
         &self,
         device: &mut Device,
-        streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        streams: HbmTensorView<'_, bf16, Chips, m![Rows, Streams, Hidden]>,
         tiles: usize,
     ) -> SiteWeights<Chips, Rows, Streams> {
         type D<S> = Symbol<Dest<S>>;
@@ -217,11 +226,7 @@ where
         let mut raw_logits: ResidualHbm<Chips, Rows, Streams> = HbmTensor::new();
 
         // SAFETY: a row's streams in order are its joined features.
-        let joined = unsafe {
-            streams
-                .view()
-                .reshape::<Chips, m![Rows, { J<Streams, Hidden> }]>()
-        };
+        let joined = unsafe { streams.reshape::<Chips, m![Rows, { J<Streams, Hidden> }]>() };
         let parts_view = self.parts.borrow().view();
         let scale_view = self.scale.borrow().view();
         let base_view = self.base.borrow().view();
@@ -688,6 +693,15 @@ where
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
         tiles: usize,
     ) -> RowVecHbm<Chips, Rows, Eight> {
+        self.run_tiles_view(device, streams.view(), tiles)
+    }
+
+    fn run_tiles_view<Rows: AxisName>(
+        &self,
+        device: &mut Device,
+        streams: HbmTensorView<'_, bf16, Chips, m![Rows, Streams, Hidden]>,
+        tiles: usize,
+    ) -> RowVecHbm<Chips, Rows, Eight> {
         type D<S> = Symbol<Dest<S>>;
         type J<S, H> = Symbol<Joined<S, H>>;
         type Jc<S, H> = Symbol<JoinChunk<S, H>>;
@@ -721,11 +735,7 @@ where
 
         let mut pre: RowVecHbm<Chips, Rows, Eight> = HbmTensor::new();
         // SAFETY: a row's streams in order are its joined features.
-        let joined = unsafe {
-            streams
-                .view()
-                .reshape::<Chips, m![Rows, { J<Streams, Hidden> }]>()
-        };
+        let joined = unsafe { streams.reshape::<Chips, m![Rows, { J<Streams, Hidden> }]>() };
         for tile in 0..tiles {
             let mut x: JoinedDm<bf16, Chips, Rows, Streams, Hidden> = DmTensor::new();
             joined
@@ -831,8 +841,24 @@ where
         device: &mut Device,
         (streams, count): (&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>),
     ) -> Self::Output {
-        let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
-        self.run_tiles(device, streams, tiles)
+        let live = count.extent::<m![Rows]>();
+        if const { Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(8) } && live <= 8 {
+            type Pr = Symbol<PrefixRows<8>>;
+            // SAFETY: aliasing outer `Rows` as padded `8 # Rows` and then compact `8` views the first 8 contiguous rows without copying.
+            let s_pad: HbmTensor<bf16, Chips, m![{ Pr } # Rows, Streams, Hidden]> =
+                unsafe { streams.view().alias() };
+            let s_compact: StreamsHbm<Chips, PrefixRows<8>, Streams, Hidden> =
+                unsafe { s_pad.view().alias() };
+            let small_pre = self.run_tiles_view::<PrefixRows<8>>(device, s_compact.view(), 1);
+            let mut pre: RowVecHbm<Chips, Rows, Eight> = HbmTensor::new();
+            // SAFETY: padded outer `Rows` targets the first 8 contiguous output rows.
+            let dst = unsafe { pre.view_mut().reshape::<Chips, m![{ Pr } # Rows, Eight]>() };
+            small_pre.view().to_hbm_view(&mut device.tdma, dst);
+            pre
+        } else {
+            let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
+            self.run_tiles(device, streams, tiles)
+        }
     }
 }
 

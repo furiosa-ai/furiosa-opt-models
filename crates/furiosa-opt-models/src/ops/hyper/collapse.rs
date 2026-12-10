@@ -1,8 +1,9 @@
 //! Weighted FP32 stream collapse `bf16(sum_s pre_s * x_s)` over single-wave and tiled layouts.
 
 use super::{
-    ChunkDm, ChunkVrf, RowVecDm, RowVecHbm, RowsDm, RowsHbm, SliceWidth, StreamsDm, StreamsHbm,
-    TileCluster, TileHeight, TiledSlice, WAVE_MAX_ROWS, WaveDm, WaveRows,
+    BurstDm, BurstSlice, BurstVrf, BurstWidth, ChunkDm, ChunkVrf, PrefixRows, RowVecDm, RowVecHbm,
+    RowsDm, RowsHbm, SliceWidth, StreamsDm, StreamsHbm, TileCluster, TileHeight, TiledSlice,
+    WAVE_MAX_ROWS, WaveCluster, WaveRows,
 };
 use crate::Op;
 use crate::load::Load;
@@ -13,6 +14,8 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 type StreamScalarVrf<Chips, Cl, Sl, Streams> = VrfTensor<f32, Chips, Cl, Sl, m![Streams, 1 # 8]>;
+type BurstScalarVrf<Chips, Rows, Hidden, Streams> =
+    BurstVrf<f32, Chips, Rows, Hidden, m![Streams, 1 # 8]>;
 type ChunkScalarVrf<Chips, Rows, Hidden, Streams> =
     ChunkVrf<f32, Chips, Rows, Hidden, m![Streams, 1 # 8]>;
 
@@ -72,6 +75,77 @@ impl<Streams> StreamCollapse<Streams> {
             .commit()
     }
 
+    fn single_wave_view<Chips: M, Rows: AxisName, Hidden: AxisName, WeightPad: AxisName, OutE: M>(
+        device: &mut Device,
+        streams: HbmTensorView<'_, bf16, Chips, m![Rows, Streams, Hidden]>,
+        weights: HbmTensorView<'_, f32, Chips, m![Rows, WeightPad]>,
+        out: HbmTensorViewMut<'_, bf16, Chips, OutE>,
+    ) where
+        Streams: AxisName,
+    {
+        type Wr<R> = Symbol<WaveRows<R>>;
+        type Bw<R, H> = Symbol<BurstWidth<R, H>>;
+
+        const {
+            assert!(WeightPad::SIZE >= Streams::SIZE);
+            assert!(Hidden::SIZE.is_multiple_of(8));
+        }
+
+        let x: BurstDm<bf16, Chips, Rows, Hidden, m![Streams, Hidden % ({ Bw<Rows, Hidden> })]> =
+            streams
+                .tile::<m![Rows / ({ Wr<Rows> })], 1, m![
+                    Rows / ({ Wr<Rows> }) = 1 # (Rows / ({ Wr<Rows> })),
+                    Rows % ({ Wr<Rows> }),
+                    Streams,
+                    Hidden
+                ]>(0)
+                .to_dm(&mut device.tdma);
+        let w: BurstDm<f32, Chips, Rows, Hidden, m![WeightPad]> = weights
+            .tile::<m![Rows / ({ Wr<Rows> })], 1, m![
+                Rows / ({ Wr<Rows> }) = 1 # (Rows / ({ Wr<Rows> })),
+                Rows % ({ Wr<Rows> }),
+                WeightPad
+            ]>(0)
+            .to_dm(&mut device.tdma);
+        let w: BurstScalarVrf<Chips, Rows, Hidden, Streams> = device
+            .sub
+            .begin(unsafe {
+                w.view().reshape::<
+                    Chips,
+                    WaveCluster<Rows>,
+                    BurstSlice<Rows, Hidden>,
+                    m![Streams # ({ Symbol<WeightPad> })],
+                >()
+            })
+            .fetch::<m![Streams], m![1 # 8]>()
+            .collect::<m![Streams], m![1 # 8]>()
+            .to_vrf();
+        let y: BurstDm<bf16, Chips, Rows, Hidden, m![Hidden % ({ Bw<Rows, Hidden> })]> = device
+            .main
+            .begin(x.view())
+            .fetch::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8, Streams], m![Hidden % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8, Streams], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![Hidden % ({ Bw<Rows, Hidden> }) / 8, Streams, Hidden % 8 / 4],
+                m![Hidden % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &w)
+            .vector_intra_slice_reduce::<
+                Streams,
+                m![Hidden % ({ Bw<Rows, Hidden> }) / 8, Hidden % 8 / 4],
+                m![Hidden % 4],
+            >(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Hidden % 8 # 16]>()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit();
+        y.view().to_hbm_view(&mut device.tdma, out);
+    }
+
     fn single_wave<Chips: M, Rows: AxisName, Hidden: AxisName, WeightPad: AxisName>(
         device: &mut Device,
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
@@ -81,33 +155,56 @@ impl<Streams> StreamCollapse<Streams> {
         Streams: AxisName,
     {
         type Wr<R> = Symbol<WaveRows<R>>;
-
-        let x: WaveDm<bf16, Chips, Rows, m![Streams, Hidden]> = streams
-            .view()
-            .tile::<m![Rows / ({ Wr<Rows> })], 1, m![
-                Rows / ({ Wr<Rows> }) = 1 # (Rows / ({ Wr<Rows> })),
-                Rows % ({ Wr<Rows> }),
-                Streams,
-                Hidden
-            ]>(0)
-            .to_dm(&mut device.tdma);
-        let w: WaveDm<f32, Chips, Rows, m![WeightPad]> = weights
-            .view()
-            .tile::<m![Rows / ({ Wr<Rows> })], 1, m![
-                Rows / ({ Wr<Rows> }) = 1 # (Rows / ({ Wr<Rows> })),
-                Rows % ({ Wr<Rows> }),
-                WeightPad
-            ]>(0)
-            .to_dm(&mut device.tdma);
-        let y = Self::collapse_dm(device, &x, &w);
         let mut out: RowsHbm<Chips, Rows, Hidden> = HbmTensor::new();
-        y.view().to_hbm_view(
-            &mut device.tdma,
-            out.view_mut().tile::<m![Rows / ({ Wr<Rows> })], 1, m![
-                Rows / ({ Wr<Rows> }) = 1 #{!} (Rows / ({ Wr<Rows> })),
-                Rows % ({ Wr<Rows> }),
-                Hidden
-            ]>(0),
+        let dst = out.view_mut().tile::<m![Rows / ({ Wr<Rows> })], 1, m![
+            Rows / ({ Wr<Rows> }) = 1 #{!} (Rows / ({ Wr<Rows> })),
+            Rows % ({ Wr<Rows> }),
+            Hidden
+        ]>(0);
+        Self::single_wave_view::<Chips, Rows, Hidden, WeightPad, _>(
+            device,
+            streams.view(),
+            weights.view(),
+            dst,
+        );
+        out
+    }
+
+    fn single_wave_prefix<
+        Chips: M,
+        Rows: AxisName,
+        Hidden: AxisName,
+        WeightPad: AxisName,
+        const P: usize,
+    >(
+        device: &mut Device,
+        streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        weights: &RowVecHbm<Chips, Rows, WeightPad>,
+    ) -> RowsHbm<Chips, Rows, Hidden>
+    where
+        Streams: AxisName,
+    {
+        type Pr<const P: usize> = Symbol<PrefixRows<P>>;
+        // SAFETY: aliasing outer `Rows` as padded `P # Rows` and then compact `P` views the first `P` contiguous rows without copying.
+        let s_pad: HbmTensor<bf16, Chips, m![{ Pr<P> } # Rows, Streams, Hidden]> =
+            unsafe { streams.view().alias() };
+        let s_compact: StreamsHbm<Chips, PrefixRows<P>, Streams, Hidden> =
+            unsafe { s_pad.view().alias() };
+        // SAFETY: same prefix alias for weight rows.
+        let w_pad: HbmTensor<f32, Chips, m![{ Pr<P> } # Rows, WeightPad]> =
+            unsafe { weights.view().alias() };
+        let w_compact: RowVecHbm<Chips, PrefixRows<P>, WeightPad> = unsafe { w_pad.view().alias() };
+        let mut out: RowsHbm<Chips, Rows, Hidden> = HbmTensor::new();
+        // SAFETY: padded outer `Rows` targets the first `P` contiguous output rows.
+        let dst = unsafe {
+            out.view_mut()
+                .reshape::<Chips, m![{ Pr<P> } # Rows, Hidden]>()
+        };
+        Self::single_wave_view::<Chips, PrefixRows<P>, Hidden, WeightPad, _>(
+            device,
+            s_compact.view(),
+            w_compact.view(),
+            dst,
         );
         out
     }
@@ -305,7 +402,19 @@ impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: A
             &Value<Chips>,
         ),
     ) -> Self::Output {
-        let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
-        Self::collapse(device, streams, weights, tiles)
+        let live = count.extent::<m![Rows]>();
+        if const { Rows::SIZE <= WAVE_MAX_ROWS && Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(8) }
+            && live <= 8
+        {
+            Self::single_wave_prefix::<Chips, Rows, Hidden, WeightPad, 8>(device, streams, weights)
+        } else if const {
+            Rows::SIZE <= WAVE_MAX_ROWS && Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64)
+        } && live <= 64
+        {
+            Self::single_wave_prefix::<Chips, Rows, Hidden, WeightPad, 64>(device, streams, weights)
+        } else {
+            let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
+            Self::collapse(device, streams, weights, tiles)
+        }
     }
 }
