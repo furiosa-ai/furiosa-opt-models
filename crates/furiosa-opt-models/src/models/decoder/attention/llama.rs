@@ -34,6 +34,22 @@ axes![Vocabulary = 131072, MistralVocabulary = 32768];
 /// A published Llama 3 checkpoint size, by its hub spelling.
 pub struct Size<const N: &'static str>;
 
+/// Llama-3-8B BF16 single-layer block (`Intermediate = 14336`) executed by `@generated` schedule.
+pub type Block =
+    crate::schedule::decoder::block::DecoderBlock<<Size<"8B"> as Geometry>::Intermediate, EPSILON>;
+
+impl Block {
+    /// Runs this Llama-8B decoder layer through the `furiosa-opt-core` `@generated` schedule.
+    pub fn forward_scheduled(
+        &self,
+        device: &mut Device,
+        state: &mut crate::schedule::decoder::block::BlockState<'_>,
+        x: &crate::schedule::decoder::block::BlockRows,
+    ) -> crate::schedule::decoder::block::BlockRows {
+        crate::schedule::generated::llama_block::llama_block_step(device, self, state, x)
+    }
+}
+
 /// The norm of every Llama 3 size: `rms_norm_eps` 1e-5.
 type LlamaNorm<W, X> =
     RmsNorm<W, { EPSILON }, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;

@@ -12,6 +12,8 @@ pub use mappings::{
 pub mod catalog;
 pub mod deepseek_v4;
 mod dispatch;
+#[allow(clippy::let_and_return)]
+pub mod llama_block;
 mod mappings;
 #[allow(clippy::let_and_return)]
 pub mod qwen3_block;
