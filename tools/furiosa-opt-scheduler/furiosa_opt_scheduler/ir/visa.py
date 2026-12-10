@@ -98,6 +98,8 @@ def parse_tensor_op(raw: Any, meta: str, rnm: str | None, ctx: VisaCtx) -> pr.Op
     attrs: dict[str, Any] = (
         {"output_binding": "write_view", "write_target": wt} if wt is not None else {}
     )
+    if tag == "Dma" and role == R.GATHER:
+        attrs["contiguous_dma"] = True
     if tag in ("Dma", "StoTrf") and (ext := pay.get("extent")) is not None:
         attrs["extent"] = vm.parse_extent_attr(ext, ctx.consts)
     if tag == "Dma" and (sd := pay.get("span_depth")) is not None:

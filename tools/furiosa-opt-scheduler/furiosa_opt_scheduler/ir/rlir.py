@@ -224,7 +224,7 @@ def audit_rlir(
             if len(clean) >= 2:
                 for mi, mem in enumerate(clean):
                     alias.setdefault(mem, (f"__excl_{gi}", f"m{mi}"))
-    root, sfr_dup = BranchScope(), rg.paired_sfr_paths(graph.commands)
+    epochs, sfr_dup = [BranchScope()], rg.paired_sfr_paths(graph.commands)
     for c in graph.commands:
         if (trips := weights.get(c.path, 0.0)) <= 0.0 or c.path in sfr_dup:
             continue
@@ -232,7 +232,7 @@ def audit_rlir(
         if prefix_duty is not None and rg.is_prefix_command(c.kind, c.name, c.detail):
             us *= prefix_duty
         eng, src = command_engine(c), c.source[0] if c.source else c.path
-        node = root
+        node = epochs[-1]
         if static:
             parts, start = c.path.split("/"), 0
             for idx, tok in enumerate(parts):
@@ -250,10 +250,16 @@ def audit_rlir(
                 "pe_local_bcast1", c.path, src, c.kind, pr.Engine.DMA, us, trips, f"factor={bf}"
             )
             node.bcast1.append(wf)
-    et, walls, bcast1 = root.fold()
-    walls.sort(key=lambda w: w.us, reverse=True)
-    bcast1.sort(key=lambda w: w.us, reverse=True)
-    ov = max(et["Main"] + et["Sub"] * 0.15, et["DMA"], et["Collective"]) + et["Sync"]
+        if node is epochs[-1] and c.kind == "ClusterSync":
+            epochs.append(BranchScope())
+    folded = [ep.fold() for ep in epochs]
+    et = {e.value: sum(f[0][e.value] for f in folded) for e in pr.Engine}
+    walls = sorted((w for f in folded for w in f[1]), key=lambda w: w.us, reverse=True)
+    bcast1 = sorted((b for f in folded for b in f[2]), key=lambda w: w.us, reverse=True)
+    ov = sum(
+        max(e["Main"] + e["Sub"] * 0.15, e["DMA"], e["Collective"]) + e["Sync"]
+        for e, _, _ in folded
+    )
     em, ws, b1 = pr.FrozenMapping(et), tuple(walls[:32]), tuple(bcast1)
     return RlirAudit(graph.schema, len(graph.commands), em, ov, ws, b1, warns)
 

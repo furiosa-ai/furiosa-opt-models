@@ -657,6 +657,162 @@
       "span": 144.33,
       "noise": 3.0,
       "wait_free": false
+    },
+    {
+      "name": "dm_to_dm_fanout_512k_b8_cs16",
+      "law": "dm_to_dm_fanout",
+      "params": {
+        "act_bytes": 524288,
+        "blocks": 8,
+        "chunk_spread": 16
+      },
+      "span": 165.7,
+      "noise": 2.0,
+      "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_fanout_512k_b16_cs16",
+      "law": "dm_to_dm_fanout",
+      "params": {
+        "act_bytes": 524288,
+        "blocks": 16,
+        "chunk_spread": 16
+      },
+      "span": 337.0,
+      "noise": 3.0,
+      "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_fanout_512k_b32_cs16",
+      "law": "dm_to_dm_fanout",
+      "params": {
+        "act_bytes": 524288,
+        "blocks": 32,
+        "chunk_spread": 16
+      },
+      "span": 684.5,
+      "noise": 5.0,
+      "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_fanout_1536k_b8_cs48",
+      "law": "dm_to_dm_fanout",
+      "params": {
+        "act_bytes": 1572864,
+        "blocks": 8,
+        "chunk_spread": 48
+      },
+      "span": 212.4,
+      "noise": 3.0,
+      "wait_free": true
+    },
+    {
+      "name": "contiguous_hbm_to_dm_3mib_256sl",
+      "law": "contiguous_dma",
+      "params": {
+        "nbytes": 3145728,
+        "active_slices": 256
+      },
+      "span": 4.58,
+      "noise": 0.15,
+      "wait_free": true
+    },
+    {
+      "name": "contiguous_hbm_to_dm_2mib_256sl",
+      "law": "contiguous_dma",
+      "params": {
+        "nbytes": 2097152,
+        "active_slices": 256
+      },
+      "span": 3.18,
+      "noise": 0.15,
+      "wait_free": true
+    },
+    {
+      "name": "contiguous_hbm_to_dm_16kib_256sl",
+      "law": "contiguous_dma",
+      "params": {
+        "nbytes": 16384,
+        "active_slices": 256
+      },
+      "span": 0.52,
+      "noise": 0.05,
+      "wait_free": true
+    },
+    {
+      "name": "packets_fp8_hbm_read_15mb_burst2560_aligned",
+      "law": "packets_fp8_hbm_read",
+      "params": {
+        "total_bytes": 15728640,
+        "burst_bytes": 2560,
+        "aligned_256b": true,
+        "static_us": 13.24
+      },
+      "span": 25.83,
+      "noise": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "packets_fp8_hbm_read_11mb_burst2560_aligned_8p",
+      "law": "packets_fp8_hbm_read",
+      "params": {
+        "total_bytes": 11141120,
+        "burst_bytes": 2560,
+        "aligned_256b": true,
+        "static_us": 9.46
+      },
+      "span": 18.5,
+      "noise": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "packets_fp8_hbm_read_11mb_burst2176_halfburst_4p",
+      "law": "packets_fp8_hbm_read",
+      "params": {
+        "total_bytes": 11141120,
+        "burst_bytes": 2176,
+        "aligned_256b": false,
+        "static_us": 13.11
+      },
+      "span": 27.66,
+      "noise": 1.5,
+      "wait_free": true
+    },
+    {
+      "name": "rowtile_fp8_main_overlapped_tdma_dm_contention_8p",
+      "law": "main_tdma_dm_contention",
+      "params": {
+        "isolated_main_us": 22.97,
+        "concurrent_dma_us": 30.55
+      },
+      "span": 30.85,
+      "noise": 1.0,
+      "wait_free": false
+    },
+    {
+      "name": "rowtile_burstdm_hbm_store_1114kb_burst4352_8p",
+      "law": "burstdm_hbm_store",
+      "params": {
+        "pass_bytes": 1114112,
+        "burst_bytes": 4352,
+        "dm_stage_us": 8.55,
+        "static_us": 2.41
+      },
+      "span": 11.2,
+      "noise": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "tp2_bf16_allgather_hbm_broadcast_1280kib_pcie",
+      "law": "pcie_hbm_broadcast",
+      "params": {
+        "payload_bytes": 1310720,
+        "chips": 2,
+        "static_us": 19.86
+      },
+      "span": 35.78,
+      "noise": 1.0,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -1320,6 +1476,128 @@
       },
       "measured": 11889.0,
       "noise": 10.0
+    },
+    {
+      "name": "decoder_1l_m64_ring_and_reduced_blocks_1chip",
+      "law": "decoder_contraction_block",
+      "params": {
+        "projections": [
+          [
+            4096,
+            4096,
+            32,
+            8,
+            1,
+            "Ring"
+          ],
+          [
+            4096,
+            1024,
+            32,
+            4,
+            1,
+            "Ring"
+          ],
+          [
+            4096,
+            1024,
+            32,
+            4,
+            1,
+            "Ring"
+          ],
+          [
+            4096,
+            4096,
+            32,
+            8,
+            1,
+            "Ring"
+          ],
+          [
+            4096,
+            24576,
+            4,
+            64,
+            2,
+            "Ring"
+          ],
+          [
+            12288,
+            4096,
+            32,
+            4,
+            2,
+            "Replicated"
+          ]
+        ],
+        "base_us": 700.5
+      },
+      "measured": 1326.1,
+      "noise": 10.0
+    },
+    {
+      "name": "stream_mix_chain_hbm_1chip",
+      "law": "contiguous_dma_ve_chain",
+      "params": {
+        "dma_bytes": [
+          3145728,
+          2097152,
+          3145728,
+          524288,
+          2097152,
+          2097152,
+          16384,
+          16384,
+          2097152,
+          2097152,
+          8192,
+          524288,
+          2097152,
+          2097152,
+          16384,
+          16384,
+          2097152
+        ],
+        "ve_us": 16.2,
+        "syncs": 5,
+        "overlap_us": 0.0
+      },
+      "measured": 59.208,
+      "noise": 1.5
+    },
+    {
+      "name": "stream_mix_chain_dm_1chip",
+      "law": "contiguous_dma_ve_chain",
+      "params": {
+        "dma_bytes": [
+          3145728,
+          2097152,
+          2097152,
+          16384,
+          8192,
+          8192,
+          16384,
+          8192,
+          2097152,
+          3145728
+        ],
+        "ve_us": 32.5,
+        "syncs": 2,
+        "overlap_us": 6.58
+      },
+      "measured": 49.013,
+      "noise": 1.5
+    },
+    {
+      "name": "tp2_9op_block_r256_w5120_fp8_packets_burstdm_overlap_rsag",
+      "law": "fp8_packets_burstdm_overlap_block",
+      "params": {
+        "overlapped": true,
+        "aux_us": 157.0
+      },
+      "measured": 828.35,
+      "noise": 2.0
     }
   ],
   "pairs": [
@@ -3847,6 +4125,377 @@
         }
       },
       "noise": 5.0
+    },
+    {
+      "id": "contraction_4096x24576_ring_beats_replicated",
+      "law": "contraction_routing",
+      "win": {
+        "tag": "ring_4_64_2",
+        "silicon": 240.1,
+        "params": {
+          "inp": 4096,
+          "out": 24576,
+          "parts": 4,
+          "blocks": 64,
+          "passes": 2,
+          "routing": "Ring"
+        }
+      },
+      "lose": {
+        "tag": "replicated_32_8_4",
+        "silicon": 402.4,
+        "params": {
+          "inp": 4096,
+          "out": 24576,
+          "parts": 32,
+          "blocks": 8,
+          "passes": 4,
+          "routing": "Replicated"
+        }
+      },
+      "noise": 3.0
+    },
+    {
+      "id": "contraction_12288x4096_reduced_blocks_beats_wide_replicated",
+      "law": "contraction_routing",
+      "win": {
+        "tag": "replicated_32_4_2",
+        "silicon": 284.0,
+        "params": {
+          "inp": 12288,
+          "out": 4096,
+          "parts": 32,
+          "blocks": 4,
+          "passes": 2,
+          "routing": "Replicated"
+        }
+      },
+      "lose": {
+        "tag": "replicated_32_8_1",
+        "silicon": 312.4,
+        "params": {
+          "inp": 12288,
+          "out": 4096,
+          "parts": 32,
+          "blocks": 8,
+          "passes": 1,
+          "routing": "Replicated"
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "decoder_1l_m64_ring_reduced_blocks_beats_baseline",
+      "law": "decoder_contraction_block",
+      "win": {
+        "tag": "ring_and_reduced_blocks",
+        "silicon": 1326.1,
+        "params": {
+          "projections": [
+            [
+              4096,
+              4096,
+              32,
+              8,
+              1,
+              "Ring"
+            ],
+            [
+              4096,
+              1024,
+              32,
+              4,
+              1,
+              "Ring"
+            ],
+            [
+              4096,
+              1024,
+              32,
+              4,
+              1,
+              "Ring"
+            ],
+            [
+              4096,
+              4096,
+              32,
+              8,
+              1,
+              "Ring"
+            ],
+            [
+              4096,
+              24576,
+              4,
+              64,
+              2,
+              "Ring"
+            ],
+            [
+              12288,
+              4096,
+              32,
+              4,
+              2,
+              "Replicated"
+            ]
+          ],
+          "base_us": 700.5
+        }
+      },
+      "lose": {
+        "tag": "baseline_chunk_and_repl8",
+        "silicon": 1529.6,
+        "params": {
+          "projections": [
+            [
+              4096,
+              4096,
+              32,
+              4,
+              1,
+              "Chunk"
+            ],
+            [
+              4096,
+              1024,
+              32,
+              4,
+              1,
+              "Chunk"
+            ],
+            [
+              4096,
+              1024,
+              32,
+              4,
+              1,
+              "Chunk"
+            ],
+            [
+              4096,
+              4096,
+              32,
+              4,
+              1,
+              "Chunk"
+            ],
+            [
+              4096,
+              24576,
+              32,
+              8,
+              4,
+              "Replicated"
+            ],
+            [
+              12288,
+              4096,
+              32,
+              8,
+              1,
+              "Replicated"
+            ]
+          ],
+          "base_us": 700.5
+        }
+      },
+      "noise": 5.0
+    },
+    {
+      "id": "decoder_1l_m64_baseline_beats_all_replicated",
+      "law": "decoder_contraction_block",
+      "win": {
+        "tag": "baseline_chunk_and_repl8",
+        "silicon": 1529.6,
+        "params": {
+          "projections": [
+            [
+              4096,
+              4096,
+              32,
+              4,
+              1,
+              "Chunk"
+            ],
+            [
+              4096,
+              1024,
+              32,
+              4,
+              1,
+              "Chunk"
+            ],
+            [
+              4096,
+              1024,
+              32,
+              4,
+              1,
+              "Chunk"
+            ],
+            [
+              4096,
+              4096,
+              32,
+              4,
+              1,
+              "Chunk"
+            ],
+            [
+              4096,
+              24576,
+              32,
+              8,
+              4,
+              "Replicated"
+            ],
+            [
+              12288,
+              4096,
+              32,
+              8,
+              1,
+              "Replicated"
+            ]
+          ],
+          "base_us": 700.5
+        }
+      },
+      "lose": {
+        "tag": "all_replicated_wide_fanout",
+        "silicon": 2967.0,
+        "params": {
+          "projections": [
+            [
+              4096,
+              4096,
+              16,
+              16,
+              1,
+              "Replicated"
+            ],
+            [
+              4096,
+              1024,
+              16,
+              8,
+              1,
+              "Replicated"
+            ],
+            [
+              4096,
+              1024,
+              16,
+              8,
+              1,
+              "Replicated"
+            ],
+            [
+              4096,
+              4096,
+              16,
+              16,
+              1,
+              "Replicated"
+            ],
+            [
+              4096,
+              24576,
+              8,
+              32,
+              3,
+              "Replicated"
+            ],
+            [
+              12288,
+              4096,
+              32,
+              8,
+              1,
+              "Replicated"
+            ]
+          ],
+          "base_us": 700.5
+        }
+      },
+      "noise": 10.0
+    },
+    {
+      "id": "stream_mix_chain_dm_fused_beats_hbm_boundary_1chip",
+      "law": "contiguous_dma_ve_chain",
+      "win": {
+        "tag": "stream_mix_dm_fused",
+        "silicon": 49.013,
+        "params": {
+          "dma_bytes": [
+            3145728,
+            2097152,
+            2097152,
+            16384,
+            8192,
+            8192,
+            16384,
+            8192,
+            2097152,
+            3145728
+          ],
+          "ve_us": 32.5,
+          "syncs": 2,
+          "overlap_us": 6.58
+        }
+      },
+      "lose": {
+        "tag": "stream_mix_hbm_boundary",
+        "silicon": 59.208,
+        "params": {
+          "dma_bytes": [
+            3145728,
+            2097152,
+            3145728,
+            524288,
+            2097152,
+            2097152,
+            16384,
+            16384,
+            2097152,
+            2097152,
+            8192,
+            524288,
+            2097152,
+            2097152,
+            16384,
+            16384,
+            2097152
+          ],
+          "ve_us": 16.2,
+          "syncs": 5,
+          "overlap_us": 0.0
+        }
+      },
+      "noise": 1.0
+    },
+    {
+      "id": "tp2_9op_block_r256_w5120_fp8_packets_burstdm_overlap_rsag_beats_bf16_ungrouped",
+      "law": "fp8_packets_burstdm_overlap_block",
+      "win": {
+        "tag": "fp8_packets_burstdm_barrierfree_overlap_rsag",
+        "silicon": 828.35,
+        "params": {
+          "overlapped": true,
+          "aux_us": 157.0
+        }
+      },
+      "lose": {
+        "tag": "bf16_ungrouped_strided_store_doubling_ar",
+        "silicon": 3089.95,
+        "params": {
+          "overlapped": false,
+          "aux_us": 157.0
+        }
+      },
+      "noise": 8.0
     }
   ]
 }

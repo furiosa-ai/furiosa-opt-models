@@ -31,6 +31,7 @@ from furiosa_opt_scheduler.search.codegen.contraction import (
     derive_contraction_rows,
     emit_contraction_generated_rs,
     parse_contraction_generated_rs,
+    select_contraction_row,
     validate_contraction_rows,
     validate_row_tile_rows,
 )
@@ -210,3 +211,35 @@ def test_derive_contraction_rows_from_program_and_candidates() -> None:
     emitted = emit_contraction_generated_rs(tables.contractions, tables.row_tiles)
     reparsed = parse_contraction_generated_rs(emitted)
     assert reparsed == tables
+
+
+def test_emit_uses_minimal_alphabetical_routing_imports_and_selects_silicon_routing() -> None:
+    """Emitter omits unused Routing variants; selector picks Ring <=4096 and halves wide blocks."""
+    pair_rows = (
+        ContractionRow(4096, 24576, 4, 64, 2, RoutingKind.Ring),
+        ContractionRow(12288, 4096, 32, 4, 2, RoutingKind.Replicated),
+    )
+    emitted_two = emit_contraction_generated_rs(pair_rows, ())
+    assert "use super::Routing::{Replicated, Ring};" in emitted_two
+    assert "Chunk" not in emitted_two and "Transposed" not in emitted_two
+    assert tuple(parse_contraction_generated_rs(emitted_two).contractions) == (
+        pair_rows[1],
+        pair_rows[0],
+    )
+
+    emitted_one = emit_contraction_generated_rs((pair_rows[0],), ())
+    assert "use super::Routing::Ring;" in emitted_one
+    assert "Replicated" not in emitted_one
+
+    emitted_empty = emit_contraction_generated_rs((), ())
+    assert "use super::Routing" not in emitted_empty
+
+    sel_ring = select_contraction_row(ContractionRow(4096, 24576, 4, 64, 2, RoutingKind.Replicated))
+    assert sel_ring.routing == RoutingKind.Ring
+    sel_wide = select_contraction_row(ContractionRow(12288, 4096, 32, 8, 1, RoutingKind.Replicated))
+    assert (sel_wide.parts, sel_wide.blocks, sel_wide.passes, sel_wide.routing) == (
+        32,
+        4,
+        2,
+        RoutingKind.Replicated,
+    )

@@ -8,6 +8,7 @@ from typing import NamedTuple
 
 from ...ir.program import Engine, Op, OpRole, Program, Space, SsaError
 from ...machine import laws
+from ...machine.routing_laws import contiguous_dma_us
 from ...machine.spec import Machine
 from .attend import attend_candidates
 from .collective import pcie_candidates
@@ -57,6 +58,25 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
             ),
         )
     if op.role == OpRole.GATHER:
+        if op.op_type == "dma" or bool(op.attrs.get("contiguous_dma")):
+            us = contiguous_dma_us(m, nb) if nb > 0 else m.store_launch_us
+            in_sp = (
+                ins[0].space if (ins and ins[0] and ins[0].space != Space.UNKNOWN) else Space.HBM
+            )
+            isps = (in_sp,) if in_sp == Space.HBM else (in_sp, Space.HBM)
+            st = (Step("dma_contig", Engine.DMA, us, (), ip, 0, nb),)
+            return tuple(
+                make_candidate(
+                    f"dma_{isp.lower()}_{osp.lower()}",
+                    op,
+                    build_io_cuts(op, ins, outs, isp).in_cuts,
+                    build_io_cuts(op, ins, outs, osp).out_cuts,
+                    st,
+                    1 if osp == Space.HBM else 2,
+                )
+                for isp in isps
+                for osp in (Space.HBM, Space.DM)
+            )
         us = (laws.gather(m, nb) + m.gather_issuer_hold_us) if nb > 0 else m.gather_start_us
         out_b = outs[0].nbytes if (outs and outs[0]) else nb
         ic = tuple(make_tpl(t, Space.HBM) for t in ins)

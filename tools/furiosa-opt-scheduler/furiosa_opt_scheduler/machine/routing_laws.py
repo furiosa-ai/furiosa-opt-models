@@ -1,0 +1,170 @@
+"""Contraction routing, contiguous DMA, FP8 packet read, BurstDm store, and DM contention laws."""
+
+from __future__ import annotations
+
+from typing import Literal, NamedTuple
+
+from .dma_laws import gather
+from .link_laws import require_nonneg
+from .spec import Machine
+
+RING_MAX_IN = 4096
+RoutingMode = Literal["Replicated", "Ring", "Chunk", "Transposed"]
+
+
+class ContractionRoutingCost(NamedTuple):
+    fanout_us: float
+    ring_us: float
+    compute_us: float
+    total_us: float
+    legal: bool
+
+
+class MainTdmaContentionCost(NamedTuple):
+    stretched_main_us: float
+    wall_us: float
+    hidden_dma_us: float
+    stretch_ratio: float
+
+
+def dm_to_dm_fanout_us(m: Machine, act_bytes: int, blocks: int, *, chunk_spread: int = 16) -> float:
+    """Price DM-to-DM Spread->Replicated TDMA fanout (~24.85 GB/s/cluster at chunk=16)."""
+    require_nonneg(act_bytes, blocks - 1, chunk_spread - 1)
+    if act_bytes == 0 or blocks <= 1:
+        return 0.0
+    chunk_gain = 1.0 + 0.69 * max(0.0, min(4.0, chunk_spread / 16.0) - 1.0)
+    gbps = 24.85 * chunk_gain * (m.sram_tdma_tbps / 0.180)
+    return (act_bytes * blocks) / (gbps * 1000.0)
+
+
+def ring_broadcast_us(
+    m: Machine, chunk: int, *, rows: int = 64, weight_dma_us: float = 0.0
+) -> float:
+    """Price SwitchConfig CustomBroadcast(ring_size=256) for In <= 4096 (~2.6 us * chunk/16)."""
+    require_nonneg(chunk, rows - 1, weight_dma_us)
+    if chunk == 0:
+        return 0.0
+    raw = 2.6 * (m.broadcast_tick_us / 0.001) * (rows / 64.0) * (chunk / 16.0)
+    return max(0.0, raw - weight_dma_us) if weight_dma_us > 0.0 else raw
+
+
+def contraction_routing_cost(
+    m: Machine,
+    inp: int,
+    out: int,
+    parts: int,
+    blocks: int,
+    passes: int,
+    routing: RoutingMode,
+    *,
+    rows: int = 64,
+    dtype_bytes: int = 2,
+) -> ContractionRoutingCost:
+    """Price DM-resident linear projection under Replicated, Ring, Chunk, or Transposed routing."""
+    require_nonneg(inp - 1, out - 1, parts - 1, blocks - 1, passes - 1, rows - 1, dtype_bytes - 1)
+    if routing == "Ring" and inp > RING_MAX_IN:
+        return ContractionRoutingCost(0.0, float("inf"), 0.0, float("inf"), False)
+    act_b, wt_b = rows * inp * dtype_bytes, inp * out * dtype_bytes
+    chunk, cs = max(1, inp // parts), max(16, inp // 256)
+    wt_us = gather(m, wt_b)
+    mac_us = (rows * inp * out) / (m.macs_per_pe_us * m.engines) + passes * m.tu_start_us
+    k_red = (
+        0.0
+        if parts <= 1
+        else passes * (m.tu_start_us + 0.12 * parts * (m.broadcast_tick_us / 0.001))
+    )
+    if routing == "Ring":
+        ring_us = ring_broadcast_us(m, chunk, rows=rows)
+        pass_us = (passes - 1) * 18.0 * (m.sync_us / 0.75)
+        comp = max(wt_us, mac_us, ring_us) + k_red + pass_us
+        return ContractionRoutingCost(0.0, ring_us, comp, comp, True)
+    if routing == "Chunk":
+        ring_us = ring_broadcast_us(m, chunk, rows=rows)
+        comp = max(wt_us, mac_us, ring_us) + k_red
+        return ContractionRoutingCost(0.0, ring_us, comp, comp, True)
+    fan_us = (
+        dm_to_dm_fanout_us(m, act_b, blocks, chunk_spread=cs) if routing == "Replicated" else 0.0
+    )
+    in_ratio = max(1.0, inp / 4096.0)
+    pass_us = (passes - 1) * (5.0 if in_ratio <= 1.0 else 20.0 * in_ratio) * (m.sync_us / 0.75)
+    comp = max(wt_us, mac_us) + k_red + pass_us
+    return ContractionRoutingCost(fan_us, 0.0, comp, fan_us + comp, True)
+
+
+def contiguous_dma_us(m: Machine, nbytes: int, *, active_slices: int = 256) -> float:
+    """Price contiguous HBM<->DM DMA (~775 GB/s + 0.50 us launch, zero indirect gather hold)."""
+    require_nonneg(nbytes, active_slices - 1)
+    if nbytes == 0:
+        return 0.0
+    sl_frac = min(1.0, active_slices / 256.0)
+    tbps = 0.775 * (m.gather_tbps / 1.005) * sl_frac
+    return m.store_launch_us + nbytes / (tbps * 1e6)
+
+
+def packets_fp8_hbm_read_us(
+    m: Machine,
+    total_bytes: int,
+    burst_bytes: int,
+    *,
+    aligned_256b: bool | None = None,
+    static_us: float = 0.0,
+) -> float:
+    """Price Packets FP8 HBM->DM reads (~602 GB/s 256-B aligned vs ~408 GB/s 128-B half-burst)."""
+    require_nonneg(total_bytes, burst_bytes - 1, static_us)
+    if total_bytes == 0:
+        return 0.0
+    is_aligned = (
+        burst_bytes >= 256 and burst_bytes % 256 == 0 if aligned_256b is None else aligned_256b
+    )
+    gbps = (602.0 if is_aligned else 408.0) * (m.gather_tbps / 1.005)
+    return max(static_us, total_bytes / (gbps * 1000.0))
+
+
+def main_tdma_dm_contention_us(
+    m: Machine, isolated_main_us: float, concurrent_dma_us: float
+) -> MainTdmaContentionCost:
+    """Price Main DM-port contention stretch (~1.34-1.39x) when overlapping TDMA DM writes."""
+    require_nonneg(isolated_main_us, concurrent_dma_us)
+    main_scale = (16_000_000.0 / 0.97) / m.macs_per_pe_us
+    dma_scale = 1.005 / m.gather_tbps
+    base_main = isolated_main_us * main_scale
+    dma_scaled = concurrent_dma_us * dma_scale
+    if isolated_main_us == 0.0 or concurrent_dma_us == 0.0:
+        wall = max(base_main, dma_scaled)
+        return MainTdmaContentionCost(base_main, wall, 0.0, 1.0)
+    overlap_dma = min(concurrent_dma_us, 1.45 * isolated_main_us)
+    stretch = 0.268 * overlap_dma * dma_scale
+    stretched = base_main + stretch
+    wall = max(stretched, dma_scaled)
+    hidden = max(0.0, dma_scaled - (wall - base_main))
+    return MainTdmaContentionCost(stretched, wall, hidden, stretched / base_main)
+
+
+def burstdm_hbm_store_us(
+    m: Machine,
+    pass_bytes: int,
+    burst_bytes: int,
+    *,
+    dm_stage_us: float = 0.0,
+    static_us: float = 0.0,
+) -> float:
+    """Price 256-B aligned BurstDm HBM store (430-810 GB/s) plus optional DM-to-DM staging."""
+    require_nonneg(pass_bytes, burst_bytes - 1, dm_stage_us, static_us)
+    if pass_bytes == 0:
+        return 0.0
+    base_gbps = 810.0 if burst_bytes % 1024 == 0 else (650.0 if burst_bytes <= 2048 else 430.0)
+    gbps = base_gbps * (m.stream_tbps / 1.40)
+    hbm_us = max(m.store_launch_us, pass_bytes / (gbps * 1000.0))
+    stage_us = dm_stage_us * (0.180 / m.sram_tdma_tbps)
+    return max(static_us, stage_us + hbm_us)
+
+
+def pcie_hbm_broadcast_us(
+    m: Machine, payload_bytes: int, *, chips: int = 2, static_us: float = 0.0
+) -> float:
+    """Price multi-chip PCIe HBM broadcast/gather (~36.5 GB/s per 1.28 MiB on 2 chips)."""
+    require_nonneg(payload_bytes, chips - 1, static_us)
+    if payload_bytes == 0 or chips < 2:
+        return 0.0
+    gbps = 36.5 * (m.pcie_upstream_gbps / 45.90)
+    return max(static_us, payload_bytes / (gbps * 1000.0))

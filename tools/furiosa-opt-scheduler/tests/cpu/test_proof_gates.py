@@ -38,6 +38,7 @@ from furiosa_opt_scheduler.machine import (
     fifo_laws as fl,
     kernel_laws as kl,
     laws,
+    routing_laws as rlaws,
     tile_laws as tl,
     vpu_laws as vl,
 )
@@ -361,6 +362,64 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 int(params.get("skipped_tail_checks", 0)),
             ),
         )
+    if law == "dm_to_dm_fanout":
+        return eval_interval(
+            m,
+            lambda x: rlaws.dm_to_dm_fanout_us(
+                x,
+                int(params["act_bytes"]),
+                int(params["blocks"]),
+                chunk_spread=int(params.get("chunk_spread", 16)),
+            ),
+        )
+    if law == "contiguous_dma":
+        return eval_interval(
+            m,
+            lambda x: rlaws.contiguous_dma_us(
+                x, int(params["nbytes"]), active_slices=int(params.get("active_slices", 256))
+            ),
+        )
+    if law == "packets_fp8_hbm_read":
+        return eval_interval(
+            m,
+            lambda x: rlaws.packets_fp8_hbm_read_us(
+                x,
+                int(params["total_bytes"]),
+                int(params["burst_bytes"]),
+                aligned_256b=bool(params["aligned_256b"]) if "aligned_256b" in params else None,
+                static_us=float(params.get("static_us", 0.0)),
+            ),
+        )
+    if law == "main_tdma_dm_contention":
+        return eval_interval(
+            m,
+            lambda x: (
+                rlaws.main_tdma_dm_contention_us(
+                    x, float(params["isolated_main_us"]), float(params["concurrent_dma_us"])
+                ).stretched_main_us
+            ),
+        )
+    if law == "burstdm_hbm_store":
+        return eval_interval(
+            m,
+            lambda x: rlaws.burstdm_hbm_store_us(
+                x,
+                int(params["pass_bytes"]),
+                int(params["burst_bytes"]),
+                dm_stage_us=float(params.get("dm_stage_us", 0.0)),
+                static_us=float(params.get("static_us", 0.0)),
+            ),
+        )
+    if law == "pcie_hbm_broadcast":
+        return eval_interval(
+            m,
+            lambda x: rlaws.pcie_hbm_broadcast_us(
+                x,
+                int(params["payload_bytes"]),
+                chips=int(params.get("chips", 2)),
+                static_us=float(params.get("static_us", 0.0)),
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -648,7 +707,75 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 base_us=float(params.get("base_us", 0.0)),
             ),
         )
+    if law == "decoder_contraction_block":
+        return eval_interval(m, lambda x: _eval_decoder_contraction_block(x, params))
+    if law == "contiguous_dma_ve_chain":
+        return eval_interval(m, lambda x: _eval_contiguous_dma_ve_chain(x, params))
+    if law == "fp8_packets_burstdm_overlap_block":
+        return eval_interval(m, lambda x: _eval_fp8_packets_overlap_block(x, params))
     raise AssertionError(f"unknown window law: {law}")
+
+
+def _eval_decoder_contraction_block(x: Machine, params: Mapping[str, Any]) -> float:
+    base = float(params.get("base_us", 0.0)) * (x.sync_us / 0.75)
+    projs = sum(
+        rlaws.contraction_routing_cost(
+            x, int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4]), p[5]
+        ).total_us
+        for p in params["projections"]
+    )
+    return base + projs
+
+
+def _eval_contiguous_dma_ve_chain(x: Machine, params: Mapping[str, Any]) -> float:
+    dmas = sum(rlaws.contiguous_dma_us(x, int(b), active_slices=256) for b in params["dma_bytes"])
+    ve_u = float(params["ve_us"]) * ((16_000_000.0 / 0.97) / x.macs_per_pe_us)
+    ov_u = float(params.get("overlap_us", 0.0)) * (1.005 / x.gather_tbps)
+    return dmas + ve_u - ov_u + int(params.get("syncs", 0)) * x.sync_us
+
+
+def _eval_fp8_packets_overlap_block(x: Machine, params: Mapping[str, Any]) -> float:
+    m_sc = (16_000_000.0 / 0.97) / x.macs_per_pe_us
+    aux = float(params.get("aux_us", 157.0)) * (x.sync_us / 0.75)
+    if not bool(params.get("overlapped", True)):
+        wt = (
+            2.0 * laws.unaligned_dram_to_sram_read(x, 31_457_280, 320, aligned_256b=False)
+            + 8.0 * laws.unaligned_dram_to_sram_read(x, 22_282_240, 320, aligned_256b=False)
+            + 4.0 * laws.unaligned_dram_to_sram_read(x, 22_282_240, 320, aligned_256b=False)
+        )
+        st = (
+            laws.strided_sram_to_dram_store(x, 1_572_864, 16, active_slices=128)
+            + laws.strided_sram_to_dram_store(x, 2_621_440, 16, active_slices=128)
+            + 8.0 * laws.strided_sram_to_dram_store(x, 1_114_112, 16, active_slices=128)
+            + 4.0 * laws.strided_sram_to_dram_store(x, 655_360, 16, active_slices=128)
+        )
+        ar = laws.pcie_allreduce_algorithm_us(x, 5_242_880, algorithm="recursive_doubling", chips=2)
+        return wt + st + ar + 340.0 * m_sc + aux
+    q = (
+        rlaws.packets_fp8_hbm_read_us(x, 15_728_640, 2560, aligned_256b=True)
+        + 31.93 * m_sc
+        + rlaws.burstdm_hbm_store_us(x, 1_572_864, 3072, dm_stage_us=3.29)
+    )
+    o = (
+        rlaws.packets_fp8_hbm_read_us(x, 15_728_640, 3072, aligned_256b=True)
+        + 31.64 * m_sc
+        + rlaws.burstdm_hbm_store_us(x, 2_621_440, 5120, dm_stage_us=5.02)
+    )
+    gu_wt = rlaws.packets_fp8_hbm_read_us(x, 11_141_120, 2560, aligned_256b=True)
+    gu_st = rlaws.burstdm_hbm_store_us(x, 1_114_112, 4352, dm_stage_us=8.55)
+    gu_ov = rlaws.main_tdma_dm_contention_us(x, 22.97, gu_wt + gu_st + 1.0).wall_us
+    gu = 2.0 * (22.97 * m_sc) + gu_wt + gu_st + 6.0 * gu_ov
+    dn_wt = rlaws.packets_fp8_hbm_read_us(x, 11_141_120, 2176, aligned_256b=False)
+    dn_st = rlaws.burstdm_hbm_store_us(x, 655_360, 1280, dm_stage_us=2.65)
+    dn_ov = rlaws.main_tdma_dm_contention_us(x, 23.57, dn_wt + dn_st + 1.0).wall_us
+    dn = 2.0 * (23.57 * m_sc) + dn_wt + dn_st + 2.0 * dn_ov
+    ar = (
+        2.0 * rlaws.pcie_hbm_broadcast_us(x, 1_310_720, chips=2)
+        + x.multi_chip_sync_us
+        + x.multi_chip_once_us
+    )
+    rs = rlaws.pcie_hbm_broadcast_us(x, 1_310_720, chips=2) + x.multi_chip_sync_us
+    return q + o + gu + dn + ar + rs + aux
 
 
 def _eval_wide_collective_block(x: Machine, params: Mapping[str, Any]) -> float:
@@ -1222,6 +1349,22 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             float(params["contraction_us"]),
             int(params["interior_passes"]),
         )
+    if law == "contraction_routing":
+        return rlaws.contraction_routing_cost(
+            m,
+            int(params["inp"]),
+            int(params["out"]),
+            int(params["parts"]),
+            int(params["blocks"]),
+            int(params["passes"]),
+            params["routing"],
+        ).total_us
+    if law == "decoder_contraction_block":
+        return _eval_decoder_contraction_block(m, params)
+    if law == "contiguous_dma_ve_chain":
+        return _eval_contiguous_dma_ve_chain(m, params)
+    if law == "fp8_packets_burstdm_overlap_block":
+        return _eval_fp8_packets_overlap_block(m, params)
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -1401,12 +1544,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 49 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 40
+    assert len(spans) == 62 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 44
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 83
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 89
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 
