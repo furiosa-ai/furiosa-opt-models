@@ -218,10 +218,10 @@ def test_proof3_ten_catalog_families_are_plain_rust_and_under_loc_ceiling(
         assert 0 < fn_loc < 40, f"{family} pure LOC {fn_loc} must be compact plain Rust"
 
 
-def test_proof4_furiosa_opt_emit_cli_emits_schema_and_plain_rust() -> None:
-    """Proof 4: furiosa-opt-emit CLI exports the exact closed schema and emits plain ANF Rust."""
+def test_proof4_furiosa_opt_core_cli_emits_schema_and_plain_rust() -> None:
+    """Proof 4: furiosa-opt-core CLI exports the exact closed schema and emits plain ANF Rust."""
     schema_proc = subprocess.run(
-        ["cargo", "run", "-q", "-p", "furiosa-opt-core", "--bin", "furiosa-opt-emit", "--", "--schema"],
+        ["cargo", "run", "-q", "-p", "furiosa-opt-core", "--", "--schema"],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -262,7 +262,7 @@ def test_proof4_furiosa_opt_emit_cli_emits_schema_and_plain_rust() -> None:
         }
     )
     emit_proc = subprocess.run(
-        ["cargo", "run", "-q", "-p", "furiosa-opt-core", "--bin", "furiosa-opt-emit"],
+        ["cargo", "run", "-q", "-p", "furiosa-opt-core"],
         cwd=REPO_ROOT,
         input=payload,
         capture_output=True,

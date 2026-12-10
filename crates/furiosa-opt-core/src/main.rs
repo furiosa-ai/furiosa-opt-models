@@ -47,7 +47,7 @@ fn main() -> ExitCode {
         }
         [path] if !path.starts_with("--") => emit_from(Some(path)),
         _ => {
-            eprintln!("usage: furiosa-opt-emit [--schema | <schedule.json> | -]");
+            eprintln!("usage: furiosa-opt-core [--schema | <schedule.json> | -]");
             ExitCode::from(2)
         }
     }
