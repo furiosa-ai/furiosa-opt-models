@@ -122,11 +122,14 @@ where
             assert!(R::SIZE.is_multiple_of(256));
         }
         if input.blocks() > 0 {
-            #[unroll]
-            for pass in 0..Self::passes::<R>() {
-                let slab = self.load_slab::<R>(device, pass);
-                self.contract_pass(device, &slab, pass, input, output);
-            }
+            let weight = super::rows::grouped::Packed(self.affine.weight.tensor());
+            super::rows::Projection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
+                .contract_prefix::<bf16, _, _, _, _, B>(
+                    device,
+                    *input.value(),
+                    input.with(()),
+                    &mut super::rows::grouped::Output(output),
+                );
         }
         input.interval()
     }

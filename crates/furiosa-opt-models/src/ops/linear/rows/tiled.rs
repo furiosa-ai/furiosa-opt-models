@@ -330,23 +330,31 @@ pub(super) fn trips_into<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, C
     };
     let register = super::fill(device, first);
     contract(device, &register, kept);
+    drop(register);
     pending.store(device, store);
-    rows.to_dm(device, 2.min(end), first);
-    for pair in 0..end / 2 {
-        let block = 2 * pair + 1;
-        let register = super::fill(device, second);
-        contract(device, &register, held);
-        rows.to_dm(device, (block + 2).min(end), second);
-        store(device, kept, place(block - 1));
-        let register = super::fill(device, first);
-        contract(device, &register, kept);
-        rows.to_dm(device, (block + 3).min(end), first);
-        store(device, held, place(block));
-    }
-    if const { Blocks::SIZE % 2 == 0 } {
-        let register = super::fill(device, second);
-        contract(device, &register, held);
-        store(device, kept, place(end - 1));
+    if const { Blocks::SIZE > 1 } {
+        let mut next_register = super::fill(device, second);
+        rows.to_dm(device, 2.min(end), first);
+        for pair in 0..end / 2 {
+            let block = 2 * pair + 1;
+            contract(device, &next_register, held);
+            drop(next_register);
+            rows.to_dm(device, (block + 2).min(end), second);
+            store(device, kept, place(block - 1));
+            let register = super::fill(device, first);
+            contract(device, &register, kept);
+            drop(register);
+            rows.to_dm(device, (block + 3).min(end), first);
+            store(device, held, place(block));
+            next_register = super::fill(device, second);
+        }
+        if const { Blocks::SIZE % 2 == 0 } {
+            contract(device, &next_register, held);
+            drop(next_register);
+            store(device, kept, place(end - 1));
+        } else {
+            drop(next_register);
+        }
     }
     next(device, 0, first);
     next(device, 1, second);

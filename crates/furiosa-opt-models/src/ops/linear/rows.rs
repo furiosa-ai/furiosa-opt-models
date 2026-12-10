@@ -78,6 +78,18 @@ impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out, W>
 pub(crate) trait Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips>;
 
+    fn slab_quarter(
+        &self,
+        device: &mut Device,
+        pass: usize,
+        quarter: usize,
+        dst: &mut Weight<I, O, R, Chips>,
+    ) {
+        if quarter == 0 {
+            *dst = self.slab(device, pass);
+        }
+    }
+
     fn pass<Bias, D, SourceOrder, SinkOrder, S, Store>(
         &self,
         device: &mut Device,
