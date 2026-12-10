@@ -22,13 +22,13 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.pooler.abstract import Pooler
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.worker.gpu.kv_connector import KVConnector
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
     from furiosa_opt_vllm import lora
     from furiosa_opt_vllm.admission import Speculative
     from furiosa_opt_vllm.generation import Collected
     from furiosa_opt_vllm.request import TokenScores
     from furiosa_opt_vllm.selection import Sampling, Speculation
+    from furiosa_opt_vllm.states import CachedRequestState, InputBatch
 
     # The memory vLLM's sleep mode releases, by the tag vLLM names it with.
     Tag: TypeAlias = Literal["weights", "kv_cache"]

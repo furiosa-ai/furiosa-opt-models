@@ -15,12 +15,12 @@ from vllm.config import VllmConfig
 from vllm.config.model import LogprobsMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.outputs import LogprobsLists
-from vllm.v1.sample.sampler import Sampler
 from vllm.v1.watermarking import DualKeyGumbelWatermarker, create_watermarker
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 from furiosa_opt_vllm.replay import Replay
+from furiosa_opt_vllm.sampling import HostSampler
 from furiosa_opt_vllm.selection import Sampling, choose
+from furiosa_opt_vllm.states import CachedRequestState
 
 VOCAB: Final = 32
 WIDTH: Final = 2
@@ -79,9 +79,10 @@ def drawn(
 def unwatermarked(
     requests: Sequence[CachedRequestState], logits: torch.Tensor, mode: LogprobsMode
 ) -> tuple[list[int], LogprobsLists | None]:
-    """The token and logprobs vLLM's sampler draws for each of `requests` without a watermark."""
+    """The token and logprobs the host sampler draws for each of `requests` without a watermark."""
     replay = Replay.of(requests, set(range(len(requests))), masks=False)
-    tokens, logprobs, _ = Sampling(Sampler(logprobs_mode=mode)).sample(
+    by_id = {request.req_id: request for request in requests}
+    tokens, logprobs, _ = Sampling(HostSampler(logprobs_mode=mode), by_id).sample(
         logits.clone(), batch(requests, vocabulary=VOCAB), replay
     )
     return [token for (token,) in tokens], logprobs

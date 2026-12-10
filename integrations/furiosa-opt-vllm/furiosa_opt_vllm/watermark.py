@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, assert_never
 
 import torch
-from vllm.v1.sample.ops.topk_topp_sampler import random_sample
 from vllm.v1.watermarking import DualKeyGumbelWatermarker, Watermarker, create_watermarker
 from vllm.v1.worker.gpu.sample.watermark import repeated_context_mask
 
@@ -14,7 +13,24 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from vllm.config.watermarking import WatermarkConfig
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+
+    from furiosa_opt_vllm.states import CachedRequestState, InputBatch
+
+
+def random_sample(
+    probs: torch.Tensor,
+    generators: Mapping[int, torch.Generator],
+    use_fp64: bool = False,
+) -> torch.Tensor:
+    """Draw one token per row from `probs` via exponential-race Gumbel-max."""
+    dtype = torch.float64 if use_fp64 else torch.float32
+    noise = torch.empty_like(probs, dtype=dtype)
+    if len(generators) != probs.shape[0]:
+        _ = noise.exponential_()
+    for row, generator in generators.items():
+        if 0 <= row < probs.shape[0]:
+            _ = noise[row].exponential_(generator=generator)
+    return probs.to(dtype).div(noise).argmax(dim=-1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +106,7 @@ class Watermark:
                 row
                 for row, req_id in enumerate(batch.req_ids)
                 if (params := requests[req_id].sampling_params) is not None
-                and params.watermarking
+                and params.watermarking is not False
                 and params.temperature != 0
             ],
             dtype=torch.int64,

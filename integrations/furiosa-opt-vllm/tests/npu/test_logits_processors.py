@@ -1,5 +1,5 @@
-"""A custom logits processor of Model Runner V1's interface steers the requests it applies to and
-no other, under Model Runner V1, which serves custom processors."""
+"""A custom logits processor of Model Runner V2's interface steers the requests it applies to and
+no other."""
 
 from __future__ import annotations
 
@@ -13,8 +13,11 @@ from transformers import PreTrainedTokenizerBase
 from typing_extensions import override
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
-from vllm.v1.sample.logits_processor import BatchUpdate, LogitsProcessor
-from vllm.v1.sample.logits_processor.builtin import process_dict_updates
+from vllm.v1.worker.gpu.sample.logits_processor import (
+    LogitsContext,
+    LogitsProcessor,
+    LogitsProcRequestState,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -40,24 +43,27 @@ class TargetToken(LogitsProcessor):
     only that token."""
 
     @override
-    def __init__(self, vllm_config: VllmConfig, device: torch.device, is_pin_memory: bool) -> None:
-        # Batch row -> the token its request generates.
+    def __init__(self, vllm_config: VllmConfig, req_states: LogitsProcRequestState) -> None:
+        del vllm_config, req_states
+        # Request slot -> the token its request generates.
         self.targets: dict[int, int] = {}
 
     @override
-    def is_argmax_invariant(self) -> bool:
-        return False
+    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+        token = target(sampling_params)
+        if token is None:
+            _ = self.targets.pop(req_idx, None)
+            return False
+        self.targets[req_idx] = token
+        return True
 
     @override
-    def update_state(self, batch_update: BatchUpdate | None) -> None:
-        _ = process_dict_updates(self.targets, batch_update, lambda params, _, __: target(params))
-
-    @override
-    def apply(self, logits: torch.Tensor) -> torch.Tensor:
-        for row, token in self.targets.items():
-            kept = logits[row, token].clone()
-            _ = logits[row].fill_(-torch.inf)
-            logits[row, token] = kept
+    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
+        for row, req_idx in enumerate(ctx.expanded_idx_mapping.tolist()):
+            if (token := self.targets.get(int(req_idx))) is not None:
+                kept = logits[row, token].clone()
+                _ = logits[row].fill_(-torch.inf)
+                logits[row, token] = kept
         return logits
 
 
@@ -84,18 +90,16 @@ def banana(tokenizer: PreTrainedTokenizerBase) -> int:
 
 @pytest.fixture(scope="module")
 def llm() -> Generator[LLM]:
-    """An engine under Model Runner V1 with the processor, which vLLM loads at startup."""
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
-        with leased_llm(
-            CHECKPOINT,
-            revision=INVENTORY.revisions[CHECKPOINT],
-            dtype="bfloat16",
-            generation_config="vllm",
-            max_model_len=1024,
-            logits_processors=[TargetToken],
-        ) as llm:
-            yield llm
+    """An engine with the processor, which vLLM loads at startup."""
+    with leased_llm(
+        CHECKPOINT,
+        revision=INVENTORY.revisions[CHECKPOINT],
+        dtype="bfloat16",
+        generation_config="vllm",
+        max_model_len=1024,
+        logits_processors=[TargetToken],
+    ) as llm:
+        yield llm
 
 
 @pytest.fixture(scope="module")

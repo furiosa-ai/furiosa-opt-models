@@ -5,11 +5,11 @@ from typing import TYPE_CHECKING, assert_never
 
 import torch
 from vllm.v1.outputs import LogprobsTensors
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 from furiosa_opt_vllm import generation
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.multimodal import Media
+from furiosa_opt_vllm.states import CachedRequestState
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -29,7 +29,7 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
         raise RuntimeError("startup refuses every configuration that copies cache blocks")
     cached = scheduler.scheduled_cached_reqs
     # Requests vLLM sends in full; Model Runner V2's scheduler sends a resumed one as new.
-    resent = {new.req_id for new in scheduler.scheduled_new_reqs} | cached.resumed_req_ids
+    resent = {new.req_id for new in scheduler.scheduled_new_reqs}
     # A step in flight for a request vLLM resends carries tokens vLLM drops: read it now, so that
     # they extend the request's earlier state and not the tokens vLLM sends.
     if any(req_id in step.tokens.values for step in runner.issued for req_id in resent):
@@ -71,12 +71,8 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
         request.num_computed_tokens = cached.num_computed_tokens[index]
         del request.output_token_ids[cached.num_output_tokens[index] :]
         if (blocks := cached.new_block_ids[index]) is not None:
-            if req_id in cached.resumed_req_ids:
-                request.block_ids = tuple(list(group) for group in blocks)
-                retire(runner, req_id)
-            else:
-                for existing, added in zip(request.block_ids, blocks, strict=True):
-                    existing.extend(added)
+            for existing, added in zip(request.block_ids, blocks, strict=True):
+                existing.extend(added)
     for req_id in scheduled:
         if req_id not in runner.input_batch.req_id_to_index:
             _ = runner.input_batch.add_request(runner.requests[req_id])
@@ -92,7 +88,6 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
         runner.input_batch.update_req_spec_token_ids(
             request, scheduler.scheduled_spec_decode_tokens
         )
-    runner.input_batch.refresh_metadata()
 
 
 def admit(

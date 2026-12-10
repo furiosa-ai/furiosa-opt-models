@@ -150,6 +150,11 @@ class RNGDOffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         # A store that never lands is a later cache miss.
         return False
 
+    @property
+    @override
+    def supports_transfer_polling(self) -> bool:
+        return False
+
     @override
     def on_new_request(self, request: Request) -> None:
         self.scheduler.on_new_request(request)

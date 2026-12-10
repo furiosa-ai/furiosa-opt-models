@@ -23,9 +23,8 @@ from furiosa_opt_vllm.device import read
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
-
     from furiosa_opt_vllm.admission import Draft
+    from furiosa_opt_vllm.states import CachedRequestState, InputBatch
 
 
 @dataclass(frozen=True, slots=True)
