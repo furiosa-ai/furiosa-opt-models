@@ -41,6 +41,7 @@ from furiosa_opt_scheduler.machine import (
     laws,
     redistribute_laws as xdlaws,
     routing_laws as rlaws,
+    sync_laws as slaws,
     tile_laws as tl,
     vpu_laws as vl,
 )
@@ -564,6 +565,27 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 chips=int(params.get("chips", 2)),
             ),
         )
+    if law == "merge_pending_sync_penalty":
+        return eval_interval(
+            m,
+            lambda x: (
+                slaws.merge_pending_sync_penalty_us(
+                    x,
+                    loop_limit=int(params.get("loop_limit", 1)),
+                    has_scatter=bool(params.get("has_scatter", False)),
+                    merge_attempted=bool(params.get("merge_attempted", True)),
+                    extra_dram_reuse=int(params["extra_dram_reuse"])
+                    if "extra_dram_reuse" in params
+                    else None,
+                    extra_page_updates=int(params["extra_page_updates"])
+                    if "extra_page_updates" in params
+                    else None,
+                    extra_reuse_dma_waits=int(params["extra_reuse_dma_waits"])
+                    if "extra_reuse_dma_waits" in params
+                    else None,
+                ).penalty_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -871,6 +893,20 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         return eval_interval(m, lambda x: _eval_stacked_moe_active_window(x, params))
     if law == "w8a8_rowtile_9op_block":
         return eval_interval(m, lambda x: _eval_w8a8_rowtile_9op_block(x, params))
+    if law == "inline_prefix_gather":
+        return eval_interval(
+            m,
+            lambda x: (
+                slaws.inline_prefix_gather_us(
+                    x,
+                    listed_gathers=int(params.get("listed_gathers", 0)),
+                    inline_gathers=int(params.get("inline_gathers", 0)),
+                    entries_per_pe=int(params.get("entries_per_pe", 32)),
+                    critical_path_us=float(params.get("critical_path_us", 0.0)),
+                    aux_base_us=float(params.get("aux_base_us", 0.0)),
+                ).wall_us
+            ),
+        )
     raise AssertionError(f"unknown window law: {law}")
 
 
@@ -1733,6 +1769,32 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
         return _eval_stacked_moe_active_window(m, params)
     if law == "w8a8_rowtile_9op_block":
         return _eval_w8a8_rowtile_9op_block(m, params)
+    if law == "merge_pending_sync_penalty":
+        return slaws.merge_pending_sync_penalty_us(
+            m,
+            loop_limit=int(params.get("loop_limit", 1)),
+            has_scatter=bool(params.get("has_scatter", False)),
+            merge_attempted=bool(params.get("merge_attempted", False)),
+            extra_dram_reuse=int(params["extra_dram_reuse"])
+            if "extra_dram_reuse" in params
+            else None,
+            extra_page_updates=int(params["extra_page_updates"])
+            if "extra_page_updates" in params
+            else None,
+            extra_reuse_dma_waits=int(params["extra_reuse_dma_waits"])
+            if "extra_reuse_dma_waits" in params
+            else None,
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "inline_prefix_gather":
+        return slaws.inline_prefix_gather_us(
+            m,
+            listed_gathers=int(params.get("listed_gathers", 0)),
+            inline_gathers=int(params.get("inline_gathers", 0)),
+            entries_per_pe=int(params.get("entries_per_pe", 32)),
+            critical_path_us=float(params.get("critical_path_us", 0.0)),
+            aux_base_us=float(params.get("aux_base_us", 0.0)),
+        ).wall_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -1912,12 +1974,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 88 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 54
+    assert len(spans) == 95 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 57
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 110
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 116
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

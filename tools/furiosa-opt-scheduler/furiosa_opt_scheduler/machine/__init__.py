@@ -15,6 +15,7 @@ from . import (
     redistribute_laws,
     routing_laws,
     step_laws,
+    sync_laws,
     tile_laws,
     vpu_laws,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "redistribute_laws",
     "routing_laws",
     "step_laws",
+    "sync_laws",
     "tile_laws",
     "vpu_laws",
 ]

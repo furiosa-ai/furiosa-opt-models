@@ -1,4 +1,4 @@
-"""Multi-engine overlap event timeline, m12 contention, and peak SRAM liveness."""
+"""Multi-engine overlap event timeline, DMA/link contention, and peak SRAM liveness."""
 
 from __future__ import annotations
 

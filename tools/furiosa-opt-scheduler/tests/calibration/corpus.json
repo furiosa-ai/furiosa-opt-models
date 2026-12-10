@@ -1138,6 +1138,93 @@
       "span": 18.24,
       "noise": 0.8,
       "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_fanout_512k_b64_cs16_32b",
+      "law": "dm_to_dm_fanout",
+      "params": {
+        "act_bytes": 524288,
+        "blocks": 64,
+        "chunk_spread": 16
+      },
+      "span": 1383.0,
+      "noise": 20.0,
+      "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_fanout_640k_b64_cs32_64b",
+      "law": "dm_to_dm_fanout",
+      "params": {
+        "act_bytes": 655360,
+        "blocks": 64,
+        "chunk_spread": 32
+      },
+      "span": 827.0,
+      "noise": 15.0,
+      "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_fanout_640k_b32_cs32_64b",
+      "law": "dm_to_dm_fanout",
+      "params": {
+        "act_bytes": 655360,
+        "blocks": 32,
+        "chunk_spread": 32
+      },
+      "span": 417.7,
+      "noise": 10.0,
+      "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_fanout_1792k_b16_cs64_128b",
+      "law": "dm_to_dm_fanout",
+      "params": {
+        "act_bytes": 1835008,
+        "blocks": 16,
+        "chunk_spread": 64
+      },
+      "span": 287.5,
+      "noise": 10.0,
+      "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_fanout_1792k_b32_cs64_128b",
+      "law": "dm_to_dm_fanout",
+      "params": {
+        "act_bytes": 1835008,
+        "blocks": 32,
+        "chunk_spread": 64
+      },
+      "span": 606.2,
+      "noise": 15.0,
+      "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_fanout_1792k_b16_cs64_128b_pass2",
+      "law": "dm_to_dm_fanout",
+      "params": {
+        "act_bytes": 1835008,
+        "blocks": 16,
+        "chunk_spread": 64
+      },
+      "span": 301.3,
+      "noise": 10.0,
+      "wait_free": true
+    },
+    {
+      "name": "merge_pending_rolled_scatter_dram_reuse_penalty",
+      "law": "merge_pending_sync_penalty",
+      "params": {
+        "loop_limit": 6,
+        "has_scatter": true,
+        "merge_attempted": true,
+        "extra_dram_reuse": 3,
+        "extra_page_updates": 10,
+        "extra_reuse_dma_waits": 308
+      },
+      "span": 83.0,
+      "noise": 4.0,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -2063,6 +2150,73 @@
       },
       "measured": 688.85,
       "noise": 2.5
+    },
+    {
+      "name": "decoder_1l_m64_w4096_i14336_ring_reduced_1chip",
+      "law": "decoder_contraction_block",
+      "params": {
+        "projections": [
+          [
+            4096,
+            28672,
+            4,
+            64,
+            2,
+            "Ring"
+          ],
+          [
+            14336,
+            4096,
+            16,
+            8,
+            2,
+            "Replicated"
+          ]
+        ],
+        "base_us": 816.4
+      },
+      "measured": 1383.7,
+      "noise": 10.0
+    },
+    {
+      "name": "decoder_1l_m64_w5120_i14336_reduced_blocks_1chip",
+      "law": "decoder_contraction_block",
+      "params": {
+        "projections": [
+          [
+            5120,
+            28672,
+            4,
+            32,
+            8,
+            "Replicated"
+          ],
+          [
+            14336,
+            5120,
+            8,
+            16,
+            4,
+            "Replicated"
+          ]
+        ],
+        "base_us": 1256.2
+      },
+      "measured": 2760.4,
+      "noise": 15.0
+    },
+    {
+      "name": "prefill_4chip_43l_4096row_inline_prefix_gather_saturated",
+      "law": "inline_prefix_gather",
+      "params": {
+        "listed_gathers": 0,
+        "inline_gathers": 7,
+        "entries_per_pe": 32,
+        "critical_path_us": 146473.0,
+        "aux_base_us": 1200.0
+      },
+      "measured": 146479.0,
+      "noise": 50.0
     }
   ],
   "pairs": [
@@ -5502,6 +5656,229 @@
         }
       },
       "noise": 2.5
+    },
+    {
+      "id": "decoder_1l_m64_w4096_i14336_ring_reduced_beats_replicated",
+      "law": "decoder_contraction_block",
+      "win": {
+        "tag": "w4096_i14336_ring_and_b8",
+        "silicon": 1383.7,
+        "params": {
+          "projections": [
+            [
+              4096,
+              28672,
+              4,
+              64,
+              2,
+              "Ring"
+            ],
+            [
+              14336,
+              4096,
+              16,
+              8,
+              2,
+              "Replicated"
+            ]
+          ],
+          "base_us": 816.4
+        }
+      },
+      "lose": {
+        "tag": "w4096_i14336_unconditional_replicated",
+        "silicon": 2861.1,
+        "params": {
+          "projections": [
+            [
+              4096,
+              28672,
+              4,
+              64,
+              2,
+              "Replicated"
+            ],
+            [
+              14336,
+              4096,
+              16,
+              16,
+              1,
+              "Replicated"
+            ]
+          ],
+          "base_us": 816.4
+        }
+      },
+      "noise": 10.0
+    },
+    {
+      "id": "decoder_1l_m64_w5120_i14336_reduced_blocks_beats_wide",
+      "law": "decoder_contraction_block",
+      "win": {
+        "tag": "w5120_i14336_halved_blocks",
+        "silicon": 2760.4,
+        "params": {
+          "projections": [
+            [
+              5120,
+              28672,
+              4,
+              32,
+              8,
+              "Replicated"
+            ],
+            [
+              14336,
+              5120,
+              8,
+              16,
+              4,
+              "Replicated"
+            ]
+          ],
+          "base_us": 1256.2
+        }
+      },
+      "lose": {
+        "tag": "w5120_i14336_full_blocks",
+        "silicon": 3226.2,
+        "params": {
+          "projections": [
+            [
+              5120,
+              28672,
+              4,
+              64,
+              4,
+              "Replicated"
+            ],
+            [
+              14336,
+              5120,
+              8,
+              32,
+              2,
+              "Replicated"
+            ]
+          ],
+          "base_us": 1256.2
+        }
+      },
+      "noise": 15.0
+    },
+    {
+      "id": "contraction_5120x28672_b32_beats_b64_replicated",
+      "law": "contraction_routing",
+      "win": {
+        "tag": "5120x28672_p4_b32_ps8_replicated",
+        "silicon": 940.5,
+        "params": {
+          "inp": 5120,
+          "out": 28672,
+          "parts": 4,
+          "blocks": 32,
+          "passes": 8,
+          "routing": "Replicated"
+        }
+      },
+      "lose": {
+        "tag": "5120x28672_p4_b64_ps4_replicated",
+        "silicon": 1184.9,
+        "params": {
+          "inp": 5120,
+          "out": 28672,
+          "parts": 4,
+          "blocks": 64,
+          "passes": 4,
+          "routing": "Replicated"
+        }
+      },
+      "noise": 10.0
+    },
+    {
+      "id": "contraction_14336x5120_b16_beats_b32_replicated",
+      "law": "contraction_routing",
+      "win": {
+        "tag": "14336x5120_p8_b16_ps4_replicated",
+        "silicon": 570.0,
+        "params": {
+          "inp": 14336,
+          "out": 5120,
+          "parts": 8,
+          "blocks": 16,
+          "passes": 4,
+          "routing": "Replicated"
+        }
+      },
+      "lose": {
+        "tag": "14336x5120_p8_b32_ps2_replicated",
+        "silicon": 790.0,
+        "params": {
+          "inp": 14336,
+          "out": 5120,
+          "parts": 8,
+          "blocks": 32,
+          "passes": 2,
+          "routing": "Replicated"
+        }
+      },
+      "noise": 10.0
+    },
+    {
+      "id": "merge_pending_guarded_beats_rolled_scatter_dram_reuse",
+      "law": "merge_pending_sync_penalty",
+      "win": {
+        "tag": "guarded_limit1_no_scatter_pages742_dr122",
+        "silicon": 32617.0,
+        "params": {
+          "loop_limit": 6,
+          "has_scatter": true,
+          "merge_attempted": false,
+          "base_us": 32617.0
+        }
+      },
+      "lose": {
+        "tag": "merged_into_rolled_scatter_pages752_dr125",
+        "silicon": 32700.0,
+        "params": {
+          "loop_limit": 6,
+          "has_scatter": true,
+          "merge_attempted": true,
+          "extra_dram_reuse": 3,
+          "extra_page_updates": 10,
+          "extra_reuse_dma_waits": 308,
+          "base_us": 32617.0
+        }
+      },
+      "noise": 5.0
+    },
+    {
+      "id": "inline_prefix_gather_beats_listed_on_latency_decode",
+      "law": "inline_prefix_gather",
+      "win": {
+        "tag": "small_inline_prefix_gathers_decode",
+        "silicon": 103289.0,
+        "params": {
+          "listed_gathers": 0,
+          "inline_gathers": 11,
+          "entries_per_pe": 32,
+          "critical_path_us": 0.0,
+          "aux_base_us": 103284.0
+        }
+      },
+      "lose": {
+        "tag": "listed_prefix_gathers_decode",
+        "silicon": 103343.0,
+        "params": {
+          "listed_gathers": 11,
+          "inline_gathers": 0,
+          "entries_per_pe": 32,
+          "critical_path_us": 0.0,
+          "aux_base_us": 103284.0
+        }
+      },
+      "noise": 5.0
     }
   ]
 }

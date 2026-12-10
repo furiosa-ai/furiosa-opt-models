@@ -27,12 +27,25 @@ class MainTdmaContentionCost(NamedTuple):
     stretch_ratio: float
 
 
+def spread_chunk(width: int) -> int:
+    """Return smallest multiple of 16 dividing width into at most 256 slices."""
+    require_nonneg(width - 1)
+    if width % 16 != 0:
+        return max(16, width // 256)
+    chunk = 16
+    while width // chunk > 256 or width % chunk != 0:
+        chunk += 16
+    return chunk
+
+
 def dm_to_dm_fanout_us(m: Machine, act_bytes: int, blocks: int, *, chunk_spread: int = 16) -> float:
-    """Price DM-to-DM Spread->Replicated TDMA fanout (~24.85 GB/s/cluster at chunk=16)."""
+    """Price DM->DM Spread->Replicated TDMA fanout (~24.85 GB/s * min(4, chunk/16) up to 128 B)."""
     require_nonneg(act_bytes, blocks - 1, chunk_spread - 1)
     if act_bytes == 0 or blocks <= 1:
         return 0.0
-    chunk_gain = 1.0 + 0.69 * max(0.0, min(4.0, chunk_spread / 16.0) - 1.0)
+    scale = min(4.0, chunk_spread / 16.0)
+    is_aligned = chunk_spread >= 64 or (chunk_spread & (chunk_spread - 1)) == 0
+    chunk_gain = scale if is_aligned else max(min(1.0, scale), 0.80 * scale)
     gbps = 24.85 * chunk_gain * (m.sram_tdma_tbps / 0.180)
     return (act_bytes * blocks) / (gbps * 1000.0)
 
@@ -65,9 +78,12 @@ def contraction_routing_cost(
     if routing == "Ring" and inp > RING_MAX_IN:
         return ContractionRoutingCost(0.0, float("inf"), 0.0, float("inf"), False)
     act_b, wt_b = rows * inp * dtype_bytes, inp * out * dtype_bytes
-    chunk, cs = max(1, inp // parts), max(16, inp // 256)
+    chunk, cs = max(1, inp // parts), spread_chunk(inp)
+    active_sl = min(256, parts * blocks)
     wt_us = gather(m, wt_b)
-    mac_us = (rows * inp * out) / (m.macs_per_pe_us * m.engines) + passes * m.tu_start_us
+    mac_us = (rows * inp * out) / (
+        m.macs_per_pe_us * m.engines * (active_sl / 256.0)
+    ) + passes * m.tu_start_us
     k_red = (
         0.0
         if parts <= 1
@@ -85,8 +101,10 @@ def contraction_routing_cost(
     fan_us = (
         dm_to_dm_fanout_us(m, act_b, blocks, chunk_spread=cs) if routing == "Replicated" else 0.0
     )
-    in_ratio = max(1.0, inp / 4096.0)
-    pass_us = (passes - 1) * (5.0 if in_ratio <= 1.0 else 20.0 * in_ratio) * (m.sync_us / 0.75)
+    half_pass_us = 22.0 * passes * max(0.0, 1.0 - active_sl / 256.0)
+    pass_us = ((passes - 1) * 5.0 if inp <= RING_MAX_IN else (passes - 1) * 20.0 + half_pass_us) * (
+        m.sync_us / 0.75
+    )
     comp = max(wt_us, mac_us) + k_red + pass_us
     return ContractionRoutingCost(fan_us, 0.0, comp, fan_us + comp, True)
 
