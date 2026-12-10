@@ -45,11 +45,9 @@ fn main() -> ExitCode {
             println!("{}", schema_json());
             ExitCode::SUCCESS
         }
-        [cmd] if cmd == "schedule-rust" => emit_from(None),
-        [cmd, path] if cmd == "schedule-rust" => emit_from(Some(path)),
         [path] if !path.starts_with("--") => emit_from(Some(path)),
         _ => {
-            eprintln!("usage: furiosa-opt-core [--schema | [schedule-rust] [<schedule.json> | -]]");
+            eprintln!("usage: furiosa-opt-core [--schema | <schedule.json> | -]");
             ExitCode::from(2)
         }
     }
