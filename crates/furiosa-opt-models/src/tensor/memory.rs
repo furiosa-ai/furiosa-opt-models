@@ -10,13 +10,17 @@
 //!   reloaded. That backend owns the retention and lifecycle policy; [`Memory`] itself supplies
 //!   neither and does not change ordinary eager loading.
 
-use furiosa_opt_std::prelude::{HbmTensor, M, MaterializableScalar, Scalar};
+use furiosa_opt_std::prelude::{DeviceSend, HbmTensor, M, MaterializableScalar, Scalar};
 use furiosa_opt_std::runtime::HbmBuffer as Buffer;
 pub use safetensors::Dtype;
 use std::io;
 use std::ops::RangeBounds;
 
 pub mod residency;
+
+/// Marks a leaf operation whose output remains in device data memory rather than HBM.
+#[derive(Clone, Copy, Debug, DeviceSend)]
+pub struct Dm<T>(pub T);
 
 /// Where every leaf of a tree lives.
 pub trait Memory {

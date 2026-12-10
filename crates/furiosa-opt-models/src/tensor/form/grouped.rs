@@ -39,14 +39,48 @@ pub type Layout<In, Out, Tile = DefaultTile> = m![
     In % ({ Symbol<Chunk<In, Out, Tile>> })
 ];
 
-/// E4M3 coefficients grouped as [`Block`] outputs by one K group, with 8x4 fetch packets contiguous.
+/// Output rows grouped per FP8 packet block: [`Block`] by default, doubled while a block's bytes
+/// stay off a 256-byte HBM burst boundary and the slice outputs divide it.
+#[derive(Clone, Debug)]
+pub struct PacketBlock<In, Out, Tile = DefaultTile>(PhantomData<(In, Out, Tile)>);
+
+impl<In: AxisName, Out: AxisName, Tile: AxisName> AxisName for PacketBlock<In, Out, Tile> {
+    const NAME: Ident = Ident::new("PacketBlock");
+    const SIZE: usize = {
+        let cfg = crate::specialize::contraction::RowConfig::new(In::SIZE, Out::SIZE, Tile::SIZE);
+        let chunk = In::SIZE / cfg.parts;
+        let slice_out = cfg.outputs(Tile::SIZE);
+        let mut block = Block::<In, Out, Tile>::SIZE;
+        while !(block * chunk).is_multiple_of(256) && slice_out.is_multiple_of(block * 2) {
+            block *= 2;
+        }
+        block
+    };
+}
+
+/// Innermost K elements per contiguous E4M3 fetch packet: 8 for native W8A8 when `Chunk % 8 == 0`,
+/// else 4 for W8A16 table lookup.
+#[derive(Clone, Debug)]
+pub struct PacketK<In, Out, Tile = DefaultTile>(PhantomData<(In, Out, Tile)>);
+
+impl<In: AxisName, Out: AxisName, Tile: AxisName> AxisName for PacketK<In, Out, Tile> {
+    const NAME: Ident = Ident::new("PacketK");
+    const SIZE: usize = if Chunk::<In, Out, Tile>::SIZE.is_multiple_of(8) {
+        8
+    } else {
+        4
+    };
+}
+
+/// E4M3 coefficients grouped by 256-byte-aligned output block and K group, with fetch packets
+/// contiguous.
 pub type Packets<In, Out, Tile = DefaultTile> = m![
-    Out / ({ Symbol<Block<In, Out, Tile>> }),
+    Out / ({ Symbol<PacketBlock<In, Out, Tile>> }),
     In / ({ Symbol<Chunk<In, Out, Tile>> }),
-    Out % ({ Symbol<Block<In, Out, Tile>> }) / 8,
-    In % ({ Symbol<Chunk<In, Out, Tile>> }) / 4,
+    Out % ({ Symbol<PacketBlock<In, Out, Tile>> }) / 8,
+    In % ({ Symbol<Chunk<In, Out, Tile>> }) / ({ Symbol<PacketK<In, Out, Tile>> }),
     Out % 8,
-    In % 4
+    In % ({ Symbol<PacketK<In, Out, Tile>> })
 ];
 
 /// Features of one K group in the packed `Tile`-row projection's weight.
@@ -250,16 +284,19 @@ fn pack_tile<In: AxisName, Out: AxisName, Chips: M, Tile: AxisName>(
     HostTensor::from_vec(dst)
 }
 
-/// Repack `[Out, In]` E4M3 coefficients into [`Packets`] across output blocks of height [`Block`].
+/// Repack `[Out, In]` E4M3 coefficients into [`Packets`] across output blocks of height
+/// [`PacketBlock`].
 pub fn pack_packets<In: AxisName, Out: AxisName, Chips: M, Tile: AxisName>(
     host: HostTensor<f8e4m3, m![{ Chips }, { m![Out, In] }]>,
 ) -> HostTensor<f8e4m3, m![{ Chips }, { Packets<In, Out, Tile> }]> {
-    let block = Block::<In, Out, Tile>::SIZE;
+    let block = PacketBlock::<In, Out, Tile>::SIZE;
     let chunk = Chunk::<In, Out, Tile>::SIZE;
+    let pk = PacketK::<In, Out, Tile>::SIZE;
     let parts = In::SIZE / chunk;
     let out_blocks = Out::SIZE / block;
     let out_eights = block / 8;
-    let quads = chunk / 4;
+    let k_packets = chunk / pk;
+    let pkt_elems = 8 * pk;
     let src = host.into_vec();
     let total = src.len();
     let mut dst = vec![f8e4m3::from_f32(0.0); total];
@@ -275,12 +312,13 @@ pub fn pack_packets<In: AxisName, Out: AxisName, Chips: M, Tile: AxisName>(
                 let dst_part = &mut blk[part * block * chunk..][..block * chunk];
                 let part_off = part * chunk;
                 for o8 in 0..out_eights {
-                    for q in 0..quads {
-                        let dst_pkt = &mut dst_part[(o8 * quads + q) * 32..][..32];
-                        let k_off = part_off + q * 4;
+                    for q in 0..k_packets {
+                        let dst_pkt =
+                            &mut dst_part[(o8 * k_packets + q) * pkt_elems..][..pkt_elems];
+                        let k_off = part_off + q * pk;
                         for r in 0..8 {
                             let s = src_base + (o8 * 8 + r) * In::SIZE + k_off;
-                            dst_pkt[r * 4..][..4].copy_from_slice(&src[s..s + 4]);
+                            dst_pkt[r * pk..][..pk].copy_from_slice(&src[s..s + pk]);
                         }
                     }
                 }
