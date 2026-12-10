@@ -31,12 +31,12 @@ impl<L, P: Placement> RowParallel<L, P> {
     }
 }
 
-impl<I, O, L, P: Placement, Env: Copy> Module<I, Env, &mut ()> for RowParallel<L, P>
+impl<I, O, Y, L, P: Placement, Env: Copy> Module<I, Env, &mut ()> for RowParallel<L, P>
 where
     L: for<'s> Module<I, Env, &'s mut (), Output = O>,
-    AllReduce<P>: for<'s> Module<O, Env, &'s mut (), Output = O>,
+    AllReduce<P>: for<'s> Module<O, Env, &'s mut (), Output = Y>,
 {
-    type Output = O;
+    type Output = Y;
 
     fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Self::Output {
         let partial = self.operation.forward(&mut *device, env, &mut (), input);

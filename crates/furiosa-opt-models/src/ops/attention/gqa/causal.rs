@@ -1,14 +1,19 @@
 //! Causal grouped-query attention over contiguous prompt panels.
 
 use crate::Op;
+use crate::load::Load;
 use crate::ops::attention::full::paged::chunks::Cache as Panel;
 use crate::ops::attention::gqa::shard::{Local, Partial, Partition};
 use crate::ops::index::panels::Count;
 use crate::tensor::axis::Rows;
 use crate::tensor::cache::KeyValue;
 use crate::tensor::live::BlockPrefix;
+use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
+
+/// Additive mask for the diagonal key panel.
+pub type DiagonalMask<Placement, Query> = HbmTensor<f32, Placement, Mask<Query>>;
 
 /// Query or attention output in token, local KV head, query group and channel order.
 type QueryRows<Placement, Query, LocalKv, Groups, Head> =
@@ -67,6 +72,10 @@ impl<
 
     const SHARDS: usize = {
         assert!(Panel::SIZE == 4 * 32);
+        assert!(Panel::SIZE.is_multiple_of(Tile::SIZE));
+        assert!(Query::SIZE > 0 && Query::SIZE.is_multiple_of(Panel::SIZE));
+        assert!(LocalKv::SIZE > 0 && LocalKv::SIZE * 32 * 4 <= 256);
+        assert!(Groups::SIZE > 0 && Head::SIZE > 0);
         4
     };
     const DIVISOR: f32 = {
@@ -79,9 +88,7 @@ impl<
 
 /// Scaled dot-product attention for post-normalization, post-rotary Q/K and projected V.
 /// Each panel uses `attend_precise` with FP32 logits, softmax statistics, and partial sums.
-/// The value contraction uses BF16 weights plus a second BF16 contraction for their rounding residual.
-/// The projected K/V panels are contiguous and initialized through the padded final block.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Load, Residency)]
 pub struct Causal<
     Placement: M,
     Query: AxisName,
@@ -89,9 +96,32 @@ pub struct Causal<
     Groups: AxisName,
     Head: AxisName,
     const SCALE: usize,
-> {
-    diagonal: HbmTensor<f32, Placement, Mask<Query>>,
-    geometry: PhantomData<(LocalKv, Groups, Head)>,
+>(PhantomData<fn() -> (Placement, Query, LocalKv, Groups, Head)>);
+
+impl<
+    Placement: M,
+    Query: AxisName,
+    LocalKv: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    const SCALE: usize,
+> Default for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
+{
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// Build the common additive mask for the diagonal key panel.
+pub fn diagonal_mask<Query: AxisName>() -> HostTensor<f32, Mask<Query>> {
+    let bias = (0..Panel::SIZE * Panel::SIZE).map(|at| {
+        if at % Panel::SIZE <= at / Panel::SIZE {
+            0.0
+        } else {
+            f32::NEG_INFINITY
+        }
+    });
+    HostTensor::from_vec(bias)
 }
 
 impl<
@@ -105,31 +135,16 @@ impl<
 {
     /// Build the common additive mask for the diagonal key panel.
     pub fn mask() -> HostTensor<f32, Mask<Query>> {
-        let bias = (0..Panel::SIZE * Panel::SIZE).map(|at| {
-            if at % Panel::SIZE <= at / Panel::SIZE {
-                0.0
-            } else {
-                f32::NEG_INFINITY
-            }
-        });
-        HostTensor::from_vec(bias)
-    }
-
-    /// Bind the diagonal mask prepared during encoder placement.
-    pub fn new(diagonal: HbmTensor<f32, Placement, Mask<Query>>) -> Self {
-        Self {
-            diagonal,
-            geometry: PhantomData,
-        }
+        diagonal_mask::<Query>()
     }
 
     fn load_bias(
-        &self,
         device: &mut Device,
+        diagonal: &DiagonalMask<Placement, Query>,
         tile: usize,
         bias: &mut DmBias<Placement, Query, LocalKv, Groups>,
     ) {
-        self.diagonal
+        diagonal
             .view()
             .tile::<m![MaskTiles], 1, m![MaskTiles = 1 # MaskTiles, Query % Tile, Panel]>(tile)
             .to_dm_view(&mut device.tdma, bias.view_mut());
@@ -183,51 +198,33 @@ impl<
                 );
         }
     }
-}
 
-type Qkv<'a, Placement, Query, LocalKv, Groups, Head> = (
-    &'a QueryRows<Placement, Query, LocalKv, Groups, Head>,
-    &'a KvRows<Placement, Query, LocalKv, Head>,
-    &'a KvRows<Placement, Query, LocalKv, Head>,
-);
-
-impl<
-    'a,
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-> Op<&BlockPrefix<Qkv<'a, Placement, Query, LocalKv, Groups, Head>, Query, Panel>>
-    for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    type Output = QueryRows<Placement, Query, LocalKv, Groups, Head>;
-
-    fn forward(
-        &self,
+    fn attend(
         device: &mut Device,
-        work: &BlockPrefix<Qkv<'a, Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
-    ) -> Self::Output {
-        let &(query, key, value) = work.value();
-        let mut output = Self::Output::new();
-        const { assert!(Panel::SIZE.is_multiple_of(Tile::SIZE)) };
+        query: HbmTensorView<'_, bf16, Placement, m![Query, LocalKv, Groups, Head]>,
+        key: &KvRows<Placement, Query, LocalKv, Head>,
+        value: &KvRows<Placement, Query, LocalKv, Head>,
+        mask: &DiagonalMask<Placement, Query>,
+        work: &BlockPrefix<(), Query, Panel>,
+    ) -> QueryRows<Placement, Query, LocalKv, Groups, Head> {
+        let mut output = QueryRows::<Placement, Query, LocalKv, Groups, Head>::new();
+        let mut zero_bias = DmBias::<Placement, Query, LocalKv, Groups>::new();
+        zero_bias.view_mut().memset(0.0, &mut device.sub);
         for tile in 0..work.interval().count::<Tile>() {
             let diagonal = tile / MaskTiles::SIZE;
             let queries: DmQuery<Placement, Query, LocalKv, Groups, Head> = query
-                .view()
                 .tile::<QueryTiles<Query>, 1, QueryTile<Query, LocalKv, Groups, Head>>(tile)
                 .to_dm(&mut device.tdma);
             let window = |device: &mut Device, panel| {
                 let mut kv = DmKv::new();
-                let mut bias = DmBias::new();
                 Self::load_panel(device, (key, value), panel, &mut kv);
                 if panel == diagonal {
-                    self.load_bias(device, tile % MaskTiles::SIZE, &mut bias);
+                    let mut bias = DmBias::new();
+                    Self::load_bias(device, mask, tile % MaskTiles::SIZE, &mut bias);
+                    Self::attend_window(device, &queries, &kv, &bias)
                 } else {
-                    bias.view_mut().memset(0.0, &mut device.sub);
+                    Self::attend_window(device, &queries, &kv, &zero_bias)
                 }
-                Self::attend_window(device, &queries, &kv, &bias)
             };
             Self::windows(device, diagonal, window).view().to_hbm_view(
                 &mut device.tdma,
@@ -237,6 +234,97 @@ impl<
             );
         }
         output
+    }
+}
+
+impl<
+    'a,
+    'm,
+    Placement: M,
+    Query: AxisName,
+    LocalKv: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    const SCALE: usize,
+>
+    Op<(
+        &'a BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
+        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'m DiagonalMask<Placement, Query>,
+    )> for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
+{
+    type Output = BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, key, value, mask): (
+            &'a BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
+            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'m DiagonalMask<Placement, Query>,
+        ),
+    ) -> Self::Output {
+        query.with(Self::attend(
+            device,
+            query.value().view(),
+            key.value(),
+            value.value(),
+            mask,
+            &query.with(()),
+        ))
+    }
+}
+
+impl<
+    'a,
+    'm,
+    Placement: M,
+    Query: AxisName,
+    QHeads: AxisName,
+    LocalKv: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    const SCALE: usize,
+>
+    Op<(
+        &'a BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
+        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'m DiagonalMask<Placement, Query>,
+    )> for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
+{
+    type Output = BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, key, value, mask): (
+            &'a BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
+            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'m DiagonalMask<Placement, Query>,
+        ),
+    ) -> Self::Output {
+        const { assert!(QHeads::SIZE == LocalKv::SIZE * Groups::SIZE) };
+        // SAFETY: QHeads splits into contiguous (LocalKv, Groups) pairs per token.
+        let grouped = unsafe {
+            query
+                .value()
+                .view()
+                .reshape::<Placement, m![Query, LocalKv, Groups, Head]>()
+        };
+        let attended = Self::attend(
+            device,
+            grouped,
+            key.value(),
+            value.value(),
+            mask,
+            &query.with(()),
+        );
+        // SAFETY: inverse of the head grouping above.
+        query.with(unsafe { attended.reshape() })
     }
 }
 
@@ -256,24 +344,41 @@ mod tests {
     #[device(chip = 1)]
     fn attend(
         device: &mut Device,
-        attention: &Attention,
+        mask: &DiagonalMask<Chip, Capacity>,
         queries: &Queries,
         keys: &Keys,
         values: &Keys,
         count: &Value<Chip>,
     ) -> Queries {
-        let work = BlockPrefix::read(count);
-        attention.forward(device, &work.with((queries, keys, values)))
+        let work = BlockPrefix::<(), Capacity, Panel>::read(count);
+        // SAFETY: read-only aliases pass the three operands under the same runtime prefix.
+        let (q, k, v): (
+            BlockPrefix<Queries, Capacity, Panel>,
+            BlockPrefix<Keys, Capacity, Panel>,
+            BlockPrefix<Keys, Capacity, Panel>,
+        ) = unsafe {
+            (
+                work.with(queries.view().alias()),
+                work.with(keys.view().alias()),
+                work.with(values.view().alias()),
+            )
+        };
+        Attention::default()
+            .forward(device, (&q, &k, &v, mask))
+            .into_value()
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn agrees_with_causal_softmax_across_key_panels() {
         const VALID: usize = 141;
-        let key = |row: usize, head: usize| {
+        let query = |row: usize, head: usize, group: usize, dim: usize| {
+            ((row * 5 + head * 11 + group * 7 + dim * 3) % 29) as f32 / 32.0 - 0.4375
+        };
+        let key = |row: usize, head: usize, dim: usize| {
             if row >= VALID {
                 2.0
             } else {
-                ((row * 7 + head * 3) % 23) as f32 / 32.0 - 0.375
+                ((row * 7 + head * 3 + dim * 5) % 23) as f32 / 32.0 - 0.375
             }
         };
         let value = |row: usize, head: usize, dim: usize| {
@@ -283,81 +388,123 @@ mod tests {
                 ((row * 13 + head * 7 + dim * 3) % 31) as f32 / 32.0
             }
         };
-        let query = |group: usize| (group as f32 + 1.0) / 16.0;
 
         let mut device = crate::tests::open(attend.topology());
         let mask = Attention::mask().to_hbm(&mut device.pdma).await.unwrap();
-        let attention = Attention::new(mask);
-        let queries = HostTensor::<bf16, m![Capacity, KvHeads, Groups, Head]>::from_vec(
-            (0..Capacity::SIZE * KvHeads::SIZE * Groups::SIZE * Head::SIZE)
-                .map(|at| bf16::from_f32(query(at / Head::SIZE % Groups::SIZE))),
-        )
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let keys_or_values = |sample: &dyn Fn(usize, usize, usize) -> f32| {
-            HostTensor::<bf16, m![Capacity, KvHeads, Head]>::from_vec(
-                (0..Capacity::SIZE * KvHeads::SIZE * Head::SIZE).map(|at| {
-                    bf16::from_f32(sample(
-                        at / (Head::SIZE * KvHeads::SIZE),
-                        at / Head::SIZE % KvHeads::SIZE,
-                        at % Head::SIZE,
-                    ))
+        let make_queries = |poison_second: bool| {
+            HostTensor::<bf16, m![Capacity, KvHeads, Groups, Head]>::from_vec(
+                (0..Capacity::SIZE * KvHeads::SIZE * Groups::SIZE * Head::SIZE).map(|at| {
+                    let row = at / (KvHeads::SIZE * Groups::SIZE * Head::SIZE);
+                    if poison_second && row >= Panel::SIZE {
+                        bf16::from_f32(f32::NAN)
+                    } else {
+                        let head = at / (Groups::SIZE * Head::SIZE) % KvHeads::SIZE;
+                        let group = at / Head::SIZE % Groups::SIZE;
+                        let dim = at % Head::SIZE;
+                        bf16::from_f32(query(row, head, group, dim))
+                    }
                 }),
             )
         };
-        let keys = keys_or_values(&|row, head, _| key(row, head))
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let values = keys_or_values(&value)
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let count = HostTensor::<i32, m![1]>::from_vec(vec![2])
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let actual = launch(
-            attend,
-            (&mut device, &attention, &queries, &keys, &values, &count),
-        )
-        .await
-        .unwrap()
-        .to_host::<m![Capacity, KvHeads, Groups, Head]>(&mut device.pdma)
-        .await
-        .unwrap()
-        .into_vec();
+        let make_kv = |sample: &dyn Fn(usize, usize, usize) -> f32, poison_second: bool| {
+            HostTensor::<bf16, m![Capacity, KvHeads, Head]>::from_vec(
+                (0..Capacity::SIZE * KvHeads::SIZE * Head::SIZE).map(|at| {
+                    let row = at / (Head::SIZE * KvHeads::SIZE);
+                    if poison_second && row >= Panel::SIZE {
+                        bf16::from_f32(f32::NAN)
+                    } else {
+                        bf16::from_f32(sample(
+                            row,
+                            at / Head::SIZE % KvHeads::SIZE,
+                            at % Head::SIZE,
+                        ))
+                    }
+                }),
+            )
+        };
 
         let scale = f64::from(f32::from_bits(SCALE as u32));
-        for row in [0, 63, 64, 127, 128, VALID - 1] {
-            for head in 0..KvHeads::SIZE {
-                for group in 0..Groups::SIZE {
-                    let weights: Vec<_> = (0..=row)
-                        .map(|at| {
-                            (f64::from(query(group) * key(at, head)) * Head::SIZE as f64 * scale)
-                                .exp()
-                        })
-                        .collect();
-                    let total: f64 = weights.iter().sum();
-                    for dim in 0..Head::SIZE {
-                        let want = weights
-                            .iter()
-                            .enumerate()
-                            .map(|(at, weight)| weight * f64::from(value(at, head, dim)))
-                            .sum::<f64>()
-                            / total;
-                        let index = ((row * KvHeads::SIZE + head) * Groups::SIZE + group)
-                            * Head::SIZE
-                            + dim;
-                        let got = f64::from(actual[index].to_f32());
-                        assert!(
-                            (got - want).abs() <= 1.0 / 128.0,
-                            "row {row}, head {head}, group {group}, feature {dim}: {got:?} != {want:?}"
-                        );
+        let check = |actual: &[bf16], rows: &[usize]| {
+            for &row in rows {
+                for head in 0..KvHeads::SIZE {
+                    for group in 0..Groups::SIZE {
+                        let logits: Vec<f64> = (0..=row)
+                            .map(|at| {
+                                (0..Head::SIZE)
+                                    .map(|dim| {
+                                        f64::from(
+                                            bf16::from_f32(query(row, head, group, dim)).to_f32(),
+                                        ) * f64::from(bf16::from_f32(key(at, head, dim)).to_f32())
+                                    })
+                                    .sum::<f64>()
+                                    * scale
+                            })
+                            .collect();
+                        let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let weights: Vec<_> = logits.iter().map(|&x| (x - max).exp()).collect();
+                        let total: f64 = weights.iter().sum();
+                        for dim in 0..Head::SIZE {
+                            let want = weights
+                                .iter()
+                                .enumerate()
+                                .map(|(at, weight)| {
+                                    weight
+                                        * f64::from(bf16::from_f32(value(at, head, dim)).to_f32())
+                                })
+                                .sum::<f64>()
+                                / total;
+                            let index = ((row * KvHeads::SIZE + head) * Groups::SIZE + group)
+                                * Head::SIZE
+                                + dim;
+                            let got = f64::from(actual[index].to_f32());
+                            assert!(
+                                got.is_finite() && (got - want).abs() <= 1.0 / 128.0,
+                                "row {row}, head {head}, group {group}, feature {dim}: {got:?} != {want:?}"
+                            );
+                        }
                     }
                 }
             }
-        }
+        };
+
+        // Two panels: exercises both off-diagonal zero_bias and diagonal causal mask.
+        let queries = make_queries(false).to_hbm(&mut device.pdma).await.unwrap();
+        let keys = make_kv(&key, false).to_hbm(&mut device.pdma).await.unwrap();
+        let values = make_kv(&value, false)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let two = HostTensor::<i32, m![1]>::from_vec(vec![2])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let actual = launch(attend, (&mut device, &mask, &queries, &keys, &values, &two))
+            .await
+            .unwrap()
+            .to_host::<m![Capacity, KvHeads, Groups, Head]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        check(&actual, &[0, 63, 64, 127, 128, VALID - 1]);
+
+        // Single panel: NaN poison in unvisited panel 1 must not contaminate panel 0.
+        let queries = make_queries(true).to_hbm(&mut device.pdma).await.unwrap();
+        let keys = make_kv(&key, true).to_hbm(&mut device.pdma).await.unwrap();
+        let values = make_kv(&value, true)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let one = HostTensor::<i32, m![1]>::from_vec(vec![1])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let actual = launch(attend, (&mut device, &mask, &queries, &keys, &values, &one))
+            .await
+            .unwrap()
+            .to_host::<m![Capacity, KvHeads, Groups, Head]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        check(&actual, &[0, 63, 64, 127]);
     }
 }

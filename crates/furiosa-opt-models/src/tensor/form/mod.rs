@@ -623,3 +623,9 @@ impl<S: M, Chips: M> Clone for Weight<S, Chips> {
         Self::new(unsafe { self.tensor.view().alias() })
     }
 }
+
+impl<S: M, Chips: M, T> Clone for Weight<S, Chips, &T> {
+    fn clone(&self) -> Self {
+        Self::new(self.tensor)
+    }
+}

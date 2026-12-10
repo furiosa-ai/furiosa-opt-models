@@ -5,7 +5,7 @@ use super::{
     self as text,
     launch::{ChunkRows, KeyPanel, Tokens},
 };
-use crate::tensor::memory::alias;
+use crate::tensor::{mapping::Packet, memory::alias};
 use furiosa_opt_std::prelude::*;
 use std::io;
 
@@ -14,8 +14,9 @@ pub struct Prepared {
     rows: usize,
 }
 
-const IDS: usize = 8 * size_of::<i32>();
-const BYTES: usize = IDS + ChunkRows::SIZE * size_of::<i32>();
+const WORD: usize = size_of::<i32>();
+const IDS: usize = Packet::<i32>::SIZE * WORD;
+const BYTES: usize = IDS + ChunkRows::SIZE * WORD;
 
 impl Prepared {
     /// The fixed allocation for prompt metadata, including padding for a full panel.
@@ -33,9 +34,9 @@ impl Prepared {
         }
         let mut image = vec![0; Self::IMAGE_BYTES];
         let blocks = rows.div_ceil(KeyPanel::SIZE) as i32;
-        image[..4].copy_from_slice(&blocks.to_le_bytes());
+        image[..WORD].copy_from_slice(&blocks.to_le_bytes());
         for (row, &id) in tokens.iter().enumerate() {
-            image[IDS + row * 4..IDS + (row + 1) * 4].copy_from_slice(&id.to_le_bytes());
+            image[IDS + row * WORD..IDS + (row + 1) * WORD].copy_from_slice(&id.to_le_bytes());
         }
         Ok(Self { image, rows })
     }
@@ -48,7 +49,7 @@ impl Prepared {
     /// Bind the launch operands after uploading this prompt's image.
     pub fn bind(self, storage: &HbmBuffer) -> io::Result<(usize, Tokens)> {
         let tokens = Tokens {
-            blocks: alias(storage, 0..4)?,
+            blocks: alias(storage, 0..WORD)?,
             ids: alias(storage, IDS..Self::IMAGE_BYTES)?,
         };
         Ok((self.rows, tokens))
@@ -71,8 +72,9 @@ mod tests {
         for (rows, panels) in [(1, 1), (128, 1), (129, 2), (DEFAULT_MAX_TEXT, 16)] {
             let tokens: Vec<i32> = (1..=rows as i32).collect();
             let prompt = Prepared::new(&tokens, DEFAULT_MAX_TEXT).unwrap();
-            let word =
-                |offset| i32::from_le_bytes(prompt.image()[offset..offset + 4].try_into().unwrap());
+            let word = |offset| {
+                i32::from_le_bytes(prompt.image()[offset..offset + WORD].try_into().unwrap())
+            };
 
             assert_eq!(word(0), panels);
             for (row, expected) in tokens
@@ -81,7 +83,7 @@ mod tests {
                 .chain(std::iter::repeat_n(0, DEFAULT_MAX_TEXT - rows))
                 .enumerate()
             {
-                assert_eq!(word(IDS + row * 4), expected);
+                assert_eq!(word(IDS + row * WORD), expected);
             }
         }
     }
