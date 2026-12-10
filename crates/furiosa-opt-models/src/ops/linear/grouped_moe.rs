@@ -1,15 +1,25 @@
-//! Bucket-free grouped mixture-of-experts combinator parameterized by schedule algebra.
+//! Bucket-free grouped mixture-of-experts combinator over [`Module`], [`Mapping`], and [`Method`].
 
 use crate::Module;
 use crate::load::Load;
-use crate::schedule::algebra::{
-    Engine, Mapping, MemoryLevel, Method, Quantization, SequenceMapping, Transfer, is_legal_convert,
-};
+use crate::schedule::algebra::{Context, Mapping, Transfer};
 use crate::tensor::memory::residency::Residency;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 /// Row threshold at or below which direct DM group-2 execution beats histogram compaction.
 pub const DIRECT_SMALL_MAX_ROWS: u16 = 8;
+
+/// Five-level DM hardware placement for grouped MoE expert tiles across `Chips`.
+pub struct MoeGroupMap<Rows, Width, Chips = m![1]>(PhantomData<(Rows, Width, Chips)>);
+
+impl<Rows: AxisName, Width: AxisName, Chips: M> Mapping for MoeGroupMap<Rows, Width, Chips> {
+    type Sequence = m![Rows];
+    type Chip = Chips;
+    type Cluster = m![2];
+    type Slice = m![256];
+    type InSlice = m![Width / 256];
+}
 
 const _: () = {
     assert!(!is_direct_small(0));
@@ -18,23 +28,9 @@ const _: () = {
     assert!(!is_direct_small(DIRECT_SMALL_MAX_ROWS + 1));
     assert!(expert_group(DIRECT_SMALL_MAX_ROWS) == 2);
     assert!(expert_group(DIRECT_SMALL_MAX_ROWS + 1) == 8);
-    assert!(mapping(1, 1).is_legal());
-    assert!(mapping(DIRECT_SMALL_MAX_ROWS, 1).is_legal());
-    assert!(mapping(DIRECT_SMALL_MAX_ROWS + 1, 4).is_legal());
-    assert!(!mapping(DIRECT_SMALL_MAX_ROWS, 0).is_legal());
-    assert!(matches!(method(Quantization::Bf16).engine, Engine::Main));
+    assert!(matches!(context(), Context::Main));
     assert!(matches!(exchange_transfer(1), Transfer::Noop));
     assert!(matches!(exchange_transfer(4), Transfer::Pdma));
-    assert!(is_legal_convert(
-        mapping(8, 1),
-        mapping(8, 1),
-        exchange_transfer(1)
-    ));
-    assert!(is_legal_convert(
-        mapping(64, 1),
-        mapping(64, 4),
-        exchange_transfer(4)
-    ));
 };
 
 /// Sparse-expert combinator composing routing, local experts, and an optional shared branch.
@@ -125,43 +121,9 @@ pub const fn expert_group(live_rows: u16) -> u8 {
     if is_direct_small(live_rows) { 2 } else { 8 }
 }
 
-/// Returns the DM hardware mapping for `live_rows` across `chips`.
-pub const fn mapping(live_rows: u16, chips: u8) -> Mapping {
-    let (sequence, sram_pages) = if is_direct_small(live_rows) {
-        let tile_rows = if live_rows > 1 { live_rows } else { 1 };
-        (
-            SequenceMapping {
-                tile_rows,
-                depth: 1,
-            },
-            6,
-        )
-    } else {
-        (
-            SequenceMapping {
-                tile_rows: 256,
-                depth: 2,
-            },
-            10,
-        )
-    };
-    Mapping {
-        memory: MemoryLevel::Dm,
-        chip: chips,
-        cluster: Mapping::MAX_CLUSTER,
-        pe: Mapping::MAX_PE,
-        slice_factor: Mapping::MAX_SLICE_FACTOR,
-        sequence,
-        sram_pages,
-    }
-}
-
-/// Returns the main-engine execution method for `quantization`.
-pub const fn method(quantization: Quantization) -> Method {
-    Method {
-        engine: Engine::Main,
-        quantization,
-    }
+/// Execution context for grouped MoE expert contractions.
+pub const fn context() -> Context {
+    Context::Main
 }
 
 /// Returns the boundary transfer required to exchange routed activations across `chips`.
@@ -176,12 +138,11 @@ pub const fn exchange_transfer(chips: u8) -> Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schedule::algebra::is_legal_convert;
-    use crate::schedule::bridge::Scheduled;
-    use crate::schedule::tagless::{Eval, Schedule, Trace, TraceStmt};
+    use crate::schedule::algebra::{Method, Quant, fits_sram, is_legal_convert};
     use crate::tests::DEVICE;
-    use furiosa_opt_std::prelude::Topology;
     use std::cell::RefCell;
+
+    axes![Rows = 64, Hidden = 2048];
 
     struct DummyRouter(i32);
 
@@ -200,7 +161,17 @@ mod tests {
         }
     }
 
-    struct DummyRouted;
+    impl<const CTX: Context, const TR: Transfer, const Q: Quant>
+        Module<&i32, Method<CTX, TR, Q>, &mut ()> for DummyRouter
+    {
+        type Output = i32;
+
+        fn forward(&self, _: &mut Device, _: Method<CTX, TR, Q>, _: &mut (), input: &i32) -> i32 {
+            input + self.0
+        }
+    }
+
+    struct DummyRouted(i32);
 
     impl Module<(&i32, &i32), &RefCell<Vec<&'static str>>, &mut i32> for DummyRouted {
         type Output = i32;
@@ -213,8 +184,24 @@ mod tests {
             (input, route): (&i32, &i32),
         ) -> i32 {
             trace.borrow_mut().push("routed");
-            *state += 1;
-            input * route
+            *state += *route;
+            input * self.0 + route
+        }
+    }
+
+    impl<const CTX: Context, const TR: Transfer, const Q: Quant>
+        Module<(&i32, &i32), Method<CTX, TR, Q>, &mut ()> for DummyRouted
+    {
+        type Output = i32;
+
+        fn forward(
+            &self,
+            _: &mut Device,
+            _: Method<CTX, TR, Q>,
+            _: &mut (),
+            (input, route): (&i32, &i32),
+        ) -> i32 {
+            input * self.0 + route
         }
     }
 
@@ -235,163 +222,41 @@ mod tests {
         }
     }
 
-    struct StatelessRouter;
-
-    impl Module<&i32, (), &mut ()> for StatelessRouter {
-        type Output = i32;
-
-        fn forward(&self, _: &mut Device, _: (), _: &mut (), input: &i32) -> i32 {
-            *input + 1
-        }
-    }
-
-    struct StatelessRouted;
-
-    impl Module<(&i32, &i32), (), &mut ()> for StatelessRouted {
-        type Output = i32;
-
-        fn forward(&self, _: &mut Device, _: (), _: &mut (), (input, route): (&i32, &i32)) -> i32 {
-            input * route
-        }
-    }
-
-    /// Small-row threshold switches between direct group-2 and compacted group-8 schedules.
+    /// `MoeGroupMap` satisfies hardware legality and PDMA cross-chip conversion rules.
     #[test]
-    fn small_batch_dispatch_boundary_and_expert_group() {
-        assert_eq!(DIRECT_SMALL_MAX_ROWS, 8);
-        assert!(!is_direct_small(0));
-        for rows in 1..=DIRECT_SMALL_MAX_ROWS {
-            assert!(is_direct_small(rows));
-            assert_eq!(expert_group(rows), 2);
-        }
-        for rows in [9, 16, 64, 256, 1024] {
-            assert!(!is_direct_small(rows));
-            assert_eq!(expert_group(rows), 8);
-        }
+    fn mapping_and_exchange_transfer_contract() {
+        type Single = MoeGroupMap<Rows, Hidden, m![1]>;
+        type Tp4 = MoeGroupMap<Rows, Hidden, m![4]>;
+        assert!(fits_sram::<bf16, Single>());
+        assert!(fits_sram::<bf16, Tp4>());
+        assert!(is_legal_convert::<Single, Single>(exchange_transfer(1)));
+        assert!(is_legal_convert::<Single, Tp4>(exchange_transfer(4)));
+        assert!(!is_legal_convert::<Single, Tp4>(Transfer::Tdma));
+        assert_eq!(context(), Context::Main);
     }
 
-    /// Mapping and exchange transfer reflect direct vs compacted DM geometry and multi-chip PDMA.
+    /// `GroupedMoe` runs `router -> routed(state) -> shared` in order and accepts `Method` env.
     #[test]
-    fn mapping_method_and_exchange_transfer_contract() {
-        let small = mapping(4, 1);
-        assert!(small.is_legal());
-        assert_eq!(small.memory, MemoryLevel::Dm);
-        assert_eq!(small.chip, 1);
-        assert_eq!(small.cluster, 2);
-        assert_eq!(small.pe, 4);
-        assert_eq!(small.slice_factor, 64);
-        assert_eq!(
-            small.sequence,
-            SequenceMapping {
-                tile_rows: 4,
-                depth: 1
-            }
-        );
-        assert_eq!(small.sram_pages, 6);
-
-        let edge = mapping(8, 2);
-        assert!(edge.is_legal());
-        assert_eq!(
-            edge.sequence,
-            SequenceMapping {
-                tile_rows: 8,
-                depth: 1
-            }
-        );
-        assert_eq!(edge.sram_pages, 6);
-
-        let compact = mapping(9, 4);
-        assert!(compact.is_legal());
-        assert_eq!(compact.memory, MemoryLevel::Dm);
-        assert_eq!(compact.chip, 4);
-        assert_eq!(
-            compact.sequence,
-            SequenceMapping {
-                tile_rows: 256,
-                depth: 2,
-            }
-        );
-        assert_eq!(compact.sram_pages, 10);
-
-        let zero_rows = mapping(0, 1);
-        assert!(zero_rows.is_legal());
-        assert_eq!(zero_rows.sequence.tile_rows, 256);
-        assert!(!mapping(4, 0).is_legal());
-
-        for quantization in Quantization::ALL {
-            assert_eq!(
-                method(quantization),
-                Method {
-                    engine: Engine::Main,
-                    quantization,
-                }
-            );
-        }
-
-        assert_eq!(exchange_transfer(0), Transfer::Noop);
-        assert_eq!(exchange_transfer(1), Transfer::Noop);
-        assert_eq!(exchange_transfer(2), Transfer::Pdma);
-        assert_eq!(exchange_transfer(4), Transfer::Pdma);
-        assert!(is_legal_convert(
-            mapping(64, 1),
-            mapping(64, 4),
-            exchange_transfer(4)
-        ));
-    }
-
-    /// `GroupedMoe` evaluates router, routed experts with caller state, and optional shared branch.
-    #[test]
-    fn module_composes_router_routed_and_shared_in_order() {
+    fn executes_router_routed_shared_and_method_env() {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
-        let trace = &RefCell::new(Vec::new());
-        let mut calls = 0;
 
+        let trace = RefCell::new(Vec::new());
+        let mut state = 10;
         let with_shared =
-            GroupedMoe::<32, 4, _, _, _>::new(DummyRouter(2), DummyRouted, DummyShared(10));
-        let (routed, shared) = with_shared.forward(device, trace, &mut calls, 5);
-        assert_eq!(routed, 35);
-        assert_eq!(shared, 15);
-        assert_eq!(calls, 1);
+            GroupedMoe::<8, 2, _, _, _>::new(DummyRouter(3), DummyRouted(2), DummyShared(5));
+        let (routed, shared) = with_shared.forward(device, &trace, &mut state, 7);
+        assert_eq!((routed, shared), (24, 12));
+        assert_eq!(state, 20);
         assert_eq!(*trace.borrow(), ["router", "routed", "shared"]);
 
-        trace.borrow_mut().clear();
-        let routed_only = GroupedMoe::<32, 4, _, _, ()>::new(DummyRouter(1), DummyRouted, ());
-        let out = routed_only.forward(device, trace, &mut calls, 6);
-        assert_eq!(out, 42);
-        assert_eq!(calls, 2);
-        assert_eq!(*trace.borrow(), ["router", "routed"]);
-    }
-
-    /// `GroupedMoe` plugs directly into `Scheduled` for both `Eval` and `Trace`.
-    #[test]
-    fn grouped_moe_works_with_scheduled_bridge() {
-        const MOE_MAPPING: Mapping = mapping(64, 4);
-        const EXEC: Method = method(Quantization::Fp8);
-
-        let step =
-            Scheduled::<_, "grouped_moe", MOE_MAPPING, EXEC>::new(
-                GroupedMoe::<16, 2, _, _, ()>::new(StatelessRouter, StatelessRouted, ()),
-            );
-
-        let mut trace = Trace::new("moe_step");
-        let x = trace.param::<i32>("x", MOE_MAPPING);
-        let y = trace.run(&step, x);
-        trace.finish(y);
-        assert_eq!(
-            trace.block().stmts,
-            vec![TraceStmt::Run {
-                bind: "v0".into(),
-                op: "grouped_moe".into(),
-                args: vec!["x".into()],
-                mapping: MOE_MAPPING,
-                method: EXEC,
-            }]
+        let moe = GroupedMoe::<8, 2, _, _>::new(DummyRouter(3), DummyRouted(2), ());
+        let out = moe.forward(
+            device,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+            &mut (),
+            7,
         );
-
-        let _lease = DEVICE.blocking_lock();
-        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        let mut eval = Eval::new(&mut device);
-        assert_eq!(eval.run(&step, 4), 20);
+        assert_eq!(out, 24);
     }
 }

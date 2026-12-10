@@ -25,7 +25,7 @@ use furiosa_opt_std::prelude::*;
 /// The attention op, as the FP8 execution form's files implement it from here.
 pub(crate) use super::Attention;
 pub use grouped::Joined;
-pub use pack::{PackInputs, PackKeys, PackPlan};
+pub use pack::{PackInputs, PackKeys, PackKeysMap, PackPlan};
 
 mod grouped;
 pub mod head;
@@ -1032,13 +1032,32 @@ pub(crate) mod heads {
         { H<W, Head> } # ({ P<W, Head> }),
         { B<C, W, Head> } % ({ Hb<C, W, Head> }) / ({ L<C, W, Head> })
     ];
-    type Part<C, W, Head, X = m![1]> = DmTensor<
+    pub(crate) type Part<C, W, Head, X = m![1]> = DmTensor<
         bf16,
         X,
         Cluster<C, W, Head>,
         Groups<C, W, Head>,
         m![{ B<C, W, Head> } % ({ L<C, W, Head> }), Head],
     >;
+    pub(crate) type TileWeight<C, W, Head, X = m![1]> =
+        VrfTensor<f32, X, Cluster<C, W, Head>, Groups<C, W, Head>, m![Head]>;
+    pub(crate) type TileParams<C, W, Head, X = m![1]> =
+        (TileWeight<C, W, Head, X>, Scalar<C, W, Head, X>);
+
+    /// Five-level DM hardware placement of head-normalization tiles.
+    pub(crate) struct HeadNormMap<Count, Width, Head, Chips = m![1]>(
+        core::marker::PhantomData<(Count, Width, Head, Chips)>,
+    );
+
+    impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M>
+        crate::schedule::algebra::Mapping for HeadNormMap<Count, Width, Head, Chips>
+    {
+        type Sequence = m![{ Bs<Count, Width, Head> }];
+        type Chip = Chips;
+        type Cluster = Cluster<Count, Width, Head>;
+        type Slice = Groups<Count, Width, Head>;
+        type InSlice = m![{ B<Count, Width, Head> } % ({ L<Count, Width, Head> }), Head];
+    }
     type Statistic<C, W, Head, X = m![1]> = DmTensor<
         f32,
         X,
@@ -1144,6 +1163,84 @@ pub(crate) mod heads {
             input.with(())
         }
 
+        /// Stages head-norm gain and epsilon into VRF once for DM-resident tile fusion.
+        pub(crate) fn stage_tile_params<Count: AxisName, Width: AxisName>(
+            &self,
+            device: &mut Device,
+        ) -> TileParams<Count, Width, Head, Chips> {
+            const {
+                assert!(crate::schedule::algebra::is_legal_mapping::<
+                    HeadNormMap<Count, Width, Head, Chips>,
+                >());
+            }
+            let (weight, epsilon): (
+                &HbmTensor<f32, Chips, m![Head]>,
+                &HbmTensor<f32, Chips, m![1]>,
+            ) = (self.weight.borrow(), self.epsilon.borrow());
+            let weight: DmTensor<
+                f32,
+                Chips,
+                Cluster<Count, Width, Head>,
+                Groups<Count, Width, Head>,
+                m![Head],
+            > = weight.to_dm(&mut device.tdma);
+            let weight = device
+                .sub
+                .begin(weight.view())
+                .fetch::<m![Head / 8], m![Head % 8]>()
+                .collect::<m![Head / 8], m![Head % 8]>()
+                .to_vrf();
+            let epsilon: DmTensor<
+                f32,
+                Chips,
+                Cluster<Count, Width, Head>,
+                Groups<Count, Width, Head>,
+                m![1 # 8],
+            > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
+            let epsilon = device
+                .sub
+                .begin(epsilon.view())
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
+                .to_vrf();
+            (weight, epsilon)
+        }
+
+        /// Normalizes one DM-resident tile into `output` without draining to HBM.
+        pub(crate) fn normalize_tile<Count: AxisName, Width: AxisName>(
+            &self,
+            device: &mut Device,
+            input: &Part<Count, Width, Head, Chips>,
+            (weight, epsilon): &TileParams<Count, Width, Head, Chips>,
+            output: &mut Part<Count, Width, Head, Chips>,
+        ) {
+            let mean: Statistic<Count, Width, Head, Chips> =
+                Squares::<
+                    Norm<Rows<Count, Width, Head>, Head>,
+                    Head,
+                    Rows<Count, Width, Head>,
+                    m![1],
+                    0,
+                >::of(&mut device.main, input.view())
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            let inverse: RowOperand<Count, Width, Head, Chips> =
+                Root::<Rows<Count, Width, Head>, m![1 # 8]>::of(
+                    &mut device.sub,
+                    mean.view(),
+                    |square| square.vector_fp_binary(FpBinaryOp::AddF, epsilon),
+                )
+                .to_vrf();
+            Scale::<Norm<Rows<Count, Width, Head>, Head>>::of(
+                &mut device.main,
+                input.view(),
+                &inverse,
+                weight,
+            )
+            .commit_view(output.view_mut());
+        }
+
         fn normalize<Count: AxisName, Width: AxisName, const MODE: Tiles>(
             &self,
             device: &mut Device,
@@ -1230,44 +1327,8 @@ pub(crate) mod heads {
                 )
                 .commit_view(output.view_mut());
             };
-            let (weight, epsilon): (
-                &HbmTensor<f32, Chips, m![Head]>,
-                &HbmTensor<f32, Chips, m![1]>,
-            ) = (self.weight.borrow(), self.epsilon.borrow());
-            let weight: DmTensor<
-                f32,
-                Chips,
-                Cluster<Count, Width, Head>,
-                Groups<Count, Width, Head>,
-                m![Head],
-            > = weight.to_dm(&mut device.tdma);
-            let weight: VrfTensor<
-                f32,
-                Chips,
-                Cluster<Count, Width, Head>,
-                Groups<Count, Width, Head>,
-                m![Head],
-            > = device
-                .sub
-                .begin(weight.view())
-                .fetch::<m![Head / 8], m![Head % 8]>()
-                .collect::<m![Head / 8], m![Head % 8]>()
-                .to_vrf();
-            // One copy a slice, shared by its rows: a copy a row is written as one slow 32-byte
-            // write each.
-            let epsilon: DmTensor<
-                f32,
-                Chips,
-                Cluster<Count, Width, Head>,
-                Groups<Count, Width, Head>,
-                m![1 # 8],
-            > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
-            let epsilon: Scalar<Count, Width, Head, Chips> = device
-                .sub
-                .begin(epsilon.view())
-                .fetch::<m![1], m![1 # 8]>()
-                .collect::<m![1], m![1 # 8]>()
-                .to_vrf();
+            let params = self.stage_tile_params::<Count, Width>(device);
+            let (weight, epsilon) = &params;
             let (first_tile, tiles, last) = if const { matches!(MODE, Tiles::Full) } {
                 let tiles = <Bs<Count, Width, Head> as M>::SIZE;
                 (0, tiles, tiles - 1)
@@ -1300,17 +1361,20 @@ pub(crate) mod heads {
                     fill(device, input, first_tile + 1.min(last), &mut next);
                 }
             }
-            // An odd count's last pair normalizes the last tile twice.
-            for pair in 0..(tiles + 1) / 2 {
+            for pair in 0..tiles / 2 {
                 let at = 2 * pair;
-                let first = inverse(device, &current, &epsilon);
-                let second = inverse(device, &next, &epsilon);
-                scale(device, &current, (&weight, &first), &mut kept);
+                let first = inverse(device, &current, epsilon);
+                let second = inverse(device, &next, epsilon);
+                scale(device, &current, (weight, &first), &mut kept);
                 fill(device, input, tile((at + 2).min(last)), &mut current);
                 drain(device, &kept, output, tile(at));
-                scale(device, &next, (&weight, &second), &mut held);
+                scale(device, &next, (weight, &second), &mut held);
                 fill(device, input, tile((at + 3).min(last)), &mut next);
                 drain(device, &held, output, tile((at + 1).min(last)));
+            }
+            if tiles % 2 == 1 {
+                self.normalize_tile::<Count, Width>(device, &current, &params, &mut kept);
+                drain(device, &kept, output, tile(last));
             }
         }
     }

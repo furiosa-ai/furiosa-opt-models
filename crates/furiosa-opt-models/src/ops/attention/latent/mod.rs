@@ -2,6 +2,7 @@
 
 use crate::Op;
 use crate::ops::index::table::Logical;
+use crate::schedule::algebra::Mapping;
 use crate::tensor::axis::Single;
 use crate::tensor::cache::Block;
 use crate::tensor::{live::Live, parallel::Chip};
@@ -33,6 +34,21 @@ pub type Query<H, L, R> = (Rows<H, L>, Rows<H, R>);
 
 /// Logical token slot within blocked latent storage.
 pub type Slot = HbmTensor<i32, m![1], m![Single]>;
+
+/// Five-level HBM hardware placement of blocked compressed-latent KV cache entries.
+pub struct MlaLatentMap<Latent, Rotary, Blocks, Chips = Chip>(
+    PhantomData<(Latent, Rotary, Blocks, Chips)>,
+);
+
+impl<Latent: AxisName, Rotary: AxisName, Blocks: AxisName, Chips: M> Mapping
+    for MlaLatentMap<Latent, Rotary, Blocks, Chips>
+{
+    type Sequence = m![Blocks];
+    type Chip = Chips;
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![Block, { Symbol<Combined<Latent, Rotary>> }];
+}
 
 /// The first L channels are both the latent key and value; the last R contain the rotary key.
 #[derive(DeviceSend)]

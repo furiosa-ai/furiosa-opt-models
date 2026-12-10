@@ -406,23 +406,25 @@ mod tests {
     trait Traversals {
         /// A tree loaded strictly from the whole checkpoint.
         fn build<T: for<'a> Load<&'a Checkpoint>>(&self) -> Result<T, LoadError>;
-
-        /// `tree` updated in place from this checkpoint as one pass.
-        fn update<T>(&self, tree: &mut T) -> Result<(), LoadError>
-        where
-            for<'t, 's> &'t mut T: Load<(&'t mut T, &'s Checkpoint)>;
     }
 
     impl Traversals for Checkpoint {
         fn build<T: for<'a> Load<&'a Checkpoint>>(&self) -> Result<T, LoadError> {
             T::load(&mut Context::new(None), self)
         }
+    }
 
-        fn update<T>(&self, tree: &mut T) -> Result<(), LoadError>
-        where
-            for<'t, 's> &'t mut T: Load<(&'t mut T, &'s Checkpoint)>,
-        {
-            <&mut T as Load<_>>::load(&mut Context::new(None), (tree, self)).map(drop)
+    /// `self` updated in place from `chunk` as one pass.
+    trait UpdateTree {
+        fn update_from(&mut self, chunk: &Checkpoint) -> Result<(), LoadError>;
+    }
+
+    impl<T> UpdateTree for T
+    where
+        for<'t, 's> &'t mut T: Load<(&'t mut T, &'s Checkpoint)>,
+    {
+        fn update_from(&mut self, chunk: &Checkpoint) -> Result<(), LoadError> {
+            <&mut T as Load<_>>::load(&mut Context::new(None), (self, chunk)).map(drop)
         }
     }
 
@@ -748,13 +750,13 @@ mod tests {
             (leaf(b"q"), leaf(b"p"))
         );
         let chunk = checkpoint(&[("q_norm.weight", b"r"), ("weight", b"s")]);
-        chunk.update(&mut tree).unwrap();
+        tree.update_from(&chunk).unwrap();
         assert_eq!(
             (&tree.query_norm.weight, &tree.projection.weight),
             (&leaf(b"r"), &leaf(b"s"))
         );
-        let error = checkpoint(&[("query_norm.weight", b"t")])
-            .update(&mut tree)
+        let error = tree
+            .update_from(&checkpoint(&[("query_norm.weight", b"t")]))
             .err();
         assert_eq!(unexpected(error), ["query_norm.weight"]);
     }
@@ -804,7 +806,7 @@ mod tests {
         let error = source.build::<Ignoring<Bytes>>().err();
         assert_eq!(unexpected(error), ["mtps.w"]);
         let mut tree: Ignoring<Bytes> = checkpoint(&[("weight", b"w")]).build().unwrap();
-        assert!(checkpoint(&[("mtp.0.w", b"m")]).update(&mut tree).is_ok());
+        assert!(tree.update_from(&checkpoint(&[("mtp.0.w", b"m")])).is_ok());
     }
 
     fn configured(tensors: &[(&str, &[u8])], config: serde_json::Value) -> Checkpoint {
@@ -893,7 +895,8 @@ mod tests {
     #[test]
     fn update_writes_a_tied_target_once() {
         let mut tree: Mixed<Bytes> = checkpoint(&[("a.weight", b"1")]).build().unwrap();
-        checkpoint(&[("a.weight", b"7")]).update(&mut tree).unwrap();
+        tree.update_from(&checkpoint(&[("a.weight", b"7")]))
+            .unwrap();
         assert_eq!(
             (
                 &tree.a.weight,
@@ -918,8 +921,7 @@ mod tests {
         assert_eq!(tree.head.weight, leaf(b"1'"));
         let mut tree: Head<Untying, Bytes> = configured(&both, untied.clone()).build().unwrap();
         assert_eq!(tree.head.weight, leaf(b"2"));
-        checkpoint(&[("head.weight", b"9")])
-            .update(&mut tree)
+        tree.update_from(&checkpoint(&[("head.weight", b"9")]))
             .unwrap();
         assert_eq!(
             tree.head.weight,
@@ -964,8 +966,7 @@ mod tests {
             unexpected(extra.build::<Weightless<Bytes>>().err()),
             ["unit"]
         );
-        checkpoint(&[("pair.a.weight", b"b")])
-            .update(&mut tree)
+        tree.update_from(&checkpoint(&[("pair.a.weight", b"b")]))
             .unwrap();
         assert_eq!(
             (tree.weight, tree.pair.0.0.weight),
@@ -1009,12 +1010,12 @@ mod tests {
         let source = checkpoint(&[("q_proj.weight", b"q"), ("k_proj.weight", b"k")]);
         let mut packed: Packed<Bytes> = source.build().unwrap();
         assert_eq!(packed.weight, leaf(b"qk"));
-        checkpoint(&[("q_proj.weight", b"Q")])
-            .update(&mut packed)
+        packed
+            .update_from(&checkpoint(&[("q_proj.weight", b"Q")]))
             .unwrap();
         assert_eq!(packed.weight, leaf(b"qk"), "a waiting rule writes nothing");
         let chunk = checkpoint(&[("q_proj.weight", b"Q"), ("k_proj.weight", b"K")]);
-        chunk.update(&mut packed).unwrap();
+        packed.update_from(&chunk).unwrap();
         assert_eq!(packed.weight, leaf(b"QK"));
     }
 
@@ -1032,7 +1033,7 @@ mod tests {
     fn with_reads_through_its_function() {
         let mut tree: Converted = checkpoint(&[("scale", b"s")]).build().unwrap();
         assert_eq!(tree.scale, leaf(b"ss"));
-        checkpoint(&[("scale", b"t")]).update(&mut tree).unwrap();
+        tree.update_from(&checkpoint(&[("scale", b"t")])).unwrap();
         assert_eq!(tree.scale, leaf(b"tt"));
     }
 }

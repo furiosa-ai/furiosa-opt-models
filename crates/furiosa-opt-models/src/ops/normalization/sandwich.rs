@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::load::Load;
-use crate::schedule::algebra::{Engine, Mapping, MemoryLevel, Method, Quantization};
+use crate::schedule::algebra::Context;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
@@ -50,49 +50,29 @@ where
 }
 
 const _: () = {
-    assert!(mapping(64, MemoryLevel::Dm).is_legal());
-    assert!(mapping(64, MemoryLevel::Hbm).is_legal());
-    assert!(mapping(64, MemoryLevel::Trf).is_legal());
-    assert!(mapping(64, MemoryLevel::Vrf).is_legal());
-    assert!(!mapping(0, MemoryLevel::Dm).is_legal());
-    assert!(mapping(64, MemoryLevel::Dm).sram_pages == 2);
-    assert!(mapping(64, MemoryLevel::Hbm).sram_pages == 0);
-    assert!(matches!(method(Engine::Main).engine, Engine::Main));
-    assert!(matches!(method(Engine::Sub).engine, Engine::Sub));
-    assert!(matches!(
-        method(Engine::Main).quantization,
-        Quantization::Bf16
-    ));
+    assert!(matches!(context(Context::Main), Context::Main));
+    assert!(matches!(context(Context::Sub), Context::Sub));
 };
 
-/// Canonical hardware mapping for sandwich normalization over `tile_rows` in `memory`.
-pub const fn mapping(tile_rows: u16, memory: MemoryLevel) -> Mapping {
-    super::mapping(tile_rows, memory)
-}
-
-/// Canonical execution method for sandwich normalization on `Main` or `Sub`.
-pub const fn method(engine: Engine) -> Method {
-    super::method(engine)
+/// Validates execution context for sandwich normalization on `Main` or `Sub`.
+pub const fn context(context: Context) -> Context {
+    super::context(context)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Sandwich, mapping, method};
+    use super::{Sandwich, context};
     use crate::Module;
     use crate::ops::linear::Affine;
     use crate::ops::normalization::RmsNorm;
     use crate::ops::pointwise::add::Add;
-    use crate::schedule::algebra::{Engine, Mapping, MemoryLevel, Method, Quantization};
-    use crate::schedule::tagless::{Eval, Schedule, Scheduled, Trace, TraceStmt};
+    use crate::schedule::algebra::{Context, Method};
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use std::cell::RefCell;
 
     axes![Rows = 512, Hidden = 1024];
-
-    const SANDWICH_DM: Mapping = mapping(64, MemoryLevel::Dm);
-    const SANDWICH_MAIN: Method = method(Engine::Main);
 
     type HbmRows = HbmTensor<bf16, Chip, m![Rows, Hidden]>;
     type WeightMatrix = HbmTensor<bf16, Chip, m![Hidden, Hidden]>;
@@ -116,10 +96,10 @@ mod tests {
         }
     }
 
-    impl Module<&i32, (), &mut ()> for Scale {
+    impl<const CTX: Context> Module<&i32, Method<CTX>, &mut ()> for Scale {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: (), _: &mut (), input: &i32) -> i32 {
+        fn forward(&self, _: &mut Device, _: Method<CTX>, _: &mut (), input: &i32) -> i32 {
             input * self.0
         }
     }
@@ -159,10 +139,16 @@ mod tests {
         }
     }
 
-    impl Module<(&i32, &i32), (), &mut ()> for Plus {
+    impl<const CTX: Context> Module<(&i32, &i32), Method<CTX>, &mut ()> for Plus {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: (), _: &mut (), (input, branch): (&i32, &i32)) -> i32 {
+        fn forward(
+            &self,
+            _: &mut Device,
+            _: Method<CTX>,
+            _: &mut (),
+            (input, branch): (&i32, &i32),
+        ) -> i32 {
             input + branch
         }
     }
@@ -181,80 +167,27 @@ mod tests {
         assert_eq!(*trace.borrow(), [2, 5, 3, 0]);
     }
 
-    /// Scheduled `Sandwich` executes under `Eval`, reifies under `Trace`, and composes catalog ops.
+    /// `Sandwich` composes real catalog leaves directly under `Method` env.
     #[test]
-    fn scheduled_sandwich_runs_under_eval_and_trace() {
-        let _catalog_check: fn(
-            &mut Device,
-            HbmRows,
-            &Scheduled<CatalogSandwich, "sandwich_block", SANDWICH_DM, SANDWICH_MAIN>,
-        ) -> HbmRows = |device, x, block| {
-            let mut eval = Eval::new(device);
-            eval.run(block, x)
-        };
+    fn sandwich_runs_directly_under_method_env() {
+        let _catalog_check: fn(&mut Device, HbmRows, &CatalogSandwich) -> HbmRows =
+            |device, x, block| block.forward(device, Method::<{ Context::Main }>, &mut (), x);
 
-        let op = Scheduled::<_, "sandwich", SANDWICH_DM, SANDWICH_MAIN>::new(Sandwich::new(
-            Scale(2),
-            Scale(3),
-            Scale(5),
-            Plus,
-        ));
+        let block = Sandwich::new(Scale(2), Scale(3), Scale(5), Plus);
         let out = {
             let _lease = DEVICE.blocking_lock();
-            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-            let mut eval = Eval::new(&mut device);
-            eval.run(&op, 4)
+            let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
+            block.forward(device, Method::<{ Context::Sub }>, &mut (), 4)
         };
-        assert_eq!(out, 124);
-
-        let mut trace = Trace::new("sandwich_step");
-        let x = trace.param::<i32>("x", mapping(64, MemoryLevel::Hbm));
-        let y = trace.run(&op, x);
-        trace.finish(y);
-        assert_eq!(
-            trace.block().stmts,
-            vec![TraceStmt::Run {
-                bind: "v0".into(),
-                op: "sandwich".into(),
-                args: vec!["x".into()],
-                mapping: SANDWICH_DM,
-                method: SANDWICH_MAIN,
-            }]
-        );
+        assert_eq!(out, 4 + ((4 * 2) * 3) * 5);
+        assert_eq!(context(Context::Main), Context::Main);
+        assert_eq!(context(Context::Sub), Context::Sub);
     }
 
-    /// Mapping and method enforce normalization memory-tier bounds and Main/Sub engines.
-    #[test]
-    fn mapping_and_method_enforce_bounds() {
-        for memory in MemoryLevel::ALL {
-            let valid = mapping(64, memory);
-            assert!(valid.is_legal());
-            assert_eq!(valid.memory, memory);
-            assert_eq!(valid.sequence.tile_rows, 64);
-            assert!(!mapping(0, memory).is_legal());
-        }
-        assert_eq!(mapping(64, MemoryLevel::Dm).sram_pages, 2);
-        assert_eq!(mapping(64, MemoryLevel::Hbm).sram_pages, 0);
-        assert_eq!(
-            method(Engine::Main),
-            Method {
-                engine: Engine::Main,
-                quantization: Quantization::Bf16,
-            }
-        );
-        assert_eq!(
-            method(Engine::Sub),
-            Method {
-                engine: Engine::Sub,
-                quantization: Quantization::Bf16,
-            }
-        );
-    }
-
-    /// Method rejects DMA engines.
+    /// Sandwich normalization rejects DMA execution contexts.
     #[test]
     #[should_panic(expected = "normalization executes on Main or Sub")]
-    fn method_rejects_dma_engine() {
-        let _ = method(Engine::Tdma);
+    fn context_rejects_dma() {
+        let _ = context(Context::Tdma);
     }
 }

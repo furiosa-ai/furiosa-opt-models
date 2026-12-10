@@ -29,10 +29,7 @@ pub enum Failed<'m, T> {
     Poisoned(LoadError),
 }
 
-impl<'m, T> Update<'m, T>
-where
-    for<'t, 's> &'t mut T: Load<(&'t mut T, &'s Checkpoint)>,
-{
+impl<'m, T> Update<'m, T> {
     /// An update of `tree`, whose HBM leaves are written on `device`; a tree on host needs none.
     pub fn new(tree: &'m mut T, device: impl Into<Option<&'m mut Device>>) -> Self {
         Self {
@@ -44,6 +41,29 @@ where
         }
     }
 
+    /// `Missing` for every rule fed only part of its names, then `Unexpected` for every tensor no
+    /// rule read.
+    pub fn finish(self) -> Result<(), LoadError> {
+        let missing: Vec<String> = self
+            .rules
+            .values()
+            .filter(|rule| !rule.absent.is_empty() && !rule.untouched())
+            .flat_map(|rule| rule.absent.iter().cloned())
+            .collect();
+        if !missing.is_empty() {
+            return Err(LoadError::missing(missing));
+        }
+        match self.unexpected.is_empty() {
+            true => Ok(()),
+            false => Err(LoadError::Unexpected(self.unexpected.into_iter().collect())),
+        }
+    }
+}
+
+impl<'m, T> Update<'m, T>
+where
+    for<'t, 's> &'t mut T: Load<(&'t mut T, &'s Checkpoint)>,
+{
     /// Writes every rule `chunk` completes with what earlier chunks brought. A tensor no rule
     /// reads is refused as `Unexpected` at once and again by `finish`.
     pub fn load(mut self, chunk: &Checkpoint) -> Result<Self, Failed<'m, T>> {
@@ -87,24 +107,6 @@ where
         match pass {
             Ok(()) => Ok(self),
             Err(error) => Err(Failed::Refused(self, error)),
-        }
-    }
-
-    /// `Missing` for every rule fed only part of its names, then `Unexpected` for every tensor no
-    /// rule read.
-    pub fn finish(self) -> Result<(), LoadError> {
-        let missing: Vec<String> = self
-            .rules
-            .values()
-            .filter(|rule| !rule.absent.is_empty() && !rule.untouched())
-            .flat_map(|rule| rule.absent.iter().cloned())
-            .collect();
-        if !missing.is_empty() {
-            return Err(LoadError::missing(missing));
-        }
-        match self.unexpected.is_empty() {
-            true => Ok(()),
-            false => Err(LoadError::Unexpected(self.unexpected.into_iter().collect())),
         }
     }
 }

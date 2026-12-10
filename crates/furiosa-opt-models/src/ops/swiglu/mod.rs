@@ -12,6 +12,7 @@ use crate::Begin;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::SwiGlu;
+use crate::schedule::algebra::Mapping;
 use crate::tensor::form::Projections;
 use crate::tensor::live::Live;
 use crate::{Module, Op};
@@ -19,6 +20,17 @@ use core::marker::PhantomData;
 
 mod rows;
 pub mod spans;
+
+/// Five-level HBM hardware placement of gated MLP intermediate rows.
+pub struct SwiGluMap<Rows, Width, Chips = m![1]>(PhantomData<(Rows, Width, Chips)>);
+
+impl<Rows: AxisName, Width: AxisName, Chips: M> Mapping for SwiGluMap<Rows, Width, Chips> {
+    type Sequence = m![1];
+    type Chip = Chips;
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![Rows, Width];
+}
 
 /// Intermediate feature axis shared by dense feed-forward implementations.
 #[derive(Clone, Debug)]
