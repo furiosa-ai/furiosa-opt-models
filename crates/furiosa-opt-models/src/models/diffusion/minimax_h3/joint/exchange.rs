@@ -1,74 +1,9 @@
 //! Project output rows after the compact head-to-row exchange.
 
-use crate::Module;
+#[cfg(test)]
 use crate::modules::parallel::Exchanged;
-use crate::ops::collective::{Exchange, Pieces};
-use crate::tensor::axis::Rows;
-use crate::tensor::live::{BlockPrefix, Extents, Live, PrefixPlan};
-use crate::tensor::parallel::{Parallel, Parallelism as Placement, Part, Shard};
-use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
-
-type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
-type Split<R, W, const N: usize> =
-    HbmTensor<bf16, ChipMap<N>, m![{ Symbol<Pieces<R, N>> }, { Symbol<Part<W, N>> }]>;
-type Local<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
-
-/// A borrowed [`Exchanged`] call for the fixed extent list `G` and runtime compact work.
-///
-/// The checked input's [`BlockPrefix`] describes local work within capacity `R`; its tensor holds `N` compact parts of that work in a `Pieces<R,N>` allocation.
-/// The child's returned [`Live`] value cannot borrow the temporary exchange destination.
-pub(super) struct ExchangedPrefix<'a, L, G, const N: usize> {
-    operation: &'a L,
-    work: PhantomData<G>,
-}
-
-impl<'a, L, G: Extents, const N: usize> ExchangedPrefix<'a, L, G, N>
-where
-    Parallel<N>: Placement,
-{
-    /// Lend the existing output projection to the request's checked compact exchange.
-    pub(super) fn new(exchanged: &'a Exchanged<L, Parallel<N>>) -> Self {
-        Self {
-            operation: &exchanged.operation,
-            work: PhantomData,
-        }
-    }
-}
-
-impl<I, L, G, const N: usize> !crate::Op<I> for ExchangedPrefix<'_, L, G, N> {}
-
-impl<'i, 'p, R: AxisName, W: AxisName, G: Extents, L, E, State, O, const N: usize>
-    Module<&'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>, E, State>
-    for ExchangedPrefix<'_, L, G, N>
-where
-    Parallel<N>: Placement,
-    L: for<'x, 'v> Module<
-            &'v BlockPrefix<&'x Local<R, W, N>, R, Rows<256>>,
-            E,
-            State,
-            Output = Live<O, R>,
-        >,
-{
-    type Output = Live<O, R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: E,
-        state: State,
-        input: &'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>,
-    ) -> Self::Output {
-        let mut exchanged = Local::<R, W, N>::new();
-        Exchange::<Parallel<N>>::default().write_prefix::<bf16, R, W, G, Rows<256>>(
-            device,
-            input,
-            &mut exchanged,
-        );
-        self.operation
-            .forward(device, env, state, &input.prefix().with(&exchanged))
-    }
-}
+#[cfg(test)]
+use crate::schedule::diffusion::minimax_h3::ExchangedPrefix;
 
 #[cfg(test)]
 mod tests {

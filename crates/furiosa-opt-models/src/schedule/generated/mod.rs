@@ -16,6 +16,8 @@ mod dispatch;
 pub mod llama_block;
 mod mappings;
 #[allow(clippy::let_and_return)]
+pub mod minimax_h3_block;
+#[allow(clippy::let_and_return)]
 pub mod qwen3_block;
 
 #[cfg(test)]
