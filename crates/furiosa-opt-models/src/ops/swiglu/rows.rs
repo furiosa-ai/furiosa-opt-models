@@ -11,7 +11,7 @@
 //!   next tile computes.
 
 use crate::ops::linear::rows::{
-    Half, KeptDm, KeptOutputs, PassOutputs, Passes, RowBlock, RowDm, SliceOutputs,
+    BurstDm, Half, KeptDm, KeptOutputs, PassOutputs, Passes, RowBlock, RowDm, SliceOutputs,
 };
 use crate::specialize::contraction::BAND;
 use core::marker::PhantomData;
@@ -300,119 +300,16 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
         device: &mut Device,
         input: &'x KeptDm<bf16, In, GateUp<I>, R, Chips>,
     ) -> Self::Output {
-        type Np<In, I, R> = Symbol<PassOutputs<In, GateUp<I>, R>>;
-        type Ns<In, I, R> = Symbol<SliceOutputs<In, GateUp<I>, R>>;
-        type Nr<In, I, R> = Symbol<KeptOutputs<In, GateUp<I>, R>>;
         type B<R> = Symbol<RowBlock<R>>;
-        type Hr<R> = Symbol<Half<R>>;
-        type HalfKept<In, I, R> = m![
-            I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
-            I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
-            { B<R> } % ({ Hr<R> }) / 8
-        ];
-        type HalfElem<In, I, R> = m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })];
-        type HalfDm<In, I, R, Chips> = DmTensor<
-            bf16,
-            Chips,
-            m![{ B<R> } / ({ Hr<R> })],
-            HalfKept<In, I, R>,
-            HalfElem<In, I, R>,
-        >;
-
-        const {
-            assert!(
-                R::SIZE == RowBlock::<R>::SIZE,
-                "DM SwiGLU operates on one row block"
-            );
-            assert!(
-                Passes::<In, GateUp<I>, R>::SIZE.is_multiple_of(2),
-                "gate and up must split across equal whole passes"
-            );
-            assert!(
-                I::SIZE.is_multiple_of(PassOutputs::<In, GateUp<I>, R>::SIZE),
-                "pass outputs must divide intermediate width"
-            );
-        }
-        // SAFETY: `GateUp<I>` passes split evenly into `Term = 2` halves of `I` on identical slices.
-        let paired = unsafe {
-            input.view().reshape::<
-                Chips,
-                m![{ B<R> } / ({ Hr<R> })],
-                HalfKept<In, I, R>,
-                m![Term, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
-            >()
-        };
-        let gate = paired.tile::<
-            m![Term],
-            1,
-            m![Term = 1 # 2, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
-        >(0);
-        let up = paired.tile::<
-            m![Term],
-            1,
-            m![Term = 1 # 2, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
-        >(1);
-        let mut up_buf: HalfDm<In, I, R, Chips> = DmTensor::new();
-        up.to_dm_view(&mut device.tdma, up_buf.view_mut());
-        let activated: HalfDm<In, I, R, Chips> = device
-            .main
-            .begin(gate)
-            .fetch::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 4],
-                m![I % 4],
-            >()
-            .vector_silu()
-            .vector_widen_concat::<
-                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8],
-                m![I % 8],
-            >()
-            .vector_final()
-            .cast::<bf16, m![I % 8 # 16]>()
-            .commit_trim::<m![I % 8]>()
-            .commit();
-        let product: HalfDm<In, I, R, Chips> = device
-            .main
-            .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up_buf.view())
-            .fetch::<
-                m![I / ({ Np<In, I, R> }), { B<R> } % 8, Term, I % ({ Nr<In, I, R> }) / 8],
-                m![I % 8],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![I / ({ Np<In, I, R> }), { B<R> } % 8, Term, I % ({ Nr<In, I, R> }) / 8],
-                m![I % 8],
-            >()
-            .vector_init()
-            .vector_zip::<
-                Term,
-                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8],
-                m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 4],
-                m![I % 4],
-            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
-            .vector_final()
-            .cast::<bf16, m![I % 8 # 16]>()
-            .commit_trim::<m![I % 8]>()
-            .commit();
-        let mut staged: RowDm<bf16, R, I, Chips> = DmTensor::new();
-        // SAFETY: `R == RowBlock<R>` for a single row block; axis rename preserves every cell.
-        let staged_b = unsafe {
-            staged.view_mut().reshape::<
-                Chips,
-                m![{ B<R> } / ({ Hr<R> })],
-                m![{ B<R> } % ({ Hr<R> }), I / (I / 2)],
-                m![I % (I / 2)],
-            >()
-        };
-        product.view().to_dm_view(&mut device.tdma, staged_b);
-        let mut output = HbmTensor::new();
-        staged
+        let product = kept_product(device, input);
+        let mut staged: BurstDm<bf16, R, I, I, Chips> = DmTensor::new();
+        product
             .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+            .to_dm_view(&mut device.tdma, staged.view_mut());
+        let mut output = HbmTensor::new();
+        // SAFETY: `R == RowBlock<R>` for a single row block; axis rename preserves every cell.
+        let out_b = unsafe { output.view_mut().reshape::<Chips, m![{ B<R> }, I]>() };
+        staged.view().to_hbm_view(&mut device.tdma, out_b);
         output
     }
 }
@@ -559,4 +456,117 @@ fn store<I: AxisName, R: AxisName, U: AxisName, Chips: M>(
             at,
         ),
     );
+}
+
+fn kept_product<In: AxisName, I: AxisName, R: AxisName, Chips: M>(
+    device: &mut Device,
+    input: &KeptDm<bf16, In, GateUp<I>, R, Chips>,
+) -> DmTensor<
+    bf16,
+    Chips,
+    m![{ Symbol<RowBlock<R>> } / ({ Symbol<Half<R>> })],
+    m![
+        I % ({ Symbol<PassOutputs<In, GateUp<I>, R>> }) / ({ Symbol<SliceOutputs<In, GateUp<I>, R>> }),
+        I % ({ Symbol<SliceOutputs<In, GateUp<I>, R>> }) / ({ Symbol<KeptOutputs<In, GateUp<I>, R>> }),
+        { Symbol<RowBlock<R>> } % ({ Symbol<Half<R>> }) / 8
+    ],
+    m![
+        I / ({ Symbol<PassOutputs<In, GateUp<I>, R>> }),
+        { Symbol<RowBlock<R>> } % 8,
+        I % ({ Symbol<KeptOutputs<In, GateUp<I>, R>> })
+    ],
+> {
+    type Np<In, I, R> = Symbol<PassOutputs<In, GateUp<I>, R>>;
+    type Ns<In, I, R> = Symbol<SliceOutputs<In, GateUp<I>, R>>;
+    type Nr<In, I, R> = Symbol<KeptOutputs<In, GateUp<I>, R>>;
+    type B<R> = Symbol<RowBlock<R>>;
+    type Hr<R> = Symbol<Half<R>>;
+    type HalfKept<In, I, R> = m![
+        I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+        I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
+        { B<R> } % ({ Hr<R> }) / 8
+    ];
+    type HalfElem<In, I, R> = m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })];
+    type HalfDm<In, I, R, Chips> =
+        DmTensor<bf16, Chips, m![{ B<R> } / ({ Hr<R> })], HalfKept<In, I, R>, HalfElem<In, I, R>>;
+
+    const {
+        assert!(
+            R::SIZE == RowBlock::<R>::SIZE,
+            "DM SwiGLU operates on one row block"
+        );
+        assert!(
+            Passes::<In, GateUp<I>, R>::SIZE.is_multiple_of(2),
+            "gate and up must split across equal whole passes"
+        );
+        assert!(
+            I::SIZE.is_multiple_of(PassOutputs::<In, GateUp<I>, R>::SIZE),
+            "pass outputs must divide intermediate width"
+        );
+    }
+    // SAFETY: `GateUp<I>` passes split evenly into `Term = 2` halves of `I` on identical slices.
+    let paired = unsafe {
+        input.view().reshape::<
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            HalfKept<In, I, R>,
+            m![Term, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
+        >()
+    };
+    let gate = paired.tile::<
+        m![Term],
+        1,
+        m![Term = 1 # 2, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
+    >(0);
+    let up = paired.tile::<
+        m![Term],
+        1,
+        m![Term = 1 # 2, I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })],
+    >(1);
+    let mut up_buf: HalfDm<In, I, R, Chips> = DmTensor::new();
+    up.to_dm_view(&mut device.tdma, up_buf.view_mut());
+    let activated: HalfDm<In, I, R, Chips> = device
+        .main
+        .begin(gate)
+        .fetch::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<
+            m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 4],
+            m![I % 4],
+        >()
+        .vector_silu()
+        .vector_widen_concat::<
+            m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8],
+            m![I % 8],
+        >()
+        .vector_final()
+        .cast::<bf16, m![I % 8 # 16]>()
+        .commit_trim::<m![I % 8]>()
+        .commit();
+    device
+        .main
+        .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up_buf.view())
+        .fetch::<
+            m![I / ({ Np<In, I, R> }), { B<R> } % 8, Term, I % ({ Nr<In, I, R> }) / 8],
+            m![I % 8],
+        >()
+        .fetch_cast::<f32>()
+        .collect::<
+            m![I / ({ Np<In, I, R> }), { B<R> } % 8, Term, I % ({ Nr<In, I, R> }) / 8],
+            m![I % 8],
+        >()
+        .vector_init()
+        .vector_zip::<
+            Term,
+            m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8],
+            m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 4],
+            m![I % 4],
+        >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+        .vector_final()
+        .cast::<bf16, m![I % 8 # 16]>()
+        .commit_trim::<m![I % 8]>()
+        .commit()
 }

@@ -93,17 +93,11 @@ pub(crate) trait Partition: Sized {
     /// The immediate the logits are divided by; its reciprocal is exactly the score scale.
     const DIVISOR: f32;
 
-    fn windows(
+    fn merge_window<P: M, L: M>(
         device: &mut Device,
-        rest: usize,
-        mut window: impl FnMut(&mut Device, usize) -> (Partial<Self>, Local<Self>),
+        carry: DmTensorView<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, P>,
+        running: DmTensorView<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, L>,
     ) -> Attended<Self> {
-        let (mut carry, mut running) = window(device, 0);
-        for at in 0..rest {
-            let (partial, lse) = window(device, at + 1);
-            (carry, running) = Self::fold(device, &carry, &running, &partial, &lse);
-        }
-        // Each of a head's shard slices adds its part of the epsilon, so it is added once.
         merge::<
             Self::Key,
             m![1],
@@ -119,9 +113,23 @@ pub(crate) trait Partition: Sized {
             _,
         >(
             device,
-            (carry.view(), running.view()),
+            (carry, running),
             const { 1e-6f32 / Self::SHARDS as f32 },
         )
+    }
+
+    fn windows(
+        device: &mut Device,
+        rest: usize,
+        mut window: impl FnMut(&mut Device, usize) -> (Partial<Self>, Local<Self>),
+    ) -> Attended<Self> {
+        let (mut carry, mut running) = window(device, 0);
+        for at in 0..rest {
+            let (partial, lse) = window(device, at + 1);
+            (carry, running) = Self::fold(device, &carry, &running, &partial, &lse);
+        }
+        // Each of a head's shard slices adds its part of the epsilon, so it is added once.
+        Self::merge_window(device, carry.view(), running.view())
     }
 
     fn attend<Count: M, Q: M, K: M, B: M, P: M, L: M>(

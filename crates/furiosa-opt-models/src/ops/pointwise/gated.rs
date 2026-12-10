@@ -150,6 +150,125 @@ impl Add {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DualElems<R, W>(core::marker::PhantomData<(R, W)>);
+
+impl<R: AxisName, W: AxisName> AxisName for DualElems<R, W> {
+    const NAME: Ident = Ident::new("DualElems");
+    const SIZE: usize = (R::SIZE * W::SIZE) / 512;
+}
+
+axes![SigPair = 2];
+
+/// Dual-cluster fused `out * sigmoid(gate)` in FP32, rounded once to BF16.
+#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
+pub struct SigmoidMul;
+
+impl<R: AxisName, W: AxisName, Chips: M>
+    Op<(
+        &HbmTensor<bf16, Chips, m![R, W]>,
+        &HbmTensor<bf16, Chips, m![R, W]>,
+    )> for SigmoidMul
+{
+    type Output = HbmTensor<bf16, Chips, m![R, W]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (value, gate): (
+            &HbmTensor<bf16, Chips, m![R, W]>,
+            &HbmTensor<bf16, Chips, m![R, W]>,
+        ),
+    ) -> Self::Output {
+        type E<R, W> = Symbol<DualElems<R, W>>;
+        const {
+            assert!((R::SIZE * W::SIZE).is_multiple_of(512 * 8));
+        }
+        let mut value_dm: DmTensor<bf16, Chips, m![2], m![256], m![{ E<R, W> }]> = DmTensor::new();
+        let mut gate_dm: DmTensor<bf16, Chips, m![2], m![256], m![{ E<R, W> }]> = DmTensor::new();
+        // SAFETY: flattening `[R, W]` into `[2, 256, E]` preserves contiguous cell order.
+        unsafe { value.view().reshape::<Chips, m![2, 256, { E<R, W> }]>() }
+            .to_dm_view(&mut device.tdma, value_dm.view_mut());
+        // SAFETY: flattening `[R, W]` into `[2, 256, E]` preserves contiguous cell order.
+        unsafe { gate.view().reshape::<Chips, m![2, 256, { E<R, W> }]>() }
+            .to_dm_view(&mut device.tdma, gate_dm.view_mut());
+
+        let prod_dm: DmTensor<bf16, Chips, m![2], m![256], m![{ E<R, W> }]> =
+            if const { DualElems::<R, W>::SIZE * 4 <= 6144 } {
+                let value_vrf: VrfTensor<f32, Chips, m![2], m![256], m![{ E<R, W> }]> = device
+                    .sub
+                    .begin(value_dm.view())
+                    .fetch::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
+                    .to_vrf();
+                device
+                    .main
+                    .begin(gate_dm.view())
+                    .fetch::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![{ E<R, W> } / 4], m![{ E<R, W> } % 4]>()
+                    .vector_fp_unary(FpUnaryOp::Sigmoid)
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &value_vrf)
+                    .vector_widen_concat::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
+                    .vector_final()
+                    .cast::<bf16, m![{ E<R, W> } % 8 # 16]>()
+                    .commit_trim::<m![{ E<R, W> } % 8]>()
+                    .commit()
+            } else {
+                use crate::ops::vector::Zip;
+                let sig_dm: DmTensor<f32, Chips, m![2], m![256], m![{ E<R, W> }]> = device
+                    .main
+                    .begin(gate_dm.view())
+                    .fetch::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![{ E<R, W> } / 4], m![{ E<R, W> } % 4]>()
+                    .vector_fp_unary(FpUnaryOp::Sigmoid)
+                    .vector_widen_concat::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
+                    .vector_final()
+                    .commit_trim::<m![{ E<R, W> } % 8]>()
+                    .commit();
+                let val_f32: DmTensor<f32, Chips, m![2], m![256], m![{ E<R, W> }]> = device
+                    .main
+                    .begin(value_dm.view())
+                    .fetch::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
+                    .commit_trim::<m![{ E<R, W> } % 8]>()
+                    .commit();
+                device
+                    .main
+                    .begin_interleaved::<SigPair, _, _, _, _, _>(val_f32.view(), sig_dm.view())
+                    .fetch::<m![{ E<R, W> } / 8, SigPair], m![{ E<R, W> } % 8]>()
+                    .collect::<m![{ E<R, W> } / 8, SigPair], m![{ E<R, W> } % 8]>()
+                    .vector_init()
+                    .vector_zip::<
+                        SigPair,
+                        m![{ E<R, W> } / 8],
+                        m![{ E<R, W> } / 4],
+                        m![{ E<R, W> } % 4],
+                    >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+                    .vector_final()
+                    .cast::<bf16, m![{ E<R, W> } % 8 # 16]>()
+                    .commit_trim::<m![{ E<R, W> } % 8]>()
+                    .commit()
+            };
+
+        let mut out: HbmTensor<bf16, Chips, m![R, W]> = HbmTensor::new();
+        // SAFETY: inverse of the `[2, 256, E]` flattening above.
+        prod_dm.view().to_hbm_view(&mut device.tdma, unsafe {
+            out.view_mut().reshape::<Chips, m![2, 256, { E<R, W> }]>()
+        });
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
