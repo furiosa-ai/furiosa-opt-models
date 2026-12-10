@@ -877,7 +877,10 @@ pub(crate) type QuantScaleDm<R, W, Chips> = DmTensor<
     f32,
     Chips,
     m![R % ({ Symbol<TileRows<W, VECTORS>> }) / ({ Symbol<Lines<W, VECTORS>> })],
-    m![R % ({ Symbol<Lines<W, VECTORS>> }) / 8 # 256],
+    m![
+        R % ({ Symbol<Lines<W, VECTORS>> }) / 8 # ({ Symbol<Lines<W, VECTORS>> }),
+        W / (W / ({ Symbol<TileParts<W, VECTORS>> }))
+    ],
     m![R % 8],
 >;
 
@@ -941,84 +944,63 @@ where
                     Width % ({ Kc<Width, P> })
                 ]>(at),
             );
-            packed_scales.view().to_hbm_view(
-                &mut device.tdma,
-                scales
-                    .view_mut()
-                    .tile::<m![R / 128], 1, m![R / 128 = 1 #{!} (R / 128), R % 128]>(at),
-            );
+            packed_scales
+                .view()
+                .slice_tile::<m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))], 1, m![
+                    R % ({ Symbol<Lines<Width, VECTORS>> }) / 8
+                        # ({ Symbol<Lines<Width, VECTORS>> }),
+                    Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> })) =
+                        1 # ({ Symbol<TileParts<Width, VECTORS>> })
+                ]>(0)
+                .to_hbm_view(
+                    &mut device.tdma,
+                    scales
+                        .view_mut()
+                        .tile::<m![R / 128], 1, m![R / 128 = 1 #{!} (R / 128), R % 128]>(at),
+                );
         };
 
         let (mut first, mut second): (
             Tile<D, R, Width, VECTORS, Chips>,
             Tile<D, R, Width, VECTORS, Chips>,
         ) = (DmTensor::new(), DmTensor::new());
-        let (mut staged_a, mut staged_b): (
-            QuantStagedDm<R, Width, P, Chips>,
-            QuantStagedDm<R, Width, P, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
-        let (mut scales_a, mut scales_b): (
-            QuantScaleDm<R, Width, Chips>,
-            QuantScaleDm<R, Width, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
         load(&mut *device, 0, &mut first);
         if const { R::SIZE / 128 == 1 } {
-            quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
-                &mut *device,
-                &first,
-                &weight,
-                &mut staged_a,
-                &mut scales_a,
-            );
+            let (staged_a, scales_a) =
+                quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(&mut *device, &first, &weight);
             store(&mut *device, &staged_a, &scales_a, 0);
         } else if const { R::SIZE / 128 == 2 } {
             load(&mut *device, 1, &mut second);
-            quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
-                &mut *device,
-                &first,
-                &weight,
-                &mut staged_a,
-                &mut scales_a,
-            );
+            let (staged_a, scales_a) =
+                quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(&mut *device, &first, &weight);
             store(&mut *device, &staged_a, &scales_a, 0);
-            quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
-                &mut *device,
-                &second,
-                &weight,
-                &mut staged_b,
-                &mut scales_b,
-            );
+            let (staged_b, scales_b) =
+                quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(&mut *device, &second, &weight);
             store(&mut *device, &staged_b, &scales_b, 1);
         } else {
             load(&mut *device, 1, &mut second);
             for pair in 0..tiles / 2 {
                 let at = 2 * pair;
-                quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
+                let (staged_a, scales_a) = quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
                     &mut *device,
                     &first,
                     &weight,
-                    &mut staged_a,
-                    &mut scales_a,
                 );
                 load(&mut *device, (at + 2).min(tiles - 1), &mut first);
                 store(&mut *device, &staged_a, &scales_a, at);
-                quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
+                let (staged_b, scales_b) = quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
                     &mut *device,
                     &second,
                     &weight,
-                    &mut staged_b,
-                    &mut scales_b,
                 );
                 load(&mut *device, (at + 3).min(tiles - 1), &mut second);
                 store(&mut *device, &staged_b, &scales_b, at + 1);
             }
             if const { (R::SIZE / 128) % 2 == 1 } {
-                quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
+                let (staged_a, scales_a) = quantize_f32_tile::<D, Width, R, EPSILON, P, Chips>(
                     &mut *device,
                     &first,
                     &weight,
-                    &mut staged_a,
-                    &mut scales_a,
                 );
                 store(&mut *device, &staged_a, &scales_a, tiles - 1);
             }
@@ -1489,8 +1471,9 @@ pub(crate) fn quantize_f32_tile<
         ],
         TilePart<Width, VECTORS>,
     >,
-    staged: &mut QuantStagedDm<R, Width, P, Chips>,
-    packed_scales: &mut QuantScaleDm<R, Width, Chips>,
+) -> (
+    QuantStagedDm<R, Width, P, Chips>,
+    QuantScaleDm<R, Width, Chips>,
 ) {
     type Tp<W> = Symbol<TileParts<W, VECTORS>>;
     type Ln<W> = Symbol<Lines<W, VECTORS>>;
@@ -1596,31 +1579,26 @@ pub(crate) fn quantize_f32_tile<
         .cast::<f8e4m3, m![Width % 8 # 32]>()
         .commit_trim::<m![Width % 8]>()
         .commit();
-    q_tile
-        .view()
-        .to_dm_view(&mut device.tdma, staged.view_mut());
-    let mut gathered: DmTensor<
+    let staged: QuantStagedDm<R, Width, P, Chips> = q_tile.to_dm(&mut device.tdma);
+    let gathered: DmTensor<
         f32,
         Chips,
         m![R % ({ Tr<Width> }) / ({ Ln<Width> })],
-        m![R % ({ Ln<Width> }) / 8 # 256],
+        m![
+            R % ({ Ln<Width> }) / 8 # ({ Ln<Width> }),
+            Width / (Width / ({ Tp<Width> }))
+        ],
         m![R % 8, 1 # 8],
-    > = DmTensor::new();
-    row_scale_tile
-        .view()
-        .slice_tile::<m![Width / (Width / ({ Tp<Width> }))], 1, m![
-            R % ({ Ln<Width> }),
-            Width / (Width / ({ Tp<Width> })) = 1 # (Width / (Width / ({ Tp<Width> })))
-        ]>(0)
-        .to_dm_view(&mut device.tdma, gathered.view_mut());
-    device
+    > = row_scale_tile.to_dm(&mut device.tdma);
+    let packed_scales: QuantScaleDm<R, Width, Chips> = device
         .main
         .begin(gathered.view())
         .fetch::<m![R % 8], m![1 # 8]>()
         .collect::<m![R % 8], m![1 # 8]>()
         .transpose::<m![R % 8 / 2], m![R % 2 # 8]>()
         .commit_trim::<m![R % 2]>()
-        .commit_view(packed_scales.view_mut());
+        .commit();
+    (staged, packed_scales)
 }
 
 #[cfg(test)]

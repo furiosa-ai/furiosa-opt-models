@@ -208,6 +208,7 @@ type SharedTileChunk<Rows, KvHeads, Head, Chips = Chip> = DmTensor<
     m![KeyValue, Cache % 64, Head],
 >;
 
+
 type PackedInDm<Rows, KvHeads, Head, const N: usize, Chips = Chip> = DmTensor<
     bf16,
     Chips,
@@ -303,6 +304,19 @@ pub trait PackedSource<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Chips:
         _length: &Value<Chips>,
     ) -> SharedTileChunk<Rows, KvHeads, Head, Chips> {
         unreachable!("shared tile window load is only called when shared_window_diff returns Some")
+    }
+
+    /// Returns a `{0, 1}` device flag (`0` iff all rows share the exact same window-0 block table
+    /// and block count) when a single shared window-0 KV load is supported.
+    fn shared_window0_diff(&self, _device: &mut Device) -> Option<Value<Chips>> {
+        None
+    }
+
+    fn load_shared_window0(
+        &self,
+        _device: &mut Device,
+    ) -> SharedChunk<Rows, KvHeads, Head, N, Chips> {
+        unreachable!("shared window-0 load is only called when shared_window0_diff returns Some")
     }
 }
 
@@ -782,6 +796,209 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, Chips
             m![KeyValue, BlockIndex % 4, Block, Head],
         > = in_hbm.to_dm(&mut device.tdma);
         // SAFETY: broadcast factors match `Cluster`, `CacheSlices`, and 4 blocks == 64 slots.
+        unsafe { broadcast.reshape() }
+    }
+
+    fn shared_window0_diff(&self, device: &mut Device) -> Option<Value<Chips>> {
+        use crate::tensor::mapping::{BroadcastClusters, BroadcastSlices};
+        if const {
+            !(Rows::SIZE.is_multiple_of(8)
+                && <Pack<Rows, KvHeads, N> as AxisName>::SIZE
+                    == <MaxPack<KvHeads> as AxisName>::SIZE)
+        } {
+            return None;
+        }
+        let mut tab0: DmTensor<
+            i32,
+            Chips,
+            BroadcastClusters,
+            BroadcastSlices,
+            m![Rows, BlockIndex],
+        > = DmTensor::new();
+        self.table
+            .view()
+            .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, BlockIndex]>(0)
+            .to_dm_view(&mut device.tdma, tab0.view_mut());
+        let tab_hi: DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![BlockIndex]> =
+            device
+                .main
+                .begin(tab0.view())
+                .fetch::<m![Rows, BlockIndex / 8], m![BlockIndex % 8]>()
+                .collect::<m![Rows, BlockIndex / 8], m![BlockIndex % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Rows, BlockIndex / 4], m![BlockIndex % 4]>()
+                .vector_intra_slice_reduce::<Rows, m![BlockIndex / 4], m![BlockIndex % 4]>(
+                    IntraSliceReduceOpI32::Max,
+                )
+                .vector_widen_concat::<m![BlockIndex / 8], m![BlockIndex % 8]>()
+                .vector_final()
+                .commit_trim::<m![BlockIndex % 8]>()
+                .commit();
+        let tab_neg_lo: DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![BlockIndex]> =
+            device
+                .main
+                .begin(tab0.view())
+                .fetch::<m![Rows, BlockIndex / 8], m![BlockIndex % 8]>()
+                .collect::<m![Rows, BlockIndex / 8], m![BlockIndex % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::MulInt, -1)
+                .vector_narrow_split::<m![Rows, BlockIndex / 4], m![BlockIndex % 4]>()
+                .vector_intra_slice_reduce::<Rows, m![BlockIndex / 4], m![BlockIndex % 4]>(
+                    IntraSliceReduceOpI32::Max,
+                )
+                .vector_widen_concat::<m![BlockIndex / 8], m![BlockIndex % 8]>()
+                .vector_final()
+                .commit_trim::<m![BlockIndex % 8]>()
+                .commit();
+        let tab_neg_vrf: VrfTensor<
+            i32,
+            Chips,
+            BroadcastClusters,
+            BroadcastSlices,
+            m![BlockIndex / 8, BlockIndex % 8],
+        > = device
+            .sub
+            .begin(tab_neg_lo.view())
+            .fetch::<m![BlockIndex / 8], m![BlockIndex % 8]>()
+            .collect::<m![BlockIndex / 8], m![BlockIndex % 8]>()
+            .to_vrf();
+        let tab_span: DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![1 # 8]> = device
+            .main
+            .begin(tab_hi.view())
+            .fetch::<m![BlockIndex / 8], m![BlockIndex % 8]>()
+            .collect::<m![BlockIndex / 8], m![BlockIndex % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::AddFxp, &tab_neg_vrf)
+            .vector_narrow_split::<m![BlockIndex / 4], m![BlockIndex % 4]>()
+            .vector_intra_slice_reduce::<BlockIndex, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+
+        let mut len0: DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![Rows]> =
+            DmTensor::new();
+        self.lengths
+            .view()
+            .tile::<m![Windows], 1, m![Windows = 1 # Windows, Rows]>(0)
+            .to_dm_view(&mut device.tdma, len0.view_mut());
+        let len_hi: DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![1 # 8]> = device
+            .main
+            .begin(len0.view())
+            .fetch::<m![Rows / 8], m![Rows % 8]>()
+            .collect::<m![Rows / 8], m![Rows % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Rows / 4], m![Rows % 4]>()
+            .vector_intra_slice_reduce::<Rows, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let len_neg_lo: DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![1 # 8]> =
+            device
+                .main
+                .begin(len0.view())
+                .fetch::<m![Rows / 8], m![Rows % 8]>()
+                .collect::<m![Rows / 8], m![Rows % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::MulInt, -1)
+                .vector_narrow_split::<m![Rows / 4], m![Rows % 4]>()
+                .vector_intra_slice_reduce::<Rows, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+        let len_neg_vrf: VrfTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![1 # 8]> =
+            device
+                .sub
+                .begin(len_neg_lo.view())
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
+                .to_vrf();
+        let tab_span_vrf: VrfTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![1 # 8]> =
+            device
+                .sub
+                .begin(tab_span.view())
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
+                .to_vrf();
+        let flag_dm: DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![1 # 8]> = device
+            .main
+            .begin(len_hi.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::AddFxp, &len_neg_vrf)
+            .vector_clip(ClipBinaryOpI32::Max, &tab_span_vrf)
+            .vector_clip(ClipBinaryOpI32::Min, 1)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let mut flag: Value<Chips> = HbmTensor::new();
+        flag_dm
+            .view()
+            .to_hbm_view(&mut device.tdma, flag.view_mut());
+        Some(flag)
+    }
+
+    fn load_shared_window0(
+        &self,
+        device: &mut Device,
+    ) -> SharedChunk<Rows, KvHeads, Head, N, Chips> {
+        use crate::tensor::mapping::BroadcastClusters;
+        let mut entries: HbmTensor<i32, Chips, m![BlockIndex]> = HbmTensor::new();
+        self.table
+            .view()
+            .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, BlockIndex]>(0)
+            .tile::<m![Rows], 1, m![Rows = 1 # Rows, Windows = 1 # Windows, BlockIndex]>(0)
+            .to_hbm_view(&mut device.tdma, entries.view_mut());
+        let mut length: HbmTensor<i32, Chips, m![1]> = HbmTensor::new();
+        self.lengths
+            .view()
+            .tile::<m![Windows], 1, m![Windows = 1 # Windows, Rows]>(0)
+            .tile::<m![Rows], 1, m![Windows = 1 # Windows, Rows = 1 # Rows]>(0)
+            .to_hbm_view(&mut device.tdma, length.view_mut());
+        let single: DmTensor<
+            bf16,
+            Chips,
+            BroadcastClusters,
+            m![
+                1 # ({ Symbol<MaxPack<KvHeads>> }),
+                KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+                1 # 4,
+                BlockIndex / 4
+            ],
+            m![KeyValue, BlockIndex % 4, Block, Head],
+        > = self
+            .blocks
+            .tokens
+            .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
+            .by_byte_offsets(&entries)
+            .prefix::<m![BlockIndex], _>(&length, 0)
+            .overfetch()
+            .to_dm(&mut device.tdma);
+        let in_hbm: HbmTensor<bf16, Chips, m![KeyValue, KvHeads, BlockIndex, Block, Head]> =
+            single.to_hbm(&mut device.tdma);
+        let broadcast: DmTensor<
+            bf16,
+            Chips,
+            m![2],
+            m![
+                ({ Symbol<MaxPack<KvHeads>> }),
+                KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+                4,
+                BlockIndex / 4
+            ],
+            m![KeyValue, BlockIndex % 4, Block, Head],
+        > = in_hbm.to_dm(&mut device.tdma);
+        // SAFETY: broadcast cluster factor `2` writes identical copies to both clusters,
+        // broadcast slice factors match `PackSlots` and `Lanes`, and four blocks equal 64 slots.
         unsafe { broadcast.reshape() }
     }
 }
@@ -1729,6 +1946,267 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
 
         let tiles = <PackedTiles<Rows, KvHeads, N> as M>::SIZE;
         if rest == 0 {
+            if let Some(diff_flag) = history.shared_window0_diff(device) {
+                if diff_flag.extent::<m![2]>() == 0 {
+                    type SharedHalf<Head> = m![KeyValue = 1 # 2, Cache % 64, Head];
+                    let shared = history.load_shared_window0(device);
+                    let key_trf = <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::load_shared_key(
+                        device,
+                        shared.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(0),
+                    );
+                    let mut all_weights: DmTensor<
+                        bf16,
+                        Chips,
+                        Cluster<Rows>,
+                        PackedSlices<Rows, KvHeads, N>,
+                        m![{ PackedTiles<Rows, KvHeads, N> }, { TileRows<Rows, N> }, Groups, Cache % 64],
+                    > = DmTensor::new();
+                    let mut all_sums: DmTensor<
+                        f32,
+                        Chips,
+                        Cluster<Rows>,
+                        PackedSlices<Rows, KvHeads, N>,
+                        m![{ PackedTiles<Rows, KvHeads, N> }, { TileRows<Rows, N> }, Groups, 1 # 8],
+                    > = DmTensor::new();
+                    let mut all_lse: DmTensor<
+                        f32,
+                        Chips,
+                        Cluster<Rows>,
+                        PackedSlices<Rows, KvHeads, N>,
+                        m![{ PackedTiles<Rows, KvHeads, N> }, { TileRows<Rows, N> }, Groups, 1 # 8],
+                    > = DmTensor::new();
+                    let mut proj_a = project_tile(device, 0);
+                    let mut bias_a = DmTensor::new();
+                    load_bias(device, 0, 0, &mut bias_a);
+                    let mut proj_b = project_tile(device, 1);
+                    let mut bias_b = DmTensor::new();
+                    load_bias(device, 0, 1, &mut bias_b);
+                    let run_phase_a = |device: &mut Device,
+                                       tile: usize,
+                                       proj: &DmTensor<
+                        bf16,
+                        Chips,
+                        Cluster<Rows>,
+                        PackedSlices<Rows, KvHeads, N>,
+                        m![{ TileRows<Rows, N> }, Groups, Head],
+                    >,
+                                       admitted: &DmTensor<
+                        f32,
+                        Chips,
+                        Cluster<Rows>,
+                        PackedSlices<Rows, KvHeads, N>,
+                        m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+                    >,
+                                       all_weights: &mut DmTensor<
+                        bf16,
+                        Chips,
+                        Cluster<Rows>,
+                        PackedSlices<Rows, KvHeads, N>,
+                        m![
+                            { PackedTiles<Rows, KvHeads, N> },
+                            { TileRows<Rows, N> },
+                            Groups,
+                            Cache % 64
+                        ],
+                    >,
+                                       all_sums: &mut DmTensor<
+                        f32,
+                        Chips,
+                        Cluster<Rows>,
+                        PackedSlices<Rows, KvHeads, N>,
+                        m![
+                            { PackedTiles<Rows, KvHeads, N> },
+                            { TileRows<Rows, N> },
+                            Groups,
+                            1 # 8
+                        ],
+                    >,
+                                       all_lse: &mut DmTensor<
+                        f32,
+                        Chips,
+                        Cluster<Rows>,
+                        PackedSlices<Rows, KvHeads, N>,
+                        m![
+                            { PackedTiles<Rows, KvHeads, N> },
+                            { TileRows<Rows, N> },
+                            Groups,
+                            1 # 8
+                        ],
+                    >| {
+                        let max_t = <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::qk_exp_shared::<
+                                TileRows<Rows, N>,
+                                _,
+                                _,
+                                _,
+                            >(
+                                device,
+                                proj.view(),
+                                &key_trf,
+                                admitted.view(),
+                                all_weights.view_mut().tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                                    { PackedTiles<Rows, KvHeads, N> } = 1 #{!} ({ PackedTiles<Rows, KvHeads, N> }),
+                                    { TileRows<Rows, N> },
+                                    Groups,
+                                    Cache % 64
+                                ]>(tile),
+                            );
+                        <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::sum_shared::<
+                                TileRows<Rows, N>,
+                                _,
+                                _,
+                            >(
+                                device,
+                                all_weights.view().tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                                    { PackedTiles<Rows, KvHeads, N> } = 1 # ({ PackedTiles<Rows, KvHeads, N> }),
+                                    { TileRows<Rows, N> },
+                                    Groups,
+                                    Cache % 64
+                                ]>(tile),
+                                all_sums.view_mut().tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                                    { PackedTiles<Rows, KvHeads, N> } = 1 #{!} ({ PackedTiles<Rows, KvHeads, N> }),
+                                    { TileRows<Rows, N> },
+                                    Groups,
+                                    1 # 8
+                                ]>(tile),
+                            );
+                        <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::lse_shared::<
+                                TileRows<Rows, N>,
+                                _,
+                                _,
+                            >(
+                                device,
+                                all_sums.view().tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                                    { PackedTiles<Rows, KvHeads, N> } = 1 # ({ PackedTiles<Rows, KvHeads, N> }),
+                                    { TileRows<Rows, N> },
+                                    Groups,
+                                    1 # 8
+                                ]>(tile),
+                                &max_t,
+                                all_lse.view_mut().tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                                    { PackedTiles<Rows, KvHeads, N> } = 1 #{!} ({ PackedTiles<Rows, KvHeads, N> }),
+                                    { TileRows<Rows, N> },
+                                    Groups,
+                                    1 # 8
+                                ]>(tile),
+                            );
+                    };
+                    let pairs = tiles / 2;
+                    #[unroll]
+                    for pair in 0..pairs - 1 {
+                        let (a, b) = (2 * pair, 2 * pair + 1);
+                        run_phase_a(
+                            device,
+                            a,
+                            &proj_a,
+                            &bias_a,
+                            &mut all_weights,
+                            &mut all_sums,
+                            &mut all_lse,
+                        );
+                        proj_a = project_tile(device, b + 1);
+                        load_bias(device, 0, b + 1, &mut bias_a);
+                        run_phase_a(
+                            device,
+                            b,
+                            &proj_b,
+                            &bias_b,
+                            &mut all_weights,
+                            &mut all_sums,
+                            &mut all_lse,
+                        );
+                        proj_b = project_tile(device, b + 2);
+                        load_bias(device, 0, b + 2, &mut bias_b);
+                    }
+                    let (a, b) = (tiles - 2, tiles - 1);
+                    run_phase_a(
+                        device,
+                        a,
+                        &proj_a,
+                        &bias_a,
+                        &mut all_weights,
+                        &mut all_sums,
+                        &mut all_lse,
+                    );
+                    run_phase_a(
+                        device,
+                        b,
+                        &proj_b,
+                        &bias_b,
+                        &mut all_weights,
+                        &mut all_sums,
+                        &mut all_lse,
+                    );
+                    drop(key_trf);
+                    let val_trf = <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::load_shared_val(
+                        device,
+                        shared.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(1),
+                    );
+                    #[unroll]
+                    for tile in 0..tiles {
+                        let mut carry = shard::Partial::<
+                            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                        >::new();
+                        <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::weighted_sum_shared::<
+                            TileRows<Rows, N>,
+                            _,
+                            _,
+                            _,
+                        >(
+                            device,
+                            all_weights.view().tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                                { PackedTiles<Rows, KvHeads, N> } = 1 # ({ PackedTiles<Rows, KvHeads, N> }),
+                                { TileRows<Rows, N> },
+                                Groups,
+                                Cache % 64
+                            ]>(tile),
+                            all_sums.view().tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                                { PackedTiles<Rows, KvHeads, N> } = 1 # ({ PackedTiles<Rows, KvHeads, N> }),
+                                { TileRows<Rows, N> },
+                                Groups,
+                                1 # 8
+                            ]>(tile),
+                            &val_trf,
+                            carry.view_mut(),
+                        );
+                        let merged = <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_window(
+                            device,
+                            carry.view(),
+                            all_lse.view().tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                                { PackedTiles<Rows, KvHeads, N> } = 1 # ({ PackedTiles<Rows, KvHeads, N> }),
+                                { TileRows<Rows, N> },
+                                Groups,
+                                1 # 8
+                            ]>(tile),
+                        );
+                        // SAFETY: `Rows` splits into `[PackedTiles, PackSlots, TileRows, Lanes]` in order.
+                        let dst = unsafe {
+                            out.view_mut().reshape::<Chips, m![
+                                { PackedTiles<Rows, KvHeads, N> },
+                                { PackSlots<Rows, KvHeads, N> },
+                                { TileRows<Rows, N> },
+                                { Layout<Rows>::Lanes },
+                                KvHeads,
+                                Groups,
+                                Head
+                            ]>()
+                        };
+                        merged.view().to_hbm_view(
+                            &mut device.tdma,
+                            dst.tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                                { PackedTiles<Rows, KvHeads, N> } =
+                                    1 #{!} ({ PackedTiles<Rows, KvHeads, N> }),
+                                { PackSlots<Rows, KvHeads, N> },
+                                { TileRows<Rows, N> },
+                                { Layout<Rows>::Lanes },
+                                KvHeads,
+                                Groups,
+                                Head
+                            ]>(tile),
+                        );
+                    }
+                    return;
+                }
+            }
             let idx_0 = history.prepare_packed(device, 0, PackedPass::new(0));
             let mut idx_b = history.prepare_packed(device, 0, PackedPass::new(1));
             let mut proj_a = project_tile(device, 0);

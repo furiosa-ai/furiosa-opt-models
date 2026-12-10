@@ -1447,6 +1447,58 @@ pub(crate) trait Sink<D: MaterializableScalar, I: AxisName, O: AxisName, R: Axis
     );
 }
 
+pub(super) fn store_half_rows<
+    D: MaterializableScalar,
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    E: M,
+>(
+    dst: &mut HbmTensor<D, Chips, m![R, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
+    device: &mut Device,
+    kept: DmTensor<D, Chips, Cluster<R>, Kept<I, O, R>, E>,
+    (block, local_pass): (usize, usize),
+) {
+    type HalfO<O> = crate::tensor::parallel::Part<O, 2>;
+    const {
+        assert!(Passes::<I, O, R>::SIZE >= 2 && Passes::<I, O, R>::SIZE.is_multiple_of(2));
+        assert!(HalfO::<O>::SIZE == HalfPasses::<I, O, R>::SIZE * PassOutputs::<I, O, R>::SIZE);
+    }
+    // SAFETY: `HalfO` splits into `HalfPasses` contiguous `PassOutputs` tiles matching `O`'s pass stride.
+    let blocked = unsafe {
+        dst.view_mut().reshape::<Chips, m![
+            { Bs<R> },
+            { B<R> },
+            { Symbol<HalfPasses<I, O, R>> },
+            O % ({ Np<I, O, R> })
+        ]>()
+    };
+    let tile = blocked
+        .tile::<m![{ Bs<R> }], 1, m![
+            { Bs<R> } = 1 #{!} ({ Bs<R> }),
+            { B<R> },
+            { Symbol<HalfPasses<I, O, R>> },
+            O % ({ Np<I, O, R> })
+        ]>(block)
+        .tile::<m![{ Symbol<HalfPasses<I, O, R>> }], 1, m![
+            { Bs<R> } = 1 #{!} ({ Bs<R> }),
+            { B<R> },
+            { Symbol<HalfPasses<I, O, R>> } = 1 #{!} ({ Symbol<HalfPasses<I, O, R>> }),
+            O % ({ Np<I, O, R> })
+        ]>(local_pass);
+    if const {
+        let bytes = D::BITS / 8;
+        !(KeptOutputs::<I, O, R>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+            && (PassOutputs::<I, O, R>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+    } {
+        let staged: BurstDm<D, R, O, PassOutputs<I, O, R>, Chips> = kept.to_dm(&mut device.tdma);
+        staged.view().to_hbm_view(&mut device.tdma, tile);
+    } else {
+        kept.view().to_hbm_view(&mut device.tdma, tile);
+    }
+}
+
 pub(super) fn store_rows_view<
     D: MaterializableScalar,
     I: AxisName,

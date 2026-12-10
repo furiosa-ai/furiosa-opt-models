@@ -520,6 +520,30 @@ where
     }
 }
 
+impl<In: AxisName, Out: AxisName, Chips: M, W, S, Format>
+    Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, Format>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    pub(crate) fn forward_quantized_halves<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<R, In, P, Chips>,
+        on_half_ready: impl FnMut(
+            &mut Device,
+            usize,
+            &HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+        ),
+    ) {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_quantized_halves(device, input, on_half_ready);
+    }
+}
+
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
     Op<(&'x HbmTensor<bf16, Chips, m![R, In]>, &Value<Chips>)>
     for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
