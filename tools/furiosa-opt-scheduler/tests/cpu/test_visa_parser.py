@@ -1171,9 +1171,9 @@ def test_authentic_compiler_visa_end_to_end_solve_codegen_and_transform() -> Non
         op_order=sol.certificate.op_order,
         edge_bridges=sol.certificate.edge_bridges,
     )
-    assert parse_schedule_json(ir.model_dump_json()) == ir
-    assert ir.program == "dense::gemm"
-    assert len(ir.ops) >= 1
+    assert parse_schedule_json(ir.model_dump_json(exclude_none=True)) == ir
+    assert ir.fn_name == "dense_gemm"
+    assert len(ir.stmts) >= 1
 
     reordered = transform_visa(authentic, op_order=[1, 0, 2, 3, 4, 5])
     reloaded = load_program(reordered)

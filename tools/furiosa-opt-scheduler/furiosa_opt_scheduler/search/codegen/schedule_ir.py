@@ -1,182 +1,166 @@
-"""Pydantic v2 ScheduleIr JSON schema, solver lowering, and furiosa-opt-core CLI bridge."""
+"""Pydantic v2 ScheduleIr schema matching furiosa-opt-core ScheduleSpec and CLI bridge."""
 
 from __future__ import annotations
 
-import math
+import os
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
-from ...ir.program import (
-    AxisCut,
-    Engine as IrEngine,
-    Op,
-    OpRole,
-    Program,
-    ShapeTemplate,
-    Space,
-    SsaError,
-)
-from ..space.cuts import CutCandidate, infer_rows
+from ...ir.program import Program, SsaError
+from ..space.cuts import CutCandidate
 
 STRICT_CFG = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ScheduleContext = Literal["Main", "Sub", "Tdma", "Pdma"]
 ScheduleTransfer = Literal["Noop", "Switch", "Tdma", "Pdma", "Hbm"]
 ScheduleQuant = Literal["Bf16", "Fp8", "Nvfp4"]
-ScheduleMemory = Literal["Hbm", "Dm", "Trf", "Vrf"]
-
-SPACE_TO_MEM: dict[Space, ScheduleMemory] = {
-    Space.HBM: "Hbm",
-    Space.DM: "Dm",
-    Space.UNKNOWN: "Dm",
-    Space.TRF: "Trf",
-    Space.VRF: "Vrf",
-}
-BRIDGE_TO_TRANSFER: dict[str, ScheduleTransfer] = {
-    "noop": "Noop",
-    "switch": "Switch",
-    "switchmain": "Switch",
-    "switchsub": "Switch",
-    "directtu": "Switch",
-    "packedp2": "Switch",
-    "twostepswitch": "Switch",
-    "tdma": "Tdma",
-    "sramtdma": "Tdma",
-    "dmagather": "Tdma",
-    "dmastore": "Tdma",
-    "pdma": "Pdma",
-    "collective": "Pdma",
-    "hbm": "Hbm",
-    "hbmrepack": "Hbm",
-}
 
 
-class ScheduleMapping(BaseModel):
-    model_config = STRICT_CFG
-    memory: ScheduleMemory
-    chip: int = Field(ge=1)
-    cluster: int = Field(ge=1, le=2)
-    pe: int = Field(ge=1, le=4)
-    slice_factor: int = Field(ge=1, le=64)
-    tile_rows: int = Field(ge=1)
-    depth: int = Field(ge=1, le=3)
-    sram_pages: int = Field(ge=0, le=16)
+def valid_ident(value: str) -> str:
+    if not IDENT_RE.match(value):
+        raise ValueError(f"invalid Rust identifier: {value!r}")
+    return value
 
-    @model_validator(mode="after")
-    def check_slice_product(self) -> ScheduleMapping:
-        if self.cluster * self.pe * self.slice_factor > 512:
-            raise ValueError("cluster * pe * slice_factor exceeds 512")
-        return self
+
+def valid_binding(value: str) -> str:
+    valid_ident(value.removeprefix("mut "))
+    return value
+
+
+def valid_nonempty(value: str) -> str:
+    if not value.strip() or "\n" in value:
+        raise ValueError(f"must be non-empty single line, got {value!r}")
+    return value
+
+
+def sanitize_ident(raw: str, prefix: str = "v") -> str:
+    clean = re.sub(r"[^A-Za-z0-9_]+", "_", raw).strip("_")
+    if not clean or clean[0].isdigit():
+        return f"{prefix}_{clean}" if clean else prefix
+    return clean
+
+
+RustIdent = Annotated[str, AfterValidator(valid_ident)]
+RustBinding = Annotated[str, AfterValidator(valid_binding)]
+NonEmptyStr = Annotated[str, AfterValidator(valid_nonempty)]
 
 
 class ScheduleParam(BaseModel):
     model_config = STRICT_CFG
-    name: str
-    mapping: ScheduleMapping
+    name: RustIdent
+    ty: NonEmptyStr
 
 
-class ScheduleOp(BaseModel):
+class ScheduleMapping(BaseModel):
     model_config = STRICT_CFG
-    op: str
+    name: RustIdent
+    sequence: NonEmptyStr
+    chip: NonEmptyStr
+    cluster: NonEmptyStr
+    slice: NonEmptyStr
+    in_slice: NonEmptyStr
+
+
+class RunStmt(BaseModel):
+    model_config = STRICT_CFG
+    kind: Literal["Run"] = "Run"
+    bind: RustBinding
+    path: NonEmptyStr
     context: ScheduleContext
     transfer: ScheduleTransfer
-    quantization: ScheduleQuant
-    mapping: ScheduleMapping
+    quantization: ScheduleQuant | None = None
+    state_expr: NonEmptyStr
     args: list[str]
-    order: int = Field(ge=0)
+
+
+class ConvertStmt(BaseModel):
+    model_config = STRICT_CFG
+    kind: Literal["Convert"] = "Convert"
+    bind: RustBinding
+    from_map: NonEmptyStr
+    to_map: NonEmptyStr
+    transfer: ScheduleTransfer
+    arg: NonEmptyStr
+
+
+class BeginStmt(BaseModel):
+    model_config = STRICT_CFG
+    kind: Literal["Begin"] = "Begin"
+    bind: RustBinding
+    state_bind: RustBinding
+    path: NonEmptyStr
+    context: ScheduleContext
+    args: list[str]
+
+
+class ForStmt(BaseModel):
+    model_config = STRICT_CFG
+    kind: Literal["For"] = "For"
+    var: RustIdent
+    bound: NonEmptyStr
+    body: list[ScheduleStmt]
+
+
+class BranchStmt(BaseModel):
+    model_config = STRICT_CFG
+    kind: Literal["Branch"] = "Branch"
+    cond: NonEmptyStr
+    then_body: list[ScheduleStmt]
+    else_body: list[ScheduleStmt] = Field(default_factory=list)
+
+
+ScheduleStmt = Annotated[
+    RunStmt | ConvertStmt | BeginStmt | ForStmt | BranchStmt, Field(discriminator="kind")
+]
+ForStmt.model_rebuild()
+BranchStmt.model_rebuild()
 
 
 class ScheduleIr(BaseModel):
     model_config = STRICT_CFG
-    program: str
-    params: list[ScheduleParam]
-    ops: list[ScheduleOp]
+    fn_name: RustIdent
+    model_type: NonEmptyStr
+    state_type: NonEmptyStr
+    result_type: str | None = None
+    params: list[ScheduleParam] = Field(default_factory=list)
+    mappings: list[ScheduleMapping] = Field(default_factory=list)
+    stmts: list[ScheduleStmt]
+    result: str
 
 
-def collect_level_cuts(templates: Sequence[ShapeTemplate], level: str) -> list[AxisCut]:
-    by_axis: dict[str, AxisCut] = {}
-    for tpl in templates:
-        for cut in tpl.cuts:
-            prev = by_axis.get(cut.axis)
-            if cut.level == level and (prev is None or cut.factor > prev.factor):
-                by_axis[cut.axis] = cut
-    return list(by_axis.values())
+def parse_schedule_json(text: str) -> ScheduleIr:
+    try:
+        return ScheduleIr.model_validate_json(text)
+    except ValidationError as exc:
+        raise SsaError(f"invalid schedule IR JSON: {exc}") from exc
 
 
-def mapping_from_template(tpl: ShapeTemplate, tile_rows: int, depth: int) -> ScheduleMapping:
-    active = max(1, min(512, tpl.active_slices))
-    chip = max(1, math.prod((c.factor for c in collect_level_cuts((tpl,), "chip")), start=1))
-    cl_p = math.prod((c.factor for c in collect_level_cuts((tpl,), "cluster")), start=1)
-    pe = max(1, min(4, math.prod((c.factor for c in collect_level_cuts((tpl,), "pe")), start=1)))
-    sl = max(1, math.prod((c.factor for c in collect_level_cuts((tpl,), "slice")), start=1))
-    cluster = 2 if (cl_p >= 2 or active > 256) else 1
-    while sl > 64 and pe * 2 <= 4:
-        sl, pe = max(1, math.ceil(sl / 2)), pe * 2
-    pages = 0
-    if tpl.space == Space.DM and tpl.nbytes > 0:
-        rows = next((s for ax, s in tpl.dims if ax in ("Rows", "M", "B", "D0")), 0)
-        tb = math.ceil(tpl.nbytes * min(rows, tile_rows) / rows) if rows > 0 else tpl.nbytes
-        per_sl = math.ceil(tb / max(1, min(tpl.active_slices, 512)))
-        pages = min(16, max(1, math.ceil((per_sl * depth) / 32_768)))
-    return ScheduleMapping(
-        memory=SPACE_TO_MEM[tpl.space],
-        chip=chip,
-        cluster=cluster,
-        pe=pe,
-        slice_factor=min(64, sl),
-        tile_rows=max(1, tile_rows),
-        depth=min(3, max(1, depth)),
-        sram_pages=pages,
+def emit_rust_via_core_cli(ir: ScheduleIr, *, core_cli: str | Path | None = None) -> str:
+    exe = (
+        str(core_cli)
+        if core_cli is not None
+        else (os.environ.get("FURIOSA_OPT_CORE_BIN") or shutil.which("furiosa-opt-core"))
     )
-
-
-def op_context_and_quant(op: Op, cand: CutCandidate) -> tuple[ScheduleContext, ScheduleQuant]:
-    engs = {s.engine for s in cand.steps}
-    if IrEngine.MAIN in engs:
-        ctx: ScheduleContext = "Main"
-    elif IrEngine.SUB in engs:
-        ctx = "Sub"
-    elif IrEngine.COLLECTIVE in engs or op.role == OpRole.PCIE:
-        ctx = "Pdma"
-    else:
-        ctx = "Tdma" if IrEngine.DMA in engs else "Main"
-    ref = cand.in_cuts[1] if len(cand.in_cuts) >= 2 else (cand.in_cuts[0] if cand.in_cuts else None)
-    dt, sh = ref.dtype.lower().strip() if ref else "bf16", op.shape
-    if (sh and sh.fp4) or dt in ("fp4", "f4", "e2m1"):
-        quant: ScheduleQuant = "Nvfp4"
-    elif (sh and sh.fp8) or dt in ("fp8", "f8", "e4m3", "e5m2"):
-        quant = "Fp8"
-    else:
-        quant = "Bf16"
-    return ctx, quant
-
-
-def edge_transfer(
-    op_name: str,
-    n_inputs: int,
-    edge_bridges: Mapping[str, str],
-    in_maps: Sequence[ScheduleMapping],
-    out_map: ScheduleMapping,
-) -> ScheduleTransfer:
-    for port in range(n_inputs):
-        raw = edge_bridges.get(f"{op_name}:{port}")
-        if raw is not None:
-            key = raw.strip().lower().replace("_", "").replace("-", "")
-            if key in BRIDGE_TO_TRANSFER and BRIDGE_TO_TRANSFER[key] != "Noop":
-                return BRIDGE_TO_TRANSFER[key]
-    for src in in_maps:
-        if src == out_map:
-            continue
-        if src.chip != out_map.chip:
-            return "Pdma"
-        if "Hbm" in (src.memory, out_map.memory):
-            return "Hbm" if src.memory != out_map.memory else "Tdma"
-        return "Switch" if src.memory == out_map.memory == "Dm" else "Tdma"
-    return "Noop"
+    if not exe:
+        raise SsaError(
+            "furiosa-opt-core CLI not found; set FURIOSA_OPT_CORE_BIN, PATH, or core_cli"
+        )
+    proc = subprocess.run(
+        [exe],
+        input=ir.model_dump_json(exclude_none=True),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise SsaError(f"furiosa-opt-core failed (exit {proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout
 
 
 def build_schedule_ir(
@@ -187,64 +171,11 @@ def build_schedule_ir(
     op_order: Sequence[str] | None = None,
     edge_bridges: Mapping[str, str] | None = None,
 ) -> ScheduleIr:
-    by_op = {nm: {c.name: c for c in cs} for nm, cs in domains.items()}
-    bridges = edge_bridges or {}
-    act_ops = list(program.active_ops())
-    rank = {nm: i for i, nm in enumerate(op_order or ())}
-    ordered = sorted(act_ops, key=lambda o: rank.get(o.name, len(rank)))
-    env_name: dict[int, str] = {}
-    env_map: dict[int, ScheduleMapping] = {}
-    params: list[ScheduleParam] = []
-    for vid in program.inputs:
-        ts = program.tensors.get(vid)
-        p_name = ts.name if ts is not None else f"in_{vid}"
-        tpl = (
-            ShapeTemplate(
-                ts.space, ts.dtype, tuple(ts.axes.items()), (), 512, 256, False, ts.nbytes or None
-            )
-            if ts is not None
-            else ShapeTemplate(Space.HBM)
-        )
-        pm = mapping_from_template(tpl, infer_rows(ts), 1)
-        params.append(ScheduleParam(name=p_name, mapping=pm))
-        env_name[vid], env_map[vid] = p_name, pm
-    ops: list[ScheduleOp] = []
-    for idx, op in enumerate(ordered):
-        if (cand := by_op.get(op.name, {}).get(chosen.get(op.name, ""))) is None:
-            raise SsaError(f"missing chosen candidate for op {op.name!r}")
-        tr, dep = max(1, cand.tile_rows), min(3, max(1, cand.buffering))
-        out_tpl = cand.out_cuts[0] if cand.out_cuts else ShapeTemplate(Space.DM)
-        out_m = mapping_from_template(out_tpl, tr, dep)
-        in_maps = [env_map[v] for v in op.inputs if v in env_map]
-        args = [env_name.get(v, f"v{v}") for v in op.inputs]
-        ctx, quant = op_context_and_quant(op, cand)
-        xfer = edge_transfer(op.name, len(op.inputs), bridges, in_maps, out_m)
-        ops.append(
-            ScheduleOp(
-                op=op.name,
-                context=ctx,
-                transfer=xfer,
-                quantization=quant,
-                mapping=out_m,
-                args=args,
-                order=idx,
-            )
-        )
-        for port, vid in enumerate(op.outputs):
-            pm = (
-                mapping_from_template(cand.out_cuts[port], tr, dep)
-                if port < len(cand.out_cuts)
-                else out_m
-            )
-            env_name[vid], env_map[vid] = op.name, pm
-    return ScheduleIr(program=program.name, params=params, ops=ops)
+    from .schedule_lower import lower_program_to_schedule_ir
 
-
-def parse_schedule_json(text: str) -> ScheduleIr:
-    try:
-        return ScheduleIr.model_validate_json(text)
-    except ValidationError as exc:
-        raise SsaError(f"invalid schedule IR JSON: {exc}") from exc
+    return lower_program_to_schedule_ir(
+        program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges
+    )
 
 
 def emit_schedule_json(
@@ -257,20 +188,7 @@ def emit_schedule_json(
 ) -> str:
     return build_schedule_ir(
         program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges
-    ).model_dump_json(indent=2)
+    ).model_dump_json(indent=2, exclude_none=True)
 
 
-def emit_rust_via_core_cli(ir: ScheduleIr, *, cli_path: str | Path | None = None) -> str:
-    exe = str(cli_path) if cli_path is not None else shutil.which("furiosa-opt-core")
-    if not exe:
-        raise SsaError("furiosa-opt-core CLI not found on PATH; emit JSON or pass cli_path")
-    proc = subprocess.run(
-        [exe, "schedule-rust"],
-        input=ir.model_dump_json(),
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise SsaError(f"furiosa-opt-core failed (exit {proc.returncode}): {proc.stderr.strip()}")
-    return proc.stdout
+from .schedule_lower import collect_level_cuts as collect_level_cuts  # noqa: E402

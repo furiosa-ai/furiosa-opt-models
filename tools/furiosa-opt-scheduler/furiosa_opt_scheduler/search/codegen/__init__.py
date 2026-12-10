@@ -25,10 +25,15 @@ from .emit import (
 from .parse import ParsedSchedule, parse_generated_rust
 from .refine import Refinement, RefinementVerdict, classify_counterexample
 from .schedule_ir import (
+    BeginStmt,
+    BranchStmt,
+    ConvertStmt,
+    ForStmt,
+    RunStmt,
     ScheduleIr,
     ScheduleMapping,
-    ScheduleOp,
     ScheduleParam,
+    ScheduleStmt,
     build_schedule_ir,
     emit_rust_via_core_cli,
     emit_schedule_json,
@@ -36,9 +41,13 @@ from .schedule_ir import (
 )
 
 __all__ = [
+    "BeginStmt",
+    "BranchStmt",
     "ChainSchedule",
     "ContractionRow",
     "ContractionSpec",
+    "ConvertStmt",
+    "ForStmt",
     "ParsedContractionTables",
     "ParsedEdit",
     "ParsedSchedule",
@@ -46,10 +55,11 @@ __all__ = [
     "RefinementVerdict",
     "RoutingKind",
     "RowTileRow",
+    "RunStmt",
     "ScheduleIr",
     "ScheduleMapping",
-    "ScheduleOp",
     "ScheduleParam",
+    "ScheduleStmt",
     "build_schedule_ir",
     "classify_counterexample",
     "derive_contraction_rows",
