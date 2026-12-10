@@ -278,7 +278,7 @@ impl<R: AxisName> AxisName for RowBlock<R> {
 
 /// The blocks of the rows, in row order.
 #[derive(Clone, Debug)]
-pub(crate) struct RowBlocks<R>(PhantomData<(R,)>);
+pub struct RowBlocks<R>(PhantomData<(R,)>);
 
 impl<R: AxisName> AxisName for RowBlocks<R> {
     const NAME: Ident = Ident::new("RowBlocks");
@@ -291,7 +291,7 @@ type Np<I, O, R> = Symbol<PassOutputs<I, O, R>>;
 type Nr<I, O, R> = Symbol<KeptOutputs<I, O, R>>;
 type Hr<R> = Symbol<Half<R>>;
 type B<R> = Symbol<RowBlock<R>>;
-type Bs<R> = Symbol<RowBlocks<R>>;
+pub(crate) type Bs<R> = Symbol<RowBlocks<R>>;
 
 /// A whole HBM burst unit, in bytes.
 pub(super) const HBM_UNIT: usize = 256;
@@ -636,7 +636,7 @@ pub type KeptDm<D, I, O, R, Chips = m![1]> = DmTensor<
     Chips,
     Cluster<R>,
     Kept<I, O, R>,
-    m![O / ({ Np<I, O, R> }), { B<R> } % 8, O % ({ Nr<I, O, R> })],
+    m![{ Bs<R> }, O / ({ Np<I, O, R> }), { B<R> } % 8, O % ({ Nr<I, O, R> })],
 >;
 
 /// The rows as blocks.
@@ -1447,6 +1447,42 @@ pub(crate) trait Sink<D: MaterializableScalar, I: AxisName, O: AxisName, R: Axis
     );
 }
 
+pub(super) fn store_rows_view<
+    D: MaterializableScalar,
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    E: M,
+>(
+    dst: &mut HbmTensor<D, Chips, m![R, O]>,
+    device: &mut Device,
+    kept: DmTensorView<'_, D, Chips, Cluster<R>, Kept<I, O, R>, E>,
+    (block, pass): (usize, usize),
+) {
+    // SAFETY: the blocks split the rows in order; every cell keeps its address.
+    let blocked = unsafe { dst.view_mut().reshape::<Chips, Blocked<R, O>>() };
+    let tile = blocked
+        .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O]>(block)
+        .tile::<m![O / ({ Np<I, O, R> })], 1, m![
+            { Bs<R> } = 1 #{!} ({ Bs<R> }),
+            { B<R> },
+            O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
+            O % ({ Np<I, O, R> })
+        ]>(pass);
+    if const {
+        let bytes = D::BITS / 8;
+        !(KeptOutputs::<I, O, R>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+            && (PassOutputs::<I, O, R>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+    } {
+        let mut staged: BurstDm<D, R, O, PassOutputs<I, O, R>, Chips> = DmTensor::new();
+        kept.to_dm_view(&mut device.tdma, staged.view_mut());
+        staged.view().to_hbm_view(&mut device.tdma, tile);
+    } else {
+        kept.to_hbm_view(&mut device.tdma, tile);
+    }
+}
+
 impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     Sink<D, I, O, R, Chips> for HbmTensor<D, Chips, m![R, O]>
 {
@@ -1456,29 +1492,9 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
         &mut self,
         device: &mut Device,
         kept: &Result<D, I, O, R, Chips, Self::Order>,
-        (block, pass): (usize, usize),
+        at: (usize, usize),
     ) {
-        // SAFETY: the blocks split the rows in order; every cell keeps its address.
-        let blocked = unsafe { self.view_mut().reshape::<Chips, Blocked<R, O>>() };
-        let tile = blocked
-            .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O]>(block)
-            .tile::<m![O / ({ Np<I, O, R> })], 1, m![
-                { Bs<R> } = 1 #{!} ({ Bs<R> }),
-                { B<R> },
-                O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
-                O % ({ Np<I, O, R> })
-            ]>(pass);
-        if const {
-            let bytes = D::BITS / 8;
-            !(KeptOutputs::<I, O, R>::SIZE * bytes).is_multiple_of(HBM_UNIT)
-                && (PassOutputs::<I, O, R>::SIZE * bytes).is_multiple_of(HBM_UNIT)
-        } {
-            let mut staged: BurstDm<D, R, O, PassOutputs<I, O, R>, Chips> = DmTensor::new();
-            kept.view().to_dm_view(&mut device.tdma, staged.view_mut());
-            staged.view().to_hbm_view(&mut device.tdma, tile);
-        } else {
-            kept.view().to_hbm_view(&mut device.tdma, tile);
-        }
+        store_rows_view::<D, I, O, R, Chips, _>(self, device, kept.view(), at);
     }
 }
 

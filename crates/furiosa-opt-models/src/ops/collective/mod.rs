@@ -611,12 +611,21 @@ impl<F: AxisName> AxisName for Passes<F> {
     const SIZE: usize = F::SIZE / Window::<F>::SIZE;
 }
 
+axes![LocalPair = 2];
+
 /// Floating-point storage supported by the chip sum.
 pub(crate) trait OutputScalar: MaterializableScalar + FetchCast<f32> {
     /// Convert the completed f32 reduction to its output element type.
     fn narrow<Chips: M, F: AxisName>(
         device: &mut Device,
         input: Local<f32, Chips, F>,
+    ) -> Local<Self, Chips, F>;
+
+    /// Sum two reduction windows in FP32 and round directly to `Self` in one vector pass.
+    fn sum_pair<Chips: M, F: AxisName>(
+        device: &mut Device,
+        low: &Local<Self, Chips, F>,
+        high: &Local<Self, Chips, F>,
     ) -> Local<Self, Chips, F>;
 
     /// Sum `N` gathered shards per slice in FP32 and convert back to `Self` in one pass.
@@ -638,6 +647,26 @@ impl OutputScalar for f32 {
         input: Local<f32, Chips, F>,
     ) -> Local<Self, Chips, F> {
         input
+    }
+
+    fn sum_pair<Chips: M, F: AxisName>(
+        device: &mut Device,
+        low: &Local<Self, Chips, F>,
+        high: &Local<Self, Chips, F>,
+    ) -> Local<Self, Chips, F> {
+        device
+            .main
+            .begin_interleaved::<LocalPair, _, _, _, _, _>(low.view(), high.view())
+            .fetch::<m![{ Win<F> } % ({ C<F> }) / 8, LocalPair], m![{ Win<F> } % 8]>()
+            .collect::<m![{ Win<F> } % ({ C<F> }) / 8, LocalPair], m![{ Win<F> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<LocalPair, m![{ Win<F> } % ({ C<F> }) / 8]>()
+            .vector_narrow_split::<m![{ Win<F> } % ({ C<F> }) / 4], m![{ Win<F> } % 4]>()
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+            .vector_final()
+            .commit_trim::<m![{ Win<F> } % 8]>()
+            .commit()
     }
 
     fn sum_shards<Chips: M, F: AxisName, const N: usize>(
@@ -688,21 +717,29 @@ impl OutputScalar for bf16 {
             .commit()
     }
 
-    fn sum_shards<Chips: M, F: AxisName, const N: usize>(
+    fn sum_pair<Chips: M, F: AxisName>(
         device: &mut Device,
-        shards: DmTensor<
-            Self,
-            Chips,
-            LocalClusters<F>,
-            LocalSlices<F>,
-            m![{ Symbol<Shard<N>> }, { Win<F> } % ({ C<F> })],
-        >,
+        low: &Local<Self, Chips, F>,
+        high: &Local<Self, Chips, F>,
     ) -> Local<Self, Chips, F> {
         device
             .main
-            .begin(shards.view())
-            .fetch::<m![{ Win<F> } % ({ C<F> }) / 8, { Symbol<Shard<N>> }], m![{ Win<F> } % 8]>()
+            .begin_interleaved::<LocalPair, _, _, _, _, _>(low.view(), high.view())
+            .fetch::<m![{ Win<F> } % ({ C<F> }) / 8, LocalPair], m![{ Win<F> } % 8]>()
             .fetch_cast::<f32>()
+            .collect::<m![{ Win<F> } % ({ C<F> }) / 8, LocalPair], m![{ Win<F> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<LocalPair, m![{ Win<F> } % ({ C<F> }) / 8]>()
+            .vector_narrow_split::<m![{ Win<F> } % ({ C<F> }) / 4], m![{ Win<F> } % 4]>()
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<m![{ Win<F> } % ({ C<F> }) / 8], m![{ Win<F> } % 8]>()
+            .vector_final()
+            .cast::<bf16, m![{ Win<F> } % 8 # 16]>()
+            .commit_trim::<m![{ Win<F> } % 8]>()
+            .commit()
+    }
+
+    fn sum_shards<Chips: M, F: AxisName, const N: usize>(
             .collect::<m![{ Win<F> } % ({ C<F> }) / 8, { Symbol<Shard<N>> }], m![{ Win<F> } % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)

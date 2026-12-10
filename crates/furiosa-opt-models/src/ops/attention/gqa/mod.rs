@@ -1686,7 +1686,183 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 .to_dm_view(&mut device.tdma, admitted.view_mut());
         };
 
+        let mut store_merged = |device: &mut Device,
+                                tile: usize,
+                                carry: &shard::Partial<
+            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+        >,
+                                running: &shard::Local<
+            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+        >| {
+            let merged =
+                <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_window(
+                    device,
+                    carry.view(),
+                    running.view(),
+                );
+            // SAFETY: `Rows` splits into `[PackedTiles, PackSlots, TileRows, Lanes]` in order.
+            let dst = unsafe {
+                out.view_mut().reshape::<Chips, m![
+                    { PackedTiles<Rows, KvHeads, N> },
+                    { PackSlots<Rows, KvHeads, N> },
+                    { TileRows<Rows, N> },
+                    { Layout<Rows>::Lanes },
+                    KvHeads,
+                    Groups,
+                    Head
+                ]>()
+            };
+            merged.view().to_hbm_view(
+                &mut device.tdma,
+                dst.tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
+                    { PackedTiles<Rows, KvHeads, N> } =
+                        1 #{!} ({ PackedTiles<Rows, KvHeads, N> }),
+                    { PackSlots<Rows, KvHeads, N> },
+                    { TileRows<Rows, N> },
+                    { Layout<Rows>::Lanes },
+                    KvHeads,
+                    Groups,
+                    Head
+                ]>(tile),
+            );
+        };
+
         let tiles = <PackedTiles<Rows, KvHeads, N> as M>::SIZE;
+        if rest == 0 {
+            let idx_0 = history.prepare_packed(device, 0, PackedPass::new(0));
+            let mut idx_b = history.prepare_packed(device, 0, PackedPass::new(1));
+            let mut proj_a = project_tile(device, 0);
+            let mut proj_b = project_tile(device, 1);
+            let mut chunk_a = history.load_packed(device, &idx_0);
+            let mut admitted_a = DmTensor::new();
+            load_bias(device, 0, 0, &mut admitted_a);
+            let mut chunk_b = history.load_packed(device, &idx_b);
+            let mut admitted_b = DmTensor::new();
+            load_bias(device, 0, 1, &mut admitted_b);
+            let pairs = tiles / 2;
+            #[unroll]
+            for pair in 0..pairs - 1 {
+                let (a, b) = (2 * pair, 2 * pair + 1);
+                let mut carry_a =
+                    shard::Partial::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+                let mut run_a =
+                    shard::Local::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+                <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend::<
+                    TileRows<Rows, N>,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                >(
+                    device,
+                    proj_a.view(),
+                    chunk_a
+                        .view()
+                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                    chunk_a
+                        .view()
+                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                    admitted_a.view(),
+                    carry_a.view_mut(),
+                    run_a.view_mut(),
+                );
+                let idx_n = history.prepare_packed(device, 0, PackedPass::new(b + 1));
+                idx_b = history.prepare_packed(device, 0, PackedPass::new(b + 2));
+                let next_chunk_a = history.load_packed(device, &idx_n);
+                let mut next_admitted_a = DmTensor::new();
+                load_bias(device, 0, b + 1, &mut next_admitted_a);
+                let mut carry_b =
+                    shard::Partial::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+                let mut run_b =
+                    shard::Local::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+                <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend::<
+                    TileRows<Rows, N>,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                >(
+                    device,
+                    proj_b.view(),
+                    chunk_b
+                        .view()
+                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                    chunk_b
+                        .view()
+                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                    admitted_b.view(),
+                    carry_b.view_mut(),
+                    run_b.view_mut(),
+                );
+                store_merged(device, a, &carry_a, &run_a);
+                store_merged(device, b, &carry_b, &run_b);
+                let next_proj_a = project_tile(device, b + 1);
+                let next_proj_b = project_tile(device, b + 2);
+                let next_chunk_b = history.load_packed(device, &idx_b);
+                let mut next_admitted_b = DmTensor::new();
+                load_bias(device, 0, b + 2, &mut next_admitted_b);
+                proj_a = next_proj_a;
+                proj_b = next_proj_b;
+                chunk_a = next_chunk_a;
+                chunk_b = next_chunk_b;
+                admitted_a = next_admitted_a;
+                admitted_b = next_admitted_b;
+            }
+            let (a, b) = (tiles - 2, tiles - 1);
+            let mut carry_a =
+                shard::Partial::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+            let mut run_a =
+                shard::Local::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+            <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend::<
+                TileRows<Rows, N>,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                device,
+                proj_a.view(),
+                chunk_a
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                chunk_a
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                admitted_a.view(),
+                carry_a.view_mut(),
+                run_a.view_mut(),
+            );
+            let mut carry_b =
+                shard::Partial::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+            let mut run_b =
+                shard::Local::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+            <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend::<
+                TileRows<Rows, N>,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                device,
+                proj_b.view(),
+                chunk_b
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                chunk_b
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                admitted_b.view(),
+                carry_b.view_mut(),
+                run_b.view_mut(),
+            );
+            store_merged(device, a, &carry_a, &run_a);
+            store_merged(device, b, &carry_b, &run_b);
+            return;
+        }
         for pair in 0..tiles / 2 {
             let (a, b) = (2 * pair, 2 * pair + 1);
             let proj_a = project_tile(device, a);
@@ -1802,46 +1978,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 rest_step(device, a, &proj_a, &mut carry_a, &mut run_a);
                 rest_step(device, b, &proj_b, &mut carry_b, &mut run_b);
             }
-            let mut store_merged = |device: &mut Device,
-                                    tile: usize,
-                                    carry: &shard::Partial<
-                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-            >,
-                                    running: &shard::Local<
-                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-            >| {
-                let merged =
-                        <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_window(
-                            device,
-                            carry.view(),
-                            running.view(),
-                        );
-                // SAFETY: `Rows` splits into `[PackedTiles, PackSlots, TileRows, Lanes]` in order.
-                let dst = unsafe {
-                    out.view_mut().reshape::<Chips, m![
-                        { PackedTiles<Rows, KvHeads, N> },
-                        { PackSlots<Rows, KvHeads, N> },
-                        { TileRows<Rows, N> },
-                        { Layout<Rows>::Lanes },
-                        KvHeads,
-                        Groups,
-                        Head
-                    ]>()
-                };
-                merged.view().to_hbm_view(
-                    &mut device.tdma,
-                    dst.tile::<PackedTiles<Rows, KvHeads, N>, 1, m![
-                        { PackedTiles<Rows, KvHeads, N> } =
-                            1 #{!} ({ PackedTiles<Rows, KvHeads, N> }),
-                        { PackSlots<Rows, KvHeads, N> },
-                        { TileRows<Rows, N> },
-                        { Layout<Rows>::Lanes },
-                        KvHeads,
-                        Groups,
-                        Head
-                    ]>(tile),
-                );
-            };
             store_merged(device, a, &carry_a, &run_a);
             store_merged(device, b, &carry_b, &run_b);
         }
