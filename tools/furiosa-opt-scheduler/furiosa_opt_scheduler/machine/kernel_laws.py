@@ -130,22 +130,25 @@ def attend_softmax_bcast_us(
     require_nonneg(rows, q_dim, ctx, kv_dim, waves - 1)
     if rows == 0 or q_dim == 0 or ctx == 0:
         return 0.0
-    has_kv_dim = 0 < kv_dim <= q_dim * 2
-    absorbed = q_dim >= 16384
+    has_kv, absorbed = (0 < kv_dim <= q_dim * 2), q_dim >= 16384
     if absorbed:
         hd = 512
-    elif has_kv_dim and kv_dim % 512 == 0 and q_dim % 256 == 0 and q_dim > kv_dim:
+    elif has_kv and kv_dim % 512 == 0 and q_dim % 256 == 0 and q_dim > kv_dim:
         hd = 256
-    elif q_dim >= 128 and q_dim % 128 == 0:
-        hd = 128
     else:
-        hd = max(64, q_dim)
+        hd = 128 if (q_dim >= 128 and q_dim % 128 == 0) else max(64, q_dim)
     qh = max(1, q_dim // hd)
-    gqa = max(1, qh // (max(1, kv_dim // (2 * hd)) if has_kv_dim else qh))
+    gqa = max(1, qh // (max(1, kv_dim // (2 * hd)) if has_kv else qh))
     long_seq = not absorbed and rows >= 256 and ctx >= 512
-    kv_tile = 512 if absorbed else (2048 if long_seq else 64)
+    split_k = (
+        max(1, m.slices_per_chip // max(1, rows * qh))
+        if (not absorbed and rows <= 16 and ctx > 64)
+        else 1
+    )
+    kv_tile = 512 if absorbed else (2048 if long_seq else 64 * split_k)
     kt = max(1, math.ceil(ctx / kv_tile))
-    kt_eff = max(1.0, (kt + 1) / 2.0) if causal else float(kt)
+    merge = math.ceil(math.log2(split_k)) if split_k > 1 else 0
+    kt_eff = (max(1.0, (kt + 1) / 2.0) if causal else float(kt)) + merge
     tile_steps = waves * kt_eff
     eff_scores = rows * qh * ctx * (0.125 if absorbed else (0.5 if causal else 1.0))
     sc_psl = max(1, math.ceil(eff_scores / m.slices_per_chip))
@@ -254,12 +257,8 @@ def fp8_mlp_us(
     )
     if rows == 0:
         return 0.0
-    gp, dp, sl, groups = (
-        max(1, gu_panels - 1),
-        max(1, dn_panels - 1),
-        m.slices_per_chip,
-        gu_panels + dn_panels,
-    )
+    gp, dp = max(1, gu_panels - 1), max(1, dn_panels - 1)
+    sl, groups = m.slices_per_chip, gu_panels + dn_panels
     gu_dma = grouped_weight_us(m, gu_bytes, groups=groups, kc=hidden, nc=inter, web=1.0)
     dn_dma = grouped_weight_us(m, dn_bytes, groups=groups, kc=inter, nc=hidden, web=1.0)
     gu_mac = laws.mac(m, rows * hidden * 2 * inter, fp8=True, tu_cmds=gu_panels) / gu_eff

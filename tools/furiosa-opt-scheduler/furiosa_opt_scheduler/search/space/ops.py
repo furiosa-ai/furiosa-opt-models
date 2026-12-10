@@ -57,15 +57,18 @@ def gdn_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...
     st_t = select_state_tensor(ins)
     rows = infer_rows(outs[0] if outs else st_t)
     g = infer_gdn_geom(st_t, rows)
+    res: list[CutCandidate] = []
     if g.state_bytes <= 1_048_576:
         u = laws.wy_chunk_recurrence(m, rows, heads=g.heads, head_dim=g.head_dim)
         io = build_io_cuts(op, ins, outs, Space.DM)
         st = (Step("wy_chunk", Engine.MAIN, u, (), ip),)
-        return (
+        res.append(
             make_candidate(
                 "wy_chunk_dm", op, io.in_cuts, io.out_cuts, st, 4, 32.0, 8.0, min(rows, 64)
-            ),
+            )
         )
+        if rows > 8:
+            return tuple(res)
     ic = tuple(make_tpl(t, Space.HBM if t is st_t else Space.DM) for t in ins)
     oc = tuple(
         make_tpl(
@@ -79,7 +82,6 @@ def gdn_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...
     fp32 = st_t is not None and st_t.dtype in ("f32", "fp32")
     g_us = laws.gather(m, g.state_bytes, rows * g.heads)
     s_us = laws.store(m, g.state_bytes, 256, active_slices=m.slices_per_chip)
-    res = []
     for mode, tr in (
         ("tile16", min(rows, 16)),
         ("tile32", min(rows, 32)),

@@ -171,12 +171,15 @@ def pcie_candidates(
             else:
                 us = laws.pcie_pair(m, pay) if hbm else laws.pcie_p2p(m, pay, to_hbm=False)
             if hbm and comm >= 2 and pay > 0:
-                small_extra = (
-                    (m.pdma_hbm_bounce_us + m.multi_chip_sync_us)
-                    * max(0.0, (2_097_152 - pay) / 2_097_152.0)
-                    * 1.5
-                )
-                us += m.pdma_hbm_bounce_us + m.multi_chip_sync_us + small_extra
+                if comm >= 4:
+                    small_extra = (
+                        (m.pdma_hbm_bounce_us + m.multi_chip_sync_us)
+                        * max(0.0, (2_097_152 - pay) / 2_097_152.0)
+                        * 1.5
+                    )
+                    us += m.pdma_hbm_bounce_us + m.multi_chip_sync_us + small_extra
+                else:
+                    us += m.pdma_hbm_bounce_us
             cn = f"pcie_{tag}_{sp.lower()}"
             io = build_io_cuts(op, ins, outs, sp, cut, tmap.tagged_vids)
             st = (Step(cn, Engine.COLLECTIVE, us, (), ip, pay),)

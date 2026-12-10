@@ -81,7 +81,8 @@ def emit_slice(
         tr, lk = topt.tile_rows, topt.lockstep
         rb = fac.moe_row_block_law(ml, gl, tr, stat, lockstep=lk, routing_skew=w.rskew)
         btw = math.ceil(gl / min(gl, lk)) * rb.m_waves if lk > 1 else rb.m_waves * gw
-        if buf == 2 and btw < 2:
+        w_pipe = stat == "wei" and w_tiles > 1 and mc <= m.tu_min_m_rows
+        if buf == 2 and btw < 2 and not w_pipe:
             continue
         rf4 = laws.fp4_restore(m, round(w.rest * rb.restore_mult * srat)) if w.rest else 0.0
         g_rm = w.sh.groups > 1 and rb.restore_mult > 1.0
@@ -197,7 +198,7 @@ def emit_slice(
                         continue
                     wdb_k, wdu_k, w_bc_k = wdb, wdu, w_bc
                 sram = slot_c.total_pages
-                w_ovf = w_trf_ovf and stat == "wei"
+                w_ovf = w_trf_ovf and stat == "wei" and not w_pipe
                 mac_k = mac0 - w_bc + w_bc_k
                 lt, pt = (f"_e{lk}" if lk > 1 else ""), (f"_p{ppc}" if ppc > 1 else "")
                 kn_s = f"k{sl.pk}_n{sl.pn}{kbt}{sot}_c{cl.axis}"
@@ -226,7 +227,7 @@ def emit_slice(
                     mac_eff = (mac_k * 1.95 if w_ovf else mac_k) + badd + pen.extra_main_us
                     bch = build_steps(
                         buf,
-                        tw,
+                        max(tw, w_tiles) if (buf == 2 and w_pipe) else tw,
                         wdu_k * ovf_c,
                         wdb_k * ovf_c,
                         au,

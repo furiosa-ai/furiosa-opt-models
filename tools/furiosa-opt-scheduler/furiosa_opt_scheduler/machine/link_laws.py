@@ -30,7 +30,7 @@ def pcie_pair(m: Machine, size: int) -> float:
 
 def pcie_p2p(m: Machine, size: int, *, to_hbm: bool = True) -> float:
     require_nonneg(size)
-    rate = 37.45 if to_hbm else m.pcie_bidir_us_per_mib * 7.5
+    rate = 37.45 if to_hbm else m.pcie_bidir_us_per_mib * 1.8
     return 0.0 if size == 0 else 5.0 + rate * size / 1_048_576.0
 
 
