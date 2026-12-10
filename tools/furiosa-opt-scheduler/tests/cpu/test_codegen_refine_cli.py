@@ -1,0 +1,388 @@
+"""Unit tests for editable @generated Rust emission, 4-way CEGIS refine (S6), and 6-verb CLI."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from furiosa_opt_scheduler.api import SearchSpec, Source, load, refine, solve
+from furiosa_opt_scheduler.cli import main as cli_main
+from furiosa_opt_scheduler.ir.program import (
+    Branch,
+    BranchArm,
+    ContractionShape,
+    FrozenMapping,
+    Op,
+    OpRole,
+    Program,
+    Space,
+    SsaError,
+    TensorSpec,
+)
+from furiosa_opt_scheduler.search.codegen.emit import (
+    emit_contraction_table,
+    emit_generated_rust,
+    parse_generated_rust,
+    parse_rust_config,
+)
+from furiosa_opt_scheduler.search.codegen.refine import RefinementVerdict
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+
+
+def _two_op_prog() -> Program:
+    sh = ContractionShape(64, 512, 512)
+    ts = {
+        0: TensorSpec(
+            0, "x", Space.HBM, "bf16", FrozenMapping({"Rows": 64, "K": 512}), 64 * 512 * 2
+        ),
+        1: TensorSpec(
+            1,
+            "w",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"K": 512, "N": 512}),
+            512 * 512 * 2,
+            weight_bytes=512 * 512 * 2,
+        ),
+        2: TensorSpec(
+            2,
+            "mid",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"Rows": 64, "N": 512}),
+            64 * 512 * 2,
+            contraction=sh,
+        ),
+        3: TensorSpec(
+            3, "y", Space.HBM, "bf16", FrozenMapping({"Rows": 64, "N": 512}), 64 * 512 * 2
+        ),
+    }
+    ops = (
+        Op("proj0", "proj", OpRole.PROJ, (0, 1), (2,), shape=sh),
+        Op("norm0", "norm", OpRole.NORM, (2,), (3,)),
+    )
+    return Program("two_op", (0, 1), (3,), ops, FrozenMapping(ts))
+
+
+def test_codegen_emits_active_branch_only_and_strict_parser_rejects_bad_configs() -> None:
+    ts = {
+        i: TensorSpec(i, f"t{i}", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 64}), 8192)
+        for i in range(4)
+    }
+    op_a = Op("active_op", "ve", OpRole.VE, (0,), (1,))
+    op_b = Op("dead_op", "ve", OpRole.VE, (0,), (2,))
+    prog = Program(
+        "br_emit",
+        (0,),
+        (3,),
+        (
+            Branch(
+                "b",
+                (BranchArm("live", (op_a,), (1,), True), BranchArm("dead", (op_b,), (2,), False)),
+                (3,),
+                active_arm=0,
+            ),
+        ),
+        FrozenMapping(ts),
+    )
+    sol = solve(prog)
+    assert "active_op" in sol.generated_rust
+    assert "dead_op" not in sol.generated_rust
+
+    with pytest.raises(SsaError, match="empty"):
+        parse_rust_config("   ")
+    with pytest.raises(SsaError, match="missing required constants"):
+        parse_rust_config('pub mod x { pub const OP: &str = "a"; }')
+    dup_const = (
+        'pub mod x { pub const OP: &str = "a"; pub const OP: &str = "b"; '
+        'pub const CANDIDATE: &str = "c"; pub const TILE_ROWS: usize = 64; '
+        "pub const BUFFERING: usize = 1; pub const SRAM_PAGES: usize = 1; "
+        "pub const TRF_KIB: f64 = 1.0; pub const VRF_KIB: f64 = 1.0; }"
+    )
+    with pytest.raises(SsaError, match="duplicate or conflicting"):
+        parse_rust_config(dup_const)
+
+
+def test_refine_four_way_verdicts_and_custom_candidate_s6() -> None:
+    prog = _two_op_prog()
+    sol = solve(prog)
+    assert "CONTRACTIONS: &[Contraction]" in emit_contraction_table(
+        prog, sol.chosen, {op.name: () for op in prog.all_ops()}
+    )
+
+    # 1. Unchanged config -> ALREADY_OPTIMAL.
+    r_opt = refine(prog, sol.chosen, sol.generated_rust)
+    assert r_opt.verdict == RefinementVerdict.ALREADY_OPTIMAL
+
+    # 2. Custom unknown CANDIDATE name with valid numeric fields -> MISSING_COVERAGE (S6 fix!).
+    custom_ok = sol.generated_rust.replace(
+        f'pub const CANDIDATE: &str = "{sol.chosen["proj0"]}";',
+        'pub const CANDIDATE: &str = "custom_hand_fp8_indexer";',
+        1,
+    )
+    r_miss = refine(prog, sol.chosen, custom_ok)
+    assert r_miss.verdict == RefinementVerdict.MISSING_COVERAGE
+    assert any("custom_hand_fp8_indexer" in m for m in r_miss.missing_ops)
+
+    # 3. Custom edit exceeding SRAM_PAGES = 16 -> OVER_CONSTRAINED.
+    over_lines = [
+        "    pub const SRAM_PAGES: usize = 99;" if "SRAM_PAGES" in ln and i < 12 else ln
+        for i, ln in enumerate(custom_ok.splitlines())
+    ]
+    r_over = refine(prog, sol.chosen, "\n".join(over_lines))
+    assert r_over.verdict == RefinementVerdict.OVER_CONSTRAINED
+    assert r_over.violated_guards
+
+    # 4. In-domain slower candidate -> COST_MODEL_MISRANK.
+    alt_cfg = sol.generated_rust.replace(
+        f'pub const CANDIDATE: &str = "{sol.chosen["norm0"]}";',
+        'pub const CANDIDATE: &str = "norm_hbm";',
+        1,
+    )
+    alt_lines = [
+        "    pub const SRAM_PAGES: usize = 1;" if ("SRAM_PAGES" in ln and i > 10) else ln
+        for i, ln in enumerate(alt_cfg.splitlines())
+    ]
+    r_mis = refine(prog, sol.chosen, "\n".join(alt_lines))
+    assert r_mis.verdict in (
+        RefinementVerdict.COST_MODEL_MISRANK,
+        RefinementVerdict.ALREADY_OPTIMAL,
+    )
+
+
+def test_cli_six_verbs_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    visa = str(FIXTURES / "matmul_4096.visa.json")
+    rlir = str(FIXTURES / "decoder_layer.rlir.json")
+    tr = str(FIXTURES / "decoder_layer.trace.tsv")
+    cert_p = tmp_path / "cert.json"
+    rust_p = tmp_path / "cfg.rs"
+
+    assert cli_main(["estimate", rlir, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["kind"] == "rlir"
+
+    assert cli_main(["bound", visa, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["lower_bound_us"] > 0.0
+
+    assert (
+        cli_main(
+            [
+                "solve",
+                visa,
+                "--exact",
+                "--emit-cert",
+                str(cert_p),
+                "--emit-rust",
+                str(rust_p),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["verified"] is True
+
+    assert cli_main(["verify", visa, "--cert", str(cert_p), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["verified"] is True
+
+    # Tampered certificate must exit non-zero!
+    bad_p = tmp_path / "bad.json"
+    bad_obj = json.loads(cert_p.read_text(encoding="utf-8"))
+    bad_obj["lower_bound_us"] = 999999.0
+    bad_p.write_text(json.dumps(bad_obj), encoding="utf-8")
+    assert cli_main(["verify", visa, "--cert", str(bad_p), "--json"]) == 1
+    capsys.readouterr()
+
+    assert cli_main(["verify", rlir, "--wait-elision", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["wait_status"] == "safe"
+
+    assert cli_main(["attribute", rlir, "--trace", tr, "--launch", "0", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "verified"
+
+    assert cli_main(["refine", visa, "--edited", str(rust_p), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == "already_optimal"
+    assert isinstance(load(Source(Path(visa))), Program)
+    assert solve(load(Source(Path(visa))), SearchSpec()).verdict.verified  # type: ignore[arg-type]
+
+
+def test_generated_rust_roundtrip_rot_b3_chain_op_order_and_edge_bridges() -> None:
+    """Bidirectional @generated Rust round-trips ContractionSpec, rot_b3, OP_ORDER, and edges."""
+    from furiosa_opt_scheduler.machine.spec import Machine
+    from furiosa_opt_scheduler.search.space.ops import populate_all
+
+    rows = 512
+    sh_a = ContractionShape(rows, 4096, 8192, fp8=True)
+    sh_b = ContractionShape(rows, 8192, 4096, fp8=True)
+    ts = {
+        0: TensorSpec(
+            0, "x", Space.DM, "bf16", FrozenMapping({"Rows": rows, "K": 4096}), rows * 8192
+        ),
+        1: TensorSpec(
+            1,
+            "w_oa",
+            Space.HBM,
+            "fp8",
+            FrozenMapping({"K": 4096, "N": 8192}),
+            4096 * 8192,
+            weight_bytes=4096 * 8192,
+            fp8=True,
+        ),
+        2: TensorSpec(
+            2,
+            "mid",
+            Space.DM,
+            "fp8",
+            FrozenMapping({"Rows": rows, "Mid": 8192}),
+            rows * 8192,
+            contraction=sh_a,
+            fp8=True,
+        ),
+        3: TensorSpec(
+            3,
+            "w_ob",
+            Space.HBM,
+            "fp8",
+            FrozenMapping({"K": 8192, "N": 4096}),
+            8192 * 4096,
+            weight_bytes=8192 * 4096,
+            fp8=True,
+        ),
+        4: TensorSpec(
+            4,
+            "y",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"Rows": rows, "Hidden": 4096}),
+            rows * 8192,
+            contraction=sh_b,
+        ),
+        5: TensorSpec(
+            5, "side_in", Space.DM, "bf16", FrozenMapping({"Rows": rows, "H": 4096}), rows * 8192
+        ),
+        6: TensorSpec(
+            6, "side_out", Space.DM, "bf16", FrozenMapping({"Rows": rows, "H": 4096}), rows * 8192
+        ),
+    }
+    ops = (
+        Op("a_oa", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh_a),
+        Op("a_ob", "mm", OpRole.PROJ, (2, 3), (4,), shape=sh_b),
+        Op("side_norm", "norm", OpRole.NORM, (5,), (6,)),
+    )
+    prog = Program("chain_rt", (0, 1, 3, 5), (4, 6), ops, FrozenMapping(ts))
+    m = Machine()
+    sol = solve(prog, SearchSpec(machine=m))
+    assert sol.verdict.verified
+
+    pack = populate_all(prog, m)
+    rot_a = next(c for c in pack.raw["a_oa"] if c.loop_mode == "rotated_pipe")
+    rot_b = next(c for c in pack.raw["a_ob"] if c.loop_mode == "rotated_pipe")
+    chosen = {"a_oa": rot_a.name, "a_ob": rot_b.name, "side_norm": sol.chosen["side_norm"]}
+    order = ("side_norm", "a_oa", "a_ob")
+    edges = {"a_ob:0": "noop"}
+
+    rust_txt = emit_generated_rust(prog, chosen, pack.raw, op_order=order, edge_bridges=edges)
+    assert "pub struct ContractionSpec" in rust_txt
+    assert "pub struct ChainSchedule" in rust_txt
+    assert "pub const OP_ORDER: &[&str]" in rust_txt
+    assert "pub const EDGE_TRANSLAYOUTS: &[(&str, &str)]" in rust_txt
+
+    parsed = parse_generated_rust(rust_txt)
+    assert parsed.op_order == order
+    assert parsed.edge_bridges.to_dict() == edges
+    assert len(parsed.contractions) == 2
+    assert {s.op for s in parsed.contractions} == {"a_oa", "a_ob"}
+    assert all(s.loop_mode == "rotated_pipe" and s.buf == 3 for s in parsed.contractions)
+    assert len(parsed.chains) == 1
+    assert parsed.chains[0].mode == "rot_b3"
+    assert parsed.chains[0].buf == 3
+    assert tuple(parsed.chains[0].ops) == ("a_oa", "a_ob")
+
+    ref_ok = refine(
+        prog,
+        chosen,
+        rust_txt,
+        SearchSpec(machine=m),
+        baseline_op_order=order,
+        baseline_edge_bridges=edges,
+    )
+    assert ref_ok.verdict == RefinementVerdict.ALREADY_OPTIMAL
+
+    bad_ord = rust_txt.replace('"a_oa",\n    "a_ob",', '"a_ob",\n    "a_oa",')
+    ref_bad = refine(
+        prog,
+        chosen,
+        bad_ord,
+        SearchSpec(machine=m),
+        baseline_op_order=order,
+        baseline_edge_bridges=edges,
+    )
+    assert ref_bad.verdict == RefinementVerdict.OVER_CONSTRAINED
+    assert any("non-topological" in g for g in ref_bad.violated_guards)
+
+
+def test_api_exposes_tagless_schedule_visa_transform_and_bijection() -> None:
+    """Solution carries tagless_schedule_rust and api exposes transform/schema/bijection."""
+    from furiosa_opt_scheduler import api
+    from furiosa_opt_scheduler.search.codegen.algebra import SCHEMA_MANIFEST
+
+    sol = solve(_two_op_prog())
+    assert "pub fn two_op<S: Schedule>(" in sol.tagless_schedule_rust
+    assert "CONTRACTIONS: &[Contraction]" in sol.contraction_table
+    assert api.verify_rust_schema(
+        json.dumps({k: list(v) for k, v in SCHEMA_MANIFEST.items()})
+    ).matched
+    assert callable(api.transform_visa)
+    assert callable(api.verify_trace_bijection)
+
+
+def test_cli_solve_emit_schedule_contractions_visa_and_rlir_exact(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI solve writes emit flags and reports RlirGraph --exact bounds."""
+    import furiosa_opt_scheduler.cli as cli_mod
+
+    visa = str(FIXTURES / "matmul_4096.visa.json")
+    rlir = str(FIXTURES / "decoder_layer.rlir.json")
+    sched_p = tmp_path / "sched.rs"
+    contr_p = tmp_path / "generated.rs"
+    visa_out = tmp_path / "out.visa.json"
+
+    rc = cli_main(
+        [
+            "solve",
+            visa,
+            "--emit-schedule",
+            str(sched_p),
+            "--emit-contractions",
+            str(contr_p),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    assert "pub fn " in sched_p.read_text(encoding="utf-8")
+    assert "<S: Schedule>(" in sched_p.read_text(encoding="utf-8")
+    assert "CONTRACTIONS: &[Contraction]" in contr_p.read_text(encoding="utf-8")
+
+    from furiosa_opt_scheduler.ir.visa import dump_ssa_json
+
+    ssa_p = tmp_path / "two_op.ssa.json"
+    ssa_p.write_text(json.dumps(dump_ssa_json(_two_op_prog())), encoding="utf-8")
+    assert cli_main(["solve", str(ssa_p), "--emit-visa", str(visa_out), "--json"]) == 2
+    capsys.readouterr()
+
+    assert cli_main(["solve", visa, "--emit-visa", str(visa_out), "--json"]) == 0
+    capsys.readouterr()
+    raw_visa = json.loads(Path(visa).read_text(encoding="utf-8"))
+    emitted_visa = json.loads(visa_out.read_text(encoding="utf-8"))
+    assert emitted_visa["launches"] == raw_visa["launches"]
+    assert set(emitted_visa["functions"]) == set(raw_visa["functions"])
+
+    monkeypatch.setattr(cli_mod, "rlir_to_program", lambda _g: _two_op_prog())
+    assert cli_main(["solve", rlir, "--exact", "--json"]) == 0
+    exact_out = json.loads(capsys.readouterr().out)
+    assert exact_out["exact_lower_bound_us"] > 0.0
+    assert exact_out["exact_upper_bound_us"] >= exact_out["exact_lower_bound_us"]
+    assert exact_out["exact_verified"] is True
+    assert exact_out["exact_status"] in ("proven_optimal", "valid_gap")

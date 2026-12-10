@@ -1,0 +1,188 @@
+"""Unified op cut population: contractions, GDN decode, attention, VE, TDMA, and collectives."""
+
+from __future__ import annotations
+
+import math
+from typing import NamedTuple
+
+from ...ir.program import Engine, Op, OpRole, Program, Space, SsaError
+from ...machine import laws
+from ...machine.spec import Machine
+from .attend import attend_candidates
+from .collective import pcie_candidates
+from .contraction import contraction_candidates
+from .cuts import CutCandidate, DominanceWitness, Step, make_candidate, make_tpl, prune_dominated
+from .fusion import (
+    build_io_cuts,
+    detect_fusable_ops,
+    detect_lowrank_ops,
+    hypermix_candidate,
+    ve_norm_candidates,
+)
+from .loop_fusion import add_loop_fused_candidates
+from .loop_mapping import add_loop_mapping_candidates
+from .loop_steps import select_weight_spec
+from .recurrent import gdn_candidates as gdn_candidates
+from .topology import detect_moe_topologies
+
+
+class DomainPack(NamedTuple):
+    pruned: dict[str, tuple[CutCandidate, ...]]
+    raw: dict[str, tuple[CutCandidate, ...]]
+    witnesses: tuple[DominanceWitness, ...]
+
+
+class DomainWithWitnesses(NamedTuple):
+    pruned: dict[str, tuple[CutCandidate, ...]]
+    witnesses: tuple[DominanceWitness, ...]
+
+
+def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ...]:
+    ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
+    ip, nb = tuple(range(len(op.inputs))), max((t.nbytes for t in (*ins, *outs) if t), default=4096)
+    if op.role == OpRole.MULTICAST:
+        io = build_io_cuts(op, ins, outs, Space.DM)
+        us = laws.tdma(m, max(64, math.ceil(nb / m.slices_per_chip)), run_bytes=64)
+        return (
+            make_candidate(
+                "multicast_tdma",
+                op,
+                io.in_cuts,
+                io.out_cuts,
+                (Step("tdma", Engine.DMA, us, (), ip),),
+            ),
+        )
+    if op.role == OpRole.GATHER:
+        us = (laws.gather(m, nb) + m.gather_issuer_hold_us) if nb > 0 else m.gather_start_us
+        out_b = outs[0].nbytes if (outs and outs[0]) else nb
+        ic = tuple(make_tpl(t, Space.HBM) for t in ins)
+        out_g = []
+        for sp in (Space.HBM, Space.DM):
+            oc = build_io_cuts(op, ins, outs, sp).out_cuts
+            st_u = (
+                laws.store(m, out_b, 256, active_slices=512)
+                if (sp == Space.HBM and out_b > 0)
+                else 0.0
+            )
+            st = (
+                (
+                    Step("gather_hbm", Engine.DMA, us, (), ip, 0, nb),
+                    Step("gather_store", Engine.DMA, st_u, (0,), (), 0, out_b),
+                )
+                if st_u > 0.0
+                else (Step(f"gather_{sp.lower()}", Engine.DMA, us, (), ip, 0, nb),)
+            )
+            out_g.append(
+                make_candidate(f"gather_{sp.lower()}", op, ic, oc, st, 1 if sp == Space.HBM else 2)
+            )
+        return tuple(out_g)
+    eng, us = (Engine.SYNC, m.sync_us) if op.role == OpRole.SYNC else (Engine.MAIN, m.tu_start_us)
+    io = build_io_cuts(op, ins, outs, Space.DM)
+    out = [
+        make_candidate(
+            f"{op.role.value}_dm",
+            op,
+            io.in_cuts,
+            io.out_cuts,
+            (Step(op.role.value, eng, us, (), ip),),
+            1,
+        )
+    ]
+    if op.role == OpRole.OTHER:
+        psl = max(1, math.ceil(nb / m.slices_per_chip))
+        st = (Step(f"{op.role.value}_sub", Engine.SUB, laws.ve(m, psl, sub=True), (), ip),)
+        out.append(make_candidate(f"{op.role.value}_sub_dm", op, io.in_cuts, io.out_cuts, st, 1))
+    return tuple(out)
+
+
+def populate_all(program: Program, machine: Machine, *, chips: int | None = None) -> DomainPack:
+    if program.is_rlir_unshaped():
+        raise SsaError("rlir lacks logical contraction shapes; pass --visa/--ssa or estimate/bound")
+    eff_c = chips if chips is not None else max(1, machine.chips, program.chips_hint)
+    ops = program.all_ops()
+    has_c, tmap = any(op.role == OpRole.PCIE for op in ops), detect_moe_topologies(program, eff_c)
+    f, lowrank = detect_fusable_ops(program), detect_lowrank_ops(program)
+    f_ops, raw_l, t = f.norms | f.quants, {}, program.tensors
+    ve_r = {OpRole.VE, OpRole.NORM, OpRole.ACT, OpRole.ADD, OpRole.QUANT}
+    for op in ops:
+        if op.role == OpRole.PROJ and op.shape is not None:
+            in_ts = [t.get(v) for v in op.inputs]
+            a_t, w_t = (in_ts[0] if in_ts else None), select_weight_spec(in_ts)
+            o_t = t.get(op.outputs[0]) if op.outputs else None
+            raw = contraction_candidates(
+                op,
+                op.shape,
+                machine,
+                a_ts=a_t,
+                w_ts=w_t,
+                o_ts=o_t,
+                chips=eff_c,
+                has_explicit_collectives=has_c,
+                topo_modes=tmap.op_modes.get(op.name, ()),
+                tagged_vids=tmap.tagged_vids,
+                in_specs=in_ts,
+            )
+        elif op.role == OpRole.WY:
+            raw = gdn_candidates(op, program, machine)
+        elif op.role == OpRole.ATTEND:
+            raw = attend_candidates(op, program, machine)
+        elif op.role == OpRole.PCIE:
+            raw = pcie_candidates(op, program, machine, eff_c, tmap)
+        elif op.role in ve_r:
+            raw = ve_norm_candidates(
+                op, program, machine, tmap, eff_c=eff_c, has_coll=has_c, fusable=op.name in f_ops
+            )
+        else:
+            raw = misc_candidates(op, program, machine)
+        raw_l[op.name] = list(raw)
+        if op.name in lowrank and (hm := hypermix_candidate(op, program, machine)) is not None:
+            raw_l[op.name].append(hm)
+    add_loop_fused_candidates(program, raw_l, machine)
+    add_loop_mapping_candidates(program, raw_l, machine)
+    pruned, raw_m, wits = {}, {}, []
+    p_cache: dict[object, tuple[tuple[int, ...], tuple[tuple[str, str, tuple[int, ...]], ...]]] = {}
+    for op in ops:
+        rt = tuple(raw_l[op.name])
+        sig = tuple(
+            (
+                c.name,
+                c.boundary_key(),
+                c.steps,
+                c.output_steps,
+                c.sram_pages,
+                c.trf_kib,
+                c.vrf_kib,
+                c.code_bytes,
+            )
+            for c in rt
+        )
+        if sig in p_cache:
+            k_ix, w_tpl = p_cache[sig]
+            kept = tuple(rt[i] for i in k_ix)
+            w_op = [DominanceWitness(op.name, ls, wn, sm) for ls, wn, sm in w_tpl]
+        else:
+            res = prune_dominated(rt)
+            by_nm = {c.name: i for i, c in enumerate(rt)}
+            p_cache[sig] = (
+                tuple(by_nm[c.name] for c in res.kept),
+                tuple((w.loser, w.winner, w.step_map) for w in res.witnesses),
+            )
+            kept, w_op = res.kept, list(res.witnesses)
+        if not kept:
+            raise SsaError(f"zero legal cut candidates generated for op {op.name!r}")
+        raw_m[op.name], pruned[op.name] = rt, kept
+        wits.extend(w_op)
+    return DomainPack(pruned, raw_m, tuple(wits))
+
+
+def populate_with_witnesses(
+    program: Program, machine: Machine, *, chips: int | None = None
+) -> DomainWithWitnesses:
+    p = populate_all(program, machine, chips=chips)
+    return DomainWithWitnesses(p.pruned, p.witnesses)
+
+
+def populate_candidates(
+    program: Program, machine: Machine, *, chips: int | None = None
+) -> dict[str, tuple[CutCandidate, ...]]:
+    return populate_all(program, machine, chips=chips).pruned

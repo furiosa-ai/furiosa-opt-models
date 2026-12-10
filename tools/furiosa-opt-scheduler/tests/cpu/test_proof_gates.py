@@ -1,0 +1,881 @@
+"""Tests for phase diagnosis, Amdahl gate, TCB compilability, ranking ratchet, and corpus."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from furiosa_opt_scheduler import (
+    Interval,
+    Machine,
+    SearchSpec,
+    SpanCheck,
+    WindowSample,
+    diagnose,
+    liveness,
+    prove_interval_bounds,
+    ratchet,
+    solve,
+)
+from furiosa_opt_scheduler.cli import main as cli_main
+from furiosa_opt_scheduler.ir.program import (
+    AxisCut,
+    FrozenMapping,
+    Op,
+    OpRole,
+    Program,
+    ShapeTemplate,
+    Space,
+    TensorSpec,
+)
+from furiosa_opt_scheduler.machine import engine_laws as el, kernel_laws as kl, laws
+from furiosa_opt_scheduler.search.space import translayout
+
+CORPUS_PATH = Path(__file__).resolve().parents[1] / "calibration" / "corpus.json"
+
+
+def eval_interval(m: Machine, fn: Callable[[Machine], float]) -> Interval:
+    iv = m.interval_pair()
+    lo, hi = fn(iv.lo), fn(iv.hi)
+    return Interval(min(lo, hi), max(lo, hi))
+
+
+def eval_moe(m: Machine, params: Mapping[str, Any]) -> kl.SmallMoe:
+    isr = el.InterReduce(int(params.get("isr_ops", 0)), int(params.get("isr_slices", 1)))
+    qb = el.QueueBreak(
+        bcast_breaks=int(params.get("bcast_breaks", 0)),
+        strided_bytes=int(params.get("strided_bytes", 0)),
+    )
+    sub = el.SubQueue(
+        serial_ops=int(params.get("sub_serial", 0)),
+        free_ops=int(params.get("sub_free", 0)),
+    )
+    store = (
+        el.PrefixStore(
+            int(params["store_rows"]),
+            int(params.get("store_row_bytes", 4096)),
+            int(params.get("store_slice_bytes", 1024)),
+        )
+        if "store_rows" in params
+        else None
+    )
+    return kl.SmallMoe.price(
+        m,
+        p1_launches=int(params["p1_launches"]),
+        shared_launches=int(params["shared_launches"]),
+        routed_launches=int(params["routed_launches"]),
+        gather_bytes=int(params["gather_bytes"]),
+        active_slices=int(params.get("active_slices", 512)),
+        routed_bytes=int(params.get("routed_bytes", 12_582_912)),
+        epilogue_launches=int(params.get("epilogue_launches", 7)),
+        dm_syncs=int(params.get("dm_syncs", 3)),
+        isr=isr,
+        qbreak=qb,
+        aux_hbm_bytes=int(params.get("aux_hbm_bytes", 0)),
+        dm_copy_us=float(params.get("dm_copy_us", 0.0)),
+        sub=sub,
+        store=store,
+    )
+
+
+def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
+    if law == "grouped_weight":
+        return eval_interval(
+            m,
+            lambda x: kl.grouped_weight_us(
+                x,
+                int(params["wdb0"]),
+                groups=int(params["groups"]),
+                kc=int(params["kc"]),
+                nc=int(params["nc"]),
+                web=float(params["web"]),
+            ),
+        )
+    if law == "gather":
+        return eval_interval(m, lambda x: laws.gather(x, int(params["nbytes"])))
+    if law == "gather_512b":
+        return eval_interval(m, lambda x: laws.gather(x, int(params["nbytes"]), random_512b=True))
+    if law == "chunk_dma":
+        return eval_interval(
+            m, lambda x: el.chunk_dma_us(x, int(params["nbytes"]), int(params["chunks"]))
+        )
+    if law == "indirect_dma":
+        return eval_interval(
+            m,
+            lambda x: (
+                laws.indirect_dma_floor_overhead(
+                    x,
+                    int(params["gather_bytes"]),
+                    int(params["scatter_bytes"]),
+                    gather_repl=int(params["gather_repl"]),
+                    random_512b_paged=bool(params.get("random_512b_paged", False)),
+                ).indirect_us
+            ),
+        )
+    if law == "tu_launch":
+        return eval_interval(m, lambda x: kl.SmallMoe.launch_us(x, int(params["launches"])))
+    if law == "moe_dma":
+        return eval_interval(m, lambda x: eval_moe(x, params).dma_us)
+    if law == "prefix_store":
+        return eval_interval(
+            m,
+            lambda x: el.PrefixStore(
+                int(params["rows"]), int(params["row_bytes"]), int(params["slice_bytes"])
+            ).cost(x),
+        )
+    if law == "dense_floor":
+        rows, ctx, kv = int(params["rows"]), int(params["ctx"]), int(params["kv_bytes"])
+        ml, rl, al = (
+            int(params["mlp_layers"]),
+            int(params["rec_layers"]),
+            int(params["attn_layers"]),
+        )
+        use_sp = bool(params["sp"])
+
+        def floor_fn(x: Machine) -> float:
+            mlp = ml * kl.fp8_mlp_us(
+                x,
+                rows,
+                5120,
+                9216,
+                gu_bytes=95_551_488,
+                dn_bytes=48_365_568,
+                gu_panels=10,
+                dn_panels=9,
+            )
+            rec = rl * max(laws.gdn_decode_step(x, rows * 24 * 128 * 128 * 2, rows, heads=24))
+            attn = el.WideDecode(rows, ctx, kv, row_tile=16, key_tile=64, layers=al).cost(x)
+            sp_tr = kl.SpTransfer(rows, 5120, layers=ml)
+            coll = sp_tr.sp_us(x) if use_sp else sp_tr.ar_us(x)
+            return mlp + rec + attn + coll
+
+        return eval_interval(m, floor_fn)
+    if law == "switch_fanout":
+        sf = laws.SwitchFanout(
+            flits=int(params["flits"]),
+            slice1=int(params["slice1"]),
+            slice0=int(params["slice0"]),
+            ops=int(params["ops"]),
+            base_us=float(params.get("base_us", 0.0)),
+            trf_pad_us=float(params.get("trf_pad_us", 0.0)),
+        )
+        return eval_interval(m, sf.cost)
+    if law == "rolled_drain":
+        rl = laws.RolledLoop(
+            envelope_rows=int(params["envelope_rows"]),
+            live_rows=int(params["live_rows"]),
+            chunk_rows=int(params["chunk_rows"]),
+            op_calls=int(params["op_calls"]),
+            chunks=int(params.get("chunks", 1)),
+        )
+        return eval_interval(m, rl.drain_us)
+    raise AssertionError(f"unknown span law: {law}")
+
+
+def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
+    if law == "compact_grouped":
+        return eval_interval(
+            m,
+            lambda x: (
+                kl.moe_dynamic_routing_us(
+                    x,
+                    int(params["rows"]),
+                    int(params["groups"]),
+                    int(params["out_dim"]),
+                    per_slice_scatter_bytes=int(params["scatter_bytes"]),
+                    tile_k_bytes=int(params["tile_k"]),
+                    expert_inner_dim=int(params["inner_dim"]),
+                ).total_us
+                + kl.grouped_weight_us(
+                    x,
+                    int(params["wdb0"]),
+                    groups=int(params["groups"]),
+                    kc=int(params["kc"]),
+                    nc=int(params["nc"]),
+                    web=float(params["web"]),
+                )
+            ),
+        )
+    if law == "attend_p256":
+        rows, q_dim, ctx, kv_dim = (
+            int(params["rows"]),
+            int(params["q_dim"]),
+            int(params["ctx"]),
+            int(params["kv_dim"]),
+        )
+        ts = {
+            0: TensorSpec(
+                0,
+                "q",
+                Space.DM,
+                "bf16",
+                FrozenMapping({"Rows": rows, "Q": q_dim}),
+                rows * q_dim * 2,
+            ),
+            1: TensorSpec(
+                1,
+                "kv",
+                Space.HBM,
+                "bf16",
+                FrozenMapping({"Rows": rows, "Ctx": ctx, "KV": kv_dim}),
+                int(params["kv_bytes"]),
+            ),
+            2: TensorSpec(
+                2,
+                "o",
+                Space.DM,
+                "bf16",
+                FrozenMapping({"Rows": rows, "O": q_dim}),
+                rows * q_dim * 2,
+            ),
+        }
+        prog = Program(
+            "attend_p256",
+            (0, 1),
+            (2,),
+            (Op("attn", "attend", OpRole.ATTEND, (0, 1), (2,)),),
+            FrozenMapping(ts),
+        )
+        sol = solve(prog, SearchSpec(machine=m))
+        ib = prove_interval_bounds(prog, sol, m)
+        return Interval(ib.l_phys_us, ib.u_phys_us)
+    if law == "recurrent_decode":
+        b, v, k, d = (
+            int(params["batch"]),
+            int(params["v_heads"]),
+            int(params["k_dim"]),
+            int(params["d_dim"]),
+        )
+        ts = {
+            0: TensorSpec(
+                0, "q", Space.DM, "bf16", FrozenMapping({"Rows": b, "H": 1024}), b * 1024 * 2
+            ),
+            1: TensorSpec(
+                1,
+                "state",
+                Space.HBM,
+                "bf16",
+                FrozenMapping({"B": b, "V": v, "K": k, "D": d}),
+                b * v * k * d * 2,
+            ),
+            2: TensorSpec(
+                2, "o", Space.DM, "bf16", FrozenMapping({"Rows": b, "H": 1024}), b * 1024 * 2
+            ),
+        }
+        prog = Program(
+            f"recurrent_b{b}",
+            (0, 1),
+            (2,),
+            (Op("rec", "gdn_decode", OpRole.WY, (0, 1), (2,)),),
+            FrozenMapping(ts),
+        )
+        sol = solve(prog, SearchSpec(machine=m))
+        ib = prove_interval_bounds(prog, sol, m)
+        return Interval(ib.l_phys_us, ib.u_phys_us)
+    if law == "wy_chunk":
+        return eval_interval(
+            m,
+            lambda x: laws.wy_chunk_recurrence(
+                x,
+                int(params["seq_len"]),
+                int(params["heads"]),
+                head_dim=int(params["head_dim"]),
+                chunk_size=int(params["chunk_size"]),
+            ),
+        )
+    if law == "fp8_mlp":
+        return eval_interval(
+            m,
+            lambda x: kl.fp8_mlp_us(
+                x,
+                int(params["rows"]),
+                int(params["hidden"]),
+                int(params["inter"]),
+                gu_bytes=int(params["gu_bytes"]),
+                dn_bytes=int(params["dn_bytes"]),
+                gu_panels=int(params["gu_panels"]),
+                dn_panels=int(params["dn_panels"]),
+            ),
+        )
+    if law == "indirect_dma":
+        return eval_interval(
+            m,
+            lambda x: (
+                laws.indirect_dma_floor_overhead(
+                    x,
+                    int(params["gather_bytes"]),
+                    int(params["scatter_bytes"]),
+                    gather_repl=int(params["gather_repl"]),
+                    random_512b_paged=bool(params.get("random_512b_paged", False)),
+                ).indirect_us
+            ),
+        )
+    if law == "small_moe":
+        return eval_interval(m, lambda x: eval_moe(x, params).total_us)
+    raise AssertionError(f"unknown window law: {law}")
+
+
+def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> float:
+    if law == "reduce_axis":
+        return kl.reduction_axis_placement_us(
+            m,
+            int(params["payload_bytes"]),
+            int(params["reduce_slices"]),
+            outer_stride=int(params["outer_stride"]),
+            waves=int(params["waves"]),
+        )
+    if law == "sram_slot_cost":
+        chk = kl.sram_page_slots(
+            m,
+            tuple(int(x) for x in params["rot_bytes"]),
+            buffering=int(params["buffering"]),
+            static_per_slice_bytes=tuple(int(x) for x in params["static_bytes"]),
+            back_edge_pages=int(params["back_pages"]),
+        )
+        base = laws.gather(m, int(params["tile_bytes"]))
+        if chk.fits:
+            return base
+        overflow = (chk.total_pages - chk.limit_pages) * m.sram_page_bytes * m.slices_per_chip
+        return base + laws.gather(m, overflow)
+    if law == "scatter_align":
+        return kl.moe_dynamic_routing_us(
+            m,
+            int(params["rows"]),
+            int(params["groups"]),
+            int(params["out_dim"]),
+            per_slice_scatter_bytes=int(params["scatter_bytes"]),
+        ).total_us
+    if law == "dmn_vs_tdma":
+        if is_win:
+            return kl.dmn_broadcast_us(
+                m,
+                int(params["payload_bytes"]),
+                int(params["span_slices"]),
+                tiles=int(params["tiles"]),
+            )
+        return kl.tdma_slice_repl_read_us(m, int(params["nbytes"]), int(params["repl_factor"]))
+    if law == "gqa_spill":
+        kv_us = kl.grouped_weight_us(
+            m, int(params["kv_bytes"]), groups=32, kc=1024, nc=2048, web=1.0
+        )
+        soft_us = kl.attend_softmax_bcast_us(
+            m,
+            int(params["rows"]),
+            int(params["q_dim"]),
+            int(params["ctx"]),
+            int(params["kv_dim"]),
+            4,
+        )
+        spill = int(params["spill_bytes"])
+        return kv_us + soft_us + (laws.gather(m, spill) if spill > 0 else 0.0)
+    if law == "chunk_hoist":
+        out_b = int(params["out_bytes"])
+        chunks = int(params["chunks"])
+        per_chunk = out_b / chunks
+        store_us = chunks * (m.store_launch_us + per_chunk / (m.stream_tbps * 1e6) + m.sync_us)
+        xp_us = (
+            el.dm_strided_transpose_us(m, out_b, chunk_bytes=256, cross_cluster=False)
+            if bool(params["dm_transpose"])
+            else 0.0
+        )
+        return store_us + xp_us
+    if law in ("stage_8way", "switch_pkt"):
+        rows, cols, nb = int(params["rows"]), int(params["cols"]), int(params["nbytes"])
+        run_b = 16 if law == "switch_pkt" else 256
+        src = ShapeTemplate(
+            Space.DM,
+            "fp8",
+            (("Rows", rows), ("K", cols)),
+            (AxisCut("K", 2, "cluster"), AxisCut("K", 4, "pe"), AxisCut("Rows", 64, "slice")),
+            512,
+            run_b,
+            False,
+            nb,
+        )
+        dst = ShapeTemplate(
+            Space.DM,
+            "fp8",
+            (("Rows", rows), ("K", cols)),
+            (AxisCut("K", 4, "slice"), AxisCut("K", 2, "slice"), AxisCut("Rows", 64, "slice")),
+            512,
+            run_b,
+            False,
+            nb,
+        )
+        by_mode = {o.mode: o for o in translayout.options(src, dst, m)}
+        return by_mode[str(params["mode"])].total_us
+    if law == "slice_tdma":
+        return el.slice_tdma_us(
+            m, int(params["nbytes"]), int(params["slices"]), branches=int(params["branches"])
+        )
+    if law == "wy_pair":
+        fn = kl.paired_wy_us if bool(params["paired"]) else laws.wy_chunk_recurrence
+        return fn(
+            m,
+            int(params["seq_len"]),
+            int(params["heads"]),
+            head_dim=int(params["head_dim"]),
+            chunk_size=int(params["chunk_size"]),
+        )
+    if law == "sync_guard":
+        return laws.gather(m, int(params["nbytes"])) + int(params["syncs"]) * m.core_sync_us
+    if law == "vru_replication":
+        ch = laws.vru_innermost_replication_conservation(
+            m,
+            int(params["activation_bytes"]),
+            int(params["weight_bytes"]),
+            reduce_slices=int(params["reduce_slices"]),
+            outer_slices=int(params["outer_slices"]),
+            pre_quant_us=float(params["pre_quant_us"]),
+        )
+        strat = str(params["strategy"])
+        if strat == "replicate_activation":
+            return ch.replicate_activation_us
+        if strat == "replicate_weight":
+            return ch.replicate_weight_us
+        if strat == "cross_pe_broadcast":
+            return ch.cross_pe_broadcast_us
+        raise AssertionError(f"unknown vru_replication strategy: {strat}")
+    if law == "indirect_dma":
+        return laws.indirect_dma_floor_overhead(
+            m,
+            int(params["gather_bytes"]),
+            int(params["scatter_bytes"]),
+            gather_repl=int(params["gather_repl"]),
+        ).indirect_us
+    if law == "gather_cp_hold":
+        return laws.gather_cp_hold_asymmetry(
+            m,
+            float(params["gather_us"]),
+            float(params["pre_cmd_us"]),
+            float(params["post_cmd_us"]),
+            has_control_barrier=bool(params["has_control_barrier"]),
+        ).wall_us
+    if law == "small_moe":
+        return eval_moe(m, params).total_us
+    if law == "envelope_tax":
+        env = ratchet.Envelope(
+            rows=int(params["rows"]),
+            live=int(params["live"]),
+            chunk=int(params["chunk"]),
+            chunk_us=float(params["chunk_us"]),
+            host_us=float(params.get("host_us", 0.0)),
+            fetch_us=float(params["fetch_us"]) if "fetch_us" in params else None,
+            mode=ratchet.GateMode(str(params["mode"])),
+        )
+        return env.total_us(float(params.get("base_us", 0.0)))
+    if law == "wide_decode":
+        return el.WideDecode(
+            rows=int(params["rows"]),
+            ctx=int(params["ctx"]),
+            kv_bytes=int(params["kv_bytes"]),
+            row_tile=int(params["row_tile"]),
+            key_tile=int(params["key_tile"]),
+            buffering=int(params["buffering"]),
+            hoisted_meta=bool(params["hoisted_meta"]),
+            layers=int(params["layers"]),
+            hoist_pages=int(params.get("hoist_pages", 0)),
+            seam_pages=int(params.get("seam_pages", 0)),
+        ).cost(m)
+    if law == "sp_transfer":
+        tr = kl.SpTransfer(int(params["rows"]), int(params["hidden"]), layers=int(params["layers"]))
+        return tr.sp_us(m) if bool(params["sp"]) else tr.ar_us(m)
+    if law == "sotrf_hazard":
+        return laws.sotrf_trf_hazard(
+            m,
+            int(params["sotrf_calls"]),
+            main_trf_live=bool(params["main_trf_live"]),
+            serialize_after_drop=bool(params["serialize_after_drop"]),
+        ).total_penalty_us
+    if law == "cluster_split_prefix":
+        return laws.cluster_split_prefix_penalty_us(
+            m,
+            int(params["total_bytes"]),
+            active_clusters=int(params["active_clusters"]),
+        ).penalty_us
+    if law == "gather_overlap":
+        return laws.gather_overlap_placement(
+            m,
+            float(params["gather_us"]),
+            queued_dma_us=float(params["queued_dma_us"]),
+            active_contraction_us=float(params["active_contraction_us"]),
+        ).exposed_stall_us
+    if law == "switch_bcast_overlap":
+        return laws.switch_broadcast_overlap_us(
+            float(params["main_us"]),
+            float(params["next_dma_us"]),
+            float(params["bcast_us"]),
+            dma_before_bcast=bool(params["dma_before_bcast"]),
+            main_before_bcast=bool(params["main_before_bcast"]),
+        ).wall_us
+    if law == "block_tile":
+        return laws.BlockTile(
+            block_height=int(params["block_height"]),
+            active_experts=int(params["active_experts"]),
+            split_blocks=int(params["split_blocks"]),
+            block_weight_bytes=int(params["block_weight_bytes"]),
+            base_us=float(params.get("base_us", 0.0)),
+            layers=int(params.get("layers", 1)),
+        ).cost(m)
+    if law == "switch_fanout":
+        return laws.SwitchFanout(
+            flits=int(params["flits"]),
+            slice1=int(params["slice1"]),
+            slice0=int(params["slice0"]),
+            ops=int(params["ops"]),
+            base_us=float(params.get("base_us", 0.0)),
+            trf_pad_us=float(params.get("trf_pad_us", 0.0)),
+        ).cost(m)
+    if law == "dma_fifo":
+        halves = int(params.get("halves", 1))
+        return (
+            halves
+            * laws.dma_consumer_priority_us(
+                float(params["urgent_us"]),
+                float(params["load_us"]),
+                float(params["consumer_us"]),
+                urgent_first=bool(params["urgent_first"]),
+                issue_delay_us=float(params.get("issue_delay_us", 0.0)),
+            ).wall_us
+        )
+    if law == "rolled_loop":
+        return laws.RolledLoop(
+            envelope_rows=int(params["envelope_rows"]),
+            live_rows=int(params["live_rows"]),
+            chunk_rows=int(params["chunk_rows"]),
+            op_calls=int(params["op_calls"]),
+            compute_us=float(params.get("compute_us", 0.0)),
+            base_us=float(params.get("base_us", 0.0)),
+            chunks=int(params.get("chunks", 1)),
+        ).cost(m)
+    raise AssertionError(f"unknown ranking law: {law}")
+
+
+def test_diagnose_gate() -> None:
+    """Four-term telescoping decomposes to zero residual and gates Amdahl violations."""
+    p_patch = diagnose.Phase("proj", 100.0, 110.0, 160.0, 165.0, 168.0, noise=2.0)
+    p_mre = diagnose.Phase("sync", 100.0, 110.0, 115.0, 185.0, 190.0, noise=2.0)
+    p_cal = diagnose.Phase("law", 100.0, 110.0, 120.0, 125.0, 210.0, noise=2.0)
+    p_stop = diagnose.Phase("tight", 100.0, 102.0, 103.0, 104.0, 104.5, noise=2.0)
+    p_floor = diagnose.Phase("bad_floor", 200.0, 210.0, 220.0, 225.0, 180.0, noise=2.0)
+    p_noisy = diagnose.Phase("noisy", 100.0, 110.0, 160.0, 165.0, 168.0, trusted=False)
+
+    for phase in (p_patch, p_mre, p_cal, p_stop, p_floor, p_noisy):
+        assert phase.gap().residual(phase) == pytest.approx(0.0, abs=1e-9)
+
+    assert p_patch.diagnose().action == diagnose.Action.PATCH
+    assert p_mre.diagnose().action == diagnose.Action.MRE
+    assert p_cal.diagnose().action == diagnose.Action.CALIBRATE
+    assert p_stop.diagnose().action == diagnose.Action.STOP
+    assert p_floor.diagnose().action == diagnose.Action.CONTRADICTED
+    assert p_noisy.diagnose().action == diagnose.Action.UNTRUSTED
+
+    # Amdahl gate: 4.1 ms front (floor 2.0 ms -> ceiling 2.1 ms) rejects an 8.0 ms claim.
+    front = diagnose.Phase("front", 2000.0, 2100.0, 3900.0, 4000.0, 4100.0, noise=20.0)
+    tail = diagnose.Phase("tail", 5000.0, 5100.0, 5100.0, 5100.0, 5100.0, noise=10.0)
+    drop = diagnose.Phase("drop", 100.0, 120.0, 300.0, 310.0, 320.0, trusted=False)
+    step = diagnose.Step.run((front, tail, drop))
+    assert step.targets[0].name == "front"
+    assert step.finding("tail") is not None
+    assert step.finding("absent") is None
+    assert step.contradicted
+
+    rej = step.admit(("front",), 8000.0)
+    assert not rej.admitted and rej.status == diagnose.Admission.AMDAHL
+    assert rej.ceiling == pytest.approx(2100.0)
+
+    # Duplicate target names cannot inflate the physical ceiling.
+    dup = step.admit(("front", "front", "front"), 3000.0)
+    assert dup.status == diagnose.Admission.AMDAHL
+    assert dup.targets == ("front",)
+
+    ok = step.admit(("front",), 1800.0)
+    assert ok.admitted and ok.status == diagnose.Admission.OK
+    assert step.admit(("drop",), 50.0).status == diagnose.Admission.UNTRUSTED
+    assert step.admit(("missing",), 50.0).status == diagnose.Admission.UNKNOWN
+
+
+def test_liveness_rules() -> None:
+    """TCB liveness check catches reuse overlap, 17-slot SRAM, 640-B scatter, and DMN > 128."""
+    bad_reuse = (
+        liveness.Slot("acc_m", 4096, born=0, last=3),
+        liveness.Slot("new_m", 4096, born=2, last=5, prev="acc_m"),
+    )
+    v_reuse = liveness.Check.verify(slots=bad_reuse)
+    assert not v_reuse.passed
+    assert any(v.rule == liveness.Rule.REUSE for v in v_reuse.violations)
+
+    good_reuse = (
+        liveness.Slot("acc_m", 4096, born=0, last=3),
+        liveness.Slot("new_m", 4096, born=4, last=6, prev="acc_m"),
+    )
+    assert liveness.Check.verify(slots=good_reuse).passed
+
+    tiny_17 = tuple(liveness.Slot(f"t{i}", 64, born=0, last=2) for i in range(17))
+    v_sram = liveness.Check.verify(slots=tiny_17)
+    assert not v_sram.passed and v_sram.peak == 17
+    assert any(v.rule == liveness.Rule.SRAM for v in v_sram.violations)
+
+    v_scat = liveness.Check.verify(scatters=(liveness.Scatter("bad", 640),))
+    assert not v_scat.passed
+    assert any(v.rule == liveness.Rule.SCATTER for v in v_scat.violations)
+    assert liveness.Check.verify(scatters=(liveness.Scatter("good", 1280),)).passed
+
+    v_dmn = liveness.Check.verify(broadcasts=(liveness.Broadcast("wide", 64, 4, intra=True),))
+    assert not v_dmn.passed
+    assert any(v.rule == liveness.Rule.DMN for v in v_dmn.violations)
+    assert liveness.Check.verify(broadcasts=(liveness.Broadcast("ok", 32, 4, intra=True),)).passed
+    assert liveness.Check.verify(
+        broadcasts=(liveness.Broadcast("cross", 64, 4, intra=False),)
+    ).passed
+
+
+def test_ranking_campaign() -> None:
+    """Ranking catches flipped ordering and Campaign enforces completeness and image digest."""
+    ok_pair = ratchet.Pair(
+        "p1", ratchet.Arm("fast", 100.0, 98.0), ratchet.Arm("slow", 150.0, 148.0), noise=2.0
+    )
+    flip_pair = ratchet.Pair(
+        "p2", ratchet.Arm("fast", 100.0, 160.0), ratchet.Arm("slow", 150.0, 140.0), noise=2.0
+    )
+    tied_pair = ratchet.Pair(
+        "p3", ratchet.Arm("a", 100.0, 110.0), ratchet.Arm("b", 102.0, 95.0), noise=3.0
+    )
+
+    r_ok = ratchet.Ranking.check((ok_pair, tied_pair))
+    assert r_ok.passed and r_ok.status == ratchet.RankStatus.OK
+    assert r_ok.tied == ("p3",)
+
+    r_flip = ratchet.Ranking.check((ok_pair, flip_pair))
+    assert not r_flip.passed and r_flip.status == ratchet.RankStatus.FLIPPED
+    assert len(r_flip.flips) == 1 and r_flip.flips[0].id == "p2"
+
+    r_tied = ratchet.Ranking.check((tied_pair,))
+    assert r_tied.passed and r_tied.status == ratchet.RankStatus.TIED
+
+    targets = (
+        ratchet.Target("b1_s1", ref=10.0, scale=1.0),
+        ratchet.Target("b64_s1", ref=20.0, scale=0.5),
+    )
+    samples = (
+        ratchet.Sample("b1_s1", value=10.0, digest="sha_a"),
+        ratchet.Sample("b64_s1", value=32.0, digest="sha_a"),
+    )
+    g_ok = ratchet.Campaign.grade(targets, samples)
+    assert g_ok.complete and g_ok.status == ratchet.GridStatus.COMPLETE
+    assert g_ok.grades[0].ratio == pytest.approx(1.0)
+    assert g_ok.grades[1].ratio == pytest.approx(40.0 / 32.0)
+
+    g_inc = ratchet.Campaign.grade(targets, samples[:1])
+    assert not g_inc.complete and g_inc.status == ratchet.GridStatus.INCOMPLETE
+    assert g_inc.missing == ("b64_s1",)
+
+    g_mis = ratchet.Campaign.grade(
+        targets,
+        (
+            ratchet.Sample("b1_s1", value=10.0, digest="sha_a"),
+            ratchet.Sample("b64_s1", value=32.0, digest="sha_b"),
+        ),
+    )
+    assert not g_mis.complete and g_mis.status == ratchet.GridStatus.MISMATCH
+    assert g_mis.mismatched == ("b64_s1",)
+
+
+def test_calibration_corpus() -> None:
+    """Live scheduler physics laws satisfy every span, window, and ranking pair in corpus."""
+    raw = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
+    m = Machine()
+
+    spans = tuple(
+        SpanCheck.evaluate(
+            entry["name"],
+            eval_span(m, entry["law"], entry["params"]),
+            float(entry["span"]),
+            noise_us=float(entry["noise"]),
+            wait_free=bool(entry["wait_free"]),
+        )
+        for entry in raw["spans"]
+    )
+    windows = tuple(
+        WindowSample(
+            entry["name"],
+            eval_window(m, entry["law"], entry["params"]),
+            float(entry["measured"]),
+            noise_us=float(entry["noise"]),
+        )
+        for entry in raw["windows"]
+    )
+    pairs = tuple(
+        ratchet.Pair(
+            id=entry["id"],
+            win=ratchet.Arm(
+                entry["win"]["tag"],
+                float(entry["win"]["silicon"]),
+                eval_arm(m, entry["law"], entry["win"]["params"], True),
+            ),
+            lose=ratchet.Arm(
+                entry["lose"]["tag"],
+                float(entry["lose"]["silicon"]),
+                eval_arm(m, entry["law"], entry["lose"]["params"], False),
+            ),
+            noise=float(entry["noise"]),
+        )
+        for entry in raw["pairs"]
+    )
+    verdict = ratchet.Corpus.verify(spans=spans, windows=windows, pairs=pairs)
+    assert verdict.passed, (
+        f"corpus ratchet failed: spans={verdict.spans}, "
+        f"windows={verdict.windows}, ranking={verdict.ranking}"
+    )
+    assert len(spans) == 24 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 23
+    assert verdict.windows.wape <= 0.015
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 46
+    assert not verdict.ranking.flips and not verdict.ranking.tied
+
+
+def test_envelope_tax() -> None:
+    """Unfilled static-envelope detector charges zero tax when full-gated and catches ungated."""
+    live256 = ratchet.Envelope(256, 1, 256, 16_210.0, host_us=10_820.0, mode=ratchet.GateMode.FULL)
+    live1024 = ratchet.Envelope(
+        1024, 1, 256, 16_210.0, host_us=10_820.0, mode=ratchet.GateMode.FULL
+    )
+    unlived = ratchet.Envelope(
+        1024, 1, 256, 16_210.0, host_us=10_820.0, mode=ratchet.GateMode.UNGATED
+    )
+    filled = ratchet.Envelope(
+        1024, 1024, 256, 16_210.0, host_us=10_820.0, mode=ratchet.GateMode.UNGATED
+    )
+
+    assert live256.tax_us() == 0.0 and not live256.violates
+    assert live1024.tax_us() == 0.0 and not live1024.violates
+    assert live1024.total_us(8_160.0) == pytest.approx(24_370.0)
+    assert unlived.violates and unlived.wasted_chunks == 3
+    assert unlived.tax_us() == pytest.approx(81_090.0)
+    assert unlived.total_us(8_160.0) == pytest.approx(105_460.0)
+    assert filled.tax_us() == 0.0 and not filled.violates
+
+
+def test_commit_gate() -> None:
+    """CommitOnly gating prices static fetch tax strictly between full-gated and ungated."""
+    full = ratchet.Envelope(
+        1024, 1, 256, 16_210.0, host_us=10_820.0, fetch_us=3_100.0, mode=ratchet.GateMode.FULL
+    )
+    commit = ratchet.Envelope(
+        1024,
+        1,
+        256,
+        16_210.0,
+        host_us=10_820.0,
+        fetch_us=3_100.0,
+        mode=ratchet.GateMode.COMMIT_ONLY,
+    )
+    raw = ratchet.Envelope(
+        1024, 1, 256, 16_210.0, host_us=10_820.0, fetch_us=3_100.0, mode=ratchet.GateMode.UNGATED
+    )
+    default_commit = ratchet.Envelope(1024, 1, 256, 16_210.0, mode=ratchet.GateMode.COMMIT_ONLY)
+    filled = ratchet.Envelope(
+        1024, 1024, 256, 16_210.0, fetch_us=3_100.0, mode=ratchet.GateMode.COMMIT_ONLY
+    )
+
+    assert full.total_us(8_160.0) < commit.total_us(8_160.0) < raw.total_us(8_160.0)
+    assert commit.total_us(8_160.0) == pytest.approx(33_670.0)
+    assert commit.violates and default_commit.violates
+    assert default_commit.tax_us() == pytest.approx(3 * 0.2 * 16_210.0)
+    assert filled.tax_us() == 0.0 and not filled.violates
+
+
+def test_commit_batches() -> None:
+    """CommitOnly fetch tax spans +9.3..25.5 ms across sparse decode batches inside R=1024."""
+    b1 = ratchet.Envelope(
+        1024, 1, 256, 16_210.0, fetch_us=3_100.0, mode=ratchet.GateMode.COMMIT_ONLY
+    )
+    b64 = ratchet.Envelope(
+        1024, 64, 256, 38_020.0, fetch_us=8_133.0, mode=ratchet.GateMode.COMMIT_ONLY
+    )
+    b128 = ratchet.Envelope(
+        1024, 128, 256, 62_310.0, fetch_us=8_510.0, mode=ratchet.GateMode.COMMIT_ONLY
+    )
+
+    assert 9_000.0 <= b1.tax_us() <= 9_600.0
+    assert 24_000.0 <= b64.tax_us() <= 24_800.0
+    assert 25_000.0 <= b128.tax_us() <= 26_000.0
+
+
+def test_envelope_invalid() -> None:
+    """Envelope rejects invalid row bounds, chunk sizes, and negative or non-finite timings."""
+    with pytest.raises(ValueError, match="envelope requires"):
+        ratchet.Envelope(256, 512, 256, 10.0)
+    with pytest.raises(ValueError, match="envelope requires"):
+        ratchet.Envelope(256, 1, 0, 10.0)
+    with pytest.raises(ValueError, match="nonnegative"):
+        ratchet.Envelope(256, 1, 256, -1.0)
+    with pytest.raises(ValueError, match="nonnegative"):
+        ratchet.Envelope(256, 1, 256, 10.0, fetch_us=-1.0)
+    with pytest.raises(ValueError, match="nonnegative"):
+        ratchet.Envelope(256, 1, 256, 10.0).total_us(-1.0)
+
+
+def test_cli_gates(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """CLI diagnose and admit emit JSON verdicts with exit code 0 (pass) and 2 (reject)."""
+    good = tmp_path / "good.json"
+    good.write_text(
+        json.dumps(
+            {
+                "phases": [
+                    {
+                        "name": "front",
+                        "floor": 2000.0,
+                        "opt": 2100.0,
+                        "cur": 3900.0,
+                        "rlir": 4000.0,
+                        "silicon": 4100.0,
+                        "noise": 20.0,
+                    }
+                ],
+                "targets": ["front"],
+                "claimed": 1500.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_main(["diagnose", str(good)]) == 0
+    diag_out = json.loads(capsys.readouterr().out)
+    assert diag_out["findings"][0]["action"] == "patch"
+    assert diag_out["findings"][0]["gap"]["residual"] == 0.0
+
+    assert cli_main(["admit", str(good)]) == 0
+    admit_out = json.loads(capsys.readouterr().out)
+    assert admit_out["admitted"] is True
+
+    assert cli_main(["admit", str(good), "--claimed", "8000"]) == 2
+    rej_out = json.loads(capsys.readouterr().out)
+    assert rej_out["admitted"] is False and rej_out["status"] == "amdahl"
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(
+        json.dumps(
+            {
+                "phases": [
+                    {
+                        "name": "broken",
+                        "floor": 500.0,
+                        "opt": 510.0,
+                        "cur": 520.0,
+                        "rlir": 530.0,
+                        "silicon": 400.0,
+                        "noise": 5.0,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_main(["diagnose", str(bad)]) == 2
+    bad_out = json.loads(capsys.readouterr().out)
+    assert bad_out["contradicted"] is True
+    assert bad_out["findings"][0]["action"] == "contradicted"

@@ -1,0 +1,13 @@
+call	tid	begin	dur	name	index	kernel	kind	cell	recorded	attempted
+0	0	1000	24000	Task		decoder_step::forward	task	prefill_64	4	4
+0	0	1000	4000	DMA	0	decoder_step::forward	dma	prefill_64		
+0	0	5000	8000	TuExec	1	decoder_step::forward	main	prefill_64		
+0	0	13000	4000	TuExec	2	decoder_step::forward	main	prefill_64		
+0	0	17000	4000	DMA	3	decoder_step::forward	dma	prefill_64		
+1	0	50000	22000	Task		decoder_step::forward	task	decode_128	4	4
+1	0	50000	4200	DMA	0	decoder_step::forward	dma	decode_128		
+1	0	54200	7800	TuExec	1	decoder_step::forward	main	decode_128		
+1	0	62000	4000	TuExec	2	decoder_step::forward	main	decode_128		
+1	0	66000	4000	DMA	3	decoder_step::forward	dma	decode_128		
+2	0	90000	22000	Task		decoder_step::forward	task	decode_trunc	2	100
+2	0	90000	4200	DMA	0	decoder_step::forward	dma	decode_trunc		

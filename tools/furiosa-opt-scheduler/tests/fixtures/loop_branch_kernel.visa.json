@@ -1,0 +1,478 @@
+{
+  "functions": {
+    "kernel::loop_branch_moe": {
+      "params": [
+        {
+          "Tensor": {
+            "decl": {
+              "var": 0,
+              "shape": {
+                "region": "Dram",
+                "mappings": {
+                  "Chip": { "Symbol": { "symbol": "Chip", "size": 4 } },
+                  "InSlice": {
+                    "Pair": {
+                      "left": { "Symbol": { "symbol": "Rows", "size": 256 } },
+                      "right": { "Symbol": { "symbol": "Hidden", "size": 512 } }
+                    }
+                  }
+                }
+              },
+              "element_type": "Bfloat16"
+            },
+            "metadata": { "name": "table", "shape": "[Rows=256, Hidden=512]", "source": null }
+          }
+        },
+        {
+          "Tensor": {
+            "decl": {
+              "var": 1,
+              "shape": {
+                "region": "Dram",
+                "mappings": {
+                  "Chip": { "Broadcast": { "size": 4 } },
+                  "InSlice": { "Symbol": { "symbol": "Rows", "size": 64 } }
+                }
+              },
+              "element_type": "Int32"
+            },
+            "metadata": { "name": "indices", "shape": "[Rows=64]", "source": null }
+          }
+        },
+        {
+          "Tensor": {
+            "decl": {
+              "var": 2,
+              "shape": {
+                "region": "Trf",
+                "mappings": {
+                  "Chip": { "Broadcast": { "size": 4 } },
+                  "InSlice": {
+                    "Pair": {
+                      "left": { "Symbol": { "symbol": "Hidden", "size": 512 } },
+                      "right": { "Symbol": { "symbol": "Out", "size": 256 } }
+                    }
+                  }
+                }
+              },
+              "element_type": "Bfloat16"
+            },
+            "metadata": { "name": "weight", "shape": "[Hidden=512, Out=256]", "source": null }
+          }
+        },
+        {
+          "TensorMut": {
+            "decl": {
+              "var": 3,
+              "shape": {
+                "region": "Sram",
+                "mappings": {
+                  "Chip": { "Broadcast": { "size": 4 } },
+                  "Cluster": { "Broadcast": { "size": 8 } },
+                  "Partitioning": {
+                    "Stride": {
+                      "inner": { "Symbol": { "symbol": "Out", "size": 256 } },
+                      "stride": 32
+                    }
+                  },
+                  "InSlice": {
+                    "Pair": {
+                      "left": {
+                        "Padding": {
+                          "inner": {
+                            "Resize": {
+                              "inner": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                              "resize": 48
+                            }
+                          },
+                          "padding": 64,
+                          "kind": "Zero"
+                        }
+                      },
+                      "right": {
+                        "Modulo": {
+                          "inner": { "Symbol": { "symbol": "Out", "size": 256 } },
+                          "modulo": 32
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "element_type": "Bfloat16"
+            },
+            "metadata": { "name": "accum", "shape": "[Rows=64, Out=256]", "source": null }
+          }
+        },
+        { "Scalar": 100 }
+      ],
+      "constants": {
+        "0": { "Int": { "U64": 0 } },
+        "1": { "Int": { "U64": 4 } },
+        "2": { "Bool": true }
+      },
+      "body": [
+        {
+          "kind": {
+            "Alias": {
+              "var": 4,
+              "src": 0,
+              "tiles": [
+                {
+                  "index": { "Symbol": { "symbol": "Rows", "size": 256 } },
+                  "start": 0,
+                  "len": 64,
+                  "target": {
+                    "class": "InSlice",
+                    "mapping": {
+                      "Pair": {
+                        "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                        "right": { "Symbol": { "symbol": "Hidden", "size": 512 } }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "metadata": null
+        },
+        {
+          "kind": {
+            "TensorOp": {
+              "DmaGather": {
+                "args": {
+                  "table_shape": {
+                    "region": "Dram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 4 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                          "right": { "Symbol": { "symbol": "Hidden", "size": 512 } }
+                        }
+                      }
+                    }
+                  },
+                  "indices_shape": {
+                    "region": "Dram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 4 } },
+                      "InSlice": { "Symbol": { "symbol": "Rows", "size": 64 } }
+                    }
+                  },
+                  "values_shape": {
+                    "region": "Sram",
+                    "mappings": {
+                      "Chip": { "Broadcast": { "size": 4 } },
+                      "Cluster": { "Broadcast": { "size": 8 } },
+                      "InSlice": {
+                        "Pair": {
+                          "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                          "right": { "Symbol": { "symbol": "Hidden", "size": 512 } }
+                        }
+                      }
+                    }
+                  },
+                  "indexed_axis": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                  "element_type": "Bfloat16",
+                  "scaled": false,
+                  "sparsity": null
+                },
+                "table": 4,
+                "indices": 1,
+                "valid_length": 100,
+                "output": { "Fresh": { "result": 5 } }
+              }
+            }
+          },
+          "metadata": {
+            "operator": { "description": "route_gather", "source": null },
+            "result": { "name": "gathered", "shape": "[Rows=64, Hidden=512]", "source": null }
+          }
+        },
+        {
+          "kind": {
+            "For": {
+              "variable": 10,
+              "variable_type": "U64",
+              "loop_hint": { "Bound": { "max": 8 } },
+              "begin": 0,
+              "end": 1,
+              "loop_carried": [
+                { "initial": 3, "current": 6, "next": 9, "result": 11 }
+              ],
+              "inner": [
+                {
+                  "kind": {
+                    "AliasMut": {
+                      "var": 7,
+                      "src": 6,
+                      "tiles": []
+                    }
+                  },
+                  "metadata": null
+                },
+                {
+                  "kind": {
+                    "TensorOp": {
+                      "Tu": {
+                        "args": {
+                          "sram_input_shape": {
+                            "region": "Sram",
+                            "mappings": {
+                              "Chip": { "Broadcast": { "size": 4 } },
+                              "InSlice": {
+                                "Pair": {
+                                  "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                                  "right": { "Symbol": { "symbol": "Hidden", "size": 512 } }
+                                }
+                              }
+                            }
+                          },
+                          "sram_input_element_type": "Bfloat16",
+                          "fetch_args": {},
+                          "contraction_args": {
+                            "input_element_type": "Bfloat16",
+                            "input_shape": {
+                              "region": "Sram",
+                              "mappings": {
+                                "Chip": { "Broadcast": { "size": 4 } },
+                                "InSlice": {
+                                  "Pair": {
+                                    "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                                    "right": { "Symbol": { "symbol": "Hidden", "size": 512 } }
+                                  }
+                                }
+                              }
+                            },
+                            "trf_element_type": "Bfloat16",
+                            "trf_shape": {
+                              "region": "Trf",
+                              "mappings": {
+                                "Chip": { "Broadcast": { "size": 4 } },
+                                "InSlice": {
+                                  "Pair": {
+                                    "left": { "Symbol": { "symbol": "Hidden", "size": 512 } },
+                                    "right": { "Symbol": { "symbol": "Out", "size": 256 } }
+                                  }
+                                }
+                              }
+                            },
+                            "computation_shape": {
+                              "region": "Sram",
+                              "mappings": {
+                                "Chip": { "Broadcast": { "size": 4 } },
+                                "InSlice": {
+                                  "Pair": {
+                                    "left": {
+                                      "Pair": {
+                                        "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                                        "right": { "Symbol": { "symbol": "Hidden", "size": 512 } }
+                                      }
+                                    },
+                                    "right": { "Symbol": { "symbol": "Out", "size": 256 } }
+                                  }
+                                }
+                              }
+                            },
+                            "output_shape": {
+                              "region": "Sram",
+                              "mappings": {
+                                "Chip": { "Broadcast": { "size": 4 } },
+                                "InSlice": {
+                                  "Pair": {
+                                    "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                                    "right": { "Symbol": { "symbol": "Out", "size": 256 } }
+                                  }
+                                }
+                              }
+                            },
+                            "acc_reduce_op": "Add"
+                          },
+                          "ve_args": null,
+                          "transpose_args": null,
+                          "commit_args": null,
+                          "output_shape": {
+                            "region": "Sram",
+                            "mappings": {
+                              "Chip": { "Broadcast": { "size": 4 } },
+                              "InSlice": {
+                                "Pair": {
+                                  "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                                  "right": { "Symbol": { "symbol": "Out", "size": 256 } }
+                                }
+                              }
+                            }
+                          },
+                          "output_element_type": "Bfloat16"
+                        },
+                        "inputs": {
+                          "sram_input": 5,
+                          "interleaved_input": null,
+                          "vrf_inputs": [],
+                          "trf_input": 2
+                        },
+                        "output": { "Fresh": { "result": 8 } }
+                      }
+                    }
+                  },
+                  "metadata": {
+                    "operator": { "description": "expert_proj", "source": null },
+                    "result": { "name": "proj_out", "shape": "[Rows=64, Out=256]", "source": null }
+                  }
+                },
+                {
+                  "kind": {
+                    "TensorOp": {
+                      "Tu": {
+                        "args": {
+                          "sram_input_shape": {
+                            "region": "Sram",
+                            "mappings": {
+                              "Chip": { "Broadcast": { "size": 4 } },
+                              "InSlice": {
+                                "Pair": {
+                                  "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                                  "right": { "Symbol": { "symbol": "Out", "size": 256 } }
+                                }
+                              }
+                            }
+                          },
+                          "sram_input_element_type": "Bfloat16",
+                          "fetch_args": {},
+                          "contraction_args": null,
+                          "ve_args": {
+                            "signature": {},
+                            "vau": { "op": "SiLU" },
+                            "vru": null,
+                            "execution_order": "VauFirst"
+                          },
+                          "transpose_args": null,
+                          "commit_args": null,
+                          "output_shape": {
+                            "region": "Sram",
+                            "mappings": {
+                              "Chip": { "Broadcast": { "size": 4 } },
+                              "InSlice": {
+                                "Pair": {
+                                  "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                                  "right": { "Symbol": { "symbol": "Out", "size": 256 } }
+                                }
+                              }
+                            }
+                          },
+                          "output_element_type": "Bfloat16"
+                        },
+                        "inputs": {
+                          "sram_input": 8,
+                          "interleaved_input": null,
+                          "vrf_inputs": [],
+                          "trf_input": null
+                        },
+                        "output": { "WriteView": { "result": 9, "target": 7 } }
+                      }
+                    }
+                  },
+                  "metadata": {
+                    "operator": { "description": "silu_act", "source": null },
+                    "result": { "name": "act_out", "shape": "[Rows=64, Out=256]", "source": null }
+                  }
+                }
+              ]
+            }
+          },
+          "metadata": null
+        },
+        {
+          "kind": {
+            "Branch": {
+              "condition": 2,
+              "then_branch": [
+                {
+                  "kind": {
+                    "TensorOp": {
+                      "TensorDmaDramChipShuffle": {
+                        "source_chips": [1, 0, 3, 2],
+                        "input": 11,
+                        "result": 12
+                      }
+                    }
+                  },
+                  "metadata": {
+                    "operator": { "description": "chip_shuffle", "source": null },
+                    "result": null
+                  }
+                }
+              ],
+              "else_branch": [
+                {
+                  "kind": {
+                    "TensorOp": {
+                      "Tu": {
+                        "args": {
+                          "sram_input_shape": {
+                            "region": "Sram",
+                            "mappings": {
+                              "Chip": { "Broadcast": { "size": 4 } },
+                              "InSlice": {
+                                "Pair": {
+                                  "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                                  "right": { "Symbol": { "symbol": "Out", "size": 256 } }
+                                }
+                              }
+                            }
+                          },
+                          "sram_input_element_type": "Bfloat16",
+                          "fetch_args": {},
+                          "contraction_args": null,
+                          "ve_args": {
+                            "signature": {},
+                            "vau": { "op": "RmsNorm" },
+                            "vru": { "op": "Sum" },
+                            "execution_order": "VauFirst"
+                          },
+                          "transpose_args": null,
+                          "commit_args": null,
+                          "output_shape": {
+                            "region": "Sram",
+                            "mappings": {
+                              "Chip": { "Broadcast": { "size": 4 } },
+                              "InSlice": {
+                                "Pair": {
+                                  "left": { "Symbol": { "symbol": "Rows", "size": 64 } },
+                                  "right": { "Symbol": { "symbol": "Out", "size": 256 } }
+                                }
+                              }
+                            }
+                          },
+                          "output_element_type": "Bfloat16"
+                        },
+                        "inputs": {
+                          "sram_input": 11,
+                          "interleaved_input": null,
+                          "vrf_inputs": [],
+                          "trf_input": null
+                        },
+                        "output": { "Fresh": { "result": 13 } }
+                      }
+                    }
+                  },
+                  "metadata": {
+                    "operator": { "description": "rms_norm", "source": null },
+                    "result": null
+                  }
+                }
+              ],
+              "tensor_phis": [{ "lhs": 14, "rhs1": 12, "rhs2": 13 }],
+              "scalar_phis": []
+            }
+          },
+          "metadata": null
+        },
+        { "kind": { "Return": { "values": [14] } }, "metadata": null }
+      ]
+    }
+  },
+  "launches": [["kernel::loop_branch_moe", { "chip": 4, "pe": 8 }]]
+}
