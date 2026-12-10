@@ -14,6 +14,9 @@ members = [
 [workspace.dependencies]
 furiosa-opt-std = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "ba8e62abd71737171399139419a800c6fa72d7f7" }
 
-# The engine's monomorphized debug info overflows the linker's 4 GiB debug sections.
+# The engine and models' monomorphized debug info overflows the linker's 4 GiB debug sections.
 [profile.dev.package.furiosa-opt-engine]
+debug = false
+
+[profile.dev.package.furiosa-opt-models]
 debug = false
