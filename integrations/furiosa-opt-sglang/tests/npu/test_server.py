@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 from integrations.conftest import INVENTORY, Device, Session
+from integrations.sglang_test_support import server_log_tail
 from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
@@ -188,7 +189,8 @@ class Chips:
         self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]
     ) -> Generator[Callable[..., HTTPResponse], None, None]:
         """Serve an inventory row on dynamically leased chips for this scope."""
-        process, url, stack = self.start(row, tmp_path_factory.mktemp("sglang"))
+        log = tmp_path_factory.mktemp("sglang") / "server.log"
+        process, url, stack = self.start(row, log)
 
         def send(
             path: str, body: dict[str, object] | None = None, timeout: float = 60
@@ -208,7 +210,10 @@ class Chips:
             while True:
                 if (code := process.poll()) is not None or time.monotonic() >= deadline:
                     reason = f"exited with status {code}" if code is not None else "did not start"
-                    pytest.fail(f"SGLang {reason}")
+                    pytest.fail(
+                        f"SGLang {reason}; see {log}\n"
+                        f"Last server log lines:\n{server_log_tail(log)}"
+                    )
                 try:
                     with urlopen(url + "/health", timeout=1) as response:
                         if response.status == 200:
@@ -222,9 +227,8 @@ class Chips:
 
     def refusal(self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]) -> str:
         """The log of a server for `row` that exits before it serves."""
-        cwd = tmp_path_factory.mktemp("sglang")
-        log = cwd / "server.log"
-        process, _, stack = self.start(row, cwd, log)
+        log = tmp_path_factory.mktemp("sglang") / "server.log"
+        process, _, stack = self.start(row, log)
         try:
             _ = process.wait(timeout=300)
         finally:
@@ -238,21 +242,21 @@ class Chips:
         return self._live is not None and self._live.send is send
 
     def start(
-        self, row: dict[str, Any], cwd: Path, log: Path | None = None
+        self, row: dict[str, Any], log: Path
     ) -> tuple[subprocess.Popen[bytes], str, ExitStack]:
-        """Stop any live server, lease chips for `row`, and start SGLang in `cwd`."""
+        """Stop any live server, lease chips for `row`, and start SGLang logging to `log`."""
         from sglang.srt.utils.network import get_free_port
 
         self.stop()
         flags = list(row.get("flags", []))
+        cwd = log.parent
         stack = ExitStack()
         try:
             device = stack.enter_context(Device.open(chips_for_flags(flags)))
             embedding = row["task"] == "embedding"
             pooling = embedding or row["task"] == "classification"
             port = get_free_port()
-            with ExitStack() as io:
-                output = io.enter_context(log.open("w")) if log is not None else None
+            with log.open("w") as output:
                 process = subprocess.Popen(
                     [
                         sys.executable,
@@ -285,7 +289,7 @@ class Chips:
                         *flags,
                     ],
                     stdout=output,
-                    stderr=subprocess.STDOUT if output is not None else None,
+                    stderr=subprocess.STDOUT,
                     cwd=cwd,
                     env=device.env(os.environ | row.get("env", {})),
                 )
@@ -402,6 +406,12 @@ def test_replicas_answer_alike(server: Callable[..., HTTPResponse]) -> None:
 
 NGRAM = ("--speculative-algorithm", "NGRAM", "--speculative-ngram-max-bfs-breadth", "1")
 STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-model-path")
+PARALLEL = (
+    *STANDALONE,
+    "amd/PARD-Qwen3-0.6B",
+    "--speculative-draft-model-revision",
+    INVENTORY.revisions["amd/PARD-Qwen3-0.6B"],
+)
 
 
 SPEC_REPEATED: Final = "Repeat: red blue red blue red blue"
@@ -439,8 +449,9 @@ def speculative_baseline(
             "--speculative-draft-model-revision",
             INVENTORY.revisions["Qwen/Qwen3-0.6B"],
         ),
+        PARALLEL,
     ],
-    ids=["ngram", "standalone"],
+    ids=["ngram", "standalone", "parallel-mask"],
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_speculative_parity(
