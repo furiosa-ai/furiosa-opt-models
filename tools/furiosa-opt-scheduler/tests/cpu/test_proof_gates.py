@@ -44,11 +44,24 @@ def eval_interval(m: Machine, fn: Callable[[Machine], float]) -> Interval:
     return Interval(min(lo, hi), max(lo, hi))
 
 
-def eval_moe(m: Machine, params: Mapping[str, Any]) -> float:
+def eval_moe(m: Machine, params: Mapping[str, Any]) -> kl.SmallMoe:
     isr = el.InterReduce(int(params.get("isr_ops", 0)), int(params.get("isr_slices", 1)))
     qb = el.QueueBreak(
         bcast_breaks=int(params.get("bcast_breaks", 0)),
         strided_bytes=int(params.get("strided_bytes", 0)),
+    )
+    sub = el.SubQueue(
+        serial_ops=int(params.get("sub_serial", 0)),
+        free_ops=int(params.get("sub_free", 0)),
+    )
+    store = (
+        el.PrefixStore(
+            int(params["store_rows"]),
+            int(params.get("store_row_bytes", 4096)),
+            int(params.get("store_slice_bytes", 1024)),
+        )
+        if "store_rows" in params
+        else None
     )
     return kl.SmallMoe.price(
         m,
@@ -57,10 +70,16 @@ def eval_moe(m: Machine, params: Mapping[str, Any]) -> float:
         routed_launches=int(params["routed_launches"]),
         gather_bytes=int(params["gather_bytes"]),
         active_slices=int(params.get("active_slices", 512)),
+        routed_bytes=int(params.get("routed_bytes", 12_582_912)),
+        epilogue_launches=int(params.get("epilogue_launches", 7)),
         dm_syncs=int(params.get("dm_syncs", 3)),
         isr=isr,
         qbreak=qb,
-    ).total_us
+        aux_hbm_bytes=int(params.get("aux_hbm_bytes", 0)),
+        dm_copy_us=float(params.get("dm_copy_us", 0.0)),
+        sub=sub,
+        store=store,
+    )
 
 
 def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
@@ -99,6 +118,15 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         )
     if law == "tu_launch":
         return eval_interval(m, lambda x: kl.SmallMoe.launch_us(x, int(params["launches"])))
+    if law == "moe_dma":
+        return eval_interval(m, lambda x: eval_moe(x, params).dma_us)
+    if law == "prefix_store":
+        return eval_interval(
+            m,
+            lambda x: el.PrefixStore(
+                int(params["rows"]), int(params["row_bytes"]), int(params["slice_bytes"])
+            ).cost(x),
+        )
     if law == "dense_floor":
         rows, ctx, kv = int(params["rows"]), int(params["ctx"]), int(params["kv_bytes"])
         ml, rl, al = (
@@ -268,7 +296,7 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
             ),
         )
     if law == "small_moe":
-        return eval_interval(m, lambda x: eval_moe(x, params))
+        return eval_interval(m, lambda x: eval_moe(x, params).total_us)
     raise AssertionError(f"unknown window law: {law}")
 
 
@@ -409,7 +437,7 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             has_control_barrier=bool(params["has_control_barrier"]),
         ).wall_us
     if law == "small_moe":
-        return eval_moe(m, params)
+        return eval_moe(m, params).total_us
     if law == "envelope_tax":
         env = ratchet.Envelope(
             rows=int(params["rows"]),
@@ -417,7 +445,8 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             chunk=int(params["chunk"]),
             chunk_us=float(params["chunk_us"]),
             host_us=float(params.get("host_us", 0.0)),
-            gated=bool(params["gated"]),
+            fetch_us=float(params["fetch_us"]) if "fetch_us" in params else None,
+            mode=ratchet.GateMode(str(params["mode"])),
         )
         return env.total_us(float(params.get("base_us", 0.0)))
     if law == "wide_decode":
@@ -430,6 +459,8 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             buffering=int(params["buffering"]),
             hoisted_meta=bool(params["hoisted_meta"]),
             layers=int(params["layers"]),
+            hoist_pages=int(params.get("hoist_pages", 0)),
+            seam_pages=int(params.get("seam_pages", 0)),
         ).cost(m)
     if law == "sp_transfer":
         tr = kl.SpTransfer(int(params["rows"]), int(params["hidden"]), layers=int(params["layers"]))
@@ -641,19 +672,25 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 18 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 19
+    assert len(spans) == 22 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 23
     assert verdict.windows.wape <= 0.017
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 28
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 35
     assert not verdict.ranking.flips
 
 
 def test_envelope_tax() -> None:
-    """Unfilled static-envelope detector charges zero tax when gated and catches ungated lift."""
-    live256 = ratchet.Envelope(256, 1, 256, 16_210.0, host_us=10_820.0, gated=True)
-    live1024 = ratchet.Envelope(1024, 1, 256, 16_210.0, host_us=10_820.0, gated=True)
-    unlived = ratchet.Envelope(1024, 1, 256, 16_210.0, host_us=10_820.0, gated=False)
-    filled = ratchet.Envelope(1024, 1024, 256, 16_210.0, host_us=10_820.0, gated=False)
+    """Unfilled static-envelope detector charges zero tax when full-gated and catches ungated."""
+    live256 = ratchet.Envelope(256, 1, 256, 16_210.0, host_us=10_820.0, mode=ratchet.GateMode.FULL)
+    live1024 = ratchet.Envelope(
+        1024, 1, 256, 16_210.0, host_us=10_820.0, mode=ratchet.GateMode.FULL
+    )
+    unlived = ratchet.Envelope(
+        1024, 1, 256, 16_210.0, host_us=10_820.0, mode=ratchet.GateMode.UNGATED
+    )
+    filled = ratchet.Envelope(
+        1024, 1024, 256, 16_210.0, host_us=10_820.0, mode=ratchet.GateMode.UNGATED
+    )
 
     assert live256.tax_us() == 0.0 and not live256.violates
     assert live1024.tax_us() == 0.0 and not live1024.violates
@@ -664,6 +701,52 @@ def test_envelope_tax() -> None:
     assert filled.tax_us() == 0.0 and not filled.violates
 
 
+def test_commit_gate() -> None:
+    """CommitOnly gating prices static fetch tax strictly between full-gated and ungated."""
+    full = ratchet.Envelope(
+        1024, 1, 256, 16_210.0, host_us=10_820.0, fetch_us=3_100.0, mode=ratchet.GateMode.FULL
+    )
+    commit = ratchet.Envelope(
+        1024,
+        1,
+        256,
+        16_210.0,
+        host_us=10_820.0,
+        fetch_us=3_100.0,
+        mode=ratchet.GateMode.COMMIT_ONLY,
+    )
+    raw = ratchet.Envelope(
+        1024, 1, 256, 16_210.0, host_us=10_820.0, fetch_us=3_100.0, mode=ratchet.GateMode.UNGATED
+    )
+    default_commit = ratchet.Envelope(1024, 1, 256, 16_210.0, mode=ratchet.GateMode.COMMIT_ONLY)
+    filled = ratchet.Envelope(
+        1024, 1024, 256, 16_210.0, fetch_us=3_100.0, mode=ratchet.GateMode.COMMIT_ONLY
+    )
+
+    assert full.total_us(8_160.0) < commit.total_us(8_160.0) < raw.total_us(8_160.0)
+    assert commit.total_us(8_160.0) == pytest.approx(33_670.0)
+    assert commit.violates and default_commit.violates
+    assert default_commit.tax_us() == pytest.approx(3 * 0.2 * 16_210.0)
+    assert filled.tax_us() == 0.0 and not filled.violates
+
+
+def test_commit_batches() -> None:
+    """CommitOnly fetch tax spans +9.3..25.5 ms across sparse decode batches inside R=1024."""
+    b1 = ratchet.Envelope(
+        1024, 1, 256, 16_210.0, fetch_us=3_100.0, mode=ratchet.GateMode.COMMIT_ONLY
+    )
+    b64 = ratchet.Envelope(
+        1024, 64, 256, 38_020.0, fetch_us=8_133.0, mode=ratchet.GateMode.COMMIT_ONLY
+    )
+    b128 = ratchet.Envelope(
+        1024, 128, 256, 62_310.0, fetch_us=8_510.0, mode=ratchet.GateMode.COMMIT_ONLY
+    )
+
+    assert 9_000.0 <= b1.tax_us() <= 9_600.0
+    assert 24_000.0 <= b64.tax_us() <= 24_800.0
+    assert 25_000.0 <= b128.tax_us() <= 26_000.0
+
+
 def test_envelope_invalid() -> None:
     """Envelope rejects invalid row bounds, chunk sizes, and negative or non-finite timings."""
     with pytest.raises(ValueError, match="envelope requires"):
@@ -672,6 +755,8 @@ def test_envelope_invalid() -> None:
         ratchet.Envelope(256, 1, 0, 10.0)
     with pytest.raises(ValueError, match="nonnegative"):
         ratchet.Envelope(256, 1, 256, -1.0)
+    with pytest.raises(ValueError, match="nonnegative"):
+        ratchet.Envelope(256, 1, 256, 10.0, fetch_us=-1.0)
     with pytest.raises(ValueError, match="nonnegative"):
         ratchet.Envelope(256, 1, 256, 10.0).total_us(-1.0)
 
