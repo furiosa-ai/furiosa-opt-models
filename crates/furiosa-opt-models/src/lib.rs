@@ -14,11 +14,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(unreachable_pub)]
 
-extern crate self as furiosa_opt_models;
-
-pub mod load;
-mod module;
-pub use module::{Begin, Module, Op};
+pub use furiosa_opt_core::{Begin, Module, Op};
 pub(crate) use modules::generic::Order;
 pub use modules::generic::{
     Branch, Each, First, Fork, Identity, Interleave, Layers, Repeat, Rolled, Sequential, Then,
@@ -26,6 +22,9 @@ pub use modules::generic::{
 };
 pub(crate) use modules::generic::{Collection, Either};
 
+extern crate self as furiosa_opt_models;
+
+pub mod load;
 pub mod models;
 pub mod modules;
 pub mod ops;

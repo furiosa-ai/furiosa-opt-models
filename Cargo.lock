@@ -499,6 +499,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "furiosa-opt-core"
+version = "0.1.0"
+dependencies = [
+ "furiosa-opt-std",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "furiosa-opt-engine"
 version = "0.1.0"
 dependencies = [
@@ -566,6 +575,7 @@ name = "furiosa-opt-models"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "furiosa-opt-core",
  "furiosa-opt-models-macros",
  "furiosa-opt-std",
  "futures-executor",

@@ -219,12 +219,12 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env>
 
 /// Nor the channel-scaled key or value projection.
 impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env> Module<Begin<()>, Env, &mut ()>
-    for (ChannelScaled<Hidden, Heads, Head>, ())
+    for ChannelScaled<Hidden, Heads, Head>
 {
     type Output = Affine<(Coded<Hidden, Heads, Head>, ()), ()>;
 
     fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<()>) -> Self::Output {
-        Affine::new((self.0.held().clone(), ()), ())
+        Affine::new((self.held().clone(), ()), ())
     }
 }
 

@@ -94,27 +94,11 @@ impl<Head: AxisName, const EPSILON: usize> Op<Begin<()>> for Stored<Head, EPSILO
     }
 }
 
-/// An absent head norm, `()`, writes nothing before the rows arrive...
-impl Op<Begin<()>> for () {
-    type Output = ();
-
-    fn forward(&self, _: &mut Device, _: Begin<()>) {}
-}
-
-/// ...and leaves the head rows of a period as projected.
+/// An absent head norm, `()`, leaves the head rows of a period as projected.
 impl<A, B> Op<Either<A, B>> for () {
     type Output = Either<A, B>;
 
     fn forward(&self, _: &mut Device, rows: Either<A, B>) -> Self::Output {
-        rows
-    }
-}
-
-/// ...or those of a group's tiles.
-impl<C: M, P: M, R: M> Op<DmTensor<bf16, Chip, C, P, R>> for () {
-    type Output = DmTensor<bf16, Chip, C, P, R>;
-
-    fn forward(&self, _: &mut Device, rows: DmTensor<bf16, Chip, C, P, R>) -> Self::Output {
         rows
     }
 }

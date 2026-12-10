@@ -12,6 +12,7 @@ readme = "README.md"
 
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
+furiosa-opt-core = { path = "../furiosa-opt-core", version = "0.1.0" }
 furiosa-opt-std = { workspace = true }
 furiosa-opt-models-macros = { path = "macros", version = "0.1.0" }
 futures-executor = "0.3"

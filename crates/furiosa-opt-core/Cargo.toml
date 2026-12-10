@@ -1,0 +1,13 @@
+[package]
+name = "furiosa-opt-core"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Minimal leaf contract and schedule emitter for FuriosaAI NPU models"
+repository = "https://github.com/furiosa-ai/furiosa-opt-models"
+homepage = "https://developer.furiosa.ai/furiosa-opt-models/"
+
+[dependencies]
+furiosa-opt-std = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }

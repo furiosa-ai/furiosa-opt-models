@@ -42,48 +42,6 @@ impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for First {
     }
 }
 
-impl<'s, A, B, X, Y, AState, BState, Env: Copy> Module<(X, Y), Env, &'s mut (AState, BState)>
-    for (A, B)
-where
-    A: Module<X, Env, &'s mut AState>,
-    B: Module<Y, Env, &'s mut BState>,
-{
-    type Output = (A::Output, B::Output);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (first, second): &'s mut (AState, BState),
-        (x, y): (X, Y),
-    ) -> Self::Output {
-        let x = self.0.forward(&mut *device, env, first, x);
-        (x, self.1.forward(device, env, second, y))
-    }
-}
-
-impl<'s, A, B, C, X, Y, Z, AState, BState, CState, Env: Copy>
-    Module<(X, Y, Z), Env, &'s mut (AState, BState, CState)> for (A, B, C)
-where
-    A: Module<X, Env, &'s mut AState>,
-    B: Module<Y, Env, &'s mut BState>,
-    C: Module<Z, Env, &'s mut CState>,
-{
-    type Output = (A::Output, B::Output, C::Output);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (first, second, third): &'s mut (AState, BState, CState),
-        (x, y, z): (X, Y, Z),
-    ) -> Self::Output {
-        let u = self.0.forward(&mut *device, env, first, x);
-        let v = self.1.forward(&mut *device, env, second, y);
-        (u, v, self.2.forward(device, env, third, z))
-    }
-}
-
 mod sequential;
 
 mod fork;
