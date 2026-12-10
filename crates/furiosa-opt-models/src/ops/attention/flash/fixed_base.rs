@@ -453,7 +453,7 @@ impl<
             let values = values;
             visible.stage(device, &values, span, transposed);
         }
-        let score = LoadScore::on(&mut device.main, next_keys);
+        let score = LoadScore::on(&mut device.sub, next_keys);
         Trip {
             score,
             scored: next,
