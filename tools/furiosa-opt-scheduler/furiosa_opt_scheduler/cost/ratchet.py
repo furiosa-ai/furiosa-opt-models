@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..ir.program import StrEnum
+from .envelope import Envelope as Envelope, GateMode as GateMode
 from .interval import validate_finite_number
 from .refute import SpanCheck, WindowCheck, WindowSample
 
@@ -247,50 +247,3 @@ class Corpus:
         rank = Ranking.check(pairs) if pairs else None
         ok = not viols and (win is None or win.passed) and (rank is None or rank.passed)
         return cls(ok, viols, win, rank)
-
-
-@dataclass(frozen=True, slots=True)
-class Envelope:
-    """Static row-envelope contract detecting unfilled-chunk tax when live-gating is omitted."""
-
-    rows: int
-    live: int
-    chunk: int
-    chunk_us: float
-    host_us: float = 0.0
-    gated: bool = True
-
-    def __post_init__(self) -> None:
-        if self.rows < 1 or self.chunk < 1 or not (1 <= self.live <= self.rows):
-            raise ValueError("envelope requires 1 <= live <= rows and chunk >= 1")
-        for label, val in (("chunk_us", self.chunk_us), ("host_us", self.host_us)):
-            validate_finite_number(val, label)
-            if val < 0.0:
-                raise ValueError(f"{label} must be nonnegative")
-
-    @property
-    def active_chunks(self) -> int:
-        return math.ceil(self.live / self.chunk)
-
-    @property
-    def total_chunks(self) -> int:
-        return math.ceil(self.rows / self.chunk)
-
-    @property
-    def wasted_chunks(self) -> int:
-        return 0 if self.gated else max(0, self.total_chunks - self.active_chunks)
-
-    @property
-    def violates(self) -> bool:
-        return self.tax_us() > 0.0
-
-    def tax_us(self) -> float:
-        """Unfilled static-envelope tax (microseconds); zero when runtime-live gated."""
-        return self.wasted_chunks * (self.chunk_us + self.host_us)
-
-    def total_us(self, base_us: float = 0.0) -> float:
-        """Total step latency (microseconds) including base work and unfilled-envelope tax."""
-        validate_finite_number(base_us, "base_us")
-        if base_us < 0.0:
-            raise ValueError("base_us must be nonnegative")
-        return base_us + self.active_chunks * self.chunk_us + self.tax_us()
