@@ -165,6 +165,38 @@ class Device:
         Raises:
             RuntimeError: The device failed.
         """
+    def to_hbm(
+        self,
+        pairs: collections.abc.Sequence[tuple[HostBuffer, HbmBuffer]],
+        bulk: builtins.bool | None = None,
+    ) -> Transfer:
+        r"""
+        Copy each host buffer of `pairs` into the device buffer beside it, chip after chip, as one
+        transfer; return once submitted. Each piece runs after earlier calls and copies on its
+        bytes, before later ones.
+
+        Raises:
+            ValueError: A host buffer's size is not its device buffer's `len` times the chip count,
+                or a device buffer lies on another device.
+            RuntimeError: The transfer failed before this returns; the `Transfer` raises a later
+                failure.
+        """
+    def to_host(
+        self,
+        pairs: collections.abc.Sequence[tuple[HbmBuffer, HostBuffer]],
+        bulk: builtins.bool | None = None,
+    ) -> Transfer:
+        r"""
+        Copy each device buffer of `pairs` into the host buffer beside it, chip after chip, as one
+        transfer; return once submitted. Each piece runs after earlier calls and copies that write
+        its device bytes, before later ones.
+
+        Raises:
+            ValueError: A host buffer's size is not its device buffer's `len` times the chip count,
+                two host buffers overlap, or a device buffer lies on another device.
+            RuntimeError: The transfer, or a call that writes the bytes, failed before this
+                returns; the `Transfer` raises a later failure.
+        """
 
 @typing.final
 class Encoder:
@@ -317,6 +349,32 @@ class HostBuffer:
     def __len__(self) -> builtins.int:
         r"""
         Size in bytes.
+        """
+    def read_from_file(
+        self,
+        path: builtins.str,
+        offset: builtins.int = 0,
+        len: builtins.int | None = None,
+        file_offset: builtins.int = 0,
+    ) -> builtins.int:
+        r"""
+        Read `len` bytes from `path` at `file_offset` directly into this buffer at `offset`,
+        releasing the GIL during file I/O. Defaults to the remaining bytes from `offset`.
+
+        Raises:
+            ValueError: The range is outside the buffer.
+            OSError: The file cannot be opened or is shorter than `file_offset + len` bytes.
+            RuntimeError: A prior copy writing the bytes failed.
+        """
+    def read_files_into(self, jobs: collections.abc.Sequence[tuple[str, int, int]]) -> builtins.int:
+        r"""
+        Read each `(path, offset, len)` file from byte 0 directly into this buffer at `offset` in
+        one GIL-released pass, returning total bytes read.
+
+        Raises:
+            ValueError: Any range is outside the buffer.
+            OSError: A file cannot be opened or is shorter than `len` bytes.
+            RuntimeError: A prior copy writing the bytes failed.
         """
     def slice(self, offset: builtins.int, size: builtins.int) -> HostBuffer:
         r"""

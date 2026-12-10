@@ -23,7 +23,6 @@ use pyo3::types::{PyRange, PyRangeMethods};
 use pyo3::{PyClass, PyClassInitializer};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::path::PathBuf;
-use std::sync::PoisonError;
 
 mod llama;
 pub(super) mod minimax_h3;
@@ -238,7 +237,7 @@ impl LoadOptions {
             Part::Whole => Some(Decoder::class(config.class()).ok_or_else(unbound)?),
         };
         let model = py.detach(|| {
-            let mut context = device.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut context = device.0.lock();
             self.0.load(&mut context.device, &checkpoint.0)
         })?;
         let context = device.0.clone();
@@ -410,7 +409,7 @@ impl Encoder {
             .map(|image| image.on(&self.context))
             .collect::<Result<Vec<_>, Error>>()?;
         let rows = py.detach(|| {
-            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut shared = self.context.lock();
             let Context { device, runtime } = &mut *shared;
             runtime.block_on(self.encoder.vision(device, &images))
         })?;
@@ -434,7 +433,7 @@ impl Encoder {
             .map(|clip| clip.on(&self.context))
             .collect::<Result<Vec<_>, Error>>()?;
         let rows = py.detach(|| {
-            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut shared = self.context.lock();
             let Context { device, runtime } = &mut *shared;
             runtime.block_on(self.encoder.audio(device, &clips))
         })?;

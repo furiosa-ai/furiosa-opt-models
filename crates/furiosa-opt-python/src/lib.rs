@@ -107,21 +107,24 @@ impl Context {
     }
 
     fn with_device(device: Device) -> Result<Shared, Error> {
+        let chips = usize::from(device.topology().chips);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        Ok(Arc::new(Mutex::new(Self { device, runtime })))
+        Ok(Arc::new(Gate {
+            context: PriorityLock::new(Self { device, runtime }),
+            chips,
+        }))
     }
 
     /// The context of `shared`, for a thread that holds the GIL: while another thread holds the
     /// context, this one waits for it without the GIL.
-    fn lock<'a>(shared: &'a Shared, py: Python<'_>) -> MutexGuard<'a, Self> {
+    fn lock<'a>(shared: &'a Shared, py: Python<'_>) -> PriorityGuard<'a, Self> {
         loop {
-            match shared.try_lock() {
+            match shared.context.try_lock() {
                 Ok(context) => return context,
-                // A panicked call leaves the device and runtime usable, so later calls still run.
-                Err(TryLockError::Poisoned(context)) => return context.into_inner(),
                 Err(TryLockError::WouldBlock) => py.detach(|| drop(shared.lock())),
+                Err(TryLockError::Poisoned(_)) => unreachable!("try_lock recovers poisoned guards"),
             }
         }
     }
@@ -134,16 +137,143 @@ impl Context {
         task: impl AsyncFnOnce(&mut Device) -> Result<T, furiosa_opt_std::Error> + Send,
     ) -> Result<T, Error> {
         Ok(py.detach(move || {
-            let mut context = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut context = shared.lock();
             let Context { device, runtime } = &mut *context;
             runtime.block_on(task(device))
         })?)
     }
 }
 
+/// Mutual exclusion with a foreground lane: bulk callers yield whenever a foreground caller waits
+/// or holds the lock, preventing convoy and futex barge-in.
+struct PriorityLock<T> {
+    inner: Arc<Mutex<T>>,
+    urgent: Mutex<usize>,
+    idle: std::sync::Condvar,
+}
+
+struct Urgent<'a, T>(&'a PriorityLock<T>);
+
+impl<'a, T> Urgent<'a, T> {
+    fn enter(lock: &'a PriorityLock<T>) -> Self {
+        *lock.urgent.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Self(lock)
+    }
+}
+
+impl<T> Drop for Urgent<'_, T> {
+    fn drop(&mut self) {
+        let mut count = self.0.urgent.lock().unwrap_or_else(PoisonError::into_inner);
+        *count -= 1;
+        if *count == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+/// Guard held on a [`PriorityLock`]; drops the mutex guard before releasing the foreground count.
+struct PriorityGuard<'a, T> {
+    guard: MutexGuard<'a, T>,
+    _urgent: Option<Urgent<'a, T>>,
+}
+
+impl<T> std::ops::Deref for PriorityGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for PriorityGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> PriorityLock<T> {
+    fn new(value: T) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(value)),
+            urgent: Mutex::new(0),
+            idle: std::sync::Condvar::new(),
+        }
+    }
+
+    fn try_lock(&self) -> Result<PriorityGuard<'_, T>, TryLockError<()>> {
+        match self.inner.try_lock() {
+            Ok(guard) => Ok(PriorityGuard {
+                guard,
+                _urgent: None,
+            }),
+            // A panicked call leaves the device and runtime usable, so later calls still run.
+            Err(TryLockError::Poisoned(guard)) => Ok(PriorityGuard {
+                guard: guard.into_inner(),
+                _urgent: None,
+            }),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+        }
+    }
+
+    fn lock(&self) -> PriorityGuard<'_, T> {
+        let urgent = Urgent::enter(self);
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        PriorityGuard {
+            guard,
+            _urgent: Some(urgent),
+        }
+    }
+
+    fn lock_bulk(&self) -> PriorityGuard<'_, T> {
+        loop {
+            let mut urgent = self.urgent.lock().unwrap_or_else(PoisonError::into_inner);
+            while *urgent > 0 {
+                urgent = self
+                    .idle
+                    .wait(urgent)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            drop(urgent);
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if *self.urgent.lock().unwrap_or_else(PoisonError::into_inner) > 0 {
+                drop(guard);
+                continue;
+            }
+            return PriorityGuard {
+                guard,
+                _urgent: None,
+            };
+        }
+    }
+}
+
+/// The device context and immutable chip count shared by every object on one device.
+struct Gate {
+    context: PriorityLock<Context>,
+    chips: usize,
+}
+
+impl Gate {
+    fn lock(&self) -> PriorityGuard<'_, Context> {
+        self.context.lock()
+    }
+
+    fn lock_bulk(&self) -> PriorityGuard<'_, Context> {
+        self.context.lock_bulk()
+    }
+
+    fn chips(&self) -> usize {
+        self.chips
+    }
+
+    fn raw(&self) -> Arc<Mutex<Context>> {
+        Arc::clone(&self.context.inner)
+    }
+}
+
 /// The context every object on one device holds; the device stays open while any of them lives.
 /// Lock order: the context, then the GIL; a GIL holder only try-locks it (`Context::lock`).
-type Shared = Arc<Mutex<Context>>;
+type Shared = Arc<Gate>;
 
 /// An engine error, raised in Python by its cause as this module lists them, and a memory request
 /// the runtime refuses as `ValueError`; a Python error stays itself.
@@ -311,5 +441,55 @@ mod tests {
                 assert_eq!(error.value(py).to_string(), message);
             }
         });
+    }
+
+    /// Bulk callers yield while a foreground caller holds or waits for `PriorityLock`, then
+    /// acquire once foreground demand drains.
+    #[test]
+    fn bulk_lock_yields_to_foreground_waiters() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let lock = Arc::new(PriorityLock::new(0usize));
+        let first = lock.lock();
+
+        let (bulk_started_tx, bulk_started_rx) = mpsc::channel();
+        let (bulk_done_tx, bulk_done_rx) = mpsc::channel();
+        let bulk_lock = Arc::clone(&lock);
+        let bulk = std::thread::spawn(move || {
+            bulk_started_tx.send(()).unwrap();
+            let mut value = bulk_lock.lock_bulk();
+            *value += 10;
+            bulk_done_tx.send(*value).unwrap();
+        });
+        bulk_started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+
+        let (fg_started_tx, fg_started_rx) = mpsc::channel();
+        let (fg_done_tx, fg_done_rx) = mpsc::channel();
+        let fg_lock = Arc::clone(&lock);
+        let fg = std::thread::spawn(move || {
+            fg_started_tx.send(()).unwrap();
+            let mut value = fg_lock.lock();
+            *value += 1;
+            fg_done_tx.send(*value).unwrap();
+        });
+        fg_started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while *lock.urgent.lock().unwrap() < 2 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(*lock.urgent.lock().unwrap(), 2);
+
+        drop(first);
+        assert_eq!(fg_done_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+        assert_eq!(
+            bulk_done_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            11
+        );
+        fg.join().unwrap();
+        bulk.join().unwrap();
     }
 }
