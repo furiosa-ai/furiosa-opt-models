@@ -1,7 +1,14 @@
 //! RoPE for head panels already present in the norm's SRAM layout.
 
 use super::{CoefficientRows, Half, OutputHalf, Rotary, Rotation, Row};
+use crate::Op;
+use crate::ops::index::panels;
+use crate::ops::normalization::{
+    Spread,
+    panels::{DeferredHeadNorm, ProjectedHeads, blocked_heads, row_heads},
+};
 use crate::ops::vector::Zip;
+use crate::tensor::live::BlockPrefix;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -20,7 +27,10 @@ struct HeadsPerSlice<N>(PhantomData<N>);
 
 impl<N: AxisName> AxisName for HeadsPerSlice<N> {
     const NAME: Ident = Ident::new("RotaryHeads");
-    const SIZE: usize = if N::SIZE < 4 { 1 } else { N::SIZE / 4 };
+    const SIZE: usize = {
+        assert!(N::SIZE > 0 && (N::SIZE <= 4 || N::SIZE.is_multiple_of(4)));
+        if N::SIZE <= 4 { 1 } else { N::SIZE / 4 }
+    };
 }
 
 impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
@@ -124,16 +134,74 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
     }
 }
 
+type Table<R, Head, Chips> = (
+    HbmTensor<bf16, Chips, m![R, Head]>,
+    HbmTensor<bf16, Chips, m![R, Head]>,
+);
+
+impl<'a, Head, QueryHeads, KvHeads, R, T, Chips, QNorm, KNorm>
+    Op<(
+        (
+            DeferredHeadNorm<ProjectedHeads<R, QueryHeads, Head, T, Chips>, R, T, QNorm>,
+            DeferredHeadNorm<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T, KNorm>,
+        ),
+        &'a Table<R, Head, Chips>,
+    )> for Rotary<Head, Head, bf16, Chips>
+where
+    Head: AxisName,
+    QueryHeads: AxisName,
+    KvHeads: AxisName,
+    R: AxisName,
+    T: AxisName,
+    Chips: M + 'static,
+    QNorm: for<'x> Op<&'x Spread<Head, T, Chips>, Output = Spread<Head, T, Chips>>,
+    KNorm: for<'x> Op<&'x Spread<Head, T, Chips>, Output = Spread<Head, T, Chips>>,
+{
+    type Output = (
+        BlockPrefix<HbmTensor<bf16, Chips, m![R, QueryHeads, Head]>, R, T>,
+        BlockPrefix<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T>,
+    );
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((query, key), table): (
+            (
+                DeferredHeadNorm<ProjectedHeads<R, QueryHeads, Head, T, Chips>, R, T, QNorm>,
+                DeferredHeadNorm<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T, KNorm>,
+            ),
+            &'a Table<R, Head, Chips>,
+        ),
+    ) -> Self::Output {
+        let work = query.work();
+        let mut rotated_q = HbmTensor::<bf16, Chips, m![R, QueryHeads, Head]>::new();
+        let mut rotated_k = HbmTensor::<bf16, Chips, m![R, KvHeads, Head]>::new();
+        for panel in 0..work.blocks() {
+            let q = blocked_heads(device, query.norm(), query.value(), panel);
+            let k = row_heads(device, key.norm(), key.value(), panel);
+            let rotation = Rotation {
+                low: panels::read::<R, T, _, _, _>(&table.0, panel),
+                high: panels::read::<R, T, _, _, _>(&table.1, panel),
+            };
+            let q = self.rotate_normalized_heads(device, &q, &rotation);
+            let k = self.rotate_normalized_heads(device, &k, &rotation);
+            panels::write_heads::<R, T, _, QueryHeads, Head>(device, &mut rotated_q, panel, &q);
+            panels::write_heads::<R, T, _, KvHeads, Head>(device, &mut rotated_k, panel, &k);
+        }
+        (work.with(rotated_q), work.with(rotated_k))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::normalization::{UnitRmsNorm, panels::row_major_heads};
+    use crate::ops::normalization::UnitRmsNorm;
     use crate::tensor::form::Weight;
     use furiosa_opt_std::runtime::launch;
 
     axes![Panel = 128, Heads = 4, Head = 128, Width = 512];
     type Chip = m![1];
-    type Input = HbmTensor<bf16, Chip, m![Panel, Width]>;
+    type Input = HbmTensor<bf16, Chip, m![Panel, Heads, Head]>;
     type Norm = UnitRmsNorm<Head>;
 
     #[device(chip = 1)]
@@ -143,7 +211,7 @@ mod tests {
         norm: &Norm,
         rotation: &Rotation<Head, Chip, Panel>,
     ) -> HbmTensor<bf16, Chip, m![Panel, Heads, Head]> {
-        let normalized = row_major_heads::<_, Panel, _, _, Heads, Head>(device, norm, input, 0);
+        let normalized = row_heads(device, norm, input, 0);
         Rotary::<Head>::new().rotate_normalized_heads(device, &normalized, rotation)
     }
 
@@ -160,13 +228,14 @@ mod tests {
         let low = |at: usize| bf16::from_f32(((at * 11 + at / 9) % 101) as f32 / 99.0);
         let high = |at: usize| bf16::from_f32(((at * 17 + at / 7) % 103) as f32 / -97.0);
         let mut device = crate::tests::open(rotate.topology());
-        let input =
-            HostTensor::<bf16, m![Panel, Width]>::from_vec((0..Panel::SIZE * Width::SIZE).map(
-                |at| bf16::from_f32(sign(at) * magnitude(at) * (at / Head::SIZE % 3 + 1) as f32),
-            ))
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
+        let input = HostTensor::<bf16, m![Panel, Heads, Head]>::from_vec(
+            (0..Panel::SIZE * Width::SIZE).map(|at| {
+                bf16::from_f32(sign(at) * magnitude(at) * (at / Head::SIZE % 3 + 1) as f32)
+            }),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
         let coefficients = |value: &dyn Fn(usize) -> bf16| {
             HostTensor::<bf16, m![Panel, Head]>::from_vec((0..Panel::SIZE * Head::SIZE).map(value))
         };

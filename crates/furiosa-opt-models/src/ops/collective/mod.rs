@@ -4,6 +4,7 @@
 
 use std::marker::PhantomData;
 
+use crate::ops::pointwise::add::Add;
 use crate::specialize::collective;
 use crate::{
     Op,
@@ -16,7 +17,7 @@ use furiosa_opt_std::prelude::*;
 pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};
 
 mod gather;
-pub(crate) mod packed;
+pub mod packed;
 pub mod prefix;
 
 /// Sum chip-local vectors in a fixed pairwise f32 order and replicate the result on every chip.
@@ -145,7 +146,7 @@ impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
 impl<const N: usize> AllReduce<Parallel<N>> {
     /// Each chip's partner in each round: round `r` pairs the chips whose indices differ in bit
     /// `r`. The first `rounds(N)` of the `N` rows are the rounds.
-    pub(crate) const fn partners() -> [[usize; N]; N] {
+    const fn partners() -> [[usize; N]; N] {
         let mut partners = [[0; N]; N];
         let (mut round, mut mask) = (0, 1);
         while mask < N {
@@ -161,7 +162,7 @@ impl<const N: usize> AllReduce<Parallel<N>> {
 
     /// Where each chip finds, in each round, the partial of the pair's chip whose round bit is
     /// `high`: its own (0) or its partner's (1).
-    pub(crate) const fn selections(high: bool) -> [[usize; N]; N] {
+    const fn selections(high: bool) -> [[usize; N]; N] {
         let mut selections = [[0; N]; N];
         let (mut round, mut mask) = (0, 1);
         while mask < N {
@@ -175,6 +176,47 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         selections
     }
 
+    fn exchange<Cluster: M, Slice: M, E: M>(
+        device: &mut Device,
+        input: DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
+        round: usize,
+    ) -> (
+        DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
+        DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
+    ) {
+        let peer = input
+            .chip_shuffle(const { Self::partners() }[round])
+            .to_dm::<E>(&mut device.tdma);
+        let mut pair = DmTensor::<f32, ChipMap<N>, Cluster, Slice, m![Two, { E }]>::new();
+        input.view().to_dm_view(
+            &mut device.tdma,
+            pair.view_mut()
+                .tile::<m![Two], 1, m![Two = 1 #{!} 2, { E }]>(0),
+        );
+        peer.view().to_dm_view(
+            &mut device.tdma,
+            pair.view_mut()
+                .tile::<m![Two], 1, m![Two = 1 #{!} 2, { E }]>(1),
+        );
+        let low = pair
+            .chip_slice::<m![Two], E>(const { Self::selections(false) }[round])
+            .to_dm::<E>(&mut device.tdma);
+        let high = pair
+            .chip_slice::<m![Two], E>(const { Self::selections(true) }[round])
+            .to_dm::<E>(&mut device.tdma);
+        (low, high)
+    }
+
+    /// One butterfly exchange and canonical `low + high` FP32 sum in any vector-aligned layout.
+    pub(crate) fn round<Cluster: M, Slice: M, E: M + 'static>(
+        device: &mut Device,
+        input: DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
+        round: usize,
+    ) -> DmTensor<f32, ChipMap<N>, Cluster, Slice, E> {
+        let (low, high) = Self::exchange(device, input, round);
+        Add.forward(device, (low.view(), high.view()))
+    }
+
     /// The pairwise sums of round `round`.
     fn reduce<W: AxisName>(
         &self,
@@ -182,32 +224,7 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         input: Local<f32, ChipMap<N>, W>,
         round: usize,
     ) -> Local<f32, ChipMap<N>, W> {
-        let exchanged = input
-            .chip_shuffle(const { Self::partners() }[round])
-            .to_dm::<m![W / 1024, W % 4]>(&mut device.tdma);
-        let mut pair: DmTensor<
-            f32,
-            ChipMap<N>,
-            m![1 # 2],
-            ReductionSlices<W>,
-            m![Two, W / 1024, W % 4],
-        > = DmTensor::new();
-        input.view().to_dm_view(
-            &mut device.tdma,
-            pair.view_mut()
-                .tile::<m![Two], 1, m![Two = 1 #{!} 2, W / 1024, W % 4]>(0),
-        );
-        exchanged.view().to_dm_view(
-            &mut device.tdma,
-            pair.view_mut()
-                .tile::<m![Two], 1, m![Two = 1 #{!} 2, W / 1024, W % 4]>(1),
-        );
-        let low = pair
-            .chip_slice::<m![Two], m![W / 1024, W % 4]>(const { Self::selections(false) }[round])
-            .to_dm::<m![W / 1024, W % 4]>(&mut device.tdma);
-        let high = pair
-            .chip_slice::<m![Two], m![W / 1024, W % 4]>(const { Self::selections(true) }[round])
-            .to_dm::<m![W / 1024, W % 4]>(&mut device.tdma);
+        let (low, high) = Self::exchange(device, input, round);
         let high: VrfTensor<
             f32,
             ChipMap<N>,
@@ -243,32 +260,7 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         input: RowsLocal<f32, ChipMap<N>, R, W>,
         round: usize,
     ) -> RowsLocal<f32, ChipMap<N>, R, W> {
-        let exchanged = input
-            .chip_shuffle(const { Self::partners() }[round])
-            .to_dm::<m![R, W / 1024, W % 4]>(&mut device.tdma);
-        let mut pair: DmTensor<
-            f32,
-            ChipMap<N>,
-            m![1 # 2],
-            ReductionSlices<W>,
-            m![Two, R, W / 1024, W % 4],
-        > = DmTensor::new();
-        input.view().to_dm_view(
-            &mut device.tdma,
-            pair.view_mut()
-                .tile::<m![Two], 1, m![Two = 1 #{!} 2, R, W / 1024, W % 4]>(0),
-        );
-        exchanged.view().to_dm_view(
-            &mut device.tdma,
-            pair.view_mut()
-                .tile::<m![Two], 1, m![Two = 1 #{!} 2, R, W / 1024, W % 4]>(1),
-        );
-        let low = pair
-            .chip_slice::<m![Two], m![R, W / 1024, W % 4]>(const { Self::selections(false) }[round])
-            .to_dm::<m![R, W / 1024, W % 4]>(&mut device.tdma);
-        let high = pair
-            .chip_slice::<m![Two], m![R, W / 1024, W % 4]>(const { Self::selections(true) }[round])
-            .to_dm::<m![R, W / 1024, W % 4]>(&mut device.tdma);
+        let (low, high) = Self::exchange(device, input, round);
         let high: VrfTensor<
             f32,
             ChipMap<N>,

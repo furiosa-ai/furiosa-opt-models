@@ -4,9 +4,8 @@ use super::flight::Flight;
 use crate::forward_four;
 use crate::residency::{Cells, Resident, SharedDevice, block_on};
 use furiosa_opt_models::models::decoder::attention::Head;
-use furiosa_opt_models::models::diffusion::minimax_h3::{
-    embeddings::Chips, packing::DEFAULT_MAX_TEXT, text,
-};
+use furiosa_opt_models::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
+use furiosa_opt_models::ops::attention::gqa::causal::diagonal_mask;
 use furiosa_opt_models::tensor::memory::alias;
 use furiosa_opt_models::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
@@ -15,8 +14,8 @@ use std::{io, sync::Arc};
 use budget::Fit;
 pub(crate) use budget::Limits;
 use text::launch::{
-    Causal, ChunkRows, Coordinates, Embed, HiddenChunk, Layer, PrepareRotation, RotationTable,
-    Tokens,
+    ChunkRows, Coordinates, DiagonalMask, Embed, HiddenChunk, Layer, PrepareRotation,
+    RotationTable, Tokens,
 };
 pub(crate) use weights::Weights;
 
@@ -31,7 +30,7 @@ type P = Parallel<4>;
 pub(crate) struct Encoder {
     embedding: Resident<text::Embedding>,
     rotation: RotationTable,
-    causal: Causal,
+    mask: DiagonalMask,
     layers: [Resident<text::Layer>; text::LAYERS],
     device: SharedDevice,
     capacity: usize,
@@ -53,13 +52,14 @@ impl Encoder {
             positions,
             capacity,
         } = weights;
-        let owner = Resident::<(text::Body, text::position::Positions)>::new((body, positions));
-        let embedding = owner.part::<text::Embedding>("embedding", |tree| &tree.0.embedding.0);
-        let positions = owner.part::<text::position::Positions>("positions", |tree| &tree.1);
+        let owner = Resident::<text::Body>::new(body);
+        let embedding = owner.part::<text::Embedding>("embedding", |tree| &tree.embedding.0);
         let layers: [_; text::LAYERS] = std::array::from_fn(|at| {
-            owner.part::<text::Layer>(&format!("layers.{at}"), |tree| &tree.0.body.layers[at])
+            owner.part::<text::Layer>(&format!("layers.{at}"), |tree| &tree.body.layers[at])
         });
         owner.pin()?;
+        let positions = Resident::<text::position::Positions>::new(positions);
+        positions.pin()?;
         device.with_device(|device| {
             Loadable::<(&mut Device, &Embed<'_, '_>, (), &mut (), &Tokens)>::load(
                 forward_four,
@@ -85,17 +85,16 @@ impl Encoder {
         // The loaded kernels' persistent allocations already hold their intermediates.
         // The request budget adds the prompt image and two hidden-row buffers.
         let start = available()?;
-        let mask = Causal::mask();
-        let causal = device.with_device(|device| {
-            let diagonal =
-                block_on(mask.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
-            Ok(Causal::new(diagonal))
+        let mask = diagonal_mask::<ChunkRows>();
+        let mask = device.with_device(|device| {
+            block_on(mask.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)
         })?;
         device.upload(&embedding)?;
         // Each admission is awaited outside the shared device context lock.
         device.admit(&embedding)?.landed().await?;
         let rotation = prepare_rotation(&device, &positions).await?;
         positions.to_host()?;
+        drop(positions);
         let embedded = available()?;
         device.upload(&layers[0])?;
         device.admit(&layers[0])?.landed().await?;
@@ -118,7 +117,7 @@ impl Encoder {
         Ok(Self {
             embedding,
             rotation,
-            causal,
+            mask,
             layers,
             device,
             capacity,
@@ -168,14 +167,13 @@ impl Encoder {
             }
             let ready = self.device.admit(layer)?.landed().await?;
             let input: HiddenChunk = alias(&rows[0], ..)?;
-            input.ready().await.map_err(io::Error::other)?;
             let mut flight = Flight::new((rows, Arc::clone(&request)), 1);
             self.device.launch(ready, |launches, layer| {
                 let (output, work) = launches.forward_tracked(
                     Layer {
                         layer,
                         rotation: &self.rotation,
-                        causal: &self.causal,
+                        mask: &self.mask,
                     },
                     forward_four,
                     request.tokens(),
@@ -208,11 +206,9 @@ async fn prepare_rotation(
     device.upload(positions)?;
     let ready = device.admit(positions)?.landed().await?;
     let coordinates: Coordinates = device.with_device(|device| {
-        let rows = (0..Chips::SIZE).flat_map(|_| {
-            (0..ChunkRows::SIZE).flat_map(|row| std::iter::repeat_n(row as f32, Head::SIZE))
-        });
+        let rows = (0..ChunkRows::SIZE).flat_map(|row| std::iter::repeat_n(row as f32, Head::SIZE));
         block_on(
-            HostTensor::<f32, m![{ Chips }, { m![ChunkRows, Head] }]>::from_vec(rows)
+            HostTensor::<f32, m![ChunkRows, Head]>::from_vec(rows)
                 .to_hbm(&mut device.pdma)
                 .into_future(),
         )

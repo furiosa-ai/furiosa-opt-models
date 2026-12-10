@@ -2,6 +2,7 @@
 
 use super::{AllReduce, ChipMap};
 use crate::Op;
+use crate::ops::index::panels::Count;
 use crate::ops::pointwise::{
     add::{Add, Term},
     cast::convert,
@@ -9,17 +10,9 @@ use crate::ops::pointwise::{
 use crate::specialize::collective;
 use crate::tensor::{axis::Rows, live::BlockPrefix, parallel::Parallel};
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
-axes![Two = 2];
 type Tile = Rows<32>;
-#[derive(Clone, Debug)]
-struct Passes<R>(PhantomData<R>);
-
-impl<R: AxisName> AxisName for Passes<R> {
-    const NAME: Ident = Ident::new("PackedReductionPasses");
-    const SIZE: usize = R::SIZE / Tile::SIZE;
-}
+type Passes<R> = Symbol<Count<R, Tile>>;
 
 type Clusters = m![Tile / 16];
 type Slices<W> = m![Tile % 16 / 4, W / 128 # 64];
@@ -32,6 +25,42 @@ type Packed<D, W, const N: usize> = DmTensor<D, ChipMap<N>, Clusters, Slices<W>,
 pub(crate) struct PackedAdd;
 
 type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
+
+/// Chip-local rows whose pairwise all-reduce fuses into the following residual add.
+pub struct Partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
+    BlockPrefix<Hidden<R, W, N>, R, B>,
+);
+
+impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Op<BlockPrefix<Hidden<R, W, N>, R, B>>
+    for AllReduce<Parallel<N>>
+{
+    type Output = Partial<R, W, B, N>;
+
+    fn forward(&self, _: &mut Device, input: BlockPrefix<Hidden<R, W, N>, R, B>) -> Self::Output {
+        Partial(input)
+    }
+}
+
+impl<'x, 'z, R: AxisName, W: AxisName, B: AxisName, const N: usize>
+    Op<(
+        &'x BlockPrefix<Hidden<R, W, N>, R, B>,
+        &'z Partial<R, W, B, N>,
+    )> for Add
+{
+    type Output = BlockPrefix<Hidden<R, W, N>, R, B>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (residual, partial): (
+            &'x BlockPrefix<Hidden<R, W, N>, R, B>,
+            &'z Partial<R, W, B, N>,
+        ),
+    ) -> Self::Output {
+        let work = residual.with((residual.value(), partial.0.value()));
+        residual.with(Op::forward(&PackedAdd, device, &work))
+    }
+}
 
 impl<'a, R: AxisName, W: AxisName, B: AxisName, const N: usize>
     Op<&BlockPrefix<(&'a Hidden<R, W, N>, &'a Hidden<R, W, N>), R, B>> for PackedAdd
@@ -56,34 +85,34 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
     tiles: usize,
 ) -> HbmTensor<bf16, ChipMap<N>, m![R, W]> {
     const {
-        assert!(R::SIZE.is_multiple_of(Tile::SIZE));
-        assert!(W::SIZE.is_multiple_of(128) && W::SIZE / 128 * 4 <= 256);
+        assert!(R::SIZE > 0 && R::SIZE.is_multiple_of(Tile::SIZE));
+        assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(128) && W::SIZE / 128 * 4 <= 256);
     }
     // SAFETY: the two row axes split contiguous row-major storage into passes.
     let (residual, rows) = unsafe {
         (
             residual
                 .view()
-                .reshape::<ChipMap<N>, m![{ Symbol<Passes<R>> }, Tile, W]>(),
+                .reshape::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>(),
             partial
                 .view()
-                .reshape::<ChipMap<N>, m![{ Symbol<Passes<R>> }, Tile, W]>(),
+                .reshape::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>(),
         )
     };
-    type RowTile<R, W> = m![{ Symbol<Passes<R>> } = 1 # ({ Symbol<Passes<R>> }), Tile, W];
+    type RowTile<R, W> = m![{ Passes<R> } = 1 # ({ Passes<R> }), Tile, W];
     let mut output: HbmTensor<bf16, ChipMap<N>, m![R, W]> = HbmTensor::new();
     for pass in 0..tiles {
         let tile: Packed<bf16, W, N> = rows
-            .tile::<m![{ Symbol<Passes<R>> }], 1, RowTile<R, W>>(pass)
+            .tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass)
             .to_dm(&mut device.tdma);
         let mut sum = widen(device, &tile);
         #[unroll]
         for round in 0..const { collective::rounds(N) } {
-            sum = reduce::<W, N>(device, sum, round);
+            sum = AllReduce::<Parallel<N>>::round(device, sum, round);
         }
         let rounded: Packed<bf16, W, N> = convert(device, sum);
         let residual: Packed<bf16, W, N> = residual
-            .tile::<m![{ Symbol<Passes<R>> }], 1, RowTile<R, W>>(pass)
+            .tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass)
             .to_dm(&mut device.tdma);
         let added: Packed<bf16, W, N> =
             Add::of::<m![Tile % 4], m![W % 128 / 8], Lanes<W>, Term, _, _, _, _>(
@@ -95,49 +124,16 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
         let target = unsafe {
             output
                 .view_mut()
-                .reshape::<ChipMap<N>, m![{ Symbol<Passes<R>> }, Tile, W]>()
+                .reshape::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>()
         };
         added.view().to_hbm_view(
             &mut device.tdma,
-            target.tile::<m![{ Symbol<Passes<R>> }], 1, m![
-                { Symbol<Passes<R>> } = 1 #{!} ({ Symbol<Passes<R>> }), Tile, W
+            target.tile::<m![{ Passes<R> }], 1, m![
+                { Passes<R> } = 1 #{!} ({ Passes<R> }), Tile, W
             ]>(pass),
         );
     }
     output
-}
-
-fn reduce<W: AxisName, const N: usize>(
-    device: &mut Device,
-    input: Packed<f32, W, N>,
-    round: usize,
-) -> Packed<f32, W, N> {
-    let peer = input
-        .chip_shuffle(const { AllReduce::<Parallel<N>>::partners() }[round])
-        .to_dm::<Elements<W>>(&mut device.tdma);
-    let mut pair =
-        DmTensor::<f32, ChipMap<N>, Clusters, Slices<W>, m![Two, { Elements<W> }]>::new();
-    input.view().to_dm_view(
-        &mut device.tdma,
-        pair.view_mut()
-            .tile::<m![Two], 1, m![Two = 1 #{!} 2, { Elements<W> }]>(0),
-    );
-    peer.view().to_dm_view(
-        &mut device.tdma,
-        pair.view_mut()
-            .tile::<m![Two], 1, m![Two = 1 #{!} 2, { Elements<W> }]>(1),
-    );
-    let low = pair
-        .chip_slice::<m![Two], Elements<W>>(
-            const { AllReduce::<Parallel<N>>::selections(false) }[round],
-        )
-        .to_dm::<Elements<W>>(&mut device.tdma);
-    let high = pair
-        .chip_slice::<m![Two], Elements<W>>(
-            const { AllReduce::<Parallel<N>>::selections(true) }[round],
-        )
-        .to_dm::<Elements<W>>(&mut device.tdma);
-    Add.forward(device, (low.view(), high.view()))
 }
 
 fn widen<W: AxisName, const N: usize>(

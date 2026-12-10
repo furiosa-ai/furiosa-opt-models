@@ -1,8 +1,8 @@
 //! Apply a row norm at the projection's panel or head layout.
 
-use super::{Blocked, Chunk, Element, Spread};
+use super::{Blocked, Chunk, Element, Learned, RmsNorm, Spread};
 use crate::Op;
-use crate::ops::index::panels::{Count, FeaturePanels, read};
+use crate::ops::index::panels::{Count, FeaturePanels, read, read_heads};
 use crate::ops::rotary::NormalizedHeads;
 use crate::tensor::live::BlockPrefix;
 use furiosa_opt_std::prelude::*;
@@ -11,6 +11,46 @@ type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 type N<R, T> = Symbol<Count<R, T>>;
 type NormPanel<W, T, C> = Spread<W, T, C>;
 
+impl<W: AxisName, const EPSILON: usize, C: M, P, R: AxisName, T: AxisName>
+    Op<&BlockPrefix<Rows<R, W, C>, R, T>> for RmsNorm<W, EPSILON, C, P>
+where
+    P: Learned<W, C>,
+{
+    type Output = BlockPrefix<FeaturePanels<W, Chunk<W>, R, T, C>, R, T>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &BlockPrefix<Rows<R, W, C>, R, T>,
+    ) -> Self::Output {
+        input.with(normalize(device, self, input.value(), &input.with(())))
+    }
+}
+
+/// Panel-resident heads awaiting per-panel normalization and rotation in SRAM.
+pub struct DeferredHeadNorm<X, R: AxisName, T: AxisName, Norm> {
+    rows: BlockPrefix<X, R, T>,
+    norm: Norm,
+}
+
+impl<X, R: AxisName, T: AxisName, Norm> DeferredHeadNorm<X, R, T, Norm> {
+    pub(crate) fn new(rows: BlockPrefix<X, R, T>, norm: Norm) -> Self {
+        Self { rows, norm }
+    }
+
+    pub(crate) fn work(&self) -> BlockPrefix<(), R, T> {
+        self.rows.with(())
+    }
+
+    pub(crate) fn value(&self) -> &X {
+        self.rows.value()
+    }
+
+    pub(crate) fn norm(&self) -> &Norm {
+        &self.norm
+    }
+}
+
 /// Apply an existing norm on row panels and leave each result in contiguous feature blocks.
 pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
     device: &mut Device,
@@ -18,14 +58,14 @@ pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
     input: &Rows<R, W, C>,
     work: &BlockPrefix<(), R, T>,
 ) -> FeaturePanels<W, Chunk<W>, R, T, C> {
-    let mut output = FeaturePanels(HbmTensor::new());
+    let mut output = FeaturePanels::new();
     for panel in 0..work.blocks() {
         let rows = read::<R, T, _, _, _>(input, panel);
         let rows: NormPanel<W, T, C> = rows.to_dm(&mut device.tdma);
         let normalized = norm.forward(device, &rows);
         normalized.view().to_hbm_view(
             &mut device.tdma,
-            output.0.view_mut().tile::<m![{ N<R, T> }], 1, m![
+            output.view_mut().tile::<m![{ N<R, T> }], 1, m![
                 { N<R, T> } = 1 #{!} ({ N<R, T> }), { Blocked<W, T> },
             ]>(panel),
         );
@@ -34,8 +74,19 @@ pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
 }
 
 /// Projected heads in the feature-block layout read directly by normalization.
-pub(crate) type ProjectedHeads<R, Heads, H, T, C> =
-    HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>;
+pub struct ProjectedHeads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
+    HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
+);
+
+impl<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>
+    ProjectedHeads<R, Heads, H, T, C>
+{
+    pub(crate) fn from_tensor(
+        tensor: HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
+    ) -> Self {
+        Self(tensor)
+    }
+}
 
 /// Normalize a panel whose feature blocks already hold all rows for one head.
 pub(crate) fn blocked_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
@@ -45,6 +96,7 @@ pub(crate) fn blocked_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisNa
     panel: usize,
 ) -> NormalizedHeads<Heads, T, H, C> {
     let input = input
+        .0
         .view()
         .tile::<m![{ N<R, T> }], 1, m![{ N<R, T> } = 1 # ({ N<R, T> }), Heads, { Blocked<H, T> }]>(
             panel,
@@ -59,23 +111,14 @@ pub(crate) fn blocked_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisNa
     })
 }
 
-/// Normalize a panel whose rows hold consecutive whole heads.
-pub(crate) fn row_major_heads<
-    R: AxisName,
-    T: AxisName,
-    C: M,
-    W: AxisName,
-    Heads: AxisName,
-    H: AxisName,
->(
+/// Normalize a panel whose rows hold consecutive heads in head order.
+pub(crate) fn row_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
     device: &mut Device,
     norm: &impl for<'a> Op<&'a NormPanel<H, T, C>, Output = NormPanel<H, T, C>>,
-    input: &Rows<R, W, C>,
+    input: &HbmTensor<bf16, C, m![R, Heads, H]>,
     panel: usize,
 ) -> NormalizedHeads<Heads, T, H, C> {
-    const { assert!(W::SIZE == Heads::SIZE * H::SIZE) };
-    // SAFETY: every projected row holds consecutive whole heads.
-    let input = unsafe { read::<R, T, _, _, _>(input, panel).reshape::<C, m![T, Heads, H]>() };
+    let input = read_heads::<R, T, _, _, _>(input, panel);
     heads(device, norm, |device, head| {
         input
             .view()
@@ -136,13 +179,9 @@ mod tests {
         weight: &Matrix,
         norm: &Norm,
     ) -> HbmTensor<bf16, Chip, m![Heads, Panel, Head]> {
-        let input: Input = FeaturePanels(input);
+        let input: Input = FeaturePanels::from_tensor(input);
         let work = BlockPrefix::<(), Capacity, Panel>::try_over(Capacity::SIZE).unwrap();
-        let projected =
-            project_heads::<_, _, Chunk<Head>, _, _, _, _>(device, weight, &input, &work);
-        // SAFETY: consecutive feature blocks form whole query heads.
-        let heads: ProjectedHeads<Capacity, Heads, Head, Panel, Chip> =
-            unsafe { projected.0.reshape() };
+        let heads = project_heads::<_, _, Heads, Head, _, _, _, _>(device, weight, &input, &work);
         blocked_heads(device, norm, &heads, 1).to_hbm(&mut device.tdma)
     }
 
