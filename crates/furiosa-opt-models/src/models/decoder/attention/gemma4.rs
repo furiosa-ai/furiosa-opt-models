@@ -12,9 +12,7 @@ use crate::models::config::{
     self, Constant, Disabled, Enabled, Literal, Positive, Quantization, Scheme, Size, compiled,
     scaling::Spectra,
 };
-use crate::models::decoder::{
-    self, Attention, Declaration, Forms, Requirement, Rotation, Shape, form,
-};
+use crate::models::decoder::{self, Attention, Forms, Requirement, Rotation, Shape, form};
 use crate::modules::attention;
 use crate::modules::{language, multimodal, transformer};
 use crate::ops::attention::gqa::Cache;
@@ -423,7 +421,7 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
         let unsupported = |message: &str| io::Error::new(io::ErrorKind::Unsupported, message);
         let quantization = match (P::REQUIREMENT, text.extra.quantization_config) {
             (Requirement::Unquantized | Requirement::Undeclared, _) => None,
-            (Requirement::Declared(Declaration::Nvfp4(_)), Some(declared)) => {
+            (Requirement::Declared(Scheme::Nvfp4), Some(declared)) => {
                 let declared: Quantization = config::parse(&declared)?;
                 if declared.scheme != Scheme::Nvfp4 {
                     return Err(unsupported(
@@ -432,12 +430,12 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
                 }
                 Some(declared)
             }
-            (Requirement::Declared(Declaration::Nvfp4(_)), None) => {
+            (Requirement::Declared(Scheme::Nvfp4), None) => {
                 return Err(unsupported(
                     "quantization_config: missing, compiled NVFP4 projections",
                 ));
             }
-            (Requirement::Declared(Declaration::Fp8(_)), _) => {
+            (Requirement::Declared(Scheme::Tensor | Scheme::Block | Scheme::ChannelToken), _) => {
                 return Err(unsupported(
                     "quantization_config: this family reads no FP8 declaration",
                 ));
